@@ -179,29 +179,53 @@ class DiscoveryPreviewHandoffTest {
         val successor = f.hw.identity(1)
         val revision = f.revision
         val releaseSnapshot = CountDownLatch(1)
-        f.hw.holdRendererSnapshot = releaseSnapshot
-        try {
-            f.hw.startPreMidpointOverlap()
-            assertTrue(f.hw.isPlaying(1))
-            assertEquals(source, f.player.selectedPlayAlongSource())
-            val reply = f.controller.sendCustomCommand(SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY), Bundle().apply {
-                putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
-                putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
-            })
-            // The renderer has started overlap; its evidence cannot yet reach Main.
-            f.drain("service decision ahead of overlap poll", advanceOwner = false) { reply.isDone || f.revision != revision }
-            assertEquals(source, f.player.selectedPlayAlongSource())
-            assertEquals("stale Play Along cue changed transport before the overlap poll", revision, f.revision)
-            assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
-            assertEquals(0, f.hw.fadeCancels)
-            assertEquals(successor, f.hw.identity(1))
-            assertTrue(f.hw.isPlaying(1))
-            assertTrue(f.hw.transport.none { it.operation == 3 })
-        } finally {
-            f.hw.holdRendererSnapshot = null
-            releaseSnapshot.countDown()
+        val contextReadEntered = CountDownLatch(1)
+        val releaseContextRead = CountDownLatch(1)
+        val admission = f.graph.contextStarts
+        val endpoint = f.graph.endpoint.identity
+        val replacement = "replacement-context"
+        val capture = admission.capture(endpoint, f.scope.accountId) {
+            if (Looper.myLooper() == Looper.getMainLooper()) true else {
+                contextReadEntered.countDown()
+                releaseContextRead.await(10, TimeUnit.SECONDS)
+            }
         }
-        f.drain("same overlap is delivered after refusal") { f.player.selectedPlayAlongSource() == null }
+        admission.stage(capture, QueueSnapshot(endpoint, f.scope.accountId,
+            listOf(SavedOccurrence(replacement, 2, "Incoming", "Fixture", false, durationMs = 6000)), 0, 0))
+        val context = f.controller.sendCustomCommand(SessionCommand(SoundQLibraryService.START_CONTEXT, Bundle.EMPTY),
+            Bundle().apply { putString("ticket", capture.ticket) })
+        try {
+            f.drain("replacement context reached its disk-read guard") { contextReadEntered.count == 0L }
+            assertFalse(context.isDone)
+            f.hw.holdRendererSnapshot = releaseSnapshot
+            try {
+                f.hw.startPreMidpointOverlap()
+                assertTrue(f.hw.isPlaying(1))
+                assertEquals(source, f.player.selectedPlayAlongSource())
+                val reply = f.controller.sendCustomCommand(SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY), Bundle().apply {
+                    putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
+                    putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+                })
+                // The renderer has started overlap; its evidence cannot yet reach Main.
+                f.drain("service decision ahead of overlap poll", advanceOwner = false) { reply.isDone || f.revision != revision }
+                assertEquals(source, f.player.selectedPlayAlongSource())
+                assertEquals("stale Play Along cue changed transport before the overlap poll", revision, f.revision)
+                assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
+                assertEquals(0, f.hw.fadeCancels)
+                assertEquals(successor, f.hw.identity(1))
+                assertTrue(f.hw.isPlaying(1))
+                assertTrue(f.hw.transport.none { it.operation == 3 })
+            } finally {
+                f.hw.holdRendererSnapshot = null
+                releaseSnapshot.countDown()
+            }
+            f.drain("same overlap is delivered after refusal") { f.player.selectedPlayAlongSource() == null }
+        } finally {
+            releaseContextRead.countDown()
+        }
+        f.drain("held context settles after refused cue") { context.isDone }
+        assertEquals("refused cue revoked the accepted context ticket", SessionResult.RESULT_SUCCESS, context.get().resultCode)
+        assertEquals(replacement, f.player.currentMediaItem?.mediaId)
     }
 
     @Test fun stalePlayAlongSeekCannotCancelPreMidpointOverlapButOrdinarySeekCan() = Fixture(playAlong = true).use { f ->

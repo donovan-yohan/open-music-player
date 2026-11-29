@@ -590,22 +590,26 @@ class SoundQLibraryService : MediaLibraryService() {
         val scope=account ?: return refused()
         val accepted=acceptedArrangement
         val queue=sourceQueueIncarnation
-        val epoch=++selectionEpoch
+        val capturedEpoch=if(playAlong)selectionEpoch else ++selectionEpoch
         fun retireForSeek() {
             graph.contextStarts.retire()
             pendingArrangement=null;graph.timeline.cancelAudition();continuation.command();interruptions.command();transport.retire()
         }
         if(!playAlong)retireForSeek()
-        fun current()=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted&&sourceCurrent()
+        fun current(epoch:Long)=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted&&sourceCurrent()
         return future {
             // The coroutine starts on the service looper. Recheck after scheduling, before dispatch.
-            val ok=if(current()&&clockProjection()?.clockAuthority==request.authority&&
+            val dispatchedEpoch=if(current(capturedEpoch)&&clockProjection()?.clockAuthority==request.authority&&
                 (source==null||native.canSeekPlayAlong(source))) {
+                // A refused cue must not revoke an already admitted context read.
+                if(playAlong)++selectionEpoch else capturedEpoch
+            } else null
+            val ok=if(dispatchedEpoch!=null) {
                 if(playAlong)retireForSeek()
-                native.seekClock(index,target.positionMs,::current)
+                native.seekClock(index,target.positionMs){current(dispatchedEpoch)}
             } else false
             publishSessionExtras()
-            SessionResult(if(ok&&current())SessionResult.RESULT_SUCCESS else SessionError.ERROR_INVALID_STATE)
+            SessionResult(if(ok&&dispatchedEpoch!=null&&current(dispatchedEpoch))SessionResult.RESULT_SUCCESS else SessionError.ERROR_INVALID_STATE)
         }
     }
     private fun selectedDeviceOwner():SelectedDevicePlaybackOwner? {
