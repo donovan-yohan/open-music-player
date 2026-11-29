@@ -483,6 +483,209 @@ void main() {
     expect(a.playCount, 1);
   });
 
+  group('buffering hold settlement', () {
+    Future<void> startPool({int maxVoices = 4}) async {
+      await pool.dispose();
+      pool = VoicePool(
+        clock: clock,
+        maxVoices: maxVoices,
+        voiceFactory: () => FakeVoice('race', capacityFailures),
+        resolver: resolver,
+        gainUpdateInterval: const Duration(hours: 1),
+        driftCheckInterval: const Duration(hours: 1),
+      );
+      await pool.start();
+    }
+
+    test('settled gain cannot hold capped A after demand moves to B', () async {
+      await startPool(maxVoices: 1);
+      await pool.loadMix(TimelineModel(
+        clips: [_clip('a', 0, fadeOutMs: 2000), _clip('b', 5000)],
+      ));
+      await _play(clock, pool);
+      await Future<void>.delayed(Duration.zero);
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final published = <int>[];
+      addTearDown(clock.voiceSyncPositionMsStream.listen(published.add).cancel);
+      final statuses = <Map<String, VoiceEventKind>>[];
+      addTearDown(pool.voiceStatusStream.listen(statuses.add).cancel);
+
+      final gainGate = Completer<void>();
+      final gainEntered = a.blockNextSetVolume(gainGate);
+      try {
+        now = now.add(const Duration(milliseconds: 9999));
+        expect(clock.positionMs, 9999);
+        pool.scheduleActiveVoiceLevelsForTest(clock.positionMs);
+        await gainEntered.timeout(const Duration(seconds: 1));
+        expect(a.volumeLog.last, inExclusiveRange(0.0, 0.01));
+        expect(a.playCount, 1);
+
+        // Playback crosses the boundary while the native gain ACK is pending.
+        // A's processing event arrives before the clock's next publication.
+        now = now.add(const Duration(milliseconds: 1));
+        expect(clock.positionMs, 10000);
+        a.setBuffering(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(statuses.last['a'], VoiceEventKind.buffering);
+        expect(clock.isBufferingHeld, isFalse);
+        expect(published, isEmpty);
+        expect(resolver.resolvedClipIds, ['a']);
+        expect(pool.activeVoices['a'], same(a));
+      } finally {
+        gainGate.complete();
+      }
+      await Future<void>.delayed(Duration.zero);
+      final heldAfterGain = clock.isBufferingHeld;
+      expect(published, isEmpty);
+      expect(resolver.resolvedClipIds, ['a']);
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(published, [10000],
+          reason: 'settled gain must not suppress the next clock tick '
+              '(held after ACK: $heldAfterGain)');
+      expect(heldAfterGain, isFalse);
+      expect(resolver.resolvedClipIds, ['a', 'b']);
+      expect(pool.activeVoices.keys, ['b']);
+      final b = pool.activeVoices['b'] as FakeVoice;
+      expect(b.currentLocalPositionMs, 5000);
+      expect(b.playCount, 1);
+      expect(a.playCount, 1);
+      expect(a.releaseCount, 1);
+    });
+
+    test('EOF from buffering releases the frozen cursor before adjoining B',
+        () async {
+      await startPool();
+      await pool.loadMix(
+        TimelineModel(clips: [_clip('a', 0), _clip('b', 10000)]),
+      );
+      await _play(clock, pool);
+      await Future<void>.delayed(Duration.zero);
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final published = <int>[];
+      addTearDown(clock.voiceSyncPositionMsStream.listen(published.add).cancel);
+      final statuses = <Map<String, VoiceEventKind>>[];
+      addTearDown(pool.voiceStatusStream.listen(statuses.add).cancel);
+
+      now = now.add(const Duration(milliseconds: 9900));
+      a.setBuffering(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(statuses.last['a'], VoiceEventKind.buffering);
+      expect(clock.isBufferingHeld, isTrue);
+      now = now.add(const Duration(milliseconds: 300));
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+      expect(clock.positionMs, 9900);
+      expect(published, isEmpty);
+      expect(resolver.resolvedClipIds, ['a']);
+
+      a.completeFromBuffering(10000);
+      await Future<void>.delayed(Duration.zero);
+      expect(statuses.map((state) => state['a']),
+          [VoiceEventKind.buffering, VoiceEventKind.completed]);
+      expect(a.isReady, isFalse, reason: 'native EOF does not require Ready');
+      expect(clock.isBufferingHeld, isFalse,
+          reason: 'terminal A is no longer waiting for data');
+      expect(clock.positionMs, 9900);
+      expect(resolver.resolvedClipIds, ['a']);
+      expect(a.playCount, 1);
+
+      now = now.add(const Duration(milliseconds: 40));
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+      expect(published, [9940]);
+      expect(clock.isBufferingHeld, isFalse);
+      expect(pool.activeVoices['a'], same(a));
+      expect(resolver.resolvedClipIds, ['a']);
+      expect(a.playCount, 1);
+
+      now = now.add(const Duration(milliseconds: 91));
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+      expect(published, [9940, 10031]);
+      expect(resolver.resolvedClipIds, ['a', 'b']);
+      expect(pool.activeVoices.keys, ['b']);
+      final b = pool.activeVoices['b'] as FakeVoice;
+      expect(b.currentLocalPositionMs, 31);
+      expect(b.playCount, 1);
+      expect(a.playCount, 1);
+      expect(a.releaseCount, 1);
+    });
+
+    for (final (aBuffers, bCompletes) in [
+      (true, false),
+      (true, true),
+      (false, false),
+    ]) {
+      final aState = aBuffers ? 'buffering' : 'ready';
+      final bSettlement = bCompletes ? 'EOF' : 'Ready';
+      test('A EOF from $aState leaves buffering B held until $bSettlement',
+          () async {
+        await startPool();
+        await pool.loadMix(
+          TimelineModel(
+              clips: [_clip('a', 0), _clip('b', 0), _clip('c', 10000)]),
+        );
+        await _play(clock, pool);
+        await Future<void>.delayed(Duration.zero);
+        final a = pool.activeVoices['a'] as FakeVoice;
+        final b = pool.activeVoices['b'] as FakeVoice;
+        expect(a.playCount, 1);
+        expect(b.playCount, 1);
+        final statuses = <Map<String, VoiceEventKind>>[];
+        addTearDown(pool.voiceStatusStream.listen(statuses.add).cancel);
+
+        now = now.add(const Duration(milliseconds: 9900));
+        b.setBuffering(true);
+        if (aBuffers) a.setBuffering(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(statuses.last['b'], VoiceEventKind.buffering);
+        expect(clock.isBufferingHeld, aBuffers);
+        if (aBuffers) {
+          a.completeFromBuffering(10000);
+        } else {
+          a.completeFromReady(10000);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(statuses.last['a'], VoiceEventKind.completed);
+        expect(statuses.last['b'], VoiceEventKind.buffering);
+        expect(clock.isBufferingHeld, isTrue,
+            reason: 'terminal A cannot satisfy demand for buffering B');
+        now = now.add(const Duration(milliseconds: 300));
+        clock.tickForTest();
+        await Future<void>.delayed(Duration.zero);
+        expect(clock.positionMs, 9900);
+        expect(resolver.resolvedClipIds, ['a', 'b']);
+
+        if (bCompletes) {
+          b.completeFromBuffering(10000);
+        } else {
+          b.setBuffering(false);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(statuses.last['b'],
+            bCompletes ? VoiceEventKind.completed : VoiceEventKind.ready);
+        expect(clock.isBufferingHeld, isFalse);
+        expect(clock.positionMs, 9900);
+        expect(resolver.resolvedClipIds, ['a', 'b']);
+
+        now = now.add(const Duration(milliseconds: 131));
+        clock.tickForTest();
+        await Future<void>.delayed(Duration.zero);
+        expect(resolver.resolvedClipIds, ['a', 'b', 'c']);
+        expect(pool.activeVoices.keys, ['c']);
+        final c = pool.activeVoices['c'] as FakeVoice;
+        expect(c.currentLocalPositionMs, 31);
+        expect(c.playCount, 1);
+        expect(a.playCount, 1);
+        expect(b.playCount, 1);
+        expect(a.releaseCount, 1);
+        expect(b.releaseCount, 1);
+      });
+    }
+  });
+
   test('stop releases all teardown state after a level update fails', () async {
     for (final voice in voices) {
       voice.pitchSupported = false;
@@ -1096,9 +1299,18 @@ class FakeVoice implements Voice {
     ));
   }
 
-  // JustAudio retains logical playing/ready when its native item ends.
+  // JustAudio retains logical playing and the previous ready bit at native EOF.
   void completeFromReady(int localMs) {
     assert(_ready && _playing);
+    _complete(localMs);
+  }
+
+  void completeFromBuffering(int localMs) {
+    assert(_loaded && !_ready && _playing);
+    _complete(localMs);
+  }
+
+  void _complete(int localMs) {
     _positionMs = localMs;
     _events.add(const VoiceEvent(VoiceEventKind.completed));
   }

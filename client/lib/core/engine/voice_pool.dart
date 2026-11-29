@@ -462,7 +462,7 @@ class VoicePool {
             // The preparation failure remains the awaited operation's cause.
           }
           if (isCurrent()) {
-            _updateBufferingHold(active);
+            _updateBufferingHold();
           }
           Error.throwWithStackTrace(error, stack);
         }
@@ -473,7 +473,7 @@ class VoicePool {
           modelRevision: modelRevision);
       if (!isCurrent()) return;
       _lateJoinTimedOut(active, globalMs, generation);
-      _updateBufferingHold(active);
+      _updateBufferingHold();
       releaseForceSeekHoldOnExit = false;
       _warmLookAhead(globalMs, activeIds);
     } finally {
@@ -721,7 +721,7 @@ class VoicePool {
           _LoadedSourceIdentity.from(clip, source);
       _voiceStatus[clip.id] = VoiceEventKind.ready;
       _publishStatus();
-      _updateBufferingHold(_model.activeClipsAt(_clock.positionMs));
+      _updateBufferingHold();
       return _PrepareResult(prepared: _PreparedVoice(clip, voice));
     } catch (error, stack) {
       if (modelRevision != _modelRevision ||
@@ -754,7 +754,7 @@ class VoicePool {
         _terminalClips[clip.id] = clip;
         _voiceStatus[clip.id] = VoiceEventKind.error;
         _publishStatus();
-        _updateBufferingHold(_model.activeClipsAt(_clock.positionMs));
+        _updateBufferingHold();
       }
       Error.throwWithStackTrace(error, stack);
     }
@@ -886,7 +886,7 @@ class VoicePool {
     if (!_isCurrentVoice(clip.id, voice, generation)) return;
     _voiceStatus[clip.id] = VoiceEventKind.ready;
     _publishStatus();
-    _updateBufferingHold(_model.activeClipsAt(currentMs));
+    _updateBufferingHold();
   }
 
   bool _isCurrentVoice(String clipId, Voice voice, int generation) {
@@ -954,7 +954,7 @@ class VoicePool {
           await _setVoiceVolume(voice, clip.gainAt(globalMs));
         }));
         if (generation != _generation) return;
-        _updateBufferingHold(active);
+        _updateBufferingHold();
         releasePlayHoldOnExit = false;
       } finally {
         if (releasePlayHoldOnExit) {
@@ -1041,7 +1041,7 @@ class VoicePool {
       await _setVoiceVolume(voice, entry.value.gainAt(globalMs));
     }));
     if (generation == _generation) {
-      _updateBufferingHold(_model.activeClipsAt(globalMs));
+      _updateBufferingHold();
     }
   }
 
@@ -1145,31 +1145,37 @@ class VoicePool {
     }));
   }
 
-  void _updateBufferingHold(
-    List<MixClip> active, {
-    bool syncVoicesOnRelease = false,
-  }) {
-    // Voice events can supply the full overlap, but _syncAt only admits the
-    // first _maxVoices clips in model order.
-    final demanded =
-        active.length <= _maxVoices ? active : active.take(_maxVoices);
-    if (demanded.isEmpty) {
-      _clock.releaseHold(syncVoices: syncVoicesOnRelease);
-      return;
+  void _updateBufferingHold() {
+    // Control work may settle after the clock crosses a boundary. Its old
+    // gain/seek cursor cannot decide which voices may freeze the clock now.
+    final demanded = _model.activeClipsAt(_clock.positionMs).take(_maxVoices);
+    var hasUnassigned = false;
+    var hasBuffering = false;
+    for (final clip in demanded) {
+      final status = _voiceStatus[clip.id];
+      // JustAudio's completed event preserves the previous isReady bit. EOF
+      // is neither a playable peer nor a reason to keep waiting for Ready.
+      if (status == VoiceEventKind.completed ||
+          status == VoiceEventKind.error) {
+        continue;
+      }
+      final voice = _activeVoices[clip.id];
+      if (voice == null) {
+        hasUnassigned = true;
+      } else if (voice.isReady) {
+        _clock.releaseHold(syncVoices: false);
+        return;
+      } else {
+        hasBuffering = true;
+      }
     }
-    final hasReady =
-        demanded.any((clip) => _activeVoices[clip.id]?.isReady ?? false);
-    final allFailed =
-        demanded.every((clip) => _voiceStatus[clip.id] == VoiceEventKind.error);
-    if (hasReady || allFailed) {
-      _clock.releaseHold(syncVoices: syncVoicesOnRelease);
-    } else if (demanded.every((clip) =>
-        _activeVoices.containsKey(clip.id) ||
-        _voiceStatus[clip.id] == VoiceEventKind.error)) {
-      // A gain tick or a voice event can see a timeline boundary before the
-      // clock publishes it. Unassigned clips are not buffering yet: holding
-      // now would suppress the very clock tick that assigns their voices.
+    // An unpublished boundary needs the next clock tick to assign its voices.
+    if (hasUnassigned) return;
+    if (hasBuffering) {
       _clock.holdForBuffering();
+    } else {
+      // Empty or entirely terminal demand: resume at the frozen cursor.
+      _clock.releaseHold(syncVoices: false);
     }
   }
 
@@ -1200,7 +1206,7 @@ class VoicePool {
       }
       _voiceStatus[clipId] = event.kind;
       _publishStatus();
-      _updateBufferingHold(_model.activeClipsAt(_clock.positionMs));
+      _updateBufferingHold();
     });
   }
 
