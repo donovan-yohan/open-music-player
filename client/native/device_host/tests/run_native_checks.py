@@ -23,8 +23,10 @@ if output.exists() and any(output.iterdir()):
     parser.error('--output must be new or empty to preserve build evidence')
 output.mkdir(parents=True, exist_ok=True)
 records = []
-sources = [p for base in (root, root.parent/'mix_renderer', root.parent/'opus_decoder') for p in base.rglob('*')
-           if p.is_file() and p.suffix in {'.cpp', '.c', '.h', '.py', '.txt'}
+sources = [p for base in (root, root.parent/'mix_renderer', root.parent/'opus_decoder',
+                          root.parent/'file_decoder', root.parent/'transport'/'src',
+                          root.parent/'transport'/'include') for p in base.rglob('*')
+           if p.is_file() and p.suffix in {'.cpp', '.c', '.h', '.hpp', '.py', '.txt', '.cmake'}
            and '__pycache__' not in p.parts]
 (output/'source-sha256.json').write_text(json.dumps({
     str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sources)
@@ -100,6 +102,10 @@ required = {'sq_opus_decoder_open', 'sq_opus_decoder_sample_rate', 'sq_opus_deco
             'sq_rendered_frames', 'sq_device_open', 'sq_device_start', 'sq_device_pause',
             'sq_device_close', 'sq_device_error', 'sq_device_native_error',
             'sq_device_sample_rate', 'sq_device_max_block_frames'}
+signed_transport = {'sq_transport_create', 'sq_transport_attach_pcm', 'sq_transport_open_paused',
+                    'sq_transport_start_output', 'sq_transport_control', 'sq_transport_snapshot',
+                    'sq_transport_close', 'sq_transport_attach_file', 'sq_transport_attach_file_fd',
+                    'sq_transport_file_poll', 'sq_transport_detach_file'}
 artifacts = []
 for name, library, command in [
     ('macos', output/'macos/libsoundq_device.dylib', ['nm', '-gU']),
@@ -107,12 +113,20 @@ for name, library, command in [
      [str(ndk/'toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-nm'), '--dynamic', '--defined-only'])]:
     text = run(f'{name}-exports', [*command, library])
     symbols = {line.split()[-1].lstrip('_') for line in text.splitlines() if line.split()}
-    missing = sorted(required - symbols)
+    expected = required | (signed_transport if name == 'macos' else set())
+    missing = sorted(expected - symbols)
     if missing:
         raise SystemExit(f'{name}: missing exports {missing}')
+    assert not any(s.startswith('sq_file_decoder_') for s in symbols)
+    if name == 'android':
+        assert not any(s.startswith('sq_transport_') for s in symbols)
+        commands = json.loads((android/'compile_commands.json').read_text())
+        assert not any(Path(c['file']).name in {'soundq_transport.cpp', 'device_transport.cpp',
+                                               'device_transport_file.cpp', 'sq_file_decoder.cpp'}
+                       for c in commands)
     artifacts.append({'path': str(library), 'bytes': library.stat().st_size,
                       'sha256': hashlib.sha256(library.read_bytes()).hexdigest(),
-                      'required_exports': sorted(required)})
+                      'required_exports': sorted(expected)})
 mac_linkage = run('macos-linkage', ['otool', '-L', output/'macos/libsoundq_device.dylib'])
 android_linkage = run('android-linkage', [str(ndk/'toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf'),
                          '-h', '-d', android/'libsoundq_device.so'])

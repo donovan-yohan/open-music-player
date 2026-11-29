@@ -4,6 +4,13 @@
 #include <chrono>
 #include <thread>
 
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+namespace soundq::transport::test {
+extern std::atomic<unsigned> holdStage, reachedStage;
+void beforeSignedCommandPublish() noexcept;
+}
+#endif
+
 namespace {
 constexpr uint32_t max_frames = 256;
 sq_device *device = nullptr; // control-thread only; never exported
@@ -14,6 +21,9 @@ std::array<float, max_frames * 2> output{};
 uint32_t output_frames = 0;
 std::thread worker;
 std::atomic<bool> hold{false}, waiting{false};
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+uint32_t compound_frames = 0;
+#endif
 
 sq_device_result control(unsigned op, sq_device *d) {
   ++calls[op];
@@ -21,6 +31,15 @@ sq_device_result control(unsigned op, sq_device *d) {
   return results[op];
 }
 }
+
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+void soundq::transport::test::beforeSignedCommandPublish() noexcept {
+  if (!compound_frames || !device) return;
+  output_frames = compound_frames;
+  compound_frames = 0;
+  device->render.output(output.data(), output_frames);
+}
+#endif
 namespace sq_host {
 sq_device_result platform_open(sq_device *d) {
   const auto result = control(0, d);
@@ -56,8 +75,36 @@ SQ_API int32_t sq_ffi_test_reset() {
   if (device || worker.joinable()) return 1;
   results.fill(SQ_DEVICE_OK); native_codes.fill(0); calls.fill(0);
   output.fill(0); output_frames = 0;
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+  compound_frames = 0;
+#endif
   return 0;
 }
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+SQ_API int32_t sq_ffi_test_interrupt_compound(uint32_t frames) {
+  if (!device || worker.joinable() || !frames || frames > max_frames || compound_frames) return 1;
+  compound_frames = frames;
+  output_frames = 0;
+  return 0;
+}
+SQ_API uint32_t sq_ffi_test_output_frames() { return output_frames; }
+SQ_API int32_t sq_ffi_test_hold_signed(uint32_t frames, unsigned stage) {
+  using namespace soundq::transport::test;
+  if (!device || !device->render.transport || worker.joinable() || !frames ||
+      frames > max_frames || stage < 1 || stage > 3) return 1;
+  output_frames = frames;
+  reachedStage.store(0);
+  holdStage.store(stage);
+  worker = std::thread([frames] { device->render.output(output.data(), frames); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (reachedStage.load() != stage && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  if (reachedStage.load() == stage) return 0;
+  holdStage.store(0);
+  worker.join();
+  return 2;
+}
+#endif
 SQ_API int32_t sq_ffi_test_set_result(uint32_t op, int32_t result, int32_t code) {
   if (op >= results.size() || result < SQ_DEVICE_OK || result > SQ_DEVICE_CALLBACK_FAILED)
     return 1;
@@ -87,6 +134,9 @@ SQ_API int32_t sq_ffi_test_begin_block(uint32_t frames) {
 SQ_API int32_t sq_ffi_test_waiting() { return waiting.load() ? 1 : 0; }
 SQ_API void sq_ffi_test_finish_block() {
   hold.store(false);
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+  soundq::transport::test::holdStage.store(0);
+#endif
   if (worker.joinable()) worker.join();
 }
 SQ_API int32_t sq_ffi_test_fail(int32_t result, int32_t code) {

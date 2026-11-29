@@ -46,6 +46,8 @@ struct PcmWindow {
     uint32_t count = 0;
 };
 
+enum class WindowResult { Refused, Applied };
+
 // Internal qualification only: one aligned stereo window on ordinary deck 0,
 // on the same 48 kHz rate-one source clock. The caller has already authorized
 // the member and verified its decoded origin (0), stereo geometry and extent.
@@ -87,7 +89,7 @@ struct DeckSnapshot {
     double boundaryGain = 1;
     // Ordinary (not schedule/scratch) decoded-EOF consumption only. The deck
     // index plus generation/identity bind the receipt to the caller's occurrence.
-    // Assign/Seek/SetRate/BeginScratch use their structural sequence as revision.
+    // Assign/Seek/SetRate and either scratch Begin use their structural sequence as revision.
     // Compare captured revision to CURRENT traversal before acting on a receipt;
     // count is cumulative within an assignment, not authority for a later seek.
     uint64_t traversalRevision = 0;
@@ -172,7 +174,12 @@ struct Snapshot {
 
 enum class Operation : uint32_t {
     Assign, Play, Pause, Seek, SetRate, SetGain,
-    BeginScratch, EndScratch, CancelScratch
+    BeginScratch, EndScratch, CancelScratch,
+    // Resident pitch-coupled host variants. Begin starts from exact zero when
+    // paused or ramps to zero when playing; stale moves decay to zero. Pause
+    // retires the matching gesture (zero if none) and settles pace from value.
+    // Standalone resident return smooths to value without replacing any PCM.
+    BeginScratchHeld, PauseRestorePace, ReturnResidentPace
 };
 struct Command {
     Operation operation = Operation::Pause;
@@ -182,6 +189,8 @@ struct Command {
     uint64_t gesture = 0;
     Source source{};
     double value = 0;
+    // File-lease End/Cancel opt-in: settle saved pace if held release parks at EOF.
+    bool settleHeldPaceAtEnd = false;
 };
 struct ScratchMove {
     uint32_t deck = 0;
@@ -235,6 +244,19 @@ public:
     // Replace residency only, preserving cursor/rate/gain/gesture and logical EOF.
     bool publishWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window) noexcept;
+    // Exact-extent replacement conditional on the current tap pair and on
+    // preserving its FIFO predecessor's rendered coverage after this block's moves.
+    // A later unconditional window or source change keeps its FIFO position;
+    // earlier attempts it replaces before rendering settle on their dequeue pair.
+    // A true return only queues the attempt. Retain both windows through this
+    // sequence's post-block structural receipt. Keep each result writable until
+    // the post-block structural receipt of its last queued writer, and do not
+    // read it before that fence. The callback writes once per attempt in FIFO
+    // order. Use distinct result objects to read per-attempt decisions; shared
+    // storage exposes only the last queued writer's decision. Applied describes
+    // an attempt, not necessarily final residency.
+    bool publishCoveringWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                               const PcmWindow& window, WindowResult& result) noexcept;
     // Ordinary listening speed handoff: replace residency AND set the deck rate
     // in the same consumed block, without a smoothing ramp. Source cursor,
     // traversal revision, logical extent and EOF/natural-end evidence are
@@ -276,6 +298,8 @@ public:
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
+    bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                       const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, uint32_t frames, uint64_t callbackNanos,
                      uint64_t outputStreamEpoch) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
