@@ -1,5 +1,6 @@
 #include "soundq_transport.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace heap_probe {
@@ -68,6 +70,207 @@ PcmWindow window(const float* samples, uint64_t first, uint32_t frames) {
     PcmWindow result;
     result.count = 1; result.pages[0] = {samples, first, frames};
     return result;
+}
+void conditional_window_fifo() {
+    const std::array<float, 16> pcm{1, -2, 3, -4, 5, -6, 7, -8,
+                                    9, -10, 11, -12, 13, -14, 15, -16};
+    Engine engine(48000);
+    check(engine.assignPaged(0, 1, 1, {8, 48000, 42}, window(pcm.data(), 0, 2)), "FIFO initial [0,2)");
+    check(engine.submit(command(Operation::Play, 2)), "FIFO playing");
+    engine.render(nullptr, 0);
+    check(engine.completedStructuralSequence() == 2, "FIFO initial receipt");
+    WindowResult a = WindowResult::Refused, b = WindowResult::Applied;
+    check(engine.publishCoveringWindow(0, 3, 1, window(pcm.data(), 0, 8), a), "FIFO A [0,8) admitted");
+    check(engine.publishCoveringWindow(0, 4, 1, window(pcm.data() + 8, 4, 4), b), "FIFO B [4,8) admitted");
+    check(engine.completedStructuralSequence() == 2, "FIFO results not yet borrowed back");
+    std::array<float, 8> output{};
+    engine.render(output.data(), 4);
+    check(engine.completedStructuralSequence() == 4, "both attempts completed after the block");
+    const auto state = snapshot(engine).decks[0];
+    std::printf("conditional FIFO: A=%s B=%s cursor=%.17g missing=%llu PCM=",
+                a == WindowResult::Applied ? "Applied" : "Refused",
+                b == WindowResult::Applied ? "Applied" : "Refused", state.sourceFrame,
+                static_cast<unsigned long long>(state.missingPcmFrames));
+    for (float sample : output) std::printf(" %.9g", sample);
+    std::puts("");
+    check(a == WindowResult::Applied && b == WindowResult::Refused && state.sourceFrame == 4 &&
+          state.missingPcmFrames == 0 && output == std::array<float, 8>{1, -2, 3, -4, 5, -6, 7, -8},
+          "later refused B must not discard applied A or starve its exact stereo block");
+}
+void conditional_window_protects_fifo_predecessor() {
+    const std::array<float, 16> a{1, -2, 3, -4, 5, -6, 7, -8,
+                                  9, -10, 11, -12, 13, -14, 15, -16};
+    const std::array<float, 16> c{-1, 2, -3, 4, -5, 6, -7, 8,
+                                  -9, 10, -11, 12, -13, 14, -15, 16};
+    for (const bool finalExtension : {false, true}) {
+        Engine engine(48000);
+        check(engine.assignPaged(0, 1, 1, {8, 48000, 42}, window(a.data(), 0, 2)), "conditional short original");
+        check(engine.submit(command(Operation::Play, 2)), "conditional FIFO play");
+        PcmWindow adjacent = window(a.data(), 0, 3);
+        adjacent.count = 2; adjacent.pages[1] = {a.data() + 6, 3, 5};
+        WindowResult first{}, weaker{}, later{};
+        check(engine.publishCoveringWindow(0, 3, 1, adjacent, first), "two adjacent pages extend original");
+        check(engine.publishCoveringWindow(0, 4, 1, window(a.data(), 0, 2), weaker), "weaker B has initial pair");
+        if (finalExtension)
+            check(engine.publishCoveringWindow(0, 5, 1, window(c.data(), 0, 8), later), "eligible C after refused B");
+        std::array<float, 8> pcm{};
+        engine.render(pcm.data(), 4);
+        check(engine.completedStructuralSequence() == (finalExtension ? 5 : 4), "full-block sequence receipt");
+        const auto& expected = finalExtension ? c : a;
+        const auto d = snapshot(engine).decks[0];
+        check(first == WindowResult::Applied && weaker == WindowResult::Refused &&
+              (!finalExtension || later == WindowResult::Applied) &&
+              std::equal(pcm.begin(), pcm.end(), expected.begin()) && d.sourceFrame == 4 &&
+              d.missingPcmFrames == 0 && d.residentPages == (finalExtension ? 1 : 2),
+              "B cannot give back A's newly playable prefix; eligible C still wins in order");
+    }
+}
+void conditional_window_supersession() {
+    const std::array<float, 16> pcm{1, -2, 3, -4, 5, -6, 7, -8,
+                                    9, -10, 11, -12, 13, -14, 15, -16};
+    const std::array<float, 16> next{-1, 2, -3, 4, -5, 6, -7, 8,
+                                     -9, 10, -11, 12, -13, 14, -15, 16};
+    enum class Replacement { Window, WindowRate, Paged, Resident, Unassign };
+    for (const auto kind : {Replacement::Window, Replacement::WindowRate, Replacement::Paged,
+                           Replacement::Resident, Replacement::Unassign}) {
+        Engine engine(48000);
+        auto borrowed = std::make_unique<std::array<float, 16>>(pcm);
+        check(engine.assignPaged(0, 1, 1, {8, 48000, 42}, window(pcm.data(), 0, 2)), "supersession original");
+        check(engine.submit(command(Operation::Play, 2)), "supersession original play");
+        engine.render(nullptr, 0);
+        WindowResult accepted{}, refused = WindowResult::Applied;
+        check(engine.publishCoveringWindow(0, 3, 1, window(borrowed->data(), 0, 2), accepted), "earlier window covers FIFO cursor");
+        check(engine.publishCoveringWindow(0, 4, 1, window(pcm.data() + 8, 4, 4), refused), "earlier window misses FIFO cursor");
+        check(engine.submit(command(Operation::Seek, 5, 4)), "seek after both attempts but before supersession");
+        uint64_t receipt = 6;
+        WindowResult after = WindowResult::Applied;
+        switch (kind) {
+        case Replacement::Window:
+            check(engine.publishWindow(0, 6, 1, window(next.data(), 0, 8)), "unconditional Window supersedes");
+            check(engine.publishCoveringWindow(0, ++receipt, 1, window(pcm.data(), 0, 2), after),
+                  "later conditional cannot steal unconditional residency");
+            break;
+        case Replacement::WindowRate:
+            check(engine.publishWindowRate(0, 6, 1, window(next.data(), 0, 8), 0.5), "WindowRate supersedes");
+            break;
+        case Replacement::Paged:
+            check(engine.assignPaged(0, 6, 2, {8, 48000, 43}, window(next.data(), 0, 8)), "paged generation supersedes");
+            check(engine.submit(command(Operation::Play, ++receipt, 0, 0, 2)), "paged successor play");
+            break;
+        case Replacement::Resident: {
+            auto assign = command(Operation::Assign, 6, 0, 0, 2);
+            assign.source = {next.data(), 8, 48000, 43};
+            check(engine.submit(assign), "resident generation supersedes");
+            check(engine.submit(command(Operation::Play, ++receipt, 0, 0, 2)), "resident successor play");
+            break;
+        }
+        case Replacement::Unassign:
+            check(engine.unassign(0, 6, 1), "unassign supersedes");
+            break;
+        }
+        std::array<float, 2> audio{};
+        engine.render(audio.data(), 1);
+        check(engine.completedStructuralSequence() == receipt, "supersession post-block receipt");
+        check(accepted == WindowResult::Applied && refused == WindowResult::Refused &&
+              (kind != Replacement::Window || after == WindowResult::Refused), "supersession receipts retain their own tap-pair decisions");
+        borrowed.reset();
+        const auto d = snapshot(engine).decks[0];
+        if (kind == Replacement::Unassign) {
+            check(audio == std::array<float, 2>{} && d.generation == 1 && d.identity == 0 && !d.playing &&
+                  d.sourceFrame == 0 && d.residentPages == 0, "unassign wins and keeps generation tombstone");
+        } else if (kind == Replacement::Window || kind == Replacement::WindowRate) {
+            const double pace = kind == Replacement::Window ? 1 : 0.5;
+            check(audio == std::array<float, 2>{-9, 10} && d.generation == 1 && d.identity == 42 &&
+                  d.sourceFrame == 4 + pace && d.rate == pace && d.missingPcmFrames == 0,
+                  "unconditional replacement owns PCM and WindowRate owns pace");
+        } else {
+            check(audio == std::array<float, 2>{-1, 2} && d.generation == 2 && d.identity == 43 &&
+                  d.sourceFrame == 1 && d.missingPcmFrames == 0, "new assignment owns PCM and begins at its own cursor");
+        }
+        engine.render(nullptr, 1); // no old descriptors reachable after reclaim
+    }
+}
+void conditional_window_sparse_trajectory() {
+    const std::array<float, 20> pcm{1, -2, 3, -4, 5, -6, 7, -8, 9, -10,
+                                    11, -12, 13, -14, 15, -16, 17, -18, 19, -20};
+    PcmWindow skipped = window(pcm.data(), 0, 2);
+    skipped.count = 3;
+    skipped.pages[1] = {pcm.data() + 8, 4, 2}; skipped.pages[2] = {pcm.data() + 16, 8, 2};
+    PcmWindow missing = skipped;
+    missing.count = 2; missing.pages[1] = skipped.pages[2];
+    Engine engine(48000);
+    check(engine.assignPaged(0, 1, 1, {10, 192000, 42}, window(pcm.data(), 0, 10)), "sparse reference source");
+    check(engine.submit(command(Operation::Play, 2)), "sparse play");
+    WindowResult a{}, b = WindowResult::Applied;
+    check(engine.publishCoveringWindow(0, 3, 1, skipped, a), "sparse window can skip gaps between actual pairs");
+    check(engine.publishCoveringWindow(0, 4, 1, missing, b), "sparse candidate covers extrema but not interior pair");
+    std::array<float, 6> output{};
+    engine.render(output.data(), 3);
+    check(engine.completedStructuralSequence() == 4, "sparse receipt");
+    const auto d = snapshot(engine).decks[0];
+    check(a == WindowResult::Applied && b == WindowResult::Refused && d.residentPages == 3 &&
+          output == std::array<float, 6>{1, -2, 9, -10, 17, -18} && d.sourceFrame == 10 &&
+          !d.playing && d.naturalEndCount == 1 && d.missingPcmFrames == 0,
+          "exact discrete trajectory allows jumped gaps but guards a missing interior pair");
+}
+void conditional_window_capacity_and_receipt() {
+    constexpr uint32_t frames = 4096;
+    auto a = std::make_unique<std::vector<float>>((frames + 1) * 2, 0.25F);
+    auto b = std::make_unique<std::vector<float>>((frames + 1) * 2, -0.125F);
+    const auto next = std::array<float, 6>{0.5F, -0.5F, 0.75F, -0.75F, 1, -1};
+    Engine engine(48000);
+    check(engine.assignPaged(0, 1, 1, {frames + 3, 48000, 42}, window(a->data(), 0, 2)), "capacity original A");
+    check(engine.assignPaged(1, 2, 1, {frames + 3, 48000, 43}, window(b->data(), 0, 2)), "capacity original B");
+    check(engine.submit(command(Operation::Play, 3)) && engine.submit(command(Operation::Play, 4, 0, 1)), "capacity play both");
+    engine.render(nullptr, 0);
+    std::array<WindowResult, 64> results{};
+    for (uint32_t i = 0; i < results.size(); ++i) {
+        const auto deck = i % 2;
+        check(engine.publishCoveringWindow(deck, i + 5, 1, window((deck ? b : a)->data(), 0, frames + 1), results[i]),
+              "one captured full FIFO of conditional attempts");
+    }
+    WindowResult overflow = WindowResult::Applied;
+    check(!engine.publishCoveringWindow(0, 69, 1, window(a->data(), 0, 2), overflow), "conditional FIFO overflow refused");
+    const auto heapBefore = heap_probe::operations.load();
+    std::vector<float> audio(frames * 2);
+    test::reachedStage.store(0); test::holdStage.store(4);
+    std::thread callback([&] {
+        heap_probe::callback = true;
+        engine.render(audio.data(), frames);
+        heap_probe::callback = false;
+    });
+    while (test::reachedStage.load(std::memory_order_acquire) != 4) std::this_thread::yield();
+    // Reuse every FIFO slot before resolution/rendering of the copied batch.
+    bool reused = true;
+    for (uint64_t seq = 69; seq < 133; ++seq)
+        reused = engine.publishWindow(seq % 2, seq, 1, window(next.data(), frames, 2)) && reused;
+    test::holdStage.store(3, std::memory_order_release);
+    while (test::reachedStage.load(std::memory_order_acquire) != 3) std::this_thread::yield();
+    const auto beforeReceipt = engine.completedStructuralSequence();
+    // The mix and snapshot are physically ready, but result words are still
+    // borrowed. Do not read them until the structural receipt is released.
+    test::holdStage.store(0, std::memory_order_release); callback.join();
+    check(reused && beforeReceipt == 4 && engine.completedStructuralSequence() == 68, "FIFO capacity frees before result borrowing ends");
+    check(std::all_of(results.begin(), results.end(), [](auto r) { return r == WindowResult::Applied; }) &&
+          overflow == WindowResult::Applied, "all 64 admitted attempts get their own result, overflow untouched");
+    check(std::all_of(audio.begin(), audio.end(), [](float sample) { return sample == 0.125F; }), "both decks render exact full FIFO mix");
+    const auto d = snapshot(engine).decks;
+    check(d[0].sourceFrame == frames && d[1].sourceFrame == frames &&
+          d[0].missingPcmFrames == 0 && d[1].missingPcmFrames == 0, "interleaved decks protect independent trajectories");
+    std::array<float, 2> later{};
+    engine.render(later.data(), 1);
+    check(engine.completedStructuralSequence() == 132 && later == std::array<float, 2>{1, -1}, "later batch owns render and receipt");
+    a.reset(); b.reset();
+    WindowResult latest = WindowResult::Applied;
+    check(engine.publishCoveringWindow(1, 133, 1, window(next.data(), frames, 3), latest), "earlier deck 1 extends");
+    check(engine.publishCoveringWindow(0, 134, 1, {}, latest), "later deck 0 refuses");
+    engine.render(nullptr, 0);
+    check(engine.completedStructuralSequence() == 134 && latest == WindowResult::Refused,
+          "shared last-result slot follows FIFO, not deck traversal order");
+    std::array<float, 4> tail{};
+    engine.render(tail.data(), 2);
+    check(tail == std::array<float, 4>{0.75F, -0.75F, 1, -1}, "earlier deck 1 really installed despite the final refusal");
+    check(heap_probe::operations.load() == heapBefore, "conditional capacity callback neither allocates nor frees");
 }
 void paged_seam_fractional_reverse() {
     const std::array<float, 16> continuous{1, -1, 3, -3, 7, -7, 13, -13,
@@ -402,8 +605,21 @@ void rolling_publication_reclaim_and_heap() {
           "repeated replacements remain logical source, not occurrence turnover");
 }
 }
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool fifoOnly = argc == 2 && std::string_view(argv[1]) == "conditional_window_fifo";
+        check(argc == 1 || fifoOnly, "unknown residency case");
+        conditional_window_fifo();
+        std::puts("PASS conditional_window_fifo");
+        if (fifoOnly) return 0;
+        conditional_window_protects_fifo_predecessor();
+        std::puts("PASS conditional_window_protects_fifo_predecessor");
+        conditional_window_supersession();
+        std::puts("PASS conditional_window_supersession");
+        conditional_window_sparse_trajectory();
+        std::puts("PASS conditional_window_sparse_trajectory");
+        conditional_window_capacity_and_receipt();
+        std::puts("PASS conditional_window_capacity_and_receipt");
         paged_seam_fractional_reverse();
         std::puts("PASS paged_seam_fractional_reverse");
         starvation_holds_only_missing_deck();
@@ -416,7 +632,7 @@ int main() {
         std::puts("PASS structural_receipt_cannot_be_overtaken");
         rolling_publication_reclaim_and_heap();
         std::puts("PASS rolling_publication_reclaim_and_heap");
-        std::puts("6/6 residency families passed");
+        std::puts("11/11 residency families passed");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

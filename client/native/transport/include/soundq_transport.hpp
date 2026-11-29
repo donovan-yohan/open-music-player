@@ -244,10 +244,14 @@ public:
     // Replace residency only, preserving cursor/rate/gain/gesture and logical EOF.
     bool publishWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window) noexcept;
-    // Exact-extent replacement conditional on both live interpolation taps.
+    // Exact-extent replacement conditional on the current tap pair and on
+    // preserving its FIFO predecessor's rendered coverage after this block's moves.
+    // A later unconditional window or source change keeps its FIFO position;
+    // earlier attempts it replaces before rendering settle on their dequeue pair.
     // A true return only queues the attempt. Retain both windows and writable
-    // result storage through this sequence's post-block structural receipt;
-    // the callback writes result once, and it may only be read after that fence.
+    // result storage through this sequence's post-block structural receipt.
+    // The callback writes once per attempt in FIFO order; read only after that
+    // fence. Applied describes that attempt, not necessarily final residency.
     bool publishCoveringWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                                const PcmWindow& window, WindowResult& result) noexcept;
     // Ordinary listening speed handoff: replace residency AND set the deck rate

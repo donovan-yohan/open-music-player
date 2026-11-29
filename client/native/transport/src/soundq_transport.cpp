@@ -94,6 +94,39 @@ struct Envelope {
     uint64_t tempoTag=0; uint32_t changedMask=0;
     std::array<PcmWindow,4> tempoWindows{};
 };
+struct WindowAttempt {
+    PcmWindow window;
+    WindowResult* result;
+    uint32_t next;
+    bool coversAtDequeue;
+    WindowResult decision;
+};
+struct WindowAttempts {
+    // A captured batch has at most queueCapacity envelopes, including all
+    // decks. Index zero is the list terminator; only occupied slots are read.
+    std::array<WindowAttempt, queueCapacity> entries;
+    std::array<uint32_t, 4> first{}, last{};
+    uint32_t count = 0;
+
+    void add(uint32_t deck, const PcmWindow& window, WindowResult* result, bool eligible,
+             bool covers) noexcept {
+        const auto slot = ++count;
+        entries[slot - 1] = {window, result, 0, covers, WindowResult::Refused};
+        if (!eligible) return;
+        if (last[deck]) entries[last[deck] - 1].next = slot;
+        else first[deck] = slot;
+        last[deck] = slot;
+    }
+    void supersede(uint32_t deck) noexcept {
+        // No PCM can render from the superseded windows. Settle their FIFO
+        // tap-pair decisions without overwriting the newer residency command.
+        for (auto slot = first[deck]; slot; slot = entries[slot - 1].next) {
+            auto& attempt = entries[slot - 1];
+            if (attempt.coversAtDequeue) attempt.decision = WindowResult::Applied;
+        }
+        first[deck] = last[deck] = 0;
+    }
+};
 bool validExtent(uint64_t frames, uint32_t rate, uint64_t identity) noexcept {
     return frames != 0 && rate != 0 && identity != 0 && frames <= (uint64_t{1} << 52) &&
            frames <= std::numeric_limits<std::size_t>::max() / (2 * sizeof(float));
@@ -126,6 +159,9 @@ const float* pagedTap(const PcmWindow& window, uint64_t frame) noexcept {
             return page.samples + static_cast<std::size_t>(frame - page.firstFrame) * 2;
     }
     return nullptr;
+}
+uint64_t nextTap(uint64_t index, uint64_t frames) noexcept {
+    return frames ? std::min(index + 1, frames - 1) : index + 1;
 }
 struct Deck {
     const ScheduleClip* scheduledClip = nullptr;
@@ -269,6 +305,9 @@ struct Engine::Impl {
     struct Binding { uint64_t instance = 0; PcmWindow window{}; };
     std::array<std::array<Binding,2>,4> bindings{};
     uint64_t renderedFrames = 0;
+    // Callback-owned copy of conditional descriptors. The producer may reuse
+    // FIFO slots before the mailbox drain, but cannot reclaim borrowed PCM.
+    WindowAttempts windowAttempts;
     uint64_t appliedSequence = 0;
     uint64_t admittedSequence = 0; // producer only
     uint64_t consumedStructuralSequence = 0; // render consumer only
@@ -489,6 +528,120 @@ struct Engine::Impl {
         }
         appliedSequence = std::max(appliedSequence, c.sequence);
     }
+    void advanceDeckRate(const Deck& d, Ramp& rate, uint64_t frame) const noexcept {
+        if (d.heldScratch && rate.target != 0 && frame - d.moveFrame >= heldMoveRunFrames)
+            rate.set(0);
+        rate.advance();
+    }
+    double steppedCursor(const Deck& d, double position, double rate) const noexcept {
+        return position + rate * d.source.sourceRate / outputRate;
+    }
+    // Sorted, non-overlapping pages were validated on the producer. Adjacent
+    // descriptors form one continuous run even when PCM storage is separate.
+    static bool coversRange(const PcmWindow& window, uint64_t first, uint64_t last) noexcept {
+        for (uint32_t i = 0; i < window.count; ++i) {
+            const auto& page = window.pages[i];
+            const auto end = page.firstFrame + page.frames;
+            if (first >= end) continue;
+            if (first < page.firstFrame) return false;
+            if (last < end) return true;
+            first = end;
+        }
+        return false;
+    }
+    static uint64_t currentTap(const Deck& d) noexcept {
+        return std::min(static_cast<uint64_t>(d.cursor), d.source.frames - 1);
+    }
+    static bool coversPair(const Deck& d, const PcmWindow& window, uint64_t tap) noexcept {
+        return coversRange(window, tap, nextTap(tap, d.source.frames));
+    }
+    struct BlockTaps {
+        Ramp rate;
+        double cursor;
+        uint32_t frame = 0;
+        bool done = false;
+    };
+    bool nextBlockTap(const Deck& d, BlockTaps& trace, uint32_t frames, uint64_t& tap) const noexcept {
+        if (!d.playing || trace.done) return false;
+        const auto end = static_cast<double>(d.source.frames);
+        while (trace.frame < frames) {
+            advanceDeckRate(d, trace.rate, renderedFrames + trace.frame++);
+            if (trace.rate.value == 0) {
+                if (!trace.rate.remaining && trace.rate.target == 0) break;
+                continue;
+            }
+            double position = trace.cursor;
+            if (position >= end) {
+                if (trace.rate.value > 0) {
+                    if (!d.scratching) break;
+                    continue;
+                }
+                position = static_cast<double>(d.source.frames - 1);
+            }
+            if (position == 0 && trace.rate.value < 0) continue;
+            tap = static_cast<uint64_t>(position);
+            trace.cursor = std::clamp(steppedCursor(d, position, trace.rate.value), 0., end);
+            trace.done = trace.cursor == end && !d.scratching;
+            return true;
+        }
+        trace.done = true;
+        return false;
+    }
+    bool coversPrefix(const Deck& d, const PcmWindow& window, uint64_t low, uint64_t high,
+                      uint32_t taps, uint32_t frames) const noexcept {
+        if (!taps || coversRange(window, low, nextTap(high, d.source.frames))) return true;
+        if (!coversPair(d, window, low) || !coversPair(d, window, high)) return false;
+        // Only a sparse candidate covering both extrema reaches here. The
+        // discrete trajectory can jump a hole, so extrema alone cannot reject it.
+        BlockTaps replay{d.rate, d.cursor};
+        uint64_t tap;
+        for (; taps; --taps) {
+            if (!nextBlockTap(d, replay, frames, tap) || !coversPair(d, window, tap)) return false;
+        }
+        return true;
+    }
+    void applyWindows(uint32_t frames) noexcept {
+        if (!windowAttempts.count) return;
+        for (std::size_t i = 0; i < decks.size(); ++i) {
+            auto slot = windowAttempts.first[i];
+            if (!slot) continue;
+            auto& d = decks[i];
+            BlockTaps trace{d.rate, d.cursor};
+            uint64_t tap = 0, low = std::numeric_limits<uint64_t>::max(), high = 0;
+            uint32_t protectedTaps = 0;
+            bool started = false, hasTap = false;
+            for (; slot; slot = windowAttempts.entries[slot - 1].next) {
+                auto& attempt = windowAttempts.entries[slot - 1];
+                if (!coversPair(d, attempt.window, currentTap(d))) continue;
+                if (!started) {
+                    hasTap = nextBlockTap(d, trace, frames, tap);
+                    started = true;
+                }
+                // Each accepted window preserves the preceding playable prefix.
+                // Keep its first missing pair pending: the next window can only
+                // extend the prefix, never rewind the shared block trajectory.
+                while (hasTap && coversPair(d, d.window, tap)) {
+                    low = std::min(low, tap);
+                    high = std::max(high, tap);
+                    ++protectedTaps;
+                    hasTap = nextBlockTap(d, trace, frames, tap);
+                }
+                const bool applied = coversPrefix(d, attempt.window, low, high, protectedTaps, frames);
+                if (applied) {
+                    d.window = attempt.window;
+                    attempt.decision = WindowResult::Applied;
+                }
+            }
+        }
+        // Resolve per deck, but write each result exactly once in FIFO order.
+        for (uint32_t i = 0; i < windowAttempts.count; ++i) {
+            const auto& attempt = windowAttempts.entries[i];
+            *attempt.result = attempt.decision;
+        }
+        windowAttempts.first = {};
+        windowAttempts.last = {};
+        windowAttempts.count = 0;
+    }
     void apply(const Envelope& envelope) noexcept {
         const auto& c = envelope.command;
         const auto originalTraversal = decks[0].traversalRevision;
@@ -513,6 +666,7 @@ struct Engine::Impl {
                 }
             }
         } else if (envelope.kind == EnvelopeKind::ScheduleInstall) {
+            for (uint32_t deck = 0; deck < decks.size(); ++deck) windowAttempts.supersede(deck);
             boundary={};
             schedule = envelope.schedule; globalFrame = envelope.frame; schedulePlaying = false; span = 0;
             bindings = {}; decks = {};
@@ -580,6 +734,7 @@ struct Engine::Impl {
                 }
             }
         } else if (envelope.kind == EnvelopeKind::Command) {
+            if (c.operation == Operation::Assign) windowAttempts.supersede(c.deck);
             apply(c);
             if(boundaryCurrent() && (c.deck==boundary.out || c.deck==boundary.in)) {
                 if(c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace) {decks[boundary.out].playing=false;decks[boundary.in].playing=false;}
@@ -591,29 +746,26 @@ struct Engine::Impl {
         } else {
             auto& d = decks[c.deck];
             if (envelope.kind == EnvelopeKind::AssignPaged) {
+                windowAttempts.supersede(c.deck);
                 d = Deck{}; d.source = c.source; d.generation = c.generation;
                 d.traversalRevision = c.sequence;
                 d.paged = true; d.window = envelope.window;
                 d.rate.value = d.rate.target = d.listening = c.value; d.rate.remaining = 0;
             } else if (envelope.kind == EnvelopeKind::Window) {
-                if (!envelope.windowResult) d.window = envelope.window;
-                else {
-                    auto result = WindowResult::Refused;
-                    if (d.paged && d.generation == c.generation && d.source.frames) {
-                        const auto last = d.source.frames - 1;
-                        const auto first = std::min(static_cast<uint64_t>(d.cursor), last);
-                        if (pagedTap(envelope.window, first) && pagedTap(envelope.window, std::min(first + 1, last))) {
-                            d.window = envelope.window;
-                            result = WindowResult::Applied;
-                        }
-                    }
-                    *envelope.windowResult = result;
+                if (envelope.windowResult) {
+                    const bool eligible = d.paged && d.generation == c.generation && d.source.frames;
+                    windowAttempts.add(c.deck, envelope.window, envelope.windowResult, eligible,
+                                       eligible && coversPair(d, envelope.window, currentTap(d)));
+                } else {
+                    windowAttempts.supersede(c.deck);
+                    d.window = envelope.window;
                 }
             } else if (envelope.kind == EnvelopeKind::WindowRate) {
                 // Pages and pace change in this one block. Generation is fenced
                 // by the producer; a scratch admitted later in FIFO order owns
                 // rate afterwards. Not a traversal: cursor/EOF evidence remain.
                 if (d.generation == c.generation && !d.scratching) {
+                    windowAttempts.supersede(c.deck);
                     if (envelope.frame) d.source.frames = envelope.frame;
                     const auto previous = d.rate.value;
                     d.window = envelope.window;
@@ -622,6 +774,7 @@ struct Engine::Impl {
                     retimeBoundary(c.deck, previous);
                 } else refused.fetch_add(1, std::memory_order_relaxed);
             } else {
+                windowAttempts.supersede(c.deck);
                 d = Deck{}; d.generation = c.generation;
             }
             appliedSequence = std::max(appliedSequence, c.sequence);
@@ -1323,7 +1476,13 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
 #endif
     while (tail != end) { p.apply(p.queue[tail % queueCapacity]); ++tail; }
     p.tail.store(tail, std::memory_order_release);
+#ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
+    test::barrier(4); // FIFO slots reusable before conditional window resolution.
+#endif
     p.applyMoves();
+    // The FIFO slots can be reused; the copied descriptors and result storage
+    // still borrow the two plans through the existing post-block receipt.
+    p.applyWindows(frames);
     if(p.hasPendingTempo && p.pendingTempo.tempoTag!=p.latestTempo.load(std::memory_order_acquire)){p.tempoTerminal=std::max(p.tempoTerminal,p.pendingTempo.tempoTag);p.hasPendingTempo=false;}
     const bool prepared=p.preparedBlock(frames);p.scheduleBuffering=!prepared;
     for (uint32_t frame = 0; frame < frames; ++frame) {
@@ -1335,9 +1494,8 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             const bool stemDeck = &d == &p.decks[0];
             // Count only processed output frames since the last consumed Move.
             // No timer, callback-clock conversion or stale mailbox replay.
-            if (d.heldScratch && d.rate.target != 0 &&
-                p.renderedFrames + frame - d.moveFrame >= p.heldMoveRunFrames) d.rate.set(0);
-            d.rate.advance(); d.gain.advance();
+            p.advanceDeckRate(d, d.rate, p.renderedFrames + frame);
+            d.gain.advance();
             if (!d.playing || d.rate.value == 0 || (!boundaryReady && p.boundaryCurrent() && (&d==&p.decks[p.boundary.out] || &d==&p.decks[p.boundary.in]))) {
                 if (stemDeck && p.stemCorrection.nonzero()) p.stemCorrection = {};
                 continue;
@@ -1355,7 +1513,7 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             }
             if (position == 0 && d.rate.value < 0) continue;
             const auto index = static_cast<uint64_t>(position);
-            const auto next = d.source.frames ? std::min(index + 1, d.source.frames - 1) : index + 1;
+            const auto next = nextTap(index, d.source.frames);
             const auto fraction = position - static_cast<double>(index);
             // Scratch/varispeed slow motion attenuates; an accepted listening speed does not.
             const auto slow = d.scratching ? std::abs(d.rate.value) :
@@ -1375,7 +1533,7 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             if (!d.firstNonSilentRenderNanos && output &&
                 (std::abs(level * l) > 0.000001 || std::abs(level * r) > 0.000001))
                 d.firstNonSilentRenderNanos = now;
-            d.cursor = position + d.rate.value * d.source.sourceRate / p.outputRate;
+            d.cursor = p.steppedCursor(d, position, d.rate.value);
             if (d.source.frames && d.cursor >= static_cast<double>(d.source.frames)) {
                 d.cursor = static_cast<double>(d.source.frames);
                 // Both resident taps were consumed from before true decoded EOF.

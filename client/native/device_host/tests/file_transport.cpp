@@ -399,10 +399,13 @@ void seek_race(const std::string &wav) {
   command(SQ_TRANSPORT_PLAY); callback(9); waveform(0, returned); waveform(8, returned + 8);
   close_host();
 }
-void stale_window(const std::string &wav) {
+enum class ReverseCrossing { BeforeReplacement, DuringReplacement, PendingMove };
+void stale_window(const std::string &wav, ReverseCrossing crossing) {
   start();
   const auto initial = attach(wav);
-  constexpr double start_frame = page + 64.5;
+  const bool pending_move = crossing == ReverseCrossing::PendingMove;
+  const bool crossed_early = crossing == ReverseCrossing::BeforeReplacement;
+  const double start_frame = page + (pending_move ? .5 : crossed_early ? 64.5 : 65.);
   // Demand a forward window that drops page zero, but keep decoding at a
   // real worker barrier while a paused seek returns to its left edge.
   sq_ffi_test_hold_file_read(2);
@@ -427,9 +430,11 @@ void stale_window(const std::string &wav) {
 
   assert(poll().window_first_frame == 0);
   const auto moving_peer = peer_at(snap().rendered_frames);
-  // The callback captures the old FIFO, then the producer queues the future
-  // window against 24064.5. The independent move is still consumed this block.
-  assert(sq_ffi_test_hold_signed(129, 1) == 0);
+  // Queue [page, 5*page) behind the captured FIFO head. Submit Move before
+  // the independent mailbox read to settle here, or after snapshot publication
+  // to make the next block consume both the replacement and the move.
+  const unsigned approach_frames = pending_move ? 1 : crossed_early ? 129 : 128;
+  assert(sq_ffi_test_hold_signed(approach_frames, pending_move ? 3 : 1) == 0);
   const auto reverse = command(SQ_TRANSPORT_TOP_MOVE, -1, 1, 2);
   sq_ffi_test_hold_file_read(0);
   await_worker([&] { poll(); return snap().accepted_structural_sequence > reverse; });
@@ -437,13 +442,17 @@ void stale_window(const std::string &wav) {
   assert(snap().source_frame == start_frame && snap().completed_structural_sequence == peer_seq);
   sq_ffi_test_finish_block();
   double cursor = start_frame;
-  for (unsigned i = 0; i < 129; ++i) {
-    const double speed = std::min(1., (i + 1) / 128.);
+  for (unsigned i = 0; i < approach_frames; ++i) {
+    const double speed = pending_move ? 0 : std::min(1., (i + 1) / 128.);
     waveform(i, cursor, speed, moving_peer); cursor -= speed;
   }
-  assert(cursor == page - 1 && snap().source_frame == cursor && snap().last_move_sequence == reverse);
+  const auto before = snap();
+  assert(cursor == (crossed_early ? page - 1. : page + .5) && before.source_frame == cursor);
+  assert(before.last_move_sequence == (pending_move ? begin : reverse) && before.rate == (pending_move ? 0 : -1));
   assert(snap().accepted_structural_sequence == stale && snap().completed_structural_sequence == peer_seq);
   const auto refusing_peer = peer_at(snap().rendered_frames);
+  // For a settled -1 this block reads one covered pair, then needs page-1.
+  // A pending move must also affect coverage before the first PCM read.
   assert(sq_ffi_test_hold_signed(17, 3) == 0);
   sq_ffi_test_hold_file_read(2);
   for (unsigned i = 0; i < 3; ++i) {
@@ -455,10 +464,14 @@ void stale_window(const std::string &wav) {
   assert(detach(SQ_TRANSPORT_BUSY) == 0);
   command(SQ_TRANSPORT_TOP_END, 0, 1, 3, SQ_TRANSPORT_BUSY);
   sq_ffi_test_finish_block();
-  for (unsigned i = 0; i < 17; ++i) waveform(i, cursor--, 1, refusing_peer);
+  for (unsigned i = 0; i < 17; ++i) {
+    const double speed = pending_move ? (i + 1) / 128. : 1.;
+    waveform(i, cursor, speed, refusing_peer); cursor -= speed;
+  }
   auto s = poll();
   const auto refused = snap();
-  assert(refused.completed_structural_sequence == stale && refused.source_frame == cursor);
+  assert(cursor < page && refused.source_frame == cursor && refused.last_move_sequence == reverse);
+  assert(refused.completed_structural_sequence == stale && refused.rendered_frames == before.rendered_frames + 17);
   assert(refused.traversal_revision == begin && refused.generation == generation && !refused.natural_end_count);
   assert(s.phase == SQ_TRANSPORT_FILE_READY && !s.flags && !s.missing_pcm_frames);
   assert(s.assignment_sequence == initial.assignment_sequence && s.window_first_frame == 0 && s.window_end_frame == 4 * page);
@@ -633,7 +646,11 @@ int main(int argc, char **argv) {
   else if (test == "custody") custody(wav, dir + "/fd.wav");
   else if (test == "failures") failures(dir, wav);
   else if (test == "seek_race") seek_race(wav);
-  else if (test == "stale_window") stale_window(wav);
+  else if (test == "stale_window") {
+    stale_window(wav, ReverseCrossing::BeforeReplacement);
+    stale_window(wav, ReverseCrossing::DuringReplacement);
+    stale_window(wav, ReverseCrossing::PendingMove);
+  }
   else if (test == "stale_guard_tap") stale_guard_tap(wav);
   else if (test == "changed_file") changed_file(wav);
   else assert(false);
