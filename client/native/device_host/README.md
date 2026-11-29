@@ -84,3 +84,147 @@ sticky open/start/pause/async errors, missing-symbol offline fallback boundary,
 failed-close PCM/engine retention and retry, active-callback retirement polling,
 and isolate ownership. No valid OS audio open/start, app integration, install,
 latency, audio-focus/background or hardware-route behavior is proved here.
+
+## macOS signed transport ABI
+
+[`include/soundq_transport_device.h`](include/soundq_transport_device.h) is a
+separate, typed C ABI in the **same** `libsoundq_device.dylib`. It is an
+alternative consumer of the existing HAL host and bounded `Render::output`, not
+another AudioUnit implementation or an extension of `sq_device_open`. It calls
+the same `transport::Engine::renderOutput` used by the native Android playback
+engine, but neither the bridge nor that engine is built into the Android
+**device host**. The legacy mixer ABI and callback branch are unchanged.
+
+1. The canonical playback owner supplies a new nonzero lifetime token to
+   `sq_transport_create`. Capture the exact occurrence/source identity and use
+   a larger generation for each assignment, even if that identity repeats.
+   `sq_transport_attach_pcm` copies one finite, normalized interleaved stereo
+   Float32 member (up to 192,000 source frames). It starts paused at source
+   frame zero. This accepts already-decoded local PCM only; it does not open
+   files, resolve occurrences, decode, refill, or authorize originals.
+2. Call `sq_transport_open_paused`; quiesce the prior app playback backend
+   before `sq_transport_start_output`. Starting the callback does not play the
+   source. Wait for the accepted attachment's `completed_structural_sequence`
+   and matching source/generation in `sq_transport_snapshot`. For a handoff at
+   a nonzero fractional source frame, use one `SEEK_PAUSED`, await its receipt,
+   and then issue `PLAY` if the captured intent was playing. Do not publish an
+   accepted-but-unrendered cursor as current output.
+3. Each structural operation returns a sequence; one structural command may
+   await completion. `BUSY` means nothing was admitted: retry only for the
+   still-current owner/source/gesture. Top contact uses `TOP_BEGIN`, signed
+   `TOP_MOVE` (including explicit zero when stationary), then `TOP_END` or
+   `TOP_CANCEL`. One queue entry owns Begin and the zero target. A callback
+   before publication continues consuming the old PCM; it never waits on or
+   drops a slice for the producer. A playing grab ramps to zero in 128 output
+   frames; a paused grab holds the exact parked cursor until moved. No Move
+   can overwrite initial zero before the Begin receipt. Subsequent moves may
+   coalesce. With no fresh Move, the deck ramps to zero within 40 ms of
+   processed output from the last consumed Move (including the 128-frame ramp).
+   This is not a wall-clock/input-age deadline and does not end the lease.
+   Release restores the prior intent at the current native cursor. A previously
+   paused grab parks immediately at the saved pace. A playing grab ramps back
+   to the saved pace; for resident PCM that ramp also runs while parked at the
+   finite end. Release does not rewind or synthesize natural EOF. No per-event
+   `Seek` is needed.
+4. Rim uses separate, strictly increasing gesture IDs on the same handle.
+   `RIM_STEP` accepts positive, bounded absolute pace; `RIM_RETURN` restores
+   the captured base (including non-unity base). A step republishes the same
+   immutable window through `publishWindowRate` for immediate, pitch-coupled
+   pace. Return ramps to base over 128 output frames at ordinary gain without
+   republishing PCM. Neither command changes traversal or synthesizes EOF.
+   Top and rim do not overlap; the owner must fence delayed zero/return on
+   session, assignment, and gesture lifetime. `PAUSE` is one queue entry that
+   stops motion, retires either gesture and settles base pace before the next
+   sample. Replacement retires both gesture kinds and keeps old
+   bytes until the callback completion receipt. The HAL stays open during a
+   transport Pause to publish that receipt.
+   `SET_BASE_SPEED` is a separate, gesture-free structural operation for the
+   active assignment. The FLX4 tempo fader maps to `0.92`–`1.08`, with exact
+   unity at the center. While playing it ramps over 128 output frames; while
+   paused it applies without advancing the cursor. It changes the base used
+   by future top/rim gestures and Pause, without seeking, minting a traversal
+   or changing the output epoch. The tempo change is pitch-coupled, not keylock.
+5. Read `source_frame` as a signed-motion coordinate and `rendered_frames` as
+   monotonic output time; neither substitutes for the other. Structural
+   receipt is distinct from Move and from ramp completion, and can lag a newer
+   callback snapshot. `playing` includes paused scratch cueing during a lease;
+   the saved transport intent takes effect on release. Natural
+   EOF belongs to the matching source, generation, traversal, and stream epoch.
+   A failed `sq_transport_close` leaves a valid, gated handle and retained PCM;
+   retry close before dropping the owner. Successful close drains callbacks and
+   nulls the handle. No automatic fallback or route recovery.
+
+The signed-device cases (CTest, including `SQ_DEVICE_FFI_FAKE_ONLY=ON`) invoke
+the typed C ABI and the production renderer through the fake platform, with
+exact stereo PCM and cursor oracles. They force a callback after the producer
+stages the FIFO entry but before it publishes the head, and hold the consumer at
+FIFO capture and snapshot publication to distinguish admission, rendering and
+retirement. They also cover paused forward/reverse cueing and the stationary
+watchdog. They schedule no OS callback and make no device latency, acoustics,
+MIDI or Flutter/Queue claims. For a full build, sanitizer, export and Android
+exclusion check, run `tests/run_native_checks.py` with an owned output directory
+and the local NDK.
+
+### Rolling local file source
+
+1. Capture the authorized immutable local-cache lease for the exact source
+   identity/generation. Call `sq_transport_attach_file` with an absolute path
+   or `sq_transport_attach_file_fd` with an exclusively owned read-only CLOEXEC
+   FD. The FD transfers even on a refusal. The worker opens a path once (no
+   final symlinks or nonregular files) and keeps the original FD; neither URI
+   resolution nor downloads are part of the API. The caller owns ancestor and
+   volume trust and retains the lease until drain. Admission is not readiness.
+2. Open/start output as above and service `sq_transport_file_poll` on the same
+   serialized control lane, normally every 10 ms, including while paused. The
+   prepared result is parked until the output is running; file validation
+   failures may be reported before opening output. On `READY`, verify the same
+   identity/generation and assignment receipt. `source_frames` divided by
+   `source_rate_hz` is the exact source duration, independently of output rate
+   or playback speed. For a paused seek, wait for its structural receipt and
+   a matching `READY` before issuing Play. Polling may itself submit an
+   internal refill while processing a reply; structural sequence comparisons
+   for a specific command are `completed >= requested`, not equality forever.
+   `READY` does not imply forward audio remains. File `TOP_END`/`TOP_CANCEL`
+   at the exact end park at the saved pace immediately. At `source_frame ==
+   source_frames`, file `PLAY` returns `BAD_STATE` and no sequence; to play
+   again, explicitly seek below the end and await that receipt and `READY`.
+   Do not treat a scratch or seek to the endpoint as natural completion.
+3. The window spans up to four adjacent 24,000-frame pages, biased in the
+   direction of motion; each assignment has eight fixed stereo Float32 slots
+   (192,000 source frames total for submitted/current/worker fills, plus the
+   portable codec's own bounded scratch). Reuse overlapping immutable pages;
+   no callback code reads the file, allocates or takes a lock. While a needed
+   interpolation tap is absent the same renderer outputs silence and holds the
+   source cursor. `NO_DATA` is about current acknowledged coverage;
+   `missing_pcm_frames` counts actual rendering misses; `HELD_ZERO` is the
+   intentional stationary scratch state. Refill cannot change rate, traversal,
+   or EOF evidence. Decoded page publication, not a timer, admits resumed PCM.
+4. `FAILED` carries the original worker status plus the attributable source,
+   generation and failed page (or `UINT64_MAX` for open/metadata failure).
+   The host queues a pause on a late failure; it will not admit further Play
+   on the failed assignment. `detach_file` cancels prepare or submits
+   Unassign. Release the caller's lease only on `DRAINED` (FIFO receipt **and**
+   actual worker exit/join) or successful host close. A failed HAL close keeps
+   both owners. One file at a time, no successor preloading; once a resident
+   PCM source has been attached, use a fresh host to switch to file mode.
+
+The first trial caps input at 128 MiB. The portable decoder also recognizes
+single-link stereo Ogg Opus and SQP1, but only WAV and generated MP3 are
+qualified by this host suite. AAC/M4A, FLAC, URLs, device timing, and actual
+app/OS playback are not covered. MP3 uses the vendored dr_mp3 under MIT-0;
+its full license and minimp3 CC0 notice are in the pinned
+[`dr_mp3.h`](../file_decoder/third_party/dr_mp3.h).
+
+To run the Xcode-independent fake-platform cases with pinned local archives:
+
+```sh
+cmake -S client/native/device_host -B "$OWNED_BUILD" \
+  -DSQ_DEVICE_FFI_FAKE_ONLY=ON -DSQ_OPUS_ARCHIVE_DIR="$PINNED_CODEC_ARCHIVES"
+cmake --build "$OWNED_BUILD" --parallel
+ctest --test-dir "$OWNED_BUILD" --output-on-failure
+```
+
+The fixtures generate their own WAV and (when FFmpeg with libmp3lame is
+available) MP3. They use the actual device ABI, decoder and renderer; only HAL
+is replaced. Add `-DSQ_DEVICE_SANITIZE=ON -DSQ_OPUS_SANITIZE=ON` in a fresh
+build directory for ASan/UBSan.

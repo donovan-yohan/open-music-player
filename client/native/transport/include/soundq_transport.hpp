@@ -87,7 +87,7 @@ struct DeckSnapshot {
     double boundaryGain = 1;
     // Ordinary (not schedule/scratch) decoded-EOF consumption only. The deck
     // index plus generation/identity bind the receipt to the caller's occurrence.
-    // Assign/Seek/SetRate/BeginScratch use their structural sequence as revision.
+    // Assign/Seek/SetRate and either scratch Begin use their structural sequence as revision.
     // Compare captured revision to CURRENT traversal before acting on a receipt;
     // count is cumulative within an assignment, not authority for a later seek.
     uint64_t traversalRevision = 0;
@@ -172,7 +172,12 @@ struct Snapshot {
 
 enum class Operation : uint32_t {
     Assign, Play, Pause, Seek, SetRate, SetGain,
-    BeginScratch, EndScratch, CancelScratch
+    BeginScratch, EndScratch, CancelScratch,
+    // Resident pitch-coupled host variants. Begin starts from exact zero when
+    // paused or ramps to zero when playing; stale moves decay to zero. Pause
+    // retires the matching gesture (zero if none) and settles pace from value.
+    // Standalone resident return smooths to value without replacing any PCM.
+    BeginScratchHeld, PauseRestorePace, ReturnResidentPace
 };
 struct Command {
     Operation operation = Operation::Pause;
@@ -182,6 +187,8 @@ struct Command {
     uint64_t gesture = 0;
     Source source{};
     double value = 0;
+    // File-lease End/Cancel opt-in: settle saved pace if held release parks at EOF.
+    bool settleHeldPaceAtEnd = false;
 };
 struct ScratchMove {
     uint32_t deck = 0;

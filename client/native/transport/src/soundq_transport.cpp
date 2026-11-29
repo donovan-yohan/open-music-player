@@ -24,12 +24,16 @@ void barrier(unsigned stage) noexcept {
 }
 }
 #endif
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+namespace test { void beforeSignedCommandPublish() noexcept; }
+#endif
 namespace {
 constexpr uint64_t queueCapacity = 64;
 constexpr std::size_t deckWords = 32;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t snapshotWords = stemAt + 9;
 constexpr uint32_t stemRate = 48000, stemRampFrames = 480;
+constexpr uint32_t motionRampFrames = 128;
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "Transport requires lock-free 64-bit atomics");
 uint64_t bits(double value) noexcept {
@@ -67,9 +71,10 @@ struct Ramp {
     double target = 1;
     double step = 0;
     uint32_t remaining = 0;
-    void set(double next, uint32_t frames = 128) noexcept {
+    void set(double next, uint32_t frames = motionRampFrames) noexcept {
         target = next; remaining = frames; step = (target - value) / frames;
     }
+    void jump(double next) noexcept { value = target = next; remaining = 0; }
     void advance() noexcept {
         if (remaining != 0 && --remaining == 0) value = target;
         else if (remaining != 0) value += step;
@@ -137,6 +142,8 @@ struct Deck {
     double listening = 1;
     bool playing = false;
     bool scratching = false;
+    bool heldScratch = false;
+    bool returningPace = false;
     bool savedPlaying = false;
     double savedRate = 1;
     uint64_t gesture = 0;
@@ -172,8 +179,10 @@ struct ProducerDeck {
 } // namespace
 
 struct Engine::Impl {
-    explicit Impl(uint32_t rate) : outputRate(rate) { publish(); }
+    explicit Impl(uint32_t rate) : outputRate(rate), heldMoveRunFrames(
+        std::max<uint64_t>(motionRampFrames, uint64_t{rate} * 40 / 1000) - motionRampFrames) { publish(); }
     const uint32_t outputRate;
+    const uint64_t heldMoveRunFrames; // before the 128-frame watchdog ramp to zero
     std::array<Envelope, queueCapacity> queue{};
     alignas(64) std::atomic<uint64_t> head{0};
     alignas(64) std::atomic<uint64_t> tail{0};
@@ -291,7 +300,7 @@ struct Engine::Impl {
             data[at + 8] = d.missingPcmFrames; data[at + 9] = d.paged ? d.window.count : 0;
             const auto* c=d.scheduledClip;
             data[at+10]=bits(c?std::min(c->trimOut,sourceAt(*c,static_cast<double>(std::max(globalFrame,c->start)),outputRate)):d.nominal); data[at+11]=d.moveEvent; data[at+12]=d.moveApplied;
-            data[at+13]=d.moveSequence; data[at+14]=d.scratching && d.rate.value==0;
+            data[at+13]=d.moveSequence;data[at+14]=d.scratching && d.rate.value==0 && (!d.heldScratch || d.rate.target==0);
             data[at+15]=d.link.reference; data[at+16]=d.link.beats; data[at+17]=d.syncState;
             data[at+18]=bits(d.phaseError); data[at+19]=bits(d.targetCursor); data[at+20]=d.boundary;
             data[at+21]=c && c->tempo.preserve?schedule->revision:0; data[at+22]=bits(c && c->tempo.preserve?tempoRate(*c,globalFrame)*c->tempo.sourceBpm:(c && tempoInstances[i]==c->instance?tempoSourceBpms[i]:0));
@@ -428,6 +437,16 @@ struct Engine::Impl {
             d.playing = d.cursor < static_cast<double>(d.source.frames) || d.rate.target < 0 || !d.atEnd;
         } else if (c.operation == Operation::Pause) {
             d.playing = false;
+        } else if (c.operation == Operation::PauseRestorePace) {
+            d.playing = d.scratching = d.heldScratch = false;
+            d.gesture = 0;
+            d.returningPace = false;
+            d.rate.jump(d.listening = c.value);
+        } else if (c.operation == Operation::ReturnResidentPace) {
+            d.listening = c.value;
+            d.returningPace = d.playing && d.rate.value != c.value;
+            if (d.returningPace) d.rate.set(c.value);
+            else d.rate.jump(c.value);
         } else if (c.operation == Operation::Seek) {
             // Seeking positions the cursor. Completion belongs to admitted forward
             // motion, including Play after a paused seek to the exact endpoint.
@@ -437,20 +456,32 @@ struct Engine::Impl {
             // Quiescence reasserts ordinary rate after Pause. An unchanged rate
             // is not a new traversal and must not strand the listening journal.
             if (c.value != d.rate.target) d.traversalRevision = c.sequence;
+            d.returningPace = false;
             d.rate.set(c.value);
             d.moveSequence = std::max(d.moveSequence, c.sequence);
         } else if (c.operation == Operation::SetGain) {
             d.gain.set(c.value);
-        } else if (c.operation == Operation::BeginScratch) {
+        } else if (c.operation == Operation::BeginScratch || c.operation == Operation::BeginScratchHeld) {
             d.traversalRevision = c.sequence;
             d.savedPlaying = d.playing; d.savedRate = d.rate.target;
             d.scratching = true; d.gesture = c.gesture; d.moveSequence = c.sequence;
+            d.returningPace = false;
+            d.heldScratch = c.operation == Operation::BeginScratchHeld;
+            if (d.heldScratch) {
+                if (d.savedPlaying) d.rate.set(0);
+                else d.rate.jump(0);
+            }
             d.playing = true;
         } else if (c.operation == Operation::EndScratch || c.operation == Operation::CancelScratch) {
             if (d.scratching && d.gesture == c.gesture) {
                 d.scratching = false; d.gesture = 0;
                 d.playing = d.savedPlaying && (!d.source.frames || d.cursor < static_cast<double>(d.source.frames) || d.savedRate < 0);
-                d.rate.set(d.savedRate);
+                if (d.heldScratch && (!d.savedPlaying || (c.settleHeldPaceAtEnd && !d.playing))) {
+                    // A paused grab always restores pace immediately. Only the file
+                    // lease opts out of the resident ramp when a playing grab parks.
+                    d.rate.jump(d.savedRate);
+                } else d.rate.set(d.savedRate);
+                d.heldScratch = false;
             }
         }
         appliedSequence = std::max(appliedSequence, c.sequence);
@@ -548,7 +579,7 @@ struct Engine::Impl {
         } else if (envelope.kind == EnvelopeKind::Command) {
             apply(c);
             if(boundaryCurrent() && (c.deck==boundary.out || c.deck==boundary.in)) {
-                if(c.operation==Operation::Pause) {decks[boundary.out].playing=false;decks[boundary.in].playing=false;}
+                if(c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace) {decks[boundary.out].playing=false;decks[boundary.in].playing=false;}
                 if(c.operation==Operation::Play) {
                     auto& a=decks[boundary.out];auto& b=decks[boundary.in];
                     a.playing=a.cursor<a.source.frames;b.playing=boundary.begun && b.cursor<b.source.frames;
@@ -571,6 +602,7 @@ struct Engine::Impl {
                     if (envelope.frame) d.source.frames = envelope.frame;
                     const auto previous = d.rate.value;
                     d.window = envelope.window;
+                    d.returningPace = false;
                     d.rate.value = d.rate.target = d.listening = c.value; d.rate.remaining = 0;
                     retimeBoundary(c.deck, previous);
                 } else refused.fetch_add(1, std::memory_order_relaxed);
@@ -608,6 +640,11 @@ struct Engine::Impl {
         const auto position = head.load(std::memory_order_relaxed);
         if (position - tail.load(std::memory_order_acquire) >= queueCapacity) return reject();
         queue[position % queueCapacity] = envelope;
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+        const auto operation = envelope.command.operation;
+        if (operation == Operation::BeginScratchHeld || operation == Operation::PauseRestorePace)
+            test::beforeSignedCommandPublish(); // staged bytes, still invisible to callback
+#endif
         head.store(position + 1, std::memory_order_release);
         producerDecks[envelope.command.deck] = next;
         admittedSequence = envelope.command.sequence;
@@ -816,6 +853,7 @@ struct Engine::Impl {
             if (!moves[i].load(data) || data[0] != d.generation || data[1] != d.gesture ||
                 data[2] <= d.moveSequence) continue;
             d.rate.set(number(data[4])); d.moveSequence = data[2];
+            if (d.heldScratch) d.moveFrame = renderedFrames;
             if(schedule){d.moveEvent=data[3];d.moveApplied=callbackNanos;d.moveFrame=renderedFrames;d.moveAge=callbackNanos>data[3]?std::min<uint64_t>(outputRate,(callbackNanos-data[3])*outputRate/1000000000):0;receipt(data[3],data[2]);consumedMoves[i].store(data[2]);}
             appliedSequence = std::max(appliedSequence, data[2]);
             if (data[2] > lastGestureSequence) {
@@ -835,10 +873,12 @@ Engine::~Engine() = default;
 bool Engine::submit(const Command& c) noexcept {
     auto& p = *impl_;
     if (p.producerSchedule || c.deck >= 4 || c.sequence == 0 || c.sequence <= p.admittedSequence || c.generation == 0 ||
-        static_cast<uint32_t>(c.operation) > static_cast<uint32_t>(Operation::CancelScratch) ||
+        static_cast<uint32_t>(c.operation) > static_cast<uint32_t>(Operation::ReturnResidentPace) ||
         !std::isfinite(c.value)) return p.reject();
     if ((c.operation == Operation::SetRate && (c.value < -8 || c.value > 8)) ||
-        (c.operation == Operation::SetGain && (c.value < 0 || c.value > 8))) return p.reject();
+        (c.operation == Operation::SetGain && (c.value < 0 || c.value > 8)) ||
+        ((c.operation == Operation::PauseRestorePace || c.operation == Operation::ReturnResidentPace) &&
+         (c.value < minListeningSpeed || c.value > maxListeningSpeed))) return p.reject();
     if (c.operation == Operation::Assign &&
         (!c.source.samples || !validExtent(c.source.frames, c.source.sourceRate, c.source.identity))) return p.reject();
     auto next = p.producerDecks[c.deck];
@@ -849,12 +889,17 @@ bool Engine::submit(const Command& c) noexcept {
         if (c.generation != next.generation || (next.frames == 0 && !next.paged)) return p.reject();
         if (c.operation == Operation::Seek && (c.value < 0 || c.value > static_cast<double>(next.frames ? next.frames : (uint64_t{1} << 52))))
             return p.reject();
-        if (c.operation == Operation::BeginScratch) {
+        if (c.operation == Operation::BeginScratch || c.operation == Operation::BeginScratchHeld) {
             if (c.gesture == 0 || c.gesture <= next.lastGesture || next.gesture != 0) return p.reject();
             next.gesture = c.gesture; next.lastGesture = c.gesture; next.moveSequence = c.sequence;
         } else if (c.operation == Operation::EndScratch || c.operation == Operation::CancelScratch) {
             if (next.gesture == 0 || c.gesture != next.gesture) return p.reject();
             next.gesture = 0;
+        } else if (c.operation == Operation::PauseRestorePace) {
+            if (c.gesture != next.gesture) return p.reject();
+            next.gesture = 0;
+        } else if (c.operation == Operation::ReturnResidentPace) {
+            if (next.gesture || c.gesture || !next.paged || !next.frames) return p.reject();
         }
     }
     const auto head = p.head.load(std::memory_order_relaxed);
@@ -1262,6 +1307,10 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
         if (p.schedule) {if(prepared)p.scheduleSample(left,right,p.renderedFrames+frame);}
         else for (auto& d : p.decks) {
             const bool stemDeck = &d == &p.decks[0];
+            // Count only processed output frames since the last consumed Move.
+            // No timer, callback-clock conversion or stale mailbox replay.
+            if (d.heldScratch && d.rate.target != 0 &&
+                p.renderedFrames + frame - d.moveFrame >= p.heldMoveRunFrames) d.rate.set(0);
             d.rate.advance(); d.gain.advance();
             if (!d.playing || d.rate.value == 0 || (!boundaryReady && p.boundaryCurrent() && (&d==&p.decks[p.boundary.out] || &d==&p.decks[p.boundary.in]))) {
                 if (stemDeck && p.stemCorrection.nonzero()) p.stemCorrection = {};
@@ -1283,7 +1332,8 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             const auto next = d.source.frames ? std::min(index + 1, d.source.frames - 1) : index + 1;
             const auto fraction = position - static_cast<double>(index);
             // Scratch/varispeed slow motion attenuates; an accepted listening speed does not.
-            const auto slow = d.scratching ? std::abs(d.rate.value) : std::abs(d.rate.value) / d.listening;
+            const auto slow = d.scratching ? std::abs(d.rate.value) :
+                (d.returningPace && d.rate.remaining ? 1.0 : std::abs(d.rate.value) / d.listening);
             const auto level = d.gain.value * std::min(1.0, slow) * p.boundaryGain(static_cast<uint32_t>(&d-p.decks.data()));
             const auto* firstTap = d.tap(index);
             const auto* nextTap = d.tap(next);

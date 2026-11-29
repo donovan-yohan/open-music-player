@@ -296,6 +296,63 @@ void admission_and_capacity() {
     leased.render(nullptr, 0);
     check(!snapshot(leased).decks[0].scratching, "terminal retry retires lease");
 }
+void resident_atomic_admission() {
+    const std::vector<float> pcm(8192, 0.25F);
+    std::array<float, 256> output{};
+    Engine engine(48000);
+    assign(engine, pcm);
+    check(engine.submit(command(Operation::Seek, 2, 0, 1, 2048)), "seed resident cursor");
+    check(engine.submit(command(Operation::Play, 3)), "seed playing intent");
+    engine.render(output.data(), 1);
+
+    uint64_t sequence = 4;
+    const auto fill = [&](unsigned slots) {
+        for (unsigned i = 0; i < slots; ++i)
+            check(engine.submit(command(Operation::SetGain, sequence++, 0, 1, 1)), "fill FIFO");
+    };
+    const auto before = heap_probe::operations.load();
+    const auto consume = [&](uint32_t frames) {
+        heap_probe::callback = true;
+        engine.render(output.data(), frames);
+        heap_probe::callback = false;
+    };
+    fill(63);
+    auto begin = command(Operation::BeginScratchHeld, sequence++); begin.gesture = 7;
+    check(engine.submit(begin), "held Begin fits exactly one slot");
+    check(!engine.submit(command(Operation::SetGain, sequence, 0, 1, 1)), "FIFO full after held Begin");
+    consume(128);
+    const auto held = snapshot(engine).decks[0];
+    check(held.heldZero && held.lastMoveSequence == begin.sequence && held.gesture == 7,
+          "zero target and lease consumed together");
+    check(engine.completedStructuralSequence() == begin.sequence, "single Begin receipt");
+
+    fill(64);
+    auto pause = command(Operation::PauseRestorePace, sequence, 0, 1, 1); pause.gesture = 7;
+    check(!engine.submit(pause), "full queue refuses atomic Pause");
+    check(engine.move({0, 1, 7, sequence++, 0, -0.5}), "refused Pause leaves sequence and gesture available");
+    consume(128);
+    const auto moving = snapshot(engine).decks[0];
+    check(moving.playing && moving.gesture == 7 && moving.sourceFrame < held.sourceFrame,
+          "same lease still consumes reverse PCM after refusal");
+
+    check(engine.move({0, 1, 7, sequence++, 0, 0.75}), "publish move before Pause");
+    fill(63);
+    pause.sequence = sequence;
+    pause.gesture = 0;
+    check(!engine.submit(pause), "Pause refuses wrong gesture without consuming final slot");
+    pause.gesture = 7;
+    check(engine.submit(pause), "Pause, retire and settle fit one remaining slot");
+    check(!engine.move({0, 1, 7, sequence + 1, 0, -0.5}), "accepted Pause closes move lane");
+    consume(1);
+    const auto paused = snapshot(engine).decks[0];
+    check(!paused.playing && !paused.scratching && !paused.gesture && paused.rate == 1,
+          "Pause retires gesture and settles base at once");
+    check(paused.sourceFrame == moving.sourceFrame && paused.lastMoveSequence == moving.lastMoveSequence &&
+          paused.traversalRevision == begin.sequence && output[0] == 0 && output[1] == 0,
+          "Pause parks at native cursor without consuming pending movement");
+    check(engine.completedStructuralSequence() == pause.sequence, "single Pause receipt");
+    check(heap_probe::operations.load() == before, "held Begin, Move and Pause callbacks are heap-free");
+}
 void bounds_retirement_and_restore() {
     const std::vector<float> pcm{2, -2, 4, -4, 6, -6, 8, -8};
     Engine engine(48000);
@@ -553,13 +610,14 @@ void coalescing_and_callback_heap() {
 
 int main() {
     try {
-        const std::array<std::pair<const char*, void(*)()>, 11> families{{
+        const std::array<std::pair<const char*, void(*)()>, 12> families{{
             {"natural_completion_receipts", natural_completion_receipts},
             {"ordinary_playback", ordinary_playback},
             {"endpoint_seek_completion", endpoint_seek_completion},
             {"fractional_pause_seek", fractional_pause_seek},
             {"scratch_lease_and_ramps", scratch_lease_and_ramps},
             {"admission_and_capacity", admission_and_capacity},
+            {"resident_atomic_admission", resident_atomic_admission},
             {"bounds_retirement_and_restore", bounds_retirement_and_restore},
             {"gain_and_partition_invariance", gain_and_partition_invariance},
             {"four_deck_independence", four_deck_independence},
