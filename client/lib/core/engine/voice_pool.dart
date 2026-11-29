@@ -1159,7 +1159,12 @@ class VoicePool {
         active.every((clip) => _voiceStatus[clip.id] == VoiceEventKind.error);
     if (hasReady || allFailed) {
       _clock.releaseHold(syncVoices: syncVoicesOnRelease);
-    } else {
+    } else if (active.every((clip) =>
+        _activeVoices.containsKey(clip.id) ||
+        _voiceStatus[clip.id] == VoiceEventKind.error)) {
+      // A gain tick or a voice event can see a timeline boundary before the
+      // clock publishes it. Unassigned clips are not buffering yet: holding
+      // now would suppress the very clock tick that assigns their voices.
       _clock.holdForBuffering();
     }
   }

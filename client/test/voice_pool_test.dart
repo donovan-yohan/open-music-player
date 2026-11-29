@@ -392,6 +392,60 @@ void main() {
     expect(a.pitchLog.last, closeTo(1, 0.0001));
   });
 
+  for (final first in ['gain', 'clock', 'completed']) {
+    test('$first first at a contiguous boundary admits and plays B once',
+        () async {
+      await pool.loadMix(
+        TimelineModel(clips: [_clip('a', 0), _clip('b', 10000)]),
+      );
+      await _play(clock, pool);
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final published = <int>[];
+      final sub = clock.voiceSyncPositionMsStream.listen(published.add);
+      addTearDown(sub.cancel);
+      expect(a.playCount, 1);
+      expect(resolver.resolvedClipIds, ['a']);
+
+      // Advance the real clock without running its publication callback yet.
+      // Run the competing callbacks explicitly rather than racing wall timers.
+      now = now.add(const Duration(milliseconds: 10031));
+      if (first == 'gain') {
+        pool.scheduleActiveVoiceLevelsForTest(clock.positionMs);
+        await Future<void>.delayed(Duration.zero);
+      } else if (first == 'completed') {
+        a.completeFromReady(10000);
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(published, isEmpty);
+      expect(resolver.resolvedClipIds, ['a']);
+      final heldBeforeClockTick = clock.isBufferingHeld;
+
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+      if (first == 'clock') {
+        pool.scheduleActiveVoiceLevelsForTest(clock.positionMs);
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      expect(resolver.resolvedClipIds, ['a', 'b'],
+          reason: 'B admission after clock tick (held=$heldBeforeClockTick, '
+              'sync publications=$published, cursor=${clock.positionMs})');
+      expect(heldBeforeClockTick, isFalse);
+      expect(published, contains(10031));
+      expect(pool.activeVoices.keys, ['b']);
+      final b = pool.activeVoices['b'] as FakeVoice;
+      expect(b.currentLocalPositionMs, 31);
+      expect(b.playCount, 1);
+      expect(a.releaseCount, 1);
+      expect(a.playCount, 1);
+      expect(clock.isBufferingHeld, isFalse);
+
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+      expect(b.playCount, 1);
+    });
+  }
+
   test('stop releases all teardown state after a level update fails', () async {
     for (final voice in voices) {
       voice.pitchSupported = false;
@@ -888,6 +942,7 @@ class FakeVoice implements Voice {
   final _events = StreamController<VoiceEvent>.broadcast();
   int releaseCount = 0;
   int pauseCount = 0;
+  int playCount = 0;
   int? playOrder;
   int? _positionMs;
   bool _loaded = false;
@@ -996,8 +1051,16 @@ class FakeVoice implements Voice {
     return pitchSupported;
   }
 
+  // JustAudio retains logical playing/ready when its native item ends.
+  void completeFromReady(int localMs) {
+    assert(_ready && _playing);
+    _positionMs = localMs;
+    _events.add(const VoiceEvent(VoiceEventKind.completed));
+  }
+
   @override
   Future<void> play() async {
+    playCount++;
     _playing = true;
     playOrder ??= ++_playCounter;
   }
