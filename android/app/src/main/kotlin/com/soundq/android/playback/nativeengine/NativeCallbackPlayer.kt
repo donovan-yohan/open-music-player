@@ -1728,17 +1728,18 @@ internal class NativeCallbackPlayer(
     }
 
     private class ClockSeekReceipt(val generation: Long, val revision: Long, val target: Long) {
+        data class Handoff(val generation: Long, val revision: Long, val index: Int)
         var loadedAtTarget = false
         var acknowledged = false
+        var handoff: Handoff? = null
     }
     private var clockSeekReceipt:ClockSeekReceipt?=null
     private fun pendingClockSeek(): ClockSeekReceipt? = clockSeekReceipt?.takeIf {
         it.generation == epoch && it.revision == transportRevision
     }
 
-    private fun acknowledgeClockSeek(target: Long) {
-        pendingClockSeek()?.takeIf { it.target == target }?.acknowledged = true
-    }
+    private fun acknowledgeClockSeek(target: Long): ClockSeekReceipt? =
+        pendingClockSeek()?.takeIf { !it.acknowledged && it.target == target }?.also { it.acknowledged = true }
 
     /** One indexed seek, retaining play intent. Completion requires a latched native
      * cursor receipt, not command admission, controller masking or a later moving cursor. */
@@ -1750,7 +1751,12 @@ internal class NativeCallbackPlayer(
         if(!selectedLoaded&&pending==null&&playback==Player.STATE_IDLE)prepare()
         val receipt=ClockSeekReceipt(epoch,transportRevision,bounded(items[index],target))
         clockSeekReceipt=receipt
-        fun owns()=current()&&!released&&epoch==receipt.generation&&transportRevision==receipt.revision&&this.index==index&&error==null
+        fun owns(): Boolean {
+            val handoff = receipt.handoff
+            return current() && !released && error == null &&
+                epoch == (handoff?.generation ?: receipt.generation) &&
+                transportRevision == (handoff?.revision ?: receipt.revision) && this.index == (handoff?.index ?: index)
+        }
         return try {
             withTimeoutOrNull(8_000) {
                 while(owns()) {
@@ -1873,7 +1879,9 @@ internal class NativeCallbackPlayer(
             speedBounds = snapshot.speedMin to snapshot.speedMax; reconcileSpeed = true
             speedPreferenceChanged(); onSpeedChanged?.invoke()
         }
-        if (preview == null && !previewQueueTransient) journal.observe(snapshot,allowNatural=intent&&!seekAwaitingObservation())
+        val journalOrdinary = preview == null && !previewQueueTransient
+        val seekPending = seekAwaitingObservation()
+        if (journalOrdinary && !seekPending) journal.observe(snapshot, allowNatural = intent)
         if (observeSuccessor(snapshot)) return
         val deck = snapshot.decks.getOrNull(ordinaryDeck) ?: return
         if (!selectedLoaded || deck.identity != ordinaryIdentity || deck.generation != ordinaryIdentity) return
@@ -1895,27 +1903,32 @@ internal class NativeCallbackPlayer(
         if (deck.sourceRate > 0 && deck.sourceFrames > 0) selected()?.let { durations[it.mediaId] = deck.durationMs }
         acknowledgedPlaying = deck.playing
         observeSpeed(deck)
+        var resumeAfterSeek = false
+        var seekNaturalEnd = false
         cueApplication?.let { cue ->
             if (deck.ready && deck.appliedSeekSequence == cue.sequence) {
                 cueApplication = null
-                observeAppliedSeek(deck, cue.target)
+                seekNaturalEnd = observeAppliedSeek(deck, cue.target)
                 cue.presentation?.takeIf { it.revision == transportRevision }?.acknowledged = true
                 if (playback == Player.STATE_ENDED) playback = Player.STATE_READY
                 // Resume only the still-current Play intent, and only when the
                 // exact ready renderer receipt says the assignment has stopped.
-                if (!deck.playing && intent && cue.resumeRevision == transportRevision) dispatchIntent()
+                resumeAfterSeek = !deck.playing && intent && cue.resumeRevision == transportRevision
             }
         }
         val seekTarget = desiredSeek
         // JNI Seek is admission, not cursor ACK. Ignore an older EOF until native cursor arrives.
-        if (seekTarget != null && submittedSeek == seekTarget && deck.ready &&
+        val clockSeekAtEnd = if (seekTarget != null && submittedSeek == seekTarget && deck.ready &&
             submittedSeekSequence > 0 && deck.appliedSeekSequence == submittedSeekSequence) {
             desiredSeek = null
             submittedSeek = null
-            observeAppliedSeek(deck, seekTarget)
-            acknowledgeClockSeek(seekTarget)
-            if(intent)dispatchIntent()
-        }
+            seekNaturalEnd = observeAppliedSeek(deck, seekTarget)
+            resumeAfterSeek = intent
+            acknowledgeClockSeek(seekTarget)?.takeIf { seekNaturalEnd }
+        } else null
+        // Queue the exact sample after its traversal ACK, before EOF can retire
+        // the binding or start a repeat/successor. There may be no later poll.
+        if (journalOrdinary && seekPending && !seekAwaitingObservation()) journal.observe(snapshot, allowNatural = intent)
         if (!seekAwaitingObservation()) position = deck.positionMs.coerceAtLeast(0)
         // Load already seeks on its own structural sequence. This is only the
         // exact requested load target, on its matching assignment, not cursor proximity.
@@ -1923,7 +1936,7 @@ internal class NativeCallbackPlayer(
             pendingClockSeek()?.takeIf { it.loadedAtTarget }?.acknowledged = true
         if (deck.ready && desiredSeek != null) seekNative(requireNotNull(desiredSeek))
         if (playback != Player.STATE_ENDED) playback = if (deck.ready) Player.STATE_READY else Player.STATE_BUFFERING
-        val eof = !seekAwaitingObservation() && deck.eofCount > eofCount
+        val eof = !seekAwaitingObservation() && (seekNaturalEnd || deck.eofCount > eofCount)
         eofCount = maxOf(eofCount, deck.eofCount)
         if (eof) {
             if (preview != null) { finishDiscoveryPreview(keepPending = true); return }
@@ -1941,19 +1954,25 @@ internal class NativeCallbackPlayer(
             else {
                 retireSelection(natural=true); index = successor; position = 0; playback = Player.STATE_IDLE
                 handlePrepare()
+                // Only this sample's exact Seek ACK may cross its own natural
+                // advance. A later command must still invalidate the waiter.
+                if (transportRevision == revision + 1 && index == successor)
+                    clockSeekAtEnd?.handoff = ClockSeekReceipt.Handoff(epoch, transportRevision, successor)
             }
-        }
+        } else if (resumeAfterSeek) dispatchIntent()
         acknowledgePausePosition(deck.ready)
         prepareSuccessor()
         invalidateState()
     }
 
-    private fun observeAppliedSeek(deck: NativeCallbackDeck, target: Long) {
+    private fun observeAppliedSeek(deck: NativeCallbackDeck, target: Long): Boolean {
         acknowledgedSeekPosition = deck.positionMs.coerceAtLeast(0)
         journal.acknowledgeSeek(ordinaryDeck, deck.traversalRevision, deck.positionMs)
-        // Backward seeks fence an older EOF. Endpoint seek completion can
-        // arrive in this same snapshot and still belongs to queue policy.
+        // Keep the legacy generic-counter policy. Only a natural end stamped
+        // on the acknowledged traversal can complete independently of that
+        // counter, which a poll without the structural ACK may already have seen.
         if (target < deck.durationMs) eofCount = maxOf(eofCount, deck.eofCount)
+        return deck.naturalEnd != null
     }
 
     override fun addCompletionListener(listener: (MediaItem) -> Unit) { completions.add(listener) }

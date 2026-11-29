@@ -20,19 +20,24 @@ fixture = '''
 package callbackseek
 object Player { const val STATE_ENDED=4;const val STATE_READY=3;const val STATE_BUFFERING=2 }
 data class Deck(val positionMs:Long,val durationMs:Long,val eofCount:Long,val ready:Boolean=true,
- val traversalRevision:Long=0,val appliedSeekSequence:Long=4,val initialSeekSequence:Long=0)
-class Journal { fun acknowledgeSeek(deck:Int,revision:Long,position:Long){} }
+ val traversalRevision:Long=0,val appliedSeekSequence:Long=4,val initialSeekSequence:Long=0,
+ val naturalEnd:Any?=null)
+class Journal {
+ fun acknowledgeSeek(deck:Int,revision:Long,position:Long){}
+ fun observe(snapshot:Any,allowNatural:Boolean){}
+}
 class Probe(var desiredSeek:Long?,var submittedSeek:Long?,var eofCount:Long) {
  var position=0L;var playback=Player.STATE_READY;var acknowledgedSeekPosition:Long?=null
  var submittedSeekSequence=4L;val journal=Journal();val ordinaryDeck=0;val intent=false
  class ClockSeek(val loadedAtTarget:Boolean=false,var acknowledged:Boolean=false)
  fun pendingClockSeek():ClockSeek?=null
- fun acknowledgeClockSeek(target:Long){}
+ fun acknowledgeClockSeek(target:Long):ClockSeek?=null
  fun seekAwaitingObservation()=desiredSeek!=null // this probe has no Play Along cue
  APPLY_SEEK
  fun dispatchIntent(){error("Unexpected Play")}
  fun seekNative(target:Long) { error("Unexpected pending seek $target") }
  fun observe(deck:Deck):Boolean {
+ var resumeAfterSeek=false;var seekNaturalEnd=false;val journalOrdinary=false;val seekPending=seekAwaitingObservation();val snapshot=Any()
  BODY
  return eof
  }
@@ -40,6 +45,8 @@ class Probe(var desiredSeek:Long?,var submittedSeek:Long?,var eofCount:Long) {
 fun main() {
  check(Probe(3000,3000,0).observe(Deck(3000,3000,1))) { "Endpoint seek ACK swallowed new completion" }
  check(!Probe(0,0,0).observe(Deck(0,3000,1))) { "Backward seek must fence earlier EOF" }
+ check(Probe(2990,2990,0).observe(Deck(3000,3000,1,naturalEnd=Unit))) { "Below-end seek ACK swallowed a qualified natural end" }
+ check(Probe(2990,2990,1).observe(Deck(3000,3000,1,naturalEnd=Unit))) { "An earlier unacknowledged poll swallowed the later exact receipt" }
  check(Probe(null,null,0).observe(Deck(3000,3000,1))) { "Natural EOF must complete" }
  check(!Probe(null,null,1).observe(Deck(3000,3000,1))) { "EOF must not duplicate" }
  println("PASS exact player seek/EOF reconciliation")

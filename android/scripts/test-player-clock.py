@@ -178,6 +178,12 @@ class PlayerClockCommandTest {
    val r=s.send(request(s));s.finish();assertEquals(-2,r.get().resultCode);assertEquals(1,p.calls.size)
   }
  }
+ @Test fun inFlightOrdinaryClockReplyStillRefusesAccountAndQueueReplacement()=runBlocking {
+  for(change in listOf<(Service)->Unit>({it.graph.session.scope=Scope(4)},{it.sourceQueueIncarnation="replacement"})) {
+   val s=Service();val p=s.player;p.during={change(s)}
+   val r=s.send(request(s));s.finish();assertEquals(-2,r.get().resultCode);assertEquals(1,p.calls.size)
+  }
+ }
  @Test fun heldPlayAlongSeekRechecksSourceBeforeRetiringTransportOrDispatching()=runBlocking {
   val old=SelectedPlayAlongSource("b",7,4,5,0,"a".repeat(64))
   for(live in listOf(null,old.copy(boundary=1),old.copy(assignment=6),old.copy(revision="b".repeat(64)))) {
@@ -195,6 +201,13 @@ class PlayerClockCommandTest {
   assertEquals(1,port.sent);assertEquals(ClockDestination("a2",2500),port.request!!.destination);assertNull(result)
   c.state.value=captured.copy(sourceQueueIncarnation="new")
   port.reply.set(SessionResult(0));assertEquals(false,result)
+ }
+ @Test fun ordinaryControllerDeliversAReceiptAcrossSelectionWithinTheSameQueue() {
+  val captured=Service().projection()!!;val c=Controller(captured);val port=c.controller!!;var result:Boolean?=null
+  c.seekClock(captured,PlayerClockMode.Song,19500,{true}){result=it}
+  assertEquals(1,port.sent);assertNull(result)
+  c.state.value=captured.copy(selectionIncarnation=captured.selectionIncarnation+1,selectedOccurrence="a2",clockAuthority=null)
+  port.reply.set(SessionResult(0));assertEquals(true,result)
  }
  @Test fun controllerRefusesStaleSelectionAuthorityOrModeLifetimeBeforeSending() {
   val p=Service().projection()!!

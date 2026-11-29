@@ -107,7 +107,7 @@ class Journal {
 class NativeCallbackDeck(val identity:Long=3,val generation:Long=3,val positionMs:Long=1200,val durationMs:Long=5000,
  val sourceRate:Int=48000,val sourceFrames:Long=240000,val ready:Boolean=true,val playing:Boolean=false,
  val eofCount:Long=0,val error:Int=0,val scratching:Boolean=false,val syncState:Int=0,val traversalRevision:Long=0,
- val appliedSeekSequence:Long=0,val initialSeekSequence:Long=0)
+ val appliedSeekSequence:Long=0,val initialSeekSequence:Long=0,val naturalEnd:Any?=null)
 class NativeCallbackSnapshot(val error:Int,val deck:NativeCallbackDeck=NativeCallbackDeck(),
  val decks:List<NativeCallbackDeck> = listOf(deck),val scheduleRevision:Long=0,val globalPositionMs:Long=1200,
  val scheduleDurationMs:Long=5000,val scheduleEnded:Boolean=false,val scheduleReady:Boolean=true,val schedulePlaying:Boolean=false,
