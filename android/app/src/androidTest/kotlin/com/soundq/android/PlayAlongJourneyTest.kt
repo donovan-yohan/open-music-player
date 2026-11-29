@@ -1,12 +1,18 @@
 package com.soundq.android
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.soundq.android.data.AuthState
 import com.soundq.android.product.ProductViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import mockwebserver3.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -14,6 +20,7 @@ import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** Ordinary ProductFixtureRunner Activity and TLS peer; all audio and cues are synthetic. */
 class PlayAlongJourneyTest {
@@ -127,10 +134,35 @@ class PlayAlongJourneyTest {
             }
             compose.waitUntil(10000) { acceptedSpeed.get() && model.playback.value.listeningSpeed?.accepted == 0.75 }
             val playAlong = hasAnyAncestor(hasTestTag("play-along-screen"))
-            compose.onNode(hasContentDescription("Play") and playAlong).performClick()
-            compose.waitUntil(10000) { model.playback.value.isPlaying && model.playback.value.positionMs >= 2600 }
-            compose.onNode(hasContentDescription("Pause") and playAlong).performClick()
-            compose.waitUntil(10000) { !model.playback.value.isPlaying }
+            val primary = compose.onNode(hasContentDescription("Play") and playAlong).assertIsEnabled()
+            // Play and Pause share the mounted transport action. Capture it before Play
+            // so a second Espresso idle barrier can't run through the rest of this short source.
+            val toggle = checkNotNull(primary.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+            val runningCursor = AtomicLong(-1)
+            val pauseAccepted = AtomicBoolean()
+            val observer = compose.runOnIdle {
+                CoroutineScope(Dispatchers.Main.immediate).launch(start = CoroutineStart.UNDISPATCHED) {
+                    val playing = model.playback.first {
+                        it.selectedOccurrence != pace.selectedOccurrence || it.isPlaying && it.positionMs >= 2600
+                    }
+                    if (playing.selectedOccurrence == pace.selectedOccurrence && playing.playAlongSource == pace.playAlongSource &&
+                        playing.positionMs in 2600L until 4900L) {
+                        runningCursor.set(playing.positionMs)
+                        pauseAccepted.set(toggle())
+                    }
+                }
+            }
+            try {
+                primary.performClick()
+                compose.waitUntil(10000) { observer.isCompleted }
+                assertTrue("Mounted transport did not pause the playing source inside the first cue", pauseAccepted.get())
+                compose.waitUntil(10000) { !model.playback.value.isPlaying }
+            } finally { observer.cancel() }
+            val paused = model.playback.value
+            val sampled = runningCursor.get()
+            assertEquals("Selection after playback sample $sampled ms, pause ${paused.positionMs} ms", pace.selectedOccurrence, paused.selectedOccurrence)
+            assertEquals("Play Along source after playback sample $sampled ms, pause ${paused.positionMs} ms", pace.playAlongSource, paused.playAlongSource)
+            assertTrue("Pause left the first cue window: sample=$sampled ms, pause=${paused.positionMs} ms", paused.positionMs in 2600L until 4900L)
             compose.onNodeWithTag("play-along-lyric-0").assertIsSelected()
             compose.onNodeWithTag("play-along-chord-now").assertTextEquals("C")
             compose.onNodeWithContentDescription("Back to Now playing").performClick()
