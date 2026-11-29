@@ -200,7 +200,11 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 			item.StorageKeyVersion = track.Version.String
 		}
 		if storageKey == track.StorageKey.String && track.FileSizeBytes.Valid && track.FileSizeBytes.Int64 == objInfo.Size {
-			item.SourceRevision = db.StoredPlaybackRevision(track.ID, storageKey, track.StoredSourceSHA256, objInfo.Size)
+			privateOwner := uuid.Nil
+			if track.Private {
+				privateOwner = userCtx.UserID
+			}
+			item.SourceRevision = db.StoredPlaybackRevision(track.ID, storageKey, track.StoredSourceSHA256, objInfo.Size, privateOwner)
 		}
 		if track.Codec.Valid {
 			item.Codec = track.Codec.String

@@ -10,7 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
+
 	"strings"
 	"sync"
 	"testing"
@@ -190,8 +190,8 @@ func TestProcessDeduplicatedUploadAnalyzesCanonicalAudio(t *testing.T) {
 		t.Fatalf("URL analysis requests=%d unsupported=%d; want 1/1", calls.Load(), store.unsupportedCount)
 	}
 	assertStoredSource(t, store.provenance, "post_download", canonicalAnalysisKey, wire.hash, 0, 1000, "canonical")
-	if objects.key != "tracks/fixture/candidate-b.wav" || len(objects.data) == 0 || fixtureSHA256(objects.data) == wire.hash {
-		t.Fatalf("candidate B was not a distinct uploaded object: %s, %s/%d", objects.key, fixtureSHA256(objects.data), len(objects.data))
+	if objects.key == canonicalAnalysisKey || objects.discarded != objects.key || len(objects.data) == 0 || fixtureSHA256(objects.data) == wire.hash {
+		t.Fatalf("candidate B was not distinctly uploaded and discarded: put=%s discarded=%s %s/%d", objects.key, objects.discarded, fixtureSHA256(objects.data), len(objects.data))
 	}
 	t.Logf("analyzer POST /analyze body=%s opened=%s bytes=%d; discarded candidate=%s %s bytes=%d", wire.body, wire.hash, wire.size, objects.key, fixtureSHA256(objects.data), len(objects.data))
 	if job.TrackID == nil || *job.TrackID != 42 {
@@ -240,6 +240,8 @@ func TestProcessLibraryInsertionFailureStopsBeforeSuccess(t *testing.T) {
 }
 
 func TestProcessLibraryInsertionFailureIsNotSuccessfulCompletion(t *testing.T) {
+	spool := t.TempDir()
+	t.Setenv("TMPDIR", spool)
 	database, fakeSQL := newProcessorSQLFake(t)
 	libraryErr := errors.New("library insert unavailable")
 	fakeSQL.libraryErr = libraryErr
@@ -267,8 +269,8 @@ func TestProcessLibraryInsertionFailureIsNotSuccessfulCompletion(t *testing.T) {
 	if !fakeSQL.failedImport {
 		t.Fatal("existing deferred import-failure bookkeeping did not run")
 	}
-	if _, err := os.Stat(filepath.Join(os.TempDir(), "omp-fixture-library-failure.wav")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("download temporary file not cleaned: %v", err)
+	if entries, err := os.ReadDir(spool); err != nil || len(entries) != 0 {
+		t.Fatalf("download temporary file not cleaned: %v (%v)", entries, err)
 	}
 }
 

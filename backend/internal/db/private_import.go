@@ -68,12 +68,19 @@ func privateImportKeyPrefix(owner uuid.UUID) string {
 }
 
 func (s PrivateImportSource) validFor(owner uuid.UUID) bool {
-	attempt, ok := strings.CutPrefix(s.Key, privateImportKeyPrefix(owner))
-	attempt, hasExt := strings.CutSuffix(attempt, ".mp3")
-	id, err := uuid.Parse(attempt)
-	return owner != uuid.Nil && ok && hasExt && err == nil && id != uuid.Nil && id.String() == attempt &&
+	return isPrivateImportKeyFor(s.Key, owner) &&
 		privateImportSHA256.MatchString(s.SHA256) && s.ByteLength > 0 && s.ByteLength <= PrivateImportMaxBytes &&
 		s.DurationMs > 0 && s.DurationMs <= privateImportMaxDurationMs
+}
+
+func isPrivateImportKeyFor(key string, owner uuid.UUID) bool {
+	if owner == uuid.Nil {
+		return false
+	}
+	attempt, ok := strings.CutPrefix(key, privateImportKeyPrefix(owner))
+	attempt, hasExt := strings.CutSuffix(attempt, ".mp3")
+	id, err := uuid.Parse(attempt)
+	return ok && hasExt && err == nil && id != uuid.Nil && id.String() == attempt
 }
 
 func (in PrivateImportIntent) normalize() (PrivateImportIntent, string, error) {

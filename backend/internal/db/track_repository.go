@@ -41,7 +41,7 @@ type Track struct {
 	SourceURL     sql.NullString
 	SourceType    sql.NullString
 	StorageKey    sql.NullString
-	// Populated by GetByID for stored descriptors or on receipt-bearing inserts.
+	// Populated by GetByID for stored descriptors or on byte-qualified inserts.
 	StoredSourceSHA256   string          `json:"-"`
 	playAlongLyricSource json.RawMessage // ingestion only; never projected from a track API
 	FileSizeBytes        sql.NullInt64
@@ -1066,6 +1066,15 @@ func WithStorage(storageKey string, fileSizeBytes int64) TrackOption {
 	return func(t *Track) {
 		t.StorageKey = sql.NullString{String: storageKey, Valid: storageKey != ""}
 		t.FileSizeBytes = sql.NullInt64{Int64: fileSizeBytes, Valid: fileSizeBytes > 0}
+	}
+}
+
+// WithDownloadStorage binds the digest to the newly uploaded object in the
+// track insert. A dedupe winner keeps all its existing source facts.
+func WithDownloadStorage(key, digest string, size int64) TrackOption {
+	return func(t *Track) {
+		WithStorage(key, size)(t)
+		t.StoredSourceSHA256 = digest
 	}
 }
 

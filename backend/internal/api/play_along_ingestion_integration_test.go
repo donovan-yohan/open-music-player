@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -63,6 +64,7 @@ base="${2%.*}"
 	t.Setenv("PLAY_ALONG_FIXTURE_AUDIO", fixture)
 	t.Setenv("PLAY_ALONG_FIXTURE_INFO", infoPath)
 	objects := make(playAlongIngestObjects)
+	var lastJob *download.DownloadJob
 	proc := processor.New(&processor.ProcessorConfig{TrackRepo: db.NewTrackRepository(database), LibraryRepo: db.NewLibraryRepository(database), Storage: objects})
 	repo := db.NewPlayAlongRepository(database, "fixture-ingest-v1")
 	outbound := 0
@@ -126,6 +128,7 @@ base="${2%.*}"
 		if err := proc.Process(ctx, job, func(int) {}); err != nil || job.TrackID == nil {
 			t.Fatalf("durable fixture ingestion: track assigned=%v err=%v", job.TrackID != nil, err)
 		}
+		lastJob = job
 		id := *job.TrackID
 		t.Cleanup(func() {
 			ctx, stop := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
@@ -170,6 +173,43 @@ base="${2%.*}"
 	}
 	get(t, id, deduped.Revision(), outbound, 0, "unavailable")
 	id, public := seed(t, "public", "youtube", "public", nil)
+	// Simulate the worker replaying the same persisted job after a successful
+	// processor run but failed lifecycle completion. The provider rendition can
+	// change without changing its metadata or object size.
+	claim, err := repo.Claim(ctx, owner, public)
+	if err != nil || claim == uuid.Nil {
+		t.Fatalf("claim initial chart: %v", err)
+	}
+	if err := repo.Finish(ctx, owner, public, claim, json.RawMessage(fixtureChart)); err != nil {
+		t.Fatal(err)
+	}
+	firstBytes := bytes.Clone(objects[public.StorageKey])
+	replacement := filepath.Join(dir, "redownload.mp3")
+	if output, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=22050", "-t", "2.25", "-c:a", "libmp3lame", replacement).CombinedOutput(); err != nil {
+		t.Fatalf("generate retry audio: %v %s", err, output)
+	}
+	retryBytes, err := os.ReadFile(replacement)
+	if err != nil || len(firstBytes) != len(retryBytes) || bytes.Equal(firstBytes, retryBytes) {
+		t.Fatalf("retry must use different same-sized audio: %d vs %d bytes (%v)", len(firstBytes), len(retryBytes), err)
+	}
+	t.Setenv("PLAY_ALONG_FIXTURE_AUDIO", replacement)
+	retry := *lastJob
+	retry.Status, retry.Progress, retry.TrackID = download.StatusQueued, 0, nil
+	retry.RetryCount++
+	beforeRetry := len(objects)
+	if err := proc.Process(ctx, &retry, func(int) {}); err != nil || retry.TrackID == nil || *retry.TrackID != id {
+		t.Fatalf("same-job retry did not settle to canonical track %d: %v", id, err)
+	}
+	current, chord, err := repo.Get(ctx, owner, id)
+	if err != nil || current.Revision() != public.Revision() || chord.State != db.PlayAlongChordReady {
+		t.Fatalf("same-job retry changed the committed source/ready chart: revision=%q chart=%q err=%v", current.Revision(), chord.State, err)
+	}
+	if !bytes.Equal(firstBytes, objects[current.StorageKey]) {
+		t.Fatal("same-job retry overwrote the canonical bytes while the original revision and chart stayed ready")
+	}
+	if len(objects) != beforeRetry {
+		t.Fatal("deduplicated retry did not discard its unreferenced attempt object")
+	}
 	if _, err := database.ExecContext(ctx, `UPDATE tracks SET title='Catalog rename',artist='Other credit',album='Other release',duration_ms=47000 WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
@@ -191,12 +231,17 @@ base="${2%.*}"
 
 type playAlongIngestObjects map[string][]byte
 
-func (s playAlongIngestObjects) PutObject(_ context.Context, key string, r io.Reader, size int64, _ string) error {
+func (s playAlongIngestObjects) PutDownloadObject(_ context.Context, key string, r io.Reader, size int64, _ string) error {
 	b, err := io.ReadAll(r)
 	if err != nil || size != int64(len(b)) {
 		return fmt.Errorf("fixture upload mismatch: %v", err)
 	}
 	s[key] = b
+	return nil
+}
+
+func (s playAlongIngestObjects) DeleteDownloadObject(_ context.Context, key string) error {
+	delete(s, key)
 	return nil
 }
 

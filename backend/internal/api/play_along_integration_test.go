@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,13 +28,20 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 	database := privateFenceTestDB(t)
 	owner, foreign := seedMixUser(t, database, uuid.NewString()+"@example.test"), seedMixUser(t, database, uuid.NewString()+"@example.test")
 	objects := &fakePlaybackStorage{info: map[string]*storage.ObjectInfo{}}
+	replacementKey := storage.NewDownloadSourceKey(".wav")
+	objects.info[replacementKey] = &storage.ObjectInfo{Size: 128, ContentType: "audio/wav"}
 	seed := func(title string, privateOwner any) int64 {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), privateFenceSQLTimeout)
 		defer cancel()
 		var id int64
 		hash := "sha256:" + strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
-		key := "tracks/" + uuid.NewString() + ".wav"
+		key := storage.NewDownloadSourceKey(".wav")
+		sourceType := "youtube"
+		if privateOwner != nil {
+			key = (db.PrivateImportIntent{OwnerID: privateOwner.(uuid.UUID), AttemptID: uuid.New()}).ObjectKey()
+			sourceType = "library_upload"
+		}
 		sourceURL := "https://example.test/" + uuid.NewString()
 		catalogDuration := 16000
 		if privateOwner == nil {
@@ -41,14 +49,14 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 		}
 		err := database.QueryRowContext(ctx, `INSERT INTO tracks (identity_hash,title,artist,album,source_type,
 			storage_key,source_file_hash,file_size_bytes,duration_ms,private_owner_id,source_url,metadata_provenance)
-			VALUES ($1,$2,'Example','Example album','youtube',$3,$4,128,$5,$6,$7,
+			VALUES ($1,$2,'Example','Example album',$8,$3,$4,128,$5,$6,$7,
 				jsonb_build_object('raw_provider',jsonb_build_object('source_url',$7::text,'duration_ms',16000))) RETURNING id`,
-			uuid.NewString(), title, key, hash, catalogDuration, privateOwner, sourceURL).Scan(&id)
+			uuid.NewString(), title, key, hash, catalogDuration, privateOwner, sourceURL, sourceType).Scan(&id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		objects.info[key] = &storage.ObjectInfo{Size: 128, ContentType: "audio/wav"}
-		objects.info[key+"-replacement"] = &storage.ObjectInfo{Size: 128, ContentType: "audio/wav"}
+
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
 			defer cancel()
@@ -69,13 +77,30 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 		}
 	})
 	shared, private := seed("Public fixture", nil), seed("Never send this title", owner)
-	legacy := seed("Legacy fixture without an affirmative visibility receipt", nil)
+	noReceipt := seed("Immutable fixture without an affirmative visibility receipt", nil)
+	legacy := seed("Legacy fixture with previously accepted cues", nil)
 	const nativeTitle, nativeArtist, nativeAlbum = "Source title", "Source credit", "Source album"
 	fixtureCtx, stopFixture := context.WithTimeout(t.Context(), privateFenceSQLTimeout)
 	defer stopFixture()
 	if _, err := database.ExecContext(fixtureCtx, `UPDATE tracks SET play_along_lyric_source=jsonb_build_object(
   'provider','youtube','public',true,'source_url',source_url,'storage_key',storage_key,'sha256',source_file_hash,
   'size',file_size_bytes,'title',$2::text,'artist',$3::text,'album',$4::text,'duration_ms',16240) WHERE id=$1`, shared, nativeTitle, nativeArtist, nativeAlbum); err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := "tracks/youtube/" + uuid.NewString() + ".wav"
+	objects.info[legacyKey] = &storage.ObjectInfo{Size: 128, ContentType: "audio/wav"}
+	var legacyDigest string
+	if err := database.QueryRowContext(fixtureCtx, `UPDATE tracks SET storage_key=$2::text, play_along_lyric_source=jsonb_build_object(
+  'provider','youtube','public',true,'source_url',source_url,'storage_key',$2::text,'sha256',source_file_hash,
+  'size',file_size_bytes,'title',$3::text,'artist',$4::text,'album',$5::text,'duration_ms',16240)
+  WHERE id=$1 RETURNING source_file_hash`, legacy, legacyKey, nativeTitle, nativeArtist, nativeAlbum).Scan(&legacyDigest); err != nil {
+		t.Fatal(err)
+	}
+	// The old server exposed this revision from just the key, digest and size.
+	legacyRevision := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("play-along/v1/%d/%q/%q/%d", legacy, legacyKey, legacyDigest, 128))))
+	if _, err := database.ExecContext(fixtureCtx, `INSERT INTO track_play_along_chords
+  (track_id,source_revision,analyzer_version,claim,state,lease_until,chart)
+  VALUES ($1,$2,'fixture-v1',$3,'ready',statement_timestamp()+interval '3 minutes',$4::jsonb)`, legacy, legacyRevision, uuid.New(), fixtureChart); err != nil {
 		t.Fatal(err)
 	}
 	jobs := make(chan db.PlayAlongSource, 2)
@@ -166,14 +191,22 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 		}
 		return response
 	}
-	playbackRevision := func(id int64) string {
+	playbackItem := func(id int64) PlaybackURLItem {
 		t.Helper()
 		var response PlaybackURLResponse
 		raw := request(http.MethodPost, "/api/v1/playback/urls", ownerToken, fmt.Sprintf(`{"trackIds":[%d]}`, id), http.StatusOK)
-		if json.Unmarshal(raw, &response) != nil || len(response.URLs) != 1 || len(response.URLs[0].SourceRevision) != 64 || strings.Contains(string(raw), "sha256:") {
-			t.Fatalf("playback descriptor did not bind stored audio: %s", raw)
+		if json.Unmarshal(raw, &response) != nil || len(response.URLs) != 1 || response.URLs[0].URL == "" || response.URLs[0].SizeBytes != 128 || strings.Contains(string(raw), "sha256:") {
+			t.Fatalf("playback descriptor did not serve stored audio: %s", raw)
 		}
-		return response.URLs[0].SourceRevision
+		return response.URLs[0]
+	}
+	playbackRevision := func(id int64) string {
+		t.Helper()
+		item := playbackItem(id)
+		if len(item.SourceRevision) != 64 {
+			t.Fatalf("playback descriptor did not bind immutable track %d", id)
+		}
+		return item.SourceRevision
 	}
 	start := func(id int64, revision string, status int) {
 		t.Helper()
@@ -192,9 +225,17 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 
 	request(http.MethodGet, path(shared)+"?lyrics=resolve", foreignToken, "", http.StatusNotFound)
 	request(http.MethodGet, path(private)+"?lyrics=resolve", foreignToken, "", http.StatusNotFound)
-	if got := get(legacy, playbackRevision(legacy)); got.Lyrics.Status != "unavailable" || lyricCalls.Load() != 0 {
-		t.Fatalf("legacy provenance must not authorize outbound lyrics, status=%s calls=%d", got.Lyrics.Status, lyricCalls.Load())
+	if got := get(noReceipt, playbackRevision(noReceipt)); got.Lyrics.Status != "unavailable" || lyricCalls.Load() != 0 {
+		t.Fatalf("missing provenance must not authorize outbound lyrics, status=%s calls=%d", got.Lyrics.Status, lyricCalls.Load())
 	}
+	if item := playbackItem(legacy); item.SourceRevision != "" {
+		t.Fatal("legacy playback must work without asserting byte custody")
+	}
+	if got := get(legacy, legacyRevision); got.SourceRevision != "" || got.Lyrics.Status != "unavailable" || len(got.Lyrics.Cues) != 0 ||
+		got.Chords.Status != "unavailable" || len(got.Chords.Chart) != 0 || lyricCalls.Load() != 0 {
+		t.Fatalf("legacy stored digest allowed old cues or outbound lyrics: %+v calls=%d", got, lyricCalls.Load())
+	}
+	start(legacy, legacyRevision, http.StatusConflict)
 	bare := get(shared, "")
 	// The byte-bound probed extent takes precedence over the raw provider's 16000 ms.
 	if bare.DurationMS != 16240 || bare.Lyrics.Status != "not_requested" || bare.Chords.Status != "not_requested" || bare.SourceRevision != playbackRevision(shared) ||
@@ -269,7 +310,7 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), privateFenceSQLTimeout)
 	defer cancel()
-	if _, err := database.ExecContext(ctx, `UPDATE tracks SET storage_key = storage_key || '-replacement' WHERE id=$1`, shared); err != nil {
+	if _, err := database.ExecContext(ctx, `UPDATE tracks SET storage_key=$2 WHERE id=$1`, shared, replacementKey); err != nil {
 		t.Fatal(err)
 	}
 	start(shared, bare.SourceRevision, http.StatusConflict)

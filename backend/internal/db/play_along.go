@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/storage"
 )
 
 const PlayAlongChartMaxBytes = 256 << 10
@@ -30,17 +32,30 @@ type PlayAlongSource struct {
 	Title, Artist, Album, Version string
 	RecordingID, SourceType       string
 	Verified, Private, UserEdited bool
+	privateOwner                  uuid.UUID // populated only after repository admission
 	sourceURL, lyricEvidence      string
 }
 
 func (s PlayAlongSource) Revision() string {
-	return StoredPlaybackRevision(s.TrackID, s.StorageKey, s.SHA256, s.Size)
+	if s.Private && s.privateOwner == uuid.Nil {
+		return ""
+	}
+	return StoredPlaybackRevision(s.TrackID, s.StorageKey, s.SHA256, s.Size, s.privateOwner)
 }
 
 // StoredPlaybackRevision links the playback descriptor and derived timelines
 // without exposing a storage handle or treating mutable metadata as byte identity.
-func StoredPlaybackRevision(trackID int64, key, digest string, size int64) string {
-	if key == "" || size <= 0 || !validStoredSHA256(digest) {
+func StoredPlaybackRevision(trackID int64, key, digest string, size int64, privateOwner uuid.UUID) string {
+	if size <= 0 || !validStoredSHA256(digest) {
+		return ""
+	}
+	if privateOwner != uuid.Nil {
+		if !isPrivateImportKeyFor(key, privateOwner) {
+			return ""
+		}
+	} else if !storage.IsDownloadSourceKey(key) {
+		// Previous download keys were writable on replay. A stored digest
+		// (even with a matching size) cannot vouch for what they serve now.
 		return ""
 	}
 	// Quote variable-length coordinates before hashing, avoiding ambiguous
@@ -108,19 +123,19 @@ type storedLyricEvidence struct {
 
 // WithPublicYouTubeLyricSource is for the durable ingestion producer only,
 // after successful upload and its affirmative yt-dlp visibility/identity check.
-// Apply after WithSource and WithStorage. The receipt and digest are inserted
+// Apply after WithSource and WithDownloadStorage. Both facts are inserted
 // with the new track, never attached to a deduplicated legacy row.
-func WithPublicYouTubeLyricSource(e SourceNativeLyrics, digest string) TrackOption {
+func WithPublicYouTubeLyricSource(e SourceNativeLyrics) TrackOption {
 	return func(track *Track) {
+		digest := track.StoredSourceSHA256
 		if !e.valid() || track.SourceType.String != "youtube" || track.SourceURL.String == "" || len(track.SourceURL.String) > 2048 ||
-			track.StorageKey.String == "" || len(track.StorageKey.String) > 500 || track.FileSizeBytes.Int64 <= 0 || !validStoredSHA256(digest) {
+			!storage.IsDownloadSourceKey(track.StorageKey.String) || track.FileSizeBytes.Int64 <= 0 || !validStoredSHA256(digest) {
 			return
 		}
 		track.playAlongLyricSource, _ = json.Marshal(storedLyricEvidence{
 			SourceNativeLyrics: e, Provider: "youtube", Public: true, SourceURL: track.SourceURL.String,
 			Key: track.StorageKey.String, SHA256: digest, Size: track.FileSizeBytes.Int64,
 		})
-		track.StoredSourceSHA256 = digest
 	}
 }
 
@@ -220,6 +235,9 @@ func (r *PlayAlongRepository) Get(ctx context.Context, userID uuid.UUID, trackID
 		}
 		return PlayAlongSource{}, PlayAlongChord{}, fmt.Errorf("read play along: %w", err)
 	}
+	if source.Private {
+		source.privateOwner = userID // membership query proved owner equality
+	}
 	if revision == "" || revision != source.Revision() {
 		return source, PlayAlongChord{State: PlayAlongChordNotRequested}, nil
 	}
@@ -227,6 +245,10 @@ func (r *PlayAlongRepository) Get(ctx context.Context, userID uuid.UUID, trackID
 }
 
 func lockPlayAlongSource(ctx context.Context, tx *sql.Tx, userID uuid.UUID, source PlayAlongSource) error {
+	want := source.Revision()
+	if want == "" {
+		return ErrPlayAlongSourceChanged
+	}
 	// Membership deletion and committed track mutations serialize with our claim
 	// or publication. The expensive external work never runs with these locks.
 	var trackID int64
@@ -247,7 +269,10 @@ func lockPlayAlongSource(ctx context.Context, tx *sql.Tx, userID uuid.UUID, sour
 	if err != nil {
 		return err
 	}
-	if current.Revision() != source.Revision() || current.Private != source.Private || current.TimelineDurationMS() != source.TimelineDurationMS() {
+	if current.Private {
+		current.privateOwner = userID
+	}
+	if current.Revision() != want || current.Private != source.Private || current.TimelineDurationMS() != source.TimelineDurationMS() {
 		return ErrPlayAlongSourceChanged
 	}
 	return nil
