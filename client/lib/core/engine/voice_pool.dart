@@ -1085,7 +1085,8 @@ class VoicePool {
         }
         if (!_isCurrentVoice(entry.key, voice, generation)) continue;
         await _setVoiceVolume(voice, targetGain);
-      } else if (drift > _driftSpeedNudgeThreshold.inMilliseconds) {
+      } else if (drift > _driftSpeedNudgeThreshold.inMilliseconds &&
+          !_keepNaturalMacPlaybackRate(entry.value, voice, globalMs)) {
         _publishDriftCorrection(
           DriftCorrectionEvent(
             clipId: entry.key,
@@ -1099,6 +1100,21 @@ class VoicePool {
       }
     }
   }
+
+  // Short rate changes can interrupt AVPlayer output. Avoid them only for
+  // steady ordinary listening, without changing hard-seek correction.
+  bool _keepNaturalMacPlaybackRate(MixClip clip, Voice voice, int globalMs) =>
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.macOS &&
+      voice is JustAudioVoice &&
+      _model.isStraightListeningQueue &&
+      _clock.rate == 1 &&
+      !_clock.isBufferingHeld &&
+      _activeVoices.length == 1 &&
+      voice.isPlaying &&
+      clip.isActiveAt(globalMs) &&
+      // A newly loaded model may not have reconciled its active voices yet.
+      _model.clips.any((candidate) => identical(candidate, clip));
 
   Future<void> _nudgeVoiceSpeed(
     String clipId,

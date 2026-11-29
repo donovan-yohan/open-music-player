@@ -272,9 +272,13 @@ class TimelineModel {
 
   final List<MixClip> clips;
 
+  /// True only for a known listening queue with straight compiled timing.
+  final bool isStraightListeningQueue;
+
   factory TimelineModel({
     Iterable<MixClip> clips = const [],
     bool autoTempoTransitions = true,
+    bool fromUneditedListeningQueue = false,
   }) {
     final ordered = List<MixClip>.from(clips)..sort(_compareClips);
     final ids = <String>{};
@@ -288,10 +292,32 @@ class TimelineModel {
           'timeline would exceed $maxConcurrentVoices concurrent voices');
     }
     final model = TimelineModel._(List.unmodifiable(ordered));
-    return autoTempoTransitions ? model._withStandardTempoTransitions() : model;
+    final compiled =
+        autoTempoTransitions ? model._withStandardTempoTransitions() : model;
+    return fromUneditedListeningQueue && _hasStraightQueueTiming(compiled.clips)
+        ? TimelineModel._(compiled.clips, isStraightListeningQueue: true)
+        : compiled;
   }
 
-  const TimelineModel._(this.clips);
+  const TimelineModel._(this.clips, {this.isStraightListeningQueue = false});
+
+  static bool _hasStraightQueueTiming(List<MixClip> clips) {
+    var nextStartMs = 0;
+    for (final clip in clips) {
+      if (clip.timelineStartMs != nextStartMs ||
+          clip.placement.sourceStartMs != 0 ||
+          clip.placement.sourceEndMs != clip.placement.sourceDurationMs ||
+          clip.selectedDurationMs <= 0 ||
+          clip.envelope != const GainEnvelope.flat() ||
+          clip.tempoPolicy != TempoPolicy.volumeOnly ||
+          clip.rateAutomation != const PlaybackRateAutomation() ||
+          clip.stemEdits != null) {
+        return false;
+      }
+      nextStartMs = clip.timelineEndMs;
+    }
+    return clips.isNotEmpty;
+  }
 
   factory TimelineModel.sequential(
     Iterable<String> trackIds, {
