@@ -1444,7 +1444,8 @@ class PlaybackCue {
 }
 
 class CueTimeline {
-  const CueTimeline._(this.cues);
+  const CueTimeline._(this.cues, {bool fromUneditedListeningQueue = false})
+      : _fromUneditedListeningQueue = fromUneditedListeningQueue;
 
   factory CueTimeline({Iterable<PlaybackCue> cues = const []}) =>
       CueTimeline._(List.unmodifiable(cues));
@@ -1519,12 +1520,19 @@ class CueTimeline {
       cues.add(cue);
       cursor = cue.timelineEnd;
     }
-    return CueTimeline(cues: cues);
+    return CueTimeline._(
+      List.unmodifiable(cues),
+      // Saved mixes disable continuation. Explicitly placed queue clips also
+      // stay synced, even when their compiled timing looks like a plain queue.
+      fromUneditedListeningQueue: normalizedSession.continuationAllowed &&
+          normalizedSession._explicitPlacementClipIds.isEmpty,
+    );
   }
 
   static const empty = CueTimeline._([]);
 
   final List<PlaybackCue> cues;
+  final bool _fromUneditedListeningQueue;
 
   Duration get duration => cues.fold<Duration>(
         Duration.zero,
@@ -1540,10 +1548,13 @@ class CueTimeline {
       autoTempoTransitions: false,
     );
     final envelopes = _envelopesFor();
-    return TimelineModel(clips: [
-      for (final clip in validated.clips)
-        clip.withEnvelope(envelopes[clip.id]!),
-    ]);
+    return TimelineModel(
+      fromUneditedListeningQueue: _fromUneditedListeningQueue,
+      clips: [
+        for (final clip in validated.clips)
+          clip.withEnvelope(envelopes[clip.id]!),
+      ],
+    );
   }
 
   Map<String, GainEnvelope> _envelopesFor() {
