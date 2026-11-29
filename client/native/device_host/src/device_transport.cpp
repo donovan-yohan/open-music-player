@@ -56,12 +56,17 @@ struct sq_transport_device {
   bool started() const { return opened && device->started && device_result() == SQ_DEVICE_OK; }
   void settle_file_window(uint64_t complete) {
     if (!file || !file->window_sequence || complete < file->window_sequence) return;
-    file->committed = file->submitted;
-    file->window_sequence = 0;
     auto &s = file->state;
-    s.window_first_frame = file->committed.first * TransportFile::page_frames;
-    s.window_end_frame = std::min(s.source_frames,
-        (file->committed.first + file->committed.count) * TransportFile::page_frames);
+    // Initial assignment is unconditional. A replacement has its own result,
+    // which the post-block FIFO receipt makes readable (and safe to reuse).
+    if (file->window_sequence == s.assignment_sequence || file->window_result == tr::WindowResult::Applied) {
+      file->committed = file->submitted;
+      s.window_first_frame = file->committed.first * TransportFile::page_frames;
+      s.window_end_frame = std::min(s.source_frames,
+          (file->committed.first + file->committed.count) * TransportFile::page_frames);
+    }
+    file->submitted = {};
+    file->window_sequence = 0;
   }
   // At most one outstanding structural operation. Commit intent only after
   // its single FIFO admission succeeds.
@@ -81,9 +86,10 @@ struct sq_transport_device {
     return true;
   }
   bool step_pace(double speed) {
-    // Fully resident, unprocessed PCM at every pace. This is an immediate
-    // pitch-coupled step with unchanged cursor, traversal and natural EOF.
-    if (!output.engine.publishWindowRate(0, sequence + 1, source.generation, source.window, speed))
+    // Unprocessed PCM at every pace. Only the settled file window may be
+    // republished by this immediate pitch-coupled step.
+    const auto window = file ? file->window(file->committed) : source.window;
+    if (!output.engine.publishWindowRate(0, sequence + 1, source.generation, window, speed))
       return false;
     structural = ++sequence;
     return true;
@@ -182,11 +188,11 @@ sq_transport_result pump_file(sq_transport_device &h) {
           if (!h.output.engine.assignPaged(0, next, s.generation, extent, window))
             return SQ_TRANSPORT_CORE_REJECTED;
           s.assignment_sequence = next;
-          h.source = {nullptr, window, s.source_id, s.generation, s.source_frames, f.base_speed};
+          h.source = {nullptr, {}, s.source_id, s.generation, s.source_frames, f.base_speed};
         } else {
           const auto window = f.window(reply.plan);
-          if (!h.output.engine.publishWindow(0, next, s.generation, window)) return SQ_TRANSPORT_CORE_REJECTED;
-          h.source.window = window;
+          if (!h.output.engine.publishCoveringWindow(0, next, s.generation, window, f.window_result))
+            return SQ_TRANSPORT_CORE_REJECTED;
         }
         f.submitted = reply.plan;
         f.window_sequence = h.structural = ++h.sequence;
@@ -216,6 +222,17 @@ sq_transport_result pump_file(sq_transport_device &h) {
 }
 
 extern "C" {
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+// Drive a real Engine peer in the same output, without adding a public deck API.
+SQ_API uint64_t sq_ffi_test_play_file_peer(sq_transport_device *h, const float *pcm, uint32_t frames) {
+  if (h->pending() || !h->output.engine.submit({tr::Operation::Assign, 1, h->sequence + 1, 1, 0,
+                                              {pcm, frames, h->rate, 94}, 0})) return 0;
+  h->structural = ++h->sequence;
+  if (!h->output.engine.submit({tr::Operation::Play, 1, h->sequence + 1, 1, 0, {}, 0})) return 0;
+  return h->structural = ++h->sequence;
+}
+#endif
+
 sq_transport_result sq_transport_create(uint64_t owner, uint32_t rate, uint32_t block,
                                         sq_transport_device **out) {
   if (!out) return SQ_TRANSPORT_INVALID;

@@ -85,6 +85,7 @@ struct Envelope {
     EnvelopeKind kind = EnvelopeKind::Command;
     Command command{};
     PcmWindow window{};
+    WindowResult* windowResult = nullptr;
     const Schedule* schedule = nullptr;
     uint64_t frame = 0;
     uint32_t clip = 0;
@@ -118,6 +119,14 @@ bool validWindow(const PcmWindow& window, uint64_t extent) noexcept {
     }
     return true;
 }
+const float* pagedTap(const PcmWindow& window, uint64_t frame) noexcept {
+    for (uint32_t i = 0; i < window.count; ++i) {
+        const auto& page = window.pages[i];
+        if (frame >= page.firstFrame && frame - page.firstFrame < page.frames)
+            return page.samples + static_cast<std::size_t>(frame - page.firstFrame) * 2;
+    }
+    return nullptr;
+}
 struct Deck {
     const ScheduleClip* scheduledClip = nullptr;
     Source source{};
@@ -125,13 +134,7 @@ struct Deck {
     bool paged = false;
     uint64_t missingPcmFrames = 0;
     const float* tap(uint64_t frame) const noexcept {
-        if (!paged) return source.samples + static_cast<std::size_t>(frame) * 2;
-        for (uint32_t i = 0; i < window.count; ++i) {
-            const auto& page = window.pages[i];
-            if (frame >= page.firstFrame && frame - page.firstFrame < page.frames)
-                return page.samples + static_cast<std::size_t>(frame - page.firstFrame) * 2;
-        }
-        return nullptr;
+        return paged ? pagedTap(window, frame) : source.samples + static_cast<std::size_t>(frame) * 2;
     }
     uint64_t generation = 0;
     double cursor = 0;
@@ -593,7 +596,19 @@ struct Engine::Impl {
                 d.paged = true; d.window = envelope.window;
                 d.rate.value = d.rate.target = d.listening = c.value; d.rate.remaining = 0;
             } else if (envelope.kind == EnvelopeKind::Window) {
-                d.window = envelope.window;
+                if (!envelope.windowResult) d.window = envelope.window;
+                else {
+                    auto result = WindowResult::Refused;
+                    if (d.paged && d.generation == c.generation && d.source.frames) {
+                        const auto last = d.source.frames - 1;
+                        const auto first = std::min(static_cast<uint64_t>(d.cursor), last);
+                        if (pagedTap(envelope.window, first) && pagedTap(envelope.window, std::min(first + 1, last))) {
+                            d.window = envelope.window;
+                            result = WindowResult::Applied;
+                        }
+                    }
+                    *envelope.windowResult = result;
+                }
             } else if (envelope.kind == EnvelopeKind::WindowRate) {
                 // Pages and pace change in this one block. Generation is fenced
                 // by the producer; a scratch admitted later in FIFO order owns
@@ -934,16 +949,24 @@ bool Engine::assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
 }
 bool Engine::publishWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                            const PcmWindow& window) noexcept {
+    return enqueueWindow(deck, sequence, generation, window, nullptr);
+}
+bool Engine::publishCoveringWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                                  const PcmWindow& window, WindowResult& result) noexcept {
+    return enqueueWindow(deck, sequence, generation, window, &result);
+}
+bool Engine::enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                           const PcmWindow& window, WindowResult* result) noexcept {
     auto& p = *impl_;
     if (p.producerSchedule || deck >= 4 || sequence == 0 || sequence <= p.admittedSequence || generation == 0)
         return p.reject();
     const auto& current = p.producerDecks[deck];
-    if (generation != current.generation || !current.paged ||
+    if (generation != current.generation || !current.paged || (result && !current.frames) ||
         !validWindow(window, current.frames)) return p.reject();
     Envelope envelope;
     envelope.kind = EnvelopeKind::Window;
     envelope.command.deck = deck; envelope.command.sequence = sequence;
-    envelope.command.generation = generation; envelope.window = window;
+    envelope.command.generation = generation; envelope.window = window; envelope.windowResult = result;
     return p.enqueue(envelope, current);
 }
 bool Engine::publishWindowRate(uint32_t deck, uint64_t sequence, uint64_t generation,

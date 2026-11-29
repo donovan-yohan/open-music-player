@@ -61,6 +61,7 @@ class TransportFile final {
   const double base_speed;
   Plan committed{}, submitted{};
   uint64_t window_sequence = 0, seek_sequence = 0;
+  soundq::transport::WindowResult window_result = soundq::transport::WindowResult::Refused;
   bool work_pending = true, retiring = false, fault_paused = false;
 
  private:

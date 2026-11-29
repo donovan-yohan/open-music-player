@@ -95,21 +95,27 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       target_include_directories(device_file_transport PRIVATE include "${MIX_ROOT}/include" ../file_decoder/include)
       target_compile_options(device_file_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
       target_link_libraries(device_file_transport PRIVATE soundq_device_ffi_fake Threads::Threads)
-      foreach(case whole starvation custody failures seek_race changed_file)
+      foreach(case whole starvation custody failures seek_race changed_file stale_window stale_guard_tap)
         add_test(NAME device_file_${case} COMMAND device_file_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_file_${case} PROPERTIES TIMEOUT 30)
       endforeach()
       find_program(SQ_FILE_TEST_FFMPEG ffmpeg)
+      set(mp3_fixture_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/file_transport_mp3.cmake")
       if(SQ_FILE_TEST_FFMPEG)
-        execute_process(COMMAND "${SQ_FILE_TEST_FFMPEG}" -hide_banner -encoders
-          OUTPUT_VARIABLE SQ_FILE_TEST_ENCODERS ERROR_QUIET TIMEOUT 5)
-      endif()
-      if(SQ_FILE_TEST_ENCODERS MATCHES "libmp3lame")
-        add_test(NAME device_file_mp3 COMMAND "${CMAKE_COMMAND}"
-          "-DFFMPEG=${SQ_FILE_TEST_FFMPEG}" "-DPROBE=$<TARGET_FILE:device_file_transport>"
-          "-DFIXTURE_DIR=${CMAKE_CURRENT_BINARY_DIR}/mp3-fixture"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/file_transport_mp3.cmake")
-        set_tests_properties(device_file_mp3 PROPERTIES TIMEOUT 30)
+        # An encoder listing alone doesn't prove the filters, muxing or
+        # reference decode are available. Try the same pipeline at tiny scale.
+        execute_process(COMMAND "${CMAKE_COMMAND}" "-DFFMPEG=${SQ_FILE_TEST_FFMPEG}"
+          "-DFIXTURE_DIR=${CMAKE_CURRENT_BINARY_DIR}/mp3-preflight" -DCHECK_ONLY=ON
+          -P "${mp3_fixture_script}" RESULT_VARIABLE mp3_preflight ERROR_VARIABLE mp3_error TIMEOUT 10)
+        if(mp3_preflight STREQUAL "0")
+          add_test(NAME device_file_mp3 COMMAND "${CMAKE_COMMAND}"
+            "-DFFMPEG=${SQ_FILE_TEST_FFMPEG}" "-DPROBE=$<TARGET_FILE:device_file_transport>"
+            "-DFIXTURE_DIR=${CMAKE_CURRENT_BINARY_DIR}/mp3-fixture" -P "${mp3_fixture_script}")
+          set_tests_properties(device_file_mp3 PROPERTIES TIMEOUT 30)
+        else()
+          string(STRIP "${mp3_error}" mp3_error)
+          message(STATUS "device_file_mp3 not registered (FFmpeg fixture preflight: ${mp3_preflight}): ${mp3_error}")
+        endif()
       endif()
     endif()
   endif()

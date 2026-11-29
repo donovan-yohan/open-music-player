@@ -76,8 +76,9 @@ enum {
  * block limit 1..65536 stereo frames. Create does not open an OS device. */
 SQ_API sq_transport_result sq_transport_create(uint64_t owner, uint32_t output_rate_hz,
     uint32_t max_block_frames, sq_transport_device **out);
-/* One fully resident local stereo Float32 source, copied synchronously; caller
- * may free input immediately. No encoded input. source_id/generation nonzero,
+/* One fully resident local stereo Float32 source with finite samples in the
+ * inclusive range [-1, 1], copied synchronously; caller may free input
+ * immediately. No encoded input. source_id/generation nonzero,
  * generation strictly increases; base_speed in 0.25..4 (pitch-coupled).
  * Replacement is paused at frame zero and retires any accepted top/rim lease.
  * Submitted structural operations return a sequence; only submit one

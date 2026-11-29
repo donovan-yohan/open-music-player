@@ -46,6 +46,8 @@ struct PcmWindow {
     uint32_t count = 0;
 };
 
+enum class WindowResult { Refused, Applied };
+
 // Internal qualification only: one aligned stereo window on ordinary deck 0,
 // on the same 48 kHz rate-one source clock. The caller has already authorized
 // the member and verified its decoded origin (0), stereo geometry and extent.
@@ -242,6 +244,12 @@ public:
     // Replace residency only, preserving cursor/rate/gain/gesture and logical EOF.
     bool publishWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window) noexcept;
+    // Exact-extent replacement conditional on both live interpolation taps.
+    // A true return only queues the attempt. Retain both windows and writable
+    // result storage through this sequence's post-block structural receipt;
+    // the callback writes result once, and it may only be read after that fence.
+    bool publishCoveringWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                               const PcmWindow& window, WindowResult& result) noexcept;
     // Ordinary listening speed handoff: replace residency AND set the deck rate
     // in the same consumed block, without a smoothing ramp. Source cursor,
     // traversal revision, logical extent and EOF/natural-end evidence are
@@ -283,6 +291,8 @@ public:
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
+    bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                       const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, uint32_t frames, uint64_t callbackNanos,
                      uint64_t outputStreamEpoch) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,

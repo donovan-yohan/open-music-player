@@ -193,7 +193,10 @@ and the local NDK.
    direction of motion; each assignment has eight fixed stereo Float32 slots
    (192,000 source frames total for submitted/current/worker fills, plus the
    portable codec's own bounded scratch). Reuse overlapping immutable pages;
-   no callback code reads the file, allocates or takes a lock. While a needed
+   no callback code reads the file, allocates or takes a lock. A replacement
+   that no longer covers both live taps at dequeue leaves the old window
+   installed. Both sets stay owned through that attempt's post-block receipt;
+   only an installed window changes the acknowledged bounds. While a needed
    interpolation tap is absent the same renderer outputs silence and holds the
    source cursor. `NO_DATA` is about current acknowledged coverage;
    `missing_pcm_frames` counts actual rendering misses; `HELD_ZERO` is the
@@ -224,7 +227,7 @@ cmake --build "$OWNED_BUILD" --parallel
 ctest --test-dir "$OWNED_BUILD" --output-on-failure
 ```
 
-The fixtures generate their own WAV and (when FFmpeg with libmp3lame is
-available) MP3. They use the actual device ABI, decoder and renderer; only HAL
-is replaced. Add `-DSQ_DEVICE_SANITIZE=ON -DSQ_OPUS_SANITIZE=ON` in a fresh
+The fixtures generate their own WAV and (when FFmpeg passes a short encode and
+reference-decode preflight) MP3. They use the actual device ABI, decoder and
+renderer; only HAL is replaced. Add `-DSQ_DEVICE_SANITIZE=ON -DSQ_OPUS_SANITIZE=ON` in a fresh
 build directory for ASan/UBSan.
