@@ -19,20 +19,27 @@ func TestResolve429OnlyRetriesShortBackoff(t *testing.T) {
 		dispatches       int32
 		want             error
 	}{
-		{"short", "0", 2, nil},
+		{"zero", "0", 2, nil},
+		{"missing", "", 2, nil},
+		{"malformed", "999999999999999999999999999999x", 2, nil},
 		{"long", "120", 1, ErrUnavailable},
+		{"duration-overflow", "9223372037", 1, ErrUnavailable},
+		{"int63-overflow", "9223372036854775808", 1, ErrUnavailable},
+		{"uint64-overflow", "18446744073709551616", 1, ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var n atomic.Int32
-			var firstAt atomic.Int64
+			var firstAt atomic.Value // time.Time, including its monotonic reading
 			r := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
 				if n.Add(1) == 1 {
-					firstAt.Store(time.Now().UnixNano())
-					w.Header().Set("Retry-After", tc.retryAfter)
+					firstAt.Store(time.Now())
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
 					w.WriteHeader(429)
 					return
 				}
-				if since := time.Since(time.Unix(0, firstAt.Load())); since < fallbackRetryWait {
+				if time.Since(firstAt.Load().(time.Time)) < fallbackRetryWait {
 					t.Error("reissued before backoff")
 				}
 				_ = json.NewEncoder(w).Encode([]map[string]any{lrFixture(1, "Title", "Artist", "Album", 10, false, "[00:01]line", "")})

@@ -80,7 +80,11 @@ class PlayAlongTest {
         verifyHeldResolve(retired = false)
     }
 
-    private suspend fun CoroutineScope.verifyHeldResolve(retired: Boolean) {
+    @Test fun heldResolveStillPublishesAfterRepeatBoundaryAdvances() = runBlocking {
+        verifyHeldResolve(retired = false, repeat = true)
+    }
+
+    private suspend fun CoroutineScope.verifyHeldResolve(retired: Boolean, repeat: Boolean = false) {
         HttpsFixture().use { f ->
             val session = AccountSession(f.endpoint, MemoryStore())
             assertTrue(session.accept(session.beginIntent(), SecretTokens("a", "r", "fixture")))
@@ -107,17 +111,22 @@ class PlayAlongTest {
                         .addHeader("Content-Type", "application/json").body(if (resolve) response() else passive).build()
                 }
             }
-            val visit = PlayAlongVisit(account, owner, { projection }, SoundQApi(session, f.client), this)
+            val latest = AtomicReference(projection)
+            val visit = PlayAlongVisit(account, owner, latest::get, SoundQApi(session, f.client), this)
             try {
                 visit.start()
                 val pending = coroutineContext[Job]!!.children.toList()
                 assertTrue(withContext(Dispatchers.IO) { reached.await(4, SECONDS) })
                 withTimeout(5000) { while (visit.state.value.chords !is ChordLane.Ready) yield() }
                 val acceptedChart = visit.state.value.chords
+                if (repeat) {
+                    latest.set(projection.copy(playAlongSource = projection.playAlongSource?.copy(boundary = 1)))
+                    assertFalse("pre-repeat seek owner must still retire", owner.matches(latest.get()))
+                }
                 release.countDown()
                 withTimeout(5000) { pending.joinAll() }
                 if (retired) assertEquals(LyricLane.State.Unavailable, visit.state.value.lyrics)
-                else assertEquals(lyricsRevision, (visit.state.value.lyrics as LyricLane.Ready).revision)
+                else assertEquals(lyricsRevision, (visit.state.value.lyrics as? LyricLane.Ready)?.revision)
                 assertSame(acceptedChart, visit.state.value.chords)
                 assertEquals(2, f.server.requestCount)
             } finally { release.countDown(); visit.close() }
@@ -189,6 +198,14 @@ class PlayAlongTest {
                 try {
                     successor.start()
                     withTimeout(5000) { while (successor.state.value.lyrics !is LyricLane.Ready) yield() }
+                    assertTrue(successor.current())
+                    val accepted = latest.get()
+                    val source = checkNotNull(accepted.playAlongSource)
+                    latest.set(accepted.copy(playAlongSource = source.copy(assignment = source.assignment + 1)))
+                    assertFalse("same occurrence is not the same native assignment", successor.current())
+                    latest.set(accepted.copy(playAlongSource = source.copy(revision = "45".repeat(32))))
+                    assertFalse("same assignment is not the same admitted source revision", successor.current())
+                    latest.set(accepted)
                     assertTrue(successor.current())
                     session.retire()
                     assertFalse(successor.current())

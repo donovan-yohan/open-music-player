@@ -125,9 +125,60 @@ func makeSignature(req Request) signature {
 	versionInTitle := version == "" || hasVersion(title, version)
 	return signature{
 		title: title, artist: artist, album: album, durationMS: req.DurationMS,
-		instrumental:     instrumentalTag.MatchString(title) || instrumentalTag.MatchString(version),
+		instrumental:     instrumentalTag.MatchString(version) || hasInstrumentalSuffix(title),
 		metadataEligible: versionInTitle && (version == "" || album != ""),
 	}
+}
+
+func hasInstrumentalSuffix(title string) bool {
+	// Recognize only delimited version tags. Inspect stacked suffixes without
+	// changing the source title used for matching or disclosure.
+	for title != "" {
+		prefix, tag := splitTitleSuffix(title)
+		if prefix == "" {
+			return false
+		}
+		if instrumentalTag.MatchString(tag) {
+			return true
+		}
+		title = prefix
+	}
+	return false
+}
+
+func splitTitleSuffix(title string) (prefix, tag string) {
+	last := len(title) - 1
+	if title[last] == ')' || title[last] == ']' {
+		// Match the whole final group, not just its innermost annotation.
+		var closes []byte
+		for i := last; i >= 0; i-- {
+			switch title[i] {
+			case ')', ']':
+				closes = append(closes, title[i])
+			case '(', '[':
+				close := closes[len(closes)-1]
+				if (close == ')') != (title[i] == '(') {
+					return "", ""
+				}
+				closes = closes[:len(closes)-1]
+				if len(closes) == 0 {
+					return strings.TrimSpace(title[:i]), title[i+1 : last]
+				}
+			}
+		}
+		return "", ""
+	}
+	// Whitespace has already been normalized by identity. Treat typographic
+	// dashes like ASCII hyphens only when they delimit a separate tag.
+	for i, r := range title {
+		if unicode.Is(unicode.Dash, r) && i > 0 && title[i-1] == ' ' {
+			end := i + utf8.RuneLen(r)
+			if end < len(title) && title[end] == ' ' {
+				prefix, tag = strings.TrimSpace(title[:i]), title[end+1:]
+			}
+		}
+	}
+	return prefix, tag
 }
 
 func hasVersion(title, version string) bool {

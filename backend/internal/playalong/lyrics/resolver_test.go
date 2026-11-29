@@ -71,7 +71,7 @@ lines:
 		return []string{"JPVI01527970"}, nil
 	})
 	got, err := r.Resolve(context.Background(), Request{Title: "新宝島", Artist: "サカナクション", Album: "新宝島", DurationMS: 305000, RecordingID: "2105d90d-c6c1-4828-b302-4ec094fd0621", Verified: true})
-	if err != nil || got.Provider != "lrclib" || got.ProviderID != "12507732" || got.Match != "metadata" || got.Timing != "word" || len(got.Lines) != 1 || got.Lines[0].Words[1].Text != "影 " || calls.Load() != 2 {
+	if err != nil || got.Provider != "lrclib" || got.ProviderID != "12507732" || got.Match != "metadata" || got.Timing != "word" || len(got.Lines) != 1 || len(got.Lines[0].Words) != 3 || got.Lines[0].Words[1].Text != "影 " || calls.Load() != 2 {
 		t.Fatalf("unexpected candidate = %#v, error = %v, requests = %d", got, err, calls.Load())
 	}
 }
@@ -102,8 +102,75 @@ func TestResolveRejectsAmbiguityAndWrongCut(t *testing.T) {
 				tc.change(&input)
 			}
 			got, err := r.Resolve(context.Background(), input)
-			if !errors.Is(err, tc.want) || n.Load() != tc.calls || (err != nil && !reflect.DeepEqual(got, Track{})) || (err == nil && (got.Timing != "line" || got.Lines[0].StartMS != 1010)) {
+			if !errors.Is(err, tc.want) || n.Load() != tc.calls || (err != nil && !reflect.DeepEqual(got, Track{})) || (err == nil && (got.Timing != "line" || len(got.Lines) != 1 || got.Lines[0].StartMS != 1010)) {
 				t.Fatalf("track = %#v, error = %v, calls = %d", got, err, n.Load())
+			}
+		})
+	}
+}
+
+func TestResolveInstrumentalClassificationRequiresVersionEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, title, version string
+		amllCalls, lrCalls   int32
+		provider             string
+	}{
+		{"literal-title-amll", "Karaoke", "", 1, 0, "amll"},
+		{"literal-group-title-amll", "(Karaoke)", "", 1, 0, "amll"},
+		{"title-word-lrclib", "Karaoke Stories", "", 1, 1, "lrclib"},
+		{"title-before-dash-lrclib", "Karaoke – Stories", "", 1, 1, "lrclib"},
+		{"parenthesized-version", "Song (Karaoke)", "", 0, 1, ""},
+		{"bracketed-version", "Song [Off-vocal]", "", 0, 1, ""},
+		{"stacked-version", "Song (Karaoke) [Remaster]", "", 0, 1, ""},
+		{"dash-version", "Song - Instrumental", "", 0, 1, ""},
+		{"en-dash-version", "Song – Instrumental", "", 0, 1, ""},
+		{"em-dash-with-group", "Song — Instrumental [Remastered]", "", 0, 1, ""},
+		{"nested-version", "Song (Karaoke (Remastered))", "", 0, 1, ""},
+		{"mixed-nested-version", "Song [Off-vocal [Remastered (2026)]]", "", 0, 1, ""},
+		{"explicit-version", "Song", "Karaoke", 0, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lookups, amll, lr atomic.Int32
+			r := fixture(t, func(w http.ResponseWriter, req *http.Request) {
+				q := req.URL.Query()
+				switch req.URL.Path {
+				case "/v1/lyrics/get":
+					amll.Add(1)
+					if len(q) != 1 || len(q["isrc"]) != 1 || q.Get("isrc") != exampleISRC {
+						t.Error("AMLL did not receive only the verified ISRC")
+					}
+					if tc.provider != "amll" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "data": map[string]any{"id": 7, "format": "ttml", "isrcs": []string{exampleISRC}, "musicNames": []string{tc.title}, "artistNames": []string{"Artist"}, "albumNames": []string{"Album"}, "lyrics": sampleTTML}})
+				case "/api/search":
+					lr.Add(1)
+					if len(q) != 3 || q.Get("track_name") != tc.title || q.Get("artist_name") != "Artist" || q.Get("album_name") != "Album" {
+						t.Error("LRCLIB did not receive only the unchanged source signature")
+					}
+					_ = json.NewEncoder(w).Encode([]map[string]any{lrFixture(9, tc.title, "Artist", "Album", 10, false, "[00:01]fixture", "")})
+				default:
+					t.Error("unexpected lookup route")
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}, func(_ context.Context, recording string) ([]string, error) {
+				lookups.Add(1)
+				if recording != exampleRecording {
+					t.Error("unexpected recording lookup")
+				}
+				return []string{exampleISRC}, nil
+			})
+			got, err := r.Resolve(context.Background(), Request{Title: tc.title, Version: tc.version, Artist: "Artist", Album: "Album", DurationMS: 10000, RecordingID: exampleRecording, Verified: true})
+			if tc.provider == "" {
+				if !errors.Is(err, ErrNotFound) || !reflect.DeepEqual(got, Track{}) {
+					t.Errorf("instrumental request got %#v, error %v; want not found", got, err)
+				}
+			} else if err != nil || got.Provider != tc.provider || got.Instrumental || len(got.Lines) != 1 {
+				t.Errorf("vocal request got %#v, error %v; want %s lyrics", got, err, tc.provider)
+			}
+			if lookups.Load() != tc.amllCalls || amll.Load() != tc.amllCalls || lr.Load() != tc.lrCalls {
+				t.Errorf("recording lookups = %d, AMLL = %d, LRCLIB = %d; want %d, %d, %d", lookups.Load(), amll.Load(), lr.Load(), tc.amllCalls, tc.amllCalls, tc.lrCalls)
 			}
 		})
 	}

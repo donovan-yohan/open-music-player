@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/openmusicplayer/backend/internal/analyzer"
 	"github.com/openmusicplayer/backend/internal/auth"
 	"github.com/openmusicplayer/backend/internal/db"
 )
@@ -164,9 +165,21 @@ func (h *PlayAlongHandlers) get(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// PlayAlongChordRequest is the same committed input for the admission check
+// and the authenticated worker call. Playback revision is a separate check:
+// the worker allows unknown byte proof, but this lane requires custody.
+func PlayAlongChordRequest(source db.PlayAlongSource) analyzer.ChordRequest {
+	return analyzer.ChordRequest{
+		StorageKey: source.StorageKey, DurationMS: source.TimelineDurationMS(), SourceSHA256: source.SHA256, SourceBytes: source.Size,
+	}
+}
+
+const playAlongChordUnavailable = "unavailable"
+
 func (h *PlayAlongHandlers) chordResult(source db.PlayAlongSource, chord db.PlayAlongChord) playAlongChordResult {
-	if chord.State != db.PlayAlongChordReady && (h.AnalyzeChords == nil || !source.ChordEligible()) {
-		return playAlongChordResult{Status: "unavailable"}
+	// Ready charts already passed the worker and are bound to this revision.
+	if chord.State != db.PlayAlongChordReady && (h.AnalyzeChords == nil || source.Revision() == "" || PlayAlongChordRequest(source).Validate() != nil) {
+		return playAlongChordResult{Status: playAlongChordUnavailable}
 	}
 	return playAlongChordResult{Status: string(chord.State), Chart: chord.Chart}
 }
@@ -210,16 +223,13 @@ func (h *PlayAlongHandlers) requestChords(w http.ResponseWriter, r *http.Request
 		playAlongError(w, db.ErrPlayAlongSourceChanged)
 		return
 	}
-	if chord.State == db.PlayAlongChordReady || chord.State == db.PlayAlongChordPending {
-		status := http.StatusOK
-		if chord.State == db.PlayAlongChordPending {
-			status = http.StatusAccepted
-		}
-		writePlayAlong(w, status, h.chordResult(source, chord))
+	result := h.chordResult(source, chord)
+	switch result.Status {
+	case string(db.PlayAlongChordReady), playAlongChordUnavailable:
+		writePlayAlong(w, http.StatusOK, result)
 		return
-	}
-	if h.AnalyzeChords == nil || !source.ChordEligible() {
-		writePlayAlong(w, http.StatusOK, h.chordResult(source, chord))
+	case string(db.PlayAlongChordPending):
+		writePlayAlong(w, http.StatusAccepted, result)
 		return
 	}
 	if !h.reserve() {
@@ -244,10 +254,11 @@ func (h *PlayAlongHandlers) requestChords(w http.ResponseWriter, r *http.Request
 			return
 		}
 		status := http.StatusOK
-		if latest.State == db.PlayAlongChordPending {
+		result := h.chordResult(current, latest)
+		if result.Status == string(db.PlayAlongChordPending) {
 			status = http.StatusAccepted
 		}
-		writePlayAlong(w, status, h.chordResult(current, latest))
+		writePlayAlong(w, status, result)
 		return
 	}
 	go h.generate(user, source, claim)

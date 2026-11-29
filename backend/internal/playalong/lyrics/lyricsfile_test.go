@@ -48,6 +48,35 @@ func TestLyricsfileDoesNotGuessWords(t *testing.T) {
 	}
 }
 
+func TestLyricsfileZeroDurationWordRetainsLineTiming(t *testing.T) {
+	raw := strings.Replace(wordFile, "end_ms: 2300}", "end_ms: 1500}", 1)
+	doc, err := parseLyricsfile(raw, 10000)
+	if err != nil || len(doc.Lines) != 1 {
+		t.Fatalf("lines = %#v, error = %v", doc.Lines, err)
+	}
+	if line := doc.Lines[0]; line.StartMS != 1200 || line.EndMS != 3000 || line.Text != "月影 です" || line.Words != nil {
+		t.Fatalf("expected complete line without word timing, got %#v", line)
+	}
+}
+
+func TestLyricsfileRejectsInvalidWordIntervals(t *testing.T) {
+	for name, segment := range map[string]string{
+		"reversed":          "start_ms: 1500, end_ms: 1499",
+		"zero-end-reversed": "start_ms: 1500, end_ms: 0",
+		"before-line":       "start_ms: 1199, end_ms: 1199",
+		"past-line":         "start_ms: 3001, end_ms: 3001",
+		"past-source":       "start_ms: 10100, end_ms: 10100",
+		"malformed-end":     "start_ms: 1500, end_ms: '1500'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := strings.Replace(wordFile, "start_ms: 1500, end_ms: 2300", segment, 1)
+			if doc, err := parseLyricsfile(raw, 10000); err != errFormat || len(doc.Lines) != 0 {
+				t.Fatalf("invalid word returned lines = %#v, error = %v", doc.Lines, err)
+			}
+		})
+	}
+}
+
 func TestLyricsfileRejectsUnsafeOrConflictingDocument(t *testing.T) {
 	for _, raw := range []string{
 		strings.Replace(wordFile, "'1.0'", "'2.0'", 1),

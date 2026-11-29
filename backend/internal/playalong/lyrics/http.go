@@ -2,6 +2,7 @@ package lyrics
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -75,9 +76,11 @@ func (b *providerBackoff) wait(ctx context.Context) bool {
 func (b *providerBackoff) note(value string) {
 	now := time.Now()
 	until := now.Add(fallbackRetryWait)
-	if secs, err := strconv.ParseUint(value, 10, 63); err == nil {
+	// ParseUint can report range before reaching a trailing non-digit.
+	// Only a wholly decimal overflow is an excessive delay, not a bad header.
+	if secs, err := strconv.ParseUint(value, 10, 63); err == nil || (errors.Is(err, strconv.ErrRange) && strings.Trim(value, "0123456789") == "") {
 		const durationMax = time.Duration(1<<63 - 1)
-		if secs > uint64(durationMax/time.Second) {
+		if err != nil || secs > uint64(durationMax/time.Second) {
 			until = now.Add(durationMax)
 		} else {
 			until = now.Add(time.Duration(secs) * time.Second)

@@ -13,6 +13,14 @@ func TestLRCLineBoundaries(t *testing.T) {
 	}
 }
 
+func TestLRCUsesOnlyInRangeBlankMarkersForLineEnds(t *testing.T) {
+	lines, err := parseLRC("[00:01]first\n[00:02]\n[00:04]second\n[00:10.100]\n[00:10.200]   ", 10000)
+	want := []Line{{StartMS: 1000, EndMS: 2000, Text: "first"}, {StartMS: 4000, EndMS: 10000, Text: "second"}}
+	if err != nil || !reflect.DeepEqual(lines, want) {
+		t.Fatalf("lines = %#v, error = %v; want %#v", lines, err, want)
+	}
+}
+
 func TestLRCRejectsOutOfSourceAndMalformedTiming(t *testing.T) {
 	for _, raw := range []string{"[00:02.01]valid\n[00:12.00]out", "[00:02.01]valid\n[00:61.01]bad", "[offset:1]\n[offset:2]\n[00:02.01]valid", "[00:00.001]before\n[offset:20]"} {
 		if lines, err := parseLRC(raw, 10000); err == nil || lines != nil {

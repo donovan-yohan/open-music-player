@@ -54,9 +54,7 @@ func newPlayAlongHandlers(ctx context.Context, cfg *config.Config, database *db.
 			return nil, errors.New("Play Along chords require a valid model version and authenticated analyzer")
 		}
 		options.AnalyzeChords = func(ctx context.Context, source db.PlayAlongSource) (json.RawMessage, error) {
-			chart, err := worker.AnalyzeChords(ctx, analyzer.ChordRequest{
-				StorageKey: source.StorageKey, DurationMS: source.TimelineDurationMS(), SourceSHA256: source.SHA256, SourceBytes: source.Size,
-			})
+			chart, err := worker.AnalyzeChords(ctx, api.PlayAlongChordRequest(source))
 			if err != nil {
 				return nil, err
 			}

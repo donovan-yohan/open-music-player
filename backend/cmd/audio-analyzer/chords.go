@@ -168,12 +168,18 @@ func (s *analyzerServer) generateChordChart(ctx context.Context, req analyzer.Ch
 	return chart, nil
 }
 
-func (s *analyzerServer) copyChordSource(ctx context.Context, req analyzer.ChordRequest, path string) (string, error) {
+func (s *analyzerServer) copyChordSource(ctx context.Context, req analyzer.ChordRequest, path string) (result string, err error) {
 	r, info, err := s.storage.GetObject(ctx, req.StorageKey)
 	if err != nil {
 		return "", errChordUnreadable
 	}
-	defer r.Close()
+	defer func() {
+		// Only a clean read/close can prove object disagreement. Preserve a
+		// confirmed cap violation or a local scratch failure independently.
+		if closeErr := r.Close(); closeErr != nil && (err == nil || errors.Is(err, analyzer.ErrChordSourceMismatch)) {
+			result, err = "", errChordUnreadable
+		}
+	}()
 	expected := req.SourceBytes
 	if info != nil && info.Size > 0 {
 		if info.Size > analyzer.MaxChordSourceBytes {
@@ -193,18 +199,28 @@ func (s *analyzerServer) copyChordSource(ctx context.Context, req analyzer.Chord
 	if expected > 0 {
 		limit = expected
 	}
-	n, copyErr := io.Copy(io.MultiWriter(file, digest), io.LimitReader(r, limit+1))
+	out := &chordOutput{dest: io.MultiWriter(file, digest), limit: limit + 1}
+	n, readErr := io.Copy(out, io.LimitReader(r, limit+1))
 	closeErr := file.Close()
+	if out.writeErr != nil {
+		return "", out.writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
 	if n > analyzer.MaxChordSourceBytes {
 		return "", errChordTooLarge
+	}
+	if readErr != nil {
+		return "", errChordUnreadable
 	}
 	if expected > 0 && n != expected {
 		return "", analyzer.ErrChordSourceMismatch
 	}
-	if copyErr != nil || closeErr != nil || n == 0 {
+	if n == 0 {
 		return "", errChordUnreadable
 	}
-	result := fmt.Sprintf("sha256:%x", digest.Sum(nil))
+	result = fmt.Sprintf("sha256:%x", digest.Sum(nil))
 	if req.SourceSHA256 != "" && result != req.SourceSHA256 {
 		return "", analyzer.ErrChordSourceMismatch
 	}

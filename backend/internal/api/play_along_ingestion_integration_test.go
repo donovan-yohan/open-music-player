@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,6 +65,7 @@ base="${2%.*}"
 	t.Setenv("PLAY_ALONG_FIXTURE_AUDIO", fixture)
 	t.Setenv("PLAY_ALONG_FIXTURE_INFO", infoPath)
 	objects := make(playAlongIngestObjects)
+	fixtureAlbum := "Source Album " + uuid.NewString()
 	var lastJob *download.DownloadJob
 	proc := processor.New(&processor.ProcessorConfig{TrackRepo: db.NewTrackRepository(database), LibraryRepo: db.NewLibraryRepository(database), Storage: objects})
 	repo := db.NewPlayAlongRepository(database, "fixture-ingest-v1")
@@ -72,7 +74,7 @@ base="${2%.*}"
 	handlers := NewPlayAlongHandlers(t.Context(), PlayAlongConfig{Repository: repo, ResolveLyrics: func(_ context.Context, s db.PlayAlongSource) PlayAlongLyricResult {
 		outbound++
 		native, ok := s.NativeLyricSource()
-		if !ok || native.Title != "Fixture public" || native.Artist != "Source Artist" || native.Album != "Source Album" ||
+		if !ok || native.Title != "Fixture public" || native.Artist != "Source Artist" || native.Album != fixtureAlbum ||
 			native.DurationMS < 2240 || native.DurationMS > 2400 || s.Title != "Catalog rename" {
 			t.Errorf("dispatch did not carry source-native identity and probed audio extent: source=%+v native=%+v", s, native)
 		}
@@ -102,13 +104,13 @@ base="${2%.*}"
 		}
 		return payload
 	}
-	seed := func(t *testing.T, name, provider, availability string, change func(map[string]any)) (int64, db.PlayAlongSource) {
+	newJob := func(t *testing.T, name, provider, availability string, change func(map[string]any)) *download.DownloadJob {
 		t.Helper()
 		const videoID = "fixture1234"
 		const youTube = "https://www.youtube.com/watch?v=" + videoID
 		url := youTube
 		entry := map[string]any{"id": videoID, "extractor_key": "Youtube", "webpage_url": youTube, "availability": availability, "live_status": "not_live",
-			"title": "Fixture " + name, "artist": "Source Artist", "uploader": "Channel Not Artist", "duration": 2, "album": "Source Album",
+			"title": "Fixture " + name, "artist": "Source Artist", "uploader": "Channel Not Artist", "duration": 2, "album": fixtureAlbum,
 			"_version": map[string]any{"version": "2026.10.26"}}
 		if provider == "soundcloud" {
 			url = "https://soundcloud.com/fixtures/visible"
@@ -124,25 +126,77 @@ base="${2%.*}"
 		if err := os.WriteFile(infoPath, b, 0600); err != nil {
 			t.Fatal(err)
 		}
-		job := &download.DownloadJob{ID: uuid.NewString(), UserID: owner.String(), SourceType: provider, URL: url, Artist: "Job Artist Is Not Evidence"}
-		if err := proc.Process(ctx, job, func(int) {}); err != nil || job.TrackID == nil {
+		return &download.DownloadJob{ID: uuid.NewString(), UserID: owner.String(), SourceType: provider, URL: url, Artist: "Job Artist Is Not Evidence"}
+	}
+	registered := make(map[int64]bool)
+	process := func(t *testing.T, ctx context.Context, job *download.DownloadJob, progress func(int)) error {
+		t.Helper()
+		err := proc.Process(ctx, job, progress)
+		// Process can commit a track even when adding it to the Library fails.
+		if job.TrackID != nil && !registered[*job.TrackID] {
+			id := *job.TrackID
+			registered[id] = true
+			t.Cleanup(func() {
+				ctx, stop := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
+				defer stop()
+				var key string
+				if err := database.QueryRowContext(ctx, `SELECT storage_key FROM tracks WHERE id=$1`, id).Scan(&key); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, owned := objects[key]; !owned {
+					t.Error("refusing cleanup for a track outside this fixture's in-memory object store")
+					return
+				}
+				if _, err := database.ExecContext(ctx, `DELETE FROM tracks WHERE id=$1 AND storage_key=$2`, id, key); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return err
+	}
+	seed := func(t *testing.T, name, provider, availability string, change func(map[string]any)) (int64, db.PlayAlongSource) {
+		t.Helper()
+		job := newJob(t, name, provider, availability, change)
+		if err := process(t, ctx, job, func(int) {}); err != nil || job.TrackID == nil {
 			t.Fatalf("durable fixture ingestion: track assigned=%v err=%v", job.TrackID != nil, err)
 		}
 		lastJob = job
 		id := *job.TrackID
-		t.Cleanup(func() {
-			ctx, stop := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
-			defer stop()
-			if _, err := database.ExecContext(ctx, `DELETE FROM tracks WHERE id=$1`, id); err != nil {
-				t.Error(err)
-			}
-		})
 		src, _, err := repo.Get(ctx, owner, id)
 		if err != nil || src.Revision() == "" || src.SHA256 != fmt.Sprintf("sha256:%x", sha256.Sum256(objects[src.StorageKey])) {
 			t.Fatalf("ingestion did not commit the known object: err=%v", err)
 		}
 		return id, src
 	}
+	t.Run("library-failure-cleanup", func(t *testing.T) {
+		var committed int64
+		t.Run("failure-after-track-commit", func(t *testing.T) {
+			job := newJob(t, "partial-commit", "youtube", "public", nil)
+			jobCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			err := process(t, jobCtx, job, func(progress int) {
+				if progress == 80 { // the track committed, but Library insertion has not run
+					cancel()
+				}
+			})
+			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "library insertion failed") || job.TrackID == nil {
+				t.Fatalf("expected Library failure after a track commit: track assigned=%v err=%v", job.TrackID != nil, err)
+			}
+			committed = *job.TrackID
+			var track, membership bool
+			if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM tracks WHERE id=$1),
+				EXISTS(SELECT FROM user_library WHERE user_id=$2 AND track_id=$1)`, committed, owner).Scan(&track, &membership); err != nil || !track || membership {
+				t.Fatalf("partial commit witness: track=%v membership=%v err=%v", track, membership, err)
+			}
+		})
+		if committed != 0 {
+			var remains bool
+			if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM tracks WHERE id=$1)`, committed).Scan(&remains); err != nil || remains {
+				t.Errorf("partial-commit track survived its fixture cleanup: remains=%v err=%v", remains, err)
+			}
+		}
+	})
 	for _, test := range []struct {
 		name, provider, availability string
 		change                       func(map[string]any)
@@ -197,7 +251,7 @@ base="${2%.*}"
 	retry.Status, retry.Progress, retry.TrackID = download.StatusQueued, 0, nil
 	retry.RetryCount++
 	beforeRetry := len(objects)
-	if err := proc.Process(ctx, &retry, func(int) {}); err != nil || retry.TrackID == nil || *retry.TrackID != id {
+	if err := process(t, ctx, &retry, func(int) {}); err != nil || retry.TrackID == nil || *retry.TrackID != id {
 		t.Fatalf("same-job retry did not settle to canonical track %d: %v", id, err)
 	}
 	current, chord, err := repo.Get(ctx, owner, id)

@@ -16,10 +16,22 @@ internal data class PlayAlongState(
     val sourceChanged: Boolean = false,
 )
 
+// Repeat One changes seek authority, not the identity of either attached lane.
+// Reuse every existing owner check, masking only the boundary for lane comparisons.
+private fun PlaybackProjection.withLaneBoundary(boundary: Long): PlaybackProjection {
+    val source = playAlongSource ?: return this
+    return if (source.boundary == boundary) this else copy(playAlongSource = source.copy(boundary = boundary))
+}
+
+internal fun capturePlayAlongLaneOwner(scope: AccountScope, p: PlaybackProjection): PlayAlongOwner? =
+    PlayAlongOwner.capture(scope, p.withLaneBoundary(0))
+
+internal fun PlayAlongOwner.matchesLanes(p: PlaybackProjection): Boolean = matches(p.withLaneBoundary(source.boundary))
+
 /** The mounted visit owns reads, not playback. Each lane settles independently on Main. */
 internal class PlayAlongVisit(
     private val scope: AccountScope,
-    val owner: PlayAlongOwner,
+    private val owner: PlayAlongOwner,
     private val latest: () -> PlaybackProjection,
     private val api: SoundQApi,
     private val jobs: CoroutineScope,
@@ -39,7 +51,12 @@ internal class PlayAlongVisit(
     private var chordJob: Job? = null
     private var started = false
 
-    fun current() = active.get() && routeCurrent() && scope.owner.remoteCurrent(scope) && owner.matches(latest())
+    fun current() = active.get() && routeCurrent() && scope.owner.remoteCurrent(scope) && owner.matchesLanes(latest())
+
+    /** Never use the visit's lane identity as a seek token. Capture the exact rendered boundary. */
+    fun seekOwner(captured: PlaybackProjection): PlayAlongOwner? =
+        if (owner.matchesLanes(captured)) PlayAlongOwner.capture(scope, captured) else null
+
     private fun valid() = current() && usable.get()
     fun start() {
         if (started || !valid()) return

@@ -27,6 +27,7 @@ import (
 
 const fixtureChordToken = "fixture-service-token"
 const fixtureChordKey = "tracks/chord-fixture.wav"
+const fixtureChordDiagnostic = "secret fixture storage diagnostic"
 
 func TestChordRuntimeRejectsWrappersBeforeExecuting(t *testing.T) {
 	dir := t.TempDir()
@@ -77,7 +78,7 @@ func TestChordHTTPWithFixtureWorker(t *testing.T) {
 	t.Setenv("ANALYZER_AUTH_TOKEN", fixtureChordToken)
 	source := testWAV(8000, 2)
 	req := chordFixtureRequest(source, 2000)
-	worker := fixtureChordWorker(t, `printf '0.000000	0.125000	N\n0.125000	1.110000	C/E\n1.200000	2.000000	Am\n'`)
+	worker := fixtureChordWorker(t, fixtureChordFFmpeg(t), `printf '0.000000	0.125000	N\n0.125000	1.110000	C/E\n1.200000	2.000000	Am\n'`)
 	var fetches atomic.Int32
 	store := chordStoreFunc(func(_ context.Context, key string) (io.ReadCloser, *storage.ObjectInfo, error) {
 		fetches.Add(1)
@@ -106,9 +107,10 @@ func TestChordHTTPWithFixtureWorker(t *testing.T) {
 }
 
 func TestChordHTTPPassesCanonicalWAVWithoutFFmpeg(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
 	source := progressionChordWAV(chordSampleRate)
-	worker := fixtureChordWorker(t, `printf '0.000000\t16.000000\tC\n'`)
-	worker.ffmpeg = filepath.Join(t.TempDir(), "must-not-launch-ffmpeg")
+	worker := fixtureChordWorker(t, filepath.Join(dir, "must-not-launch-ffmpeg"), `printf '0.000000	16.000000	C\n'`)
 	wire := startChordHTTP(t, &analyzerServer{authToken: fixtureChordToken, chords: worker, storage: chordFixtureStore(source, 0)})
 	chart, err := chordFixtureClient(t, wire).AnalyzeChords(t.Context(), chordFixtureRequest(source, 16000))
 	if err != nil || chart.DurationMS != 16000 {
@@ -152,11 +154,10 @@ func TestChordHTTPRejectsInputsBeforeStore(t *testing.T) {
 }
 
 func TestChordHTTPRejectsStaleOrUnreadableSource(t *testing.T) {
-	source := testWAV(8000, 2)
+	source := testWAV(chordSampleRate, 2)
 	good := chordFixtureRequest(source, 2000)
 	other := append([]byte(nil), source...)
 	other[len(other)-1] ^= 1
-	worker := fixtureChordWorker(t, `printf '0.000000	2.000000	C\n'`)
 	for _, tt := range []struct {
 		name   string
 		req    analyzer.ChordRequest
@@ -166,6 +167,14 @@ func TestChordHTTPRejectsStaleOrUnreadableSource(t *testing.T) {
 		{"same-size-different-bytes", good, chordFixtureStore(other, int64(len(source))), 409},
 		{"extra-byte-after-exact-prefix", good, chordFixtureStore(append(source[:len(source):len(source)], 0), 0), 409},
 		{"short-body-with-exact-stat", good, chordFixtureStore(source[:len(source)-1], int64(len(source))), 409},
+		{"partial-body-then-read-error", good, func(context.Context, string) (io.ReadCloser, *storage.ObjectInfo, error) {
+			prefix := source[:len(source)/2]
+			reader := io.MultiReader(bytes.NewReader(prefix), chordBrokenReader{})
+			return io.NopCloser(reader), &storage.ObjectInfo{Size: int64(len(source))}, nil
+		}, 502},
+		{"partial-body-then-close-error", good, func(context.Context, string) (io.ReadCloser, *storage.ObjectInfo, error) {
+			return chordBrokenCloser{bytes.NewReader(source[:len(source)/2])}, &storage.ObjectInfo{Size: int64(len(source))}, nil
+		}, 502},
 		{"stat-too-large", good, chordFixtureStore(source, analyzer.MaxChordSourceBytes+1), 413},
 		{"stale-duration", chordFixtureRequest(source, 3001), chordFixtureStore(source, int64(len(source))), 409},
 		{"invalid-audio", chordFixtureRequest([]byte("not audio"), 2000), chordFixtureStore([]byte("not audio"), 0), 422},
@@ -174,13 +183,33 @@ func TestChordHTTPRejectsStaleOrUnreadableSource(t *testing.T) {
 		}, 502},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			decoder := ""
+			if tt.name == "invalid-audio" {
+				decoder = fixtureChordFFmpeg(t)
+			}
+			worker := fixtureChordWorker(t, decoder, `printf '0.000000	2.000000	C\n'`)
 			wire := startChordHTTP(t, &analyzerServer{authToken: fixtureChordToken, chords: worker, storage: tt.store})
 			body, _ := json.Marshal(tt.req)
 			response := assertChordHTTP(t, wire, http.MethodPost, "Bearer "+fixtureChordToken, string(body), tt.status)
-			if strings.Contains(response, fixtureChordKey) || strings.Contains(response, good.SourceSHA256) || strings.Contains(response, `"segments"`) {
+			if strings.Contains(response, fixtureChordKey) || strings.Contains(response, good.SourceSHA256) ||
+				strings.Contains(response, fixtureChordDiagnostic) || strings.Contains(response, `"segments"`) {
 				t.Fatalf("unsafe failure body %q", response)
 			}
 		})
+	}
+}
+
+func TestChordHTTPRedactsDecoderLaunchFailure(t *testing.T) {
+	source := testWAV(8000, 2)
+	worker := fixtureChordWorker(t, filepath.Join(t.TempDir(), "must-not-exist"), "exit 2")
+	wire := startChordHTTP(t, &analyzerServer{storage: chordFixtureStore(source, 0), authToken: fixtureChordToken, chords: worker})
+	body, err := json.Marshal(chordFixtureRequest(source, 2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := assertChordHTTP(t, wire, http.MethodPost, "Bearer "+fixtureChordToken, string(body), http.StatusInternalServerError)
+	if strings.TrimSpace(response) != `{"error":"chord analysis failed"}` {
+		t.Fatalf("decoder launch error was not redacted: %q", response)
 	}
 }
 
@@ -191,7 +220,7 @@ func TestChordHTTPRejectsDecoderExpansionAndPlaylist(t *testing.T) {
 	long := append(chordWAVHeader(size), make([]byte, size)...)
 	binary.LittleEndian.PutUint32(long[24:], sourceRate)
 	binary.LittleEndian.PutUint32(long[28:], sourceRate*2)
-	worker := fixtureChordWorker(t, "exit 2")
+	worker := fixtureChordWorker(t, fixtureChordFFmpeg(t), "exit 2")
 	wire := startChordHTTP(t, &analyzerServer{authToken: fixtureChordToken, chords: worker, storage: chordFixtureStore(long, int64(len(long)))})
 	body, _ := json.Marshal(chordFixtureRequest(long, analyzer.MaxChordDurationMS))
 	assertChordHTTP(t, wire, http.MethodPost, "Bearer "+fixtureChordToken, string(body), http.StatusRequestEntityTooLarge)
@@ -212,7 +241,7 @@ func TestChordHTTPRejectsDecoderExpansionAndPlaylist(t *testing.T) {
 }
 
 func TestChordHTTPRejectsMalformedWorkerOutput(t *testing.T) {
-	source := testWAV(8000, 2)
+	source := testWAV(chordSampleRate, 2)
 	body, _ := json.Marshal(chordFixtureRequest(source, 2000))
 	for _, tt := range []struct{ name, script string }{
 		{"empty", "exit 0"},
@@ -224,7 +253,7 @@ func TestChordHTTPRejectsMalformedWorkerOutput(t *testing.T) {
 		{"stdout-cap", "exec /usr/bin/yes fixture-output"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			worker := fixtureChordWorker(t, tt.script)
+			worker := fixtureChordWorker(t, "", tt.script)
 			wire := startChordHTTP(t, &analyzerServer{authToken: fixtureChordToken, chords: worker, storage: chordFixtureStore(source, 0)})
 			response := assertChordHTTP(t, wire, http.MethodPost, "Bearer "+fixtureChordToken, string(body), http.StatusBadGateway)
 			if strings.Contains(response, "secret") || strings.Contains(response, `"segments"`) {
@@ -235,11 +264,11 @@ func TestChordHTTPRejectsMalformedWorkerOutput(t *testing.T) {
 }
 
 func TestChordHTTPSlotDoesNotQueueAndRecovers(t *testing.T) {
-	source := testWAV(8000, 2)
+	source := testWAV(chordSampleRate, 2)
 	entered, release := make(chan struct{}), make(chan struct{})
 	store := chordFixtureStore(source, 0)
 	var fetches atomic.Int32
-	worker := fixtureChordWorker(t, `printf '0.000000	2.000000	C\n'`)
+	worker := fixtureChordWorker(t, "", `printf '0.000000	2.000000	C\n'`)
 	wire := startChordHTTP(t, &analyzerServer{authToken: fixtureChordToken, chords: worker, storage: chordStoreFunc(func(ctx context.Context, key string) (io.ReadCloser, *storage.ObjectInfo, error) {
 		if fetches.Add(1) == 1 {
 			close(entered)
@@ -282,9 +311,9 @@ func TestChordHTTPSlotDoesNotQueueAndRecovers(t *testing.T) {
 }
 
 func TestChordHTTPWorkerDeadline(t *testing.T) {
-	source := testWAV(8000, 2)
+	source := testWAV(chordSampleRate, 2)
 	marker := filepath.Join(t.TempDir(), "started")
-	worker := fixtureChordWorker(t, fmt.Sprintf(": > '%s'\nexec /bin/sleep 60", strings.ReplaceAll(marker, "'", "'\\''")))
+	worker := fixtureChordWorker(t, "", fmt.Sprintf(": > '%s'\nexec /bin/sleep 60", strings.ReplaceAll(marker, "'", "'\\''")))
 	worker.timeout = time.Second
 	wire := startChordHTTP(t, &analyzerServer{authToken: fixtureChordToken, chords: worker, storage: chordFixtureStore(source, 0)})
 	body, _ := json.Marshal(chordFixtureRequest(source, 2000))
@@ -337,6 +366,16 @@ func TestChordHTTPGenuineChordino(t *testing.T) {
 
 type chordStoreFunc func(context.Context, string) (io.ReadCloser, *storage.ObjectInfo, error)
 
+type chordBrokenReader struct{}
+
+func (chordBrokenReader) Read([]byte) (int, error) {
+	return 0, errors.New(fixtureChordDiagnostic)
+}
+
+type chordBrokenCloser struct{ io.Reader }
+
+func (chordBrokenCloser) Close() error { return errors.New(fixtureChordDiagnostic) }
+
 func (f chordStoreFunc) GetObject(ctx context.Context, key string) (io.ReadCloser, *storage.ObjectInfo, error) {
 	return f(ctx, key)
 }
@@ -354,12 +393,17 @@ func chordFixtureRequest(source []byte, duration int) analyzer.ChordRequest {
 	return analyzer.ChordRequest{StorageKey: fixtureChordKey, DurationMS: duration, SourceSHA256: fmt.Sprintf("sha256:%x", sha256.Sum256(source)), SourceBytes: int64(len(source))}
 }
 
-func fixtureChordWorker(t *testing.T, script string) *chordRuntime {
+func fixtureChordFFmpeg(t *testing.T) string {
 	t.Helper()
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("FFmpeg not installed")
 	}
+	return ffmpeg
+}
+
+func fixtureChordWorker(t *testing.T, ffmpeg, script string) *chordRuntime {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "fixture chordino")
 	code := `#!/bin/sh
 if [ "$#" -eq 1 ] && [ "$1" = --version ]; then

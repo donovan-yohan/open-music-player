@@ -591,25 +591,29 @@ class SoundQLibraryService : MediaLibraryService() {
         val accepted=acceptedArrangement
         val queue=sourceQueueIncarnation
         val capturedEpoch=if(playAlong)selectionEpoch else ++selectionEpoch
+        val retireContext=if(playAlong)graph.contextStarts.captureRetirement() else graph.contextStarts::retire
         fun retireForSeek() {
-            graph.contextStarts.retire()
+            retireContext()
             pendingArrangement=null;graph.timeline.cancelAudition();continuation.command();interruptions.command();transport.retire()
         }
         if(!playAlong)retireForSeek()
         fun current(epoch:Long)=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted&&sourceCurrent()
         return future {
-            // The coroutine starts on the service looper. Recheck after scheduling, before dispatch.
-            val dispatchedEpoch=if(current(capturedEpoch)&&clockProjection()?.clockAuthority==request.authority&&
-                (source==null||native.canSeekPlayAlong(source))) {
-                // A refused cue must not revoke an already admitted context read.
-                if(playAlong)++selectionEpoch else capturedEpoch
-            } else null
-            val ok=if(dispatchedEpoch!=null) {
-                if(playAlong)retireForSeek()
-                native.seekClock(index,target.positionMs){current(dispatchedEpoch)}
-            } else false
+            fun currentClock()=current(capturedEpoch)&&clockProjection()?.clockAuthority==request.authority
+            var admitted=false
+            val ok=if(source!=null) native.seekPlayAlongClock(index,target.positionMs,source,::currentClock,
+                ownerCurrent={selectionEpoch==capturedEpoch&&graph.session.current(scope)}) {
+                admitted=true
+                // FIFO admission can supersede only the captured selection and context read.
+                if(current(capturedEpoch)){++selectionEpoch;retireForSeek()}
+            } else currentClock()&&native.seekClock(index,target.positionMs){current(capturedEpoch)}&&current(capturedEpoch)
             publishSessionExtras()
-            SessionResult(if(ok&&dispatchedEpoch!=null&&current(dispatchedEpoch))SessionResult.RESULT_SUCCESS else SessionError.ERROR_INVALID_STATE)
+            when {
+                ok -> SessionResult(SessionResult.RESULT_SUCCESS)
+                // An admitted command without a ready post-block sample is unconfirmed, not refused.
+                admitted -> SessionResult(SessionError.ERROR_UNKNOWN,Bundle().apply {putBoolean(PLAY_ALONG_SEEK_ADMITTED,true)})
+                else -> SessionResult(SessionError.ERROR_INVALID_STATE)
+            }
         }
     }
     private fun selectedDeviceOwner():SelectedDevicePlaybackOwner? {

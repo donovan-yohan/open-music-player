@@ -24,6 +24,121 @@ import (
 
 const fixtureChart = `{"analyzer":"fixture","analyzer_version":"v1","duration_ms":16000,"segments":[{"start_ms":1000,"end_ms":3200,"symbol":"C"}]}`
 
+func TestPlayAlongChordInputBounds(t *testing.T) {
+	database := privateFenceTestDB(t)
+	owner := seedMixUser(t, database, uuid.NewString()+"@example.test")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
+		defer cancel()
+		if _, err := database.ExecContext(ctx, `DELETE FROM users WHERE id=$1`, owner); err != nil {
+			t.Error(err)
+		}
+	})
+	const version = "fixture-input-bounds"
+	secret := uuid.NewString()
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, auth.Claims{UserID: owner.String(), RegisteredClaims: jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
+	}}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		sourceMS int
+		size     int64
+		eligible bool
+	}{
+		{"over-duration", analyzer.MaxChordDurationMS + 1, 128, false},
+		{"over-bytes", 16000, analyzer.MaxChordSourceBytes + 1, false},
+		{"inclusive-limits", analyzer.MaxChordDurationMS, analyzer.MaxChordSourceBytes, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), privateFenceSQLTimeout)
+			defer cancel()
+			key := storage.NewDownloadSourceKey(".wav")
+			hash := "sha256:" + strings.Repeat("a", 64)
+			var id int64
+			// Use the stored source extent, not the shorter catalog fallback.
+			if err := database.QueryRowContext(ctx, `INSERT INTO tracks (identity_hash,title,artist,source_type,
+				storage_key,source_file_hash,file_size_bytes,duration_ms,source_url,metadata_provenance)
+				VALUES ($1,'Chord input bounds','Fixture','youtube',$2,$3,$4,12000,$6,
+					jsonb_build_object('raw_provider',jsonb_build_object('duration_ms',$5::integer,'source_url',$6::text))) RETURNING id`,
+				uuid.NewString(), key, hash, tc.size, tc.sourceMS, "https://example.test/"+uuid.NewString()).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
+				defer cancel()
+				if _, err := database.ExecContext(ctx, `DELETE FROM tracks WHERE id=$1`, id); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := database.ExecContext(ctx, `INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, owner, id); err != nil {
+				t.Fatal(err)
+			}
+			var dispatches atomic.Int32
+			jobs := make(chan db.PlayAlongSource, 1)
+			h := NewPlayAlongHandlers(t.Context(), PlayAlongConfig{
+				Repository: db.NewPlayAlongRepository(database, version),
+				AnalyzeChords: func(ctx context.Context, source db.PlayAlongSource) (json.RawMessage, error) {
+					dispatches.Add(1)
+					jobs <- source
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			})
+			t.Cleanup(h.Close)
+			router := NewRouterWithConfig(&RouterConfig{AuthService: auth.NewService(nil, nil, secret), PlayAlongHandlers: h})
+			path := fmt.Sprintf("/api/v1/tracks/%d/play-along", id)
+			request := func(method, path, body string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+				r.Header.Set("Authorization", "Bearer "+token)
+				r.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				if w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Cache-Control") != "private, no-store" {
+					t.Errorf("unexpected Play Along headers: %v", w.Header())
+				}
+				return w
+			}
+			read := request(http.MethodGet, path, "")
+			var lane playAlongResponse
+			if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &lane) != nil || lane.DurationMS != tc.sourceMS || len(lane.SourceRevision) != 64 {
+				t.Fatalf("fixture did not present the intended immutable timeline: %d %s", read.Code, read.Body)
+			}
+			getState, postState, postStatus := "unavailable", "unavailable", http.StatusOK
+			if tc.eligible {
+				getState, postState, postStatus = "not_requested", "pending", http.StatusAccepted
+			}
+			if lane.Chords.Status != getState || len(lane.Chords.Chart) != 0 {
+				t.Errorf("GET chord state %q, want %q", lane.Chords.Status, getState)
+			}
+			write := request(http.MethodPost, path+"/chords", fmt.Sprintf(`{"source_revision":%q}`, lane.SourceRevision))
+			var chord playAlongChordResult
+			if write.Code != postStatus || json.Unmarshal(write.Body.Bytes(), &chord) != nil || chord.Status != postState || len(chord.Chart) != 0 {
+				t.Errorf("POST chord state: %d %s; want %d %s", write.Code, write.Body, postStatus, postState)
+			}
+			if tc.eligible {
+				select {
+				case got := <-jobs:
+					if got.TrackID != id || got.Revision() != lane.SourceRevision || got.TimelineDurationMS() != tc.sourceMS || got.Size != tc.size {
+						t.Error("worker did not receive the boundary source")
+					}
+				case <-time.After(2 * time.Second):
+					t.Error("eligible source did not dispatch")
+				}
+			}
+			h.Close() // Drain any erroneously admitted worker before checking side effects.
+			if !tc.eligible {
+				var row bool
+				if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM track_play_along_chords WHERE track_id=$1 AND analyzer_version=$2)`, id, version).Scan(&row); err != nil || row || dispatches.Load() != 0 {
+					t.Errorf("unsupported source created a claim or dispatched work: row=%v, dispatches=%d, err=%v", row, dispatches.Load(), err)
+				}
+			}
+		})
+	}
+}
+
 func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 	database := privateFenceTestDB(t)
 	owner, foreign := seedMixUser(t, database, uuid.NewString()+"@example.test"), seedMixUser(t, database, uuid.NewString()+"@example.test")

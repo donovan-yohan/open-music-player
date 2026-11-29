@@ -1,6 +1,7 @@
 package lyrics
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,11 @@ func finishLines(lines []Line, duration int) ([]Line, error) {
 	if len(lines) > maxLines || duration < 1 || duration > maxDurationMS {
 		return nil, errFormat
 	}
+	// An out-of-source clear marker cannot end a displayed line. Only discard
+	// start-only blanks; explicit intervals and textual cues remain strict.
+	lines = slices.DeleteFunc(lines, func(line Line) bool {
+		return line.StartMS > duration && line.EndMS == 0 && validText(line.Text) && strings.TrimSpace(line.Text) == ""
+	})
 	sort.SliceStable(lines, func(i, j int) bool { return lines[i].StartMS < lines[j].StartMS })
 	out := lines[:0]
 	for i := 0; i < len(lines); {

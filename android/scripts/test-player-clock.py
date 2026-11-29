@@ -29,13 +29,14 @@ import kotlinx.serialization.json.Json
 import org.junit.Test
 import org.junit.Assert.*
 import java.util.concurrent.Executor
-private class Bundle {val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};fun getString(k:String)=strings[k];fun containsKey(k:String)=strings.containsKey(k);companion object {val EMPTY=Bundle()}}
+private class Bundle {val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};fun getString(k:String)=strings[k];fun containsKey(k:String)=strings.containsKey(k);fun putBoolean(k:String,v:Boolean){strings[k]=v.toString()};fun getBoolean(k:String)=strings[k]=="true";companion object {val EMPTY=Bundle()}}
 private class SessionCommand(val action:String,val extras:Bundle)
-private class SessionResult(val resultCode:Int) {companion object {const val RESULT_SUCCESS=0}}
-private object SessionError {const val ERROR_INVALID_STATE=-2}
+private class SessionResult(val resultCode:Int,val extras:Bundle=Bundle.EMPTY) {companion object {const val RESULT_SUCCESS=0}}
+private object SessionError {const val ERROR_INVALID_STATE=-2;const val ERROR_UNKNOWN=-1}
 private class Scope(val epoch:Long)
 private class Session {var scope=Scope(4);fun current(s:Scope)=scope===s}
-private class Cancel {var count=0;fun command(){count++};fun retire(){count++};fun cancelAudition(){count++}}
+private class Cancel {var count=0;fun command(){count++};fun retire(){count++};fun cancelAudition(){count++}
+ fun captureRetirement():()->Unit {val revision=count;return {if(count==revision)retire()}}}
 private class FadePreference(var ready:Boolean=true,var error:Boolean=false,var seconds:Int=0)
 private class FadePreferences {class State {val value=FadePreference()};val state=State()}
 private class Graph {val session=Session();val timeline=Cancel();val contextStarts=Cancel();val crossfadePreferences=FadePreferences()}
@@ -47,9 +48,12 @@ private class ServicePlayer {
  fun acceptedClockSpans()=spans
  var playAlongSource:SelectedPlayAlongSource?=null
  fun selectedPlayAlongSource()=playAlongSource
- fun canSeekPlayAlong(source:SelectedPlayAlongSource)=selectedPlayAlongSource()==source
  val calls=mutableListOf<Pair<Int,Long>>();var receipt=true;var during:()->Unit={}
  suspend fun seekClock(i:Int,p:Long,current:()->Boolean):Boolean {if(!current())return false;calls+=i to p;index=i;currentPosition=p;during();return receipt&&current()}
+ suspend fun seekPlayAlongClock(i:Int,p:Long,source:SelectedPlayAlongSource,current:()->Boolean,ownerCurrent:()->Boolean,onAdmitted:()->Unit):Boolean {
+  if(!current()||selectedPlayAlongSource()!=source||!ownerCurrent())return false
+  calls+=i to p;onAdmitted();index=i;currentPosition=p;during();return receipt
+ }
 }
 private class Service {
  val graph=Graph();var player:Any=ServicePlayer();var account:Scope?=graph.session.scope
@@ -84,8 +88,8 @@ private class State(var value:PlaybackProjection)
 private class Handler {fun post(r:Runnable){r.run()}}
 private class Controller(p:PlaybackProjection) {
  var controller:ControllerPort?=ControllerPort();var closed=false;val connection=Connection();val state=State(p);val handler=Handler();var clockRequest=0L;var scratch=0
- private var contextIntent=0L
- fun retireScratch(){scratch++};fun publish(){}
+ private var contextIntent=0L;private var scratchRequest=0L
+ fun retireScratch(observedSelection:Boolean=false){if(!observedSelection)contextIntent++;scratchRequest++;scratch++};fun publish(){}
  CONTROLLER
 }
 private object Player {const val STATE_IDLE=1;const val STATE_READY=3;const val STATE_ENDED=4;const val STATE_BUFFERING=2}

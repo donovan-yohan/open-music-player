@@ -29,8 +29,11 @@ func TestPlayAlongCompositionPinsWorkerAndHidesByteIdentity(t *testing.T) {
 		TrackID: 1, StorageKey: "tracks/example.wav", SHA256: "sha256:" + strings.Repeat("a", 64),
 		Size: 128, DurationMS: 2000, SourceDurationMS: 1600,
 	}
-	for _, model := range []string{"1.2.0", "1.3.0"} {
-		t.Run(model, func(t *testing.T) {
+	for _, tc := range []struct{ pin, model string }{
+		{"1.2.0", "1.2.0"}, {"1.2.0", "1.3.0"},
+		{"1.3.0", "1.3.0"}, {"1.3.0", "1.2.0"},
+	} {
+		t.Run(tc.pin+"/worker-"+tc.model, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req analyzer.ChordRequest
 				if r.Method != http.MethodPost || r.URL.Path != "/chords" || r.Header.Get("Authorization") != "Bearer "+authToken || json.NewDecoder(r.Body).Decode(&req) != nil ||
@@ -40,7 +43,7 @@ func TestPlayAlongCompositionPinsWorkerAndHidesByteIdentity(t *testing.T) {
 					return
 				}
 				_ = json.NewEncoder(w).Encode(analyzer.ChordChart{
-					Analyzer: analyzer.ChordAnalyzerName, AnalyzerVersion: model, SourceSHA256: source.SHA256,
+					Analyzer: analyzer.ChordAnalyzerName, AnalyzerVersion: tc.model, SourceSHA256: source.SHA256,
 					DurationMS: 1560, Segments: []analyzer.ChordSegment{{StartMS: 0, EndMS: 1000, Symbol: "Am"}},
 				})
 			}))
@@ -49,19 +52,20 @@ func TestPlayAlongCompositionPinsWorkerAndHidesByteIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h, err := newPlayAlongHandlers(t.Context(), &config.Config{PlayAlongChordVersion: "1.2.0", AnalyzerAuthToken: authToken}, nil, nil, worker)
+			h, err := newPlayAlongHandlers(t.Context(), &config.Config{PlayAlongChordVersion: tc.pin, AnalyzerAuthToken: authToken}, nil, nil, worker)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer h.Close()
 			chart, err := h.AnalyzeChords(t.Context(), source)
-			if model != "1.2.0" {
+			if tc.model != tc.pin {
 				if err == nil || len(chart) != 0 {
 					t.Fatal("an unexpected model version produced a public chart")
 				}
 				return
 			}
-			if err != nil || !strings.Contains(string(chart), `"symbol":"Am"`) || strings.Contains(string(chart), "sha256") || strings.Contains(string(chart), source.StorageKey) {
+			if err != nil || !strings.Contains(string(chart), `"analyzer_version":"`+tc.pin+`"`) || !strings.Contains(string(chart), `"symbol":"Am"`) ||
+				strings.Contains(string(chart), "sha256") || strings.Contains(string(chart), source.StorageKey) {
 				t.Fatalf("expected a musical chart without internal identifiers: %s (%v)", chart, err)
 			}
 		})

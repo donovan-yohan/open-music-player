@@ -31,7 +31,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.soundq.android.data.playalong.*
-import com.soundq.android.playback.PlayAlongOwner
 import com.soundq.android.playback.PlaybackProjection
 import com.soundq.android.product.artwork.PlayerArtwork
 import com.soundq.designsystem.*
@@ -64,13 +63,16 @@ internal class PlayAlongPanel(
     val session = model.graph.session
     val accountVersion = session.version()
     val account = remember(session, accountVersion, foreground) { session.capture() }
-    val owner = account?.let { PlayAlongOwner.capture(it, playback) }
+    val laneOwner = account?.let { capturePlayAlongLaneOwner(it, playback) }
     var entry by remember(model, accountVersion) { mutableStateOf<Any?>(null) }
     val capturedEntry = entry
+    val routeCurrent = {
+        capturedEntry != null && entry === capturedEntry && foreground != null && surface === foreground &&
+            session.version() == accountVersion && playerCurrent()
+    }
     val jobs = rememberCoroutineScope()
-    val visit = if (capturedEntry != null && foreground != null && owner != null) remember(capturedEntry, foreground, owner, account) {
-        PlayAlongVisit(account, owner, { model.playback.value }, model.graph.api, jobs,
-            routeCurrent = { entry === capturedEntry && surface === foreground && playerCurrent() })
+    val visit = if (capturedEntry != null && foreground != null && laneOwner != null) remember(capturedEntry, foreground, laneOwner, account) {
+        PlayAlongVisit(account, laneOwner, { model.playback.value }, model.graph.api, jobs, routeCurrent = routeCurrent)
     } else null
     DisposableEffect(visit) {
         visit?.start()
@@ -85,15 +87,13 @@ internal class PlayAlongPanel(
         if (entry === capturedEntry) { visit?.close(); entry = null }
         return true
     }
-    val open: (() -> Unit)? = if (owner == null || foreground == null || capturedEntry != null) null else {{
+    val open: (() -> Unit)? = if (laneOwner == null || foreground == null || capturedEntry != null) null else {{
         if (entry == null && surface === foreground && playerCurrent() &&
-            session.remoteCurrent(account) && owner.matches(model.playback.value)) entry = Any()
+            session.remoteCurrent(account) && laneOwner.matchesLanes(model.playback.value)) entry = Any()
     }}
     val content: (@Composable () -> Unit)? = if (capturedEntry == null) null else {{
         key(visit) {
-            PlayAlongScreen(model, playback, visit, { close() }) {
-                visit?.current() == true
-            }
+            PlayAlongScreen(model, playback, visit, { close() }, routeCurrent)
         }
     }}
     return PlayAlongPanel(open, ::close, content)
@@ -104,8 +104,9 @@ internal class PlayAlongPanel(
     playback: PlaybackProjection,
     visit: PlayAlongVisit?,
     close: () -> Unit,
-    current: () -> Boolean,
+    routeCurrent: () -> Boolean,
 ) {
+    val current = { visit?.current() == true }
     val state = visit?.state?.collectAsState()?.value
     Column(Modifier.fillMaxSize().testTag("play-along-screen").onPreviewKeyEvent {
         if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) { close(); true } else false
@@ -122,7 +123,7 @@ internal class PlayAlongPanel(
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)) {
             Text("Play Along", Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() }, style = SoundQ.typography.heading, color = SoundQ.colors.text)
             FullPlayerClock(playback, { captured, mode, position, valid, done ->
-                val owner = visit?.owner
+                val owner = visit?.seekOwner(captured)
                 if (owner == null) done(false)
                 else model.controller.seekPlayAlongClock(owner, captured, mode, position, valid, done)
             }, routeCurrent = current, songContent = { time, seek ->
@@ -139,10 +140,10 @@ internal class PlayAlongPanel(
                 }
             })
         }
-        SoundQTransport(playback.isPlaying, playback.canPlay && visit != null, playback.preparing,
-            { if (current() && model.playback.value.canPlay) model.controller.toggle() },
-            { if (current() && model.playback.value.canPrevious) model.controller.previous() },
-            { if (current() && model.playback.value.canNext) model.controller.next() },
+        SoundQTransport(playback.isPlaying, playback.canPlay && routeCurrent(), playback.preparing,
+            { if (routeCurrent() && model.playback.value.canPlay) model.controller.toggle() },
+            { if (routeCurrent() && model.playback.value.let { it.canPlay && it.canPrevious }) model.controller.previous() },
+            { if (routeCurrent() && model.playback.value.let { it.canPlay && it.canNext }) model.controller.next() },
             playback.canPrevious, playback.canNext, basicOnly = true)
     }
 }

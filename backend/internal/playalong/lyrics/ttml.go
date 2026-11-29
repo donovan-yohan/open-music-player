@@ -7,11 +7,12 @@ import (
 )
 
 const (
-	ttmlNS          = "http://www.w3.org/ns/ttml"
-	ttmlMetadataNS  = ttmlNS + "#metadata"
-	ttmlParameterNS = ttmlNS + "#parameter"
-	itunesNS        = "http://itunes.apple.com/lyric-ttml-extensions"
-	xmlNS           = "http://www.w3.org/XML/1998/namespace"
+	ttmlNS           = "http://www.w3.org/ns/ttml"
+	ttmlMetadataNS   = ttmlNS + "#metadata"
+	ttmlParameterNS  = ttmlNS + "#parameter"
+	itunesNS         = "http://itunes.apple.com/lyric-ttml-extensions"
+	itunesInternalNS = "http://music.apple.com/lyric-ttml-internal"
+	xmlNS            = "http://www.w3.org/XML/1998/namespace"
 )
 
 type xmlFrame struct {
@@ -85,7 +86,14 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 					return nil, 0, errFormat
 				}
 				hasRoot = true
-				switch xmlAttr(el.Attr, itunesNS, "timing") {
+				mode := xmlAttr(el.Attr, itunesNS, "timing")
+				if internal := xmlAttr(el.Attr, itunesInternalNS, "timing"); internal != "" {
+					if mode != "" && mode != internal {
+						return nil, 0, errFormat
+					}
+					mode = internal
+				}
+				switch mode {
 				case "Line":
 					lineMode = true
 				case "", "Word":
@@ -115,7 +123,7 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 				}
 				// Section timing is descriptive in this format, not a new clock.
 				if !ttmlNoTiming(el.Attr) {
-					if _, _, ok := ttmlInterval(el.Attr); !ok {
+					if _, _, ok := ttmlInterval(el.Attr, false); !ok {
 						return nil, 0, errFormat
 					}
 				}
@@ -123,7 +131,7 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 				if (parent.kind != "body" && parent.kind != "div") || len(lines) >= maxLines {
 					return nil, 0, errFormat
 				}
-				start, end, ok := ttmlInterval(el.Attr)
+				start, end, ok := ttmlInterval(el.Attr, false)
 				if !ok || (duration != 0 && end > duration) {
 					return nil, 0, errFormat
 				}
@@ -142,11 +150,18 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 					cue.segment.Reset()
 					cue.timedSegment = !ttmlNoTiming(el.Attr)
 					if cue.timedSegment {
-						start, end, ok := ttmlInterval(el.Attr)
-						if !ok || start < cue.StartMS || end > cue.EndMS || (len(cue.Words) != 0 && start < cue.Words[len(cue.Words)-1].StartMS) || words >= maxWords || len(cue.Words) >= maxWordsPerLine {
+						start, end, ok := ttmlInterval(el.Attr, true)
+						// AMLL permits zero-duration whitespace with a 0–0
+						// placeholder outside the paragraph. Validate text on close.
+						if !ok || (end != 0 && start < cue.StartMS) || end > cue.EndMS {
 							return nil, 0, errFormat
 						}
-						words++
+						if end > start {
+							if (len(cue.Words) != 0 && start < cue.Words[len(cue.Words)-1].StartMS) || words >= maxWords || len(cue.Words) >= maxWordsPerLine {
+								return nil, 0, errFormat
+							}
+							words++
+						}
 						cue.start, cue.end = start, end
 					}
 				default:
@@ -164,7 +179,12 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 			switch parent.kind {
 			case "span":
 				s := cue.segment.String()
-				if cue.timedSegment {
+				if cue.zeroDurationSpan() {
+					if s == "" || strings.TrimSpace(s) != "" {
+						return nil, 0, errFormat
+					}
+					cue.untimedText(s)
+				} else if cue.timedSegment {
 					if strings.TrimSpace(s) == "" {
 						return nil, 0, errFormat
 					}
@@ -187,7 +207,7 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 			s := string(el)
 			space := strings.TrimSpace(s) == ""
 			if parent.kind == "p" || parent.kind == "span" {
-				if space && !parent.preserve && strings.ContainsAny(s, "\r\n") {
+				if space && !parent.preserve && strings.ContainsAny(s, "\r\n") && (parent.kind != "span" || !cue.zeroDurationSpan()) {
 					continue
 				}
 				if cue.text.Len()+len(s) > maxTextBytes {
@@ -217,6 +237,8 @@ func parseTTML(raw string, sourceDuration int) ([]Line, int, error) {
 	return nil, 0, errFormat
 }
 
+func (cue *ttmlCue) zeroDurationSpan() bool { return cue.timedSegment && cue.start == cue.end }
+
 func (cue *ttmlCue) untimedText(s string) {
 	if strings.TrimSpace(s) != "" {
 		cue.incomplete = true
@@ -243,7 +265,7 @@ func ttmlNoTiming(attrs []xml.Attr) bool {
 	return !hasXMLAttr(attrs, "", "begin") && !hasXMLAttr(attrs, "", "end") && !hasXMLAttr(attrs, "", "dur")
 }
 
-func ttmlInterval(attrs []xml.Attr) (int, int, bool) {
+func ttmlInterval(attrs []xml.Attr, allowZero bool) (int, int, bool) {
 	start, ok := parseTime(xmlAttr(attrs, "", "begin"), false)
 	if !ok {
 		return 0, 0, false
@@ -258,8 +280,10 @@ func ttmlInterval(attrs []xml.Attr) (int, int, bool) {
 			return 0, 0, false
 		}
 		end = start + dur
+	} else if !hasEnd {
+		return 0, 0, false
 	}
-	return start, end, end > start && end <= maxDurationMS
+	return start, end, (end > start || (allowZero && end == start)) && end <= maxDurationMS
 }
 
 func validXMLAttrs(attrs []xml.Attr) bool {

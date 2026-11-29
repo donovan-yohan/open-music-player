@@ -153,8 +153,23 @@ func (r *chordRuntime) decode(ctx context.Context, dir, source, wav string) (int
 	if out.exceeded {
 		return 0, errChordTooLarge
 	}
-	if cmdErr != nil || out.written == 0 || out.written%chordSampleBytes != 0 {
+	// exec can report a local stdout-copy error as a decoder exit if the
+	// failed file write closes its pipe. Prefer the known scratch failure.
+	if out.writeErr != nil {
+		return 0, out.writeErr
+	}
+	if cmdErr != nil {
+		var exit *exec.ExitError
+		if errors.As(cmdErr, &exit) && exit.ExitCode() > 0 {
+			return 0, errChordDecode
+		}
+		return 0, cmdErr // launch/wait failure or signal; redacted by the handler
+	}
+	if out.written == 0 {
 		return 0, errChordDecode
+	}
+	if out.written%chordSampleBytes != 0 {
+		return 0, errChordWorker
 	}
 	if _, err := file.WriteAt(chordWAVHeader(uint32(out.written)), 0); err != nil {
 		return 0, err
@@ -221,6 +236,7 @@ type chordOutput struct {
 	limit    int64
 	written  int64
 	exceeded bool
+	writeErr error
 }
 
 func (o *chordOutput) Write(p []byte) (int, error) {
@@ -230,6 +246,10 @@ func (o *chordOutput) Write(p []byte) (int, error) {
 	}
 	n, err := o.dest.Write(p)
 	o.written += int64(n)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	o.writeErr = err
 	return n, err
 }
 

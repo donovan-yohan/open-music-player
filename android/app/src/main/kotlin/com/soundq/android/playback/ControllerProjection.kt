@@ -287,8 +287,9 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         if(closed||!connection.accepts(c)||!valid()||state.value.clockAuthority!=authority||state.value.selectionIncarnation!=selected||
             !c.isSessionCommandAvailable(command))return done(false)
         val destination=projectPlayerClock(captured,mode).destination(positionMs) ?: return done(false)
-        retireScratch()
-        val request=++clockRequest
+        val intent=contextIntent
+        val scratch=scratchRequest
+        val request=if(playAlongSource==null){retireScratch();++clockRequest}else clockRequest
         val future=c.sendCustomCommand(command,Bundle().apply {
             putString("clockSeek",Json.encodeToString(ClockSeek(authority,mode,positionMs,destination)))
             playAlongSource?.let {putString(PLAY_ALONG_SOURCE,Json.encodeToString(it))}
@@ -296,9 +297,17 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         future.addListener({
             publish()
             val current=state.value
-            done(!closed&&connection.accepts(c)&&valid()&&request==clockRequest&&current.accountEpoch==captured.accountEpoch&&
-                current.arrangementService==captured.arrangementService&&current.sourceQueueIncarnation==captured.sourceQueueIncarnation&&
-                runCatching {future.get().resultCode==SessionResult.RESULT_SUCCESS}.getOrDefault(false))
+            val result=runCatching {future.get()}.getOrNull()
+            val acknowledged=result?.resultCode==SessionResult.RESULT_SUCCESS
+            val sameOwner=!closed&&connection.accepts(c)&&current.accountEpoch==captured.accountEpoch&&
+                current.arrangementService==captured.arrangementService&&current.sourceQueueIncarnation==captured.sourceQueueIncarnation
+            if(playAlongSource!=null&&(acknowledged||result?.extras?.getBoolean(PLAY_ALONG_SEEK_ADMITTED)==true)&&
+                sameOwner&&current.selectionIncarnation==selected) {
+                // Receipt of an older cue cannot revoke a subsequently captured context or gesture.
+                if(contextIntent==intent)contextIntent++
+                if(scratchRequest==scratch)retireScratch(observedSelection=true)
+            }
+            done(sameOwner&&valid()&&request==clockRequest&&acknowledged)
         },Executor {handler.post(it)})
     }
     private var speedRequest=0L

@@ -69,6 +69,10 @@ entry = method(source, '    override fun handleSetPlayWhenReady(').replace('over
 observe = method(source, '    private fun observe(').replace('private fun', 'fun')
 if '    private fun observePlayback(' in source:
     observe += '\n' + method(source, '    private fun observePlayback(')
+if '    private fun observeAppliedSeek(' in source:
+    observe += '\n' + method(source, '    private fun observeAppliedSeek(')
+if '    private class CueApplication(' in source:
+    player_state += '\n' + source[source.index('    private class CueApplication('):source.index('    private var acknowledgedSeekPosition:')]
 pause_ack = method(source, '    private fun acknowledgePausePosition(') if '    private fun acknowledgePausePosition(' in source else ''
 clock_receipt = source[source.index('    private class ClockSeekReceipt'):source.index('    /** One indexed seek,')] if '    private class ClockSeekReceipt' in source else ''
 pause_ack += '\n'+clock_receipt

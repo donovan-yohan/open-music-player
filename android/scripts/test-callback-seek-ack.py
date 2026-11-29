@@ -12,6 +12,9 @@ source = (root/'app/src/main/kotlin/com/soundq/android/playback/nativeengine/Nat
 start = source.index('        val seekTarget = desiredSeek')
 end = source.index('\n        if (eof) {', start)
 body = source[start:end]
+apply_start = source.index('    private fun observeAppliedSeek(')
+apply_seek = source[apply_start:source.index('\n    }', apply_start) + len('\n    }')]
+apply_seek = apply_seek.replace('NativeCallbackDeck', 'Deck')
 a.build.mkdir(parents=True, exist_ok=True)
 fixture = '''
 package callbackseek
@@ -25,6 +28,8 @@ class Probe(var desiredSeek:Long?,var submittedSeek:Long?,var eofCount:Long) {
  class ClockSeek(val loadedAtTarget:Boolean=false,var acknowledged:Boolean=false)
  fun pendingClockSeek():ClockSeek?=null
  fun acknowledgeClockSeek(target:Long){}
+ fun seekAwaitingObservation()=desiredSeek!=null // this probe has no Play Along cue
+ APPLY_SEEK
  fun dispatchIntent(){error("Unexpected Play")}
  fun seekNative(target:Long) { error("Unexpected pending seek $target") }
  fun observe(deck:Deck):Boolean {
@@ -39,7 +44,7 @@ fun main() {
  check(!Probe(null,null,1).observe(Deck(3000,3000,1))) { "EOF must not duplicate" }
  println("PASS exact player seek/EOF reconciliation")
 }
-'''.replace('BODY', body)
+'''.replace('BODY', body).replace('APPLY_SEEK', apply_seek)
 kt = a.build/'CallbackSeekAck.kt'
 kt.write_text(fixture)
 jar = a.build/'probe.jar'

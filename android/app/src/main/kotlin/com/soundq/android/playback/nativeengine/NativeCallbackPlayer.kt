@@ -68,6 +68,7 @@ internal class NativeCallbackPlayer(
     private var playAlongBoundary = 0L
     private var playAlongOverlap = false
     private var retiringSuccessors = 0
+    private var cueReserved = false // Main only: excludes successor custody during native submission/receipt
     private var publishedPlayAlongSource: SelectedPlayAlongSource? = null
     var onPlayAlongSourceChanged: (() -> Unit)? = null
 
@@ -81,10 +82,10 @@ internal class NativeCallbackPlayer(
         return SelectedPlayAlongSource(item.mediaId, grant.track.value, grant.scope.epoch, ordinaryIdentity, playAlongBoundary, token)
     }
 
-    /** Main dispatch fence, not a second sample of the renderer's last poll.
+    /** Main admission fence, not a second sample of the renderer's last poll.
      * An armed (or arming) successor may cross the boundary in the next block.
      * Take custody before acquisition can arm and retain it through unassign ACK. */
-    internal fun canSeekPlayAlong(source: SelectedPlayAlongSource): Boolean =
+    private fun canSeekPlayAlong(source: SelectedPlayAlongSource): Boolean =
         successor == null && retiringSuccessors == 0 && selectedPlayAlongSource() == source
 
     private fun publishPlayAlongSource() {
@@ -254,7 +255,7 @@ internal class NativeCallbackPlayer(
     private fun prepareSuccessor() {
         val preference = graph.crossfadePreferences.state.value
         if (!preference.ready || preference.error || preference.seconds == 0 || released || arrangement != null || preview != null ||
-            !selectedLoaded || playback != Player.STATE_READY || successor != null || successorJob != null || desiredSeek != null) return
+            !selectedLoaded || playback != Player.STATE_READY || successor != null || successorJob != null || seekAwaitingObservation() || cueReserved) return
         // Finite crossfade scheduling needs sealed endpoints. Do not repeatedly
         // acquire/cancel successors while this local source end is still unknown.
         if(activeGrant?.device!=null && selected()?.mediaId !in durations)return
@@ -383,10 +384,14 @@ internal class NativeCallbackPlayer(
         invalidateState()
         return true
     }
-    private var seekRevision = 0L
+    @Volatile private var seekRevision = 0L
     private var desiredSeek: Long? = null
     private var submittedSeek: Long? = null
     private var submittedSeekSequence = 0L
+    /** The already admitted native command is not retryable or owned by Play/Pause intent. */
+    private class CueApplication(val sequence: Long, val target: Long, val presentation: ClockSeekReceipt?, var resumeRevision: Long?)
+    private var cueApplication: CueApplication? = null
+    private fun seekAwaitingObservation() = desiredSeek != null || cueApplication != null
     private var acknowledgedSeekPosition: Long? = null
     private var pausePosition: Long? = null
     private var acknowledgedPausePosition: Long? = null
@@ -1244,6 +1249,7 @@ internal class NativeCallbackPlayer(
         acknowledgedPlaying = false
         desiredSeek = null
         submittedSeek = null
+        cueApplication = null
         acknowledgedSeekPosition = null
         pausePosition = null; acknowledgedPausePosition = null
         val retirement = epoch
@@ -1476,6 +1482,7 @@ internal class NativeCallbackPlayer(
             val current = { !released && generation == epoch && revision == transportRevision && (!playing || intent && assignmentCurrent()) }
             if (!current()) return@launch
             if (desiredSeek != null) { seekNative(requireNotNull(desiredSeek)); return@launch }
+            if (playing) cueApplication?.let { it.resumeRevision = revision; return@launch }
             if (arrangement != null && intent && playback != Player.STATE_READY) return@launch
             val accepted = when {
                 arrangement != null -> owner.arrangement(if (playing) 1 else 2, current = current)
@@ -1632,6 +1639,7 @@ internal class NativeCallbackPlayer(
             else -> if (mediaItemIndex == C.INDEX_UNSET) index else mediaItemIndex
         }
         require(next in items.indices)
+        cueApplication = null
         cancelSuccessor()
         retirePerformanceTransport()
         pausePosition = null
@@ -1653,6 +1661,70 @@ internal class NativeCallbackPlayer(
             if (prepare) handlePrepare()
         }
         return done()
+    }
+
+    /** A cue never enters generic handleSeek: that path cancels peers and retires
+     * command/journal intent before the native FIFO can accept a seek. */
+    internal suspend fun seekPlayAlongClock(index: Int, target: Long, source: SelectedPlayAlongSource,
+        current: () -> Boolean, ownerCurrent: () -> Boolean, onAdmitted: () -> Unit): Boolean {
+        fun mayAdmit() = !released && error == null && this.index == index && !seekAwaitingObservation() &&
+            !cueReserved && canSeekPlayAlong(source) && current()
+        if (!mayAdmit()) return false
+        val staged = withTimeoutOrNull(8_000) {
+            tail?.join()
+            mayAdmit() && journal.stageCueSeek(ordinaryDeck)
+        } == true
+        if (!staged || !mayAdmit()) return false
+
+        // Every arm has Main-owned successor custody, continuously through its
+        // unassign ACK. Claim against that same owner before crossing to JNI;
+        // no new successor can arm between this check and the Seek's receipt.
+        val grant = activeGrant ?: return false
+        val uri = activeUri ?: return false
+        val generation = epoch; val transport = transportRevision; val seek = seekRevision
+        val slot = ordinaryDeck; val identity = ordinaryIdentity
+        val position = bounded(items[index], target)
+        val request = currentCoroutineContext().job
+        fun assignmentOwnsSeek() = !released && generation == epoch && seek == seekRevision &&
+            grants[uri] === grant && grant.current(graph)
+        var receipt: ClockSeekReceipt? = null
+        cueReserved = true
+        try {
+            // Once entered, carry a positive FIFO receipt back to Main even if
+            // the caller leaves. Cancellation before native entry isn't admission.
+            withContext(NonCancellable) {
+                val sequence = owner.seek(slot, identity, position) {
+                    request.isActive && transport == transportRevision && assignmentOwnsSeek() && ownerCurrent()
+                }
+                if (sequence == 0L) return@withContext
+                if (assignmentOwnsSeek() && slot == ordinaryDeck && identity == ordinaryIdentity) {
+                    // A newer Pause/Play owns transport, but cannot unsubmit this
+                    // Seek. Record its source traversal without restoring old intent.
+                    if (transport == transportRevision) {
+                        previewPreparation?.input?.cancel()
+                        restoredPark = null; previewQueueTransient = false
+                        pausePosition = null
+                        // Preserve accepted-cue restart semantics without publishing the target early.
+                        if (playback == Player.STATE_ENDED) playback = Player.STATE_READY
+                        receipt = ClockSeekReceipt(generation, ++transportRevision, position)
+                    }
+                    explicitSeek++; seekRevision++
+                    journal.beginAdmittedCueSeek(slot,seekRevision+2)
+                    // The renderer can reach EOF before Main observes it. Retain
+                    // current Play independently of Main's sampled playback state.
+                    cueApplication = CueApplication(sequence, position, receipt, receipt?.revision?.takeIf { intent })
+                }
+                onAdmitted()
+            }
+            val accepted = receipt ?: return false
+            return withTimeoutOrNull(8_000) {
+                while (!accepted.acknowledged && cueApplication?.presentation === accepted &&
+                    accepted.revision == transportRevision && error == null && !released) delay(10)
+                accepted.acknowledged
+            } ?: false
+        } finally {
+            cueReserved = false
+        }
     }
 
     private class ClockSeekReceipt(val generation: Long, val revision: Long, val target: Long) {
@@ -1743,7 +1815,7 @@ internal class NativeCallbackPlayer(
     /** Publish the final native Pause cursor once, not each in-flight moving poll. */
     private fun acknowledgePausePosition(ready: Boolean) {
         val before = pausePosition ?: return
-        if (intent || acknowledgedPlaying || !ready || desiredSeek != null) return
+        if (intent || acknowledgedPlaying || !ready || seekAwaitingObservation()) return
         pausePosition = null
         // Media3 ignores inferred changes under 1000 ms and stops periodic
         // session position updates while paused. This is not a user Seek.
@@ -1801,7 +1873,7 @@ internal class NativeCallbackPlayer(
             speedBounds = snapshot.speedMin to snapshot.speedMax; reconcileSpeed = true
             speedPreferenceChanged(); onSpeedChanged?.invoke()
         }
-        if (preview == null && !previewQueueTransient) journal.observe(snapshot,allowNatural=intent&&desiredSeek==null)
+        if (preview == null && !previewQueueTransient) journal.observe(snapshot,allowNatural=intent&&!seekAwaitingObservation())
         if (observeSuccessor(snapshot)) return
         val deck = snapshot.decks.getOrNull(ordinaryDeck) ?: return
         if (!selectedLoaded || deck.identity != ordinaryIdentity || deck.generation != ordinaryIdentity) return
@@ -1823,28 +1895,35 @@ internal class NativeCallbackPlayer(
         if (deck.sourceRate > 0 && deck.sourceFrames > 0) selected()?.let { durations[it.mediaId] = deck.durationMs }
         acknowledgedPlaying = deck.playing
         observeSpeed(deck)
+        cueApplication?.let { cue ->
+            if (deck.ready && deck.appliedSeekSequence == cue.sequence) {
+                cueApplication = null
+                observeAppliedSeek(deck, cue.target)
+                cue.presentation?.takeIf { it.revision == transportRevision }?.acknowledged = true
+                if (playback == Player.STATE_ENDED) playback = Player.STATE_READY
+                // Resume only the still-current Play intent, and only when the
+                // exact ready renderer receipt says the assignment has stopped.
+                if (!deck.playing && intent && cue.resumeRevision == transportRevision) dispatchIntent()
+            }
+        }
         val seekTarget = desiredSeek
         // JNI Seek is admission, not cursor ACK. Ignore an older EOF until native cursor arrives.
         if (seekTarget != null && submittedSeek == seekTarget && deck.ready &&
             submittedSeekSequence > 0 && deck.appliedSeekSequence == submittedSeekSequence) {
             desiredSeek = null
             submittedSeek = null
-            acknowledgedSeekPosition = deck.positionMs.coerceAtLeast(0)
-            journal.acknowledgeSeek(ordinaryDeck,deck.traversalRevision,deck.positionMs)
+            observeAppliedSeek(deck, seekTarget)
             acknowledgeClockSeek(seekTarget)
             if(intent)dispatchIntent()
-            // Backward seeks fence an older EOF. Endpoint seek completion can
-            // arrive in this same snapshot and still belongs to queue policy.
-            if (seekTarget < deck.durationMs) eofCount = maxOf(eofCount, deck.eofCount)
         }
-        if (desiredSeek == null) position = deck.positionMs.coerceAtLeast(0)
+        if (!seekAwaitingObservation()) position = deck.positionMs.coerceAtLeast(0)
         // Load already seeks on its own structural sequence. This is only the
         // exact requested load target, on its matching assignment, not cursor proximity.
-        if (desiredSeek == null && deck.ready && deck.initialSeekSequence > 0 && deck.appliedSeekSequence == deck.initialSeekSequence)
+        if (!seekAwaitingObservation() && deck.ready && deck.initialSeekSequence > 0 && deck.appliedSeekSequence == deck.initialSeekSequence)
             pendingClockSeek()?.takeIf { it.loadedAtTarget }?.acknowledged = true
         if (deck.ready && desiredSeek != null) seekNative(requireNotNull(desiredSeek))
         if (playback != Player.STATE_ENDED) playback = if (deck.ready) Player.STATE_READY else Player.STATE_BUFFERING
-        val eof = desiredSeek == null && deck.eofCount > eofCount
+        val eof = !seekAwaitingObservation() && deck.eofCount > eofCount
         eofCount = maxOf(eofCount, deck.eofCount)
         if (eof) {
             if (preview != null) { finishDiscoveryPreview(keepPending = true); return }
@@ -1867,6 +1946,14 @@ internal class NativeCallbackPlayer(
         acknowledgePausePosition(deck.ready)
         prepareSuccessor()
         invalidateState()
+    }
+
+    private fun observeAppliedSeek(deck: NativeCallbackDeck, target: Long) {
+        acknowledgedSeekPosition = deck.positionMs.coerceAtLeast(0)
+        journal.acknowledgeSeek(ordinaryDeck, deck.traversalRevision, deck.positionMs)
+        // Backward seeks fence an older EOF. Endpoint seek completion can
+        // arrive in this same snapshot and still belongs to queue policy.
+        if (target < deck.durationMs) eofCount = maxOf(eofCount, deck.eofCount)
     }
 
     override fun addCompletionListener(listener: (MediaItem) -> Unit) { completions.add(listener) }

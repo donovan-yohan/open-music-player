@@ -103,10 +103,11 @@ func parseLyricsfile(raw string, duration int) (lyricsfile, error) {
 				a, aok := yamlTime(seg, "start_ms", -1)
 				b, bok := yamlTime(seg, "end_ms", 0)
 				s, ok := yamlString(seg, "text")
-				if !aok || !bok || !ok || s == "" || !validText(s) || a < lastStart || a >= duration || b > duration || (end != 0 && (a >= end || b > end)) || (key(seg, "end_ms") != nil && b <= a) {
+				hasEnd := key(seg, "end_ms") != nil
+				if !aok || !bok || !ok || s == "" || !validText(s) || a < lastStart || a >= duration || b > duration || (end != 0 && (a >= end || b > end)) || (hasEnd && b < a) {
 					return lyricsfile{}, errFormat
 				}
-				if b == 0 {
+				if !hasEnd || b == a {
 					words.complete = false
 				}
 				join.WriteString(s)

@@ -58,10 +58,12 @@ private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val
     DisposableEffect(live){onDispose {live.set(false)}}
     val clock=projectPlayerClock(p,mode)
     // Source/choice changes retire an in-progress gesture. Harmless clock ticks do not.
-    val identity=listOf(mode,p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.selectionIncarnation,p.selectedOccurrence,p.sessionIdentity,p.source,p.connection,p.localOnly,p.playAlongSource.takeIf {songContent!=null})
+    val seekSource=p.playAlongSource.takeIf {songContent!=null}
+    val identity=listOf(mode,p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.selectionIncarnation,p.selectedOccurrence,p.sessionIdentity,p.source,p.connection,p.localOnly,seekSource)
     // Draft ownership is stricter than an admitted request's expected destination.
     var draft by remember(identity,p.clockAuthority,clock.totalMs){mutableStateOf<Float?>(null)}
-    var receipt by remember {mutableStateOf<ClockSeekReceipt?>(null)}
+    // The lanes stay mounted across repeat; the old boundary's pending seek must not.
+    var receipt by remember(seekSource) {mutableStateOf<ClockSeekReceipt?>(null)}
     val currentIdentity by rememberUpdatedState(identity)
     val currentProjection by rememberUpdatedState(p)
     if(receipt?.accepts(p,mode)==false)receipt=null
@@ -75,7 +77,7 @@ private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val
         val destination=clock.destination(position) ?: return
         val admitted=ClockSeekReceipt(p,mode,destination)
         receipt=admitted
-        val valid={live.get()&&routeCurrent()&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
+        val valid={live.get()&&routeCurrent()&&(songContent==null||currentIdentity==identity)&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
         seek(p,mode,position,valid) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
     }
     if(songContent==null)Row(Modifier.selectableGroup().testTag("player-clock-choice"),verticalAlignment=Alignment.CenterVertically) {

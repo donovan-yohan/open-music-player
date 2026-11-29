@@ -76,10 +76,6 @@ func (s PlayAlongSource) TimelineDurationMS() int {
 	return s.DurationMS
 }
 
-func (s PlayAlongSource) ChordEligible() bool {
-	return s.TimelineDurationMS() > 0 && s.Revision() != ""
-}
-
 func validStoredSHA256(digest string) bool {
 	if len(digest) != 71 || !strings.HasPrefix(digest, "sha256:") || digest != strings.ToLower(digest) {
 		return false
