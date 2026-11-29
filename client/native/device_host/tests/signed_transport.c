@@ -655,18 +655,105 @@ static void endpoint_file(const char *path, uint32_t release, int playing, int e
   assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
 }
 
-static void file_endpoint(const char *dir, uint32_t release, int playing) {
-  char path[4096];
-  const int length = snprintf(path, sizeof(path), "%s/endpoint-XXXXXX", dir);
-  assert(length > 0 && (size_t)length < sizeof(path));
+static void write_test_wave(const char *dir, char path[4096]) {
+  const int length = snprintf(path, 4096, "%s/signed-XXXXXX", dir);
+  assert(length > 0 && length < 4096);
   const int fd = mkstemp(path);
   assert(fd >= 0);
   FILE *file = fdopen(fd, "wb");
   assert(file);
   endpoint_wave(file);
   assert(fclose(file) == 0);
+}
+
+static void file_endpoint(const char *dir, uint32_t release, int playing) {
+  char path[4096];
+  write_test_wave(dir, path);
   endpoint_file(path, release, playing, 1);
   endpoint_file(path, release, playing, 0);
+  assert(unlink(path) == 0);
+}
+
+static void file_scratch_base_speed(const char *dir) {
+  const double slow = .9375, fast = 1.0625;
+  char path[4096];
+  write_test_wave(dir, path);
+  assert(sq_ffi_test_reset() == 0);
+  assert(sq_transport_create(owner, 48000, 256, &host) == SQ_TRANSPORT_OK);
+  assert(sq_transport_attach_file(host, owner, source, generation, path, 1) == SQ_TRANSPORT_OK);
+  assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+  assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
+  sq_transport_file_state_v1 f;
+  for (unsigned tries = 0;; ++tries) {
+    assert(sq_transport_file_poll(host, owner, &f) == SQ_TRANSPORT_OK);
+    if (f.phase == SQ_TRANSPORT_FILE_READY) break;
+    assert(tries < 1000 && f.phase != SQ_TRANSPORT_FILE_FAILED);
+    callback(1); zeros(1);
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  assert(f.source_frames == endpoint && f.source_rate_hz == 48000);
+  ack(f.assignment_sequence);
+  cursor = 40;
+  uint64_t seq = command(SQ_TRANSPORT_SEEK_PAUSED, 0, 0, cursor, SQ_TRANSPORT_OK);
+  callback(1); zeros(1); ack(seq); assert_position(cursor, rendered);
+  seq = command(SQ_TRANSPORT_PLAY, 0, 0, 0, SQ_TRANSPORT_OK);
+  audio(1, 1, 1, 0, 1, 0); ack(seq);
+
+  // Ordinary changes to and from sub-unity pace keep full gain even mid-ramp.
+  seq = command(SQ_TRANSPORT_SET_BASE_SPEED, 0, 0, slow, SQ_TRANSPORT_OK);
+  audio(131, 1, slow, 0, 1, 0); ack(seq);
+  printf("ordinary full gain: seq=%llu rate=%a cursor=%a\n",
+         (unsigned long long)seq, snap().rate, cursor);
+  seq = command(SQ_TRANSPORT_SET_BASE_SPEED, 0, 0, 1, SQ_TRANSPORT_OK);
+  audio(128, slow, 1, 0, 1, 0); ack(seq);
+
+  const uint64_t begin = command(SQ_TRANSPORT_TOP_BEGIN, 1, 1, 0, SQ_TRANSPORT_OK);
+  audio(128, 1, 0, 0, 1, 1); ack(begin);
+  const uint64_t move = command(SQ_TRANSPORT_TOP_MOVE, 1, 2, -.5, SQ_TRANSPORT_OK);
+  audio(128, 0, -.5, 0, 1, 1);
+  const uint64_t end = command(SQ_TRANSPORT_TOP_END, 1, 3, 0, SQ_TRANSPORT_OK);
+  command(SQ_TRANSPORT_SET_BASE_SPEED, 0, 0, slow, SQ_TRANSPORT_BUSY);
+  audio(16, -.5, 1, 0, 1, 1); ack(end);
+  const sq_transport_snapshot_v1 released = snap();
+  assert(released.playing && !released.top_gesture && released.rate == -.3125);
+  assert(released.traversal_revision == begin && released.last_move_sequence == move);
+
+  seq = command(SQ_TRANSPORT_SET_BASE_SPEED, 0, 0, slow, SQ_TRANSPORT_OK);
+  const sq_transport_snapshot_v1 pending = snap();
+  assert(seq == end + 1 && pending.accepted_structural_sequence == seq);
+  assert(pending.completed_structural_sequence == end && pending.rate == released.rate);
+  assert_position(cursor, rendered);
+  printf("base pending: accepted=%llu completed=%llu rate=%a cursor=%a\n",
+         (unsigned long long)pending.accepted_structural_sequence,
+         (unsigned long long)pending.completed_structural_sequence, pending.rate, pending.source_frame);
+  callback(48); ack(seq);
+  const sq_transport_snapshot_v1 crossed = snap();
+  assert_position(cursor - 225.0 / 64, rendered);
+  assert(crossed.playing && !crossed.top_gesture && crossed.rate == .15625);
+  assert(crossed.source_id == source && crossed.generation == generation);
+  assert(crossed.output_stream_epoch == released.output_stream_epoch && !crossed.natural_end_count);
+  assert(crossed.traversal_revision == begin && crossed.last_move_sequence == move);
+  printf("base completed: accepted=%llu completed=%llu epoch=%llu rate=%a cursor=%a "
+         "stereo[first]=(%a,%a) stereo[before-zero]=(%a,%a) stereo[zero]=(%a,%a) stereo[after-zero]=(%a,%a)\n",
+         (unsigned long long)crossed.accepted_structural_sequence,
+         (unsigned long long)crossed.completed_structural_sequence,
+         (unsigned long long)crossed.output_stream_epoch, crossed.rate, crossed.source_frame,
+         sq_ffi_test_sample(0), sq_ffi_test_sample(1), sq_ffi_test_sample(60), sq_ffi_test_sample(61),
+         sq_ffi_test_sample(62), sq_ffi_test_sample(63), sq_ffi_test_sample(64), sq_ffi_test_sample(65));
+  fflush(stdout);
+  audio_readback(48, -.3125, slow, 0, 1, slow);
+
+  // A second update on the positive side of zero must not erase the release
+  // tail either. The last ramp sample and steady listening are then full gain.
+  seq = command(SQ_TRANSPORT_SET_BASE_SPEED, 0, 0, fast, SQ_TRANSPORT_OK);
+  audio(131, .15625, fast, 0, 1, fast); ack(seq);
+  assert(snap().rate == fast && snap().traversal_revision == begin);
+  printf("settled full gain: seq=%llu rate=%a cursor=%a\n", (unsigned long long)seq, snap().rate, cursor);
+  seq = command(SQ_TRANSPORT_SET_BASE_SPEED, 0, 0, 1.078125, SQ_TRANSPORT_OK);
+  audio(19, fast, 1.078125, 0, 1, 0); ack(seq);
+  assert(sq_transport_file_poll(host, owner, &f) == SQ_TRANSPORT_OK);
+  assert(f.phase == SQ_TRANSPORT_FILE_READY && !f.missing_pcm_frames);
+  assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
   assert(unlink(path) == 0);
 }
 
@@ -674,6 +761,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "paused") == 0) paused_scratch();
   else if (argc == 2 && strcmp(argv[1], "watchdog") == 0) stationary_watchdog();
   else if (argc == 2 && strcmp(argv[1], "base_speed") == 0) persistent_base_speed();
+  else if (argc == 3 && strcmp(argv[1], "file_scratch_base_speed") == 0) file_scratch_base_speed(argv[2]);
   else if (argc == 3 && strcmp(argv[1], "resident_endpoint") == 0) {
     const int end = strcmp(argv[2], "end") == 0;
     assert(end || strcmp(argv[2], "cancel") == 0);

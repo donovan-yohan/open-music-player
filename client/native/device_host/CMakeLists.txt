@@ -78,8 +78,10 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       add_test(NAME device_signed_paused_scratch COMMAND device_signed_transport paused)
       add_test(NAME device_signed_stationary_watchdog COMMAND device_signed_transport watchdog)
       add_test(NAME device_signed_base_speed COMMAND device_signed_transport base_speed)
+      add_test(NAME device_file_scratch_base_speed COMMAND device_signed_transport
+        file_scratch_base_speed "${CMAKE_CURRENT_BINARY_DIR}")
       set_tests_properties(device_signed_transport device_signed_paused_scratch
-        device_signed_stationary_watchdog device_signed_base_speed PROPERTIES TIMEOUT 30)
+        device_signed_stationary_watchdog device_signed_base_speed device_file_scratch_base_speed PROPERTIES TIMEOUT 30)
       foreach(release end cancel)
         set(case device_resident_endpoint_${release})
         add_test(NAME ${case} COMMAND device_signed_transport resident_endpoint ${release})

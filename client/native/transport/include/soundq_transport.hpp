@@ -248,10 +248,13 @@ public:
     // preserving its FIFO predecessor's rendered coverage after this block's moves.
     // A later unconditional window or source change keeps its FIFO position;
     // earlier attempts it replaces before rendering settle on their dequeue pair.
-    // A true return only queues the attempt. Retain both windows and writable
-    // result storage through this sequence's post-block structural receipt.
-    // The callback writes once per attempt in FIFO order; read only after that
-    // fence. Applied describes that attempt, not necessarily final residency.
+    // A true return only queues the attempt. Retain both windows through this
+    // sequence's post-block structural receipt. Keep each result writable until
+    // the post-block structural receipt of its last queued writer, and do not
+    // read it before that fence. The callback writes once per attempt in FIFO
+    // order. Use distinct result objects to read per-attempt decisions; shared
+    // storage exposes only the last queued writer's decision. Applied describes
+    // an attempt, not necessarily final residency.
     bool publishCoveringWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                                const PcmWindow& window, WindowResult& result) noexcept;
     // Ordinary listening speed handoff: replace residency AND set the deck rate

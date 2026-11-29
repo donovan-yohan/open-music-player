@@ -163,6 +163,7 @@ const float* pagedTap(const PcmWindow& window, uint64_t frame) noexcept {
 uint64_t nextTap(uint64_t index, uint64_t frames) noexcept {
     return frames ? std::min(index + 1, frames - 1) : index + 1;
 }
+enum class RateRampPolicy { Varispeed, ListeningPace, ScratchRelease };
 struct Deck {
     const ScheduleClip* scheduledClip = nullptr;
     Source source{};
@@ -182,7 +183,7 @@ struct Deck {
     bool playing = false;
     bool scratching = false;
     bool heldScratch = false;
-    bool returningPace = false;
+    RateRampPolicy rateRampPolicy = RateRampPolicy::Varispeed;
     bool savedPlaying = false;
     double savedRate = 1;
     uint64_t gesture = 0;
@@ -283,12 +284,19 @@ struct Engine::Impl {
     bool boundarySample() noexcept {
         if(!boundaryCurrent()) {boundary={};return true;}
         auto& a=decks[boundary.out];auto& b=decks[boundary.in];
-        if(!a.playing || a.cursor>=a.source.frames)return true;
-        if(!boundary.begun && a.cursor>=boundary.start) {boundary.begun=true;b.playing=true;}
-        if(!boundary.begun || boundary.elapsed>=boundary.length)return true;
+        if(!boundaryOverlap(a.playing,a.cursor,boundary.begun,b.playing,boundary.elapsed))return true;
         // Missing PCM cannot advance just one side of an accepted overlap.
         for(auto* d:{&a,&b}) {const auto n=static_cast<uint64_t>(d->cursor);if(n>=d->source.frames || !d->tap(n) || !d->tap(std::min(n+1,d->source.frames-1))){++d->missingPcmFrames;return false;}}
         return true;
+    }
+    bool boundaryOverlap(bool outPlaying, double outCursor, bool& begun,
+                         bool& inPlaying, uint64_t elapsed) const noexcept {
+        if (!outPlaying || outCursor >= decks[boundary.out].source.frames) return false;
+        if (!begun && outCursor >= boundary.start) { begun = true; inPlaying = true; }
+        return advancesBoundary(outPlaying, begun, elapsed);
+    }
+    bool advancesBoundary(bool outPlaying, bool begun, uint64_t elapsed) const noexcept {
+        return outPlaying && begun && elapsed < boundary.length;
     }
     const Schedule* schedule = nullptr;
     const Schedule* producerSchedule = nullptr;
@@ -482,13 +490,17 @@ struct Engine::Impl {
         } else if (c.operation == Operation::PauseRestorePace) {
             d.playing = d.scratching = d.heldScratch = false;
             d.gesture = 0;
-            d.returningPace = false;
+            d.rateRampPolicy = RateRampPolicy::Varispeed;
             d.rate.jump(d.listening = c.value);
         } else if (c.operation == Operation::ReturnResidentPace) {
             d.listening = c.value;
-            d.returningPace = d.playing && d.rate.value != c.value;
-            if (d.returningPace) d.rate.set(c.value);
-            else d.rate.jump(c.value);
+            if (d.playing && d.rate.value != c.value) {
+                // A release receipt can precede ramp settlement. Retarget its
+                // motion without bypassing attenuation around zero.
+                if (!d.rate.remaining || d.rateRampPolicy != RateRampPolicy::ScratchRelease)
+                    d.rateRampPolicy = RateRampPolicy::ListeningPace;
+                d.rate.set(c.value);
+            } else d.rate.jump(c.value);
         } else if (c.operation == Operation::Seek) {
             // Seeking positions the cursor. Completion belongs to admitted forward
             // motion, including Play after a paused seek to the exact endpoint.
@@ -498,7 +510,7 @@ struct Engine::Impl {
             // Quiescence reasserts ordinary rate after Pause. An unchanged rate
             // is not a new traversal and must not strand the listening journal.
             if (c.value != d.rate.target) d.traversalRevision = c.sequence;
-            d.returningPace = false;
+            d.rateRampPolicy = RateRampPolicy::Varispeed;
             d.rate.set(c.value);
             d.moveSequence = std::max(d.moveSequence, c.sequence);
         } else if (c.operation == Operation::SetGain) {
@@ -507,7 +519,7 @@ struct Engine::Impl {
             d.traversalRevision = c.sequence;
             d.savedPlaying = d.playing; d.savedRate = d.rate.target;
             d.scratching = true; d.gesture = c.gesture; d.moveSequence = c.sequence;
-            d.returningPace = false;
+            d.rateRampPolicy = RateRampPolicy::Varispeed;
             d.heldScratch = c.operation == Operation::BeginScratchHeld;
             if (d.heldScratch) {
                 if (d.savedPlaying) d.rate.set(0);
@@ -522,7 +534,10 @@ struct Engine::Impl {
                     // A paused grab always restores pace immediately. Only the file
                     // lease opts out of the resident ramp when a playing grab parks.
                     d.rate.jump(d.savedRate);
-                } else d.rate.set(d.savedRate);
+                } else {
+                    d.rateRampPolicy = RateRampPolicy::ScratchRelease;
+                    d.rate.set(d.savedRate);
+                }
                 d.heldScratch = false;
             }
         }
@@ -600,9 +615,114 @@ struct Engine::Impl {
         }
         return true;
     }
+    // Trace only the two deck clocks and descriptor coverage, never PCM. When
+    // the overlap gate blocks, neither cursor nor the fade clock moves, so
+    // no more pairs are reachable in this block. Ramps alone cannot unblock
+    // the gate. A paused incoming deck can start mid-block.
+    template<class Visit>
+    bool visitBoundaryTaps(uint32_t frames, Visit visit) const noexcept {
+        struct Motion { Ramp rate; double cursor; bool playing; };
+        const std::array<const Deck*, 2> pair{&decks[boundary.out], &decks[boundary.in]};
+        std::array<Motion, 2> motion{{{pair[0]->rate, pair[0]->cursor, pair[0]->playing},
+                                      {pair[1]->rate, pair[1]->cursor, pair[1]->playing}}};
+        auto begun = boundary.begun;
+        auto elapsed = boundary.elapsed;
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            if (!motion[0].playing && !motion[1].playing) break;
+            const bool overlap = boundaryOverlap(motion[0].playing, motion[0].cursor, begun,
+                                                  motion[1].playing, elapsed);
+            if (overlap) {
+                std::array<uint64_t, 2> taps{};
+                for (uint32_t i = 0; i < pair.size(); ++i) {
+                    const auto& d = *pair[i];
+                    taps[i] = static_cast<uint64_t>(motion[i].cursor);
+                    if (taps[i] >= d.source.frames) return true;
+                    if (d.paged && !coversPair(d, d.window, taps[i])) return visit(i, taps[i], false);
+                }
+                // Even a stationary member's pair gates its peer and the
+                // fade clock. An already blocked overlap protects neither.
+                for (uint32_t i = 0; i < pair.size(); ++i)
+                    if (!visit(i, taps[i], true)) return false;
+            }
+            // At the outgoing EOF sentinel the renderer skips the gate, but
+            // can still advance a begun fade while reversing off the endpoint.
+            if (advancesBoundary(motion[0].playing, begun, elapsed)) ++elapsed;
+            for (uint32_t i = 0; i < pair.size(); ++i) {
+                const auto& d = *pair[i];
+                auto& m = motion[i];
+                advanceDeckRate(d, m.rate, renderedFrames + frame);
+                if (!m.playing || m.rate.value == 0) continue;
+                const auto end = static_cast<double>(d.source.frames);
+                double position = m.cursor;
+                if (position >= end) {
+                    if (m.rate.value > 0) {
+                        if (!d.scratching) m.playing = false;
+                        continue;
+                    }
+                    position = end - 1;
+                }
+                if (position == 0 && m.rate.value < 0) continue;
+                if (!overlap) { // Within overlap both tap pairs were checked above.
+                    const auto tap = static_cast<uint64_t>(position);
+                    const bool covered = !d.paged || coversPair(d, d.window, tap);
+                    if (!visit(i, tap, covered)) return false;
+                    if (!covered) continue;
+                }
+                m.cursor = std::clamp(steppedCursor(d, position, m.rate.value), 0., end);
+                if (m.cursor == end && !d.scratching) m.playing = false;
+            }
+        }
+        return true;
+    }
+    void applyBoundaryWindows(uint32_t frames) noexcept {
+        auto out = windowAttempts.first[boundary.out];
+        auto in = windowAttempts.first[boundary.in];
+        constexpr auto noTap = std::numeric_limits<uint64_t>::max();
+        struct Coverage { uint64_t low = noTap, high = 0, missing = noTap; };
+        std::array<Coverage, 2> coverage{};
+        bool traced = false;
+        while (out || in) {
+            // Only the paired decks share a clock; merge their existing FIFO
+            // lists so a refill can extend the next attempt's protected reach.
+            const uint32_t member = out && (!in || out < in) ? 0 : 1;
+            auto& slot = member == 0 ? out : in;
+            auto& attempt = windowAttempts.entries[slot - 1];
+            slot = attempt.next;
+            auto& d = decks[member == 0 ? boundary.out : boundary.in];
+            if (!coversPair(d, attempt.window, currentTap(d))) continue;
+            if (!traced) {
+                coverage = {};
+                visitBoundaryTaps(frames, [&](uint32_t i, uint64_t tap, bool covered) noexcept {
+                    auto& span = coverage[i];
+                    if (covered) { span.low = std::min(span.low, tap); span.high = std::max(span.high, tap); }
+                    else if (span.missing == noTap) span.missing = tap;
+                    return true;
+                });
+                traced = true;
+            }
+            const auto& span = coverage[member];
+            if (span.low != noTap && !coversRange(attempt.window, span.low, nextTap(span.high, d.source.frames))) {
+                // A sparse window can skip over unvisited intervals, just as
+                // in the unpaired trace. Only replay when extrema are covered.
+                if (!coversPair(d, attempt.window, span.low) || !coversPair(d, attempt.window, span.high) ||
+                    !visitBoundaryTaps(frames, [&](uint32_t i, uint64_t tap, bool covered) noexcept {
+                        return i != member || !covered || coversPair(d, attempt.window, tap);
+                    })) continue;
+            }
+            d.window = attempt.window;
+            attempt.decision = WindowResult::Applied;
+            // A missing pair holds its cursor. Only filling that first miss
+            // can extend this trace; covering-only swaps reuse both summaries.
+            if (span.missing != noTap && coversPair(d, d.window, span.missing)) traced = false;
+        }
+    }
     void applyWindows(uint32_t frames) noexcept {
         if (!windowAttempts.count) return;
+        const bool paired = frames && boundaryCurrent() && decks[boundary.out].playing &&
+            boundary.elapsed < boundary.length;
+        if (paired) applyBoundaryWindows(frames);
         for (std::size_t i = 0; i < decks.size(); ++i) {
+            if (paired && (i == boundary.out || i == boundary.in)) continue;
             auto slot = windowAttempts.first[i];
             if (!slot) continue;
             auto& d = decks[i];
@@ -769,7 +889,7 @@ struct Engine::Impl {
                     if (envelope.frame) d.source.frames = envelope.frame;
                     const auto previous = d.rate.value;
                     d.window = envelope.window;
-                    d.returningPace = false;
+                    d.rateRampPolicy = RateRampPolicy::Varispeed;
                     d.rate.value = d.rate.target = d.listening = c.value; d.rate.remaining = 0;
                     retimeBoundary(c.deck, previous);
                 } else refused.fetch_add(1, std::memory_order_relaxed);
@@ -1488,7 +1608,8 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
     for (uint32_t frame = 0; frame < frames; ++frame) {
         double left = 0; double right = 0;
         const bool boundaryReady=p.schedule || p.boundarySample();
-        const bool advanceBoundary=!p.schedule && boundaryReady && p.boundaryCurrent() && p.boundary.begun && p.decks[p.boundary.out].playing && p.boundary.elapsed<p.boundary.length;
+        const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
+            p.advancesBoundary(p.decks[p.boundary.out].playing, p.boundary.begun, p.boundary.elapsed);
         if (p.schedule) {if(prepared)p.scheduleSample(left,right,p.renderedFrames+frame);}
         else for (auto& d : p.decks) {
             const bool stemDeck = &d == &p.decks[0];
@@ -1517,7 +1638,8 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             const auto fraction = position - static_cast<double>(index);
             // Scratch/varispeed slow motion attenuates; an accepted listening speed does not.
             const auto slow = d.scratching ? std::abs(d.rate.value) :
-                (d.returningPace && d.rate.remaining ? 1.0 : std::abs(d.rate.value) / d.listening);
+                (d.rateRampPolicy == RateRampPolicy::ListeningPace && d.rate.remaining
+                 ? 1.0 : std::abs(d.rate.value) / d.listening);
             const auto level = d.gain.value * std::min(1.0, slow) * p.boundaryGain(static_cast<uint32_t>(&d-p.decks.data()));
             const auto* firstTap = d.tap(index);
             const auto* nextTap = d.tap(next);
