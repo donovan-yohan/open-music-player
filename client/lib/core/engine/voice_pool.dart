@@ -1149,17 +1149,21 @@ class VoicePool {
     List<MixClip> active, {
     bool syncVoicesOnRelease = false,
   }) {
-    if (active.isEmpty) {
+    // Voice events can supply the full overlap, but _syncAt only admits the
+    // first _maxVoices clips in model order.
+    final demanded =
+        active.length <= _maxVoices ? active : active.take(_maxVoices);
+    if (demanded.isEmpty) {
       _clock.releaseHold(syncVoices: syncVoicesOnRelease);
       return;
     }
     final hasReady =
-        active.any((clip) => _activeVoices[clip.id]?.isReady ?? false);
+        demanded.any((clip) => _activeVoices[clip.id]?.isReady ?? false);
     final allFailed =
-        active.every((clip) => _voiceStatus[clip.id] == VoiceEventKind.error);
+        demanded.every((clip) => _voiceStatus[clip.id] == VoiceEventKind.error);
     if (hasReady || allFailed) {
       _clock.releaseHold(syncVoices: syncVoicesOnRelease);
-    } else if (active.every((clip) =>
+    } else if (demanded.every((clip) =>
         _activeVoices.containsKey(clip.id) ||
         _voiceStatus[clip.id] == VoiceEventKind.error)) {
       // A gain tick or a voice event can see a timeline boundary before the

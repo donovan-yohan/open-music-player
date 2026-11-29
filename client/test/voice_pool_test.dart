@@ -446,6 +446,43 @@ void main() {
     });
   }
 
+  test('buffering holds for the admitted voice when an overlap exceeds the cap',
+      () async {
+    await pool.dispose();
+    pool = VoicePool(
+      clock: clock,
+      maxVoices: 1,
+      voiceFactory: () => FakeVoice('capped', capacityFailures),
+      resolver: resolver,
+    );
+    await pool.start();
+    await pool.loadMix(TimelineModel(clips: [_clip('a', 0), _clip('b', 5000)]));
+    await _play(clock, pool);
+
+    now = now.add(const Duration(milliseconds: 6000));
+    await pool.syncAt(6000);
+    final a = pool.activeVoices['a'] as FakeVoice;
+    expect(pool.activeVoices.keys, ['a']);
+    expect(a.isPlaying, isTrue);
+    expect(clock.positionMs, 6000);
+    expect(clock.isBufferingHeld, isFalse);
+
+    a.setBuffering(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(clock.isBufferingHeld, isTrue);
+    now = now.add(const Duration(milliseconds: 100));
+    expect(clock.positionMs, 6000);
+    expect(resolver.resolvedClipIds, ['a']);
+
+    a.setBuffering(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(clock.isBufferingHeld, isFalse);
+    now = now.add(const Duration(milliseconds: 50));
+    expect(clock.positionMs, 6050);
+    expect(pool.activeVoices['a'], same(a));
+    expect(a.playCount, 1);
+  });
+
   test('stop releases all teardown state after a level update fails', () async {
     for (final voice in voices) {
       voice.pitchSupported = false;
@@ -1049,6 +1086,14 @@ class FakeVoice implements Voice {
   Future<bool> setPitch(double factor) async {
     pitchLog.add(factor);
     return pitchSupported;
+  }
+
+  void setBuffering(bool buffering) {
+    assert(_loaded && _playing);
+    _ready = !buffering;
+    _events.add(VoiceEvent(
+      buffering ? VoiceEventKind.buffering : VoiceEventKind.ready,
+    ));
   }
 
   // JustAudio retains logical playing/ready when its native item ends.
