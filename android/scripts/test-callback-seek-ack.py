@@ -21,7 +21,8 @@ package callbackseek
 object Player { const val STATE_ENDED=4;const val STATE_READY=3;const val STATE_BUFFERING=2 }
 data class Deck(val positionMs:Long,val durationMs:Long,val eofCount:Long,val ready:Boolean=true,
  val traversalRevision:Long=0,val appliedSeekSequence:Long=4,val initialSeekSequence:Long=0,
- val naturalEnd:Any?=null)
+ val naturalEnd:Any?=null,val endpointEofSeekSequence:Long?=null,val sourceFrames:Long=durationMs,
+ val sourceFrame:Double=positionMs.toDouble(),val playing:Boolean=false)
 class Journal {
  fun acknowledgeSeek(deck:Int,revision:Long,position:Long){}
  fun observe(snapshot:Any,allowNatural:Boolean){}
@@ -35,15 +36,20 @@ class Probe(var desiredSeek:Long?,var submittedSeek:Long?,var eofCount:Long) {
  fun seekAwaitingObservation()=desiredSeek!=null // this probe has no Play Along cue
  APPLY_SEEK
  fun dispatchIntent(){error("Unexpected Play")}
- fun seekNative(target:Long) { error("Unexpected pending seek $target") }
+ fun seekNative(target:Long) { check(submittedSeek==target) { "Unexpected new seek $target" } }
  fun observe(deck:Deck):Boolean {
- var resumeAfterSeek=false;var seekNaturalEnd=false;val journalOrdinary=false;val seekPending=seekAwaitingObservation();val snapshot=Any()
+ var resumeAfterSeek=false;var seekEnd=false;val journalOrdinary=false;val seekPending=seekAwaitingObservation();val snapshot=Any()
  BODY
  return eof
  }
 }
 fun main() {
  check(Probe(3000,3000,0).observe(Deck(3000,3000,1))) { "Endpoint seek ACK swallowed new completion" }
+ val split=Probe(3000,3000,0)
+ check(!split.observe(Deck(3000,3000,1,appliedSeekSequence=0,endpointEofSeekSequence=4))) { "Event stamp must not substitute for structural ACK" }
+ check(split.observe(Deck(3000,3000,1,endpointEofSeekSequence=4))) { "Qualified endpoint completion must survive the early count" }
+ check(!Probe(3000,3000,0).observe(Deck(3000,3000,1,endpointEofSeekSequence=3))) { "An older untagged end cannot complete a newer exact seek" }
+ check(!Probe(3000,3000,0).observe(Deck(3000,3000,1,endpointEofSeekSequence=4,sourceFrame=2999.5))) { "Rounded cursor must not forge the decoded endpoint" }
  check(!Probe(0,0,0).observe(Deck(0,3000,1))) { "Backward seek must fence earlier EOF" }
  check(Probe(2990,2990,0).observe(Deck(3000,3000,1,naturalEnd=Unit))) { "Below-end seek ACK swallowed a qualified natural end" }
  check(Probe(2990,2990,1).observe(Deck(3000,3000,1,naturalEnd=Unit))) { "An earlier unacknowledged poll swallowed the later exact receipt" }

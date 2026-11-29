@@ -1904,11 +1904,11 @@ internal class NativeCallbackPlayer(
         acknowledgedPlaying = deck.playing
         observeSpeed(deck)
         var resumeAfterSeek = false
-        var seekNaturalEnd = false
+        var seekEnd = false
         cueApplication?.let { cue ->
             if (deck.ready && deck.appliedSeekSequence == cue.sequence) {
                 cueApplication = null
-                seekNaturalEnd = observeAppliedSeek(deck, cue.target)
+                seekEnd = observeAppliedSeek(deck, cue.target)
                 cue.presentation?.takeIf { it.revision == transportRevision }?.acknowledged = true
                 if (playback == Player.STATE_ENDED) playback = Player.STATE_READY
                 // Resume only the still-current Play intent, and only when the
@@ -1922,9 +1922,9 @@ internal class NativeCallbackPlayer(
             submittedSeekSequence > 0 && deck.appliedSeekSequence == submittedSeekSequence) {
             desiredSeek = null
             submittedSeek = null
-            seekNaturalEnd = observeAppliedSeek(deck, seekTarget)
+            seekEnd = observeAppliedSeek(deck, seekTarget)
             resumeAfterSeek = intent
-            acknowledgeClockSeek(seekTarget)?.takeIf { seekNaturalEnd }
+            acknowledgeClockSeek(seekTarget)?.takeIf { seekEnd }
         } else null
         // Queue the exact sample after its traversal ACK, before EOF can retire
         // the binding or start a repeat/successor. There may be no later poll.
@@ -1936,8 +1936,12 @@ internal class NativeCallbackPlayer(
             pendingClockSeek()?.takeIf { it.loadedAtTarget }?.acknowledged = true
         if (deck.ready && desiredSeek != null) seekNative(requireNotNull(desiredSeek))
         if (playback != Player.STATE_ENDED) playback = if (deck.ready) Player.STATE_READY else Player.STATE_BUFFERING
-        val eof = !seekAwaitingObservation() && (seekNaturalEnd || deck.eofCount > eofCount)
-        eofCount = maxOf(eofCount, deck.eofCount)
+        val awaitingSeek = seekAwaitingObservation()
+        val eof = !awaitingSeek && (seekEnd || deck.eofCount > eofCount)
+        // The renderer's generic EOF can arrive ahead of the structural ACK.
+        // Defer spending it until we can attribute it, but keep legacy behavior
+        // when the producer cannot distinguish an older generic count.
+        if (!awaitingSeek || deck.endpointEofSeekSequence == null) eofCount = maxOf(eofCount, deck.eofCount)
         if (eof) {
             if (preview != null) { finishDiscoveryPreview(keepPending = true); return }
             val outgoing = selected() ?: return
@@ -1968,11 +1972,13 @@ internal class NativeCallbackPlayer(
     private fun observeAppliedSeek(deck: NativeCallbackDeck, target: Long): Boolean {
         acknowledgedSeekPosition = deck.positionMs.coerceAtLeast(0)
         journal.acknowledgeSeek(ordinaryDeck, deck.traversalRevision, deck.positionMs)
-        // Keep the legacy generic-counter policy. Only a natural end stamped
-        // on the acknowledged traversal can complete independently of that
-        // counter, which a poll without the structural ACK may already have seen.
-        if (target < deck.durationMs) eofCount = maxOf(eofCount, deck.eofCount)
-        return deck.naturalEnd != null
+        val endpoint = deck.appliedSeekSequence > 0 && deck.endpointEofSeekSequence == deck.appliedSeekSequence &&
+            deck.durationMs > 0 && target >= deck.durationMs && deck.sourceFrames > 0 && deck.sourceFrame >= deck.sourceFrames.toDouble() &&
+            !deck.playing && deck.eofCount > eofCount
+        // Below-end seeks fence old EOF. A modern producer must also prove an
+        // endpoint count belongs to this exact seek, not to a stopped old block.
+        if (target < deck.durationMs || (deck.endpointEofSeekSequence != null && !endpoint)) eofCount = maxOf(eofCount, deck.eofCount)
+        return deck.naturalEnd != null || endpoint
     }
 
     override fun addCompletionListener(listener: (MediaItem) -> Unit) { completions.add(listener) }

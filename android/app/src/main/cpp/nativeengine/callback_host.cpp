@@ -821,6 +821,7 @@ struct Host final : Callbacks {
                 << ",\"eofCount\":" << (matching ? d.eofCount : 0)
                 << ",\"traversalRevision\":" << (completionSource ? d.traversalRevision : 0)
                 << ",\"appliedSeekSequence\":" << (completionSource && d.appliedSeekSequence <= structural ? d.appliedSeekSequence : 0)
+                << ",\"endpointEofSeekSequence\":" << (completionSource ? d.endpointEofSeekSequence : 0)
                 << ",\"initialSeekSequence\":" << (ready ? w->initialSeekSequence() : 0)
                 << ",\"firstNonSilentRenderNanos\":" << (completionSource ? d.firstNonSilentRenderNanos : 0)
                 << ",\"naturalEndCount\":" << (completionSource ? d.naturalEndCount : 0)

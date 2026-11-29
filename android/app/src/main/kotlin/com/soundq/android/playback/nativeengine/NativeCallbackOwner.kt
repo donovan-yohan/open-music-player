@@ -36,6 +36,8 @@ internal data class NativeCallbackDeck(
     val handoffPaused: Boolean = false,
     val appliedSeekSequence: Long = 0,
     val initialSeekSequence: Long = 0,
+    // Null only for legacy producers. This event stamp is not a structural ACK.
+    val endpointEofSeekSequence: Long? = null,
 )
 
 internal data class NativeCallbackSnapshot(
@@ -84,6 +86,7 @@ internal data class NativeCallbackSnapshot(
                 ordinarySample && deck.optBoolean("handoffPaused"),
                 if (ordinarySample) deck.optLong("appliedSeekSequence") else 0,
                 if (ordinarySample) deck.optLong("initialSeekSequence") else 0,
+                if (deck.has("endpointEofSeekSequence")) deck.optLong("endpointEofSeekSequence") else null,
             ) }
             val rate = root.optInt("sampleRate", 0)
             return NativeCallbackSnapshot(json, root.getInt("error"), decks.first(), decks,

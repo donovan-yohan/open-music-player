@@ -630,8 +630,57 @@ class DiscoveryPreviewHandoffTest {
     @Test fun cueAndSameAckNaturalEndSurvivesAnEarlierSampleWithoutTheStructuralReceipt() =
         naturalEndInSeekAck(playAlong = true, splitStructuralReceipt = true)
 
+    @Test fun ordinaryEndpointEofOnAckAdvancesWithSuccess() = naturalEndInSeekAck(playAlong = false, endpoint = true)
+    @Test fun ordinaryEndpointEofBeforeAckAdvancesOnlyOnAck() = naturalEndInSeekAck(playAlong = false, endpoint = true, splitStructuralReceipt = true)
+    @Test fun cueEndpointEofOnAckAdvancesWithSuccess() = naturalEndInSeekAck(playAlong = true, endpoint = true)
+    @Test fun cueEndpointEofBeforeAckAdvancesOnlyOnAck() = naturalEndInSeekAck(playAlong = true, endpoint = true, splitStructuralReceipt = true)
+    @Test fun ordinaryEndpointReplyDoesNotOutlivePause() = naturalEndInSeekAck(playAlong = false, endpoint = true, laterIntent = LaterIntent.Pause)
+    @Test fun ordinaryEndpointReplyDoesNotOutliveSeek() = naturalEndInSeekAck(playAlong = false, endpoint = true, laterIntent = LaterIntent.Seek)
+
+    @Test fun oldEndpointCountCannotClaimTheNextEndpointAck() = staleEndpointEof(publishBeforeAck = false)
+    @Test fun mismatchedEndpointReceiptCannotSettleOrAdvance() = staleEndpointEof(publishBeforeAck = true)
+
+    private fun staleEndpointEof(publishBeforeAck: Boolean) = Fixture(playAlong = true).use { f ->
+        f.hw.publishNaturalEnd = true
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000),
+            Track(TrackId(2), "Successor", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("ordinary queue and clock ready") { f.player.isPlaying && f.projection.state.value.clockAuthority != null && f.projection.state.value.playAlongSource != null }
+        val original = f.player.currentMediaItem!!.mediaId
+        val oldSeek = f.hw.appliedSeek(0)
+        val command = CueReturn(f, 6_000L, playAlong = false)
+        val sequence = command.use {
+            val seq = command.entered()
+            assertNotEquals(oldSeek, seq)
+            // The old block stopped before the new seek consumed. The new
+            // seek reaches the endpoint while stopped and adds no EOF count.
+            f.hw.cursor(0, 6_000L)
+            f.hw.eof(0, natural = false)
+            if (!publishBeforeAck) f.hw.acknowledgeHeldSeek()
+            seq
+        }
+        if (publishBeforeAck) {
+            val polls = f.hw.polls
+            f.drain("old stopped endpoint with a mismatched receipt reached Main") {
+                val sample = NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck
+                f.hw.polls >= polls + 3 && sample.ready && sample.eofCount == 1L && sample.appliedSeekSequence == oldSeek
+            }
+            assertFalse(command.reply.isDone)
+            assertTrue(f.completed.isEmpty())
+            f.hw.acknowledgeHeldSeek()
+        }
+        assertEquals(sequence, f.hw.appliedSeek(0))
+        f.drain("endpoint command settled on its exact cursor ACK") { command.reply.isDone }
+        f.settled()
+        assertTrue("old generic EOF cannot advance on a newer exact endpoint ACK", f.completed.isEmpty())
+        assertEquals(original, f.player.currentMediaItem?.mediaId)
+        assertEquals(6_000L, f.player.currentPosition)
+        assertEquals(SessionResult.RESULT_SUCCESS, command.reply.get().resultCode)
+    }
+
     private fun naturalEndInSeekAck(playAlong: Boolean, hasSuccessor: Boolean = true, splitStructuralReceipt: Boolean = false,
-        laterIntent: LaterIntent? = null, repeatOne: Boolean = false) = Fixture(playAlong = true).use { f ->
+        laterIntent: LaterIntent? = null, repeatOne: Boolean = false, endpoint: Boolean = false) = Fixture(playAlong = true).use { f ->
         val duration = 700_000L
         f.hw.ordinaryDuration = duration
         val repo = f.graph.phoneAudio
@@ -657,7 +706,7 @@ class DiscoveryPreviewHandoffTest {
         val revision = f.hw.traversal(0)
         val oldPlays = f.hw.transport.count { it.operation == 1 && it.identity == identity }
         assertEquals(0, f.hw.fadeArms)
-        val seek = CueReturn(f, duration - 10, playAlong = playAlong)
+        val seek = CueReturn(f, if (endpoint) duration else duration - 10, playAlong = playAlong)
         // Admit a newer native intent synchronously on the transition notification,
         // after exact ACK and handoff but before the ordinary waiter resumes.
         val laterAdmission = CompletableFuture<Triple<Boolean, Long, Long>>()
@@ -686,10 +735,13 @@ class DiscoveryPreviewHandoffTest {
                 f.hw.holdSeek = false
                 assertTrue("seek preserves playing intent on the renderer", f.hw.isPlaying(0))
                 f.hw.cursor(0, duration)
-                f.hw.eof(0)
-                val sample = NativeCallbackSnapshot.parse(f.hw.state(1)).deck
+                f.hw.eof(0, natural = !endpoint)
+                val raw = f.hw.state(1)
+                val sample = NativeCallbackSnapshot.parse(raw).deck
                 assertEquals(sequence, sample.appliedSeekSequence)
-                assertEquals(NativeNaturalEndReceipt(1, identity, identity, revision + 1), sample.naturalEnd)
+                assertEquals(if (endpoint) null else NativeNaturalEndReceipt(1, identity, identity, revision + 1), sample.naturalEnd)
+                assertEquals(1L, sample.eofCount)
+                if (endpoint) assertEquals(sequence, JSONObject(raw).getJSONArray("decks").getJSONObject(0).getLong("endpointEofSeekSequence"))
                 assertEquals(duration, sample.positionMs)
                 assertFalse(sample.playing)
                 assertEquals(12_000L, history()?.bookmark?.positionMs)
@@ -704,9 +756,10 @@ class DiscoveryPreviewHandoffTest {
                 val before = f.hw.polls
                 // JNI samples the structural frontier before capturing the deck.
                 // A ready terminal cursor can therefore precede its own Seek ACK.
-                f.drain("ready natural EOF reached Main before the structural receipt") {
+                f.drain("ready EOF reached Main before the structural receipt") {
                     val early = NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck
-                    f.hw.polls >= before + 3 && early.ready && early.naturalEnd?.traversalRevision == revision + 1 && early.appliedSeekSequence == 0L
+                    f.hw.polls >= before + 3 && early.ready && early.eofCount == 1L && early.traversalRevision == revision + 1 &&
+                        early.appliedSeekSequence == 0L && (early.naturalEnd == null) == endpoint
                 }
                 assertFalse(seek.reply.isDone)
                 assertTrue(f.completed.isEmpty())
@@ -731,7 +784,9 @@ class DiscoveryPreviewHandoffTest {
         }
         // A newer explicit transport action can also revoke the held journal's intent.
         if (laterIntent == null)
-            f.drain("the original post-seek natural EOF qualifies in the journal") { history()?.let { it.bookmark == null } == true }
+            f.drain("only a tagged natural EOF clears the journal bookmark") {
+                history()?.let { it.bookmark?.positionMs == if (endpoint) duration else null } == true
+            }
         if (hasSuccessor) {
             f.drain("actual successor honors the latest intent") {
                 f.player.currentMediaItem?.mediaMetadata?.title == "Successor" && when (laterIntent) {
@@ -758,7 +813,7 @@ class DiscoveryPreviewHandoffTest {
         if (repeatOne) assertEquals(0L, plays.last().position)
         assertEquals(if (repeatOne) 2 else 1, f.hw.transport.count { it.operation == 3 && it.identity == identity })
         if (laterIntent == null) assertEquals(if (repeatOne) 2 else 1, f.hw.transport.count { it.operation == 3 })
-        if (!playAlong && laterIntent == null)
+        if (laterIntent == null)
             assertEquals("the wire ACK survives its own natural handoff", SessionResult.RESULT_SUCCESS, seek.reply.get().resultCode)
     }
 
@@ -2485,7 +2540,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     private data class Deck(val id: Long = 0, var position: Long = 0, var playing: Boolean = false,
                             var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1, var boundaryGain: Double = 1.0,
                             val initialSeek: Long = 0, var appliedSeek: Long = initialSeek,
-                            var naturalEnd: NativeNaturalEndReceipt? = null)
+                            var naturalEnd: NativeNaturalEndReceipt? = null, var endpointEofSeekSequence: Long = 0)
     private val decks = Array(4) { Deck() }
     private var seekSequence = 0L
     private val io = Executors.newCachedThreadPool()
@@ -2658,9 +2713,10 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
         decks[1].apply { position = 400; boundaryGain = 0.35; playing = true }
     }
     @Synchronized fun releaseHeldOverlapPublication() { heldOverlapPublication = null }
-    @Synchronized fun eof(deck: Int) = decks[deck].run {
+    @Synchronized fun eof(deck: Int, natural: Boolean = true) = decks[deck].run {
         playing = false; eof++
-        naturalEnd = NativeNaturalEndReceipt((naturalEnd?.count ?: 0) + 1, id, id, traversal)
+        endpointEofSeekSequence = if (natural) 0L else appliedSeek
+        if (natural) naturalEnd = NativeNaturalEndReceipt((naturalEnd?.count ?: 0) + 1, id, id, traversal)
     }
     @Synchronized fun applyHeldPause(position: Long) { decks[0].position = position; decks[0].playing = false; decks[0].paused = true }
     @Synchronized fun samplePause(position: Long, coherent: Boolean, generationOffset: Long) {
@@ -2704,6 +2760,8 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                     .put("handoffPaused", d.paused).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1)
                     .apply { if (slot < 2 && (publishNaturalEnd || ordinaryDuration > 600_000L)) {
                         put("rate", 1.0)
+                        put("sourceFrame", d.position * 44.1)
+                        put("endpointEofSeekSequence", d.endpointEofSeekSequence)
                         d.naturalEnd?.let { end ->
                             put("naturalEndCount", end.count); put("naturalEndGeneration", end.generation)
                             put("naturalEndIdentity", end.identity); put("naturalEndTraversalRevision", end.traversalRevision)
