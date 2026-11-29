@@ -47,6 +47,7 @@ private class ServicePlayer {
  fun acceptedClockSpans()=spans
  var playAlongSource:SelectedPlayAlongSource?=null
  fun selectedPlayAlongSource()=playAlongSource
+ fun canSeekPlayAlong(source:SelectedPlayAlongSource)=selectedPlayAlongSource()==source
  val calls=mutableListOf<Pair<Int,Long>>();var receipt=true;var during:()->Unit={}
  suspend fun seekClock(i:Int,p:Long,current:()->Boolean):Boolean {if(!current())return false;calls+=i to p;index=i;currentPosition=p;during();return receipt&&current()}
 }
@@ -94,7 +95,8 @@ private class Native {
  var dispatches=0;var prepares=0
  fun seekTo(i:Int,p:Long){dispatches++;index=i;transportRevision++;desiredSeek=p}
  fun prepare(){prepares++;playback=Player.STATE_BUFFERING}
- fun snapshot(ready:Boolean,cursor:Long){acknowledgeClockSeek(ready,cursor)}
+ fun bounded(item:String,position:Long)=position
+ fun snapshot(ready:Boolean,cursor:Long){if(ready)acknowledgeClockSeek(cursor)}
  NATIVE
 }
 // Bridge only for the real-Compose consumer regression. Executes the exact native

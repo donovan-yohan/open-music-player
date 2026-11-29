@@ -192,6 +192,12 @@ Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_control(
             value, static_cast<uint64_t>(eventNanos)) ? JNI_TRUE : JNI_FALSE;
     } catch (...) { return JNI_FALSE; }
 }
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_seek(
+    JNIEnv*, jclass, jlong handle, jint deck, jlong generation, jdouble positionMs) {
+    try { return handle > 0 && generation > 0 ? static_cast<jlong>(registry().seek(handle, deck, generation, positionMs)) : 0; }
+    catch (...) { return 0; }
+}
 extern "C" JNIEXPORT jint JNICALL
 Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_recoverOutput(JNIEnv*, jclass, jlong handle) {
     using soundq::nativeengine::OutputRecovery;

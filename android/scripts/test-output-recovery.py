@@ -102,7 +102,8 @@ class Journal {
 }
 class NativeCallbackDeck(val identity:Long=3,val generation:Long=3,val positionMs:Long=1200,val durationMs:Long=5000,
  val sourceRate:Int=48000,val sourceFrames:Long=240000,val ready:Boolean=true,val playing:Boolean=false,
- val eofCount:Long=0,val error:Int=0,val scratching:Boolean=false,val syncState:Int=0,val traversalRevision:Long=0)
+ val eofCount:Long=0,val error:Int=0,val scratching:Boolean=false,val syncState:Int=0,val traversalRevision:Long=0,
+ val appliedSeekSequence:Long=0,val initialSeekSequence:Long=0)
 class NativeCallbackSnapshot(val error:Int,val deck:NativeCallbackDeck=NativeCallbackDeck(),
  val decks:List<NativeCallbackDeck> = listOf(deck),val scheduleRevision:Long=0,val globalPositionMs:Long=1200,
  val scheduleDurationMs:Long=5000,val scheduleEnded:Boolean=false,val scheduleReady:Boolean=true,val schedulePlaying:Boolean=false,
@@ -148,6 +149,7 @@ class Owner(val calls:Calls) {
 class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  var released=false;var epoch=3L;var transportRevision=4L;var selectedLoaded=true;var arrangement:NativeCallbackArrangement?=null
  var desiredSeek:Long?=null;var submittedSeek:Long?=100;var acknowledgedSeekPosition:Long?=null
+ var submittedSeekSequence=0L
  var pausePosition:Long?=null;var acknowledgedPausePosition:Long?=null
  var performanceTransportHeld=false;var performanceDecks=emptyMap<String,String>()
  var intent=true;var acknowledgedPlaying=true;var playback=Player.STATE_READY;var outputUnavailable=false;var error:PlaybackException?=null

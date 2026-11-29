@@ -161,6 +161,49 @@ class DiscoveryPreviewHandoffTest {
         val traversal: List<Int>, val playIntent: Boolean, val playing: Boolean, val state: Int, val generation: Long,
     )
 
+    @Test fun playAlongSeekCannotCancelRendererOverlapAheadOfMain() = Fixture(playAlong = true).use { f ->
+        val preferences = f.graph.crossfadePreferences
+        preferences.load()
+        assertTrue(preferences.setSeconds(checkNotNull(preferences.capture()), 2) { true })
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000), Track(TrackId(2), "Incoming", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("outgoing playing with armed successor") {
+            f.player.isPlaying && f.hw.fadeArms == 1 && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        f.hw.cursor(0, 4_400)
+        f.drain("pre-overlap sample delivered") { f.player.currentPosition == 4_400L }
+        val before = f.projection.state.value
+        val source = checkNotNull(before.playAlongSource)
+        val authority = checkNotNull(before.clockAuthority)
+        val successor = f.hw.identity(1)
+        val revision = f.revision
+        val releaseSnapshot = CountDownLatch(1)
+        f.hw.holdRendererSnapshot = releaseSnapshot
+        try {
+            f.hw.startPreMidpointOverlap()
+            assertTrue(f.hw.isPlaying(1))
+            assertEquals(source, f.player.selectedPlayAlongSource())
+            val reply = f.controller.sendCustomCommand(SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY), Bundle().apply {
+                putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
+                putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+            })
+            // The renderer has started overlap; its evidence cannot yet reach Main.
+            f.drain("service decision ahead of overlap poll", advanceOwner = false) { reply.isDone || f.revision != revision }
+            assertEquals(source, f.player.selectedPlayAlongSource())
+            assertEquals("stale Play Along cue changed transport before the overlap poll", revision, f.revision)
+            assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
+            assertEquals(0, f.hw.fadeCancels)
+            assertEquals(successor, f.hw.identity(1))
+            assertTrue(f.hw.isPlaying(1))
+            assertTrue(f.hw.transport.none { it.operation == 3 })
+        } finally {
+            f.hw.holdRendererSnapshot = null
+            releaseSnapshot.countDown()
+        }
+        f.drain("same overlap is delivered after refusal") { f.player.selectedPlayAlongSource() == null }
+    }
+
     @Test fun stalePlayAlongSeekCannotCancelPreMidpointOverlapButOrdinarySeekCan() = Fixture(playAlong = true).use { f ->
         val preferences = f.graph.crossfadePreferences
         preferences.load() // This fixture does not start AppGraph's background preference loaders.
@@ -251,6 +294,60 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(2_300L, f.player.currentPosition)
         assertEquals(1, f.hw.transport.count { it.operation == 3 })
         assertEquals(owner.source, f.player.selectedPlayAlongSource())
+        assertFalse(f.player.playWhenReady)
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    @Test fun playAlongSeekCannotAcknowledgeNearbyPreSeekSample() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("ordinary native load entered") { f.hw.identity(0) != 0L }
+        f.hw.cursor(0, 2_100)
+        f.drain("ready paused prior cursor") {
+            f.player.currentPosition == 2_100L && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        val captured = f.projection.state.value
+        val owner = checkNotNull(PlayAlongOwner.capture(f.scope, captured))
+        val oldTraversal = f.hw.traversal(0)
+        f.hw.holdSeek = true
+        var confirmed: Boolean? = null
+        f.projection.seekPlayAlongClock(owner, captured, PlayerClockMode.Song, 2_300, { true }) { confirmed = it }
+        f.drain("old traversal sampled repeatedly after seek admission") { f.hw.heldSeekSamples.size >= 3 }
+        assertTrue(f.hw.heldSeekSamples.all { it.position == 2_100L && it.traversal == oldTraversal })
+        assertNull("sample within 250ms is not the applied seek", confirmed)
+        assertFalse(f.player.playWhenReady)
+        val samplesBeforeRetime = f.hw.heldSeekSamples.size
+        f.hw.retime(0)
+        f.drain("unrelated new traversal sampled during held seek") { f.hw.heldSeekSamples.size >= samplesBeforeRetime + 3 }
+        assertEquals(oldTraversal + 1, f.hw.heldSeekSamples.last().traversal)
+        assertNull("new traversal is not necessarily the requested seek", confirmed)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("exact applied seek observed") { confirmed != null }
+        assertEquals(true, confirmed)
+        assertEquals(2_300L, f.player.currentPosition)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    @Test fun ordinaryClockSeekCanUseTheStoppedAssignmentsExactLoaderSeek() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("prepared ordinary selection") { f.player.playbackState == Player.STATE_READY }
+        f.player.stop()
+        f.drain("stopped assignment drained") { f.hw.identity(0) == 0L && f.player.playbackState == Player.STATE_IDLE }
+        val captured = f.projection.state.value
+        val authority = checkNotNull(captured.clockAuthority)
+        val target = ClockDestination(checkNotNull(captured.selectedOccurrence), 200L)
+        f.hw.holdOrdinaryReady = true
+        val reply = f.controller.sendCustomCommand(SessionCommand(CLOCK_SEEK, Bundle.EMPTY), Bundle().apply {
+            putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, target.positionMs, target)))
+        })
+        f.drain("second loader admitted the exact requested cursor but is not ready") { f.hw.ordinaryLoads.size == 2 }
+        assertEquals(target.positionMs, f.hw.ordinaryLoads.last())
+        assertFalse(reply.isDone)
+        f.hw.holdOrdinaryReady = false
+        f.drain("applied loader seek observed") { reply.isDone }
+        assertEquals(SessionResult.RESULT_SUCCESS, reply.get().resultCode)
+        assertEquals(target.positionMs, f.player.currentPosition)
+        assertTrue(f.hw.transport.none { it.operation == 3 }) // no extra live Seek
         assertFalse(f.player.playWhenReady)
         assertTrue(f.hw.played.isEmpty())
     }
@@ -1662,8 +1759,10 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     data class PreviewLoad(val deck: Int, val generation: Long, val input: DiscoveryPreviewInput)
     val previewLoads = CopyOnWriteArrayList<PreviewLoad>()
     private data class Deck(val id: Long = 0, var position: Long = 0, var playing: Boolean = false,
-                            var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1, var boundaryGain: Double = 1.0)
+                            var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1, var boundaryGain: Double = 1.0,
+                            val initialSeek: Long = 0, var appliedSeek: Long = initialSeek)
     private val decks = Array(4) { Deck() }
+    private var seekSequence = 0L
     private val io = Executors.newCachedThreadPool()
     val played = CopyOnWriteArrayList<Int>()
     val acceptedLoads = CopyOnWriteArrayList<OrdinaryLoad>()
@@ -1700,12 +1799,13 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     val reopenAttempts = CopyOnWriteArrayList<Boolean>()
     @Volatile var failPreviewReadiness = false
     @Volatile var holdSeek = false
-    private var heldSeek: Pair<Int, Long>? = null
+    private data class PendingSeek(val slot: Int, val target: Long, val sequence: Long)
+    private var heldSeek: PendingSeek? = null
     data class SeekSample(val position: Long, val traversal: Long)
     val heldSeekSamples = CopyOnWriteArrayList<SeekSample>()
     @Synchronized fun acknowledgeHeldSeek() {
-        val (slot, target) = checkNotNull(heldSeek)
-        decks[slot].position = target; decks[slot].traversal++
+        val (slot, target, sequence) = checkNotNull(heldSeek)
+        decks[slot].apply { position = target; traversal++; appliedSeek = sequence }
         heldSeek = null
     }
 
@@ -1723,7 +1823,9 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     private var generationOffset = 0L
     override fun open() = 1L
     @Synchronized override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long): Boolean {
-        acceptedLoads += OrdinaryLoad(File(path).readText(), positionMs); decks[deck] = Deck(identity, positionMs); return true
+        acceptedLoads += OrdinaryLoad(File(path).readText(), positionMs)
+        decks[deck] = Deck(identity, positionMs, initialSeek = ++seekSequence)
+        return true
     }
     @Synchronized override fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean {
         previewLoads += PreviewLoad(deck, generation, input)
@@ -1742,6 +1844,8 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
         control(handle, 9, 0, 0.0, 0L)
         return recoveryOutcomes.last()
     }
+    @Synchronized override fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long =
+        if (decks[deck].id == generation && control(handle, 3, deck, positionMs, 0L)) seekSequence else 0L
     @Synchronized override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
         if (operation == 7 && deck == 0) beforeOrdinaryGain?.let {
             beforeOrdinaryGain = null
@@ -1788,8 +1892,9 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                 d.playing = false; d.paused = operation == 11
             }
             3 -> {
-                if (holdSeek) { check(heldSeek == null); heldSeek = deck to value.toLong() }
-                else { d.position = value.toLong(); d.traversal++ }
+                val sequence = ++seekSequence
+                if (holdSeek) { check(heldSeek == null); heldSeek = PendingSeek(deck, value.toLong(), sequence) }
+                else { d.position = value.toLong(); d.traversal++; d.appliedSeek = sequence }
             }
             8 -> decks[deck] = Deck()
         }
@@ -1818,9 +1923,15 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     }
     @Synchronized fun identity(deck: Int) = decks[deck].id
     @Synchronized fun traversal(deck: Int) = decks[deck].traversal
+    @Synchronized fun retime(deck: Int) { decks[deck].traversal++ }
     @Synchronized fun isPlaying(deck: Int) = decks[deck].playing
     @Synchronized fun empty() = decks.all { it.id == 0L }
-    @Synchronized override fun state(handle: Long): String {
+    @Volatile var holdRendererSnapshot: CountDownLatch? = null
+    override fun state(handle: Long): String {
+        holdRendererSnapshot?.let { check(it.await(10, TimeUnit.SECONDS)) }
+        return snapshot()
+    }
+    @Synchronized private fun snapshot(): String {
         polls++
         heldSeek?.let { (slot, _) -> heldSeekSamples += SeekSample(decks[slot].position, decks[slot].traversal) }
         // A test takes the unread value at its owner barrier before advancing polling.
@@ -1840,6 +1951,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                     }
                 }
                 put(JSONObject().put("traversalRevision", d.traversal).put("identity", d.id).put("generation", d.id + if (slot == 0) generationOffset else 0).put("positionMs", d.position)
+                    .put("initialSeekSequence", d.initialSeek).put("appliedSeekSequence", d.appliedSeek)
                     .put("durationMs", 6000).put("sourceRate", 44100).put("sourceFrames", 264600)
                     .put("ready", ready).put("preparing", d.id != 0L && !ready).put("playing", d.playing)
                     .put("handoffPaused", d.paused).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1))

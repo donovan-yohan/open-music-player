@@ -67,6 +67,7 @@ internal class NativeCallbackPlayer(
     private var ordinaryPlayAlongRevision: String? = null
     private var playAlongBoundary = 0L
     private var playAlongOverlap = false
+    private var retiringSuccessors = 0
     private var publishedPlayAlongSource: SelectedPlayAlongSource? = null
     var onPlayAlongSourceChanged: (() -> Unit)? = null
 
@@ -79,6 +80,12 @@ internal class NativeCallbackPlayer(
             item.localConfiguration?.uri?.toString() != activeUri || !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope)) return null
         return SelectedPlayAlongSource(item.mediaId, grant.track.value, grant.scope.epoch, ordinaryIdentity, playAlongBoundary, token)
     }
+
+    /** Main dispatch fence, not a second sample of the renderer's last poll.
+     * An armed (or arming) successor may cross the boundary in the next block.
+     * Take custody before acquisition can arm and retain it through unassign ACK. */
+    internal fun canSeekPlayAlong(source: SelectedPlayAlongSource): Boolean =
+        successor == null && retiringSuccessors == 0 && selectedPlayAlongSource() == source
 
     private fun publishPlayAlongSource() {
         val published = selectedPlayAlongSource()
@@ -224,6 +231,7 @@ internal class NativeCallbackPlayer(
             val keepDeck = ordinaryDeck; val keepIdentity = ordinaryIdentity
             val otherDeck = if (keepDeck == c.deck) c.outgoingDeck else c.deck
             val otherIdentity = if (keepDeck == c.deck) c.outgoingIdentity else c.identity
+            retiringSuccessors++
             journal.retire(otherDeck,drain=natural)
             // The borrowed decoder's load/gain commands already settled before arm.
             // Its retained journal wait does not own the outgoing decoder's drain.
@@ -232,6 +240,7 @@ internal class NativeCallbackPlayer(
                 predecessor?.join()
                 if (c.armed || c.arming) owner.crossfade(keepDeck, keepIdentity, otherDeck, otherIdentity, 0) { true }
                 val unloaded = owner.unloadDeck(otherDeck)
+                if (unloaded) retiringSuccessors--
                 if (!unloaded && !released) fail("Crossfade source could not be released")
                 if (unloaded && ordinaryIdentity == keepIdentity && playAlongOverlap) {
                     playAlongOverlap = false
@@ -377,6 +386,7 @@ internal class NativeCallbackPlayer(
     private var seekRevision = 0L
     private var desiredSeek: Long? = null
     private var submittedSeek: Long? = null
+    private var submittedSeekSequence = 0L
     private var acknowledgedSeekPosition: Long? = null
     private var pausePosition: Long? = null
     private var acknowledgedPausePosition: Long? = null
@@ -1280,6 +1290,7 @@ internal class NativeCallbackPlayer(
                 journal.finalCursor(final)
             }
             val drained = if (retiringPreview != null) owner.unloadDeck(retiringDeck) else owner.unload()
+            if (drained && retiringPreview == null) retiringSuccessors = 0
             // Outage/refusal restores paused at the explicitly degraded entry
             // checkpoint. Drain proves custody only, never authorizes Play.
             startFence?.complete(pauseAccepted && drained)
@@ -1332,7 +1343,7 @@ internal class NativeCallbackPlayer(
                 ensureActive()
                 check(current())
                 val original=file as? NativePlaybackSource.BorrowedOriginal
-                val allowResume = fromPark == null && position == 0L && explicitSeek == seekAtPreparation
+                val allowResume = fromPark == null && position == 0L && explicitSeek == seekAtPreparation && pendingClockSeek() == null
                 val initialPosition = if(allowResume && original!=null)journal.initialResume(original,grant,ordinaryDeck) else position
                 if(initialPosition!=position){position=initialPosition;acknowledgedSeekPosition=initialPosition}
                 transferred = true
@@ -1344,7 +1355,11 @@ internal class NativeCallbackPlayer(
                 if (restoredPark === fromPark) restoredPark = null
                 selectedLoaded = true
                 ordinaryPlayAlongRevision = (file as? NativePlaybackSource.OwnedTemporary)?.playAlongRevision
-                desiredSeek = if (position != initialPosition&&acknowledgedSeekPosition==null) position else null
+                val clockSeek = pendingClockSeek()
+                if (clockSeek != null) {
+                    clockSeek.loadedAtTarget = initialPosition == clockSeek.target && position == initialPosition
+                    desiredSeek = clockSeek.target.takeUnless { clockSeek.loadedAtTarget }
+                } else desiredSeek = if (position != initialPosition && acknowledgedSeekPosition == null) position else null
                 withContext(NonCancellable) { owner.control(7, volume.toDouble(), ::current) }
                 // Play is deferred one main turn so existing focus listener can reject it first.
                 dispatchIntent(generation)
@@ -1622,6 +1637,8 @@ internal class NativeCallbackPlayer(
         pausePosition = null
         val target = bounded(items[next], if (positionMs == C.TIME_UNSET || seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)) 0 else positionMs)
         transportRevision++
+        seekRevision++
+        submittedSeek = null
         if (next == index) {
             if (playback == Player.STATE_ENDED) playback = if (selectedLoaded) Player.STATE_READY else Player.STATE_IDLE
             desiredSeek = target
@@ -1638,11 +1655,17 @@ internal class NativeCallbackPlayer(
         return done()
     }
 
-    private class ClockSeekReceipt(val generation:Long,val revision:Long,val target:Long,var acknowledged:Boolean=false)
+    private class ClockSeekReceipt(val generation: Long, val revision: Long, val target: Long) {
+        var loadedAtTarget = false
+        var acknowledged = false
+    }
     private var clockSeekReceipt:ClockSeekReceipt?=null
-    private fun acknowledgeClockSeek(ready:Boolean,cursor:Long) {
-        clockSeekReceipt?.takeIf {ready&&it.generation==epoch&&it.revision==transportRevision&&kotlin.math.abs(cursor-it.target)<=250}
-            ?.acknowledged=true
+    private fun pendingClockSeek(): ClockSeekReceipt? = clockSeekReceipt?.takeIf {
+        it.generation == epoch && it.revision == transportRevision
+    }
+
+    private fun acknowledgeClockSeek(target: Long) {
+        pendingClockSeek()?.takeIf { it.target == target }?.acknowledged = true
     }
 
     /** One indexed seek, retaining play intent. Completion requires a latched native
@@ -1653,7 +1676,7 @@ internal class NativeCallbackPlayer(
         // A restored/stopped queue may not have a decoder yet. Prepare paused;
         // never turn a seek into Play, and never acknowledge an optimistic cursor.
         if(!selectedLoaded&&pending==null&&playback==Player.STATE_IDLE)prepare()
-        val receipt=ClockSeekReceipt(epoch,transportRevision,target)
+        val receipt=ClockSeekReceipt(epoch,transportRevision,bounded(items[index],target))
         clockSeekReceipt=receipt
         fun owns()=current()&&!released&&epoch==receipt.generation&&transportRevision==receipt.revision&&this.index==index&&error==null
         return try {
@@ -1672,14 +1695,23 @@ internal class NativeCallbackPlayer(
         val generation = epoch
         val revision = ++seekRevision
         submittedSeek = target
-        val journalDeck=ordinaryDeck;val journalStamp=journal.stamp(journalDeck)
+        submittedSeekSequence = 0
+        val journalDeck=ordinaryDeck;val identity=ordinaryIdentity;val journalStamp=journal.stamp(journalDeck)
         lifetime.launch {
             val current = { !released && generation == epoch && revision == seekRevision && assignmentCurrent() }
             if(naturalRepeat&&!journal.fenceNaturalRepeat(journalDeck,journalStamp,current)){if(generation==epoch&&revision==seekRevision)submittedSeek=null;return@launch}
             if(arrangement==null&&!journal.beginSeek(ordinaryDeck,revision+2,eofCount)){if(generation==epoch&&revision==seekRevision)submittedSeek=null;return@launch}
-            val accepted = if (arrangement != null) owner.arrangement(3, target, current)
-                else { tail?.join(); owner.controlDeck(ordinaryDeck, 3, target.toDouble(), current) }
-            if (!accepted && generation == epoch && revision == seekRevision) submittedSeek = null
+            if (arrangement != null) {
+                val accepted = owner.arrangement(3, target, current)
+                if (!accepted && generation == epoch && revision == seekRevision) submittedSeek = null
+                return@launch
+            }
+            tail?.join()
+            val sequence = owner.seek(journalDeck, identity, target, current)
+            if (generation == epoch && revision == seekRevision) {
+                submittedSeekSequence = sequence
+                if (sequence == 0L) submittedSeek = null
+            }
         }
     }
 
@@ -1794,18 +1826,22 @@ internal class NativeCallbackPlayer(
         val seekTarget = desiredSeek
         // JNI Seek is admission, not cursor ACK. Ignore an older EOF until native cursor arrives.
         if (seekTarget != null && submittedSeek == seekTarget && deck.ready &&
-            kotlin.math.abs(deck.positionMs - seekTarget) <= 250) {
+            submittedSeekSequence > 0 && deck.appliedSeekSequence == submittedSeekSequence) {
             desiredSeek = null
             submittedSeek = null
             acknowledgedSeekPosition = deck.positionMs.coerceAtLeast(0)
             journal.acknowledgeSeek(ordinaryDeck,deck.traversalRevision,deck.positionMs)
+            acknowledgeClockSeek(seekTarget)
             if(intent)dispatchIntent()
             // Backward seeks fence an older EOF. Endpoint seek completion can
             // arrive in this same snapshot and still belongs to queue policy.
             if (seekTarget < deck.durationMs) eofCount = maxOf(eofCount, deck.eofCount)
         }
         if (desiredSeek == null) position = deck.positionMs.coerceAtLeast(0)
-        acknowledgeClockSeek(deck.ready && desiredSeek == null,deck.positionMs)
+        // Load already seeks on its own structural sequence. This is only the
+        // exact requested load target, on its matching assignment, not cursor proximity.
+        if (desiredSeek == null && deck.ready && deck.initialSeekSequence > 0 && deck.appliedSeekSequence == deck.initialSeekSequence)
+            pendingClockSeek()?.takeIf { it.loadedAtTarget }?.acknowledged = true
         if (deck.ready && desiredSeek != null) seekNative(requireNotNull(desiredSeek))
         if (playback != Player.STATE_ENDED) playback = if (deck.ready) Player.STATE_READY else Player.STATE_BUFFERING
         val eof = desiredSeek == null && deck.eofCount > eofCount

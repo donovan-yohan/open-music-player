@@ -16,9 +16,16 @@ a.build.mkdir(parents=True, exist_ok=True)
 fixture = '''
 package callbackseek
 object Player { const val STATE_ENDED=4;const val STATE_READY=3;const val STATE_BUFFERING=2 }
-data class Deck(val positionMs:Long,val durationMs:Long,val eofCount:Long,val ready:Boolean=true)
+data class Deck(val positionMs:Long,val durationMs:Long,val eofCount:Long,val ready:Boolean=true,
+ val traversalRevision:Long=0,val appliedSeekSequence:Long=4,val initialSeekSequence:Long=0)
+class Journal { fun acknowledgeSeek(deck:Int,revision:Long,position:Long){} }
 class Probe(var desiredSeek:Long?,var submittedSeek:Long?,var eofCount:Long) {
  var position=0L;var playback=Player.STATE_READY;var acknowledgedSeekPosition:Long?=null
+ var submittedSeekSequence=4L;val journal=Journal();val ordinaryDeck=0;val intent=false
+ class ClockSeek(val loadedAtTarget:Boolean=false,var acknowledged:Boolean=false)
+ fun pendingClockSeek():ClockSeek?=null
+ fun acknowledgeClockSeek(target:Long){}
+ fun dispatchIntent(){error("Unexpected Play")}
  fun seekNative(target:Long) { error("Unexpected pending seek $target") }
  fun observe(deck:Deck):Boolean {
  BODY

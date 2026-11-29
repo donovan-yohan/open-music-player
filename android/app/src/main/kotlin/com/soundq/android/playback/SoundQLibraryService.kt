@@ -583,7 +583,7 @@ class SoundQLibraryService : MediaLibraryService() {
         if(target!=request.destination)return refused()
         val native=player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer ?: return refused()
         // The ordinary clock can stay current through the first half of a fade.
-        // Compare the exact live native grant/assignment/boundary, not published extras.
+        // Matching the published source is necessary but cannot admit transport.
         fun sourceCurrent()=source==null||native.selectedPlayAlongSource()==source
         if(!sourceCurrent())return refused()
         val index=(0 until player.mediaItemCount).singleOrNull {player.getMediaItemAt(it).mediaId==target.occurrence} ?: return refused()
@@ -599,7 +599,8 @@ class SoundQLibraryService : MediaLibraryService() {
         fun current()=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted&&sourceCurrent()
         return future {
             // The coroutine starts on the service looper. Recheck after scheduling, before dispatch.
-            val ok=if(current()&&clockProjection()?.clockAuthority==request.authority) {
+            val ok=if(current()&&clockProjection()?.clockAuthority==request.authority&&
+                (source==null||native.canSeekPlayAlong(source))) {
                 if(playAlong)retireForSeek()
                 native.seekClock(index,target.positionMs,::current)
             } else false

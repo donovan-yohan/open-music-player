@@ -26,7 +26,7 @@ void barrier(unsigned stage) noexcept {
 #endif
 namespace {
 constexpr uint64_t queueCapacity = 64;
-constexpr std::size_t deckWords = 32;
+constexpr std::size_t deckWords = 33;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t snapshotWords = stemAt + 9;
 constexpr uint32_t stemRate = 48000, stemRampFrames = 480;
@@ -146,6 +146,7 @@ struct Deck {
     uint64_t naturalEndCount = 0, naturalEndGeneration = 0, naturalEndIdentity = 0;
     uint64_t naturalEndTraversalRevision = 0;
     uint64_t naturalEndOutputStreamEpoch = 0;
+    uint64_t appliedSeekSequence = 0;
     uint64_t firstNonSilentRenderNanos = 0;
     bool atEnd = false;
     bool performance = false;
@@ -302,6 +303,7 @@ struct Engine::Impl {
             data[at+29]=d.naturalEndTraversalRevision;
             data[at+30]=d.firstNonSilentRenderNanos;
             data[at+31]=d.naturalEndOutputStreamEpoch;
+            data[at+32]=d.appliedSeekSequence;
         }
         constexpr auto at=5+4*deckWords;
         data[at] = schedule ? schedule->revision : 0;
@@ -433,6 +435,7 @@ struct Engine::Impl {
             // motion, including Play after a paused seek to the exact endpoint.
             d.cursor = c.value; d.atEnd = false;
             d.traversalRevision = c.sequence;
+            d.appliedSeekSequence = c.sequence;
         } else if (c.operation == Operation::SetRate) {
             // Quiescence reasserts ordinary rate after Pause. An unchanged rate
             // is not a new traversal and must not strand the listening journal.
@@ -1364,6 +1367,7 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
         d.naturalEndTraversalRevision=data[at+29];
         d.firstNonSilentRenderNanos=data[at+30];
         d.naturalEndOutputStreamEpoch=data[at+31];
+        d.appliedSeekSequence=data[at+32];
         d.missingPcmFrames = data[at + 8]; d.residentPages = static_cast<uint32_t>(data[at + 9]);
         d.nominalSourceFrame=number(data[at+10]);d.lastMoveEventNanos=data[at+11];d.lastMoveAppliedNanos=data[at+12];d.lastMoveSequence=data[at+13];d.heldZero=data[at+14]!=0;
         d.syncReference=data[at+15];d.syncBeats=static_cast<uint32_t>(data[at+16]);d.syncState=static_cast<uint32_t>(data[at+17]);d.syncPhaseErrorFrames=number(data[at+18]);d.demandSourceFrame=number(data[at+19]);d.syncBoundaryFrame=data[at+20];d.processingEpoch=data[at+21];d.effectiveBpm=number(data[at+22]);d.tempoGeneration=data[at+23];

@@ -95,6 +95,8 @@ struct DeckSnapshot {
     uint64_t naturalEndTraversalRevision = 0;
     // Output stream of the crossing, not of the latest block or observer.
     uint64_t naturalEndOutputStreamEpoch = 0;
+    // Latest exact Seek on this assignment, independent of rate/other traversal changes.
+    uint64_t appliedSeekSequence = 0;
     // Start of the first output block with a non-silent ordinary deck
     // contribution after assignment. Zero until observed; not hardware presentation.
     uint64_t firstNonSilentRenderNanos = 0;

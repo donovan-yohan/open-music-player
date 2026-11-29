@@ -34,6 +34,8 @@ internal data class NativeCallbackDeck(
     /** Requested ordinary listening speed; [rate] is the applied engine pace. */
     val speed: Double = 1.0,
     val handoffPaused: Boolean = false,
+    val appliedSeekSequence: Long = 0,
+    val initialSeekSequence: Long = 0,
 )
 
 internal data class NativeCallbackSnapshot(
@@ -65,6 +67,7 @@ internal data class NativeCallbackSnapshot(
         fun parse(json: String): NativeCallbackSnapshot {
             val root = JSONObject(json)
             val array = root.getJSONArray("decks")
+            val ordinarySample = root.optBoolean("coherent") && root.optLong("scheduleRevision") == 0L
             val decks = (0 until array.length()).map { n -> val deck = array.getJSONObject(n); NativeCallbackDeck(
                 deck.getLong("identity"), deck.getLong("generation"), deck.getLong("positionMs"),
                 deck.getLong("durationMs"), deck.getInt("sourceRate"), deck.getLong("sourceFrames"),
@@ -78,7 +81,9 @@ internal data class NativeCallbackSnapshot(
                 deck.optBoolean("pitchPreserved"), deck.optLong("processingEpoch"), deck.optDouble("effectiveBpm",Double.NaN), deck.optLong("tempoGeneration"),
                 deck.optDouble("boundaryGain", 1.0),
                 deck.optLong("traversalRevision"), naturalEnd(root, deck), deck.optDouble("speed", 1.0),
-                root.optBoolean("coherent") && root.optLong("scheduleRevision") == 0L && deck.optBoolean("handoffPaused"),
+                ordinarySample && deck.optBoolean("handoffPaused"),
+                if (ordinarySample) deck.optLong("appliedSeekSequence") else 0,
+                if (ordinarySample) deck.optLong("initialSeekSequence") else 0,
             ) }
             val rate = root.optInt("sampleRate", 0)
             return NativeCallbackSnapshot(json, root.getInt("error"), decks.first(), decks,
@@ -182,6 +187,12 @@ internal class NativeCallbackOwner(
         withContext(dispatcher) {
             !closing && handle != 0L && current() &&
                 try { calls.control(handle, operation, deck, value, System.nanoTime()) } catch (_: Throwable) { false }
+        }
+
+    suspend fun seek(deck: Int, generation: Long, positionMs: Long, current: () -> Boolean): Long =
+        withContext(dispatcher) {
+            if (closing || handle == 0L || !current()) 0L
+            else try { calls.seek(handle, deck, generation, positionMs.toDouble()) } catch (_: Throwable) { 0L }
         }
 
     /** Capture a Pause for this exact assignment, not the slot's latest intent. */

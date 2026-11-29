@@ -16,6 +16,7 @@ internal object NativeCallbackBridge {
     // Explicit paused recovery, independent of diagnostic state JSON.
     @JvmStatic external fun recoverOutput(handle: Long): Int
     @JvmStatic external fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean
+    @JvmStatic external fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long
     // Six longs/clip: globalStart, sourceIn, sourceOut, fadeIn, fadeOut,
     // full-source catalog duration (sourceOut==sourceDuration only), otherwise zero.
     @JvmStatic external fun prepareSchedule(handle: Long, revision: Long, paths: Array<String>, values: LongArray): Boolean
@@ -47,6 +48,7 @@ internal interface NativeCallbackCalls {
     fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean = false
     fun recoverOutput(handle: Long): NativeOutputRecovery
     fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean
+    fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long = 0
     fun prepareSchedule(handle: Long, revision: Long, paths: Array<String>, values: LongArray): Boolean = false
     fun prepareScheduleV2(handle: Long, revision: Long, paths: Array<String>, values: LongArray, tempo: DoubleArray): Boolean = false
     fun arrangement(handle: Long, operation: Int, value: Long): Boolean = false
@@ -79,6 +81,8 @@ internal object JniNativeCallbackCalls : NativeCallbackCalls {
     }
     override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long) =
         NativeCallbackBridge.control(handle, operation, deck, value, eventNanos)
+    override fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double) =
+        NativeCallbackBridge.seek(handle, deck, generation, positionMs)
     override fun prepareSchedule(handle: Long, revision: Long, paths: Array<String>, values: LongArray) = NativeCallbackBridge.prepareSchedule(handle, revision, paths, values)
     override fun prepareScheduleV2(handle: Long, revision: Long, paths: Array<String>, values: LongArray, tempo: DoubleArray) = NativeCallbackBridge.prepareScheduleV2(handle, revision, paths, values, tempo)
     override fun arrangement(handle: Long, operation: Int, value: Long) = NativeCallbackBridge.arrangement(handle, operation, value)

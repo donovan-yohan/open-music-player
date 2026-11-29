@@ -93,6 +93,8 @@ private class Hardware {
  suspend fun control(operation:Int,value:Double,current:()->Boolean)=current()
  suspend fun arrangement(operation:Int,value:Long,current:()->Boolean)=current()
  suspend fun controlDeck(slot:Int,operation:Int,value:Double=0.0,current:()->Boolean):Boolean {if(!current())return false;if(operation==3){position=value.toLong();revision++};return true}
+ suspend fun seek(slot:Int,generation:Long,positionMs:Long,current:()->Boolean):Long =
+    if(controlDeck(slot,3,positionMs.toDouble(),current)) revision else 0L
 }
 private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<String,MediaGrant>,val items:List<MediaItem>,val lifetime:CoroutineScope) {
  private class Preview(val scope:AccountScope,val file:NativePlaybackSource.OwnedTemporary,var handedToOwner:Boolean=false)
@@ -100,6 +102,9 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  private fun finishDiscoveryPreview(message:String):Unit=error("Discovery preview outside the ordinary Phone fixture")
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var seekRevision=0L;var submittedSeek:Long?=null;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
+ var submittedSeekSequence=0L
+ class ClockSeek(val target:Long,var loadedAtTarget:Boolean=false)
+ fun pendingClockSeek():ClockSeek?=null
  var restoredPark:Any?=null // no Discovery transition in the original-device fixture
  var ordinaryPlayAlongRevision:String?=null;var playAlongBoundary=0L
  val source=Source(graph,grants);val owner=Hardware();val journal=NativeListeningJournal(graph,lifetime)

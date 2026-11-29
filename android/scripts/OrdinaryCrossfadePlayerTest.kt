@@ -24,8 +24,9 @@ import java.util.concurrent.*
 internal class OrdinaryCrossfadePlayerTest {
     /** Hardware state is explicitly supplied; this fixture never claims PCM mixing. */
     internal class Hardware:NativeCallbackCalls {
-        data class Deck(var id:Long=0,var gen:Long=0,var pos:Long=0,var play:Boolean=false,var gain:Double=1.0,var eof:Long=0,var retiring:Boolean=false,var error:Int=0)
+        data class Deck(var id:Long=0,var gen:Long=0,var pos:Long=0,var play:Boolean=false,var gain:Double=1.0,var eof:Long=0,var retiring:Boolean=false,var error:Int=0,var appliedSeek:Long=0)
         val d=Array(4){Deck()};val pairs=CopyOnWriteArrayList<List<Long>>();val loads=CopyOnWriteArrayList<Int>()
+        private var seekSequence=0L
         @Volatile var allowRetire=true
         @Volatile var failIncoming=false
         @Volatile var refuseIncomingLoad=false
@@ -46,6 +47,11 @@ internal class OrdinaryCrossfadePlayerTest {
             when(operation){1->d.filter{it.id!=0L&&!it.retiring}.forEach{it.play=true};2->d.forEach{it.play=false};3->slot.pos=value.toLong();8->{slot.retiring=true;if(allowRetire)d[deck]=Deck(gen=slot.gen)}}
             return true
         }
+        @Synchronized override fun seek(handle:Long,deck:Int,generation:Long,positionMs:Double):Long {
+            val slot=d[deck]
+            if(slot.gen!=generation || !control(handle,3,deck,positionMs,0L))return 0
+            return (++seekSequence).also { slot.appliedSeek=it }
+        }
         @Synchronized override fun crossfade(handle:Long,outgoing:Int,outgoingGeneration:Long,incoming:Int,incomingGeneration:Long,milliseconds:Long):Boolean {
             check(d[outgoing].gen==outgoingGeneration&&d[incoming].gen==incomingGeneration)
             pairs.add(listOf(outgoing.toLong(),incoming.toLong(),milliseconds))
@@ -60,7 +66,7 @@ internal class OrdinaryCrossfadePlayerTest {
             observations++
             replayState?.let{replayState=null;replays++;return it}
             if(allowRetire)d.indices.filter{d[it].retiring}.forEach{d[it]=Deck(gen=d[it].gen)}
-            return JSONObject().put("error",0).put("sampleRate",48000).put("decks",JSONArray().apply{d.forEach{v->put(JSONObject().put("identity",v.id).put("generation",v.gen).put("positionMs",v.pos).put("durationMs",6000).put("sourceRate",48000).put("sourceFrames",288000).put("ready",v.id!=0L&&!v.retiring&&v.error==0).put("preparing",false).put("playing",v.play).put("boundaryGain",v.gain).put("eofCount",v.eof).put("openDecoders",if(v.id!=0L)1 else 0).put("error",v.error))}}).toString()
+            return JSONObject().put("error",0).put("coherent",true).put("sampleRate",48000).put("decks",JSONArray().apply{d.forEach{v->put(JSONObject().put("identity",v.id).put("generation",v.gen).put("positionMs",v.pos).put("durationMs",6000).put("sourceRate",48000).put("sourceFrames",288000).put("ready",v.id!=0L&&!v.retiring&&v.error==0).put("preparing",false).put("playing",v.play).put("boundaryGain",v.gain).put("eofCount",v.eof).put("appliedSeekSequence",v.appliedSeek).put("openDecoders",if(v.id!=0L)1 else 0).put("error",v.error))}}).toString()
         }
         @Synchronized override fun close(handle:Long):Boolean {d.indices.forEach{d[it]=Deck()};return true}
     }
