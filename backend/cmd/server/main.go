@@ -840,6 +840,14 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	if serviceAnalyzerClient != nil {
 		analyzerClient = serviceAnalyzerClient
 	}
+	playAlongHandlers, err := newPlayAlongHandlers(ctx, cfg, database, mbClient, serviceAnalyzerClient)
+	if err != nil {
+		log.Error(ctx, "Failed to initialize Play Along", nil, err)
+		return 1
+	}
+	if playAlongHandlers != nil {
+		defer playAlongHandlers.Close()
+	}
 	log.Info(ctx, "Initialized audio analyzer client", map[string]interface{}{
 		"analyzer_enabled": analyzerClient != nil,
 		"base_url":         cfg.AnalyzerBaseURL,
@@ -1095,6 +1103,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		TrackOverrideHandlers:   trackOverrideHandlers,
 		AnalysisHandlers:        analysisHandlers,
 		StemsHandlers:           stemsHandlers,
+		PlayAlongHandlers:       playAlongHandlers,
 		PlaybackHandlers:        playbackHandlers,
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,

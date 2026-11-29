@@ -20,7 +20,9 @@ header = '''package com.soundq.android.clockconsumer
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.soundq.android.playback.*
+import com.soundq.android.product.SongScrubContact
 import com.soundq.designsystem.formatSongTime
+internal fun Modifier.observeSongScrubContact(contact:SongScrubContact, rollback:()->Unit):Modifier=this
 '''
 a.generate.mkdir(parents=True, exist_ok=True)
 (a.generate / 'FullPlayerClockExact.kt').write_text(header + body)

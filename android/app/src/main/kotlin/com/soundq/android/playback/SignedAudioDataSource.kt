@@ -27,7 +27,10 @@ internal class SignedAudioDataSource(private val graph:AppGraph,private val gran
     private var remaining=0L
     private var grant:MediaGrant?=null
     private var internalUri:Uri?=null
+    private var playAlongReceipt:Pair<String,Long>?=null
     private val listeners=mutableListOf<TransferListener>()
+    /** Only the full network read can lend its actual admitted descriptor's opaque token. */
+    internal fun playAlongRevision(encodedLength:Long):String? = playAlongReceipt?.takeIf {it.second==encodedLength}?.first
     private fun checkCurrent(permit:MediaGrant) {
         graph.session.checkScope(permit.scope)
         if(grants[internalUri.toString()]!==permit)throw SafeFailure(SafeFailure.Reason.Retired)
@@ -78,6 +81,8 @@ internal class SignedAudioDataSource(private val graph:AppGraph,private val gran
                 if(dataSpec.position==0L&&dataSpec.length==C.LENGTH_UNSET.toLong()&&size!=null&&opened==size&&graph.storagePreferences.state.value.temporaryAudioEnabled) {
                     writing=graph.temporaryAudio.begin(permit.scope,permit.track,size);expectedCacheBytes=size;readCacheBytes=0
                 }
+                if(dataSpec.position==0L&&dataSpec.length==C.LENGTH_UNSET.toLong()&&size!=null&&size>0)
+                    descriptor.sourceRevision?.let {playAlongReceipt=it to size}
                 return opened
             } catch(e:HttpDataSource.InvalidResponseCodeException) {
                 source.close();upstream=null
@@ -112,5 +117,5 @@ internal class SignedAudioDataSource(private val graph:AppGraph,private val gran
         catch(_:Exception) {writing?.close();writing=null;throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}
     }
     override fun getUri():Uri?=internalUri // never publish signed URL to analytics/controllers
-    override fun close() {try {upstream?.close()} finally {try {local?.close();writing?.close()} finally {writing=null;local=null;upstream=null;grant=null;internalUri=null;remaining=0;expectedCacheBytes=0;readCacheBytes=0}}}
+    override fun close() {try {upstream?.close()} finally {try {local?.close();writing?.close()} finally {writing=null;local=null;upstream=null;grant=null;internalUri=null;playAlongReceipt=null;remaining=0;expectedCacheBytes=0;readCacheBytes=0}}}
 }

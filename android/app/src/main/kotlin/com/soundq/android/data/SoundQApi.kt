@@ -16,6 +16,7 @@ import com.soundq.android.data.originalimport.OriginalImportRepository
 import com.soundq.android.data.originalimport.OriginalImportTransport
 import com.soundq.android.data.originalimport.OriginalUploadNotAdmitted
 import com.soundq.android.data.originalimport.WireOriginalImportTransport
+import com.soundq.android.data.playalong.*
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -87,7 +88,7 @@ class SoundQApi internal constructor(
         SecretTokens(body.getValue("accessToken").jsonPrimitive.content,body.getValue("refreshToken").jsonPrimitive.content,body.getValue("user").jsonObject.getValue("id").jsonPrimitive.content)
     } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
     private class Reply(val code: Int, val body: JsonObject, val text: String = "", val missingDiscoverCatalogRoute:Boolean=false,
-        val libraryAuthRefusal:Boolean=false)
+        val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null)
 
     /** Exact pre-handler error emitted by Go auth.Middleware, not arbitrary HTTP 401 text. */
     private fun isLibraryAuthRefusal(response: Response): Boolean {
@@ -118,7 +119,8 @@ class SoundQApi internal constructor(
         })
         val url = (session.endpoint.identity + path).toHttpUrlOrNull() ?: throw SafeFailure(SafeFailure.Reason.Endpoint)
         val discoverBrowse=method=="GET"&&isDiscoverBrowsePath(pathOnly)
-        val singleExchange=discoverBrowse||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
+        val playAlong=PLAY_ALONG_PATH.matches(pathOnly)
+        val singleExchange=discoverBrowse||playAlong||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
         val guard: () -> Boolean = if (dispatchValid is LibraryMutationAdmission) {
             LibraryMutationAdmission { isCanceled -> valid() && dispatchValid.admit(isCanceled) }
         } else {
@@ -138,7 +140,7 @@ class SoundQApi internal constructor(
         val content = if (method in listOf("GET","HEAD")) null else originalBody ?: (rawJson ?: if(emptyBody)"" else body?.toString() ?: "{}").toRequestBody("application/json".toMediaType())
         // OkHttp can follow up a 503 Retry-After: 0 even with connection retries disabled.
         // A reviewed Enrich lookup authorizes one request body, including under that response.
-        request.method(method, if (enrichment) object : RequestBody() {
+        request.method(method, if (enrichment || playAlong && method=="POST") object : RequestBody() {
             private val delegate = requireNotNull(content)
             override fun contentType() = delegate.contentType()
             override fun contentLength() = delegate.contentLength()
@@ -178,6 +180,26 @@ class SoundQApi internal constructor(
                 if (response.code in 300..399) throw SafeFailure(SafeFailure.Reason.Endpoint)
                 if (response.code == 401 && method == "DELETE" && dispatchValid is LibraryMutationAdmission)
                     return Reply(401, buildJsonObject {}, libraryAuthRefusal = isLibraryAuthRefusal(response))
+                if(playAlong && response.code!=401) {
+                    val status=response.code
+                    val success=status in 200..299
+                    val jsonType=response.body.contentType()?.let {it.type=="application"&&it.subtype=="json"}==true
+                    if(success && (!jsonType||!response.cacheControl.isPrivate||!response.cacheControl.noStore))
+                        throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+                    val source=response.body.source()
+                    val limit=if(success)2_000_000L else 1024L
+                    val parsed=if(jsonType && !source.request(limit+1)) {
+                        val text=source.readByteArray().decodeToString(throwOnInvalidSequence=true)
+                        // Producer schema has a fixed, shallow shape. Bound parser nesting too.
+                        requirePlayAlongDepth(text)
+                        json.parseToJsonElement(text).jsonObject
+                    } else if(success) throw SafeFailure(SafeFailure.Reason.InvalidResponse) else buildJsonObject {}
+                    if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)
+                    val error=(parsed["code"] as? JsonPrimitive)?.takeIf {it.isString}?.content
+                        ?.takeIf {status==409&&it=="SOURCE_CHANGED"||status==404&&it=="PLAY_ALONG_DISABLED"||status==503&&it=="CHORD_WORKER_BUSY"}
+                    val retry=if(error=="CHORD_WORKER_BUSY")response.header("Retry-After")?.toIntOrNull()?.takeIf {it in 1..120} else null
+                    return Reply(status,if(success)parsed else buildJsonObject {error?.let {put("code",it)}},retryAfterSeconds=retry)
+                }
                 if(originalImport && response.code!=401) {
                     if(!response.cacheControl.isPrivate||!response.cacheControl.noStore||response.header("ETag")!=null||
                         response.body.contentType()?.let {it.type=="application"&&it.subtype=="json"}!=true)throw SafeFailure(SafeFailure.Reason.InvalidResponse)
@@ -266,7 +288,7 @@ class SoundQApi internal constructor(
             else throw error
         }
     }
-    private fun authorized(scope: AccountScope, path: String, method: String = "GET", body: JsonObject? = null, readOnly: Boolean = method == "GET", valid: () -> Boolean = { true }, expectedStatus: Int? = null, acceptedStatuses:Set<Int>? = null, dispatchValid: (() -> Boolean)? = null, allowMissing: Boolean = false, headers:Map<String,String> = emptyMap(), emptyBody:Boolean=false, privateFeature: Boolean = false, rawJson:String?=null, calls:DiscoveryCalls?=null, received:((String)->Unit)?=null, previewRecording:String?=null, importRead:ImportRefreshRead?=null): JsonObject {
+    private fun authorized(scope: AccountScope, path: String, method: String = "GET", body: JsonObject? = null, readOnly: Boolean = method == "GET", valid: () -> Boolean = { true }, expectedStatus: Int? = null, acceptedStatuses:Set<Int>? = null, dispatchValid: (() -> Boolean)? = null, allowMissing: Boolean = false, headers:Map<String,String> = emptyMap(), emptyBody:Boolean=false, privateFeature: Boolean = false, rawJson:String?=null, calls:DiscoveryCalls?=null, received:((String)->Unit)?=null, previewRecording:String?=null, importRead:ImportRefreshRead?=null, playAlongReply:((Reply)->Unit)?=null): JsonObject {
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
         val access = importRead?.access(session,scope) ?: session.access(scope)
         val discoveryRead=method=="GET"&&(path.startsWith("/discovery/search?")||path.startsWith("/discovery/catalog?")||isDiscoverBrowsePath(path.substringBefore('?'))||
@@ -293,6 +315,11 @@ class SoundQApi internal constructor(
         if(discoveryRead) {
             if(!session.awaitDiscoveryRead(scope)||!valid())throw SafeFailure(SafeFailure.Reason.Retired)
         } else session.checkScope(scope)
+        if(playAlongReply!=null) {
+            check(PLAY_ALONG_PATH.matches(path.substringBefore('?')))
+            playAlongReply(result)
+            return result.body
+        }
         if(result.missingDiscoverCatalogRoute)throw DiscoveryCatalogRouteMissing()
         if (privateFeature && result.code !in 200..299) throw com.soundq.android.data.connect.FeatureFailure(result.code)
         if (allowMissing && result.code == 404) throw PlaylistMissing()
@@ -935,6 +962,34 @@ class SoundQApi internal constructor(
     fun analysisWaveform(scope:AccountScope,track:TrackId,durationMs:Long,valid:()->Boolean={true}): com.soundq.android.data.timeline.TrackWaveform =
         try {com.soundq.android.data.timeline.AnalysisWaveformJson.parse(authorized(scope,"/tracks/${track.value}/analysis",valid=valid,expectedStatus=200),track,durationMs)}
         catch(e:SafeFailure){throw e}catch(_:Exception){throw SafeFailure(SafeFailure.Reason.InvalidResponse)}
+    internal fun playAlong(scope:AccountScope,track:TrackId,revision:String,resolveLyrics:Boolean,valid:()->Boolean):PlayAlongDocument {
+        require(sourceRevision(JsonPrimitive(revision))==revision)
+        val path="/tracks/${track.value}/play-along"+if(resolveLyrics)"?lyrics=resolve&source_revision=$revision" else ""
+        val reply=authorized(scope,path,valid=valid,playAlongReply={checkedPlayAlong(it,200)})
+        return try {PlayAlongJson.read(reply,track,revision).also {if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)}}
+        catch(_:IllegalArgumentException){throw SafeFailure(SafeFailure.Reason.InvalidResponse)}
+    }
+    internal fun requestPlayAlongChords(scope:AccountScope,track:TrackId,revision:String,valid:()->Boolean):ChordLane {
+        require(sourceRevision(JsonPrimitive(revision))==revision)
+        var status=0
+        var retry:Int?=null
+        val reply=authorized(scope,"/tracks/${track.value}/play-along/chords","POST",payload("source_revision" to revision),
+            readOnly=false,valid=valid,playAlongReply={
+                status=it.code;retry=it.retryAfterSeconds
+                if(retry==null)checkedPlayAlong(it,200,202)
+            })
+        if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)
+        retry?.let {return ChordLane.Busy(it)}
+        return try {PlayAlongJson.acknowledge(reply,status)}
+        catch(_:IllegalArgumentException){throw SafeFailure(SafeFailure.Reason.InvalidResponse)}
+    }
+    private fun checkedPlayAlong(reply:Reply,vararg statuses:Int) {
+        if(reply.code in statuses)return
+        val error=(reply.body["code"] as? JsonPrimitive)?.content
+        if(reply.code==409&&error=="SOURCE_CHANGED")throw PlayAlongRefusal(retiredSource=true)
+        if(reply.code==404)throw PlayAlongRefusal(retiredSource=false)
+        throw SafeFailure(if(reply.code in 200..299)SafeFailure.Reason.InvalidResponse else SafeFailure.Reason.ServiceUnavailable)
+    }
     fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor {
         val body = authorized(scope,"/playback/urls","POST",buildJsonObject { put("trackIds",buildJsonArray { add(track.value) }); put("ttlSeconds",900) },readOnly=true,valid=valid)
         session.checkScope(scope)
@@ -950,10 +1005,24 @@ class SoundQApi internal constructor(
             val expires = Instant.parse(text("expiresAt")!!)
             require(safeMediaUrl(url) && expires.isAfter(Instant.now().plusSeconds(5)))
             listOf("bitrateKbps","sampleRateHz","channels").forEach {number(it)}
-            AudioDescriptor(url,expires,text("contentType"),number("sizeBytes"),text("codec"),text("etag"),text("storageKeyVersion"))
+            AudioDescriptor(url,expires,text("contentType"),number("sizeBytes"),text("codec"),text("etag"),text("storageKeyVersion"),sourceRevision(entry["sourceRevision"]))
         } catch(e: SafeFailure) {throw e} catch(_: Exception) {throw SafeFailure(SafeFailure.Reason.InvalidResponse)}
     }
     companion object {
+        private val PLAY_ALONG_PATH=Regex("^/tracks/[1-9][0-9]*/play-along(?:/chords)?$")
+        private fun requirePlayAlongDepth(text:String) {
+            var depth=0;var quoted=false;var escaped=false
+            for(c in text) {
+                if(quoted) {
+                    if(escaped)escaped=false else if(c=='\\')escaped=true else if(c=='"')quoted=false
+                } else when(c) {
+                    '"'->quoted=true
+                    '{','['->require(++depth<=12)
+                    '}',']'->require(--depth>=0)
+                }
+            }
+            require(depth==0&&!quoted)
+        }
         /** Go's canonical field wins. Legacy aliases cannot replace a refused canonical URL. */
         internal fun libraryArtworkUrl(row:JsonObject):String? {
             val value=(row["cover_art_url"]?.takeUnless {it is JsonNull} ?: row["artwork_url"]?.takeUnless {it is JsonNull}) as? JsonPrimitive ?: return null
@@ -965,4 +1034,4 @@ class SoundQApi internal constructor(
         }
     }
 }
-class AudioDescriptor(val url: String, val expires: Instant, val contentType:String?=null, val sizeBytes:Long?=null, val codec:String?=null, val etag:String?=null, val storageKeyVersion:String?=null) { override fun toString()="AudioDescriptor([redacted])" }
+class AudioDescriptor(val url: String, val expires: Instant, val contentType:String?=null, val sizeBytes:Long?=null, val codec:String?=null, val etag:String?=null, val storageKeyVersion:String?=null, val sourceRevision:String?=null) { override fun toString()="AudioDescriptor([redacted])" }

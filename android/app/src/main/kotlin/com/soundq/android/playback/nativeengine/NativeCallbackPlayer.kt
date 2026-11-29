@@ -64,6 +64,29 @@ internal class NativeCallbackPlayer(
     private var eofCount = 0L
     private var ordinaryDeck = 0
     private var ordinaryIdentity = 0L
+    private var ordinaryPlayAlongRevision: String? = null
+    private var playAlongBoundary = 0L
+    private var playAlongOverlap = false
+    private var publishedPlayAlongSource: SelectedPlayAlongSource? = null
+    var onPlayAlongSourceChanged: (() -> Unit)? = null
+
+    /** The audible deck, not a Library row or an ID reused on subsequent prepares. Main only. */
+    fun selectedPlayAlongSource(): SelectedPlayAlongSource? {
+        val token = ordinaryPlayAlongRevision ?: return null
+        val item = selected() ?: return null
+        val grant = activeGrant?.takeIf { it.device == null && !it.localOnly && !it.originalOnly } ?: return null
+        if (!selectedLoaded || preview != null || arrangement != null || playAlongOverlap || (durations[item.mediaId] ?: 0) <= 0 ||
+            item.localConfiguration?.uri?.toString() != activeUri || !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope)) return null
+        return SelectedPlayAlongSource(item.mediaId, grant.track.value, grant.scope.epoch, ordinaryIdentity, playAlongBoundary, token)
+    }
+
+    private fun publishPlayAlongSource() {
+        val published = selectedPlayAlongSource()
+        if (published != publishedPlayAlongSource) {
+            publishedPlayAlongSource = published
+            onPlayAlongSourceChanged?.invoke()
+        }
+    }
     private var sourceSequence = 0L
     internal class ParkedCursor(initialPosition: Long) {
         var position: Long = initialPosition
@@ -173,6 +196,7 @@ internal class NativeCallbackPlayer(
         var armed = false
         var arming = false
         var completed = false
+        var playAlongRevision: String? = null
     }
     @Volatile private var successor: Successor? = null
     @Volatile private var retainedSuccessor: Successor? = null
@@ -207,7 +231,12 @@ internal class NativeCallbackPlayer(
             tail = lifetime.launch {
                 predecessor?.join()
                 if (c.armed || c.arming) owner.crossfade(keepDeck, keepIdentity, otherDeck, otherIdentity, 0) { true }
-                if (!owner.unloadDeck(otherDeck) && !released) fail("Crossfade source could not be released")
+                val unloaded = owner.unloadDeck(otherDeck)
+                if (!unloaded && !released) fail("Crossfade source could not be released")
+                if (unloaded && ordinaryIdentity == keepIdentity && playAlongOverlap) {
+                    playAlongOverlap = false
+                    publishPlayAlongSource()
+                }
             }
         }
     }
@@ -249,6 +278,7 @@ internal class NativeCallbackPlayer(
                 transferred = true
                 check(withContext(NonCancellable) { owner.loadDeck(c.deck, acquired, c.identity, c.identity, journal.initialResume(acquired,grant,c.deck), ::current, c.speed) })
                 check(current())
+                c.playAlongRevision = (acquired as? NativePlaybackSource.OwnedTemporary)?.playAlongRevision
                 if (acquired is NativePlaybackSource.BorrowedOriginal) {
                     owner.controlDeck(c.deck, 7, volume.toDouble(), ::current)
                     check(current())
@@ -309,11 +339,16 @@ internal class NativeCallbackPlayer(
         // Native installs an overlap only from incoming cursor zero. A resumed successor whose seek
         // landed first keeps both gains at 1; it stays paused until the outgoing EOF handoff below.
         val overlap = a.boundaryGain < 1.0 || b.boundaryGain < 1.0
+        if (!playAlongOverlap && overlap && a.eofCount <= c.outgoingEof && (b.playing || b.positionMs > 0)) {
+            playAlongOverlap = true
+            playAlongBoundary++
+        }
         if (overlap && (b.playing || b.positionMs > 0) && b.boundaryGain >= a.boundaryGain - 1e-12 && ordinaryDeck != c.deck) {
             index = items.indexOfFirst { it.mediaId == c.item.mediaId }
             if (index < 0) { intent = false; retireSelection(); return true }
             ordinaryDeck = c.deck; ordinaryIdentity = c.identity; activeGrant = c.grant; activeUri = c.uri
             position = b.positionMs; eofCount = b.eofCount
+            ordinaryPlayAlongRevision = c.playAlongRevision
         }
         if (a.eofCount <= c.outgoingEof) return false
         val generation = epoch; val revision = transportRevision
@@ -328,6 +363,7 @@ internal class NativeCallbackPlayer(
         index = items.indexOfFirst { it.mediaId == c.item.mediaId }
         ordinaryDeck = c.deck; ordinaryIdentity = c.identity; activeGrant = c.grant; activeUri = c.uri
         durations[c.item.mediaId] = b.durationMs
+        ordinaryPlayAlongRevision = c.playAlongRevision
         position = b.positionMs; eofCount = b.eofCount; acknowledgedPlaying = b.playing
         playback = if (b.ready) Player.STATE_READY else Player.STATE_BUFFERING
         cancelSuccessor(natural=true) // keeps incoming; releases outgoing only after its unassign receipt
@@ -1189,6 +1225,9 @@ internal class NativeCallbackPlayer(
         selectedLoaded = false
         activeGrant = null
         activeUri = null
+        ordinaryPlayAlongRevision = null
+        playAlongOverlap = false
+        publishPlayAlongSource()
         arrangement = null
         arrangementGrants = emptyMap()
         arrangementSourceItems = emptyList()
@@ -1304,6 +1343,7 @@ internal class NativeCallbackPlayer(
                 check(current())
                 if (restoredPark === fromPark) restoredPark = null
                 selectedLoaded = true
+                ordinaryPlayAlongRevision = (file as? NativePlaybackSource.OwnedTemporary)?.playAlongRevision
                 desiredSeek = if (position != initialPosition&&acknowledgedSeekPosition==null) position else null
                 withContext(NonCancellable) { owner.control(7, volume.toDouble(), ::current) }
                 // Play is deferred one main turn so existing focus listener can reject it first.
@@ -1679,6 +1719,10 @@ internal class NativeCallbackPlayer(
     }
 
     private fun observe(snapshot: NativeCallbackSnapshot?) {
+        try { observePlayback(snapshot) } finally { publishPlayAlongSource() }
+    }
+
+    private fun observePlayback(snapshot: NativeCallbackSnapshot?) {
         if (released) return
         if (snapshot == null || snapshot.error != 0) {
             // A queued old-route observation cannot cancel fresh explicit intent
@@ -1778,7 +1822,7 @@ internal class NativeCallbackPlayer(
             if (epoch != generation || transportRevision != revision) return
             val successor = NativeCallbackTraversal.next(activeOrder(), index, repeat, true)
             if (successor == null) playback = Player.STATE_ENDED
-            else if (successor == index) { desiredSeek = 0; seekNative(0,naturalRepeat=true); dispatchIntent() }
+            else if (successor == index) { playAlongBoundary++; desiredSeek = 0; seekNative(0,naturalRepeat=true); dispatchIntent() }
             else {
                 retireSelection(natural=true); index = successor; position = 0; playback = Player.STATE_IDLE
                 handlePrepare()

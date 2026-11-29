@@ -72,6 +72,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
     modifier:Modifier=Modifier,
     compact:Boolean=false,
     speed:SoundQSpeedCell?=null,
+    onPlayAlong:(()->Unit)?=null,
 ) {
     val color=SoundQ.colors.border
     val rule=with(LocalDensity.current){SoundQ.sizes.border.toPx()}
@@ -82,6 +83,9 @@ import androidx.compose.ui.window.SecureFlagPolicy
         if(speed!=null)SpeedUtility(speed,false)
         if(onDevices!=null)PlayerUtility("Connected devices",onDevices,false) {SoundQIcon(SoundQPlayerIcon.Devices,null)}
         if(onInfo!=null)PlayerUtility("Song details",onInfo,false) {SoundQIcon(SoundQIcon.Info,null)}
+        if(onPlayAlong!=null)PlayerUtility("Play Along",onPlayAlong,false) {
+            Text("Play Along",style=SoundQ.typography.caption,color=SoundQ.colors.text,textAlign=TextAlign.Center)
+        }
     }
 }
 
@@ -105,8 +109,11 @@ import androidx.compose.ui.window.SecureFlagPolicy
     clockContent:(@Composable ()->Unit)?=null,
     speedCell:SoundQSpeedCell?=null,
     speedContent:(@Composable ()->Unit)?=null,
+    onPlayAlong:(()->Unit)?=null,
+    alternateContent:(@Composable ()->Unit)?=null,
 ) {
     val latestReturnFocus by rememberUpdatedState(returnFocus)
+    val playerState=androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     DisposableEffect(Unit) {onDispose {latestReturnFocus?.let {runCatching {it.requestFocus()}}}}
     Dialog(onDismissRequest=onClose,properties=DialogProperties(
         dismissOnBackPress=true,dismissOnClickOutside=false,securePolicy=SecureFlagPolicy.Inherit,
@@ -115,9 +122,14 @@ import androidx.compose.ui.window.SecureFlagPolicy
         FullPlayerSystemBars()
         Surface(Modifier.fillMaxSize().testTag("player-window"),shape=RectangleShape,color=SoundQ.colors.sheet) {
             // This host alone consumes bars. Content can also be mounted without platform insets in a gallery.
-            SoundQFullPlayerContent(title,artist,playing,available,preparing,position,duration,selectedOccurrence,
-                onClose,onPrimary,onSeek,onQueue,onPrevious,onNext,canPrevious,canNext,shuffle,repeat,onShuffle,onRepeat,
-                onDevices,onInfo,artwork,error,Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),clockContent,speedCell,speedContent)
+            Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                if(alternateContent!=null)alternateContent()
+                else playerState.SaveableStateProvider("now-playing") {
+                    SoundQFullPlayerContent(title,artist,playing,available,preparing,position,duration,selectedOccurrence,
+                        onClose,onPrimary,onSeek,onQueue,onPrevious,onNext,canPrevious,canNext,shuffle,repeat,onShuffle,onRepeat,
+                        onDevices,onInfo,artwork,error,Modifier.fillMaxSize(),clockContent,speedCell,speedContent,onPlayAlong)
+                }
+            }
         }
     }
 }
@@ -153,6 +165,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
     clockContent:(@Composable ()->Unit)?=null,
     speedCell:SoundQSpeedCell?=null,
     speedContent:(@Composable ()->Unit)?=null,
+    onPlayAlong:(()->Unit)?=null,
 ) {
     Column(modifier.background(SoundQ.colors.sheet).onPreviewKeyEvent {
         if(it.key==Key.Escape&&it.type==KeyEventType.KeyUp){onClose();true}else false
@@ -190,7 +203,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
                         shuffle,repeat,onShuffle,onRepeat)
                     // The speed panel mounts directly under the utilities (no gap), like clockContent.
                     Column(Modifier.fillMaxWidth()) {
-                        SoundQPlayerUtilities(onQueue,onDevices,onInfo,compact=landscape,speed=speedCell)
+                        SoundQPlayerUtilities(onQueue,onDevices,onInfo,compact=landscape,speed=speedCell,onPlayAlong=onPlayAlong)
                         if(speedCell?.expanded==true&&speedContent!=null) {
                             val reveal=remember {androidx.compose.foundation.relocation.BringIntoViewRequester()}
                             Box(Modifier.fillMaxWidth().bringIntoViewRequester(reveal)) {speedContent()}

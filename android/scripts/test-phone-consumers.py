@@ -101,6 +101,7 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var seekRevision=0L;var submittedSeek:Long?=null;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  var restoredPark:Any?=null // no Discovery transition in the original-device fixture
+ var ordinaryPlayAlongRevision:String?=null;var playAlongBoundary=0L
  val source=Source(graph,grants);val owner=Hardware();val journal=NativeListeningJournal(graph,lifetime)
  fun loadSpeed(item:MediaItem)=1.0
  fun selected()=items.firstOrNull();fun validate(rows:List<MediaItem>){check(rows.all {grants[it.localConfiguration!!.uri.toString()]?.current(graph)==true})}

@@ -67,6 +67,8 @@ dispatch = method(source, '    private fun dispatchIntent(')
 recover = owner_state if typed else method(owner, '    suspend fun recoverOutput(') if has_recovery else ''
 entry = method(source, '    override fun handleSetPlayWhenReady(').replace('override fun', 'fun')
 observe = method(source, '    private fun observe(').replace('private fun', 'fun')
+if '    private fun observePlayback(' in source:
+    observe += '\n' + method(source, '    private fun observePlayback(')
 pause_ack = method(source, '    private fun acknowledgePausePosition(') if '    private fun acknowledgePausePosition(' in source else ''
 clock_receipt = source[source.index('    private class ClockSeekReceipt'):source.index('    /** One indexed seek,')] if '    private class ClockSeekReceipt' in source else ''
 pause_ack += '\n'+clock_receipt
@@ -153,6 +155,8 @@ class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  PLAYER_RECOVERY
  fun installNewerRecoveryMarker(revision:Long) { REPLACE_MARKER }
  val ordinaryDeck=0;val ordinaryIdentity=3L;val seekRevision=0L
+ var playAlongBoundary=0L
+ fun publishPlayAlongSource() {} // no descriptor token in the output-route fixture
  val preview:Preview?=null;val previewPreparation:Preview?=null;val previewStartFence:CompletableDeferred<Boolean>?=null
  var previewQueueTransient=false;val journal=Journal()
  var speedBounds=1.0 to 1.0;var reconcileSpeed=false;val onSpeedChanged:(()->Unit)?=null

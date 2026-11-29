@@ -87,6 +87,9 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private val scope=graph.session.capture()!!
     var items=itemsAtStart;var index=0;var released=false;var epoch=2L;var transportRevision=0L
     private var sourceSequence=2L;private var ordinaryDeck=0;private var ordinaryIdentity=2L
+    private var ordinaryPlayAlongRevision:String?=null
+    private var playAlongOverlap=false;private var playAlongBoundary=0L
+    private fun publishPlayAlongSource() {} // both fixture assignments borrow local originals, never descriptor bytes
     var activeUri:String?=items.firstOrNull()?.localConfiguration?.uri?.toString()
     var activeGrant=activeUri?.let(grants::get)
     private val preview:Any?=null;private val arrangement:Any?=null

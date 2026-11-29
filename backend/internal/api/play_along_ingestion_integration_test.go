@@ -1,0 +1,196 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/db"
+	"github.com/openmusicplayer/backend/internal/download"
+	"github.com/openmusicplayer/backend/internal/processor"
+	"github.com/openmusicplayer/backend/internal/storage"
+)
+
+func TestPlayAlongIngestionVisibility(t *testing.T) {
+	database := privateFenceTestDB(t)
+	ctx, stop := context.WithTimeout(t.Context(), privateFenceSQLTimeout)
+	defer stop()
+	owner := seedMixUser(t, database, uuid.NewString()+"@example.test")
+	t.Cleanup(func() {
+		ctx, stop := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
+		defer stop()
+		if _, err := database.ExecContext(ctx, `DELETE FROM users WHERE id=$1`, owner); err != nil {
+			t.Error(err)
+		}
+	})
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "original.mp3")
+	if output, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono", "-t", "2.25", "-c:a", "libmp3lame", fixture).CombinedOutput(); err != nil {
+		t.Fatalf("generate synthetic audio: %v %s", err, output)
+	}
+	probe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoPath := filepath.Join(dir, "extractor.json")
+	const extractor = `#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+case "$3" in https://www.youtube.com/watch\?v=*|https://soundcloud.com/fixtures/*) ;; *) exit 5;; esac
+base="${2%.*}"
+/bin/cp "$PLAY_ALONG_FIXTURE_AUDIO" "${base}.mp3"
+/bin/cp "$PLAY_ALONG_FIXTURE_INFO" "${base}.info.json"
+`
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(extractor), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The real downloader cannot be used. All provider output and audio is local.
+	t.Setenv("PATH", strings.Join([]string{dir, filepath.Dir(probe), "/usr/bin", "/bin"}, string(os.PathListSeparator)))
+	t.Setenv("PLAY_ALONG_FIXTURE_AUDIO", fixture)
+	t.Setenv("PLAY_ALONG_FIXTURE_INFO", infoPath)
+	objects := make(playAlongIngestObjects)
+	proc := processor.New(&processor.ProcessorConfig{TrackRepo: db.NewTrackRepository(database), LibraryRepo: db.NewLibraryRepository(database), Storage: objects})
+	repo := db.NewPlayAlongRepository(database, "fixture-ingest-v1")
+	outbound := 0
+	handlers := NewPlayAlongHandlers(t.Context(), PlayAlongConfig{Repository: repo, ResolveLyrics: func(_ context.Context, s db.PlayAlongSource) PlayAlongLyricResult {
+		outbound++
+		native, ok := s.NativeLyricSource()
+		if !ok || native.Title != "Fixture public" || native.Artist != "Source Artist" || native.Album != "Source Album" ||
+			native.DurationMS < 2240 || native.DurationMS > 2400 || s.TimelineDurationMS() != 2000 || s.Title != "Catalog rename" {
+			t.Errorf("dispatch did not carry source-native identity and probed audio extent: source=%+v native=%+v", s, native)
+		}
+		return PlayAlongLyricResult{Status: "ready", Cues: json.RawMessage(`{"timing":"line","lines":[{"start_ms":300,"end_ms":800,"text":"fixture cue"}]}`)}
+	}})
+	t.Cleanup(handlers.Close)
+	secret := uuid.NewString()
+	router := NewRouterWithConfig(&RouterConfig{AuthService: auth.NewService(nil, nil, secret), PlayAlongHandlers: handlers})
+	bearer, err := jwt.NewWithClaims(jwt.SigningMethodHS256, auth.Claims{UserID: owner.String(), RegisteredClaims: jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
+	}}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(t *testing.T, id int64, rev string, before, delta int, want string) playAlongResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/tracks/%d/play-along?lyrics=resolve&source_revision=%s", id, rev), nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var payload playAlongResponse
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &payload) != nil || payload.Lyrics.Status != want || outbound-before != delta ||
+			(len(payload.Lyrics.Cues) != 0) != (want == "ready") {
+			t.Fatalf("lyrics: HTTP %d, outbound delta %d, result %s; expected delta %d status %s", w.Code, outbound-before, w.Body, delta, want)
+		}
+		return payload
+	}
+	seed := func(t *testing.T, name, provider, availability string, change func(map[string]any)) (int64, db.PlayAlongSource) {
+		t.Helper()
+		const videoID = "fixture1234"
+		const youTube = "https://www.youtube.com/watch?v=" + videoID
+		url := youTube
+		entry := map[string]any{"id": videoID, "extractor_key": "Youtube", "webpage_url": youTube, "availability": availability, "live_status": "not_live",
+			"title": "Fixture " + name, "artist": "Source Artist", "uploader": "Channel Not Artist", "duration": 2, "album": "Source Album",
+			"_version": map[string]any{"version": "2026.10.26"}}
+		if provider == "soundcloud" {
+			url = "https://soundcloud.com/fixtures/visible"
+			entry["extractor_key"], entry["webpage_url"] = "Soundcloud", url
+		}
+		if change != nil {
+			change(entry)
+		}
+		b, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(infoPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		job := &download.DownloadJob{ID: uuid.NewString(), UserID: owner.String(), SourceType: provider, URL: url, Artist: "Job Artist Is Not Evidence"}
+		if err := proc.Process(ctx, job, func(int) {}); err != nil || job.TrackID == nil {
+			t.Fatalf("durable fixture ingestion: track assigned=%v err=%v", job.TrackID != nil, err)
+		}
+		id := *job.TrackID
+		t.Cleanup(func() {
+			ctx, stop := context.WithTimeout(context.Background(), privateFenceSQLTimeout)
+			defer stop()
+			if _, err := database.ExecContext(ctx, `DELETE FROM tracks WHERE id=$1`, id); err != nil {
+				t.Error(err)
+			}
+		})
+		src, _, err := repo.Get(ctx, owner, id)
+		if err != nil || src.Revision() == "" || src.SHA256 != fmt.Sprintf("sha256:%x", sha256.Sum256(objects[src.StorageKey])) {
+			t.Fatalf("ingestion did not commit the known object: err=%v", err)
+		}
+		return id, src
+	}
+	for _, test := range []struct {
+		name, provider, availability string
+		change                       func(map[string]any)
+	}{
+		{"unlisted", "youtube", "unlisted", nil},
+		{"private", "youtube", "private", nil},
+		{"unknown", "youtube", "unknown", func(r map[string]any) { delete(r, "availability") }},
+		{"unqualified-extractor", "youtube", "public", func(r map[string]any) { delete(r, "_version") }},
+		{"mismatched-source", "youtube", "public", func(r map[string]any) { r["id"] = "different12" }},
+		{"missing-native-credit", "youtube", "public", func(r map[string]any) { delete(r, "artist") }},
+		{"wrong-playable-duration", "youtube", "public", func(r map[string]any) { r["duration"] = 70 }},
+		{"soundcloud", "soundcloud", "public", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			id, s := seed(t, test.name, test.provider, test.availability, test.change)
+			get(t, id, s.Revision(), outbound, 0, "unavailable")
+			var noReceipt bool
+			if err := database.QueryRowContext(ctx, `SELECT play_along_lyric_source IS NULL FROM tracks WHERE id=$1`, id).Scan(&noReceipt); err != nil || !noReceipt {
+				t.Fatalf("ineligible durable row retained an affirmative receipt: %v", err)
+			}
+		})
+	}
+	legacyID, legacyRevision := seed(t, "dedup-legacy", "youtube", "unlisted", nil)
+	get(t, legacyID, legacyRevision.Revision(), outbound, 0, "unavailable")
+	id, deduped := seed(t, "dedup-legacy", "youtube", "public", nil)
+	if id != legacyID || legacyRevision.Revision() != deduped.Revision() {
+		t.Fatal("duplicate download replaced its predecessor's object")
+	}
+	get(t, id, deduped.Revision(), outbound, 0, "unavailable")
+	id, public := seed(t, "public", "youtube", "public", nil)
+	if _, err := database.ExecContext(ctx, `UPDATE tracks SET title='Catalog rename',artist='Other credit',album='Other release',duration_ms=47000 WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	ready := get(t, id, public.Revision(), outbound, 1, "ready")
+	if _, err := database.ExecContext(ctx, `UPDATE tracks SET source_url=source_url || '&replaced=1' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	retired := get(t, id, public.Revision(), outbound, 0, "unavailable")
+	if ready.LyricRevision == retired.LyricRevision || ready.SourceRevision != retired.SourceRevision {
+		t.Fatal("source URL replacement must retire lyrics independently of byte identity")
+	}
+}
+
+type playAlongIngestObjects map[string][]byte
+
+func (s playAlongIngestObjects) PutObject(_ context.Context, key string, r io.Reader, size int64, _ string) error {
+	b, err := io.ReadAll(r)
+	if err != nil || size != int64(len(b)) {
+		return fmt.Errorf("fixture upload mismatch: %v", err)
+	}
+	s[key] = b
+	return nil
+}
+
+func (s playAlongIngestObjects) GetObject(context.Context, string) (io.ReadCloser, *storage.ObjectInfo, error) {
+	return nil, nil, fmt.Errorf("unexpected fixture object re-read")
+}

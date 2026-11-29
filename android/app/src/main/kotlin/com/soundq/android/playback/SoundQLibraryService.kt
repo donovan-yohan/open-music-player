@@ -211,6 +211,7 @@ class SoundQLibraryService : MediaLibraryService() {
         graph.contextStarts.discoveryPreview = previewHandoff
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.onPerformanceChanged={validateLiveQualifications();publishSessionExtras()}
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.onSpeedChanged={publishSessionExtras()}
+        (player as? NativeCallbackPlayer)?.onPlayAlongSourceChanged={publishSessionExtras()}
         publishSessionExtras()
         player.addListener(object:Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
@@ -605,6 +606,9 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         putBoolean("canUndo",undo!=null);putString("incarnation",graph.jamAdmission.incarnation);putLong("accountEpoch",account?.takeIf {graph.session.current(it)}?.epoch ?: -1)
         selectedDeviceOwner()?.let {putString("selectedDeviceOwner",Json.encodeToString(it))}
+        (player as? NativeCallbackPlayer)?.selectedPlayAlongSource()?.takeIf {it.accountEpoch==account?.epoch}?.let {
+            putString(PLAY_ALONG_SOURCE,Json.encodeToString(it))
+        }
         putString("arrangementService",serviceIncarnation);putString("sourceQueueIncarnation",sourceQueueIncarnation)
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.listeningSpeed()?.let {putString(LISTENING_SPEED_STATE,Json.encodeToString(it))}
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.tempoPreviewState?.let {

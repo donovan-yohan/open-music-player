@@ -28,7 +28,8 @@ data class PlaybackProjection(val connection:Connection=Connection.Connecting,va
     /** Accepted error-event revision for one-shot product feedback; cursor polls never advance it. */
     val failureRevision:Long=0,
     /** Selected phone grant version/source, independent of accountEpoch's guest sentinel. */
-    val selectedDeviceOwner:SelectedDevicePlaybackOwner?=null) {
+    val selectedDeviceOwner:SelectedDevicePlaybackOwner?=null,
+    val playAlongSource:SelectedPlayAlongSource?=null) {
     enum class Connection {Connecting,Connected,Disconnected,Unavailable}
 }
 /** Disposable immutable projection and standard controller-command adapter; no playlist ownership. */
@@ -46,7 +47,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     private var observedSelection:List<Any?>?=null
     private var observedSelectionMediaId:String?=null
     /** Synchronous publication prevents StateFlow conflation from reviving A-B-A captures. */
-    private fun retireSelection() {retireScratch(observedSelection=true);selectionIncarnation++;mutable.value=mutable.value.copy(selectionIncarnation=selectionIncarnation)}
+    private fun retireSelection() {retireScratch(observedSelection=true);selectionIncarnation++;mutable.value=mutable.value.copy(selectionIncarnation=selectionIncarnation,playAlongSource=null)}
 
     private var projectedQueue:List<QueueOccurrence> = emptyList()
     private var projectedRevision=-1L
@@ -71,7 +72,26 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         override fun onTimelineChanged(timeline:Timeline,reason:Int){queueRevision++}
         override fun onEvents(player:Player,events:Player.Events){publish()}
     }
-    private val tick=object:Runnable {override fun run(){if(!closed){publish();handler.postDelayed(this,500)}}}
+    private var fineClockLease:Any?=null
+    private var fineClockTicks=0
+    /** The existing Media3 sampler, at a finer cadence only for the visible lyric reader. */
+    fun usePlayAlongClock(lease:Any,active:Boolean) {
+        if(closed || !active && fineClockLease!==lease)return
+        fineClockLease=lease.takeIf {active}
+        fineClockTicks=0
+        if(controller!=null) {handler.removeCallbacks(tick);handler.post(tick)}
+    }
+    private val tick=object:Runnable {
+        override fun run(){if(!closed){
+            val c=controller
+            val p=state.value
+            if(fineClockLease!=null && fineClockTicks++%10!=0 && c!=null && p.playAlongSource!=null &&
+                p.connection==PlaybackProjection.Connection.Connected && p.selectedOccurrence==c.currentMediaItem?.mediaId) {
+                if(p.isPlaying && !p.preparing)mutable.value=p.copy(positionMs=c.currentPosition.coerceAtLeast(0))
+            } else publish()
+            handler.postDelayed(this,if(fineClockLease!=null)50 else 500)
+        }}
+    }
     private lateinit var connection:ControllerConnection<MediaController>
     private val reconnect=Runnable {if(!closed){connection.close();connect()}}
     init {connect()}
@@ -565,6 +585,10 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             }
         val selection=listOf(c.sessionExtras.getString("incarnation"),c.sessionExtras.getLong("accountEpoch",-1),c.sessionExtras.getString("sourceQueueIncarnation"),source,c.currentMediaItem?.mediaId,c.currentMediaItem?.mediaMetadata?.extras?.getBoolean("localOnly")==true,deviceOwner)
         if(observedSelection!=selection){contextError=null;observedSelection=selection;observedSelectionMediaId=c.currentMediaItem?.mediaId;retireSelection()}
+        val playAlong=c.sessionExtras.getString(PLAY_ALONG_SOURCE)?.takeIf {it.length<=1024}
+            ?.let {runCatching {Json.decodeFromString<SelectedPlayAlongSource>(it)}.getOrNull()}
+            ?.takeIf {source==PlaybackSource.Queue && it.accountEpoch==c.sessionExtras.getLong("accountEpoch",-1) &&
+                it.occurrence==c.currentMediaItem?.mediaId && queue.singleOrNull {row->row.occurrenceId==it.occurrence}?.trackId==it.trackId}
         val decks=PerformanceCommands.read<Map<String,PerformanceDeck>>(c.sessionExtras,PerformanceCommands.DECKS).orEmpty().filter {(id,deck)->id==deck.target.occurrence&&deck.target.identity==accepted?.identity}.entries.take(4).associate {it.toPair()}
         val completedUnlinks=syncAdmissions.entries.toList().mapNotNull {(occurrence,admission)->
             val retired=admission.identity!=accepted?.identity
@@ -583,7 +607,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             listeningSpeed=c.sessionExtras.getString(LISTENING_SPEED_STATE)?.takeIf {it.length<=4096&&c.isSessionCommandAvailable(SessionCommand(SET_LISTENING_SPEED,Bundle.EMPTY))}
                 ?.let {runCatching {Json.decodeFromString<ListeningSpeedState>(it)}.getOrNull()}?.takeIf {it.occurrence==c.currentMediaItem?.mediaId},
             canPerformArrangement=accepted!=null&&c.sessionExtras.getBoolean("canPerformArrangement")&&c.isSessionCommandAvailable(SessionCommand(PerformanceCommands.BEGIN,Bundle.EMPTY)),
-            failureRevision=failureEvents.revision,selectedDeviceOwner=deviceOwner)
+            failureRevision=failureEvents.revision,selectedDeviceOwner=deviceOwner,playAlongSource=playAlong)
         completedUnlinks.forEach {(admission,observed)->admission.completeUnlink(observed)}
     }
     override fun close(){if(closed)return;cancelTempo(tempoLease);retireScratch();closed=true;handler.removeCallbacks(reconnect);handler.removeCallbacks(tick);connection.close();controller=null;retireSyncAdmissions();projectedQueue=emptyList()}

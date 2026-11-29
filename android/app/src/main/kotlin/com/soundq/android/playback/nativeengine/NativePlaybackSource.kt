@@ -20,7 +20,7 @@ internal interface NativePcmReader {
 /** Lifetime authority is explicit. Automatic release never unlinks an original. */
 internal sealed interface NativePlaybackSource {
     fun release(): Boolean
-    data class OwnedTemporary(val file: File) : NativePlaybackSource {
+    data class OwnedTemporary(val file: File, val playAlongRevision: String? = null) : NativePlaybackSource {
         override fun release() = !file.exists() || file.delete()
     }
     class BorrowedOriginal(

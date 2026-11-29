@@ -102,7 +102,7 @@ func (c processorConn) QueryContext(_ context.Context, query string, args []driv
 		}
 		return processorRow(track.ID, "private-fixture", track.Title, track.Artist.String, nil, int64(track.DurationMs.Int32), nil,
 			nil, nil, nil, false, track.SourceURL.String, track.SourceType.String, track.StorageKey.String, track.FileSizeBytes.Int64,
-			"pcm_s16le", int64(256), int64(16000), int64(1), "audio/wav", "{}", "provider", nil, "{}", nil, false, time.Now(), time.Now(), track.Private), nil
+			"pcm_s16le", int64(256), int64(16000), int64(1), "audio/wav", "{}", "provider", nil, "{}", nil, false, time.Now(), time.Now(), track.Private, c.fake.canonicalHash), nil
 	case strings.Contains(query, "SELECT source_file_hash FROM tracks"):
 		if args[0].Value != int64(42) {
 			return nil, fmt.Errorf("unexpected canonical hash read: %v", args)

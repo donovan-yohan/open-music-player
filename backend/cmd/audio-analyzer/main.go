@@ -61,6 +61,7 @@ type analyzeRequest struct {
 type analyzerServer struct {
 	storage    analyzerObjectStore
 	authToken  string
+	chords     *chordRuntime
 	sampleRate int
 	waveformHz int
 	mirHelper  string
@@ -176,12 +177,24 @@ func main() {
 		mirSlots:   make(chan struct{}, concurrency),
 		analyzeMIR: runMIRAnalysis,
 	}
+	server.chords, err = loadChordRuntime(ctx, os.Getenv("ANALYZER_CHORDINO_BIN"), os.Getenv("ANALYZER_CHORDINO_VERSION"), server.authToken)
+	if err != nil {
+		log.Printf("chord analysis disabled: %v", err)
+	}
 	checkCtx, checkCancel := context.WithTimeout(ctx, 60*time.Second)
 	defer checkCancel()
 	if err := validateMIRRuntime(checkCtx, server.mirHelper, server.beatModel); err != nil {
 		log.Fatalf("MIR runtime readiness check failed: %v", err)
 	}
 
+	addr := env("ANALYZER_ADDR", defaultAddr)
+	log.Printf("audio analyzer listening on %s", addr)
+	if err := http.ListenAndServe(addr, server.routes()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func (s *analyzerServer) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -194,13 +207,9 @@ func main() {
 			"spectral_channel_set": spectralChannelSet,
 		})
 	})
-	mux.HandleFunc("/analyze", server.handleAnalyze)
-
-	addr := env("ANALYZER_ADDR", defaultAddr)
-	log.Printf("audio analyzer listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
-	}
+	mux.HandleFunc("/analyze", s.handleAnalyze)
+	mux.HandleFunc("/chords", s.handleChords)
+	return mux
 }
 
 func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {

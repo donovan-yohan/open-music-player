@@ -42,14 +42,23 @@ private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val
         active=false;return false
     }
 }
-@Composable internal fun FullPlayerClock(p:PlaybackProjection,seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit) {
-    var mode by rememberSaveable(p.accountEpoch,p.arrangementService) {mutableStateOf(PlayerClockMode.Song)}
+@Composable internal fun FullPlayerClock(p:PlaybackProjection,seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit) =
+    FullPlayerClock(p,seek,routeCurrent={true},songContent=null)
+
+@Composable internal fun FullPlayerClock(
+    p:PlaybackProjection,
+    seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit,
+    routeCurrent:()->Boolean,
+    songContent:(@Composable (Long?, ((Long)->Unit)?)->Unit)?,
+) {
+    var chosenMode by rememberSaveable(p.accountEpoch,p.arrangementService) {mutableStateOf(PlayerClockMode.Song)}
+    val mode=if(songContent==null)chosenMode else PlayerClockMode.Song
     val latestMode by rememberUpdatedState(mode)
     val live=remember {java.util.concurrent.atomic.AtomicBoolean(true)}
     DisposableEffect(live){onDispose {live.set(false)}}
     val clock=projectPlayerClock(p,mode)
     // Source/choice changes retire an in-progress gesture. Harmless clock ticks do not.
-    val identity=listOf(mode,p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.selectionIncarnation,p.selectedOccurrence,p.sessionIdentity,p.source,p.connection,p.localOnly)
+    val identity=listOf(mode,p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.selectionIncarnation,p.selectedOccurrence,p.sessionIdentity,p.source,p.connection,p.localOnly,p.playAlongSource.takeIf {songContent!=null})
     // Draft ownership is stricter than an admitted request's expected destination.
     var draft by remember(identity,p.clockAuthority,clock.totalMs){mutableStateOf<Float?>(null)}
     var receipt by remember {mutableStateOf<ClockSeekReceipt?>(null)}
@@ -60,11 +69,20 @@ private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val
     val failure=receipt?.failure==true
     val total=clock.totalMs
     val enabled=total!=null&&total>0&&clock.destination(0)!=null&&!pending
-    Row(Modifier.selectableGroup().testTag("player-clock-choice"),verticalAlignment=Alignment.CenterVertically) {
+    val contact=remember(identity,p.clockAuthority,total) {SongScrubContact()}
+    fun commit(position:Long) {
+        if(!enabled||!routeCurrent()||!live.get()||currentIdentity!=identity||receipt?.pending==true)return
+        val destination=clock.destination(position) ?: return
+        val admitted=ClockSeekReceipt(p,mode,destination)
+        receipt=admitted
+        val valid={live.get()&&routeCurrent()&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
+        seek(p,mode,position,valid) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
+    }
+    if(songContent==null)Row(Modifier.selectableGroup().testTag("player-clock-choice"),verticalAlignment=Alignment.CenterVertically) {
         PlayerClockMode.entries.forEach {choice->
             Box(Modifier.widthIn(min=88.dp).heightIn(min=48.dp)
                 .semantics {contentDescription=if(choice==PlayerClockMode.Song)"Current song clock" else "Whole queue clock"}
-                .selectable(mode==choice,role=Role.RadioButton,onClick={if(mode!=choice){draft=null;receipt=null;mode=choice}}),contentAlignment=Alignment.Center) {
+                .selectable(mode==choice,role=Role.RadioButton,onClick={if(chosenMode!=choice){draft=null;receipt=null;chosenMode=choice}}),contentAlignment=Alignment.Center) {
                 Text(if(choice==PlayerClockMode.Song)"Song" else "Queue",color=if(mode==choice)SoundQ.colors.focus else SoundQ.colors.muted,style=SoundQ.typography.caption)
             }
         }
@@ -73,20 +91,17 @@ private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val
     val progressLabel=if(mode==PlayerClockMode.Song)"Playback position" else "Queue playback position"
     val progressSemantics=if(total!=null)Modifier.semantics {contentDescription=progressLabel}
         else Modifier.clearAndSetSemantics {contentDescription=progressLabel;stateDescription="Duration unavailable";disabled();progressBarRangeInfo=ProgressBarRangeInfo.Indeterminate}
-    Slider(progress.coerceIn(0f,1f),{if(enabled)draft=it},Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("player-clock-progress").then(progressSemantics),enabled=enabled,onValueChangeFinished={
+    val elapsed=if(total!=null)draft?.let {(it.toDouble()*total).toLong()} ?: clock.elapsedMs else clock.elapsedMs
+    songContent?.invoke(elapsed,if(enabled){{position->draft=null;commit(position)}} else null)
+    val slider=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("player-clock-progress").then(progressSemantics)
+    Slider(progress.coerceIn(0f,1f),{if(enabled&&routeCurrent()&&!contact.canceled)draft=it},
+        if(songContent==null)slider else slider.observeSongScrubContact(contact) {draft=null},enabled=enabled,onValueChangeFinished={
         val position=if(total!=null)draft?.let {(it.toDouble()*total).toLong()} else null
         draft=null
-        if(enabled&&position!=null&&live.get()&&currentIdentity==identity&&receipt?.pending!=true) {
-            val destination=clock.destination(position)
-            if(destination!=null) {
-                val admitted=ClockSeekReceipt(p,mode,destination)
-                receipt=admitted
-                val valid={live.get()&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
-                seek(p,mode,position,valid) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
-            }
-        }
+        val canceled=contact.canceled
+        contact.canceled=false
+        if(!canceled&&position!=null)commit(position)
     })
-    val elapsed=if(total!=null)draft?.let {(it.toDouble()*total).toLong()} ?: clock.elapsedMs else clock.elapsedMs
     Text("${elapsed?.let(::formatSongTime) ?: "—"} / ${total?.let(::formatSongTime) ?: "—"}",Modifier.fillMaxWidth().testTag("player-clock-time"),style=SoundQ.typography.mono,textAlign=androidx.compose.ui.text.style.TextAlign.Center)
     val status=when {pending->"Seeking";failure->"Seek not confirmed. Try again.";clock.elapsedMs==null->if(mode==PlayerClockMode.Queue)"Queue clock unavailable" else "Song clock unavailable";total==null->"Duration unavailable";else->null}
     if(status!=null)Text(status,Modifier.semantics {liveRegion=LiveRegionMode.Polite},style=SoundQ.typography.caption,color=if(failure)SoundQ.colors.error else SoundQ.colors.muted)

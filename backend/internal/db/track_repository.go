@@ -27,32 +27,35 @@ type trackQueryRower interface {
 const trigramSearchThreshold = 0.3
 
 type Track struct {
-	ID                 int64
-	IdentityHash       string
-	Title              string
-	Artist             sql.NullString
-	Album              sql.NullString
-	DurationMs         sql.NullInt32
-	Version            sql.NullString
-	MBRecordingID      *uuid.UUID
-	MBReleaseID        *uuid.UUID
-	MBArtistID         *uuid.UUID
-	MBVerified         bool
-	SourceURL          sql.NullString
-	SourceType         sql.NullString
-	StorageKey         sql.NullString
-	FileSizeBytes      sql.NullInt64
-	Codec              sql.NullString
-	BitrateKbps        sql.NullInt32
-	SampleRateHz       sql.NullInt32
-	Channels           sql.NullInt32
-	ContentType        sql.NullString
-	MetadataJSON       json.RawMessage
-	MetadataStatus     sql.NullString
-	MetadataConfidence sql.NullFloat64
-	MetadataProvenance json.RawMessage
-	CoverArtURL        sql.NullString
-	MetadataUserEdited bool
+	ID            int64
+	IdentityHash  string
+	Title         string
+	Artist        sql.NullString
+	Album         sql.NullString
+	DurationMs    sql.NullInt32
+	Version       sql.NullString
+	MBRecordingID *uuid.UUID
+	MBReleaseID   *uuid.UUID
+	MBArtistID    *uuid.UUID
+	MBVerified    bool
+	SourceURL     sql.NullString
+	SourceType    sql.NullString
+	StorageKey    sql.NullString
+	// Populated by GetByID for stored descriptors or on receipt-bearing inserts.
+	StoredSourceSHA256   string          `json:"-"`
+	playAlongLyricSource json.RawMessage // ingestion only; never projected from a track API
+	FileSizeBytes        sql.NullInt64
+	Codec                sql.NullString
+	BitrateKbps          sql.NullInt32
+	SampleRateHz         sql.NullInt32
+	Channels             sql.NullInt32
+	ContentType          sql.NullString
+	MetadataJSON         json.RawMessage
+	MetadataStatus       sql.NullString
+	MetadataConfidence   sql.NullFloat64
+	MetadataProvenance   json.RawMessage
+	CoverArtURL          sql.NullString
+	MetadataUserEdited   bool
 	// Private is populated by the exact internal GetByID read, not serialized.
 	Private bool `json:"-"`
 	// HasMetadataOverride is not a tracks column. It is set by the display-layer
@@ -502,7 +505,7 @@ func (r *TrackRepository) GetByID(ctx context.Context, id int64) (*Track, error)
 			   source_url, source_type, storage_key, file_size_bytes,
 			   codec, bitrate_kbps, sample_rate_hz, channels, content_type,
 			   metadata_json, metadata_status, metadata_confidence, metadata_provenance,
-			   cover_art_url, metadata_user_edited, created_at, updated_at, private_owner_id IS NOT NULL
+			   cover_art_url, metadata_user_edited, created_at, updated_at, private_owner_id IS NOT NULL, source_file_hash
 		FROM tracks
 		WHERE id = $1
 	`
@@ -515,7 +518,7 @@ func (r *TrackRepository) GetByID(ctx context.Context, id int64) (*Track, error)
 		&t.SourceURL, &t.SourceType, &t.StorageKey, &t.FileSizeBytes,
 		&t.Codec, &t.BitrateKbps, &t.SampleRateHz, &t.Channels, &t.ContentType,
 		&metadataJSON, &t.MetadataStatus, &t.MetadataConfidence, &metadataProvenance,
-		&t.CoverArtURL, &t.MetadataUserEdited, &t.CreatedAt, &t.UpdatedAt, &t.Private,
+		&t.CoverArtURL, &t.MetadataUserEdited, &t.CreatedAt, &t.UpdatedAt, &t.Private, &t.StoredSourceSHA256,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -778,8 +781,9 @@ func createTrack(ctx context.Context, queryRower trackQueryRower, track *Track) 
 			mb_recording_id, mb_release_id, mb_artist_id, mb_verified,
 			source_url, source_type, storage_key, file_size_bytes, metadata_json,
 			codec, bitrate_kbps, sample_rate_hz, channels, content_type,
-			metadata_status, metadata_confidence, metadata_provenance, cover_art_url, metadata_user_edited
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, COALESCE($21, 'provider'), $22, $23, $24, $25)
+			metadata_status, metadata_confidence, metadata_provenance, cover_art_url, metadata_user_edited,
+			source_file_hash, play_along_lyric_source
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, COALESCE($21, 'provider'), $22, $23, $24, $25, $26, $27)
 		RETURNING id, created_at, updated_at
 	`
 
@@ -789,6 +793,7 @@ func createTrack(ctx context.Context, queryRower trackQueryRower, track *Track) 
 		track.SourceURL, track.SourceType, track.StorageKey, track.FileSizeBytes, nullableRawJSON(track.MetadataJSON),
 		track.Codec, track.BitrateKbps, track.SampleRateHz, track.Channels, track.ContentType,
 		track.MetadataStatus, track.MetadataConfidence, nullableRawJSON(track.MetadataProvenance), track.CoverArtURL, track.MetadataUserEdited,
+		track.StoredSourceSHA256, nullableRawJSON(track.playAlongLyricSource),
 	).Scan(&track.ID, &track.CreatedAt, &track.UpdatedAt)
 
 	if err != nil {

@@ -93,6 +93,10 @@ type Config struct {
 	AnalyzerTimeout     time.Duration
 	AnalyzerConcurrency int
 
+	// Independent opt-ins: network lyric lookup and a pinned local chord model.
+	PlayAlongLyricsEnabled bool
+	PlayAlongChordVersion  string
+
 	// Optional out-of-process stem separation worker. Disabled unless
 	// configured. Concurrency is capped at 2 and defaults to 1: htdemucs peaks
 	// at several GB RSS, so the cap is what keeps separation from starving the
@@ -273,6 +277,9 @@ func Load() *Config {
 		AnalyzerAuthToken:   strings.TrimSpace(os.Getenv("ANALYZER_AUTH_TOKEN")),
 		AnalyzerTimeout:     parseDurationMsEnv("ANALYZER_TIMEOUT_MS", 90*time.Second),
 		AnalyzerConcurrency: parseBoundedIntEnv("ANALYZER_CONCURRENCY", 1, 1, 4),
+
+		PlayAlongLyricsEnabled: parseBoolEnv("PLAY_ALONG_LYRICS_ENABLED", false),
+		PlayAlongChordVersion:  strings.TrimSpace(os.Getenv("PLAY_ALONG_CHORDS_VERSION")),
 
 		// Stem separation worker configuration
 		StemsEnabled:       stemsEnabled,
