@@ -32,6 +32,9 @@ internal class PlayAlongVisit(
     private val revision = owner.source.revision
     private val mutable = MutableStateFlow(PlayAlongState())
     val state = mutable.asStateFlow()
+    // Capture the observation, not the presentation state: Loading carries no revision.
+    private class LyricObservation(val revision: String?, val permitsResolve: Boolean)
+    private var lyricObservation: LyricObservation? = null
     private var lyricJob: Job? = null
     private var chordJob: Job? = null
     private var started = false
@@ -52,17 +55,31 @@ internal class PlayAlongVisit(
     }
     private fun loadLyrics() {
         if (!valid() || lyricJob?.isActive == true) return
+        val observedAtDispatch = lyricObservation
         mutable.value = mutable.value.copy(lyrics = LyricLane.State.Loading)
         lyricJob = jobs.launch {
             try {
                 val doc = withContext(Dispatchers.IO) { api.playAlong(scope, track, revision, resolveLyrics = true, ::valid) }
-                if (valid()) mutable.value = mutable.value.copy(lyrics = when(doc.lyrics) {
+                if (!valid()) return@launch
+                val observed = lyricObservation
+                if (observed !== observedAtDispatch && (observed?.permitsResolve != true || observed.revision != doc.lyricsRevision)) {
+                    if (mutable.value.lyrics == LyricLane.State.Loading) {
+                        mutable.value = mutable.value.copy(lyrics = LyricLane.State.Retryable)
+                    }
+                    return@launch
+                }
+                lyricObservation = LyricObservation(doc.lyricsRevision, doc.lyrics != LyricLane.State.Unavailable)
+                mutable.value = mutable.value.copy(lyrics = when(doc.lyrics) {
                     LyricLane.State.NotRequested -> LyricLane.State.Retryable
                     else -> doc.lyrics
                 })
             } catch (e: CancellationException) { throw e }
             catch (e: PlayAlongRefusal) { refuse(e) }
-            catch (_: Exception) { if (valid()) mutable.value = mutable.value.copy(lyrics = LyricLane.State.Retryable) }
+            catch (_: Exception) {
+                if (valid() && mutable.value.lyrics == LyricLane.State.Loading) {
+                    mutable.value = mutable.value.copy(lyrics = LyricLane.State.Retryable)
+                }
+            }
         }
     }
 
@@ -94,12 +111,16 @@ internal class PlayAlongVisit(
                 val settled = withTimeoutOrNull(125_000L) {
                     if (generate && mutable.value.chords == ChordLane.Pending) delay(pollDelayMs)
                     while (valid()) {
-                        val lyricsAtDispatch = mutable.value.lyrics
+                        val observedAtDispatch = lyricObservation
                         val doc = withContext(Dispatchers.IO) { api.playAlong(scope, track, revision, resolveLyrics = false, ::valid) }
                         if (!valid()) break
                         val current = mutable.value
                         // An older passive read may not roll back a resolve accepted while it was in flight.
-                        val lyrics = if (current.lyrics === lyricsAtDispatch) retainLyrics(current.lyrics, doc) else current.lyrics
+                        val lyrics = if (lyricObservation === observedAtDispatch) {
+                            val eligible = doc.lyrics == LyricLane.State.NotRequested && doc.lyricsRevision != null
+                            lyricObservation = LyricObservation(doc.lyricsRevision, eligible)
+                            retainLyrics(current.lyrics, doc)
+                        } else current.lyrics
                         mutable.value = current.copy(lyrics = lyrics, chords = doc.chords)
                         if (doc.chords != ChordLane.Pending) break
                         delay(pollDelayMs)

@@ -196,7 +196,8 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 		t.Fatalf("legacy provenance must not authorize outbound lyrics, status=%s calls=%d", got.Lyrics.Status, lyricCalls.Load())
 	}
 	bare := get(shared, "")
-	if bare.DurationMS != 16000 || bare.Lyrics.Status != "not_requested" || bare.Chords.Status != "not_requested" || bare.SourceRevision != playbackRevision(shared) ||
+	// The byte-bound probed extent takes precedence over the raw provider's 16000 ms.
+	if bare.DurationMS != 16240 || bare.Lyrics.Status != "not_requested" || bare.Chords.Status != "not_requested" || bare.SourceRevision != playbackRevision(shared) ||
 		len(bare.LyricRevision) != 64 || bare.LyricRevision == bare.SourceRevision {
 		t.Fatalf("wrong passive timeline: %+v", bare)
 	}
@@ -216,7 +217,7 @@ func TestPlayAlongAuthenticatedTimeline(t *testing.T) {
 	request(http.MethodPost, path(shared)+"/chords", foreignToken, fmt.Sprintf(`{"source_revision":%q}`, bare.SourceRevision), http.StatusNotFound)
 	start(shared, bare.SourceRevision, http.StatusAccepted)
 	active := waitJob()
-	if active.TrackID != shared || active.Size != 128 || active.SHA256 == "" || active.Revision() != bare.SourceRevision {
+	if active.TrackID != shared || active.Size != 128 || active.SHA256 == "" || active.Revision() != bare.SourceRevision || active.TimelineDurationMS() != bare.DurationMS {
 		t.Fatal("chord caller did not bind canonical source metadata")
 	}
 	claimCtx, cancelClaim := context.WithTimeout(t.Context(), privateFenceSQLTimeout)

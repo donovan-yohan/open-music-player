@@ -69,6 +69,59 @@ class PlayAlongTest {
         assertEquals(LyricLane.State.Retryable, retainLyrics(ready, passive("0".repeat(64))))
         assertEquals(LyricLane.State.Retryable, retainLyrics(ready, passive(null)))
         assertEquals(LyricLane.State.Unavailable, retainLyrics(ready, passive(lyricsRevision).copy(lyrics = LyricLane.State.Unavailable)))
+        assertEquals(LyricLane.State.Retryable, retainLyrics(LyricLane.State.Unavailable, passive(lyricsRevision)))
+    }
+
+    @Test fun heldResolveCannotPublishAfterPassiveLyricRetirement() = runBlocking {
+        verifyHeldResolve(retired = true)
+    }
+
+    @Test fun heldResolvePublishesAfterPassiveReadOfSameRevision() = runBlocking {
+        verifyHeldResolve(retired = false)
+    }
+
+    private suspend fun CoroutineScope.verifyHeldResolve(retired: Boolean) {
+        HttpsFixture().use { f ->
+            val session = AccountSession(f.endpoint, MemoryStore())
+            assertTrue(session.accept(session.beginIntent(), SecretTokens("a", "r", "fixture")))
+            val account = checkNotNull(session.capture())
+            val projection = PlaybackProjection(connection = PlaybackProjection.Connection.Connected, accountEpoch = account.epoch,
+                selectedOccurrence = "a", selectionIncarnation = 4, sourceQueueIncarnation = "queue", arrangementService = "service", sessionIdentity = "session",
+                playAlongSource = SelectedPlayAlongSource("a", 7, account.epoch, 8, 0, revision),
+                queue = listOf(QueueOccurrence("a", 7, "Song", "Ensemble", false, 12000, ref = PlaybackRef.Server(f.endpoint.identity, account.accountId, 7))))
+            val owner = checkNotNull(PlayAlongOwner.capture(account, projection))
+            val reached = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val observedRevision = if (retired) "23".repeat(32) else lyricsRevision
+            val observedStatus = if (retired) "unavailable" else "not_requested"
+            val passive = """{"track_id":7,"source_revision":"$revision","lyric_revision":"$observedRevision","duration_ms":12000,"lyrics":{"status":"$observedStatus"},"chords":$chart}"""
+            f.server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.headers["Authorization"] != "Bearer a") return MockResponse.Builder().code(401).build()
+                    val resolve = request.url.queryParameter("lyrics") == "resolve"
+                    if (resolve) {
+                        reached.countDown()
+                        check(release.await(8, SECONDS))
+                    }
+                    return MockResponse.Builder().addHeader("Cache-Control", "private,no-store")
+                        .addHeader("Content-Type", "application/json").body(if (resolve) response() else passive).build()
+                }
+            }
+            val visit = PlayAlongVisit(account, owner, { projection }, SoundQApi(session, f.client), this)
+            try {
+                visit.start()
+                val pending = coroutineContext[Job]!!.children.toList()
+                assertTrue(withContext(Dispatchers.IO) { reached.await(4, SECONDS) })
+                withTimeout(5000) { while (visit.state.value.chords !is ChordLane.Ready) yield() }
+                val acceptedChart = visit.state.value.chords
+                release.countDown()
+                withTimeout(5000) { pending.joinAll() }
+                if (retired) assertEquals(LyricLane.State.Unavailable, visit.state.value.lyrics)
+                else assertEquals(lyricsRevision, (visit.state.value.lyrics as LyricLane.Ready).revision)
+                assertSame(acceptedChart, visit.state.value.chords)
+                assertEquals(2, f.server.requestCount)
+            } finally { release.countDown(); visit.close() }
+        }
     }
 
     @Test fun sameSourceCursorProjectsExclusiveBoundariesAndNeverHoldsAcrossSilence() {
@@ -111,8 +164,10 @@ class PlayAlongTest {
                     if (request.headers["Authorization"] != "Bearer a") return MockResponse.Builder().code(401).build()
                     reached.countDown()
                     check(release.await(5, SECONDS))
+                    val body = if (request.url.queryParameter("lyrics") == "resolve") response() else
+                        """{"track_id":7,"source_revision":"$revision","lyric_revision":"$lyricsRevision","duration_ms":12000,"lyrics":{"status":"not_requested"},"chords":{"status":"not_requested"}}"""
                     return MockResponse.Builder().addHeader("Cache-Control", "private,no-store")
-                        .addHeader("Content-Type", "application/json").body(response()).build()
+                        .addHeader("Content-Type", "application/json").body(body).build()
                 }
             }
             val api = SoundQApi(session, f.client)

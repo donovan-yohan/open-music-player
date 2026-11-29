@@ -147,9 +147,11 @@ internal object PlayAlongJson {
 
 /** Passive GETs never supply lyrics. Retention requires the exact independent lyric revision. */
 internal fun retainLyrics(accepted: LyricLane, observed: PlayAlongDocument): LyricLane = when {
+    observed.lyrics == LyricLane.State.Unavailable -> LyricLane.State.Unavailable
+    accepted == LyricLane.State.Unavailable && observed.lyrics == LyricLane.State.NotRequested && observed.lyricsRevision != null ->
+        LyricLane.State.Retryable
     accepted !is LyricLane.Ready -> accepted
     observed.lyrics == LyricLane.State.NotRequested && observed.lyricsRevision == accepted.revision -> accepted
-    observed.lyrics == LyricLane.State.Unavailable -> LyricLane.State.Unavailable
     else -> LyricLane.State.Retryable
 }
 

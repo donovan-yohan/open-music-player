@@ -66,14 +66,17 @@ base="${2%.*}"
 	proc := processor.New(&processor.ProcessorConfig{TrackRepo: db.NewTrackRepository(database), LibraryRepo: db.NewLibraryRepository(database), Storage: objects})
 	repo := db.NewPlayAlongRepository(database, "fixture-ingest-v1")
 	outbound := 0
+	var normalizedEndMS int
 	handlers := NewPlayAlongHandlers(t.Context(), PlayAlongConfig{Repository: repo, ResolveLyrics: func(_ context.Context, s db.PlayAlongSource) PlayAlongLyricResult {
 		outbound++
 		native, ok := s.NativeLyricSource()
 		if !ok || native.Title != "Fixture public" || native.Artist != "Source Artist" || native.Album != "Source Album" ||
-			native.DurationMS < 2240 || native.DurationMS > 2400 || s.TimelineDurationMS() != 2000 || s.Title != "Catalog rename" {
+			native.DurationMS < 2240 || native.DurationMS > 2400 || s.Title != "Catalog rename" {
 			t.Errorf("dispatch did not carry source-native identity and probed audio extent: source=%+v native=%+v", s, native)
 		}
-		return PlayAlongLyricResult{Status: "ready", Cues: json.RawMessage(`{"timing":"line","lines":[{"start_ms":300,"end_ms":800,"text":"fixture cue"}]}`)}
+		// A last start-only LRC line is normalized through the source's end.
+		normalizedEndMS = native.DurationMS
+		return PlayAlongLyricResult{Status: "ready", Cues: json.RawMessage(fmt.Sprintf(`{"provider":"lrclib","provider_id":"7","match":"metadata","timing":"line","lines":[{"start_ms":1900,"end_ms":%d,"text":"fixture cue"}]}`, normalizedEndMS))}
 	}})
 	t.Cleanup(handlers.Close)
 	secret := uuid.NewString()
@@ -171,12 +174,18 @@ base="${2%.*}"
 		t.Fatal(err)
 	}
 	ready := get(t, id, public.Revision(), outbound, 1, "ready")
+	if ready.DurationMS != normalizedEndMS {
+		t.Fatalf("wire duration %d does not match normalized final lyric cue end %d", ready.DurationMS, normalizedEndMS)
+	}
 	if _, err := database.ExecContext(ctx, `UPDATE tracks SET source_url=source_url || '&replaced=1' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	retired := get(t, id, public.Revision(), outbound, 0, "unavailable")
 	if ready.LyricRevision == retired.LyricRevision || ready.SourceRevision != retired.SourceRevision {
 		t.Fatal("source URL replacement must retire lyrics independently of byte identity")
+	}
+	if retired.DurationMS != ready.DurationMS {
+		t.Fatal("lyric eligibility change altered the duration of identical source bytes")
 	}
 }
 

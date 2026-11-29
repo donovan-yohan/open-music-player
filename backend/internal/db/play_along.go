@@ -49,9 +49,12 @@ func StoredPlaybackRevision(trackID int64, key, digest string, size int64) strin
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
 }
 
-// Prefer the captured source duration to mutable catalog duration. The chord
-// worker compares this estimate to its decoded sample count.
+// Use the probed byte-bound extent when available, including for a final
+// start-only lyric cue. Provider and catalog durations are only fallbacks.
 func (s PlayAlongSource) TimelineDurationMS() int {
+	if evidence, ok := s.storedLyricSource(); ok {
+		return evidence.DurationMS
+	}
 	if s.SourceDurationMS > 0 {
 		return s.SourceDurationMS
 	}
@@ -121,11 +124,19 @@ func WithPublicYouTubeLyricSource(e SourceNativeLyrics, digest string) TrackOpti
 	}
 }
 
-func (s PlayAlongSource) NativeLyricSource() (SourceNativeLyrics, bool) {
+func (s PlayAlongSource) storedLyricSource() (storedLyricEvidence, bool) {
 	var e storedLyricEvidence
-	if s.Private || s.UserEdited || s.SourceType != "youtube" || s.sourceURL == "" || s.Revision() == "" ||
-		json.Unmarshal([]byte(s.lyricEvidence), &e) != nil || !e.Public || e.Provider != s.SourceType ||
-		e.SourceURL != s.sourceURL || e.Key != s.StorageKey || e.SHA256 != s.SHA256 || e.Size != s.Size || !e.SourceNativeLyrics.valid() {
+	ok := s.lyricEvidence != "" && json.Unmarshal([]byte(s.lyricEvidence), &e) == nil &&
+		e.Key == s.StorageKey && e.SHA256 == s.SHA256 && e.Size == s.Size && e.SourceNativeLyrics.valid()
+	return e, ok
+}
+
+func (s PlayAlongSource) NativeLyricSource() (SourceNativeLyrics, bool) {
+	if s.Private || s.UserEdited || s.SourceType != "youtube" || s.sourceURL == "" || s.Revision() == "" {
+		return SourceNativeLyrics{}, false
+	}
+	e, ok := s.storedLyricSource()
+	if !ok || !e.Public || e.Provider != s.SourceType || e.SourceURL != s.sourceURL {
 		return SourceNativeLyrics{}, false
 	}
 	return e.SourceNativeLyrics, true
