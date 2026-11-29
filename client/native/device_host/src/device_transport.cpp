@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <system_error>
 
 namespace tr = soundq::transport;
 using sq_host::TransportFile;
@@ -48,7 +49,9 @@ struct sq_transport_device {
   sq_transport_device(uint64_t owner_id, uint32_t hz, uint32_t frames, uint64_t epoch)
       : owner(owner_id), rate(hz), block(frames), output(hz, epoch) {}
 
-  uint32_t device_result() const { return device ? sq_device_error(device) : failed_open; }
+  uint32_t device_result() const {
+    return device ? static_cast<uint32_t>(sq_device_error(device)) : failed_open;
+  }
   bool pending() const { return output.engine.completedStructuralSequence() != structural; }
   bool started() const { return opened && device->started && device_result() == SQ_DEVICE_OK; }
   void settle_file_window(uint64_t complete) {
@@ -140,8 +143,9 @@ sq_transport_result pump_file(sq_transport_device &h) {
   const auto &deck = snapshot.decks[0];
   if (deck.generation == s.generation && deck.identity == s.source_id) {
     const bool missing = !f.committed.covers(deck.sourceFrame, s.source_frames);
-    s.flags = (missing ? SQ_TRANSPORT_FILE_NO_DATA : 0u) |
-              (deck.heldZero ? SQ_TRANSPORT_FILE_HELD_ZERO : 0u);
+    s.flags = 0;
+    if (missing) s.flags |= SQ_TRANSPORT_FILE_NO_DATA;
+    if (deck.heldZero) s.flags |= SQ_TRANSPORT_FILE_HELD_ZERO;
     s.missing_pcm_frames = deck.missingPcmFrames;
     if (s.phase != SQ_TRANSPORT_FILE_FAILED && complete >= s.assignment_sequence) {
       s.phase = !missing && complete >= f.seek_sequence ? SQ_TRANSPORT_FILE_READY : SQ_TRANSPORT_FILE_BUFFERING;

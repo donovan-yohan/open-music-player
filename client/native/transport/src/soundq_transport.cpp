@@ -718,7 +718,8 @@ struct Engine::Impl {
         // Establish the complete active set at this sample before consulting a
         // master. Slot order is not time order and must not add one-frame skew.
         if(span<schedule->spans.size())for(const auto ci:schedule->spans[span].clips) {
-            if(ci<0)continue;const auto& c=schedule->clips[ci];auto& d=decks[c.slot];
+            if(ci<0)continue;
+            const auto& c=schedule->clips[ci];auto& d=decks[c.slot];
             if(d.source.identity!=c.instance){d=Deck{};d.generation=schedule->revision;d.cursor=sourceAt(c,static_cast<double>(globalFrame),outputRate);}
             d.source={nullptr,c.sourceFrames,c.sourceRate,c.instance};d.scheduledClip=&c;
             const auto& b=bindings[c.slot][schedule->banks[ci]];d.paged=true;d.window=b.instance==c.instance?b.window:PcmWindow{};
@@ -1112,7 +1113,8 @@ std::unique_ptr<Schedule> Schedule::compile(uint64_t revision, uint32_t outputRa
                 result->banks[e.clip]=bank[c.slot]++%2;
             } else {
                 auto it=std::find(active.begin(),active.end(),static_cast<int32_t>(e.clip));
-                if(it==active.end())return nullptr; *it=-1;
+                if(it==active.end())return nullptr;
+                *it=-1;
             }
         }
         previous=frame;
@@ -1166,7 +1168,8 @@ bool Engine::handoffTempo(uint64_t sequence,const Schedule* graph,uint64_t tag,u
         const auto& a=old->clips[i];const auto& b=graph->clips[i];
         if(a.instance!=b.instance || a.slot!=b.slot || old->banks[i]!=graph->banks[i] || a.start!=b.start || a.trimIn!=b.trimIn || a.trimOut!=b.trimOut || a.fadeIn!=b.fadeIn || a.fadeOut!=b.fadeOut || a.gain!=b.gain || a.sourceRate!=b.sourceRate || a.sourceFrames!=b.sourceFrames)return p.reject();
         if((mask&(1U<<a.slot)) && boundary>=a.start && boundary<a.end){
-            if(seen&(1U<<a.slot))return p.reject();seen|=1U<<a.slot;
+            if(seen&(1U<<a.slot))return p.reject();
+            seen|=1U<<a.slot;
             if(snap.decks[a.slot].scratching || snap.decks[a.slot].syncState || !b.tempo.preserve || boundary<a.start || boundary>=a.end || boundary>=b.end || std::abs(sourceAt(a,boundary,p.outputRate)-sourceAt(b,boundary,p.outputRate))>1e-6 || !validWindow(windows[b.slot],preparedExtent(b,p.outputRate)))return p.reject();
             const auto first=static_cast<uint64_t>(preparedAt(b,boundary,p.outputRate));
             const auto last=std::min(preparedExtent(b,p.outputRate)-1,first+static_cast<uint64_t>(std::ceil(257.*b.sourceRate/p.outputRate)));
