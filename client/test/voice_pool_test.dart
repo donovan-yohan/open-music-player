@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/engine/engine_audio_source_resolver.dart';
 import 'package:open_music_player/core/engine/gain_envelope.dart';
+import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/tempo_automation.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/timeline_model.dart';
@@ -33,6 +34,8 @@ void main() {
       maxVoices: 4,
       warmSpareVoices: 1,
       prepareTimeout: const Duration(milliseconds: 30),
+      gainUpdateInterval: const Duration(hours: 1),
+      driftCheckInterval: const Duration(hours: 1),
       voiceFactory: () {
         final voice = FakeVoice('v${voices.length}', capacityFailures);
         voices.add(voice);
@@ -686,6 +689,251 @@ void main() {
     }
   });
 
+  group('transport hold ownership', () {
+    late PlaybackEngine engine;
+
+    setUp(() {
+      engine = PlaybackEngine(clock: clock, voicePool: pool);
+      addTearDown(engine.dispose);
+    });
+
+    test('old EOF cannot release a forced rewind before its seek ACK',
+        () async {
+      await engine.loadMix(
+        TimelineModel(clips: [_clip('a', 0), _clip('b', 10000)]),
+      );
+      await engine.play();
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final statuses = <VoiceEventKind?>[];
+      addTearDown(
+        pool.voiceStatusStream.listen((map) => statuses.add(map['a'])).cancel,
+      );
+      now = now.add(const Duration(milliseconds: 9900));
+      a.setBuffering(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(clock.isBufferingHeld, isTrue);
+
+      final seekGate = Completer<void>();
+      final seekEntered = a.blockNextSeek(seekGate);
+      try {
+        await engine.seek(2000);
+        await seekEntered.timeout(const Duration(seconds: 1));
+        expect(a.seekLog.last, 2000);
+        expect(a.isPlaying, isFalse);
+        expect(clock.isBufferingHeld, isTrue);
+        // A paused JustAudio voice can still forward the old traversal's EOF.
+        a._complete(10000);
+        await Future<void>.delayed(Duration.zero);
+        pool.scheduleActiveVoiceLevelsForTest(clock.positionMs);
+        await Future<void>.delayed(Duration.zero);
+        now = now.add(const Duration(milliseconds: 300));
+        clock.tickForTest();
+        expect((clock.isBufferingHeld, clock.positionMs, statuses.last),
+            (true, 2000, VoiceEventKind.completed));
+      } finally {
+        seekGate.complete();
+      }
+
+      await Future<void>.delayed(Duration.zero);
+      expect(a.currentLocalPositionMs, 2000);
+      expect(clock.isBufferingHeld, isTrue,
+          reason: 'after Seek, the new traversal still needs real Ready');
+      expect(statuses.last, VoiceEventKind.buffering);
+      expect(a.playCount, 1);
+      a.emitReadiness(true);
+      await _waitUntil(() => a.playCount == 2);
+      expect(clock.isBufferingHeld, isFalse);
+      expect(clock.positionMs, 2000);
+      now = now.add(const Duration(milliseconds: 50));
+      clock.tickForTest();
+      expect(clock.positionMs, 2050);
+      expect(a.playCount, 2);
+      expect(resolver.resolvedClipIds, ['a']);
+    });
+
+    test(
+        'old EOF and Ready cannot release coordinated Play before its seek ACK',
+        () async {
+      await engine.loadMix(
+        TimelineModel(clips: [_clip('a', 0), _clip('b', 10000)]),
+      );
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final statuses = <VoiceEventKind?>[];
+      addTearDown(
+        pool.voiceStatusStream.listen((map) => statuses.add(map['a'])).cancel,
+      );
+      final preflightGate = Completer<void>();
+      final preflightEntered = a.blockNextSeek(preflightGate);
+      final resumeGate = Completer<void>();
+      final play = engine.play();
+      try {
+        await preflightEntered.timeout(const Duration(seconds: 1));
+        final resumeEntered = a.blockNextSeek(resumeGate);
+        preflightGate.complete();
+        await resumeEntered.timeout(const Duration(seconds: 1));
+        expect(clock.isPlaying, isTrue);
+        expect(clock.isBufferingHeld, isTrue);
+        expect(a.playCount, 0);
+
+        a.emitReadiness(false);
+        a._complete(10000);
+        await Future<void>.delayed(Duration.zero);
+        now = now.add(const Duration(milliseconds: 300));
+        clock.tickForTest();
+        expect((clock.isBufferingHeld, clock.positionMs, a.playCount),
+            (true, 0, 0));
+        expect(statuses.last, VoiceEventKind.completed);
+
+        a.emitReadiness(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(statuses.last, VoiceEventKind.ready);
+        expect((clock.isBufferingHeld, clock.positionMs, a.playCount),
+            (true, 0, 0));
+      } finally {
+        if (!preflightGate.isCompleted) preflightGate.complete();
+        a.emitReadiness(true);
+        resumeGate.complete();
+        await play;
+      }
+
+      expect((clock.isBufferingHeld, clock.positionMs, a.playCount),
+          (false, 0, 1));
+      expect(a.currentLocalPositionMs, 0);
+      now = now.add(const Duration(milliseconds: 50));
+      clock.tickForTest();
+      expect(clock.positionMs, 50);
+      expect(a.playCount, 1);
+    });
+
+    test('late-join gain ACK cannot overwrite a newer EOF', () async {
+      final resolveGate = Completer<void>();
+      addTearDown(() {
+        if (!resolveGate.isCompleted) resolveGate.complete();
+      });
+      resolver.gatedResolutions['b'] = resolveGate.future;
+      await engine.loadMix(TimelineModel(clips: [
+        _clip('a', 0),
+        _clip('b', 10000),
+        _clip('c', 20000),
+      ]));
+      await engine.play();
+      final a = pool.activeVoices['a'] as FakeVoice;
+      now = now.add(const Duration(milliseconds: 10000));
+      clock.tickForTest();
+      await _waitUntil(() => clock.isBufferingHeld);
+      expect(resolver.resolvedClipIds, ['a', 'b']);
+      final b = pool.activeVoices['b'] as FakeVoice;
+      expect(b.isReady, isFalse);
+      final statuses = <VoiceEventKind?>[];
+      addTearDown(
+        pool.voiceStatusStream.listen((map) => statuses.add(map['b'])).cancel,
+      );
+      final seekGate = Completer<void>();
+      final seekEntered = b.blockNextSeek(seekGate);
+      final gainGate = Completer<void>();
+      late (VoiceEventKind?, bool) observedAtEof;
+      try {
+        resolveGate.complete();
+        await seekEntered.timeout(const Duration(seconds: 1));
+        final gainEntered = b.blockNextSetVolume(gainGate);
+        seekGate.complete();
+        await gainEntered.timeout(const Duration(seconds: 1));
+        expect(b.playCount, 1);
+        expect(b.volumeLog.last, 1.0);
+
+        now = now.add(const Duration(milliseconds: 9900));
+        b.setBuffering(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(statuses.last, VoiceEventKind.buffering);
+        expect(clock.isBufferingHeld, isTrue);
+        b.completeFromBuffering(10000);
+        await Future<void>.delayed(Duration.zero);
+        observedAtEof = (statuses.last, clock.isBufferingHeld);
+      } finally {
+        if (!seekGate.isCompleted) seekGate.complete();
+        gainGate.complete();
+      }
+
+      await Future<void>.delayed(Duration.zero);
+      expect(observedAtEof, (VoiceEventKind.completed, false));
+      expect((statuses.last, clock.isBufferingHeld),
+          (VoiceEventKind.completed, false));
+      expect(clock.positionMs, 19900);
+      now = now.add(const Duration(milliseconds: 131));
+      clock.tickForTest();
+      await Future<void>.delayed(Duration.zero);
+      expect(pool.activeVoices.keys, ['c']);
+      final c = pool.activeVoices['c'] as FakeVoice;
+      expect(c.currentLocalPositionMs, 31);
+      expect((a.playCount, b.playCount, c.playCount), (1, 1, 1));
+      expect((a.releaseCount, b.releaseCount), (1, 1));
+    });
+
+    test('an old Play failure cannot change the same voice after rewind',
+        () async {
+      await engine.loadMix(TimelineModel(clips: [_clip('a', 0)]));
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final playGate = Completer<void>();
+      a.nextPlayGate = playGate.future;
+      final statuses = <VoiceEventKind?>[];
+      addTearDown(
+        pool.voiceStatusStream.listen((map) => statuses.add(map['a'])).cancel,
+      );
+      try {
+        await engine.play();
+        expect(a.playCount, 1);
+        expect(a.nextPlayGate, isNull);
+        await engine.seek(2000);
+        await _waitUntil(() => a.playCount == 2);
+        expect(pool.activeVoices['a'], same(a));
+        expect(a.currentLocalPositionMs, 2000);
+        expect(clock.isBufferingHeld, isFalse);
+      } finally {
+        playGate.completeError(StateError('old Play failed after rewind'));
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(statuses, isNot(contains(VoiceEventKind.error)));
+      final currentRead = pool.captureSingleSourceRead('a', null, 'a');
+      expect(currentRead, isNotNull);
+      expect(
+          await currentRead!
+              .read((voice) async => voice.currentLocalPositionMs),
+          2000);
+    });
+
+    test('failed coordinated Play releases its hold and can be retried',
+        () async {
+      await engine.loadMix(TimelineModel(clips: [_clip('a', 0)]));
+      final a = pool.activeVoices['a'] as FakeVoice;
+      final preflightGate = Completer<void>();
+      final preflightEntered = a.blockNextSeek(preflightGate);
+      final resumeGate = Completer<void>();
+      final error = StateError('resume seek rejected');
+      final failed = expectLater(engine.play(), throwsA(same(error)));
+      try {
+        await preflightEntered.timeout(const Duration(seconds: 1));
+        final resumeEntered = a.blockNextSeek(resumeGate);
+        preflightGate.complete();
+        await resumeEntered.timeout(const Duration(seconds: 1));
+        expect(clock.isBufferingHeld, isTrue);
+        a.nextSeekError = error;
+      } finally {
+        if (!preflightGate.isCompleted) preflightGate.complete();
+        resumeGate.complete();
+        await failed;
+      }
+
+      expect((clock.isBufferingHeld, engine.isPlaying, a.playCount),
+          (false, false, 0));
+      await engine.play();
+      expect((clock.isBufferingHeld, engine.isPlaying, a.playCount),
+          (false, true, 1));
+      now = now.add(const Duration(milliseconds: 50));
+      clock.tickForTest();
+      expect(clock.positionMs, 50);
+    });
+  });
+
   test('stop releases all teardown state after a level update fails', () async {
     for (final voice in voices) {
       voice.pitchSupported = false;
@@ -1120,6 +1368,7 @@ MixClip _clip(
 
 class FakeResolver implements EngineAudioSourceResolver {
   final delayByClip = <String, Duration>{};
+  final gatedResolutions = <String, Future<void>>{};
   final failClipIds = <String>{};
   final permanentFailClipIds = <String>{};
   final sourceByClipId = <String, Uri>{};
@@ -1130,6 +1379,8 @@ class FakeResolver implements EngineAudioSourceResolver {
   @override
   Future<ResolvedAudioSource> resolve(MixClip clip) async {
     resolvedClipIds.add(clip.id);
+    final gate = gatedResolutions[clip.id];
+    if (gate != null) await gate;
     final delay = delayByClip[clip.id];
     if (delay != null) await Future<void>.delayed(delay);
     if (permanentFailClipIds.contains(clip.id)) {
@@ -1195,6 +1446,8 @@ class FakeVoice implements Voice {
   Completer<void>? _setSpeedGate;
   Completer<void>? _setSpeedStarted;
   Object? nextSetVolumeError;
+  Object? nextSeekError;
+  Future<void>? nextPlayGate;
 
   Future<void> blockNextSetVolume(Completer<void> gate) {
     _setVolumeGate = gate;
@@ -1255,6 +1508,9 @@ class FakeVoice implements Voice {
       _seekStarted?.complete();
       await gate.future;
     }
+    final error = nextSeekError;
+    nextSeekError = null;
+    if (error != null) throw error;
     _positionMs = localPositionMs;
   }
 
@@ -1293,9 +1549,13 @@ class FakeVoice implements Voice {
 
   void setBuffering(bool buffering) {
     assert(_loaded && _playing);
-    _ready = !buffering;
+    emitReadiness(!buffering);
+  }
+
+  void emitReadiness(bool ready) {
+    _ready = ready;
     _events.add(VoiceEvent(
-      buffering ? VoiceEventKind.buffering : VoiceEventKind.ready,
+      ready ? VoiceEventKind.ready : VoiceEventKind.buffering,
     ));
   }
 
@@ -1320,6 +1580,9 @@ class FakeVoice implements Voice {
     playCount++;
     _playing = true;
     playOrder ??= ++_playCounter;
+    final gate = nextPlayGate;
+    nextPlayGate = null;
+    if (gate != null) await gate;
   }
 
   @override
