@@ -141,8 +141,10 @@ fun SoundQFullPlayer(
  shuffle:Boolean=false,repeat:Int=0,onShuffle:(()->Unit)?=null,onRepeat:(()->Unit)?=null,
  onDevices:(()->Unit)?=null,onInfo:(()->Unit)?=null,artwork:(()->Unit)?=null,error:String?=null,
  returnFocus:FocusRequester?=null,clockContent:(()->Unit)?=null,
- speedCell:Any?=null,speedContent:(()->Unit)?=null,
+ speedCell:Any?=null,speedContent:(()->Unit)?=null,onPlayAlong:(()->Unit)?=null,alternateContent:(()->Unit)?=null,
 ) {if(onInfo!=null)icons["Song details"]=onInfo}
+class UnusedPlayAlong {val open:(()->Unit)?=null;val content:(()->Unit)?=null;fun close()=false}
+fun rememberPlayerPlayAlong(model:DetailCallerModel,playback:PlaybackProjection,playerCurrent:()->Boolean)=UnusedPlayAlong()
 class DetailCallerSpeed {val cell:Any?=null;val content:(()->Unit)?=null}
 fun rememberFullPlayerSpeed(p:PlaybackProjection,request:(PlaybackProjection,Double,()->Boolean,(Boolean)->Unit)->Unit)=DetailCallerSpeed()
 class DetailCallerPhone {internal fun observed(ref:PlaybackRef.Device):com.soundq.android.data.deviceaudio.DeviceAudio?=null}

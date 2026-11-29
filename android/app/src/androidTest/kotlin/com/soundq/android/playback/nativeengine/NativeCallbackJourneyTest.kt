@@ -49,6 +49,7 @@ class NativeCallbackJourneyTest {
         private var generation = 0L
         private var playing = false
         private var handoffPaused = false
+        private var seekSequence = 0L
         private var previewIdentity = 0L
         private var previewPlaying = false
         private fun thread() { check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper()); threads.add(Thread.currentThread().name) }
@@ -84,11 +85,14 @@ class NativeCallbackJourneyTest {
                 .put("eofCount",if (previewIdentity == 0L) 0L else previewEndedCount)
                 .put("openDecoders",if (previewIdentity == 0L) 0 else 1).put("error",0)
             val d = JSONObject().put("identity", identity).put("generation", generation).put("positionMs", position)
+                .put("appliedSeekSequence", seekSequence).put("traversalRevision", seekSequence)
                 .put("durationMs", 3000).put("sourceRate", 48000).put("sourceFrames", 144000)
                 .put("ready", identity != 0L).put("preparing", false).put("playing", playing).put("handoffPaused", identity != 0L && handoffPaused)
                 .put("eofCount", endedCount).put("openDecoders", if (identity == 0L) 0 else 1).put("error", 0)
             return JSONObject().put("error", 0).put("coherent", true).put("decks", JSONArray().put(d).put(d).put(preview)).toString()
         }
+        override fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long =
+            if (deck == 0 && this.generation == generation && control(handle, 3, deck, positionMs, 0L)) ++seekSequence else 0L
         override fun close(handle: Long): Boolean { thread(); if (!allowClose) return false; identity = 0; return true }
     }
 

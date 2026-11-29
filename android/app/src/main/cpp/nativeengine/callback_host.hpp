@@ -53,6 +53,7 @@ public:
     // A changed actual output rate is refused.
     OutputRecovery recoverOutput(uint64_t handle);
     bool control(uint64_t handle, int operation, int deck, double value, uint64_t eventNanos);
+    uint64_t seek(uint64_t handle, int deck, uint64_t generation, double positionMs);
     bool crossfade(uint64_t handle, int outgoing, uint64_t outgoingGeneration,
                    int incoming, uint64_t incomingGeneration, uint64_t milliseconds);
     // Six values per clip: startMs, trimInMs, trimOutMs, fadeInMs, fadeOutMs,

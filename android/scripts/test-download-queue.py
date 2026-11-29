@@ -60,7 +60,7 @@ class Graph(val session:AccountSession,val downloads:DeviceDownloads,val api:Sou
  fun rememberTracks(t:List<Track>){t.forEach{known[it.id]=it}};fun track(id:TrackId)=known[id]
 }
 class MediaGrant(val scope:AccountScope,val track:TrackId,val localOnly:Boolean=false,val originalOnly:Boolean=false)
-class Source(val graph:Graph,val grants:ConcurrentHashMap<String,MediaGrant>){var grant:MediaGrant?=null;var internalUri:Uri?=null;var upstream:DataSource?=null;var local:LocalAudioLease?=null;var remaining=0L;var writing:CacheWrite?=null;var expectedCacheBytes=0L;var readCacheBytes=0L;val listeners=mutableListOf<TransferListener>()
+class Source(val graph:Graph,val grants:ConcurrentHashMap<String,MediaGrant>){var grant:MediaGrant?=null;var internalUri:Uri?=null;var upstream:DataSource?=null;var local:LocalAudioLease?=null;var remaining=0L;var writing:CacheWrite?=null;var expectedCacheBytes=0L;var readCacheBytes=0L;var playAlongReceipt:Pair<String,Long>?=null;val listeners=mutableListOf<TransferListener>()
 SOURCE
 }
 private fun grantFor(item:MediaItem,scope:AccountScope?)=MediaGrant(requireNotNull(scope),TrackId(item.mediaMetadata.extras!!.getLong("trackId")),item.mediaMetadata.extras!!.getBoolean("localOnly"))

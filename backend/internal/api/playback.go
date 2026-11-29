@@ -78,6 +78,7 @@ type PlaybackURLItem struct {
 	Channels          int       `json:"channels,omitempty"`
 	ETag              string    `json:"etag,omitempty"`
 	StorageKeyVersion string    `json:"storageKeyVersion,omitempty"`
+	SourceRevision    string    `json:"sourceRevision,omitempty"`
 }
 
 type PlaybackUnavailableItem struct {
@@ -197,6 +198,13 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 		}
 		if track.Version.Valid {
 			item.StorageKeyVersion = track.Version.String
+		}
+		if storageKey == track.StorageKey.String && track.FileSizeBytes.Valid && track.FileSizeBytes.Int64 == objInfo.Size {
+			privateOwner := uuid.Nil
+			if track.Private {
+				privateOwner = userCtx.UserID
+			}
+			item.SourceRevision = db.StoredPlaybackRevision(track.ID, storageKey, track.StoredSourceSHA256, objInfo.Size, privateOwner)
 		}
 		if track.Codec.Valid {
 			item.Codec = track.Codec.String

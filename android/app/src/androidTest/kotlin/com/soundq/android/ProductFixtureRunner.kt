@@ -131,6 +131,7 @@ object ProductTransportFixture {
         InstrumentationRegistry.getInstrumentation().context.assets.open("ordinary-radar-wire.json").bufferedReader().use {it.readText()}
     }
     @Volatile var liked=false
+    @Volatile var playAlongDescriptorRevisions:Map<Long,String> = emptyMap()
     var audioDurationMs=12000L
     private val wav:ByteArray by lazy {
         val rate=16000;val samples=(rate*audioDurationMs/1000).toInt();val bytes=samples*2
@@ -185,7 +186,8 @@ object ProductTransportFixture {
             }
             if(path=="/api/v1/playback/urls") {
                 val body=request.body!!.utf8();val id=Regex("\\[([0-9]+)\\]").find(body)?.groupValues?.get(1) ?: "1"
-                return reply("""{"urls":[{"trackId":$id,"url":"${origin.resolve("/media/$id.wav")}","expiresAt":"2030-01-01T00:00:00Z","contentType":"audio/wav","sizeBytes":${wav.size}}]}""")
+                val revision=playAlongDescriptorRevisions[id.toLong()]?.let { ",\"sourceRevision\":\"$it\"" }.orEmpty()
+                return reply("""{"urls":[{"trackId":$id,"url":"${origin.resolve("/media/$id.wav")}","expiresAt":"2030-01-01T00:00:00Z","contentType":"audio/wav","sizeBytes":${wav.size}$revision}]}""")
             }
             return reply("{}",404)
         }}

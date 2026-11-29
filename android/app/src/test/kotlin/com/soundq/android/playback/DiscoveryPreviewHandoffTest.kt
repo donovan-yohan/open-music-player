@@ -1,6 +1,7 @@
 package com.soundq.android.playback
 
 import android.media.AudioManager
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -10,13 +11,24 @@ import android.os.MessageQueue
 import androidx.media3.common.*
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import com.google.common.util.concurrent.ListenableFuture
 import com.soundq.android.*
 import com.soundq.android.data.*
+import com.soundq.android.data.deviceaudio.HistoryKey
+import com.soundq.android.data.deviceaudio.ServerAudioId
 import com.soundq.android.data.imports.ImportSource
 import com.soundq.android.playback.nativeengine.*
+import com.soundq.android.product.ProductViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.serialization.json.Json
 import mockwebserver3.*
 import org.json.*
 import org.junit.Assert.*
@@ -41,12 +53,13 @@ import kotlin.coroutines.CoroutineContext
 @Config(manifest = Config.NONE, sdk = [28], application = PreviewHandoffApplication::class)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class DiscoveryPreviewHandoffTest {
-    private class Fixture(holdAccountCollector: Boolean = false) : AutoCloseable {
+    private class Fixture(holdAccountCollector: Boolean = false, playAlong: Boolean = false) : AutoCloseable {
         val app = RuntimeEnvironment.getApplication() as PreviewHandoffApplication
         val graph = app.graph
         val hw = app.hardware
         val lifecycle = Robolectric.buildService(SoundQLibraryService::class.java).also {
             if (holdAccountCollector) app.accountCollector = HeldAccountCollector()
+            hw.playAlongFixture = playAlong
         }.create()
         val service = lifecycle.get()
         fun field(name: String) = service.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(service)
@@ -154,6 +167,948 @@ class DiscoveryPreviewHandoffTest {
         val rows: List<MediaItem>, val index: Int, val cursor: Long, val repeat: Int, val shuffle: Boolean,
         val traversal: List<Int>, val playIntent: Boolean, val playing: Boolean, val state: Int, val generation: Long,
     )
+
+    @Test fun playAlongSeekCannotCancelRendererOverlapAheadOfMain() = refusedOverlapCue(throughProjection = false)
+
+    @Test fun refusedProjectionCueKeepsItsOwnHeldContextTicket() = refusedOverlapCue(throughProjection = true)
+
+    private fun refusedOverlapCue(throughProjection: Boolean) = Fixture(playAlong = true).use { f ->
+        val preferences = f.graph.crossfadePreferences
+        preferences.load()
+        assertTrue(preferences.setSeconds(checkNotNull(preferences.capture()), 2) { true })
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000), Track(TrackId(2), "Incoming", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("outgoing playing with armed successor") {
+            f.player.isPlaying && f.hw.fadeArms == 1 && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        f.hw.cursor(0, 4_400)
+        f.drain("pre-overlap sample delivered") { f.player.currentPosition == 4_400L }
+        val before = f.projection.state.value
+        val source = checkNotNull(before.playAlongSource)
+        val authority = checkNotNull(before.clockAuthority)
+        val successor = f.hw.identity(1)
+        val revision = f.revision
+        val releaseSnapshot = CountDownLatch(1)
+        val contextReadEntered = CountDownLatch(1)
+        val releaseContextRead = CountDownLatch(1)
+        val admission = f.graph.contextStarts
+        val endpoint = f.graph.endpoint.identity
+        val replacement = "replacement-context"
+        val delivery = CompletableDeferred<Unit>()
+        val context = if (throughProjection) {
+            val large = List(QueuePolicy.MAX_CONTEXT_TRACKS + 1) { offset ->
+                Track(TrackId(10 + offset.toLong()), "Replacement $offset", "Fixture", durationMs = 6000)
+            }
+            f.graph.rememberTracks(large)
+            f.projection.playContext(large, 0, delivery = delivery, valid = {
+                // Stage and claim also validate the ticket. Hold only the real disk read.
+                if (Thread.currentThread().stackTrace.any { it.className == ContextStartAdmission::class.java.name && it.methodName == "read" }) {
+                    contextReadEntered.countDown()
+                    releaseContextRead.await(10, TimeUnit.SECONDS)
+                } else true
+            })
+            null
+        } else {
+            val capture = admission.capture(endpoint, f.scope.accountId) {
+                if (Looper.myLooper() == Looper.getMainLooper()) true else {
+                    contextReadEntered.countDown()
+                    releaseContextRead.await(10, TimeUnit.SECONDS)
+                }
+            }
+            admission.stage(capture, QueueSnapshot(endpoint, f.scope.accountId,
+                listOf(SavedOccurrence(replacement, 2, "Incoming", "Fixture", false, durationMs = 6000)), 0, 0))
+            f.controller.sendCustomCommand(SessionCommand(SoundQLibraryService.START_CONTEXT, Bundle.EMPTY),
+                Bundle().apply { putString("ticket", capture.ticket) })
+        }
+        fun contextDone() = context?.isDone ?: delivery.isCompleted
+        try {
+            f.drain("replacement context reached its disk-read guard") { contextReadEntered.count == 0L }
+            assertFalse(contextDone())
+            f.hw.holdRendererSnapshot = releaseSnapshot
+            try {
+                f.hw.startPreMidpointOverlap()
+                assertTrue(f.hw.isPlaying(1))
+                assertEquals(source, f.player.selectedPlayAlongSource())
+                var projectedReply: Boolean? = null
+                val reply = if (throughProjection) {
+                    f.projection.seekPlayAlongClock(checkNotNull(PlayAlongOwner.capture(f.scope, before)), before,
+                        PlayerClockMode.Song, 1_500, { true }) { projectedReply = it }
+                    null
+                } else f.controller.sendCustomCommand(SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY), Bundle().apply {
+                    putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
+                    putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+                })
+                // The renderer has started overlap; its evidence cannot yet reach Main.
+                f.drain("service decision ahead of overlap poll", advanceOwner = false) {
+                    projectedReply != null || reply?.isDone == true || f.revision != revision
+                }
+                assertEquals(source, f.player.selectedPlayAlongSource())
+                assertEquals("stale Play Along cue changed transport before the overlap poll", revision, f.revision)
+                if (throughProjection) assertEquals(false, projectedReply)
+                else assertEquals(SessionError.ERROR_INVALID_STATE, checkNotNull(reply).get().resultCode)
+                assertEquals(0, f.hw.fadeCancels)
+                assertEquals(successor, f.hw.identity(1))
+                assertTrue(f.hw.isPlaying(1))
+                assertTrue(f.hw.transport.none { it.operation == 3 })
+            } finally {
+                f.hw.holdRendererSnapshot = null
+                releaseSnapshot.countDown()
+            }
+            f.drain("same overlap is delivered after refusal") { f.player.selectedPlayAlongSource() == null }
+        } finally {
+            releaseContextRead.countDown()
+        }
+        f.drain("held context settles after refused cue") { contextDone() }
+        if (throughProjection) {
+            assertEquals("refused cue revoked the controller's accepted context ticket", "Replacement 0", f.player.currentMediaItem?.mediaMetadata?.title)
+        } else {
+            assertEquals("refused cue revoked the accepted context ticket", SessionResult.RESULT_SUCCESS, checkNotNull(context).get().resultCode)
+            assertEquals(replacement, f.player.currentMediaItem?.mediaId)
+        }
+    }
+
+    @Test fun cueLosesToSuccessorAdmittedWhileItsJournalLaneIsHeld() = Fixture(playAlong = true).use { f ->
+        val repo = f.graph.phoneAudio
+        repo.start()
+        f.drain("journal store admitted") { repo.current(f.graph.session.version()) }
+        val preferences = f.graph.crossfadePreferences
+        assertFalse(preferences.state.value.ready) // no arm yet; Song's authority already has no Queue spans
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000), Track(TrackId(2), "Incoming", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("outgoing playing on its own") {
+            f.player.preparationSettled && f.player.isPlaying && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        f.hw.cursor(0, 4_400)
+        f.drain("outgoing cursor and extras settled") {
+            f.player.currentPosition == 4_400L && f.projection.state.value.clockAuthority?.owner?.revision == f.field("clockRevision")
+        }
+        val captured = f.projection.state.value
+        val source = checkNotNull(captured.playAlongSource)
+        val authority = checkNotNull(captured.clockAuthority)
+        val revision = f.revision
+        val serial = repo.javaClass.getDeclaredField("serial").apply { isAccessible = true }.get(repo) as Mutex
+        runBlocking { withTimeout(8000) { serial.lock() } }
+        val command = SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY)
+        try {
+            val reply = try {
+                val result = f.controller.sendCustomCommand(command, Bundle().apply {
+                    putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
+                    putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+                })
+                val marker = f.controller.sendCustomCommand(command, Bundle.EMPTY)
+                f.drain("cue reached service ahead of FIFO marker") { marker.isDone }
+                assertEquals(SessionError.ERROR_INVALID_STATE, marker.get().resultCode)
+                assertFalse("valid cue must be staged, not settled; ${if (result.isDone) result.get().resultCode else "pending"}, transport=${f.hw.transport}", result.isDone)
+                assertTrue(f.hw.transport.none { it.operation == 3 })
+                assertEquals(source, f.player.selectedPlayAlongSource())
+                preferences.load()
+                assertTrue(preferences.setSeconds(checkNotNull(preferences.capture()), 2) { true })
+                val polls = f.hw.polls
+                // The predecessor can suppress preparation with an optimistic desiredSeek.
+                // Use the same schedule there and let the held work resume to expose the effect.
+                f.drain("successor can contend while the cue is staged") { f.hw.fadeArms == 1 || f.hw.polls >= polls + 40 }
+                if (f.hw.fadeArms == 1) {
+                    assertEquals(authority, f.projection.state.value.clockAuthority)
+                    f.hw.startPreMidpointOverlap(holdPublication = true)
+                }
+                result
+            } finally { serial.unlock() }
+            f.drain("cue decision after the journal barrier and before overlap publication") { reply.isDone }
+            assertTrue("cue reached native Seek after staging across successor contention", f.hw.transport.none { it.operation == 3 })
+            assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
+            assertEquals(revision, f.revision)
+            assertEquals(1, f.hw.fadeArms)
+            assertEquals(0, f.hw.fadeCancels)
+            assertTrue(f.hw.isPlaying(1))
+            assertEquals(source, f.player.selectedPlayAlongSource())
+            assertEquals(authority, f.projection.state.value.clockAuthority)
+        } finally { f.hw.releaseHeldOverlapPublication() }
+        f.drain("same overlap is delivered after late refusal") {
+            f.player.selectedPlayAlongSource() == null && f.player.currentPosition == 4_500L
+        }
+        assertEquals(source.occurrence, f.player.currentMediaItem?.mediaId)
+    }
+
+    @Test fun zeroNativeCueAdmissionKeepsHeldContextAndPlaybackIntent() = Fixture(playAlong = true).use { f ->
+        val repo = f.graph.phoneAudio
+        repo.start()
+        f.drain("journal store admitted") { repo.current(f.graph.session.version()) }
+        f.prepareOrdinary()
+        f.drain("paused song ready") { f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null } }
+        val captured = f.projection.state.value
+        val source = checkNotNull(captured.playAlongSource)
+        val revision = f.revision
+        val traversal = f.hw.traversal(0)
+        val selectionEpoch = f.field("selectionEpoch") as Long
+        val journal = f.playerField("journal") as NativeListeningJournal
+        val journalStamp = journal.stamp(0).also { assertTrue(it >= 0L) }
+        val contextReadEntered = CountDownLatch(1)
+        val releaseContextRead = CountDownLatch(1)
+        val admission = f.graph.contextStarts
+        val endpoint = f.graph.endpoint.identity
+        val replacement = "context-after-native-refusal"
+        val capture = admission.capture(endpoint, f.scope.accountId) {
+            if (Looper.myLooper() == Looper.getMainLooper()) true else {
+                contextReadEntered.countDown()
+                releaseContextRead.await(10, TimeUnit.SECONDS)
+            }
+        }
+        admission.stage(capture, QueueSnapshot(endpoint, f.scope.accountId,
+            listOf(SavedOccurrence(replacement, 2, "Replacement", "Fixture", false, durationMs = 6000)), 0, 0))
+        val context = f.controller.sendCustomCommand(SessionCommand(SoundQLibraryService.START_CONTEXT, Bundle.EMPTY),
+            Bundle().apply { putString("ticket", capture.ticket) })
+        try {
+            f.drain("context held beyond service admission") { contextReadEntered.count == 0L }
+            assertFalse(context.isDone)
+            val admittedContext = f.field("selectionEpoch") as Long
+            assertTrue(admittedContext > selectionEpoch)
+            f.hw.refuseSeek = true
+            val reply = f.controller.sendCustomCommand(SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY), Bundle().apply {
+                putString("clockSeek", Json.encodeToString(ClockSeek(checkNotNull(captured.clockAuthority), PlayerClockMode.Song,
+                    1_500, ClockDestination(source.occurrence, 1_500))))
+                putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+            })
+            f.drain("native refused the actual Seek") { f.hw.refusedSeeks > 0 }
+            assertEquals("zero native admission must not retire transport", revision, f.revision)
+            f.drain("zero-admission refusal reported") { reply.isDone }
+            assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
+            assertFalse(reply.get().extras.getBoolean("cueSeekAdmitted"))
+            assertEquals(admittedContext, f.field("selectionEpoch"))
+            assertEquals(journalStamp, journal.stamp(0))
+            assertEquals(1, f.hw.refusedSeeks)
+            assertEquals(0L, f.player.currentPosition)
+            assertEquals(traversal, f.hw.traversal(0))
+            assertEquals(source, f.player.selectedPlayAlongSource())
+            assertFalse(f.player.playWhenReady)
+            assertTrue(f.hw.played.isEmpty())
+        } finally {
+            f.hw.refuseSeek = false
+            releaseContextRead.countDown()
+        }
+        f.drain("held context survives zero native admission") { context.isDone }
+        assertEquals(SessionResult.RESULT_SUCCESS, context.get().resultCode)
+        assertEquals(replacement, f.player.currentMediaItem?.mediaId)
+    }
+
+    @Test fun admittedCueWithHeldRendererAckIsUnconfirmedNotRefused() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("paused song with source and clock") {
+            f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        val captured = f.projection.state.value
+        val source = checkNotNull(captured.playAlongSource)
+        val epoch = f.field("selectionEpoch") as Long
+        f.hw.holdSeek = true
+        val reply = f.controller.sendCustomCommand(SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY), Bundle().apply {
+            putString("clockSeek", Json.encodeToString(ClockSeek(checkNotNull(captured.clockAuthority), PlayerClockMode.Song,
+                1_500, ClockDestination(source.occurrence, 1_500))))
+            putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+        })
+        f.drain("native admitted a seek whose application is held") { f.hw.heldSeekSamples.isNotEmpty() }
+        assertFalse(reply.isDone)
+        assertEquals(epoch + 1, f.field("selectionEpoch"))
+        assertEquals(0L, f.player.currentPosition)
+        f.main.idleFor(Duration.ofMillis(8_100))
+        f.drain("exact receipt deadline without a renderer ACK") { reply.isDone }
+        assertEquals(SessionError.ERROR_UNKNOWN, reply.get().resultCode)
+        assertTrue(reply.get().extras.getBoolean("cueSeekAdmitted"))
+        assertEquals(0L, f.player.currentPosition)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("renderer applies the previously admitted command") { f.player.currentPosition == 1_500L }
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertFalse(f.player.playWhenReady)
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    /** Hold the real control lane inside its hardware port, AFTER a positive FIFO
+     * sequence has been assigned but BEFORE its continuation can be posted to Main. */
+    private class CueReturn(val f: Fixture, target: Long, playAlong: Boolean = true) : AutoCloseable {
+        private val entered = CompletableFuture<Long>()
+        private val release = CountDownLatch(1)
+        val reply: ListenableFuture<SessionResult>
+        init {
+            val captured = f.projection.state.value
+            val source = checkNotNull(captured.playAlongSource)
+            f.hw.holdSeek = true
+            f.hw.afterSeekAdmission = { sequence ->
+                entered.complete(sequence)
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+            val command = if (playAlong) PLAY_ALONG_SEEK else CLOCK_SEEK
+            reply = f.controller.sendCustomCommand(SessionCommand(command, Bundle.EMPTY), Bundle().apply {
+                putString("clockSeek", Json.encodeToString(ClockSeek(checkNotNull(captured.clockAuthority), PlayerClockMode.Song,
+                    target, ClockDestination(source.occurrence, target))))
+                if (playAlong) putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+            })
+        }
+        fun entered(): Long {
+            f.drain("native FIFO accepted cue before Main return", advanceOwner = false) { entered.isDone }
+            assertFalse(reply.isDone)
+            return entered.get().also { assertTrue(it > 0L) }
+        }
+        override fun close() { release.countDown() }
+    }
+
+    @Test fun libraryReadCapturedAfterCueFifoSurvivesLateCueSettlement() = playLibraryAcrossCueReturn(newerRead = true)
+
+    @Test fun admittedCueStillRetiresOlderLibraryRead() = playLibraryAcrossCueReturn(newerRead = false)
+
+    private fun playLibraryAcrossCueReturn(newerRead: Boolean) = Fixture(playAlong = true).use { f ->
+        f.app.libraryFixtureRows = QueuePolicy.MAX_CONTEXT_TRACKS + 1 // use the production ticket path after paging
+        val query = "Library"
+        val like = LibraryPageGate("", 100)
+        val readPage = LibraryPageGate(query, 0)
+        f.app.libraryGates += like
+        val models = ViewModelStore()
+        try {
+            f.prepareOrdinary()
+            // No ViewModel exists yet: this unfiltered paging is the service's
+            // real Like reconciliation for the initially selected track.
+            f.drain("service Like read is held at its known page") { like.entered.count == 0L }
+            assertEquals((0..100 step 20).map { LibraryWirePage("", it) }, f.app.libraryPages.toList())
+            f.drain("initial paused song and clock") { f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null } }
+            val original = f.player.currentMediaItem?.mediaId
+            // ProductViewModel uses the real controller already connected to this test's service token.
+            f.graph.javaClass.getDeclaredField("controllerOwner").apply { isAccessible = true }.set(f.graph, lazyOf(f.projection))
+            val model = ViewModelProvider(models, ViewModelProvider.AndroidViewModelFactory(f.app))[ProductViewModel::class.java]
+            f.drain("Library ViewModel accepted initial TLS rows") { model.library.value.rows.size == 20 && !model.library.value.loading }
+            model.refine(LibraryQuery(text = query))
+            f.drain("Library ViewModel accepted the context's distinct query") {
+                model.library.value.let { it.rows.size == 20 && !it.loading && it.query.text == query }
+            }
+            val selectionEpoch = f.field("selectionEpoch")
+            val pagesBefore = f.app.libraryPages.size
+            fun startRead(): Job {
+                val scope = model.viewModelScope.coroutineContext.job
+                val before = scope.children.toSet()
+                f.app.libraryGates += readPage
+                model.play(0, model.library.value.rows)
+                val task = scope.children.single { it !in before }
+                f.drain("owned Library metadata read entered TLS before START_CONTEXT", advanceOwner = false) { readPage.entered.count == 0L }
+                assertEquals(selectionEpoch, f.field("selectionEpoch"))
+                assertEquals(original, f.player.currentMediaItem?.mediaId)
+                return task
+            }
+            var read = if (newerRead) null else startRead()
+            val cue = CueReturn(f, 1500L)
+            cue.use {
+                cue.entered()
+                if (newerRead) read = startRead()
+                assertFalse(checkNotNull(read).isCompleted)
+                f.hw.acknowledgeHeldSeek()
+            }
+            f.drain("positive cue settles before releasing Library response") { cue.reply.isDone }
+            assertEquals(SessionResult.RESULT_SUCCESS, cue.reply.get().resultCode)
+            assertEquals(original, f.player.currentMediaItem?.mediaId)
+            assertEquals(1500L, f.player.currentPosition)
+            assertFalse(checkNotNull(read).isCompleted)
+            like.release.countDown()
+            f.drain("service acknowledged the exact Like row while the context request stays held") {
+                f.graph.library.likeView(f.scope, TrackId(1))?.track?.liked == false
+            }
+            assertFalse(checkNotNull(read).isCompleted)
+            readPage.release.countDown()
+            f.drain("Library paging continuation completed") { checkNotNull(read).isCompleted }
+            val interleaving = listOf(LibraryWirePage(query, 0), LibraryWirePage("", 120))
+            if (newerRead) {
+                val remainder = (20 until f.app.libraryFixtureRows step 20).map { LibraryWirePage(query, it) }
+                assertEquals("late cue retired a newer Library metadata read", interleaving + remainder,
+                    f.app.libraryPages.drop(pagesBefore))
+                f.drain("newer Library START_CONTEXT installs its complete metadata") { f.player.mediaItemCount == f.app.libraryFixtureRows }
+                assertEquals("Library 0", f.player.currentMediaItem?.mediaMetadata?.title)
+                f.drain("newer Library START_CONTEXT is playing") { f.player.isPlaying && f.player.currentMediaItem?.mediaId != original }
+            } else {
+                assertEquals(interleaving, f.app.libraryPages.drop(pagesBefore))
+                assertEquals(original, f.player.currentMediaItem?.mediaId)
+                assertEquals(1, f.player.mediaItemCount)
+                assertFalse(f.player.playWhenReady)
+            }
+        } finally { like.release.countDown(); readPage.release.countDown(); models.clear() }
+    }
+
+    @Test fun backwardCueAcrossUnpublishedNativeEndResumesThePlayingAssignment() =
+        backwardCueNearEnd(rendererEnds = true, pause = false)
+
+    @Test fun backwardCueAcrossUnpublishedNativeEndDoesNotOverrulePause() =
+        backwardCueNearEnd(rendererEnds = true, pause = true)
+
+    @Test fun backwardCueWhileRendererKeepsPlayingDoesNotReplayPlay() =
+        backwardCueNearEnd(rendererEnds = false, pause = false)
+
+    private fun backwardCueNearEnd(rendererEnds: Boolean, pause: Boolean) = Fixture(playAlong = true).use { f ->
+        f.hw.publishNaturalEnd = true
+        f.prepareOrdinary()
+        f.player.play()
+        f.drain("playing source with clock before the renderer ends") {
+            f.player.isPlaying && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        f.hw.cursor(0, 5_900L)
+        f.drain("Main saw the pre-end playing sample") { f.player.isPlaying && f.player.currentPosition == 5_900L }
+        val occurrence = f.player.currentMediaItem?.mediaId
+        val generation = f.hw.identity(0)
+        val plays = f.hw.played.size
+        val cue = CueReturn(f, 1_500L)
+        val sequence = cue.use {
+            val seq = cue.entered()
+            var oldEnd: NativeNaturalEndReceipt? = null
+            if (rendererEnds) {
+                // The old audio block ends before consuming the queued Seek. Its
+                // only publication to Main will be part of the ready Seek sample.
+                f.hw.cursor(0, 6_000L)
+                f.hw.eof(0)
+                oldEnd = checkNotNull(NativeCallbackSnapshot.parse(f.hw.state(1)).deck.naturalEnd)
+                assertFalse(f.hw.isPlaying(0))
+                assertTrue(f.player.isPlaying)
+                assertEquals(Player.STATE_READY, f.player.playbackState)
+            }
+            if (pause) {
+                f.projection.pause()
+                f.drain("newer Pause admitted ahead of the cue return", advanceOwner = false) { !f.player.playWhenReady }
+            }
+            f.hw.acknowledgeHeldSeek()
+            assertEquals(seq, f.hw.appliedSeek(0))
+            oldEnd?.let { end ->
+                val raw = f.hw.state(1)
+                val after = NativeCallbackSnapshot.parse(raw).deck
+                assertNull("a saved natural end must not be relabeled as the new seek traversal", after.naturalEnd)
+                assertEquals(end.traversalRevision, JSONObject(raw).getJSONArray("decks").getJSONObject(0).getLong("naturalEndTraversalRevision"))
+                assertNotEquals(end.traversalRevision, after.traversalRevision)
+                assertEquals(1L, after.eofCount)
+            }
+            seq
+        }
+        f.drain("ready receipt published for the exact backward cue") { cue.reply.isDone && f.player.currentPosition == 1_500L }
+        f.settled()
+        assertEquals(generation, f.hw.identity(0))
+        assertEquals(occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(sequence, f.hw.appliedSeek(0))
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertTrue("old renderer EOF must not complete the rewound traversal", f.completed.isEmpty())
+        if (pause) {
+            assertEquals(SessionError.ERROR_UNKNOWN, cue.reply.get().resultCode)
+            assertTrue(cue.reply.get().extras.getBoolean(PLAY_ALONG_SEEK_ADMITTED))
+            assertFalse(f.player.playWhenReady)
+            assertFalse(f.hw.isPlaying(0))
+            assertEquals(plays, f.hw.played.size)
+        } else {
+            assertEquals(SessionResult.RESULT_SUCCESS, cue.reply.get().resultCode)
+            assertTrue(f.player.playWhenReady)
+            assertEquals("only a stopped renderer needs Play on the exact backward cue receipt", plays + if (rendererEnds) 1 else 0, f.hw.played.size)
+            assertTrue(f.hw.isPlaying(0))
+            if (rendererEnds) {
+                f.hw.cursor(0, 6_000L)
+                f.hw.eof(0)
+                val end = checkNotNull(NativeCallbackSnapshot.parse(f.hw.state(1)).deck.naturalEnd)
+                assertEquals(NativeNaturalEndReceipt(2, generation, generation, f.hw.traversal(0)), end)
+                f.drain("the next traversal really ends once") { f.completed == listOf(occurrence) }
+            }
+        }
+    }
+
+    @Test fun cueAndSameAckNaturalEndAdvanceQueueAndJournalWithoutReplayingOldDeck() =
+        naturalEndInSeekAck(playAlong = true)
+
+    @Test fun ordinarySeekAndSameAckNaturalEndAdvanceQueueAndJournalWithoutReplayingOldDeck() =
+        naturalEndInSeekAck(playAlong = false)
+
+    @Test fun ordinarySeekHandoffReplyDoesNotOutlivePauseOnTheSuccessor() =
+        naturalEndInSeekAck(playAlong = false, laterIntent = LaterIntent.Pause)
+
+    @Test fun ordinarySeekHandoffReplyDoesNotOutliveSeekOnTheSuccessor() =
+        naturalEndInSeekAck(playAlong = false, laterIntent = LaterIntent.Seek)
+
+    @Test fun ordinarySeekAtNaturalEndCanAcknowledgeBeforeItsAutomaticRepeat() =
+        naturalEndInSeekAck(playAlong = false, hasSuccessor = false, repeatOne = true)
+
+    private enum class LaterIntent { Pause, Seek }
+
+    @Test fun cueAndSameAckNaturalEndDoesNotReplayTheFinalItem() =
+        naturalEndInSeekAck(playAlong = true, hasSuccessor = false)
+
+    @Test fun cueAndSameAckNaturalEndSurvivesAnEarlierSampleWithoutTheStructuralReceipt() =
+        naturalEndInSeekAck(playAlong = true, splitStructuralReceipt = true)
+
+    @Test fun ordinaryEndpointEofOnAckAdvancesWithSuccess() = naturalEndInSeekAck(playAlong = false, endpoint = true)
+    @Test fun ordinaryEndpointEofBeforeAckAdvancesOnlyOnAck() = naturalEndInSeekAck(playAlong = false, endpoint = true, splitStructuralReceipt = true)
+    @Test fun cueEndpointEofOnAckAdvancesWithSuccess() = naturalEndInSeekAck(playAlong = true, endpoint = true)
+    @Test fun cueEndpointEofBeforeAckAdvancesOnlyOnAck() = naturalEndInSeekAck(playAlong = true, endpoint = true, splitStructuralReceipt = true)
+    @Test fun ordinaryEndpointReplyDoesNotOutlivePause() = naturalEndInSeekAck(playAlong = false, endpoint = true, laterIntent = LaterIntent.Pause)
+    @Test fun ordinaryEndpointReplyDoesNotOutliveSeek() = naturalEndInSeekAck(playAlong = false, endpoint = true, laterIntent = LaterIntent.Seek)
+
+    @Test fun oldEndpointCountCannotClaimTheNextEndpointAck() = staleEndpointEof(publishBeforeAck = false)
+    @Test fun mismatchedEndpointReceiptCannotSettleOrAdvance() = staleEndpointEof(publishBeforeAck = true)
+
+    private fun staleEndpointEof(publishBeforeAck: Boolean) = Fixture(playAlong = true).use { f ->
+        f.hw.publishNaturalEnd = true
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000),
+            Track(TrackId(2), "Successor", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("ordinary queue and clock ready") { f.player.isPlaying && f.projection.state.value.clockAuthority != null && f.projection.state.value.playAlongSource != null }
+        val original = f.player.currentMediaItem!!.mediaId
+        val oldSeek = f.hw.appliedSeek(0)
+        val command = CueReturn(f, 6_000L, playAlong = false)
+        val sequence = command.use {
+            val seq = command.entered()
+            assertNotEquals(oldSeek, seq)
+            // The old block stopped before the new seek consumed. The new
+            // seek reaches the endpoint while stopped and adds no EOF count.
+            f.hw.cursor(0, 6_000L)
+            f.hw.eof(0, natural = false)
+            if (!publishBeforeAck) f.hw.acknowledgeHeldSeek()
+            seq
+        }
+        if (publishBeforeAck) {
+            val polls = f.hw.polls
+            f.drain("old stopped endpoint with a mismatched receipt reached Main") {
+                val sample = NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck
+                f.hw.polls >= polls + 3 && sample.ready && sample.eofCount == 1L && sample.appliedSeekSequence == oldSeek
+            }
+            assertFalse(command.reply.isDone)
+            assertTrue(f.completed.isEmpty())
+            f.hw.acknowledgeHeldSeek()
+        }
+        assertEquals(sequence, f.hw.appliedSeek(0))
+        f.drain("endpoint command settled on its exact cursor ACK") { command.reply.isDone }
+        f.settled()
+        assertTrue("old generic EOF cannot advance on a newer exact endpoint ACK", f.completed.isEmpty())
+        assertEquals(original, f.player.currentMediaItem?.mediaId)
+        assertEquals(6_000L, f.player.currentPosition)
+        assertEquals(SessionResult.RESULT_SUCCESS, command.reply.get().resultCode)
+    }
+
+    private fun naturalEndInSeekAck(playAlong: Boolean, hasSuccessor: Boolean = true, splitStructuralReceipt: Boolean = false,
+        laterIntent: LaterIntent? = null, repeatOne: Boolean = false, endpoint: Boolean = false) = Fixture(playAlong = true).use { f ->
+        val duration = 700_000L
+        f.hw.ordinaryDuration = duration
+        val repo = f.graph.phoneAudio
+        repo.start()
+        f.drain("listening store ready") { repo.current(f.graph.session.version()) }
+        val rows = buildList {
+            add(Track(TrackId(1), "Outgoing", "Fixture", durationMs = duration))
+            if (hasSuccessor) add(Track(TrackId(2), "Successor", "Fixture", durationMs = duration))
+        }
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("outgoing deck playing without crossfade") { f.player.isPlaying && f.projection.state.value.let {
+            it.durationMs == duration && it.playAlongSource != null && it.clockAuthority != null
+        } }
+        if (repeatOne) f.player.repeatMode = Player.REPEAT_MODE_ONE
+        fun history() = runBlocking { repo.journal { store, access -> store.snapshot(access)?.history?.singleOrNull {
+            (it.key as? HistoryKey.Server)?.id == ServerAudioId(1)
+        } } }
+        f.hw.cursor(0, 12_000L)
+        f.drain("old traversal durably qualified before seeking") { history()?.bookmark?.positionMs == 12_000L }
+        val occurrence = f.player.currentMediaItem!!.mediaId
+        val identity = f.hw.identity(0)
+        val revision = f.hw.traversal(0)
+        val oldPlays = f.hw.transport.count { it.operation == 1 && it.identity == identity }
+        assertEquals(0, f.hw.fadeArms)
+        val seek = CueReturn(f, if (endpoint) duration else duration - 10, playAlong = playAlong)
+        // Admit a newer native intent synchronously on the transition notification,
+        // after exact ACK and handoff but before the ordinary waiter resumes.
+        val laterAdmission = CompletableFuture<Triple<Boolean, Long, Long>>()
+        val transition = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (laterIntent == null || laterAdmission.isDone || mediaItem?.mediaMetadata?.title != "Successor") return
+                val outstanding = !seek.reply.isDone
+                val revision = f.revision
+                when (laterIntent) {
+                    LaterIntent.Pause -> f.player.pause()
+                    LaterIntent.Seek -> f.player.seekTo(500L)
+                }
+                laterAdmission.complete(Triple(outstanding, revision, f.revision))
+            }
+        }
+        if (laterIntent != null) f.player.addListener(transition)
+        val serial = repo.javaClass.getDeclaredField("serial").apply { isAccessible = true }.get(repo) as Mutex
+        val queueOwner = f.field("sourceQueueIncarnation")
+        var serviceSelection: Any? = null
+        var journalHeld = false
+        try {
+            seek.use {
+                val sequence = seek.entered()
+                serviceSelection = f.field("selectionEpoch")
+                f.hw.acknowledgeHeldSeek()
+                f.hw.holdSeek = false
+                assertTrue("seek preserves playing intent on the renderer", f.hw.isPlaying(0))
+                f.hw.cursor(0, duration)
+                f.hw.eof(0, natural = !endpoint)
+                val raw = f.hw.state(1)
+                val sample = NativeCallbackSnapshot.parse(raw).deck
+                assertEquals(sequence, sample.appliedSeekSequence)
+                assertEquals(if (endpoint) null else NativeNaturalEndReceipt(1, identity, identity, revision + 1), sample.naturalEnd)
+                assertEquals(1L, sample.eofCount)
+                if (endpoint) assertEquals(sequence, JSONObject(raw).getJSONArray("decks").getJSONObject(0).getLong("endpointEofSeekSequence"))
+                assertEquals(duration, sample.positionMs)
+                assertFalse(sample.playing)
+                assertEquals(12_000L, history()?.bookmark?.positionMs)
+                assertTrue(f.completed.isEmpty())
+                f.hw.withholdAppliedSeek = splitStructuralReceipt
+                // Queue settlement and natural retirement must happen before
+                // journal IO sees either the seek ACK or its own terminal sample.
+                runBlocking { withTimeout(8_000) { serial.lock() } }
+                journalHeld = true
+            }
+            if (splitStructuralReceipt) {
+                val before = f.hw.polls
+                // JNI samples the structural frontier before capturing the deck.
+                // A ready terminal cursor can therefore precede its own Seek ACK.
+                f.drain("ready EOF reached Main before the structural receipt") {
+                    val early = NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck
+                    f.hw.polls >= before + 3 && early.ready && early.eofCount == 1L && early.traversalRevision == revision + 1 &&
+                        early.appliedSeekSequence == 0L && (early.naturalEnd == null) == endpoint
+                }
+                assertFalse(seek.reply.isDone)
+                assertTrue(f.completed.isEmpty())
+                assertEquals(occurrence, f.player.currentMediaItem?.mediaId)
+                f.hw.withholdAppliedSeek = false
+            }
+            f.drain("exact ready seek/EOF sample reached the real Player") { seek.reply.isDone }
+            assertEquals("acknowledging a seek must not consume its own natural EOF", listOf(occurrence), f.completed)
+            if (hasSuccessor) assertEquals("Successor", f.player.currentMediaItem?.mediaMetadata?.title)
+            if (laterIntent != null) {
+                val (outstanding, before, after) = laterAdmission.getNow(null) ?: error("successor intent did not enter")
+                assertTrue("new intent must win before the old wire reply", outstanding)
+                assertTrue("new intent must advance native transport", after > before)
+                assertEquals(queueOwner, f.field("sourceQueueIncarnation"))
+                assertEquals("the native transport, not service cancellation, must refuse the old reply", serviceSelection, f.field("selectionEpoch"))
+                assertEquals(SessionError.ERROR_INVALID_STATE, seek.reply.get().resultCode)
+            }
+        } finally {
+            f.player.removeListener(transition)
+            f.hw.withholdAppliedSeek = false
+            if (journalHeld) serial.unlock()
+        }
+        // A newer explicit transport action can also revoke the held journal's intent.
+        if (laterIntent == null)
+            f.drain("only a tagged natural EOF clears the journal bookmark") {
+                history()?.let { it.bookmark?.positionMs == if (endpoint) duration else null } == true
+            }
+        if (hasSuccessor) {
+            f.drain("actual successor honors the latest intent") {
+                f.player.currentMediaItem?.mediaMetadata?.title == "Successor" && when (laterIntent) {
+                    LaterIntent.Pause -> f.player.playbackState == Player.STATE_READY && !f.player.playWhenReady && !f.player.isPlaying
+                    LaterIntent.Seek -> f.player.isPlaying && f.player.currentPosition == 500L
+                    null -> f.player.isPlaying
+                }
+            }
+            assertNotEquals(identity, f.hw.identity(0))
+        } else if (repeatOne) {
+            f.drain("automatic repeat applies its own seek before playback") {
+                f.hw.traversal(0) == revision + 2 && f.player.currentPosition == 0L && f.player.isPlaying
+            }
+            assertEquals(identity, f.hw.identity(0))
+        } else {
+            f.settled()
+            assertEquals(Player.STATE_ENDED, f.player.playbackState)
+            assertEquals(identity, f.hw.identity(0)) // no retirement fence to hide a stray Play
+            assertFalse(f.hw.isPlaying(0))
+        }
+        assertEquals(listOf(occurrence), f.completed)
+        val plays = f.hw.transport.filter { it.operation == 1 && it.identity == identity }
+        assertEquals("no Play before leaving or rewinding the ended assignment", oldPlays + if (repeatOne) 1 else 0, plays.size)
+        if (repeatOne) assertEquals(0L, plays.last().position)
+        assertEquals(if (repeatOne) 2 else 1, f.hw.transport.count { it.operation == 3 && it.identity == identity })
+        if (laterIntent == null) assertEquals(if (repeatOne) 2 else 1, f.hw.transport.count { it.operation == 3 })
+        if (laterIntent == null)
+            assertEquals("the wire ACK survives its own natural handoff", SessionResult.RESULT_SUCCESS, seek.reply.get().resultCode)
+    }
+
+    @Test fun pauseBeforeCueReturnStillReconcilesExactJournalAndResumedNaturalEnd() = Fixture(playAlong = true).use { f ->
+        f.hw.ordinaryDuration = 700_000L
+        val repo = f.graph.phoneAudio
+        repo.start()
+        f.drain("real listening store admitted") { repo.current(f.graph.session.version()) }
+        f.prepareOrdinary()
+        f.player.play()
+        f.drain("playing long assignment and clock admitted") {
+            f.player.isPlaying && f.projection.state.value.let { it.durationMs == 700_000L && it.playAlongSource != null && it.clockAuthority != null }
+        }
+        fun bookmark() = runBlocking { repo.journal { store, access -> store.snapshot(access)?.history?.singleOrNull {
+            (it.key as? HistoryKey.Server)?.id == ServerAudioId(1)
+        }?.bookmark?.positionMs } }
+        f.hw.cursor(0, 12_000L)
+        f.drain("real old-traversal bookmark written") { bookmark() == 12_000L }
+        val occurrence = f.player.currentMediaItem?.mediaId
+        val generation = f.hw.identity(0)
+        val traversal = f.hw.traversal(0)
+        val plays = f.hw.played.size
+        val pausedAt = 90_000L
+        val cue = CueReturn(f, pausedAt)
+        val sequence = cue.use {
+            val seq = cue.entered()
+            f.projection.pause()
+            f.drain("real controller Pause admitted while Seek result is held", advanceOwner = false) { !f.player.playWhenReady }
+            assertTrue(f.hw.isPlaying(0))
+            assertEquals(traversal, f.hw.traversal(0))
+            seq
+        }
+        f.drain("Pause applies on the same deck before Seek's renderer receipt") { !f.hw.isPlaying(0) && f.hw.heldSeekSamples.isNotEmpty() }
+        assertEquals(12_000L, bookmark())
+        assertEquals(plays, f.hw.played.size)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("the held native Seek applies without replaying Pause") { f.player.currentPosition == pausedAt && !f.player.isPlaying }
+        assertEquals(sequence, f.hw.appliedSeek(0))
+        assertEquals(generation, f.hw.identity(0))
+        assertEquals(occurrence, f.player.currentMediaItem?.mediaId)
+        assertFalse(f.player.playWhenReady)
+        assertEquals(plays, f.hw.played.size)
+        f.settled()
+        assertEquals("Pause discarded the admitted cue's durable traversal acknowledgement", pausedAt, bookmark())
+        f.drain("superseded cue presentation settles") { cue.reply.isDone }
+        assertEquals(SessionError.ERROR_UNKNOWN, cue.reply.get().resultCode)
+        assertTrue(cue.reply.get().extras.getBoolean(PLAY_ALONG_SEEK_ADMITTED))
+
+        f.projection.toggle()
+        f.drain("explicit Resume plays the same assignment exactly once") { f.hw.played.size == plays + 1 && f.player.isPlaying }
+        f.hw.cursor(0, 96_000L)
+        f.drain("resumed traversal writes its own position") { bookmark() == 96_000L }
+        f.hw.cursor(0, 700_000L)
+        f.hw.eof(0)
+        f.drain("new traversal's qualified natural EOF clears its bookmark") { f.completed == listOf(occurrence) && bookmark() == null }
+        assertEquals(generation, f.hw.identity(0))
+        assertEquals(sequence, f.hw.appliedSeek(0))
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertEquals(plays + 1, f.hw.played.size)
+    }
+
+    @Test fun resumeAfterPauseWaitsForIrreversibleCueToApply() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.player.play()
+        f.drain("playing source with clock") {
+            f.player.isPlaying && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        val plays = f.hw.played.size
+        val generation = f.hw.identity(0)
+        val cue = CueReturn(f, 1500L)
+        val sequence = cue.use {
+            val seq = cue.entered()
+            f.projection.pause()
+            f.drain("Pause admitted before admitted cue can return", advanceOwner = false) { !f.player.playWhenReady }
+            seq
+        }
+        f.drain("native Pause settles with cue renderer receipt still withheld") { !f.hw.isPlaying(0) && cue.reply.isDone }
+        val attempts = f.hw.recoveryOutcomes.size
+        f.projection.toggle()
+        f.drain("new Resume reached the owner before current cue ready") { f.player.playWhenReady && f.hw.recoveryOutcomes.size > attempts }
+        f.settled()
+        assertEquals("Resume reached native Play ahead of the held cue receipt", plays, f.hw.played.size)
+        assertFalse(f.hw.isPlaying(0))
+        f.hw.acknowledgeHeldSeek()
+        f.drain("matching Seek receipt permits exactly the latest Resume") {
+            f.hw.played.size == plays + 1 && f.player.isPlaying && f.player.currentPosition == 1500L
+        }
+        assertEquals(sequence, f.hw.appliedSeek(0))
+        assertEquals(generation, f.hw.identity(0))
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+    }
+
+    @Test fun heldCueReturnCannotClaimSupersedingOrdinarySeekReceipt() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("ordinary paused source with clock") { f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null } }
+        val before = f.projection.state.value
+        val generation = f.hw.identity(0)
+        val revision = f.revision
+        var ordinary: Boolean? = null
+        val cue = CueReturn(f, 1500L)
+        val oldSequence = cue.use {
+            val sequence = cue.entered()
+            f.projection.seekClock(before, PlayerClockMode.Song, 1600L, { true }) { ordinary = it }
+            f.drain("new ordinary seek claimed transport before old Cue return", advanceOwner = false) { f.revision > revision }
+            f.hw.acknowledgeHeldSeek() // subsequent ordinary Seek remains held on its own sequence
+            sequence
+        }
+        f.drain("newer seek admitted while snapshots still describe the old cue") {
+            f.hw.transport.count { it.operation == 3 } == 2 && f.hw.heldSeekSamples.size >= 3
+        }
+        assertEquals(oldSequence, f.hw.appliedSeek(0))
+        assertNull(ordinary)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("only exact newer Seek settles the ordinary request") { ordinary != null && cue.reply.isDone }
+        assertEquals(true, ordinary)
+        assertEquals(SessionError.ERROR_UNKNOWN, cue.reply.get().resultCode)
+        assertEquals(1600L, f.player.currentPosition)
+        assertEquals(generation, f.hw.identity(0))
+        assertNotEquals(oldSequence, f.hw.appliedSeek(0))
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    @Test fun heldCueReturnCannotReconcileAcrossReplacementAssignment() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("ordinary paused source with clock") { f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null } }
+        val original = f.player.currentMediaItem?.mediaId
+        val oldGeneration = f.hw.identity(0)
+        val replacement = Track(TrackId(2), "Replacement assignment", "Fixture", durationMs = 6000)
+        f.graph.rememberTracks(listOf(replacement))
+        val cue = CueReturn(f, 1500L)
+        val oldSequence = cue.use {
+            val sequence = cue.entered()
+            f.controller.setMediaItem(MediaItem.Builder().setMediaId("2").build(), 700L)
+            f.controller.prepare()
+            f.drain("replacement selected while old seek receipt is held", advanceOwner = false) { f.player.currentMediaItem?.mediaId != original }
+            assertEquals(oldGeneration, f.hw.identity(0))
+            f.hw.acknowledgeHeldSeek()
+            sequence
+        }
+        f.drain("replacement decoder ready at its own cursor") { f.player.playbackState == Player.STATE_READY && f.hw.identity(0) != oldGeneration && cue.reply.isDone }
+        assertEquals(SessionError.ERROR_UNKNOWN, cue.reply.get().resultCode)
+        assertEquals(replacement.title, f.player.currentMediaItem?.mediaMetadata?.title)
+        assertEquals(700L, f.player.currentPosition)
+        assertNotEquals(oldSequence, f.hw.appliedSeek(0))
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    @Test fun stalePlayAlongSeekCannotCancelPreMidpointOverlapButOrdinarySeekCan() = Fixture(playAlong = true).use { f ->
+        val preferences = f.graph.crossfadePreferences
+        preferences.load() // This fixture does not start AppGraph's background preference loaders.
+        assertTrue(preferences.setSeconds(checkNotNull(preferences.capture()), 2) { true })
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000), Track(TrackId(2), "Incoming", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("outgoing playing with armed successor") {
+            f.player.isPlaying && f.hw.fadeArms == 1 && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        f.hw.cursor(0, 4_400)
+        f.drain("outgoing near the overlap") { f.player.currentPosition == 4_400L && f.projection.state.value.positionMs >= 4_400 }
+        val before = f.projection.state.value
+        val source = checkNotNull(before.playAlongSource)
+        val authority = checkNotNull(before.clockAuthority)
+        val successor = f.hw.identity(1).also { assertNotEquals(0L, it) }
+        val transport = f.revision
+        fun request(clock: PlaybackClockAuthority): Bundle = Bundle().apply {
+            putString("clockSeek", Json.encodeToString(ClockSeek(clock, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
+        }
+        val command = SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY)
+        assertTrue(f.controller.isSessionCommandAvailable(command))
+        val capturedCue = request(authority).apply { putString(PLAY_ALONG_SOURCE, Json.encodeToString(source)) }
+
+        f.hw.startPreMidpointOverlap()
+        f.drain("native overlap retires Play Along, without selecting incoming") {
+            f.player.selectedPlayAlongSource() == null && f.projection.state.value.playAlongSource == null && f.player.currentPosition == 4_500L
+        }
+        assertEquals(source.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(authority, f.projection.state.value.clockAuthority)
+        assertEquals(authority.owner.revision, f.field("clockRevision"))
+        val stale = f.controller.sendCustomCommand(command, capturedCue)
+        f.drain("stale Play Along response") { stale.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, stale.get().resultCode)
+        assertEquals(transport, f.revision)
+        assertEquals(0, f.hw.fadeCancels)
+        assertEquals(successor, f.hw.identity(1))
+        assertTrue(f.hw.isPlaying(1))
+        assertTrue(f.hw.transport.none { it.operation == 3 })
+
+        val ordinary = f.controller.sendCustomCommand(SessionCommand(CLOCK_SEEK, Bundle.EMPTY), request(authority))
+        f.drain("ordinary seek acknowledges and the same overlap drains") { ordinary.isDone && f.hw.fadeCancels == 1 }
+        assertEquals(SessionResult.RESULT_SUCCESS, ordinary.get().resultCode)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertEquals(1_500L, f.player.currentPosition)
+        assertTrue(f.player.playWhenReady)
+        f.drain("same outgoing assignment has a new Play Along boundary and current clock") {
+            f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority?.owner?.revision == f.field("clockRevision") }
+        }
+        val fresh = checkNotNull(f.projection.state.value.playAlongSource)
+        assertNotEquals(source.boundary, fresh.boundary)
+        assertEquals(source.copy(boundary = fresh.boundary), fresh)
+        val replay = f.controller.sendCustomCommand(command, request(checkNotNull(f.projection.state.value.clockAuthority)).apply {
+            putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+        })
+        f.drain("retired boundary rejected despite a current song clock and same assignment") { replay.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, replay.get().resultCode)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+    }
+
+    @Test fun freshPlayAlongSeekPreservesPausedIntentAndWaitsForNativeAcknowledgement() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("paused song with Play Along owner and clock") {
+            f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null && it.durationMs == 6_000L }
+        }
+        val captured = f.projection.state.value
+        val owner = checkNotNull(PlayAlongOwner.capture(f.scope, captured))
+        val command = SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY)
+        for (badSource in listOf(null, "{}")) {
+            val malformed = f.controller.sendCustomCommand(command, Bundle().apply {
+                putString("clockSeek", Json.encodeToString(ClockSeek(checkNotNull(captured.clockAuthority), PlayerClockMode.Song, 2_300, ClockDestination(owner.source.occurrence, 2_300))))
+                badSource?.let { putString(PLAY_ALONG_SOURCE, it) }
+            })
+            f.drain("missing or malformed Play Along owner rejected") { malformed.isDone }
+            assertEquals(SessionError.ERROR_INVALID_STATE, malformed.get().resultCode)
+        }
+        assertTrue(f.hw.transport.none { it.operation == 3 })
+        f.hw.holdSeek = true
+        var confirmed: Boolean? = null
+        f.projection.seekPlayAlongClock(owner, captured, PlayerClockMode.Song, 2_300, { true }) { confirmed = it }
+        f.drain("seek entered native while real cursor receipt is held") { f.hw.heldSeekSamples.isNotEmpty() }
+        assertEquals(0L, f.hw.heldSeekSamples.last().position)
+        assertNull(confirmed)
+        assertFalse(f.player.playWhenReady)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("matching native cursor receipt delivered through the controller") { confirmed != null }
+        assertEquals(true, confirmed)
+        assertEquals(2_300L, f.player.currentPosition)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertEquals(owner.source, f.player.selectedPlayAlongSource())
+        assertFalse(f.player.playWhenReady)
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    @Test fun playAlongSeekCannotAcknowledgeNearbyPreSeekSample() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("ordinary native load entered") { f.hw.identity(0) != 0L }
+        f.hw.cursor(0, 2_100)
+        f.drain("ready paused prior cursor") {
+            f.player.currentPosition == 2_100L && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        val captured = f.projection.state.value
+        val owner = checkNotNull(PlayAlongOwner.capture(f.scope, captured))
+        val oldTraversal = f.hw.traversal(0)
+        f.hw.holdSeek = true
+        var confirmed: Boolean? = null
+        f.projection.seekPlayAlongClock(owner, captured, PlayerClockMode.Song, 2_300, { true }) { confirmed = it }
+        f.drain("old traversal sampled repeatedly after seek admission") { f.hw.heldSeekSamples.size >= 3 }
+        assertTrue(f.hw.heldSeekSamples.all { it.position == 2_100L && it.traversal == oldTraversal })
+        assertNull("sample within 250ms is not the applied seek", confirmed)
+        assertFalse(f.player.playWhenReady)
+        val samplesBeforeRetime = f.hw.heldSeekSamples.size
+        f.hw.retime(0)
+        f.drain("unrelated new traversal sampled during held seek") { f.hw.heldSeekSamples.size >= samplesBeforeRetime + 3 }
+        assertEquals(oldTraversal + 1, f.hw.heldSeekSamples.last().traversal)
+        assertNull("new traversal is not necessarily the requested seek", confirmed)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("exact applied seek observed") { confirmed != null }
+        assertEquals(true, confirmed)
+        assertEquals(2_300L, f.player.currentPosition)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertTrue(f.hw.played.isEmpty())
+    }
+
+    @Test fun ordinaryClockSeekCanUseTheStoppedAssignmentsExactLoaderSeek() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("prepared ordinary selection") { f.player.playbackState == Player.STATE_READY }
+        f.player.stop()
+        f.drain("stopped assignment drained") { f.hw.identity(0) == 0L && f.player.playbackState == Player.STATE_IDLE }
+        val captured = f.projection.state.value
+        val authority = checkNotNull(captured.clockAuthority)
+        val target = ClockDestination(checkNotNull(captured.selectedOccurrence), 200L)
+        f.hw.holdOrdinaryReady = true
+        val reply = f.controller.sendCustomCommand(SessionCommand(CLOCK_SEEK, Bundle.EMPTY), Bundle().apply {
+            putString("clockSeek", Json.encodeToString(ClockSeek(authority, PlayerClockMode.Song, target.positionMs, target)))
+        })
+        f.drain("second loader admitted the exact requested cursor but is not ready") { f.hw.ordinaryLoads.size == 2 }
+        assertEquals(target.positionMs, f.hw.ordinaryLoads.last())
+        assertFalse(reply.isDone)
+        f.hw.holdOrdinaryReady = false
+        f.drain("applied loader seek observed") { reply.isDone }
+        assertEquals(SessionResult.RESULT_SUCCESS, reply.get().resultCode)
+        assertEquals(target.positionMs, f.player.currentPosition)
+        assertTrue(f.hw.transport.none { it.operation == 3 }) // no extra live Seek
+        assertFalse(f.player.playWhenReady)
+        assertTrue(f.hw.played.isEmpty())
+    }
 
     @Test fun removedOccurrenceCannotReturnAfterAnotherPreview() = replayAfterEdit(QueueEdit.RemoveOther, 777)
     @Test fun movedOccurrenceKeepsNewIndexAndExactZeroAfterAnotherPreview() = replayAfterEdit(QueueEdit.Move, 0)
@@ -1498,6 +2453,11 @@ internal class HeldAccountCollector : CoroutineDispatcher() {
 
 private fun previewUrl(name: String) = "https://www.youtube.com/watch?v=SQPreview0$name"
 internal data class PreviewRequest(val target: String, val method: String?, val body: String, val bearer: String?)
+internal data class LibraryWirePage(val query: String, val offset: Int)
+internal class LibraryPageGate(val query: String, val offset: Int) {
+    val entered = CountDownLatch(1)
+    val release = CountDownLatch(1)
+}
 
 class PreviewHandoffApplication : SoundQApplication() {
     internal val fixture = HttpsFixture()
@@ -1507,6 +2467,9 @@ class PreviewHandoffApplication : SoundQApplication() {
     @Volatile internal var accountCollector: HeldAccountCollector? = null
     internal val previewRequests = CopyOnWriteArrayList<PreviewRequest>()
     internal val wirePaths = CopyOnWriteArrayList<String>()
+    internal val libraryPages = CopyOnWriteArrayList<LibraryWirePage>()
+    @Volatile internal var libraryFixtureRows = 0
+    internal val libraryGates = CopyOnWriteArrayList<LibraryPageGate>()
     internal fun expectedPreview(name: String, generation: String) = PreviewRequest(
         fixture.server.url("/api/v1/discovery/preview").toString(), "POST", """{"url":"${previewUrl(name)}"}""", "Bearer $generation",
     )
@@ -1527,7 +2490,20 @@ class PreviewHandoffApplication : SoundQApplication() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 wirePaths += request.url.encodedPath
                 return when (request.url.encodedPath) {
-                    "/api/v1/library" -> if (accountCollector != null && request.method == "GET") {
+                    "/api/v1/library" -> if (libraryFixtureRows > 0 && request.method == "GET") {
+                        val offset = checkNotNull(request.url.queryParameter("offset")).toInt()
+                        val limit = checkNotNull(request.url.queryParameter("limit")).toInt()
+                        val query = request.url.queryParameter("q").orEmpty()
+                        libraryPages += LibraryWirePage(query, offset)
+                        libraryGates.firstOrNull { it.offset == offset && it.query == query }?.let { gate ->
+                            check(libraryGates.remove(gate)); gate.entered.countDown(); check(gate.release.await(10, TimeUnit.SECONDS))
+                        }
+                        val page = (offset until minOf(offset + limit, libraryFixtureRows)).map { row ->
+                            val (id, title) = if (query.isEmpty() && row == 120) 1 to "Ordinary" else (row + 10) to "Library $row"
+                            """{"id":$id,"title":"$title","artist":"Fixture","duration_ms":6000,"is_liked":false}"""
+                        }.joinToString(",")
+                        MockResponse.Builder().body("""{"tracks":[$page],"total":$libraryFixtureRows,"limit":$limit,"offset":$offset}""").build()
+                    } else if (accountCollector != null && request.method == "GET") {
                         MockResponse.Builder().body("""{"tracks":[{"id":2,"title":"Next","artist":"Fixture","duration_ms":6000,"is_liked":false}],"total":1,"limit":20,"offset":0}""").build()
                     } else MockResponse.Builder().code(404).build()
                     "/api/v1/auth/refresh" -> MockResponse.Builder().body(fixture.auth(access = "b")).build()
@@ -1547,8 +2523,13 @@ class PreviewHandoffApplication : SoundQApplication() {
         }
     }
     override fun createCallbackLibraryPlayer(grants: ConcurrentHashMap<String, MediaGrant>, jobs: CoroutineScope): Player =
-        NativeCallbackPlayer(graph, grants, accountCollector?.let { CoroutineScope(jobs.coroutineContext + it) } ?: jobs, hardware, NativeCallbackSource { item, current ->
-            check(current()); File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
+        NativeCallbackPlayer(graph, grants, accountCollector?.let { CoroutineScope(jobs.coroutineContext + it) } ?: jobs, hardware, object : NativeCallbackSource {
+            override fun prepare(item: MediaItem, current: () -> Boolean): File {
+                check(current()); return File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
+            }
+            override fun acquire(item: MediaItem, current: () -> Boolean) = NativePlaybackSource.OwnedTemporary(
+                prepare(item, current), if (hardware.playAlongFixture) "a".repeat(64) else null,
+            )
         })
 }
 
@@ -1557,13 +2538,21 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     data class PreviewLoad(val deck: Int, val generation: Long, val input: DiscoveryPreviewInput)
     val previewLoads = CopyOnWriteArrayList<PreviewLoad>()
     private data class Deck(val id: Long = 0, var position: Long = 0, var playing: Boolean = false,
-                            var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1)
+                            var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1, var boundaryGain: Double = 1.0,
+                            val initialSeek: Long = 0, var appliedSeek: Long = initialSeek,
+                            var naturalEnd: NativeNaturalEndReceipt? = null, var endpointEofSeekSequence: Long = 0)
     private val decks = Array(4) { Deck() }
+    private var seekSequence = 0L
     private val io = Executors.newCachedThreadPool()
     val played = CopyOnWriteArrayList<Int>()
     val acceptedLoads = CopyOnWriteArrayList<OrdinaryLoad>()
     val ordinaryLoads get() = acceptedLoads.map { it.cursor }
     val previewOpened = ConcurrentHashMap.newKeySet<Int>()
+    var playAlongFixture = false
+    @Volatile var fadeArms = 0
+        private set
+    @Volatile var fadeCancels = 0
+        private set
     @Volatile var beforeOrdinaryGain: (() -> Unit)? = null
     @Volatile var holdPreview = false
     @Volatile var holdPause = false
@@ -1590,12 +2579,20 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     val reopenAttempts = CopyOnWriteArrayList<Boolean>()
     @Volatile var failPreviewReadiness = false
     @Volatile var holdSeek = false
-    private var heldSeek: Pair<Int, Long>? = null
+    @Volatile var withholdAppliedSeek = false
+    @Volatile var afterSeekAdmission: ((Long) -> Unit)? = null
+    @Volatile var ordinaryDuration = 6_000L
+    @Volatile var publishNaturalEnd = false
+    @Volatile var refuseSeek = false
+    @Volatile var refusedSeeks = 0
+        private set
+    private data class PendingSeek(val slot: Int, val target: Long, val sequence: Long)
+    private var heldSeek: PendingSeek? = null
     data class SeekSample(val position: Long, val traversal: Long)
     val heldSeekSamples = CopyOnWriteArrayList<SeekSample>()
     @Synchronized fun acknowledgeHeldSeek() {
-        val (slot, target) = checkNotNull(heldSeek)
-        decks[slot].position = target; decks[slot].traversal++
+        val (slot, target, sequence) = checkNotNull(heldSeek)
+        decks[slot].apply { position = target; traversal++; appliedSeek = sequence }
         heldSeek = null
     }
 
@@ -1613,7 +2610,9 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     private var generationOffset = 0L
     override fun open() = 1L
     @Synchronized override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long): Boolean {
-        acceptedLoads += OrdinaryLoad(File(path).readText(), positionMs); decks[deck] = Deck(identity, positionMs); return true
+        acceptedLoads += OrdinaryLoad(File(path).readText(), positionMs)
+        decks[deck] = Deck(identity, positionMs, initialSeek = ++seekSequence)
+        return true
     }
     @Synchronized override fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean {
         previewLoads += PreviewLoad(deck, generation, input)
@@ -1631,6 +2630,15 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     @Synchronized override fun recoverOutput(handle: Long): NativeOutputRecovery {
         control(handle, 9, 0, 0.0, 0L)
         return recoveryOutcomes.last()
+    }
+    override fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long {
+        val sequence = synchronized(this) {
+            if (decks[deck].id != generation) return 0L
+            if (refuseSeek) { refusedSeeks++; return 0L }
+            if (control(handle, 3, deck, positionMs, 0L)) seekSequence else return 0L
+        }
+        afterSeekAdmission?.let { afterSeekAdmission = null; it(sequence) }
+        return sequence
     }
     @Synchronized override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
         if (operation == 7 && deck == 0) beforeOrdinaryGain?.let {
@@ -1678,25 +2686,56 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                 d.playing = false; d.paused = operation == 11
             }
             3 -> {
-                if (holdSeek) { check(heldSeek == null); heldSeek = deck to value.toLong() }
-                else { d.position = value.toLong(); d.traversal++ }
+                val sequence = ++seekSequence
+                if (holdSeek) { check(heldSeek == null); heldSeek = PendingSeek(deck, value.toLong(), sequence) }
+                else { d.position = value.toLong(); d.traversal++; d.appliedSeek = sequence }
             }
             8 -> decks[deck] = Deck()
         }
         return true
     }
     @Synchronized fun cursor(deck: Int, position: Long) { decks[deck].position = position }
-    @Synchronized fun eof(deck: Int) { decks[deck].playing = false; decks[deck].eof++ }
+    @Synchronized override fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean {
+        if (!playAlongFixture) return false
+        check(decks[outgoing].id == outgoingGeneration && decks[incoming].id == incomingGeneration)
+        if (milliseconds > 0) fadeArms++ else {
+            fadeCancels++
+            decks[outgoing].boundaryGain = 1.0
+            decks[incoming].apply { boundaryGain = 1.0; playing = false }
+        }
+        return true
+    }
+    private var heldOverlapPublication: String? = null
+    @Synchronized fun startPreMidpointOverlap(holdPublication: Boolean = false) {
+        check(fadeArms == 1 && decks[0].playing && decks[1].id != 0L)
+        if (holdPublication) heldOverlapPublication = snapshot()
+        decks[0].apply { position = 4_500; boundaryGain = 0.93 }
+        decks[1].apply { position = 400; boundaryGain = 0.35; playing = true }
+    }
+    @Synchronized fun releaseHeldOverlapPublication() { heldOverlapPublication = null }
+    @Synchronized fun eof(deck: Int, natural: Boolean = true) = decks[deck].run {
+        playing = false; eof++
+        endpointEofSeekSequence = if (natural) 0L else appliedSeek
+        if (natural) naturalEnd = NativeNaturalEndReceipt((naturalEnd?.count ?: 0) + 1, id, id, traversal)
+    }
     @Synchronized fun applyHeldPause(position: Long) { decks[0].position = position; decks[0].playing = false; decks[0].paused = true }
     @Synchronized fun samplePause(position: Long, coherent: Boolean, generationOffset: Long) {
         applyHeldPause(position); this.coherent = coherent; this.generationOffset = generationOffset
     }
     @Synchronized fun identity(deck: Int) = decks[deck].id
     @Synchronized fun traversal(deck: Int) = decks[deck].traversal
+    @Synchronized fun appliedSeek(deck: Int) = decks[deck].appliedSeek
+    @Synchronized fun retime(deck: Int) { decks[deck].traversal++ }
     @Synchronized fun isPlaying(deck: Int) = decks[deck].playing
     @Synchronized fun empty() = decks.all { it.id == 0L }
-    @Synchronized override fun state(handle: Long): String {
+    @Volatile var holdRendererSnapshot: CountDownLatch? = null
+    override fun state(handle: Long): String {
+        holdRendererSnapshot?.let { check(it.await(10, TimeUnit.SECONDS)) }
+        return snapshot()
+    }
+    @Synchronized private fun snapshot(): String {
         polls++
+        heldOverlapPublication?.let { return it }
         heldSeek?.let { (slot, _) -> heldSeekSamples += SeekSample(decks[slot].position, decks[slot].traversal) }
         // A test takes the unread value at its owner barrier before advancing polling.
         takeUnreadPostResetState()?.let { return it }
@@ -1715,11 +2754,21 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                     }
                 }
                 put(JSONObject().put("traversalRevision", d.traversal).put("identity", d.id).put("generation", d.id + if (slot == 0) generationOffset else 0).put("positionMs", d.position)
-                    .put("durationMs", 6000).put("sourceRate", 44100).put("sourceFrames", 264600)
+                    .put("initialSeekSequence", d.initialSeek).put("appliedSeekSequence", if (withholdAppliedSeek) 0L else d.appliedSeek)
+                    .put("durationMs", if (slot < 2) ordinaryDuration else 6000).put("sourceRate", 44100).put("sourceFrames", if (slot < 2) ordinaryDuration * 441 / 10 else 264600)
                     .put("ready", ready).put("preparing", d.id != 0L && !ready).put("playing", d.playing)
-                    .put("handoffPaused", d.paused).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1))
+                    .put("handoffPaused", d.paused).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1)
+                    .apply { if (slot < 2 && (publishNaturalEnd || ordinaryDuration > 600_000L)) {
+                        put("rate", 1.0)
+                        put("sourceFrame", d.position * 44.1)
+                        put("endpointEofSeekSequence", d.endpointEofSeekSequence)
+                        d.naturalEnd?.let { end ->
+                            put("naturalEndCount", end.count); put("naturalEndGeneration", end.generation)
+                            put("naturalEndIdentity", end.identity); put("naturalEndTraversalRevision", end.traversalRevision)
+                        }
+                    } })
             }
-        }).toString()
+        }).apply { if (publishNaturalEnd || ordinaryDuration > 600_000L) put("naturalEndVersion", 1) }.toString()
     }
     override fun close(handle: Long) = true
     fun closeWorkers() { io.shutdownNow(); check(io.awaitTermination(8, TimeUnit.SECONDS)) }

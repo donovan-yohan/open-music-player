@@ -18,7 +18,7 @@ class PlayerClockConsumerTest {
         override fun move(from:Int,to:Int,count:Int){}
         override fun onClear(){}
     }
-    private class Harness:AutoCloseable {
+    private class Harness(private val songOnly:Boolean=false):AutoCloseable {
         val authority=PlaybackClockAuthority(ClockOwner("service",1,"queue",2,"b"),listOf(ClockSpan("a1",10000),ClockSpan("b",20000),ClockSpan("a2",10000)))
         val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",selectionIncarnation=10,positionMs=5000,durationMs=20000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
         val mounted=mutableStateOf(true)
@@ -29,10 +29,18 @@ class PlayerClockConsumerTest {
         var valid:(()->Boolean)?=null
         var commands=0
         var destination:ClockDestination?=null
+        var sourceTime:Long?=null
+        var cueSeek:((Long)->Unit)?=null
+        var routeCurrent=true
         init {
             composition.setContent {CompositionLocalProvider(LocalRecording provides r) {
-                if(mounted.value)FullPlayerClock(state.value) {p,m,pos,v,done->
-                    assertTrue(v());commands++;destination=projectPlayerClock(p,m).destination(pos);valid=v;completion=done
+                if(mounted.value) {
+                    val seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit={p,m,pos,v,done->
+                        assertTrue(v());commands++;destination=projectPlayerClock(p,m).destination(pos);valid=v;completion=done
+                    }
+                    if(songOnly)FullPlayerClock(state.value,seek,routeCurrent={routeCurrent},songContent={time,cue->
+                        SideEffect {sourceTime=time;cueSeek=cue}
+                    }) else FullPlayerClock(state.value,seek)
                 }
             }}
         }
@@ -55,6 +63,20 @@ class PlayerClockConsumerTest {
             render()
         }
         override fun close(){composition.dispose();recomposer.cancel()}
+    }
+    @Test fun songSlotSharesScrubAndCueCommitWithTheAcceptedCursor()=Harness(songOnly=true).use {h->
+        assertTrue(h.r.choices.isEmpty());assertEquals(5000L,h.sourceTime)
+        h.r.change(.625f);h.render();assertEquals(12500L,h.sourceTime);assertEquals(0,h.commands)
+        h.r.finish();h.render();assertEquals(1,h.commands);assertEquals(ClockDestination("b",12500),h.destination)
+        assertEquals(5000L,h.sourceTime);assertNull(h.cueSeek)
+        h.r.finish();assertEquals(1,h.commands)
+        h.state.value=h.state.value.copy(positionMs=12300);h.completion!!(true);h.render()
+        assertEquals(12300L,h.sourceTime)
+        val oldCue=checkNotNull(h.cueSeek)
+        oldCue(3000);h.render();assertEquals(2,h.commands);assertEquals(ClockDestination("b",3000),h.destination)
+        h.completion!!(false);h.render();assertEquals(12300L,h.sourceTime)
+        h.routeCurrent=false
+        oldCue(4000);assertEquals(2,h.commands)
     }
     @Test fun expectedDestinationKeepsPendingUntilFalseReceipt()=Harness().use {h->
         h.start();h.expected()

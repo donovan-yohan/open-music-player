@@ -29,13 +29,19 @@ type qualityContractStorage struct {
 	contentTypes map[string]string
 }
 
-func (s *qualityContractStorage) PutObject(_ context.Context, key string, reader io.Reader, _ int64, contentType string) error {
+func (s *qualityContractStorage) PutDownloadObject(_ context.Context, key string, reader io.Reader, _ int64, contentType string) error {
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return err
 	}
 	s.objects[key] = data
 	s.contentTypes[key] = contentType
+	return nil
+}
+
+func (s *qualityContractStorage) DeleteDownloadObject(_ context.Context, key string) error {
+	delete(s.objects, key)
+	delete(s.contentTypes, key)
 	return nil
 }
 
@@ -231,7 +237,11 @@ func TestIngestAndBackfillExposeStoredObjectFFprobeFactsThroughLibraryAPI(t *tes
 	if job.TrackID == nil {
 		t.Fatal("ingest did not associate a track")
 	}
-	stored := objectStore.objects["tracks/fixture/quality-contract.wav"]
+	track, err := trackRepo.GetByID(ctx, *job.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := objectStore.objects[track.StorageKey.String]
 	codec, bitrateKbps, sampleRateHz, channels := ffprobeContractObject(t, stored)
 
 	libraryHandler := NewLibraryHandlers(trackRepo, libraryRepo)

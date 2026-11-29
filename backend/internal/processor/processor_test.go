@@ -34,6 +34,7 @@ type fakeObjectStorage struct {
 	data        []byte
 	objects     map[string][]byte
 	getKeys     []string
+	discarded   string
 }
 
 type fakeMetadataMatcher struct {
@@ -54,10 +55,16 @@ func (m *fakeMetadataMatcher) MatchNonMusic(metadata matcher.TrackMetadata) bool
 	return m.nonMusic
 }
 
-func (s *fakeObjectStorage) PutObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
+func (s *fakeObjectStorage) PutDownloadObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
 	s.key = key
 	s.contentType = contentType
 	s.data, _ = io.ReadAll(reader)
+	return nil
+}
+
+func (s *fakeObjectStorage) DeleteDownloadObject(_ context.Context, key string) error {
+	s.discarded = key
+	delete(s.objects, key)
 	return nil
 }
 
@@ -66,7 +73,7 @@ func (s *fakeObjectStorage) GetObject(ctx context.Context, key string) (io.ReadC
 	if data, ok := s.objects[key]; ok {
 		return io.NopCloser(bytes.NewReader(data)), &storage.ObjectInfo{Size: int64(len(data)), ContentType: "audio/wav"}, nil
 	}
-	if key != s.key {
+	if key != s.key || key == s.discarded {
 		return nil, nil, errors.New("object not found")
 	}
 	return io.NopCloser(bytes.NewReader(s.data)), &storage.ObjectInfo{
@@ -1750,8 +1757,8 @@ func TestProviderDesignationSanityGateDemotesAutomaticMatches(t *testing.T) {
 }
 
 func TestDownloadAndStoreFixtureCreatesPlayableWAVObject(t *testing.T) {
-	storage := &fakeObjectStorage{}
-	processor := &Processor{storage: storage}
+	objects := &fakeObjectStorage{}
+	processor := &Processor{storage: objects}
 	job := &download.DownloadJob{
 		ID:         "job-fixture",
 		UserID:     "00000000-0000-0000-0000-000000000001",
@@ -1764,14 +1771,14 @@ func TestDownloadAndStoreFixtureCreatesPlayableWAVObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("downloadAndStore failed: %v", err)
 	}
-	if metadata.StorageKey != "tracks/fixture/job-fixture.wav" {
+	if metadata.StorageKey != objects.key || !storage.IsDownloadSourceKey(metadata.StorageKey) || !strings.HasSuffix(metadata.StorageKey, ".wav") {
 		t.Fatalf("unexpected storage key %q", metadata.StorageKey)
 	}
 	if metadata.FileSizeBytes <= 44 {
 		t.Fatalf("expected wav payload bigger than header, got %d", metadata.FileSizeBytes)
 	}
-	if storage.contentType != "audio/wav" {
-		t.Fatalf("expected audio/wav, got %s", storage.contentType)
+	if objects.contentType != "audio/wav" {
+		t.Fatalf("expected audio/wav, got %s", objects.contentType)
 	}
 	if metadata.AudioQuality.Codec != "pcm_s16le" ||
 		metadata.AudioQuality.BitrateKbps != 128 ||
@@ -1780,7 +1787,7 @@ func TestDownloadAndStoreFixtureCreatesPlayableWAVObject(t *testing.T) {
 		metadata.AudioQuality.ContentType != "audio/wav" {
 		t.Fatalf("unexpected ffprobe facts: %+v", metadata.AudioQuality)
 	}
-	if !bytes.HasPrefix(storage.data, []byte("RIFF")) || !bytes.Contains(storage.data[:16], []byte("WAVE")) {
+	if !bytes.HasPrefix(objects.data, []byte("RIFF")) || !bytes.Contains(objects.data[:16], []byte("WAVE")) {
 		t.Fatalf("uploaded object is not a RIFF/WAVE fixture")
 	}
 }
@@ -1809,7 +1816,7 @@ func TestHasCompleteAudioQualityRejectsEmptyAndNonPositiveFacts(t *testing.T) {
 }
 
 func TestDownloadAndStoreUsesProbeContentTypeDespiteMisleadingExtension(t *testing.T) {
-	wavPath, _, err := writeFixtureWAV("misleading-extension")
+	wavPath, _, err := writeFixtureWAV()
 	if err != nil {
 		t.Fatalf("write fixture wav: %v", err)
 	}
@@ -2035,9 +2042,9 @@ func TestHashFileSHA256MatchesTheStemsWorkerFormat(t *testing.T) {
 	}
 	defer file.Close()
 
-	hash, err := hashFileSHA256(file)
-	if err != nil {
-		t.Fatalf("hash file: %v", err)
+	hash, size, err := hashFileSHA256(file)
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("hash file: size=%d err=%v", size, err)
 	}
 	expected := sha256.Sum256(payload)
 	if want := "sha256:" + hex.EncodeToString(expected[:]); hash != want {

@@ -41,6 +41,7 @@ type Router struct {
 	libraryHandlers         *LibraryHandlers
 	trackOverrideHandlers   *TrackMetadataOverrideHandlers
 	analysisHandlers        *AnalysisHandlers
+	playAlongHandlers       *PlayAlongHandlers
 	stemsHandlers           *StemsHandlers
 	playbackHandlers        *PlaybackHandlers
 	queueHandlers           *queue.Handlers
@@ -97,6 +98,7 @@ type RouterConfig struct {
 	LibraryUploadHandlers   *LibraryUploadHandlers
 	TrackOverrideHandlers   *TrackMetadataOverrideHandlers
 	AnalysisHandlers        *AnalysisHandlers
+	PlayAlongHandlers       *PlayAlongHandlers
 	StemsHandlers           *StemsHandlers
 	PlaybackHandlers        *PlaybackHandlers
 	QueueHandlers           *queue.Handlers
@@ -170,6 +172,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		libraryHandlers:         cfg.LibraryHandlers,
 		trackOverrideHandlers:   cfg.TrackOverrideHandlers,
 		analysisHandlers:        cfg.AnalysisHandlers,
+		playAlongHandlers:       cfg.PlayAlongHandlers,
 		stemsHandlers:           cfg.StemsHandlers,
 		playbackHandlers:        cfg.PlaybackHandlers,
 		queueHandlers:           cfg.QueueHandlers,
@@ -412,6 +415,17 @@ func (r *Router) setupRoutes() {
 	} else {
 		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/analysis", r.withAuth(unavailableHandler("Track analysis is unavailable")))
 		r.mux.HandleFunc("PATCH /api/v1/tracks/{track_id}/analysis/overrides", r.withAuth(unavailableHandler("Track analysis is unavailable")))
+	}
+	if r.playAlongHandlers != nil {
+		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/play-along", r.withAuth(r.playAlongHandlers.get))
+		r.mux.HandleFunc("POST /api/v1/tracks/{track_id}/play-along/chords", r.withAuth(r.playAlongHandlers.requestChords))
+	} else {
+		disabled := func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			writeLibraryError(w, http.StatusNotFound, "PLAY_ALONG_DISABLED", "play along is not enabled")
+		}
+		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/play-along", r.withAuth(disabled))
+		r.mux.HandleFunc("POST /api/v1/tracks/{track_id}/play-along/chords", r.withAuth(disabled))
 	}
 	// Harmonic candidate search is only wired with its optional mix handler. A
 	// configured but disabled handler answers 404 after the ordinary auth boundary.

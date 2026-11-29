@@ -941,6 +941,25 @@ func (db *DB) Migrate() error {
 		ON track_analysis(effective_camelot, effective_bpm)
 		WHERE status = 'analyzed' AND effective_camelot IS NOT NULL AND effective_bpm IS NOT NULL;
 
+	-- Play Along has independent opt-in work and source-revision custody. Keep
+	-- its chord chart out of the ordinary waveform/beat analysis writer.
+	-- Only fresh durable ingestion can establish provider lyric evidence. Old
+	-- rows remain NULL; neither metadata matching nor backfills grant egress.
+	ALTER TABLE tracks ADD COLUMN IF NOT EXISTS play_along_lyric_source JSONB
+		CHECK (play_along_lyric_source IS NULL OR (jsonb_typeof(play_along_lyric_source) = 'object'
+			AND octet_length(play_along_lyric_source::text) <= 16384));
+	CREATE TABLE IF NOT EXISTS track_play_along_chords (
+		track_id BIGINT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+		source_revision TEXT NOT NULL CHECK (octet_length(source_revision) = 64),
+		analyzer_version TEXT NOT NULL CHECK (octet_length(analyzer_version) BETWEEN 1 AND 128),
+		claim UUID NOT NULL,
+		state TEXT NOT NULL CHECK (state IN ('pending', 'ready', 'failed')),
+		lease_until TIMESTAMPTZ NOT NULL,
+		chart JSONB CHECK (chart IS NULL OR (jsonb_typeof(chart) = 'object' AND octet_length(chart::text) <= 262144)),
+		PRIMARY KEY (track_id, analyzer_version),
+		CHECK ((state = 'ready') = (chart IS NOT NULL))
+	);
+
 	-- Stem separation artifacts are deliberately NOT overloaded onto
 	-- track_analysis: they have a different lifecycle, a different model
 	-- identity, and a different artifact class. track_analysis stays
