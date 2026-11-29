@@ -1,6 +1,7 @@
 package com.soundq.android.playback
 
 import android.media.AudioManager
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -10,6 +11,9 @@ import android.os.MessageQueue
 import androidx.media3.common.*
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.soundq.android.*
 import com.soundq.android.data.*
 import com.soundq.android.data.imports.ImportSource
@@ -17,6 +21,7 @@ import com.soundq.android.playback.nativeengine.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.serialization.json.Json
 import mockwebserver3.*
 import org.json.*
 import org.junit.Assert.*
@@ -41,12 +46,13 @@ import kotlin.coroutines.CoroutineContext
 @Config(manifest = Config.NONE, sdk = [28], application = PreviewHandoffApplication::class)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class DiscoveryPreviewHandoffTest {
-    private class Fixture(holdAccountCollector: Boolean = false) : AutoCloseable {
+    private class Fixture(holdAccountCollector: Boolean = false, playAlong: Boolean = false) : AutoCloseable {
         val app = RuntimeEnvironment.getApplication() as PreviewHandoffApplication
         val graph = app.graph
         val hw = app.hardware
         val lifecycle = Robolectric.buildService(SoundQLibraryService::class.java).also {
             if (holdAccountCollector) app.accountCollector = HeldAccountCollector()
+            hw.playAlongFixture = playAlong
         }.create()
         val service = lifecycle.get()
         fun field(name: String) = service.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(service)
@@ -154,6 +160,100 @@ class DiscoveryPreviewHandoffTest {
         val rows: List<MediaItem>, val index: Int, val cursor: Long, val repeat: Int, val shuffle: Boolean,
         val traversal: List<Int>, val playIntent: Boolean, val playing: Boolean, val state: Int, val generation: Long,
     )
+
+    @Test fun stalePlayAlongSeekCannotCancelPreMidpointOverlapButOrdinarySeekCan() = Fixture(playAlong = true).use { f ->
+        val preferences = f.graph.crossfadePreferences
+        preferences.load() // This fixture does not start AppGraph's background preference loaders.
+        assertTrue(preferences.setSeconds(checkNotNull(preferences.capture()), 2) { true })
+        val rows = listOf(Track(TrackId(1), "Outgoing", "Fixture", durationMs = 6000), Track(TrackId(2), "Incoming", "Fixture", durationMs = 6000))
+        f.graph.rememberTracks(rows)
+        f.projection.playContext(rows, 0)
+        f.drain("outgoing playing with armed successor") {
+            f.player.isPlaying && f.hw.fadeArms == 1 && f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null }
+        }
+        f.hw.cursor(0, 4_400)
+        f.drain("outgoing near the overlap") { f.player.currentPosition == 4_400L && f.projection.state.value.positionMs >= 4_400 }
+        val before = f.projection.state.value
+        val source = checkNotNull(before.playAlongSource)
+        val authority = checkNotNull(before.clockAuthority)
+        val successor = f.hw.identity(1).also { assertNotEquals(0L, it) }
+        val transport = f.revision
+        fun request(clock: PlaybackClockAuthority): Bundle = Bundle().apply {
+            putString("clockSeek", Json.encodeToString(ClockSeek(clock, PlayerClockMode.Song, 1_500, ClockDestination(source.occurrence, 1_500))))
+        }
+        val command = SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY)
+        assertTrue(f.controller.isSessionCommandAvailable(command))
+        val capturedCue = request(authority).apply { putString(PLAY_ALONG_SOURCE, Json.encodeToString(source)) }
+
+        f.hw.startPreMidpointOverlap()
+        f.drain("native overlap retires Play Along, without selecting incoming") {
+            f.player.selectedPlayAlongSource() == null && f.projection.state.value.playAlongSource == null && f.player.currentPosition == 4_500L
+        }
+        assertEquals(source.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(authority, f.projection.state.value.clockAuthority)
+        assertEquals(authority.owner.revision, f.field("clockRevision"))
+        val stale = f.controller.sendCustomCommand(command, capturedCue)
+        f.drain("stale Play Along response") { stale.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, stale.get().resultCode)
+        assertEquals(transport, f.revision)
+        assertEquals(0, f.hw.fadeCancels)
+        assertEquals(successor, f.hw.identity(1))
+        assertTrue(f.hw.isPlaying(1))
+        assertTrue(f.hw.transport.none { it.operation == 3 })
+
+        val ordinary = f.controller.sendCustomCommand(SessionCommand(CLOCK_SEEK, Bundle.EMPTY), request(authority))
+        f.drain("ordinary seek acknowledges and the same overlap drains") { ordinary.isDone && f.hw.fadeCancels == 1 }
+        assertEquals(SessionResult.RESULT_SUCCESS, ordinary.get().resultCode)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertEquals(1_500L, f.player.currentPosition)
+        assertTrue(f.player.playWhenReady)
+        f.drain("same outgoing assignment has a new Play Along boundary and current clock") {
+            f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority?.owner?.revision == f.field("clockRevision") }
+        }
+        val fresh = checkNotNull(f.projection.state.value.playAlongSource)
+        assertNotEquals(source.boundary, fresh.boundary)
+        assertEquals(source.copy(boundary = fresh.boundary), fresh)
+        val replay = f.controller.sendCustomCommand(command, request(checkNotNull(f.projection.state.value.clockAuthority)).apply {
+            putString(PLAY_ALONG_SOURCE, Json.encodeToString(source))
+        })
+        f.drain("retired boundary rejected despite a current song clock and same assignment") { replay.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, replay.get().resultCode)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+    }
+
+    @Test fun freshPlayAlongSeekPreservesPausedIntentAndWaitsForNativeAcknowledgement() = Fixture(playAlong = true).use { f ->
+        f.prepareOrdinary()
+        f.drain("paused song with Play Along owner and clock") {
+            f.projection.state.value.let { it.playAlongSource != null && it.clockAuthority != null && it.durationMs == 6_000L }
+        }
+        val captured = f.projection.state.value
+        val owner = checkNotNull(PlayAlongOwner.capture(f.scope, captured))
+        val command = SessionCommand(PLAY_ALONG_SEEK, Bundle.EMPTY)
+        for (badSource in listOf(null, "{}")) {
+            val malformed = f.controller.sendCustomCommand(command, Bundle().apply {
+                putString("clockSeek", Json.encodeToString(ClockSeek(checkNotNull(captured.clockAuthority), PlayerClockMode.Song, 2_300, ClockDestination(owner.source.occurrence, 2_300))))
+                badSource?.let { putString(PLAY_ALONG_SOURCE, it) }
+            })
+            f.drain("missing or malformed Play Along owner rejected") { malformed.isDone }
+            assertEquals(SessionError.ERROR_INVALID_STATE, malformed.get().resultCode)
+        }
+        assertTrue(f.hw.transport.none { it.operation == 3 })
+        f.hw.holdSeek = true
+        var confirmed: Boolean? = null
+        f.projection.seekPlayAlongClock(owner, captured, PlayerClockMode.Song, 2_300, { true }) { confirmed = it }
+        f.drain("seek entered native while real cursor receipt is held") { f.hw.heldSeekSamples.isNotEmpty() }
+        assertEquals(0L, f.hw.heldSeekSamples.last().position)
+        assertNull(confirmed)
+        assertFalse(f.player.playWhenReady)
+        f.hw.acknowledgeHeldSeek()
+        f.drain("matching native cursor receipt delivered through the controller") { confirmed != null }
+        assertEquals(true, confirmed)
+        assertEquals(2_300L, f.player.currentPosition)
+        assertEquals(1, f.hw.transport.count { it.operation == 3 })
+        assertEquals(owner.source, f.player.selectedPlayAlongSource())
+        assertFalse(f.player.playWhenReady)
+        assertTrue(f.hw.played.isEmpty())
+    }
 
     @Test fun removedOccurrenceCannotReturnAfterAnotherPreview() = replayAfterEdit(QueueEdit.RemoveOther, 777)
     @Test fun movedOccurrenceKeepsNewIndexAndExactZeroAfterAnotherPreview() = replayAfterEdit(QueueEdit.Move, 0)
@@ -1547,8 +1647,13 @@ class PreviewHandoffApplication : SoundQApplication() {
         }
     }
     override fun createCallbackLibraryPlayer(grants: ConcurrentHashMap<String, MediaGrant>, jobs: CoroutineScope): Player =
-        NativeCallbackPlayer(graph, grants, accountCollector?.let { CoroutineScope(jobs.coroutineContext + it) } ?: jobs, hardware, NativeCallbackSource { item, current ->
-            check(current()); File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
+        NativeCallbackPlayer(graph, grants, accountCollector?.let { CoroutineScope(jobs.coroutineContext + it) } ?: jobs, hardware, object : NativeCallbackSource {
+            override fun prepare(item: MediaItem, current: () -> Boolean): File {
+                check(current()); return File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
+            }
+            override fun acquire(item: MediaItem, current: () -> Boolean) = NativePlaybackSource.OwnedTemporary(
+                prepare(item, current), if (hardware.playAlongFixture) "a".repeat(64) else null,
+            )
         })
 }
 
@@ -1557,13 +1662,18 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     data class PreviewLoad(val deck: Int, val generation: Long, val input: DiscoveryPreviewInput)
     val previewLoads = CopyOnWriteArrayList<PreviewLoad>()
     private data class Deck(val id: Long = 0, var position: Long = 0, var playing: Boolean = false,
-                            var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1)
+                            var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1, var boundaryGain: Double = 1.0)
     private val decks = Array(4) { Deck() }
     private val io = Executors.newCachedThreadPool()
     val played = CopyOnWriteArrayList<Int>()
     val acceptedLoads = CopyOnWriteArrayList<OrdinaryLoad>()
     val ordinaryLoads get() = acceptedLoads.map { it.cursor }
     val previewOpened = ConcurrentHashMap.newKeySet<Int>()
+    var playAlongFixture = false
+    @Volatile var fadeArms = 0
+        private set
+    @Volatile var fadeCancels = 0
+        private set
     @Volatile var beforeOrdinaryGain: (() -> Unit)? = null
     @Volatile var holdPreview = false
     @Volatile var holdPause = false
@@ -1686,6 +1796,21 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
         return true
     }
     @Synchronized fun cursor(deck: Int, position: Long) { decks[deck].position = position }
+    @Synchronized override fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean {
+        if (!playAlongFixture) return false
+        check(decks[outgoing].id == outgoingGeneration && decks[incoming].id == incomingGeneration)
+        if (milliseconds > 0) fadeArms++ else {
+            fadeCancels++
+            decks[outgoing].boundaryGain = 1.0
+            decks[incoming].apply { boundaryGain = 1.0; playing = false }
+        }
+        return true
+    }
+    @Synchronized fun startPreMidpointOverlap() {
+        check(fadeArms == 1 && decks[0].playing && decks[1].id != 0L)
+        decks[0].apply { position = 4_500; boundaryGain = 0.93 }
+        decks[1].apply { position = 400; boundaryGain = 0.35; playing = true }
+    }
     @Synchronized fun eof(deck: Int) { decks[deck].playing = false; decks[deck].eof++ }
     @Synchronized fun applyHeldPause(position: Long) { decks[0].position = position; decks[0].playing = false; decks[0].paused = true }
     @Synchronized fun samplePause(position: Long, coherent: Boolean, generationOffset: Long) {
@@ -1717,7 +1842,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                 put(JSONObject().put("traversalRevision", d.traversal).put("identity", d.id).put("generation", d.id + if (slot == 0) generationOffset else 0).put("positionMs", d.position)
                     .put("durationMs", 6000).put("sourceRate", 44100).put("sourceFrames", 264600)
                     .put("ready", ready).put("preparing", d.id != 0L && !ready).put("playing", d.playing)
-                    .put("handoffPaused", d.paused).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1))
+                    .put("handoffPaused", d.paused).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1))
             }
         }).toString()
     }

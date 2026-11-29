@@ -5,6 +5,7 @@ import kotlinx.serialization.Serializable
 /** View choice only. It never changes the transport's selection or play intent. */
 enum class PlayerClockMode { Song, Queue }
 internal const val CLOCK_SEEK="soundq.clock.seek.v1"
+internal const val PLAY_ALONG_SEEK="soundq.play-along.seek.v1"
 @Serializable data class ClockOwner(val service:String,val account:Long,val queue:String,val revision:Long,val selected:String)
 @Serializable data class ClockSpan(val occurrence:String,val durationMs:Long?)
 /** The complete service-accepted finite traversal. Null is not a loaded-page total. */

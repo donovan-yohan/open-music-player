@@ -121,7 +121,11 @@ internal class PlayAlongPanel(
         SoundQDivider()
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)) {
             Text("Play Along", Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() }, style = SoundQ.typography.heading, color = SoundQ.colors.text)
-            FullPlayerClock(playback, model.controller::seekClock, routeCurrent = current, songContent = { time, seek ->
+            FullPlayerClock(playback, { captured, mode, position, valid, done ->
+                val owner = visit?.owner
+                if (owner == null) done(false)
+                else model.controller.seekPlayAlongClock(owner, captured, mode, position, valid, done)
+            }, routeCurrent = current, songContent = { time, seek ->
                 val canShow = state != null && current()
                 if (canShow) {
                     LyricsPane(state.lyrics, time, seek, Modifier.weight(1f), { lane -> if (current()) visit.retryLyrics(lane) })

@@ -19,7 +19,7 @@ s=(k/'playback/SoundQLibraryService.kt').read_text()
 c=(k/'playback/ControllerProjection.kt').read_text()
 n=(k/'playback/nativeengine/NativeCallbackPlayer.kt').read_text()
 service='\n'.join(block(s,m) for m in ['    private fun clockProjection(', '    private fun seekClock(']).replace('com.soundq.android.playback.nativeengine.NativeCallbackPlayer','ServicePlayer')
-controller=block(c,'    fun seekClock(')+'\n'+block(c,'    fun toggle(')
+controller='\n'.join(block(c,m) for m in ['    fun seekClock(', '    fun seekPlayAlongClock(', '    private fun submitClockSeek(', '    fun toggle('])
 native=n[n.index('    private class ClockSeekReceipt'):n.index('    private fun seekNative(')]
 source='''package com.soundq.android.clockprobe
 import com.soundq.android.playback.*
@@ -29,7 +29,7 @@ import kotlinx.serialization.json.Json
 import org.junit.Test
 import org.junit.Assert.*
 import java.util.concurrent.Executor
-private class Bundle {val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};fun getString(k:String)=strings[k];companion object {val EMPTY=Bundle()}}
+private class Bundle {val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};fun getString(k:String)=strings[k];fun containsKey(k:String)=strings.containsKey(k);companion object {val EMPTY=Bundle()}}
 private class SessionCommand(val action:String,val extras:Bundle)
 private class SessionResult(val resultCode:Int) {companion object {const val RESULT_SUCCESS=0}}
 private object SessionError {const val ERROR_INVALID_STATE=-2}
@@ -45,6 +45,8 @@ private class ServicePlayer {
  val currentMediaItem get()=rows.getOrNull(index);val mediaItemCount get()=rows.size;fun getMediaItemAt(i:Int)=rows[i]
  var spans:List<ClockSpan>?=listOf(ClockSpan("a1",10000),ClockSpan("b",20000),ClockSpan("a2",10000))
  fun acceptedClockSpans()=spans
+ var playAlongSource:SelectedPlayAlongSource?=null
+ fun selectedPlayAlongSource()=playAlongSource
  val calls=mutableListOf<Pair<Int,Long>>();var receipt=true;var during:()->Unit={}
  suspend fun seekClock(i:Int,p:Long,current:()->Boolean):Boolean {if(!current())return false;calls+=i to p;index=i;currentPosition=p;during();return receipt&&current()}
 }
@@ -59,6 +61,9 @@ private class Service {
  SERVICE
  fun projection()=clockProjection()
  fun send(request:ClockSeek)=seekClock(Bundle().apply{putString("clockSeek",Json.encodeToString(request))})
+ fun sendPlayAlong(request:ClockSeek,source:SelectedPlayAlongSource)=seekClock(Bundle().apply {
+  putString("clockSeek",Json.encodeToString(request));putString(PLAY_ALONG_SOURCE,Json.encodeToString(source))
+ },playAlong=true)
  fun raw(v:String)=seekClock(Bundle().apply{putString("clockSeek",v)})
  suspend fun finish(){val body=work!!;work=null;result!!.set(body())}
 }
@@ -165,6 +170,17 @@ class PlayerClockCommandTest {
   for(retire in listOf(false,true)) {val s=Service();val p=s.player as ServicePlayer
    if(retire)p.during={s.selectionEpoch++}else p.receipt=false
    val r=s.send(request(s));s.finish();assertEquals(-2,r.get().resultCode);assertEquals(1,p.calls.size)
+  }
+ }
+ @Test fun heldPlayAlongSeekRechecksSourceBeforeRetiringTransportOrDispatching()=runBlocking {
+  val old=SelectedPlayAlongSource("b",7,4,5,0,"a".repeat(64))
+  for(live in listOf(null,old.copy(boundary=1),old.copy(assignment=6),old.copy(revision="b".repeat(64)))) {
+   val s=Service();val p=s.player;p.playAlongSource=old
+   val request=request(s,PlayerClockMode.Song,9000)
+   val reply=s.sendPlayAlong(request,old);assertFalse(reply.isDone)
+   p.playAlongSource=live;assertEquals(request.authority,s.projection()!!.clockAuthority)
+   s.finish();assertEquals(-2,reply.get().resultCode)
+   assertEquals(0,s.transport.count);assertEquals(0,s.graph.contextStarts.count);assertTrue(p.calls.isEmpty())
   }
  }
  @Test fun controllerUsesCapturedAuthorityAndChecksCompletionLifetime() {

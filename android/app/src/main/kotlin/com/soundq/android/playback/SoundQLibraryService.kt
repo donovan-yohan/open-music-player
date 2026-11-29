@@ -534,7 +534,8 @@ class SoundQLibraryService : MediaLibraryService() {
             .add(SessionCommand.COMMAND_CODE_LIBRARY_SUBSCRIBE).add(SessionCommand.COMMAND_CODE_LIBRARY_UNSUBSCRIBE)
         if(admitted(controller))likeToken?.let {builder.add(SessionCommand(it,Bundle.EMPTY))}
         if(own(controller)) {
-            if(player is com.soundq.android.playback.nativeengine.NativeCallbackPlayer && account?.let(graph.session::current)==true)builder.add(SessionCommand(CLOCK_SEEK,Bundle.EMPTY))
+            if(player is com.soundq.android.playback.nativeengine.NativeCallbackPlayer && account?.let(graph.session::current)==true)
+                builder.add(SessionCommand(CLOCK_SEEK,Bundle.EMPTY)).add(SessionCommand(PLAY_ALONG_SEEK,Bundle.EMPTY))
             builder.add(SessionCommand(UNDO,Bundle.EMPTY))
             if(player is com.soundq.android.playback.nativeengine.NativeCallbackPlayer)builder.add(SessionCommand(START_CONTEXT,Bundle.EMPTY)).add(SessionCommand(SET_LISTENING_SPEED,Bundle.EMPTY)).add(SessionCommand(SONG_SPEED,Bundle.EMPTY)).add(SessionCommand(RETIRE_PHONE_FILE,Bundle.EMPTY))
             if (supportsSourceActions()) builder.add(SessionCommand(JAM_ADMIT, Bundle.EMPTY))
@@ -564,26 +565,44 @@ class SoundQLibraryService : MediaLibraryService() {
             source=PlaybackSource.Queue,
             arrangementService=serviceIncarnation,sourceQueueIncarnation=sourceQueueIncarnation,clockAuthority=authority)
     }
-    private fun seekClock(args:Bundle):ListenableFuture<SessionResult> {
+    private fun seekClock(args:Bundle,playAlong:Boolean=false):ListenableFuture<SessionResult> {
         fun refused()=Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
         val raw=args.getString("clockSeek")?.takeIf {it.length<=96*1024} ?: return refused()
         val request=runCatching {Json.decodeFromString<ClockSeek>(raw)}.getOrNull() ?: return refused()
+        val source=if(playAlong) {
+            if(request.mode!=PlayerClockMode.Song)return refused()
+            val encoded=args.getString(PLAY_ALONG_SOURCE)?.takeIf {it.length<=2048} ?: return refused()
+            runCatching {Json.decodeFromString<SelectedPlayAlongSource>(encoded)}.getOrNull() ?: return refused()
+        } else {
+            if(args.containsKey(PLAY_ALONG_SOURCE))return refused()
+            null
+        }
         val p=clockProjection() ?: return refused()
         if(p.clockAuthority!=request.authority)return refused()
         val target=projectPlayerClock(p,request.mode).destination(request.positionMs) ?: return refused()
         if(target!=request.destination)return refused()
         val native=player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer ?: return refused()
+        // The ordinary clock can stay current through the first half of a fade.
+        // Compare the exact live native grant/assignment/boundary, not published extras.
+        fun sourceCurrent()=source==null||native.selectedPlayAlongSource()==source
+        if(!sourceCurrent())return refused()
         val index=(0 until player.mediaItemCount).singleOrNull {player.getMediaItemAt(it).mediaId==target.occurrence} ?: return refused()
         val scope=account ?: return refused()
         val accepted=acceptedArrangement
         val queue=sourceQueueIncarnation
         val epoch=++selectionEpoch
-        graph.contextStarts.retire()
-        pendingArrangement=null;graph.timeline.cancelAudition();continuation.command();interruptions.command();transport.retire()
-        fun current()=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted
+        fun retireForSeek() {
+            graph.contextStarts.retire()
+            pendingArrangement=null;graph.timeline.cancelAudition();continuation.command();interruptions.command();transport.retire()
+        }
+        if(!playAlong)retireForSeek()
+        fun current()=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted&&sourceCurrent()
         return future {
             // The coroutine starts on the service looper. Recheck after scheduling, before dispatch.
-            val ok=current()&&clockProjection()?.clockAuthority==request.authority&&native.seekClock(index,target.positionMs,::current)
+            val ok=if(current()&&clockProjection()?.clockAuthority==request.authority) {
+                if(playAlong)retireForSeek()
+                native.seekClock(index,target.positionMs,::current)
+            } else false
             publishSessionExtras()
             SessionResult(if(ok&&current())SessionResult.RESULT_SUCCESS else SessionError.ERROR_INVALID_STATE)
         }
@@ -1032,6 +1051,7 @@ class SoundQLibraryService : MediaLibraryService() {
             if(!own(controller))return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             if(customCommand.customAction==START_CONTEXT)return startContext(args)
             if(customCommand.customAction==CLOCK_SEEK)return seekClock(args)
+            if(customCommand.customAction==PLAY_ALONG_SEEK)return seekClock(args,playAlong=true)
             if(customCommand.customAction==SET_LISTENING_SPEED)return setListeningSpeed(args)
             if(customCommand.customAction==SONG_SPEED)return songSpeed(args)
             if(customCommand.customAction==RETIRE_PHONE_FILE) {

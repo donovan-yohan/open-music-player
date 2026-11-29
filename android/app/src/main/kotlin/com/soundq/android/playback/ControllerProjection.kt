@@ -273,15 +273,25 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     fun seek(position:Long){contextIntent++;retireScratch();controller?.let {it.seekTo(position.coerceIn(0,it.duration.coerceAtLeast(0)))}}
     private var clockRequest=0L
     fun seekClock(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,valid:()->Boolean,done:(Boolean)->Unit) {
+        submitClockSeek(captured,mode,positionMs,null,valid,done)
+    }
+    fun seekPlayAlongClock(owner:PlayAlongOwner,captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,valid:()->Boolean,done:(Boolean)->Unit) {
+        if(mode!=PlayerClockMode.Song||!owner.matches(captured))return done(false)
+        submitClockSeek(captured,mode,positionMs,owner.source,{valid()&&owner.matches(state.value)},done)
+    }
+    private fun submitClockSeek(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,playAlongSource:SelectedPlayAlongSource?,valid:()->Boolean,done:(Boolean)->Unit) {
         val c=controller ?: return done(false)
         val authority=captured.clockAuthority ?: return done(false)
         val selected=captured.selectionIncarnation
+        val command=SessionCommand(if(playAlongSource==null)CLOCK_SEEK else PLAY_ALONG_SEEK,Bundle.EMPTY)
         if(closed||!connection.accepts(c)||!valid()||state.value.clockAuthority!=authority||state.value.selectionIncarnation!=selected||
-            projectPlayerClock(captured,mode).destination(positionMs)==null||!c.isSessionCommandAvailable(SessionCommand(CLOCK_SEEK,Bundle.EMPTY)))return done(false)
+            !c.isSessionCommandAvailable(command))return done(false)
+        val destination=projectPlayerClock(captured,mode).destination(positionMs) ?: return done(false)
         retireScratch()
         val request=++clockRequest
-        val future=c.sendCustomCommand(SessionCommand(CLOCK_SEEK,Bundle.EMPTY),Bundle().apply {
-            putString("clockSeek",Json.encodeToString(ClockSeek(authority,mode,positionMs,requireNotNull(projectPlayerClock(captured,mode).destination(positionMs)))))
+        val future=c.sendCustomCommand(command,Bundle().apply {
+            putString("clockSeek",Json.encodeToString(ClockSeek(authority,mode,positionMs,destination)))
+            playAlongSource?.let {putString(PLAY_ALONG_SOURCE,Json.encodeToString(it))}
         })
         future.addListener({
             publish()
