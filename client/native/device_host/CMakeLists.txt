@@ -124,6 +124,9 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
         add_test(NAME device_mixer_${case} COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_mixer_${case} PROPERTIES TIMEOUT 30)
       endforeach()
+      add_test(NAME device_mixer_close_release_unknown
+        COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" close_release_b_canel)
+      set_tests_properties(device_mixer_close_release_unknown PROPERTIES WILL_FAIL TRUE TIMEOUT 30)
       add_executable(device_master_quantum tests/master_quantum.cpp src/device_render.cpp
         ../transport/src/soundq_transport.cpp "${MIX_ROOT}/src/soundq_mix.cpp")
       target_compile_definitions(device_master_quantum PRIVATE SQ_DEVICE_SIGNED_TRANSPORT)

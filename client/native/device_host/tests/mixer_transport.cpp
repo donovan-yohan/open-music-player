@@ -1005,6 +1005,24 @@ void close_custody(const std::array<std::string, 2> &paths) {
 int main(int argc, char **argv) {
   assert(argc == 3);
   const std::string test(argv[2]);
+  constexpr std::array release_cases{
+      "close_release_a_end", "close_release_a_cancel", "close_release_b_end", "close_release_b_cancel",
+      "close_release_mixed", "close_release_forward_unsettled", "close_release_settled_a", "close_release_settled_b",
+      "close_release_base_pace", "close_release_rim_return", "close_release_muted_peer",
+      "close_release_split_end", "close_release_split_cancel", "close_release_split_later"};
+  constexpr std::array split_boundary_cases{
+      "close_master_split_mixed", "close_master_split_frontier", "close_master_split_traversal",
+      "close_master_split_route", "close_master_split_retire", "close_master_split_silent_prefix"};
+  const auto listed = [&](const auto &cases) {
+    return std::find(cases.begin(), cases.end(), test) != cases.end();
+  };
+  const bool release = listed(release_cases), split_boundary = listed(split_boundary_cases);
+  if ((test.rfind("close_release_", 0) == 0 && !release) ||
+      (test.rfind("close_master_split_", 0) == 0 && !split_boundary &&
+          test != "close_master_split_a" && test != "close_master_split_b")) {
+    std::fprintf(stderr, "unknown mixer transport case: %s\n", test.c_str());
+    return 2;
+  }
   std::string dir = std::string(argv[1]) + "/host-mixer-XXXXXX";
   assert(mkdtemp(dir.data()));
   const std::array<std::string, 2> paths{dir + "/a.wav", dir + "/b.wav"};
@@ -1021,12 +1039,12 @@ int main(int argc, char **argv) {
   else if (test == "close_master_b") close_master_end(paths, b);
   else if (test == "close_master_split_a") close_master_end(paths, a, true);
   else if (test == "close_master_split_b") close_master_end(paths, b, true);
-  else if (test.rfind("close_master_split_", 0) == 0) passed = close_master_split_boundary(paths, test);
+  else if (split_boundary) passed = close_master_split_boundary(paths, test);
   else if (test == "close_master_frontiers") close_master_frontiers(paths);
   else if (test == "close_master_assignments") close_master_assignments(paths);
   else if (test == "close_master_silence") close_master_silence(paths);
   else if (test == "close_master_scratch") close_master_scratch(paths);
-  else if (test.rfind("close_release_", 0) == 0) passed = close_release(paths, test);
+  else if (release) passed = close_release(paths, test);
   else if (test == "close_master_window") close_master_window(paths);
   else if (test == "close_custody") close_custody(paths);
   else assert(false);
