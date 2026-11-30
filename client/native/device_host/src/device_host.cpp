@@ -56,16 +56,7 @@ sq_device_result sq_device_pause(sq_device *device) {
   return result;
 }
 sq_device_result sq_device_close(sq_device *device) {
-  if (!device) return SQ_DEVICE_OK;
-  device->render.pause();
-  const auto result = sq_host::platform_close(device);
-  if (result != SQ_DEVICE_OK) {
-    device->render.fail(result);
-    return result;
-  }
-  device->render.pause(); // native close has removed callback sources
-  delete device;
-  return SQ_DEVICE_OK;
+  return sq_host::close_device(device, nullptr);
 }
 sq_device_result sq_device_error(const sq_device *device) {
   return device ? static_cast<sq_device_result>(device->render.error.load(std::memory_order_acquire)) : open_error;
@@ -75,4 +66,23 @@ int32_t sq_device_native_error(const sq_device *device) {
 }
 uint32_t sq_device_sample_rate(const sq_device *d) { return d ? d->render.sample_rate : 0; }
 uint32_t sq_device_max_block_frames(const sq_device *d) { return d ? d->render.max_block : 0; }
+}
+
+namespace sq_host {
+sq_device_result close_device(sq_device *device, DeviceDrainState *terminal) {
+  if (!device) return SQ_DEVICE_OK;
+  device->render.pause();
+  const auto result = platform_close(device);
+  if (result != SQ_DEVICE_OK) {
+    device->render.fail(result);
+    return result;
+  }
+  device->render.pause(); // native close has removed callback sources
+  if (terminal) *terminal = {static_cast<uint32_t>(sq_device_error(device)), sq_device_native_error(device)};
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  if (terminal) terminal->returned_master = device->render.returned_master;
+#endif
+  delete device;
+  return SQ_DEVICE_OK;
+}
 }

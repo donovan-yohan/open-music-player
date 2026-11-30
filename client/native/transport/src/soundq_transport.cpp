@@ -1,4 +1,5 @@
 #include "soundq_transport.hpp"
+#include "soundq_deck_mixer.hpp"
 #include "soundq_tempo_map.hpp"
 
 #include <algorithm>
@@ -11,6 +12,9 @@
 #include <stdexcept>
 #include <set>
 #include <chrono>
+#include <optional>
+#include <type_traits>
+#include <variant>
 
 namespace soundq::transport {
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
@@ -29,9 +33,10 @@ namespace test { void beforeSignedCommandPublish() noexcept; }
 #endif
 namespace {
 constexpr uint64_t queueCapacity = 64;
-constexpr std::size_t deckWords = 34;
+constexpr std::size_t deckWords = 38;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
-constexpr std::size_t snapshotWords = stemAt + 9;
+constexpr std::size_t mixerAt = stemAt + 9;
+constexpr std::size_t snapshotWords = mixerAt + 3;
 constexpr uint32_t stemRate = 48000, stemRampFrames = 480;
 constexpr uint32_t motionRampFrames = 128;
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
@@ -80,7 +85,15 @@ struct Ramp {
         else if (remaining != 0) value += step;
     }
 };
-enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow };
+enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer };
+using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::FaderTarget,
+                                 mixer::CrossfaderTarget>;
+static_assert(std::is_trivially_copyable_v<MixerTarget>);
+struct MixerChange {
+    uint64_t epoch = 0;
+    std::array<MixerAssignment, 2> assignments{}; // slot-indexed; pair consumes both
+    MixerTarget target{};
+};
 struct Envelope {
     EnvelopeKind kind = EnvelopeKind::Command;
     Command command{};
@@ -93,6 +106,9 @@ struct Envelope {
     LiveSync sync{};
     uint64_t tempoTag=0; uint32_t changedMask=0;
     std::array<PcmWindow,4> tempoWindows{};
+    bool signedPerformance = false;
+    MixerChange mixer{};
+    std::array<uint64_t, 4> retiredGenerations{}; // ScheduleInstall
 };
 struct WindowAttempt {
     PcmWindow window;
@@ -169,6 +185,25 @@ struct Deck {
     Source source{};
     PcmWindow window{};
     bool paged = false;
+    bool signedPerformance = false;
+    PerformanceReceipt dj{};
+    std::optional<mixer::DeckMixer> strip;
+    void clearLoop() noexcept { dj.loopIn = dj.loopOut = -1; }
+    bool residentThrough(uint64_t first, uint64_t last) const noexcept {
+        for (uint32_t i = 0; i < window.count; ++i) {
+            const auto& page = window.pages[i];
+            if (page.firstFrame > first) return false;
+            const auto end = page.firstFrame + page.frames;
+            if (end > last) return true;
+            if (end > first) first = end;
+        }
+        return false;
+    }
+    bool residentAt(double frame) const noexcept {
+        if (frame < 0 || frame >= source.frames) return false;
+        const auto first = static_cast<uint64_t>(frame);
+        return residentThrough(first, std::min(first + 1, source.frames - 1));
+    }
     uint64_t missingPcmFrames = 0;
     const float* tap(uint64_t frame) const noexcept {
         return paged ? pagedTap(window, frame) : source.samples + static_cast<std::size_t>(frame) * 2;
@@ -217,7 +252,13 @@ struct ProducerDeck {
     uint64_t lastGesture = 0;
     uint64_t moveSequence = 0;
     bool paged = false;
+    bool signedPerformance = false;
+    uint64_t identity = 0;
 };
+bool isDjCommand(Operation op) noexcept { return op >= Operation::LoopIn && op <= Operation::HotCueJump; }
+bool mixerMatches(MixerAssignment key, uint64_t identity, uint64_t generation) noexcept {
+    return key.identity == identity && key.generation == generation;
+}
 } // namespace
 
 struct Engine::Impl {
@@ -329,6 +370,9 @@ struct Engine::Impl {
     uint64_t lastGestureEventNanos = 0;
     uint64_t lastGestureAppliedFrame = 0;
     uint64_t callbackNanos = 0;
+    uint64_t mixerEpoch = 0; // render consumer only
+    MixerReceipt mixerReceipt{};
+    std::array<MixerAssignment, 2> crossfaderPair{};
     uint64_t producerGesture = 0, producerInstance = 0, producerLastGesture = 0, producerEvent = 0;
     uint64_t producerBeginSequence = 0;
     uint64_t cancelledGesture = 0, cancelledInstance = 0, cancelledEvent = 0;
@@ -365,6 +409,8 @@ struct Engine::Impl {
             data[at+31]=d.naturalEndOutputStreamEpoch;
             data[at+32]=d.appliedSeekSequence;
             data[at+33]=d.endpointEofSeekSequence;
+            data[at+34]=d.dj.sequence; data[at+35]=static_cast<uint64_t>(d.dj.result);
+            data[at+36]=bits(d.dj.loopIn); data[at+37]=bits(d.dj.loopOut);
         }
         constexpr auto at=5+4*deckWords;
         data[at] = schedule ? schedule->revision : 0;
@@ -378,11 +424,86 @@ struct Engine::Impl {
         data[stemAt+4]=stemReceipt.windowSequence;data[stemAt+5]=stemReceipt.windowApplied;
         data[stemAt+6]=stem.window.count ? stem.window.pages[0].firstFrame : 0;
         data[stemAt+7]=stem.end();data[stemAt+8]=stemReceipt.revoked;
+        data[mixerAt] = mixerReceipt.sequence; data[mixerAt + 1] = mixerReceipt.outputStreamEpoch;
+        data[mixerAt + 2] = static_cast<uint64_t>(mixerReceipt.result);
         publication.store(data);
+    }
+    bool enqueueMixer(uint64_t sequence, uint64_t epoch, MixerDeck slot,
+                      MixerPair pair, MixerTarget target) noexcept {
+        const auto deck = static_cast<uint32_t>(slot);
+        if (producerSchedule || deck >= 2 || !sequence || sequence <= admittedSequence || !epoch)
+            return reject();
+        const std::array<MixerAssignment, 2> assignments{pair.a, pair.b};
+        const auto matches = [&](uint32_t i) {
+            const auto& source = producerDecks[i];
+            return mixerMatches(assignments[i], source.identity, source.generation);
+        };
+        if (std::holds_alternative<mixer::CrossfaderTarget>(target)) {
+            if ((!pair.a.identity && !pair.b.identity) || !matches(0) || !matches(1)) return reject();
+        } else if (!assignments[deck].identity || !matches(deck)) return reject();
+        Envelope e;
+        e.kind = EnvelopeKind::Mixer;
+        e.command.deck = deck; e.command.sequence = sequence;
+        e.mixer = {epoch, assignments, target};
+        return enqueue(e, producerDecks[deck]);
+    }
+    void applyMixer(const Envelope& envelope) noexcept {
+        const auto& update = envelope.mixer;
+        const auto i = envelope.command.deck;
+        const auto matches = [&](uint32_t slot) {
+            const auto& deck = decks[slot];
+            return mixerMatches(update.assignments[slot], deck.source.identity, deck.generation);
+        };
+        mixerReceipt = {envelope.command.sequence, update.epoch, MixerResult::Refused};
+        if (schedule || !mixerEpoch || update.epoch != mixerEpoch) { reject(); return; }
+        const auto strip = [&](uint32_t slot) -> mixer::DeckMixer& {
+            auto& current = decks[slot].strip;
+            if (!current) current.emplace();
+            return *current;
+        };
+        if (const auto* cross = std::get_if<mixer::CrossfaderTarget>(&update.target)) {
+            // Validate the complete assignment pair before changing either side.
+            if (!matches(0) || !matches(1)) { reject(); return; }
+            if (update.assignments[0].identity) strip(0).applyCrossfader(*cross, mixer::CrossfaderSide::left);
+            if (update.assignments[1].identity) strip(1).applyCrossfader(*cross, mixer::CrossfaderSide::right);
+            crossfaderPair = update.assignments;
+        } else {
+            if (!matches(i)) { reject(); return; }
+            if (const auto* filter = std::get_if<mixer::FilterTarget>(&update.target)) strip(i).applyFilter(*filter);
+            else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
+            else { reject(); return; }
+        }
+        mixerReceipt.result = MixerResult::Applied;
+        appliedSequence = std::max(appliedSequence, envelope.command.sequence);
+    }
+    MasterRoute settledMasterRoute() const noexcept {
+        // Scope the certificate to the signed two-slot master, not authored
+        // schedules, boundary fades, solo, or a half-replaced pair.
+        if (!mixerEpoch || schedule || boundaryCurrent() || decks[2].source.identity || decks[3].source.identity)
+            return MasterRoute::Unavailable;
+        const bool pairControlled = crossfaderPair[0].identity || crossfaderPair[1].identity;
+        std::array<double, 2> gains{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            const auto& d = decks[i];
+            if (!d.source.identity || d.scratching ||
+                (pairControlled && !mixerMatches(crossfaderPair[i], d.source.identity, d.generation)))
+                return MasterRoute::Unavailable;
+            const auto gain = d.strip ? d.strip->settledMasterGain() : std::optional<double>{1};
+            if (!gain) return MasterRoute::Unavailable;
+            gains[i] = *gain;
+        }
+        const auto settledPlaying = [](const Deck& d) noexcept {
+            // End/Cancel restores Playing before the signed release ramp settles.
+            // Decide at block entry; even a block that finishes the ramp is not settled.
+            return d.playing && !(d.rate.remaining && d.rateRampPolicy == RateRampPolicy::ScratchRelease);
+        };
+        if (gains[0] > 0 && gains[1] == 0 && settledPlaying(decks[0])) return MasterRoute::AOnly;
+        if (gains[1] > 0 && gains[0] == 0 && settledPlaying(decks[1])) return MasterRoute::BOnly;
+        return MasterRoute::Unavailable;
     }
     bool stemUnitClock() const noexcept {
         const auto& d = decks[0];
-        return !schedule && d.paged &&
+        return !schedule && d.paged && !d.signedPerformance &&
             !d.scratching && d.listening == 1 && d.rate.target == 1 && d.rate.value == 1 &&
             d.cursor == std::floor(d.cursor);
     }
@@ -480,6 +601,40 @@ struct Engine::Impl {
             } else stemCorrection = {};
         }
     }
+    bool applyDj(const Command& c, Deck& d) noexcept {
+        if (schedule || !d.signedPerformance || c.expectedIdentity != d.source.identity || d.scratching) return false;
+        if (c.operation == Operation::LoopExit) {
+            d.clearLoop();
+            return true;
+        }
+        if (d.rate.value <= 0 || d.rate.target <= 0) return false;
+        if (c.operation == Operation::HotCueJump) {
+            if (!d.residentAt(c.value)) return false;
+            d.clearLoop();
+            d.cursor = c.value;
+            d.atEnd = false;
+            d.traversalRevision = c.sequence;
+            return true;
+        }
+        if (c.operation == Operation::LoopIn) {
+            if (!d.residentAt(d.cursor)) return false;
+            d.dj.loopIn = d.cursor;
+            d.dj.loopOut = -1;
+            return true;
+        }
+        if (d.dj.loopIn < 0 || d.dj.loopOut >= 0 || d.cursor <= d.dj.loopIn || d.cursor > d.source.frames)
+            return false;
+        // Ordinary source interpolation at each position in [in, out) can
+        // read the guard tap at ceil(out), unless it clamps at true EOF.
+        if (!d.residentThrough(static_cast<uint64_t>(d.dj.loopIn),
+                              std::min(static_cast<uint64_t>(std::ceil(d.cursor)), d.source.frames - 1)))
+            return false;
+        d.dj.loopOut = d.cursor;
+        d.cursor = d.dj.loopIn;
+        d.atEnd = false;
+        d.traversalRevision = c.sequence;
+        return true;
+    }
     void apply(const Command& c) noexcept {
         auto& d = decks[c.deck];
         if (c.operation == Operation::Assign) {
@@ -487,6 +642,11 @@ struct Engine::Impl {
             d.traversalRevision = c.sequence;
         } else if (c.generation != d.generation) {
             refused.fetch_add(1, std::memory_order_relaxed); return;
+        } else if (isDjCommand(c.operation)) {
+            d.dj.sequence = c.sequence;
+            const auto applied = applyDj(c, d);
+            d.dj.result = applied ? PerformanceResult::Applied : PerformanceResult::Refused;
+            if (!applied) { reject(); return; }
         } else if (c.operation == Operation::Play) {
             d.playing = d.cursor < static_cast<double>(d.source.frames) || d.rate.target < 0 || !d.atEnd;
         } else if (c.operation == Operation::Pause) {
@@ -509,12 +669,14 @@ struct Engine::Impl {
             // Seeking positions the cursor. Completion belongs to admitted forward
             // motion, including Play after a paused seek to the exact endpoint.
             d.cursor = c.value; d.atEnd = false;
+            d.clearLoop();
             d.traversalRevision = c.sequence;
             d.appliedSeekSequence = c.sequence;
         } else if (c.operation == Operation::SetRate) {
             // Quiescence reasserts ordinary rate after Pause. An unchanged rate
             // is not a new traversal and must not strand the listening journal.
             if (c.value != d.rate.target) d.traversalRevision = c.sequence;
+            if (c.value <= 0) d.clearLoop();
             d.rateRampPolicy = RateRampPolicy::Varispeed;
             d.rate.set(c.value);
             d.moveSequence = std::max(d.moveSequence, c.sequence);
@@ -522,6 +684,7 @@ struct Engine::Impl {
             d.gain.set(c.value);
         } else if (c.operation == Operation::BeginScratch || c.operation == Operation::BeginScratchHeld) {
             d.traversalRevision = c.sequence;
+            d.clearLoop();
             d.savedPlaying = d.playing; d.savedRate = d.rate.target;
             d.scratching = true; d.gesture = c.gesture; d.moveSequence = c.sequence;
             d.rateRampPolicy = RateRampPolicy::Varispeed;
@@ -546,6 +709,8 @@ struct Engine::Impl {
                 d.heldScratch = false;
             }
         }
+        if (d.strip && (c.operation == Operation::Seek || c.operation == Operation::HotCueJump ||
+                        c.operation == Operation::LoopOut)) d.strip->clearHistory();
         appliedSequence = std::max(appliedSequence, c.sequence);
     }
     void advanceDeckRate(const Deck& d, Ramp& rate, uint64_t frame) const noexcept {
@@ -554,7 +719,13 @@ struct Engine::Impl {
         rate.advance();
     }
     double steppedCursor(const Deck& d, double position, double rate) const noexcept {
-        return position + rate * d.source.sourceRate / outputRate;
+        const auto next = position + rate * d.source.sourceRate / outputRate;
+        if (d.dj.loopOut < 0 || next < d.dj.loopOut) return next;
+        const auto overshoot = next - d.dj.loopOut;
+        const auto length = d.dj.loopOut - d.dj.loopIn;
+        const auto wrapped = d.dj.loopIn + (overshoot < length ? overshoot : std::fmod(overshoot, length));
+        // Floating-point addition can round up to the excluded bound.
+        return wrapped < d.dj.loopOut ? wrapped : d.dj.loopIn;
     }
     // Sorted, non-overlapping pages were validated on the producer. Adjacent
     // descriptors form one continuous run even when PCM storage is separate.
@@ -773,6 +944,8 @@ struct Engine::Impl {
         if (envelope.kind == EnvelopeKind::StemBind || envelope.kind == EnvelopeKind::StemGain ||
             envelope.kind == EnvelopeKind::StemRetire || envelope.kind == EnvelopeKind::StemWindow) {
             applyStem(envelope);
+        } else if (envelope.kind == EnvelopeKind::Mixer) {
+            applyMixer(envelope);
         } else if(envelope.kind==EnvelopeKind::Crossfade) {
             const auto out=c.deck,in=envelope.clip;
             if(decks[out].generation==c.generation && decks[in].generation==c.gesture) {
@@ -795,6 +968,8 @@ struct Engine::Impl {
             boundary={};
             schedule = envelope.schedule; globalFrame = envelope.frame; schedulePlaying = false; span = 0;
             bindings = {}; decks = {};
+            if (!schedule) for (std::size_t i = 0; i < decks.size(); ++i)
+                decks[i].generation = envelope.retiredGenerations[i];
             if(hasPendingTempo)tempoTerminal=std::max(tempoTerminal,pendingTempo.tempoTag);
             hasPendingTempo=false;tempoGenerations={};tempoInstances={};tempoSourceBpms={};
             if(schedule) span=static_cast<std::size_t>(std::upper_bound(schedule->spans.begin(),schedule->spans.end(),globalFrame,[](uint64_t f,const Schedule::Span& s){return f<s.end;})-schedule->spans.begin());
@@ -875,6 +1050,7 @@ struct Engine::Impl {
                 d = Deck{}; d.source = c.source; d.generation = c.generation;
                 d.traversalRevision = c.sequence;
                 d.paged = true; d.window = envelope.window;
+                d.signedPerformance = envelope.signedPerformance;
                 d.rate.value = d.rate.target = d.listening = c.value; d.rate.remaining = 0;
             } else if (envelope.kind == EnvelopeKind::Window) {
                 if (envelope.windowResult) {
@@ -933,6 +1109,9 @@ struct Engine::Impl {
         const auto position = head.load(std::memory_order_relaxed);
         if (position - tail.load(std::memory_order_acquire) >= queueCapacity) return reject();
         queue[position % queueCapacity] = envelope;
+#ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
+        if (envelope.kind == EnvelopeKind::Mixer) test::barrier(5); // Staged, not published.
+#endif
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
         const auto operation = envelope.command.operation;
         if (operation == Operation::BeginScratchHeld || operation == Operation::PauseRestorePace)
@@ -1167,7 +1346,7 @@ Engine::~Engine() = default;
 bool Engine::submit(const Command& c) noexcept {
     auto& p = *impl_;
     if (p.producerSchedule || c.deck >= 4 || c.sequence == 0 || c.sequence <= p.admittedSequence || c.generation == 0 ||
-        static_cast<uint32_t>(c.operation) > static_cast<uint32_t>(Operation::ReturnResidentPace) ||
+        static_cast<uint32_t>(c.operation) > static_cast<uint32_t>(Operation::HotCueJump) ||
         !std::isfinite(c.value)) return p.reject();
     if ((c.operation == Operation::SetRate && (c.value < -8 || c.value > 8)) ||
         (c.operation == Operation::SetGain && (c.value < 0 || c.value > 8)) ||
@@ -1179,8 +1358,15 @@ bool Engine::submit(const Command& c) noexcept {
     if (c.operation == Operation::Assign) {
         if (c.generation <= next.generation) return p.reject();
         next = ProducerDeck{}; next.generation = c.generation; next.frames = c.source.frames;
+        next.identity = c.source.identity;
     } else {
         if (c.generation != next.generation || (next.frames == 0 && !next.paged)) return p.reject();
+        if (isDjCommand(c.operation)) {
+            const bool validValue = c.operation == Operation::HotCueJump ?
+                c.value >= 0 && c.value < next.frames : c.value == 0;
+            if (!next.signedPerformance || c.expectedIdentity != next.identity || next.gesture ||
+                c.gesture || !validValue) return p.reject();
+        }
         if (c.operation == Operation::Seek && (c.value < 0 || c.value > static_cast<double>(next.frames ? next.frames : (uint64_t{1} << 52))))
             return p.reject();
         if (c.operation == Operation::BeginScratch || c.operation == Operation::BeginScratchHeld) {
@@ -1211,6 +1397,7 @@ bool Engine::assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
     auto& p = *impl_;
     if (p.producerSchedule || deck >= 4 || sequence == 0 || sequence <= p.admittedSequence || generation == 0 ||
         generation <= p.producerDecks[deck].generation ||
+        (source.signedPerformance && (!source.frames || !p.outputRate)) ||
         !(source.frames ? validExtent(source.frames, source.sourceRate, source.identity) : source.sourceRate != 0 && source.identity != 0) ||
         !std::isfinite(source.speed) || source.speed < minListeningSpeed || source.speed > maxListeningSpeed ||
         !validWindow(window, source.frames)) return p.reject();
@@ -1221,8 +1408,10 @@ bool Engine::assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
     c.source = {nullptr, source.frames, source.sourceRate, source.identity};
     c.value = source.speed;
     envelope.window = window;
+    envelope.signedPerformance = source.signedPerformance;
     ProducerDeck next;
     next.generation = generation; next.frames = source.frames; next.paged = true;
+    next.signedPerformance = source.signedPerformance; next.identity = source.identity;
     return p.enqueue(envelope, next);
 }
 bool Engine::publishWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
@@ -1290,6 +1479,33 @@ bool Engine::unassign(uint32_t deck, uint64_t sequence, uint64_t generation) noe
     next.generation = generation;
     return p.enqueue(envelope, next);
 }
+bool Engine::setMixerFilter(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                            MixerAssignment assignment, double position) noexcept {
+    auto& p = *impl_;
+    const auto rate = mixer::ControlRate::fromHz(p.outputRate);
+    const auto target = rate ? rate->filter(position) : std::nullopt;
+    const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+    return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
+}
+bool Engine::setMixerFader(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                           MixerAssignment assignment, double gain) noexcept {
+    auto& p = *impl_;
+    const auto rate = mixer::ControlRate::fromHz(p.outputRate);
+    const auto target = rate ? rate->fader(gain) : std::nullopt;
+    const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+    return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
+}
+bool Engine::setMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair, double position) noexcept {
+    auto& p = *impl_;
+    const auto rate = mixer::ControlRate::fromHz(p.outputRate);
+    const auto target = rate ? rate->crossfader(position) : std::nullopt;
+    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target) : p.reject();
+}
+bool Engine::bypassMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair) noexcept {
+    auto& p = *impl_;
+    const auto rate = mixer::ControlRate::fromHz(p.outputRate);
+    return rate ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, rate->crossfaderBypass()) : p.reject();
+}
 bool Engine::bindPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window) noexcept {
     return attachPreparedStem(sequence,key,window,0);
 }
@@ -1299,7 +1515,7 @@ bool Engine::bindRollingPreparedStem(uint64_t sequence, const PreparedStemKey& k
 bool Engine::attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window, uint64_t traversal) noexcept {
     auto& p = *impl_;
     const auto& current = p.producerDecks[0];
-    if (p.producerSchedule || !sequence || sequence <= p.admittedSequence || !current.paged ||
+    if (p.producerSchedule || !sequence || sequence <= p.admittedSequence || !current.paged || current.signedPerformance ||
         !key.generation || key.generation != current.generation || current.frames != key.sourceFrames ||
         key.sourceRate != stemRate || p.outputRate != stemRate ||
         !validExtent(key.sourceFrames,key.sourceRate,key.identity) || window.count != (traversal ? 0U : 1U) || !validWindow(window,key.sourceFrames))
@@ -1426,13 +1642,22 @@ bool Engine::installSchedule(uint64_t sequence,const Schedule* schedule,uint64_t
     auto& p=*impl_;
     if(!sequence || sequence<=p.admittedSequence || (schedule && (schedule->outputRate!=p.outputRate || frame>schedule->duration)))return p.reject();
     Envelope e; e.kind=EnvelopeKind::ScheduleInstall; e.command.sequence=sequence; e.schedule=schedule; e.frame=frame;
+    for (std::size_t i = 0; i < p.producerDecks.size(); ++i)
+        e.retiredGenerations[i] = p.producerDecks[i].generation;
     if(!p.enqueue(e,p.producerDecks[0]))return false;
+    // The renderer retires every live transport deck on schedule install.
+    // Keep anti-ABA tombstones, not the old source keys or readiness.
+    for (std::size_t i = 0; i < p.producerDecks.size(); ++i) {
+        p.producerDecks[i] = {};
+        p.producerDecks[i].generation = e.retiredGenerations[i];
+    }
     p.producerSchedule=schedule;p.producerGesture=p.producerInstance=0;p.cancelledGesture=p.cancelledInstance=p.cancelledEvent=0; return true;
 }
 bool Engine::crossfade(uint64_t sequence,uint32_t out,uint64_t og,uint32_t in,uint64_t ig,uint64_t frames) noexcept {
     auto& p=*impl_;
     if(p.producerSchedule || out>=4 || in>=4 || out==in || !og || !ig ||
         p.producerDecks[out].generation!=og || p.producerDecks[in].generation!=ig ||
+        p.producerDecks[out].signedPerformance || p.producerDecks[in].signedPerformance ||
         (frames && (!p.producerDecks[out].frames || !p.producerDecks[in].frames)) ||
         !sequence || sequence<=p.admittedSequence || frames>uint64_t{p.outputRate}*12)return p.reject();
     Envelope e;e.kind=EnvelopeKind::Crossfade;e.command.deck=out;e.command.generation=og;
@@ -1584,16 +1809,27 @@ void Engine::render(float* output, uint32_t frames) noexcept {
     renderOutput(output, frames, 0);
 }
 void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamEpoch) noexcept {
+    renderOutput(output, frames, outputStreamEpoch, nullptr);
+}
+void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamEpoch, MasterChunk* chunk) noexcept {
     const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    renderBlock(output, frames, now, outputStreamEpoch);
+    renderBlock(output, frames, now, outputStreamEpoch, chunk);
 }
 void Engine::renderAt(float* output, uint32_t frames, uint64_t now) noexcept {
-    renderBlock(output, frames, now, 0);
+    renderBlock(output, frames, now, 0, nullptr);
 }
-void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch) noexcept {
+void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
+                         MasterChunk* chunk) noexcept {
     auto& p = *impl_;
     p.callbackNanos=now;
+    if (p.mixerEpoch != outputStreamEpoch) {
+        for (auto& deck : p.decks) {
+            deck.strip.reset();
+        }
+        p.mixerEpoch = outputStreamEpoch;
+        p.crossfaderPair = {};
+    }
     auto tail = p.tail.load(std::memory_order_relaxed);
     const auto end = p.head.load(std::memory_order_acquire);
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
@@ -1610,6 +1846,12 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
     p.applyWindows(frames);
     if(p.hasPendingTempo && p.pendingTempo.tempoTag!=p.latestTempo.load(std::memory_order_acquire)){p.tempoTerminal=std::max(p.tempoTerminal,p.pendingTempo.tempoTag);p.hasPendingTempo=false;}
     const bool prepared=p.preparedBlock(frames);p.scheduleBuffering=!prepared;
+    // Freeze the eligibility at block entry. A ramp reaching zero within this
+    // block does not retroactively make the whole block settled.
+    const auto route = chunk && output && frames ? p.settledMasterRoute() : MasterRoute::Unavailable;
+    const uint32_t selected = route == MasterRoute::AOnly ? 0 : 1;
+    std::array<uint32_t, 2> covered{};
+    const bool peerPlaying = p.decks[1 - selected].playing;
     for (uint32_t frame = 0; frame < frames; ++frame) {
         double left = 0; double right = 0;
         const bool boundaryReady=p.schedule || p.boundarySample();
@@ -1622,8 +1864,10 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             // No timer, callback-clock conversion or stale mailbox replay.
             p.advanceDeckRate(d, d.rate, p.renderedFrames + frame);
             d.gain.advance();
+            if (d.strip) d.strip->advance();
             if (!d.playing || d.rate.value == 0 || (!boundaryReady && p.boundaryCurrent() && (&d==&p.decks[p.boundary.out] || &d==&p.decks[p.boundary.in]))) {
                 if (stemDeck && p.stemCorrection.nonzero()) p.stemCorrection = {};
+                if (d.strip) d.strip->clearHistory();
                 continue;
             }
             double position = d.cursor;
@@ -1636,11 +1880,15 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
                         }
                         d.playing = false;
                     }
+                    if (d.strip) d.strip->clearHistory();
                     continue;
                 }
                 position = static_cast<double>(d.source.frames - 1);
             }
-            if (position == 0 && d.rate.value < 0) continue;
+            if (position == 0 && d.rate.value < 0) {
+                if (d.strip) d.strip->clearHistory();
+                continue;
+            }
             const auto index = static_cast<uint64_t>(position);
             const auto next = nextTap(index, d.source.frames);
             const auto fraction = position - static_cast<double>(index);
@@ -1653,18 +1901,32 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             const auto* nextTap = d.tap(next);
             if (!firstTap || !nextTap) {
                 if (stemDeck) p.stemCorrection = {};
+                if (d.strip) d.strip->clearHistory();
                 ++d.missingPcmFrames; continue;
             }
             double l = firstTap[0] * (1 - fraction) + nextTap[0] * fraction;
             double r = firstTap[1] * (1 - fraction) + nextTap[1] * fraction;
             if (stemDeck) p.sampleStem(index,l,r);
-            left += level * l;
-            right += level * r;
+            auto mainLevel = level;
+            if (d.strip) {
+                const auto taps = d.strip->process(l, r, level);
+                l = taps.prefader.left; r = taps.prefader.right;
+                mainLevel = taps.mainLevel;
+            }
+            left += mainLevel * l;
+            right += mainLevel * r;
+            if (route != MasterRoute::Unavailable) {
+                const uint32_t slot = stemDeck ? 0 : 1; // eligibility excluded additional decks
+                // Use the actual master summand and its admitted taps, never
+                // sample magnitude (digital silence is PCM).
+                if (slot == selected ? mainLevel > 0 && d.rate.value > 0 : mainLevel == 0) ++covered[slot];
+            }
             if (!d.firstNonSilentRenderNanos && output &&
-                (std::abs(level * l) > 0.000001 || std::abs(level * r) > 0.000001))
+                (std::abs(mainLevel * l) > 0.000001 || std::abs(mainLevel * r) > 0.000001))
                 d.firstNonSilentRenderNanos = now;
             d.cursor = p.steppedCursor(d, position, d.rate.value);
-            if (d.source.frames && d.cursor >= static_cast<double>(d.source.frames)) {
+            if (d.dj.loopOut >= 0) d.atEnd = false;
+            else if (d.source.frames && d.cursor >= static_cast<double>(d.source.frames)) {
                 d.cursor = static_cast<double>(d.source.frames);
                 // Both resident taps were consumed from before true decoded EOF.
                 // Do not reuse generic EOF: it also marks sought endpoints and
@@ -1703,10 +1965,22 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
     // FIFO capacity release is not PCM retirement. Complete only after every
     // sample read from this block, and never copy the mixed move-lane maximum.
     p.completedStructural.store(p.consumedStructuralSequence, std::memory_order_release);
+    if (chunk) {
+        *chunk = {};
+        if (route != MasterRoute::Unavailable && covered[selected] == frames && p.decks[selected].playing &&
+            (!peerPlaying || covered[1 - selected] == frames)) {
+            *chunk = {outputStreamEpoch, p.consumedStructuralSequence, p.renderedFrames, route, {}};
+            for (uint32_t i = 0; i < 2; ++i) {
+                const auto& d = p.decks[i];
+                chunk->slots[i] = {d.source.identity, d.generation, d.traversalRevision};
+            }
+        }
+    }
 }
 
 bool Engine::snapshot(Snapshot& destination) const noexcept {
     std::array<uint64_t, snapshotWords> data{};
+    // An unchanged structural sequence is not an ACK for a newer block.
     if (!impl_->publication.load(data)) return false;
     Snapshot result;
     result.renderedFrames = data[0]; result.appliedSequence = data[1];
@@ -1730,6 +2004,8 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
         d.naturalEndOutputStreamEpoch=data[at+31];
         d.appliedSeekSequence=data[at+32];
         d.endpointEofSeekSequence=data[at+33];
+        d.performance = {data[at+34], static_cast<PerformanceResult>(data[at+35]),
+                         number(data[at+36]), number(data[at+37])};
         d.missingPcmFrames = data[at + 8]; d.residentPages = static_cast<uint32_t>(data[at + 9]);
         d.nominalSourceFrame=number(data[at+10]);d.lastMoveEventNanos=data[at+11];d.lastMoveAppliedNanos=data[at+12];d.lastMoveSequence=data[at+13];d.heldZero=data[at+14]!=0;
         d.syncReference=data[at+15];d.syncBeats=static_cast<uint32_t>(data[at+16]);d.syncState=static_cast<uint32_t>(data[at+17]);d.syncPhaseErrorFrames=number(data[at+18]);d.demandSourceFrame=number(data[at+19]);d.syncBoundaryFrame=data[at+20];d.processingEpoch=data[at+21];d.effectiveBpm=number(data[at+22]);d.tempoGeneration=data[at+23];
@@ -1738,6 +2014,7 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
     result.stem={data[stemAt],data[stemAt+1],data[stemAt+2],static_cast<StemResult>(data[stemAt+3])};
     result.stem.windowSequence=data[stemAt+4];result.stem.windowApplied=data[stemAt+5];
     result.stem.windowFirst=data[stemAt+6];result.stem.windowEnd=data[stemAt+7];result.stem.revoked=data[stemAt+8]!=0;
+    result.mixer = {data[mixerAt], data[mixerAt + 1], static_cast<MixerResult>(data[mixerAt + 2])};
     destination = result;
     return true;
 }

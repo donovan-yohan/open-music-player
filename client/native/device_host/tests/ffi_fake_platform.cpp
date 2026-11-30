@@ -88,6 +88,16 @@ SQ_API int32_t sq_ffi_test_interrupt_compound(uint32_t frames) {
   return 0;
 }
 SQ_API uint32_t sq_ffi_test_output_frames() { return output_frames; }
+// Called only with a positively held signed render. That callback pins the
+// context until the caller releases the barrier; no fake device read after it.
+SQ_API int32_t sq_ffi_test_wait_signed_close_gate() {
+  if (!device || soundq::transport::test::reachedStage.load() != 1) return 1;
+  const auto &render = device->render;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (render.enabled.load() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  return !render.enabled.load() && render.active.load() == 1 ? 0 : 2;
+}
 SQ_API int32_t sq_ffi_test_hold_signed(uint32_t frames, unsigned stage) {
   using namespace soundq::transport::test;
   if (!device || !device->render.transport || worker.joinable() || !frames ||

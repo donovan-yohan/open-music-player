@@ -1,6 +1,9 @@
 #ifndef SQ_DEVICE_INTERNAL_H
 #define SQ_DEVICE_INTERNAL_H
 #include "soundq_device.h"
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+#include "soundq_transport.hpp"
+#endif
 #include <atomic>
 #include <memory>
 
@@ -15,6 +18,7 @@ struct Render {
   sq_engine *engine;
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
   TransportOutput *transport = nullptr;
+  soundq::transport::MasterChunk returned_master{}; // whole quantum; read only after teardown/drain
 #endif
   const uint32_t sample_rate, max_block;
   std::unique_ptr<float[]> scratch;
@@ -47,5 +51,15 @@ sq_device_result platform_open(sq_device *device);
 sq_device_result platform_start(sq_device *device);
 sq_device_result platform_pause(sq_device *device);
 sq_device_result platform_close(sq_device *device);
+struct DeviceDrainState {
+  uint32_t result = SQ_DEVICE_OK;
+  int32_t native_error = 0;
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  soundq::transport::MasterChunk returned_master{};
+#endif
+};
+// After successful platform teardown and callback drain, copy sticky host
+// diagnostics before deleting the callback context. No live stream read.
+sq_device_result close_device(sq_device *device, DeviceDrainState *terminal);
 }
 #endif

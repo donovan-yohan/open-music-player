@@ -42,12 +42,18 @@ bool Render::output(float *out, uint32_t frames) {
     return false;
   }
   bool ok = true;
-  for (uint32_t offset = 0; offset < frames && enabled.load() &&
+  uint32_t offset = 0;
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  using soundq::transport::MasterChunk;
+  MasterChunk master{};
+#endif
+  for (; offset < frames && enabled.load() &&
        error.load(std::memory_order_acquire) == SQ_DEVICE_OK;) {
     const uint32_t count = std::min(max_block, frames-offset);
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
+    MasterChunk chunk{};
     if (transport) {
-      transport->pull(scratch.get(), count);
+      transport->pull(scratch.get(), count, chunk);
     } else
 #endif
     if (sq_render(engine, scratch.get(), count) != SQ_OK) {
@@ -58,8 +64,18 @@ bool Render::output(float *out, uint32_t frames) {
     }
     std::copy_n(scratch.get(), static_cast<size_t>(count)*2,
                 out + static_cast<size_t>(offset)*2);
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+    // A copied prefix owns the candidate. Once disqualified, a later chunk
+    // cannot renew it, even if that chunk covers the latest Engine snapshot.
+    if (transport) master = (!offset || chunk.continues(master, count)) ? chunk : MasterChunk{};
+#endif
     offset += count;
   }
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  // Replace rather than retain: a gated/silent, partial, or empty quantum
+  // cannot leave an earlier returned selector authoritative.
+  if (transport) returned_master = ok && offset == frames ? master : MasterChunk{};
+#endif
   active.fetch_sub(1);
   return ok;
 }

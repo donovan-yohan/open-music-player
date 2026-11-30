@@ -36,6 +36,7 @@ class TransportFile final {
     uint32_t fresh = 0; // window-relative write mask
     bool same(const Plan &other) const { return first == other.first && count == other.count; }
     bool covers(double cursor, uint64_t frames) const;
+    bool covers_loop(double in, double out, uint64_t frames) const;
   };
   struct Reply {
     Plan plan{};
@@ -63,6 +64,7 @@ class TransportFile final {
   uint64_t window_sequence = 0, seek_sequence = 0;
   soundq::transport::WindowResult window_result = soundq::transport::WindowResult::Refused;
   bool work_pending = true, retiring = false, fault_paused = false;
+  bool loop_window_pinned = false;
 
  private:
   struct Page { float stereo[page_frames * 2]; };

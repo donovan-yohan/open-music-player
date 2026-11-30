@@ -4,6 +4,7 @@
 #include "soundq_transport_device.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -16,6 +17,7 @@ namespace {
 std::atomic<uint64_t> last_epoch{0};
 constexpr uint64_t max_sequence = std::numeric_limits<uint64_t>::max();
 static_assert(SQ_TRANSPORT_MAX_PCM_FRAMES == 4 * tr::maxPcmPageFrames);
+static_assert(SQ_TRANSPORT_SLOT_COUNT == 2);
 
 bool valid_rate(uint32_t rate) { return rate >= 8000 && rate <= 192000; }
 bool valid_speed(double speed) {
@@ -27,34 +29,56 @@ struct Source {
   uint64_t identity = 0, generation = 0;
   uint64_t frames = 0;
   double base_speed = 1;
+  uint32_t rate = 0;
 };
-}
-
-struct sq_transport_device {
-  const uint64_t owner;
-  const uint32_t rate, block;
+struct DeckSlot {
   Source source;
-  std::unique_ptr<float[]> retiring;
+  std::unique_ptr<float[]> retiring_pcm;
   std::unique_ptr<TransportFile> file;
   sq_transport_file_state_v1 last_file{};
-  sq_host::TransportOutput output; // destroyed before its borrowed PCM or file pages
-  sq_device *device = nullptr;
-  bool opened = false;
-  uint32_t failed_open = SQ_DEVICE_OK;
-  int32_t failed_open_native = 0;
-  uint64_t sequence = 0, structural = 0;
   uint64_t last_generation = 0;
   uint64_t last_gesture = 0, top = 0, rim = 0, event_order = 0;
+  bool explicit_commit = false, play_admitted = false;
+  sq_transport_loop_receipt_v1 submitted_loop{}, completed_loop{};
+  sq_transport_hotcue_receipt_v1 submitted_hotcue{}, completed_hotcue{};
 
-  sq_transport_device(uint64_t owner_id, uint32_t hz, uint32_t frames, uint64_t epoch)
-      : owner(owner_id), rate(hz), block(frames), output(hz, epoch) {}
-
-  uint32_t device_result() const {
-    return device ? static_cast<uint32_t>(sq_device_error(device)) : failed_open;
+  void settle_loop(uint64_t complete, const tr::DeckSnapshot &deck) {
+    auto &pending = submitted_loop;
+    if (!pending.sequence || pending.sequence > complete) return;
+    const auto &receipt = deck.performance;
+    const bool applied = receipt.result == tr::PerformanceResult::Applied;
+    const auto traversal = applied && pending.operation == SQ_TRANSPORT_LOOP_OUT ?
+        pending.sequence : pending.command_traversal_revision;
+    if (receipt.sequence == pending.sequence && receipt.result != tr::PerformanceResult::None &&
+        deck.identity == pending.source_id && deck.generation == pending.generation &&
+        deck.traversalRevision == traversal) {
+      pending.result = applied ? SQ_TRANSPORT_LOOP_APPLIED : SQ_TRANSPORT_LOOP_REFUSED;
+      pending.traversal_revision = traversal;
+      pending.loop_in_frame = receipt.loopIn;
+      pending.loop_out_frame = receipt.loopOut;
+      completed_loop = pending;
+    }
+    pending = {};
   }
-  bool pending() const { return output.engine.completedStructuralSequence() != structural; }
-  bool started() const { return opened && device->started && device_result() == SQ_DEVICE_OK; }
-  void settle_file_window(uint64_t complete) {
+
+  void settle_hotcue(uint64_t complete, const tr::DeckSnapshot &deck) {
+    auto &pending = submitted_hotcue;
+    if (!pending.sequence || pending.sequence > complete) return;
+    const auto &c = pending.command;
+    const auto &receipt = deck.performance;
+    if (receipt.sequence == pending.sequence && receipt.result != tr::PerformanceResult::None &&
+        deck.identity == c.source_id && deck.generation == c.generation) {
+      // Exact command result, not the live traversal: a later Seek/Top Begin
+      // can change traversal without replacing this Engine performance result.
+      const bool applied = receipt.result == tr::PerformanceResult::Applied;
+      pending.result = applied ? SQ_TRANSPORT_HOTCUE_APPLIED : SQ_TRANSPORT_HOTCUE_REFUSED;
+      pending.traversal_revision = applied ? pending.sequence : c.traversal_revision;
+      completed_hotcue = pending;
+    }
+    pending = {};
+  }
+
+  void settle_window(uint64_t complete) {
     if (!file || !file->window_sequence || complete < file->window_sequence) return;
     auto &s = file->state;
     // Initial assignment is unconditional. A replacement has its own result,
@@ -68,28 +92,56 @@ struct sq_transport_device {
     file->submitted = {};
     file->window_sequence = 0;
   }
-  // At most one outstanding structural operation. Commit intent only after
-  // its single FIFO admission succeeds.
-  bool submit(tr::Operation op, uint64_t gesture = 0, double value = 0) {
-    const bool settle_held_pace_at_end = file &&
+  const sq_transport_file_state_v1 &file_state() const { return file ? file->state : last_file; }
+};
+}
+
+struct sq_transport_device {
+  const uint64_t owner;
+  const uint32_t rate, block;
+  std::array<DeckSlot, SQ_TRANSPORT_SLOT_COUNT> slots;
+  sq_host::TransportOutput output; // destroyed before its borrowed PCM or file pages
+  sq_device *device = nullptr;
+  bool opened = false;
+  uint32_t failed_open = SQ_DEVICE_OK;
+  int32_t failed_open_native = 0;
+  uint64_t sequence = 0, structural = 0;
+  uint32_t service_first = SQ_TRANSPORT_SLOT_A;
+  tr::MixerReceipt completed_mixer{};
+
+  sq_transport_device(uint64_t owner_id, uint32_t hz, uint32_t frames, uint64_t epoch)
+      : owner(owner_id), rate(hz), block(frames), output(hz, epoch) {}
+
+  uint32_t device_result() const { return device ? static_cast<uint32_t>(sq_device_error(device)) : failed_open; }
+  bool pending() const { return output.engine.completedStructuralSequence() != structural; }
+  bool started() const { return opened && device->started && device_result() == SQ_DEVICE_OK; }
+  void settle_mixer(uint64_t complete, const tr::MixerReceipt &receipt) {
+    if (receipt.sequence > completed_mixer.sequence && receipt.sequence <= complete)
+      completed_mixer = receipt;
+  }
+  // At most one outstanding structural operation across both decks.
+  bool submit(uint32_t slot, tr::Operation op, uint64_t gesture = 0, double value = 0) {
+    const auto &d = slots[slot];
+    const bool settle_held_pace_at_end = d.file &&
         (op == tr::Operation::EndScratch || op == tr::Operation::CancelScratch);
-    if (!output.engine.submit({op, 0, sequence + 1, source.generation, gesture, {}, value,
+    if (!output.engine.submit({op, slot, sequence + 1, d.source.generation, gesture, {}, value,
                                settle_held_pace_at_end}))
       return false;
     structural = ++sequence;
     return true;
   }
-  bool move(uint64_t gesture, uint64_t time, double speed) {
-    if (!output.engine.move({0, source.generation, gesture, sequence + 1, time, speed}))
+  bool move(uint32_t slot, uint64_t gesture, uint64_t time, double speed) {
+    if (!output.engine.move({slot, slots[slot].source.generation, gesture, sequence + 1, time, speed}))
       return false;
     ++sequence;
     return true;
   }
-  bool step_pace(double speed) {
+  bool step_pace(uint32_t slot, double speed) {
     // Unprocessed PCM at every pace. Only the settled file window may be
     // republished by this immediate pitch-coupled step.
-    const auto window = file ? file->window(file->committed) : source.window;
-    if (!output.engine.publishWindowRate(0, sequence + 1, source.generation, window, speed))
+    const auto &d = slots[slot];
+    const auto window = d.file ? d.file->window(d.file->committed) : d.source.window;
+    if (!output.engine.publishWindowRate(slot, sequence + 1, d.source.generation, window, speed))
       return false;
     structural = ++sequence;
     return true;
@@ -102,121 +154,288 @@ sq_transport_result check(const sq_transport_device *host, uint64_t owner) {
   return host->owner == owner ? SQ_TRANSPORT_OK : SQ_TRANSPORT_WRONG_OWNER;
 }
 
-sq_transport_result attach_file(sq_transport_device *h, uint64_t owner, uint64_t id, uint64_t gen,
-                                TransportFile::Input &input, double base) {
+sq_transport_result attach_file(sq_transport_device *h, uint64_t owner, uint32_t slot,
+    uint64_t id, uint64_t gen, TransportFile::Input &input, double base, bool explicit_commit) {
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  if (!id || !gen || !valid_speed(base) || (input.fd < 0 && !input.path)) return SQ_TRANSPORT_INVALID;
+  if (slot >= SQ_TRANSPORT_SLOT_COUNT || !id || !gen || !valid_speed(base) ||
+      (input.fd < 0 && !input.path)) return SQ_TRANSPORT_INVALID;
   if (input.path && (input.path[0] != '/' ||
       strnlen(input.path, SQ_TRANSPORT_FILE_MAX_PATH_BYTES + 1) > SQ_TRANSPORT_FILE_MAX_PATH_BYTES))
     return SQ_TRANSPORT_INVALID;
-  if (gen <= h->last_generation) return SQ_TRANSPORT_STALE_SOURCE;
+  auto &d = h->slots[slot];
+  if (gen <= d.last_generation) return SQ_TRANSPORT_STALE_SOURCE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
-  if (h->file || h->pending()) return SQ_TRANSPORT_BUSY;
-  if (h->source.identity) return SQ_TRANSPORT_BAD_STATE;
+  if (d.file || (!explicit_commit && h->pending())) return SQ_TRANSPORT_BUSY;
+  if (d.source.identity) return SQ_TRANSPORT_BAD_STATE;
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-  h->retiring.reset();
+  if (!h->pending()) d.retiring_pcm.reset();
   try {
     auto next = std::make_unique<TransportFile>(input, id, gen, base);
     next->start();
-    h->file = std::move(next);
+    d.file = std::move(next);
   } catch (const std::bad_alloc &) {
     return SQ_TRANSPORT_NO_MEMORY;
   } catch (const std::system_error &) {
     return SQ_TRANSPORT_EXHAUSTED;
   }
-  h->last_generation = gen;
+  d.explicit_commit = explicit_commit;
+  d.play_admitted = false;
+  d.last_generation = gen;
   return SQ_TRANSPORT_OK;
 }
 
-sq_transport_result pump_file(sq_transport_device &h) {
-  auto &f = *h.file;
+// Caller holds the one host-wide structural admission and has established
+// file readiness. Keep the mailbox's pages reserved on any Engine refusal.
+sq_transport_result bind_file(sq_transport_device &h, uint32_t slot) {
+  auto &d = h.slots[slot];
+  auto &f = *d.file;
+  auto &s = f.state;
+  const auto &reply = *f.ready;
+  if (h.sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  // Only explicitly committed v2 raw files opt into the finite DJ mode.
+  // The legacy file path and copied PCM retain their existing capabilities.
+  const tr::PagedSource extent{reply.frames, reply.rate, s.source_id, f.base_speed, d.explicit_commit};
+  const auto window = f.window(reply.plan);
+  if (!h.output.engine.assignPaged(slot, h.sequence + 1, s.generation, extent, window))
+    return SQ_TRANSPORT_CORE_REJECTED;
+  s.assignment_sequence = f.window_sequence = h.structural = ++h.sequence;
+  if (d.explicit_commit) s.phase = SQ_TRANSPORT_FILE_BUFFERING;
+  d.source = {nullptr, {}, s.source_id, s.generation, s.source_frames, f.base_speed, reply.rate};
+  f.submitted = reply.plan;
+  f.ready.reset();
+  f.work_pending = false;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t complete,
+                              const tr::DeckSnapshot &deck) {
+  auto &d = h.slots[slot];
+  if (!d.file) return SQ_TRANSPORT_OK;
+  auto &f = *d.file;
   auto &s = f.state;
   if (f.retiring) {
-    if (f.join_exited()) s.flags |= SQ_TRANSPORT_FILE_WORKER_JOINED;
-    if (!(s.flags & SQ_TRANSPORT_FILE_WORKER_JOINED) || h.pending()) return SQ_TRANSPORT_OK;
+    if (!(s.flags & SQ_TRANSPORT_FILE_WORKER_JOINED) && f.join_exited())
+      s.flags |= SQ_TRANSPORT_FILE_WORKER_JOINED;
+    if (!(s.flags & SQ_TRANSPORT_FILE_WORKER_JOINED) || complete < s.retire_sequence ||
+        (!d.explicit_commit && h.pending()))
+      return SQ_TRANSPORT_OK;
     s.phase = SQ_TRANSPORT_FILE_DRAINED;
     s.window_first_frame = s.window_end_frame = 0;
-    h.last_file = s;
-    h.source = {};
-    h.file.reset();
+    d.last_file = s;
+    d.source = {};
+    d.submitted_loop = d.completed_loop = {};
+    d.submitted_hotcue = d.completed_hotcue = {};
+    d.file.reset();
     return SQ_TRANSPORT_OK;
   }
-  const auto complete = h.output.engine.completedStructuralSequence();
-  h.settle_file_window(complete);
+  d.settle_window(complete);
+  d.settle_loop(complete, deck);
+  d.settle_hotcue(complete, deck);
   const bool idle = complete == h.structural;
-  tr::Snapshot snapshot;
-  if (!h.output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
-  const auto &deck = snapshot.decks[0];
-  if (deck.generation == s.generation && deck.identity == s.source_id) {
+  const bool assigned = deck.generation == s.generation && deck.identity == s.source_id;
+  if (assigned) {
     const bool missing = !f.committed.covers(deck.sourceFrame, s.source_frames);
-    s.flags = 0;
-    if (missing) s.flags |= SQ_TRANSPORT_FILE_NO_DATA;
-    if (deck.heldZero) s.flags |= SQ_TRANSPORT_FILE_HELD_ZERO;
+    s.flags = (missing ? static_cast<uint32_t>(SQ_TRANSPORT_FILE_NO_DATA) : 0u) |
+              (deck.heldZero ? static_cast<uint32_t>(SQ_TRANSPORT_FILE_HELD_ZERO) : 0u);
     s.missing_pcm_frames = deck.missingPcmFrames;
     if (s.phase != SQ_TRANSPORT_FILE_FAILED && complete >= s.assignment_sequence) {
       s.phase = !missing && complete >= f.seek_sequence ? SQ_TRANSPORT_FILE_READY : SQ_TRANSPORT_FILE_BUFFERING;
     }
   }
-  // Only harvest a success when the previous FIFO borrower has settled. For
-  // warm preparation, the mailbox keeps the decoded pages until HAL start.
-  if (idle && f.work_pending) {
-    TransportFile::Reply reply;
-    if (!f.ready && f.harvest(reply)) f.ready = reply;
-    if (f.ready && f.ready->status == SQ_FILE_OK && !s.assignment_sequence && !h.started()) {
-      // Keep the decoded pages in the worker's reply, not an engine binding.
-      // A preparing backend can prove its file before quiescing legacy audio.
-      s.source_frames = f.ready->frames;
-      s.source_rate_hz = f.ready->rate;
-      s.phase = SQ_TRANSPORT_FILE_PRIMED;
-    }
-    if (f.ready && (f.ready->status != SQ_FILE_OK || h.started())) {
-      reply = *f.ready;
+  // OUT reserves the already acknowledged descriptor from admission, before
+  // the callback can see it. Existing jobs only write disjoint fresh slots;
+  // leave their replies reserved, without publishing or reacting to them.
+  // A newer snapshot may expose a clear before its block has returned.
+  if (f.loop_window_pinned) {
+    if (!idle || !assigned || deck.performance.loopOut >= 0) return SQ_TRANSPORT_OK;
+    f.loop_window_pinned = false;
+  }
+  // Harvest independently of the peer and the callback FIFO. Initial pages
+  // can sit indefinitely in PRIMED without lending any pointer to the Engine.
+  TransportFile::Reply reply;
+  const bool may_harvest = idle || (d.explicit_commit && !s.assignment_sequence);
+  if (may_harvest && f.work_pending && !f.ready && f.harvest(reply)) f.ready = reply;
+  if (f.ready && may_harvest) {
+    if (f.ready->status != SQ_FILE_OK) {
+      s.decoder_status = f.ready->status;
+      s.failure_frame = f.ready->failure_frame;
+      s.phase = SQ_TRANSPORT_FILE_FAILED;
       f.ready.reset();
       f.work_pending = false;
-      if (reply.status != SQ_FILE_OK) {
-        s.decoder_status = reply.status;
-        s.failure_frame = reply.failure_frame;
-        s.phase = SQ_TRANSPORT_FILE_FAILED;
-      } else if (!s.assignment_sequence || reply.plan.covers(deck.sourceFrame, s.source_frames)) {
+    } else if (!s.assignment_sequence) {
+      s.source_frames = f.ready->frames;
+      s.source_rate_hz = f.ready->rate;
+      if (idle && h.started() && !d.explicit_commit) return bind_file(h, slot);
+      s.phase = SQ_TRANSPORT_FILE_PRIMED;
+    } else if (idle && h.started()) {
+      if (assigned && f.ready->plan.covers(deck.sourceFrame, s.source_frames)) {
         if (h.sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-        const auto next = h.sequence + 1;
-        if (!s.assignment_sequence) {
-          const tr::PagedSource extent{reply.frames, reply.rate, s.source_id, f.base_speed};
-          s.source_frames = reply.frames;
-          s.source_rate_hz = reply.rate;
-          const auto window = f.window(reply.plan);
-          if (!h.output.engine.assignPaged(0, next, s.generation, extent, window))
-            return SQ_TRANSPORT_CORE_REJECTED;
-          s.assignment_sequence = next;
-          h.source = {nullptr, {}, s.source_id, s.generation, s.source_frames, f.base_speed};
-        } else {
-          const auto window = f.window(reply.plan);
-          if (!h.output.engine.publishCoveringWindow(0, next, s.generation, window, f.window_result))
-            return SQ_TRANSPORT_CORE_REJECTED;
-        }
-        f.submitted = reply.plan;
+        const auto window = f.window(f.ready->plan);
+        if (!h.output.engine.publishCoveringWindow(slot, h.sequence + 1, s.generation, window, f.window_result))
+          return SQ_TRANSPORT_CORE_REJECTED;
+        f.submitted = f.ready->plan;
         f.window_sequence = h.structural = ++h.sequence;
-        return SQ_TRANSPORT_OK;
       }
-      // A seek or fast scratch can pass a successful reply before publication.
-      // Its unborrowed slots may be reused; never displace known-good coverage.
+      // A newer seek or scratch may pass the reply; never displace known-good
+      // coverage with a stale plan. Unborrowed pages are reusable in either case.
+      f.ready.reset();
+      f.work_pending = false;
+      if (h.structural != complete) return SQ_TRANSPORT_OK;
     }
   }
   if (s.phase == SQ_TRANSPORT_FILE_FAILED) {
     if (h.started() && idle && s.assignment_sequence && !f.fault_paused) {
       if (h.sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-      if (!h.submit(tr::Operation::PauseRestorePace, h.top, h.source.base_speed)) return SQ_TRANSPORT_CORE_REJECTED;
-      h.top = h.rim = 0;
+      if (!h.submit(slot, tr::Operation::PauseRestorePace, d.top, d.source.base_speed))
+        return SQ_TRANSPORT_CORE_REJECTED;
+      d.top = d.rim = 0;
       f.fault_paused = true;
     }
     return SQ_TRANSPORT_OK;
   }
-  if (!idle || f.work_pending || !f.committed.count || !h.started()) return SQ_TRANSPORT_OK;
+  if (!idle || !assigned || f.work_pending || !f.committed.count || !h.started()) return SQ_TRANSPORT_OK;
   const auto plan = TransportFile::around(s.source_frames, deck.sourceFrame, deck.rate < 0, f.committed);
   if (!plan.same(f.committed)) {
     f.work_pending = true;
     f.request(plan);
   }
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_snapshot_v1 snapshot_common(const sq_transport_device &h, uint64_t complete,
+                                         const tr::Snapshot &snapshot) {
+  sq_transport_snapshot_v1 out{};
+  out.owner = h.owner; out.output_stream_epoch = h.output.epoch;
+  out.rendered_frames = snapshot.renderedFrames;
+  out.completed_structural_sequence = complete;
+  out.accepted_structural_sequence = h.structural;
+  out.device_result = h.device_result();
+  out.native_error = h.device ? sq_device_native_error(h.device) : h.failed_open_native;
+  if (h.opened) out.transport_flags |= SQ_TRANSPORT_OUTPUT_OPEN;
+  if (h.opened && h.device->started && out.device_result == SQ_DEVICE_OK)
+    out.transport_flags |= SQ_TRANSPORT_OUTPUT_STARTED;
+  return out;
+}
+
+void fill_snapshot(DeckSlot &d, const tr::DeckSnapshot &deck, sq_transport_snapshot_v1 &out) {
+  if (out.completed_structural_sequence == out.accepted_structural_sequence) d.retiring_pcm.reset();
+  out.source_id = deck.identity; out.generation = deck.generation;
+  out.last_move_sequence = deck.lastMoveSequence;
+  out.traversal_revision = deck.traversalRevision;
+  out.top_gesture = deck.gesture; out.rim_gesture = d.rim;
+  out.accepted_source_id = d.source.identity; out.accepted_generation = d.source.generation;
+  out.natural_end_count = deck.naturalEndCount;
+  out.natural_end_source_id = deck.naturalEndIdentity;
+  out.natural_end_generation = deck.naturalEndGeneration;
+  out.natural_end_traversal_revision = deck.naturalEndTraversalRevision;
+  out.natural_end_output_stream_epoch = deck.naturalEndOutputStreamEpoch;
+  out.source_frame = deck.sourceFrame; out.rate = deck.rate;
+  out.playing = deck.playing;
+  if (deck.heldZero) out.transport_flags |= SQ_TRANSPORT_TOP_AT_ZERO;
+}
+
+sq_transport_mixer_receipt_v1 mixer_receipt(uint64_t complete, const tr::MixerReceipt &receipt) {
+  sq_transport_mixer_receipt_v1 out{receipt.sequence, receipt.outputStreamEpoch, complete, 0, 0};
+  switch (receipt.result) {
+    case tr::MixerResult::None: out.result = SQ_TRANSPORT_MIXER_NONE; break;
+    case tr::MixerResult::Applied: out.result = SQ_TRANSPORT_MIXER_APPLIED; break;
+    case tr::MixerResult::Refused: out.result = SQ_TRANSPORT_MIXER_REFUSED; break;
+  }
+  return out;
+}
+
+sq_transport_terminal_slot_v1 terminal_slot(const DeckSlot &d, const tr::DeckSnapshot &deck, uint64_t epoch) {
+  sq_transport_terminal_slot_v1 out{};
+  if ((d.file && d.file->retiring) || deck.identity != d.source.identity ||
+      (deck.identity && deck.generation != d.source.generation)) {
+    out.state = SQ_TRANSPORT_TERMINAL_SLOT_RETIRED;
+  } else if (!deck.identity) {
+    out.state = SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED;
+  } else if (d.file && d.file->state.phase == SQ_TRANSPORT_FILE_FAILED) {
+    out.state = SQ_TRANSPORT_TERMINAL_SLOT_UNAVAILABLE;
+  } else {
+    out.source_id = deck.identity;
+    out.generation = deck.generation;
+    out.traversal_revision = deck.traversalRevision;
+    out.source_frame = deck.sourceFrame;
+    out.source_rate_hz = d.source.rate;
+    out.state = SQ_TRANSPORT_TERMINAL_SLOT_CURRENT;
+    const bool ended = !deck.playing && deck.naturalEndCount && deck.naturalEndIdentity == deck.identity &&
+        deck.naturalEndGeneration == deck.generation && deck.naturalEndTraversalRevision == deck.traversalRevision &&
+        deck.naturalEndOutputStreamEpoch == epoch;
+    if (deck.scratching) out.intent = SQ_TRANSPORT_TERMINAL_INTENT_SCRATCH;
+    else if (ended) out.intent = SQ_TRANSPORT_TERMINAL_INTENT_ENDED;
+    else out.intent = deck.playing ? SQ_TRANSPORT_TERMINAL_INTENT_PLAYING : SQ_TRANSPORT_TERMINAL_INTENT_PAUSED;
+  }
+  return out;
+}
+
+// Only called after callback and platform drain. This snapshot is read-only:
+// no live device, worker polling, queued-command admission or PCM reclamation.
+sq_transport_close_outcome_v1 terminal_close(const sq_transport_device &h, const sq_host::DeviceDrainState &device) {
+  sq_transport_close_outcome_v1 out{};
+  out.owner = h.owner;
+  out.output_stream_epoch = h.output.epoch;
+  out.output_rate_hz = h.rate;
+  out.drained = 1;
+  out.device_result = device.result;
+  out.native_error = device.native_error;
+  if (device.result != SQ_DEVICE_OK) {
+    out.terminal_state = SQ_TRANSPORT_TERMINAL_DEVICE_FAULT;
+    return out;
+  }
+  out.accepted_structural_sequence = h.structural;
+  out.completed_structural_sequence = h.output.engine.completedStructuralSequence();
+  tr::Snapshot snapshot;
+  if (!h.output.engine.snapshot(snapshot)) {
+    out.terminal_state = SQ_TRANSPORT_TERMINAL_SNAPSHOT_UNAVAILABLE;
+    return out;
+  }
+  if (!snapshot.renderedFrames) {
+    out.terminal_state = SQ_TRANSPORT_TERMINAL_NO_RENDER;
+    return out;
+  }
+  out.terminal_state = SQ_TRANSPORT_TERMINAL_OBSERVED;
+  out.rendered_frames = snapshot.renderedFrames;
+  for (uint32_t slot = 0; slot < SQ_TRANSPORT_SLOT_COUNT; ++slot)
+    out.slots[slot] = terminal_slot(h.slots[slot], snapshot.decks[slot], out.output_stream_epoch);
+  const auto &receipt = snapshot.mixer;
+  out.mixer = mixer_receipt(out.completed_structural_sequence,
+      receipt.sequence <= out.completed_structural_sequence && receipt.outputStreamEpoch == out.output_stream_epoch
+          ? receipt : tr::MixerReceipt{});
+  out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER;
+  // Bind the certificate to this drained device's final returned master data,
+  // the same snapshot's keys/cursors, and the acknowledged command frontier.
+  const auto &master = device.returned_master;
+  const auto matches = [&](uint32_t slot) {
+    const auto &deck = out.slots[slot];
+    return deck.state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
+        master.slots[slot] == tr::MasterSlotKey{deck.source_id, deck.generation, deck.traversal_revision};
+  };
+  if (master.endFrame == out.rendered_frames && master.outputStreamEpoch == out.output_stream_epoch &&
+      master.structuralSequence == out.completed_structural_sequence &&
+      out.completed_structural_sequence == out.accepted_structural_sequence &&
+      matches(0) && matches(1)) {
+    if (master.route == tr::MasterRoute::AOnly) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_A_ONLY;
+    if (master.route == tr::MasterRoute::BOnly) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY;
+  }
+  return out;
+}
+
+sq_transport_result close_transport(sq_transport_device **host, uint64_t owner,
+    uint64_t epoch, sq_transport_close_outcome_v1 *out) {
+  if (!host) return SQ_TRANSPORT_INVALID;
+  auto *h = *host;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (out && epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  sq_host::DeviceDrainState device{h->failed_open, h->failed_open_native};
+  if (sq_host::close_device(h->device, out ? &device : nullptr) != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  h->device = nullptr;
+  const auto terminal = out ? terminal_close(*h, device) : sq_transport_close_outcome_v1{};
+  for (auto &d : h->slots) if (d.file) d.file->stop();
+  delete h;
+  *host = nullptr;
+  if (out) *out = terminal;
   return SQ_TRANSPORT_OK;
 }
 }
@@ -258,11 +477,12 @@ sq_transport_result sq_transport_attach_pcm(sq_transport_device *h, uint64_t own
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
   if (!id || !gen || !valid_rate(rate) || !pcm || !frames || frames > SQ_TRANSPORT_MAX_PCM_FRAMES ||
       !valid_speed(base)) return SQ_TRANSPORT_INVALID;
-  if (gen <= h->last_generation) return SQ_TRANSPORT_STALE_SOURCE;
+  auto &d = h->slots[SQ_TRANSPORT_SLOT_A];
+  if (gen <= d.last_generation) return SQ_TRANSPORT_STALE_SOURCE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
-  if (h->pending() || h->file) return SQ_TRANSPORT_BUSY;
+  if (h->pending() || d.file) return SQ_TRANSPORT_BUSY;
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-  h->retiring.reset(); // previous replacement's post-block receipt is complete
+  d.retiring_pcm.reset(); // previous replacement's post-block receipt is complete
   Source next;
   next.samples.reset(new (std::nothrow) float[static_cast<size_t>(frames) * 2]);
   if (!next.samples) return SQ_TRANSPORT_NO_MEMORY;
@@ -276,13 +496,14 @@ sq_transport_result sq_transport_attach_pcm(sq_transport_device *h, uint64_t own
     next.window.pages[next.window.count++] = {next.samples.get() + 2 * first, first, count};
     first += count;
   }
-  next.identity = id; next.generation = gen; next.frames = frames; next.base_speed = base;
-  if (!h->output.engine.assignPaged(0, h->sequence + 1, gen, {frames, rate, id, base}, next.window))
+  next.identity = id; next.generation = gen; next.frames = frames; next.base_speed = base; next.rate = rate;
+  if (!h->output.engine.assignPaged(SQ_TRANSPORT_SLOT_A, h->sequence + 1, gen, {frames, rate, id, base}, next.window))
     return SQ_TRANSPORT_CORE_REJECTED; // no command/PCM borrowed on refusal
-  h->retiring = std::move(h->source.samples);
-  h->source = std::move(next);
-  h->last_generation = gen;
-  h->top = h->rim = 0;
+  d.retiring_pcm = std::move(d.source.samples);
+  d.source = std::move(next);
+  d.last_generation = gen;
+  d.top = d.rim = 0;
+  d.explicit_commit = d.play_admitted = false;
   *sequence = h->structural = ++h->sequence;
   return SQ_TRANSPORT_OK;
 }
@@ -290,34 +511,328 @@ sq_transport_result sq_transport_attach_pcm(sq_transport_device *h, uint64_t own
 sq_transport_result sq_transport_attach_file(sq_transport_device *h, uint64_t owner,
     uint64_t id, uint64_t gen, const char *path, double base) {
   TransportFile::Input input(-1, path);
-  return attach_file(h, owner, id, gen, input, base);
+  return attach_file(h, owner, SQ_TRANSPORT_SLOT_A, id, gen, input, base, false);
 }
 
 sq_transport_result sq_transport_attach_file_fd(sq_transport_device *h, uint64_t owner,
     uint64_t id, uint64_t gen, int fd, double base) {
   TransportFile::Input input(fd, nullptr);
-  return attach_file(h, owner, id, gen, input, base);
+  return attach_file(h, owner, SQ_TRANSPORT_SLOT_A, id, gen, input, base, false);
+}
+
+sq_transport_result sq_transport_stage_fd_v2(sq_transport_device *h, uint64_t owner,
+    uint32_t slot, uint64_t id, uint64_t gen, int fd, double base) {
+  TransportFile::Input input(fd, nullptr);
+  return attach_file(h, owner, slot, id, gen, input, base, true);
+}
+
+sq_transport_result sq_transport_commit_v2(sq_transport_device *h, uint64_t owner,
+    uint32_t slot, uint64_t id, uint64_t gen, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (slot >= SQ_TRANSPORT_SLOT_COUNT || !id || !gen) return SQ_TRANSPORT_INVALID;
+  const auto &d = h->slots[slot];
+  if (!d.file || d.file->state.source_id != id || d.file->state.generation != gen)
+    return SQ_TRANSPORT_STALE_SOURCE;
+  const auto &f = *d.file;
+  if (!d.explicit_commit || f.retiring || f.state.assignment_sequence ||
+      f.state.phase == SQ_TRANSPORT_FILE_FAILED) return SQ_TRANSPORT_BAD_STATE;
+  if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  if (h->pending() || f.state.phase != SQ_TRANSPORT_FILE_PRIMED) return SQ_TRANSPORT_BUSY;
+  const auto result = bind_file(*h, slot);
+  if (result == SQ_TRANSPORT_OK) *sequence = h->structural;
+  return result;
 }
 
 sq_transport_result sq_transport_file_poll(sq_transport_device *h, uint64_t owner,
-                                          sq_transport_file_state_v1 *out) {
+                                           sq_transport_file_state_v1 *out) {
   if (!out) return SQ_TRANSPORT_INVALID;
   *out = {};
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  const auto status = h->file ? pump_file(*h) : static_cast<sq_transport_result>(SQ_TRANSPORT_OK);
-  *out = h->file ? h->file->state : h->last_file;
+  auto &d = h->slots[SQ_TRANSPORT_SLOT_A];
+  sq_transport_result status = SQ_TRANSPORT_OK;
+  if (d.file) {
+    const auto complete = h->output.engine.completedStructuralSequence();
+    tr::Snapshot snapshot;
+    if (h->output.engine.snapshot(snapshot))
+      status = pump_file(*h, SQ_TRANSPORT_SLOT_A, complete, snapshot.decks[SQ_TRANSPORT_SLOT_A]);
+    else status = SQ_TRANSPORT_BUSY;
+  }
+  *out = d.file_state();
   return status;
 }
 
-sq_transport_result sq_transport_detach_file(sq_transport_device *h, uint64_t owner,
+sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
+                                         sq_transport_snapshot_v2 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  const auto first = h->service_first;
+  sq_transport_result status = SQ_TRANSPORT_OK;
+  for (uint32_t i = 0; i < SQ_TRANSPORT_SLOT_COUNT; ++i) {
+    const auto slot = (first + i) % SQ_TRANSPORT_SLOT_COUNT;
+    const auto before = h->structural;
+    const auto result = pump_file(*h, slot, complete, snapshot.decks[slot]);
+    if (h->structural != before) h->service_first = (slot + 1) % SQ_TRANSPORT_SLOT_COUNT;
+    if (status == SQ_TRANSPORT_OK) status = result;
+  }
+  const auto common = snapshot_common(*h, complete, snapshot);
+  for (uint32_t slot = 0; slot < SQ_TRANSPORT_SLOT_COUNT; ++slot) {
+    out->slots[slot].transport = common;
+    fill_snapshot(h->slots[slot], snapshot.decks[slot], out->slots[slot].transport);
+    out->slots[slot].file = h->slots[slot].file_state();
+  }
+  return status;
+}
+
+sq_transport_result sq_transport_loop_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_loop_command_v1 *c, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!c || c->slot >= SQ_TRANSPORT_SLOT_COUNT || !c->output_stream_epoch || !c->source_id ||
+      !c->generation || !c->traversal_revision || c->operation < SQ_TRANSPORT_LOOP_IN ||
+      c->operation > SQ_TRANSPORT_LOOP_EXIT) return SQ_TRANSPORT_INVALID;
+  // This output and its callback epoch are immutable for the handle. Recovery
+  // across device loss creates a new handle; there is no in-place reopen.
+  if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  auto &d = h->slots[c->slot];
+  if (c->source_id != d.source.identity || c->generation != d.source.generation)
+    return SQ_TRANSPORT_STALE_SOURCE;
+  if (!d.file || !d.explicit_commit || d.file->retiring || d.file->state.phase == SQ_TRANSPORT_FILE_FAILED)
+    return SQ_TRANSPORT_BAD_STATE;
+  if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  if (complete != h->structural) return SQ_TRANSPORT_BUSY;
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  const auto &deck = snapshot.decks[c->slot];
+  if (c->source_id != deck.identity || c->generation != deck.generation) return SQ_TRANSPORT_STALE_SOURCE;
+  if (c->traversal_revision != deck.traversalRevision) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  if (d.top || deck.scratching) return SQ_TRANSPORT_BAD_STATE;
+  d.settle_window(complete);
+  d.settle_loop(complete, deck); // before a successor can overwrite the callback snapshot
+  d.settle_hotcue(complete, deck);
+  const auto &marks = deck.performance;
+  const auto &window = d.file->committed;
+  using tr::Operation;
+  auto op = Operation::LoopExit;
+  if (c->operation != SQ_TRANSPORT_LOOP_EXIT) {
+    if (deck.rate <= 0) return SQ_TRANSPORT_BAD_STATE;
+    if (c->operation == SQ_TRANSPORT_LOOP_IN) {
+      if (deck.sourceFrame >= d.source.frames || !window.covers(deck.sourceFrame, d.source.frames))
+        return SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE;
+      op = Operation::LoopIn;
+    } else {
+      if (marks.loopIn < 0 || marks.loopOut >= 0 || deck.sourceFrame <= marks.loopIn)
+        return SQ_TRANSPORT_BAD_STATE;
+      if (!window.covers_loop(marks.loopIn, deck.sourceFrame, d.source.frames))
+        return SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE;
+      op = Operation::LoopOut;
+    }
+  }
+  if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  const auto next = h->sequence + 1;
+  if (!h->output.engine.submit({op, c->slot, next, c->generation, 0, {}, 0, false, c->source_id}))
+    return SQ_TRANSPORT_CORE_REJECTED;
+  d.submitted_loop.sequence = next;
+  d.submitted_loop.output_stream_epoch = c->output_stream_epoch;
+  d.submitted_loop.source_id = c->source_id;
+  d.submitted_loop.generation = c->generation;
+  d.submitted_loop.command_traversal_revision = c->traversal_revision;
+  d.submitted_loop.operation = c->operation;
+  d.submitted_loop.slot = c->slot;
+  if (op == Operation::LoopOut) d.file->loop_window_pinned = true;
+  *sequence = h->structural = ++h->sequence;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_loop_read_v1(sq_transport_device *h, uint64_t owner,
+    uint32_t slot, sq_transport_loop_receipt_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (slot >= SQ_TRANSPORT_SLOT_COUNT) return SQ_TRANSPORT_INVALID;
+  // Like mixer readback, sample the post-block frontier before the snapshot.
+  const auto complete = h->output.engine.completedStructuralSequence();
+  auto &d = h->slots[slot];
+  if (d.file && (!d.file->retiring || complete < d.file->state.retire_sequence)) {
+    if (d.submitted_loop.sequence && d.submitted_loop.sequence <= complete) {
+      tr::Snapshot snapshot;
+      if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+      d.settle_loop(complete, snapshot.decks[slot]);
+    }
+    *out = d.completed_loop;
+  }
+  out->slot = slot;
+  out->completed_structural_sequence = complete;
+  if (!out->sequence) out->loop_in_frame = out->loop_out_frame = -1;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *c, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!c || c->slot >= SQ_TRANSPORT_SLOT_COUNT || !c->output_stream_epoch || !c->source_id ||
+      !c->generation || !c->traversal_revision || c->reserved || !std::isfinite(c->target_frame))
+    return SQ_TRANSPORT_INVALID;
+  if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  auto &d = h->slots[c->slot];
+  if (c->source_id != d.source.identity || c->generation != d.source.generation)
+    return SQ_TRANSPORT_STALE_SOURCE;
+  if (!d.file || !d.explicit_commit || d.file->retiring || d.file->state.phase == SQ_TRANSPORT_FILE_FAILED)
+    return SQ_TRANSPORT_BAD_STATE;
+  if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  if (complete != h->structural) return SQ_TRANSPORT_BUSY;
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  const auto &deck = snapshot.decks[c->slot];
+  if (c->source_id != deck.identity || c->generation != deck.generation) return SQ_TRANSPORT_STALE_SOURCE;
+  // A signed deck's traversal changes only on structural commands. The one
+  // outstanding FIFO admission keeps this capture valid through consumption.
+  if (c->traversal_revision != deck.traversalRevision) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  if (d.top || deck.scratching || deck.rate <= 0) return SQ_TRANSPORT_BAD_STATE;
+  d.settle_window(complete);
+  if (c->target_frame < 0 || c->target_frame >= d.source.frames ||
+      !d.file->committed.covers(c->target_frame, d.source.frames))
+    return SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE;
+  if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  // Both commands use the same per-deck Engine result. Capture its completed
+  // owner before another performance command can replace it in the callback.
+  d.settle_loop(complete, deck);
+  d.settle_hotcue(complete, deck);
+  const auto next = h->sequence + 1;
+  if (!h->output.engine.submit({tr::Operation::HotCueJump, c->slot, next, c->generation, 0, {},
+                               c->target_frame, false, c->source_id})) return SQ_TRANSPORT_CORE_REJECTED;
+  d.submitted_hotcue.command = *c;
+  d.submitted_hotcue.sequence = next;
+  *sequence = h->structural = ++h->sequence;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *h, uint64_t owner,
+    uint32_t slot, sq_transport_hotcue_receipt_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (slot >= SQ_TRANSPORT_SLOT_COUNT) return SQ_TRANSPORT_INVALID;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  auto &d = h->slots[slot];
+  if (d.file && (!d.file->retiring || complete < d.file->state.retire_sequence)) {
+    if (d.submitted_hotcue.sequence && d.submitted_hotcue.sequence <= complete) {
+      tr::Snapshot snapshot;
+      if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+      d.settle_hotcue(complete, snapshot.decks[slot]);
+    }
+    *out = d.completed_hotcue;
+  }
+  out->command.slot = slot;
+  out->completed_structural_sequence = complete;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!c || !c->output_stream_epoch || !std::isfinite(c->value) ||
+      c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS)
+    return SQ_TRANSPORT_INVALID;
+  const bool pair = c->operation == SQ_TRANSPORT_MIXER_CROSSFADER ||
+      c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
+  const bool filter = c->operation == SQ_TRANSPORT_MIXER_FILTER;
+  if ((pair ? c->slot != SQ_TRANSPORT_MIXER_PAIR : c->slot >= SQ_TRANSPORT_SLOT_COUNT) ||
+      c->value < (filter ? -1 : 0) || c->value > 1 ||
+      (c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS && c->value != 0))
+    return SQ_TRANSPORT_INVALID;
+  if (pair ? (!c->slots[0].source_id && !c->slots[1].source_id) : !c->slots[c->slot].source_id)
+    return SQ_TRANSPORT_INVALID;
+  for (uint32_t i = 0; i < SQ_TRANSPORT_SLOT_COUNT; ++i) {
+    const auto &key = c->slots[i];
+    if ((!pair && i != c->slot && (key.source_id || key.generation)) || (key.source_id && !key.generation))
+      return SQ_TRANSPORT_INVALID;
+  }
+  if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  if (complete != h->structural) return SQ_TRANSPORT_BUSY;
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  for (uint32_t i = 0; i < SQ_TRANSPORT_SLOT_COUNT; ++i) {
+    if (!pair && i != c->slot) continue;
+    const auto &key = c->slots[i];
+    const auto &deck = snapshot.decks[i];
+    const auto &d = h->slots[i];
+    if (key.source_id != deck.identity || key.generation != deck.generation ||
+        (key.source_id && (key.source_id != d.source.identity || key.generation != d.source.generation)))
+      return SQ_TRANSPORT_STALE_SOURCE;
+    if (key.source_id && d.file && (d.file->retiring || d.file->state.phase == SQ_TRANSPORT_FILE_FAILED))
+      return SQ_TRANSPORT_BAD_STATE;
+  }
+  if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  // Capture the previous outcome before a new command can replace the Engine's
+  // latest snapshot, even if the caller never read the previous receipt.
+  h->settle_mixer(complete, snapshot.mixer);
+  const auto next = h->sequence + 1;
+  const auto epoch = c->output_stream_epoch;
+  auto &engine = h->output.engine;
+  const auto key = [&](uint32_t i) -> tr::MixerAssignment {
+    return {c->slots[i].source_id, c->slots[i].generation};
+  };
+  const auto slot = static_cast<tr::MixerDeck>(c->slot);
+  bool accepted = false;
+  switch (c->operation) {
+    case SQ_TRANSPORT_MIXER_FILTER:
+      accepted = engine.setMixerFilter(next, epoch, slot, key(c->slot), c->value); break;
+    case SQ_TRANSPORT_MIXER_FADER:
+      accepted = engine.setMixerFader(next, epoch, slot, key(c->slot), c->value); break;
+    case SQ_TRANSPORT_MIXER_CROSSFADER:
+      accepted = engine.setMixerCrossfader(next, epoch, {key(0), key(1)}, c->value); break;
+    case SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS:
+      accepted = engine.bypassMixerCrossfader(next, epoch, {key(0), key(1)}); break;
+  }
+  if (!accepted) return SQ_TRANSPORT_CORE_REJECTED;
+  *sequence = h->structural = ++h->sequence;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *h, uint64_t owner,
+    sq_transport_mixer_receipt_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  // Load the frontier first. A newer snapshot may be visible before its
+  // post-block ACK; keep the last settled outcome in that interval.
+  const auto complete = h->output.engine.completedStructuralSequence();
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  h->settle_mixer(complete, snapshot.mixer);
+  *out = mixer_receipt(complete, h->completed_mixer);
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_detach_v2(sq_transport_device *h, uint64_t owner, uint32_t slot,
     uint64_t id, uint64_t gen, uint64_t *sequence) {
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  if (!id || !gen) return SQ_TRANSPORT_INVALID;
-  if (!h->file || h->file->state.source_id != id || h->file->state.generation != gen)
+  if (slot >= SQ_TRANSPORT_SLOT_COUNT || !id || !gen) return SQ_TRANSPORT_INVALID;
+  auto &d = h->slots[slot];
+  if (!d.file || d.file->state.source_id != id || d.file->state.generation != gen)
     return SQ_TRANSPORT_STALE_SOURCE;
-  auto &f = *h->file;
+  auto &f = *d.file;
   auto &s = f.state;
   if (f.retiring) {
     *sequence = s.retire_sequence;
@@ -326,17 +841,28 @@ sq_transport_result sq_transport_detach_file(sq_transport_device *h, uint64_t ow
   if (s.assignment_sequence) {
     if (h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
     if (h->pending()) return SQ_TRANSPORT_BUSY;
-    h->settle_file_window(h->structural);
+    d.settle_window(h->structural);
+    if (d.submitted_loop.sequence || d.submitted_hotcue.sequence) {
+      tr::Snapshot snapshot;
+      if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+      d.settle_loop(h->structural, snapshot.decks[slot]);
+      d.settle_hotcue(h->structural, snapshot.decks[slot]);
+    }
     if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-    if (!h->output.engine.unassign(0, h->sequence + 1, gen)) return SQ_TRANSPORT_CORE_REJECTED;
+    if (!h->output.engine.unassign(slot, h->sequence + 1, gen)) return SQ_TRANSPORT_CORE_REJECTED;
     s.retire_sequence = *sequence = h->structural = ++h->sequence;
-    h->top = h->rim = 0;
+    d.top = d.rim = 0;
   }
   f.retiring = true;
   s.phase = SQ_TRANSPORT_FILE_DRAINING;
   s.flags = 0;
   f.stop();
   return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_detach_file(sq_transport_device *h, uint64_t owner,
+    uint64_t id, uint64_t gen, uint64_t *sequence) {
+  return sq_transport_detach_v2(h, owner, SQ_TRANSPORT_SLOT_A, id, gen, sequence);
 }
 
 sq_transport_result sq_transport_open_paused(sq_transport_device *h, uint64_t owner) {
@@ -367,143 +893,135 @@ sq_transport_result sq_transport_start_output(sq_transport_device *h, uint64_t o
   return sq_device_start(h->device) == SQ_DEVICE_OK ? SQ_TRANSPORT_OK : SQ_TRANSPORT_DEVICE_ERROR;
 }
 
-sq_transport_result sq_transport_control(sq_transport_device *h, uint64_t owner,
+sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t owner, uint32_t slot,
     const sq_transport_command_v1 *c, uint64_t *sequence) {
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  if (!c || c->reserved || !c->source_id || !c->generation || !std::isfinite(c->value) ||
+  if (slot >= SQ_TRANSPORT_SLOT_COUNT || !c || c->reserved || !c->source_id || !c->generation || !std::isfinite(c->value) ||
       c->operation < SQ_TRANSPORT_PLAY || c->operation > SQ_TRANSPORT_SET_BASE_SPEED) return SQ_TRANSPORT_INVALID;
+  auto &d = h->slots[slot];
   const auto op = c->operation;
   const bool gesture_op = op >= SQ_TRANSPORT_TOP_BEGIN && op <= SQ_TRANSPORT_RIM_RETURN;
   if ((gesture_op ? (!c->gesture || !c->event_order) : (c->gesture || c->event_order)) ||
       (op != SQ_TRANSPORT_TOP_MOVE && c->event_time_ns) ||
       (op != SQ_TRANSPORT_SEEK_PAUSED && op != SQ_TRANSPORT_TOP_MOVE &&
        op != SQ_TRANSPORT_RIM_STEP && op != SQ_TRANSPORT_SET_BASE_SPEED && c->value != 0)) return SQ_TRANSPORT_INVALID;
-  if (c->source_id != h->source.identity || c->generation != h->source.generation)
+  if (c->source_id != d.source.identity || c->generation != d.source.generation)
     return SQ_TRANSPORT_STALE_SOURCE;
-  if (h->file && (h->file->retiring || (h->file->state.phase == SQ_TRANSPORT_FILE_FAILED &&
+  if (d.file && (d.file->retiring || (d.file->state.phase == SQ_TRANSPORT_FILE_FAILED &&
                                       op != SQ_TRANSPORT_PAUSE))) return SQ_TRANSPORT_BAD_STATE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
   if (!h->opened || !h->device->started) return SQ_TRANSPORT_BAD_STATE;
+  if (op == SQ_TRANSPORT_TOP_BEGIN && d.explicit_commit && !d.play_admitted)
+    return SQ_TRANSPORT_BAD_STATE;
 
   const auto g = c->gesture;
   const auto v = c->value;
-  const bool starts_rim = op == SQ_TRANSPORT_RIM_STEP && !h->rim;
+  const bool starts_rim = op == SQ_TRANSPORT_RIM_STEP && !d.rim;
   if (op == SQ_TRANSPORT_TOP_BEGIN || starts_rim) {
-    if (g <= h->last_gesture) return SQ_TRANSPORT_STALE_GESTURE;
-    if (h->top || h->rim) return SQ_TRANSPORT_BAD_STATE;
+    if (g <= d.last_gesture) return SQ_TRANSPORT_STALE_GESTURE;
+    if (d.top || d.rim) return SQ_TRANSPORT_BAD_STATE;
   } else if (gesture_op) {
-    const auto expected = op < SQ_TRANSPORT_RIM_STEP ? h->top : h->rim;
-    if (g != expected || c->event_order <= h->event_order) return SQ_TRANSPORT_STALE_GESTURE;
-  } else if (op != SQ_TRANSPORT_PAUSE && (h->top || h->rim)) {
+    const auto expected = op < SQ_TRANSPORT_RIM_STEP ? d.top : d.rim;
+    if (g != expected || c->event_order <= d.event_order) return SQ_TRANSPORT_STALE_GESTURE;
+  } else if (op != SQ_TRANSPORT_PAUSE && (d.top || d.rim)) {
     return SQ_TRANSPORT_BAD_STATE;
   }
-  if ((op == SQ_TRANSPORT_SEEK_PAUSED && (v < 0 || v > h->source.frames)) ||
+  if ((op == SQ_TRANSPORT_SEEK_PAUSED && (v < 0 || v > d.source.frames)) ||
       (op == SQ_TRANSPORT_TOP_MOVE && (v < -8 || v > 8)) ||
       (op == SQ_TRANSPORT_SET_BASE_SPEED && (v < .92 || v > 1.08)) ||
-      (op == SQ_TRANSPORT_RIM_STEP && (!valid_speed(v) || v < h->source.base_speed * .75 ||
-                                      v > h->source.base_speed * 1.25))) return SQ_TRANSPORT_INVALID;
+      (op == SQ_TRANSPORT_RIM_STEP && (!valid_speed(v) || v < d.source.base_speed * .75 ||
+                                      v > d.source.base_speed * 1.25))) return SQ_TRANSPORT_INVALID;
   if (h->pending()) return SQ_TRANSPORT_BUSY;
-  h->retiring.reset();
-  h->settle_file_window(h->structural);
+  d.retiring_pcm.reset();
+  d.settle_window(h->structural);
 
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-  const bool needs_file_taps = h->file && (op == SQ_TRANSPORT_PLAY || op == SQ_TRANSPORT_TOP_BEGIN);
+  const bool needs_file_taps = d.file && (op == SQ_TRANSPORT_PLAY || op == SQ_TRANSPORT_TOP_BEGIN);
   if (starts_rim || op == SQ_TRANSPORT_SEEK_PAUSED || needs_file_taps) {
     tr::Snapshot snapshot;
     if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
-    const auto &deck = snapshot.decks[0];
+    const auto &deck = snapshot.decks[slot];
+    if (deck.identity != c->source_id || deck.generation != c->generation) return SQ_TRANSPORT_BUSY;
     if ((starts_rim && !deck.playing) || (op == SQ_TRANSPORT_SEEK_PAUSED && deck.playing))
       return SQ_TRANSPORT_BAD_STATE;
     // READY describes tap coverage, not the existence of forward audio.
-    if (needs_file_taps && op == SQ_TRANSPORT_PLAY && deck.sourceFrame >= h->source.frames)
+    if (needs_file_taps && op == SQ_TRANSPORT_PLAY && deck.sourceFrame >= d.source.frames)
       return SQ_TRANSPORT_BAD_STATE;
-    if (needs_file_taps && !h->file->committed.covers(deck.sourceFrame, h->source.frames))
+    if (needs_file_taps && !d.file->committed.covers(deck.sourceFrame, d.source.frames))
       return SQ_TRANSPORT_BUSY;
+    if (op == SQ_TRANSPORT_SEEK_PAUSED || op == SQ_TRANSPORT_TOP_BEGIN)
+      d.settle_loop(h->structural, deck); // these commands clear the Engine's marks
   }
 
   using tr::Operation;
   bool accepted = false;
   switch (op) {
-    case SQ_TRANSPORT_PLAY: accepted = h->submit(Operation::Play); break;
+    case SQ_TRANSPORT_PLAY: accepted = h->submit(slot, Operation::Play); break;
     case SQ_TRANSPORT_PAUSE:
-      accepted = h->submit(Operation::PauseRestorePace, h->top, h->source.base_speed);
-      if (accepted) h->top = h->rim = 0;
+      accepted = h->submit(slot, Operation::PauseRestorePace, d.top, d.source.base_speed);
+      if (accepted) d.top = d.rim = 0;
       break;
-    case SQ_TRANSPORT_SEEK_PAUSED: accepted = h->submit(Operation::Seek, 0, v); break;
+    case SQ_TRANSPORT_SEEK_PAUSED: accepted = h->submit(slot, Operation::Seek, 0, v); break;
     case SQ_TRANSPORT_TOP_BEGIN:
-      accepted = h->submit(Operation::BeginScratchHeld, g);
-      if (accepted) h->top = h->last_gesture = g;
+      accepted = h->submit(slot, Operation::BeginScratchHeld, g);
+      if (accepted) d.top = d.last_gesture = g;
       break;
-    case SQ_TRANSPORT_TOP_MOVE: accepted = h->move(g, c->event_time_ns, v); break;
+    case SQ_TRANSPORT_TOP_MOVE: accepted = h->move(slot, g, c->event_time_ns, v); break;
     case SQ_TRANSPORT_TOP_END:
     case SQ_TRANSPORT_TOP_CANCEL:
-      accepted = h->submit(op == SQ_TRANSPORT_TOP_END ? Operation::EndScratch : Operation::CancelScratch, g);
-      if (accepted) h->top = 0;
+      accepted = h->submit(slot, op == SQ_TRANSPORT_TOP_END ? Operation::EndScratch : Operation::CancelScratch, g);
+      if (accepted) d.top = 0;
       break;
     case SQ_TRANSPORT_RIM_STEP:
-      accepted = h->step_pace(v);
-      if (accepted && starts_rim) h->rim = h->last_gesture = g;
+      accepted = h->step_pace(slot, v);
+      if (accepted && starts_rim) d.rim = d.last_gesture = g;
       break;
     case SQ_TRANSPORT_RIM_RETURN:
-      accepted = h->submit(Operation::ReturnResidentPace, 0, h->source.base_speed);
-      if (accepted) h->rim = 0;
+      accepted = h->submit(slot, Operation::ReturnResidentPace, 0, d.source.base_speed);
+      if (accepted) d.rim = 0;
       break;
     case SQ_TRANSPORT_SET_BASE_SPEED:
-      accepted = h->submit(Operation::ReturnResidentPace, 0, v);
-      if (accepted) h->source.base_speed = v;
+      accepted = h->submit(slot, Operation::ReturnResidentPace, 0, v);
+      if (accepted) d.source.base_speed = v;
       break;
   }
   if (!accepted) return SQ_TRANSPORT_CORE_REJECTED;
-  if (op == SQ_TRANSPORT_SEEK_PAUSED && h->file) h->file->seek_sequence = h->structural;
-  if (gesture_op) h->event_order = c->event_order;
+  if (op == SQ_TRANSPORT_PLAY) d.play_admitted = true;
+  if (op == SQ_TRANSPORT_SEEK_PAUSED && d.file) d.file->seek_sequence = h->structural;
+  if (gesture_op) d.event_order = c->event_order;
   *sequence = op == SQ_TRANSPORT_TOP_MOVE ? h->sequence : h->structural;
   return SQ_TRANSPORT_OK;
 }
 
+sq_transport_result sq_transport_control(sq_transport_device *h, uint64_t owner,
+    const sq_transport_command_v1 *command, uint64_t *sequence) {
+  return sq_transport_control_v2(h, owner, SQ_TRANSPORT_SLOT_A, command, sequence);
+}
+
 sq_transport_result sq_transport_snapshot(sq_transport_device *h, uint64_t owner,
-                                           sq_transport_snapshot_v1 *out) {
+                                          sq_transport_snapshot_v1 *out) {
   if (!out) return SQ_TRANSPORT_INVALID;
   *out = {};
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
   const auto complete = h->output.engine.completedStructuralSequence();
   tr::Snapshot snapshot;
   if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
-  if (complete == h->structural) h->retiring.reset();
-  const auto &deck = snapshot.decks[0];
-  out->owner = owner; out->output_stream_epoch = h->output.epoch;
-  out->source_id = deck.identity; out->generation = deck.generation;
-  out->rendered_frames = snapshot.renderedFrames;
-  out->completed_structural_sequence = complete;
-  out->last_move_sequence = deck.lastMoveSequence;
-  out->traversal_revision = deck.traversalRevision;
-  out->top_gesture = deck.gesture; out->rim_gesture = h->rim;
-  out->accepted_source_id = h->source.identity; out->accepted_generation = h->source.generation;
-  out->accepted_structural_sequence = h->structural;
-  out->natural_end_count = deck.naturalEndCount;
-  out->natural_end_source_id = deck.naturalEndIdentity;
-  out->natural_end_generation = deck.naturalEndGeneration;
-  out->natural_end_traversal_revision = deck.naturalEndTraversalRevision;
-  out->natural_end_output_stream_epoch = deck.naturalEndOutputStreamEpoch;
-  out->source_frame = deck.sourceFrame; out->rate = deck.rate;
-  out->playing = deck.playing;
-  out->device_result = h->device_result();
-  out->native_error = h->device ? sq_device_native_error(h->device) : h->failed_open_native;
-  if (h->opened) out->transport_flags |= SQ_TRANSPORT_OUTPUT_OPEN;
-  if (h->opened && h->device->started && out->device_result == SQ_DEVICE_OK)
-    out->transport_flags |= SQ_TRANSPORT_OUTPUT_STARTED;
-  if (deck.heldZero) out->transport_flags |= SQ_TRANSPORT_TOP_AT_ZERO;
+  *out = snapshot_common(*h, complete, snapshot);
+  fill_snapshot(h->slots[SQ_TRANSPORT_SLOT_A], snapshot.decks[SQ_TRANSPORT_SLOT_A], *out);
   return SQ_TRANSPORT_OK;
 }
 
 sq_transport_result sq_transport_close(sq_transport_device **host, uint64_t owner) {
-  if (!host) return SQ_TRANSPORT_INVALID;
-  auto *h = *host;
-  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  if (sq_device_close(h->device) != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
-  delete h;
-  *host = nullptr;
-  return SQ_TRANSPORT_OK;
+  return close_transport(host, owner, 0, nullptr);
+}
+
+sq_transport_result sq_transport_close_v1(sq_transport_device **host, uint64_t owner,
+    uint64_t expected_output_stream_epoch, sq_transport_close_outcome_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (!expected_output_stream_epoch) return SQ_TRANSPORT_INVALID;
+  return close_transport(host, owner, expected_output_stream_epoch, out);
 }
 }
