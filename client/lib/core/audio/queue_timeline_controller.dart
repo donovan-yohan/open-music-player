@@ -1029,6 +1029,24 @@ class QueueTimelineController {
     await _enqueueCommand(() => _seek(position));
   }
 
+  /// Recheck inside the command lane, before any continuation or clock mutation.
+  Future<bool> seekSelectedLocal(
+    Duration position, {
+    required bool Function() stillCurrent,
+    required void Function() onAdmitted,
+  }) {
+    if (_disposed) return Future.value(false);
+    return _enqueueCommand(() async {
+      if (_disposed || _engine.clock.isScrubbing || !stillCurrent()) {
+        return false;
+      }
+      onAdmitted();
+      await _seek(position);
+      // Admission to canonical transport, not a native decoder/PCM receipt.
+      return true;
+    });
+  }
+
   Future<void> _seek(Duration position) async {
     final globalMs = _globalForCurrentLocal(position.inMilliseconds);
     await _engine.seek(globalMs);

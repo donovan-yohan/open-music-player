@@ -10,6 +10,8 @@ import '../engine/click_audition_projection.dart';
 import '../engine/click_auditioner.dart';
 import '../engine/playback_engine.dart';
 import '../engine/voice.dart' show JustAudioVoice;
+import '../engine/voice_pool.dart' show VoicePlayAlongCapture;
+import '../storage/secure_storage.dart' show AuthSessionScope;
 import '../engine/native_playback_backend.dart';
 import '../engine/tempo_automation.dart';
 import '../engine/timeline_model.dart';
@@ -37,6 +39,38 @@ class AudioPlaybackDefaults {
   const AudioPlaybackDefaults({this.defaultCrossfadeMs = 0});
 
   final int defaultCrossfadeMs;
+}
+
+/// An unforgeable capture from the selected, loaded ordinary playback source.
+/// Compare lifetimes, not track IDs or revision strings, across async work.
+final class ActivePlayAlongSource {
+  const ActivePlayAlongSource._(this._playback, this._voice, this._current,
+      this._generation, this._stopEpoch, this.queueItemId);
+
+  final PlaybackState _playback;
+  final VoicePlayAlongCapture _voice;
+  final bool Function() _current;
+  final int _generation;
+  final int _stopEpoch;
+  final String queueItemId;
+  int get trackId => _voice.binding.trackId;
+  String get sourceRevision => _voice.binding.sourceRevision;
+  AuthSessionScope get authScope => _voice.binding.authScope;
+  bool get isCurrent => _current() && _voice.isReady;
+  int get readinessEpoch => _voice.readinessEpoch;
+  Duration? get sourcePosition =>
+      isCurrent ? _playback.snapshot.localPosition : null;
+
+  bool sameLifetime(ActivePlayAlongSource other) =>
+      identical(_playback, other._playback) &&
+      identical(_voice.lifetime, other._voice.lifetime) &&
+      _generation == other._generation &&
+      _stopEpoch == other._stopEpoch;
+
+  /// Explicit half-open source-time seek. True means admitted to existing
+  /// transport; use the PlaybackSnapshot stream for accepted position.
+  Future<bool> seek(Duration position, {bool Function()? stillCurrent}) =>
+      _playback._seekPlayAlong(this, position, stillCurrent);
 }
 
 class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
@@ -234,6 +268,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   ValueStream<PlaybackSnapshot> get snapshotStream =>
       _queueController.snapshotStream;
 
+  /// The selected renderer can buffer while the canonical queue snapshot's
+  /// processing state stays ready. Observe its qualified source separately.
+  Stream<void> get playAlongVoiceChanges =>
+      _queueController.engine.pool.voiceStatusStream.map<void>((_) {});
+
   /// Shuffle/repeat are queue-mode facts rather than snapshot facts, so OS
   /// media-session surfaces observe them separately from [snapshotStream].
   Stream<bool> get shuffleEnabledStream =>
@@ -243,6 +282,99 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   /// Monotonic canonical incarnation, including reloads of the same saved ID.
   int get sessionGeneration => _queueController.sessionGeneration;
+
+  int _playAlongStopEpoch = 0;
+  int? _playAlongStopping;
+
+  /// Synchronizes no audio and performs no IO. This does not renew a URL or
+  /// look up a Library track; it intersects the canonical cue with its exact
+  /// remote descriptor and the VoicePool's acknowledged assignment.
+  ActivePlayAlongSource? capturePlayAlongSource() {
+    final engine = _queueController.engine;
+    final selected = snapshot;
+    final cue = currentCueFor(selected);
+    final item = selected.currentMediaItem;
+    if (cue == null ||
+        item == null ||
+        !identical(item, cue.mediaItem) ||
+        selected.currentCueId != cue.cueId ||
+        !_playAlongSelectionAvailable(selected)) {
+      return null;
+    }
+    final binding = signedSourceBindingForItem(item);
+    if (binding == null ||
+        !binding.authScope.isCurrent ||
+        binding.uri != cue.audioUri) {
+      return null;
+    }
+    final voice =
+        engine.pool.capturePlayAlongVoice(cue.cueId, cue.queueItemId, binding);
+    if (voice == null) return null;
+    final generation = sessionGeneration;
+    final account = _accountGeneration;
+    final stopEpoch = _playAlongStopEpoch;
+    final sessionId = selected.sessionId;
+    final cueId = cue.cueId;
+    bool current() {
+      final live = snapshot;
+      final liveItem = live.currentMediaItem;
+      // Snapshot publishes the item and cue together. Voice ownership also
+      // checks the queue occurrence; no per-position lookup across the queue.
+      return _isCurrentAccount(account) &&
+          binding.authScope.isCurrent &&
+          stopEpoch == _playAlongStopEpoch &&
+          generation == sessionGeneration &&
+          _playAlongSelectionAvailable(live) &&
+          live.sessionId == sessionId &&
+          live.currentCueId == cueId &&
+          liveItem != null &&
+          identical(signedSourceBindingForItem(liveItem), binding) &&
+          voice.isCurrent;
+    }
+
+    if (!current()) return null;
+    return ActivePlayAlongSource._(
+        this, voice, current, generation, stopEpoch, cue.queueItemId);
+  }
+
+  bool _playAlongSelectionAvailable(PlaybackSnapshot selection) {
+    final engine = _queueController.engine;
+    return !_disposed &&
+        _accountRetirement == null &&
+        _playAlongStopping == null &&
+        _mixPreview == null &&
+        !engine.usesNativeBackend &&
+        engine.model.isStraightListeningQueue &&
+        !engine.hasClickOutputCustody &&
+        selection.processingState == ProcessingState.ready &&
+        selection.playbackSpeed == 1 &&
+        !selection.pitchPreservationFallback;
+  }
+
+  Future<bool> _seekPlayAlong(ActivePlayAlongSource source, Duration position,
+      bool Function()? stillCurrent) {
+    final transport = _transportCommandGeneration;
+    bool allowed() {
+      if (transport != _transportCommandGeneration ||
+          !(stillCurrent?.call() ?? true) ||
+          !source.isCurrent ||
+          !source._voice.canSeek ||
+          position.isNegative) {
+        return false;
+      }
+      final decodedMs = source._voice.durationMs;
+      return decodedMs != null &&
+          position < Duration(milliseconds: decodedMs) &&
+          position < snapshot.localDuration;
+    }
+
+    if (!allowed()) return Future.value(false);
+    return _queueController.seekSelectedLocal(position, stillCurrent: allowed,
+        onAdmitted: () {
+      _transportCommandGeneration++;
+      _cancelContinuation();
+    });
+  }
 
   /// Read the single active legacy native player under this canonical session.
   /// Caller must also fence its AuthState.sessionRevision around the await.
@@ -1323,7 +1455,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
 
     final refreshedQueue = List<MediaItem>.from(currentQueue);
-    refreshedQueue[index] = item.copyWith(extras: extras);
+    refreshedQueue[index] =
+        bindRemotePlaybackItem(item.copyWith(extras: extras), descriptor);
     await _queueController.setQueue(
       refreshedQueue,
       preserveCurrentTransport: true,
@@ -1424,7 +1557,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             compactAnalysisOverrides(overrides?.toJson()) ?? const {},
       ),
     );
-    return item.copyWith(extras: extras);
+    return copyPlaybackSourceBinding(item, item.copyWith(extras: extras));
   }
 
   @override
@@ -1436,15 +1569,21 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   Future<void> stop() async {
+    final stopEpoch = ++_playAlongStopEpoch;
+    _playAlongStopping = stopEpoch;
     _cancelContinuation();
     // Stop also revokes the preview's right to restore a playing snapshot.
     _mixPreview = null;
     _transportCommandGeneration++;
     _cancelPendingPlayRequests();
-    await _queueController.stop();
-    // Explicit stop/account changes end native asset ownership. The saved
-    // canonical document stays intact; subsequent play must prepare it again.
-    await _queueController.engine.selectLegacyBackend();
+    try {
+      await _queueController.stop();
+      // Explicit stop/account changes end native asset ownership. The saved
+      // canonical document stays intact; subsequent play must prepare it again.
+      await _queueController.engine.selectLegacyBackend();
+    } finally {
+      if (_playAlongStopping == stopEpoch) _playAlongStopping = null;
+    }
   }
 
   Future<void> seek(Duration position) {
@@ -1453,6 +1592,31 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // behind a native gain acknowledgement in the controller queue.
     _transportCommandGeneration++;
     return _queueController.seek(position);
+  }
+
+  /// A desktop slider is bound to the occurrence that accepted its gesture,
+  /// even when it has no Play Along descriptor. Recheck when the command lane
+  /// actually grants access to the clock; an ahead-of-us Next can still be
+  /// pending at pointer-up. A refused gesture does not alter transport state.
+  Future<bool> seekDesktopSlider(Duration position, PlaybackSnapshot selected,
+      {required int transportGeneration,
+      required bool Function() stillCurrent}) {
+    return _queueController.seekSelectedLocal(position, stillCurrent: () {
+      final current = snapshot;
+      return !_disposed &&
+          !isResolvingSignedUrl &&
+          transportGeneration == _transportCommandGeneration &&
+          current.sessionId == selected.sessionId &&
+          current.currentCueId == selected.currentCueId &&
+          current.currentMediaItem != null &&
+          identical(current.currentMediaItem, selected.currentMediaItem) &&
+          !position.isNegative &&
+          position <= current.localDuration &&
+          stillCurrent();
+    }, onAdmitted: () {
+      _transportCommandGeneration++;
+      _cancelContinuation();
+    });
   }
 
   Future<void> beginLocalScrub() {

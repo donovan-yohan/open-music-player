@@ -23,6 +23,10 @@ class ApiClient {
   static final _scopeZoneKey = Object();
 
   AuthSessionScope captureAuthSession() => _storage.captureSession();
+
+  /// The scope this request would normally inherit, including an outer owner.
+  AuthSessionScope captureRequestAuthSession() =>
+      Zone.current[_scopeZoneKey] as AuthSessionScope? ?? captureAuthSession();
   Listenable get authSessionChanges => _storage.sessionChanges;
   bool acceptsAuthSession(AuthSessionScope scope) => _storage.accepts(scope);
 
@@ -32,15 +36,34 @@ class ApiClient {
     return runZoned(action, zoneValues: {_scopeZoneKey: scope});
   }
 
+  static const _dispatchGuardKey = 'authSessionDispatchGuard';
+
   Future<Response<T>> sessionRequest<T>(AuthSessionScope scope, String path,
-      {required String method, Object? data, CancelToken? cancelToken}) async {
+      {required String method,
+      Object? data,
+      Map<String, dynamic>? queryParameters,
+      CancelToken? cancelToken,
+      ResponseType? responseType,
+      bool? followRedirects,
+      bool Function()? stillCurrent,
+      bool retryAuthentication = true}) async {
     final wire = _WireLifetime();
-    final extra = <String, dynamic>{_scopeKey: scope, _wireSettledKey: wire};
+    final extra = <String, dynamic>{
+      _scopeKey: scope,
+      _wireSettledKey: wire,
+      if (stillCurrent != null) _dispatchGuardKey: stillCurrent,
+      if (!retryAuthentication) _authRetryExtraKey: true,
+    };
     try {
       return await _dio.request<T>(path,
           data: data,
+          queryParameters: queryParameters,
           cancelToken: cancelToken,
-          options: Options(method: method, extra: extra));
+          options: Options(
+              method: method,
+              responseType: responseType,
+              followRedirects: followRedirects,
+              extra: extra));
     } finally {
       // Dio may complete cancellation before its adapter actually settles.
       // The shared mutable extra is copied by Dio; use a stable barrier holder.
@@ -696,8 +719,11 @@ class _SessionGuardAdapter implements HttpClientAdapter {
         : options.extra[ApiClient._scopeKey] as AuthSessionScope?;
     final intent =
         options.extra[ApiClient._logoutIntentKey] as AuthSessionScope?;
+    final guard =
+        options.extra[ApiClient._dispatchGuardKey] as bool Function()?;
     if ((scope != null && !storage.accepts(scope)) ||
-        (intent != null && !storage.ownsIntent(intent))) {
+        (intent != null && !storage.ownsIntent(intent)) ||
+        (guard != null && !guard())) {
       throw DioException(
           requestOptions: options,
           type: DioExceptionType.cancel,

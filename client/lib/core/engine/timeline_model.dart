@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import '../../models/mix_plan.dart';
 import '../../models/stem_edits.dart';
 import '../../models/timeline_clip.dart';
+import '../audio/signed_audio_url_service.dart';
 import 'gain_envelope.dart';
 import 'tempo_automation.dart';
 
@@ -13,6 +14,8 @@ class MixClip {
   final TimelineClip placement;
   final GainEnvelope envelope;
   final String audioSourceRef;
+  // Adjacent provenance only; not part of transport placement/equality.
+  final SignedAudioSourceBinding? signedSource;
   final String? queueItemId;
   final double playbackRate;
   final String pitchMode;
@@ -26,6 +29,7 @@ class MixClip {
     required this.placement,
     this.envelope = const GainEnvelope.flat(),
     String? audioSourceRef,
+    this.signedSource,
     this.queueItemId,
     double playbackRate = 1,
     this.pitchMode = 'preserve',
@@ -136,6 +140,7 @@ class MixClip {
         placement: placement,
         envelope: envelope,
         audioSourceRef: audioSourceRef,
+        signedSource: signedSource,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,
@@ -149,6 +154,7 @@ class MixClip {
         placement: placement,
         envelope: nextEnvelope,
         audioSourceRef: audioSourceRef,
+        signedSource: signedSource,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,

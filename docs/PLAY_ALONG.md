@@ -12,6 +12,45 @@ Both routes require an authenticated Library member for the track; a missing or 
 
 UI rule: a delayed response cannot attach to another selection just because the track ID or duration matches. Recheck the captured account, selected occurrence and source revision at publication. Preserve ready lyrics across passive polls only while `lyric_revision` remains equal; a changed or absent lyric revision must retire the previously accepted cues without discarding a still-current chart. A seek, pause, buffering transition or rate change should change the timeline projection, not issue another backend lookup. During a scrub, show the existing transport's preview position (do not issue repeated seeks); commit through the real player and reconcile to its accepted position. Use the full view only for an unambiguous selected source, not a clock for overlapping voices.
 
+## Flutter desktop transport contract
+
+Open Play Along from the desktop listening transport when it has a qualified
+source and room for the dock. The host owns the visit, not the player. Opening
+resolves lyrics; the chord job starts only on **Generate chords** (or an
+explicit chord retry). Chord polling may retain already accepted same-revision
+lyrics, but a same-source buffering and Ready transition does not trigger
+another lyric lookup. A route change
+(including navigation to DJ), a closed dock, or a retired source invalidates
+outstanding actions. A capture proves only the canonical listening route, not
+the system audio mix.
+
+The host obtains an `ActivePlayAlongSource?` from `PlaybackState`, compares
+captures with `sameLifetime`, and reads the canonical local `sourcePosition`.
+Source capture, position ticks, Pause, and seeks do not initiate requests. The
+ordinary slider's pointer preview is read-only for the dock. An explicit cue
+seek checks the backend extent and admitted voice/queue extents, refuses at EOF
+or during another scrub, and rechecks in the canonical command lane. A `true`
+result means transport admission, not an audio-device acknowledgement; the
+player's existing snapshot still owns the accepted position.
+
+The process-only binding is captured from the account-scoped
+`POST /playback/urls` descriptor, through `PlaybackSourceResolver.resolveQueue`
+and the selected `MediaItem`/cue into the ordinary timeline. `VoicePool` retains
+that binding on its source owner and only qualifies it after the direct resolver
+URI is loaded and ready. The Go revision identifies the immutable object key,
+stored digest, size and track; it is neither an ETag nor a Library track ID. No
+revision is persisted or inferred from queue metadata. Restore and start
+recovery must resolve again and actually load that source. URL refresh can
+publish new queue metadata without reopening a voice at the same URI; a new
+binding cannot qualify that retained old load. Auth lifetime retirement and
+assignment/selection replacement retire pending work, including same-track ABA.
+
+The initial scope is a straight, full-source ordinary remote HTTPS queue at
+unity speed. Cached/downloaded files, native prepared playback, authored mixes,
+overlap, auxiliary click output, and unsupported pitch modes are withheld.
+Qualification here is source tracing plus Flutter host fixtures, not a mounted
+desktop player or real-song alignment claim.
+
 ## Self-hosted opt-in
 
 - `PLAY_ALONG_LYRICS_ENABLED=true` explicitly enables external lookup only for eligible newly ingested YouTube sources with affirmative public visibility from the pinned extractor and a probed playable duration bound to committed bytes. Use the ingested title and artist to corroborate a MusicBrainz candidate, not display fields rewritten by that same match. Unknown or non-public visibility, legacy tracks with no evidence, SoundCloud, private uploads, and globally user-edited metadata are excluded. Per-account overrides are never forwarded. The resolver sends no audio or source URLs and does not durably store lyrics. Check provider/display/caching terms before public rollout.

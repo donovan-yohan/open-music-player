@@ -16,7 +16,20 @@ import 'desktop_motion.dart';
 
 /// A view of the canonical listening owner, not a second player/controller.
 class DesktopTransport extends StatelessWidget {
-  const DesktopTransport({super.key});
+  const DesktopTransport({
+    super.key,
+    this.playAlongToggle,
+    this.scrub,
+    this.captureScrubSource,
+    this.seekFocus,
+    this.primaryFocus,
+  });
+
+  final Widget? playAlongToggle;
+  final DesktopTransportScrub? scrub;
+  final ActivePlayAlongSource? Function()? captureScrubSource;
+  final FocusNode? seekFocus;
+  final FocusNode? primaryFocus;
 
   @override
   Widget build(BuildContext context) {
@@ -104,6 +117,7 @@ class DesktopTransport extends StatelessWidget {
                                     if (pending)
                                       IconButton(
                                         tooltip: 'Cancel playback',
+                                        focusNode: primaryFocus,
                                         style: _transportCellStyle(context),
                                         iconSize: 24,
                                         onPressed: () => cancelRadio(context,
@@ -121,6 +135,7 @@ class DesktopTransport extends StatelessWidget {
                                             ? Icons.pause
                                             : Icons.play_arrow,
                                         primary: true,
+                                        focusNode: primaryFocus,
                                       ),
                                     const _TransportCommand(
                                         id: CommandId.next, tooltip: 'Next'),
@@ -134,7 +149,11 @@ class DesktopTransport extends StatelessWidget {
                                 key: const ValueKey('soundq_desktop_seek_cell'),
                                 constraints:
                                     const BoxConstraints(minHeight: 52),
-                                child: const _DesktopSeekBar(),
+                                child: _DesktopSeekBar(
+                                  sharedScrub: scrub,
+                                  captureSource: captureScrubSource,
+                                  focusNode: seekFocus,
+                                ),
                               ),
                             ],
                           ),
@@ -143,14 +162,18 @@ class DesktopTransport extends StatelessWidget {
                           child: Align(
                             key: const ValueKey('soundq_desktop_queue_cell'),
                             alignment: Alignment.centerRight,
-                            child: IconButton(
-                              tooltip: 'Open queue',
-                              style:
-                                  _transportCellStyle(context, leading: true),
-                              iconSize: 24,
-                              onPressed: () => context.go('/queue'),
-                              icon: const Icon(Icons.queue_music),
-                            ),
+                            child:
+                                Row(mainAxisSize: MainAxisSize.min, children: [
+                              if (playAlongToggle != null) playAlongToggle!,
+                              IconButton(
+                                tooltip: 'Open queue',
+                                style: _transportCellStyle(context,
+                                    leading: playAlongToggle == null),
+                                iconSize: 24,
+                                onPressed: () => context.go('/queue'),
+                                icon: const Icon(Icons.queue_music),
+                              ),
+                            ]),
                           ),
                         ),
                       ],
@@ -164,6 +187,30 @@ class DesktopTransport extends StatelessWidget {
       },
     );
   }
+}
+
+class DesktopPlayAlongToggle extends StatelessWidget {
+  const DesktopPlayAlongToggle({
+    super.key,
+    required this.focusNode,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final FocusNode focusNode;
+  final bool selected;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: 'Play Along',
+        focusNode: focusNode,
+        style: _transportCellStyle(context, leading: true),
+        iconSize: 24,
+        isSelected: selected,
+        onPressed: onPressed,
+        icon: const Icon(Icons.lyrics_outlined),
+      );
 }
 
 /// Paint-only one-pixel junctions do not steal layout pixels from native targets.
@@ -450,11 +497,13 @@ class _TransportCommand extends StatelessWidget {
     required this.tooltip,
     this.icon,
     this.primary = false,
+    this.focusNode,
   });
   final CommandId id;
   final String tooltip;
   final IconData? icon;
   final bool primary;
+  final FocusNode? focusNode;
 
   @override
   Widget build(BuildContext context) {
@@ -473,6 +522,7 @@ class _TransportCommand extends StatelessWidget {
       valueListenable: command.availability,
       builder: (context, availability, _) => IconButton(
         tooltip: tooltip,
+        focusNode: focusNode,
         iconSize: 24,
         style: _transportCellStyle(context,
             primary: primary, leading: id == CommandId.toggleShuffle),
@@ -500,17 +550,146 @@ class _TransportCommand extends StatelessWidget {
   }
 }
 
+typedef _LocalSeekIdentity = (String, String?);
+
+/// The existing slider is the sole writer. The dock can observe this pointer
+/// preview for its exact captured source, but can neither update nor commit it.
+class DesktopTransportScrub extends ChangeNotifier {
+  int _epoch = 0;
+  // A completed or canceled gesture still supersedes older cue intents.
+  int get inputEpoch => _epoch;
+  _DesktopScrubSample? _sample;
+  bool get isPreviewing => _sample != null;
+
+  void _publish(_DesktopScrubSample? sample) {
+    if (_sample == sample) return;
+    _sample = sample;
+    notifyListeners();
+  }
+
+  void cancel() {
+    _epoch++;
+    _publish(null);
+  }
+
+  Duration? positionFor(ActivePlayAlongSource source) {
+    final sample = _sample;
+    final captured = sample?.source;
+    return captured != null &&
+            captured.isCurrent &&
+            source.sameLifetime(captured)
+        ? sample!.position
+        : null;
+  }
+}
+
+class _DesktopScrubSample {
+  const _DesktopScrubSample(this.position, this.identity, this.source);
+  final Duration position;
+  final _LocalSeekIdentity identity;
+  final ActivePlayAlongSource? source;
+}
+
 class _DesktopSeekBar extends StatefulWidget {
-  const _DesktopSeekBar();
+  const _DesktopSeekBar({this.sharedScrub, this.captureSource, this.focusNode});
+
+  final DesktopTransportScrub? sharedScrub;
+  final ActivePlayAlongSource? Function()? captureSource;
+  final FocusNode? focusNode;
 
   @override
   State<_DesktopSeekBar> createState() => _DesktopSeekBarState();
 }
 
 class _DesktopSeekBarState extends State<_DesktopSeekBar> {
-  // Pointer preview only. The playback owner remains the sole accepted cursor.
-  double? _preview;
-  (String, String?)? _gestureIdentity;
+  final _localScrub = DesktopTransportScrub();
+  DesktopTransportScrub get _scrub => widget.sharedScrub ?? _localScrub;
+  final _pointers = <int>{};
+  bool _multiplePointers = false;
+  ({
+    _LocalSeekIdentity identity,
+    PlaybackState playback,
+    PlaybackSnapshot selected,
+    int transport,
+    ActivePlayAlongSource? source,
+    int? readiness,
+    int epoch
+  })? _gesture;
+  double? _releasedValue;
+
+  @override
+  void dispose() {
+    _localScrub.dispose();
+    super.dispose();
+  }
+
+  void _start(_LocalSeekIdentity identity, double value) {
+    if (_multiplePointers) return;
+    final playback = context.read<PlaybackState>();
+    final snapshot = playback.snapshot;
+    if (identity != (snapshot.sessionId, snapshot.currentCueId)) return;
+    final source = widget.captureSource?.call();
+    _gesture = (
+      identity: identity,
+      playback: playback,
+      selected: snapshot,
+      transport: playback.transportCommandGeneration,
+      source: source,
+      readiness: source?.readinessEpoch,
+      epoch: ++_scrub._epoch
+    );
+    _releasedValue = null;
+    _update(value);
+  }
+
+  void _update(double value) {
+    final gesture = _gesture;
+    if (gesture == null || gesture.epoch != _scrub._epoch) return;
+    _scrub._publish(_DesktopScrubSample(Duration(milliseconds: value.round()),
+        gesture.identity, gesture.source));
+  }
+
+  void _finish(double? value) {
+    final gesture = _gesture;
+    _gesture = null;
+    _releasedValue = null;
+    if (gesture == null || gesture.epoch != _scrub._epoch) return;
+    _scrub._publish(null);
+    if (value == null || _multiplePointers) return;
+    final playback = gesture.playback;
+    final snapshot = playback.snapshot;
+    final duration = snapshot.localDuration.inMilliseconds;
+    if (!identical(context.read<PlaybackState>(), playback) ||
+        gesture.identity != (snapshot.sessionId, snapshot.currentCueId) ||
+        !identical(
+            gesture.selected.currentMediaItem, snapshot.currentMediaItem) ||
+        playback.isResolvingSignedUrl ||
+        duration <= 0) {
+      return;
+    }
+    final scrub = _scrub;
+    bool stillCurrent() =>
+        mounted &&
+        identical(_scrub, scrub) &&
+        gesture.epoch == scrub.inputEpoch &&
+        identical(context.read<PlaybackState>(), playback);
+    final source = gesture.source;
+    if (source != null) {
+      // Qualified source time is half-open. The source guard runs again when
+      // this seek actually reaches the canonical transport queue.
+      final target =
+          Duration(milliseconds: value.round().clamp(0, duration - 1));
+      unawaited(source.seek(target,
+          stillCurrent: () =>
+              stillCurrent() &&
+              playback.transportCommandGeneration == gesture.transport &&
+              source.readinessEpoch == gesture.readiness));
+    } else {
+      final target = Duration(milliseconds: value.round().clamp(0, duration));
+      unawaited(playback.seekDesktopSlider(target, gesture.selected,
+          transportGeneration: gesture.transport, stillCurrent: stillCurrent));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -527,13 +706,27 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
             snapshot.currentMediaItem != null,
       );
     });
-    final identity = context.select<PlaybackState, (String, String?)>(
+    final identity = context.select<PlaybackState, _LocalSeekIdentity>(
       (playback) =>
           (playback.snapshot.sessionId, playback.snapshot.currentCueId),
     );
+    return ListenableBuilder(
+      listenable: _scrub,
+      builder: (context, _) => _buildSlider(context, progress, identity),
+    );
+  }
+
+  Widget _buildSlider(BuildContext context, (Duration, Duration, bool) progress,
+      _LocalSeekIdentity identity) {
     final duration = progress.$2.inMilliseconds;
-    final shown = _gestureIdentity == identity ? _preview : null;
-    final position = (shown?.round() ?? progress.$1.inMilliseconds).clamp(
+    final sample = _scrub._sample;
+    final shown = progress.$3 &&
+            sample?.identity == identity &&
+            sample?.source?.isCurrent != false
+        ? sample?.position
+        : null;
+    final position =
+        (shown?.inMilliseconds ?? progress.$1.inMilliseconds).clamp(
       0,
       duration > 0 ? duration : 0,
     );
@@ -556,6 +749,7 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
       if (painter.width > timeWidth) timeWidth = painter.width;
       painter.dispose();
     }
+    final enabled = duration > 0 && progress.$3;
     return Row(
       children: [
         SizedBox(
@@ -563,48 +757,51 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
           child: Text(elapsed, textAlign: TextAlign.end, style: timeStyle),
         ),
         Expanded(
-          child: Slider(
-            key: const ValueKey('soundq_desktop_seek'),
-            value: position.toDouble(),
-            max: duration > 0 ? duration.toDouble() : 1,
-            semanticFormatterCallback: (value) =>
-                '${_format(Duration(milliseconds: value.round()))} of ${_format(progress.$2)}',
-            onChangeStart: duration > 0 && progress.$3
-                ? (value) => setState(() {
-                      _gestureIdentity = identity;
-                      _preview = value;
-                    })
-                : null,
-            onChanged: duration > 0 && progress.$3
-                ? (value) => setState(() {
-                      _gestureIdentity ??= identity;
-                      _preview = value;
-                    })
-                : null,
-            onChangeEnd: duration > 0 && progress.$3
-                ? (value) {
-                    final playback = context.read<PlaybackState>();
-                    final latest = playback.snapshot;
-                    final accepted = _gestureIdentity ==
-                        (latest.sessionId, latest.currentCueId);
-                    setState(() {
-                      _preview = null;
-                      _gestureIdentity = null;
-                    });
-                    if (accepted && !playback.isResolvingSignedUrl) {
-                      unawaited(
-                        playback.seek(
-                          Duration(
-                            milliseconds: value.round().clamp(
-                                  0,
-                                  latest.localDuration.inMilliseconds,
-                                ),
-                          ),
-                        ),
-                      );
+          child: Listener(
+            onPointerDown: (event) {
+              _pointers.add(event.pointer);
+              if (_pointers.length > 1) {
+                _multiplePointers = true;
+                _scrub.cancel();
+              }
+            },
+            onPointerUp: (event) {
+              // Gesture routing publishes the slider's value during this
+              // event. Only a genuine pointer release may commit it.
+              scheduleMicrotask(() {
+                if (!mounted || !_pointers.remove(event.pointer)) return;
+                if (_pointers.isEmpty) {
+                  _finish(_releasedValue);
+                  _multiplePointers = false;
+                }
+              });
+            },
+            onPointerCancel: (event) {
+              _pointers.remove(event.pointer);
+              _finish(null);
+              if (_pointers.isEmpty) _multiplePointers = false;
+            },
+            child: Slider(
+              key: const ValueKey('soundq_desktop_seek'),
+              focusNode: widget.focusNode,
+              value: position.toDouble(),
+              max: duration > 0 ? duration.toDouble() : 1,
+              semanticFormatterCallback: (value) =>
+                  '${_format(Duration(milliseconds: value.round()))} of $total',
+              onChangeStart:
+                  enabled ? (value) => _start(identity, value) : null,
+              onChanged: enabled ? _update : null,
+              onChangeEnd: enabled
+                  ? (value) {
+                      // Accessibility and keyboard actions have no pointer sequence.
+                      if (_pointers.isEmpty) {
+                        _finish(value);
+                      } else {
+                        _releasedValue = value;
+                      }
                     }
-                  }
-                : null,
+                  : null,
+            ),
           ),
         ),
         SizedBox(

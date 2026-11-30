@@ -7,6 +7,7 @@ import '../../shared/models/track.dart'
     show resolveTrackArtworkDescriptor, trackArtworkKindFromPayload;
 import 'audio_source_resolution_policy.dart';
 import 'local_audio_artifact_resolver.dart';
+import 'playback_media_item_source.dart';
 import 'queue_persistence.dart';
 import 'signed_audio_url_service.dart';
 
@@ -300,25 +301,28 @@ class PlaybackSourceResolver {
     SignedAudioDescriptor descriptor, {
     String? likedAccountId,
   }) {
-    return _mediaItem(
-        track,
-        descriptor.trackId,
-        {
-          'url': descriptor.url,
-          'expiresAt': descriptor.expiresAt.toIso8601String(),
-          if (descriptor.contentType != null)
-            'contentType': descriptor.contentType,
-          if (descriptor.sizeBytes != null) 'sizeBytes': descriptor.sizeBytes,
-          if (descriptor.codec != null) 'codec': descriptor.codec,
-          if (descriptor.bitrateKbps != null)
-            'bitrateKbps': descriptor.bitrateKbps,
-          if (descriptor.sampleRateHz != null)
-            'sampleRateHz': descriptor.sampleRateHz,
-          if (descriptor.channels != null) 'channels': descriptor.channels,
-          if (descriptor.etag != null) 'etag': descriptor.etag,
-          if (descriptor.storageKeyVersion != null)
-            'storageKeyVersion': descriptor.storageKeyVersion,
-        },
-        likedAccountId);
+    return bindRemotePlaybackItem(
+        _mediaItem(
+            track,
+            descriptor.trackId,
+            {
+              'url': descriptor.url,
+              'expiresAt': descriptor.expiresAt.toIso8601String(),
+              if (descriptor.contentType != null)
+                'contentType': descriptor.contentType,
+              if (descriptor.sizeBytes != null)
+                'sizeBytes': descriptor.sizeBytes,
+              if (descriptor.codec != null) 'codec': descriptor.codec,
+              if (descriptor.bitrateKbps != null)
+                'bitrateKbps': descriptor.bitrateKbps,
+              if (descriptor.sampleRateHz != null)
+                'sampleRateHz': descriptor.sampleRateHz,
+              if (descriptor.channels != null) 'channels': descriptor.channels,
+              if (descriptor.etag != null) 'etag': descriptor.etag,
+              if (descriptor.storageKeyVersion != null)
+                'storageKeyVersion': descriptor.storageKeyVersion,
+            },
+            likedAccountId),
+        descriptor);
   }
 }

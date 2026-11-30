@@ -222,6 +222,7 @@ class PlaybackEngine implements PlaybackEngineControls {
   TimelineClock get clock => _native?.clock ?? _clock;
   TimelineModel get model => _model;
   ClickAuditionState get clickAuditionState => _clickAuditioner.state;
+  bool get hasClickOutputCustody => _clickAuditioner.hasOutputCustody;
   Stream<ClickAuditionState> get clickAuditionStateStream =>
       _clickAuditioner.stateStream;
   Stream<ClipCompletionEvent> get clipCompletionStream =>

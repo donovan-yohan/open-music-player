@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import '../audio/signed_audio_url_service.dart';
 import '../cache/playback_cache_manager.dart';
 import 'engine_audio_source_resolver.dart';
 import 'tempo_automation.dart';
@@ -29,6 +30,27 @@ class VoiceSourceReadCapture {
     if (!_isCurrent()) throw StateError('native-readback-stale');
     return result;
   }
+}
+
+/// One admitted remote assignment, including its selection incarnation.
+final class VoicePlayAlongCapture {
+  VoicePlayAlongCapture._(this.binding, this.lifetime, this._current,
+      this._ready, this._seekSettled, this._readinessEpoch, this._voice);
+
+  final SignedAudioSourceBinding binding;
+  final Object lifetime;
+  final bool Function() _current;
+  final bool Function() _ready;
+  final bool Function() _seekSettled;
+  final int Function() _readinessEpoch;
+  final Voice _voice;
+
+  /// Transient decoder readiness does not change the loaded assignment.
+  int get readinessEpoch => _readinessEpoch();
+  bool get isCurrent => _current();
+  bool get isReady => isCurrent && _ready();
+  bool get canSeek => isReady && _seekSettled();
+  int? get durationMs => _voice.currentDurationMs;
 }
 
 class DriftCorrectionEvent {
@@ -156,6 +178,8 @@ class VoicePool {
   bool get hasPitchFallback => _pitchFallbackClipIds.isNotEmpty;
   Set<String> get pitchFallbackClipIds =>
       Set.unmodifiable(_pitchFallbackClipIds);
+
+  /// Renderer status and source-mapping settlement; a map may be repeated.
   Stream<Map<String, VoiceEventKind>> get voiceStatusStream =>
       _voiceStatusController.stream;
   Stream<DriftCorrectionEvent> get driftCorrectionStream =>
@@ -200,6 +224,67 @@ class VoicePool {
     return VoiceSourceReadCapture._(voice!, current);
   }
 
+  /// The normal queue opens its exact signed URI through the direct resolver.
+  /// Never qualify a replacement URI, an inferred track ID, or a cache lease.
+  VoicePlayAlongCapture? capturePlayAlongVoice(
+      String clipId, String queueItemId, SignedAudioSourceBinding binding) {
+    final voice = _activeVoices[clipId];
+    if (voice == null || _resolver is! DirectEngineAudioSourceResolver) {
+      return null;
+    }
+    final owner = _sourceOwners[voice];
+    final source = owner?.source;
+    final identity = _activeSourceIdentities[clipId];
+    if (owner == null ||
+        source == null ||
+        identity == null ||
+        source.isLocal ||
+        source.uri != binding.uri ||
+        !identical(owner.signedSource, binding) ||
+        owner.queueItemId != queueItemId ||
+        owner.trackId != binding.trackId.toString()) {
+      return null;
+    }
+    final lifetime = owner.playAlongLifetime ??= Object();
+    bool current() {
+      final active = _activeClips[clipId];
+      final tuning = _voiceTuning[voice];
+      return _started &&
+          _stopFuture == null &&
+          _disposeFuture == null &&
+          _model.isStraightListeningQueue &&
+          _clock.rate == 1 &&
+          _activeVoices.length == 1 &&
+          identical(_activeVoices[clipId], voice) &&
+          identical(_sourceOwners[voice], owner) &&
+          identical(owner.playAlongLifetime, lifetime) &&
+          !owner.readTerminal &&
+          identical(_activeSourceIdentities[clipId], identity) &&
+          voice.isLoaded &&
+          active != null &&
+          active.isActiveAt(_clock.positionMs) &&
+          active.queueItemId == queueItemId &&
+          identical(active.signedSource, binding) &&
+          tuning?.speed == 1 &&
+          tuning?.pitchFactor == 1 &&
+          // The pinned Darwin JustAudio consumer has no pitch-shift command;
+          // at unity speed the source is unshifted even when setPitch refused.
+          (tuning?.pitchSupported == true ||
+              (!kIsWeb &&
+                  defaultTargetPlatform == TargetPlatform.macOS &&
+                  voice is JustAudioVoice));
+    }
+
+    // A same-source seek enters mapping validation without changing decoder
+    // readiness. Do not drop an already accepted document during that seek.
+    bool ready() =>
+        voice.isReady && _voiceStatus[clipId] == VoiceEventKind.ready;
+    bool seekSettled() => _pendingReadValidations == 0;
+    if (!current() || !ready() || !seekSettled()) return null;
+    return VoicePlayAlongCapture._(binding, lifetime, current, ready,
+        seekSettled, () => owner.playAlongReadinessEpoch, voice);
+  }
+
   void _revokeSourceReads({bool terminal = false}) {
     for (final owner in _sourceOwners.values) {
       owner.revokeRead(terminal: terminal);
@@ -222,13 +307,23 @@ class VoicePool {
   void _revokeChangedReadMapping(TimelineModel model, int globalMs,
       {bool force = false}) {
     final active = model.activeClipsAt(globalMs).take(_maxVoices).toList();
-    if (force ||
-        active.length != _activeClips.length ||
+    final mappingChanged = active.length != _activeClips.length ||
         active.any((clip) =>
             _activeClips[clip.id] == null ||
-            !_sameReadMapping(_activeClips[clip.id]!, clip))) {
+            !_sameReadMapping(_activeClips[clip.id]!, clip));
+    if (force || mappingChanged) {
       _readMappingRevision++;
       _revokeSourceReads();
+    }
+    // A seek within the same admitted source is not a new lane owner. A real
+    // mapping change or proof replacement is, even if it returns to A later.
+    if (mappingChanged ||
+        !model.isStraightListeningQueue ||
+        active.any((clip) => !identical(
+            _activeClips[clip.id]?.signedSource, clip.signedSource))) {
+      for (final owner in _sourceOwners.values) {
+        owner.playAlongLifetime = null;
+      }
     }
   }
 
@@ -366,7 +461,18 @@ class VoicePool {
             readMappingRevision == _readMappingRevision;
       } finally {
         if (validatesRead) _pendingReadValidations--;
-        if (admitted) _admitSourceReads();
+        if (admitted) {
+          _admitSourceReads();
+          // Ready can precede the seek ACK. A paused consumer has no next
+          // clock event to retry capture after the latest validation drains.
+          if (validatesRead &&
+              _pendingReadValidations == 0 &&
+              _started &&
+              _stopFuture == null &&
+              _disposeFuture == null) {
+            _publishStatus();
+          }
+        }
       }
     });
     _syncChain = next.then((_) {}, onError: (_) {});
@@ -1244,6 +1350,11 @@ class VoicePool {
           event.kind == VoiceEventKind.completed) {
         _sourceOwners[voice]?.revokeRead(terminal: true);
       }
+      if (event.kind != VoiceEventKind.ready &&
+          _voiceStatus[clipId] == VoiceEventKind.ready) {
+        final owner = _sourceOwners[voice];
+        if (owner != null) owner.playAlongReadinessEpoch++;
+      }
       _voiceStatus[clipId] = event.kind;
       _publishStatus();
       _updateBufferingHold();
@@ -1331,6 +1442,7 @@ class VoicePool {
     final appliedPitchFactor =
         pitchChanged ? pitchFactor : previous.pitchFactor;
     final owner = _sourceOwners[voice];
+    if (safeRate != 1 || pitchFactor != 1) owner?.playAlongLifetime = null;
     try {
       if (speedChanged) await voice.setSpeed(safeRate);
       if (pitchChanged || pitchSupported == null) {
@@ -1427,12 +1539,16 @@ class _VoiceSourceOwner {
       : clipId = clip.id,
         queueItemId = clip.queueItemId,
         trackId = clip.trackId,
-        audioSourceRef = clip.audioSourceRef;
+        audioSourceRef = clip.audioSourceRef,
+        signedSource = clip.signedSource;
 
   final String clipId;
   final String? queueItemId;
   final String trackId;
   final String audioSourceRef;
+  final SignedAudioSourceBinding? signedSource;
+  Object? playAlongLifetime;
+  int playAlongReadinessEpoch = 0;
   ResolvedAudioSource? source;
   _SourceReadScope? readScope;
   bool readTerminal = false;

@@ -79,6 +79,11 @@ class ClickAuditioner {
       const ClickAuditionState(ClickAuditionStatus.inactive);
 
   ClickAuditionState get state => _state;
+
+  /// Includes an opening lease and native output still draining after close.
+  bool get hasOutputCustody =>
+      _request != null || _output != null || _retirements.isNotEmpty;
+
   Stream<ClickAuditionState> get stateStream => _stateController.stream;
 
   ClickAuditionLease open(ClickAuditionRequest request) {

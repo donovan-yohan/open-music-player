@@ -2,11 +2,34 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../api/api_client.dart';
+import '../storage/secure_storage.dart';
 
 const int defaultSignedAudioTtlSeconds = 5 * 60;
 
 typedef PlaybackUrlRequester = Future<Map<String, dynamic>> Function(
     Map<String, dynamic> body);
+
+final _revisionPattern = RegExp(r'^[0-9a-f]{64}$');
+
+/// No normalization: this opaque token is shared verbatim with the Go producer.
+String? parsePlaybackRevision(Object? value) =>
+    value is String && value.length == 64 && _revisionPattern.hasMatch(value)
+        ? value
+        : null;
+
+/// A private-to-this-process remote source receipt. A descriptor parsed from
+/// JSON alone, fixture requester or library metadata does not mint authority.
+final class SignedAudioSourceBinding {
+  const SignedAudioSourceBinding._(
+      this.trackId, this.uri, this.sourceRevision, this.authScope);
+
+  final int trackId;
+  final Uri uri;
+  final String sourceRevision;
+  final AuthSessionScope authScope;
+}
+
+final _sourceBindings = Expando<SignedAudioSourceBinding>();
 
 class SignedAudioDescriptor {
   final int trackId;
@@ -20,6 +43,8 @@ class SignedAudioDescriptor {
   final int? channels;
   final String? etag;
   final String? storageKeyVersion;
+  final String? sourceRevision;
+  SignedAudioSourceBinding? get sourceBinding => _sourceBindings[this];
 
   const SignedAudioDescriptor({
     required this.trackId,
@@ -33,6 +58,7 @@ class SignedAudioDescriptor {
     this.channels,
     this.etag,
     this.storageKeyVersion,
+    this.sourceRevision,
   });
 
   factory SignedAudioDescriptor.fromJson(Map<String, dynamic> json) {
@@ -62,6 +88,7 @@ class SignedAudioDescriptor {
       channels: json['channels'] as int?,
       etag: json['etag'] as String?,
       storageKeyVersion: json['storageKeyVersion'] as String?,
+      sourceRevision: parsePlaybackRevision(json['sourceRevision']),
     );
   }
 
@@ -199,8 +226,28 @@ class SignedAudioUrlService {
     };
 
     try {
-      final data = await _request(body);
-      return SignedAudioUrlResponse.fromJson(data);
+      final api = _api;
+      final scope = api?.captureRequestAuthSession();
+      final data = api == null || scope == null
+          ? await _request(body)
+          : await api.inAuthSession(scope, () => _request(body));
+      final response = SignedAudioUrlResponse.fromJson(data);
+      if (scope != null && api!.acceptsAuthSession(scope)) {
+        for (final descriptor in response.urls) {
+          final revision = descriptor.sourceRevision;
+          final uri = Uri.tryParse(descriptor.url);
+          if (revision != null &&
+              uri != null &&
+              uri.scheme == 'https' &&
+              uri.host.isNotEmpty &&
+              uri.userInfo.isEmpty &&
+              !uri.hasFragment) {
+            _sourceBindings[descriptor] = SignedAudioSourceBinding._(
+                descriptor.trackId, uri, revision, scope);
+          }
+        }
+      }
+      return response;
     } on DioException catch (error) {
       final mapped = SignedAudioUrlException.fromDio(error);
       _debugPlaybackUrlFailure(mapped);

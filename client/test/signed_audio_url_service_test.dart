@@ -3,9 +3,38 @@ import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 
 void main() {
   group('SignedAudioUrlService', () {
+    test('uses only a literal lowercase 64-hex optional source revision', () {
+      final revision = List.filled(64, 'a').join();
+      final json = <String, dynamic>{
+        'trackId': 42,
+        'url': 'https://objects.example/object',
+        'expiresAt': '2037-01-01T00:00:00Z',
+      };
+      expect(SignedAudioDescriptor.fromJson(json).sourceRevision, isNull);
+      for (final value in [
+        null,
+        42,
+        {},
+        '',
+        ' $revision',
+        '$revision\n',
+        revision.toUpperCase(),
+        '42',
+        revision
+      ]) {
+        final descriptor = SignedAudioDescriptor.fromJson({
+          ...json,
+          'sourceRevision': value,
+        });
+        expect(descriptor.sourceRevision, value == revision ? revision : null);
+        expect(descriptor.sourceBinding, isNull);
+        expect(descriptor.url, json['url']);
+      }
+    });
     test(
       'requests signed playback descriptors with normalized track IDs',
       () async {
+        final revision = List.filled(64, 'a').join();
         Map<String, dynamic>? capturedBody;
         final service = SignedAudioUrlService.withRequester((body) async {
           capturedBody = body;
@@ -26,6 +55,7 @@ void main() {
                 'channels': 2,
                 'etag': 'etag-42',
                 'storageKeyVersion': 'v7',
+                'sourceRevision': revision,
               },
             ],
           };
@@ -47,6 +77,8 @@ void main() {
         expect(descriptor.channels, 2);
         expect(descriptor.etag, 'etag-42');
         expect(descriptor.storageKeyVersion, 'v7');
+        expect(descriptor.sourceRevision, revision);
+        expect(descriptor.sourceBinding, isNull);
       },
     );
 

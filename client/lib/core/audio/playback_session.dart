@@ -1390,6 +1390,7 @@ class PlaybackCue {
         placement: placement,
         envelope: envelope,
         audioSourceRef: audioUri.toString(),
+        signedSource: signedSourceBindingForItem(mediaItem),
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,
