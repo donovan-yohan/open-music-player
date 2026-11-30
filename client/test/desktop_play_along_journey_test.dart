@@ -936,23 +936,48 @@ void main() {
         final outgoing = tester
             .widget<DesktopPlayAlongPanel>(find.byType(DesktopPlayAlongPanel))
             .visit!;
+        final initialRead = outgoing.chordRead!;
+        expect(initialRead.document.chords.chart, isNull);
         await tester.tap(find.text('Generate chords'));
         await _until(
             tester, () => outgoing.chordSubmitting && f.calls.length == 2);
         expect(f.calls.last.data, {'source_revision': _revision});
-        receipt.complete(_json(_document(f.calls.last)['chords']!));
+        // A ready POST is only a receipt. Its valid chart deliberately
+        // disagrees with the confirming GET (Now: C).
+        receipt.complete(_json({
+          'status': 'ready',
+          'chart': {
+            'analyzer': 'chordino',
+            'analyzer_version': '1.0',
+            'duration_ms': 24000,
+            'segments': [
+              {'start_ms': 0, 'end_ms': 24000, 'symbol': 'Dm'},
+            ],
+          },
+        }));
         await _until(tester, () => confirming != null);
         expect(outgoing.chordChecking, isTrue);
         expect(outgoing.chordSubmitting, isFalse);
+        expect(outgoing.confirmingChordReceipt, isTrue);
         expect(f.calls.last, same(confirming));
+        expect((confirming!.method, confirming!.path),
+            ('GET', '/tracks/42/play-along'));
         expect(confirming!.queryParameters, isEmpty);
         expect(confirming!.headers['Authorization'], 'Bearer fixture-access');
+        expect(outgoing.source.sameLifetime(source), isTrue);
+        expect(outgoing.source.authScope, same(source.authScope));
+        expect(outgoing.chordRead, same(initialRead));
+        expect(find.text('Checking chords…'), findsOneWidget);
         expect(find.text('Estimated'), findsNothing);
+        expect(find.bySemanticsLabel('Now: Dm'), findsNothing);
         if (!retire) {
           confirmation
               .complete(_json(_document(confirming!, chordStatus: 'ready')));
           await _until(
               tester, () => find.text('Estimated').evaluate().isNotEmpty);
+          expect(outgoing.confirmingChordReceipt, isFalse);
+          expect(outgoing.chordRead!.source, same(outgoing.source));
+          expect(find.bySemanticsLabel('Now: Dm'), findsNothing);
           expect(find.bySemanticsLabel('Now: C'), findsOneWidget);
           expect(f.calls.map((r) => (r.method, r.path)), [
             ('GET', '/tracks/42/play-along'),
@@ -1781,19 +1806,28 @@ void main() {
       final f = await _Fixture.mount(tester, withQueueProvider: true)
         ..decodedDurationMs = 90000;
       const trackId = '/tracks/42/analysis';
-      final wire = jsonDecode(
-          File('test/fixtures/queue_analysis_request_custody/get.json')
-              .readAsStringSync()) as Map<String, dynamic>;
-      final beats = List.generate(145, (i) => 80 + 500 * i);
-      for (final key in ['summary', 'effective_timing']) {
-        wire[key]['beat_grid']['beats_ms'] = beats;
+      Map<String, dynamic> wireWithGrid(int anchor, List<int> beats) {
+        final wire = jsonDecode(
+            File('test/fixtures/queue_analysis_request_custody/get.json')
+                .readAsStringSync()) as Map<String, dynamic>;
+        for (final key in ['summary', 'effective_timing']) {
+          wire[key]['beat_grid']['offset_ms'] = anchor;
+          wire[key]['beat_grid']['beats_ms'] = beats;
+        }
+        wire['summary']['waveform']['duration_ms'] = 90000;
+        return wire;
       }
-      wire['summary']['waveform']['duration_ms'] = 90000;
-      final detail = _json(wire);
+
+      const initialAnchor = 80;
+      const freshAnchor = 215;
+      final initialBeats = List.generate(145, (i) => initialAnchor + 500 * i);
+      final freshBeats = List.generate(145, (i) => freshAnchor + 500 * i);
+      final initialWire = wireWithGrid(initialAnchor, initialBeats);
+      final detail = _json(initialWire);
       final freshResponse = complete
-          ? _json(wire)
+          ? _json(wireWithGrid(freshAnchor, freshBeats))
           : _json({
-              ...wire,
+              ...initialWire,
               'summary': {
                 'key': {'value': 'C minor', 'confidence': 0.99},
               },
@@ -1824,12 +1858,23 @@ void main() {
             tester, () => _originBpm(f, 0) == 120 && _originBpm(f, 1) == 120);
         final incumbent = f.playback.queue.first;
         final compact = trackAnalysisFromTrackJson({...incumbent.extras!})!;
-        expect(compact.effectiveTiming.beatGrid?.beatsMs, hasLength(128));
+        List<int> bounded(List<int> beats) => [
+              ...beats.take(64),
+              ...beats.skip(beats.length - 64),
+            ];
+        expect(compact.effectiveTiming.beatGrid?.offsetMs, initialAnchor);
+        expect(
+            compact.effectiveTiming.beatGrid?.beatsMs, bounded(initialBeats));
         expect(compact.summary?.waveform?.peaks ?? const <double>[], isEmpty);
         expect(compact.overrideRevision, 0);
 
         await _whilePumping(
             tester, f.playback.removeFromQueueByQueueItemId(ids.last));
+        // Keep the installed echo, but revoke its signed auth before resolving
+        // the replacement. The fresh GET may update only the new binding.
+        await f.storage.saveTokens(
+            accessToken: 'replacement-access',
+            refreshToken: 'replacement-refresh');
         await _whilePumping(tester, f.playback.enqueue(a));
         await _whilePumping(tester, f.playback.skipToIndex(1));
         await _whilePumping(tester, f.playback.pause());
@@ -1840,6 +1885,13 @@ void main() {
         expect(f.playback.queue.first, same(incumbent));
         expect(_originBinding(f, 0), _revision);
         expect(_originBinding(f, 1), _revision);
+        expect(signedSourceBindingForItem(incumbent)?.authScope.isCurrent,
+            isFalse);
+        expect(
+            signedSourceBindingForItem(f.playback.queue[1])
+                ?.authScope
+                .isCurrent,
+            isTrue);
         expect(_originBpm(f, 1), isNull,
             reason: 'old cache cannot fill the replacement');
         expect(requests, 1);
@@ -1851,9 +1903,11 @@ void main() {
         await _awaitAnalysisRequest(tester, () => entered.isCompleted);
         final request = await entered.future;
         expect(request.method, 'GET');
-        expect(request.headers['Authorization'], 'Bearer fixture-access');
+        expect(request.path, trackId);
+        expect(request.headers['Authorization'], 'Bearer replacement-access');
         expect(request.queryParameters, isEmpty);
         expect(_originBpm(f, 1), isNull, reason: 'the fresh GET is still held');
+        expect(f.playback.timelineModel.clips[1].tempo.beatsMs, isEmpty);
         expect(f.playback.queue.first, same(incumbent),
             reason: 'keep the actual old echo');
         result.complete(freshResponse);
@@ -1869,17 +1923,35 @@ void main() {
         expect(accepted.summary?.waveform?.peaks, isNotEmpty);
         if (!complete) {
           expect(accepted.summary?.key?.value, 'C minor');
-          expect(accepted.effectiveTiming.bpm?.value, 120,
+          expect(accepted.effectiveTiming.beatGrid?.beatsMs, initialBeats,
               reason: 'the cache view retained older detailed timing');
         }
+        expect(f.playback.queue.first, same(incumbent));
         expect(_originBpm(f, 0), 120);
+        expect(f.playback.timelineModel.clips[0].tempo.beatGridOffsetMs,
+            initialAnchor);
+        expect(f.playback.timelineModel.clips[0].tempo.beatsMs,
+            bounded(initialBeats));
         expect(_originBpm(f, 1), complete ? 120 : isNull,
             reason:
                 'only independently supplied fresh timing can reach the new occurrence');
         expect(f.playback.timelineModel.clips[1].tempo.beatGridOffsetMs,
-            complete ? 80 : isNull);
+            complete ? freshAnchor : isNull);
+        final replacement = f.playback.queue[1];
+        final installed = trackAnalysisFromTrackJson({...replacement.extras!});
+        expect(f.playback.snapshot.cues.map((cue) => cue.queueItemId),
+            [ids.first, view.currentTrack.queueItemId]);
         if (complete) {
-          expect(accepted.effectiveTiming.beatGrid?.beatsMs, beats);
+          expect(accepted.effectiveTiming.beatGrid?.offsetMs, freshAnchor);
+          expect(accepted.effectiveTiming.beatGrid?.beatsMs, freshBeats);
+          expect(f.playback.timelineModel.clips[1].tempo.beatsMs,
+              bounded(freshBeats));
+          expect(installed?.effectiveTiming.beatGrid?.offsetMs, freshAnchor);
+          expect(installed?.effectiveTiming.beatGrid?.beatsMs,
+              bounded(freshBeats));
+        } else {
+          expect(f.playback.timelineModel.clips[1].tempo.beatsMs, isEmpty);
+          expect(installed?.effectiveTiming.beatGrid, isNull);
         }
         expect(requests, 2);
       } finally {
@@ -3572,6 +3644,97 @@ void main() {
     expect(f.calls, isEmpty);
     await f.close(tester);
   });
+  testWidgets(
+      'Queue follow-up: signed EOF survives crossfade preference reload',
+      (tester) async {
+    final f = await _Fixture.mount(tester)
+      ..urlLifetime = const Duration(seconds: 30);
+    final load = _RenewalLoadHold();
+    StreamSubscription<PlaybackSnapshot>? subscription;
+    try {
+      await f.start(tester);
+      await _whilePumping(
+          tester,
+          f.playback.playQueue([
+            {..._tracks[0], 'duration': 24}
+          ]));
+      final selected = f.playback.snapshot;
+      expect(selected.playing, isTrue);
+      f.now = f.now.add(selected.globalDuration - selected.globalPosition);
+      f.clock.tickForTest();
+      await _until(
+          tester,
+          () =>
+              f.playback.snapshot.processingState ==
+                  ProcessingState.completed &&
+              f.engine.activeVoiceCount == 0);
+      final completed = f.playback.snapshot;
+      final incumbent =
+          signedSourceBindingForItem(completed.currentMediaItem!)!;
+      final before = f.engine.model;
+      await _whilePumping(
+          tester,
+          f.playback.applyAudioDefaults(
+              const AudioPlaybackDefaults(defaultCrossfadeMs: 3000)));
+      final adopted = f.engine.model;
+      expect(adopted, isNot(same(before)));
+      expect(f.engine.pool.model, same(adopted));
+      expect(adopted.clips.single.placement, before.clips.single.placement);
+      expect(adopted.clips.single.rateAutomation,
+          before.clips.single.rateAutomation);
+      expect(f.playback.snapshot.globalPosition, completed.globalPosition);
+      expect(f.playback.snapshot.processingState, ProcessingState.completed);
+      expect(f.playback.snapshot.playing, isFalse);
+      expect(f.playback.capturePlayAlongSource(), isNull);
+      expect(signedSourceBindingForItem(f.playback.snapshot.currentMediaItem!),
+          same(incumbent));
+
+      final urls = <String>[];
+      subscription = f.playback.snapshotStream.listen((snapshot) {
+        final binding = signedSourceBindingForItem(snapshot.currentMediaItem!);
+        if (binding != null) urls.add(binding.uri.path);
+      });
+      final requests = <RequestOptions>[];
+      f.urlLifetime = const Duration(hours: 1);
+      f.respondUrls = (request) {
+        requests.add(request);
+        return f.urlReply([42], prefix: 'renewed');
+      };
+      int plays() => f.voices.fold(0, (count, voice) => count + voice.plays);
+      final priorPlays = plays();
+      for (final voice in f.voices) {
+        voice.renewalLoad = load;
+      }
+      var settled = false;
+      final play = _routedTransport(tester, f, CommandId.play)
+          .then<Object?>((_) => null, onError: (Object e) => e)
+          .whenComplete(() => settled = true);
+      await _until(tester, () => load.entered.isCompleted || settled);
+      expect(load.entry?.position, 0,
+          reason:
+              'fresh Play must load at the earned replay start: ${settled ? await play : 'pending'}');
+      expect(load.entry?.source.path, '/renewed-42');
+      expect(settled, isFalse);
+      expect(urls, isNot(contains('/renewed-42')));
+      expect(plays(), priorPlays);
+      load.release.complete();
+      await _until(tester, () => settled);
+      expect(await play, isNull);
+      expect(urls, contains('/renewed-42'));
+      expect(f.playback.snapshot.currentCueId, selected.currentCueId);
+      expect(f.playback.snapshot.localPosition, Duration.zero);
+      expect(f.playback.snapshot.playing, isTrue);
+      expect(plays(), priorPlays + 1);
+      expect(requests, hasLength(1));
+      expect(requests.single.headers['Authorization'], 'Bearer fixture-access');
+      expect((requests.single.data['trackIds'] as List).cast<int>(), [42]);
+    } finally {
+      unawaited(subscription?.cancel());
+      if (!load.release.isCompleted) load.release.complete();
+      await f.close(tester);
+    }
+  });
+
   for (final superseded in [false, true]) {
     testWidgets('completed Queue renewal replay: newer Pause=$superseded',
         (tester) async {
@@ -3672,15 +3835,22 @@ void main() {
 
   for (final scenario in [
     'natural EOF',
+    'decoder rejection',
+    'manual endpoint before renewal',
+    'active seek to endpoint before renewal',
     'manual endpoint',
     'active cue',
     'analysis metadata',
+    'analysis metadata on a non-straight Queue',
     'analysis then trim',
   ]) {
-    testWidgets('selected renewal timeout retry: $scenario', (tester) async {
+    testWidgets('selected renewal failure retry: $scenario', (tester) async {
       final f = await _Fixture.mount(tester)
         ..urlLifetime = const Duration(seconds: 30);
-      final late = _RenewalLoadHold();
+      final decoderError = scenario == 'decoder rejection'
+          ? StateError('fixture decoder rejected selected renewal')
+          : null;
+      final late = _RenewalLoadHold(error: decoderError);
       final retry = _RenewalLoadHold(path: '/retry-42');
       final unload = _PauseHold();
       final requests = <List<int>>[];
@@ -3691,6 +3861,12 @@ void main() {
       final insideCue = scenario == 'active cue';
       final loadPosition = insideCue ? 2400 : 0;
       final refreshesAnalysis = scenario.startsWith('analysis');
+      final nonStraight =
+          scenario == 'analysis metadata on a non-straight Queue';
+      final activeEndpoint =
+          scenario == 'active seek to endpoint before renewal';
+      final manualBefore =
+          activeEndpoint || scenario == 'manual endpoint before renewal';
       final selectedIndex = refreshesAnalysis ? 0 : 1;
       Future<void> updateAnalysis(String key, int day) =>
           f.playback.refreshTrackAnalysis(
@@ -3713,13 +3889,29 @@ void main() {
         if (refreshesAnalysis) {
           await _whilePumping(tester, updateAnalysis('C major', 2));
         }
-        final incumbentSource = f.playback.capturePlayAlongSource()!;
+        if (nonStraight) {
+          await _whilePumping(
+              tester,
+              f.playback
+                  .setQueueTimelineStartMs(0, 3000, snapToDownbeat: false));
+          await f.seek(tester, 0);
+          expect(f.playback.snapshot.cues.single.timelineStart,
+              const Duration(seconds: 3));
+        }
+        final incumbentSource = f.playback.capturePlayAlongSource();
+        expect(incumbentSource?.isCurrent, nonStraight ? isNull : isTrue);
         final selected = f.playback.snapshot;
         expect(selected.playing, isTrue);
         if (insideCue) {
           await f.seek(tester, loadPosition);
           expect(f.playback.snapshot.playing, isTrue);
         } else {
+          if (activeEndpoint) {
+            final unadvancedTime = f.now;
+            await f.seek(tester, selected.localDuration.inMilliseconds);
+            expect(f.now, unadvancedTime);
+            expect(f.engine.positionMs, f.engine.durationMs);
+          }
           f.now = f.now.add(selected.globalDuration - selected.globalPosition);
           f.clock.tickForTest();
           await _until(
@@ -3729,7 +3921,11 @@ void main() {
                       ProcessingState.completed &&
                   f.engine.activeVoiceCount == 0);
         }
+        if (manualBefore && !activeEndpoint) {
+          await f.seek(tester, selected.localDuration.inMilliseconds);
+        }
         final before = f.playback.snapshot;
+        final incumbentModel = f.engine.model;
         expect(before.currentCueId, selected.currentCueId);
         expect(
             before.localPosition,
@@ -3761,6 +3957,21 @@ void main() {
             .then<Object?>((_) => null, onError: (Object e) => e)
             .whenComplete(() => firstSettled = true);
         await _until(tester, () => late.entered.isCompleted || firstSettled);
+        if (manualBefore) {
+          expect(late.entered.isCompleted, isFalse,
+              reason: 'positioning at the endpoint must not authorize replay');
+          expect(
+              await first,
+              isA<StateError>().having((error) => error.message, 'message',
+                  'Renewed source did not acknowledge load'));
+          expect(f.playback.snapshot.currentMediaItem,
+              same(before.currentMediaItem));
+          expect(f.playback.snapshot.globalPosition, before.globalPosition);
+          expect(f.engine.pool.model, same(incumbentModel));
+          expect(plays(), beforePlays);
+          expect(publishedUrls, isNot(contains('/renewed-42')));
+          return;
+        }
         expect(late.entered.isCompleted, isTrue,
             reason: 'first Play must enter selected Load');
         expect(late.entry, (
@@ -3769,48 +3980,64 @@ void main() {
           position: loadPosition
         ));
         final detached = await late.entered.future;
-        detached.renewalUnload = unload;
-        await tester.pump(const Duration(seconds: 14));
-        expect(firstSettled, isFalse);
-        await tester.pump(const Duration(seconds: 1));
-        await _until(tester, () => firstSettled);
-        expect(
-            await first,
-            isA<TimeoutException>().having((error) => error.duration,
-                'deadline', const Duration(seconds: 15)));
+        if (decoderError != null) {
+          late.release.complete();
+          await _until(tester, () => firstSettled);
+          expect(await first, same(decoderError));
+          expect(detached.isLoaded, isFalse);
+        } else {
+          detached.renewalUnload = unload;
+          await tester.pump(const Duration(seconds: 14));
+          expect(firstSettled, isFalse);
+          await tester.pump(const Duration(seconds: 1));
+          await _until(tester, () => firstSettled);
+          expect(
+              await first,
+              isA<TimeoutException>().having((error) => error.duration,
+                  'deadline', const Duration(seconds: 15)));
+        }
         expect(unload.entered.isCompleted, isFalse);
         expect(f.playback.sessionGeneration, generation + 1);
+        expect(f.engine.model, same(incumbentModel));
+        expect(f.engine.pool.model, same(incumbentModel));
 
-        void expectParked([PlaybackSnapshot? reference]) {
+        void expectParked([
+          PlaybackSnapshot? reference,
+          ProcessingState expectedState = ProcessingState.idle,
+        ]) {
           final parked = reference ?? before;
           final snapshot = f.playback.snapshot;
           expect(snapshot.currentMediaItem, same(parked.currentMediaItem));
           expect(snapshot.currentCueId, parked.currentCueId);
           expect(snapshot.globalPosition, parked.globalPosition);
-          expect(snapshot.processingState, ProcessingState.idle);
+          expect(snapshot.processingState, expectedState);
           expect(snapshot.playing, isFalse);
           expect(f.engine.activeVoiceCount, 0);
           expect(f.playback.capturePlayAlongSource(), isNull);
-          expect(incumbentSource.isCurrent, isFalse);
+          expect(incumbentSource?.isCurrent, nonStraight ? isNull : isFalse);
           expect(publishedUrls, isNot(contains('/renewed-42')));
+          expect(publishedUrls, isNot(contains('/retry-42')));
           expect(plays(), beforePlays);
         }
 
         expectParked();
-        late.release.complete();
-        await _until(tester, () => unload.entered.isCompleted);
-        // The exact timed-out Load returned and emitted Ready before unload.
-        expect(detached.isReady, isTrue);
-        expect(detached.loads.last, late.entry!.source);
-        expectParked();
-        unload.release.complete();
-        await _until(tester, () => !detached.isLoaded);
-        expectParked();
+        if (decoderError == null) {
+          late.release.complete();
+          await _until(tester, () => unload.entered.isCompleted);
+          // The exact timed-out Load returned and emitted Ready before unload.
+          expect(detached.isReady, isTrue);
+          expect(detached.loads.last, late.entry!.source);
+          expectParked();
+          unload.release.complete();
+          await _until(tester, () => !detached.isLoaded);
+          expectParked();
+        }
 
         if (refreshesAnalysis) {
           final oldCue = before.cues.single;
           expect(oldCue.tempo.nativeBpm, 120);
-          expect(f.engine.model.isStraightListeningQueue, isTrue);
+          expect(f.engine.model.isStraightListeningQueue, !nonStraight);
+          final oldMapping = f.engine.model.clips.single.rateAutomation;
           final loads = f.voices.expand((voice) => voice.loads).length;
           await _whilePumping(tester, updateAnalysis('G major', 3));
           await _flush(tester);
@@ -3830,12 +4057,15 @@ void main() {
               same(incumbentBinding));
           expect(refreshed.globalPosition, before.globalPosition);
           expect(refreshed.globalDuration, before.globalDuration);
-          expect(f.engine.model.isStraightListeningQueue, isTrue);
+          expect(f.engine.model.isStraightListeningQueue, !nonStraight);
+          expect(f.engine.model.clips.single.rateAutomation, oldMapping);
+          expect(f.engine.model, same(f.engine.pool.model));
           expect(f.voices.expand((voice) => voice.loads), hasLength(loads));
           expect(requests, [
             [42]
           ]);
-          expectParked(refreshed);
+          expectParked(refreshed,
+              nonStraight ? ProcessingState.ready : ProcessingState.idle);
           if (scenario == 'analysis then trim') {
             await _whilePumping(tester, f.playback.setQueueTrimEndMs(0, 23000));
             final trimmed = f.playback.snapshot;
@@ -3876,8 +4106,11 @@ void main() {
                   'fresh Play must reach selected Load at $loadPosition ms; '
                   'outcome: ${secondSettled ? await second : 'pending'}');
           expect(retry.entry?.source.path, '/retry-42');
+          await tester.pump();
+          expect(secondSettled, isFalse);
           expect(f.playback.snapshot.currentMediaItem,
               same(retryFrom.currentMediaItem));
+          expect(publishedUrls, isNot(contains('/retry-42')));
           expect(plays(), beforePlays);
           retry.release.complete();
           await _until(tester, () => secondSettled);
@@ -3887,8 +4120,10 @@ void main() {
               signedSourceBindingForItem(replayed.currentMediaItem!)!;
           expect(binding, isNot(same(incumbentBinding)));
           expect(binding.uri, retry.entry!.source);
-          expect(f.playback.capturePlayAlongSource()?.isCurrent, isTrue);
-          expect(incumbentSource.isCurrent, isFalse);
+          expect(f.playback.capturePlayAlongSource()?.isCurrent,
+              nonStraight ? isNull : isTrue);
+          expect(incumbentSource?.isCurrent, nonStraight ? isNull : isFalse);
+          expect(publishedUrls, contains('/retry-42'));
           expect(replayed.currentCueId, before.currentCueId);
           expect(replayed.currentQueueIndex, selectedIndex);
           expect(replayed.localPosition, Duration(milliseconds: loadPosition));

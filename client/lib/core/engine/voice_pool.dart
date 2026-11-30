@@ -433,6 +433,7 @@ class VoicePool {
     final incumbentMs = _clock.positionMs;
     var ownedModelRevision = _modelRevision;
     bool ownsModel() => _started && ownedModelRevision == _modelRevision;
+    var preparedForPublication = false;
     var committed = false;
     _sourceRenewalPending = true;
     _revokeChangedReadMapping(model, positionMs, force: true);
@@ -448,25 +449,29 @@ class VoicePool {
           forceSeek: true,
           validateResolvedIdentities: true,
           renewalCueId: cueId);
-      committed = ownsModel() && commit();
+      preparedForPublication = ownsModel();
+      committed = preparedForPublication && commit();
       return committed;
     } finally {
       try {
         if (!committed && ownsModel()) {
           // The old model is still canonical; its old assignment may already
-          // be gone. Revoke all trial continuations and drain, without loading
-          // the incumbent URL or rebuilding any prior voice permissions.
+          // be gone. Revoke all trial continuations without loading the
+          // incumbent URL or rebuilding any prior voice permissions.
           _generation++;
           _revokeSourceReads(terminal: true);
           _installSyncModel(incumbent);
           ownedModelRevision = _modelRevision;
           for (final entry in _activeVoices.entries.toList()) {
             if (!ownsModel()) break;
-            try {
-              await _releaseClip(entry.key, entry.value, discard: true);
-            } catch (_) {
-              // A rejected unload keeps its lease and cannot reenter the idle
-              // pool. Never replace the original failure with a drain error.
+            final drain = _discardClip(entry.key, entry.value);
+            if (preparedForPublication) {
+              // The forced sync parked and acknowledged the trial. Detach now;
+              // only its per-voice native tail needs to await unload, not the
+              // Queue lane. An earlier failure may not have parked a voice.
+              unawaited(drain);
+            } else {
+              await drain;
             }
           }
           if (ownsModel() && _clock.positionMs != incumbentMs) {
@@ -857,6 +862,15 @@ class VoicePool {
     _publishStatus();
   }
 
+  Future<void> _discardClip(String clipId, Voice voice) async {
+    try {
+      await _releaseClip(clipId, voice, discard: true);
+    } catch (_) {
+      // A rejected unload keeps its owner, lease and slot out of circulation.
+      // Never replace the original renewal failure with a drain error.
+    }
+  }
+
   Future<_PreparedVoice?> _prepareNewVoice(
       MixClip clip, int globalMs, int generation,
       {bool renewal = false}) async {
@@ -942,8 +956,7 @@ class VoicePool {
             // list until its own Load and then unload have actually settled.
             // Late Ready sees no assignment; disposal also drains this tail.
             owner.revokeRead(terminal: true);
-            unawaited(_releaseClip(clip.id, voice, discard: true)
-                .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+            unawaited(_discardClip(clip.id, voice));
           }
           throw TimeoutException(
               'Renewed source did not acknowledge load', _renewalLoadTimeout);

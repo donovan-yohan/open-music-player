@@ -16,6 +16,136 @@ import 'support/fake_voice.dart';
 void main() {
   group('QueueTimelineController', () {
     test(
+        'Queue follow-up: a runtime-refined default stays automatic on later analysis',
+        () async {
+      final h = _Harness();
+      addTearDown(h.dispose);
+      final c = h.controller;
+      final f = _Harness();
+      addTearDown(f.dispose);
+      MediaItem timed(String id, int offset, int bpm) => _item(id,
+          seconds: 30,
+          analysisSummary: _analysisSummary(
+              bpm: bpm.toDouble(),
+              downbeatsMs: List<int>.generate(
+                  15, (i) => offset + (240000 * i / bpm).round())),
+          hasManualTimingAuthority: true);
+      final a = timed('A', 0, 120);
+      final b = timed('B', 125, 112);
+      final updated = timed('B', 375, 112);
+      await c.setDefaultCrossfadeMs(8000);
+      await f.controller.setDefaultCrossfadeMs(8000);
+      await c.setQueue([a, b]);
+      await f.controller.setQueue([a, updated]);
+      final before = c.session.clips[1].timelineStartMs;
+      final target = f.controller.session.clips[1].timelineStartMs;
+      expect(before, 21875);
+      expect(target, 21625);
+      final coldUnrefined = MixSession.fromQueue(
+              sessionId: 'cold', queue: [a, b], defaultCrossfadeMs: 8000)
+          .clips[1]
+          .timelineStartMs;
+      expect(coldUnrefined, 21883);
+      await c.refreshQueueAnalysis(
+          (_, captured, live) => identical(captured, b) ? updated : null,
+          guard: () => true);
+      expect(c.queue[1], same(updated));
+      expect(c.session.clips[1].timelineStartMs, target,
+          reason:
+              'default $before (unrefined $coldUnrefined) must realign to $target');
+    });
+
+    for (final perturbation in [
+      'none',
+      'crossfade setting',
+      'Play before final tick'
+    ]) {
+      test('Queue follow-up: preserve genuine EOF after $perturbation',
+          () async {
+        final h = _Harness();
+        addTearDown(h.dispose);
+        final c = h.controller;
+        await c.setQueue([_item('42')]);
+        await c.play();
+        if (perturbation == 'Play before final tick') {
+          h.now = h.now.add(const Duration(seconds: 5));
+          expect(h.engine.isPlaying, isTrue);
+          expect(h.engine.positionMs, 5000);
+          await c.play();
+          expect(h.engine.isPlaying, isTrue);
+          h.advance(Duration.zero);
+        } else {
+          h.advance(const Duration(seconds: 5));
+        }
+        await _waitUntil(() =>
+            c.snapshot.processingState == ProcessingState.completed &&
+            h.engine.activeVoiceCount == 0);
+        final before = h.engine.model;
+        if (perturbation == 'crossfade setting') {
+          await c.setDefaultCrossfadeMs(3000);
+          expect(h.engine.model, isNot(same(before)));
+          expect(h.engine.model.clips.single.placement,
+              before.clips.single.placement);
+          expect(h.engine.model.clips.single.rateAutomation,
+              before.clips.single.rateAutomation);
+          expect(c.snapshot.processingState, ProcessingState.completed);
+        }
+        expect(h.engine.positionMs, 5000);
+        final result = await c.renewQueueItemSource(
+            0,
+            (live) => (
+                  item: live.copyWith(extras: {
+                    ...live.extras!,
+                    'url': 'https://example.com/renewed.mp3'
+                  }),
+                  differentRendition: false
+                ),
+            guard: () => true,
+            canPublish: () => true);
+        expect(result, isNotNull);
+        expect(h.engine.positionMs, 0);
+        expect(c.snapshot.currentMediaItem!.extras!['url'],
+            'https://example.com/renewed.mp3');
+        await c.play();
+        expect(h.engine.isPlaying, isTrue);
+      });
+    }
+
+    for (final offsetMs in [0, 1]) {
+      test(
+          'Queue follow-up: explicit B at refined default + $offsetMs ms stays authored',
+          () async {
+        final h = _Harness();
+        addTearDown(h.dispose);
+        final c = h.controller;
+        MediaItem timedB(int offset) => _item('B',
+            seconds: 30,
+            analysisSummary: _analysisSummary(
+                bpm: 112,
+                downbeatsMs: List.generate(
+                    15, (i) => offset + (240000 * i / 112).round())),
+            hasManualTimingAuthority: true);
+        final a = _item('A',
+            seconds: 30,
+            analysisSummary: _analysisSummary(
+                bpm: 120, downbeatsMs: List.generate(15, (i) => 2000 * i)),
+            hasManualTimingAuthority: true);
+        final b = timedB(125);
+        final updated = timedB(375);
+        await c.setDefaultCrossfadeMs(8000);
+        await c.setQueue([a, b]);
+        expect(c.session.clips[1].timelineStartMs, 21875);
+        await c.setTimelineStartMs(1, 21875 + offsetMs, snapToDownbeat: false);
+        final authored = c.session.clips[1].placement;
+        await c.refreshQueueAnalysis(
+            (_, captured, live) => identical(captured, b) ? updated : null,
+            guard: () => true);
+        expect(c.queue[1], same(updated));
+        expect(c.session.clips[1].placement, authored);
+      });
+    }
+
+    test(
         'invalid replacement session leaves accepted playback and queue unchanged',
         () async {
       final voices = <_CountingVoice>[];
@@ -385,6 +515,69 @@ void main() {
 
       await harness.dispose();
     });
+
+    for (final authored in [false, true]) {
+      test('shuffled analysis refresh follows C/A/B (authored A: $authored)',
+          () async {
+        final harness = _Harness();
+        addTearDown(harness.dispose);
+        final controller = harness.controller;
+        final timing = _analysisSummary(
+            bpm: 120, downbeatsMs: [0, 4000, 8000, 12000, 16000]);
+        final a = _item('A', seconds: 20);
+        final b = _item('B', seconds: 20);
+        final c = _item('C',
+            seconds: 20,
+            analysisSummary: timing,
+            hasManualTimingAuthority: true);
+        final analyzedA = _item('A',
+            seconds: 20,
+            analysisSummary: timing,
+            hasManualTimingAuthority: true);
+        await controller.setDefaultCrossfadeMs(3000);
+        await controller.setQueue([b, c], initialIndex: 1);
+        await controller.seek(const Duration(seconds: 8));
+        await controller.setShuffleMode(true);
+        // With two rows Shuffle keeps C first. Inserting A before the physical
+        // B also inserts it before B in play order, without reshuffling C.
+        await controller.insertIntoQueue(0, a);
+        expect(controller.queue, [same(a), same(b), same(c)]);
+        expect(controller.snapshot.cues.map((cue) => cue.trackId),
+            ['C', 'A', 'B']);
+        expect(controller.session.clips.map((clip) => clip.timelineStartMs),
+            [17000, 34000, 0]);
+        if (authored) {
+          await controller.setTimelineStartMs(0, 15000, snapToDownbeat: false);
+          expect(controller.session.clipAt(0)!.timelineStartMs, 15000);
+        }
+        final before =
+            controller.session.clips.map((clip) => clip.placement).toList();
+        await controller.seek(const Duration(milliseconds: 2400));
+        await controller.play();
+        await controller.refreshQueueAnalysis(
+            (_, captured, live) => identical(captured, a) ? analyzedA : null,
+            guard: () => true);
+
+        expect(controller.queue, [same(analyzedA), same(b), same(c)]);
+        expect(controller.snapshot.cues.map((cue) => cue.trackId),
+            ['C', 'A', 'B']);
+        expect(controller.session.clipAt(0)!.tempo.nativeBpm, 120);
+        expect(controller.session.clipAt(1)!.tempo.nativeBpm, isNull);
+        expect(controller.currentIndex, 2);
+        expect(controller.livePosition, const Duration(milliseconds: 2400));
+        expect(harness.engine.positionMs, 2400);
+        expect(harness.engine.isPlaying, isTrue);
+        if (authored) {
+          expect(
+              controller.session.clips.map((clip) => clip.placement), before);
+        } else {
+          expect(controller.session.clips.map((clip) => clip.timelineStartMs),
+              [12000, 29000, 0]);
+          expect(harness.engine.model.clips.map((clip) => clip.timelineStartMs),
+              [0, 12000, 29000]);
+        }
+      });
+    }
 
     test(
       'shuffle keeps current item in place and reorders upcoming clips',

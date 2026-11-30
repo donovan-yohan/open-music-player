@@ -10,6 +10,7 @@ import 'package:open_music_player/core/engine/engine_audio_source_resolver.dart'
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/timeline_model.dart';
+import 'package:open_music_player/core/engine/voice.dart';
 import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/models/timeline_clip.dart';
@@ -316,6 +317,213 @@ void main() {
     }
   });
 
+  testWidgets(
+      'post-ACK publication refusal lets queued Pause settle during unload',
+      (tester) async {
+    final f = _QueueFixture()..initialRevision = null;
+    final hold = f.rig.hold = _LoadHold(_renewedUri);
+    final unload = Completer<void>();
+    final published = <Object?>[];
+    final snapshots = f.state.snapshotStream.listen((snapshot) {
+      published.add(snapshot.currentMediaItem?.extras?['url']);
+    });
+    var pauseSettledWhileHeld = false;
+    try {
+      await f.start(tester);
+      await _command(tester, f.rig.engine.play(), 'start incumbent');
+      final before = f.state.snapshot;
+      final incumbent = f.rig.engine.model;
+      final playCount = f.rig.plays.length;
+      final renewal = _Outcome(f.state.play());
+      await tester.idle();
+      expect(hold.entered.isCompleted, isTrue);
+      final trial = await hold.entered.future;
+      trial.unloadGate = unload;
+      final binding = f.rig.pool.activeClips.values.single.signedSource!;
+      expect(binding.uri, _renewedUri);
+      expect(binding.authScope.isCurrent, isTrue);
+      expect(f.state.currentItem, same(before.currentMediaItem));
+      // Rotate only the synthetic request scope; the queued Pause does not
+      // itself retire publication authority for an authorized renewal.
+      await f.storage
+          .saveTokens(accessToken: 'old', refreshToken: 'old-refresh');
+      expect(binding.authScope.isCurrent, isFalse);
+      final pause = _Outcome(f.state.pause());
+      await tester.idle();
+      expect(pause.done, isFalse,
+          reason: 'Pause is queued behind the held Load');
+      hold.finish();
+      await tester.idle();
+
+      expect(trial.loads, [_renewedUri], reason: 'Selected Load acknowledged');
+      expect(trial.releaseAttempts, 1, reason: 'Exact unload has entered');
+      expect(unload.isCompleted, isFalse);
+      expect(trial.successfulReleases, 0);
+      expect(trial.isReady, isTrue);
+      expect(trial.isPlaying, isFalse);
+      expect(f.rig.pool.activeVoices, isEmpty);
+      pauseSettledWhileHeld = pause.done;
+      if (!pauseSettledWhileHeld) {
+        // Drain the predecessor's command chain before fixture disposal, but
+        // keep the result from the earlier, still-held observation.
+        unload.complete();
+        await tester.idle();
+        expect(pause.done, isTrue, reason: 'Unload release unblocks Pause');
+      }
+      expect(pause.error, isNull);
+      expect(renewal.done, isTrue);
+      expect(renewal.error, isNull,
+          reason: 'Scope refusal is not an unload error');
+      expect(f.state.snapshot.playing, isFalse);
+      expect(f.state.currentItem, same(before.currentMediaItem));
+      expect(f.state.snapshot.globalPosition, before.globalPosition);
+      expect(f.rig.engine.model, same(incumbent));
+      expect(f.rig.pool.model, same(incumbent));
+      expect(f.state.capturePlayAlongSource(), isNull);
+      expect(f.rig.plays, hasLength(playCount));
+
+      if (pauseSettledWhileHeld) {
+        await _command(
+            tester, f.state.playQueue([_otherTrack]), 'successor Play');
+        final successor = f.rig.pool.activeVoices.values.single;
+        expect(successor, isNot(same(trial)));
+        final accepted = f.state.currentItem;
+        final capture = f.state.capturePlayAlongSource()!;
+        final lateReady = trial.events
+            .firstWhere((event) => event.kind == VoiceEventKind.ready);
+        trial.emitLateReady();
+        await tester.idle();
+        await lateReady;
+        expect(unload.isCompleted, isFalse);
+        expect(f.rig.pool.activeVoices.values.single, same(successor));
+        expect(capture.isCurrent, isTrue);
+        expect(f.state.currentItem, same(accepted));
+        expect(f.rig.plays.skip(playCount), [_otherUri]);
+
+        unload.complete();
+        await tester.idle();
+        expect(trial.releaseAttempts, 1);
+        expect(trial.successfulReleases, 1);
+        expect(trial.isLoaded, isFalse);
+        expect(f.rig.pool.activeVoices.values.single, same(successor));
+        expect(capture.isCurrent, isTrue);
+        expect(f.state.currentItem, same(accepted));
+        expect(f.state.snapshot.playing, isTrue);
+        expect(published,
+            containsAll([_initialUri.toString(), _otherUri.toString()]));
+        expect(published, isNot(contains(_renewedUri.toString())));
+        expect(f.rig.loads, [_initialUri, _renewedUri, _otherUri]);
+      }
+    } finally {
+      hold.finish();
+      if (!unload.isCompleted) unload.complete();
+      unawaited(snapshots.cancel());
+      await f.close(tester);
+    }
+    expect(pauseSettledWhileHeld, isTrue,
+        reason:
+            'Queued Pause must settle before the entered unload is released');
+  });
+
+  for (final unloadFails in [false, true]) {
+    testWidgets(
+        'post-ACK publication error keeps the exact lease until '
+        '${unloadFails ? 'dispose after unload failure' : 'unload ACK'}',
+        (tester) async {
+      final trace = <String>[];
+      final f = _Rig(
+          resolver: _LeasedResolver(trace), warmSpareVoices: 0, trace: trace);
+      final incumbent = _mix('incumbent');
+      final candidate = _mix('candidate');
+      final successor = _mix('successor');
+      final unload = Completer<void>();
+      final rejected = StateError('original publication rejection');
+      late final bool settledWhileHeld;
+      try {
+        await _command(tester, f.engine.start(), 'start engine');
+        await _command(tester, f.engine.loadMix(incumbent), 'load incumbent');
+        final voice = f.voices.single;
+        voice.failCandidateUnload = unloadFails;
+        var publications = 0;
+        Uri? sourceAtPublication;
+        var loadedAtPublication = false;
+        final renewal = _Outcome(f.engine.prepareSourceRenewal(candidate, 1000,
+            cueId: 'selected',
+            canPublish: () {
+              sourceAtPublication = voice.loads.last;
+              loadedAtPublication = voice.isLoaded;
+              voice.unloadGate = unload;
+              Error.throwWithStackTrace(rejected,
+                  StackTrace.fromString('original-publication-stack'));
+            },
+            publish: () => publications++));
+        await tester.idle();
+        expect(sourceAtPublication, Uri.file('/candidate.wav'));
+        expect(loadedAtPublication, isTrue);
+        expect(trace, [
+          'unload:incumbent.wav',
+          'lease:incumbent',
+          'unload:candidate.wav',
+        ]);
+        settledWhileHeld = renewal.done;
+        if (!settledWhileHeld) {
+          unload.complete();
+          await tester.idle();
+          expect(renewal.done, isTrue,
+              reason: 'Unload release unblocks renewal');
+        }
+        expect(renewal.error, same(rejected));
+        expect(
+            renewal.stack.toString(), contains('original-publication-stack'));
+        expect(publications, 0);
+        expect(f.engine.model, same(incumbent));
+        expect(f.pool.model, same(incumbent));
+        expect(f.clock.positionMs, 0);
+        expect(f.pool.activeVoices, isEmpty);
+        expect(f.pool.captureSingleSourceRead('selected', 'queue-42', '42'),
+            isNull);
+        if (settledWhileHeld) {
+          await _command(
+              tester, f.engine.loadMix(successor), 'sync without a spare');
+          expect(f.pool.activeVoices, isEmpty);
+          expect(voice.loads,
+              [Uri.file('/incumbent.wav'), Uri.file('/candidate.wav')]);
+          expect(trace, isNot(contains('lease:candidate')));
+
+          unload.complete();
+          await tester.idle();
+          expect(voice.releaseAttempts, 2,
+              reason: 'Incumbent and candidate only');
+          expect(voice.successfulReleases, unloadFails ? 1 : 2);
+          expect(trace.where((event) => event == 'lease:candidate'),
+              hasLength(unloadFails ? 0 : 1));
+          await _command(
+              tester, f.engine.loadMix(successor), 'sync after unload');
+          expect(voice.loads, [
+            Uri.file('/incumbent.wav'),
+            Uri.file('/candidate.wav'),
+            if (!unloadFails) Uri.file('/successor.wav'),
+          ]);
+          expect(f.pool.activeVoiceCount, unloadFails ? 0 : 1);
+          await _command(tester, f.engine.dispose(), 'dispose engine');
+          expect(trace.where((event) => event == 'unload:candidate.wav'),
+              hasLength(1));
+          expect(
+              trace.where((event) => event == 'lease:candidate'), hasLength(1));
+          if (unloadFails) {
+            expect(trace.indexOf('dispose'),
+                lessThan(trace.indexOf('lease:candidate')));
+          }
+        }
+      } finally {
+        if (!unload.isCompleted) unload.complete();
+        await _command(tester, f.close(), 'close rig');
+      }
+      expect(settledWhileHeld, isTrue,
+          reason: 'Publication error must settle without the held unload');
+    });
+  }
+
   for (final unloadFails in [false, true]) {
     testWidgets(
         'discard mute rejects and unload ${unloadFails ? 'fails' : 'ACKs'}',
@@ -419,8 +627,12 @@ class _LoadHold {
 }
 
 class _Voice extends FakeVoice {
-  _Voice(super.debugId, this.rig);
+  _Voice(super.debugId, this.rig) {
+    _forwardEvents = super.events.listen(_events.add);
+  }
   final _Rig rig;
+  final _events = StreamController<VoiceEvent>.broadcast();
+  late final StreamSubscription<VoiceEvent> _forwardEvents;
   final gainError = StateError('original candidate gain rejection');
   bool failCandidateGain = false;
   bool failCandidateUnload = false;
@@ -429,6 +641,11 @@ class _Voice extends FakeVoice {
   Completer<void>? unloadGate;
 
   String get _name => loads.last.pathSegments.last;
+
+  @override
+  Stream<VoiceEvent> get events => _events.stream;
+
+  void emitLateReady() => _events.add(const VoiceEvent(VoiceEventKind.ready));
 
   @override
   Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
@@ -480,6 +697,8 @@ class _Voice extends FakeVoice {
   @override
   Future<void> dispose() async {
     rig.trace?.add('dispose');
+    await _forwardEvents.cancel();
+    await _events.close();
     await super.dispose();
   }
 }

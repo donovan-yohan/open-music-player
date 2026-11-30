@@ -198,7 +198,7 @@ class TrackAnalysisStore {
     }
     setPlaybackAnalysisOrigin(analysis, origin);
     if (_disposed) return analysis;
-    _ingestIncomingAnalysis(key, analysis);
+    _ingestIncomingAnalysis(key, analysis, requestReceipt: true);
     final accepted = _analysisByTrackId[key] ??
         _authoritativeLocks[key] ??
         _revisionSnapshots[key] ??
@@ -505,7 +505,11 @@ class TrackAnalysisStore {
     _ingestIncomingAnalysis(key, analysis);
   }
 
-  bool _ingestIncomingAnalysis(String key, TrackAnalysis analysis) {
+  bool _ingestIncomingAnalysis(
+    String key,
+    TrackAnalysis analysis, {
+    bool requestReceipt = false,
+  }) {
     if (!_acceptIncomingAnalysis(key, analysis)) return false;
 
     _touchAuthority(key);
@@ -524,28 +528,27 @@ class TrackAnalysisStore {
       return true;
     }
 
-    // Collection snapshots can remain pending after a newer per-track GET has
-    // returned analyzed detail. Apply each distinct compact snapshot once so a
-    // rebuild never downgrades that hydrated result back to the stale state.
-    if (_appliedCompactAnalysisSignatures[key] == signature) {
-      if (cached != null && _revisionSupersedes(analysis, cached)) {
-        _advanceGeneration(key);
-        _analysisByTrackId[key] = analysis;
-        _resetRequestState(key);
-        _invalidateAnalysisCache(key);
-      }
-      return true;
-    }
+    // A repeated collection snapshot is not a new observation. A GET receipt
+    // is: equal compact values can still name different playback recipients,
+    // including none. Never retag the cached object with the new request.
+    final repeated = _appliedCompactAnalysisSignatures[key] == signature;
+    final supersedes = cached != null && _revisionSupersedes(analysis, cached);
+    final dataChanged = !repeated || supersedes;
+    if (!dataChanged && !requestReceipt) return true;
 
-    _advanceGeneration(key);
-    _appliedCompactAnalysisSignatures[key] = signature;
-    final preservesCachedDetail = cached != null &&
-        _hasWaveformDetail(cached) &&
-        !_revisionSupersedes(analysis, cached);
+    // Custody alone must not reset the bounded detail-hydration retries.
+    if (dataChanged) {
+      _advanceGeneration(key);
+      _appliedCompactAnalysisSignatures[key] = signature;
+      _resetRequestState(key);
+    }
+    // If the receipt borrows detail, keep the existing merge's intersection
+    // of recipients instead of granting the new request all the old fields.
+    final preservesCachedDetail =
+        cached != null && _hasWaveformDetail(cached) && !supersedes;
     _analysisByTrackId[key] = preservesCachedDetail
         ? _mergeDetailedAnalysis(cached, analysis)
         : analysis;
-    _resetRequestState(key);
     _invalidateAnalysisCache(key);
     return true;
   }
@@ -840,7 +843,7 @@ class TrackAnalysisStore {
         }
 
         setPlaybackAnalysisOrigin(analysis, origin);
-        if (!_ingestIncomingAnalysis(key, analysis)) {
+        if (!_ingestIncomingAnalysis(key, analysis, requestReceipt: true)) {
           shouldRetry = true;
           return;
         }
