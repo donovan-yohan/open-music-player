@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../core/audio/playback_state.dart';
 import '../../core/play_along/play_along_client.dart';
+import '../../core/storage/secure_storage.dart' show AuthSessionScope;
 
 typedef RetainedPlayAlong = ({
   PlayAlongRead? lyrics,
@@ -13,29 +14,48 @@ typedef RetainedPlayAlong = ({
   bool unavailable,
 });
 
-/// `Retry-After` belongs to the source, not to a single open dock. Closing
-/// and reopening the panel must not turn an early retry into a valid action.
-class DesktopChordCooldown extends ChangeNotifier {
-  ActivePlayAlongSource? _source;
-  Timer? _timer;
+typedef _ChordRequestTarget = ({int trackId, String sourceRevision});
 
-  bool blocks(ActivePlayAlongSource source) =>
-      _timer?.isActive == true && _source?.sameLifetime(source) == true;
+/// `Retry-After` belongs to the authenticated POST target, not the dock or
+/// playback capture. A fresh visit still needs its own authoritative GET.
+class DesktopChordCooldown extends ChangeNotifier {
+  DesktopChordCooldown(this._acceptsAuthSession);
+
+  final bool Function(AuthSessionScope) _acceptsAuthSession;
+  final _entries =
+      <_ChordRequestTarget, ({AuthSessionScope scope, Timer timer})>{};
+
+  static _ChordRequestTarget _target(ActivePlayAlongSource source) =>
+      (trackId: source.trackId, sourceRevision: source.sourceRevision);
+
+  bool blocks(ActivePlayAlongSource source) {
+    final entry = _entries[_target(source)];
+    // Scope objects are not value-equal. Both must be accepted by the same
+    // current API session (owner + epoch); rotating bearer text keeps it.
+    return entry != null &&
+        _acceptsAuthSession(entry.scope) &&
+        _acceptsAuthSession(source.authScope);
+  }
 
   void start(ActivePlayAlongSource source, Duration duration) {
-    _timer?.cancel();
-    _source = source;
-    _timer = Timer(duration, () {
-      _timer = null;
-      _source = null;
+    final scope = source.authScope;
+    if (!_acceptsAuthSession(scope)) return;
+    final target = _target(source);
+    _entries[target]?.timer.cancel();
+    final timer = Timer(duration, () {
+      _entries.remove(target);
       notifyListeners();
     });
+    _entries[target] = (scope: scope, timer: timer);
     notifyListeners();
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    for (final entry in _entries.values) {
+      entry.timer.cancel();
+    }
+    _entries.clear();
     super.dispose();
   }
 }
@@ -141,8 +161,8 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
     if (!isCurrent || inFlight || unavailable) return;
     _poll?.cancel();
     chordChecking = true;
-    chordReadError = false;
-    chordSubmitError = false;
+    // The check may be retired by a readiness dip. Keep the GET-only state
+    // in the retained snapshot until a current read actually settles it.
     notifyListeners();
     try {
       final read = await _client.read(source, stillCurrent: () => isCurrent);
@@ -184,8 +204,10 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
   void _acceptChords(PlayAlongRead read) {
     chordRead = read;
     chordPending = chords == PlayAlongChordStatus.pending;
-    chordReadError = false;
-    chordSubmitError = false;
+    if (chords != PlayAlongChordStatus.invalid) {
+      chordReadError = false;
+      chordSubmitError = false;
+    }
     if (!chordPending) _polls = 0;
   }
 

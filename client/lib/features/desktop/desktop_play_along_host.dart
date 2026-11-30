@@ -7,6 +7,7 @@ import 'package:just_audio/just_audio.dart' show ProcessingState;
 import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
+import '../../core/audio/playback_media_item_source.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/playback_session.dart';
 import '../../core/audio/player_presentation.dart';
@@ -46,7 +47,8 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
   final _seekFocus = FocusNode(debugLabel: 'Listening seek');
   final _primaryFocus = FocusNode(debugLabel: 'Listening primary transport');
   final _scrub = DesktopTransportScrub();
-  final _chordCooldown = DesktopChordCooldown();
+  late final _chordCooldown =
+      DesktopChordCooldown((scope) => _api?.acceptsAuthSession(scope) ?? false);
 
   PlaybackState? _playback;
   ApiClient? _api;
@@ -102,14 +104,14 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
   void _detach() {
     _playback?.removeListener(_playbackChanged);
     _api?.authSessionChanges.removeListener(_playbackChanged);
+    unawaited(_voiceChanges?.cancel());
+    _voiceChanges = null;
   }
 
   void _endVisit() {
     _open = false;
     unawaited(_snapshots?.cancel());
     _snapshots = null;
-    unawaited(_voiceChanges?.cancel());
-    _voiceChanges = null;
   }
 
   void _retire() {
@@ -133,11 +135,25 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
 
   ActivePlayAlongSource? _capture() {
     final api = _api;
-    if (api == null || _songPending) return null;
+    final playback = _playback;
+    if (api == null || playback == null) return null;
+    if (_voiceChanges == null) {
+      final item = playback.snapshot.currentMediaItem;
+      if (item != null && signedSourceBindingForItem(item) != null) {
+        // A published source can qualify later on a voice-only edge. Observe
+        // before checking readiness, and keep one observer across dock visits.
+        _voiceChanges = playback.playAlongVoiceChanges.listen((_) {
+          if (mounted && identical(_playback, playback) && identical(_api, api)) {
+            _playbackChanged();
+          }
+        });
+      }
+    }
+    if (_songPending) return null;
     final admitted = _admitted;
     final source = admitted != null && admitted.isCurrent
         ? admitted
-        : _playback?.capturePlayAlongSource();
+        : playback.capturePlayAlongSource();
     return source != null && api.acceptsAuthSession(source.authScope)
         ? source
         : null;
@@ -225,15 +241,18 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
     }
     final source = _capture();
     if (!_fits || source == null || _songPending) return;
+    final playback = _playback!;
     setState(() {
       _setAdmission(source);
       _waiting = false;
       _open = true;
       // PlaybackState's general notifier repeats position/chrome changes but
       // can coalesce ready snapshots with the same selected item/position.
-      _snapshots = _playback!.snapshotStream.listen((_) => _playbackChanged());
-      _voiceChanges =
-          _playback!.playAlongVoiceChanges.listen((_) => _playbackChanged());
+      _snapshots = playback.snapshotStream.listen((_) {
+        if (mounted && _open && identical(_playback, playback)) {
+          _playbackChanged();
+        }
+      });
       _admitVisit(source);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {

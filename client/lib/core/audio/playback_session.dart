@@ -303,7 +303,8 @@ class MixSession {
     );
   }
 
-  MixSession normalizedForQueue(List<MediaItem> queue) {
+  MixSession normalizedForQueue(List<MediaItem> queue,
+      {int? replacedSourceIndex}) {
     var cursorMs = 0;
     var nextOrdinal = nextClipOrdinal;
     final normalized = <MixSessionClip>[];
@@ -313,6 +314,7 @@ class MixSession {
     for (var i = 0; i < queue.length; i++) {
       final existing = i < clips.length ? clips[i] : null;
       final item = queue[i];
+      final sourceReplaced = i == replacedSourceIndex;
       final clip = existing == null
           ? MixSessionClip.fromMediaItem(
               sessionId: sessionId,
@@ -320,9 +322,12 @@ class MixSession {
               item: item,
               timelineStartMs: cursorMs,
             )
-          : existing.reconciledWithMediaItem(item);
+          : existing.reconciledWithMediaItem(item,
+              retainPreviousAnalysis: !sourceReplaced);
       if (existing == null) firstNewIndex ??= i;
-      if (existing != null && clip.tempo != existing.tempo) {
+      // A descriptor replacement invalidates derived knowledge only. It is
+      // not a new tempo edit and must not reflow the Queue's placements.
+      if (!sourceReplaced && existing != null && clip.tempo != existing.tempo) {
         firstTempoChangedIndex ??= i;
       }
       normalized.add(clip);
@@ -1072,7 +1077,8 @@ class MixSessionClip {
         timelineStartMs: timelineStartMs,
       );
 
-  MixSessionClip reconciledWithMediaItem(MediaItem item) {
+  MixSessionClip reconciledWithMediaItem(MediaItem item,
+      {bool retainPreviousAnalysis = true}) {
     final itemDurationMs = item.duration?.inMilliseconds ?? 0;
     final durationMs = switch (itemDurationMs) {
       <= 0 => sourceDurationMs,
@@ -1105,9 +1111,13 @@ class MixSessionClip {
       playbackRate: playbackRate,
       pitchMode: pitchMode,
       tempoPolicy: tempoPolicy,
-      tempo: refreshedTempo.isEmpty ? tempo : refreshedTempo,
-      analysisRef: _analysisRefForMediaItem(item) ?? analysisRef,
-      analysisVersion: _analysisVersionForMediaItem(item) ?? analysisVersion,
+      tempo: refreshedTempo.isEmpty && retainPreviousAnalysis
+          ? tempo
+          : refreshedTempo,
+      analysisRef: _analysisRefForMediaItem(item) ??
+          (retainPreviousAnalysis ? analysisRef : null),
+      analysisVersion: _analysisVersionForMediaItem(item) ??
+          (retainPreviousAnalysis ? analysisVersion : null),
       stemEdits: stemEdits,
     );
   }

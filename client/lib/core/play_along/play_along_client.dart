@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpException, SocketException;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -164,7 +165,13 @@ final class PlayAlongClient {
   Future<Map<String, dynamic>> _readJson(
       ResponseBody response, int limit, bool Function() valid) async {
     final bytes = BytesBuilder(copy: false);
-    await for (final chunk in response.stream.timeout(_deadline)) {
+    // Dio can forward native transport errors unchanged after stream headers.
+    // Classify only those body errors; JSON and programmer errors stay distinct.
+    final stream = response.stream.handleError((Object error) {
+      _requireCurrent(valid);
+      throw const PlayAlongException(PlayAlongFailure.service);
+    }, test: (error) => error is HttpException || error is SocketException);
+    await for (final chunk in stream.timeout(_deadline)) {
       _requireCurrent(valid);
       if (chunk.length > limit - bytes.length) throw const FormatException();
       bytes.add(chunk);

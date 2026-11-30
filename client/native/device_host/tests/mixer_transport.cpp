@@ -20,8 +20,16 @@ int32_t sq_ffi_test_callback(uint32_t);
 float sq_ffi_test_sample(uint32_t);
 uint32_t sq_ffi_test_calls(uint32_t);
 int32_t sq_ffi_test_hold_signed(uint32_t, unsigned);
+int32_t sq_ffi_test_step_signed_split();
+uint32_t sq_ffi_test_block();
+uint32_t sq_ffi_test_output_frames();
 int32_t sq_ffi_test_wait_signed_close_gate();
 void sq_ffi_test_finish_block();
+int32_t sq_ffi_test_route(uint32_t, uint32_t, bool, bool, bool, bool);
+int32_t sq_ffi_test_route_nominal_rate(double);
+int32_t sq_ffi_test_interleaved(uint32_t, uint32_t, uint32_t);
+float sq_ffi_test_raw_sample(uint32_t);
+void sq_ffi_test_next_cue_epoch(uint64_t);
 int32_t sq_ffi_test_fail(int32_t, int32_t);
 int32_t sq_ffi_test_set_result(uint32_t, int32_t, int32_t);
 }
@@ -30,10 +38,13 @@ namespace {
 constexpr uint32_t a = SQ_TRANSPORT_SLOT_A, b = SQ_TRANSPORT_SLOT_B;
 constexpr uint32_t filter = SQ_TRANSPORT_MIXER_FILTER, fader = SQ_TRANSPORT_MIXER_FADER;
 constexpr uint32_t cross = SQ_TRANSPORT_MIXER_CROSSFADER, bypass = SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
+constexpr uint32_t pfl = SQ_TRANSPORT_MIXER_PFL;
 // Pin the wire independently so these exact fixture bytes can run on the
 // predecessor, which does not name the positive discriminants in its header.
 constexpr uint32_t a_only = 2, b_only = 3;
 constexpr uint32_t unavailable = SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER;
+constexpr char explicit_uid[] = "fixture:flx4";
+constexpr float sentinel = 123.25f;
 constexpr uint32_t rate = 48000, block = 240, ramp = 480, extent = 16000;
 constexpr uint32_t long_extent = 6 * SQ_TRANSPORT_FILE_PAGE_FRAMES;
 constexpr uint64_t owner = 351;
@@ -75,6 +86,7 @@ struct Fixture {
   const std::array<std::string, 2> paths;
   const std::array<uint32_t, 2> rates;
   const std::array<double, 2> speeds;
+  const uint32_t width;
   std::array<uint64_t, 2> generations{5, 8};
   std::array<double, 2> cursors{};
   std::array<bool, 2> playing{};
@@ -84,15 +96,28 @@ struct Fixture {
   uint64_t epoch = 0, rendered = 0, last = 0;
 
   Fixture(const std::array<std::string, 2> &files, uint32_t b_rate = rate,
-      std::array<double, 2> base = {1, 1})
-      : paths(files), rates{rate, b_rate}, speeds(base) {
-    assert(sq_transport_create(owner, rate, block, &host) == SQ_TRANSPORT_OK);
+      std::array<double, 2> base = {1, 1}, bool phones = false, uint32_t limit = block)
+      : paths(files), rates{rate, b_rate}, speeds(base), width(phones ? 4 : 2) {
+    assert(sq_transport_create(owner, rate, limit, &host) == SQ_TRANSPORT_OK);
     epoch = poll().slots[a].transport.output_stream_epoch;
     assert(epoch != 0);
-    assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+    if (phones) {
+      route(SQ_TRANSPORT_ROUTE_NONE);
+      assert(sq_ffi_test_route(1, 4, true, true, true, true) == 0);
+      assert(sq_transport_open_headphones_v1(host, owner, explicit_uid) == SQ_TRANSPORT_OK);
+      route(SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34);
+    } else {
+      assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+      route(SQ_TRANSPORT_ROUTE_STEREO);
+    }
   }
   void start() { assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK); }
   ~Fixture() { if (host) assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host); }
+  void route(uint32_t layout) {
+    sq_transport_route_state_v1 out{99, 99, 99};
+    assert(sq_transport_route_read_v1(host, owner, &out) == SQ_TRANSPORT_OK);
+    assert(out.layout == layout && out.reserved == 0 && out.output_stream_epoch == (layout ? epoch : 0));
+  }
   Snapshot poll() {
     Snapshot s{};
     assert(sq_transport_poll_v2(host, owner, &s) == SQ_TRANSPORT_OK);
@@ -164,7 +189,7 @@ struct Fixture {
       for (unsigned ch = 0; ch < 2; ++ch) {
         const double va = playing[a] ? tap(a, cursors[a], ch, length) : 0;
         const double vb = playing[b] && !silent_b ? tap(b, cursors[b], ch, length) : 0;
-        const float actual = sq_ffi_test_sample(2 * i + ch);
+        const float actual = width == 2 ? sq_ffi_test_sample(2 * i + ch) : sq_ffi_test_raw_sample(4 * i + ch);
         assert(std::isfinite(actual));
         check(i, ch, va, vb, actual);
       }
@@ -184,7 +209,23 @@ struct Fixture {
       if (dump) dump->push_back(actual);
     });
   }
-  void callback(uint32_t n) { assert(sq_ffi_test_callback(n) == 0); }
+  void callback(uint32_t n) {
+    if (width == 2) assert(sq_ffi_test_callback(n) == 0);
+    else {
+      assert(sq_ffi_test_interleaved(n, 4, 4 * n + 4) == 0);
+      for (uint32_t i = 4 * n; i < 4 * n + 8; ++i) exact(sq_ffi_test_raw_sample(i), sentinel);
+    }
+  }
+  void pfl_samples(uint32_t n, double ga, double gb, bool ca, bool cb) {
+    assert(width == 4);
+    samples(n, [&](uint32_t i, unsigned ch, double va, double vb, float actual) {
+      exact(actual, 0.0 + ga * va + gb * vb); // summing into silence gives positive zero on mute
+      exact(sq_ffi_test_raw_sample(4 * i + ch + 2), (ca ? va : 0) + (cb ? vb : 0));
+    });
+  }
+  void phones(uint32_t n, double ga, double gb, bool ca, bool cb) {
+    callback(n); pfl_samples(n, ga, gb, ca, cb);
+  }
   void render(uint32_t n, double gain_a = 1, double gain_b = 1, std::vector<float> *dump = nullptr) {
     callback(n); exact_samples(n, gain_a, gain_b, dump);
   }
@@ -413,6 +454,202 @@ void neutral(const std::array<std::string, 2> &paths) {
   assert(!dry.empty() && dry.size() == set.size());
   assert(std::memcmp(dry.data(), set.data(), dry.size() * sizeof(float)) == 0);
   printf("neutral: %zu exact stereo frames, mixed rates and fractional taps\n", dry.size() / 2);
+}
+
+void stereo_pfl_refused(const std::array<std::string, 2> &paths) {
+  // The old entry point is stereo even if a qualified endpoint is selectable.
+  assert(sq_ffi_test_route(1, 4, true, true, true, true) == 0);
+  Fixture f(paths); f.setup();
+  f.submit(f.strip(pfl, a, 1), SQ_TRANSPORT_ROUTE_UNAVAILABLE);
+  f.render(19); f.outcome(0); f.check_clocks();
+  // Even a misreported four-channel HAL callback on the stereo handle is
+  // rejected; none of the purported 3/4 channels become a cue destination.
+  assert(sq_ffi_test_interleaved(19, 4, 76) == 2);
+  for (uint32_t i = 0; i < 76; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+  Fixture::exact(sq_ffi_test_raw_sample(76), sentinel);
+  f.route(SQ_TRANSPORT_ROUTE_NONE); f.check_clocks();
+}
+
+void pfl_exact(const std::array<std::string, 2> &paths) {
+  Fixture f(paths, rate, {1, 1}, true);
+  f.submit(f.strip(pfl, a, 1), SQ_TRANSPORT_BAD_STATE);
+  f.callback(7); // opened/paused, no Engine invocation yet
+  for (uint32_t i = 0; i < 28; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+  f.check_clocks(); f.setup();
+  f.phones(19, 1, 1, false, false);
+  const auto ca = f.submit(f.strip(pfl, a, 1));
+  f.outcome(0);
+  f.submit(f.strip(pfl, b, 1), SQ_TRANSPORT_BUSY);
+  f.phones(256, 1, 1, true, false); // one endpoint callback, 240 + 16 bounded Engine frames
+  f.outcome(ca); f.check_clocks();
+
+  const auto cb = f.submit(f.strip(pfl, b, 1));
+  f.phones(23, 1, 1, true, true); f.outcome(cb);
+  f.submit(f.strip(fader, a, 0)); f.advance_ramp();
+  f.phones(41, 0, 1, true, true); // channel A mute affects master only
+  f.submit(f.strip(fader, a, .5)); f.advance_ramp();
+  f.phones(17, .5, 1, true, true);
+  f.submit(f.pair(0)); f.advance_ramp();
+  f.phones(29, .5, 0, true, true); // crossfader excludes B from master only
+  f.submit(f.strip(fader, a, 0)); f.advance_ramp();
+  f.phones(31, 0, 0, true, true); // both inaudible on master, both present on phones
+  const auto oa = f.submit(f.strip(pfl, a, 0));
+  f.phones(5, 0, 0, false, true); f.outcome(oa);
+  const auto ob = f.submit(f.strip(pfl, b, 0));
+  f.phones(5, 0, 0, false, false); f.outcome(ob);
+  f.check_clocks();
+  assert(sq_ffi_test_calls(0) == 1 && sq_ffi_test_calls(1) == 1);
+  puts("PFL exact: independent L/R pairs, both speakers muted, crossfader, fader, OFF, 256-frame callback plus tail");
+}
+
+void pfl_replacement(const std::array<std::string, 2> &paths) {
+  uint64_t retired_epoch = 0;
+  {
+    Fixture f(paths, rate, {1, 1}, true); f.setup(); retired_epoch = f.epoch;
+    auto stale = f.strip(pfl, b, 1);
+    f.submit(stale, SQ_TRANSPORT_WRONG_OWNER, owner + 1);
+    auto invalid = stale; invalid.value = .5; f.submit(invalid, SQ_TRANSPORT_INVALID);
+    invalid = stale; invalid.slots[a] = f.key(a); f.submit(invalid, SQ_TRANSPORT_INVALID);
+    invalid = stale; ++invalid.slots[b].source_id; f.submit(invalid, SQ_TRANSPORT_STALE_SOURCE);
+    f.phones(13, 1, 1, false, false); f.outcome(0);
+    f.submit(f.strip(pfl, a, 1)); f.phones(5, 1, 1, true, false);
+    const auto on_b = f.submit(stale); f.phones(7, 1, 1, true, true);
+    uint64_t seq = UINT64_MAX;
+    const auto res = sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &seq);
+    f.admit(res, SQ_TRANSPORT_OK, seq);
+    f.submit(stale, SQ_TRANSPORT_BUSY);
+    f.playing[b] = false;
+    f.phones(23, 1, 0, true, false); f.wait(b, SQ_TRANSPORT_FILE_DRAINED); f.outcome(on_b);
+    f.submit(stale, SQ_TRANSPORT_STALE_SOURCE);
+    ++f.generations[b]; f.stage(b);
+    f.submit(f.strip(pfl, b, 1), SQ_TRANSPORT_STALE_SOURCE); // primed not resident
+    f.ready(b, 1, 0); f.play(b);
+    f.submit(stale, SQ_TRANSPORT_STALE_SOURCE); // same source ID, wrong generation
+    f.phones(23, 1, 1, true, false);
+    auto again = f.submit(f.strip(pfl, b, 1)); f.phones(23, 1, 1, true, true); f.outcome(again);
+    f.check_clocks();
+  }
+  {
+    Fixture f(paths, rate, {1, 1}, true); f.setup();
+    assert(f.epoch != retired_epoch);
+    auto stale = f.strip(pfl, b, 1); stale.output_stream_epoch = retired_epoch;
+    f.submit(stale, SQ_TRANSPORT_STALE_EPOCH);
+    f.phones(23, 1, 1, false, false); f.outcome(0); f.check_clocks();
+  }
+  puts("PFL custody: stale key/stale real epoch rejected, requested retire clears only its pair, fresh generation unselected");
+}
+
+void pfl_refusal(const std::array<std::string, 2> &paths) {
+  Fixture f(paths, rate, {1, 1}, true); f.setup();
+  const auto a_on = f.submit(f.strip(pfl, a, 1)); f.phones(19, 1, 1, true, false);
+  const auto refused = f.submit(f.strip(pfl, b, 1));
+  // Endpoint fault only after valid C admission, not an early rejection or
+  // fabricated ACK. The Engine consumes the command with the wrong epoch.
+  sq_ffi_test_next_cue_epoch(f.epoch + 1);
+  assert(sq_ffi_test_hold_signed(17, 3) == 0);
+  f.outcome(a_on);
+  sq_ffi_test_finish_block(); f.pfl_samples(17, 1, 1, false, false);
+  f.outcome(refused, SQ_TRANSPORT_MIXER_REFUSED);
+  f.phones(11, 1, 1, false, false); // returning epoch does not re-enable old selection
+  const auto fresh = f.submit(f.strip(pfl, b, 1)); f.phones(23, 1, 1, false, true);
+  f.outcome(fresh); f.check_clocks();
+  puts("PFL refusal: previous unread result while held after publication, exact dry/zero PCM and REFUSED, fresh recovery");
+}
+
+void route_negatives() {
+  using Case = std::array<uint32_t, 6>;
+  for (const auto c : {Case{0,4,1,1,1,1}, Case{2,4,1,1,1,1}, Case{1,2,1,1,1,1},
+       Case{1,4,0,1,1,1}, Case{1,4,1,0,1,1}, Case{1,4,1,1,0,1}, Case{1,4,1,1,1,0}, Case{1,4,1,1,1,1}}) {
+    sq_transport_device *h = nullptr;
+    assert(sq_transport_create(owner, rate, block, &h) == SQ_TRANSPORT_OK);
+    assert(sq_transport_open_headphones_v1(h, owner + 1, explicit_uid) == SQ_TRANSPORT_WRONG_OWNER);
+    assert(sq_transport_open_headphones_v1(h, owner, nullptr) == SQ_TRANSPORT_INVALID);
+    assert(sq_transport_open_headphones_v1(h, owner, "") == SQ_TRANSPORT_INVALID);
+    const std::string too_long(SQ_TRANSPORT_ROUTE_UID_MAX_BYTES + 1, 'x');
+    assert(sq_transport_open_headphones_v1(h, owner, too_long.c_str()) == SQ_TRANSPORT_INVALID);
+    assert(sq_ffi_test_route(c[0], c[1], c[2], c[3], c[4], c[5]) == 0);
+    const auto opens = sq_ffi_test_calls(0);
+    const auto *uid = c == Case{1,4,1,1,1,1} ? "DDJ-FLX4" : explicit_uid;
+    assert(sq_transport_open_headphones_v1(h, owner, uid) == SQ_TRANSPORT_ROUTE_UNAVAILABLE);
+    assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == 0);
+    sq_transport_route_state_v1 out{99, 99, 99};
+    assert(sq_transport_route_read_v1(h, owner + 1, &out) == SQ_TRANSPORT_WRONG_OWNER);
+    assert(!out.layout && !out.output_stream_epoch && !out.reserved);
+    assert(sq_transport_route_read_v1(h, owner, &out) == SQ_TRANSPORT_OK);
+    assert(!out.layout && !out.output_stream_epoch && !out.reserved);
+    assert(sq_transport_start_output(h, owner) == SQ_TRANSPORT_BAD_STATE);
+    assert(sq_transport_open_paused(h, owner) == SQ_TRANSPORT_DEVICE_ERROR);
+    assert(sq_transport_open_headphones_v1(h, owner, explicit_uid) == SQ_TRANSPORT_DEVICE_ERROR);
+    assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == 0);
+    assert(sq_transport_close(&h, owner) == SQ_TRANSPORT_OK && !h);
+  }
+}
+
+void pfl_route(const std::array<std::string, 2> &paths) {
+  route_negatives();
+  // Same exact UID and four-channel topology, but an independently stated
+  // integer-mismatched or fractional nominal rate must not start or fall back.
+  for (double nominal : {44100., 48000.25, 48000.}) {
+    sq_transport_device *h = nullptr;
+    assert(sq_transport_create(owner, rate, block, &h) == SQ_TRANSPORT_OK);
+    assert(sq_ffi_test_route(1, 4, true, true, true, true) == 0);
+    assert(sq_ffi_test_route_nominal_rate(nominal) == 0);
+    const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1);
+    const bool exact = nominal == rate;
+    const auto expected = exact ? sq_transport_result{SQ_TRANSPORT_OK}
+                                : sq_transport_result{SQ_TRANSPORT_ROUTE_UNAVAILABLE};
+    assert(sq_transport_open_headphones_v1(h, owner, explicit_uid) == expected);
+    sq_transport_route_state_v1 route{};
+    assert(sq_transport_route_read_v1(h, owner, &route) == SQ_TRANSPORT_OK);
+    assert(route.layout == (exact ? SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34 : SQ_TRANSPORT_ROUTE_NONE));
+    assert((route.output_stream_epoch != 0) == exact);
+    if (exact) {
+      assert(sq_transport_open_paused(h, owner) == SQ_TRANSPORT_BAD_STATE);
+      assert(sq_transport_start_output(h, owner) == SQ_TRANSPORT_OK);
+    } else {
+      assert(sq_transport_start_output(h, owner) == SQ_TRANSPORT_BAD_STATE);
+      assert(sq_transport_open_paused(h, owner) == SQ_TRANSPORT_DEVICE_ERROR);
+      assert(sq_transport_open_headphones_v1(h, owner, explicit_uid) == SQ_TRANSPORT_DEVICE_ERROR);
+    }
+    assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == starts + (exact ? 1 : 0));
+    assert(sq_transport_close(&h, owner) == SQ_TRANSPORT_OK && !h);
+  }
+  assert(sq_ffi_test_route_nominal_rate(0) == 0); // reset to the original fixture's mode
+  {
+    Fixture f(paths, rate, {1, 1}, true); f.setup();
+    f.submit(f.strip(pfl, a, 1)); f.phones(19, 1, 1, true, false);
+    assert(sq_transport_open_paused(f.host, owner) == SQ_TRANSPORT_BAD_STATE);
+    assert(sq_transport_open_headphones_v1(f.host, owner, explicit_uid) == SQ_TRANSPORT_BAD_STATE);
+    // Retire while the callback owns PCM but before its handback. Not just
+    // a subsequent silent block; observe exact zero in this buffer as well.
+    assert(sq_ffi_test_hold_signed(19, 2) == 0);
+    assert(sq_ffi_test_fail(SQ_DEVICE_DISCONNECTED, -50) == 0);
+    f.route(SQ_TRANSPORT_ROUTE_NONE);
+    f.submit(f.strip(pfl, b, 1), SQ_TRANSPORT_ROUTE_UNAVAILABLE);
+    sq_ffi_test_finish_block();
+    for (uint32_t i = 0; i < 76; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+    f.callback(19);
+    for (uint32_t i = 0; i < 76; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+    assert(sq_transport_start_output(f.host, owner) == SQ_TRANSPORT_DEVICE_ERROR);
+    assert(sq_ffi_test_set_result(3, SQ_DEVICE_CLOSE_FAILED, -51) == 0);
+    assert(sq_transport_close(&f.host, owner) == SQ_TRANSPORT_DEVICE_ERROR && f.host);
+    f.route(SQ_TRANSPORT_ROUTE_NONE);
+    assert(sq_ffi_test_set_result(3, SQ_DEVICE_OK, 0) == 0); // destructor retries
+  }
+  for (const auto width : {2u, 4u}) {
+    Fixture f(paths, rate, {1, 1}, true); f.setup();
+    f.submit(f.strip(pfl, a, 1)); f.phones(19, 1, 1, true, false);
+    const auto before = f.poll().slots[a].transport.rendered_frames;
+    const uint32_t capacity = width == 4 ? 75 : 38;
+    assert(sq_ffi_test_interleaved(19, width, capacity) == 2);
+    for (uint32_t i = 0; i < capacity; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+    Fixture::exact(sq_ffi_test_raw_sample(capacity), sentinel);
+    f.route(SQ_TRANSPORT_ROUTE_NONE);
+    assert(f.poll().slots[a].transport.rendered_frames == before);
+    f.callback(19);
+    for (uint32_t i = 0; i < 76; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+  }
+  puts("PFL routes: absent/ambiguous/dead/stereo/unknown/unnegotiated or wrong nominal rate unavailable, in-flight loss and malformed callback gated");
 }
 
 using Close = sq_transport_close_outcome_v1;
@@ -696,6 +933,27 @@ void close_master_assignments(const std::array<std::string, 2> &paths) {
   }
   puts("same-ID generation replacement refuses old crossfader pair even with exact PCM; fresh pair restores authority; both pending/acked tombstones refuse");
 }
+void close_master_pfl(const std::array<std::string, 2> &paths) {
+  for (auto mode : {0, 1, 2}) {
+    Fixture f(paths, rate, {1, 1}, true); f.setup();
+    f.submit(f.pair(1)); f.advance_ramp();
+    f.submit(f.strip(pfl, a, 1)); f.phones(block + 1, 0, 1, true, false); // same paired authority over both pulls
+    if (mode == 1) {
+      f.submit(f.strip(fader, b, 0)); f.advance_ramp();
+      f.phones(19, 0, 0, true, false); // cue-only signal is not a master route
+    }
+    const auto before = f.poll();
+    if (mode == 2) assert(sq_ffi_test_hold_signed(21, 1) == 0);
+    const auto out = mode == 2 ? close_held(f) : close_final(f);
+    if (mode != 2) check_final_pair(f, out, before);
+    if (mode == 2) {
+      assert(out.rendered_frames == f.rendered + 21);
+      for (uint32_t i = 0; i < 4 * 21; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+    }
+    assert(out.on_air == (mode == 0 ? b_only : unavailable));
+  }
+  puts("PFL: muted A on cue cannot change B-only master, cue-only is not master, and suppressed in-flight 4ch callback cannot certify");
+}
 void close_master_silence(const std::array<std::string, 2> &paths) {
   for (auto exclusive : {false, true}) {
     Fixture f(paths); f.silent_b = true; f.setup();
@@ -864,6 +1122,192 @@ bool close_release(const std::array<std::string, 2> &paths, const std::string &t
   return out.on_air == expected;
 }
 
+bool close_quantum_peer_eof(const std::array<std::string, 2> &paths, const std::string &test) {
+  constexpr uint32_t frames = 241;
+  const bool stereo = test == "close_quantum_peer_eof_stereo";
+  const bool phones = test == "close_quantum_peer_eof_pfl";
+  const bool peer_master = test == "close_quantum_peer_eof_peer_master";
+  const bool earlier = test == "close_quantum_peer_eof_earlier";
+  const bool same = test == "close_quantum_peer_eof_same";
+  const bool late_a = test == "close_quantum_peer_eof_late_a";
+  const uint32_t a_end = late_a ? 238 : 232, b_end = earlier ? 231 : same ? 232 : late_a ? 240 : 236;
+  const std::array<uint32_t, 2> ends{a_end, b_end}; // one-based consumed-tap counts
+  std::vector<float> reference;
+  bool passed = true;
+  for (const uint32_t limit : {230u, 231u, 232u, 233u, 234u, 235u, 236u, 237u, 238u, 240u, frames}) {
+    const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1), closes = sq_ffi_test_calls(3);
+    Fixture f(paths, rate, {1, 1}, !stereo, limit);
+    f.start(); f.stage(a); f.ready(a); f.stage(b); f.ready(b);
+    assert(sq_ffi_test_block() == limit);
+    f.submit(f.pair(peer_master ? 1. : 0.));
+    f.callback(1); ++f.rendered;
+    const auto mix = stereo ? f.submit(f.strip(fader, b, 0)) : f.submit(f.strip(pfl, b, phones ? 1. : 0.));
+    f.advance_ramp(); f.outcome(mix);
+    // The ABI permits one outstanding structural command. A consumes two
+    // one-frame setup pulls and B consumes one before the tested return.
+    for (const auto slot : {a, b}) {
+      f.control(slot, SQ_TRANSPORT_SEEK_PAUSED, f.length - ends[slot] - (slot == a ? 1.5 : .5));
+      f.callback(1); ++f.rendered;
+    }
+    for (const auto slot : {a, b}) {
+      f.control(slot, SQ_TRANSPORT_PLAY);
+      f.callback(1); ++f.rendered;
+    }
+    const auto before = f.poll();
+    const auto frontier = f.last;
+    assert(frontier == 8 && before.slots[a].transport.rendered_frames == f.rendered);
+    for (const auto slot : {a, b}) {
+      const auto &s = before.slots[slot].transport;
+      assert(s.source_frame == f.length - ends[slot] + .5 && s.playing && s.rate == 1 && !s.natural_end_count);
+      assert(s.source_id == ids[slot] && s.generation == f.generations[slot] && s.output_stream_epoch == f.epoch);
+      assert(s.accepted_structural_sequence == frontier && s.completed_structural_sequence == frontier);
+      assert(!before.slots[slot].file.missing_pcm_frames);
+    }
+
+    // One real device return regardless of Engine split. Observe the first
+    // pull before the second consumes any data when there is an internal split.
+    Snapshot prefix{};
+    if (limit < frames) {
+      assert(sq_ffi_test_hold_signed(frames, 3) == 0);
+      assert(sq_ffi_test_step_signed_split() == 0);
+      prefix = f.poll();
+      sq_ffi_test_finish_block();
+    } else f.callback(frames);
+    const auto after = f.poll();
+    if (limit == frames) prefix = after;
+    assert(sq_ffi_test_output_frames() == frames);
+    for (const auto slot : {a, b}) {
+      const auto &pre = before.slots[slot].transport;
+      for (const auto n : {limit, frames}) {
+        const auto &point = n == limit ? prefix : after;
+        const auto &d = point.slots[slot].transport;
+        const bool ended = n >= ends[slot];
+        assert(d.rendered_frames == f.rendered + n);
+        assert(d.source_frame == (ended ? f.length : pre.source_frame + n));
+        assert(d.playing == !ended && d.natural_end_count == ended);
+        assert(d.source_id == pre.source_id && d.generation == pre.generation && d.traversal_revision == pre.traversal_revision);
+        assert(d.output_stream_epoch == f.epoch && !point.slots[slot].file.missing_pcm_frames);
+        assert(d.accepted_structural_sequence == frontier && d.completed_structural_sequence == frontier);
+        if (ended) assert(d.natural_end_source_id == pre.source_id && d.natural_end_generation == pre.generation &&
+            d.natural_end_traversal_revision == pre.traversal_revision && d.natural_end_output_stream_epoch == f.epoch);
+      }
+    }
+
+    // Independent decoded WAV oracle, including final clamped interpolation
+    // tap. The peer's PFL/main tails are deliberately nonzero in the negatives.
+    const auto pcm = [&](uint32_t slot, uint32_t i, unsigned ch) {
+      if (i >= ends[slot]) return 0.;
+      const auto first = f.length - ends[slot] + i;
+      const auto next = std::min(first + 1, f.length - 1);
+      return (sample16(slot, first, ch) + sample16(slot, next, ch)) / 65536.;
+    };
+    std::vector<float> samples;
+    for (uint32_t i = 0; i < frames; ++i) {
+      for (unsigned ch = 0; ch < f.width; ++ch) {
+        const float actual = stereo ? sq_ffi_test_sample(2*i + ch) : sq_ffi_test_raw_sample(4*i + ch);
+        const double expected = ch < 2 ? pcm(peer_master ? b : a, i, ch) : phones ? pcm(b, i, ch-2) : 0.;
+        Fixture::exact(actual, expected);
+        samples.push_back(actual);
+      }
+    }
+    if (reference.empty()) reference = samples;
+    else assert(std::memcmp(samples.data(), reference.data(), samples.size() * sizeof(float)) == 0);
+    f.rendered += frames;
+
+    const auto out = close_final(f);
+    assert(out.drained && out.terminal_state == SQ_TRANSPORT_TERMINAL_OBSERVED && out.device_result == SQ_DEVICE_OK);
+    assert(out.output_stream_epoch == f.epoch && out.rendered_frames == f.rendered);
+    assert(out.accepted_structural_sequence == frontier && out.completed_structural_sequence == frontier);
+    assert(out.mixer.sequence == mix && out.mixer.output_stream_epoch == f.epoch && out.mixer.result == SQ_TRANSPORT_MIXER_APPLIED);
+    assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == starts + 1 && sq_ffi_test_calls(3) == closes + 1);
+    auto u = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    for (const auto slot : {a, b}) {
+      const auto &d = out.slots[slot];
+      const auto &tag = after.slots[slot].transport;
+      assert(d.state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT && d.intent == SQ_TRANSPORT_TERMINAL_INTENT_ENDED);
+      assert(d.source_frame == f.length && d.source_rate_hz == rate);
+      assert(d.source_id == tag.natural_end_source_id && d.generation == tag.natural_end_generation &&
+          d.traversal_revision == tag.natural_end_traversal_revision);
+      printf("%c=%a key=%llu/%llu/%llu/%llu event=%llu crossing=%u ", slot == a ? 'A' : 'B', d.source_frame,
+          u(d.source_id), u(d.generation), u(d.traversal_revision), u(tag.natural_end_output_stream_epoch),
+          u(tag.natural_end_count), ends[slot]);
+    }
+    const auto expected = stereo || phones || peer_master || earlier ? unavailable :
+        static_cast<uint32_t>(SQ_TRANSPORT_TERMINAL_ON_AIR_A_NATURAL_END);
+    printf("%s limit=%u values=%zu frontier=%llu/%llu cutoff=%llu on_air=%u expected=%u\n", test.c_str(), limit,
+        samples.size(), u(out.accepted_structural_sequence), u(out.completed_structural_sequence), u(out.rendered_frames),
+        out.on_air, expected);
+    passed &= out.on_air == expected;
+  }
+  return passed;
+}
+
+void close_discrete_eof_fences(const std::array<std::string, 2> &paths) {
+  enum Case { Paused, Unassigned, Frontier, Epoch, Suppressed, Retired };
+  for (const auto which : {Paused, Unassigned, Frontier, Epoch, Suppressed, Retired}) {
+    constexpr uint32_t frames = block + 1, crossing = 232;
+    const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1), closes = sq_ffi_test_calls(3);
+    Fixture f(paths, rate, {1, 1}, true);
+    f.start(); f.stage(a); f.ready(a);
+    if (which != Unassigned) { f.stage(b); f.ready(b); }
+    f.control(a, SQ_TRANSPORT_SEEK_PAUSED, f.length - crossing - .5);
+    f.cursors[a] = f.length - crossing - .5;
+    f.render(1); f.play(a);
+    const auto entry = f.poll().slots[a].transport;
+    assert(entry.source_frame == f.length - crossing + .5 && entry.playing && !entry.natural_end_count);
+    const auto frontier = f.last;
+    if (which == Frontier || which == Suppressed) assert(sq_ffi_test_hold_signed(frames, 1) == 0);
+    if (which == Frontier) {
+      const auto next = f.submit(f.strip(pfl, a, 0)); // new FIFO frontier, identical PCM
+      assert(next > frontier && f.poll().slots[a].transport.completed_structural_sequence == frontier);
+      sq_ffi_test_finish_block();
+      f.outcome(next);
+    } else if (which == Suppressed) {
+      const auto out = close_held(f); // after A's first pull, the gate drops every output channel
+      assert(out.on_air == unavailable && out.rendered_frames == entry.rendered_frames + block);
+      assert(out.slots[a].source_frame == f.length && out.slots[a].intent == SQ_TRANSPORT_TERMINAL_INTENT_ENDED);
+      assert(out.completed_structural_sequence == frontier && out.accepted_structural_sequence == frontier);
+      for (uint32_t i = 0; i < 4 * frames; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+      assert(sq_ffi_test_calls(3) == closes + 1);
+      continue;
+    } else f.callback(frames);
+    for (uint32_t i = 0; i < frames; ++i) for (unsigned ch = 0; ch < 4; ++ch) {
+      double want = 0;
+      if (i < crossing && ch < 2) {
+        const auto first = f.length - crossing + i;
+        want = (sample16(a, first, ch) + sample16(a, std::min(first + 1, f.length - 1), ch)) / 65536.;
+      }
+      Fixture::exact(sq_ffi_test_raw_sample(4 * i + ch), want);
+    }
+    const auto ended = f.poll().slots[a].transport;
+    assert(!ended.playing && ended.source_frame == f.length && ended.natural_end_count == 1);
+    assert(ended.natural_end_source_id == ids[a] && ended.natural_end_generation == f.generations[a] &&
+           ended.natural_end_traversal_revision == entry.traversal_revision && ended.natural_end_output_stream_epoch == f.epoch);
+    if (which == Epoch) sq_ffi_test_next_cue_epoch(f.epoch + 1);
+    for (const auto quiet : {1u, block + 1}) {
+      f.callback(quiet);
+      for (uint32_t i = 0; i < 4 * quiet; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+    }
+    if (which == Retired) {
+      uint64_t sequence = 0;
+      assert(sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &sequence) == SQ_TRANSPORT_OK);
+      assert(sequence == frontier + 1); // deliberately do not consume unassign
+    }
+    const auto out = close_final(f);
+    assert(out.rendered_frames == entry.rendered_frames + frames + 1 + block + 1);
+    assert(out.slots[a].intent == SQ_TRANSPORT_TERMINAL_INTENT_ENDED && out.slots[a].source_frame == f.length);
+    assert(out.slots[a].traversal_revision == entry.traversal_revision);
+    assert(out.slots[b].state == (which == Retired ? SQ_TRANSPORT_TERMINAL_SLOT_RETIRED :
+        which == Unassigned ? SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED : SQ_TRANSPORT_TERMINAL_SLOT_CURRENT));
+    assert(out.accepted_structural_sequence == frontier + (which == Retired || which == Frontier));
+    assert(out.completed_structural_sequence == frontier + (which == Frontier));
+    assert(out.on_air == (which == Paused || which == Unassigned ?
+        static_cast<uint32_t>(SQ_TRANSPORT_TERMINAL_ON_AIR_A_NATURAL_END) : unavailable));
+    assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == starts + 1 && sq_ffi_test_calls(3) == closes + 1);
+  }
+  puts("discrete EOF: paused and unassigned B quiet carry; identical-PCM frontier, epoch ABA, held close and admitted retire refuse");
+}
+
 void close_master_window(const std::array<std::string, 2> &paths) {
   for (auto missing : {a, b}) {
     Fixture f(paths); f.length = long_extent; f.setup();
@@ -1013,11 +1457,18 @@ int main(int argc, char **argv) {
   constexpr std::array split_boundary_cases{
       "close_master_split_mixed", "close_master_split_frontier", "close_master_split_traversal",
       "close_master_split_route", "close_master_split_retire", "close_master_split_silent_prefix"};
+  constexpr std::array peer_eof_cases{
+      "close_quantum_peer_eof_later", "close_quantum_peer_eof_late_a",
+      "close_quantum_peer_eof_same", "close_quantum_peer_eof_earlier",
+      "close_quantum_peer_eof_pfl", "close_quantum_peer_eof_peer_master",
+      "close_quantum_peer_eof_stereo"};
   const auto listed = [&](const auto &cases) {
     return std::find(cases.begin(), cases.end(), test) != cases.end();
   };
   const bool release = listed(release_cases), split_boundary = listed(split_boundary_cases);
-  if ((test.rfind("close_release_", 0) == 0 && !release) ||
+  const bool peer_eof = listed(peer_eof_cases);
+  if ((test.rfind("close_quantum_peer_eof_", 0) == 0 && !peer_eof) ||
+      (test.rfind("close_release_", 0) == 0 && !release) ||
       (test.rfind("close_master_split_", 0) == 0 && !split_boundary &&
           test != "close_master_split_a" && test != "close_master_split_b")) {
     std::fprintf(stderr, "unknown mixer transport case: %s\n", test.c_str());
@@ -1034,6 +1485,14 @@ int main(int argc, char **argv) {
   else if (test == "strips") strips(paths);
   else if (test == "custody") custody(paths);
   else if (test == "neutral") neutral(paths);
+  else if (test == "stereo_pfl_refused") stereo_pfl_refused(paths);
+  else if (test == "pfl_exact") pfl_exact(paths);
+  else if (test == "pfl_replacement") pfl_replacement(paths);
+  else if (test == "pfl_refusal") pfl_refusal(paths);
+  else if (test == "pfl_route") pfl_route(paths);
+  else if (test == "close_master_pfl") close_master_pfl(paths);
+  else if (test == "close_discrete_eof_fences") close_discrete_eof_fences(paths);
+  else if (peer_eof) passed = close_quantum_peer_eof(paths, test);
   else if (test == "close_race") close_race(paths);
   else if (test == "close_master_a") close_master_end(paths, a);
   else if (test == "close_master_b") close_master_end(paths, b);

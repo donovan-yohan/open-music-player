@@ -13,12 +13,14 @@ import 'desktop_transport.dart';
 
 typedef _CueProjection = ({
   int line,
+  int anchor,
   int word,
   int now,
   int next,
   bool preview
 });
-const _empty = (line: -1, word: -1, now: -1, next: -1, preview: false);
+const _empty =
+    (line: -1, anchor: -1, word: -1, now: -1, next: -1, preview: false);
 
 class DesktopPlayAlongPanel extends StatefulWidget {
   const DesktopPlayAlongPanel({
@@ -110,7 +112,8 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     final changed = !identical(next, _lyrics);
     _lyrics = next;
     final projected = _project();
-    final moved = projected.line != _projection.line;
+    final moved = projected.line != _projection.line ||
+        projected.anchor != _projection.anchor;
     setState(() => _projection = projected);
     if (changed || moved) _queueAnchor();
   }
@@ -118,7 +121,8 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
   void _clockChanged() {
     final projected = _project();
     if (projected == _projection) return;
-    final moved = projected.line != _projection.line;
+    final moved = projected.line != _projection.line ||
+        projected.anchor != _projection.anchor;
     setState(() => _projection = projected);
     if (moved) _queueAnchor();
   }
@@ -130,12 +134,20 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     final position = (tentative ?? visit.source.sourcePosition)?.inMilliseconds;
     if (position == null) return _empty;
     final lines = _lyrics?.lines ?? const <LyricLine>[];
-    final line = _covering(
-        lines, position, (item) => item.startMs, (item) => item.endMs);
-    final word = line < 0
-        ? -1
-        : _covering(lines[line].words, position, (item) => item.startMs,
-            (item) => item.endMs);
+    final upcomingLine = _firstAfter(lines, position, (item) => item.startMs);
+    final line = _covering(lines, upcomingLine, position, (item) => item.endMs);
+    // Gaps still have a scroll target, but never an active lyric or word.
+    final anchor = line >= 0 || lines.isEmpty
+        ? line
+        : upcomingLine == 0
+            ? 0
+            : upcomingLine - 1;
+    var word = -1;
+    if (line >= 0) {
+      final words = lines[line].words;
+      final upcomingWord = _firstAfter(words, position, (item) => item.startMs);
+      word = _covering(words, upcomingWord, position, (item) => item.endMs);
+    }
     final chart = visit.chordRead?.document.chords.chart;
     var now = -1;
     var next = -1;
@@ -157,6 +169,7 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     }
     return (
       line: line,
+      anchor: anchor,
       word: word,
       now: now,
       next: next,
@@ -180,8 +193,13 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     _anchorQueued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _anchorQueued = false;
+      // Explicit focus is for this frame only, even if the viewport vanished.
+      final focus = _focusAnchor;
+      _focusAnchor = false;
       if (!mounted || !_following || !_scroll.hasClients) return;
-      final index = _projection.line;
+      final visit = widget.visit;
+      if (visit == null || !visit.isCurrent || visit.unavailable) return;
+      final index = _projection.anchor;
       double? rowOffset(int row) {
         final target = _lineKeys[row]?.currentContext?.findRenderObject();
         if (target == null) return null;
@@ -209,9 +227,8 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
             anchor.clamp(position.minScrollExtent, position.maxScrollExtent);
         if ((position.pixels - offset).abs() > 1) _scroll.jumpTo(offset);
       }
-      if (_focusAnchor) {
-        _focusAnchor = false;
-        (_lineNodes[index] ?? _lyricRegion).requestFocus();
+      if (focus) {
+        (_lineNodes[_projection.line] ?? _lyricRegion).requestFocus();
       }
     });
   }
@@ -450,7 +467,8 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     final symbol = index < 0 ? null : chart.segments[index];
     final canSeek = symbol != null &&
         !_projection.preview &&
-        symbol.startMs < read.document.durationMs;
+        symbol.startMs < read.document.durationMs &&
+        read.source.containsCuePosition(Duration(milliseconds: symbol.startMs));
     final label = now ? 'Now' : 'Next';
     return Semantics(
       label: symbol == null
@@ -707,9 +725,8 @@ int _firstAfter<T>(List<T> rows, int ms, int Function(T) start) {
   return left;
 }
 
-int _covering<T>(
-    List<T> rows, int ms, int Function(T) start, int Function(T) end) {
-  for (var i = _firstAfter(rows, ms, start) - 1; i >= 0; i--) {
+int _covering<T>(List<T> rows, int upcoming, int ms, int Function(T) end) {
+  for (var i = upcoming - 1; i >= 0; i--) {
     if (ms < end(rows[i])) return i;
   }
   return -1;

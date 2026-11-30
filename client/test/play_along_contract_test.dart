@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -142,6 +143,88 @@ void main() {
     expect(f.calls, isEmpty);
   });
 
+  for (final (name, interrupted, retired) in [
+    ('interrupted body', true, false),
+    ('interrupted body after visit retirement', true, true),
+    ('malformed complete body', false, false),
+    ('valid complete pending body', false, false),
+  ]) {
+    test('native Dio streamed 202: $name', () async {
+      final f = await _Fixture.create();
+      await f.start();
+      final source = f.playback.capturePlayAlongSource()!;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final dio = Dio();
+      addTearDown(() => dio.close(force: true));
+      final client = PlayAlongClient(ApiClient(storage: f.storage, dio: dio));
+      dio.options.baseUrl = 'http://127.0.0.1:${server.port}/api/v1';
+
+      final firstChunk = Completer<void>();
+      dio.interceptors.add(InterceptorsWrapper(onResponse: (response, handler) {
+        final body = response.data as ResponseBody;
+        body.stream = body.stream.map((chunk) {
+          if (!firstChunk.isCompleted) firstChunk.complete();
+          return chunk;
+        });
+        handler.next(response);
+      }));
+      var current = true;
+      final requests = <HttpRequest>[];
+      final entered = Completer<HttpRequest>();
+      server.listen((request) {
+        requests.add(request);
+        if (!entered.isCompleted) {
+          entered.complete(request);
+        } else {
+          request.response.statusCode = 500;
+          unawaited(request.response.close());
+        }
+      });
+      final received =
+          client.requestChords(source, stillCurrent: () => current);
+      final isPending = name == 'valid complete pending body';
+      final expected = expectLater(
+          received,
+          isPending
+              ? completion(isA<ChordRequestReceipt>().having(
+                  (r) => r.status, 'status', ChordRequestStatus.pending))
+              : throwsA(_error(retired
+                  ? PlayAlongFailure.retired
+                  : interrupted
+                      ? PlayAlongFailure.service
+                      : PlayAlongFailure.invalidResponse)));
+      final request = await entered.future.timeout(const Duration(seconds: 3));
+      expect(request.method, 'POST');
+      expect(request.uri.path, '/api/v1/tracks/42/play-along/chords');
+      expect(request.headers.value('authorization'), 'Bearer fixture-access');
+      expect(jsonDecode(await utf8.decoder.bind(request).join()),
+          {'source_revision': _a});
+      final body = isPending ? '{"status":"pending"}' : '{"status":';
+      final reply = request.response;
+      reply.statusCode = 202;
+      reply.headers.contentType = ContentType.json;
+      reply.headers.set('cache-control', 'private, no-store');
+      reply.contentLength = interrupted ? 20 : body.length;
+      if (interrupted) {
+        final socket = await reply.detachSocket();
+        try {
+          socket.write(body);
+          await socket.flush();
+          await firstChunk.future.timeout(const Duration(seconds: 3));
+          if (retired) current = false;
+        } finally {
+          socket.destroy();
+        }
+      } else {
+        reply.write(body);
+        await reply.close();
+      }
+      await expected;
+      expect(requests, hasLength(1));
+    });
+  }
+
   test('seek waiting on the transport lane cannot override a newer selection',
       () async {
     final f = await _Fixture.create();
@@ -161,6 +244,31 @@ void main() {
     await _drain();
     expect(f.playback.capturePlayAlongSource()!.trackId, 43);
     expect(f.voices.expand((v) => v.seeks), isNot(contains(3000)));
+  });
+
+  test('Dio body programmer errors are not classified as lost replies',
+      () async {
+    final f = await _Fixture.create();
+    await f.start();
+    final source = f.playback.capturePlayAlongSource()!;
+    final fault = StateError('fixture body programmer error');
+    f.dio.interceptors.add(InterceptorsWrapper(onResponse: (response, handler) {
+      final body = response.data as ResponseBody;
+      body.stream = body.stream.map((_) => throw fault);
+      handler.next(response);
+    }));
+    await expectLater(f.client.requestChords(source), throwsA(same(fault)));
+    expect(f.calls.single.method, 'POST');
+  });
+
+  test('wire fixture rejects an unexpected GET instead of serving a document',
+      () async {
+    final f = await _Fixture.create();
+    await expectLater(
+        f.dio.get<Object?>('/tracks/42/play-along/chords'),
+        throwsA(isA<DioException>()
+            .having((e) => e.error, 'cause', isA<StateError>())));
+    expect(f.calls, isEmpty);
   });
 
   test(
@@ -292,7 +400,8 @@ class _Fixture {
       required bool pitchSupported}) {
     storage = SecureStorage(tokenStorage: _Tokens());
     dio = mockQueueDio((request) async {
-      if (request.url.path.endsWith('/playback/urls')) {
+      final route = (request.method, request.url.path);
+      if (route == ('POST', '/api/v1/playback/urls')) {
         signedCalls++;
         final ids = (jsonDecode(request.body)['trackIds'] as List).cast<int>();
         return _json({
@@ -311,10 +420,14 @@ class _Fixture {
           ]
         });
       }
+      final write = route == ('POST', '/api/v1/tracks/42/play-along/chords');
+      if (!write && route != ('GET', '/api/v1/tracks/42/play-along')) {
+        throw StateError('Unexpected Play Along fixture request: $route');
+      }
       calls.add(request);
       final custom = reply;
       if (custom != null) return custom(request);
-      if (request.method == 'POST') {
+      if (write) {
         return _json({'status': 'pending'}, status: 202);
       }
       return _json(_document(

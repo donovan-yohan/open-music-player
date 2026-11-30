@@ -57,6 +57,7 @@ class ClickAuditioner {
   final Set<Future<void>> _retirements = {};
   final StreamController<ClickAuditionState> _stateController =
       StreamController<ClickAuditionState>.broadcast();
+  final _outputCustodyController = StreamController<void>.broadcast();
 
   TimelineModel _model = TimelineModel();
   ClickAudioOutput? _output;
@@ -74,6 +75,7 @@ class ClickAuditioner {
   bool? _lastTargetActive;
   double? _loadedVolume;
   bool _disposed = false;
+  bool _publishedOutputCustody = false;
   Future<void> _operations = Future<void>.value();
   ClickAuditionState _state =
       const ClickAuditionState(ClickAuditionStatus.inactive);
@@ -84,6 +86,8 @@ class ClickAuditioner {
   bool get hasOutputCustody =>
       _request != null || _output != null || _retirements.isNotEmpty;
 
+  /// Changes to the live custody predicate, independent of audition status.
+  Stream<void> get outputCustodyChanges => _outputCustodyController.stream;
   Stream<ClickAuditionState> get stateStream => _stateController.stream;
 
   ClickAuditionLease open(ClickAuditionRequest request) {
@@ -93,6 +97,7 @@ class ClickAuditioner {
     final leaseId = ++_leaseGeneration;
     _request = request;
     _invalidateContent();
+    _publishOutputCustody();
     final lease = ClickAuditionLease._(this, leaseId);
     lease._settled = _scheduleReconcile(forceSeek: true);
     return lease;
@@ -153,6 +158,7 @@ class ClickAuditioner {
     }
     _subscriptions.clear();
     await Future.wait(_retirements.toList(growable: false));
+    await _outputCustodyController.close();
     await _stateController.close();
   }
 
@@ -178,6 +184,7 @@ class ClickAuditioner {
     _leaseGeneration++;
     _request = null;
     _invalidateContent();
+    _publishOutputCustody();
     return _scheduleReconcile(forceSeek: true);
   }
 
@@ -470,9 +477,18 @@ class ClickAuditioner {
     late final Future<void> retirement;
     retirement = _retireOutput(output).whenComplete(() {
       _retirements.remove(retirement);
+      _publishOutputCustody();
     });
     _retirements.add(retirement);
     return retirement;
+  }
+
+  void _publishOutputCustody() {
+    if (_disposed) return;
+    final held = hasOutputCustody;
+    if (held == _publishedOutputCustody) return;
+    _publishedOutputCustody = held;
+    _outputCustodyController.add(null);
   }
 
   void _onCanonicalPosition(int positionMs) {

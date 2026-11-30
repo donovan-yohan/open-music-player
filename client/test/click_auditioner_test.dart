@@ -562,6 +562,34 @@ void main() {
     expect(output.disposeCalls, 1);
     expect(auditioner.state.status, ClickAuditionStatus.disposed);
   });
+
+  test('disposing the auditioner suppresses the last custody notification',
+      () async {
+    await clock.seek(1500);
+    final disposeEntered = Completer<void>();
+    final finishDispose = Completer<void>();
+    final output = _FakeClickOutput(
+        disposeStarted: disposeEntered, disposeGate: finishDispose);
+    final auditioner =
+        ClickAuditioner(clock: clock, outputFactory: () => output);
+    await auditioner.replaceModel(_model());
+    final observations = auditioner.outputCustodyChanges
+        .map((_) => auditioner.hasOutputCustody)
+        .toList();
+    final lease = auditioner.open(_request());
+    await lease.settled;
+    await lease.dispose();
+    await disposeEntered.future;
+    final disposing = auditioner.dispose();
+    expect(auditioner.hasOutputCustody, isTrue);
+    expect(auditioner.state.status, ClickAuditionStatus.disposed);
+    finishDispose.complete();
+    await disposing;
+    expect(auditioner.hasOutputCustody, isFalse);
+    expect(await observations, [true]);
+    expect(output.stopCalls, 1);
+    expect(output.disposeCalls, 1);
+  });
 }
 
 ClickAuditionRequest _request({
@@ -606,10 +634,14 @@ class _FakeClickOutput implements ClickAudioOutput {
   _FakeClickOutput({
     this.loadGate,
     this.loadStarted,
+    this.disposeGate,
+    this.disposeStarted,
   });
 
   final Completer<void>? loadGate;
   final Completer<void>? loadStarted;
+  final Completer<void>? disposeGate;
+  final Completer<void>? disposeStarted;
   final List<ProjectedClickTrack> loadedTracks = [];
   final List<int> loadPositions = [];
   final List<int> seekPositions = [];
@@ -699,6 +731,8 @@ class _FakeClickOutput implements ClickAudioOutput {
   @override
   Future<void> dispose() async {
     disposeCalls++;
+    disposeStarted?.complete();
+    await disposeGate?.future;
     disposed = true;
     loaded = false;
     playing = false;

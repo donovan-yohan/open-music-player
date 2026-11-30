@@ -169,6 +169,7 @@ class VoicePool {
   Object? _transportHold;
   bool _suppressClockSync = false;
   bool _skipNextClockPositionSync = false;
+  bool _sourceRenewalPending = false;
 
   TimelineModel get model => _model;
   Map<String, Voice> get activeVoices => Map.unmodifiable(_activeVoices);
@@ -328,7 +329,10 @@ class VoicePool {
   }
 
   void _admitSourceReads() {
-    if (!_started || _disposeFuture != null || _pendingReadValidations != 0) {
+    if (!_started ||
+        _disposeFuture != null ||
+        _sourceRenewalPending ||
+        _pendingReadValidations != 0) {
       return;
     }
     for (final entry in _activeVoices.entries) {
@@ -373,13 +377,15 @@ class VoicePool {
           _skipNextClockPositionSync = false;
           return;
         }
-        if (_clock.isScrubbing) return;
+        if (_sourceRenewalPending || _clock.isScrubbing) return;
         if (!_suppressClockSync) unawaited(syncAt(ms));
       }))
-      ..add(_clock.scrubCommittedStream
-          .listen((ms) => unawaited(syncAt(ms, forceSeek: true))))
+      ..add(_clock.scrubCommittedStream.listen((ms) {
+        if (!_sourceRenewalPending) unawaited(syncAt(ms, forceSeek: true));
+      }))
       ..add(_clock.isPlayingStream.listen((playing) {
-        if (!playing) unawaited(pauseActive());
+        // The renewal's forced sync owns the pause ACK (and its error).
+        if (!playing && !_sourceRenewalPending) unawaited(pauseActive());
       }));
     _driftTimer =
         Timer.periodic(_driftCheckInterval, (_) => unawaited(_checkDrift()));
@@ -394,6 +400,16 @@ class VoicePool {
     TimelineModel model, {
     bool preserveActivePlayback = false,
   }) async {
+    _installSyncModel(model, preserveActivePlayback: preserveActivePlayback);
+    await _enqueueSyncAt(
+      _clock.positionMs,
+      forceSeek: !preserveActivePlayback,
+      validateResolvedIdentities: !preserveActivePlayback,
+    );
+  }
+
+  void _installSyncModel(TimelineModel model,
+      {bool preserveActivePlayback = false}) {
     // Revoke an in-flight synchronization before its queued successor runs.
     _revokeChangedReadMapping(model, _clock.positionMs,
         force: !preserveActivePlayback);
@@ -404,11 +420,65 @@ class VoicePool {
     _suppressClockSync = true;
     _clock.durationMs = model.durationMs;
     _suppressClockSync = false;
-    await _enqueueSyncAt(
-      _clock.positionMs,
-      forceSeek: !preserveActivePlayback,
-      validateResolvedIdentities: !preserveActivePlayback,
-    );
+  }
+
+  /// Runs on the Queue command lane. Parking the clock before any candidate
+  /// work denies Play to forced sync, late Ready, and passive clock sync alike.
+  Future<bool> prepareSourceRenewal(TimelineModel model, int positionMs,
+      {required String cueId, required bool Function() commit}) async {
+    final incumbent = _model;
+    final incumbentMs = _clock.positionMs;
+    var ownedModelRevision = _modelRevision;
+    bool ownsModel() => _started && ownedModelRevision == _modelRevision;
+    var committed = false;
+    _sourceRenewalPending = true;
+    _revokeChangedReadMapping(model, positionMs, force: true);
+    try {
+      await _clock.pause();
+      await _syncChain;
+      if (!ownsModel()) return false;
+      _installSyncModel(model);
+      ownedModelRevision = _modelRevision;
+      if (_clock.positionMs != positionMs) await _clock.seek(positionMs);
+      if (!ownsModel()) return false;
+      await _enqueueSyncAt(_clock.positionMs,
+          forceSeek: true,
+          validateResolvedIdentities: true,
+          renewalCueId: cueId);
+      committed = ownsModel() && commit();
+      return committed;
+    } finally {
+      try {
+        if (!committed && ownsModel()) {
+          // The old model is still canonical; its old assignment may already
+          // be gone. Revoke all trial continuations and drain, without loading
+          // the incumbent URL or rebuilding any prior voice permissions.
+          _generation++;
+          _revokeSourceReads(terminal: true);
+          _installSyncModel(incumbent);
+          ownedModelRevision = _modelRevision;
+          for (final entry in _activeVoices.entries.toList()) {
+            if (!ownsModel()) break;
+            try {
+              await _releaseClip(entry.key, entry.value, discard: true);
+            } catch (_) {
+              // A rejected unload keeps its lease and cannot reenter the idle
+              // pool. Never replace the original failure with a drain error.
+            }
+          }
+          if (ownsModel() && _clock.positionMs != incumbentMs) {
+            await _clock.seek(incumbentMs);
+          }
+          if (ownsModel()) {
+            _clock.releaseHold(syncVoices: false);
+            _publishStatus();
+          }
+        }
+      } finally {
+        _sourceRenewalPending = false;
+        if (committed) _admitSourceReads();
+      }
+    }
   }
 
   /// Replaces timeline metadata without scheduling a voice synchronization.
@@ -441,7 +511,9 @@ class VoicePool {
   }
 
   Future<void> _enqueueSyncAt(int globalMs,
-      {bool forceSeek = false, bool validateResolvedIdentities = false}) {
+      {bool forceSeek = false,
+      bool validateResolvedIdentities = false,
+      String? renewalCueId}) {
     _revokeChangedReadMapping(_model, globalMs,
         force: forceSeek || validateResolvedIdentities);
     // A queued position belongs to the model intent at request time, not the
@@ -456,7 +528,8 @@ class VoicePool {
         if (modelRevision != _modelRevision) return;
         await _syncAt(globalMs,
             forceSeek: forceSeek,
-            validateResolvedIdentities: validateResolvedIdentities);
+            validateResolvedIdentities: validateResolvedIdentities,
+            renewalCueId: renewalCueId);
         admitted = modelRevision == _modelRevision &&
             readMappingRevision == _readMappingRevision;
       } finally {
@@ -480,7 +553,9 @@ class VoicePool {
   }
 
   Future<void> _syncAt(int globalMs,
-      {bool forceSeek = false, bool validateResolvedIdentities = false}) async {
+      {bool forceSeek = false,
+      bool validateResolvedIdentities = false,
+      String? renewalCueId}) async {
     if (!_started) return;
     final generation = ++_generation;
     final modelRevision = _modelRevision;
@@ -530,7 +605,7 @@ class VoicePool {
           validateResolvedIdentities: validateResolvedIdentities);
       if (!isCurrent()) return;
 
-      final prepareTasks = <Future<_PreparedVoice?>>[];
+      final prepareTasks = <(Future<_PreparedVoice?>, bool)>[];
       for (final clip in active) {
         if (!isCurrent()) return;
         final existing = _activeVoices[clip.id];
@@ -541,15 +616,22 @@ class VoicePool {
           }
           continue;
         }
-        prepareTasks.add(_prepareNewVoice(clip, globalMs, generation));
+        prepareTasks.add((
+          _prepareNewVoice(clip, globalMs, generation),
+          clip.id == renewalCueId,
+        ));
       }
 
       if (prepareTasks.isNotEmpty) {
         try {
-          await Future.wait(
-            prepareTasks.map((future) =>
-                future.timeout(_prepareTimeout, onTimeout: () => null)),
-          );
+          await Future.wait(prepareTasks.map((entry) {
+            final (prepare, requiresAck) = entry;
+            // Ordinary sync may late-join on timeout. A selected renewal
+            // needs its actual load ACK before it can publish.
+            return requiresAck
+                ? prepare
+                : prepare.timeout(_prepareTimeout, onTimeout: () => null);
+          }));
         } catch (error, stack) {
           // Force synchronization already paused/muted surviving assignments.
           // Restore only current peers before returning the preparation error;
@@ -571,6 +653,11 @@ class VoicePool {
       await _commitReady(active, globalMs, generation,
           modelRevision: modelRevision);
       if (!isCurrent()) return;
+      if (activeIds.contains(renewalCueId) &&
+          (_activeSourceIdentities[renewalCueId] == null ||
+              _voiceStatus[renewalCueId] == VoiceEventKind.error)) {
+        throw StateError('Renewed source did not acknowledge load');
+      }
       _lateJoinTimedOut(active, globalMs, generation);
       settled = true;
       _warmLookAhead(globalMs, activeIds);
@@ -717,7 +804,8 @@ class VoicePool {
     }
   }
 
-  Future<void> _releaseClip(String clipId, Voice voice) async {
+  Future<void> _releaseClip(String clipId, Voice voice,
+      {bool discard = false}) async {
     if (_activeVoices[clipId] != voice) return;
     _revokeSourceReads();
     final owner = _sourceOwners[voice];
@@ -729,9 +817,17 @@ class VoicePool {
     _lastDriftCorrectionMs.remove(clipId);
     _clearPitchFallbackFor(clipId);
     await _nativeMutation(voice, () async {
-      await _setVoiceVolume(voice, 0);
-      await _applyNeutralPlaybackTuning(voice);
-      await voice.release();
+      if (discard) {
+        try {
+          await _setVoiceVolume(voice, 0);
+        } finally {
+          await voice.release();
+        }
+      } else {
+        await _setVoiceVolume(voice, 0);
+        await _applyNeutralPlaybackTuning(voice);
+        await voice.release();
+      }
       await owner?.source?.release();
       if (identical(_sourceOwners[voice], owner)) _sourceOwners.remove(voice);
     });
@@ -990,8 +1086,9 @@ class VoicePool {
     if (owner == null) return;
     final wasPaused = !voice.isPlaying;
     final traversal = ++owner.traversal;
+    final targetMs = _localPosition(clip, globalMs);
     try {
-      await voice.seekLocal(_localPosition(clip, globalMs));
+      await voice.seekLocal(targetMs);
     } catch (_) {
       if (owner.traversal == traversal) owner.revokeRead(terminal: true);
       rethrow;
@@ -1002,11 +1099,27 @@ class VoicePool {
     if (wasPaused &&
         _isCurrentVoice(clip.id, voice, generation) &&
         identical(_sourceOwners[voice], owner) &&
-        owner.traversal == traversal &&
-        _voiceStatus[clip.id] == VoiceEventKind.completed) {
-      _voiceStatus[clip.id] =
-          voice.isReady ? VoiceEventKind.ready : VoiceEventKind.buffering;
-      _publishStatus();
+        owner.traversal == traversal) {
+      // A same-owner rewind clears only EOF. Ready may already have arrived,
+      // but neither it nor this ACK can revive the retired capture or clear
+      // an assignment error. Source reads wait for mapping settlement.
+      var recoveredRead = false;
+      if (owner.readCompleted) {
+        final clipEndMs = clip.placement.sourceEndMs;
+        final sourceEndMs = voice.currentDurationMs ?? clipEndMs;
+        recoveredRead = targetMs < math.min(clipEndMs, sourceEndMs);
+        if (recoveredRead) owner.readCompleted = false;
+      }
+      final restoreStatus = _voiceStatus[clip.id] == VoiceEventKind.completed;
+      if (restoreStatus) {
+        _voiceStatus[clip.id] =
+            voice.isReady ? VoiceEventKind.ready : VoiceEventKind.buffering;
+      }
+      // A validated seek publishes once from the latest mapping settlement.
+      if (_pendingReadValidations == 0 && (restoreStatus || recoveredRead)) {
+        if (recoveredRead) _admitSourceReads();
+        _publishStatus();
+      }
     }
   }
 
@@ -1346,13 +1459,17 @@ class VoicePool {
           .cast<String?>()
           .firstOrNull;
       if (clipId == null) return;
-      if (event.kind == VoiceEventKind.error ||
-          event.kind == VoiceEventKind.completed) {
-        _sourceOwners[voice]?.revokeRead(terminal: true);
+      final owner = _sourceOwners[voice];
+      if (event.kind == VoiceEventKind.error) {
+        owner?.revokeRead(terminal: true);
+      } else if (event.kind == VoiceEventKind.completed && owner != null) {
+        owner
+          ..revokeRead()
+          ..readCompleted = true
+          ..playAlongLifetime = null;
       }
       if (event.kind != VoiceEventKind.ready &&
           _voiceStatus[clipId] == VoiceEventKind.ready) {
-        final owner = _sourceOwners[voice];
         if (owner != null) owner.playAlongReadinessEpoch++;
       }
       _voiceStatus[clipId] = event.kind;
@@ -1551,12 +1668,14 @@ class _VoiceSourceOwner {
   int playAlongReadinessEpoch = 0;
   ResolvedAudioSource? source;
   _SourceReadScope? readScope;
-  bool readTerminal = false;
+  bool _readFailed = false;
+  bool readCompleted = false;
+  bool get readTerminal => _readFailed || readCompleted;
   int traversal = 0;
 
   void revokeRead({bool terminal = false}) {
     readScope?.revoked = true;
-    readTerminal |= terminal;
+    _readFailed |= terminal;
   }
 }
 

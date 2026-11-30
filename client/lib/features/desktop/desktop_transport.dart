@@ -551,6 +551,28 @@ class _TransportCommand extends StatelessWidget {
 }
 
 typedef _LocalSeekIdentity = (String, String?);
+typedef _DesktopScrubGesture = ({
+  PlaybackState playback,
+  PlaybackSnapshot selected,
+  int transport,
+  ActivePlayAlongSource? source,
+  int? readiness,
+  DesktopTransportScrub scrub,
+  int epoch
+});
+
+bool _ownsScrubSelection(_DesktopScrubGesture gesture) {
+  final playback = gesture.playback;
+  final live = playback.snapshot;
+  return live.sessionId == gesture.selected.sessionId &&
+      live.currentCueId == gesture.selected.currentCueId &&
+      live.currentMediaItem != null &&
+      identical(gesture.selected.currentMediaItem, live.currentMediaItem) &&
+      !playback.isResolvingSignedUrl &&
+      live.localDuration > Duration.zero &&
+      gesture.source?.isCurrent != false &&
+      gesture.source?.readinessEpoch == gesture.readiness;
+}
 
 /// The existing slider is the sole writer. The dock can observe this pointer
 /// preview for its exact captured source, but can neither update nor commit it.
@@ -559,7 +581,16 @@ class DesktopTransportScrub extends ChangeNotifier {
   // A completed or canceled gesture still supersedes older cue intents.
   int get inputEpoch => _epoch;
   _DesktopScrubSample? _sample;
-  bool get isPreviewing => _sample != null;
+  _DesktopScrubSample? get _currentSample {
+    final sample = _sample;
+    return sample != null &&
+            sample.gesture.epoch == _epoch &&
+            _ownsScrubSelection(sample.gesture)
+        ? sample
+        : null;
+  }
+
+  bool get isPreviewing => _currentSample != null;
 
   void _publish(_DesktopScrubSample? sample) {
     if (_sample == sample) return;
@@ -573,21 +604,18 @@ class DesktopTransportScrub extends ChangeNotifier {
   }
 
   Duration? positionFor(ActivePlayAlongSource source) {
-    final sample = _sample;
-    final captured = sample?.source;
-    return captured != null &&
-            captured.isCurrent &&
-            source.sameLifetime(captured)
+    final sample = _currentSample;
+    final captured = sample?.gesture.source;
+    return captured != null && source.sameLifetime(captured)
         ? sample!.position
         : null;
   }
 }
 
 class _DesktopScrubSample {
-  const _DesktopScrubSample(this.position, this.identity, this.source);
+  const _DesktopScrubSample(this.position, this.gesture);
   final Duration position;
-  final _LocalSeekIdentity identity;
-  final ActivePlayAlongSource? source;
+  final _DesktopScrubGesture gesture;
 }
 
 class _DesktopSeekBar extends StatefulWidget {
@@ -606,19 +634,12 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
   DesktopTransportScrub get _scrub => widget.sharedScrub ?? _localScrub;
   final _pointers = <int>{};
   bool _multiplePointers = false;
-  ({
-    _LocalSeekIdentity identity,
-    PlaybackState playback,
-    PlaybackSnapshot selected,
-    int transport,
-    ActivePlayAlongSource? source,
-    int? readiness,
-    int epoch
-  })? _gesture;
+  _DesktopScrubGesture? _gesture;
   double? _releasedValue;
 
   @override
   void dispose() {
+    _detachGesture();
     _localScrub.dispose();
     super.dispose();
   }
@@ -629,45 +650,69 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
     final snapshot = playback.snapshot;
     if (identity != (snapshot.sessionId, snapshot.currentCueId)) return;
     final source = widget.captureSource?.call();
+    _detachGesture();
+    final scrub = _scrub;
     _gesture = (
-      identity: identity,
       playback: playback,
       selected: snapshot,
       transport: playback.transportCommandGeneration,
       source: source,
       readiness: source?.readinessEpoch,
-      epoch: ++_scrub._epoch
+      scrub: scrub,
+      epoch: ++scrub._epoch
     );
-    _releasedValue = null;
+    playback.addListener(_retireStaleGesture);
     _update(value);
+  }
+
+  _DesktopScrubGesture? _detachGesture() {
+    final gesture = _gesture;
+    _gesture = null;
+    _releasedValue = null;
+    gesture?.playback.removeListener(_retireStaleGesture);
+    return gesture;
+  }
+
+  void _retireStaleGesture() {
+    final gesture = _gesture;
+    // The cue can stay the same while its MediaItem is replaced. Retire the
+    // capture on publication, not on the next move or release (or it could
+    // reappear if the original item returns before the pointer lifts).
+    if (gesture != null &&
+        (gesture.epoch != gesture.scrub._epoch ||
+            !_ownsScrubSelection(gesture))) {
+      _finish(null);
+    }
   }
 
   void _update(double value) {
     final gesture = _gesture;
-    if (gesture == null || gesture.epoch != _scrub._epoch) return;
-    _scrub._publish(_DesktopScrubSample(Duration(milliseconds: value.round()),
-        gesture.identity, gesture.source));
+    if (gesture == null ||
+        !identical(_scrub, gesture.scrub) ||
+        gesture.epoch != gesture.scrub._epoch) {
+      return;
+    }
+    if (!_ownsScrubSelection(gesture)) {
+      _finish(null);
+      return;
+    }
+    gesture.scrub._publish(
+        _DesktopScrubSample(Duration(milliseconds: value.round()), gesture));
   }
 
   void _finish(double? value) {
-    final gesture = _gesture;
-    _gesture = null;
-    _releasedValue = null;
-    if (gesture == null || gesture.epoch != _scrub._epoch) return;
-    _scrub._publish(null);
+    final gesture = _detachGesture();
+    if (gesture == null || gesture.epoch != gesture.scrub._epoch) return;
+    final scrub = gesture.scrub;
+    scrub._publish(null);
     if (value == null || _multiplePointers) return;
     final playback = gesture.playback;
-    final snapshot = playback.snapshot;
-    final duration = snapshot.localDuration.inMilliseconds;
-    if (!identical(context.read<PlaybackState>(), playback) ||
-        gesture.identity != (snapshot.sessionId, snapshot.currentCueId) ||
-        !identical(
-            gesture.selected.currentMediaItem, snapshot.currentMediaItem) ||
-        playback.isResolvingSignedUrl ||
-        duration <= 0) {
+    if (!identical(_scrub, scrub) ||
+        !identical(context.read<PlaybackState>(), playback) ||
+        !_ownsScrubSelection(gesture)) {
       return;
     }
-    final scrub = _scrub;
+    final duration = playback.snapshot.localDuration.inMilliseconds;
     bool stillCurrent() =>
         mounted &&
         identical(_scrub, scrub) &&
@@ -719,10 +764,9 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
   Widget _buildSlider(BuildContext context, (Duration, Duration, bool) progress,
       _LocalSeekIdentity identity) {
     final duration = progress.$2.inMilliseconds;
-    final sample = _scrub._sample;
+    final sample = _scrub._currentSample;
     final shown = progress.$3 &&
-            sample?.identity == identity &&
-            sample?.source?.isCurrent != false
+            identical(sample?.gesture.playback, context.read<PlaybackState>())
         ? sample?.position
         : null;
     final position =
