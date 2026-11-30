@@ -221,8 +221,10 @@ SQ_API sq_transport_result sq_transport_poll_v2(sq_transport_device *host, uint6
 enum {
   SQ_TRANSPORT_MIXER_FILTER = 1, SQ_TRANSPORT_MIXER_FADER = 2,
   SQ_TRANSPORT_MIXER_CROSSFADER = 3, SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS = 4,
+  SQ_TRANSPORT_MIXER_PFL = 5,
   SQ_TRANSPORT_MIXER_PAIR = 2,
-  SQ_TRANSPORT_STALE_EPOCH = 11
+  SQ_TRANSPORT_STALE_EPOCH = 11,
+  SQ_TRANSPORT_ROUTE_UNAVAILABLE = 12
 };
 enum {
   SQ_TRANSPORT_MIXER_NONE = 0, SQ_TRANSPORT_MIXER_APPLIED = 1,
@@ -267,7 +269,9 @@ enum {
   SQ_TRANSPORT_TERMINAL_ON_AIR_NONE = 0,
   SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER = 1,
   SQ_TRANSPORT_TERMINAL_ON_AIR_A_ONLY = 2,
-  SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY = 3
+  SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY = 3,
+  /* Discrete route only: returned sole-A natural EOF, not a moving master. */
+  SQ_TRANSPORT_TERMINAL_ON_AIR_A_NATURAL_END = 4
 };
 typedef struct sq_transport_terminal_slot_v1 {
   uint64_t source_id, generation, traversal_revision;
@@ -290,8 +294,10 @@ typedef struct sq_transport_close_outcome_v1 {
  * states carry no cursor/key. A_ONLY/B_ONLY attest the final returned master
  * block for these two CURRENT assignments, epoch, and equal structural
  * frontiers: one ordinary playing route with PCM and the peer held at settled
- * zero master gain. This is routing even for digital silence; mixer
- * command receipts are independent. Other on_air values never select a slot.
+ * zero master gain. This is routing even for digital silence; PFL and mixer
+ * command receipts are independent. A_NATURAL_END is a discrete-only receipt
+ * for an exact, returned A crossing with only silence on both buses afterward;
+ * it never selects a moving slot. Other values never authorize handback.
  * None of these fields are hardware presentation timing. */
 SQ_API sq_transport_result sq_transport_close_v1(sq_transport_device **host, uint64_t owner,
     uint64_t expected_output_stream_epoch, sq_transport_close_outcome_v1 *out);
@@ -303,7 +309,10 @@ SQ_API sq_transport_result sq_transport_close_v1(sq_transport_device **host, uin
  * slot uses {0, callback generation}; at least one slot must be assigned.
  * CROSSFADER: [0,1] = A only to B only, equal-power at settled positions.
  * BYPASS: value=0, targets unity for both assigned sides. A new assignment
- * starts dry/unity; reissue targets with the new keys.
+ * starts dry/unity with PFL off; reissue targets with the new keys. PFL
+ * addresses one assigned slot (zero the other key); value is exactly 0 (off)
+ * or 1 (on). It requires a started MASTER_12_PHONES_34 route, never folds to
+ * stereo, does not change transport intent, and bypasses mixer attenuation.
  * OK means queued in the shared structural FIFO; any failure sets *sequence
  * to 0. BUSY does not retain intent. No mixer control starts a deck. */
 SQ_API sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *host, uint64_t owner,
@@ -315,6 +324,34 @@ SQ_API sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *hos
  * and epoch. This read does not service file workers; continue poll_v2. */
 SQ_API sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *host, uint64_t owner,
     sq_transport_mixer_receipt_v1 *out);
+
+enum {
+  SQ_TRANSPORT_ROUTE_NONE = 0,
+  SQ_TRANSPORT_ROUTE_STEREO = 1,
+  SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34 = 2,
+  SQ_TRANSPORT_ROUTE_UID_MAX_BYTES = 1023
+};
+typedef struct sq_transport_route_state_v1 {
+  uint64_t output_stream_epoch;
+  uint32_t layout, reserved;
+} sq_transport_route_state_v1;
+
+/* Alternative to open_paused, NOT a reconfiguration. Pass the exact, locally
+ * selected CoreAudio device UID (NUL-terminated UTF-8; no display name, MIDI
+ * ID, prefix or default device alias). Only an independently qualified USB
+ * DDJ-FLX4 with an exact nominal rate matching create() and negotiated
+ * 1/2 master + 3/4 phones is admitted. No fallback or
+ * change to the system default. After a failed platform attempt or loss,
+ * close the retained handle and use a fresh owner/epoch; no retry or stereo
+ * fallback on the same handle. Argument validation never opens an output. */
+SQ_API sq_transport_result sq_transport_open_headphones_v1(sq_transport_device *host, uint64_t owner,
+    const char *output_device_uid);
+/* Negotiated output, not an inventory or proof of jack connection. NONE and
+ * epoch 0 before open and after failure/retirement. A negotiated paused route
+ * can be read before Start; PFL admission additionally requires Start. Continue
+ * using poll_v2 to service workers, mixer_read_v1 for the post-block receipt. */
+SQ_API sq_transport_result sq_transport_route_read_v1(sq_transport_device *host, uint64_t owner,
+    sq_transport_route_state_v1 *out);
 
 /* Manual source-coordinate loops for explicitly committed (v2) files only.
  * Same serialized owner, slots and output; no change to v1/v2 layouts. */

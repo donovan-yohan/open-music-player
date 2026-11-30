@@ -197,12 +197,31 @@ struct MasterSlotKey {
             traversalRevision == other.traversalRevision;
     }
 };
+// Discrete-only evidence. Quiet pulls may extend a returned crossing, but
+// never create one. The slot and frontier keys fence every copied extent.
+enum class NaturalAPhase { Unavailable, Prefix, Crossing, Silence };
+struct NaturalASpan {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, firstFrame = 0, endFrame = 0;
+    std::array<MasterSlotKey, 2> slots{};
+    bool follows(const NaturalASpan& prefix) const noexcept {
+        return outputStreamEpoch && outputStreamEpoch == prefix.outputStreamEpoch &&
+            structuralSequence == prefix.structuralSequence && firstFrame == prefix.endFrame &&
+            firstFrame < endFrame && slots == prefix.slots;
+    }
+};
+struct NaturalAEnd {
+    NaturalASpan span{};
+    uint64_t crossingFrame = 0, eofCount = 0; // crossing is exclusive on the output clock
+};
 // Evidence about one rendered chunk, not about copying or returning output.
 // Passed directly to the serialized output consumer, never via the snapshot.
 struct MasterChunk {
     uint64_t outputStreamEpoch = 0, structuralSequence = 0, endFrame = 0;
     MasterRoute route = MasterRoute::Unavailable;
     std::array<MasterSlotKey, 2> slots{};
+
+    NaturalAPhase naturalPhase = NaturalAPhase::Unavailable;
+    NaturalAEnd natural{};
 
     bool continues(const MasterChunk& prefix, uint32_t frames) const noexcept {
         return route != MasterRoute::Unavailable && route == prefix.route &&
@@ -350,6 +369,10 @@ public:
     bool setMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair,
                             double position) noexcept;
     bool bypassMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair) noexcept;
+    // Headphone PFL, not a transport CUE/jump. Same FIFO and mixer receipt;
+    // assignment replacement, unassign, schedule install or epoch change clears it.
+    bool setMixerCue(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                     MixerAssignment assignment, bool enabled) noexcept;
     // Binding token is the bind sequence. Serialize bind/control and observe
     // snapshot.stem.sequence AND completedStructuralSequence() before reusing
     // storage. Keep the immutable window alive through Refused bind, Retired,
@@ -379,12 +402,17 @@ public:
     // Optional same-consumer evidence, sealed after this chunk's ordinary ACK.
     void renderOutput(float* stereoOutput, uint32_t frames, uint64_t outputStreamEpoch,
                       MasterChunk* chunk) noexcept;
+    // Two non-overlapping interleaved stereo destinations, each 2 * frames.
+    // Cue gets the unity sum of selected resident post-filter taps, without
+    // another render clock or transport/DJ attenuation. Null discards the bus.
+    void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
+                             uint64_t outputStreamEpoch, MasterChunk* chunk = nullptr) noexcept;
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
     bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window, WindowResult* result) noexcept;
-    void renderBlock(float* stereoOutput, uint32_t frames, uint64_t callbackNanos,
+    void renderBlock(float* stereoOutput, float* stereoCue, uint32_t frames, uint64_t callbackNanos,
                      uint64_t outputStreamEpoch, MasterChunk* chunk) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
                             uint64_t traversal) noexcept;

@@ -102,7 +102,7 @@ struct sq_transport_device {
   std::array<DeckSlot, SQ_TRANSPORT_SLOT_COUNT> slots;
   sq_host::TransportOutput output; // destroyed before its borrowed PCM or file pages
   sq_device *device = nullptr;
-  bool opened = false;
+  bool opened = false, headphone_attempted = false;
   uint32_t failed_open = SQ_DEVICE_OK;
   int32_t failed_open_native = 0;
   uint64_t sequence = 0, structural = 0;
@@ -418,6 +418,27 @@ sq_transport_close_outcome_v1 terminal_close(const sq_transport_device &h, const
       matches(0) && matches(1)) {
     if (master.route == tr::MasterRoute::AOnly) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_A_ONLY;
     if (master.route == tr::MasterRoute::BOnly) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY;
+  }
+  // Only a complete returned discrete callback can supply this receipt;
+  // do not elevate ordinary keyed EOFs or the last unreturned Engine pull.
+  const auto &ended = device.returned_a_end;
+  const auto &span = ended.span;
+  const auto &a = snapshot.decks[0];
+  if (ended.eofCount && ended.eofCount == a.naturalEndCount &&
+      ended.crossingFrame > span.firstFrame && ended.crossingFrame <= span.endFrame &&
+      span.endFrame == out.rendered_frames && span.outputStreamEpoch == out.output_stream_epoch &&
+      span.structuralSequence == out.completed_structural_sequence &&
+      out.completed_structural_sequence == out.accepted_structural_sequence &&
+      out.slots[0].state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
+      out.slots[0].intent == SQ_TRANSPORT_TERMINAL_INTENT_ENDED &&
+      out.slots[0].source_frame == static_cast<double>(h.slots[0].source.frames) &&
+      (out.slots[1].state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT ||
+       out.slots[1].state == SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED)) {
+    const auto same_key = [&](uint32_t slot) {
+      const auto &d = snapshot.decks[slot];
+      return span.slots[slot] == tr::MasterSlotKey{d.identity, d.generation, d.traversalRevision};
+    };
+    if (same_key(0) && same_key(1)) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_A_NATURAL_END;
   }
   return out;
 }
@@ -747,13 +768,15 @@ sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
   if (!c || !c->output_stream_epoch || !std::isfinite(c->value) ||
-      c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS)
+      c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_PFL)
     return SQ_TRANSPORT_INVALID;
   const bool pair = c->operation == SQ_TRANSPORT_MIXER_CROSSFADER ||
       c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
   const bool filter = c->operation == SQ_TRANSPORT_MIXER_FILTER;
+  const bool pfl = c->operation == SQ_TRANSPORT_MIXER_PFL;
   if ((pair ? c->slot != SQ_TRANSPORT_MIXER_PAIR : c->slot >= SQ_TRANSPORT_SLOT_COUNT) ||
       c->value < (filter ? -1 : 0) || c->value > 1 ||
+      (pfl && c->value != 0 && c->value != 1) ||
       (c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS && c->value != 0))
     return SQ_TRANSPORT_INVALID;
   if (pair ? (!c->slots[0].source_id && !c->slots[1].source_id) : !c->slots[c->slot].source_id)
@@ -764,6 +787,8 @@ sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_
       return SQ_TRANSPORT_INVALID;
   }
   if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (pfl && (!h->opened || !h->device->render.headphones || h->device_result() != SQ_DEVICE_OK))
+    return SQ_TRANSPORT_ROUTE_UNAVAILABLE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
   if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
   const auto complete = h->output.engine.completedStructuralSequence();
@@ -802,6 +827,8 @@ sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_
       accepted = engine.setMixerCrossfader(next, epoch, {key(0), key(1)}, c->value); break;
     case SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS:
       accepted = engine.bypassMixerCrossfader(next, epoch, {key(0), key(1)}); break;
+    case SQ_TRANSPORT_MIXER_PFL:
+      accepted = engine.setMixerCue(next, epoch, slot, key(c->slot), c->value == 1); break;
   }
   if (!accepted) return SQ_TRANSPORT_CORE_REJECTED;
   *sequence = h->structural = ++h->sequence;
@@ -865,13 +892,17 @@ sq_transport_result sq_transport_detach_file(sq_transport_device *h, uint64_t ow
   return sq_transport_detach_v2(h, owner, SQ_TRANSPORT_SLOT_A, id, gen, sequence);
 }
 
-sq_transport_result sq_transport_open_paused(sq_transport_device *h, uint64_t owner) {
-  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+static sq_transport_result open_output(sq_transport_device *h, const char *uid) {
   if (h->device) return h->device_result() == SQ_DEVICE_OK ? SQ_TRANSPORT_BAD_STATE : SQ_TRANSPORT_DEVICE_ERROR;
-  auto *d = new (std::nothrow) sq_device(h->output, h->rate, h->block);
+  // Once an explicit route crosses into platform open, a refused selection
+  // cannot authorize fallback or another attempt on the same output epoch.
+  // Keep the existing cleanup/retry policy for unversioned stereo opens.
+  if (h->headphone_attempted) return SQ_TRANSPORT_DEVICE_ERROR;
+  auto *d = new (std::nothrow) sq_device(h->output, h->rate, h->block, uid != nullptr);
   if (!d || !d->render.ready()) { delete d; return SQ_TRANSPORT_NO_MEMORY; }
+  h->headphone_attempted = uid != nullptr;
   h->device = d;
-  const auto result = sq_host::platform_open(d);
+  const auto result = uid ? sq_host::platform_open_headphones(d, uid) : sq_host::platform_open(d);
   if (result != SQ_DEVICE_OK) {
     h->failed_open = result;
     h->failed_open_native = sq_device_native_error(d);
@@ -879,11 +910,38 @@ sq_transport_result sq_transport_open_paused(sq_transport_device *h, uint64_t ow
     // Unlike legacy open(NULL), this typed handle retains failed cleanup and
     // ownership of the callback context, so the owner can retry close.
     if (sq_device_close(d) == SQ_DEVICE_OK) h->device = nullptr;
-    return result == SQ_DEVICE_NO_MEMORY ? SQ_TRANSPORT_NO_MEMORY : SQ_TRANSPORT_DEVICE_ERROR;
+    if (result == SQ_DEVICE_NO_MEMORY) return SQ_TRANSPORT_NO_MEMORY;
+    if (uid && result == SQ_DEVICE_FORMAT_MISMATCH) return SQ_TRANSPORT_ROUTE_UNAVAILABLE;
+    return SQ_TRANSPORT_DEVICE_ERROR;
   }
   h->failed_open = SQ_DEVICE_OK;
   h->failed_open_native = 0;
   h->opened = true;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_open_paused(sq_transport_device *h, uint64_t owner) {
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  return open_output(h, nullptr);
+}
+
+sq_transport_result sq_transport_open_headphones_v1(sq_transport_device *h, uint64_t owner,
+    const char *uid) {
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!uid || !*uid || strnlen(uid, SQ_TRANSPORT_ROUTE_UID_MAX_BYTES + 1) > SQ_TRANSPORT_ROUTE_UID_MAX_BYTES)
+    return SQ_TRANSPORT_INVALID;
+  return open_output(h, uid);
+}
+
+sq_transport_result sq_transport_route_read_v1(sq_transport_device *h, uint64_t owner,
+    sq_transport_route_state_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (h->opened && h->device_result() == SQ_DEVICE_OK) {
+    out->output_stream_epoch = h->output.epoch;
+    out->layout = h->device->render.headphones ? SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34 : SQ_TRANSPORT_ROUTE_STEREO;
+  }
   return SQ_TRANSPORT_OK;
 }
 

@@ -110,7 +110,8 @@ signed_transport = {'sq_transport_create', 'sq_transport_attach_pcm', 'sq_transp
                     'sq_transport_detach_v2', 'sq_transport_poll_v2', 'sq_transport_mixer_submit_v1',
                     'sq_transport_mixer_read_v1', 'sq_transport_close_v1',
                     'sq_transport_loop_submit_v1', 'sq_transport_loop_read_v1',
-                    'sq_transport_hotcue_submit_v1', 'sq_transport_hotcue_read_v1'}
+                    'sq_transport_hotcue_submit_v1', 'sq_transport_hotcue_read_v1',
+                    'sq_transport_open_headphones_v1', 'sq_transport_route_read_v1'}
 artifacts = []
 for name, library, command in [
     ('macos', output/'macos/libsoundq_device.dylib', ['nm', '-gU']),

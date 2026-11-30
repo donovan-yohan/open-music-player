@@ -86,8 +86,9 @@ struct Ramp {
     }
 };
 enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer };
+struct CueTarget { bool enabled; };
 using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::FaderTarget,
-                                 mixer::CrossfaderTarget>;
+                                 mixer::CrossfaderTarget, CueTarget>;
 static_assert(std::is_trivially_copyable_v<MixerTarget>);
 struct MixerChange {
     uint64_t epoch = 0;
@@ -188,6 +189,7 @@ struct Deck {
     bool signedPerformance = false;
     PerformanceReceipt dj{};
     std::optional<mixer::DeckMixer> strip;
+    bool cueSelected = false;
     void clearLoop() noexcept { dj.loopIn = dj.loopOut = -1; }
     bool residentThrough(uint64_t first, uint64_t last) const noexcept {
         for (uint32_t i = 0; i < window.count; ++i) {
@@ -471,12 +473,13 @@ struct Engine::Impl {
             if (!matches(i)) { reject(); return; }
             if (const auto* filter = std::get_if<mixer::FilterTarget>(&update.target)) strip(i).applyFilter(*filter);
             else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
+            else if (const auto* cue = std::get_if<CueTarget>(&update.target)) decks[i].cueSelected = cue->enabled;
             else { reject(); return; }
         }
         mixerReceipt.result = MixerResult::Applied;
         appliedSequence = std::max(appliedSequence, envelope.command.sequence);
     }
-    MasterRoute settledMasterRoute() const noexcept {
+    MasterRoute settledMasterRoute(bool ending = false) const noexcept {
         // Scope the certificate to the signed two-slot master, not authored
         // schedules, boundary fades, solo, or a half-replaced pair.
         if (!mixerEpoch || schedule || boundaryCurrent() || decks[2].source.identity || decks[3].source.identity)
@@ -485,9 +488,12 @@ struct Engine::Impl {
         std::array<double, 2> gains{};
         for (uint32_t i = 0; i < 2; ++i) {
             const auto& d = decks[i];
-            if (!d.source.identity || d.scratching ||
-                (pairControlled && !mixerMatches(crossfaderPair[i], d.source.identity, d.generation)))
+            if (d.scratching || (pairControlled && !mixerMatches(crossfaderPair[i], d.source.identity, d.generation)))
                 return MasterRoute::Unavailable;
+            // Only discrete natural EOF may accept an already inactive B
+            // without a paired strip; paired A/B handback stays unchanged.
+            if (ending && i == 1 && !d.playing) continue;
+            if (!d.source.identity) return MasterRoute::Unavailable;
             const auto gain = d.strip ? d.strip->settledMasterGain() : std::optional<double>{1};
             if (!gain) return MasterRoute::Unavailable;
             gains[i] = *gain;
@@ -498,7 +504,7 @@ struct Engine::Impl {
             return d.playing && !(d.rate.remaining && d.rateRampPolicy == RateRampPolicy::ScratchRelease);
         };
         if (gains[0] > 0 && gains[1] == 0 && settledPlaying(decks[0])) return MasterRoute::AOnly;
-        if (gains[1] > 0 && gains[0] == 0 && settledPlaying(decks[1])) return MasterRoute::BOnly;
+        if (!ending && gains[1] > 0 && gains[0] == 0 && settledPlaying(decks[1])) return MasterRoute::BOnly;
         return MasterRoute::Unavailable;
     }
     bool stemUnitClock() const noexcept {
@@ -1506,6 +1512,11 @@ bool Engine::bypassMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair 
     const auto rate = mixer::ControlRate::fromHz(p.outputRate);
     return rate ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, rate->crossfaderBypass()) : p.reject();
 }
+bool Engine::setMixerCue(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                         MixerAssignment assignment, bool enabled) noexcept {
+    const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+    return impl_->enqueueMixer(sequence, epoch, deck, pair, CueTarget{enabled});
+}
 bool Engine::bindPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window) noexcept {
     return attachPreparedStem(sequence,key,window,0);
 }
@@ -1812,20 +1823,25 @@ void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamE
     renderOutput(output, frames, outputStreamEpoch, nullptr);
 }
 void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamEpoch, MasterChunk* chunk) noexcept {
+    renderOutputWithCue(output, nullptr, frames, outputStreamEpoch, chunk);
+}
+void Engine::renderOutputWithCue(float* output, float* cue, uint32_t frames, uint64_t outputStreamEpoch,
+                                 MasterChunk* chunk) noexcept {
     const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    renderBlock(output, frames, now, outputStreamEpoch, chunk);
+    renderBlock(output, cue, frames, now, outputStreamEpoch, chunk);
 }
 void Engine::renderAt(float* output, uint32_t frames, uint64_t now) noexcept {
-    renderBlock(output, frames, now, 0, nullptr);
+    renderBlock(output, nullptr, frames, now, 0, nullptr);
 }
-void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
+void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
                          MasterChunk* chunk) noexcept {
     auto& p = *impl_;
     p.callbackNanos=now;
     if (p.mixerEpoch != outputStreamEpoch) {
         for (auto& deck : p.decks) {
             deck.strip.reset();
+            deck.cueSelected = false;
         }
         p.mixerEpoch = outputStreamEpoch;
         p.crossfaderPair = {};
@@ -1852,8 +1868,23 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
     const uint32_t selected = route == MasterRoute::AOnly ? 0 : 1;
     std::array<uint32_t, 2> covered{};
     const bool peerPlaying = p.decks[1 - selected].playing;
+    const auto& a = p.decks[0];
+    const bool observeEnd = chunk && cue && output && frames && outputStreamEpoch;
+    const bool aEndEligible = observeEnd && a.signedPerformance &&
+        (route == MasterRoute::AOnly || p.settledMasterRoute(true) == MasterRoute::AOnly);
+    const auto atNaturalEnd = [&] {
+        return a.signedPerformance && a.source.identity && a.source.frames && !a.playing && !a.scratching &&
+            a.cursor == static_cast<double>(a.source.frames) && a.naturalEndCount &&
+            a.naturalEndIdentity == a.source.identity && a.naturalEndGeneration == a.generation &&
+            a.naturalEndTraversalRevision == a.traversalRevision && a.naturalEndOutputStreamEpoch == outputStreamEpoch;
+    };
+    const bool startedEnded = observeEnd && atNaturalEnd();
+    const bool endPeerPlaying = p.decks[1].playing;
+    uint32_t aForward = 0, mutedPeerPrefix = 0, crossing = 0;
+    bool silentEndTail = true;
     for (uint32_t frame = 0; frame < frames; ++frame) {
         double left = 0; double right = 0;
+        double cueLeft = 0, cueRight = 0;
         const bool boundaryReady=p.schedule || p.boundarySample();
         const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
             p.advancesBoundary(p.decks[p.boundary.out].playing, p.boundary.begun, p.boundary.elapsed);
@@ -1921,6 +1952,16 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
                 // sample magnitude (digital silence is PCM).
                 if (slot == selected ? mainLevel > 0 && d.rate.value > 0 : mainLevel == 0) ++covered[slot];
             }
+            if (aEndEligible) {
+                if (stemDeck && mainLevel > 0 && d.rate.value > 0 && aForward == frame) ++aForward;
+                if (&d == &p.decks[1] && mainLevel == 0 && mutedPeerPrefix == frame) ++mutedPeerPrefix;
+            }
+            // Borrow the same resident frame/filter result; no second DSP
+            // invocation, cursor advance or master attenuation.
+            if (cue && d.cueSelected) {
+                cueLeft += l;
+                cueRight += r;
+            }
             if (!d.firstNonSilentRenderNanos && output &&
                 (std::abs(mainLevel * l) > 0.000001 || std::abs(mainLevel * r) > 0.000001))
                 d.firstNonSilentRenderNanos = now;
@@ -1937,6 +1978,7 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
                     d.naturalEndIdentity = d.source.identity;
                     d.naturalEndTraversalRevision = d.traversalRevision;
                     d.naturalEndOutputStreamEpoch = outputStreamEpoch;
+                    if (aEndEligible && stemDeck && aForward == frame + 1) crossing = frame + 1;
                 }
                 if (!d.atEnd) { ++d.eofCount; d.atEnd = true; d.endpointEofSeekSequence = 0; }
                 if (!d.scratching) d.playing = false;
@@ -1952,6 +1994,21 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
         if (output) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
             output[offset] = static_cast<float>(left); output[offset + 1] = static_cast<float>(right);
+        }
+        if (cue) {
+            const auto offset = static_cast<std::size_t>(frame) * 2;
+            // Bound only the final narrowing, after all unity taps can cancel.
+            const auto toCueSample = [](double sample) noexcept {
+                constexpr double limit = std::numeric_limits<float>::max();
+                return std::isfinite(sample) ? static_cast<float>(std::clamp(sample, -limit, limit)) : 0.0f;
+            };
+            cue[offset] = toCueSample(cueLeft);
+            cue[offset + 1] = toCueSample(cueRight);
+        }
+        if (observeEnd && (startedEnded || (crossing && frame >= crossing))) {
+            const auto offset = static_cast<std::size_t>(frame) * 2;
+            silentEndTail &= output[offset] == 0 && output[offset + 1] == 0 &&
+                cue[offset] == 0 && cue[offset + 1] == 0;
         }
     }
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
@@ -1973,6 +2030,32 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
             for (uint32_t i = 0; i < 2; ++i) {
                 const auto& d = p.decks[i];
                 chunk->slots[i] = {d.source.identity, d.generation, d.traversalRevision};
+            }
+        }
+        if (observeEnd) {
+            auto& ended = chunk->natural;
+            ended.span = {outputStreamEpoch, p.consumedStructuralSequence,
+                          p.renderedFrames - frames, p.renderedFrames, {}};
+            for (uint32_t i = 0; i < 2; ++i) {
+                const auto& d = p.decks[i];
+                ended.span.slots[i] = {d.source.identity, d.generation, d.traversalRevision};
+            }
+            if (aEndEligible) {
+                // Require B's resident mute through A's crossing tap, inclusive.
+                // After it, actual silence on both buses suffices even if B ends.
+                if (crossing && (!endPeerPlaying || mutedPeerPrefix >= crossing) && silentEndTail && atNaturalEnd()) {
+                    chunk->naturalPhase = NaturalAPhase::Crossing;
+                    ended.crossingFrame = ended.span.firstFrame + crossing;
+                    ended.eofCount = a.naturalEndCount;
+                } else if (!crossing && aForward == frames && a.playing &&
+                           (!endPeerPlaying || (mutedPeerPrefix == frames && p.decks[1].playing))) {
+                    // A peer stopping on the last prefix tap cannot appear
+                    // inactive in the next pull of this same device quantum.
+                    chunk->naturalPhase = NaturalAPhase::Prefix;
+                }
+            } else if (startedEnded && silentEndTail && atNaturalEnd()) {
+                chunk->naturalPhase = NaturalAPhase::Silence;
+                ended.eofCount = a.naturalEndCount;
             }
         }
     }

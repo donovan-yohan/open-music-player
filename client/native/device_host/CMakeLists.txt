@@ -112,6 +112,10 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       target_compile_options(device_mixer_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
       target_link_libraries(device_mixer_transport PRIVATE soundq_device_ffi_fake Threads::Threads)
       foreach(case crossfader strips custody neutral close_race close_custody
+          stereo_pfl_refused pfl_exact pfl_replacement pfl_refusal pfl_route close_master_pfl
+          close_quantum_peer_eof_later close_quantum_peer_eof_late_a close_quantum_peer_eof_same
+          close_quantum_peer_eof_earlier close_quantum_peer_eof_pfl close_quantum_peer_eof_peer_master
+          close_quantum_peer_eof_stereo close_discrete_eof_fences
           close_master_a close_master_b close_master_frontiers close_master_assignments
           close_master_silence close_master_scratch close_master_window
           close_release_a_end close_release_a_cancel close_release_b_end close_release_b_cancel
@@ -168,6 +172,24 @@ endif()
 if(SQ_DEVICE_FFI_FAKE_ONLY)
   return()
 endif()
+if(APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS)
+  enable_testing()
+  # Use the shipping Apple producer, with SDK-typed test definitions in place
+  # of all AudioObject/AudioUnit symbols. Never link HAL for this executable.
+  add_executable(device_apple_route_lifetime tests/apple_route_lifetime.cpp ${HOST_COMMON}
+    src/device_apple.cpp "${MIX_ROOT}/src/soundq_mix.cpp")
+  sq_host_signed_transport(device_apple_route_lifetime)
+  target_compile_definitions(device_apple_route_lifetime PRIVATE SQ_BUILD dispatch_sync=sq_test_dispatch_sync)
+  target_include_directories(device_apple_route_lifetime PRIVATE include "${MIX_ROOT}/include")
+  target_compile_options(device_apple_route_lifetime PRIVATE ${SQ_HOST_WARNINGS} -fblocks -UNDEBUG)
+  target_link_libraries(device_apple_route_lifetime PRIVATE Threads::Threads "-framework CoreFoundation")
+  foreach(case stereo_default explicit_default explicit_inventory alive abnormal uid gone duplicate translated
+      stream stream_notice rate physical virtual client hardware binding map changed_before_start
+      vanished mixed_retirement close_refusal close_system_invalid close_queue)
+    add_test(NAME device_apple_route_${case} COMMAND device_apple_route_lifetime ${case})
+    set_tests_properties(device_apple_route_${case} PROPERTIES TIMEOUT 20)
+  endforeach()
+endif()
 # Compile the existing core translation unit, not its offline test project.
 # One shared object exports core + device C ABI; never load two core instances.
 add_library(soundq_device SHARED ${HOST_COMMON} "${MIX_ROOT}/src/soundq_mix.cpp")
@@ -183,8 +205,8 @@ if(ANDROID)
 elseif(APPLE)
   target_sources(soundq_device PRIVATE src/device_apple.cpp)
   sq_host_signed_transport(soundq_device)
-  target_compile_options(soundq_device PRIVATE -fblocks)
-  target_link_libraries(soundq_device PRIVATE "-framework AudioToolbox" "-framework CoreAudio")
+  target_compile_options(soundq_device PRIVATE -fblocks ${SQ_HOST_WARNINGS})
+  target_link_libraries(soundq_device PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
 else()
   message(FATAL_ERROR "Native device output is implemented only for macOS and Android")
 endif()
@@ -194,6 +216,11 @@ if(SQ_DEVICE_TESTS AND NOT ANDROID)
   target_link_libraries(device_invalid_config PRIVATE soundq_device)
   target_compile_options(device_invalid_config PRIVATE ${SQ_HOST_WARNINGS})
   add_test(NAME device_invalid_config COMMAND device_invalid_config)
+  add_executable(device_pfl_abi tests/pfl_abi.c)
+  target_compile_features(device_pfl_abi PRIVATE c_std_11)
+  target_compile_options(device_pfl_abi PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
+  target_link_libraries(device_pfl_abi PRIVATE soundq_device)
+  add_test(NAME device_pfl_abi COMMAND device_pfl_abi)
   add_executable(device_callback tests/render_callback.cpp src/device_render.cpp
     "${MIX_ROOT}/src/soundq_mix.cpp")
   add_executable(device_lifecycle tests/lifecycle.cpp ${HOST_COMMON}
@@ -204,5 +231,5 @@ if(SQ_DEVICE_TESTS AND NOT ANDROID)
     target_link_libraries(${target} PRIVATE Threads::Threads)
     add_test(NAME ${target} COMMAND ${target})
   endforeach()
-  set_tests_properties(device_invalid_config device_callback device_lifecycle PROPERTIES TIMEOUT 30)
+  set_tests_properties(device_invalid_config device_pfl_abi device_callback device_lifecycle PROPERTIES TIMEOUT 30)
 endif()
