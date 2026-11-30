@@ -40,6 +40,8 @@ class MockHttpClientAdapter implements HttpClientAdapter {
       response.body,
       response.statusCode,
       headers: {
+        for (final header in response.headers.entries)
+          header.key: [header.value],
         Headers.contentTypeHeader: [
           response.headers['content-type'] ?? Headers.jsonContentType,
         ],

@@ -222,6 +222,9 @@ class PlaybackEngine implements PlaybackEngineControls {
   TimelineClock get clock => _native?.clock ?? _clock;
   TimelineModel get model => _model;
   ClickAuditionState get clickAuditionState => _clickAuditioner.state;
+  bool get hasClickOutputCustody => _clickAuditioner.hasOutputCustody;
+  Stream<void> get clickOutputCustodyChanges =>
+      _clickAuditioner.outputCustodyChanges;
   Stream<ClickAuditionState> get clickAuditionStateStream =>
       _clickAuditioner.stateStream;
   Stream<ClipCompletionEvent> get clipCompletionStream =>
@@ -274,6 +277,31 @@ class PlaybackEngine implements PlaybackEngineControls {
       unawaited(
         _clickAuditioner.completeModelReplacement(clickReplacement),
       );
+    }
+  }
+
+  /// Legacy signed-URL renewal prepares at a parked cursor. Only the exact
+  /// completed pool sync can install the model and publish its Queue owner.
+  Future<bool> prepareSourceRenewal(
+    TimelineModel model,
+    int positionMs, {
+    required String cueId,
+    required bool Function() canPublish,
+    required void Function() publish,
+  }) async {
+    assert(!usesNativeBackend);
+    var replacement = _clickAuditioner.beginModelReplacement(_model);
+    try {
+      return await _pool.prepareSourceRenewal(model, positionMs, cueId: cueId,
+          commit: () {
+        if (!canPublish()) return false;
+        _model = model;
+        replacement = _clickAuditioner.beginModelReplacement(model);
+        publish();
+        return true;
+      });
+    } finally {
+      unawaited(_clickAuditioner.completeModelReplacement(replacement));
     }
   }
 

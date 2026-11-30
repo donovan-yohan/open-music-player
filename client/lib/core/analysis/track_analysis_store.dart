@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import '../../models/track.dart';
 import '../../models/track_analysis.dart';
 import '../api/api_client.dart';
+import '../audio/playback_analysis_origin.dart';
+import '../storage/secure_storage.dart' show AuthSessionScope;
 import 'waveform_peak_cache.dart';
 
 /// Analysis hydration, enrichment and revision bookkeeping for the import
@@ -68,6 +70,10 @@ class TrackAnalysisStore {
   final WaveformPeakCache _waveforms;
 
   final Map<String, TrackAnalysis> _analysisByTrackId = {};
+  PlaybackAnalysisOrigin Function(String, AuthSessionScope)? capturePlayback;
+
+  PlaybackAnalysisOrigin _capturePlayback(String key, AuthSessionScope auth) =>
+      capturePlayback?.call(key, auth) ?? PlaybackAnalysisOrigin.none;
   final Map<String, int> _appliedCompactAnalysisSignatures = {};
   final Map<String, TrackAnalysis> _lastIncomingAnalysisByTrackId = {};
   final Map<String, DateTime> _revisionFloors = {};
@@ -156,11 +162,7 @@ class TrackAnalysisStore {
 
     final key = trackId.toString();
     final incoming = track.analysis;
-    if (incoming != null &&
-        !identical(_lastIncomingAnalysisByTrackId[key], incoming)) {
-      _lastIncomingAnalysisByTrackId[key] = incoming;
-      _ingestIncomingAnalysis(key, incoming);
-    }
+    _ingestRowAnalysis(key, incoming, skipRepeated: true);
 
     if (requestHydration) {
       _retainAmbientHydration(key);
@@ -185,9 +187,18 @@ class TrackAnalysisStore {
       throw ApiException('Track does not have a backend analysis id', 400);
     }
     final key = trackId.toString();
-    final analysis = await _apiClient.getTrackAnalysis(trackId);
+    final auth = _apiClient.captureRequestAuthSession();
+    final origin = _capturePlayback(key, auth);
+    final analysis = await _apiClient.inAuthSession(
+      auth,
+      () => _apiClient.getTrackAnalysis(trackId),
+    );
+    if (!_apiClient.acceptsAuthSession(auth)) {
+      throw ApiException('Analysis request account changed', 0);
+    }
+    setPlaybackAnalysisOrigin(analysis, origin);
     if (_disposed) return analysis;
-    _ingestIncomingAnalysis(key, analysis);
+    _ingestIncomingAnalysis(key, analysis, requestReceipt: true);
     final accepted = _analysisByTrackId[key] ??
         _authoritativeLocks[key] ??
         _revisionSnapshots[key] ??
@@ -217,10 +228,7 @@ class TrackAnalysisStore {
 
       final key = trackId.toString();
       final incoming = track.analysis;
-      if (incoming != null) {
-        _lastIncomingAnalysisByTrackId[key] = incoming;
-        _ingestIncomingAnalysis(key, incoming);
-      }
+      _ingestRowAnalysis(key, incoming);
       final resolved = _authoritativeLocks[key] ??
           _analysisByTrackId[key] ??
           _revisionSnapshots[key] ??
@@ -277,13 +285,8 @@ class TrackAnalysisStore {
     for (final track in retainedTracks) {
       final trackId = _analysisTrackId(track);
       if (trackId == null) continue;
-      final key = trackId.toString();
-      final incoming = track.analysis;
-      if (incoming != null &&
-          !identical(_lastIncomingAnalysisByTrackId[key], incoming)) {
-        _lastIncomingAnalysisByTrackId[key] = incoming;
-        _ingestIncomingAnalysis(key, incoming);
-      }
+      _ingestRowAnalysis(trackId.toString(), track.analysis,
+          skipRepeated: true);
       _fetchAnalysisIfNeeded(trackId);
     }
     // [_applyHydrationClaim] can only reprioritize requests that were already
@@ -405,6 +408,8 @@ class TrackAnalysisStore {
     }
 
     final key = trackId.toString();
+    final auth = _apiClient.captureRequestAuthSession();
+    final origin = _capturePlayback(key, auth);
     final previous = _overrideMutationTails[key];
     final result = () async {
       if (previous != null) {
@@ -420,6 +425,8 @@ class TrackAnalysisStore {
         overrides: overrides,
         analysisBeingEdited: track.analysis,
         expectedRevision: expectedRevision,
+        auth: auth,
+        origin: origin,
       );
     }();
     late final Future<void> tail;
@@ -442,6 +449,8 @@ class TrackAnalysisStore {
     required TrackAnalysisOverrides overrides,
     required TrackAnalysis? analysisBeingEdited,
     required int? expectedRevision,
+    required AuthSessionScope auth,
+    required PlaybackAnalysisOrigin origin,
   }) async {
     final prior = expectedRevision == null
         ? _authoritativeLocks[key] ??
@@ -450,13 +459,17 @@ class TrackAnalysisStore {
             _lastIncomingAnalysisByTrackId[key] ??
             analysisBeingEdited
         : null;
-    final analysis = await _apiClient.updateTrackAnalysisOverrides(
-      trackId,
-      overrides,
-      expectedRevision:
-          expectedRevision ?? (prior == null ? 0 : _overrideRevision(prior)),
+    final analysis = await _apiClient.inAuthSession(
+      auth,
+      () => _apiClient.updateTrackAnalysisOverrides(
+        trackId,
+        overrides,
+        expectedRevision:
+            expectedRevision ?? (prior == null ? 0 : _overrideRevision(prior)),
+      ),
     );
-    if (_disposed) return analysis;
+    setPlaybackAnalysisOrigin(analysis, origin);
+    if (_disposed || !_apiClient.acceptsAuthSession(auth)) return analysis;
     _rememberAnalysisRevision(key, analysis);
     _authoritativeLocks[key] = _compactRevisionSnapshot(analysis);
     _touchAuthority(key);
@@ -473,22 +486,38 @@ class TrackAnalysisStore {
   }
 
   void _rememberTrackAnalysis(QueueTrack track) {
-    final analysis = track.analysis;
     final trackId = _analysisTrackId(track);
-    if (analysis == null || trackId == null) return;
-    final key = trackId.toString();
+    if (trackId != null) _ingestRowAnalysis(trackId.toString(), track.analysis);
+  }
+
+  void _ingestRowAnalysis(String key, TrackAnalysis? analysis,
+      {bool skipRepeated = false}) {
+    // Keep a local echo available on its own row under its original custody.
+    // It must neither overwrite newer observations nor contribute fields or
+    // narrow recipients when the cache merges genuine observations.
+    if (analysis == null ||
+        isPlaybackAnalysisEcho(analysis) ||
+        (skipRepeated &&
+            identical(_lastIncomingAnalysisByTrackId[key], analysis))) {
+      return;
+    }
     _lastIncomingAnalysisByTrackId[key] = analysis;
     _ingestIncomingAnalysis(key, analysis);
   }
 
-  bool _ingestIncomingAnalysis(String key, TrackAnalysis analysis) {
+  bool _ingestIncomingAnalysis(
+    String key,
+    TrackAnalysis analysis, {
+    bool requestReceipt = false,
+  }) {
     if (!_acceptIncomingAnalysis(key, analysis)) return false;
 
     _touchAuthority(key);
-    _rememberAnalysisRevision(key, analysis);
     final signature = _compactSignature(analysis);
     final cached = _analysisByTrackId[key];
     if (_hasWaveformDetail(analysis)) {
+      _rememberAnalysisRevision(key, analysis,
+          acceptedReceipt: requestReceipt ? analysis : null);
       _analyzedDetailLessResponses.remove(key);
       if (!identical(cached, analysis)) {
         _advanceGeneration(key);
@@ -500,28 +529,33 @@ class TrackAnalysisStore {
       return true;
     }
 
-    // Collection snapshots can remain pending after a newer per-track GET has
-    // returned analyzed detail. Apply each distinct compact snapshot once so a
-    // rebuild never downgrades that hydrated result back to the stale state.
-    if (_appliedCompactAnalysisSignatures[key] == signature) {
-      if (cached != null && _revisionSupersedes(analysis, cached)) {
-        _advanceGeneration(key);
-        _analysisByTrackId[key] = analysis;
-        _resetRequestState(key);
-        _invalidateAnalysisCache(key);
-      }
+    // A repeated collection snapshot is not a new observation. A GET receipt
+    // is: equal compact values can still name different playback recipients,
+    // including none. Never retag the cached object with the new request.
+    final repeated = _appliedCompactAnalysisSignatures[key] == signature;
+    final supersedes = cached != null && _revisionSupersedes(analysis, cached);
+    final dataChanged = !repeated || supersedes;
+    if (!dataChanged && !requestReceipt) {
+      _rememberAnalysisRevision(key, analysis);
       return true;
     }
 
-    _advanceGeneration(key);
-    _appliedCompactAnalysisSignatures[key] = signature;
-    final preservesCachedDetail = cached != null &&
-        _hasWaveformDetail(cached) &&
-        !_revisionSupersedes(analysis, cached);
-    _analysisByTrackId[key] = preservesCachedDetail
+    // Custody alone must not reset the bounded detail-hydration retries.
+    if (dataChanged) {
+      _advanceGeneration(key);
+      _appliedCompactAnalysisSignatures[key] = signature;
+      _resetRequestState(key);
+    }
+    // If the receipt borrows detail, keep the existing merge's intersection
+    // of recipients instead of granting the new request all the old fields.
+    final preservesCachedDetail =
+        cached != null && _hasWaveformDetail(cached) && !supersedes;
+    final accepted = preservesCachedDetail
         ? _mergeDetailedAnalysis(cached, analysis)
         : analysis;
-    _resetRequestState(key);
+    _rememberAnalysisRevision(key, analysis,
+        acceptedReceipt: requestReceipt ? accepted : null);
+    _analysisByTrackId[key] = accepted;
     _invalidateAnalysisCache(key);
     return true;
   }
@@ -577,17 +611,29 @@ class TrackAnalysisStore {
     return revision == null || revision.isBefore(floor);
   }
 
-  void _rememberAnalysisRevision(String key, TrackAnalysis analysis) {
+  void _rememberAnalysisRevision(
+    String key,
+    TrackAnalysis analysis, {
+    TrackAnalysis? acceptedReceipt,
+  }) {
     final revision = analysis.updatedAt;
     if (revision == null) return;
     final snapshot = _revisionSnapshots[key];
     if (snapshot != null && !_revisionSupersedes(analysis, snapshot)) {
-      return;
+      // The last hydration release drops the live cache. Keep its accepted
+      // GET custody in the bounded fallback even when the revision did not
+      // advance. Never promote a row echo or the unmerged GET over that value.
+      if (acceptedReceipt == null ||
+          snapshot.updatedAt?.isAtSameMomentAs(revision) != true ||
+          _overrideRevision(analysis) != _overrideRevision(snapshot)) {
+        return;
+      }
     }
     final floor = _revisionFloors[key];
     if (snapshot == null && floor != null && revision.isBefore(floor)) return;
     _revisionFloors[key] = revision;
-    _revisionSnapshots[key] = _compactRevisionSnapshot(analysis);
+    _revisionSnapshots[key] =
+        _compactRevisionSnapshot(acceptedReceipt ?? analysis);
     _touchAuthority(key);
   }
 
@@ -621,7 +667,7 @@ class TrackAnalysisStore {
             beatGridProvenance: sourceOverrides.beatGridProvenance,
             downbeatProvenance: sourceOverrides.downbeatProvenance,
           );
-    return TrackAnalysis(
+    final compact = TrackAnalysis(
       status: analysis.status,
       generatedSummary: _compactAnalysisSummary(analysis.generatedSummary),
       summary: summary,
@@ -631,6 +677,8 @@ class TrackAnalysisStore {
       overrideRevision: analysis.overrideRevision,
       overrideUpdatedAt: analysis.overrideUpdatedAt,
     );
+    copyPlaybackAnalysisOrigin(analysis, compact);
+    return compact;
   }
 
   TrackAnalysisSummary? _compactAnalysisSummary(TrackAnalysisSummary? source) {
@@ -795,20 +843,26 @@ class TrackAnalysisStore {
     final trackId = request.trackId;
     final key = trackId.toString();
     final generation = request.generation;
+    final auth = _apiClient.captureRequestAuthSession();
+    final origin = _capturePlayback(key, auth);
     _lastRequestedAt[key] = _clock();
     _requestAttempts[key] = (_requestAttempts[key] ?? 0) + 1;
     _requestsInFlight.add(key);
     unawaited(() async {
       var shouldRetry = false;
       try {
-        final analysis = await _apiClient.getTrackAnalysis(trackId);
-        if (_disposed) return;
+        final analysis = await _apiClient.inAuthSession(
+          auth,
+          () => _apiClient.getTrackAnalysis(trackId),
+        );
+        if (_disposed || !_apiClient.acceptsAuthSession(auth)) return;
         if (!_hydrationInterest.contains(key) ||
             (_generations[key] ?? 0) != generation) {
           return;
         }
 
-        if (!_ingestIncomingAnalysis(key, analysis)) {
+        setPlaybackAnalysisOrigin(analysis, origin);
+        if (!_ingestIncomingAnalysis(key, analysis, requestReceipt: true)) {
           shouldRetry = true;
           return;
         }
@@ -834,6 +888,7 @@ class TrackAnalysisStore {
         _invalidateAnalysisCache(key);
         _onChanged?.call();
       } catch (error) {
+        if (_disposed || !_apiClient.acceptsAuthSession(auth)) return;
         // Analysis is progressive enhancement. Playback and queue editing must
         // keep working if an individual track has no analyzed artifact yet.
         shouldRetry = _isRetryableAnalysisError(error);
@@ -1074,7 +1129,7 @@ class TrackAnalysisStore {
     final overrides = incoming.overridesPresent
         ? incoming.overrides?.toJson() ?? const <String, dynamic>{}
         : detailed.overrides?.toJson();
-    return TrackAnalysis.fromJson(
+    final merged = TrackAnalysis.fromJson(
       status: incoming.status.name,
       summary: hasGeneratedSummary
           ? generatedSummary
@@ -1089,6 +1144,15 @@ class TrackAnalysisStore {
           ? TrackAnalysisSummaryProjection.generated
           : TrackAnalysisSummaryProjection.effective,
     );
+    final detailedOrigin = playbackAnalysisOriginOf(detailed);
+    final incomingOrigin = playbackAnalysisOriginOf(incoming);
+    setPlaybackAnalysisOrigin(
+      merged,
+      detailedOrigin == null || incomingOrigin == null
+          ? detailedOrigin ?? incomingOrigin
+          : detailedOrigin.intersect(incomingOrigin),
+    );
+    return merged;
   }
 
   /// Removes only facts invalidated by the incoming override from an

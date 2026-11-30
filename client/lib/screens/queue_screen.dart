@@ -220,19 +220,20 @@ class QueueScreen extends StatefulWidget {
   State<QueueScreen> createState() => _QueueScreenState();
 }
 
+typedef _AnalysisRefreshKey = (
+  String,
+  ClipTempoMetadata,
+  PlaybackAnalysisOrigin?
+);
+
 class _QueueScreenState extends State<QueueScreen> {
   static const int _maxPlaybackBeatPositions = 128;
   static const int _maxPlaybackDownbeatPositions = 64;
 
   _QueueViewMode _viewMode = _QueueViewMode.list;
-  final Set<String> _analysisRefreshesInFlight = <String>{};
-  final Map<
-      String,
-      ({
-        String queueItemId,
-        String trackId,
-        TrackAnalysis analysis,
-      })> _pendingAnalysisRefreshes = {};
+  final _analysisRefreshesInFlight = <_AnalysisRefreshKey>{};
+  final _pendingAnalysisRefreshes =
+      <_AnalysisRefreshKey, PlaybackAnalysisUpdate>{};
   bool _analysisRefreshScheduled = false;
   _PlaybackTimelineTracks? _playbackTimelineTracksCache;
   QueueProvider? _hydrationProvider;
@@ -279,6 +280,7 @@ class _QueueScreenState extends State<QueueScreen> {
             shouldRebuild: (previous, next) => !previous.hasSameStructure(next),
             builder: (context, playbackView, _) {
               _adoptHydrationProvider(provider);
+              provider.bindPlaybackAnalysis(playbackView.playback);
               if (_viewMode == _QueueViewMode.list) {
                 _clearAnalysisHydration(provider);
               }
@@ -1105,7 +1107,13 @@ class _QueueScreenState extends State<QueueScreen> {
         provider.trackWithAnalysis(track, requestHydration: false),
     ];
     final tracks = [if (previous != null) previous, current, ...upcoming];
-    _syncPlaybackAnalyses(playback: playback, queue: queue, tracks: tracks);
+    _syncPlaybackAnalyses(
+      provider: provider,
+      playback: playback,
+      queue: queue,
+      cues: cuesByQueueIndex.values,
+      tracks: tracks,
+    );
 
     final result = _PlaybackTimelineTracks(
       queue: queue,
@@ -1182,38 +1190,44 @@ class _QueueScreenState extends State<QueueScreen> {
   }
 
   void _syncPlaybackAnalyses({
+    required QueueProvider provider,
     required PlaybackState playback,
     required List<audio_service.MediaItem> queue,
+    required Iterable<PlaybackCue> cues,
     required Iterable<QueueTrack> tracks,
   }) {
+    if (!identical(playback.queue, queue)) return;
+    final indices = {for (final cue in cues) cue.queueItemId: cue.queueIndex};
+    final plannedTracks = <String>{};
     for (final track in tracks) {
       final analysis = track.analysis;
       final trackId = _analysisTrackId(track);
-      if (analysis == null || trackId == null) continue;
-
-      final queueIndex = _playbackQueueIndexForQueueItemId(
-        playback,
-        track.queueItemId,
-      );
-      if (queueIndex == null) continue;
-      if (queueIndex < 0 || queueIndex >= queue.length) continue;
-      final nextTempo = _tempoForAnalysis(analysis);
-      if (!_mediaItemNeedsAnalysisRefresh(queue[queueIndex], nextTempo) &&
-          !_timelineModelNeedsAnalysisRefresh(
-            playback.timelineModel,
-            track,
-            nextTempo,
-          )) {
+      if (analysis == null || trackId == null || !plannedTracks.add(trackId)) {
         continue;
       }
-
-      final refreshKey = '${track.queueItemId}:$trackId:${nextTempo.hashCode}';
-      if (!_analysisRefreshesInFlight.add(refreshKey)) continue;
-      _pendingAnalysisRefreshes[refreshKey] = (
-        queueItemId: track.queueItemId,
-        trackId: trackId,
-        analysis: analysis,
-      );
+      final nextTempo = _tempoForAnalysis(analysis);
+      if (nextTempo.isEmpty) continue;
+      // A cached response already owns its recipients. Only ordinary inputs
+      // with no request origin can capture new work from this projection.
+      final requestOrigin = provider.playbackOriginOf(analysis);
+      final origin = requestOrigin ??
+          provider.capturePlaybackProjection(playback, trackId);
+      for (final id in origin.queueItemIds) {
+        final index = indices[id];
+        if (index == null || !origin.allows(id, queue[index])) continue;
+        if (!_mediaItemNeedsAnalysisRefresh(queue[index], nextTempo) &&
+            !_timelineModelNeedsAnalysisRefresh(
+              playback.timelineModel,
+              track.copyWith(queueItemId: id),
+              nextTempo,
+            )) {
+          continue;
+        }
+        final key = (id, nextTempo, requestOrigin);
+        if (!_analysisRefreshesInFlight.add(key)) continue;
+        _pendingAnalysisRefreshes[key] =
+            (trackId: trackId, analysis: analysis, origin: origin);
+      }
     }
 
     if (_pendingAnalysisRefreshes.isEmpty || _analysisRefreshScheduled) {
@@ -1224,28 +1238,17 @@ class _QueueScreenState extends State<QueueScreen> {
       _analysisRefreshScheduled = false;
       final pending = Map.of(_pendingAnalysisRefreshes);
       _pendingAnalysisRefreshes.clear();
-      if (!mounted) {
+      if (!mounted || !identical(_hydrationProvider, provider)) {
         _analysisRefreshesInFlight.removeAll(pending.keys);
         return;
       }
 
-      final refreshes = <String, TrackAnalysis>{};
-      for (final entry in pending.values) {
-        final latestQueueIndex = _playbackQueueIndexForQueueItemId(
-          playback,
-          entry.queueItemId,
-        );
-        if (latestQueueIndex == null) continue;
-        refreshes[entry.trackId] = entry.analysis;
-      }
-      if (refreshes.isEmpty) {
-        _analysisRefreshesInFlight.removeAll(pending.keys);
-        return;
-      }
       unawaited(
-        playback.refreshTrackAnalyses(refreshes).whenComplete(
-              () => _analysisRefreshesInFlight.removeAll(pending.keys),
-            ),
+        playback.refreshCapturedTrackAnalyses({
+          for (final entry in pending.entries) entry.key.$1: entry.value,
+        }).whenComplete(
+          () => _analysisRefreshesInFlight.removeAll(pending.keys),
+        ),
       );
     });
   }
@@ -1943,16 +1946,18 @@ class _QueueScreenState extends State<QueueScreen> {
                     overrides,
                     expectedRevision: editorRevision,
                   );
-                  final trackId = _analysisTrackId(track);
-                  if (trackId != null) {
-                    try {
-                      await playback.refreshTrackAnalysis(trackId, analysis);
-                    } catch (error) {
-                      if (kDebugMode) {
-                        debugPrint(
-                          'Saved analysis but could not refresh playback: $error',
-                        );
-                      }
+                  try {
+                    await _refreshSavedPlaybackAnalysis(
+                      provider,
+                      playback,
+                      track,
+                      analysis,
+                    );
+                  } catch (error) {
+                    if (kDebugMode) {
+                      debugPrint(
+                        'Saved analysis but could not refresh playback: $error',
+                      );
                     }
                   }
                   return null;
@@ -2030,12 +2035,9 @@ class _QueueScreenState extends State<QueueScreen> {
 
     try {
       final analysis = await provider.updateAnalysisOverrides(track, corrected);
-      final trackId = _analysisTrackId(track);
-      if (trackId != null && mounted) {
-        await this.context.read<PlaybackState>().refreshTrackAnalysis(
-              trackId,
-              analysis,
-            );
+      if (mounted) {
+        await _refreshSavedPlaybackAnalysis(
+            provider, playback, track, analysis);
       }
     } catch (_) {
       if (!mounted) return;
@@ -2044,6 +2046,21 @@ class _QueueScreenState extends State<QueueScreen> {
             content: Text('Could not save analysis for "${track.title}"')),
       );
     }
+  }
+
+  Future<void> _refreshSavedPlaybackAnalysis(
+    QueueProvider provider,
+    PlaybackState playback,
+    QueueTrack track,
+    TrackAnalysis analysis,
+  ) async {
+    final trackId = _analysisTrackId(track);
+    final origin = provider.playbackOriginOf(analysis);
+    if (trackId == null || origin == null) return;
+    await playback.refreshCapturedTrackAnalyses({
+      for (final id in origin.queueItemIds)
+        id: (trackId: trackId, analysis: analysis, origin: origin),
+    });
   }
 
   ProviderContainer? _settingsContainer(BuildContext context) {

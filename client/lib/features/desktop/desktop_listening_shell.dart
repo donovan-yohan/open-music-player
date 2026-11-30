@@ -10,14 +10,19 @@ class DesktopListeningShell extends StatefulWidget {
   const DesktopListeningShell({
     super.key,
     required this.child,
-    required this.miniPlayer,
+    this.miniPlayer,
     required this.compact,
     required this.selectedIndex,
     required this.onDestinationSelected,
-  });
+    this.playAlong,
+    this.buildPlaybackChrome,
+  }) : assert((miniPlayer == null) != (buildPlaybackChrome == null));
 
   final Widget child;
-  final Widget miniPlayer;
+  final Widget? miniPlayer;
+  final Widget? playAlong;
+  final ({Widget transport, Widget? playAlong}) Function(double? dockWidth)?
+      buildPlaybackChrome;
   final bool compact;
   final int selectedIndex;
   final ValueChanged<int> onDestinationSelected;
@@ -67,9 +72,9 @@ class _DesktopListeningShellState extends State<DesktopListeningShell> {
 
   @override
   Widget build(BuildContext context) =>
-      AppFeedbackTheme(child: Builder(builder: _buildChrome));
+      AppFeedbackTheme(child: LayoutBuilder(builder: _buildChrome));
 
-  Widget _buildChrome(BuildContext context) {
+  Widget _buildChrome(BuildContext context, BoxConstraints constraints) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     var labelWidth = 0.0;
@@ -112,6 +117,19 @@ class _DesktopListeningShellState extends State<DesktopListeningShell> {
         : math.max(
             224.0, ((math.max(labelWidth + 64, brandWidth)) / 8).ceil() * 8.0);
     final rowHeight = math.max(48.0, ((labelHeight + 24) / 4).ceil() * 4.0);
+    final playAlongBudget = constraints.maxWidth - railWidth - 560;
+    final playAlongWidth =
+        constraints.maxWidth >= 1280 && playAlongBudget >= 432 ? 432.0 : 336.0;
+    // Reserve readable space for the lyric viewport after the fixed lanes.
+    // Prefer collapsing early over squeezing the dock at larger text sizes.
+    final scaledText = MediaQuery.textScalerOf(context).scale(16);
+    final dockMinHeight = 520 + math.max(0, scaledText - 16) * 10;
+    final dockWidth = constraints.maxHeight >= dockMinHeight &&
+            playAlongBudget >= playAlongWidth
+        ? playAlongWidth
+        : null;
+    final chrome = widget.buildPlaybackChrome?.call(dockWidth);
+    final playAlong = chrome?.playAlong ?? widget.playAlong;
     return Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.tab):
@@ -141,7 +159,7 @@ class _DesktopListeningShellState extends State<DesktopListeningShell> {
             key: const ValueKey('soundq_desktop_shell'),
             bottomNavigationBar: Column(
               mainAxisSize: MainAxisSize.min,
-              children: [widget.miniPlayer],
+              children: [chrome?.transport ?? widget.miniPlayer!],
             ),
             body:
                 Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -220,6 +238,8 @@ class _DesktopListeningShellState extends State<DesktopListeningShell> {
                   ),
                 ),
               ),
+              if (playAlong != null && dockWidth != null)
+                SizedBox(width: dockWidth, child: playAlong),
             ]),
           ),
         ),

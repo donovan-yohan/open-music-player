@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../features/desktop/desktop_listening_shell.dart';
-import '../features/desktop/desktop_transport.dart';
+import '../features/desktop/desktop_play_along_host.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -281,18 +281,29 @@ class ScaffoldWithNavBar extends StatelessWidget {
             child: child,
           );
         }
+        final selectedIndex =
+            GoRouterState.of(context).uri.path.startsWith('/queue/imports')
+                ? 7
+                : _calculateSelectedIndex(context);
+        final compact = constraints.maxWidth < 1200;
+        void onDestinationSelected(int index) => _onItemTapped(index, context);
         return Theme(
           data: SoundQDesktopTheme.apply(AppTheme.darkTheme),
-          child: DesktopListeningShell(
-            miniPlayer: miniPlayer ?? const DesktopTransport(),
-            compact: constraints.maxWidth < 1200,
-            selectedIndex:
-                GoRouterState.of(context).uri.path.startsWith('/queue/imports')
-                    ? 7
-                    : _calculateSelectedIndex(context),
-            onDestinationSelected: (index) => _onItemTapped(index, context),
-            child: child,
-          ),
+          child: miniPlayer == null
+              ? DesktopPlayAlongHost(
+                  routerDelegate: GoRouter.of(context).routerDelegate,
+                  compact: compact,
+                  selectedIndex: selectedIndex,
+                  onDestinationSelected: onDestinationSelected,
+                  child: child,
+                )
+              : DesktopListeningShell(
+                  miniPlayer: miniPlayer!,
+                  compact: compact,
+                  selectedIndex: selectedIndex,
+                  onDestinationSelected: onDestinationSelected,
+                  child: child,
+                ),
         );
       },
     );
