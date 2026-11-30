@@ -505,7 +505,7 @@ void check_final_pair(const Fixture &f, const Close &out, const Snapshot &snapsh
     assert(d.intent == SQ_TRANSPORT_TERMINAL_INTENT_PLAYING);
   }
 }
-void close_master_end(const std::array<std::string, 2> &paths, uint32_t selected) {
+void close_master_end(const std::array<std::string, 2> &paths, uint32_t selected, bool split = false) {
   Fixture f(paths);
   const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1), closes = sq_ffi_test_calls(3);
   f.setup();
@@ -515,11 +515,18 @@ void close_master_end(const std::array<std::string, 2> &paths, uint32_t selected
   const auto end = f.submit(f.pair(gb));
   ramp_pair(f, gb, ga, ga, gb);
   const auto before = f.poll();
-  assert(sq_ffi_test_hold_signed(31, 1) == 0);
-  const auto out = close_held(f);
-  f.exact_samples(31, ga, gb);
+  const auto frames = split ? block + 1 : 31;
+  Close out{};
+  if (split) {
+    f.render(frames, ga, gb);
+    out = close_final(f);
+  } else {
+    assert(sq_ffi_test_hold_signed(frames, 1) == 0);
+    out = close_held(f);
+    f.exact_samples(frames, ga, gb);
+  }
   check_final_pair(f, out, before);
-  assert(out.rendered_frames == before.slots[selected].transport.rendered_frames + 31);
+  assert(out.rendered_frames == before.slots[selected].transport.rendered_frames + frames);
   assert(out.accepted_structural_sequence == end && out.completed_structural_sequence == end);
   assert(sq_ffi_test_calls(0) == opens && sq_ffi_test_calls(1) == starts + 1 && sq_ffi_test_calls(3) == closes + 1);
   std::printf("both playing, exact %c-only PCM: final A=%.1f B=%.1f on_air=%u\n",
@@ -527,6 +534,83 @@ void close_master_end(const std::array<std::string, 2> &paths, uint32_t selected
   std::fflush(stdout);
   assert(out.on_air == (selected == a ? a_only : b_only));
 }
+// Hold the first chunk after FIFO head capture; commands below can only
+// affect the tail. Test settlement at the full returned-quantum seam.
+bool close_master_split_boundary(const std::array<std::string, 2> &paths, const std::string &test) {
+  constexpr auto frames = block + 1;
+  const bool traversal = test == "close_master_split_traversal";
+  const bool mixed = test == "close_master_split_mixed";
+  const bool route = test == "close_master_split_route";
+  const bool absent = test == "close_master_split_silent_prefix";
+  const bool retire = test == "close_master_split_retire";
+  Fixture f(paths); f.setup();
+  const auto mix = f.submit(f.pair(1));
+  if (mixed) {
+    f.callback(block); check_ramp(f, block, 0, 1, 1, 0, 1);
+  } else {
+    ramp_pair(f, 1, 1, 0, 1);
+    if (traversal) {
+      f.control(a, SQ_TRANSPORT_PAUSE); f.playing[a] = false; f.render(1, 0, 1);
+    }
+    f.render(frames, 0, 1); // deliberately seed an older fully qualified return
+    if (absent) {
+      f.control(b, SQ_TRANSPORT_PAUSE); f.playing[b] = false; f.render(1, 0, 0);
+    }
+  }
+  const auto before = f.poll();
+  auto last = f.last;
+  if (mixed) {
+    f.callback(frames);
+    f.samples(frames, [](uint32_t i, unsigned, double va, double vb, float actual) {
+      const double t = static_cast<double>(std::min(ramp, block + i + 1)) / ramp;
+      assert(std::abs(actual - ((1 - t) * va + vb)) < 3e-8);
+      if (i >= block - 1) Fixture::exact(actual, vb);
+    });
+  } else {
+    assert(sq_ffi_test_hold_signed(frames, 1) == 0);
+    if (traversal) last = f.control(a, SQ_TRANSPORT_SEEK_PAUSED, 512);
+    else if (route) last = f.control(b, SQ_TRANSPORT_PAUSE);
+    else if (absent) last = f.control(b, SQ_TRANSPORT_PLAY);
+    else if (retire) {
+      uint64_t seq{};
+      const auto result = sq_transport_detach_v2(f.host, owner, a, ids[a], f.generations[a], &seq);
+      last = f.admit(result, SQ_TRANSPORT_OK, seq);
+    } else last = f.submit(f.pair(1)); // same keys, route and PCM, new structural frontier
+    const auto queued = f.poll();
+    assert(queued.slots[b].transport.accepted_structural_sequence == last);
+    assert(queued.slots[b].transport.completed_structural_sequence < last);
+    assert(queued.slots[b].transport.rendered_frames == before.slots[b].transport.rendered_frames);
+    sq_ffi_test_finish_block();
+    f.exact_samples(block, 0, 1);
+    if (route || absent) f.playing[b] = absent;
+    if (retire) f.playing[a] = false;
+    if (traversal) f.cursors[a] = 512;
+    for (unsigned ch = 0; ch < 2; ++ch)
+      Fixture::exact(sq_ffi_test_sample(2 * block + ch), route ? 0 : tap(b, f.cursors[b], ch, f.length));
+    for (auto slot : {a, b}) if (f.playing[slot]) ++f.cursors[slot];
+    ++f.rendered;
+  }
+  if (retire) f.wait(a, SQ_TRANSPORT_FILE_DRAINED);
+  const auto after = f.poll();
+  const auto out = close_final(f);
+  assert(out.accepted_structural_sequence == last && out.completed_structural_sequence == last);
+  assert(out.rendered_frames == before.slots[b].transport.rendered_frames + frames);
+  assert(out.rendered_frames == f.rendered && out.slots[b].source_frame == f.cursors[b]);
+  if (traversal) {
+    assert(out.slots[a].source_frame == 512 && out.slots[a].traversal_revision == last);
+  } else if (retire) {
+    assert(out.slots[a].state == SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED);
+  } else assert(out.slots[a].source_frame == f.cursors[a]);
+  assert(out.slots[b].intent == (route ? SQ_TRANSPORT_TERMINAL_INTENT_PAUSED : SQ_TRANSPORT_TERMINAL_INTENT_PLAYING));
+  assert(out.slots[b].traversal_revision == before.slots[b].transport.traversal_revision);
+  assert(out.mixer.sequence == (test == "close_master_split_frontier" ? last : mix));
+  assert(after.slots[b].transport.completed_structural_sequence == last);
+  std::printf("%s ACK=%llu rendered=%llu frames=%u on_air=%u expected=%u\n",
+      test.c_str(), static_cast<unsigned long long>(last), static_cast<unsigned long long>(out.rendered_frames),
+      frames, out.on_air, unavailable);
+  return out.on_air == unavailable;
+}
+
 void close_master_frontiers(const std::array<std::string, 2> &paths) {
   for (const auto settlement : {false, true}) {
     Fixture f(paths); f.setup();
@@ -685,14 +769,19 @@ bool close_release(const std::array<std::string, 2> &paths, const std::string &t
   const bool base = test == "close_release_base_pace", rim = test == "close_release_rim_return";
   const bool mixed = test == "close_release_mixed", forward = test == "close_release_forward_unsettled";
   const bool settled = test == "close_release_settled_a" || test == "close_release_settled_b";
-  const auto expected = base || rim || settled || moving != selected ? (selected == a ? a_only : b_only) : unavailable;
+  const bool split = test.rfind("close_release_split_", 0) == 0;
+  const bool later = test == "close_release_split_later";
+  const auto expected = base || rim || settled || later || moving != selected ?
+      (selected == a ? a_only : b_only) : unavailable;
   const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1), closes = sq_ffi_test_calls(3);
   Fixture f(paths);
   f.start();
   f.stage(a); f.ready(a);
   f.stage(b); f.ready(b);
-  f.control(selected, SQ_TRANSPORT_SEEK_PAUSED, 2048);
-  f.cursors[selected] = 2048;
+  // One Play sample, 128 samples decelerating from +1, then 128 to -4.
+  const auto seek = split ? 2241.5 : 2048.;
+  f.control(selected, SQ_TRANSPORT_SEEK_PAUSED, seek);
+  f.cursors[selected] = seek;
   f.render(1);
   f.play(peer);
   const auto mix = f.submit(f.pair(selected == a ? 0 : 1));
@@ -707,7 +796,7 @@ bool close_release(const std::array<std::string, 2> &paths, const std::string &t
     const auto result = sq_transport_control_v2(f.host, owner, moving, &command, &sequence);
     return f.admit(result, SQ_TRANSPORT_OK, sequence);
   };
-  const double from = base ? 1 : rim ? .75 : mixed ? -.75 : -1;
+  const double from = split ? -4 : base ? 1 : rim ? .75 : mixed ? -.75 : -1;
   const double to = base ? .9375 : 1;
   uint64_t release{};
   if (base) {
@@ -727,8 +816,8 @@ bool close_release(const std::array<std::string, 2> &paths, const std::string &t
     assert(held.top_gesture == 37 && held.last_move_sequence == move && held.rate == from);
     assert(held.accepted_structural_sequence == begin && held.completed_structural_sequence == begin);
     assert(held.traversal_revision == begin && held.source_frame == f.cursors[moving]);
-    release = gesture(test == "close_release_a_cancel" || test == "close_release_b_cancel" ?
-        SQ_TRANSPORT_TOP_CANCEL : SQ_TRANSPORT_TOP_END, 3);
+    release = gesture(test == "close_release_a_cancel" || test == "close_release_b_cancel" ||
+        test == "close_release_split_cancel" ? SQ_TRANSPORT_TOP_CANCEL : SQ_TRANSPORT_TOP_END, 3);
   }
   // The command is admitted but not yet ACKed. No mixer/routing work is pending.
   const auto pending = f.poll().slots[moving].transport;
@@ -738,9 +827,25 @@ bool close_release(const std::array<std::string, 2> &paths, const std::string &t
   const uint32_t offset = settled ? motion_frames : forward ? 96 : 0;
   if (offset) close_motion(f, selected, moving, offset, from, to, 0, attenuate);
   const auto start = f.cursors[moving];
-  const auto count = mixed ? motion_frames : 8u;
+  const auto count = split ? block + 1 : mixed ? motion_frames : 8u;
+  const auto before_callback = f.rendered;
   close_motion(f, selected, moving, count, from, to, offset, attenuate, true);
   f.check_clocks();
+  if (split) {
+    assert(start == 2048 && f.cursors[b] == 1971.5 && f.rendered == before_callback + 241);
+    // A single actual no-HAL callback: the last tap of this quantum is the
+    // first tap of the one-frame tail; prefix and tail both reached output.
+    Fixture::exact(sq_ffi_test_sample(2 * block), tap(b, 1970.5, 0, f.length));
+    Fixture::exact(sq_ffi_test_sample(2 * block + 1), tap(b, 1970.5, 1, f.length));
+    std::printf("split callback B=2048->1970.5->1971.5 ACK=%llu rendered=%llu\n",
+        static_cast<unsigned long long>(release), static_cast<unsigned long long>(f.rendered));
+    if (later) {
+      f.render(block + 1, 0, 1);
+      assert(f.cursors[b] == 2212.5);
+      std::printf("later callback B=1971.5->2212.5 rendered=%llu\n",
+          static_cast<unsigned long long>(f.rendered));
+    }
+  }
   const auto consumed = f.poll();
   const auto &d = consumed.slots[moving].transport;
   const auto end_rate = from + (to - from) * std::min(motion_frames, offset + count) / motion_frames;
@@ -914,6 +1019,9 @@ int main(int argc, char **argv) {
   else if (test == "close_race") close_race(paths);
   else if (test == "close_master_a") close_master_end(paths, a);
   else if (test == "close_master_b") close_master_end(paths, b);
+  else if (test == "close_master_split_a") close_master_end(paths, a, true);
+  else if (test == "close_master_split_b") close_master_end(paths, b, true);
+  else if (test.rfind("close_master_split_", 0) == 0) passed = close_master_split_boundary(paths, test);
   else if (test == "close_master_frontiers") close_master_frontiers(paths);
   else if (test == "close_master_assignments") close_master_assignments(paths);
   else if (test == "close_master_silence") close_master_silence(paths);

@@ -36,8 +36,7 @@ constexpr uint64_t queueCapacity = 64;
 constexpr std::size_t deckWords = 38;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t mixerAt = stemAt + 9;
-constexpr std::size_t masterAt = mixerAt + 3;
-constexpr std::size_t snapshotWords = masterAt + 3;
+constexpr std::size_t snapshotWords = mixerAt + 3;
 constexpr uint32_t stemRate = 48000, stemRampFrames = 480;
 constexpr uint32_t motionRampFrames = 128;
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
@@ -364,7 +363,6 @@ struct Engine::Impl {
     uint64_t admittedSequence = 0; // producer only
     uint64_t consumedStructuralSequence = 0; // render consumer only
     std::atomic<uint64_t> completedStructural{0};
-    std::atomic<uint64_t> completedMasterFrame{0};
     std::atomic<uint64_t> refused{0};
     AtomicPublication<snapshotWords> publication;
     std::array<AtomicPublication<5>, 4> moves{};
@@ -384,12 +382,9 @@ struct Engine::Impl {
     std::array<std::atomic<uint64_t>,4> consumedMoves{};
 
     bool reject() noexcept { refused.fetch_add(1, std::memory_order_relaxed); return false; }
-    void publish(MasterBlock master = {}) noexcept {
+    void publish() noexcept {
         std::array<uint64_t, snapshotWords> data{};
         data[0] = renderedFrames; data[1] = appliedSequence;
-        data[masterAt] = master.outputStreamEpoch;
-        data[masterAt + 1] = master.structuralSequence;
-        data[masterAt + 2] = static_cast<uint64_t>(master.route);
         data[2] = lastGestureEventNanos; data[3] = lastGestureAppliedFrame;
         data[4] = refused.load(std::memory_order_relaxed);
         for (std::size_t i = 0; i < 4; ++i) {
@@ -1814,14 +1809,18 @@ void Engine::render(float* output, uint32_t frames) noexcept {
     renderOutput(output, frames, 0);
 }
 void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamEpoch) noexcept {
+    renderOutput(output, frames, outputStreamEpoch, nullptr);
+}
+void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamEpoch, MasterChunk* chunk) noexcept {
     const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    renderBlock(output, frames, now, outputStreamEpoch);
+    renderBlock(output, frames, now, outputStreamEpoch, chunk);
 }
 void Engine::renderAt(float* output, uint32_t frames, uint64_t now) noexcept {
-    renderBlock(output, frames, now, 0);
+    renderBlock(output, frames, now, 0, nullptr);
 }
-void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch) noexcept {
+void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
+                         MasterChunk* chunk) noexcept {
     auto& p = *impl_;
     p.callbackNanos=now;
     if (p.mixerEpoch != outputStreamEpoch) {
@@ -1849,7 +1848,7 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
     const bool prepared=p.preparedBlock(frames);p.scheduleBuffering=!prepared;
     // Freeze the eligibility at block entry. A ramp reaching zero within this
     // block does not retroactively make the whole block settled.
-    const auto route = output && frames ? p.settledMasterRoute() : MasterRoute::Unavailable;
+    const auto route = chunk && output && frames ? p.settledMasterRoute() : MasterRoute::Unavailable;
     const uint32_t selected = route == MasterRoute::AOnly ? 0 : 1;
     std::array<uint32_t, 2> covered{};
     const bool peerPlaying = p.decks[1 - selected].playing;
@@ -1920,7 +1919,7 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
                 const uint32_t slot = stemDeck ? 0 : 1; // eligibility excluded additional decks
                 // Use the actual master summand and its admitted taps, never
                 // sample magnitude (digital silence is PCM).
-                if (slot == selected ? mainLevel > 0 : mainLevel == 0) ++covered[slot];
+                if (slot == selected ? mainLevel > 0 && d.rate.value > 0 : mainLevel == 0) ++covered[slot];
             }
             if (!d.firstNonSilentRenderNanos && output &&
                 (std::abs(mainLevel * l) > 0.000001 || std::abs(mainLevel * r) > 0.000001))
@@ -1959,24 +1958,29 @@ void Engine::renderBlock(float* output, uint32_t frames, uint64_t now, uint64_t 
     test::barrier(2); // All PCM reads finished, receipt not yet published.
 #endif
     p.renderedFrames += frames;
-    MasterBlock master{};
-    if (route != MasterRoute::Unavailable && covered[selected] == frames && p.decks[selected].playing &&
-        (!peerPlaying || covered[1 - selected] == frames))
-        master = {outputStreamEpoch, p.consumedStructuralSequence, route};
-    p.publish(master);
+    p.publish();
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
     test::barrier(3); // Snapshot visible; structural retirement is still withheld.
 #endif
     // FIFO capacity release is not PCM retirement. Complete only after every
     // sample read from this block, and never copy the mixed move-lane maximum.
     p.completedStructural.store(p.consumedStructuralSequence, std::memory_order_release);
-    if (outputStreamEpoch) p.completedMasterFrame.store(p.renderedFrames, std::memory_order_release);
+    if (chunk) {
+        *chunk = {};
+        if (route != MasterRoute::Unavailable && covered[selected] == frames && p.decks[selected].playing &&
+            (!peerPlaying || covered[1 - selected] == frames)) {
+            *chunk = {outputStreamEpoch, p.consumedStructuralSequence, p.renderedFrames, route, {}};
+            for (uint32_t i = 0; i < 2; ++i) {
+                const auto& d = p.decks[i];
+                chunk->slots[i] = {d.source.identity, d.generation, d.traversalRevision};
+            }
+        }
+    }
 }
 
 bool Engine::snapshot(Snapshot& destination) const noexcept {
     std::array<uint64_t, snapshotWords> data{};
     // An unchanged structural sequence is not an ACK for a newer block.
-    const auto completedMaster = impl_->completedMasterFrame.load(std::memory_order_acquire);
     if (!impl_->publication.load(data)) return false;
     Snapshot result;
     result.renderedFrames = data[0]; result.appliedSequence = data[1];
@@ -2011,8 +2015,6 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
     result.stem.windowSequence=data[stemAt+4];result.stem.windowApplied=data[stemAt+5];
     result.stem.windowFirst=data[stemAt+6];result.stem.windowEnd=data[stemAt+7];result.stem.revoked=data[stemAt+8]!=0;
     result.mixer = {data[mixerAt], data[mixerAt + 1], static_cast<MixerResult>(data[mixerAt + 2])};
-    if (result.renderedFrames == completedMaster)
-        result.master = {data[masterAt], data[masterAt + 1], static_cast<MasterRoute>(data[masterAt + 2])};
     destination = result;
     return true;
 }

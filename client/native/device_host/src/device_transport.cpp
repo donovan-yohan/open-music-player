@@ -406,12 +406,16 @@ sq_transport_close_outcome_v1 terminal_close(const sq_transport_device &h, const
   out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER;
   // Bind the certificate to this drained device's final returned master data,
   // the same snapshot's keys/cursors, and the acknowledged command frontier.
-  const auto &master = snapshot.master;
-  if (device.master_returned && master.outputStreamEpoch == out.output_stream_epoch &&
+  const auto &master = device.returned_master;
+  const auto matches = [&](uint32_t slot) {
+    const auto &deck = out.slots[slot];
+    return deck.state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
+        master.slots[slot] == tr::MasterSlotKey{deck.source_id, deck.generation, deck.traversal_revision};
+  };
+  if (master.endFrame == out.rendered_frames && master.outputStreamEpoch == out.output_stream_epoch &&
       master.structuralSequence == out.completed_structural_sequence &&
       out.completed_structural_sequence == out.accepted_structural_sequence &&
-      out.slots[0].state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
-      out.slots[1].state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT) {
+      matches(0) && matches(1)) {
     if (master.route == tr::MasterRoute::AOnly) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_A_ONLY;
     if (master.route == tr::MasterRoute::BOnly) out.on_air = SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY;
   }

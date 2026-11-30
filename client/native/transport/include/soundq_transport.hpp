@@ -190,9 +190,25 @@ public:
 };
 struct LatencySample { uint64_t eventNanos = 0, appliedNanos = 0, sequence = 0; };
 enum class MasterRoute : uint64_t { Unavailable, AOnly, BOnly };
-struct MasterBlock {
-    uint64_t outputStreamEpoch = 0, structuralSequence = 0;
+struct MasterSlotKey {
+    uint64_t identity = 0, generation = 0, traversalRevision = 0;
+    bool operator==(const MasterSlotKey& other) const noexcept {
+        return identity == other.identity && generation == other.generation &&
+            traversalRevision == other.traversalRevision;
+    }
+};
+// Evidence about one rendered chunk, not about copying or returning output.
+// Passed directly to the serialized output consumer, never via the snapshot.
+struct MasterChunk {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, endFrame = 0;
     MasterRoute route = MasterRoute::Unavailable;
+    std::array<MasterSlotKey, 2> slots{};
+
+    bool continues(const MasterChunk& prefix, uint32_t frames) const noexcept {
+        return route != MasterRoute::Unavailable && route == prefix.route &&
+            outputStreamEpoch == prefix.outputStreamEpoch && structuralSequence == prefix.structuralSequence &&
+            endFrame > prefix.endFrame && endFrame - prefix.endFrame == frames && slots == prefix.slots;
+    }
 };
 struct Snapshot {
     uint64_t scheduleRevision = 0, globalFrame = 0, durationFrames = 0;
@@ -208,9 +224,6 @@ struct Snapshot {
     uint64_t latencyCount = 0, movesCoalesced = 0, syncReschedules = 0;
     StemReceipt stem{};
     MixerReceipt mixer{}; // Latest callback outcome; pair has one receipt.
-    // Same publication as renderedFrames and both final deck keys/cursors.
-    // A terminal reader must drain the output and check the completed frontier.
-    MasterBlock master{};
 };
 
 enum class Operation : uint32_t {
@@ -363,13 +376,16 @@ public:
     // control drains leave the stream coordinate unspecified (zero). A change
     // of epoch retires mixer state; epoch zero is dry and refuses mixer updates.
     void renderOutput(float* stereoOutput, uint32_t frames, uint64_t outputStreamEpoch) noexcept;
+    // Optional same-consumer evidence, sealed after this chunk's ordinary ACK.
+    void renderOutput(float* stereoOutput, uint32_t frames, uint64_t outputStreamEpoch,
+                      MasterChunk* chunk) noexcept;
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
     bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, uint32_t frames, uint64_t callbackNanos,
-                     uint64_t outputStreamEpoch) noexcept;
+                     uint64_t outputStreamEpoch, MasterChunk* chunk) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
                             uint64_t traversal) noexcept;
     struct Impl;

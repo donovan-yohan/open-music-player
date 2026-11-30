@@ -116,10 +116,22 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
           close_master_silence close_master_scratch close_master_window
           close_release_a_end close_release_a_cancel close_release_b_end close_release_b_cancel
           close_release_mixed close_release_forward_unsettled close_release_settled_a close_release_settled_b
-          close_release_base_pace close_release_rim_return close_release_muted_peer)
+          close_release_base_pace close_release_rim_return close_release_muted_peer
+          close_release_split_end close_release_split_cancel close_release_split_later
+          close_master_split_a close_master_split_b close_master_split_mixed close_master_split_frontier
+          close_master_split_traversal close_master_split_route close_master_split_retire
+          close_master_split_silent_prefix)
         add_test(NAME device_mixer_${case} COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_mixer_${case} PROPERTIES TIMEOUT 30)
       endforeach()
+      add_executable(device_master_quantum tests/master_quantum.cpp src/device_render.cpp
+        ../transport/src/soundq_transport.cpp "${MIX_ROOT}/src/soundq_mix.cpp")
+      target_compile_definitions(device_master_quantum PRIVATE SQ_DEVICE_SIGNED_TRANSPORT)
+      target_include_directories(device_master_quantum PRIVATE include src ../transport/include "${MIX_ROOT}/include")
+      target_compile_options(device_master_quantum PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
+      target_link_libraries(device_master_quantum PRIVATE Threads::Threads)
+      add_test(NAME device_master_quantum COMMAND device_master_quantum)
+      set_tests_properties(device_master_quantum PROPERTIES TIMEOUT 30)
       add_executable(device_manual_loop_transport tests/manual_loop_transport.cpp)
       target_include_directories(device_manual_loop_transport PRIVATE include "${MIX_ROOT}/include")
       target_compile_options(device_manual_loop_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
