@@ -1,9 +1,12 @@
 """Regression tests for the Flutter CI planner and required-check evidence."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from textwrap import dedent
@@ -176,18 +179,215 @@ class FlutterCITest(unittest.TestCase):
 
     def test_nonzero_flutter_process_cannot_seal_a_successful_report(self):
         expected = ci.plan(self.client)[0]
-        self.write_report(self.root, self.report(expected))
-        shim = self.root / "flutter"
-        shim.write_text(f'#!/bin/sh\ncat "{self.root / "machine.jsonl"}"\nexit 1\n')
-        shim.chmod(0o755)
-        output = self.artifacts / "new"
-        with patch.dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}"), \
-                patch("sys.stdout"), patch("sys.stderr"):
-            with self.assertRaisesRegex(ValueError, "exited 1"):
-                ci.run_shard(self.client, 0, output, "a" * 40, "7")
+        output, stderr = self.run_report(self.report(expected), 1)
+        self.assertEqual(stderr, "Flutter failure evidence: reporter=passed\n  No matched failure events.\n")
         self.assertEqual(ci.read_machine(output / "machine.jsonl", self.client, expected),
                          [(file, "a case", False) for file in expected])
         self.assertFalse((output / "receipt.json").exists())
+
+    def run_report(self, events, exit_code, *, append="", coverage="", remove_report=False):
+        self.write_report(self.root, events)
+        log = self.root / "machine.jsonl"
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(append)
+        output = self.artifacts / f"run-{len(list(self.artifacts.iterdir()))}"
+        shim = self.root / "flutter"
+        shim.write_text(dedent(f"""\
+            #!/bin/sh
+            cat '{log}'
+            if [ -n '{coverage}' ]; then
+                for arg; do
+                    case "$arg" in
+                        --coverage-path=*) printf '%s' '{coverage}' > "${{arg#*=}}" ;;
+                    esac
+                done
+            fi
+            {f"rm '{output / 'machine.jsonl'}' || exit 99" if remove_report else ''}
+            {f'exit {exit_code}' if exit_code >= 0 else f'kill -{-exit_code} $$'}
+            """).lstrip())
+        shim.chmod(0o755)
+        stderr = io.StringIO()
+        with patch.dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}"), \
+                redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            if exit_code:
+                with self.assertRaisesRegex(ValueError, f"exited {exit_code}$"):
+                    ci.run_shard(self.client, 0, output, "a" * 40, "7")
+            else:
+                ci.run_shard(self.client, 0, output, "a" * 40, "7")
+        if remove_report:
+            self.assertFalse((output / "machine.jsonl").exists())
+        else:
+            self.assertEqual((output / "machine.jsonl").read_bytes(), log.read_bytes())
+        return output, stderr.getvalue()
+
+    def test_failed_case_preceding_more_than_16k_of_successful_events(self):
+        expected = ci.plan(self.client)[0]
+        events = self.report(expected)
+        test = events[3]["test"]
+        test.update(name="an early failing case", line=17, url=(self.client / expected[0]).as_uri())
+        events[4]["result"] = "failure"
+        events.insert(4, {"type": "error", "testID": test["id"], "isFailure": True,
+                          "error": "an assertion failed", "stackTrace": "a stack"})
+        passing = []
+        for test_id in range(100, 250):
+            passing.extend([
+                {"type": "testStart", "test": {"id": test_id, "suiteID": 0, "name": "a later passing case"}},
+                {"type": "testDone", "testID": test_id, "result": "success", "hidden": False, "skipped": False},
+            ])
+        self.assertGreater(sum(len(json.dumps(event).encode()) + 1 for event in passing), 16_384)
+        events[-1:] = [*passing, {"type": "done", "success": False}]
+        output, stderr = self.run_report(events, 1)
+        row = f"  failure: client/{expected[0]}:17 (test ID {test['id']})\n"
+        self.assertTrue(row in stderr, "early failed test identity missing from run_shard stderr")
+        self.assertLess(len(stderr.encode()), 1024)
+        self.assertNotIn("a later passing case", stderr)
+        self.assertFalse((output / "receipt.json").exists())
+
+    def test_failure_summary_admits_only_owned_identity_and_handles_late_error(self):
+        path = ci.plan(self.client)[0][0]
+        suite = self.client / path
+        marker = "PRIVATE_PAYLOAD_MARKER https://fixture.invalid/token\n::error::\x1b[31m"
+        events = [
+            {"type": "start", "protocolVersion": "0.1.1"},
+            {"type": "suite", "suite": {"id": 0, "path": str(suite), "platform": "vm"}},
+            {"type": "testStart", "test": {"id": 1, "suiteID": 0, "name": marker,
+                                           "root_url": suite.as_uri(), "root_line": 18,
+                                           "url": "file:///unowned/source.dart", "line": 99}},
+            {"type": "testDone", "testID": 1, "result": "success", "hidden": False, "skipped": False},
+            {"type": "error", "testID": 1, "error": marker, "stackTrace": marker, "isFailure": False},
+            {"type": "error", "testID": 1, "error": marker, "stackTrace": marker, "isFailure": False},
+            {"type": "print", "testID": 1, "message": marker},
+            {"type": "testStart", "test": {"id": 2, "suiteID": 0, "name": marker,
+                                           "url": "file:///unowned/source.dart", "line": 99}},
+            {"type": "testDone", "testID": 2, "result": "failure", "hidden": False, "skipped": False},
+            {"type": "suite", "suite": {"id": 3, "path": f"/unowned/{path}", "platform": "vm"}},
+            {"type": "testStart", "test": {"id": 4, "suiteID": 3, "name": marker}},
+            {"type": "testDone", "testID": 4, "result": "error", "hidden": False, "skipped": False},
+            {"type": "error", "testID": 77, "error": marker, "isFailure": True},
+            {"type": "error", "testID": True, "error": marker, "isFailure": True},
+            {"type": marker, "testID": 1},
+            {"type": "testDone", "testID": 77, "result": marker, "hidden": False, "skipped": False},
+            {"type": "done", "success": False},
+        ]
+        _, stderr = self.run_report(events, 3, append=marker)
+        self.assertEqual(stderr.splitlines(), [
+            "Flutter failure evidence: reporter=failed",
+            f"  error: client/{path}:18 (test ID 1)",
+            f"  failure: client/{path} (test ID 2)",
+            "  Some failure events did not match a selected suite and test.",
+            "  Some machine evidence was incomplete or invalid.",
+        ])
+
+    def test_incomplete_cancelled_and_startup_streams_do_not_blame_a_passing_or_unfinished_case(self):
+        events = self.report(ci.plan(self.client)[0])[:-1]
+        events += [
+            {"type": "testStart", "test": {"id": 19, "suiteID": 0, "name": "a running case"}},
+            {"type": "testDone", "testID": 19, "result": "error", "hidden": False, "skipped": False},
+        ]
+        for stream, code, tail, reporter, incomplete in (
+            ([], 1, "unstructured startup/compile error\n", "not-started", False),
+            (events, 1, '{"type":broken}\n{"type":"done","success":false}', "incomplete", True),
+            (events, -15, "", "incomplete; process=signalled", False),
+            (events + [{"type": "done", "success": None}], 1, "", "interrupted", False),
+        ):
+            with self.subTest(reporter=reporter):
+                output, stderr = self.run_report(stream, code, append=tail)
+                self.assertEqual(stderr.splitlines(), [
+                    f"Flutter failure evidence: reporter={reporter}",
+                    "  No matched failure events.",
+                    *(["  Some error results had no matching error event (unconfirmed)."] if stream else []),
+                    *(["  Some machine evidence was incomplete or invalid."] if incomplete else []),
+                ])
+                self.assertFalse((output / "receipt.json").exists())
+
+    def test_failing_report_does_not_confirm_cancelled_peer_without_error_event(self):
+        expected = ci.plan(self.client)[0]
+        events = self.report(expected)
+        # Fail-fast can cancel a visible peer and still emit done.success=false.
+        events[3]["test"].update(line=17, url=(self.client / expected[0]).as_uri())
+        events[6]["test"].update(line=29, url=(self.client / expected[1]).as_uri())
+        prior, peer = events[4], events[7]
+        prior["result"] = peer["result"] = "error"
+        events[4:8] = [*events[5:7],
+                       {"type": "error", "testID": prior["testID"], "isFailure": False,
+                        "error": "a real uncaught error", "stackTrace": "a stack"}, prior, peer]
+        events[-1]["success"] = False
+        output, stderr = self.run_report(events, 1)
+        self.assertEqual(stderr.splitlines(), [
+            "Flutter failure evidence: reporter=failed",
+            f"  error: client/{expected[0]}:17 (test ID {prior['testID']})",
+            "  Some error results had no matching error event (unconfirmed).",
+        ])
+        self.assertFalse((output / "receipt.json").exists())
+
+    def test_unavailable_reporter_keeps_child_exit_without_path_or_payload(self):
+        output, stderr = self.run_report(self.report(ci.plan(self.client)[0]), 23, remove_report=True)
+        self.assertEqual(stderr, "Flutter failure evidence: reporter=unavailable\n")
+        self.assertFalse((output / "receipt.json").exists())
+
+    def test_suite_load_and_confirmed_rows_survive_oversized_error_payload(self):
+        path = ci.plan(self.client)[0][0]
+        events = [
+            {"type": "start", "protocolVersion": "0.1.1"},
+            {"type": "suite", "suite": {"id": 0, "path": path, "platform": "vm"}},
+            {"type": "testStart", "test": {"id": 1, "suiteID": 0, "name": f"loading {path}", "groupIDs": []}},
+            {"type": "error", "testID": 1, "isFailure": False, "error": "a genuine load error", "stackTrace": ""},
+            {"type": "testDone", "testID": 1, "result": "error", "hidden": False, "skipped": False},
+        ]
+        # A discarded oversized error event cannot confirm the later terminal.
+        events += [
+            {"type": "testStart", "test": {"id": 22, "suiteID": 0, "name": "an unconfirmed case"}},
+            {"type": "error", "testID": 22, "isFailure": False, "error": "x" * (128 * 1024)},
+            {"type": "testDone", "testID": 22, "result": "error", "hidden": False, "skipped": False},
+        ]
+        for test_id in range(2, 22):
+            events.extend([
+                {"type": "testStart", "test": {"id": test_id, "suiteID": 0, "name": "arbitrary test name"}},
+                {"type": "testDone", "testID": test_id, "result": "failure", "hidden": False, "skipped": False},
+            ])
+        events.append({"type": "done", "success": False})
+        _, stderr = self.run_report(events, 1)
+        self.assertEqual(stderr.splitlines(), [
+            "Flutter failure evidence: reporter=failed",
+            f"  suite-load error: client/{path} (test ID 1)",
+            *(f"  failure: client/{path} (test ID {test_id})" for test_id in range(2, 13)),
+            "  Additional matched failures omitted.",
+            "  Some error results had no matching error event (unconfirmed).",
+            "  Some machine evidence was incomplete or invalid.",
+        ])
+
+    def test_hidden_and_skipped_terminals_do_not_trigger_unconfirmed_notice(self):
+        events = self.report(ci.plan(self.client)[0])
+        events[4].update(result="error", hidden=True)
+        events[7].update(result="error", skipped=True)
+        events[-1]["success"] = False
+        _, stderr = self.run_report(events, 1)
+        self.assertEqual(stderr, "Flutter failure evidence: reporter=failed\n  No matched failure events.\n")
+
+    def test_missing_flutter_reports_startup_without_raw_exception(self):
+        git = shutil.which("git")
+        assert git is not None
+        (self.root / "git").symlink_to(git)
+        output = self.artifacts / "run"
+        with patch.dict(os.environ, PATH=str(self.root)), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "^Flutter VM shard 0 could not start Flutter$"):
+                ci.run_shard(self.client, 0, output, "a" * 40, "7")
+        self.assertFalse((output / "receipt.json").exists())
+
+    def test_successful_process_preserves_machine_and_lcov_receipt_and_no_failure_summary(self):
+        expected = ci.plan(self.client)[0]
+        lcov = "SF:lib/demo.dart\nDA:1,1\nLF:1\nLH:1\nend_of_record\n"
+        output, stderr = self.run_report(self.report(expected), 0, coverage=lcov)
+        self.assertEqual(stderr, "")
+        self.assertEqual(ci.read_machine(output / "machine.jsonl", self.client, expected),
+                         [(path, "a case", False) for path in expected])
+        self.assertEqual((output / "lcov.info").read_bytes(), lcov.encode())
+        self.assertEqual(ci.read_lcov(output / "lcov.info"), {"lib/demo.dart": {1: 1}})
+        self.assertEqual(json.loads((output / "receipt.json").read_text()), {
+            "sha": "a" * 40, "run_id": "7", "shard": 0, "client_root": str(self.client),
+            "sha256": {name: hashlib.sha256((output / name).read_bytes()).hexdigest()
+                       for name in ("machine.jsonl", "lcov.info")},
+        })
 
 
 class FlutterJoinWorkflowTest(unittest.TestCase):
