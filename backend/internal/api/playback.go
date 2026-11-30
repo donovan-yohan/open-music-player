@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -41,18 +42,20 @@ type playbackURLStorage interface {
 
 // PlaybackHandlers issues short-lived direct object URLs for authorized playback/download.
 type PlaybackHandlers struct {
-	trackRepo   playbackTrackRepository
-	libraryRepo playbackLibraryRepository
-	storage     playbackURLStorage
-	now         func() time.Time
+	trackRepo       playbackTrackRepository
+	libraryRepo     playbackLibraryRepository
+	storage         playbackURLStorage
+	now             func() time.Time
+	durationWorkers chan struct{}
 }
 
 func NewPlaybackHandlers(trackRepo playbackTrackRepository, libraryRepo playbackLibraryRepository, storageClient playbackURLStorage) *PlaybackHandlers {
 	return &PlaybackHandlers{
-		trackRepo:   trackRepo,
-		libraryRepo: libraryRepo,
-		storage:     storageClient,
-		now:         time.Now,
+		trackRepo:       trackRepo,
+		libraryRepo:     libraryRepo,
+		storage:         storageClient,
+		now:             time.Now,
+		durationWorkers: make(chan struct{}, playbackDurationWorkers),
 	}
 }
 
@@ -79,6 +82,7 @@ type PlaybackURLItem struct {
 	ETag              string    `json:"etag,omitempty"`
 	StorageKeyVersion string    `json:"storageKeyVersion,omitempty"`
 	SourceRevision    string    `json:"sourceRevision,omitempty"`
+	SourceDurationMs  int64     `json:"sourceDurationMs,omitempty"` // opt-in proof: floor(source frames * 1000 / source rate)
 }
 
 type PlaybackUnavailableItem struct {
@@ -123,6 +127,12 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 	if len(trackIDs) > maxPlaybackURLBatch {
 		writePlaybackError(w, http.StatusBadRequest, "INVALID_REQUEST", "too many track IDs requested")
 		return
+	}
+	includeDuration := false
+	if len(trackIDs) == 1 && r.URL.RawQuery != "" {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		values := query["includeSourceDuration"]
+		includeDuration = err == nil && len(values) == 1 && values[0] == "1"
 	}
 
 	ttl := clampPlaybackTTL(req.TTLSeconds)
@@ -205,6 +215,9 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 				privateOwner = userCtx.UserID
 			}
 			item.SourceRevision = db.StoredPlaybackRevision(track.ID, storageKey, track.StoredSourceSHA256, objInfo.Size, privateOwner)
+			if includeDuration && item.SourceRevision != "" {
+				item.SourceDurationMs = h.storedWAVSourceDuration(r.Context(), storageKey, track.StoredSourceSHA256, objInfo.Size)
+			}
 		}
 		if track.Codec.Valid {
 			item.Codec = track.Codec.String

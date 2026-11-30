@@ -47,6 +47,12 @@ Response:
 
 Signed URLs are bearer credentials. Do not log them, store them long term, or send them to analytics.
 
+### Optional exact source duration
+
+Use `POST /api/v1/playback/urls?includeSourceDuration=1` with the same JSON body to request a duration proof for one distinct track ID. The query option must appear once with value `1`; ordinary requests and requests with multiple distinct IDs do not open object bodies on the backend.
+
+An eligible immutable download WAV can return `sourceDurationMs` alongside `sourceRevision`. It is a positive integer, `floor(source frames * 1000 / source sample rate)`, from whole PCM16 mono/stereo frames. The backend checks the full internal storage GET against the recorded size and SHA-256. If eligibility, byte verification, or bounded read completion fails, `sourceDurationMs` is omitted and the ordinary signed URL remains usable. Clients must handle omission; catalog duration is not this proof.
+
 ## Error behavior
 
 - Missing/invalid auth: `401` from auth middleware.
