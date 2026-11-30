@@ -13,6 +13,7 @@ extern "C" {
  * after successful close. Transport is an alternative output backend: quiesce
  * other playback before starting it. No callbacks enter the caller. */
 typedef struct sq_transport_device sq_transport_device;
+typedef struct sq_transport_master_reader_v1 sq_transport_master_reader_v1;
 typedef uint32_t sq_transport_result;
 enum {
   SQ_TRANSPORT_OK = 0, SQ_TRANSPORT_INVALID = 1, SQ_TRANSPORT_WRONG_OWNER = 2,
@@ -185,6 +186,32 @@ SQ_API sq_transport_result sq_transport_close(sq_transport_device **host, uint64
  * Legacy unversioned source calls address A. Use poll_v2 (instead of file_poll)
  * to maintain both workers on the same serialized control lane. */
 enum { SQ_TRANSPORT_SLOT_A = 0, SQ_TRANSPORT_SLOT_B = 1, SQ_TRANSPORT_SLOT_COUNT = 2 };
+
+/* First nonzero finite resident master summand for a slot assignment. This
+ * is evidence of returned PCM, not an audibility test or a playback clock.
+ * output_frame is the zero-based Engine output coordinate of that summand;
+ * sort order is frame, then slot (A before B on a tie). All keys come from
+ * the producing pull, not the live deck at read time. */
+typedef struct sq_transport_master_contribution_v1 {
+  uint64_t output_stream_epoch, source_id, generation, assignment_sequence;
+  uint64_t traversal_revision, structural_sequence, output_frame;
+  uint32_t slot, reserved;
+} sq_transport_master_contribution_v1;
+
+/* Optional, one reader per host, acquired before opening output. Use only on
+ * the serialized control lane. This reader stays valid after host close;
+ * drain after a successful close, then release. No operation implicitly
+ * closes or controls audio. A released reader cannot be reopened. */
+SQ_API sq_transport_result sq_transport_master_reader_open_v1(sq_transport_device *host,
+    uint64_t owner, uint64_t output_stream_epoch, sq_transport_master_reader_v1 **out);
+/* Destructive FIFO read. OK with a zero record means empty (not necessarily
+ * closed). If a stalled reader fills the bounded FIFO, return the accepted
+ * prefix in order, then EXHAUSTED permanently. Never infer lost occurrences
+ * from later snapshots. Wrong owner/epoch does not consume the head. */
+SQ_API sq_transport_result sq_transport_master_reader_next_v1(sq_transport_master_reader_v1 *reader,
+    uint64_t owner, uint64_t output_stream_epoch, sq_transport_master_contribution_v1 *out);
+SQ_API sq_transport_result sq_transport_master_reader_release_v1(
+    sq_transport_master_reader_v1 **reader, uint64_t owner);
 typedef struct sq_transport_slot_state_v2 {
   sq_transport_snapshot_v1 transport;
   sq_transport_file_state_v1 file;

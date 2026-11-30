@@ -89,15 +89,17 @@ bool Render::output(float *out, uint32_t frames) {
   using soundq::transport::MasterChunk;
   MasterChunk master{};
   NaturalAReturnFold natural;
+  MasterContributions::Return contributions(transport ? transport->contributions.get() : nullptr);
 #endif
   for (; offset < frames && enabled.load() &&
        error.load(std::memory_order_acquire) == SQ_DEVICE_OK;) {
     const uint32_t count = std::min(max_block, frames-offset);
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
     MasterChunk chunk{};
+    soundq::transport::PlayedChunk played{};
     if (transport) {
       auto *cue = headphones ? scratch.get() + static_cast<size_t>(max_block)*2 : nullptr;
-      transport->pull(scratch.get(), cue, count, chunk);
+      transport->pull(scratch.get(), cue, count, chunk, contributions.collecting() ? &played : nullptr);
       if (cue) {
         auto *dst = out + static_cast<size_t>(offset)*4;
         for (uint32_t i = 0; i < count; ++i, dst += 4) {
@@ -122,7 +124,10 @@ bool Render::output(float *out, uint32_t frames) {
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
     // A copied prefix owns the candidate. Once disqualified, a later chunk
     // cannot renew it, even if that chunk covers the latest Engine snapshot.
-    if (transport) master = (!offset || chunk.continues(master, count)) ? chunk : MasterChunk{};
+    if (transport) {
+      master = (!offset || chunk.continues(master, count)) ? chunk : MasterChunk{};
+      contributions.copied(played, count, transport->epoch);
+    }
 #endif
     offset += count;
   }
@@ -137,6 +142,11 @@ bool Render::output(float *out, uint32_t frames) {
     const bool returned = ok && !suppressed && offset == frames;
     returned_master = returned ? master : MasterChunk{};
     returned_a_end = returned ? natural.ended : soundq::transport::NaturalAEnd{};
+    // Played needs copied master PCM, not a settled or complete Continue.
+    // Close can still hand back a real stereo prefix; suppression or fault
+    // instead discards all speculative receipts from this device return.
+    if (ok && offset && !suppressed && error.load(std::memory_order_acquire) == SQ_DEVICE_OK)
+      contributions.publish();
   }
 #endif
   active.fetch_sub(1);

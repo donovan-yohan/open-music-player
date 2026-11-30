@@ -226,7 +226,7 @@ struct Deck {
     uint64_t gesture = 0;
     uint64_t moveSequence = 0;
     uint64_t eofCount = 0;
-    uint64_t traversalRevision = 0;
+    uint64_t traversalRevision = 0, assignmentSequence = 0;
     uint64_t naturalEndCount = 0, naturalEndGeneration = 0, naturalEndIdentity = 0;
     uint64_t naturalEndTraversalRevision = 0;
     uint64_t naturalEndOutputStreamEpoch = 0;
@@ -645,7 +645,7 @@ struct Engine::Impl {
         auto& d = decks[c.deck];
         if (c.operation == Operation::Assign) {
             d = Deck{}; d.source = c.source; d.generation = c.generation;
-            d.traversalRevision = c.sequence;
+            d.assignmentSequence = d.traversalRevision = c.sequence;
         } else if (c.generation != d.generation) {
             refused.fetch_add(1, std::memory_order_relaxed); return;
         } else if (isDjCommand(c.operation)) {
@@ -1054,7 +1054,7 @@ struct Engine::Impl {
             if (envelope.kind == EnvelopeKind::AssignPaged) {
                 windowAttempts.supersede(c.deck);
                 d = Deck{}; d.source = c.source; d.generation = c.generation;
-                d.traversalRevision = c.sequence;
+                d.assignmentSequence = d.traversalRevision = c.sequence;
                 d.paged = true; d.window = envelope.window;
                 d.signedPerformance = envelope.signedPerformance;
                 d.rate.value = d.rate.target = d.listening = c.value; d.rate.remaining = 0;
@@ -1827,15 +1827,19 @@ void Engine::renderOutput(float* output, uint32_t frames, uint64_t outputStreamE
 }
 void Engine::renderOutputWithCue(float* output, float* cue, uint32_t frames, uint64_t outputStreamEpoch,
                                  MasterChunk* chunk) noexcept {
+    renderOutputWithCue(output, cue, frames, outputStreamEpoch, chunk, nullptr);
+}
+void Engine::renderOutputWithCue(float* output, float* cue, uint32_t frames, uint64_t outputStreamEpoch,
+                                 MasterChunk* chunk, PlayedChunk* played) noexcept {
     const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    renderBlock(output, cue, frames, now, outputStreamEpoch, chunk);
+    renderBlock(output, cue, frames, now, outputStreamEpoch, chunk, played);
 }
 void Engine::renderAt(float* output, uint32_t frames, uint64_t now) noexcept {
     renderBlock(output, nullptr, frames, now, 0, nullptr);
 }
 void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
-                         MasterChunk* chunk) noexcept {
+                         MasterChunk* chunk, PlayedChunk* played) noexcept {
     auto& p = *impl_;
     p.callbackNanos=now;
     if (p.mixerEpoch != outputStreamEpoch) {
@@ -1882,9 +1886,12 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     const bool endPeerPlaying = p.decks[1].playing;
     uint32_t aForward = 0, mutedPeerPrefix = 0, crossing = 0;
     bool silentEndTail = true;
+    uint32_t contributionOffsets[2]{};
+    const bool observePlayed = played && output && outputStreamEpoch;
     for (uint32_t frame = 0; frame < frames; ++frame) {
         double left = 0; double right = 0;
         double cueLeft = 0, cueRight = 0;
+        bool contributes[2]{};
         const bool boundaryReady=p.schedule || p.boundarySample();
         const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
             p.advancesBoundary(p.decks[p.boundary.out].playing, p.boundary.begun, p.boundary.elapsed);
@@ -1946,6 +1953,15 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             }
             left += mainLevel * l;
             right += mainLevel * r;
+            if (observePlayed && &d <= &p.decks[1]) {
+                const uint32_t slot = stemDeck ? 0 : 1;
+                if (!contributionOffsets[slot] && mainLevel > 0) {
+                    const auto lMaster = static_cast<float>(mainLevel * l);
+                    const auto rMaster = static_cast<float>(mainLevel * r);
+                    contributes[slot] = std::isfinite(lMaster) && std::isfinite(rMaster) &&
+                        (lMaster != 0 || rMaster != 0);
+                }
+            }
             if (route != MasterRoute::Unavailable) {
                 const uint32_t slot = stemDeck ? 0 : 1; // eligibility excluded additional decks
                 // Use the actual master summand and its admitted taps, never
@@ -1994,6 +2010,9 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         if (output) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
             output[offset] = static_cast<float>(left); output[offset + 1] = static_cast<float>(right);
+            if ((contributes[0] || contributes[1]) && std::isfinite(output[offset]) && std::isfinite(output[offset + 1]))
+                for (uint32_t slot = 0; slot < 2; ++slot)
+                    if (contributes[slot]) contributionOffsets[slot] = frame + 1;
         }
         if (cue) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
@@ -2022,6 +2041,15 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     // FIFO capacity release is not PCM retirement. Complete only after every
     // sample read from this block, and never copy the mixed move-lane maximum.
     p.completedStructural.store(p.consumedStructuralSequence, std::memory_order_release);
+    if (played) {
+        *played = {outputStreamEpoch, p.consumedStructuralSequence, p.renderedFrames - frames, p.renderedFrames, {}};
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            if (!contributionOffsets[slot]) continue;
+            const auto& d = p.decks[slot];
+            played->slots[slot] = {{d.source.identity, d.generation, d.traversalRevision},
+                                   d.assignmentSequence, contributionOffsets[slot]};
+        }
+    }
     if (chunk) {
         *chunk = {};
         if (route != MasterRoute::Unavailable && covered[selected] == frames && p.decks[selected].playing &&

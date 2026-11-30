@@ -197,6 +197,16 @@ struct MasterSlotKey {
             traversalRevision == other.traversalRevision;
     }
 };
+// Same-consumer Played facts for one pull, independent of either Continue
+// certificate. A nonzero offset names the first real master summand per slot.
+struct PlayedChunk {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, firstFrame = 0, endFrame = 0;
+    struct Slot {
+        MasterSlotKey key{};
+        uint64_t assignmentSequence = 0;
+        uint32_t offsetPlusOne = 0;
+    } slots[2]{};
+};
 // Discrete-only evidence. Quiet pulls may extend a returned crossing, but
 // never create one. The slot and frontier keys fence every copied extent.
 enum class NaturalAPhase { Unavailable, Prefix, Crossing, Silence };
@@ -407,13 +417,15 @@ public:
     // another render clock or transport/DJ attenuation. Null discards the bus.
     void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
                              uint64_t outputStreamEpoch, MasterChunk* chunk = nullptr) noexcept;
+    void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
+                             uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played) noexcept;
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
     bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, float* stereoCue, uint32_t frames, uint64_t callbackNanos,
-                     uint64_t outputStreamEpoch, MasterChunk* chunk) noexcept;
+                     uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played = nullptr) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
                             uint64_t traversal) noexcept;
     struct Impl;
