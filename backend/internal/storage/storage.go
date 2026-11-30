@@ -64,7 +64,7 @@ func New(cfg *Config) (*Client, error) {
 		return nil, fmt.Errorf("failed to create minio transport: %w", err)
 	}
 	readOptions := internalOptions
-	readOptions.Transport = privateImportTransport{transport}
+	readOptions.Transport = privateImportTransport{playbackSourceReadTransport{transport}}
 	client, err := minio.New(endpoint, &readOptions)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create minio client: %w", err)
