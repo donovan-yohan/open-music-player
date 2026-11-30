@@ -456,6 +456,46 @@ void main() {
       playback.dispose();
     });
 
+    test('a failed checkpoint save leaves playback and later saves usable',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = _ControllableQueuePersistenceStore();
+      final playback = _playbackState(
+        persistence: store,
+        persistenceDebounce: const Duration(hours: 1),
+      );
+      addTearDown(playback.dispose);
+      final restore = playback.restore();
+      await store.waitForLoad();
+      store.completeLoad(const QueueSnapshot());
+      await restore;
+
+      await playback.playQueue([_track(1, seconds: 30)]);
+      await Future<void>.delayed(Duration.zero);
+      expect(playback.isPlaying, isTrue);
+      expect(store.savedSnapshots, isEmpty);
+
+      // Pause flushes immediately. The long debounce keeps unrelated saves out.
+      store.nextSaveFailure = StateError('platform rejected the checkpoint');
+      await playback.pause();
+      await Future<void>.delayed(Duration.zero);
+      expect(store.nextSaveFailure, isNull);
+      expect(store.savedSnapshots, isEmpty);
+      expect(playback.currentItem?.id, '1');
+      expect(playback.isPlaying, isFalse);
+
+      await playback.setLoopMode(LoopMode.one);
+      await playback.play();
+      await Future<void>.delayed(Duration.zero);
+      expect(playback.currentItem?.id, '1');
+      expect(playback.isPlaying, isTrue);
+      await playback.pause();
+      await Future<void>.delayed(Duration.zero);
+      final accepted = store.savedSnapshots.single;
+      expect(accepted.tracks.single['id'], 1);
+      expect(accepted.loopMode, LoopMode.one);
+    });
+
     test('rapid queue emissions debounce to one persistence save', () async {
       final store = _ControllableQueuePersistenceStore();
       final playback = _playbackState(
@@ -1903,6 +1943,7 @@ class _ControllableQueuePersistenceStore extends QueuePersistenceStore {
   final Completer<void> _loadStarted = Completer<void>();
   final Completer<QueueSnapshot> _loadResult = Completer<QueueSnapshot>();
   final List<QueueSnapshot> savedSnapshots = <QueueSnapshot>[];
+  Object? nextSaveFailure;
 
   @override
   Future<QueueSnapshot> load() {
@@ -1918,6 +1959,9 @@ class _ControllableQueuePersistenceStore extends QueuePersistenceStore {
 
   @override
   Future<void> save(QueueSnapshot snapshot) async {
+    final failure = nextSaveFailure;
+    nextSaveFailure = null;
+    if (failure != null) throw failure;
     savedSnapshots.add(snapshot);
   }
 }
