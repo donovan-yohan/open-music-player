@@ -396,6 +396,7 @@ class MixSession {
     MixSession? placementBaseline,
     MixSession? Function()? realizePriorDefaults,
     void Function(int queueIndex)? onReflowed,
+    Set<int> retainedQueueIndices = const {},
   }) {
     if (clips.isEmpty) return this;
     final order = playOrder ?? [for (var i = 0; i < clips.length; i++) i];
@@ -421,6 +422,7 @@ class MixSession {
       snapMode: transitionSnapMode,
       defaultCrossfadeMs: defaultCrossfadeMs,
       preserveEditedPlacements: true,
+      retainPlacementAt: (index) => retainedQueueIndices.contains(order[index]),
       wasAutoManagedPlacement: (index) =>
           !_explicitPlacementClipIds.contains(ordered[index].clipId) &&
           (_deferredDefaultTransitionClipIds.contains(ordered[index].clipId) ||
@@ -1858,6 +1860,7 @@ List<MixSessionClip> _reflowDefaultTransitions(
   bool preserveEditedPlacements = false,
   bool Function(int index)? wasAutoManagedPlacement,
   void Function(int index)? onReflowed,
+  bool Function(int index)? retainPlacementAt,
 }) {
   if (clips.isEmpty) return clips;
   final next = List<MixSessionClip>.from(clips);
@@ -1879,6 +1882,9 @@ List<MixSessionClip> _reflowDefaultTransitions(
       reflowingContiguousDefaults = false;
       continue;
     }
+    // This automatic placement was not admitted for this reflow. Keep it as
+    // the predecessor for the remaining suffix, without consuming deferral.
+    if (retainPlacementAt?.call(index) ?? false) continue;
 
     final previous = index == 0 ? null : next[index - 1];
     final fallbackStartMs = previous?.timelineEndMs ?? 0;

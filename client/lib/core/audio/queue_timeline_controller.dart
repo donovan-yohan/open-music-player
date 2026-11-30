@@ -389,7 +389,8 @@ class QueueTimelineController {
     final previousModel = _engine.model;
     final wasPlaying = _engine.isPlaying;
     final previousCurrentIndex = _currentIndex;
-    final previousLocalPositionMs = livePosition.inMilliseconds;
+    final previousPositionMs = _engine.positionMs;
+    final previousLocalPositionMs = _localForGlobal(previousPositionMs);
     final nextQueue = List<MediaItem>.unmodifiable(items);
     final nextPlayOrder = update == _QueueUpdate.replacement
         ? [for (var i = 0; i < nextQueue.length; i++) i]
@@ -431,12 +432,9 @@ class QueueTimelineController {
     if (analysisReflowFromOrderIndex != null) {
       // Classify the installed defaults using their old timing in logical
       // order, then derive the replacement suffix from the refreshed timing.
-      final reflowedIndices = <int>{};
+      final analysisSession = nextSession;
       MixSession? realizedPriorDefaults;
-      nextSession = nextSession.reflowDefaultTransitionsFrom(
-          analysisReflowFromOrderIndex,
-          playOrder: nextPlayOrder,
-          placementBaseline: _session, realizePriorDefaults: () {
+      MixSession? realizePriorDefaults() {
         // Only needed when the configured placement did not match.
         if (_session.defaultCrossfadeMs == 0 ||
             _session.transitionSnapMode == BeatSnapMode.free) {
@@ -450,11 +448,45 @@ class QueueTimelineController {
         return realizedPriorDefaults = _refineSessionRuntimeBeatAlignments(
             configured,
             playOrder: nextPlayOrder);
-      }, onReflowed: reflowedIndices.add);
-      nextSession = _refineSessionRuntimeBeatAlignments(nextSession,
-          queue: nextQueue,
+      }
+
+      MixSession reflow({Set<int> retain = const {}}) {
+        final reflowedIndices = <int>{};
+        final candidate = analysisSession.reflowDefaultTransitionsFrom(
+          analysisReflowFromOrderIndex,
           playOrder: nextPlayOrder,
-          onlyIndices: reflowedIndices);
+          placementBaseline: _session,
+          realizePriorDefaults: realizePriorDefaults,
+          onReflowed: reflowedIndices.add,
+          retainedQueueIndices: retain,
+        );
+        return _refineSessionRuntimeBeatAlignments(candidate,
+            queue: nextQueue,
+            playOrder: nextPlayOrder,
+            onlyIndices: reflowedIndices);
+      }
+
+      Set<int> newlyElapsedStarts(MixSession candidate) => {
+            for (final index in nextPlayOrder)
+              if (_session.clips[index].timelineStartMs > previousPositionMs &&
+                  candidate.clips[index].timelineStartMs <= previousPositionMs)
+                index,
+          };
+
+      nextSession = reflow();
+      if (wasPlaying) {
+        // Judge the realized starts, not the raw default: runtime beat
+        // correction can move a candidate across the same live boundary.
+        final elapsed = newlyElapsedStarts(nextSession);
+        if (elapsed.isNotEmpty) {
+          nextSession = reflow(retain: elapsed);
+          if (newlyElapsedStarts(nextSession).isNotEmpty) {
+            // A coupled beat correction still crossed the boundary. Adopt the
+            // metadata without moving any start in this refresh.
+            nextSession = analysisSession;
+          }
+        }
+      }
     } else if (reflowDefaultTransitionsFromIndex != null) {
       nextSession = nextSession
           .reflowDefaultTransitionsFrom(reflowDefaultTransitionsFromIndex);
@@ -587,8 +619,13 @@ class QueueTimelineController {
     await start();
     final transportUnchanged = previousCurrentIndex == requestedInitialIndex &&
         previousLocalPositionMs == requestedLocalPositionMs;
-    final metadataOnly = transportUnchanged &&
+    final sameRawMapping =
         _sameTimelinePlacementsAndSources(previousTimeline, nextTimeline);
+    // Same raw cues do not imply the same source map: refreshed timing can
+    // alter a compiled tempo lock without changing placement or base rate.
+    final metadataOnly = transportUnchanged &&
+        sameRawMapping &&
+        _sameCompiledRateAutomation(previousModel, nextModel);
     // Retain source authority only when the full-source mapping and voice
     // are retained. Canonical session generation still fences deferred cues.
     final retainsOrdinarySource = update == _QueueUpdate.analysis &&
@@ -622,7 +659,7 @@ class QueueTimelineController {
     final preserveActivePlayback = !metadataOnly &&
         transportUnchanged &&
         wasPlaying &&
-        _soundingClipPlacementsUnchanged(previousModel, nextModel);
+        _soundingClipMappingsUnchanged(previousModel, nextModel);
     _cueTimeline = nextTimeline;
     if (nativeLoaded) {
       _publishPosition(_engine.positionMs);
@@ -634,7 +671,10 @@ class QueueTimelineController {
       await _loadModel(
         seekToCurrent: !preserveActivePlayback,
         localPositionMs: requestedLocalPositionMs,
-        preserveActivePlayback: preserveActivePlayback,
+        // A rate-only refresh can reuse the loaded source. Do not force a
+        // seek at the old global coordinate before seeking to the new map.
+        preserveActivePlayback: preserveActivePlayback ||
+            (update == _QueueUpdate.analysis && sameRawMapping),
       );
     }
     _currentIndex = requestedInitialIndex;
@@ -1700,7 +1740,18 @@ class QueueTimelineController {
     return true;
   }
 
-  bool _soundingClipPlacementsUnchanged(
+  bool _sameCompiledRateAutomation(TimelineModel previous, TimelineModel next) {
+    if (previous.clips.length != next.clips.length) return false;
+    for (var i = 0; i < previous.clips.length; i++) {
+      if (previous.clips[i].id != next.clips[i].id ||
+          previous.clips[i].rateAutomation != next.clips[i].rateAutomation) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _soundingClipMappingsUnchanged(
     TimelineModel previous,
     TimelineModel next,
   ) {
@@ -1716,7 +1767,9 @@ class QueueTimelineController {
           break;
         }
       }
-      if (replacement == null || replacement.placement != sounding.placement) {
+      if (replacement == null ||
+          replacement.placement != sounding.placement ||
+          replacement.rateAutomation != sounding.rateAutomation) {
         return false;
       }
     }
@@ -2308,7 +2361,13 @@ class QueueTimelineController {
   }
 
   Future<void> _onClipCompleted(ClipCompletionEvent event) async {
-    await _enqueueCommand(() => _handleClipCompleted(event));
+    final traversal = _eofTraversalRevision;
+    await _enqueueCommand(() async {
+      if (!_ownsCompletionTraversal(traversal, wasSkipped: event.wasSkipped)) {
+        return;
+      }
+      await _handleClipCompleted(event);
+    });
   }
 
   Future<void> _handleClipCompleted(ClipCompletionEvent event) async {
@@ -2417,6 +2476,14 @@ class QueueTimelineController {
     _positionedAtEnd = targetMs >= _engine.durationMs;
   }
 
+  // Legacy scrub starts immediately, outside the Queue command lane. Retire
+  // the entire pending completion, not just its signed replay placement.
+  // Current skipped events still project selection during a scrub preview.
+  bool _ownsCompletionTraversal(int traversal, {bool wasSkipped = false}) =>
+      _engine.usesNativeBackend ||
+      (traversal == _eofTraversalRevision &&
+          (wasSkipped || !_engine.clock.isScrubbing));
+
   Future<void> _onCompleted() async {
     final revision = _continuationRevision;
     final session = _session;
@@ -2427,13 +2494,12 @@ class QueueTimelineController {
     await _enqueueCommand(() async {
       if (_disposed ||
           revision != _continuationRevision ||
-          !identical(session, _session)) {
+          !identical(session, _session) ||
+          !_ownsCompletionTraversal(traversal)) {
         return;
       }
       await _handleCompleted(
-          earnReplay: observedEof &&
-              traversal == _eofTraversalRevision &&
-              _isStoppedAtEof(model, clock));
+          earnReplay: observedEof && _isStoppedAtEof(model, clock));
     });
   }
 

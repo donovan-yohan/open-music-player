@@ -199,6 +199,165 @@ void main() {
     }
   });
 
+  for (final spare in [true, false]) {
+    for (final rejectsLoad in [false, true]) {
+      testWidgets(
+          'pre-ACK ${rejectsLoad ? 'selected Load rejection' : 'same-URI incumbent unload'} '
+          'settles queued Pause and Next with ${spare ? 'a spare' : 'no safe slot'}',
+          (tester) async {
+        final f = _QueueFixture(warmSpareVoices: spare ? 1 : 0);
+        final unload = Completer<void>();
+        final rejected = StateError('original selected Load rejection');
+        final load = _LoadHold(_renewedUri, error: rejected);
+        final publishedBindings = <Object>[];
+        final snapshots = f.state.snapshotStream.listen((snapshot) {
+          final item = snapshot.currentMediaItem;
+          final binding =
+              item == null ? null : signedSourceBindingForItem(item);
+          if (binding != null) publishedBindings.add(binding);
+        });
+        late final bool settledWhileHeld;
+        try {
+          await f.start(tester, includeNext: true);
+          await _command(tester, f.rig.engine.play(), 'start incumbent');
+          final before = f.state.snapshot;
+          final binding = signedSourceBindingForItem(before.currentMediaItem!)!;
+          final incumbent = f.rig.pool.activeVoices.values.single as _Voice;
+          final capture = f.state.capturePlayAlongSource()!;
+          final playCount = f.rig.plays.length;
+          final priorReleases = incumbent.releaseAttempts;
+          expect(incumbent.isPlaying, isTrue);
+          if (rejectsLoad) {
+            f.rig.hold = load;
+          } else {
+            f.renewedUri = _initialUri;
+            f.renewedRevision = _initialRevision;
+            incumbent.unloadGate = unload;
+          }
+
+          final play = _Outcome(f.state.play());
+          await tester.idle();
+          expect(incumbent.isPlaying, isFalse,
+              reason: 'Voice Pause acknowledged');
+          expect(incumbent.pauseAcks, greaterThan(0));
+          expect(incumbent.gain, 0, reason: 'Voice mute acknowledged');
+          expect(f.rig.clock.isPlaying, isFalse);
+          expect(f.state.currentItem, same(before.currentMediaItem));
+          expect(play.done, isFalse);
+          final _Voice retiring;
+          final int previousSuccessfulReleases;
+          if (rejectsLoad) {
+            expect(load.entered.isCompleted, isTrue);
+            retiring = await load.entered.future;
+            expect(retiring.enteredSource, _renewedUri);
+            expect(retiring.isLoaded, isFalse);
+            expect(retiring.gain, 0);
+            expect(retiring.isPlaying, isFalse);
+            expect(f.rig.pool.activeVoices.values.single, same(retiring));
+            expect(f.rig.pool.activeClips.values.single.signedSource?.uri,
+                _renewedUri);
+            previousSuccessfulReleases = retiring.successfulReleases;
+            retiring.unloadGate = unload;
+          } else {
+            retiring = incumbent;
+            previousSuccessfulReleases = incumbent.successfulReleases;
+            expect(incumbent.releaseAttempts, priorReleases + 1);
+            expect(incumbent.enteredSource, _initialUri);
+            expect(f.rig.loads, [_initialUri],
+                reason: 'No replacement Load entered');
+          }
+
+          final pause = _Outcome(f.state.pause());
+          final next = _Outcome(f.state.skipToNext());
+          await tester.idle();
+          expect([pause.done, next.done], [false, false],
+              reason: 'Queued behind renewal');
+          if (rejectsLoad) {
+            load.finish();
+          } else {
+            await tester.pump(_deadline - const Duration(milliseconds: 1));
+            expect([play.done, pause.done, next.done], [false, false, false]);
+            await tester.pump(const Duration(milliseconds: 1));
+          }
+          await tester.idle();
+          expect(retiring.lastUnloadedSource,
+              rejectsLoad ? _renewedUri : _initialUri);
+          expect(retiring.successfulReleases, previousSuccessfulReleases);
+          expect(unload.isCompleted, isFalse);
+          settledWhileHeld = play.done && pause.done && next.done;
+          if (settledWhileHeld) {
+            if (rejectsLoad) {
+              expect(play.error, same(rejected));
+              expect(play.stack.toString(),
+                  contains('original-selected-load-stack'));
+            } else {
+              expect(
+                  play.error,
+                  isA<TimeoutException>()
+                      .having((e) => e.duration, 'deadline', _deadline));
+            }
+            expect([pause.error, next.error], [null, null]);
+            expect(f.state.currentItem?.id, '43');
+            expect(f.state.snapshot.playing, isFalse);
+            expect(capture.isCurrent, isFalse);
+            expect(f.rig.plays, hasLength(playCount));
+            final accepted = f.state.currentItem!;
+            final nextBinding = signedSourceBindingForItem(accepted)!;
+            expect(nextBinding.uri, _otherUri);
+            final nextCapture = f.state.capturePlayAlongSource();
+            expect(nextCapture?.isCurrent, spare ? isTrue : isNull);
+            expect(f.rig.loads, [
+              _initialUri,
+              if (rejectsLoad) _renewedUri,
+              if (spare) _otherUri
+            ]);
+            final active = f.rig.pool.activeVoices.values.toList();
+            expect(active, hasLength(spare ? 1 : 0));
+            expect(active, isNot(contains(retiring)));
+            retiring.emitLateReady();
+            await tester.idle();
+            expect(f.rig.pool.activeVoices.values, orderedEquals(active));
+            expect(f.state.currentItem, same(accepted));
+            expect(f.rig.plays, hasLength(playCount));
+
+            unload.complete();
+            await tester.idle();
+            expect(retiring.successfulReleases, previousSuccessfulReleases + 1);
+            expect(retiring.enteredSource, isNull);
+            expect(f.state.currentItem, same(accepted));
+            expect(nextCapture?.isCurrent, spare ? isTrue : isNull);
+            expect(f.rig.pool.activeVoices.values, orderedEquals(active),
+                reason: 'Unload completion cannot revive the old command');
+            expect(publishedBindings, contains(same(nextBinding)));
+            expect(publishedBindings,
+                everyElement(anyOf(same(binding), same(nextBinding))),
+                reason:
+                    'Even an identical URI/revision must not publish a late binding');
+            expect(f.rig.plays, hasLength(playCount));
+            if (!spare) {
+              await _command(
+                  tester,
+                  f.state.seek(const Duration(milliseconds: 1)),
+                  'explicit Next-cue seek after unload ACK');
+              expect(f.rig.pool.activeVoices.values.single, same(retiring));
+              expect(retiring.enteredSource, _otherUri);
+              expect(f.rig.plays, hasLength(playCount));
+            }
+          }
+        } finally {
+          load.finish();
+          if (!unload.isCompleted) unload.complete();
+          unawaited(snapshots.cancel());
+          await tester.idle();
+          await f.close(tester);
+        }
+        expect(settledWhileHeld, isTrue,
+            reason:
+                'Play, queued Pause, and queued Next must settle before the exact unload ACK');
+      });
+    }
+  }
+
   testWidgets('slow successful Load can publish and only joined Play runs',
       (tester) async {
     final f = _QueueFixture();
@@ -279,6 +438,226 @@ void main() {
     } finally {
       hold.finish();
       if (disposal != null) await _command(tester, disposal, 'finish disposal');
+      await _command(tester, f.close(), 'close rig');
+    }
+  });
+
+  for (final (capacity, unloadFails) in [
+    (false, false),
+    (true, false),
+    (false, true)
+  ]) {
+    testWidgets(
+        'pre-ACK rejected ${capacity ? 'capacity' : 'decoder'} Load '
+        'retains the exact lease until ${unloadFails ? 'dispose after failed unload' : 'unload ACK'}',
+        (tester) async {
+      final trace = <String>[];
+      final f = _Rig(
+          resolver: _LeasedResolver(trace), warmSpareVoices: 0, trace: trace);
+      final incumbent = _mix('incumbent');
+      final rejected = capacity
+          ? const VoiceCapacityException('synthetic selected capacity')
+          : StateError('synthetic selected decode');
+      final load =
+          f.hold = _LoadHold(Uri.file('/candidate.wav'), error: rejected);
+      final unload = Completer<void>();
+      late final bool settledWhileHeld;
+      try {
+        await _command(tester, f.engine.start(), 'start engine');
+        await _command(tester, f.engine.loadMix(incumbent), 'load incumbent');
+        var publications = 0;
+        Future<bool> renew(String source) =>
+            f.engine.prepareSourceRenewal(_mix(source), 1000,
+                cueId: 'selected',
+                canPublish: () => true,
+                publish: () => publications++);
+        final renewal = _Outcome(renew('candidate'));
+        await tester.idle();
+        expect(load.entered.isCompleted, isTrue);
+        final voice = await load.entered.future;
+        expect(voice.enteredSource, Uri.file('/candidate.wav'));
+        expect(voice.isLoaded, isFalse);
+        voice.unloadGate = unload;
+        voice.failCandidateUnload = unloadFails;
+        load.finish();
+        await tester.idle();
+        expect(trace, [
+          'unload:incumbent.wav',
+          'lease:incumbent',
+          'unload:candidate.wav'
+        ]);
+        if (capacity) {
+          // Keep the existing retry path only if the first unload ACKs
+          // within the original selected-mutation window.
+          expect(renewal.done, isFalse);
+          await tester.pump(_deadline);
+          await tester.idle();
+        }
+        settledWhileHeld = renewal.done;
+        if (settledWhileHeld) {
+          expect(renewal.error, same(rejected));
+          expect(renewal.stack.toString(),
+              contains('original-selected-load-stack'));
+          expect(f.pool.model, same(incumbent));
+          expect(f.pool.activeVoiceCount, 0);
+          final noVoice = _Outcome(renew('successor'));
+          await tester.idle();
+          expect(noVoice.done, isTrue);
+          expect(noVoice.error, isA<StateError>());
+          expect(publications, 0);
+          expect(f.loads,
+              [Uri.file('/incumbent.wav'), Uri.file('/candidate.wav')]);
+          expect(f.plays, isEmpty);
+          expect(trace, isNot(contains('lease:candidate')));
+          unload.complete();
+          await tester.idle();
+          expect(f.pool.activeVoiceCount, 0);
+          if (unloadFails) {
+            expect(voice.enteredSource, Uri.file('/candidate.wav'));
+            expect(trace, isNot(contains('lease:candidate')));
+            final retry = _Outcome(renew('successor'));
+            await tester.idle();
+            expect(retry.done, isTrue);
+            expect(retry.error, isA<StateError>());
+            expect(f.loads,
+                [Uri.file('/incumbent.wav'), Uri.file('/candidate.wav')]);
+            expect(publications, 0);
+            await _command(
+                tester, f.engine.dispose(), 'dispose quarantined slot');
+            expect(trace.skip(3), ['dispose', 'lease:candidate']);
+          } else {
+            expect(trace.last, 'lease:candidate');
+            expect(voice.enteredSource, isNull);
+            await _command(tester, renew('successor'), 'renew on ACKed slot');
+            expect(publications, 1);
+            expect(f.pool.activeVoices.values.single, same(voice));
+          }
+          expect(
+              trace.where((entry) => entry == 'lease:candidate'), hasLength(1));
+          expect(f.plays, isEmpty);
+        }
+      } finally {
+        load.finish();
+        if (!unload.isCompleted) unload.complete();
+        await tester.idle();
+        await _command(tester, f.close(), 'close rig');
+      }
+      expect(settledWhileHeld, isTrue,
+          reason: 'Rejected trial must not make its unload a Queue barrier');
+    });
+  }
+
+  testWidgets('pre-ACK incumbent unload and selected Load share one deadline',
+      (tester) async {
+    final trace = <String>[];
+    final f = _Rig(
+        resolver: _LeasedResolver(trace), warmSpareVoices: 0, trace: trace);
+    final incumbent = _mix('incumbent');
+    final load = f.hold = _LoadHold(Uri.file('/candidate.wav'));
+    final oldUnload = Completer<void>();
+    final trialUnload = Completer<void>();
+    late final bool settledOnDeadline;
+    try {
+      await _command(tester, f.engine.start(), 'start engine');
+      await _command(tester, f.engine.loadMix(incumbent), 'load incumbent');
+      final voice = f.voices.single..unloadGate = oldUnload;
+      var publications = 0;
+      final renewal = _Outcome(f.engine.prepareSourceRenewal(
+          _mix('candidate'), 1000,
+          cueId: 'selected',
+          canPublish: () => true,
+          publish: () => publications++));
+      await tester.idle();
+      await tester.pump(_deadline - const Duration(milliseconds: 1));
+      expect(trace, ['unload:incumbent.wav'],
+          reason: 'Incumbent still owns its lease');
+      expect(voice.enteredSource, Uri.file('/incumbent.wav'));
+      expect(voice.isPlaying, isFalse);
+      expect(voice.gain, 0);
+      expect(load.entered.isCompleted, isFalse);
+      expect(renewal.done, isFalse);
+      oldUnload.complete();
+      await tester.idle();
+      expect(load.entered.isCompleted, isTrue);
+      expect(await load.entered.future, same(voice));
+      expect(trace, ['unload:incumbent.wav', 'lease:incumbent']);
+      voice.unloadGate = trialUnload;
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.idle();
+      settledOnDeadline = renewal.done;
+      if (settledOnDeadline) {
+        expect(
+            renewal.error,
+            isA<TimeoutException>().having((e) => e.message, 'edge',
+                'Renewed source did not acknowledge load'));
+        expect(f.pool.model, same(incumbent));
+        expect(f.pool.activeVoiceCount, 0);
+        expect(trace.last, 'lease:incumbent',
+            reason: 'Unload must follow Load');
+        load.finish();
+        await tester.idle();
+        expect(trace.last, 'unload:candidate.wav');
+        expect(f.pool.activeVoiceCount, 0);
+        expect(publications, 0);
+        trialUnload.complete();
+        await tester.idle();
+        expect(trace.last, 'lease:candidate');
+        expect(f.plays, isEmpty);
+      }
+    } finally {
+      if (!oldUnload.isCompleted) oldUnload.complete();
+      if (!trialUnload.isCompleted) trialUnload.complete();
+      load.finish();
+      await tester.idle();
+      await _command(tester, f.close(), 'close rig');
+    }
+    expect(settledOnDeadline, isTrue,
+        reason: 'Incumbent ACK cannot restart the timer');
+  });
+
+  testWidgets('selected capacity retry can use the slot after exact unload ACK',
+      (tester) async {
+    final trace = <String>[];
+    final f = _Rig(
+        resolver: _LeasedResolver(trace), warmSpareVoices: 0, trace: trace);
+    final uri = Uri.file('/candidate.wav');
+    final load = f.hold = _LoadHold(uri,
+        error: const VoiceCapacityException(
+            'first selected Load exhausted capacity'));
+    final unload = Completer<void>();
+    try {
+      await _command(tester, f.engine.start(), 'start engine');
+      await _command(
+          tester, f.engine.loadMix(_mix('incumbent')), 'load incumbent');
+      var publications = 0;
+      final renewal = f.engine.prepareSourceRenewal(_mix('candidate'), 1000,
+          cueId: 'selected',
+          canPublish: () => true,
+          publish: () => publications++);
+      final outcome = _Outcome(renewal);
+      await tester.idle();
+      expect(load.entered.isCompleted, isTrue);
+      final voice = await load.entered.future;
+      voice.unloadGate = unload;
+      f.hold = null; // Only the first selected Load rejects.
+      load.finish();
+      await tester.idle();
+      expect(outcome.done, isFalse);
+      expect(f.loads, [Uri.file('/incumbent.wav'), uri]);
+      expect(trace,
+          ['unload:incumbent.wav', 'lease:incumbent', 'unload:candidate.wav']);
+      expect(publications, 0);
+      unload.complete();
+      await _command(tester, renewal, 'capacity retry after unload');
+      expect(trace.last, 'lease:candidate');
+      expect(f.loads, [Uri.file('/incumbent.wav'), uri, uri]);
+      expect(f.pool.activeVoices.values.single, same(voice));
+      expect(publications, 1);
+      expect(f.plays, isEmpty);
+    } finally {
+      load.finish();
+      if (!unload.isCompleted) unload.complete();
+      await tester.idle();
       await _command(tester, f.close(), 'close rig');
     }
   });
@@ -616,8 +995,9 @@ class _Outcome {
 }
 
 class _LoadHold {
-  _LoadHold(this.uri);
+  _LoadHold(this.uri, {this.error});
   final Uri uri;
+  final Object? error;
   final entered = Completer<_Voice>();
   final release = Completer<void>();
 
@@ -638,9 +1018,13 @@ class _Voice extends FakeVoice {
   bool failCandidateUnload = false;
   int releaseAttempts = 0;
   int successfulReleases = 0;
+  int pauseAcks = 0;
+  double? gain;
+  Uri? enteredSource;
+  Uri? lastUnloadedSource;
   Completer<void>? unloadGate;
 
-  String get _name => loads.last.pathSegments.last;
+  String get _name => enteredSource!.pathSegments.last;
 
   @override
   Stream<VoiceEvent> get events => _events.stream;
@@ -650,10 +1034,15 @@ class _Voice extends FakeVoice {
   @override
   Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
     rig.loads.add(source);
+    enteredSource = source;
     final gate = rig.hold;
     if (gate != null && gate.uri == source) {
       gate.entered.complete(this);
       await gate.release.future;
+      if (gate.error case final error?) {
+        Error.throwWithStackTrace(
+            error, StackTrace.fromString('original-selected-load-stack'));
+      }
     }
     await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
   }
@@ -665,21 +1054,35 @@ class _Voice extends FakeVoice {
   }
 
   @override
+  Future<void> pause() async {
+    await super.pause();
+    pauseAcks++;
+  }
+
+  @override
   Future<void> release() async {
     releaseAttempts++;
-    rig.trace?.add('unload:$_name');
-    await unloadGate?.future;
-    if (failCandidateUnload && _name == 'candidate.wav') {
+    lastUnloadedSource = enteredSource;
+    rig.trace?.add('unload:${enteredSource?.pathSegments.last}');
+    final gate = unloadGate;
+    unloadGate = null;
+    await gate?.future;
+    if (failCandidateUnload &&
+        enteredSource != null &&
+        _name == 'candidate.wav') {
       throw StateError('discard unload refused');
     }
     await super.release();
+    enteredSource = null;
     successfulReleases++;
   }
 
   bool _failedGain = false;
   @override
   Future<void> setVolume(double gain) async {
-    if (failCandidateGain && loads.isNotEmpty && _name == 'candidate.wav') {
+    if (failCandidateGain &&
+        enteredSource != null &&
+        _name == 'candidate.wav') {
       if (gain > 0) {
         _failedGain = true;
         rig.trace?.add('failed-gain:$_name');
@@ -692,6 +1095,7 @@ class _Voice extends FakeVoice {
         throw StateError('discard mute refused');
       }
     }
+    this.gain = gain;
   }
 
   @override
@@ -738,37 +1142,40 @@ class _Rig {
 }
 
 class _QueueFixture {
-  _QueueFixture() {
-    rig =
-        _Rig(resolver: DirectEngineAudioSourceResolver(acquireLocal: (_) async {
-      localLookups++;
-      throw StateError('Remote renewal must never acquire a local lease');
-    }));
+  _QueueFixture({int warmSpareVoices = 1}) {
+    rig = _Rig(
+      warmSpareVoices: warmSpareVoices,
+      resolver: DirectEngineAudioSourceResolver(acquireLocal: (_) async {
+        localLookups++;
+        throw StateError('Remote renewal must never acquire a local lease');
+      }),
+    );
     wire = Wire((request) async {
       expectSync(request.uri.path, endsWith('/playback/urls'));
       expectSync(request.headers['Authorization'], 'Bearer old');
-      final id = (request.data['trackIds'] as List).single as int;
+      final ids = (request.data['trackIds'] as List).cast<int>();
       final initial = wire.requests.length == 1;
-      if (!initial && id == 42) await heldDescriptor;
+      if (!initial && ids.contains(42)) await heldDescriptor;
       final revision = initial ? initialRevision : renewedRevision;
       return reply({
         'urls': [
-          {
-            'trackId': id,
-            'url': (id == 43
-                    ? _otherUri
-                    : initial
-                        ? _initialUri
-                        : renewedUri)
-                .toString(),
-            'expiresAt': DateTime.now()
-                .toUtc()
-                .add(initial
-                    ? const Duration(seconds: 30)
-                    : const Duration(hours: 1))
-                .toIso8601String(),
-            if (revision != null) 'sourceRevision': revision,
-          },
+          for (final id in ids)
+            {
+              'trackId': id,
+              'url': (id == 43
+                      ? _otherUri
+                      : initial
+                          ? _initialUri
+                          : renewedUri)
+                  .toString(),
+              'expiresAt': DateTime.now()
+                  .toUtc()
+                  .add(initial
+                      ? const Duration(seconds: 30)
+                      : const Duration(hours: 1))
+                  .toIso8601String(),
+              if (revision != null) 'sourceRevision': revision,
+            },
         ],
       });
     });
@@ -789,8 +1196,11 @@ class _QueueFixture {
   Future<void>? heldDescriptor;
   int localLookups = 0;
 
-  Future<void> start(WidgetTester tester) async {
-    await _command(tester, state.playQueue([_initialTrack]), 'initial Play');
+  Future<void> start(WidgetTester tester, {bool includeNext = false}) async {
+    await _command(
+        tester,
+        state.playQueue([_initialTrack, if (includeNext) _otherTrack]),
+        'initial Play');
     await _command(tester, state.pause(), 'initial Pause');
     await tester.idle();
     expect(state.currentItem?.id, '42');

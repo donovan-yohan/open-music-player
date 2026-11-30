@@ -24,12 +24,14 @@ const _freshBeats = [215, 715, 1215];
 Map<String, Object?> _response({
   List<int>? beats = _oldBeats,
   bool detailed = false,
+  String updatedAt = '2026-11-29T12:00:00Z',
+  int overrideRevision = 0,
 }) =>
     {
       'track_id': 42,
       'status': 'analyzed',
-      'updated_at': '2026-11-29T12:00:00Z',
-      'override_revision': 0,
+      'updated_at': updatedAt,
+      'override_revision': overrideRevision,
       'summary': {
         'key': {'value': 'C minor'},
         if (beats != null) ...{
@@ -48,6 +50,7 @@ class _Fixture {
   _Fixture() {
     final dio = Dio()
       ..httpClientAdapter = Wire((request) {
+        requestCount++;
         entered.complete(request);
         return response.future;
       });
@@ -76,6 +79,7 @@ class _Fixture {
   late final TrackAnalysisStore store;
   late PlaybackAnalysisOrigin origin;
   bool claimEmpty = false;
+  int requestCount = 0;
   late Completer<RequestOptions> entered;
   late Completer<ResponseBody> response;
   late Completer<void> changed;
@@ -118,9 +122,179 @@ class _Fixture {
     await settle(body);
     return result;
   }
+
+  Future<void> hydrate(Map<String, Object?> body,
+      {bool addSecondRoot = false}) async {
+    arm();
+    store.retain('timeline', [track]);
+    if (addSecondRoot) store.retain('other', [track]);
+    await settle(body);
+  }
 }
 
 void main() {
+  group('compact fallback custody', () {
+    for (final (label, oldEmpty, nextEmpty) in [
+      ('replacement', false, false),
+      ('old explicitly empty', true, false),
+      ('next explicitly empty', false, true),
+    ]) {
+      test('last release and held reacquire keep the latest receipt: $label',
+          () async {
+        final f = _Fixture()..claimEmpty = oldEmpty;
+        final body = _response();
+        // Seed the baseline before retaining so the first equal hydration
+        // receipt does not advance generation and start another GET.
+        await f.refresh(body);
+        await f.hydrate(body, addSecondRoot: true);
+        final previous = f.cached!;
+        final previousOrigin = f.origin;
+        expect(playbackAnalysisOriginOf(previous), same(previousOrigin));
+        expect(previousOrigin.allows(_removedId, _media), !oldEmpty);
+
+        // A second root keeps the cache live when the timeline clears its pin.
+        // The editor GET is independent of the viewport's hydration GET.
+        f.replaceOccurrence();
+        f.claimEmpty = nextEmpty;
+        final received = await f.refresh(body);
+        final latestOrigin = f.origin;
+        expect(received.toJson(), previous.toJson());
+        expect(playbackAnalysisOriginOf(received), same(latestOrigin));
+        f.store.release('timeline');
+        expect(f.cached, same(received));
+        f.store.release('other');
+
+        final retained = f.cached!;
+        expect(retained, isNot(same(received)), reason: 'compact fallback');
+        expect(retained.toJson(), received.toJson());
+        expect(playbackAnalysisOriginOf(retained)?.queueItemIds,
+            latestOrigin.queueItemIds);
+        expect(playbackAnalysisOriginOf(retained), same(latestOrigin));
+        expect(latestOrigin.queueItemIds,
+            nextEmpty ? isEmpty : [_siblingId, _replacementId]);
+        expect(latestOrigin.allows(_replacementId, _media), !nextEmpty);
+        expect(latestOrigin.allows(_removedId, _media), isFalse);
+        expect(playbackAnalysisOriginOf(previous), same(previousOrigin));
+        expect(f.requestCount, 3, reason: 'the passive read must not hydrate');
+
+        f.arm();
+        f.store.retain('timeline', [f.track]);
+        await f.entered.future;
+        expect(f.cached, same(retained), reason: 'the reacquire GET is held');
+        await f.settle(_response(detailed: true, beats: _freshBeats));
+        expect(f.cached!.effectiveTiming.beatGrid?.beatsMs, _freshBeats);
+        expect(playbackAnalysisOriginOf(retained), same(latestOrigin));
+        expect(f.requestCount, 4);
+      });
+    }
+
+    test('release compacts borrowed timing and keeps only the intersection',
+        () async {
+      final f = _Fixture();
+      final longGrid = List.generate(145, (index) => 80 + 500 * index);
+      await f.hydrate(_response(detailed: true, beats: longGrid));
+      final original = f.cached!;
+      final originalOrigin = f.origin;
+      f.replaceOccurrence();
+      final merged = await f.refresh(_response(beats: null));
+      final intersect = playbackAnalysisOriginOf(merged)!;
+      expect(intersect.queueItemIds, [_siblingId]);
+      expect(merged.effectiveTiming.beatGrid?.beatsMs, longGrid);
+      expect(merged.summary?.waveform?.peaks, _peaks);
+
+      f.store.release('timeline');
+      final retained = f.cached!;
+      expect(retained.summary?.waveform, isNull);
+      expect(retained.effectiveTiming.beatGrid?.beatsMs,
+          [...longGrid.take(64), ...longGrid.skip(81)]);
+      expect(playbackAnalysisOriginOf(retained)?.queueItemIds, [_siblingId]);
+      expect(playbackAnalysisOriginOf(retained), same(intersect));
+      expect(intersect.allows(_siblingId, _media), isTrue);
+      expect(intersect.allows(_replacementId, _media), isFalse);
+      expect(intersect.queueItemIds, isNot(contains(_removedId)));
+      expect(playbackAnalysisOriginOf(original), same(originalOrigin));
+      expect(original.effectiveTiming.beatGrid?.beatsMs, longGrid);
+      expect(merged.summary?.waveform?.peaks, _peaks);
+    });
+
+    test('older timestamp or override revision cannot poison the fallback',
+        () async {
+      final f = _Fixture();
+      final current = _response(overrideRevision: 9, detailed: true);
+      await f.hydrate(current);
+      final previous = f.cached!;
+      final previousOrigin = f.origin;
+      f.replaceOccurrence();
+      f.claimEmpty = true;
+      final staleResponses = [
+        _response(
+          beats: _freshBeats,
+          overrideRevision: 9,
+          updatedAt: '2026-11-29T11:59:59Z',
+        ),
+        _response(
+          beats: _freshBeats,
+          overrideRevision: 8,
+          updatedAt: '2026-11-29T12:00:01Z',
+        ),
+      ];
+      for (final stale in staleResponses) {
+        expect(await f.refresh(stale), same(previous));
+      }
+      f.store.release('timeline');
+      final retained = f.cached!;
+      expect(retained.updatedAt, previous.updatedAt);
+      expect(retained.overrideRevision, 9);
+      expect(retained.effectiveTiming.beatGrid?.beatsMs, _oldBeats);
+      expect(playbackAnalysisOriginOf(retained), same(previousOrigin));
+      for (final stale in staleResponses) {
+        expect(await f.refresh(stale), same(retained));
+      }
+    });
+
+    test('an untagged row cannot replace an explicit empty fallback grant',
+        () async {
+      final f = _Fixture()..claimEmpty = true;
+      await f.hydrate(_response(detailed: true));
+      f.store.ingestCompact([
+        f.track.copyWith(
+          analysis: TrackAnalysis.fromJson(
+            status: 'analyzed',
+            summary: _response(beats: _freshBeats, detailed: true)['summary'],
+            updatedAt: '2026-11-29T12:00:00Z',
+            overrideRevision: 0,
+          ),
+        ),
+      ]);
+      expect(f.cached!.effectiveTiming.beatGrid?.beatsMs, _freshBeats);
+      expect(playbackAnalysisOriginOf(f.cached!), isNull);
+      f.store.release('timeline');
+      final retained = f.cached!;
+      expect(retained.effectiveTiming.beatGrid?.beatsMs, _oldBeats);
+      expect(playbackAnalysisOriginOf(retained),
+          same(PlaybackAnalysisOrigin.none));
+    });
+
+    test('complete equal-revision receipt keeps its own origin after release',
+        () async {
+      final f = _Fixture();
+      await f.hydrate(_response(detailed: true));
+      final original = f.cached!;
+      final oldOrigin = f.origin;
+      f.replaceOccurrence();
+      final receipt =
+          await f.refresh(_response(detailed: true, beats: _freshBeats));
+      final receiptOrigin = f.origin;
+      expect(playbackAnalysisOriginOf(receipt), same(receiptOrigin));
+      f.store.release('timeline');
+      final retained = f.cached!;
+      expect(retained.summary?.waveform, isNull);
+      expect(retained.effectiveTiming.beatGrid?.beatsMs, _freshBeats);
+      expect(playbackAnalysisOriginOf(retained), same(receiptOrigin));
+      expect(playbackAnalysisOriginOf(original), same(oldOrigin));
+    });
+  });
+
   group('compact GET receipt custody', () {
     for (final scenario in ['same account', 'retired auth', 'claimed empty']) {
       test('equal compact bytes after replacement: $scenario', () async {

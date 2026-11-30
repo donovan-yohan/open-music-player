@@ -3981,9 +3981,17 @@ void main() {
         ));
         final detached = await late.entered.future;
         if (decoderError != null) {
+          // Bind unload to the exact voice whose selected Load entered. The
+          // synthetic rejection happens before FakeVoice marks it loaded.
+          detached.renewalUnload = unload;
+          expect(unload.entered.isCompleted, isFalse);
           late.release.complete();
-          await _until(tester, () => firstSettled);
+          await _until(tester, () => unload.entered.isCompleted);
+          await _flush(tester);
+          expect(firstSettled, isTrue,
+              reason: 'Decoder error must return while its unload is held');
           expect(await first, same(decoderError));
+          expect(unload.unloaded.isCompleted, isFalse);
           expect(detached.isLoaded, isFalse);
         } else {
           detached.renewalUnload = unload;
@@ -3996,7 +4004,7 @@ void main() {
               isA<TimeoutException>().having((error) => error.duration,
                   'deadline', const Duration(seconds: 15)));
         }
-        expect(unload.entered.isCompleted, isFalse);
+        expect(unload.entered.isCompleted, decoderError != null);
         expect(f.playback.sessionGeneration, generation + 1);
         expect(f.engine.model, same(incumbentModel));
         expect(f.engine.pool.model, same(incumbentModel));
@@ -4030,6 +4038,10 @@ void main() {
           expectParked();
           unload.release.complete();
           await _until(tester, () => !detached.isLoaded);
+          expectParked();
+        } else {
+          unload.release.complete();
+          await _until(tester, () => unload.unloaded.isCompleted);
           expectParked();
         }
 
@@ -4694,6 +4706,7 @@ class _PauseHold {
   Object? error;
   final entered = Completer<void>();
   final release = Completer<void>();
+  final unloaded = Completer<void>();
 }
 
 class _RenewalLoadHold {
@@ -4796,6 +4809,7 @@ class _RoutedVoice extends FakeVoice {
       await hold.release.future;
     }
     await super.release();
+    hold?.unloaded.complete();
   }
 
   void emitReadiness(VoiceEventKind kind) {

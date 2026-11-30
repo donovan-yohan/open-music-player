@@ -513,10 +513,11 @@ class TrackAnalysisStore {
     if (!_acceptIncomingAnalysis(key, analysis)) return false;
 
     _touchAuthority(key);
-    _rememberAnalysisRevision(key, analysis);
     final signature = _compactSignature(analysis);
     final cached = _analysisByTrackId[key];
     if (_hasWaveformDetail(analysis)) {
+      _rememberAnalysisRevision(key, analysis,
+          acceptedReceipt: requestReceipt ? analysis : null);
       _analyzedDetailLessResponses.remove(key);
       if (!identical(cached, analysis)) {
         _advanceGeneration(key);
@@ -534,7 +535,10 @@ class TrackAnalysisStore {
     final repeated = _appliedCompactAnalysisSignatures[key] == signature;
     final supersedes = cached != null && _revisionSupersedes(analysis, cached);
     final dataChanged = !repeated || supersedes;
-    if (!dataChanged && !requestReceipt) return true;
+    if (!dataChanged && !requestReceipt) {
+      _rememberAnalysisRevision(key, analysis);
+      return true;
+    }
 
     // Custody alone must not reset the bounded detail-hydration retries.
     if (dataChanged) {
@@ -546,9 +550,12 @@ class TrackAnalysisStore {
     // of recipients instead of granting the new request all the old fields.
     final preservesCachedDetail =
         cached != null && _hasWaveformDetail(cached) && !supersedes;
-    _analysisByTrackId[key] = preservesCachedDetail
+    final accepted = preservesCachedDetail
         ? _mergeDetailedAnalysis(cached, analysis)
         : analysis;
+    _rememberAnalysisRevision(key, analysis,
+        acceptedReceipt: requestReceipt ? accepted : null);
+    _analysisByTrackId[key] = accepted;
     _invalidateAnalysisCache(key);
     return true;
   }
@@ -604,17 +611,29 @@ class TrackAnalysisStore {
     return revision == null || revision.isBefore(floor);
   }
 
-  void _rememberAnalysisRevision(String key, TrackAnalysis analysis) {
+  void _rememberAnalysisRevision(
+    String key,
+    TrackAnalysis analysis, {
+    TrackAnalysis? acceptedReceipt,
+  }) {
     final revision = analysis.updatedAt;
     if (revision == null) return;
     final snapshot = _revisionSnapshots[key];
     if (snapshot != null && !_revisionSupersedes(analysis, snapshot)) {
-      return;
+      // The last hydration release drops the live cache. Keep its accepted
+      // GET custody in the bounded fallback even when the revision did not
+      // advance. Never promote a row echo or the unmerged GET over that value.
+      if (acceptedReceipt == null ||
+          snapshot.updatedAt?.isAtSameMomentAs(revision) != true ||
+          _overrideRevision(analysis) != _overrideRevision(snapshot)) {
+        return;
+      }
     }
     final floor = _revisionFloors[key];
     if (snapshot == null && floor != null && revision.isBefore(floor)) return;
     _revisionFloors[key] = revision;
-    _revisionSnapshots[key] = _compactRevisionSnapshot(analysis);
+    _revisionSnapshots[key] =
+        _compactRevisionSnapshot(acceptedReceipt ?? analysis);
     _touchAuthority(key);
   }
 
