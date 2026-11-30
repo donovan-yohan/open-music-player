@@ -181,6 +181,219 @@ SQ_API sq_transport_result sq_transport_snapshot(sq_transport_device *host, uint
  * nulls *host. On DEVICE_ERROR the gated handle remains valid; retry close. */
 SQ_API sq_transport_result sq_transport_close(sq_transport_device **host, uint64_t owner);
 
+/* Additive stereo ABI on the same handle/output; no second create/open/start.
+ * Legacy unversioned source calls address A. Use poll_v2 (instead of file_poll)
+ * to maintain both workers on the same serialized control lane. */
+enum { SQ_TRANSPORT_SLOT_A = 0, SQ_TRANSPORT_SLOT_B = 1, SQ_TRANSPORT_SLOT_COUNT = 2 };
+typedef struct sq_transport_slot_state_v2 {
+  sq_transport_snapshot_v1 transport;
+  sq_transport_file_state_v1 file;
+} sq_transport_slot_state_v2;
+typedef struct sq_transport_snapshot_v2 {
+  sq_transport_slot_state_v2 slots[SQ_TRANSPORT_SLOT_COUNT];
+} sq_transport_snapshot_v2;
+
+/* Same FD custody rules as v1. Generations strictly increase per slot. The
+ * worker may reach PRIMED with or without running output; staging never opens
+ * output, assigns, starts playback or replaces an occupied slot. */
+SQ_API sq_transport_result sq_transport_stage_fd_v2(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, uint64_t source_id, uint64_t generation, int owned_fd, double base_speed);
+/* Explicitly assign the exact PRIMED file, paused at zero, on started output.
+ * BUSY does not queue intent. After the assignment receipt and tap coverage,
+ * explicit Play admits master motion (including later paused top scratch). */
+SQ_API sq_transport_result sq_transport_commit_v2(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, uint64_t source_id, uint64_t generation, uint64_t *sequence);
+/* v1 operations (including file Play refusal at exact decoded EOF), scoped
+ * to one slot; gesture IDs increase per slot. PAUSE parks the slot without
+ * dropping its assignment or affecting its peer. */
+SQ_API sq_transport_result sq_transport_control_v2(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, const sq_transport_command_v1 *command, uint64_t *sequence);
+SQ_API sq_transport_result sq_transport_detach_v2(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, uint64_t source_id, uint64_t generation, uint64_t *sequence);
+/* Both transport states come from one callback publication. Output clock and
+ * accepted/completed structural sequences are host-wide, not deck clocks.
+ * File states are control-lane projections, not callback receipts. DRAINED
+ * proves this slot's worker join and (if assigned) its own unassign receipt. */
+SQ_API sq_transport_result sq_transport_poll_v2(sq_transport_device *host, uint64_t owner,
+    sq_transport_snapshot_v2 *out);
+
+/* Additive mixer ABI on the same owner lane and output as v1/v2. */
+enum {
+  SQ_TRANSPORT_MIXER_FILTER = 1, SQ_TRANSPORT_MIXER_FADER = 2,
+  SQ_TRANSPORT_MIXER_CROSSFADER = 3, SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS = 4,
+  SQ_TRANSPORT_MIXER_PAIR = 2,
+  SQ_TRANSPORT_STALE_EPOCH = 11
+};
+enum {
+  SQ_TRANSPORT_MIXER_NONE = 0, SQ_TRANSPORT_MIXER_APPLIED = 1,
+  SQ_TRANSPORT_MIXER_REFUSED = 2
+};
+typedef struct sq_transport_mixer_assignment_v1 {
+  uint64_t source_id, generation;
+} sq_transport_mixer_assignment_v1;
+typedef struct sq_transport_mixer_command_v1 {
+  uint64_t output_stream_epoch;
+  sq_transport_mixer_assignment_v1 slots[SQ_TRANSPORT_SLOT_COUNT];
+  double value;
+  uint32_t operation, slot;
+} sq_transport_mixer_command_v1;
+typedef struct sq_transport_mixer_receipt_v1 {
+  uint64_t sequence, output_stream_epoch, completed_structural_sequence;
+  uint32_t result, reserved;
+} sq_transport_mixer_receipt_v1;
+
+/* Same close and owner lane as sq_transport_close, with a terminal observation
+ * from the incumbent output. No handle is available after successful close.
+ * A non-OK return clears out, does not grant drain, and retains a live handle
+ * (if any). On OK, drained=1 does not by itself grant a handback. Match the
+ * captured owner, epoch and current occurrence ticket before using a CURRENT
+ * slot. Compare the structural frontiers to detect unconsumed commands. */
+enum {
+  SQ_TRANSPORT_TERMINAL_NONE = 0, SQ_TRANSPORT_TERMINAL_OBSERVED = 1,
+  SQ_TRANSPORT_TERMINAL_NO_RENDER = 2, SQ_TRANSPORT_TERMINAL_DEVICE_FAULT = 3,
+  SQ_TRANSPORT_TERMINAL_SNAPSHOT_UNAVAILABLE = 4
+};
+enum {
+  SQ_TRANSPORT_TERMINAL_SLOT_NONE = 0, SQ_TRANSPORT_TERMINAL_SLOT_CURRENT = 1,
+  SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED = 2, SQ_TRANSPORT_TERMINAL_SLOT_RETIRED = 3,
+  SQ_TRANSPORT_TERMINAL_SLOT_UNAVAILABLE = 4
+};
+enum {
+  SQ_TRANSPORT_TERMINAL_INTENT_NONE = 0, SQ_TRANSPORT_TERMINAL_INTENT_PAUSED = 1,
+  SQ_TRANSPORT_TERMINAL_INTENT_PLAYING = 2, SQ_TRANSPORT_TERMINAL_INTENT_SCRATCH = 3,
+  SQ_TRANSPORT_TERMINAL_INTENT_ENDED = 4
+};
+enum {
+  SQ_TRANSPORT_TERMINAL_ON_AIR_NONE = 0,
+  SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER = 1,
+  SQ_TRANSPORT_TERMINAL_ON_AIR_A_ONLY = 2,
+  SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY = 3
+};
+typedef struct sq_transport_terminal_slot_v1 {
+  uint64_t source_id, generation, traversal_revision;
+  double source_frame;
+  uint32_t source_rate_hz, state, intent, reserved;
+} sq_transport_terminal_slot_v1;
+typedef struct sq_transport_close_outcome_v1 {
+  uint64_t owner, output_stream_epoch, rendered_frames;
+  uint64_t accepted_structural_sequence, completed_structural_sequence;
+  uint32_t output_rate_hz, drained, terminal_state, on_air;
+  uint32_t device_result;
+  int32_t native_error;
+  sq_transport_terminal_slot_v1 slots[SQ_TRANSPORT_SLOT_COUNT];
+  sq_transport_mixer_receipt_v1 mixer;
+} sq_transport_close_outcome_v1;
+
+/* With OBSERVED, CURRENT slots carry exact callback end cursors in source
+ * frames at that slot's source_rate_hz and renderer intent (not producer
+ * admission). SCRATCH and ENDED are not playable ordinary intents. Other slot
+ * states carry no cursor/key. A_ONLY/B_ONLY attest the final returned master
+ * block for these two CURRENT assignments, epoch, and equal structural
+ * frontiers: one ordinary playing route with PCM and the peer held at settled
+ * zero master gain. This is routing even for digital silence; mixer
+ * command receipts are independent. Other on_air values never select a slot.
+ * None of these fields are hardware presentation timing. */
+SQ_API sq_transport_result sq_transport_close_v1(sq_transport_device **host, uint64_t owner,
+    uint64_t expected_output_stream_epoch, sq_transport_close_outcome_v1 *out);
+
+/* FILTER: [-1,1] = LP / exact dry center / HP. FADER: linear [0,1].
+ * Both address one assigned slot (A/B); zero the other key. CROSSFADER and
+ * CROSSFADER_BYPASS use slot=MIXER_PAIR and both callback keys from poll_v2's
+ * transport.source_id/generation (not accepted_* or file state). A vacant
+ * slot uses {0, callback generation}; at least one slot must be assigned.
+ * CROSSFADER: [0,1] = A only to B only, equal-power at settled positions.
+ * BYPASS: value=0, targets unity for both assigned sides. A new assignment
+ * starts dry/unity; reissue targets with the new keys.
+ * OK means queued in the shared structural FIFO; any failure sets *sequence
+ * to 0. BUSY does not retain intent. No mixer control starts a deck. */
+SQ_API sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Latest callback outcome at or below the reported post-block structural
+ * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
+ * zero sequence/epoch; otherwise epoch is the submitted epoch, even on
+ * REFUSED. Pre-admission refusals do not change it. Match result, sequence
+ * and epoch. This read does not service file workers; continue poll_v2. */
+SQ_API sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *host, uint64_t owner,
+    sq_transport_mixer_receipt_v1 *out);
+
+/* Manual source-coordinate loops for explicitly committed (v2) files only.
+ * Same serialized owner, slots and output; no change to v1/v2 layouts. */
+enum {
+  SQ_TRANSPORT_LOOP_IN = 1, SQ_TRANSPORT_LOOP_OUT = 2, SQ_TRANSPORT_LOOP_EXIT = 3,
+  SQ_TRANSPORT_STALE_TRAVERSAL = 13, SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE = 14
+};
+enum { SQ_TRANSPORT_LOOP_NONE = 0, SQ_TRANSPORT_LOOP_APPLIED = 1, SQ_TRANSPORT_LOOP_REFUSED = 2 };
+typedef struct sq_transport_loop_command_v1 {
+  uint64_t output_stream_epoch, source_id, generation, traversal_revision;
+  uint32_t operation, slot;
+} sq_transport_loop_command_v1;
+typedef struct sq_transport_loop_receipt_v1 {
+  uint64_t sequence, completed_structural_sequence, output_stream_epoch, source_id, generation;
+  uint64_t command_traversal_revision, traversal_revision;
+  double loop_in_frame, loop_out_frame;
+  uint32_t result, operation, slot, reserved;
+} sq_transport_loop_receipt_v1;
+
+/* Use the exact callback key from poll_v2, including traversal_revision.
+ * IN captures the consuming cursor (and clears a previous OUT). OUT captures
+ * the consuming cursor, activates [in,out) and jumps to IN without changing
+ * Play/Pause intent. EXIT clears both marks and never moves the cursor or
+ * changes pace, even during rate return. Top scratch owns the cursor and
+ * refuses loop commands while leased; starting scratch or seeking clears marks.
+ * IN/OUT require forward pace. OUT requires an IN on this traversal and the
+ * complete range, including interpolation taps, in the acknowledged window
+ * (at most four 24,000-frame pages, no allocation or seek for looping). Known
+ * nonresident range returns LOOP_RANGE_UNAVAILABLE: place closer marks within
+ * the current window. The consuming cursor may advance beyond coverage before
+ * application; then read REFUSED and re-mark within coverage. Neither refusal
+ * jumps or interrupts playback. Pin remains through a post-block loop clear
+ * or assignment retirement; ordinary refill resumes afterward.
+ * OK only queues the operation; failures set *sequence to zero. */
+SQ_API sq_transport_result sq_transport_loop_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_loop_command_v1 *command, uint64_t *sequence);
+/* Latest exact post-block loop command for this slot/assignment, not a queue
+ * or live cursor. Match sequence, epoch, slot, source, generation, submitted
+ * traversal and operation. APPLIED OUT alone establishes a new traversal
+ * (equal to sequence). Marks are as of that outcome (-1 means unset); a later
+ * Seek or Top Begin invalidates them by changing the deck traversal. After
+ * acknowledged detach, NONE has only slot/frontier and unset marks. A newer
+ * pre-ACK snapshot and pre-admission failures never replace the old receipt.
+ * Continue poll_v2 for worker service and current traversal. */
+SQ_API sq_transport_result sq_transport_loop_read_v1(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, sq_transport_loop_receipt_v1 *out);
+
+enum { SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE = 15 };
+enum { SQ_TRANSPORT_HOTCUE_NONE = 0, SQ_TRANSPORT_HOTCUE_APPLIED = 1, SQ_TRANSPORT_HOTCUE_REFUSED = 2 };
+typedef struct sq_transport_hotcue_command_v1 {
+  uint64_t output_stream_epoch, source_id, generation, traversal_revision;
+  double target_frame;
+  uint32_t slot, reserved;
+} sq_transport_hotcue_command_v1;
+typedef struct sq_transport_hotcue_receipt_v1 {
+  sq_transport_hotcue_command_v1 command;
+  uint64_t sequence, completed_structural_sequence, traversal_revision;
+  uint32_t result, reserved;
+} sq_transport_hotcue_receipt_v1;
+
+/* Recall a fractional source frame on an explicitly committed v2 file. Use the
+ * exact poll_v2 callback key, including traversal. The forward native voice
+ * keeps its consuming Play/Pause intent and pace; no Play is implicit. Recall
+ * clears the deck's loop on success. A target must be in [0, source_frames)
+ * with both taps in the acknowledged window, otherwise TARGET_UNAVAILABLE
+ * (no seek/refill fallback). Normal rolling page service still applies after
+ * recall. Reserved fields must be zero. OK only queues; failures set sequence
+ * to zero; a BUSY retry may use only the originally captured command. */
+SQ_API sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *command, uint64_t *sequence);
+/* Latest exact post-block recall for this slot/assignment. Match the submitted
+ * command and sequence, not the shared frontier or current cursor. APPLIED
+ * establishes traversal=sequence; REFUSED leaves the submitted traversal.
+ * Later operations can already have advanced the live traversal. NONE after
+ * acknowledged detach has only command.slot and the shared frontier set.
+ * Continue poll_v2 for current traversal and worker service. */
+SQ_API sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, sq_transport_hotcue_receipt_v1 *out);
+
 #ifdef __cplusplus
 }
 #endif

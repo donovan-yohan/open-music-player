@@ -42,7 +42,8 @@ bool Render::output(float *out, uint32_t frames) {
     return false;
   }
   bool ok = true;
-  for (uint32_t offset = 0; offset < frames && enabled.load() &&
+  uint32_t offset = 0;
+  for (; offset < frames && enabled.load() &&
        error.load(std::memory_order_acquire) == SQ_DEVICE_OK;) {
     const uint32_t count = std::min(max_block, frames-offset);
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
@@ -60,6 +61,11 @@ bool Render::output(float *out, uint32_t frames) {
                 out + static_cast<size_t>(offset)*2);
     offset += count;
   }
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  // In particular, an in-flight quantum can emit its first sub-block but
+  // be gated before the rest. That is not a returned master certificate.
+  if (transport && offset) master_returned = offset == frames;
+#endif
   active.fetch_sub(1);
   return ok;
 }

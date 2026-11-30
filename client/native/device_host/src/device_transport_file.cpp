@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -33,8 +34,12 @@ bool unchanged(int fd, const struct stat &before) {
 
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
 std::atomic<unsigned> hold_read{0}, entered_read{0};
-void before_read(unsigned stage) {
+std::atomic<uint64_t> hold_source{0}, hold_generation{0};
+std::atomic<uint64_t> finished_refills{0};
+void before_read(unsigned stage, uint64_t source, uint64_t generation) {
   if (hold_read.load() != stage) return;
+  const auto target = hold_source.load();
+  if (target && (source != target || generation != hold_generation.load())) return;
   entered_read.store(stage);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (hold_read.load() == stage && std::chrono::steady_clock::now() < deadline)
@@ -46,8 +51,14 @@ void before_read(unsigned stage) {
 
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
 extern "C" {
-SQ_API void sq_ffi_test_hold_file_read(unsigned stage) { hold_read.store(stage); }
+SQ_API void sq_ffi_test_hold_file_source_read(unsigned stage, uint64_t source, uint64_t generation) {
+  hold_source.store(source);
+  hold_generation.store(generation);
+  hold_read.store(stage);
+}
+SQ_API void sq_ffi_test_hold_file_read(unsigned stage) { sq_ffi_test_hold_file_source_read(stage, 0, 0); }
 SQ_API unsigned sq_ffi_test_entered_file_read() { return entered_read.load(); }
+SQ_API uint64_t sq_ffi_test_finished_file_refills() { return finished_refills.load(); }
 }
 #endif
 
@@ -112,6 +123,12 @@ bool TransportFile::Plan::covers(double cursor, uint64_t frames) const {
   if (!count || !frames) return false;
   const auto tap = static_cast<uint64_t>(std::min(cursor, static_cast<double>(frames - 1)));
   return tap / page_frames >= first && std::min(tap + 1, frames - 1) / page_frames < first + count;
+}
+bool TransportFile::Plan::covers_loop(double in, double out, uint64_t frames) const {
+  if (!count || !frames || in < 0 || out <= in || out > frames) return false;
+  const auto first_tap = static_cast<uint64_t>(in);
+  const auto last_tap = std::min(static_cast<uint64_t>(std::ceil(out)), frames - 1);
+  return first_tap / page_frames >= first && last_tap / page_frames < first + count;
 }
 TransportFile::Plan TransportFile::around(uint64_t frames, double cursor, bool reverse, const Plan &active) {
   const uint64_t total = (frames + page_frames - 1) / page_frames;
@@ -179,7 +196,8 @@ void TransportFile::run() {
 #endif
       for (;;) {
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
-        before_read(test_stage);
+        const auto stage = test_stage;
+        before_read(stage, state.source_id, state.generation);
         test_stage = 2;
 #endif
         for (uint32_t i = 0; i < result.plan.count; ++i) {
@@ -202,6 +220,9 @@ void TransportFile::run() {
         if (stop_) return SQ_FILE_OK;
         reply_ = result;
         has_reply_ = true;
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+        if (stage == 2) ++finished_refills;
+#endif
         wake_.wait(guard, [this] { return stop_ || has_job_; });
         if (stop_) return SQ_FILE_OK;
         result.plan = job_;
