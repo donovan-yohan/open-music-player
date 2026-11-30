@@ -80,7 +80,10 @@ sq_device_result close_device(sq_device *device, DeviceDrainState *terminal) {
   device->render.pause(); // native close has removed callback sources
   if (terminal) *terminal = {static_cast<uint32_t>(sq_device_error(device)), sq_device_native_error(device)};
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
-  if (terminal) terminal->returned_master = device->render.returned_master;
+  if (terminal) {
+    terminal->returned_master = device->render.returned_master;
+    terminal->returned_a_end = device->render.returned_a_end;
+  }
 #endif
   delete device;
   return SQ_DEVICE_OK;
