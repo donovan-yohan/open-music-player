@@ -596,8 +596,9 @@ void pfl_route(const std::array<std::string, 2> &paths) {
     assert(sq_ffi_test_route_nominal_rate(nominal) == 0);
     const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1);
     const bool exact = nominal == rate;
-    assert(sq_transport_open_headphones_v1(h, owner, explicit_uid) ==
-           (exact ? SQ_TRANSPORT_OK : SQ_TRANSPORT_ROUTE_UNAVAILABLE));
+    const auto expected = exact ? sq_transport_result{SQ_TRANSPORT_OK}
+                                : sq_transport_result{SQ_TRANSPORT_ROUTE_UNAVAILABLE};
+    assert(sq_transport_open_headphones_v1(h, owner, explicit_uid) == expected);
     sq_transport_route_state_v1 route{};
     assert(sq_transport_route_read_v1(h, owner, &route) == SQ_TRANSPORT_OK);
     assert(route.layout == (exact ? SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34 : SQ_TRANSPORT_ROUTE_NONE));
