@@ -113,7 +113,10 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       target_link_libraries(device_mixer_transport PRIVATE soundq_device_ffi_fake Threads::Threads)
       foreach(case crossfader strips custody neutral close_race close_custody
           close_master_a close_master_b close_master_frontiers close_master_assignments
-          close_master_silence close_master_scratch close_master_window)
+          close_master_silence close_master_scratch close_master_window
+          close_release_a_end close_release_a_cancel close_release_b_end close_release_b_cancel
+          close_release_mixed close_release_forward_unsettled close_release_settled_a close_release_settled_b
+          close_release_base_pace close_release_rim_return close_release_muted_peer)
         add_test(NAME device_mixer_${case} COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_mixer_${case} PROPERTIES TIMEOUT 30)
       endforeach()

@@ -649,6 +649,116 @@ void close_master_scratch(const std::array<std::string, 2> &paths) {
   assert(out.on_air == unavailable);
   puts("paused-intent scratch preview produced exact B PCM but did not select ordinary B playback");
 }
+
+// All chosen rates and ramp steps are binary fractions. Derive taps and
+// positions from the submitted controls, not from a renderer cursor/rate read.
+constexpr uint32_t motion_frames = 128;
+void close_motion(Fixture &f, uint32_t selected, uint32_t moving, uint32_t frames,
+    double from, double to, uint32_t offset, bool attenuate, bool record = false) {
+  f.callback(frames);
+  for (uint32_t i = 0; i < frames; ++i) {
+    const auto velocity = from + (to - from) * std::min(motion_frames, offset + i + 1) / motion_frames;
+    const auto position = f.cursors[selected];
+    const auto first = static_cast<uint32_t>(position);
+    const auto fraction = position - first;
+    const auto gain = attenuate ? std::min(1.0, std::abs(velocity)) : 1.0;
+    std::array<float, 2> pcm{};
+    assert(first > 0 && first + 1 < f.length);
+    for (unsigned ch = 0; ch < 2; ++ch) {
+      const auto x = sample16(selected, first, ch) / 32768.;
+      const auto y = sample16(selected, first + 1, ch) / 32768.;
+      pcm[ch] = sq_ffi_test_sample(2 * i + ch);
+      Fixture::exact(pcm[ch], gain == 0 ? 0 : (x + (y - x) * fraction) * gain);
+    }
+    if (record) std::printf("returned[%u] tap=%a rate=%a stereo=(%a,%a)\n",
+        i, position, velocity, static_cast<double>(pcm[0]), static_cast<double>(pcm[1]));
+    for (const auto slot : {a, b}) f.cursors[slot] += slot == moving ? velocity : 1;
+  }
+  f.rendered += frames;
+}
+
+bool close_release(const std::array<std::string, 2> &paths, const std::string &test) {
+  const auto selected = test == "close_release_a_end" || test == "close_release_a_cancel" ||
+      test == "close_release_settled_a" || test == "close_release_base_pace" ? a : b;
+  const auto peer = 1 - selected;
+  const auto moving = test == "close_release_muted_peer" ? peer : selected;
+  const bool base = test == "close_release_base_pace", rim = test == "close_release_rim_return";
+  const bool mixed = test == "close_release_mixed", forward = test == "close_release_forward_unsettled";
+  const bool settled = test == "close_release_settled_a" || test == "close_release_settled_b";
+  const auto expected = base || rim || settled || moving != selected ? (selected == a ? a_only : b_only) : unavailable;
+  const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1), closes = sq_ffi_test_calls(3);
+  Fixture f(paths);
+  f.start();
+  f.stage(a); f.ready(a);
+  f.stage(b); f.ready(b);
+  f.control(selected, SQ_TRANSPORT_SEEK_PAUSED, 2048);
+  f.cursors[selected] = 2048;
+  f.render(1);
+  f.play(peer);
+  const auto mix = f.submit(f.pair(selected == a ? 0 : 1));
+  const double ga = selected == a ? 1 : 0, gb = 1 - ga;
+  ramp_pair(f, 1, 1, ga, gb);
+  f.play(selected, ga, gb);
+  f.outcome(mix);
+
+  auto gesture = [&](uint32_t op, uint64_t order, double value = 0) {
+    const sq_transport_command_v1 command{ids[moving], f.generations[moving], 37, order, 0, value, op, 0};
+    uint64_t sequence = 0;
+    const auto result = sq_transport_control_v2(f.host, owner, moving, &command, &sequence);
+    return f.admit(result, SQ_TRANSPORT_OK, sequence);
+  };
+  const double from = base ? 1 : rim ? .75 : mixed ? -.75 : -1;
+  const double to = base ? .9375 : 1;
+  uint64_t release{};
+  if (base) {
+    release = f.control(moving, SQ_TRANSPORT_SET_BASE_SPEED, to);
+  } else if (rim) {
+    gesture(SQ_TRANSPORT_RIM_STEP, 1, from);
+    close_motion(f, selected, moving, motion_frames, from, from, 0, false);
+    f.check_clocks();
+    release = gesture(SQ_TRANSPORT_RIM_RETURN, 2);
+  } else {
+    const auto begin = gesture(SQ_TRANSPORT_TOP_BEGIN, 1);
+    close_motion(f, selected, moving, motion_frames, 1, 0, 0, moving == selected);
+    f.check_clocks();
+    const auto move = gesture(SQ_TRANSPORT_TOP_MOVE, 2, from);
+    close_motion(f, selected, moving, motion_frames, 0, from, 0, moving == selected);
+    const auto held = f.poll().slots[moving].transport;
+    assert(held.top_gesture == 37 && held.last_move_sequence == move && held.rate == from);
+    assert(held.accepted_structural_sequence == begin && held.completed_structural_sequence == begin);
+    assert(held.traversal_revision == begin && held.source_frame == f.cursors[moving]);
+    release = gesture(test == "close_release_a_cancel" || test == "close_release_b_cancel" ?
+        SQ_TRANSPORT_TOP_CANCEL : SQ_TRANSPORT_TOP_END, 3);
+  }
+  // The command is admitted but not yet ACKed. No mixer/routing work is pending.
+  const auto pending = f.poll().slots[moving].transport;
+  assert(pending.accepted_structural_sequence == release && pending.completed_structural_sequence < release);
+  assert(pending.source_frame == f.cursors[moving] && pending.rate == from);
+  const bool attenuate = !base && !rim && moving == selected;
+  const uint32_t offset = settled ? motion_frames : forward ? 96 : 0;
+  if (offset) close_motion(f, selected, moving, offset, from, to, 0, attenuate);
+  const auto start = f.cursors[moving];
+  const auto count = mixed ? motion_frames : 8u;
+  close_motion(f, selected, moving, count, from, to, offset, attenuate, true);
+  f.check_clocks();
+  const auto consumed = f.poll();
+  const auto &d = consumed.slots[moving].transport;
+  const auto end_rate = from + (to - from) * std::min(motion_frames, offset + count) / motion_frames;
+  assert(d.rate == end_rate && !d.top_gesture && !d.rim_gesture && !d.natural_end_count);
+  assert(d.traversal_revision == pending.traversal_revision);
+  // No callback between this particular returned block and the drained close.
+  const auto out = close_final(f);
+  check_final_pair(f, out, consumed);
+  assert(out.accepted_structural_sequence == release && out.completed_structural_sequence == release);
+  assert(out.mixer.sequence == mix && out.mixer.result == SQ_TRANSPORT_MIXER_APPLIED && out.mixer.output_stream_epoch == f.epoch);
+  assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == starts + 1 && sq_ffi_test_calls(3) == closes + 1);
+  std::printf("%s selected=%c moving=%c epoch=%llu ACK=%llu rendered=%llu frames=%u cursor=%a->%a rate=%a on_air=%u expected=%u\n",
+      test.c_str(), selected == a ? 'A' : 'B', moving == a ? 'A' : 'B',
+      static_cast<unsigned long long>(f.epoch), static_cast<unsigned long long>(release),
+      static_cast<unsigned long long>(out.rendered_frames), count, start, d.source_frame, d.rate, out.on_air, expected);
+  return out.on_air == expected;
+}
+
 void close_master_window(const std::array<std::string, 2> &paths) {
   for (auto missing : {a, b}) {
     Fixture f(paths); f.length = long_extent; f.setup();
@@ -796,6 +906,7 @@ int main(int argc, char **argv) {
   const auto length = test == "close_master_window" ? long_extent : extent;
   wav(paths[a], a, rate, false, length);
   wav(paths[b], b, (test == "neutral" || test == "close_race") ? rate / 2 : rate, test == "close_master_silence", length);
+  bool passed = true;
   if (test == "crossfader") crossfader(paths);
   else if (test == "strips") strips(paths);
   else if (test == "custody") custody(paths);
@@ -807,8 +918,10 @@ int main(int argc, char **argv) {
   else if (test == "close_master_assignments") close_master_assignments(paths);
   else if (test == "close_master_silence") close_master_silence(paths);
   else if (test == "close_master_scratch") close_master_scratch(paths);
+  else if (test.rfind("close_release_", 0) == 0) passed = close_release(paths, test);
   else if (test == "close_master_window") close_master_window(paths);
   else if (test == "close_custody") close_custody(paths);
   else assert(false);
   assert(unlink(paths[a].c_str()) == 0 && unlink(paths[b].c_str()) == 0 && rmdir(dir.c_str()) == 0);
+  return passed ? 0 : 1; // A route-only RED, after every PCM, cursor and ACK assertion passed.
 }

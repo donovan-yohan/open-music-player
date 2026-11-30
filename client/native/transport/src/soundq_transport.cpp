@@ -497,8 +497,13 @@ struct Engine::Impl {
             if (!gain) return MasterRoute::Unavailable;
             gains[i] = *gain;
         }
-        if (gains[0] > 0 && gains[1] == 0 && decks[0].playing) return MasterRoute::AOnly;
-        if (gains[1] > 0 && gains[0] == 0 && decks[1].playing) return MasterRoute::BOnly;
+        const auto settledPlaying = [](const Deck& d) noexcept {
+            // End/Cancel restores Playing before the signed release ramp settles.
+            // Decide at block entry; even a block that finishes the ramp is not settled.
+            return d.playing && !(d.rate.remaining && d.rateRampPolicy == RateRampPolicy::ScratchRelease);
+        };
+        if (gains[0] > 0 && gains[1] == 0 && settledPlaying(decks[0])) return MasterRoute::AOnly;
+        if (gains[1] > 0 && gains[0] == 0 && settledPlaying(decks[1])) return MasterRoute::BOnly;
         return MasterRoute::Unavailable;
     }
     bool stemUnitClock() const noexcept {
