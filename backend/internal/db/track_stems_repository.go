@@ -96,7 +96,8 @@ type StemsResult struct {
 }
 
 type TrackStemsRepository struct {
-	db *DB
+	db                   *DB
+	playbackPublications chan struct{}
 }
 
 // AtomicSourcePublication tells the pool not to perform a second, unfenced
@@ -104,7 +105,7 @@ type TrackStemsRepository struct {
 func (*TrackStemsRepository) AtomicSourcePublication() bool { return true }
 
 func NewTrackStemsRepository(db *DB) *TrackStemsRepository {
-	return &TrackStemsRepository{db: db}
+	return &TrackStemsRepository{db: db, playbackPublications: make(chan struct{}, maxStemsPlaybackPublications)}
 }
 
 // RequestSeparation is the idempotent trigger for one (track, channel set, model
