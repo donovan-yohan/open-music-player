@@ -58,6 +58,10 @@ func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *ht
 			// Match the same size predicate used by /playback/urls. ETag is not
 			// source identity, and only the canonical create-only key is read.
 			info, statErr := h.storage.StatObject(ctx, snapshot.StorageKey)
+			// Expired IO cannot establish that the stored object changed.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if statErr != nil || info == nil || info.Size != snapshot.Size {
 				return &stemStatusProblem{http.StatusConflict, "STEMS_SOURCE_CHANGED", "stored playback object is unavailable or changed"}
 			}
@@ -68,11 +72,16 @@ func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *ht
 			response.PublicationSourceRevision = snapshot.Revision
 			if urls == "1" {
 				response.MemberDownloads, problem = h.signStemMembers(ctx, members)
-				if problem != nil {
-					return problem
-				}
 			}
-			return ctx.Err()
+			// Give the revision budget precedence over member Stat/presign
+			// results without changing the unscoped signing contract.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if problem != nil {
+				return problem
+			}
+			return nil
 		})
 	if err != nil {
 		var problem *stemStatusProblem

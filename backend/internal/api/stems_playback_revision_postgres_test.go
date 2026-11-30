@@ -302,6 +302,8 @@ func newRevisionPGFixture(t *testing.T, setup *db.DB, trace *revisionPGTrace) *r
 	f.observer = openRevisionPG(t, "observer", nil)
 	f.writer = openRevisionPG(t, "writer", nil)
 	reader := openRevisionPG(t, "reader", trace)
+	// Keep the insert identity even if RETURNING fails to populate f.track.
+	trackIdentity := uuid.NewString()
 	t.Cleanup(func() {
 		cleanup, done := context.WithTimeout(context.Background(), 4*time.Second)
 		defer done()
@@ -309,7 +311,7 @@ func newRevisionPGFixture(t *testing.T, setup *db.DB, trace *revisionPGTrace) *r
 			remove, exists string
 			id             any
 		}{
-			{`DELETE FROM tracks WHERE id=$1`, `SELECT EXISTS(SELECT 1 FROM tracks WHERE id=$1)`, f.track},
+			{`DELETE FROM tracks WHERE identity_hash=$1`, `SELECT EXISTS(SELECT 1 FROM tracks WHERE identity_hash=$1)`, trackIdentity},
 			{`DELETE FROM users WHERE id=$1`, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)`, f.user},
 		} {
 			var exists bool
@@ -324,7 +326,7 @@ func newRevisionPGFixture(t *testing.T, setup *db.DB, trace *revisionPGTrace) *r
 		t.Fatal(err)
 	}
 	const size = int64(4096)
-	if err := setup.QueryRowContext(ctx, `INSERT INTO tracks(identity_hash,title,storage_key,source_file_hash,file_size_bytes) VALUES($1,'Revision qualification',$2,$3,$4) RETURNING id`, uuid.NewString(), f.key, f.hash, size).Scan(&f.track); err != nil {
+	if err := setup.QueryRowContext(ctx, `INSERT INTO tracks(identity_hash,title,storage_key,source_file_hash,file_size_bytes) VALUES($1,'Revision qualification',$2,$3,$4) RETURNING id`, trackIdentity, f.key, f.hash, size).Scan(&f.track); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := setup.ExecContext(ctx, `INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, f.user, f.track); err != nil {

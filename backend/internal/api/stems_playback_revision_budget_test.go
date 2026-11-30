@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -43,7 +44,11 @@ func stemBudgetWait(t *testing.T, signal <-chan struct{}, description string) {
 type stemBudgetPlanKey struct{}
 type stemBudgetPlan struct {
 	store, terminal *stemBudgetGate
-	cancelAtStore   bool
+	events          *stemRevisionEvents
+	statAborted     chan struct{}
+	storeKey        string
+	abortAtStore    bool
+	deadline        time.Duration
 	beginErr        bool
 	commitErr       bool
 }
@@ -100,7 +105,10 @@ func (c *stemBudgetConn) BeginTx(ctx context.Context, opts driver.TxOptions) (dr
 	if plan != nil && plan.beginErr {
 		return nil, errors.New("fixture refused to begin")
 	}
-	c.state.events = nil
+	c.events = &stemRevisionEvents{}
+	if plan != nil && plan.events != nil {
+		c.events = plan.events
+	}
 	tx, err := c.stemRevisionConn.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -141,7 +149,7 @@ func (tx *stemBudgetTx) Commit() error {
 }
 
 func (tx *stemBudgetTx) Rollback() error {
-	if tx.plan != nil && tx.plan.cancelAtStore {
+	if tx.plan != nil && tx.plan.abortAtStore {
 		close(tx.plan.terminal.entered)
 		<-tx.plan.terminal.proceed
 	}
@@ -150,15 +158,26 @@ func (tx *stemBudgetTx) Rollback() error {
 
 func (f *stemBudgetFixture) StatObject(ctx context.Context, key string) (*storage.ObjectInfo, error) {
 	f.record(stemBudgetCalls{stats: 1})
-	if plan := budgetPlan(ctx); plan != nil && plan.store != nil && key == f.state.key {
+	plan := budgetPlan(ctx)
+	if plan != nil && plan.events != nil {
+		plan.events.record("stat:" + key)
+	}
+	if plan != nil && plan.store != nil && key == plan.storeKey {
 		close(plan.store.entered)
 		select {
 		case <-plan.store.proceed:
 		case <-ctx.Done():
-			if plan.cancelAtStore {
+			plan.events.record("stat:" + ctx.Err().Error())
+			if plan.abortAtStore {
 				// Make database/sql's asynchronous rollback win before the
 				// callback returns and the repository's defer can run.
 				<-plan.terminal.entered
+				close(plan.statAborted)
+			}
+			if key != f.state.key {
+				// A storage adapter need not return a context error when the
+				// budget expires; even a wrong-size result is inconclusive.
+				return &storage.ObjectInfo{}, nil
 			}
 			return nil, ctx.Err()
 		}
@@ -166,13 +185,16 @@ func (f *stemBudgetFixture) StatObject(ctx context.Context, key string) (*storag
 	return &storage.ObjectInfo{Size: f.sizes[key]}, nil
 }
 
-func (f *stemBudgetFixture) PresignGetObject(_ context.Context, key string, _ time.Duration) (string, error) {
+func (f *stemBudgetFixture) PresignGetObject(ctx context.Context, key string, _ time.Duration) (string, error) {
 	f.record(stemBudgetCalls{signs: 1})
+	if plan := budgetPlan(ctx); plan != nil && plan.events != nil {
+		plan.events.record("sign:" + key)
+	}
 	return "https://objects.invalid/" + key, nil
 }
 
 func TestStemsPlaybackRevisionConnectionBudget(t *testing.T) {
-	for _, mode := range []string{"canceled-rollback", "commit-error", "commit"} {
+	for _, mode := range []string{"canceled-rollback", "source-stat-deadline", "member-stat-deadline", "commit-error", "commit"} {
 		t.Run(mode, func(t *testing.T) {
 			state, objects, members := stemRevisionFixtureData(t, false)
 			f := &stemBudgetFixture{state: state, sizes: objects.sizes}
@@ -188,7 +210,14 @@ func TestStemsPlaybackRevisionConnectionBudget(t *testing.T) {
 			scoped := path + "?includeUrls=1&sourceRevision=" + rev
 
 			startHeld := func(plan *stemBudgetPlan) (*httptest.ResponseRecorder, <-chan struct{}, context.CancelFunc) {
-				ctx, cancel := context.WithCancel(t.Context())
+				plan.events = &stemRevisionEvents{}
+				ctx := t.Context()
+				var cancel context.CancelFunc
+				if plan.deadline > 0 {
+					ctx, cancel = context.WithTimeout(ctx, plan.deadline)
+				} else {
+					ctx, cancel = context.WithCancel(ctx)
+				}
 				req := stemRevisionRequest(t, http.MethodGet, scoped, "", state.owner).WithContext(context.WithValue(ctx, stemBudgetPlanKey{}, plan))
 				rec, done := httptest.NewRecorder(), make(chan struct{})
 				go func() { defer close(done); router.ServeHTTP(rec, req) }()
@@ -200,7 +229,7 @@ func TestStemsPlaybackRevisionConnectionBudget(t *testing.T) {
 					cancel()
 					<-done
 				})
-				stemBudgetWait(t, plan.store.entered, "generated source StatObject")
+				stemBudgetWait(t, plan.store.entered, "held StatObject")
 				return rec, done, cancel
 			}
 			serve := func(path string, plan *stemBudgetPlan) *httptest.ResponseRecorder {
@@ -240,14 +269,26 @@ func TestStemsPlaybackRevisionConnectionBudget(t *testing.T) {
 				}
 			}
 
-			first := &stemBudgetPlan{store: newStemBudgetGate(), terminal: newStemBudgetGate(), cancelAtStore: mode == "canceled-rollback", commitErr: mode == "commit-error"}
-			second := &stemBudgetPlan{store: newStemBudgetGate()}
+			first := &stemBudgetPlan{store: newStemBudgetGate(), terminal: newStemBudgetGate(), storeKey: state.key, commitErr: mode == "commit-error"}
+			if mode == "source-stat-deadline" || mode == "member-stat-deadline" {
+				first.deadline = time.Second
+			}
+			first.abortAtStore = mode == "canceled-rollback" || first.deadline > 0
+			if first.abortAtStore {
+				first.statAborted = make(chan struct{})
+			}
+			wantStats := 2
+			if mode == "member-stat-deadline" {
+				first.storeKey = members[0].Key
+				wantStats++ // original source before the held first member
+			}
+			second := &stemBudgetPlan{store: newStemBudgetGate(), storeKey: state.key}
 			firstRec, firstDone, cancelFirst := startHeld(first)
 			secondRec, secondDone, _ := startHeld(second)
-			if got := f.counts(); got != (stemBudgetCalls{begins: 2, queries: 4, stats: 2}) || raw.Stats().InUse != 2 {
+			if got := f.counts(); got != (stemBudgetCalls{begins: 2, queries: 4, stats: wantStats}) || raw.Stats().InUse != 2 {
 				t.Fatalf("expected two transactions parked in generated store: calls=%+v pool=%+v", got, raw.Stats())
 			}
-			assertBusy("both sources held")
+			assertBusy("both object stats held")
 
 			ctx, cancelRead := context.WithTimeout(t.Context(), time.Second)
 			defer cancelRead()
@@ -263,13 +304,15 @@ func TestStemsPlaybackRevisionConnectionBudget(t *testing.T) {
 			}
 			t.Log("unrelated same-pool read and registered legacy GET succeeded at the limit")
 
-			if first.cancelAtStore {
+			switch {
+			case mode == "canceled-rollback":
 				cancelFirst()
-			} else {
+			case first.deadline == 0:
 				first.store.release()
 			}
 			stemBudgetWait(t, first.terminal.entered, "driver transaction settlement")
-			if first.cancelAtStore {
+			if first.abortAtStore {
+				stemBudgetWait(t, first.statAborted, "StatObject observing the ended budget")
 				// The canceled callback may already have returned; a plain
 				// deferred Tx.Rollback can now return ErrTxDone too early.
 				select {
@@ -279,12 +322,35 @@ func TestStemsPlaybackRevisionConnectionBudget(t *testing.T) {
 				}
 			}
 			assertBusy("driver settlement held")
+			var wantAbort []string
+			if first.abortAtStore {
+				cause := context.Canceled
+				if first.deadline > 0 {
+					cause = context.DeadlineExceeded
+				}
+				wantAbort = []string{"begin", "snapshot", "worker-row", "stat:" + state.key}
+				if first.storeKey != state.key {
+					wantAbort = append(wantAbort, "stat:"+first.storeKey)
+				}
+				wantAbort = append(wantAbort, "stat:"+cause.Error(), "rollback")
+			}
 			first.terminal.release()
+			if first.abortAtStore {
+				// Observe while database/sql can be recording its rollback.
+				got := first.events.snapshot()
+				if !slices.Equal(got, wantAbort) && !slices.Equal(got, wantAbort[:len(wantAbort)-1]) {
+					t.Fatalf("unexpected live cancellation ordering: %v, want prefix of %v", got, wantAbort)
+				}
+			}
 			stemBudgetWait(t, firstDone, "first request after driver settlement")
+			if first.abortAtStore {
+				if got := first.events.snapshot(); !slices.Equal(got, wantAbort) {
+					t.Fatalf("cancellation must roll back without more IO or a final lock: got %v want %v", got, wantAbort)
+				}
+				t.Log("object Stat saw cancellation; rollback settled before refusal without presigns, final lock or commit")
+			}
 			switch mode {
-			case "canceled-rollback":
-				requireStemRevisionRefusal(t, firstRec, http.StatusConflict, "STEMS_SOURCE_CHANGED")
-			case "commit-error":
+			case "canceled-rollback", "source-stat-deadline", "member-stat-deadline", "commit-error":
 				requireStemRevisionRefusal(t, firstRec, http.StatusServiceUnavailable, "STEMS_REVISION_UNAVAILABLE")
 			default:
 				assertSuccess(firstRec)

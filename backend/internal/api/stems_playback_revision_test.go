@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,18 +69,46 @@ type stemRevisionDB struct {
 	row                                                 db.TrackStems
 	trackVersion, membershipVersion, publicationVersion int
 	commitErr                                           error
-	events                                              []string
 }
 
-type stemRevisionConnector struct{ state *stemRevisionDB }
+// The timeline is not row state: database/sql can record an asynchronous
+// rollback while the test is observing events from SQL and storage.
+type stemRevisionEvents struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (e *stemRevisionEvents) record(event string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, event)
+}
+
+func (e *stemRevisionEvents) snapshot() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.events)
+}
+
+func (e *stemRevisionEvents) reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = nil
+}
+
+type stemRevisionConnector struct {
+	state  *stemRevisionDB
+	events *stemRevisionEvents
+}
 
 func (c stemRevisionConnector) Connect(context.Context) (driver.Conn, error) {
-	return &stemRevisionConn{state: c.state}, nil
+	return &stemRevisionConn{state: c.state, events: c.events}, nil
 }
 func (stemRevisionConnector) Driver() driver.Driver { return nil }
 
 type stemRevisionConn struct {
 	state    *stemRevisionDB
+	events   *stemRevisionEvents
 	snapshot stemRevisionDB
 	step     int
 }
@@ -98,7 +128,7 @@ func (c *stemRevisionConn) BeginTx(ctx context.Context, opts driver.TxOptions) (
 		c.state.t.Error("unbounded publication transaction")
 	}
 	c.step = 0
-	c.state.record("begin")
+	c.events.record("begin")
 	return c, nil
 }
 func (c *stemRevisionConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -114,7 +144,7 @@ func (c *stemRevisionConn) QueryContext(_ context.Context, query string, args []
 	switch c.step {
 	case 1:
 		c.snapshot = *c.state
-		c.state.record("snapshot")
+		c.events.record("snapshot")
 		if !strings.HasPrefix(q, "SELECT s.id, COALESCE(t.storage_key, ''), t.source_file_hash, COALESCE(t.file_size_bytes, 0), t.private_owner_id IS NOT NULL ") || strings.Contains(q, "FOR SHARE") {
 			c.state.t.Errorf("expected initial unlocked rendition join, got %s", q)
 		}
@@ -123,13 +153,13 @@ func (c *stemRevisionConn) QueryContext(_ context.Context, query string, args []
 		}
 		return revisionRow(c.snapshot.row.ID, c.snapshot.key, c.snapshot.hash, c.snapshot.size, c.snapshot.privateOwner != uuid.Nil), nil
 	case 2:
-		c.state.record("worker-row")
+		c.events.record("worker-row")
 		if !strings.Contains(q, "FROM track_stems WHERE id = $1") || len(args) != 1 || args[0].Value != c.snapshot.row.ID {
 			c.state.t.Errorf("worker row escaped joined snapshot: %s %v", q, args)
 		}
 		return revisionWorkerRow(c.snapshot.row), nil
 	case 3:
-		c.state.record("lock")
+		c.events.record("lock")
 		if !strings.HasSuffix(q, "FOR SHARE OF t, ul, s") || !strings.HasPrefix(q, "SELECT s.id FROM tracks") {
 			c.state.t.Errorf("missing final all-row non-key write fence: %s", q)
 			return nil, errors.New("bad row lock")
@@ -143,14 +173,13 @@ func (c *stemRevisionConn) QueryContext(_ context.Context, query string, args []
 	}
 }
 func (c *stemRevisionConn) Commit() error {
-	c.state.record("commit")
+	c.events.record("commit")
 	if c.step != 3 {
 		c.state.t.Error("committed without the final row locks")
 	}
 	return c.state.commitErr
 }
-func (c *stemRevisionConn) Rollback() error   { c.state.record("rollback"); return nil }
-func (s *stemRevisionDB) record(event string) { s.events = append(s.events, event) }
+func (c *stemRevisionConn) Rollback() error { c.events.record("rollback"); return nil }
 
 type stemRevisionRows struct {
 	values []driver.Value
@@ -179,13 +208,13 @@ func (r *stemRevisionRows) Next(dest []driver.Value) error {
 
 type heldStemRevisionStorage struct {
 	stemDownloadStore
-	state            *stemRevisionDB
+	events           *stemRevisionEvents
 	holdEvent        string
 	entered, release chan struct{}
 }
 
 func (s *heldStemRevisionStorage) enter(ctx context.Context, event string) {
-	s.state.record(event)
+	s.events.record(event)
 	if event == s.holdEvent {
 		close(s.entered)
 		select {
@@ -224,7 +253,7 @@ func stemRevisionFixtureData(t *testing.T, private bool) (*stemRevisionDB, *held
 	if err := json.Unmarshal(m.Artifacts, &a); err != nil {
 		t.Fatal(err)
 	}
-	store := &heldStemRevisionStorage{state: state, stemDownloadStore: stemDownloadStore{sizes: map[string]int64{state.key: state.size}}}
+	store := &heldStemRevisionStorage{events: &stemRevisionEvents{}, stemDownloadStore: stemDownloadStore{sizes: map[string]int64{state.key: state.size}}}
 	for _, member := range a.Objects {
 		store.sizes[member.Key] = member.Bytes
 	}
@@ -234,7 +263,7 @@ func stemRevisionFixtureData(t *testing.T, private bool) (*stemRevisionDB, *held
 func stemRevisionFixture(t *testing.T, private bool) (*stemRevisionDB, *heldStemRevisionStorage, *Router, []stems.Member) {
 	t.Helper()
 	state, store, members := stemRevisionFixtureData(t, private)
-	raw := sql.OpenDB(stemRevisionConnector{state})
+	raw := sql.OpenDB(stemRevisionConnector{state: state, events: store.events})
 	raw.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = raw.Close() })
 	track := &db.Track{ID: 42, StorageKey: sql.NullString{String: state.key, Valid: true},
@@ -261,7 +290,7 @@ func stemRevisionRequest(t *testing.T, method, path, body string, owner uuid.UUI
 func requireStemRevisionRefusal(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	body := decodeStemsBody(t, rec)
-	if rec.Code != status || rec.Header().Get("Cache-Control") != "no-store" || len(body) != 2 || body["code"] != code || body["message"] == nil {
+	if rec.Code != status || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Content-Type") != "application/json" || len(body) != 2 || body["code"] != code || body["message"] == nil {
 		t.Fatalf("status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
 	}
 }
@@ -278,7 +307,8 @@ func TestStemsPlaybackRevisionMatchesRegisteredPlaybackDescriptor(t *testing.T) 
 			}
 			revision := playback.URLs[0].SourceRevision
 			for _, urls := range []bool{false, true} {
-				state.events, store.signed = nil, nil
+				store.events.reset()
+				store.signed = nil
 				query := "?sourceRevision=" + revision
 				if urls {
 					query += "&includeUrls=1"
@@ -308,8 +338,8 @@ func TestStemsPlaybackRevisionMatchesRegisteredPlaybackDescriptor(t *testing.T) 
 					t.Fatal("revision-only read signed a URL")
 				}
 				want = append(want, "lock", "commit")
-				if strings.Join(state.events, "|") != strings.Join(want, "|") {
-					t.Fatalf("unexpected ordering: %v want %v", state.events, want)
+				if got := store.events.snapshot(); !slices.Equal(got, want) {
+					t.Fatalf("unexpected ordering: %v want %v", got, want)
 				}
 				for key := range decodeStemsBody(t, rec) {
 					if strings.Contains(strings.ToLower(key), "grant") || strings.Contains(strings.ToLower(key), "align") {
@@ -336,7 +366,8 @@ func TestStemsPlaybackRevisionRejectsUnqualifiedInputs(t *testing.T) {
 		{"other-private-owner", 404, "TRACK_NOT_FOUND"}, {"missing-publication", 404, "TRACK_NOT_FOUND"},
 		{"wrong-worker-key", 409, "STEMS_MANIFEST_INVALID"}, {"wrong-generation", 409, "STEMS_MANIFEST_INVALID"},
 		{"no-attempt", 409, "STEMS_MANIFEST_INVALID"}, {"pending", 409, "STEMS_NOT_READY"},
-		{"wrong-source-size", 409, "STEMS_SOURCE_CHANGED"}, {"missing-member-object", 409, "STEMS_MEMBER_UNAVAILABLE"},
+		{"missing-source-object", 409, "STEMS_SOURCE_CHANGED"}, {"wrong-source-size", 409, "STEMS_SOURCE_CHANGED"},
+		{"missing-member-object", 409, "STEMS_MEMBER_UNAVAILABLE"}, {"wrong-member-size", 409, "STEMS_MEMBER_UNAVAILABLE"},
 		{"sign-error", 503, "STEMS_DOWNLOAD_UNAVAILABLE"}, {"commit-error", 503, "STEMS_REVISION_UNAVAILABLE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -383,10 +414,14 @@ func TestStemsPlaybackRevisionRejectsUnqualifiedInputs(t *testing.T) {
 				state.row.AttemptID = ""
 			case "pending":
 				state.row.Status = db.StemsStatusPending
+			case "missing-source-object":
+				delete(store.sizes, state.key)
 			case "wrong-source-size":
 				store.sizes[state.key]++
 			case "missing-member-object":
 				delete(store.sizes, members[len(members)-1].Key)
+			case "wrong-member-size":
+				store.sizes[members[len(members)-1].Key]++
 			case "sign-error":
 				store.signErrKey = members[len(members)-1].Key
 				wantSigns = len(members) - 1
@@ -400,11 +435,25 @@ func TestStemsPlaybackRevisionRejectsUnqualifiedInputs(t *testing.T) {
 			if len(store.signed) != wantSigns {
 				t.Fatalf("signed %d before refusal, want %d", len(store.signed), wantSigns)
 			}
-			if tc.status == 400 && len(state.events) != 0 {
-				t.Fatalf("invalid wire reached DB: %v", state.events)
+			events := store.events.snapshot()
+			if tc.status == 400 && len(events) != 0 {
+				t.Fatalf("invalid wire reached DB: %v", events)
 			}
-			if tc.name != "commit-error" && tc.name != "sign-error" && tc.name != "missing-member-object" && tc.name != "wrong-source-size" {
-				for _, e := range state.events {
+			switch tc.name {
+			case "commit-error", "sign-error":
+			case "missing-source-object", "wrong-source-size", "missing-member-object", "wrong-member-size":
+				want := []string{"begin", "snapshot", "worker-row", "stat:" + state.key}
+				if tc.code == "STEMS_MEMBER_UNAVAILABLE" {
+					for _, m := range members {
+						want = append(want, "stat:"+m.Key)
+					}
+				}
+				want = append(want, "rollback")
+				if !slices.Equal(events, want) {
+					t.Fatalf("live-context conflict ordering: got %v want %v", events, want)
+				}
+			default:
+				for _, e := range events {
 					if strings.HasPrefix(e, "stat:") {
 						t.Fatalf("refused before storage but got %s", e)
 					}
@@ -451,8 +500,8 @@ func TestStemsPlaybackRevisionWithholdsEnteredResponsesOnTupleChange(t *testing.
 			case <-time.After(3 * time.Second):
 				t.Fatal("timed out entering real storage delegate")
 			}
-			if state.events[len(state.events)-1] != store.holdEvent {
-				t.Fatalf("fence did not follow entered delegate: %v", state.events)
+			if got := store.events.snapshot(); len(got) == 0 || got[len(got)-1] != store.holdEvent {
+				t.Fatalf("fence did not follow entered delegate: %v", got)
 			}
 			// Actor changes the row versions, even when all logical values are
 			// restored before the read resumes. Channels serialize the fixture.
@@ -486,8 +535,8 @@ func TestStemsPlaybackRevisionWithholdsEnteredResponsesOnTupleChange(t *testing.
 			close(store.release)
 			<-done
 			requireStemRevisionRefusal(t, rec, 409, "STEMS_PUBLICATION_CHANGED")
-			if got := state.events[len(state.events)-2:]; got[0] != "lock" || got[1] != "rollback" {
-				t.Fatalf("expected final lock to withdraw result: %v", state.events)
+			if got := store.events.snapshot(); len(got) < 2 || !slices.Equal(got[len(got)-2:], []string{"lock", "rollback"}) {
+				t.Fatalf("expected final lock to withdraw result: %v", got)
 			}
 			wantSigns := len(members)
 			if name == "provenance-only-ABA" {
@@ -499,7 +548,8 @@ func TestStemsPlaybackRevisionWithholdsEnteredResponsesOnTupleChange(t *testing.
 			if strings.HasSuffix(name, "ABA") {
 				// An independent new request for current identical facts may use
 				// them; the earlier response cannot inherit this authority.
-				state.events, store.signed, store.holdEvent = nil, nil, ""
+				store.events.reset()
+				store.signed, store.holdEvent = nil, ""
 				rec = httptest.NewRecorder()
 				router.ServeHTTP(rec, stemRevisionRequest(t, http.MethodGet, "/api/v1/tracks/42/stems"+query, "", state.owner))
 				if rec.Code != 200 || decodeStemsBody(t, rec)["publicationSourceRevision"] != revision || len(store.signed) != wantSigns {
