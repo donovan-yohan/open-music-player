@@ -107,6 +107,9 @@ class VoicePool {
   final int _maxVoices;
   final int _warmSpareVoices;
   final Duration _prepareTimeout;
+  // Ordinary preparation's soft late-join budget is not a failure deadline
+  // for a cold signed load. Bound just the selected renewal's Load ACK.
+  static const _renewalLoadTimeout = Duration(seconds: 15);
   final Duration _lookAhead;
   final Duration _driftCheckInterval;
   final Duration _driftSpeedNudgeThreshold;
@@ -602,7 +605,8 @@ class VoicePool {
       if (!isCurrent()) return;
       await _releaseChangedSources(active,
           generation: generation,
-          validateResolvedIdentities: validateResolvedIdentities);
+          validateResolvedIdentities: validateResolvedIdentities,
+          renewalCueId: renewalCueId);
       if (!isCurrent()) return;
 
       final prepareTasks = <(Future<_PreparedVoice?>, bool)>[];
@@ -616,9 +620,10 @@ class VoicePool {
           }
           continue;
         }
+        final requiresAck = clip.id == renewalCueId;
         prepareTasks.add((
-          _prepareNewVoice(clip, globalMs, generation),
-          clip.id == renewalCueId,
+          _prepareNewVoice(clip, globalMs, generation, renewal: requiresAck),
+          requiresAck,
         ));
       }
 
@@ -653,10 +658,21 @@ class VoicePool {
       await _commitReady(active, globalMs, generation,
           modelRevision: modelRevision);
       if (!isCurrent()) return;
-      if (activeIds.contains(renewalCueId) &&
-          (_activeSourceIdentities[renewalCueId] == null ||
-              _voiceStatus[renewalCueId] == VoiceEventKind.error)) {
-        throw StateError('Renewed source did not acknowledge load');
+      if (renewalCueId != null) {
+        final voice = _activeVoices[renewalCueId];
+        final owner = _sourceOwners[voice];
+        final clip = _activeClips[renewalCueId];
+        if (!activeIds.contains(renewalCueId) ||
+            clip == null ||
+            voice == null ||
+            !voice.isLoaded ||
+            owner == null ||
+            owner.source == null ||
+            !identical(owner.signedSource, clip.signedSource) ||
+            _activeSourceIdentities[renewalCueId] == null ||
+            _voiceStatus[renewalCueId] == VoiceEventKind.error) {
+          throw StateError('Renewed source did not acknowledge load');
+        }
       }
       _lateJoinTimedOut(active, globalMs, generation);
       settled = true;
@@ -763,14 +779,18 @@ class VoicePool {
 
   Future<void> _releaseChangedSources(List<MixClip> active,
       {required int generation,
-      required bool validateResolvedIdentities}) async {
+      required bool validateResolvedIdentities,
+      String? renewalCueId}) async {
     for (final clip in active) {
       if (generation != _generation) return;
       final voice = _activeVoices[clip.id];
       if (voice == null) continue;
       final owner = _sourceOwners[voice];
-      if (!await _shouldReloadActiveClip(clip,
-          validateResolvedIdentity: validateResolvedIdentities)) {
+      // A renewal publishes a new binding, even if the signed URI and
+      // revision are unchanged. An incumbent ACK cannot vouch for it.
+      if (clip.id != renewalCueId &&
+          !await _shouldReloadActiveClip(clip,
+              validateResolvedIdentity: validateResolvedIdentities)) {
         continue;
       }
       if (!_isCurrentVoice(clip.id, voice, generation) ||
@@ -820,9 +840,11 @@ class VoicePool {
       if (discard) {
         try {
           await _setVoiceVolume(voice, 0);
-        } finally {
-          await voice.release();
+        } catch (_) {
+          // Best effort. Unload, not mute, proves this voice no longer
+          // consumes the source. A failed unload still quarantines it.
         }
+        await voice.release();
       } else {
         await _setVoiceVolume(voice, 0);
         await _applyNeutralPlaybackTuning(voice);
@@ -836,12 +858,14 @@ class VoicePool {
   }
 
   Future<_PreparedVoice?> _prepareNewVoice(
-      MixClip clip, int globalMs, int generation) async {
+      MixClip clip, int globalMs, int generation,
+      {bool renewal = false}) async {
     if (!_started || generation != _generation) return null;
     final voice = _acquireIdleVoice();
     if (voice == null) return null;
 
-    var result = await _prepareWithVoice(clip, globalMs, generation, voice);
+    var result = await _prepareWithVoice(clip, globalMs, generation, voice,
+        renewal: renewal);
     if (result.prepared != null || !result.shouldRetryAfterFreeingActive) {
       return result.prepared;
     }
@@ -854,7 +878,8 @@ class VoicePool {
       _idleVoices.add(fallback);
       return null;
     }
-    result = await _prepareWithVoice(clip, globalMs, generation, fallback);
+    result = await _prepareWithVoice(clip, globalMs, generation, fallback,
+        renewal: renewal);
     return result.prepared;
   }
 
@@ -862,8 +887,9 @@ class VoicePool {
     MixClip clip,
     int globalMs,
     int generation,
-    Voice voice,
-  ) async {
+    Voice voice, {
+    required bool renewal,
+  }) async {
     final modelRevision = _modelRevision;
     final owner = _VoiceSourceOwner(clip);
     _revokeSourceReads();
@@ -874,6 +900,7 @@ class VoicePool {
     _voiceStatus[clip.id] = VoiceEventKind.buffering;
     _publishStatus();
 
+    var expired = false;
     try {
       await _gainDrains[voice];
       if (!_isCurrentVoice(clip.id, voice, generation) ||
@@ -902,10 +929,28 @@ class VoicePool {
       // A reload can reset player-side state, so the cached gain no longer
       // describes the player.
       _voiceGain.remove(voice);
-      await _nativeMutation(
+      final load = _nativeMutation(
           voice,
           () => voice.load(source.uri,
               initialLocalPositionMs: _localPosition(clip, globalMs)));
+      if (renewal) {
+        await load.timeout(_renewalLoadTimeout, onTimeout: () {
+          expired = true;
+          if (identical(_activeVoices[clip.id], voice) &&
+              identical(_sourceOwners[voice], owner)) {
+            // Detach synchronously, keeping the voice and lease off the idle
+            // list until its own Load and then unload have actually settled.
+            // Late Ready sees no assignment; disposal also drains this tail.
+            owner.revokeRead(terminal: true);
+            unawaited(_releaseClip(clip.id, voice, discard: true)
+                .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+          }
+          throw TimeoutException(
+              'Renewed source did not acknowledge load', _renewalLoadTimeout);
+        });
+      } else {
+        await load;
+      }
       if (!_isCurrentVoice(clip.id, voice, generation) ||
           !identical(_sourceOwners[voice], owner)) {
         await _retirePreparedVoice(clip.id, voice, owner);
@@ -921,6 +966,7 @@ class VoicePool {
       _updateBufferingHold();
       return _PrepareResult(prepared: _PreparedVoice(clip, voice));
     } catch (error, stack) {
+      if (expired) rethrow; // The detached native tail owns retirement.
       if (modelRevision != _modelRevision ||
           !_isCurrentVoice(clip.id, voice, generation) ||
           !identical(_sourceOwners[voice], owner)) {

@@ -132,15 +132,22 @@ void main() {
       }
       handler.next(options);
     }));
-    final pending = expectLater(
-        f.client.requestChords(old), throwsA(_error(PlayAlongFailure.retired)));
-    await entered.future;
-    await f.playback.skipToNext();
-    await _drain();
-    expect(f.playback.capturePlayAlongSource()!.trackId, 43);
-    release.complete();
-    await pending;
-    expect(f.calls, isEmpty);
+    final pending = f.client.requestChords(old);
+    // Observe completion even if the fixture fails before checking its result.
+    final settled =
+        pending.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    try {
+      await _atGate(entered.future, release, 'chord POST interceptor',
+          () async {
+        await f.playback.skipToNext();
+        await _drain();
+        expect(f.playback.capturePlayAlongSource()!.trackId, 43);
+      });
+      await expectLater(pending, throwsA(_error(PlayAlongFailure.retired)));
+      expect(f.calls, isEmpty);
+    } finally {
+      await settled;
+    }
   });
 
   for (final (name, interrupted, retired) in [
@@ -233,12 +240,18 @@ void main() {
     final outgoing = f.voice;
     final pause = outgoing.holdNextPause();
     final pausing = f.playback.pause();
-    await pause.entered.future;
-    expect(old.isCurrent, isTrue);
-    final seeking = old.seek(const Duration(milliseconds: 3000));
-    final skipping = f.playback.skipToNext();
-    pause.release.complete();
-    await pausing;
+    late final Future<bool> seeking;
+    late final Future<void> skipping;
+    try {
+      await _atGate(pause.entered.future, pause.release, 'fake voice Pause',
+          () async {
+        expect(old.isCurrent, isTrue);
+        seeking = old.seek(const Duration(milliseconds: 3000));
+        skipping = f.playback.skipToNext();
+      });
+    } finally {
+      await pausing;
+    }
     expect(await seeking, isFalse);
     await skipping;
     await _drain();
@@ -271,29 +284,29 @@ void main() {
     expect(f.calls, isEmpty);
   });
 
-  test(
-      'queue refresh with changed revision cannot relabel unchanged loaded voice',
+  test('same-URI Queue renewal needs a new load before admitting the revision',
       () async {
     final f = await _Fixture.create();
     await f.start();
     final old = f.playback.capturePlayAlongSource()!;
     final callsBefore = f.signedCalls;
     final loadsBefore = f.voices.expand((v) => v.loads).length;
-    // Same exact signed URI, near-expiry forces refresh. Existing playback
-    // intentionally retains a voice when the URI/placement are unchanged.
+    final uri = f.voice.loads.last;
+    // Near-expiry forces refresh; the wire deliberately keeps the exact URI.
     f.revision = _b;
     await f.playback.play();
     await _drain();
     expect(f.signedCalls, callsBefore + 1);
-    expect(f.voices.expand((v) => v.loads), hasLength(loadsBefore));
+    expect(f.voices.expand((v) => v.loads), hasLength(loadsBefore + 1));
+    expect(f.voice.loads.last, uri);
     expect(old.isCurrent, isFalse);
-    expect(f.playback.capturePlayAlongSource(), isNull);
+    final renewed = f.playback.capturePlayAlongSource()!;
+    expect(renewed.sourceRevision, _b);
+    expect(renewed.sameLifetime(old), isFalse);
     await expectLater(
         f.client.requestChords(old), throwsA(_error(PlayAlongFailure.retired)));
     expect(await old.seek(const Duration(seconds: 1)), isFalse);
     expect(f.calls, isEmpty);
-    await f.start();
-    expect(f.playback.capturePlayAlongSource()!.sourceRevision, _b);
   });
 
   test('response after same-track ABA is refused; fresh request wins',
@@ -392,6 +405,19 @@ void main() {
 
 Matcher _error(PlayAlongFailure cause) =>
     isA<PlayAlongException>().having((e) => e.failure, 'failure', cause);
+Future<void> _atGate(Future<void> entered, Completer<void> release,
+    String label, Future<void> Function() whileHeld) async {
+  const deadline = Duration(seconds: 3);
+  try {
+    await entered.timeout(deadline,
+        onTimeout: () =>
+            throw TimeoutException('Did not enter $label', deadline));
+    await whileHeld();
+  } finally {
+    release.complete();
+  }
+}
+
 Future<void> _drain() => Future<void>.delayed(Duration.zero);
 
 class _Fixture {

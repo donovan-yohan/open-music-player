@@ -3,6 +3,7 @@ import 'package:audio_service/audio_service.dart' show MediaItem;
 import '../../models/track.dart';
 import '../../models/track_analysis.dart';
 import '../../shared/models/track.dart' show trackArtworkKindFromPayload;
+import 'playback_analysis_origin.dart';
 import 'playback_session.dart' show PlaybackCue, PlaybackSnapshot;
 import 'queue_ordering.dart';
 
@@ -75,6 +76,10 @@ QueueTrack playbackTrackForMediaItem(
   final duration = item.duration ?? Duration.zero;
   final extras = item.extras;
   final artworkKind = trackArtworkKindFromPayload(extras);
+  final analysis = trackAnalysisFromTrackJson(
+    Map<String, dynamic>.from(extras ?? const {}),
+  );
+  if (analysis != null) markPlaybackAnalysisProjection(item, analysis);
   return QueueTrack(
     id: queueItemId,
     queueItemId: queueItemId,
@@ -86,9 +91,7 @@ QueueTrack playbackTrackForMediaItem(
     artworkUrl: item.artUri?.toString(),
     artworkKind: artworkKind,
     addedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-    analysis: trackAnalysisFromTrackJson(
-      Map<String, dynamic>.from(item.extras ?? const {}),
-    ),
+    analysis: analysis,
   );
 }
 

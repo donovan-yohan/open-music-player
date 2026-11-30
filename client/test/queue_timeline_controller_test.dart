@@ -1397,6 +1397,58 @@ void main() {
       await harness.dispose();
     });
 
+    for (final rate in [1.0, 2.0]) {
+      test('signed renewal maps a trimmed source offset at rate $rate',
+          () async {
+        final voice = FakeVoice('renewal');
+        final harness = _Harness(voiceFactory: () => voice);
+        addTearDown(harness.dispose);
+        final controller = harness.controller;
+        final item = _item('1', seconds: 20);
+        final session = MixSession(
+          sessionId: 'trimmed-renewal',
+          clips: [
+            MixSessionClip(
+              clipId: 'trimmed',
+              queueItemId: 'exact-occurrence',
+              trackId: '1',
+              sourceDurationMs: 20000,
+              sourceStartMs: 3000,
+              sourceEndMs: 15000,
+              timelineStartMs: 5000,
+              playbackRate: rate,
+            ),
+          ],
+        );
+        await controller.setQueue([item], session: session);
+        await controller.seek(const Duration(milliseconds: 4000));
+        final expectedGlobal = rate == 1 ? 9000 : 7000;
+        expect(harness.engine.positionMs, expectedGlobal);
+        expect(controller.livePosition.inMilliseconds, 4000);
+        await _waitUntil(() => voice.currentLocalPositionMs == 7000);
+        expect(voice.currentLocalPositionMs, 7000);
+        final replacement =
+            item.copyWith(extras: {'url': 'https://example.com/renewed.mp3'});
+        final installed = await controller.renewQueueItemSource(
+          0,
+          (live) {
+            expect(live, same(item));
+            return (item: replacement, differentRendition: false);
+          },
+          guard: () => true,
+          canPublish: () => true,
+        );
+        expect(installed, controller.queueSourceGeneration);
+        expect(controller.snapshot.currentMediaItem, same(replacement));
+        expect(controller.snapshot.currentCueId, 'trimmed');
+        expect(
+            controller.snapshot.globalPosition.inMilliseconds, expectedGlobal);
+        expect(controller.snapshot.localPosition.inMilliseconds, 4000);
+        expect(voice.currentLocalPositionMs, 7000);
+        expect(voice.isPlaying, isFalse);
+      });
+    }
+
     test('active legacy restore defers adoption until playback is idle',
         () async {
       final voices = <_RecordingVoice>[];

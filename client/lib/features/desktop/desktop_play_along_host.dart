@@ -143,7 +143,9 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
         // A published source can qualify later on a voice-only edge. Observe
         // before checking readiness, and keep one observer across dock visits.
         _voiceChanges = playback.playAlongVoiceChanges.listen((_) {
-          if (mounted && identical(_playback, playback) && identical(_api, api)) {
+          if (mounted &&
+              identical(_playback, playback) &&
+              identical(_api, api)) {
             _playbackChanged();
           }
         });

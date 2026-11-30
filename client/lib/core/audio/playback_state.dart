@@ -25,6 +25,7 @@ import '../models/settings_model.dart';
 import 'audio_focus_playback.dart';
 import 'queue_continuation.dart';
 import 'local_audio_artifact_resolver.dart';
+import 'playback_analysis_origin.dart';
 import 'playback_media_item_source.dart';
 import 'playback_queue_projection.dart';
 import 'playback_session.dart';
@@ -34,6 +35,9 @@ import 'queue_timeline_controller.dart';
 import 'queue_ordering.dart';
 import 'queue_persistence.dart';
 import 'signed_audio_url_service.dart';
+
+export 'playback_analysis_origin.dart'
+    show PlaybackAnalysisOrigin, PlaybackAnalysisUpdate;
 
 class AudioPlaybackDefaults {
   const AudioPlaybackDefaults({this.defaultCrossfadeMs = 0});
@@ -1377,6 +1381,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   Future<void> play() async {
     final selected = snapshot;
+    final nativeSelected = _queueController.engine.usesNativeBackend;
+    final preparedTarget = _queueController.capturePreparedPlayTarget();
     final renewing = _queueController.capturePlayDuringSourceRenewal(selected);
     final incumbent = renewing == null ? null : selected.currentMediaItem;
     final incumbentScope = incumbent == null
@@ -1393,6 +1399,13 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         (incumbentScope?.isCurrent ?? true);
     await accountRetirement;
     if (!stillOrdinary()) return;
+    if (nativeSelected) {
+      if (preparedTarget != null) {
+        await _queueController.play(
+            guard: () => stillOrdinary() && preparedTarget());
+      }
+      return;
+    }
     final settled = renewing == null ? null : await renewing;
     if (renewing != null && (settled == null || !settled())) return;
     final target = await _playTarget(
@@ -1401,14 +1414,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     );
     if (target == null || !target()) return;
     try {
-      if (!_queueController.engine.usesNativeBackend &&
-          _queueController.hasUnsupportedStemEdits) {
-        final model = _queueController.engine.model;
-        final position = _queueController.engine.positionMs;
-        await _queueController.engine.selectPreparedBackend();
-        if (!target()) return;
-        await _queueController.engine.loadPreparedMixAt(model, position);
-      }
       await _queueController.play(guard: target);
     } catch (error) {
       if (!_isRecoverableObjectUrlFailure(error)) rethrow;
@@ -1538,10 +1543,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       extras['storageKeyVersion'] = descriptor.storageKeyVersion;
     }
 
-    return (
-      item: bindRemotePlaybackItem(item.copyWith(extras: extras), descriptor),
-      differentRendition: differentRendition,
-    );
+    final refreshed =
+        bindRemotePlaybackItem(item.copyWith(extras: extras), descriptor);
+    if (!differentRendition) copyPlaybackAnalysisOrigin(item, refreshed);
+    return (item: refreshed, differentRendition: differentRendition);
   }
 
   Future<void> refreshTrackAnalysis(
@@ -1549,6 +1554,70 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     TrackAnalysis analysis,
   ) =>
       refreshTrackAnalyses({trackId: analysis});
+
+  PlaybackAnalysisOrigin captureTrackAnalysisOrigin(
+    String trackId,
+    AuthSessionScope scope,
+  ) {
+    final account = _accountGeneration;
+    final incarnation = _queueController.queueIncarnation;
+    if (!scope.isCurrent || !_isCurrentAccount(account)) {
+      return PlaybackAnalysisOrigin.none;
+    }
+    final captured = <String,
+        ({
+      String id,
+      SignedAudioSourceBinding? source,
+      String? localPath,
+      bool prepared
+    })>{};
+    final items = _queueController.queue;
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      final occurrence = _queueController.session.clipAt(i);
+      if (occurrence != null && _mediaItemMatchesAnalysisTrack(item, trackId)) {
+        captured[occurrence.queueItemId] = (
+          id: item.id,
+          source: signedSourceBindingForItem(item),
+          localPath: localArtifactPath(item),
+          prepared: item.extras?['preparedAudio'] == true,
+        );
+      }
+    }
+    return PlaybackAnalysisOrigin(captured.keys, (queueItemId, live) {
+      final before = captured[queueItemId];
+      if (before == null ||
+          !_isCurrentAccount(account) ||
+          !scope.isCurrent ||
+          incarnation != _queueController.queueIncarnation ||
+          before.id != live.id ||
+          !_mediaItemMatchesAnalysisTrack(live, trackId) ||
+          before.localPath != localArtifactPath(live) ||
+          before.prepared != (live.extras?['preparedAudio'] == true)) {
+        return false;
+      }
+      final current = signedSourceBindingForItem(live);
+      // Unbound remote URLs may renew without evidence of different bytes.
+      return before.source?.sourceRevision == current?.sourceRevision &&
+          (before.source?.authScope.isCurrent ?? true) &&
+          (current?.authScope.isCurrent ?? true);
+    });
+  }
+
+  Future<void> refreshCapturedTrackAnalyses(
+    Map<String, PlaybackAnalysisUpdate> updatesByOccurrence,
+  ) async {
+    if (updatesByOccurrence.isEmpty) return;
+    final account = _accountGeneration;
+    await _queueController.refreshQueueAnalysis((occurrence, _, live) {
+      final update = updatesByOccurrence[occurrence];
+      if (update == null || !update.origin.allows(occurrence, live)) {
+        return null;
+      }
+      return _mediaItemWithAnalysis(live, update.trackId, update.analysis,
+          origin: update.origin);
+    }, guard: () => _isCurrentAccount(account));
+  }
 
   Future<void> refreshTrackAnalyses(
     Map<String, TrackAnalysis> analysesByTrackId,
@@ -1564,7 +1633,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final account = _accountGeneration;
     bool ownsAccount() => _isCurrentAccount(account);
     if (!ownsAccount()) return;
-    await _queueController.refreshQueueAnalysis((captured, live) {
+    await _queueController.refreshQueueAnalysis((_, captured, live) {
       if (!_sameAnalysisSource(captured, live)) return null;
       for (final entry in normalizedAnalyses.entries) {
         if (_mediaItemMatchesAnalysisTrack(captured, entry.key) &&
@@ -1618,8 +1687,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   MediaItem _mediaItemWithAnalysis(
     MediaItem item,
     String trackId,
-    TrackAnalysis analysis,
-  ) {
+    TrackAnalysis analysis, {
+    PlaybackAnalysisOrigin? origin,
+  }) {
     final extras = Map<String, dynamic>.from(item.extras ?? const {});
     extras['analysisRef'] = trackId;
     for (final key in _analysisFields) {
@@ -1634,7 +1704,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             compactAnalysisOverrides(overrides?.toJson()) ?? const {},
       ),
     );
-    return copyPlaybackSourceBinding(item, item.copyWith(extras: extras));
+    final updated =
+        copyPlaybackSourceBinding(item, item.copyWith(extras: extras));
+    setPlaybackAnalysisOrigin(updated, origin);
+    return updated;
   }
 
   @override

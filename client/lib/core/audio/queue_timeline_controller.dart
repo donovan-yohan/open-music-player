@@ -9,9 +9,11 @@ import 'package:rxdart/rxdart.dart';
 import '../engine/playback_engine.dart';
 import '../engine/native_playback_backend.dart';
 import '../engine/tempo_automation.dart';
+import '../engine/timeline_clock.dart';
 import '../engine/timeline_model.dart';
 import '../../models/timeline_clip.dart';
 import '../../models/stem_edits.dart';
+import 'playback_media_item_source.dart';
 import 'playback_session.dart';
 import 'queue_persistence.dart';
 
@@ -116,9 +118,13 @@ class QueueTimelineController {
   bool _shuffleEnabled = false;
   LoopMode _loopMode = LoopMode.off;
   ProcessingState _processingState = ProcessingState.idle;
+  // Placement eligibility only: a timed-out EOF renewal has no ready voice
+  // or surviving Play intent, but a fresh renewal can still start this cue.
+  ({PlaybackCue cue, int selectionRevision})? _eofRenewalRetry;
   bool _started = false;
   bool _suppressPositionSync = false;
   bool _nativeCandidatePending = false;
+  TimelineClock? _admittedPreparedClock;
   bool _deferredLegacyDefaultCrossfadeAdoption = false;
   Future<void> _commandChain = Future<void>.value();
   // One active Jam's bounded, ephemeral admission history, not another queue.
@@ -135,6 +141,9 @@ class QueueTimelineController {
   /// Incarnation fence even when a saved mix reuses its persisted session ID.
   int get sessionGeneration => _sessionGeneration;
 
+  /// Increments on replacement, not ordinary edits or descriptor renewals.
+  int get queueIncarnation => _queueIncarnation;
+
   /// Unlike the canonical session generation, this is unchanged by analysis
   /// that retains the ordinary Queue's sources and mapping.
   int get queueSourceGeneration => _queueSourceGeneration;
@@ -145,6 +154,30 @@ class QueueTimelineController {
   bool get hasUnsupportedStemEdits =>
       _session.clips.any((clip) => clip.stemEdits != null) &&
       !_engine.usesNativeBackend;
+
+  /// Prepared Play addresses the installed mix, not its changing display cue.
+  /// A newly selected backend is not authoritative until its model load ACKs.
+  bool Function()? capturePreparedPlayTarget() {
+    final clock = _engine.clock;
+    final session = _session;
+    final model = _engine.model;
+    final generation = _queueSourceGeneration;
+    if (!_engine.usesNativeBackend ||
+        !identical(_admittedPreparedClock, clock) ||
+        _queue.isEmpty ||
+        model.clips.isEmpty) {
+      return null;
+    }
+    return () =>
+        !_disposed &&
+        _engine.usesNativeBackend &&
+        identical(_admittedPreparedClock, clock) &&
+        identical(_engine.clock, clock) &&
+        identical(_engine.model, model) &&
+        identical(_session, session) &&
+        generation == _queueSourceGeneration;
+  }
+
   List<MediaItem> get queue => _queue;
   int? get currentIndex => _currentIndex;
   MediaItem? get currentMediaItem => _currentMediaItemSubject.valueOrNull;
@@ -291,7 +324,8 @@ class QueueTimelineController {
   /// derived from the live items after older commands settle; no captured
   /// queue, source, selection, or transport can be reinstalled by a refresh.
   Future<void> refreshQueueAnalysis(
-    MediaItem? Function(MediaItem captured, MediaItem live) refresh, {
+    MediaItem? Function(String queueItemId, MediaItem captured, MediaItem live)
+        refresh, {
     required bool Function() guard,
   }) async {
     final incarnation = _queueIncarnation;
@@ -304,10 +338,12 @@ class QueueTimelineController {
       int? firstChangedIndex;
       final items = List<MediaItem>.of(_queue);
       for (var index = 0; index < items.length; index++) {
-        final capturedIndex =
-            capturedIndices[_session.clipAt(index)?.queueItemId];
+        final queueItemId = _session.clipAt(index)?.queueItemId;
+        if (queueItemId == null) continue;
+        final capturedIndex = capturedIndices[queueItemId];
         if (capturedIndex == null) continue;
-        final refreshed = refresh(capturedQueue[capturedIndex], items[index]);
+        final refreshed =
+            refresh(queueItemId, capturedQueue[capturedIndex], items[index]);
         if (refreshed == null) continue;
         firstChangedIndex ??= index;
         items[index] = refreshed;
@@ -409,17 +445,56 @@ class QueueTimelineController {
         (preserveCurrentTransport ? previousCurrentIndex ?? 0 : initialIndex)
             .clamp(0, math.max(0, nextQueue.length - 1))
             .toInt();
-    final requestedLocalPositionMs = preserveCurrentTransport
-        ? previousLocalPositionMs
-        : initialPosition.inMilliseconds;
-    final cue = nextTimeline.cueForQueueIndex(requestedInitialIndex);
-    final targetMs = cue == null
+    final previousPositionMs = _engine.positionMs;
+    final incumbentCue = _currentCue();
+    final selectionRevision = _selectionRevision;
+    final atEof = !wasPlaying && previousPositionMs == previousModel.durationMs;
+    bool ownsEofRetry() {
+      final retry = _eofRenewalRetry;
+      return atEof &&
+          retry != null &&
+          retry.selectionRevision == _selectionRevision &&
+          identical(retry.cue, incumbentCue) &&
+          !_engine.isPlaying &&
+          !_engine.clock.isScrubbing &&
+          _engine.positionMs == previousPositionMs;
+    }
+
+    // A completed legacy occurrence has no active voice at its half-open end.
+    // Prepare replay at the cue start; Play itself still requires live intent.
+    final replayRenewal = !nativeLoaded &&
+        renewalCanPublish != null &&
+        (_processingState == ProcessingState.completed || ownsEofRetry());
+    final requestedLocalPositionMs = replayRenewal
         ? 0
-        : nextTimeline
-            .globalFor(cue, Duration(milliseconds: requestedLocalPositionMs))
-            .inMilliseconds;
+        : preserveCurrentTransport
+            ? previousLocalPositionMs
+            : initialPosition.inMilliseconds;
+    final cue = nextTimeline.cueForQueueIndex(requestedInitialIndex);
+    final int targetMs;
+    if (cue == null) {
+      targetMs = 0;
+    } else if (preserveCurrentTransport) {
+      final clip = nextModel.clips.firstWhere((clip) => clip.id == cue.cueId);
+      targetMs = clip.timelineMsForSourcePosition(
+          clip.placement.sourceStartMs + requestedLocalPositionMs);
+    } else {
+      targetMs = nextTimeline
+          .globalFor(cue, Duration(milliseconds: requestedLocalPositionMs))
+          .inMilliseconds;
+    }
 
     void installQueue({required bool retainsOrdinarySource}) {
+      // A metadata-only install republishes the same occurrence and mapping
+      // with a new cue object. Rebind placement, not the old voice or intent.
+      _eofRenewalRetry = retainsOrdinarySource &&
+              incumbentCue != null &&
+              cue != null &&
+              ownsEofRetry() &&
+              identical(signedSourceBindingForItem(incumbentCue.mediaItem),
+                  signedSourceBindingForItem(cue.mediaItem))
+          ? (cue: cue, selectionRevision: selectionRevision)
+          : null;
       if (!retainsOrdinarySource) {
         _playAlongQueueLifetime++;
         _queueSourceGeneration++;
@@ -455,6 +530,18 @@ class QueueTimelineController {
             _publishQueueState();
           },
         );
+      } on TimeoutException {
+        // Pool rollback parked the incumbent at EOF. Retain only the replay
+        // placement, and only for the same occurrence at that endpoint.
+        if (!_disposed &&
+            replayRenewal &&
+            atEof &&
+            incumbentCue != null &&
+            _engine.positionMs == previousPositionMs) {
+          _eofRenewalRetry =
+              (cue: incumbentCue, selectionRevision: selectionRevision);
+        }
+        rethrow;
       } finally {
         _suppressPositionSync = false;
         if (!published && !_disposed) {
@@ -476,6 +563,7 @@ class QueueTimelineController {
       } else {
         await _engine.loadPreparedMixAt(nextModel, targetMs);
       }
+      _admittedPreparedClock = _engine.clock;
     }
     cancelContinuation();
     await start();
@@ -1165,16 +1253,46 @@ class QueueTimelineController {
     if (_queue.isEmpty) return;
     await start();
     if (guard != null && !guard()) return;
+    if (guard != null) {
+      if (hasUnsupportedStemEdits && !await _prepareRetainedMix(guard)) return;
+      if (_engine.usesNativeBackend &&
+          !identical(_admittedPreparedClock, _engine.clock)) {
+        return;
+      }
+      if (!guard()) return;
+    }
     if (_processingState == ProcessingState.completed) {
       await _skipToIndex(_currentIndex ?? 0);
       if (guard != null && !guard()) return;
     }
+    _eofRenewalRetry = null;
     _processingState = ProcessingState.ready;
     _publishPlayerState();
     if (guard == null) {
       await _engine.play();
     } else {
       await _engine.playGuarded(stillCurrent: guard);
+    }
+  }
+
+  Future<bool> _prepareRetainedMix(bool Function() guard) async {
+    final model = _engine.model;
+    final position = _engine.positionMs;
+    var loaded = false;
+    try {
+      await _engine.selectPreparedBackend();
+      if (!guard()) return false;
+      await _engine.loadPreparedMixAt(model, position);
+      _admittedPreparedClock = _engine.clock;
+      loaded = true;
+      return true;
+    } finally {
+      // Selection and model admission share the Queue lane. Pause can revoke
+      // the request while selection awaits, but cannot strand an empty backend.
+      if (!loaded && _engine.usesNativeBackend) {
+        await _engine.selectLegacyBackend();
+        if (_engine.positionMs != position) await _engine.seek(position);
+      }
     }
   }
 
@@ -1192,6 +1310,7 @@ class QueueTimelineController {
   }
 
   Future<void> _stop() async {
+    _eofRenewalRetry = null;
     await _engine.pause();
     await _adoptDeferredLegacyDefaultCrossfade();
     _processingState = ProcessingState.idle;
@@ -1238,6 +1357,7 @@ class QueueTimelineController {
   }
 
   Future<void> _seek(Duration position) async {
+    _eofRenewalRetry = null;
     final globalMs = _globalForCurrentLocal(position.inMilliseconds);
     await _engine.seek(globalMs);
   }
@@ -1260,8 +1380,10 @@ class QueueTimelineController {
     return Future.value();
   }
 
-  Future<void> endTimelineScrub(int globalMs) =>
-      _enqueueCommand(() => _engine.endScrub(globalMs));
+  Future<void> endTimelineScrub(int globalMs) => _enqueueCommand(() {
+        _eofRenewalRetry = null;
+        return _engine.endScrub(globalMs);
+      });
 
   Future<void> updateLocalScrub(Duration position) {
     if (_engine.usesNativeBackend) {
@@ -1279,6 +1401,7 @@ class QueueTimelineController {
   }
 
   Future<void> _endLocalScrub(Duration position) {
+    _eofRenewalRetry = null;
     final globalMs = _globalForCurrentLocal(position.inMilliseconds);
     return _engine.endScrub(globalMs);
   }
@@ -1330,6 +1453,7 @@ class QueueTimelineController {
 
   Future<void> _skipToIndex(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    _eofRenewalRetry = null;
     await start();
     _currentIndex = index;
     if (!_playOrder.contains(index)) {

@@ -19,6 +19,8 @@ import 'package:open_music_player/core/audio/playback_queue_projection.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
+import 'package:open_music_player/core/storage/secure_storage.dart'
+    show AuthSessionScope;
 import 'package:open_music_player/core/commands/app_command.dart';
 import 'package:open_music_player/core/commands/command_registry.dart';
 import 'package:open_music_player/core/engine/click_audition_projection.dart';
@@ -1580,6 +1582,14 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       apiClient.useAnalysisFixture(authoritative: true);
+      playbackState.fakeQueue = const [
+        audio_service.MediaItem(
+          id: '101',
+          title: 'Playing occurrence',
+          duration: Duration(minutes: 3),
+        ),
+      ];
+      playbackState.fakeCurrentIndex = 0;
 
       await pumpQueueScreen(tester, showImportJobs: true);
       await tester.tap(find.byKey(const ValueKey('analysis_edit_t1')));
@@ -3055,6 +3065,18 @@ class _CompactHome extends HomeService {
       [];
 }
 
+class _FakePlaybackAnalysisOrigin extends Fake
+    implements PlaybackAnalysisOrigin {
+  _FakePlaybackAnalysisOrigin(this.queueItemIds);
+
+  @override
+  final List<String> queueItemIds;
+
+  @override
+  bool Function(String, audio_service.MediaItem) get allows =>
+      (id, _) => queueItemIds.contains(id);
+}
+
 class _FakePlaybackState extends Fake implements PlaybackState {
   final _notifier = _PlaybackStateNotifier();
   final List<({List<Map<String, dynamic>> tracks, int startIndex})>
@@ -3596,6 +3618,27 @@ class _FakePlaybackState extends Fake implements PlaybackState {
     TrackAnalysis analysis,
   ) =>
       refreshTrackAnalyses({trackId: analysis});
+
+  @override
+  PlaybackAnalysisOrigin captureTrackAnalysisOrigin(
+    String trackId,
+    AuthSessionScope scope,
+  ) =>
+      _FakePlaybackAnalysisOrigin([
+        for (final cue in snapshot.cues)
+          if (cue.mediaItem.id == trackId ||
+              cue.mediaItem.extras?['analysisRef']?.toString() == trackId)
+            cue.queueItemId,
+      ]);
+
+  @override
+  Future<void> refreshCapturedTrackAnalyses(
+    Map<String, PlaybackAnalysisUpdate> updatesByOccurrence,
+  ) =>
+      refreshTrackAnalyses({
+        for (final update in updatesByOccurrence.values)
+          update.trackId: update.analysis,
+      });
 
   @override
   Future<void> refreshTrackAnalyses(

@@ -95,6 +95,8 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
   bool get chordBusy => _cooldown.blocks(source);
   bool chordPending = false;
   bool chordSubmitting = false;
+  bool _confirmingChordReceipt = false;
+  bool get confirmingChordReceipt => _confirmingChordReceipt;
   bool unavailable = false;
   bool get inFlight => lyricLoading || chordChecking || chordSubmitting;
   Timer? _poll;
@@ -118,6 +120,7 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
         checkChords: chordReadError ||
             chordSubmitError ||
             chordSubmitting ||
+            _confirmingChordReceipt ||
             chordPending ||
             chordBusy,
         unavailable: unavailable,
@@ -207,6 +210,7 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
     if (chords != PlayAlongChordStatus.invalid) {
       chordReadError = false;
       chordSubmitError = false;
+      _confirmingChordReceipt = false;
     }
     if (!chordPending) _polls = 0;
   }
@@ -219,13 +223,13 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
         chordPending ||
         chordReadError ||
         chordSubmitError ||
+        _confirmingChordReceipt ||
         (chords != PlayAlongChordStatus.notRequested &&
             chords != PlayAlongChordStatus.failed)) {
       return;
     }
     chordSubmitting = true;
     notifyListeners();
-    var confirm = false;
     try {
       final receipt =
           await _client.requestChords(source, stillCurrent: () => isCurrent);
@@ -239,7 +243,7 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
         default:
           // The POST acknowledges admission, never display authority. Even
           // already-ready needs a qualified GET before attaching a chart.
-          confirm = true;
+          _confirmingChordReceipt = true;
       }
     } on PlayAlongException catch (error) {
       if (!isCurrent || !_applyReadFailure(error)) return;
@@ -252,7 +256,7 @@ class DesktopPlayAlongVisit extends ChangeNotifier {
         notifyListeners();
       }
     }
-    if (confirm) await _readChords();
+    if (_confirmingChordReceipt) await _readChords();
   }
 
   bool _applyReadFailure(PlayAlongException error) {

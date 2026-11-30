@@ -228,7 +228,9 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
         if ((position.pixels - offset).abs() > 1) _scroll.jumpTo(offset);
       }
       if (focus) {
-        (_lineNodes[_projection.line] ?? _lyricRegion).requestFocus();
+        final line = _lineNodes[_projection.line];
+        (line != null && line.canRequestFocus ? line : _lyricRegion)
+            .requestFocus();
       }
     });
   }
@@ -256,6 +258,11 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
         target.clamp(position.minScrollExtent, position.maxScrollExtent));
     return KeyEventResult.handled;
   }
+
+  bool _canSeekCue(PlayAlongRead read, int startMs) =>
+      !_projection.preview &&
+      startMs < read.document.durationMs &&
+      read.source.containsCuePosition(Duration(milliseconds: startMs));
 
   void _seek(PlayAlongRead read, int positionMs, {required bool lyrics}) {
     final visit = widget.visit;
@@ -410,6 +417,8 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
         visit.chords == PlayAlongChordStatus.invalid) {
       content = _laneStatus('Couldn’t load chords', 'Check chords',
           visit.checkChords, !visit.inFlight);
+    } else if (visit.confirmingChordReceipt) {
+      content = _laneStatus('Checking chords…');
     } else if (visit.chordBusy) {
       content = _laneStatus('Chord worker is busy', 'Retry chord analysis',
           visit.requestChords, false);
@@ -465,10 +474,7 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final symbol = index < 0 ? null : chart.segments[index];
-    final canSeek = symbol != null &&
-        !_projection.preview &&
-        symbol.startMs < read.document.durationMs &&
-        read.source.containsCuePosition(Duration(milliseconds: symbol.startMs));
+    final canSeek = symbol != null && _canSeekCue(read, symbol.startMs);
     final label = now ? 'Now' : 'Next';
     return Semantics(
       label: symbol == null
@@ -607,12 +613,13 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
       color: current ? colors.onSurface : colors.onSurfaceVariant,
     );
     final timestamp = _formatTime(line.startMs);
+    final canSeek = _canSeekCue(read, line.startMs);
     return Semantics(
       key: _lineKeys.putIfAbsent(index, GlobalKey.new),
       container: true,
       label: '${line.text}, $timestamp',
       selected: current,
-      button: !_projection.preview,
+      button: canSeek,
       // Inks attach to the nearest Material, not necessarily a scroll
       // descendant. Keep row paint and focus ink inside the lyric viewport.
       child: Material(
@@ -620,9 +627,8 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
           child: InkWell(
             focusNode: _lineNodes.putIfAbsent(
                 index, () => FocusNode(debugLabel: 'Lyric cue $index')),
-            onTap: _projection.preview
-                ? null
-                : () => _seek(read, line.startMs, lyrics: true),
+            onTap:
+                canSeek ? () => _seek(read, line.startMs, lyrics: true) : null,
             child: Ink(
               decoration: BoxDecoration(
                 color: current ? colors.surfaceContainerHigh : null,

@@ -1,5 +1,6 @@
 import 'package:audio_service/audio_service.dart';
 
+import 'playback_analysis_origin.dart';
 import 'signed_audio_url_service.dart';
 
 // Never put authority in serializable/public extras or restore it from storage.
@@ -29,6 +30,7 @@ MediaItem bindRemotePlaybackItem(
 /// a URL refresh. The receiver still checks the exact admitted URI and owner.
 MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
   _remoteBindings[to] = signedSourceBindingForItem(from);
+  copyPlaybackAnalysisOrigin(from, to);
   return to;
 }
 

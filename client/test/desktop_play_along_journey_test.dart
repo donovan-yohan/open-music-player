@@ -38,6 +38,9 @@ import 'package:open_music_player/features/desktop/desktop_play_along_panel.dart
 import 'package:open_music_player/features/dj/dj_screen.dart';
 import 'package:open_music_player/models/track_analysis.dart';
 import 'package:open_music_player/shared/models/models.dart';
+import 'package:open_music_player/providers/queue_provider.dart';
+import 'package:open_music_player/screens/queue_screen.dart';
+import 'package:open_music_player/widgets/stacked_waveform_timeline.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -903,6 +906,120 @@ void main() {
     }
   });
 
+  for (final retire in [true, false]) {
+    testWidgets(
+        retire
+            ? 'successful chord POST stays GET-only through same-source retirement'
+            : 'successful chord POST installs a chart only after its current GET',
+        (tester) async {
+      final f = await _Fixture.mount(tester);
+      final receipt = Completer<ResponseBody>();
+      final confirmation = Completer<ResponseBody>();
+      RequestOptions? confirming;
+      var status = 'not_requested';
+      var failCheck = false;
+      f.respond = (request) {
+        if (request.method == 'POST') return receipt.future;
+        if (request.queryParameters.isEmpty && confirming == null) {
+          confirming = request;
+          return confirmation.future;
+        }
+        if (failCheck && request.queryParameters.isEmpty) {
+          return _json({'code': 'SERVER_ERROR'}, 500);
+        }
+        return _json(_document(request, chordStatus: status));
+      };
+      try {
+        await f.start(tester);
+        final source = f.playback.capturePlayAlongSource()!;
+        await _open(tester);
+        final outgoing = tester
+            .widget<DesktopPlayAlongPanel>(find.byType(DesktopPlayAlongPanel))
+            .visit!;
+        await tester.tap(find.text('Generate chords'));
+        await _until(
+            tester, () => outgoing.chordSubmitting && f.calls.length == 2);
+        expect(f.calls.last.data, {'source_revision': _revision});
+        receipt.complete(_json(_document(f.calls.last)['chords']!));
+        await _until(tester, () => confirming != null);
+        expect(outgoing.chordChecking, isTrue);
+        expect(outgoing.chordSubmitting, isFalse);
+        expect(f.calls.last, same(confirming));
+        expect(confirming!.queryParameters, isEmpty);
+        expect(confirming!.headers['Authorization'], 'Bearer fixture-access');
+        expect(find.text('Estimated'), findsNothing);
+        if (!retire) {
+          confirmation
+              .complete(_json(_document(confirming!, chordStatus: 'ready')));
+          await _until(
+              tester, () => find.text('Estimated').evaluate().isNotEmpty);
+          expect(find.bySemanticsLabel('Now: C'), findsOneWidget);
+          expect(f.calls.map((r) => (r.method, r.path)), [
+            ('GET', '/tracks/42/play-along'),
+            ('POST', '/tracks/42/play-along/chords'),
+            ('GET', '/tracks/42/play-along'),
+          ]);
+          return;
+        }
+
+        await _publishVoice(tester, f, VoiceEventKind.buffering);
+        expect(outgoing.isCurrent, isFalse);
+        expect(f.playback.capturePlayAlongSource(), isNull);
+        await _publishVoice(tester, f, VoiceEventKind.ready);
+        final renewed = tester
+            .widget<DesktopPlayAlongPanel>(find.byType(DesktopPlayAlongPanel))
+            .visit!;
+        expect(renewed, isNot(same(outgoing)));
+        expect(renewed.source.sameLifetime(source), isTrue);
+        expect(renewed.isCurrent, isTrue);
+        expect(f.calls, hasLength(3));
+        expect(find.text('Generate chords'), findsNothing,
+            reason: 'An accepted POST still needs a current confirming GET.');
+        expect(_button(tester, 'Check chords').onPressed, isNotNull);
+        await _whilePumping(tester, renewed.requestChords());
+        expect(f.calls, hasLength(3));
+
+        confirmation
+            .complete(_json(_document(confirming!, chordStatus: 'ready')));
+        await _whilePumping(
+            tester, confirming!.cancelToken!.whenCancel.then<void>((_) {}));
+        await _flush(tester);
+        expect(outgoing.chordRead?.document.chords.chart, isNull);
+        expect(find.text('Estimated'), findsNothing);
+        expect(_button(tester, 'Check chords').onPressed, isNotNull);
+        failCheck = true;
+        await tester.tap(find.text('Check chords'));
+        await _until(tester, () => f.calls.length == 4 && !renewed.inFlight);
+        expect(find.text('Generate chords'), findsNothing);
+        expect(_button(tester, 'Check chords').onPressed, isNotNull);
+        failCheck = false;
+        status = 'invalid';
+        await tester.tap(find.text('Check chords'));
+        await _until(tester, () => f.calls.length == 5 && !renewed.inFlight);
+        expect(_button(tester, 'Check chords').onPressed, isNotNull);
+        status = 'ready';
+        await tester.tap(find.text('Check chords'));
+        await _until(
+            tester, () => find.text('Estimated').evaluate().isNotEmpty);
+        expect(find.bySemanticsLabel('Now: C'), findsOneWidget);
+        expect(find.text('Check chords'), findsNothing);
+        expect(f.calls.map((r) => (r.method, r.path, r.uri.query)), [
+          (
+            'GET',
+            '/tracks/42/play-along',
+            'lyrics=resolve&source_revision=$_revision'
+          ),
+          ('POST', '/tracks/42/play-along/chords', ''),
+          ...List.filled(4, ('GET', '/tracks/42/play-along', '')),
+        ]);
+      } finally {
+        if (!receipt.isCompleted) receipt.complete(_json({}, 500));
+        if (!confirmation.isCompleted) confirmation.complete(_json({}, 500));
+        await f.close(tester);
+      }
+    });
+  }
+
   for (final replaceAccount in [false, true]) {
     testWidgets(
         'uncertain chord submission does not bind to a replacement '
@@ -1464,6 +1581,72 @@ void main() {
     });
   }
 
+  for (final (scenario, decoded, ordinary, canSeek) in [
+    ('decoded end', 5600, 24000, false),
+    ('ordinary end', 24000, 5600, false),
+    ('strictly inside but with a lyric tail', 5601, 6000, true),
+    ('unknown decoded extent', null, 24000, false),
+  ]) {
+    testWidgets('lyric action respects $scenario without hiding the row',
+        (tester) async {
+      final f = await _Fixture.mount(tester, firstTrackDurationMs: ordinary)
+        ..decodedDurationMs = decoded;
+      try {
+        await f.start(tester);
+        await _open(tester);
+        final before = f.seeks.length;
+        final lyric = find.bySemanticsLabel('${_lines[4]}, 0:05');
+        await tester.ensureVisible(lyric);
+        await tester.pump();
+        expect(lyric.hitTestable(), findsOneWidget);
+        final row = tester.widget<Semantics>(lyric);
+        final tap = find.descendant(of: lyric, matching: find.byType(InkWell));
+        expect(tester.widget<InkWell>(tap).onTap != null, canSeek);
+        expect(row.properties.button, canSeek);
+        await tester.tap(lyric);
+        await tester.pump();
+        await _whilePumping(
+            tester, f.playback.setShuffleEnabled(f.playback.shuffleEnabled));
+        await _flush(tester);
+        expect(f.seeks.skip(before), [if (canSeek) 5600]);
+        expect(f.playback.position.inMilliseconds, canSeek ? 5600 : 0);
+        if (canSeek) {
+          expect(_selectedLine(tester), _lines[4]);
+        } else if (decoded == null) {
+          // Following still uses the accepted clock and can focus the region
+          // rather than pretending its current read-only row is actionable.
+          await tester.sendEventToBinding(PointerScrollEvent(
+            kind: PointerDeviceKind.mouse,
+            position: tester.getCenter(_lyricsScroll),
+            scrollDelta: const Offset(0, 350),
+          ));
+          await tester.pump();
+          final follow = find.text('Follow playback');
+          expect(follow, findsOneWidget);
+          await tester.tap(follow);
+          await tester.pump();
+          await tester.pump();
+          expect(_selectedLine(tester), _lines[0]);
+          expect(FocusManager.instance.primaryFocus?.debugLabel,
+              'Play Along lyrics');
+          expect(f.seeks, hasLength(before));
+        } else {
+          // The earlier cue starts inside the intersection and still seeks.
+          final earlier = find.bySemanticsLabel('${_lines[3]}, 0:04');
+          await tester.ensureVisible(earlier);
+          await tester.pump();
+          await tester.tap(earlier);
+          await _until(
+              tester, () => f.playback.position.inMilliseconds == 4200);
+          expect(f.seeks.skip(before), [4200]);
+        }
+        expect(f.calls, hasLength(1));
+      } finally {
+        await f.close(tester);
+      }
+    });
+  }
+
   testWidgets('queued chord rechecks decoded bounds at lane admission',
       (tester) async {
     final f = await _Fixture.mount(tester);
@@ -1587,6 +1770,383 @@ void main() {
       } finally {
         if (!reply.isCompleted) reply.complete(f.urlReply([42]));
         if (hold != null && !hold.release.isCompleted) hold.release.complete();
+        await f.close(tester);
+      }
+    });
+  }
+
+  for (final complete in [true, false]) {
+    final scenario = complete ? 'complete fresh timing' : 'borrowed old timing';
+    testWidgets('Queue analysis projection echo: $scenario', (tester) async {
+      final f = await _Fixture.mount(tester, withQueueProvider: true)
+        ..decodedDurationMs = 90000;
+      const trackId = '/tracks/42/analysis';
+      final wire = jsonDecode(
+          File('test/fixtures/queue_analysis_request_custody/get.json')
+              .readAsStringSync()) as Map<String, dynamic>;
+      final beats = List.generate(145, (i) => 80 + 500 * i);
+      for (final key in ['summary', 'effective_timing']) {
+        wire[key]['beat_grid']['beats_ms'] = beats;
+      }
+      wire['summary']['waveform']['duration_ms'] = 90000;
+      final detail = _json(wire);
+      final freshResponse = complete
+          ? _json(wire)
+          : _json({
+              ...wire,
+              'summary': {
+                'key': {'value': 'C minor', 'confidence': 0.99},
+              },
+              'effective_timing': <String, Object?>{},
+            });
+      final entered = Completer<RequestOptions>();
+      final result = Completer<ResponseBody>();
+      var requests = 0;
+      f.respondAnalysis = (request) {
+        if (request.path != trackId) throw StateError(request.path);
+        if (++requests == 1) return detail;
+        if (requests != 2) throw StateError('Unexpected extra analysis GET');
+        entered.complete(request);
+        return result.future;
+      };
+
+      try {
+        await f.start(tester);
+        final a = {..._tracks[0], 'duration': 90};
+        await _whilePumping(tester, f.playback.playQueue([a, a]));
+        await _whilePumping(tester, f.playback.pause());
+        final ids = f.playback.snapshot.cues.map((c) => c.queueItemId).toList();
+        f.router.go('/queue');
+        await _flush(tester);
+        await tester.tap(find.text('Timeline'));
+        final timeline = find.byType(StackedWaveformTimeline);
+        await _until(
+            tester, () => _originBpm(f, 0) == 120 && _originBpm(f, 1) == 120);
+        final incumbent = f.playback.queue.first;
+        final compact = trackAnalysisFromTrackJson({...incumbent.extras!})!;
+        expect(compact.effectiveTiming.beatGrid?.beatsMs, hasLength(128));
+        expect(compact.summary?.waveform?.peaks ?? const <double>[], isEmpty);
+        expect(compact.overrideRevision, 0);
+
+        await _whilePumping(
+            tester, f.playback.removeFromQueueByQueueItemId(ids.last));
+        await _whilePumping(tester, f.playback.enqueue(a));
+        await _whilePumping(tester, f.playback.skipToIndex(1));
+        await _whilePumping(tester, f.playback.pause());
+        await _flush(tester);
+        final view = tester.widget<StackedWaveformTimeline>(timeline);
+        expect(view.currentTrack.queueItemId, isNot(ids.last));
+        expect(view.previousTrack?.queueItemId, ids.first);
+        expect(f.playback.queue.first, same(incumbent));
+        expect(_originBinding(f, 0), _revision);
+        expect(_originBinding(f, 1), _revision);
+        expect(_originBpm(f, 1), isNull,
+            reason: 'old cache cannot fill the replacement');
+        expect(requests, 1);
+
+        expect(MediaQuery.sizeOf(tester.element(timeline)).width,
+            greaterThanOrEqualTo(960));
+        expect(view.currentTrack.playbackTrackId, '42');
+        view.onEditAnalysis!(view.currentTrack);
+        await _awaitAnalysisRequest(tester, () => entered.isCompleted);
+        final request = await entered.future;
+        expect(request.method, 'GET');
+        expect(request.headers['Authorization'], 'Bearer fixture-access');
+        expect(request.queryParameters, isEmpty);
+        expect(_originBpm(f, 1), isNull, reason: 'the fresh GET is still held');
+        expect(f.playback.queue.first, same(incumbent),
+            reason: 'keep the actual old echo');
+        result.complete(freshResponse);
+        final dialog =
+            find.byKey(const ValueKey('analysis_correction_desktop_dialog'));
+        await _until(tester, () => dialog.evaluate().isNotEmpty);
+        await _flush(tester);
+        final accepted = tester
+            .widget<StackedWaveformTimeline>(timeline)
+            .currentTrack
+            .analysis!;
+        expect(accepted.overrideRevision, compact.overrideRevision);
+        expect(accepted.summary?.waveform?.peaks, isNotEmpty);
+        if (!complete) {
+          expect(accepted.summary?.key?.value, 'C minor');
+          expect(accepted.effectiveTiming.bpm?.value, 120,
+              reason: 'the cache view retained older detailed timing');
+        }
+        expect(_originBpm(f, 0), 120);
+        expect(_originBpm(f, 1), complete ? 120 : isNull,
+            reason:
+                'only independently supplied fresh timing can reach the new occurrence');
+        expect(f.playback.timelineModel.clips[1].tempo.beatGridOffsetMs,
+            complete ? 80 : isNull);
+        if (complete) {
+          expect(accepted.effectiveTiming.beatGrid?.beatsMs, beats);
+        }
+        expect(requests, 2);
+      } finally {
+        if (!result.isCompleted) result.complete(freshResponse);
+        await f.close(tester);
+      }
+    });
+  }
+
+  for (final scenario in [
+    'GET held across synthetic changed rendition',
+    'GET held across same rendition URL',
+    'GET held across legacy URL',
+    'GET held across occurrence removal and reinsertion',
+    'GET held across auth retirement',
+    'GET held across playback account retirement',
+    'fresh GET after synthetic changed rendition',
+    'PATCH clear held across synthetic changed rendition',
+    'fresh manual PATCH after synthetic changed rendition',
+  ]) {
+    testWidgets('Queue analysis request custody: $scenario', (tester) async {
+      final f = await _Fixture.mount(tester, withQueueProvider: true)
+        ..urlLifetime = const Duration(seconds: 30);
+      final occurrence = scenario.contains('occurrence removal');
+      final authRetires = scenario.contains('auth retirement');
+      final accountRetires = scenario.contains('account retirement');
+      final legacy = scenario.contains('legacy') || authRetires;
+      if (legacy) f.revision = null;
+      final fresh = scenario.startsWith('fresh');
+      final clear = scenario.startsWith('PATCH clear');
+      final write = clear || scenario.contains('manual PATCH');
+      final changed = scenario.contains('changed rendition');
+
+      final reply = Completer<ResponseBody>();
+      final entered = Completer<RequestOptions>();
+      final observed = Completer<void>();
+      f.api.observeNextAnalysis = observed;
+      final response = _originWire(clear
+          ? 'clear'
+          : write
+              ? 'manual'
+              : 'get');
+      f.respondAnalysis = (request) {
+        if (request.path == '/tracks/42/analysis') {
+          if (write) return _originWire(clear ? 'manual' : 'get');
+          if ((authRetires || accountRetires) && entered.isCompleted) {
+            return _json({
+              'error': {'code': 'ANALYSIS_NOT_FOUND'}
+            }, 404);
+          }
+          if (!entered.isCompleted) entered.complete(request);
+          return reply.future;
+        }
+        if (request.path == '/tracks/42/analysis/overrides' && write) {
+          entered.complete(request);
+          return reply.future;
+        }
+        if (request.path == '/tracks/43/analysis') {
+          return _json({
+            'error': {'code': 'ANALYSIS_NOT_FOUND'}
+          }, 404);
+        }
+        throw StateError(
+            'Unexpected analysis request ${request.method} ${request.path}');
+      };
+      try {
+        await f.start(tester);
+        final a = {..._tracks[0], 'duration': 24};
+        final b = {..._tracks[1], 'duration': 24};
+        await _whilePumping(
+            tester, f.playback.playQueue([a, b, a], startIndex: 2));
+        await _whilePumping(tester, f.playback.pause());
+        final occurrenceIds =
+            f.playback.snapshot.cues.map((c) => c.queueItemId).toList();
+        expect(occurrenceIds.toSet(), hasLength(3));
+        expect(f.playback.snapshot.currentQueueIndex, 2);
+        expect(f.playback.queue.map((item) => item.id), ['42', '43', '42']);
+        expect(_originBinding(f, 0), legacy ? null : _revision);
+        expect(_originBinding(f, 2), legacy ? null : _revision);
+        expect(_originBpm(f, 2), isNull);
+        expect(entered.isCompleted, isFalse);
+        f.router.go('/queue');
+        await _flush(tester);
+        expect(find.byType(QueueScreen), findsOneWidget);
+        final renewals = <RequestOptions>[];
+        Future<void> renew() async {
+          if (changed) f.revision = _lyricRevision;
+          f.urlLifetime = const Duration(hours: 1);
+          f.respondUrls = (request) {
+            renewals.add(request);
+            return f.urlReply([42], prefix: 'renewed');
+          };
+          await _whilePumping(
+              tester, _routedTransport(tester, f, CommandId.play));
+          expect(renewals.single.data['trackIds'], [42]);
+          expect(renewals.single.headers['Authorization'],
+              'Bearer fixture-access');
+          expect(Uri.parse(f.playback.queue[2].extras!['url'] as String).path,
+              '/renewed-42');
+          expect(Uri.parse(f.playback.queue[0].extras!['url'] as String).path,
+              '/immutable-42');
+          expect(
+              _originBinding(f, 2),
+              changed
+                  ? _lyricRevision
+                  : legacy
+                      ? null
+                      : _revision);
+          expect(_originBinding(f, 0), legacy ? null : _revision);
+          expect(f.playback.snapshot.cues.map((c) => c.queueItemId),
+              occurrenceIds);
+          await _whilePumping(tester, f.playback.pause());
+        }
+
+        if (fresh) await renew();
+        // Reproduce a real Timeline subscription, not a direct store update.
+        await tester.tap(find.text('Timeline'));
+        await _flush(tester);
+        final timeline = find.byType(StackedWaveformTimeline);
+        expect(timeline, findsOneWidget);
+        if (write) {
+          final target = tester.widget<StackedWaveformTimeline>(timeline);
+          expect(target.currentTrack.queueItemId, occurrenceIds.last);
+          // Invoke the mounted Timeline's analysis action, without depending
+          // on viewport placement of its popup menu.
+          target.onEditAnalysis!(target.currentTrack);
+          final dialog =
+              find.byKey(const ValueKey('analysis_correction_desktop_dialog'));
+          await _until(tester, () => dialog.evaluate().isNotEmpty);
+          if (clear) {
+            await tester
+                .tap(find.byKey(const ValueKey('analysis_correction_reset')));
+          } else {
+            await tester.enterText(
+                find.byKey(const ValueKey('analysis_correction_bpm')),
+                '141.18');
+          }
+          final save = find.byKey(const ValueKey('analysis_correction_save'));
+          tester.widget<FilledButton>(save).onPressed!();
+          await _awaitAnalysisRequest(tester, () => entered.isCompleted);
+          expect(dialog, findsOneWidget);
+          final request = await entered.future;
+          expect(request.method, 'PATCH');
+          expect(request.path, '/tracks/42/analysis/overrides');
+          expect(request.data['expected_revision'], clear ? 1 : 0);
+          expect(request.data['timing_mutation'], clear ? 'clear' : 'replace');
+          if (!clear) {
+            expect(
+                request.data['overrides']['manual_timing_v2']['bpm'], 141.18);
+            expect(
+                request.data['overrides']['manual_timing_v2']['beat_anchor_ms'],
+                80);
+          }
+          expect(_originBpm(f, 2), clear ? 141.18 : 120);
+        } else {
+          await _awaitAnalysisRequest(tester, () => entered.isCompleted);
+          final request = await entered.future;
+          expect(request.method, 'GET');
+          expect(request.path, '/tracks/42/analysis');
+          expect(request.data, isNull);
+          expect(_originBpm(f, 2), isNull);
+        }
+        expect((await entered.future).headers['Authorization'],
+            'Bearer fixture-access');
+        expect((await entered.future).queryParameters, isEmpty);
+        var expectedOccurrences = occurrenceIds;
+        if (occurrence) {
+          // Keep track 42's real hydration claim continuously armed while
+          // removing its other, independently captured occurrence.
+          await _whilePumping(tester, f.playback.skipToIndex(0));
+          await _whilePumping(
+              tester,
+              f.playback.removeFromQueueByQueueItemId(
+                occurrenceIds.last,
+              ));
+          await _whilePumping(tester, f.playback.enqueue(a));
+          await _whilePumping(tester, f.playback.reorderPlaybackQueue(1, 2));
+          await _whilePumping(tester, f.playback.skipToIndex(2));
+          await _whilePumping(tester, f.playback.pause());
+          expectedOccurrences =
+              f.playback.snapshot.cues.map((c) => c.queueItemId).toList();
+          expect(expectedOccurrences.take(2), occurrenceIds.take(2));
+          expect(expectedOccurrences.last, isNot(occurrenceIds.last));
+          expect(_originBinding(f, 2), _revision);
+        } else if (accountRetires) {
+          await _whilePumping(tester, f.playback.retireAccount());
+          await f.storage.saveTokens(
+              accessToken: 'replacement-access',
+              refreshToken: 'replacement-refresh');
+          await _whilePumping(
+              tester, f.playback.playQueue([a, b, a], startIndex: 2));
+          await _whilePumping(tester, f.playback.pause());
+          expectedOccurrences =
+              f.playback.snapshot.cues.map((c) => c.queueItemId).toList();
+        } else if (authRetires) {
+          // Revoke the request's auth while the legacy Queue still has no
+          // descriptor binding to revoke. Auth intent is synchronous; Queue
+          // retirement can settle later on its own transport lane.
+          await f.storage.saveTokens(
+              accessToken: 'replacement-access',
+              refreshToken: 'replacement-refresh');
+        } else if (!fresh) {
+          await renew();
+        }
+        expect(reply.isCompleted, isFalse);
+        if (!write) expect(_originBpm(f, 2), isNull);
+        if (clear) expect(_originBpm(f, 2), isNot(120));
+        if (write && !clear) expect(_originBpm(f, 2), isNot(141.18));
+        reply.complete(response);
+        final acceptedBpm = write && !clear ? 141.18 : 120;
+        // Sibling acceptance is a positive completion witness for the held
+        // response even when the independently renewed occurrence must refuse.
+        if (authRetires || accountRetires) {
+          expect(f.api.observeNextAnalysis, isNull);
+          await _until(tester, () => observed.isCompleted);
+          await _flush(tester);
+          expect(_originBpm(f, 0), isNull,
+              reason: 'auth/account retirement disqualifies every old target');
+        } else {
+          await _until(tester, () => _originBpm(f, 0) == acceptedBpm);
+        }
+        if (write) {
+          final dialog =
+              find.byKey(const ValueKey('analysis_correction_desktop_dialog'));
+          await _until(tester, () => dialog.evaluate().isEmpty);
+          final track =
+              tester.widget<StackedWaveformTimeline>(timeline).currentTrack;
+          expect(track.analysis?.overrideRevision, clear ? 2 : 1);
+        }
+        expect(_originBpm(f, 1), isNull);
+        expect(f.playback.snapshot.cues.map((c) => c.queueItemId),
+            expectedOccurrences);
+        final renewedBpm = _originBpm(f, 2);
+        final incumbentBpm = _originBpm(f, 0);
+        final renewedAnchor =
+            f.playback.timelineModel.clips[2].tempo.beatGridOffsetMs;
+        debugPrint(
+            'ORIGIN $scenario: siblingBpm=$incumbentBpm renewedBpm=$renewedBpm renewedAnchor=$renewedAnchor');
+        if ((changed && !fresh) ||
+            occurrence ||
+            authRetires ||
+            accountRetires) {
+          expect(renewedBpm, isNull,
+              reason:
+                  'the old request must not install timing on a different target');
+          expect(renewedAnchor, isNull);
+        } else {
+          expect(renewedBpm, acceptedBpm);
+          expect(renewedAnchor, 80);
+        }
+        if (changed && !fresh) {
+          // Project the sibling's installed compact MediaItem back through
+          // the mounted store, then select the refused target again. Neither
+          // the cache read nor this playback echo gets new recipients.
+          await _whilePumping(tester, f.playback.skipToIndex(0));
+          await _whilePumping(tester, f.playback.pause());
+          await _flush(tester);
+          await _whilePumping(tester, f.playback.skipToIndex(2));
+          await _whilePumping(tester, f.playback.pause());
+          await _flush(tester);
+          expect(_originBpm(f, 0), acceptedBpm);
+          expect(_originBpm(f, 2), isNull);
+          expect(
+              f.playback.timelineModel.clips[2].tempo.beatGridOffsetMs, isNull);
+        }
+      } finally {
+        if (!reply.isCompleted) reply.complete(response);
         await f.close(tester);
       }
     });
@@ -2466,6 +3026,111 @@ void main() {
     }
   });
 
+  testWidgets('accepted canonical Seek retires a held routed slider preview',
+      (tester) async {
+    final f = await _Fixture.mount(tester);
+    TestGesture? held;
+    try {
+      await f.start(tester);
+      await f.seek(tester, 1700);
+      await _open(tester);
+      final before = f.playback.snapshot;
+      final generation = f.playback.transportCommandGeneration;
+      final seeks = f.seeks.length;
+      final dragging = await _dragSlider(tester);
+      held = dragging.gesture;
+      expect(tester.widget<Slider>(_seek).value, dragging.target);
+      expect(f.seeks, hasLength(seeks));
+      expect(find.bySemanticsLabel('Now: Am'), findsOneWidget);
+
+      await f.seek(tester, 5300);
+      final live = f.playback.snapshot;
+      expect(f.playback.transportCommandGeneration, greaterThan(generation));
+      expect(live.sessionId, before.sessionId);
+      expect(live.currentCueId, before.currentCueId);
+      expect(live.currentMediaItem, same(before.currentMediaItem));
+      expect(live.localPosition.inMilliseconds, 5300);
+      expect(f.seeks.skip(seeks), [5300]);
+      expect(tester.widget<Slider>(_seek).value, 5300,
+          reason: 'The accepted Seek supersedes the held preview, before up.');
+      expect(find.bySemanticsLabel('Now: G'), findsOneWidget);
+      await held.moveBy(const Offset(30, 0));
+      await tester.pump();
+      expect(tester.widget<Slider>(_seek).value, 5300);
+      await held.up();
+      held = null;
+      await _flush(tester);
+      expect(f.seeks.skip(seeks), [5300]);
+
+      final fresh = await _dragSlider(tester);
+      held = fresh.gesture;
+      await held.up();
+      held = null;
+      await _until(
+          tester, () => f.playback.position.inMilliseconds == fresh.target);
+      expect(f.seeks.skip(seeks), [5300, fresh.target]);
+    } finally {
+      await held?.cancel();
+      await f.close(tester);
+    }
+  });
+
+  for (final (scenario, decoded, ordinary, revisionPresent, maximum) in [
+    ('short decoded range', 5000, 24000, true, 4999),
+    ('short ordinary range', 24000, 5000, true, 4999),
+    ('unknown decoded range', null, 24000, true, null),
+    ('ordinary unsigned range', 24000, 24000, false, 24000),
+  ]) {
+    testWidgets('closed dock slider truthfully offers $scenario',
+        (tester) async {
+      final f = await _Fixture.mount(tester, firstTrackDurationMs: ordinary)
+        ..decodedDurationMs = decoded;
+      if (!revisionPresent) f.revision = null;
+      TestGesture? held;
+      try {
+        await f.start(tester);
+        expect(_panel, findsNothing);
+        expect(f.playback.capturePlayAlongSource() != null, revisionPresent);
+        expect(f.playback.snapshot.localDuration.inMilliseconds, ordinary);
+        final slider = tester.widget<Slider>(_seek);
+        final rect = tester.getRect(_seek);
+        final end = Offset(rect.right - 1, rect.center.dy);
+        final seeks = f.seeks.length;
+        if (maximum == null) {
+          expect(slider.onChanged, isNull);
+          await tester.tapAt(end);
+          await _flush(tester);
+          expect(f.seeks, hasLength(seeks));
+        } else {
+          expect(slider.onChanged, isNotNull);
+          expect(slider.max, maximum);
+          // Read the actual rendered preview, then check the exact dispatch.
+          held = await tester.startGesture(rect.center);
+          await held.moveTo(
+              revisionPresent ? end : rect.centerRight - const Offset(100, 0));
+          await tester.pump();
+          final target = tester.widget<Slider>(_seek).value.round();
+          if (revisionPresent) {
+            expect(target, maximum);
+          } else {
+            expect(target, inExclusiveRange(12000, maximum));
+          }
+          expect(f.seeks, hasLength(seeks));
+          expect(f.playback.snapshot.localPosition, Duration.zero);
+          await held.up();
+          held = null;
+          await _until(tester, () => f.seeks.length > seeks);
+          expect(f.seeks.skip(seeks), [target]);
+          expect(f.playback.snapshot.localPosition.inMilliseconds, target);
+        }
+        expect(f.calls, isEmpty);
+      } finally {
+        await held?.cancel();
+        await f.close(tester);
+      }
+    });
+  }
+
   testWidgets('same-cue MediaItem replacement retires a held slider preview',
       (tester) async {
     final f = await _Fixture.mount(tester)
@@ -2907,6 +3572,339 @@ void main() {
     expect(f.calls, isEmpty);
     await f.close(tester);
   });
+  for (final superseded in [false, true]) {
+    testWidgets('completed Queue renewal replay: newer Pause=$superseded',
+        (tester) async {
+      final f = await _Fixture.mount(tester)
+        ..urlLifetime = const Duration(seconds: 30);
+      final entered = Completer<RequestOptions>();
+      final reply = Completer<ResponseBody>();
+      final load = _RenewalLoadHold();
+      try {
+        await f.start(tester);
+        final a = {..._tracks[0], 'duration': 24};
+        final b = {..._tracks[1], 'duration': 24};
+        await _whilePumping(
+            tester, f.playback.playQueue([a, b, a], startIndex: 2));
+        await _flush(tester);
+        final selected = f.playback.snapshot;
+        expect(selected.currentQueueIndex, 2);
+        expect(selected.playing, isTrue);
+        expect(selected.localDuration.inMilliseconds, 24000);
+        f.now = f.now.add(selected.globalDuration - selected.globalPosition);
+        f.clock.tickForTest();
+        await _until(
+            tester,
+            () =>
+                f.playback.snapshot.processingState ==
+                    ProcessingState.completed &&
+                f.engine.activeVoiceCount == 0);
+        final completed = f.playback.snapshot;
+        expect(completed.currentCueId, selected.currentCueId);
+        expect(completed.localPosition, completed.localDuration);
+        expect(completed.playing, isFalse);
+        expect(f.engine.activeVoiceCount, 0);
+        final firstOccurrence = f.playback.queue.first;
+        final plays = f.voices.fold(0, (count, voice) => count + voice.plays);
+        for (final voice in f.voices) {
+          voice.renewalLoad = load;
+        }
+        final requests = <List<int>>[];
+        f.respondUrls = (request) {
+          requests.add((request.data['trackIds'] as List).cast<int>());
+          if (!entered.isCompleted) entered.complete(request);
+          return reply.future;
+        };
+        final commandContext = tester
+            .element(find.byKey(const ValueKey('soundq_desktop_command_row')));
+        final playCommand =
+            commandContext.read<CommandRegistry>()[CommandId.play];
+        Future<void> play() =>
+            playCommand.execute(CommandContext(playbackState: f.playback));
+        var firstSettled = false;
+        final first = play().whenComplete(() => firstSettled = true);
+        await _until(tester, () => entered.isCompleted);
+        expect((await entered.future).headers['Authorization'],
+            'Bearer fixture-access');
+        expect(f.playback.snapshot.currentMediaItem,
+            same(completed.currentMediaItem));
+        f.urlLifetime = const Duration(hours: 1);
+        reply.complete(f.urlReply([42], prefix: 'renewed'));
+        await _until(tester, () => load.entered.isCompleted || firstSettled);
+        expect(load.entered.isCompleted, isTrue,
+            reason:
+                'renewal at EOF must load the selected cue at replay start, not publish an empty endpoint at ${f.engine.positionMs} ms');
+        expect(f.playback.snapshot.currentMediaItem,
+            same(completed.currentMediaItem));
+        expect(f.voices.fold(0, (count, voice) => count + voice.plays), plays);
+        final joined = play();
+        final pause = superseded ? f.playback.pause() : null;
+        load.release.complete();
+        await _whilePumping(tester, first);
+        await _whilePumping(tester, joined);
+        if (pause != null) await _whilePumping(tester, pause);
+        await _flush(tester);
+        expect(f.playback.snapshot.currentCueId, completed.currentCueId);
+        expect(f.playback.snapshot.currentQueueIndex, 2);
+        expect(f.playback.queue.first, same(firstOccurrence));
+        expect(f.playback.snapshot.localPosition, Duration.zero);
+        expect(f.activeVoice.loads.last.path, '/renewed-42');
+        expect(f.activeVoice.lastLoadPosition, 0);
+        expect(f.playback.snapshot.playing, !superseded);
+        expect(f.voices.fold(0, (count, voice) => count + voice.plays),
+            plays + (superseded ? 0 : 1));
+        if (superseded) {
+          await _whilePumping(tester, play());
+          expect(f.activeVoice.isPlaying, isTrue);
+          expect(f.voices.fold(0, (count, voice) => count + voice.plays),
+              plays + 1);
+        }
+        expect(requests, [
+          [42]
+        ]);
+      } finally {
+        if (!reply.isCompleted) reply.complete(f.urlReply([42]));
+        if (!load.release.isCompleted) load.release.complete();
+        await f.close(tester);
+      }
+    });
+  }
+
+  for (final scenario in [
+    'natural EOF',
+    'manual endpoint',
+    'active cue',
+    'analysis metadata',
+    'analysis then trim',
+  ]) {
+    testWidgets('selected renewal timeout retry: $scenario', (tester) async {
+      final f = await _Fixture.mount(tester)
+        ..urlLifetime = const Duration(seconds: 30);
+      final late = _RenewalLoadHold();
+      final retry = _RenewalLoadHold(path: '/retry-42');
+      final unload = _PauseHold();
+      final requests = <List<int>>[];
+      final publishedUrls = <String>[];
+      StreamSubscription<PlaybackSnapshot>? subscription;
+      Future<void> play() => _routedTransport(tester, f, CommandId.play);
+      int plays() => f.voices.fold(0, (count, voice) => count + voice.plays);
+      final insideCue = scenario == 'active cue';
+      final loadPosition = insideCue ? 2400 : 0;
+      final refreshesAnalysis = scenario.startsWith('analysis');
+      final selectedIndex = refreshesAnalysis ? 0 : 1;
+      Future<void> updateAnalysis(String key, int day) =>
+          f.playback.refreshTrackAnalysis(
+              '42',
+              TrackAnalysis(
+                status: TrackAnalysisStatus.analyzed,
+                updatedAt: DateTime.utc(2035, 2, day),
+                summary: TrackAnalysisSummary(
+                  bpm: const AnalysisValue(value: 120, confidence: 0.99),
+                  key: AnalysisValue(value: key),
+                ),
+              ));
+      try {
+        await f.start(tester);
+        final a = {..._tracks[0], 'duration': 24};
+        await _whilePumping(
+            tester,
+            f.playback.playQueue(refreshesAnalysis ? [a] : [a, a],
+                startIndex: selectedIndex));
+        if (refreshesAnalysis) {
+          await _whilePumping(tester, updateAnalysis('C major', 2));
+        }
+        final incumbentSource = f.playback.capturePlayAlongSource()!;
+        final selected = f.playback.snapshot;
+        expect(selected.playing, isTrue);
+        if (insideCue) {
+          await f.seek(tester, loadPosition);
+          expect(f.playback.snapshot.playing, isTrue);
+        } else {
+          f.now = f.now.add(selected.globalDuration - selected.globalPosition);
+          f.clock.tickForTest();
+          await _until(
+              tester,
+              () =>
+                  f.playback.snapshot.processingState ==
+                      ProcessingState.completed &&
+                  f.engine.activeVoiceCount == 0);
+        }
+        final before = f.playback.snapshot;
+        expect(before.currentCueId, selected.currentCueId);
+        expect(
+            before.localPosition,
+            insideCue
+                ? Duration(milliseconds: loadPosition)
+                : before.localDuration);
+        final beforePlays = plays();
+        final generation = f.playback.sessionGeneration;
+        final incumbentBinding =
+            signedSourceBindingForItem(before.currentMediaItem!)!;
+        for (final voice in f.voices) {
+          voice.renewalLoad = late;
+        }
+        f.urlLifetime = const Duration(hours: 1);
+        f.respondUrls = (request) {
+          final ids = (request.data['trackIds'] as List).cast<int>();
+          requests.add(ids);
+          return f.urlReply(ids,
+              prefix: requests.length == 1 ? 'renewed' : 'retry');
+        };
+        subscription = f.playback.snapshotStream.listen((snapshot) {
+          final binding =
+              signedSourceBindingForItem(snapshot.currentMediaItem!);
+          if (binding != null) publishedUrls.add(binding.uri.path);
+        });
+
+        var firstSettled = false;
+        final first = play()
+            .then<Object?>((_) => null, onError: (Object e) => e)
+            .whenComplete(() => firstSettled = true);
+        await _until(tester, () => late.entered.isCompleted || firstSettled);
+        expect(late.entered.isCompleted, isTrue,
+            reason: 'first Play must enter selected Load');
+        expect(late.entry, (
+          source:
+              Uri.parse('https://objects.example/renewed-42?signature=fixture'),
+          position: loadPosition
+        ));
+        final detached = await late.entered.future;
+        detached.renewalUnload = unload;
+        await tester.pump(const Duration(seconds: 14));
+        expect(firstSettled, isFalse);
+        await tester.pump(const Duration(seconds: 1));
+        await _until(tester, () => firstSettled);
+        expect(
+            await first,
+            isA<TimeoutException>().having((error) => error.duration,
+                'deadline', const Duration(seconds: 15)));
+        expect(unload.entered.isCompleted, isFalse);
+        expect(f.playback.sessionGeneration, generation + 1);
+
+        void expectParked([PlaybackSnapshot? reference]) {
+          final parked = reference ?? before;
+          final snapshot = f.playback.snapshot;
+          expect(snapshot.currentMediaItem, same(parked.currentMediaItem));
+          expect(snapshot.currentCueId, parked.currentCueId);
+          expect(snapshot.globalPosition, parked.globalPosition);
+          expect(snapshot.processingState, ProcessingState.idle);
+          expect(snapshot.playing, isFalse);
+          expect(f.engine.activeVoiceCount, 0);
+          expect(f.playback.capturePlayAlongSource(), isNull);
+          expect(incumbentSource.isCurrent, isFalse);
+          expect(publishedUrls, isNot(contains('/renewed-42')));
+          expect(plays(), beforePlays);
+        }
+
+        expectParked();
+        late.release.complete();
+        await _until(tester, () => unload.entered.isCompleted);
+        // The exact timed-out Load returned and emitted Ready before unload.
+        expect(detached.isReady, isTrue);
+        expect(detached.loads.last, late.entry!.source);
+        expectParked();
+        unload.release.complete();
+        await _until(tester, () => !detached.isLoaded);
+        expectParked();
+
+        if (refreshesAnalysis) {
+          final oldCue = before.cues.single;
+          expect(oldCue.tempo.nativeBpm, 120);
+          expect(f.engine.model.isStraightListeningQueue, isTrue);
+          final loads = f.voices.expand((voice) => voice.loads).length;
+          await _whilePumping(tester, updateAnalysis('G major', 3));
+          await _flush(tester);
+          final refreshed = f.playback.snapshot;
+          final newCue = refreshed.cues.single;
+          expect(f.playback.sessionGeneration, generation + 2);
+          expect(
+              refreshed.currentMediaItem, isNot(same(before.currentMediaItem)));
+          expect(refreshed.currentMediaItem?.extras?['analysisUpdatedAt'],
+              DateTime.utc(2035, 2, 3).toIso8601String());
+          expect(newCue, isNot(same(oldCue)));
+          expect(newCue.tempo.nativeBpm, oldCue.tempo.nativeBpm);
+          expect(newCue.queueItemId, oldCue.queueItemId);
+          expect(newCue.cueId, oldCue.cueId);
+          expect(newCue.placement, oldCue.placement);
+          expect(signedSourceBindingForItem(newCue.mediaItem),
+              same(incumbentBinding));
+          expect(refreshed.globalPosition, before.globalPosition);
+          expect(refreshed.globalDuration, before.globalDuration);
+          expect(f.engine.model.isStraightListeningQueue, isTrue);
+          expect(f.voices.expand((voice) => voice.loads), hasLength(loads));
+          expect(requests, [
+            [42]
+          ]);
+          expectParked(refreshed);
+          if (scenario == 'analysis then trim') {
+            await _whilePumping(tester, f.playback.setQueueTrimEndMs(0, 23000));
+            final trimmed = f.playback.snapshot;
+            expect(trimmed.currentCueId, newCue.cueId);
+            expect(trimmed.cues.single.sourceEnd.inMilliseconds, 23000);
+            expect(trimmed.cues.single.placement, isNot(newCue.placement));
+            expect(trimmed.globalPosition, trimmed.globalDuration);
+            expect(trimmed.playing, isFalse);
+            expect(f.engine.activeVoiceCount, 0);
+          }
+        }
+        if (scenario == 'manual endpoint') {
+          await f.seek(tester, before.localDuration.inMilliseconds);
+        }
+        final retryFrom = f.playback.snapshot;
+        for (final voice in f.voices) {
+          voice.renewalLoad = retry;
+        }
+        var secondSettled = false;
+        final second = play()
+            .then<Object?>((_) => null, onError: (Object e) => e)
+            .whenComplete(() => secondSettled = true);
+        await _until(tester, () => retry.entered.isCompleted || secondSettled);
+        expect(requests, [
+          [42],
+          [42]
+        ]);
+        if (scenario == 'manual endpoint' || scenario == 'analysis then trim') {
+          expect(retry.entered.isCompleted, isFalse);
+          expect(
+              await second,
+              isA<StateError>().having((error) => error.message, 'message',
+                  'Renewed source did not acknowledge load'));
+          expectParked(retryFrom);
+        } else {
+          expect(retry.entry?.position, loadPosition,
+              reason:
+                  'fresh Play must reach selected Load at $loadPosition ms; '
+                  'outcome: ${secondSettled ? await second : 'pending'}');
+          expect(retry.entry?.source.path, '/retry-42');
+          expect(f.playback.snapshot.currentMediaItem,
+              same(retryFrom.currentMediaItem));
+          expect(plays(), beforePlays);
+          retry.release.complete();
+          await _until(tester, () => secondSettled);
+          expect(await second, isNull);
+          final replayed = f.playback.snapshot;
+          final binding =
+              signedSourceBindingForItem(replayed.currentMediaItem!)!;
+          expect(binding, isNot(same(incumbentBinding)));
+          expect(binding.uri, retry.entry!.source);
+          expect(f.playback.capturePlayAlongSource()?.isCurrent, isTrue);
+          expect(incumbentSource.isCurrent, isFalse);
+          expect(replayed.currentCueId, before.currentCueId);
+          expect(replayed.currentQueueIndex, selectedIndex);
+          expect(replayed.localPosition, Duration(milliseconds: loadPosition));
+          expect(replayed.playing, isTrue);
+          expect(f.activeVoice.loads.last, binding.uri);
+          expect(plays(), beforePlays + 1);
+        }
+      } finally {
+        unawaited(subscription?.cancel());
+        for (final barrier in [late.release, retry.release, unload.release]) {
+          if (!barrier.isCompleted) barrier.complete();
+        }
+        await f.close(tester);
+      }
+    });
+  }
 }
 
 Future<void> _flush(WidgetTester tester) async {
@@ -2947,11 +3945,25 @@ Future<void> _revealBlockedToggle(WidgetTester tester) async {
 Future<void> _publishVoice(
     WidgetTester tester, _Fixture f, VoiceEventKind kind) async {
   final cue = f.playback.snapshot.currentCueId!;
-  final observed = f.engine.pool.voiceStatusStream
-      .firstWhere((status) => status[cue] == kind);
-  f.activeVoice.emitReadiness(kind);
-  await tester.idle();
-  expect((await observed)[cue], kind);
+  const idleTurns = 60;
+  var observed = false;
+  final subscription = f.engine.pool.voiceStatusStream.listen((status) {
+    if (status[cue] == kind) observed = true;
+  });
+  try {
+    f.activeVoice.emitReadiness(kind);
+    for (var turn = 0; turn < idleTurns; turn++) {
+      await tester.idle();
+      if (observed) break;
+    }
+    expect(observed, isTrue,
+        reason:
+            'Missing ${kind.name} voice status for $cue after $idleTurns idle turns');
+  } finally {
+    // This broadcast controller removes the listener synchronously; it has no
+    // async onCancel work. Keep subsequent pumps on the fixture's fake clock.
+    unawaited(subscription.cancel());
+  }
   await _paintAdmission(tester);
 }
 
@@ -3066,6 +4078,23 @@ class _RoutedPlayback extends PlaybackState {
   }
 }
 
+class _AnalysisObservingApi extends ApiClient {
+  _AnalysisObservingApi({required super.storage, required super.dio});
+
+  Completer<void>? observeNextAnalysis;
+
+  @override
+  Future<TrackAnalysis> getTrackAnalysis(int trackId) async {
+    final observed = trackId == 42 ? observeNextAnalysis : null;
+    if (observed != null) observeNextAnalysis = null;
+    try {
+      return await super.getTrackAnalysis(trackId);
+    } finally {
+      observed?.complete();
+    }
+  }
+}
+
 class _Fixture {
   _Fixture() {
     storage = SecureStorage(tokenStorage: MemoryTokens());
@@ -3075,6 +4104,10 @@ class _Fixture {
         return respondUrls?.call(request) ?? urlReply(ids);
       }
       if (request.path == '/mix-plans') return _json({'mixes': [], 'total': 0});
+      if (request.path == '/queue') return _json({'tracks': []});
+      if (request.path.contains('/analysis') && respondAnalysis != null) {
+        return respondAnalysis!(request);
+      }
       if (!request.path.contains('/play-along')) {
         throw StateError('Unexpected API request ${request.path}');
       }
@@ -3082,7 +4115,7 @@ class _Fixture {
       return respond?.call(request) ?? _json(_document(request));
     });
     dio = Dio()..httpClientAdapter = wire;
-    api = ApiClient(storage: storage, dio: dio);
+    api = _AnalysisObservingApi(storage: storage, dio: dio);
     engine = PlaybackEngine.withClock(
         clock: clock,
         clickAudioOutputFactory: () {
@@ -3103,7 +4136,7 @@ class _Fixture {
   DateTime now = DateTime.utc(2036);
   late final clock = DefaultTimelineClock(now: () => now);
   late final SecureStorage storage;
-  late final ApiClient api;
+  late final _AnalysisObservingApi api;
   late final Wire wire;
   late final Dio dio;
   late final _RoutedPlayback playback;
@@ -3120,6 +4153,7 @@ class _Fixture {
   Duration urlLifetime = const Duration(hours: 1);
   FutureOr<ResponseBody>? Function(RequestOptions)? respondUrls;
   FutureOr<ResponseBody> Function(RequestOptions)? respond;
+  FutureOr<ResponseBody> Function(RequestOptions)? respondAnalysis;
 
   ResponseBody urlReply(List<int> ids, {String prefix = 'immutable'}) => _json({
         'urls': [
@@ -3135,7 +4169,8 @@ class _Fixture {
       });
 
   static Future<_Fixture> mount(WidgetTester tester,
-      {int firstTrackDurationMs = 24000}) async {
+      {int firstTrackDurationMs = 24000,
+      bool withQueueProvider = false}) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1440, 900);
@@ -3166,6 +4201,9 @@ class _Fixture {
       child: MultiProvider(
         providers: [
           Provider<ApiClient>.value(value: f.api),
+          if (withQueueProvider)
+            ChangeNotifierProvider<QueueProvider>(
+                create: (_) => QueueProvider(f.api)),
           ChangeNotifierProvider<PlaybackState>.value(value: f.playback),
           Provider<CommandRegistry>.value(value: commands),
           Provider<OfflineDatabase>.value(
@@ -3307,6 +4345,35 @@ Map<String, Object?> _document(
   };
 }
 
+Future<void> _awaitAnalysisRequest(
+    WidgetTester tester, bool Function() ready) async {
+  // The desktop Save button animates while PATCH is held. Do not use
+  // pumpAndSettle until the request releases and its response is consumed.
+  for (var turn = 0; turn < 60 && !ready(); turn++) {
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+  }
+  expect(ready(), isTrue,
+      reason: 'analysis request reached the authenticated transport');
+}
+
+// These are the unmodified bytes written by Go's AnalysisResponse serializer.
+ResponseBody _originWire(String name) => ResponseBody.fromString(
+      File('test/fixtures/queue_analysis_request_custody/$name.json')
+          .readAsStringSync(),
+      200,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType]
+      },
+    );
+
+String? _originBinding(_Fixture f, int index) =>
+    signedSourceBindingForItem(f.playback.queue[index])?.sourceRevision;
+
+double? _originBpm(_Fixture f, int index) =>
+    f.playback.timelineModel.clips[index].tempo.nativeBpm;
+
 ResponseBody _json(Object value, [int status = 200, String? retry]) =>
     ResponseBody.fromString(jsonEncode(value), status, headers: {
       Headers.contentTypeHeader: [Headers.jsonContentType],
@@ -3395,9 +4462,12 @@ class _PauseHold {
 }
 
 class _RenewalLoadHold {
-  _RenewalLoadHold({this.buffering = false, this.error});
+  _RenewalLoadHold(
+      {this.path = '/renewed-42', this.buffering = false, this.error});
+  final String path;
   final bool buffering;
   final Object? error;
+  ({Uri source, int position})? entry;
   final entered = Completer<_RoutedVoice>();
   final release = Completer<void>();
 }
@@ -3413,6 +4483,7 @@ class _RoutedVoice extends FakeVoice {
   _SeekHold? _seekHold;
   _PauseHold? _playHold;
   _RenewalLoadHold? renewalLoad;
+  _PauseHold? renewalUnload;
   int plays = 0;
   void Function(String)? recordPlay;
 
@@ -3467,8 +4538,9 @@ class _RoutedVoice extends FakeVoice {
 
   @override
   Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
-    final hold = source.path == '/renewed-42' ? renewalLoad : null;
+    final hold = source.path == renewalLoad?.path ? renewalLoad : null;
     if (hold != null) {
+      hold.entry = (source: source, position: initialLocalPositionMs);
       hold.entered.complete(this);
       await hold.release.future;
       if (hold.error case final error?) throw error;
@@ -3478,6 +4550,17 @@ class _RoutedVoice extends FakeVoice {
     await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
     _sourceEvents.add(VoiceEvent(
         _buffering ? VoiceEventKind.buffering : VoiceEventKind.ready));
+  }
+
+  @override
+  Future<void> release() async {
+    final hold = renewalUnload;
+    if (hold != null) {
+      renewalUnload = null;
+      hold.entered.complete();
+      await hold.release.future;
+    }
+    await super.release();
   }
 
   void emitReadiness(VoiceEventKind kind) {

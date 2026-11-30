@@ -184,9 +184,11 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
         ChangeNotifierProvider.value(value: widget.playbackState),
         Provider<CommandRegistry>.value(value: _commandRegistry),
         ChangeNotifierProxyProvider<ApiClient, QueueProvider>(
-          create: (context) => QueueProvider(context.read<ApiClient>()),
+          create: (context) => QueueProvider(context.read<ApiClient>(),
+              playback: widget.playbackState),
           update: (_, apiClient, previous) =>
-              previous ?? QueueProvider(apiClient),
+              previous ??
+              QueueProvider(apiClient, playback: widget.playbackState),
         ),
       ],
       child: MaterialApp.router(

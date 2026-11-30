@@ -564,7 +564,8 @@ typedef _DesktopScrubGesture = ({
 bool _ownsScrubSelection(_DesktopScrubGesture gesture) {
   final playback = gesture.playback;
   final live = playback.snapshot;
-  return live.sessionId == gesture.selected.sessionId &&
+  return playback.transportCommandGeneration == gesture.transport &&
+      live.sessionId == gesture.selected.sessionId &&
       live.currentCueId == gesture.selected.currentCueId &&
       live.currentMediaItem != null &&
       identical(gesture.selected.currentMediaItem, live.currentMediaItem) &&
@@ -572,6 +573,27 @@ bool _ownsScrubSelection(_DesktopScrubGesture gesture) {
       live.localDuration > Duration.zero &&
       gesture.source?.isCurrent != false &&
       gesture.source?.readinessEpoch == gesture.readiness;
+}
+
+// In a qualified source, cue admission is a contiguous half-open interval.
+// Use the canonical predicate for the advertised millisecond range as well as
+// dispatch, without exposing decoder internals to the presentation layer.
+int? _sliderMaximum(ActivePlayAlongSource? source, int duration) {
+  if (source == null) return duration;
+  bool admits(int ms) => source.containsCuePosition(Duration(milliseconds: ms));
+  if (duration <= 0 || !admits(0)) return null;
+  var low = 0;
+  var high = duration - 1;
+  if (admits(high)) return high;
+  while (low < high) {
+    final mid = low + (high - low + 1) ~/ 2;
+    if (admits(mid)) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low;
 }
 
 /// The existing slider is the sole writer. The dock can observe this pointer
@@ -585,7 +607,8 @@ class DesktopTransportScrub extends ChangeNotifier {
     final sample = _sample;
     return sample != null &&
             sample.gesture.epoch == _epoch &&
-            _ownsScrubSelection(sample.gesture)
+            _ownsScrubSelection(sample.gesture) &&
+            sample.gesture.source?.containsCuePosition(sample.position) != false
         ? sample
         : null;
   }
@@ -644,12 +667,21 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
     super.dispose();
   }
 
-  void _start(_LocalSeekIdentity identity, double value) {
+  void _start(_LocalSeekIdentity identity, double value,
+      ActivePlayAlongSource? shownSource, int? shownReadiness) {
     if (_multiplePointers) return;
     final playback = context.read<PlaybackState>();
     final snapshot = playback.snapshot;
     if (identity != (snapshot.sessionId, snapshot.currentCueId)) return;
     final source = widget.captureSource?.call();
+    // Do not map a contact using a range painted for a retired capture.
+    if (shownSource == null
+        ? source != null
+        : source == null ||
+            !shownSource.sameLifetime(source) ||
+            source.readinessEpoch != shownReadiness) {
+      return;
+    }
     _detachGesture();
     final scrub = _scrub;
     _gesture = (
@@ -675,9 +707,8 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
 
   void _retireStaleGesture() {
     final gesture = _gesture;
-    // The cue can stay the same while its MediaItem is replaced. Retire the
-    // capture on publication, not on the next move or release (or it could
-    // reappear if the original item returns before the pointer lifts).
+    // A same-cue command or MediaItem replacement can overtake this drag.
+    // Retire the capture on publication, before another move or release.
     if (gesture != null &&
         (gesture.epoch != gesture.scrub._epoch ||
             !_ownsScrubSelection(gesture))) {
@@ -696,8 +727,12 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
       _finish(null);
       return;
     }
-    gesture.scrub._publish(
-        _DesktopScrubSample(Duration(milliseconds: value.round()), gesture));
+    final target = Duration(milliseconds: value.round());
+    if (gesture.source?.containsCuePosition(target) == false) {
+      _finish(null);
+      return;
+    }
+    gesture.scrub._publish(_DesktopScrubSample(target, gesture));
   }
 
   void _finish(double? value) {
@@ -722,8 +757,7 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
     if (source != null) {
       // Qualified source time is half-open. The source guard runs again when
       // this seek actually reaches the canonical transport queue.
-      final target =
-          Duration(milliseconds: value.round().clamp(0, duration - 1));
+      final target = Duration(milliseconds: value.round());
       unawaited(source.seek(target,
           stillCurrent: () =>
               stillCurrent() &&
@@ -764,17 +798,21 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
   Widget _buildSlider(BuildContext context, (Duration, Duration, bool) progress,
       _LocalSeekIdentity identity) {
     final duration = progress.$2.inMilliseconds;
+    final source = progress.$3 ? widget.captureSource?.call() : null;
+    final readiness = source?.readinessEpoch;
+    final maximum = _sliderMaximum(source, duration);
+    final displayedMax = maximum ?? duration;
     final sample = _scrub._currentSample;
     final shown = progress.$3 &&
             identical(sample?.gesture.playback, context.read<PlaybackState>())
         ? sample?.position
         : null;
-    final position =
-        (shown?.inMilliseconds ?? progress.$1.inMilliseconds).clamp(
-      0,
-      duration > 0 ? duration : 0,
-    );
-    final elapsed = _format(Duration(milliseconds: position));
+    final elapsedMs = (shown ?? progress.$1).inMilliseconds.clamp(
+          0,
+          duration > 0 ? duration : 0,
+        );
+    final elapsed = _format(Duration(milliseconds: elapsedMs));
+    final position = elapsedMs.clamp(0, displayedMax > 0 ? displayedMax : 0);
     final total = _format(progress.$2);
     final timeStyle = Theme.of(context).textTheme.labelSmall?.copyWith(
       fontFamily: 'IBM Plex Mono',
@@ -793,7 +831,7 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
       if (painter.width > timeWidth) timeWidth = painter.width;
       painter.dispose();
     }
-    final enabled = duration > 0 && progress.$3;
+    final enabled = maximum != null && maximum > 0 && progress.$3;
     return Row(
       children: [
         SizedBox(
@@ -829,11 +867,12 @@ class _DesktopSeekBarState extends State<_DesktopSeekBar> {
               key: const ValueKey('soundq_desktop_seek'),
               focusNode: widget.focusNode,
               value: position.toDouble(),
-              max: duration > 0 ? duration.toDouble() : 1,
+              max: displayedMax > 0 ? displayedMax.toDouble() : 1,
               semanticFormatterCallback: (value) =>
                   '${_format(Duration(milliseconds: value.round()))} of $total',
-              onChangeStart:
-                  enabled ? (value) => _start(identity, value) : null,
+              onChangeStart: enabled
+                  ? (value) => _start(identity, value, source, readiness)
+                  : null,
               onChanged: enabled ? _update : null,
               onChangeEnd: enabled
                   ? (value) {
