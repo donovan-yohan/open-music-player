@@ -82,6 +82,7 @@ class QueueTimelineController {
   /// subscriber must not be handed a stale "the queue already ended".
   final StreamController<Object> _queueExhaustedController =
       StreamController<Object>.broadcast();
+  final _queueRetirements = StreamController<int>.broadcast(sync: true);
   _QueueExhaustion? _exhaustion;
   int _continuationRevision = 0;
 
@@ -175,6 +176,242 @@ class QueueTimelineController {
   String? _jamAdmissionId;
   final Map<String, ({String trackId, String? receipt})> _jamAdmissions = {};
 
+  int _signedCommandRevision = 0;
+  int _signedSelectionRevision = 0;
+  int get signedSelectionRevision => _signedSelectionRevision;
+  Future<bool>? _signedStaging;
+
+  Future<bool> trySelectSignedQueueBackend({
+    required PrepareSignedQueueBackend prepare,
+    required bool Function() ownerCurrent,
+    required bool Function() transportCurrent,
+  }) async {
+    if (_disposed || _signedStaging != null) return false;
+    ++_signedSelectionRevision;
+    final revision = _signedCommandRevision;
+    final staging = _stageSignedQueue(prepare, ownerCurrent,
+        () => revision == _signedCommandRevision && transportCurrent());
+    _signedStaging = staging;
+    try {
+      return await staging;
+    } finally {
+      _signedStaging = null;
+    }
+  }
+
+  Future<bool> _stageSignedQueue(PrepareSignedQueueBackend prepare,
+      bool Function() ownerCurrent, bool Function() transportCurrent) async {
+    await _commandChain;
+    final model = _engine.model;
+    final session = _session;
+    final generation = _sessionGeneration;
+    final clip = _currentClip();
+    bool current() =>
+        !_disposed &&
+        ownerCurrent() &&
+        transportCurrent() &&
+        generation == _sessionGeneration &&
+        identical(session, _session) &&
+        identical(model, _engine.model) &&
+        identical(clip, _currentClip());
+    if (!current() ||
+        !_engine.canStageSignedQueueBackend ||
+        clip == null ||
+        !_engine.isPlaying && !_started ||
+        !clip.isActiveAt(_engine.positionMs) ||
+        _shuffleEnabled ||
+        _loopMode != LoopMode.off ||
+        _processingState != ProcessingState.ready ||
+        _session.defaultCrossfadeMs != 0 ||
+        _deferredLegacyDefaultCrossfadeAdoption) {
+      return false;
+    }
+    // Warming/priming is independent of the ordinary command lane. Only the
+    // still-current prepared lease may enter and park the voice.
+    final backend = await prepare(clip, current);
+    if (backend == null) return false;
+    if (!current()) {
+      backend.park();
+      await backend.close();
+      return false;
+    }
+    return _enqueueCommand(() async {
+      _nativeCandidatePending = true;
+      final wasPlaying = _engine.isPlaying;
+      var accepted = false;
+      Object? failure;
+      StackTrace? failureStack;
+      try {
+        accepted = await _engine.activateSignedQueueBackend(backend, clip,
+            stillCurrent: current,
+            ownerCurrent: () =>
+                !_disposed &&
+                ownerCurrent() &&
+                generation == _sessionGeneration &&
+                identical(model, _engine.model));
+      } catch (error, stack) {
+        failure = error;
+        failureStack = stack;
+      }
+      try {
+        if (!accepted) {
+          if (_engine.hasSignedQueueLease) {
+            await _engine.releaseSignedQueueBackend();
+            if (wasPlaying && current() && !_engine.isPlaying) {
+              await _engine.playGuarded(stillCurrent: current);
+            }
+          } else {
+            backend.park();
+            await backend.close();
+          }
+        }
+      } catch (error, stack) {
+        failure ??= error;
+        failureStack ??= stack;
+      } finally {
+        _nativeCandidatePending = false;
+        if (!_disposed) {
+          _publishPosition(_engine.positionMs);
+          _publishQueueState(includeQueue: false);
+        }
+      }
+      if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
+      return accepted;
+    }, signedCommand: true);
+  }
+
+  Future<void> returnToLegacyQueueBackend() async {
+    final staging = _signedStaging;
+    await _enqueueCommand(() async {});
+    if (staging != null) {
+      // Its caller owns the preparation outcome. The transport separately
+      // checks orphaned native custody after this staging barrier.
+      try {
+        await staging;
+      } catch (_) {}
+    }
+  }
+
+  /// The only native-to-Queue selection/resume path. A late positive drain
+  /// retires custody but cannot carry a superseded Play or occurrence.
+  Future<bool> continueFromSignedQueue(SignedQueueHandbackRequest request,
+      {required bool Function() stillCurrent}) async {
+    final model = _engine.model;
+    final session = _session;
+    final generation = _sessionGeneration;
+    final incumbent = _currentClip();
+    if (_disposed ||
+        !stillCurrent() ||
+        incumbent == null ||
+        !model.isStraightListeningQueue ||
+        !_engine.fenceSignedQueueHandback(request)) {
+      return false;
+    }
+    final revision = ++_signedCommandRevision;
+    bool current() =>
+        !_disposed &&
+        revision == _signedCommandRevision &&
+        generation == _sessionGeneration &&
+        identical(session, _session) &&
+        identical(model, _engine.model) &&
+        identical(incumbent, _currentClip()) &&
+        stillCurrent();
+    return _enqueueCommand(() async {
+      _nativeCandidatePending = true;
+      int? parked;
+      var committed = false;
+      try {
+        final receipt = await _engine.closeSignedQueueHandback(request);
+        parked = _engine.positionMs;
+        if (!current() ||
+            receipt == null ||
+            !receipt.sourceFrame.isFinite ||
+            receipt.sourceFrame < 0 ||
+            receipt.sourceRateHz <= 0) {
+          return false;
+        }
+        final cue = _cueTimeline.cueForQueueItemId(receipt.queueItemId);
+        final target = model.clips
+            .where((clip) =>
+                clip.id == receipt.cueId &&
+                clip.queueItemId == receipt.queueItemId)
+            .singleOrNull;
+        if (cue == null || cue.cueId != receipt.cueId || target == null) {
+          return false;
+        }
+        final sourceMs =
+            (receipt.sourceFrame * 1000 / receipt.sourceRateHz).floor();
+        if (sourceMs < target.placement.sourceStartMs ||
+            sourceMs >= target.placement.sourceEndMs) {
+          return false;
+        }
+        final global = target.timelineMsForSourcePosition(sourceMs);
+        if (!identical(model.dominantClipAt(global), target)) return false;
+        await _engine.rebaseSignedQueueHandback(global);
+        if (!current()) return false;
+        await _engine.playQueueHandbackGuarded(target, stillCurrent: current);
+        if (!current() || !_engine.isPlaying) return false;
+        _positionEofTraversal(global);
+        _currentIndex = cue.queueIndex;
+        _processingState = ProcessingState.ready;
+        return committed = true;
+      } finally {
+        try {
+          if (!committed && parked != null) {
+            if (_engine.isPlaying) await _engine.pause();
+            if (_engine.positionMs != parked) {
+              await _engine.rebaseSignedQueueHandback(parked);
+            }
+          }
+        } finally {
+          _nativeCandidatePending = false;
+          if (!_disposed) {
+            _publishPosition(_engine.positionMs);
+            _publishQueueState(includeQueue: false);
+          }
+        }
+      }
+    }, signedCommand: true);
+  }
+
+  void _onSignedQueueEnd(MixClip clip) {
+    final revision = _signedCommandRevision;
+    final continuation = _continuationRevision;
+    final model = _engine.model;
+    bool intentCurrent() =>
+        !_disposed &&
+        revision == _signedCommandRevision &&
+        continuation == _continuationRevision &&
+        identical(model, _engine.model);
+    bool incumbentCurrent() =>
+        intentCurrent() && identical(clip, _currentClip());
+    if (!incumbentCurrent()) return;
+    _engine.parkSignedQueueBackend();
+    unawaited(_enqueueCommand(() async {
+      if (!incumbentCurrent()) return;
+      await _engine.releaseSignedQueueBackend();
+      if (!incumbentCurrent()) return;
+      final next = _nextQueueIndex();
+      if (next == null) {
+        await _handleCompleted(earnReplay: false);
+      } else {
+        final successor = model.dominantClipAt(_clipStartForQueueIndex(next));
+        if (successor == null) return;
+        await _skipToIndex(next);
+        // The expected hop changes selection, not the original EOF intent.
+        // Leave its veto in force through ordinary Load and Voice.play.
+        await _engine.playGuarded(
+            stillCurrent: () =>
+                intentCurrent() &&
+                _currentIndex == next &&
+                identical(successor, _currentClip()));
+      }
+    }, signedCommand: true)
+        .catchError((Object error) {
+      if (!_disposed) _engine.reportSignedQueueError(error);
+    }));
+  }
+
   PlaybackEngine get engine => _engine;
   MixSession get session => _session;
 
@@ -222,6 +459,10 @@ class QueueTimelineController {
       _radioSeedOccurrences.remove(_radioSeedOccurrences.keys.first);
     }
   }
+
+  /// The retired incarnation, sent at installation before renderer work can
+  /// publish successor status. Ordinary Queue publication still awaits load.
+  Stream<int> get queueRetirements => _queueRetirements.stream;
 
   /// Unlike the canonical session generation, this is unchanged by analysis
   /// that retains the ordinary Queue's sources and mapping.
@@ -618,6 +859,7 @@ class QueueTimelineController {
         _playAlongQueueLifetime++;
         _queueSourceGeneration++;
       }
+      final retiredIncarnation = _queueIncarnation;
       if (update == _QueueUpdate.replacement) _queueIncarnation++;
       _sessionGeneration++;
       _queue = nextQueue;
@@ -625,6 +867,9 @@ class QueueTimelineController {
       _sessionId = nextSessionId;
       _session = nextSession;
       _deferredLegacyDefaultCrossfadeAdoption = deferredAdoption;
+      if (update == _QueueUpdate.replacement) {
+        _queueRetirements.add(retiredIncarnation);
+      }
     }
 
     if (!nativeLoaded && renewalCanPublish != null && cue != null) {
@@ -1729,6 +1974,7 @@ class QueueTimelineController {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _engine.parkSignedQueueBackend();
     cancelContinuation();
     await _commandChain;
     for (final sub in _subscriptions) {
@@ -1746,11 +1992,13 @@ class QueueTimelineController {
     await _playerStateSubject.close();
     await _snapshotSubject.close();
     await _queueExhaustedController.close();
+    await _queueRetirements.close();
     await _engine.dispose();
   }
 
   void _bind() {
     _subscriptions
+      ..add(_engine.signedQueueEnds.listen(_onSignedQueueEnd))
       ..add(_engine.positionMsStream.listen(_onGlobalPosition))
       ..add(_engine.isPlayingStream.listen((_) => _publishPlayerState()))
       ..add(
@@ -1770,10 +2018,23 @@ class QueueTimelineController {
   }
 
   Future<T> _enqueueCommand<T>(Future<T> Function() command,
-      {({bool Function() isCurrent, T refused})? admission}) {
+      {({bool Function() isCurrent, T refused})? admission,
+      bool signedCommand = false}) {
     if (_disposed) {
       return Future.error(StateError('Playback controller disposed'));
     }
+    void parkForOrdinaryCommand() {
+      if (!signedCommand &&
+          (_engine.hasSignedQueueLease || _signedStaging != null)) {
+        ++_signedCommandRevision;
+        _engine.parkSignedQueueBackend();
+      }
+    }
+
+    // A deliberate, unconditional transport command can retire a held
+    // Activate now. Deferred source/transport work must first prove its owner
+    // on this lane; an already stale admission may not even park the lease.
+    if (admission == null) parkForOrdinaryCommand();
     final completer = Completer<T>();
     final next = _commandChain.then((_) async {
       // Deferred work must prove ownership before entering the command, not
@@ -1787,6 +2048,7 @@ class QueueTimelineController {
         completer.completeError(error, stackTrace);
         return;
       }
+      if (admission != null) parkForOrdinaryCommand();
       // Native admission can await bytes and an audio-block ACK. Failed
       // candidates never become canonical queue/session state.
       final rollback = _engine.usesNativeBackend;
@@ -1796,6 +2058,22 @@ class QueueTimelineController {
       final index = _currentIndex, id = _sessionId;
       final processing = _processingState, shuffle = _shuffleEnabled;
       try {
+        if (!signedCommand && _engine.hasSignedQueueLease) {
+          _nativeCandidatePending = true;
+          try {
+            await _engine.releaseSignedQueueBackend();
+          } finally {
+            _nativeCandidatePending = false;
+            if (!_disposed) {
+              _publishPosition(_engine.positionMs);
+              _publishQueueState(includeQueue: false);
+            }
+          }
+          if (admission != null && (_disposed || !admission.isCurrent())) {
+            completer.complete(admission.refused);
+            return;
+          }
+        }
         completer.complete(await command());
       } catch (error, stackTrace) {
         if (rollback) {
@@ -2043,7 +2321,8 @@ class QueueTimelineController {
   void _onGlobalPosition(int globalMs) {
     if (_suppressPositionSync || _nativeCandidatePending) return;
     final previousIndex = _currentIndex;
-    if (!_shouldDeferCurrentIndexSync(globalMs)) {
+    if (!_engine.hasSignedQueueLease &&
+        !_shouldDeferCurrentIndexSync(globalMs)) {
       _syncCurrentIndexFromGlobal(globalMs);
     }
     _publishPosition(globalMs);

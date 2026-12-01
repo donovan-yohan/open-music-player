@@ -146,6 +146,7 @@ Future<void> _initializeApplication() async {
     signedAudioUrlService: signedAudioUrlService,
     localResolver: downloadService,
     cacheManager: playbackCacheManager,
+    signedQueuePlayedAuth: storage,
     persistence: queuePersistence,
     accountIdProvider: currentAccountId,
     // The selected end-of-queue mode is pushed in from OpenMusicPlayerApp.

@@ -1,0 +1,310 @@
+part of 'macos_signed_queue_transport.dart';
+
+/// The exact clicked Queue occurrence. Native replacement does not select it
+/// in the ordinary Queue; only a later drained certificate may do that.
+final class MacosSignedQueueDeckA {
+  MacosSignedQueueDeckA._(this._owner, this.clip, this._incumbent,
+      int generation, this._ownerCurrent, this._selectionCurrent, this._acquire)
+      : _key = (
+          epoch: _incumbent.epoch,
+          sourceId: int.parse(clip.trackId),
+          generation: generation
+        );
+
+  final _SignedQueue _owner;
+  final MixClip clip;
+  final _PrimaryKey _incumbent, _key;
+  final bool Function() _ownerCurrent, _selectionCurrent;
+  final Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> Function(
+      MixClip, MediaItem, bool Function()) _acquire;
+  PlaybackCacheLease? _pin;
+  SignedQueueExtent? _extent;
+  _Sample? _sample;
+  int? _assignment;
+  bool _commitFenced = false, _busy = false, _uncertain = false;
+  bool get _current => !_owner.parked && _ownerCurrent();
+  bool get isCurrent => identical(_owner._primary, this) && _current;
+  String get queueItemId => clip.queueItemId!;
+  String get occurrenceId => clip.id;
+  bool get playing => _sample?.playing == true;
+  int get positionMs =>
+      _sample == null ? 0 : (_sample!.frame * 1000 / _sample!.rate).floor();
+
+  Future<bool> _load(MediaItem selected, SignedQueuePlayedLoad? played) async {
+    var canRelease = true;
+    bool current() =>
+        _current && _selectionCurrent() && identical(_owner._work, this);
+    final old = _owner._primary;
+    try {
+      final capability = await _owner._command('primaryAvailability');
+      if (!current() ||
+          capability['token'] != _owner._token ||
+          capability['status'] != 'available') {
+        return false;
+      }
+      final vacancy = await _owner._readVacancy(_incumbent);
+      if (vacancy == null || !current()) return false;
+      final source = await _acquire(clip, selected, current);
+      if (source == null) return false;
+      final pin = _pin = source.pin;
+      _owner._pins.add(pin);
+      if (!current() ||
+          await _owner._readVacancy(_incumbent) != vacancy ||
+          !current()) {
+        await _owner._releasePin(pin);
+        return false;
+      }
+      final fields = {
+        ..._key.wire,
+        ...vacancy.wire,
+        'incumbentSourceId': _incumbent.sourceId,
+        'incumbentGeneration': _incumbent.generation,
+      };
+      Future<Map<Object?, Object?>> call(String verb,
+          [Map<String, Object> extra = const {}]) async {
+        final reply =
+            await _owner._command('primary$verb', {...fields, ...extra});
+        if (reply['token'] != _owner._token ||
+            fields.entries.any((entry) =>
+                reply[entry.key] is! int || reply[entry.key] != entry.value)) {
+          throw _SignedQueue._badReceipt();
+        }
+        return reply;
+      }
+
+      final ticket = _owner._played?.reserve(
+          played,
+          (slot: 'A', source: _key.sourceId, generation: _key.generation),
+          _key.epoch);
+      canRelease = false; // Even a lost Stage may own this pin.
+      var next = 'Observe';
+      try {
+        final stage = await call('Stage', {
+          'path': pin.localPath,
+          'localFileAuthorized': true,
+          'baseRate': 1.0,
+          if (ticket != null) 'playedTicket': ticket.ticket,
+        });
+        if (stage['status'] == 'pending') {
+          _owner._played?.notAdopted(ticket);
+          await _owner._releasePin(pin);
+          canRelease = true;
+          return false;
+        }
+        if (stage['status'] != 'staged') next = 'Cancel';
+      } catch (_) {
+        next = 'Cancel';
+      }
+      int? incumbentFrontier;
+      var commitUnknown = false, cancelling = next == 'Cancel';
+      var errors = 0;
+      for (var tries = 0; tries < 120 && !_owner.parked; tries++) {
+        if (!current() && _assignment == null) cancelling = true;
+        final verb = cancelling && !commitUnknown && _assignment == null
+            ? 'Cancel'
+            : next;
+        next = 'Observe';
+        try {
+          if (verb == 'Commit') {
+            if (_owner._commandPending || old?._busy == true) {
+              cancelling = true;
+              continue;
+            }
+            // Retire the exact predecessor's outstanding observations before
+            // submission, not at the delayed READY reply.
+            _commitFenced = true;
+            _owner._fenceLegacyPrimary();
+            incumbentFrontier ??=
+                old?._sample?.sequence ?? _owner._accepted!.sequence;
+            ticket?.enteringAssignment(incumbentFrontier);
+            commitUnknown = true;
+          }
+          final reply = await call(verb);
+          if (_owner.parked) return false;
+          switch (reply['status']) {
+            case 'pending':
+              if (verb == 'Commit') {
+                ticket?.refusedAssignment();
+                commitUnknown = false;
+                next = 'Commit';
+              }
+            case 'preparing':
+              commitUnknown = false;
+            case 'primed':
+              if (_SignedQueue._int(reply, 'sourceRateHz') !=
+                      source.extent.rateHz ||
+                  _SignedQueue._int(reply, 'sourceFrames') !=
+                      source.extent.frames ||
+                  commitUnknown) {
+                cancelling = true;
+              }
+              _extent = source.extent;
+              commitUnknown = false;
+              if (!cancelling) next = 'Commit';
+            case 'submitted':
+            case 'committing':
+            case 'ready':
+              final sequence = _SignedQueue._int(reply, 'sequence', min: 1);
+              if (incumbentFrontier == null ||
+                  sequence <= incumbentFrontier ||
+                  _extent == null ||
+                  (_assignment != null && sequence != _assignment)) {
+                throw _SignedQueue._badReceipt();
+              }
+              _assignment = sequence;
+              commitUnknown = false;
+              if (reply['status'] != 'ready') {
+                ticket?.observeAssignment(_key.epoch, sequence);
+                break;
+              }
+              final traversal =
+                  _SignedQueue._int(reply, 'traversalRevision', min: sequence);
+              final frontier =
+                  _SignedQueue._int(reply, 'structuralSequence', min: sequence);
+              if (traversal != sequence ||
+                  _SignedQueue._int(reply, 'assignmentSequence') != sequence ||
+                  _SignedQueue._int(reply, 'sourceRateHz') != _extent!.rateHz ||
+                  _SignedQueue._int(reply, 'sourceFrames') != _extent!.frames ||
+                  reply['sourceFrame'] != 0.0 ||
+                  reply['ready'] != true ||
+                  reply['playing'] != false ||
+                  reply['eof'] != false) {
+                throw _SignedQueue._badReceipt();
+              }
+              final outgoingDrained =
+                  _SignedQueue._flag(reply, 'outgoingDrained');
+              ticket?.observeAssignment(_key.epoch, sequence);
+              if (!outgoingDrained) break;
+              await _owner._releasePin(old?._pin ?? _owner.original);
+              if (_owner.parked) return false;
+              canRelease = true;
+              _commitFenced = false;
+              // The canonical clock was the incumbent A; replacement is a
+              // distinct, parked deck until a terminal receipt clears Queue.
+              _owner.clock.setPlaying(false);
+              if (!current()) {
+                _owner._primary =
+                    null; // Irreversible native adoption, cleanup only.
+                return false;
+              }
+              _sample = _Sample(
+                  frame: 0,
+                  rate: _extent!.rateHz,
+                  playing: false,
+                  rendererPlaying: false,
+                  cueAudition: false,
+                  ready: true,
+                  epoch: _key.epoch,
+                  traversal: traversal,
+                  eof: false,
+                  endCount: 0,
+                  sequence: frontier,
+                  rendered: _SignedQueue._int(reply, 'renderedFrames'));
+              _owner._primary = this;
+              return true;
+            case 'failed':
+            case 'draining':
+              commitUnknown = false;
+              cancelling = true;
+            case 'drained':
+              if (_assignment != null) throw _SignedQueue._badReceipt();
+              // Runner reports an admitted replacement as submitted,
+              // committing or ready, never as this exact pre-commit drain.
+              if (!reply.containsKey('sequence') &&
+                  !reply.containsKey('assignmentSequence')) {
+                _owner._played?.drainedUnadopted(ticket?.ticket);
+              }
+              await _owner._releasePin(pin);
+              canRelease = true;
+              _commitFenced = false;
+              if (old == null) {
+                _owner._legacyAFrozen = false;
+                _owner._beginObserving();
+              }
+              return false;
+            default:
+              throw _SignedQueue._badReceipt();
+          }
+        } catch (_) {
+          if (++errors == 3) {
+            return false; // Still retain uncertain native custody.
+          }
+          // A lost Commit is reconciled by observing, never by resubmission.
+          if (!commitUnknown && _assignment == null) cancelling = true;
+        }
+        await Future<void>.delayed(_owner.pollInterval);
+      }
+      return false;
+    } finally {
+      if (canRelease && identical(_owner._work, this)) _owner._work = null;
+    }
+  }
+
+  _Sample _read(Map<Object?, Object?> reply) {
+    if (!_owner._matchesKey(reply, _key) ||
+        _SignedQueue._int(reply, 'assignmentSequence') != _assignment) {
+      throw _SignedQueue._badReceipt();
+    }
+    final next = _SignedQueue._parseSample(reply, _extent!);
+    final old = _sample!;
+    if (next.sequence < old.sequence ||
+        next.traversal < old.traversal ||
+        next.rendered < old.rendered ||
+        next.endCount < old.endCount) {
+      throw _SignedQueue._badReceipt();
+    }
+    return next;
+  }
+
+  Future<bool> refresh() => _control('Snapshot');
+  Future<bool> setPlaying(bool playing) =>
+      _control(playing ? 'Play' : 'Pause', playing: playing);
+
+  Future<bool> _control(String verb,
+      {bool? playing, bool Function()? stillCurrent}) async {
+    bool current() => isCurrent && (stillCurrent?.call() ?? true);
+    if (!current() ||
+        _busy ||
+        _owner._work != null ||
+        _owner._pairBusy ||
+        _uncertain) {
+      return false;
+    }
+    if (playing != null && playing == this.playing) return false;
+    _busy = true;
+    try {
+      final reply = await _owner._command('primary$verb', _key.wire);
+      if (!current() || _owner._work != null) {
+        if (playing != null) _uncertain = true;
+        return false;
+      }
+      final next = _read(reply);
+      if (playing != null) {
+        final previous = _sample!;
+        if (next.sequence <= previous.sequence ||
+            next.traversal != previous.traversal ||
+            next.playing != playing ||
+            next.rendererPlaying != playing ||
+            !next.ready) {
+          throw _SignedQueue._badReceipt();
+        }
+      }
+      _sample = next;
+      return true;
+    } on PlatformException catch (error) {
+      if (playing == true &&
+          error.code == 'at_end' &&
+          error.details is Map &&
+          (error.details as Map)['token'] == _owner._token) {
+        return false;
+      }
+      if (playing != null && isCurrent) _uncertain = true;
+      return false;
+    } catch (_) {
+      if (playing != null && isCurrent) _uncertain = true;
+      return false;
+    } finally {
+      _busy = false;
+    }
+  }
+}

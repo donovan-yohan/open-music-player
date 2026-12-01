@@ -11,10 +11,14 @@ import '../../core/audio/playback_media_item_source.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/playback_session.dart';
 import '../../core/audio/player_presentation.dart';
+import '../../core/commands/command_registry.dart';
+import '../../core/engine/macos_signed_queue_transport.dart'
+    show macosSignedQueueEnabled;
 import '../../core/play_along/play_along_client.dart';
 import 'desktop_listening_shell.dart';
 import 'desktop_play_along_panel.dart';
 import 'desktop_play_along_visit.dart';
+import 'desktop_queue_dj_visit.dart';
 import 'desktop_transport.dart';
 
 /// Owns a visit, never a playback session. Route transitions (including the
@@ -27,6 +31,7 @@ class DesktopPlayAlongHost extends StatefulWidget {
     required this.selectedIndex,
     required this.onDestinationSelected,
     required this.child,
+    this.queueDjExit,
   });
 
   final GoRouterDelegate routerDelegate;
@@ -34,6 +39,7 @@ class DesktopPlayAlongHost extends StatefulWidget {
   final int selectedIndex;
   final ValueChanged<int> onDestinationSelected;
   final Widget child;
+  final DesktopQueueDjExit? queueDjExit;
 
   @override
   State<DesktopPlayAlongHost> createState() => _DesktopPlayAlongHostState();
@@ -65,12 +71,52 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
   bool _frameQueued = false;
   int _epoch = 0;
   late RouteMatchList _route;
+  DesktopQueueDjVisit? _dj;
+  CommandRegistry? _registry;
+  VoidCallback? _unbindTransportGuard;
+  late final FutureOr<bool> Function() _confirmDjExit = _confirmExit;
+  bool _keepDjDesktop() => _dj?.keepDesktop ?? false;
+
+  bool Function() _captureDjAuthScope() {
+    final api = _api;
+    final scope = api?.captureAuthSession();
+    return () =>
+        identical(_api, api) &&
+        (scope == null || api!.acceptsAuthSession(scope));
+  }
+
+  FutureOr<bool> _confirmExit() {
+    final dj = _dj;
+    if (dj == null || !dj.shown) return true;
+    return dj.requestLeave(context);
+  }
+
+  void _linkExit(DesktopQueueDjExit? owner) {
+    owner?.confirm = _confirmDjExit;
+    owner?.keepDesktop = _keepDjDesktop;
+  }
+
+  void _unlinkExit(DesktopQueueDjExit? owner) {
+    if (owner != null && identical(owner.confirm, _confirmDjExit)) {
+      owner.confirm = null;
+      owner.keepDesktop = null;
+    }
+  }
+
+  Future<void> _selectDestination(int index) async {
+    if (_dj?.shown == true) {
+      if (index == 4) return; // Queue already owns this route.
+      if (!await _confirmExit() || !mounted) return;
+    }
+    widget.onDestinationSelected(index);
+  }
 
   @override
   void initState() {
     super.initState();
     _route = widget.routerDelegate.currentConfiguration;
     widget.routerDelegate.addListener(_routeChanged);
+    _linkExit(widget.queueDjExit);
   }
 
   void _bind(PlaybackState? playback, ApiClient? api) {
@@ -94,6 +140,12 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
   @override
   void didUpdateWidget(covariant DesktopPlayAlongHost oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.queueDjExit != widget.queueDjExit) {
+      _unlinkExit(oldWidget.queueDjExit);
+      _dj?.dispose();
+      _dj = null;
+      _linkExit(widget.queueDjExit);
+    }
     if (oldWidget.routerDelegate != widget.routerDelegate) {
       oldWidget.routerDelegate.removeListener(_routeChanged);
       widget.routerDelegate.addListener(_routeChanged);
@@ -125,6 +177,7 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
     final route = widget.routerDelegate.currentConfiguration;
     if (_route == route) return;
     _route = route;
+    _dj?.retire();
     _retire();
     _lastVisited = null;
     _retained = null;
@@ -296,6 +349,16 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
         event.logicalKey != LogicalKeyboardKey.escape) {
       return KeyEventResult.ignored;
     }
+    if (_dj?.shown == true) {
+      final editor = FocusManager.instance.primaryFocus?.context;
+      if (editor?.widget is EditableText ||
+          editor?.findAncestorWidgetOfExactType<EditableText>() != null) {
+        FocusManager.instance.primaryFocus?.unfocus();
+      } else if (!_dj!.busy) {
+        unawaited(_confirmExitAsFuture());
+      }
+      return KeyEventResult.handled;
+    }
     if (_scrub.isPreviewing) {
       _scrub.cancel();
       return KeyEventResult.handled;
@@ -307,8 +370,13 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
     return KeyEventResult.ignored;
   }
 
+  Future<void> _confirmExitAsFuture() async {
+    await _confirmExit();
+  }
+
   ({Widget transport, Widget? playAlong}) _chrome(double? dockWidth) {
-    final fits = dockWidth != null;
+    final dj = _dj;
+    final fits = dockWidth != null && dj?.shown != true;
     if (fits != _fits) {
       _fits = fits;
       if (fits) {
@@ -330,6 +398,8 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
     final item = ownsSource ? _playback!.snapshot.currentMediaItem : null;
     return (
       transport: DesktopTransport(
+        dj: dj?.ownsDock == true ? dj : null,
+        blockOrdinaryInput: dj?.blocksOrdinaryTransport == true,
         seekFocus: _seekFocus,
         primaryFocus: _primaryFocus,
         scrub: _scrub,
@@ -365,6 +435,9 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
 
   @override
   void dispose() {
+    _unlinkExit(widget.queueDjExit);
+    _unbindTransportGuard?.call();
+    _dj?.dispose();
     _detach();
     widget.routerDelegate.removeListener(_routeChanged);
     _endVisit();
@@ -383,16 +456,53 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
   Widget build(BuildContext context) {
     _bind(context.select<PlaybackState?, PlaybackState?>((owner) => owner),
         context.watch<ApiClient?>());
-    return Focus(
-      onKeyEvent: _keyEvent,
-      canRequestFocus: false,
-      child: DesktopListeningShell(
-        compact: widget.compact,
-        selectedIndex: widget.selectedIndex,
-        onDestinationSelected: widget.onDestinationSelected,
-        buildPlaybackChrome: _chrome,
-        child: widget.child,
-      ),
+    final playback = _playback;
+    if (_dj != null &&
+        (!identical(_dj!.playback, playback) || widget.queueDjExit == null)) {
+      _dj!.dispose();
+      _dj = null;
+    }
+    if (_dj == null &&
+        widget.queueDjExit != null &&
+        macosSignedQueueEnabled &&
+        playback?.signedQueueTransportAvailable == true) {
+      final exit = widget.queueDjExit!;
+      _dj = DesktopQueueDjVisit(
+          playback!,
+          () =>
+              mounted &&
+              identical(widget.queueDjExit, exit) &&
+              widget.routerDelegate.currentConfiguration.uri.path == '/queue',
+          exit.auth,
+          _captureDjAuthScope);
+    }
+    final registry =
+        macosSignedQueueEnabled ? context.read<CommandRegistry?>() : null;
+    if (!identical(registry, _registry)) {
+      _unbindTransportGuard?.call();
+      _registry = registry;
+      _unbindTransportGuard = registry?.registerOrdinaryTransportGuard(
+          () => _dj?.blocksOrdinaryTransport != true);
+    }
+    Widget shell(Widget child) => Focus(
+          onKeyEvent: _keyEvent,
+          canRequestFocus: false,
+          child: DesktopListeningShell(
+            compact: widget.compact || _dj?.compactRail == true,
+            selectedIndex: widget.selectedIndex,
+            onDestinationSelected: _selectDestination,
+            buildPlaybackChrome: _chrome,
+            child: child,
+          ),
+        );
+    final dj = _dj;
+    if (dj == null) return shell(widget.child);
+    return ListenableProvider<DesktopQueueDjVisit>.value(
+      value: dj,
+      child: ListenableBuilder(
+          listenable: dj,
+          child: widget.child,
+          builder: (context, child) => shell(child!)),
     );
   }
 }

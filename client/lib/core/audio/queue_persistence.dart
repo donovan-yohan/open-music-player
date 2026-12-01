@@ -13,6 +13,8 @@ import '../../shared/models/track.dart'
 import '../../models/track_analysis.dart';
 import 'playback_session.dart';
 
+export '../auth/auth_tokens.dart' show accountIdFromAccessToken;
+
 /// Pure, testable decisions and (de)serialization for resumable playback:
 ///   * [QueueSnapshot] — the persisted listening queue (track playback-json
 ///     list + current index + last position), with round-trip encode/decode.
@@ -613,22 +615,4 @@ Map<String, dynamic> _scopePlaybackTrack(
       ..remove('likedAccountId');
   }
   return scoped;
-}
-
-/// Reads the stable backend user id from an OMP access token for local
-/// account-scoping only. Authentication still belongs to the backend.
-String? accountIdFromAccessToken(String? token) {
-  if (token == null) return null;
-  final parts = token.split('.');
-  if (parts.length != 3) return null;
-  try {
-    final payload = jsonDecode(
-      utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
-    );
-    if (payload is! Map) return null;
-    final accountId = payload['user_id'];
-    return accountId is String && accountId.isNotEmpty ? accountId : null;
-  } catch (_) {
-    return null;
-  }
 }

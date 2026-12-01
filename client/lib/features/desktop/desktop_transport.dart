@@ -13,6 +13,7 @@ import '../../core/commands/app_command.dart';
 import '../../core/commands/command_registry.dart';
 import '../player/widgets/radio_waiting.dart';
 import 'desktop_motion.dart';
+import 'desktop_queue_dj_visit.dart';
 
 /// A view of the canonical listening owner, not a second player/controller.
 class DesktopTransport extends StatelessWidget {
@@ -23,6 +24,8 @@ class DesktopTransport extends StatelessWidget {
     this.captureScrubSource,
     this.seekFocus,
     this.primaryFocus,
+    this.dj,
+    this.blockOrdinaryInput = false,
   });
 
   final Widget? playAlongToggle;
@@ -30,10 +33,14 @@ class DesktopTransport extends StatelessWidget {
   final ActivePlayAlongSource? Function()? captureScrubSource;
   final FocusNode? seekFocus;
   final FocusNode? primaryFocus;
+  final DesktopQueueDjVisit? dj;
+  final bool blockOrdinaryInput;
 
   @override
   Widget build(BuildContext context) {
-    return Selector<PlaybackState, _TransportChrome>(
+    final signed = dj;
+    if (signed != null) return _djChrome(context, signed);
+    final ordinary = Selector<PlaybackState, _TransportChrome>(
       selector: (_, playback) =>
           _TransportChrome(playback.snapshot, playback.isResolvingSignedUrl),
       builder: (context, data, _) {
@@ -185,6 +192,88 @@ class DesktopTransport extends StatelessWidget {
           ),
         );
       },
+    );
+    if (!blockOrdinaryInput) return ordinary;
+    return ExcludeFocus(child: IgnorePointer(child: ordinary));
+  }
+
+  Widget _djChrome(BuildContext context, DesktopQueueDjVisit visit) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Material(
+      key: const ValueKey('queue_dj_dock'),
+      color: colors.surfaceContainerLow,
+      child: SafeArea(
+          top: false,
+          child: LayoutBuilder(builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final centerWidth = width >= 1100 ? 560.0 : width * .32;
+            final height =
+                MediaQuery.sizeOf(context).height < 800 ? 76.0 : 100.0;
+            final item = visit.parked?.mediaItem;
+            final commands = Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                alignment: WrapAlignment.end,
+                children: [
+                  OutlinedButton.icon(
+                      onPressed:
+                          visit.busy ? null : () => visit.requestLeave(context),
+                      icon: const Icon(Icons.logout, size: 16),
+                      label: const Text('Leave DJ')),
+                  FilledButton.icon(
+                      key: const ValueKey('queue_dj_continue'),
+                      onPressed: visit.canContinue ? visit.continueQueue : null,
+                      icon: const Icon(Icons.play_arrow_outlined, size: 16),
+                      label: const Text('Continue Queue')),
+                ]);
+            final status = Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    const Icon(Icons.lock_outline, size: 16),
+                    const SizedBox(width: 6),
+                    Flexible(
+                        child: Text('Queue paused in DJ',
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.labelLarge
+                                ?.copyWith(color: colors.onSurface))),
+                  ]),
+                  const SizedBox(height: 5),
+                  Text(visit.notice ?? 'Parked position unavailable',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall
+                          ?.copyWith(color: colors.onSurfaceVariant)),
+                ]);
+            if (width < 870) {
+              return Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [status, commands]));
+            }
+            return CustomPaint(
+              foregroundPainter: _TransportGrid(
+                  railWidth: (width - centerWidth) / 2,
+                  color: colors.outlineVariant),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: height),
+                child: Row(children: [
+                  Expanded(
+                      child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: _TrackIdentity(
+                              item: item, label: 'Queue', pending: false))),
+                  SizedBox(width: centerWidth, child: status),
+                  Expanded(
+                      child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: commands)),
+                ]),
+              ),
+            );
+          })),
     );
   }
 }
