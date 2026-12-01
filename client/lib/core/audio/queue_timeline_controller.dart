@@ -35,6 +35,17 @@ final class _QueueExhaustion {
   bool radio = false;
 }
 
+final class _SignedNextIntent {
+  _SignedNextIntent(this.incumbent, this.model, this.signedSelection);
+
+  final MixClip incumbent;
+  final TimelineModel model;
+  final int signedSelection;
+  late bool Function() isCurrent;
+  Future<void>? laneTail;
+  MixClip? positioned;
+}
+
 class QueueTimelineController {
   QueueTimelineController(this._engine,
       {math.Random? shuffleRandom, int radioSeedCapacity = 0})
@@ -168,6 +179,7 @@ class QueueTimelineController {
   TimelineClock? _admittedPreparedClock;
   bool _deferredLegacyDefaultCrossfadeAdoption = false;
   Future<void> _commandChain = Future<void>.value();
+  _SignedNextIntent? _signedNextIntent;
   // One active Jam's bounded, ephemeral admission history, not another queue.
   // Keep receipts/tombstones after row removal and queue replacement: neither
   // permits reapproval. Only a newly designated Jam ID resets this history.
@@ -1852,29 +1864,64 @@ class QueueTimelineController {
     return _engine.endScrub(globalMs);
   }
 
-  Future<void> skipToNext({bool Function()? resumeCurrent}) async {
+  /// [claimResume] advances the caller's transport intent synchronously and
+  /// returns its veto, after any pending signed intent is checked for transfer.
+  Future<void> skipToNext({bool Function() Function()? claimResume}) async {
+    // Only consecutive Nexts can inherit. Check the original owner before
+    // claiming a new public transport/continuation revision.
+    final pending = _signedNextIntent;
+    final inherited = pending != null &&
+        identical(pending.laneTail, _commandChain) &&
+        pending.isCurrent();
+    final resumeCurrent = claimResume?.call();
     // Parking the lease hides its Play state. Sample the actual signed owner
     // before admission, but do not transfer Play until the Queue lane drains it.
     final incumbent = _engine.acceptsSignedQueueInput && _engine.isPlaying
         ? _currentClip()
         : null;
-    final model = _engine.model;
+    final intent = inherited
+        ? pending
+        : incumbent == null
+            ? null
+            : _SignedNextIntent(
+                incumbent, _engine.model, _signedSelectionRevision);
+    _signedNextIntent = intent;
+    if (intent == null) {
+      await _enqueueCommand(_skipToNext);
+      return;
+    }
     final continuation = _continuationRevision;
-    final signedSelection = _signedSelectionRevision;
-    bool intentCurrent() =>
+    bool sameOwner() =>
         !_disposed &&
+        identical(_signedNextIntent, intent) &&
+        intent.signedSelection == _signedSelectionRevision &&
+        identical(intent.model, _engine.model);
+    bool current() =>
+        sameOwner() &&
+        identical(intent.isCurrent, current) &&
         continuation == _continuationRevision &&
-        signedSelection == _signedSelectionRevision &&
-        identical(model, _engine.model) &&
         (resumeCurrent?.call() ?? true);
-
-    await _enqueueCommand(() => _skipToNext(
-        resumeSigned: incumbent != null && identical(incumbent, _currentClip())
-            ? intentCurrent
-            : null));
+    intent.isCurrent = current;
+    try {
+      final command = _enqueueCommand(() => _skipToNext(
+          signed: sameOwner() ? intent : null,
+          inherited: inherited,
+          resumeSigned: current));
+      intent.laneTail = _commandChain;
+      await command;
+    } finally {
+      if (identical(_signedNextIntent, intent) &&
+          identical(intent.isCurrent, current)) {
+        _signedNextIntent = null;
+      }
+    }
   }
 
-  Future<void> _skipToNext({bool Function()? resumeSigned}) async {
+  Future<void> _skipToNext({
+    _SignedNextIntent? signed,
+    bool inherited = false,
+    bool Function()? resumeSigned,
+  }) async {
     if (_queue.isEmpty) return;
     final next = _nextQueueIndex() ??
         switch (_loopMode) {
@@ -1882,12 +1929,30 @@ class QueueTimelineController {
           LoopMode.all => _playOrder.isEmpty ? 0 : _playOrder.first,
           LoopMode.off => null,
         };
-    if (next == null) return;
-    if (resumeSigned != null && resumeSigned()) {
-      await _skipToIndexAndResume(next, _engine.model, resumeSigned);
-    } else {
-      await _skipToIndex(next);
+    final expected = inherited ? signed?.positioned : signed?.incumbent;
+    final successor = signed == null ||
+            expected == null ||
+            !identical(expected, _currentClip())
+        ? null
+        : next == null
+            ? signed.positioned
+            : signed.model.dominantClipAt(_clipStartForQueueIndex(next));
+    // A failed Close never enters the first hop; a failed hop leaves no
+    // positioned successor. At the tail, only an already selected successor
+    // may inherit Play; do not seek, create a selection or emit exhaustion.
+    if (signed != null) signed.positioned = null;
+    final index = next ?? _currentIndex;
+    if (next != null) await _skipToIndex(next);
+    if (signed == null ||
+        successor == null ||
+        _currentIndex != index ||
+        !identical(successor, _currentClip())) {
+      return;
     }
+    if (resumeSigned != null && resumeSigned()) {
+      await _playSelectionGuarded(index, successor, resumeSigned);
+    }
+    signed.positioned = successor;
   }
 
   Future<void> _skipToIndexAndResume(
@@ -1895,9 +1960,14 @@ class QueueTimelineController {
     final successor = model.dominantClipAt(_clipStartForQueueIndex(index));
     if (successor == null) return;
     await _skipToIndex(index);
+    await _playSelectionGuarded(index, successor, intentCurrent);
+  }
+
+  Future<void> _playSelectionGuarded(
+      int? index, MixClip successor, bool Function() intentCurrent) {
     // The expected hop changes selection, not the original transport intent.
     // Leave its veto in force through ordinary Load and Voice.play.
-    await _engine.playGuarded(
+    return _engine.playGuarded(
         stillCurrent: () =>
             intentCurrent() &&
             _currentIndex == index &&

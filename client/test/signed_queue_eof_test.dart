@@ -32,6 +32,19 @@ enum _Intent { next, seek, uncanceled }
 
 enum _Next { playing, paused, drainRefused, pauseDuringDrain, pauseDuringLoad }
 
+enum _RapidNext {
+  playing,
+  paused,
+  tail,
+  noSuccessor,
+  drainRefused,
+  pause,
+  stop,
+  seek,
+  account,
+  queue,
+}
+
 enum _Tail { natural, endpointSeek, manualDuringSigning }
 
 typedef _Submission = ({Uri source, int at});
@@ -196,6 +209,101 @@ void main() {
         (source: f.files[0].uri, at: 0),
         if (mode == _Next.playing) (source: f.files[1].uri, at: 0),
       ]);
+    }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  }
+
+  for (final mode in _RapidNext.values) {
+    test('consecutive signed Next during Close: ${mode.name}', () async {
+      final tail = mode == _RapidNext.tail;
+      final noSuccessor = mode == _RapidNext.noSuccessor;
+      final refusal = mode == _RapidNext.drainRefused;
+      final keepPlaying = mode == _RapidNext.playing || tail;
+      final duringLoad = mode == _RapidNext.pause || mode == _RapidNext.stop;
+      final radio = tail || noSuccessor ? RadioRequestFixture() : null;
+      final f = await _fixture(messenger,
+          count: noSuccessor ? 1 : (tail ? 2 : 3),
+          holdLoadIndex: tail ? 1 : 2,
+          radio: radio);
+      final state = f.state;
+      if (mode == _RapidNext.paused) await state.pause();
+      final cues = state.snapshot.cues;
+      expect(await state.activateSignedQueueTransport(() => true), isTrue);
+      expect(f.engine.isPlaying, mode != _RapidNext.paused);
+      final selections = <String?>[];
+      final sub = state.snapshotStream
+          .map((snapshot) => snapshot.currentCueId)
+          .distinct()
+          .listen(selections.add);
+      addTearDown(sub.cancel);
+      f.wire.holdClose = true;
+      f.wire.refuseFirstClose = refusal;
+      final target = (source: f.files[tail ? 1 : 2].uri, at: 0);
+      final initialNext = state.skipToNext();
+      final first =
+          refusal ? expectLater(initialNext, throwsStateError) : initialNext;
+      late Future<void> second;
+      Future<void>? newer;
+      try {
+        await f.wire.closeEntered.future.timeout(_deadline);
+        expect(f.engine.hasSignedQueueLease, isTrue);
+        expect(state.snapshot.currentCueId, cues[0].cueId);
+        expect(f.plays, [(source: f.files[0].uri, at: 0)]);
+        newer = switch (mode) {
+          _RapidNext.seek => state.seek(_seek),
+          _RapidNext.account => state.retireAccount(),
+          _RapidNext.queue => state.reorderPlaybackQueue(0, 1),
+          _ => null,
+        };
+        second = state.skipToNext();
+        expect(f.wire.calls.where((call) => call == 'close'), ['close']);
+        f.wire.releaseClose();
+        if (duringLoad) {
+          expect(
+              await Future.any<_Submission?>([
+                f.load.entered.future,
+                second.then((_) => null),
+              ]).timeout(_deadline),
+              target);
+          expect(f.engine.hasSignedQueueLease, isFalse);
+          expect(state.snapshot.currentCueId, cues[2].cueId);
+          expect(f.plays, [(source: f.files[0].uri, at: 0)]);
+          newer = mode == _RapidNext.pause ? state.pause() : state.stop();
+        }
+      } finally {
+        f.load.release();
+        f.wire.releaseClose();
+      }
+      await Future.wait([first, second, if (newer != null) newer])
+          .timeout(_deadline);
+      await f.pool.syncAt(f.engine.positionMs).timeout(_deadline);
+      expect(f.signedEnds, isEmpty);
+      expect(radio?.radioRequests ?? [], isEmpty);
+      expect(radio?.signingRequests ?? [], isEmpty);
+      expect(f.engine.hasSignedQueueLease, isFalse);
+      expect(f.wire.calls.where((call) => call == 'close'),
+          ['close', if (refusal) 'close']);
+      expect(f.plays, [
+        (source: f.files[0].uri, at: 0),
+        if (keepPlaying) target,
+      ]);
+      expect(f.engine.isPlaying, keepPlaying);
+      if (mode == _RapidNext.account) {
+        expect(state.queue, isEmpty);
+      } else {
+        final expected = mode == _RapidNext.queue
+            ? [cues[0], cues[1], cues[0]]
+            : refusal
+                ? cues.take(2).toList()
+                : cues;
+        expect(state.snapshot.currentCueId, expected.last.cueId);
+        // The lane is settled, but its asynchronous stream can still have
+        // earlier same-cue snapshots ahead of the final selection delivery.
+        await Future<void>.delayed(Duration.zero);
+        expect(selections, expected.map((cue) => cue.cueId));
+        if (mode == _RapidNext.queue) {
+          expect(state.queue.map((item) => item.id), ['2', '1', '3']);
+        }
+      }
     }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
   }
 
@@ -386,6 +494,7 @@ Future<
         })>
     _fixture(TestDefaultBinaryMessenger messenger,
         {int count = 3,
+        int holdLoadIndex = 1,
         int? remote,
         RadioRequestFixture? radio,
         SignedAudioUrlService? signedUrls}) async {
@@ -409,7 +518,7 @@ Future<
   ));
   final clock = DefaultTimelineClock(
       now: () => DateTime.utc(2026), uiTickInterval: const Duration(hours: 1));
-  final load = _Load(files[1].uri);
+  final load = _Load(files[holdLoadIndex].uri);
   final plays = <_Submission>[];
   final voice = _Voice(load, plays);
   final pool = VoicePool(
@@ -520,6 +629,7 @@ final class _Runner {
   bool atEnd = false;
   bool holdClose = false;
   bool drain = true;
+  bool refuseFirstClose = false;
   bool _playing = false;
   final closeEntered = Completer<void>();
   final _closeReleased = Completer<void>();
@@ -574,9 +684,13 @@ final class _Runner {
     });
     if (call.method == 'play') _playing = true;
     if (call.method == 'close') {
-      if (!closeEntered.isCompleted) closeEntered.complete();
+      final first = !closeEntered.isCompleted;
+      if (first) closeEntered.complete();
       if (holdClose) await _closeReleased.future;
-      return {'token': _identity['token'], 'drained': drain};
+      return {
+        'token': _identity['token'],
+        'drained': drain && !(first && refuseFirstClose),
+      };
     }
     return switch (call.method) {
       'activate' => {..._sample(2, 0.0), 'acceptedSourceFrame': 0.0},
