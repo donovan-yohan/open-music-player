@@ -115,7 +115,7 @@
              CMTime initialPosition = request[@"initialPosition"] == (id)[NSNull null] ? kCMTimeInvalid : CMTimeMake([request[@"initialPosition"] longLongValue], 1000000);
              [self load:request[@"audioSource"] initialPosition:initialPosition initialIndex:request[@"initialIndex"] result:result];
          } else if ([@"play" isEqualToString:call.method]) {
-@@ -1341,7 +1356,77 @@
+@@ -1341,7 +1356,78 @@
      }
  }
  
@@ -189,7 +189,131 @@
  - (void)dispose:(BOOL)calledFromDealloc {
 +#if TARGET_OS_OSX
 +    _soundqObservedPlayer = nil;_soundqObservedItem = nil;
++    _playing = NO;
 +#endif
      if (!_player) return;
      if (_processingState != psIdle) {
          [_player pause];
+@@ -1380,6 +1466,10 @@
+         if (@available(macOS 10.12, iOS 10.0, *)) {
+             [_player removeObserver:self forKeyPath:@"timeControlStatus"];
+         }
++#if TARGET_OS_OSX
++        // Stop the exact backing queue, not just the plugin's Dart projection.
++        [_player removeAllItems];
++#endif
+         _player = nil;
+     }
+     // Untested:
+--- a/darwin/just_audio/Sources/just_audio/JustAudioPlugin.m
++++ b/darwin/just_audio/Sources/just_audio/JustAudioPlugin.m
+@@ -6,6 +6,12 @@
+ @implementation JustAudioPlugin {
+     NSObject<FlutterPluginRegistrar>* _registrar;
+     NSMutableDictionary<NSString *, AudioPlayer *> *_players;
++#if TARGET_OS_OSX
++    NSHashTable<AudioPlayer *> *_retiredOwners;
++    NSHashTable<AVQueuePlayer *> *_retiredOutputs;
++    NSString *_signedQueueToken;
++    uint64_t _signedQueueOwner;
++#endif
+ }
+
+ + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
+@@ -14,6 +20,9 @@
+               binaryMessenger:[registrar messenger]];
+     JustAudioPlugin* instance = [[JustAudioPlugin alloc] initWithRegistrar:registrar];
+     [registrar addMethodCallDelegate:instance channel:channel];
++#if TARGET_OS_OSX
++    [registrar publish:instance];
++#endif
+ }
+
+ - (instancetype)initWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+@@ -21,12 +30,57 @@
+     NSAssert(self, @"super init cannot be nil");
+     _registrar = registrar;
+     _players = [[NSMutableDictionary alloc] init];
++#if TARGET_OS_OSX
++    NSPointerFunctionsOptions weakIdentity = NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality;
++    _retiredOwners = [NSHashTable hashTableWithOptions:weakIdentity];
++    _retiredOutputs = [NSHashTable hashTableWithOptions:weakIdentity];
++#endif
+     return self;
+ }
+
++#if TARGET_OS_OSX
++- (BOOL)soundqConsumeRetiredOutputForToken:(NSString *)token owner:(uint64_t)owner {
++    // Registry, admission, and consume are serialized with the actual native
++    // plugin entrypoints. No Dart assertion or paused state can issue a seal.
++    if (!NSThread.isMainThread || token.length == 0 || owner == 0 || _signedQueueToken ||
++        _players.count != 0 || _retiredOwners.allObjects.count != 0 || _retiredOutputs.allObjects.count != 0) {
++        return NO;
++    }
++    _signedQueueToken = [token copy];
++    _signedQueueOwner = owner;
++    return YES;
++}
++
++- (void)soundqReleaseRetiredOutputForToken:(NSString *)token owner:(uint64_t)owner {
++    if (!NSThread.isMainThread || _signedQueueOwner != owner || ![_signedQueueToken isEqualToString:token]) return;
++    _signedQueueToken = nil;
++    _signedQueueOwner = 0;
++}
++#endif
++
++- (void)disposePlayer:(AudioPlayer *)player {
++#if TARGET_OS_OSX
++    if (player) {
++        // Stop unregisters synchronously, but an entered AVFoundation seek
++        // completion retains its AudioPlayer and may outlive the Stop reply.
++        // Watch both exact lifetimes without extending either one ourselves.
++        [_retiredOwners addObject:player];
++        AVQueuePlayer *output = player.player;
++        if (output) [_retiredOutputs addObject:output];
++    }
++#endif
++    [player dispose:NO];
++}
++
+ - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
+     //NSLog(@"plugin method: %@", call.method);
+     if ([@"init" isEqualToString:call.method]) {
++#if TARGET_OS_OSX
++        if (_signedQueueToken) {
++            result([FlutterError errorWithCode:@"output_owned" message:nil details:nil]);
++            return;
++        }
++#endif
+         NSDictionary *request = (NSDictionary *)call.arguments;
+         NSString *playerId = (NSString *)request[@"id"];
+         NSDictionary *loadConfiguration = (NSDictionary *)request[@"audioLoadConfiguration"];
+@@ -42,12 +96,12 @@
+     } else if ([@"disposePlayer" isEqualToString:call.method]) {
+         NSDictionary *request = (NSDictionary *)call.arguments;
+         NSString *playerId = request[@"id"];
+-        [_players[playerId] dispose:NO];
++        [self disposePlayer:_players[playerId]];
+         [_players setValue:nil forKey:playerId];
+         result(@{});
+     } else if ([@"disposeAllPlayers" isEqualToString:call.method]) {
+         for (NSString *playerId in _players) {
+-            [_players[playerId] dispose:NO];
++            [self disposePlayer:_players[playerId]];
+         }
+         [_players removeAllObjects];
+         result(@{});
+--- a/darwin/just_audio/Sources/just_audio/include/just_audio/JustAudioPlugin.h
++++ b/darwin/just_audio/Sources/just_audio/include/just_audio/JustAudioPlugin.h
+@@ -6,4 +6,11 @@
+ #endif
+
+ @interface JustAudioPlugin : NSObject<FlutterPlugin>
++#if TARGET_OS_OSX
++// Native-only, on Main with the registered player owner. Not a method-channel API.
++- (BOOL)soundqConsumeRetiredOutputForToken:(NSString * _Nonnull)token owner:(uint64_t)owner
++    NS_SWIFT_NAME(consumeRetiredOutput(token:owner:));
++- (void)soundqReleaseRetiredOutputForToken:(NSString * _Nonnull)token owner:(uint64_t)owner
++    NS_SWIFT_NAME(releaseRetiredOutput(token:owner:));
++#endif
+ @end
