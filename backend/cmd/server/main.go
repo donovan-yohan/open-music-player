@@ -802,6 +802,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// storage/CDN through short-lived signed URLs; the backend does not register a
 	// byte-proxy streaming route in the normal playback path.
 	playbackHandlers := api.NewPlaybackHandlers(trackRepo, libraryRepo, storageClient)
+	radioHandlers := api.NewRadioHandlers(libraryRepo, storageClient)
 
 	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub()
@@ -1105,6 +1106,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		StemsHandlers:           stemsHandlers,
 		PlayAlongHandlers:       playAlongHandlers,
 		PlaybackHandlers:        playbackHandlers,
+		RadioHandlers:           radioHandlers,
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
 		DiscoveryPreview:        discoveryPreview,
