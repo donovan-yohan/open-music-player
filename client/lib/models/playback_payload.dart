@@ -1,5 +1,27 @@
 import 'track_analysis.dart';
 
+final _playlistQueuePayloads = Expando<bool>();
+
+/// Retains a catalog duration on a plain playlist Queue dispatch. The opt-in
+/// belongs to this map, not to arbitrary JSON that happens to have the key.
+Map<String, dynamic> withPlaylistQueueDurationHint(
+  Map<String, dynamic> track,
+  int? durationMs,
+) {
+  if (durationMs == null || durationMs <= 0) return track;
+  final payload = Map<String, dynamic>.unmodifiable({
+    ...track,
+    'duration_ms': durationMs,
+  });
+  _playlistQueuePayloads[payload] = true;
+  return payload;
+}
+
+Duration? playlistQueueDurationHint(Map<String, dynamic> payload) =>
+    _playlistQueuePayloads[payload] == true
+        ? Duration(milliseconds: payload['duration_ms'] as int)
+        : null;
+
 /// Builds the canonical map consumed by playback queue/source resolution.
 ///
 /// [id] deliberately preserves the source contract: library/search/album

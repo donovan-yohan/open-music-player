@@ -6,6 +6,7 @@ import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart'
 import 'package:open_music_player/core/audio/playback_source_resolver.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/cache/playback_cache_manager.dart';
+import 'package:open_music_player/models/playback_payload.dart';
 
 import 'support/fake_playback_cache_store.dart';
 
@@ -123,14 +124,21 @@ void main() {
     await mgr.warm(2, matchingDescriptor(2));
     final cachePath = store.entries[2]!.localPath;
 
+    final requested = <List<int>>[];
     final resolver = PlaybackSourceResolver(
-      signedAudioUrlService: signedService(),
+      signedAudioUrlService: signedService(requested: requested),
       cacheManager: mgr,
     );
 
-    final items = await resolver.resolveQueue([trackMap(2)]);
+    final items = await resolver.resolveQueue([
+      withPlaylistQueueDurationHint(trackMap(2), 102731),
+    ]);
 
     // Played from the on-device cache file, not the signed URL.
+    expect(requested, [
+      [2]
+    ]);
+    expect(items.single.duration, const Duration(seconds: 102));
     expect(items.single.extras?['localPath'], cachePath);
     expect(items.single.extras?.containsKey('url'), isFalse);
     expect(store.entries.containsKey(2), isTrue);

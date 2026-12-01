@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
 
+import '../../models/playback_payload.dart' show playlistQueueDurationHint;
 import '../cache/playback_cache_manager.dart';
 import '../../shared/models/track.dart'
     show resolveTrackArtworkDescriptor, trackArtworkKindFromPayload;
@@ -125,14 +126,18 @@ class PlaybackSourceResolver {
         cachePath: (_) => cachePaths[id],
       );
       if (resolution.isLocal) {
-        items.add(
-          buildLocalMediaItem(
-            track,
-            id,
-            resolution.localPath!,
-            likedAccountId: likedAccountId,
-          ),
+        final item = buildLocalMediaItem(
+          track,
+          id,
+          resolution.localPath!,
+          likedAccountId: likedAccountId,
         );
+        // Only plain playlist dispatches backed by an explicit download use
+        // catalog geometry. The hint does not attest to the decoded extent.
+        final hint = resolution.tier == AudioSourceResolutionTier.download
+            ? playlistQueueDurationHint(track)
+            : null;
+        items.add(hint == null ? item : item.copyWith(duration: hint));
       } else {
         items.add(
           buildRemoteMediaItem(

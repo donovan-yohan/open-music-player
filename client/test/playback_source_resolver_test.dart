@@ -1,7 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
+import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_source_resolver.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/models/playback_payload.dart';
 
 class _FakeLocalResolver implements LocalAudioArtifactResolver {
   final Map<int, String> paths;
@@ -104,7 +107,55 @@ void main() {
       expect(item.extras?['localPath'], '/downloads/1.mp3');
     });
 
-    test('without a local resolver every track uses the signed URL', () async {
+    test('plain playlist downloads retain milliseconds in Queue geometry',
+        () async {
+      final resolver = PlaybackSourceResolver(
+        signedAudioUrlService: SignedAudioUrlService.withRequester((_) async {
+          fail('Explicit downloads must not request a signed URL');
+        }),
+        localResolver: _FakeLocalResolver({1: '/downloads/1.mp3'}),
+      );
+      final track = trackMap(1);
+      final tagged = withPlaylistQueueDurationHint(track, 101731);
+      final queue = await resolver.resolveQueue([tagged, track]);
+      final session = MixSession.fromQueue(sessionId: 'playlist', queue: queue);
+
+      expect(localArtifactPath(queue.first), '/downloads/1.mp3');
+      expect(queue.first.extras, queue.last.extras);
+      expect(signedSourceBindingForItem(queue.first), isNull);
+      expect(queue.last.duration, const Duration(seconds: 101));
+      expect(session.clips.first.placement.sourceEndMs, 101731);
+      expect(session.clips.last.placement.timelineStartMs, 101731);
+    });
+
+    test('absent, invalid or unscoped playlist hints keep legacy seconds',
+        () async {
+      final resolver = PlaybackSourceResolver(
+        signedAudioUrlService: SignedAudioUrlService.withRequester((_) async {
+          fail('Explicit downloads must not request a signed URL');
+        }),
+        localResolver: _FakeLocalResolver({1: '/downloads/1.mp3'}),
+      );
+      final track = trackMap(1);
+      final tagged = withPlaylistQueueDurationHint(track, 101731);
+      for (final payload in [
+        for (final invalid in [null, 0, -1])
+          withPlaylistQueueDurationHint(track, invalid),
+        for (final invalid in ['101731', 101731.0])
+          {...track, 'duration_ms': invalid},
+        // A copied map is not an ordinary playlist dispatch.
+        {...tagged},
+      ]) {
+        final item = await resolver.resolveTrack(payload);
+        expect(item.duration, const Duration(seconds: 101));
+      }
+      final prepared = PlaybackSourceResolver.buildPreparedMediaItem(tagged);
+      expect(prepared.duration, const Duration(seconds: 101));
+      expect(prepared.extras?['preparedAudio'], isTrue);
+    });
+
+    test('playlist hint does not replace the remote descriptor or seconds',
+        () async {
       List<int>? requested;
       final signed = SignedAudioUrlService.withRequester((body) async {
         requested = (body['trackIds'] as List).cast<int>();
@@ -125,10 +176,14 @@ void main() {
 
       final resolver = PlaybackSourceResolver(signedAudioUrlService: signed);
 
-      final items = await resolver.resolveQueue([trackMap(1)]);
+      final items = await resolver.resolveQueue([
+        withPlaylistQueueDurationHint(trackMap(1), 101731),
+      ]);
 
       expect(requested, [1]);
+      expect(items.single.duration, const Duration(seconds: 101));
       expect(items.single.extras?['url'], 'https://objects.example/track-1');
+      expect(items.single.extras?['expiresAt'], isA<String>());
       expect(items.single.extras?.containsKey('localPath'), isFalse);
     });
 

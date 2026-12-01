@@ -494,8 +494,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
+  Map<String, dynamic> _queuePlaybackPayload(Track track) =>
+      withPlaylistQueueDurationHint(track.toPlaybackJson(), track.durationMs);
+
   Future<void> _enqueueTrack(Track track) => _enqueuePayload(
-        track.toPlaybackJson(),
+        _queuePlaybackPayload(track),
         track.title,
         mode: context.read<PlaybackState>().swipeQueueMode,
       );
@@ -956,7 +959,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       return;
     }
     await playback.playQueue(
-      tracks.map((t) => t.toPlaybackJson()).toList(),
+      tracks.map(_queuePlaybackPayload).toList(),
       context: _playlistContext(),
     );
   }
@@ -989,7 +992,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       return;
     }
     await playback.playQueue(
-      tracks.map((t) => t.toPlaybackJson()).toList(),
+      tracks.map(_queuePlaybackPayload).toList(),
       startIndex: index,
       context: _playlistContext(),
     );

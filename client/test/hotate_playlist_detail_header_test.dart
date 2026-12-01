@@ -12,6 +12,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:open_music_player/core/download/download_state.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
+import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
+import 'package:open_music_player/core/audio/playback_source_resolver.dart';
+import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/shared/models/models.dart';
 import 'package:open_music_player/features/playlists/add_tracks_sheet.dart';
@@ -284,6 +288,70 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: _macOS);
 
+  for (final action in ['playlist Play', 'row Play', 'row swipe']) {
+    testWidgets('$action preserves ordinary playlist Queue duration hints',
+        (tester) async {
+      final http = await _pump(tester,
+          empty: false,
+          djModeEnabled: false,
+          durations: {101: 200731, 102: null});
+      final playback = tester
+          .element(find.byType(PlaylistDetailScreen))
+          .read<PlaybackState>() as _Playback;
+      expect(playback.plays, isEmpty);
+      expect(playback.inserts, isEmpty);
+
+      switch (action) {
+        case 'playlist Play':
+          await tester.tap(find.widgetWithText(FilledButton, 'Play'));
+        case 'row Play':
+          await tester.tap(find.text('Harbour recording 102'));
+        case 'row swipe':
+          await tester.drag(
+              find.text('Harbour recording 101'), const Offset(320, 0));
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(http.requests.map((call) => '${call.method} ${call.uri.path}'),
+          ['GET /api/v1/playlists/7']);
+      expect(find.text('Harbour recording 101'), findsOneWidget);
+      expect(find.text('Harbour recording 102'), findsOneWidget);
+
+      final Map<String, dynamic> track;
+      if (action == 'row swipe') {
+        expect(playback.plays, isEmpty);
+        final insert = playback.inserts.single;
+        expect(insert.mode, QueueInsertMode.addToQueue);
+        track = insert.track;
+      } else {
+        expect(playback.inserts, isEmpty);
+        final play = playback.plays.single;
+        expect(play.startIndex, action == 'row Play' ? 1 : 0);
+        expect(play.context?.kind, PlaybackContextKind.playlist);
+        expect(play.context?.id, '7');
+        expect(play.context?.label, 'Night ferry');
+        expect(play.tracks.map((track) => track['id']), [101, 102]);
+        expect(play.tracks.last['duration'], 0);
+        expect(play.tracks.last.containsKey('duration_ms'), isFalse);
+        track = play.tracks.first;
+      }
+      expect(track['id'], 101);
+      expect(track['duration'], 200);
+      expect(track['duration_ms'], 200731);
+      // Hand off the same map from the mounted control to the real resolver.
+      final resolver = PlaybackSourceResolver(
+        signedAudioUrlService: SignedAudioUrlService.withRequester((_) async {
+          fail('Playlist fixture tracks are all downloaded');
+        }),
+        localResolver: _PlaylistDownloads(),
+      );
+      final item = action == 'row swipe'
+          ? await resolver.resolveTrack(track)
+          : (await resolver.resolveQueue(playback.plays.single.tracks)).first;
+      expect(item.duration?.inMilliseconds, 200731);
+    }, variant: _macOS);
+  }
+
   testWidgets('959 preserves literal mobile flexible hero layout',
       (tester) async {
     await _pump(tester, width: 959);
@@ -394,6 +462,8 @@ Future<_FixtureHttp> _pump(WidgetTester tester,
     {double width = 960,
     double scale = 1,
     bool empty = true,
+    bool djModeEnabled = true,
+    Map<int, int?> durations = const {},
     String name = 'Night ferry',
     double? childWidth}) async {
   expect(defaultTargetPlatform, TargetPlatform.macOS);
@@ -403,14 +473,14 @@ Future<_FixtureHttp> _pump(WidgetTester tester,
     ..devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  final http = _FixtureHttp(empty: empty, name: name);
+  final http = _FixtureHttp(empty: empty, name: name, durations: durations);
   HttpOverrides.global = http;
   final playback = _Playback();
   final downloads = _Downloads();
   addTearDown(playback.dispose);
   addTearDown(downloads.dispose);
   SharedPreferences.setMockInitialValues({
-    'app_settings': jsonEncode({'djModeEnabled': true}),
+    'app_settings': jsonEncode({'djModeEnabled': djModeEnabled}),
   });
   final prefs = await SharedPreferences.getInstance();
   final router = GoRouter(initialLocation: '/playlists/7', routes: [
@@ -472,13 +542,30 @@ Future<void> _save(WidgetTester tester, String name) async {
 }
 
 class _Playback extends FakePlayback {
-  final requests = <List<String>>[];
-  final contexts = <PlaybackContext?>[];
+  final plays = <({
+    List<Map<String, dynamic>> tracks,
+    int startIndex,
+    PlaybackContext? context,
+  })>[];
+  final inserts = <({Map<String, dynamic> track, QueueInsertMode mode})>[];
+
+  Iterable<List<String>> get requests =>
+      plays.map((play) => [for (final track in play.tracks) '${track['id']}']);
+  Iterable<PlaybackContext?> get contexts => plays.map((play) => play.context);
+
   @override
   Future<void> playQueue(List<Map<String, dynamic>> tracks,
       {int startIndex = 0, PlaybackContext? context}) async {
-    requests.add([for (final track in tracks) track['id'].toString()]);
-    contexts.add(context);
+    plays.add((tracks: tracks, startIndex: startIndex, context: context));
+  }
+
+  @override
+  QueueInsertMode get swipeQueueMode => QueueInsertMode.addToQueue;
+
+  @override
+  Future<void> queueTrack(Map<String, dynamic> track,
+      {required QueueInsertMode mode}) async {
+    inserts.add((track: track, mode: mode));
   }
 }
 
@@ -499,6 +586,11 @@ class _Downloads extends ChangeNotifier implements DownloadState {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _PlaylistDownloads implements LocalAudioArtifactResolver {
+  @override
+  Future<String?> localAudioPath(int trackId) async => '/fixture/$trackId.mp3';
+}
+
 class _Call {
   _Call(this.method, this.uri);
   final String method;
@@ -509,8 +601,10 @@ class _Call {
 // Controlled transport only: actual route, PlaylistService, ApiClient and JSON
 // decoder are production. This is widget evidence, not backend/native proof.
 class _FixtureHttp extends HttpOverrides {
-  _FixtureHttp({required this.empty, required this.name});
+  _FixtureHttp(
+      {required this.empty, required this.name, required this.durations});
   final bool empty;
+  final Map<int, int?> durations;
   String name;
   final requests = <_Call>[];
   final ids = <int>[];
@@ -528,7 +622,8 @@ class _FixtureHttp extends HttpOverrides {
         'identity_hash': 'fixture-$id',
         'title': 'Harbour recording $id',
         'artist': 'Field ensemble',
-        'duration_ms': 200000,
+        if (!durations.containsKey(id)) 'duration_ms': 200000,
+        if (durations[id] case final int ms) 'duration_ms': ms,
         'created_at': '2026-01-01T00:00:00Z',
         'updated_at': '2026-01-01T00:00:00Z',
       };
