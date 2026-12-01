@@ -2,9 +2,14 @@
 # Standalone probe; never builds/launches Runner.app or opens a real endpoint.
 set -euo pipefail
 if [[ $# != 3 ]]; then
-  printf 'usage: bash %s <FlutterMacOS.framework parent> <pinned no-HAL bundle> <fixture.wav>\n' "$0" >&2
+  printf 'usage: TMPDIR=<caller-owned directory> bash %s <FlutterMacOS.framework parent> <pinned no-HAL bundle> <fixture.wav>\n' "$0" >&2
   exit 2
 fi
+if [[ ${TMPDIR:-} != /* || ! -d $TMPDIR ]]; then
+  printf 'Set TMPDIR to an existing, caller-owned absolute directory.\n' >&2
+  exit 2
+fi
+temp_root=$(cd "$TMPDIR" && pwd -P)
 framework=$(cd "$1" && pwd -P)
 bundle=$(cd "$2" && pwd -P)
 wav=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
@@ -15,7 +20,7 @@ image="$bundle/Contents/Frameworks/libsoundq_device.dylib"
 
 clt=${SQR_CLT:-/Library/Developer/CommandLineTools}
 sdk="$clt/SDKs/MacOSX.sdk"
-work=$(mktemp -d "${TMPDIR%/}/soundq-incumbent-output.XXXXXXXX")
+work=$(mktemp -d "${temp_root%/}/soundq-incumbent-output.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$(dirname "$0")/.."
 export TMPDIR="$work" MACOSX_DEPLOYMENT_TARGET=11.0
