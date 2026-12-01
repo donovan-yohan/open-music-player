@@ -16,11 +16,13 @@ import 'support/fake_playback_cache_store.dart';
 
 const _channel = MethodChannel('soundq/signed_queue_transport');
 const _token = '00000000-0000-4000-8000-000000000001';
+const _skip = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT')
+    ? false
+    : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT';
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   final messenger = binding.defaultBinaryMessenger;
-  if (!const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT')) return;
   setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.macOS);
   tearDown(() {
     messenger.setMockMethodCallHandler(_channel, null);
@@ -143,6 +145,7 @@ void main() {
       await f.transport.retryParkedClose();
       expect(calls, ['prepare', ...List.filled(8, 'recoverPrepare')]);
     },
+    skip: _skip,
   );
 
   test(
@@ -175,6 +178,7 @@ void main() {
       expect(await f.file.exists(), false);
       expect(calls, ['prepare', 'recoverPrepare']);
     },
+    skip: _skip,
   );
 
   test(
@@ -200,6 +204,7 @@ void main() {
       expect(await f.file.exists(), true);
       expect(calls, ['prepare', 'recoverPrepare']);
     },
+    skip: _skip,
   );
 
   test('old Runner direct Prepare and token Close stay compatible', () async {
@@ -221,7 +226,7 @@ void main() {
     expect(await f.file.exists(), false);
     expect(f.transport.hasCustody, false);
     expect(calls, ['prepare', 'park', 'close']);
-  });
+  }, skip: _skip);
 }
 
 class _Fixture {
