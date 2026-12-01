@@ -214,6 +214,7 @@ class PlaybackEngine implements PlaybackEngineControls {
       StreamController<ClipCompletionEvent>.broadcast();
 
   TimelineModel _model = TimelineModel();
+  int? _parkedContinuationPosition;
   int _lastPositionMs = 0;
   bool _manualPositionJumpPending = false;
   final Set<String> _completedClipIds = {};
@@ -221,6 +222,14 @@ class PlaybackEngine implements PlaybackEngineControls {
   VoicePool get pool => _pool;
   TimelineClock get clock => _native?.clock ?? _clock;
   TimelineModel get model => _model;
+  bool get isPreparingQueueContinuation => _parkedContinuationPosition != null;
+  Stream<({int fromMs, int toMs})> get ordinaryPlaybackAdvances {
+    final clock = _clock;
+    return clock is DefaultTimelineClock
+        ? clock.playbackAdvances
+        : const Stream.empty();
+  }
+
   ClickAuditionState get clickAuditionState => _clickAuditioner.state;
   bool get hasClickOutputCustody => _clickAuditioner.hasOutputCustody;
   Stream<void> get clickOutputCustodyChanges =>
@@ -231,9 +240,10 @@ class PlaybackEngine implements PlaybackEngineControls {
       _clipCompletionController.stream;
 
   @override
-  int get positionMs => clock.positionMs;
+  int get positionMs => _parkedContinuationPosition ?? clock.positionMs;
   @override
-  int get durationMs => clock.durationMs;
+  int get durationMs =>
+      isPreparingQueueContinuation ? _model.durationMs : clock.durationMs;
   @override
   bool get isPlaying => clock.isPlaying;
   @override
@@ -302,6 +312,30 @@ class PlaybackEngine implements PlaybackEngineControls {
       });
     } finally {
       unawaited(_clickAuditioner.completeModelReplacement(replacement));
+    }
+  }
+
+  /// Use the existing parked load/rollback transaction, but keep the trial's
+  /// clock coordinates private until the Queue accepts the prepared model.
+  Future<bool> prepareQueueContinuation(
+    TimelineModel model,
+    int positionMs, {
+    required String cueId,
+    required bool Function() canPublish,
+    required void Function() publish,
+  }) async {
+    if (usesNativeBackend || isPlaying || !canPublish()) return false;
+    _parkedContinuationPosition = this.positionMs;
+    try {
+      return await prepareSourceRenewal(model, positionMs,
+          cueId: cueId, canPublish: canPublish, publish: () {
+        _lastPositionMs = clock.positionMs;
+        _parkedContinuationPosition = null;
+        publish();
+        _positionEvents.add(clock.positionMs);
+      });
+    } finally {
+      _parkedContinuationPosition = null;
     }
   }
 
@@ -424,6 +458,7 @@ class PlaybackEngine implements PlaybackEngineControls {
   void _bind() {
     _subscriptions
       ..add(clock.positionMsStream.listen((position) {
+        if (isPreparingQueueContinuation) return;
         _onPosition(position);
         _positionEvents.add(position);
       }))

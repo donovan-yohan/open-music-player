@@ -17,6 +17,7 @@ import 'core/audio/playback_state.dart';
 import 'core/audio/play_recorder_service.dart';
 import 'core/audio/queue_persistence.dart';
 import 'core/audio/signed_audio_url_service.dart';
+import 'core/audio/similar_track_radio_continuation.dart';
 import 'core/engine/playback_engine.dart';
 import 'core/engine/native_playback_backend.dart';
 import 'core/engine/engine_audio_source_resolver.dart';
@@ -149,6 +150,7 @@ Future<void> _initializeApplication() async {
     accountIdProvider: currentAccountId,
     // The selected end-of-queue mode is pushed in from OpenMusicPlayerApp.
     continuationSource: LibraryShuffleContinuationSource(libraryService),
+    radioContinuationSource: SimilarTrackRadioContinuationSource(apiClient),
   );
   // Surface the app playback session as one OS media session/notification. The
   // handler consumes PlaybackState's canonical session snapshot so lock-screen

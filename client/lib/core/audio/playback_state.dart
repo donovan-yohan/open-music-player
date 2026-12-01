@@ -24,6 +24,7 @@ import '../../models/trim_range.dart';
 import '../models/settings_model.dart';
 import 'audio_focus_playback.dart';
 import 'queue_continuation.dart';
+import 'similar_track_radio_continuation.dart';
 import 'local_audio_artifact_resolver.dart';
 import 'playback_analysis_origin.dart';
 import 'playback_media_item_source.dart';
@@ -177,11 +178,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _persistQueue();
   }
 
-  /// End-of-queue continuation (#352). The source is injected so the playback
-  /// core never learns about the library API; a null source (tests, or a build
-  /// without a continuation wired up) makes the feature inert regardless of the
-  /// selected mode.
+  /// Missing sources leave their respective end-of-queue modes inert.
   final QueueContinuationSource? _continuationSource;
+  final SimilarTrackRadioContinuationSource? _radioContinuationSource;
   final int _continuationBatchSize;
   EndOfQueueMode _endOfQueueMode = EndOfQueueMode.shuffleLibrary;
   QueueInsertMode _swipeQueueMode = QueueInsertMode.addToQueue;
@@ -586,15 +585,20 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     QueuePersistenceStore? persistence,
     Future<String?> Function()? accountIdProvider,
     QueueContinuationSource? continuationSource,
+    SimilarTrackRadioContinuationSource? radioContinuationSource,
     int continuationBatchSize = defaultQueueContinuationBatchSize,
     Duration continuationTimeout = const Duration(seconds: 15),
     Duration persistenceDebounce = const Duration(milliseconds: 500),
-  })  : _queueController = QueueTimelineController(engine),
+  })  : _queueController = QueueTimelineController(engine,
+            radioSeedCapacity: radioContinuationSource == null
+                ? 0
+                : SimilarTrackRadioContinuationSource.maxSeedTrackIds),
         _signedAudioUrlService = signedAudioUrlService,
         _persistence = persistence,
         _persistenceReady = persistence == null,
         _persistenceDebounce = persistenceDebounce,
         _continuationSource = continuationSource,
+        _radioContinuationSource = radioContinuationSource,
         _continuationBatchSize = continuationBatchSize,
         _continuationTimeout = continuationTimeout,
         _accountIdProvider = accountIdProvider,
@@ -729,79 +733,126 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return unplayedManualItems(queue, currentIndex);
   }
 
-  /// Continues playback past the natural end of the queue.
-  ///
-  /// Runs only for a natural completion: [QueueTimelineController]
-  /// .queueExhaustedStream is fed exclusively by the repeat-off completion path,
-  /// so a manual stop, pause, or skip never reaches here.
-  ///
-  /// Every failure degrades to the historical silent stop. The listener did not
-  /// ask for this fetch, so an offline library must not raise a
-  /// [playbackError] or a toast — the queue simply ends, exactly as it did
-  /// before the feature existed.
   void _cancelContinuation() {
     _continuationAttempt = null;
     _queueController.cancelContinuation();
   }
 
+  /// Continues playback past the natural end of the queue.
+  ///
+  /// The shared repeat-off completion path preserves Shuffle's behavior.
+  /// Radio additionally requires an earned traversal of the owning row.
+  ///
+  /// Every failure degrades to the historical silent stop. The listener did not
+  /// ask for this fetch, so an offline library must not raise a
+  /// [playbackError] or a toast — the queue simply ends, exactly as it did
+  /// before the feature existed.
   Future<void> _handleQueueExhausted(Object event) async {
-    final source = _continuationSource;
+    final mode = _endOfQueueMode;
+    final shuffle =
+        mode == EndOfQueueMode.shuffleLibrary ? _continuationSource : null;
+    final radio =
+        mode == EndOfQueueMode.similarRadio ? _radioContinuationSource : null;
+    final finalItem = currentItem;
     if (_disposed ||
-        _endOfQueueMode == EndOfQueueMode.off ||
-        source == null ||
+        (shuffle == null && radio == null) ||
         !_queueController.isCurrentExhaustion(event) ||
+        (radio != null && !_queueController.isCurrentRadioExhaustion(event)) ||
         !_queueController.session.continuationAllowed ||
         _mixPreview != null ||
         _continuationAttempt != null ||
-        currentItem == null) {
+        finalItem == null) {
       return;
     }
     final attempt = Object();
     _continuationAttempt = attempt;
-    _queueController.beginContinuation(event);
+    _queueController.beginContinuation(event, radio: radio != null);
     final playGeneration = _playRequestGeneration;
     final transportGeneration = _transportCommandGeneration;
-    bool stillCurrent() =>
-        !_disposed &&
-        identical(_continuationAttempt, attempt) &&
-        _endOfQueueMode != EndOfQueueMode.off &&
-        _queueController.isCurrentExhaustion(event) &&
-        playGeneration == _playRequestGeneration &&
-        transportGeneration == _transportCommandGeneration;
-    final hardExcluded = <String>{currentItem!.id};
-    var next =
-        currentIndex == null ? null : nextQueueIndexInPlayOrder(currentIndex!);
-    while (next != null) {
-      hardExcluded.add(queue[next].id);
-      next = nextQueueIndexInPlayOrder(next);
+    final accountGeneration = _accountGeneration;
+    final queueIncarnation = _queueController.queueIncarnation;
+    final finalScope =
+        radio == null ? null : signedSourceBindingForItem(finalItem)?.authScope;
+    final hardExcluded = <String>{finalItem.id};
+    if (shuffle != null) {
+      var next = currentIndex == null
+          ? null
+          : nextQueueIndexInPlayOrder(currentIndex!);
+      while (next != null) {
+        hardExcluded.add(queue[next].id);
+        next = nextQueueIndexInPlayOrder(next);
+      }
     }
+    final queueIds =
+        radio == null ? const <String>[] : [for (final item in queue) item.id];
+    final radioSeeds = radio == null
+        ? const <String>[]
+        : _queueController.radioSeedsNewestFirst();
     final deadline = DateTime.now().add(_continuationTimeout);
     Duration remaining() => deadline.difference(DateTime.now());
-    try {
+    Future<void> continuePlayback(bool Function() authCurrent) async {
+      bool stillCurrent() =>
+          _isCurrentAccount(accountGeneration) &&
+          authCurrent() &&
+          (finalScope?.isCurrent ?? true) &&
+          identical(_continuationAttempt, attempt) &&
+          _endOfQueueMode == mode &&
+          _queueController.isCurrentExhaustion(event) &&
+          queueIncarnation == _queueController.queueIncarnation &&
+          playGeneration == _playRequestGeneration &&
+          transportGeneration == _transportCommandGeneration;
+      bool ownsExhaustion() =>
+          stillCurrent() &&
+          (radio == null || _queueController.isCurrentRadioExhaustion(event));
+      if (!ownsExhaustion()) return;
       final account = await _accountIdProvider?.call();
-      if (!stillCurrent()) return;
+      if (!ownsExhaustion() ||
+          (radio != null && _accountIdProvider != null && account == null)) {
+        return;
+      }
       Future<bool> sameAccount() async =>
           _accountIdProvider == null ||
           (account != null && account == await _accountIdProvider!.call());
-      final tracks = await source
-          .fetch(
-              excludeTrackIds: hardExcluded,
-              recentTrackIds: List.of(_recentTrackIds),
-              limit: _continuationBatchSize)
+      final recent = List.of(_recentTrackIds);
+      final tracks = await (radio != null
+              ? radio.fetch(
+                  finalTrackId: finalItem.id,
+                  earlierTrackIdsNewestFirst: radioSeeds,
+                  queueTrackIds: queueIds.reversed,
+                  recentTrackIdsNewestFirst: recent.reversed,
+                  limit: _continuationBatchSize,
+                  stillCurrent: ownsExhaustion)
+              : shuffle!.fetch(
+                  excludeTrackIds: hardExcluded,
+                  recentTrackIds: recent,
+                  limit: _continuationBatchSize))
           .timeout(remaining());
-      if (tracks.isEmpty || !await sameAccount() || !stillCurrent()) return;
-      final resolved =
-          await _sourceResolver.resolveQueue(tracks).timeout(remaining());
-      if (resolved.isEmpty || !await sameAccount() || !stillCurrent()) return;
+      if (tracks.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
+      final resolved = await _sourceResolver
+          .resolveQueue(tracks,
+              stillCurrent: radio == null ? null : ownsExhaustion)
+          .timeout(remaining());
+      if (resolved.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
       await _queueController.continueExhaustedQueue(
           event,
           [
             for (final item in resolved)
               markOrigin(item, queueOriginContinuation),
           ],
+          radio: radio != null,
           stillCurrent: stillCurrent);
+    }
+
+    try {
+      if (radio != null) {
+        await radio.inRequestAuthSession(continuePlayback);
+      } else {
+        await continuePlayback(() => true);
+      }
     } catch (error) {
-      if (kDebugMode) debugPrint('End-of-queue continuation skipped: $error');
+      if (kDebugMode) {
+        debugPrint('End-of-queue continuation skipped (${error.runtimeType})');
+      }
     } finally {
       if (identical(_continuationAttempt, attempt)) {
         _continuationAttempt = null;
