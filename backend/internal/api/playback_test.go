@@ -54,6 +54,94 @@ func (f *fakePlaybackLibraryRepo) IsTrackInLibrary(ctx context.Context, userID u
 	return f.allowed[trackID], nil
 }
 
+type exactPlaybackLibraryFixture struct {
+	*fakePlaybackLibraryRepo
+	row *db.LibraryTrack
+}
+
+func (f *exactPlaybackLibraryFixture) ExactLibraryPlayback(_ context.Context, _ uuid.UUID, id int64) (*db.LibraryTrack, error) {
+	if f.row == nil || id != f.row.ID {
+		return nil, db.ErrTrackNotInLibrary
+	}
+	return f.row, nil
+}
+
+func TestPlaybackExactLibrarySourceRevision(t *testing.T) {
+	owner := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	const id = 303
+	key := storage.NewDownloadSourceKey("wav")
+	source := db.LibraryTrack{
+		Track: db.Track{
+			ID: id, StorageKey: sql.NullString{String: key, Valid: true},
+			FileSizeBytes:      sql.NullInt64{Int64: 192044, Valid: true},
+			DurationMs:         sql.NullInt32{Int32: 1000, Valid: true},
+			StoredSourceSHA256: "sha256:" + strings.Repeat("a", 64),
+		},
+		AddedAt: time.Unix(1, 23400).UTC(), MembershipIncarnation: "101", SourceIncarnation: "102",
+	}
+	revision := source.ExactPlaybackRevision(owner)
+	if len(revision) != 64 {
+		t.Fatal("unqualified positive fixture")
+	}
+	for _, mode := range []string{"exact", "same-key-source-aba", "same-time-membership-aba", "removed", "legacy-mutable-key", "unqualified-duration", "wrong-size", "wrong-account-revision"} {
+		t.Run(mode, func(t *testing.T) {
+			row := source
+			fixtures := &exactPlaybackLibraryFixture{fakePlaybackLibraryRepo: &fakePlaybackLibraryRepo{}, row: &row}
+			ordinary := &fakePlaybackTrackRepo{}
+			objects := &fakePlaybackStorage{info: map[string]*storage.ObjectInfo{key: {Size: 192044, ContentType: "audio/wav"}}}
+			requestRevision := revision
+			want := http.StatusConflict
+			switch mode {
+			case "exact":
+				want = http.StatusOK
+			case "same-key-source-aba":
+				row.SourceIncarnation = "104"
+			case "same-time-membership-aba":
+				row.MembershipIncarnation = "105"
+			case "removed":
+				fixtures.row = nil
+				want = http.StatusNotFound
+			case "legacy-mutable-key":
+				row.StorageKey.String = "legacy/303.wav"
+			case "unqualified-duration":
+				row.DurationMs.Valid = false
+			case "wrong-size":
+				objects.info[key].Size--
+			case "wrong-account-revision":
+				requestRevision = source.ExactPlaybackRevision(uuid.New())
+			}
+			h := NewPlaybackHandlers(ordinary, fixtures, objects)
+			rec := playbackRequest(t, h.CreatePlaybackURLs, fmt.Sprintf(`{"trackIds":[%d],"librarySourceRevision":%q}`, id, requestRevision))
+			if rec.Code != want {
+				t.Fatalf("response = %d want %d: %s", rec.Code, want, rec.Body)
+			}
+			if ordinary.calls != 0 {
+				t.Fatal("exact admission delegated to ordinary track lookup")
+			}
+			if mode != "exact" {
+				if len(objects.presignKeys) != 0 {
+					t.Fatal("refusal presigned media")
+				}
+				if mode != "wrong-size" && len(objects.statKeys) != 0 {
+					t.Fatal("retired snapshot reached storage")
+				}
+				return
+			}
+			var body PlaybackURLResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || len(body.URLs) != 1 {
+				t.Fatalf("descriptor count or parse: %v", err)
+			}
+			descriptor := body.URLs[0]
+			if descriptor.TrackID != id || descriptor.LibrarySourceRevision != revision ||
+				descriptor.SourceSHA256 != source.StoredSourceSHA256 || descriptor.SourceDurationMs != 1000 ||
+				descriptor.SourceRevision != db.StoredPlaybackRevision(id, key, source.StoredSourceSHA256, 192044, uuid.Nil) ||
+				len(objects.presignKeys) != 1 || objects.presignKeys[0] != key {
+				t.Fatalf("descriptor did not bind source: %+v", descriptor)
+			}
+		})
+	}
+}
+
 type fakePlaybackStorage struct {
 	info        map[string]*storage.ObjectInfo
 	statErr     error

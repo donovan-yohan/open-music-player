@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -35,6 +36,10 @@ type playbackLibraryRepository interface {
 	IsTrackInLibrary(ctx context.Context, userID uuid.UUID, trackID int64) (bool, error)
 }
 
+type exactPlaybackLibraryRepository interface {
+	ExactLibraryPlayback(ctx context.Context, userID uuid.UUID, trackID int64) (*db.LibraryTrack, error)
+}
+
 type playbackURLStorage interface {
 	StatObject(ctx context.Context, key string) (*storage.ObjectInfo, error)
 	PresignGetObject(ctx context.Context, key string, expires time.Duration) (string, error)
@@ -60,8 +65,9 @@ func NewPlaybackHandlers(trackRepo playbackTrackRepository, libraryRepo playback
 }
 
 type PlaybackURLRequest struct {
-	TrackIDs   []int64 `json:"trackIds"`
-	TTLSeconds int     `json:"ttlSeconds,omitempty"`
+	TrackIDs              []int64 `json:"trackIds"`
+	TTLSeconds            int     `json:"ttlSeconds,omitempty"`
+	LibrarySourceRevision string  `json:"librarySourceRevision,omitempty"`
 }
 
 type PlaybackURLResponse struct {
@@ -70,19 +76,21 @@ type PlaybackURLResponse struct {
 }
 
 type PlaybackURLItem struct {
-	TrackID           int64     `json:"trackId"`
-	URL               string    `json:"url"`
-	ExpiresAt         time.Time `json:"expiresAt"`
-	ContentType       string    `json:"contentType"`
-	SizeBytes         int64     `json:"sizeBytes"`
-	Codec             string    `json:"codec,omitempty"`
-	BitrateKbps       int       `json:"bitrateKbps,omitempty"`
-	SampleRateHz      int       `json:"sampleRateHz,omitempty"`
-	Channels          int       `json:"channels,omitempty"`
-	ETag              string    `json:"etag,omitempty"`
-	StorageKeyVersion string    `json:"storageKeyVersion,omitempty"`
-	SourceRevision    string    `json:"sourceRevision,omitempty"`
-	SourceDurationMs  int64     `json:"sourceDurationMs,omitempty"` // opt-in proof: floor(source frames * 1000 / source rate)
+	TrackID               int64     `json:"trackId"`
+	URL                   string    `json:"url"`
+	ExpiresAt             time.Time `json:"expiresAt"`
+	ContentType           string    `json:"contentType"`
+	SizeBytes             int64     `json:"sizeBytes"`
+	Codec                 string    `json:"codec,omitempty"`
+	BitrateKbps           int       `json:"bitrateKbps,omitempty"`
+	SampleRateHz          int       `json:"sampleRateHz,omitempty"`
+	Channels              int       `json:"channels,omitempty"`
+	ETag                  string    `json:"etag,omitempty"`
+	StorageKeyVersion     string    `json:"storageKeyVersion,omitempty"`
+	SourceRevision        string    `json:"sourceRevision,omitempty"`
+	LibrarySourceRevision string    `json:"librarySourceRevision,omitempty"`
+	SourceSHA256          string    `json:"sourceSha256,omitempty"`
+	SourceDurationMs      int64     `json:"sourceDurationMs,omitempty"` // Opt-in source extent; exact Library also binds the stored duration.
 }
 
 type PlaybackUnavailableItem struct {
@@ -135,6 +143,15 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 		includeDuration = err == nil && len(values) == 1 && values[0] == "1"
 	}
 
+	exact := req.LibrarySourceRevision != ""
+	if exact {
+		_, err := hex.DecodeString(req.LibrarySourceRevision)
+		if len(req.TrackIDs) != 1 || err != nil || len(req.LibrarySourceRevision) != 64 ||
+			strings.ToLower(req.LibrarySourceRevision) != req.LibrarySourceRevision {
+			writePlaybackError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid exact Library source selection")
+			return
+		}
+	}
 	ttl := clampPlaybackTTL(req.TTLSeconds)
 	expiresAt := h.now().Add(ttl).UTC()
 	resp := PlaybackURLResponse{
@@ -142,24 +159,46 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 	}
 
 	for _, trackID := range trackIDs {
-		inLibrary, err := h.libraryRepo.IsTrackInLibrary(r.Context(), userCtx.UserID, trackID)
-		if err != nil {
-			writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify library ownership")
-			return
-		}
-		if !inLibrary {
-			writePlaybackError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
-			return
-		}
-
-		track, err := h.trackRepo.GetByID(r.Context(), trackID)
-		if err != nil {
-			if errors.Is(err, db.ErrTrackNotFound) {
+		var track *db.Track
+		if exact {
+			repository, ok := h.libraryRepo.(exactPlaybackLibraryRepository)
+			if !ok {
+				writePlaybackError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "exact Library playback is unavailable")
+				return
+			}
+			row, err := repository.ExactLibraryPlayback(r.Context(), userCtx.UserID, trackID)
+			if errors.Is(err, db.ErrTrackNotInLibrary) {
 				writePlaybackError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
 				return
 			}
-			writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to load track")
-			return
+			if err != nil {
+				writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify Library source")
+				return
+			}
+			if row == nil || row.ID != trackID || row.ExactPlaybackRevision(userCtx.UserID) != req.LibrarySourceRevision {
+				writePlaybackError(w, http.StatusConflict, "LIBRARY_SOURCE_CHANGED", "Library source is no longer current")
+				return
+			}
+			track = &row.Track
+		} else {
+			inLibrary, err := h.libraryRepo.IsTrackInLibrary(r.Context(), userCtx.UserID, trackID)
+			if err != nil {
+				writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify library ownership")
+				return
+			}
+			if !inLibrary {
+				writePlaybackError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
+				return
+			}
+			track, err = h.trackRepo.GetByID(r.Context(), trackID)
+			if err != nil {
+				if errors.Is(err, db.ErrTrackNotFound) {
+					writePlaybackError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
+					return
+				}
+				writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to load track")
+				return
+			}
 		}
 
 		storageKey := strings.TrimSpace(track.StorageKey.String)
@@ -189,6 +228,10 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 			continue
 		}
 
+		if exact && objInfo.Size != track.FileSizeBytes.Int64 {
+			writePlaybackError(w, http.StatusConflict, "LIBRARY_SOURCE_CHANGED", "stored audio no longer matches the Library source")
+			return
+		}
 		url, err := h.storage.PresignGetObject(r.Context(), storageKey, ttl)
 		if err != nil {
 			if r.Context().Err() != nil {
@@ -215,9 +258,14 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 				privateOwner = userCtx.UserID
 			}
 			item.SourceRevision = db.StoredPlaybackRevision(track.ID, storageKey, track.StoredSourceSHA256, objInfo.Size, privateOwner)
-			if includeDuration && item.SourceRevision != "" {
+			if !exact && includeDuration && item.SourceRevision != "" {
 				item.SourceDurationMs = h.storedWAVSourceDuration(r.Context(), storageKey, track.StoredSourceSHA256, objInfo.Size)
 			}
+		}
+		if exact {
+			item.LibrarySourceRevision = req.LibrarySourceRevision
+			item.SourceSHA256 = track.StoredSourceSHA256
+			item.SourceDurationMs = int64(track.DurationMs.Int32)
 		}
 		if track.Codec.Valid {
 			item.Codec = track.Codec.String
