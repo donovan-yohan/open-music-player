@@ -90,6 +90,7 @@ bool Render::output(float *out, uint32_t frames) {
   MasterChunk master{};
   NaturalAReturnFold natural;
   MasterContributions::Return contributions(transport ? transport->contributions.get() : nullptr);
+  soundq::transport::VacantAMasterChunk vacant_a{};
 #endif
   for (; offset < frames && enabled.load() &&
        error.load(std::memory_order_acquire) == SQ_DEVICE_OK;) {
@@ -127,6 +128,8 @@ bool Render::output(float *out, uint32_t frames) {
     if (transport) {
       master = (!offset || chunk.continues(master, count)) ? chunk : MasterChunk{};
       contributions.copied(played, count, transport->epoch);
+      // This ABI certifies one complete pull, never the tail of a split.
+      if (!offset && count == frames) vacant_a = chunk.vacantA;
     }
 #endif
     offset += count;
@@ -142,6 +145,7 @@ bool Render::output(float *out, uint32_t frames) {
     const bool returned = ok && !suppressed && offset == frames;
     returned_master = returned ? master : MasterChunk{};
     returned_a_end = returned ? natural.ended : soundq::transport::NaturalAEnd{};
+    returned_vacant_a = returned ? vacant_a : soundq::transport::VacantAMasterChunk{};
     // Played needs copied master PCM, not a settled or complete Continue.
     // Close can still hand back a real stereo prefix; suppression or fault
     // instead discards all speculative receipts from this device return.

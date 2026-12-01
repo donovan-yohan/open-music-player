@@ -31,6 +31,7 @@ struct Render {
   const bool headphones = false;
   soundq::transport::NaturalAEnd returned_a_end{}; // read after callback drain
   soundq::transport::MasterChunk returned_master{}; // whole quantum; read only after teardown/drain
+  soundq::transport::VacantAMasterChunk returned_vacant_a{};
 #endif
   const uint32_t sample_rate, max_block;
   std::unique_ptr<float[]> scratch;
@@ -83,6 +84,7 @@ struct DeviceDrainState {
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
   soundq::transport::MasterChunk returned_master{};
   soundq::transport::NaturalAEnd returned_a_end{};
+  soundq::transport::VacantAMasterChunk returned_vacant_a{};
 #endif
 };
 // After successful platform teardown and callback drain, copy sticky host

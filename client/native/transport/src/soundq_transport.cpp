@@ -507,6 +507,19 @@ struct Engine::Impl {
         if (!ending && gains[1] > 0 && gains[0] == 0 && settledPlaying(decks[1])) return MasterRoute::BOnly;
         return MasterRoute::Unavailable;
     }
+    double settledVacantAMasterGain() const noexcept {
+        const auto& a = decks[0];
+        if (!mixerEpoch || schedule || boundaryCurrent() || decks[2].source.identity || decks[3].source.identity ||
+                decks[1].source.identity || !a.source.identity || !a.signedPerformance || !a.playing ||
+                a.scratching || a.rate.value <= 0 || a.rate.remaining || a.gain.remaining)
+            return 0;
+        // Only paired handback needs the historical crossfader assignment
+        // pair. A retained A keeps its settled attenuation; replacement A's
+        // strip starts fresh. Neither needs a new write keyed to absent B.
+        const auto strip = a.strip ? a.strip->settledMasterGain() : std::optional<double>{1};
+        const auto level = a.gain.value * std::min(1.0, a.rate.value / a.listening);
+        return strip ? level * *strip : 0;
+    }
     bool stemUnitClock() const noexcept {
         const auto& d = decks[0];
         return !schedule && d.paged && !d.signedPerformance &&
@@ -1873,6 +1886,8 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     std::array<uint32_t, 2> covered{};
     const bool peerPlaying = p.decks[1 - selected].playing;
     const auto& a = p.decks[0];
+    const double vacantGain = chunk && output && frames ? p.settledVacantAMasterGain() : 0;
+    uint32_t vacantCovered = 0;
     const bool observeEnd = chunk && cue && output && frames && outputStreamEpoch;
     const bool aEndEligible = observeEnd && a.signedPerformance &&
         (route == MasterRoute::AOnly || p.settledMasterRoute(true) == MasterRoute::AOnly);
@@ -1964,6 +1979,10 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                         (lMaster != 0 || rMaster != 0);
                 }
             }
+            // Count only real resident A taps at the settled master gain.
+            // Phones alone cannot qualify, and digital silence is valid PCM.
+            if (stemDeck && vacantGain > 0 && mainLevel == vacantGain && d.rate.value > 0)
+                ++vacantCovered;
             if (route != MasterRoute::Unavailable) {
                 const uint32_t slot = stemDeck ? 0 : 1; // eligibility excluded additional decks
                 // Use the actual master summand and its admitted taps, never
@@ -2062,6 +2081,10 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 chunk->slots[i] = {d.source.identity, d.generation, d.traversalRevision};
             }
         }
+        if (vacantGain > 0 && vacantCovered == frames && a.playing && a.cursor > 0 && a.residentAt(a.cursor))
+            chunk->vacantA = {outputStreamEpoch, p.consumedStructuralSequence, p.renderedFrames - frames,
+                             p.renderedFrames, {a.source.identity, a.generation, a.traversalRevision},
+                             p.decks[1].generation, vacantGain};
         if (observeEnd) {
             auto& ended = chunk->natural;
             ended.span = {outputStreamEpoch, p.consumedStructuralSequence,

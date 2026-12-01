@@ -104,9 +104,13 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       add_executable(device_two_slot_file_transport tests/two_slot_file_transport.cpp)
       target_include_directories(device_two_slot_file_transport PRIVATE include "${MIX_ROOT}/include")
       target_compile_options(device_two_slot_file_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
-      target_link_libraries(device_two_slot_file_transport PRIVATE soundq_device_ffi_fake Threads::Threads)
+      target_link_libraries(device_two_slot_file_transport PRIVATE soundq_device_ffi_fake Threads::Threads ${CMAKE_DL_LIBS})
       add_test(NAME device_two_slot_file_transport COMMAND device_two_slot_file_transport "${CMAKE_CURRENT_BINARY_DIR}")
       set_tests_properties(device_two_slot_file_transport PROPERTIES TIMEOUT 30)
+      foreach(case replace replace_renewed vacant vacant_close_retry)
+        add_test(NAME device_two_slot_${case} COMMAND device_two_slot_file_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
+        set_tests_properties(device_two_slot_${case} PROPERTIES TIMEOUT 30)
+      endforeach()
       add_executable(device_mixer_transport tests/mixer_transport.cpp)
       target_include_directories(device_mixer_transport PRIVATE include "${MIX_ROOT}/include")
       target_compile_options(device_mixer_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
@@ -127,7 +131,12 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
           close_master_split_silent_prefix
           played_a played_b played_both played_order played_cancel played_refusals played_missing played_eof
           played_replacement played_handback played_discrete played_saturation
-          played_reader_open played_reader_destination)
+          played_reader_open played_reader_destination
+          vacant_continue_stereo vacant_continue_retained vacant_continue_replace vacant_continue_replace_quad
+          vacant_continue_truncate_stereo vacant_continue_split_stereo vacant_continue_suppress_quad
+          vacant_continue_occupied vacant_continue_eof vacant_continue_stale_a vacant_continue_stale_b
+          vacant_continue_staged vacant_continue_stage_aba vacant_continue_phones_only vacant_continue_pending vacant_continue_retry
+          vacant_continue_played)
         add_test(NAME device_mixer_${case} COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_mixer_${case} PROPERTIES TIMEOUT 30)
       endforeach()
