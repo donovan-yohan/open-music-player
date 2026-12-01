@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,12 +24,14 @@ type LibraryEntry struct {
 
 type LibraryTrack struct {
 	Track
-	AddedAt           time.Time
-	AnalysisStatus    sql.NullString
-	AnalysisSummary   json.RawMessage
-	AnalysisUpdatedAt sql.NullTime
-	IsLiked           bool
-	Genre             sql.NullString
+	AddedAt               time.Time
+	AnalysisStatus        sql.NullString
+	AnalysisSummary       json.RawMessage
+	AnalysisUpdatedAt     sql.NullTime
+	IsLiked               bool
+	Genre                 sql.NullString
+	MembershipIncarnation string `json:"-"`
+	SourceIncarnation     string `json:"-"`
 }
 
 type LibraryRepository struct {
@@ -162,7 +166,7 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 			   t.metadata_json, t.metadata_status, t.metadata_confidence, t.metadata_provenance,
 			   t.cover_art_url, t.metadata_user_edited,
 			   (tmo.track_id IS NOT NULL) AS has_metadata_override,
-			   t.created_at, t.updated_at, ul.added_at,
+			   t.created_at, t.updated_at, ul.added_at, t.private_owner_id IS NOT NULL, t.source_file_hash, ul.xmin::text, t.xmin::text,
 			   ta.status, COALESCE(` + analysisCompactSummaryExpression + `, '{}'::jsonb) AS analysis_summary,
 			   COALESCE(` + analysisCompactOverridesExpression + `, '{}'::jsonb) AS analysis_overrides,
 			   ta.updated_at AS analysis_updated_at,
@@ -199,7 +203,7 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 			&lt.SourceURL, &lt.SourceType, &lt.StorageKey, &lt.FileSizeBytes,
 			&lt.Codec, &lt.BitrateKbps, &lt.SampleRateHz, &lt.Channels, &lt.ContentType,
 			&metadataJSON, &lt.MetadataStatus, &lt.MetadataConfidence, &metadataProvenance,
-			&lt.CoverArtURL, &lt.MetadataUserEdited, &lt.HasMetadataOverride, &lt.CreatedAt, &lt.UpdatedAt, &lt.AddedAt,
+			&lt.CoverArtURL, &lt.MetadataUserEdited, &lt.HasMetadataOverride, &lt.CreatedAt, &lt.UpdatedAt, &lt.AddedAt, &lt.Private, &lt.StoredSourceSHA256, &lt.MembershipIncarnation, &lt.SourceIncarnation,
 			&lt.AnalysisStatus, &lt.AnalysisSummary, &analysisOverrides, &lt.AnalysisUpdatedAt, &lt.IsLiked, &lt.Genre, &total,
 		)
 		if err != nil {
@@ -278,6 +282,51 @@ func (r *LibraryRepository) RemoveTrackFromLibrary(ctx context.Context, userID u
 	}
 
 	return nil
+}
+
+// ExactLibraryPlayback reads membership and the complete source identity from
+// one database snapshot. An opaque Library revision is not a media grant.
+func (r *LibraryRepository) ExactLibraryPlayback(ctx context.Context, userID uuid.UUID, trackID int64) (*LibraryTrack, error) {
+	var row LibraryTrack
+	row.ID = trackID
+	err := r.db.QueryRowContext(ctx, `
+		SELECT ul.added_at, t.storage_key, t.file_size_bytes, t.source_file_hash,
+			t.private_owner_id IS NOT NULL, t.duration_ms, t.content_type, ul.xmin::text, t.xmin::text
+		FROM user_library ul JOIN tracks t ON t.id = ul.track_id
+		WHERE ul.user_id = $1 AND ul.track_id = $2
+		  AND (t.private_owner_id IS NULL OR t.private_owner_id = $1)
+	`, userID, trackID).Scan(&row.AddedAt, &row.StorageKey, &row.FileSizeBytes,
+		&row.StoredSourceSHA256, &row.Private, &row.DurationMs, &row.ContentType, &row.MembershipIncarnation, &row.SourceIncarnation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrTrackNotInLibrary
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+// ExactPlaybackRevision ties the displayed Library membership incarnation
+// and duration to the same immutable rendition used by playback URLs. Bind
+// both PostgreSQL row incarnations so a committed same-key A→B→A is not fresh.
+// This is a short-lived browser token, not a persistent content identifier.
+func (row LibraryTrack) ExactPlaybackRevision(userID uuid.UUID) string {
+	if userID == uuid.Nil || row.ID <= 0 || row.AddedAt.IsZero() ||
+		row.MembershipIncarnation == "" || row.SourceIncarnation == "" || !row.StorageKey.Valid ||
+		!row.FileSizeBytes.Valid || !row.DurationMs.Valid || row.DurationMs.Int32 <= 0 {
+		return ""
+	}
+	owner := uuid.Nil
+	if row.Private {
+		owner = userID
+	}
+	source := StoredPlaybackRevision(row.ID, row.StorageKey.String, row.StoredSourceSHA256, row.FileSizeBytes.Int64, owner)
+	if source == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("library-playback/v1/%s/%s/%s/%d/%q/%q",
+		userID, row.AddedAt.UTC().Format(time.RFC3339Nano), source, row.DurationMs.Int32,
+		row.MembershipIncarnation, row.SourceIncarnation))))
 }
 
 // IsTrackInLibrary checks if a track is in a user's library.
