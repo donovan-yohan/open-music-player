@@ -1,22 +1,20 @@
 part of 'macos_signed_queue_transport.dart';
 
-/// The exact clicked Queue occurrence. Native replacement does not select it
-/// in the ordinary Queue; only a later drained certificate may do that.
+/// A native replacement assignment with optional canonical Queue origin.
+/// Loading does not select an ordinary Queue item.
 final class MacosSignedQueueDeckA {
-  MacosSignedQueueDeckA._(this._owner, this.clip, this._incumbent,
-      int generation, this._ownerCurrent, this._selectionCurrent, this._acquire)
-      : _key = (
-          epoch: _incumbent.epoch,
-          sourceId: int.parse(clip.trackId),
-          generation: generation
-        );
+  MacosSignedQueueDeckA._(this._owner, this._incumbent, int track,
+      int generation, this._ownerCurrent, this._selectionCurrent, this._acquire,
+      {this.clip})
+      : _key =
+            (epoch: _incumbent.epoch, sourceId: track, generation: generation);
 
   final _SignedQueue _owner;
-  final MixClip clip;
+  final MixClip? clip;
   final _PrimaryKey _incumbent, _key;
   final bool Function() _ownerCurrent, _selectionCurrent;
   final Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> Function(
-      MixClip, MediaItem, bool Function()) _acquire;
+      bool Function()) _acquire;
   PlaybackCacheLease? _pin;
   SignedQueueExtent? _extent;
   _Sample? _sample;
@@ -24,16 +22,72 @@ final class MacosSignedQueueDeckA {
   bool _commitFenced = false, _busy = false, _uncertain = false;
   bool get _current => !_owner.parked && _ownerCurrent();
   bool get isCurrent => identical(_owner._primary, this) && _current;
-  String get queueItemId => clip.queueItemId!;
-  String get occurrenceId => clip.id;
+  bool get hasQueueOrigin => clip != null;
+  String? get queueItemId => clip?.queueItemId;
+  String? get occurrenceId => clip?.id;
   bool get playing => _sample?.playing == true;
+  bool get pausedAtStart =>
+      isCurrent && !_uncertain && _sample?.frame == 0 && !playing;
   int get positionMs =>
       _sample == null ? 0 : (_sample!.frame * 1000 / _sample!.rate).floor();
 
-  Future<bool> _load(MediaItem selected, SignedQueuePlayedLoad? played) async {
-    var canRelease = true;
+  Future<bool> _load(SignedQueuePlayedLoad? played,
+      {MacosSignedQueueDeckB? playingPeer}) async {
+    final peerCurrent = playingPeer?.capturePlayingForPrimary();
     bool current() =>
-        _current && _selectionCurrent() && identical(_owner._work, this);
+        _current &&
+        _selectionCurrent() &&
+        (peerCurrent?.call() ?? true) &&
+        identical(_owner._work, this);
+    Future<Map<String, Object>?> admission() async {
+      if (playingPeer case final peer?) {
+        try {
+          for (var attempt = 0;
+              attempt < _SignedQueue._pairAttempts && current();
+              ++attempt) {
+            if (!peer.isCurrent ||
+                !peer.playing ||
+                peer._key.epoch != _key.epoch) {
+              return null;
+            }
+            final reply = await peer._call('Observe');
+            if (!current() || !peer.isCurrent) return null;
+            if (reply['status'] == 'cursor') {
+              final cursor = peer._read(reply);
+              if (!cursor.playing ||
+                  cursor.cueAudition ||
+                  cursor.traversal != peer._sample?.traversal) {
+                return null;
+              }
+              final revision = _SignedQueue._int(reply, 'primaryPeerRevision');
+              if (revision > 0) {
+                peer._sample = cursor;
+                return {
+                  'peerSourceId': peer._key.sourceId,
+                  'peerGeneration': peer._key.generation,
+                  'peerRevision': revision,
+                  'peerTraversal': cursor.traversal,
+                  'peerPlaying': true
+                };
+              }
+              // The first post-Play cursor may settle ordinary input while
+              // still carrying no stable peer fence. Observe the next turn.
+            } else if (reply['status'] != 'pending') {
+              return null;
+            }
+            await Future<void>.delayed(_owner.pollInterval);
+          }
+        } on StateError {
+          return null;
+        } on PlatformException {
+          return null;
+        }
+        return null;
+      }
+      return (await _owner._readVacancy(_incumbent))?.wire;
+    }
+
+    var canRelease = true;
     final old = _owner._primary;
     try {
       final capability = await _owner._command('primaryAvailability');
@@ -42,21 +96,21 @@ final class MacosSignedQueueDeckA {
           capability['status'] != 'available') {
         return false;
       }
-      final vacancy = await _owner._readVacancy(_incumbent);
-      if (vacancy == null || !current()) return false;
-      final source = await _acquire(clip, selected, current);
+      final capturedAdmission = await admission();
+      if (capturedAdmission == null || !current()) return false;
+      final source = await _acquire(current);
       if (source == null) return false;
       final pin = _pin = source.pin;
       _owner._pins.add(pin);
       if (!current() ||
-          await _owner._readVacancy(_incumbent) != vacancy ||
+          !mapEquals(await admission(), capturedAdmission) ||
           !current()) {
         await _owner._releasePin(pin);
         return false;
       }
       final fields = {
         ..._key.wire,
-        ...vacancy.wire,
+        ...capturedAdmission,
         'incumbentSourceId': _incumbent.sourceId,
         'incumbentGeneration': _incumbent.generation,
       };
@@ -66,7 +120,8 @@ final class MacosSignedQueueDeckA {
             await _owner._command('primary$verb', {...fields, ...extra});
         if (reply['token'] != _owner._token ||
             fields.entries.any((entry) =>
-                reply[entry.key] is! int || reply[entry.key] != entry.value)) {
+                reply[entry.key] != entry.value ||
+                (entry.value is int && reply[entry.key] is! int))) {
           throw _SignedQueue._badReceipt();
         }
         return reply;
@@ -114,8 +169,9 @@ final class MacosSignedQueueDeckA {
             // submission, not at the delayed READY reply.
             _commitFenced = true;
             _owner._fenceLegacyPrimary();
-            incumbentFrontier ??=
-                old?._sample?.sequence ?? _owner._accepted!.sequence;
+            incumbentFrontier ??= max(
+                old?._sample?.sequence ?? _owner._accepted!.sequence,
+                playingPeer?._sample?.sequence ?? 0);
             ticket?.enteringAssignment(incumbentFrontier);
             commitUnknown = true;
           }

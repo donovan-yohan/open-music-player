@@ -337,9 +337,12 @@ final class _PairFixture {
       {QueuePersistenceStore? persistence,
       bool activate = true,
       SecureStorage? playedAuth,
+      AudioArtifactDownloader? downloader,
       Future<Object?> Function(_PairWire wire, MethodCall call)? wrap}) async {
     final f = await _Fixture.create(binding,
-        persistence: persistence, playedAuth: playedAuth);
+        persistence: persistence,
+        playedAuth: playedAuth,
+        downloader: downloader);
     final peer =
         mode == 'rate' ? f.replacement : File('${f.old.parent.path}/b.wav');
     if (mode != 'rate') {

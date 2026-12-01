@@ -1,0 +1,912 @@
+part of 'signed_queue_core_test.dart';
+
+enum _LibraryFault { staleRevision, descriptorLength, objectHash, objectLength }
+
+void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
+  if (!_enabled) return;
+  _firstLibraryBRetirementCases(binding);
+  for (final (expires, fault, name) in [
+    (
+      false,
+      null,
+      'search plays B only after exact paused-zero ACK without wire duration',
+    ),
+    (true, null, 'Load B expires across tab handback'),
+    for (final fault in _LibraryFault.values)
+      (false, fault, 'Load B refuses ${fault.name}'),
+  ]) {
+    testWidgets('desktop /queue Library $name', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final p = (await tester.runAsync(() async {
+        final fixture = _ExactLibraryRoute(hold: expires, fault: fault);
+        await fixture.open();
+        return (
+          fixture,
+          await _PairFixture.create(binding, 'stale',
+              activate: false, downloader: fixture.download)
+        );
+      }))!;
+      final (fixture, pair) = p;
+      final f = pair.f, wire = pair.wire;
+      final stage = <String, dynamic>{},
+          play = <String, dynamic>{},
+          activation = <String, dynamic>{};
+      String? exactPath;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
+          (call) async {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        switch (call.method) {
+          case 'activate':
+            activation.addAll(args);
+          case 'deckBStage':
+            stage.addAll(args);
+            exactPath = args['path'] as String;
+            expectSync(exactPath, isNot(pair.peerFile.path));
+            // The retained real Runner capture names its own b.wav. Change
+            // only the fixture path, preserving every actual assignment key.
+            args['path'] = pair.peerFile.path;
+            return wire.handle(MethodCall(call.method, args));
+          case 'deckBPlay':
+            play.addAll(args);
+        }
+        return wire.handle(call);
+      });
+      try {
+        final router = await _mountQueue(tester, f.state,
+            api: fixture.api, auth: _LibraryRouteAuth());
+        await _routeFrames(tester);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        expect(router.routerDelegate.currentConfiguration.uri.path, '/queue');
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+        await _routeUntil(
+            tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
+        expect(find.byTooltip('Pause Deck A'), findsOneWidget);
+        final before = f.state.snapshot;
+        final queueTab = find.widgetWithText(TextButton, 'Queue').hitTestable();
+        final libraryTab =
+            find.widgetWithText(TextButton, 'Library').hitTestable();
+        final cont = _rk('queue_dj_continue');
+        VoidCallback? continueAction() =>
+            tester.widget<FilledButton>(cont).onPressed;
+        expect(continueAction(), isNotNull);
+        expect(libraryTab, findsOneWidget);
+        expect(tester.widget<TextButton>(libraryTab).onPressed, isNotNull,
+            reason:
+                'Library browse is actionable on the mounted signed A host');
+        if (expires) {
+          final queueSearch = _rk('queue_dj_search');
+          await tester.enterText(queueSearch, 'Sibling');
+          await tester.pump();
+          await tester.tap(libraryTab);
+          await _routeFrames(tester);
+          await tester.tap(queueTab);
+          await _routeFrames(tester);
+          expect(tester.widget<TextField>(queueSearch).controller!.text,
+              'Sibling');
+          expect(continueAction(), isNotNull,
+              reason: 'a tab-only round trip does not fence vacant Continue');
+        }
+        final oldContinue = continueAction()!;
+        await tester.tap(libraryTab);
+        final first = find.text('Recent Library track');
+        await _routeUntil(
+            tester, () => first.hitTestable().evaluate().isNotEmpty);
+        await tester.enterText(_rk('queue_dj_library_search'), 'rendition');
+        final row = find.text('Exact Library rendition');
+        await _routeUntil(
+            tester, () => row.hitTestable().evaluate().isNotEmpty);
+        expect(fixture.queries, ['', if (expires) '', 'rendition']);
+        expect(first, findsNothing);
+        expect(fixture.exactRequests + fixture.objectReads, 0);
+        expect(wire.count('deckBStage') + wire.count('deckBPlay'), 0);
+        await tester.tap(row);
+        await tester.pump();
+        final load = _rk('queue_dj_library_load_b').hitTestable();
+        expect(load, findsOneWidget);
+
+        final held = expires
+            ? fixture.resolution
+            : wire.hold('deckBObserve', status: 'cursor');
+        final refused = find.text('Deck B load not confirmed');
+        await tester.runAsync(() => tester.tap(load));
+        await _routeUntil(tester,
+            () => held.entered.isCompleted || refused.evaluate().isNotEmpty);
+        expect(fixture.exactRequests, 1);
+        expect(_rk('queue_dj_library_b_zero'), findsNothing);
+        final playB = _rk('queue_dj_play_B');
+        expect(tester.widget<IconButton>(playB).onPressed, isNull);
+        if (fault == null) {
+          expect(held.entered.isCompleted, isTrue,
+              reason: 'exact Library Load B must reach the held boundary '
+                  '(resolution=${fixture.exactSettled}, '
+                  'object reads=${fixture.objectReads}, '
+                  'Stage=${wire.count('deckBStage')})');
+          expect(continueAction(), isNull);
+        }
+
+        if (expires) {
+          expect(fixture.objectReads + wire.count('deckBStage'), 0);
+          await tester.tap(queueTab);
+          oldContinue(); // Held resolution entered; no new frame for this click.
+          await _routeFrames(tester);
+          expect(fixture.exactSettled, 0);
+          expect(
+              wire.count('primaryVacancy') +
+                  wire.count('primaryContinueVacant') +
+                  wire.count('primaryContinue') +
+                  wire.count('park') +
+                  wire.count('close'),
+              0);
+          held.release.complete();
+          await _routeUntil(tester,
+              () => fixture.exactSettled == 1 && continueAction() != null);
+          oldContinue(); // Fresh Continue is enabled; old intent is not.
+          await _routeFrames(tester);
+          expect(
+              fixture.objectReads +
+                  wire.count('deckBStage') +
+                  wire.count('deckBPlay'),
+              0);
+          expect(
+              wire.count('primaryContinueVacant') +
+                  wire.count('primaryContinue'),
+              0);
+        } else if (fault != null) {
+          expect(refused, findsOneWidget);
+          expect(fixture.exactSettled, 1);
+          expect(
+              fixture.objectReads,
+              fault == _LibraryFault.objectHash ||
+                      fault == _LibraryFault.objectLength
+                  ? 1
+                  : 0);
+          expect(wire.count('deckBStage'), 0);
+          expect(wire.count('deckBCommit'), 0);
+          expect(wire.count('deckBPlay'), 0);
+          expect((await tester.runAsync(() => f.store.getEntry(27)))!.localPath,
+              pair.peerFile.path);
+          await tester.tap(queueTab);
+          await _routeFrames(tester);
+          expect(continueAction(), isNotNull,
+              reason: 'refused Library bytes leave vacant Queue Continue');
+        } else {
+          expect(fixture.exactSettled, 1);
+          expect(fixture.objectReads, 1);
+          expect(wire.count('deckBStage'), 1);
+          expect(wire.count('deckBCommit'), 1);
+          expect(wire.count('deckBPlay'), 0);
+          expect(stage['token'], activation['token']);
+          expect(stage['sourceId'], 27);
+          expect(stage, isNot(contains('playedTicket')));
+          expect(await tester.runAsync(() => File(exactPath!).readAsBytes()),
+              fixture.bytes);
+          expect((await tester.runAsync(() => f.store.getEntry(27)))!.localPath,
+              pair.peerFile.path);
+          expect(await tester.runAsync(pair.peerFile.readAsBytes),
+              isNot(fixture.bytes));
+          held.release.complete();
+          await _routeUntil(tester,
+              () => _rk('queue_dj_library_b_zero').evaluate().isNotEmpty);
+          expect(find.byTooltip('Play Deck B'), findsOneWidget);
+          expect(wire.count('deckBPlay'), 0);
+          await _routeCapture(tester, 'library-b-paused');
+          await tester.tap(queueTab);
+          await _routeFrames(tester);
+          expect(find.text('Exact Library rendition'), findsOneWidget);
+          expect(_rk('queue_dj_library_b_zero'), findsOneWidget);
+          expect(_unavailableLibraryWaveform(DesktopDjSlot.b), findsOneWidget);
+          final readyCursor = wire._peerCursor!;
+          final playing = wire.hold('deckBObserve', status: 'cursor');
+          await _tapUntil(tester, playB, playing);
+          expect(find.byTooltip('Play Deck B'), findsOneWidget);
+          expect(play, {
+            for (final key in ['sourceId', 'generation', 'token'])
+              key: stage[key],
+            'outputEpoch': readyCursor['outputEpoch'],
+            'traversalRevision': readyCursor['traversalRevision'],
+          });
+          playing.release.complete();
+          await _routeUntil(tester,
+              () => find.byTooltip('Pause Deck B').evaluate().isNotEmpty);
+          expect(find.byTooltip('Pause Deck A'), findsOneWidget);
+          expect(_rk('queue_dj_library_b_zero'), findsNothing);
+          expect(continueAction(), isNull,
+              reason: 'Library has no canonical Queue handback target');
+          oldContinue();
+          await _routeFrames(tester);
+          expect(
+              wire.count('primaryContinueVacant') +
+                  wire.count('primaryContinue'),
+              0);
+          expect(wire.count('activate'), 1);
+          expect(
+              wire.count('primaryPause') +
+                  wire.count('primaryPlay') +
+                  wire.count('close'),
+              0);
+          expect(wire.count('deckBPlay'), 1);
+          await tester.runAsync(
+              () => _captureManualPickBridge('b', f.old, stage, play: play));
+          await _routeCapture(tester, 'library-b-playing');
+        }
+        expect(f.state.snapshot.currentCueId, before.currentCueId);
+        expect(f.state.snapshot.cues.map((cue) => cue.queueItemId),
+            before.cues.map((cue) => cue.queueItemId));
+        expect(f.plays, [(source: f.old.uri, at: 0)]);
+
+        await tester.runAsync(() => tester.tap(find.text('Leave DJ')));
+        await _routeUntil(
+            tester, () => find.text('Return paused').evaluate().isNotEmpty);
+        final close = wire.hold('close');
+        await _tapUntil(tester, find.text('Return paused'), close);
+        if (exactPath != null) expect(File(exactPath!).existsSync(), isTrue);
+        expect(f.plays, hasLength(1));
+        close.release.complete();
+        await _routeUntil(
+            tester,
+            () =>
+                !f.state.signedQueueTransportInUse &&
+                !f.state.isPlaying &&
+                _rk('soundq_desktop_transport').evaluate().isNotEmpty);
+        expect(f.state.isPlaying, false);
+        expect(f.state.snapshot.currentCueId, before.currentCueId);
+        expect(f.plays, hasLength(1));
+        expect(wire.count('close'), 1);
+        if (exactPath != null) expect(File(exactPath!).existsSync(), isFalse);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!fixture.resolution.release.isCompleted) {
+          fixture.resolution.release.complete();
+        }
+        wire.releaseRouteHold();
+        await _routeFrames(tester);
+        if (f.state.signedQueueTransportInUse) {
+          await tester.runAsync(() => f.state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 4)));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+
+  for (final retire in [false, true]) {
+    testWidgets(
+        'desktop /queue Library Load A ${retire ? 'retires held READY across tab ABA' : 'uses captured search rendition and keyed Play'}',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final (f, library) = (await tester.runAsync(() async {
+        final bytes = _wave(144000, 24000, 1900, -2100, 19, 43,
+            '9940079e95381dde88dac70f4259279d698103f028bb9cbdf4d7ab9c49853b28');
+        bytes[44] ^= 1;
+        final library = _ExactLibraryRoute(
+            hold: false, fault: null, trackId: 19, audioBytes: bytes);
+        await library.open();
+        final f = await _Fixture.create(binding, downloader: library.download);
+        await f.seedRecordedGeneration();
+        return (f, library);
+      }))!;
+      final ready = f.wire.routeLoadAReady = _Hold('primaryObserve', 'ready');
+      Map<String, dynamic>? stage, play;
+      String? path;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
+          (call) async {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        if (call.method == 'primaryStage') {
+          stage = Map.of(args);
+          path = args['path'] as String;
+          // Replay the real A replacement wire, rebasing only the file path.
+          args['path'] = f.replacement.path;
+          return f.wire.handle(MethodCall(call.method, args));
+        }
+        if (call.method == 'primaryPlay') play = args;
+        return f.wire.handle(call);
+      });
+      final zero = _rk('queue_dj_library_a_zero');
+      final load = _rk('queue_dj_library_load_a').hitTestable();
+      final playA = _rk('queue_dj_play_A');
+      final cont = _rk('queue_dj_continue');
+      final row = find.text('Exact Library rendition').hitTestable();
+      final queueTab = find.widgetWithText(TextButton, 'Queue').hitTestable();
+      final libraryTab =
+          find.widgetWithText(TextButton, 'Library').hitTestable();
+      try {
+        final router = await _mountQueue(tester, f.state,
+            api: library.api, auth: _LibraryRouteAuth());
+        await _routeFrames(tester);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+        await _routeUntil(
+            tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
+        final before = f.state.snapshot;
+        final oldPlay = tester.widget<IconButton>(playA).onPressed!;
+        final oldContinue = tester.widget<FilledButton>(cont).onPressed!;
+        final query = _rk('queue_dj_library_search');
+        Future<void> selectRendition() async {
+          await tester.enterText(query, 'rendition');
+          await _routeUntil(tester, () => row.evaluate().isNotEmpty);
+          await tester.tap(row);
+          await tester.pump();
+        }
+
+        await tester.tap(libraryTab);
+        await _routeUntil(tester, () => query.evaluate().isNotEmpty);
+        await selectRendition();
+        expect(load, findsOneWidget);
+        final oldLoad = tester.widget<TextButton>(load).onPressed!;
+        await tester.enterText(query, 'different');
+        await selectRendition();
+        oldLoad();
+        await _routeFrames(tester);
+        expect(library.exactRequests, 0,
+            reason: 'same query text and track ID do not revive an old pick');
+
+        await tester.runAsync(() => tester.tap(load));
+        await _routeUntil(tester, () => ready.entered.isCompleted);
+        expect(library.exactRequests, 1);
+        expect(library.objectReads, 1);
+        expect(stage!['sourceId'], 19);
+        expect(stage!['generation'], isNot(stage!['incumbentGeneration']));
+        expect(path, isNot(f.old.path));
+        expect(await tester.runAsync(() => File(path!).readAsBytes()),
+            library.bytes);
+        expect((await tester.runAsync(() => f.store.getEntry(19)))!.localPath,
+            f.old.path);
+        expect(zero, findsNothing);
+        expect(tester.widget<IconButton>(playA).onPressed, isNull);
+        expect(tester.widget<FilledButton>(cont).onPressed, isNull);
+        if (retire) {
+          await tester.tap(queueTab);
+          await tester.pump();
+          await tester.tap(libraryTab);
+          await _routeUntil(tester, () => query.evaluate().isNotEmpty);
+          await selectRendition();
+        }
+        ready.release.complete();
+        if (retire) {
+          await _routeUntil(
+              tester,
+              () =>
+                  find.text('Deck A load not confirmed').evaluate().isNotEmpty);
+          expect(zero, findsNothing);
+          expect(tester.widget<IconButton>(playA).onPressed, isNull);
+        } else {
+          await _routeUntil(tester, () => zero.evaluate().isNotEmpty);
+          await tester.tap(queueTab);
+          await _routeFrames(tester);
+          expect(find.text('Exact Library rendition'), findsOneWidget);
+          expect(zero, findsOneWidget);
+          expect(_unavailableLibraryWaveform(DesktopDjSlot.a), findsOneWidget);
+          expect(stage, isNot(contains('playedTicket')));
+        }
+        oldLoad();
+        oldPlay();
+        oldContinue();
+        await _routeFrames(tester);
+        expect(library.exactRequests, 1);
+        expect(play, isNull);
+        expect(tester.widget<FilledButton>(cont).onPressed, isNull);
+        if (!retire) {
+          await tester.runAsync(() => tester.tap(playA));
+          await _routeUntil(tester,
+              () => find.byTooltip('Pause Deck A').evaluate().isNotEmpty);
+          expect(play, {
+            for (final key in [
+              'token',
+              'outputEpoch',
+              'generation',
+              'sourceId'
+            ])
+              key: stage![key],
+          });
+          expect(zero, findsNothing);
+        }
+        expect(f.state.snapshot.currentCueId, before.currentCueId);
+        expect(f.state.snapshot.cues.map((cue) => cue.queueItemId),
+            before.cues.map((cue) => cue.queueItemId));
+        expect(f.wire.calls.where((m) => m.startsWith('primaryContinue')),
+            isEmpty);
+        await tester.runAsync(() => tester.tap(find.text('Leave DJ')));
+        await _routeUntil(
+            tester, () => find.text('Return paused').evaluate().isNotEmpty);
+        final close = f.wire.routeClose = _CloseHold();
+        await tester.runAsync(() => tester.tap(find.text('Return paused')));
+        await _routeUntil(tester, () => close.entered.isCompleted);
+        try {
+          expect(File(path!).existsSync(), isTrue);
+        } finally {
+          close.release.complete();
+        }
+        await _routeUntil(tester,
+            () => _rk('soundq_desktop_transport').evaluate().isNotEmpty);
+        expect(File(path!).existsSync(), isFalse);
+        expect(f.state.isPlaying, isFalse);
+        expect(f.state.snapshot.currentCueId, before.currentCueId);
+        expect(f.plays, [(source: f.old.uri, at: 0)]);
+        expect(router.routerDelegate.currentConfiguration.uri.path, '/queue');
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!ready.release.isCompleted) ready.release.complete();
+        await _routeFrames(tester);
+        if (f.state.signedQueueTransportInUse) {
+          await tester.runAsync(() => f.state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 4)));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+}
+
+enum _FirstBDrain {
+  joined,
+  joinedContinue,
+  bare,
+  unexpectedAssignment,
+  mismatchedSequence,
+  lost,
+  assignedJoined,
+  assignedZero,
+}
+
+void _firstLibraryBRetirementCases(TestWidgetsFlutterBinding binding) {
+  for (final result in _FirstBDrain.values) {
+    testWidgets('desktop /queue Library first B retirement ${result.name}',
+        (tester) async {
+      final assigned = result == _FirstBDrain.assignedJoined ||
+          result == _FirstBDrain.assignedZero;
+      final handback = result == _FirstBDrain.joinedContinue;
+      final joined = result == _FirstBDrain.joined ||
+          result == _FirstBDrain.assignedJoined ||
+          handback;
+      final observes = joined ||
+          result == _FirstBDrain.mismatchedSequence ||
+          result == _FirstBDrain.lost;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final admission = _Hold(assigned ? 'deckBCommit' : 'deckBStage', null);
+      final join = _Hold('deckBObserve', 'drained');
+      final fixture = _ExactLibraryRoute(hold: false, fault: null);
+      final stages = <Map<String, dynamic>>[], retirement = <String>[];
+      final continueCalls = <String>[];
+      Map<String, dynamic>? firstKey;
+      var closing = false;
+      final pair = (await tester.runAsync(() async {
+        await fixture.open();
+        return _PairFixture.create(binding, 'replace',
+            activate: false,
+            downloader: fixture.download, wrap: (wire, call) async {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          if (call.method == 'primaryVacancy' ||
+              call.method == 'primaryContinueVacant') {
+            continueCalls.add(call.method);
+            expectSync(handback && join.release.isCompleted, isTrue);
+            final a = (wire.rows['2']['reply'] as Map);
+            final key = {
+              for (final k in [
+                'token',
+                'sourceId',
+                'generation',
+                'outputEpoch'
+              ])
+                k: a[k]
+            };
+            // Unassigned Stage advances only the producer tombstone.
+            const vacancy = {
+              'vacancyAcceptedGeneration': 6,
+              'vacancyCallbackGeneration': 0
+            };
+            if (call.method == 'primaryVacancy') {
+              expectSync(args, key);
+              return {
+                ...key,
+                ...vacancy,
+                'status': 'vacant',
+                'vacantContinue': true
+              };
+            }
+            final traversal = a['traversalRevision'],
+                frontier = a['structuralSequence'];
+            expectSync(args, {
+              ...key,
+              ...vacancy,
+              'primaryTraversal': traversal,
+              'structuralSequence': frontier
+            });
+            return {
+              'token': key['token'],
+              'drained': true,
+              'vacantTerminal': {
+                ...vacancy,
+                'schema': 1,
+                'outputEpoch': key['outputEpoch'],
+                'structuralSequence': frontier,
+                'renderedFrames': 2500,
+                'masterBlockFirstFrame': 2436,
+                'masterBlockFrames': 64,
+                'masterGain': 1.0,
+                'slotA': {
+                  'sourceId': key['sourceId'],
+                  'generation': key['generation'],
+                  'traversalRevision': traversal,
+                  'sourceRateHz': a['sourceRateHz'],
+                  'playing': true,
+                  'sourceFrame': 2400.0,
+                },
+              },
+            };
+          }
+          if (call.method == 'park' || call.method == 'close') {
+            expectSync(closing, isTrue);
+            final token = (wire.rows['1']['reply'] as Map)['token'];
+            expectSync(args, {'token': token});
+            return call.method == 'park'
+                ? {'parked': true}
+                : {'token': token, 'drained': true};
+          }
+          if (call.method == 'deckBDetach') {
+            expectSync(args, firstKey);
+            retirement.add('detach');
+            if (result == _FirstBDrain.bare) {
+              return {...args, 'status': 'drained'};
+            }
+            if (result == _FirstBDrain.assignedJoined) return wire.handle(call);
+            return {
+              ...args,
+              'status': 'submitted',
+              'sequence': result == _FirstBDrain.unexpectedAssignment ? 9 : 0,
+            };
+          }
+          if (call.method == 'deckBObserve' &&
+              args['generation'] == 6 &&
+              retirement.isNotEmpty) {
+            expectSync(args, firstKey);
+            final unassign =
+                assigned || result == _FirstBDrain.unexpectedAssignment ? 9 : 0;
+            if (retirement.length == 1) {
+              retirement.add('draining');
+              return {...args, 'status': 'draining', 'sequence': unassign};
+            }
+            retirement.add('join');
+            if (result == _FirstBDrain.unexpectedAssignment) {
+              // Even a matching worker-joined reply cannot redeem the wrong
+              // type of unassign for this never-committed candidate.
+              return {...args, 'status': 'drained'};
+            }
+            join.entered.complete();
+            await join.release.future;
+            if (result == _FirstBDrain.lost) {
+              throw PlatformException(code: 'lost_drain_reply');
+            }
+            return {
+              ...args,
+              'status': 'drained',
+              if (result == _FirstBDrain.mismatchedSequence)
+                'sequence': unassign + 1,
+            };
+          }
+          if (call.method == 'deckBStage') {
+            stages.add(args);
+            firstKey ??= {
+              for (final key in ['token', 'sourceId', 'generation'])
+                key: args[key],
+            };
+            // The Runner recording uses the ordinary fixture filename.
+            call = MethodCall(call.method, {...args, 'path': 'b.wav'});
+          }
+          final reply = await wire.handle(call);
+          if (call.method == admission.method && args['generation'] == 6) {
+            expectSync(
+                (reply as Map)['status'], assigned ? 'submitted' : 'staged');
+            admission.entered.complete();
+            await admission.release.future;
+          }
+          return reply;
+        });
+      }))!;
+      final f = pair.f, wire = pair.wire;
+      final queueTab = find.widgetWithText(TextButton, 'Queue').hitTestable();
+      final libraryTab =
+          find.widgetWithText(TextButton, 'Library').hitTestable();
+      final load = _rk('queue_dj_library_load_b').hitTestable();
+      final cont = _rk('queue_dj_continue');
+      final zero = _rk('queue_dj_library_b_zero');
+      final refused = find.text('Deck B load not confirmed');
+      VoidCallback? continueAction() =>
+          tester.widget<FilledButton>(cont).onPressed;
+      Future<void> pickLibraryRow() async {
+        await tester.tap(libraryTab);
+        final search = _rk('queue_dj_library_search').hitTestable();
+        await _routeUntil(tester, () => search.evaluate().isNotEmpty);
+        await tester.enterText(search, 'rendition');
+        final row = find.text('Exact Library rendition').hitTestable();
+        await _routeUntil(tester, () => row.evaluate().isNotEmpty);
+        await tester.tap(row);
+        await tester.pump();
+      }
+
+      try {
+        await _mountQueue(tester, f.state,
+            api: fixture.api, auth: _LibraryRouteAuth());
+        await _routeFrames(tester);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+        await _routeUntil(
+            tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
+        final oldContinue = continueAction()!;
+        await pickLibraryRow();
+        await _tapUntil(tester, load, admission);
+        expect(stages, hasLength(1));
+        expect(firstKey, containsPair('generation', 6));
+        final staleFile = File(stages.single['path'] as String);
+        expect(staleFile.path, isNot(pair.peerFile.path));
+        expect(await tester.runAsync(staleFile.readAsBytes), fixture.bytes);
+
+        await tester.tap(queueTab);
+        await _routeFrames(tester);
+        expect(_rk('queue_dj_search').hitTestable(), findsOneWidget);
+        expect(load, findsNothing);
+        expect(continueAction(), isNull);
+        expect(retirement, isEmpty);
+        admission.release.complete();
+        bool settled() =>
+            refused.evaluate().isNotEmpty || continueAction() != null;
+        await _routeUntil(tester, () => join.entered.isCompleted || settled());
+        expect(retirement, isNotEmpty,
+            reason: 'a stale first B must detach its exact captured Stage');
+        expect(join.entered.isCompleted, observes);
+        if (observes) {
+          expect(retirement, ['detach', 'draining', 'join']);
+          expect(staleFile.existsSync(), isTrue);
+          expect(continueAction(), isNull);
+          expect(zero, findsNothing);
+          join.release.complete();
+          await _routeUntil(tester, settled);
+        } else {
+          expect(staleFile.existsSync(), isTrue,
+              reason: 'an unproved retirement must not release the candidate');
+          expect(retirement, ['detach']);
+        }
+
+        expect(staleFile.existsSync(), !joined);
+        expect(zero, findsNothing);
+        expect(wire.count('deckBCommit'), assigned ? 1 : 0);
+        expect(wire.count('deckBPlay'), 0);
+        expect(stages, hasLength(1));
+        expect(find.byTooltip('Pause Deck A'), findsOneWidget);
+        expect(fixture.objectReads, 1);
+        if (joined) {
+          expect(continueAction(), isNotNull,
+              reason: 'only a proved join restores fresh vacant Continue');
+          oldContinue();
+          await _routeFrames(tester);
+          expect(
+              wire.count('primaryVacancy') +
+                  wire.count('primaryContinueVacant'),
+              0);
+        } else {
+          expect(refused, findsOneWidget);
+          expect(continueAction(), isNull);
+        }
+        oldContinue();
+        await _routeFrames(tester);
+        expect(continueCalls, isEmpty);
+        expect(f.plays, [(source: f.old.uri, at: 0)]);
+        if (handback) {
+          await tester.runAsync(() => tester.tap(cont));
+          await _routeUntil(tester,
+              () => !f.state.signedQueueTransportInUse && f.plays.length == 2);
+          expect(continueCalls, ['primaryVacancy', 'primaryContinueVacant']);
+          expect(f.plays.last, (source: f.old.uri, at: 50));
+          expect(stages, hasLength(1));
+          expect(tester.takeException(), isNull);
+          return;
+        }
+
+        await pickLibraryRow();
+        if (joined) {
+          // The retired generation did not consume all its replay rows.
+          for (final method in ['deckBObserve', 'deckBCommit']) {
+            wire.indices[method]!.removeWhere((i) => i < 23);
+          }
+          await tester.runAsync(() => tester.tap(load));
+          await _routeUntil(tester, () => zero.evaluate().isNotEmpty);
+          expect(stages.map((stage) => stage['generation']), [6, 7]);
+          expect(stages.last['path'], isNot(staleFile.path));
+          expect(wire.count('deckBCommit'), assigned ? 2 : 1);
+          expect(wire.count('deckBPlay'), 0);
+          expect(fixture.objectReads, 2);
+        } else {
+          expect(_rk('queue_dj_library_load_b'), findsNothing);
+          expect(fixture.exactRequests, 1);
+          expect(staleFile.existsSync(), isTrue);
+        }
+        expect(f.plays, [(source: f.old.uri, at: 0)]);
+        closing = true;
+        await tester.runAsync(() => f.state.returnToLegacyQueueBackend());
+        expect(f.state.signedQueueTransportInUse, isFalse);
+        for (final stage in stages) {
+          expect(File(stage['path'] as String).existsSync(), isFalse);
+        }
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!admission.release.isCompleted) admission.release.complete();
+        if (!join.release.isCompleted) join.release.complete();
+        await _routeFrames(tester);
+        closing = true;
+        if (f.state.signedQueueTransportInUse) {
+          await tester.runAsync(() => f.state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 4)));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+}
+
+Finder _unavailableLibraryWaveform(DesktopDjSlot slot) =>
+    find.byWidgetPredicate((widget) =>
+        widget is DesktopDjSourcePlot &&
+        widget.slot == slot &&
+        widget.source == null);
+
+// Optional handoff to the no-HAL dispatcher, before the source lease drains.
+Future<void> _captureManualPickBridge(
+    String slot, File incumbent, Map<String, dynamic> stage,
+    {Map<String, dynamic>? play, File? peer}) async {
+  const output = String.fromEnvironment('SOUNDQ_MANUAL_PICK_BRIDGE');
+  if (output.isEmpty) return;
+  final root = Directory(output);
+  await incumbent.copy('${root.path}/$slot-incumbent.wav');
+  await File(stage['path'] as String).copy('${root.path}/$slot-picked.wav');
+  if (peer != null) await peer.copy('${root.path}/$slot-peer.wav');
+  await File('${root.path}/$slot-wire.json').writeAsString(jsonEncode({
+    'stage': stage,
+    if (play != null) 'play': play,
+  }));
+}
+
+class _LibraryRouteAuth extends _RouteAuth {
+  @override
+  bool get isLoading => false;
+}
+
+final class _ExactLibraryRoute {
+  _ExactLibraryRoute(
+      {required this.hold,
+      required this.fault,
+      this.trackId = 27,
+      this.audioBytes});
+  final bool hold;
+  final _LibraryFault? fault;
+  final int trackId;
+  final List<int>? audioBytes;
+  static const revision =
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  late final bytes = audioBytes ??
+      (_wave(96000, 48000, -7100, 7000, 101, 83,
+          '42220ae3ad6a7f94358f3a27bd1ae4d9a0bed24d6ae37f14228b30f8e745a97f')
+        ..[44] ^= 1);
+  // For the object-length control, the authenticated digest still matches
+  // the served, decodable WAV; only its advertised exact length is wrong.
+  int get librarySize =>
+      bytes.length + (fault == _LibraryFault.objectLength ? 1 : 0);
+
+  final queries = <String>[];
+  int exactRequests = 0, exactSettled = 0, objectReads = 0;
+  final resolution = _Hold('exact Library resolution', null);
+  late ApiClient api;
+
+  // Substitute only the object transfer. Keep the mounted route, authenticated
+  // API parser, cache transaction, file decoding and digest checks real.
+  final _objectOrigin = Uri.parse('https://audio.invalid');
+  Future<void> download(String url, String path,
+      {CancelToken? cancelToken, void Function(int, int)? onProgress}) async {
+    expectSync(
+        Uri.parse(url), _objectOrigin.resolve('/exact-library-$trackId.wav'));
+    ++objectReads;
+    final body =
+        fault == _LibraryFault.objectHash ? (bytes.toList()..[44] ^= 1) : bytes;
+    await File(path).writeAsBytes(body);
+    onProgress?.call(body.length, body.length);
+  }
+
+  Future<void> open() async {
+    final storage = SecureStorage(tokenStorage: MemoryTokens());
+    await storage.saveTokens(
+        accessToken: 'fixture-a', refreshToken: 'fixture-refresh');
+    api = ApiClient(
+        storage: storage,
+        dio: mockQueueDio((request) async {
+          expectSync(request.headers['authorization'], 'Bearer fixture-a');
+          Map<String, Object> data;
+          if (request.url.path.endsWith('/library')) {
+            expectSync(request.method, 'GET');
+            final params = request.url.queryParameters;
+            expectSync(params['offset'], '0');
+            expectSync(params['limit'], '20');
+            expectSync(
+                params['fields']!.split(','), contains('source_revision'));
+            final query = params['q'] ?? '';
+            queries.add(query);
+            data = {
+              'total': 1,
+              'tracks': [
+                if (query == 'rendition')
+                  {
+                    'id': trackId,
+                    'title': 'Exact Library rendition',
+                    'artist': 'Fixture Artist',
+                    // Catalog value bound by the Library revision, not the
+                    // decoded extent of either slot's test WAV.
+                    'duration_ms': 3000,
+                    'file_size_bytes': librarySize,
+                    'source_revision': revision,
+                  }
+                else
+                  {
+                    'id': 43,
+                    'title': 'Recent Library track',
+                    'duration_ms': 2000
+                  },
+              ]
+            };
+          } else {
+            expectSync(request.url.path, endsWith('/playback/urls'));
+            expectSync(request.url.hasQuery, isFalse);
+            expectSync(request.method, 'POST');
+            expectSync(jsonDecode(request.body), {
+              'trackIds': [trackId],
+              'librarySourceRevision': revision,
+            });
+            ++exactRequests;
+            if (hold) {
+              resolution.entered.complete();
+              await resolution.release.future;
+            }
+            ++exactSettled;
+            data = {
+              'urls': [
+                {
+                  'trackId': trackId,
+                  'url': _objectOrigin
+                      .resolve('/exact-library-$trackId.wav')
+                      .toString(),
+                  'expiresAt': DateTime.now()
+                      .toUtc()
+                      .add(const Duration(minutes: 3))
+                      .toIso8601String(),
+                  'contentType': 'audio/wav',
+                  'sizeBytes': librarySize +
+                      (fault == _LibraryFault.descriptorLength ? 1 : 0),
+                  'sourceRevision':
+                      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  'librarySourceRevision': fault == _LibraryFault.staleRevision
+                      ? 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
+                      : revision,
+                  // #610 omits sourceDurationMs without an explicit opt-in.
+                  'sourceSha256': 'sha256:${sha256.convert(bytes)}',
+                }
+              ]
+            };
+          }
+          return http.Response(jsonEncode(data), 200);
+        }));
+  }
+}

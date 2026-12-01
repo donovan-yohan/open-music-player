@@ -43,7 +43,8 @@ class SignedAudioDescriptor {
   final int? channels;
   final String? etag;
   final String? storageKeyVersion;
-  final String? sourceRevision;
+  final String? sourceRevision, librarySourceRevision, sourceSha256;
+  final int? sourceDurationMs;
   SignedAudioSourceBinding? get sourceBinding => _sourceBindings[this];
 
   const SignedAudioDescriptor({
@@ -59,6 +60,9 @@ class SignedAudioDescriptor {
     this.etag,
     this.storageKeyVersion,
     this.sourceRevision,
+    this.librarySourceRevision,
+    this.sourceSha256,
+    this.sourceDurationMs,
   });
 
   factory SignedAudioDescriptor.fromJson(Map<String, dynamic> json) {
@@ -89,6 +93,10 @@ class SignedAudioDescriptor {
       etag: json['etag'] as String?,
       storageKeyVersion: json['storageKeyVersion'] as String?,
       sourceRevision: parsePlaybackRevision(json['sourceRevision']),
+      librarySourceRevision:
+          parsePlaybackRevision(json['librarySourceRevision']),
+      sourceSha256: json['sourceSha256'] as String?,
+      sourceDurationMs: json['sourceDurationMs'] as int?,
     );
   }
 

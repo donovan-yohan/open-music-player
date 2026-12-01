@@ -26,6 +26,7 @@ import '../models/settings_model.dart';
 import 'audio_focus_playback.dart';
 import 'queue_continuation.dart';
 import 'similar_track_radio_continuation.dart';
+import 'library_deck_source.dart';
 import 'local_audio_artifact_resolver.dart';
 import 'playback_analysis_origin.dart';
 import 'playback_media_item_source.dart';
@@ -527,7 +528,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// Called with the clicked occurrence, never by track ID or selection index.
   Future<MacosSignedQueueDeckA?> loadSignedQueuePrimary(String queueItemId,
       {required bool Function() routeCurrent,
-      required bool Function() selectionCurrent}) async {
+      required bool Function() selectionCurrent,
+      SignedQueueTrackPickHost? host,
+      MacosSignedQueueDeckB? playingPeer}) async {
     final transport = _signedQueueTransport;
     final selected = snapshot.cues
         .where((cue) => cue.queueItemId == queueItemId)
@@ -549,9 +552,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         ? null
         : _capturePlayedLoad(selected, scope, _accountGeneration,
             () => owner() && selectionCurrent());
+    final companion = playingPeer == null ? null : _signedPeerCue(playingPeer);
+    if (playingPeer?.hasQueueOrigin == true && companion == null) return null;
+    final peerCurrent = companion == null
+        ? null
+        : _captureSignedQueueCue(companion, routeCurrent);
     return transport.loadPrimary(clip, selected.mediaItem,
         ownerCurrent: owner,
-        selectionCurrent: selectionCurrent,
+        selectionCurrent: () =>
+            selectionCurrent() && (peerCurrent?.call() ?? true),
+        host: host,
+        playingPeer: playingPeer,
         played: played);
   }
 
@@ -559,7 +570,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// asks the ordinary Queue to select it, and never changes A's Play intent.
   Future<MacosSignedQueueDeckB?> loadSignedQueuePeer(String queueItemId,
       {required bool Function() routeCurrent,
-      required bool Function() selectionCurrent}) async {
+      required bool Function() selectionCurrent,
+      SignedQueueTrackPickHost? host}) async {
     final transport = _signedQueueTransport;
     final selected = snapshot.cues
         .where((cue) => cue.queueItemId == queueItemId)
@@ -586,17 +598,79 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return transport.loadPeer(clip, selected.mediaItem,
         ownerCurrent: owner,
         selectionCurrent: selectionCurrent,
+        host: host,
         played: played);
+  }
+
+  SignedQueueTrackPickHost? captureSignedQueueTrackPickHost(
+          {MacosSignedQueueDeckB? outgoing}) =>
+      signedQueueDeckHostReady &&
+              _queueController.engine.model.isStraightListeningQueue
+          ? _signedQueueTransport!.captureTrackPickHost(outgoing: outgoing)
+          : null;
+
+  Future<MacosSignedQueueDeckB?> loadSignedLibraryPeer(
+      LibraryDeckSource selected, SignedQueueTrackPickHost host,
+      {required bool Function() routeCurrent}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        !_queueController.engine.model.isStraightListeningQueue) {
+      return null;
+    }
+    return transport.loadLibraryPeer(selected, host,
+        ownerCurrent: _captureSignedLibraryOwner(selected, routeCurrent));
+  }
+
+  Future<MacosSignedQueueDeckA?> loadSignedLibraryPrimary(
+      LibraryDeckSource selected, SignedQueueTrackPickHost host,
+      {required bool Function() routeCurrent,
+      required bool Function() selectionCurrent,
+      MacosSignedQueueDeckB? playingPeer}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        !_queueController.engine.model.isStraightListeningQueue) {
+      return null;
+    }
+    final companion = playingPeer == null ? null : _signedPeerCue(playingPeer);
+    if (playingPeer?.hasQueueOrigin == true && companion == null) return null;
+    final peerCurrent = companion == null
+        ? null
+        : _captureSignedQueueCue(companion, routeCurrent);
+    return transport.loadLibraryPrimary(selected, host,
+        ownerCurrent: _captureSignedLibraryOwner(selected, routeCurrent),
+        selectionCurrent: () =>
+            selectionCurrent() && (peerCurrent?.call() ?? true),
+        playingPeer: playingPeer);
+  }
+
+  bool Function() _captureSignedLibraryOwner(
+      LibraryDeckSource selected, bool Function() routeCurrent) {
+    final account = _accountGeneration;
+    final route = _signedQueueRouteRevision;
+    final session = sessionGeneration;
+    return () =>
+        signedQueueDeckHostReady &&
+        _isCurrentAccount(account) &&
+        route == _signedQueueRouteRevision &&
+        session == sessionGeneration &&
+        routeCurrent() &&
+        selected.ownerCurrent();
   }
 
   Future<bool> setSignedQueuePrimaryPlaying(
       MacosSignedQueueDeckA? primary, bool playing,
       {required bool Function() routeCurrent}) async {
     final transport = _signedQueueTransport;
-    final target = _signedPrimaryCue(transport);
-    if (transport == null || target == null || !signedQueueDeckHostReady) {
-      return false;
+    if (transport == null || !signedQueueDeckHostReady) return false;
+    if (primary?.hasQueueOrigin == false) {
+      // This exact ticket carries its own account and route owner.
+      return transport.setPrimaryPlaying(
+          primary, playing, () => signedQueueDeckHostReady && routeCurrent());
     }
+    final target = _signedPrimaryCue(transport);
+    if (target == null) return false;
     final owner = _captureSignedQueueCue(target, routeCurrent);
     return transport.setPrimaryPlaying(
         primary, playing, () => signedQueueDeckHostReady && owner());
@@ -606,16 +680,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer, double value,
       {required bool Function() routeCurrent}) async {
     final transport = _signedQueueTransport;
-    final target = _signedPrimaryCue(transport);
-    final companion = _signedPeerCue(peer);
-    if (transport == null ||
-        target == null ||
-        companion == null ||
-        !signedQueueDeckHostReady) {
-      return false;
-    }
-    final a = _captureSignedQueueCue(target, routeCurrent);
-    final b = _captureSignedQueueCue(companion, routeCurrent);
+    if (transport == null || !signedQueueDeckHostReady) return false;
+    final a = _captureSignedQueueMixerDeck(
+        transport, primary, peer, DesktopDjSlot.a, routeCurrent);
+    final b = _captureSignedQueueMixerDeck(
+        transport, primary, peer, DesktopDjSlot.b, routeCurrent);
+    if (a == null || b == null) return false;
     return transport.setCrossfader(primary, peer, value, () => a() && b());
   }
 
@@ -627,9 +697,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer,
       {required bool Function() routeCurrent}) async {
     final transport = _signedQueueTransport;
-    final owner = _captureToneOwner(slot, transport, peer, routeCurrent);
+    if (transport == null) return;
+    final owner = _captureSignedQueueMixerDeck(
+        transport, primary, peer, slot, routeCurrent);
     if (owner == null) return;
-    await transport!.discoverTone(slot, primary, peer, owner);
+    await transport.discoverTone(slot, primary, peer, owner);
   }
 
   Future<SignedQueueMixerOutcome> setSignedQueueTone(
@@ -640,25 +712,45 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       MacosSignedQueueDeckB? peer,
       {required bool Function() routeCurrent}) async {
     final transport = _signedQueueTransport;
-    final owner = _captureToneOwner(slot, transport, peer, routeCurrent);
+    if (transport == null) return SignedQueueMixerOutcome.refused;
+    final owner = _captureSignedQueueMixerDeck(
+        transport, primary, peer, slot, routeCurrent);
     if (owner == null) return SignedQueueMixerOutcome.refused;
-    return transport!.setTone(slot, control, value, primary, peer, owner);
+    return transport.setTone(slot, control, value, primary, peer, owner);
   }
 
-  bool Function()? _captureToneOwner(
-      DesktopDjSlot slot,
-      MacosSignedQueueTransport? transport,
+  bool Function()? _captureSignedQueueMixerDeck(
+      MacosSignedQueueTransport transport,
+      MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer,
+      DesktopDjSlot slot,
       bool Function() routeCurrent) {
-    if (transport == null || !signedQueueDeckHostReady) return null;
-    final cue = slot == DesktopDjSlot.a
+    if (!signedQueueDeckHostReady) return null;
+    final target = slot == DesktopDjSlot.a
         ? _signedPrimaryCue(transport)
-        : peer == null
-            ? null
-            : _signedPeerCue(peer);
-    if (cue == null) return null;
-    final current = _captureSignedQueueCue(cue, routeCurrent);
-    return () => signedQueueDeckHostReady && current();
+        : peer != null
+            ? _signedPeerCue(peer)
+            : null;
+    if (target != null) {
+      final current = _captureSignedQueueCue(target, routeCurrent);
+      return () => signedQueueDeckHostReady && current();
+    }
+    final left = slot == DesktopDjSlot.a;
+    if ((left ? primary?.hasQueueOrigin : peer?.hasQueueOrigin) != false) {
+      return null;
+    }
+    // Library tickets authorize mixing their own exact assignment, not
+    // Continue or any synthetic Queue occurrence.
+    final account = _accountGeneration;
+    final route = _signedQueueRouteRevision;
+    final generation = sessionGeneration;
+    return () =>
+        signedQueueDeckHostReady &&
+        _isCurrentAccount(account) &&
+        route == _signedQueueRouteRevision &&
+        generation == sessionGeneration &&
+        routeCurrent() &&
+        (left ? primary!.isCurrent : peer!.isCurrent);
   }
 
   PlaybackCue? _signedPrimaryCue(MacosSignedQueueTransport? transport) =>
@@ -705,6 +797,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (transport == null ||
         !signedQueueDeckHostReady ||
         !routeCurrent() ||
+        primary?.hasQueueOrigin == false ||
         peer?.hasQueueOrigin == false) {
       return false;
     }

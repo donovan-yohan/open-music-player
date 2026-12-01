@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -40,7 +41,9 @@ import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/features/desktop/desktop_play_along_host.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_library.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_view.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_waveform.dart';
 import 'package:open_music_player/features/settings/settings_screen.dart';
 import 'package:open_music_player/core/commands/app_command.dart';
 import 'package:open_music_player/core/commands/command_registry.dart';
@@ -68,6 +71,10 @@ part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
+part 'signed_queue_library_route_cases.dart';
+part 'signed_queue_library_contact_cases.dart';
+part 'signed_queue_manual_replace_route_cases.dart';
+part 'signed_queue_manual_occupied_a_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 
@@ -98,6 +105,10 @@ void main() {
   });
 
   _routeCases(binding);
+  _libraryRouteCases(binding);
+  _libraryContactCases(binding);
+  _manualReplaceRouteCases(binding);
+  _manualOccupiedACases(binding);
   _waveformRouteCases(binding);
   if (!_enabled) return;
   _retirementContactCases(binding);
@@ -454,6 +465,7 @@ final class _Fixture {
       SecureStorage? playedAuth,
       bool startPlaying = true,
       RadioRequestFixture? radio,
+      AudioArtifactDownloader? downloader,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
     addTearDown(() => root.delete(recursive: true));
@@ -473,10 +485,11 @@ final class _Fixture {
         cacheDirectoryProvider: () async => path,
         // Keep Radio on the signed URL path at the Voice boundary: speculative
         // cache warming cannot open network or claim a real audio artifact.
-        downloader: radio == null
-            ? null
-            : (_, __, {cancelToken, onProgress}) async =>
-                throw StateError('No cache download in the Radio journey'));
+        downloader: downloader ??
+            (radio == null
+                ? null
+                : (_, __, {cancelToken, onProgress}) async => throw StateError(
+                    'No cache download in the Radio journey')));
     final paths = _Paths(old.path, old.path);
     final plays = <_Played>[], voices = <_Voice>[];
     final clock = DefaultTimelineClock(

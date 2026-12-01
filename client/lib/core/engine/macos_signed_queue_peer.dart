@@ -1,7 +1,7 @@
 part of 'macos_signed_queue_transport.dart';
 
-/// An exact Queue assignment installed in slot B. A detached ticket cannot
-/// be rebound.
+/// An exact assignment installed in slot B, with optional Queue origin.
+/// A detached ticket cannot be rebound.
 final class MacosSignedQueueDeckB {
   MacosSignedQueueDeckB._(
       this._owner, this._queueClip, this._key, this._ownerCurrent);
@@ -22,10 +22,27 @@ final class MacosSignedQueueDeckB {
   String? get queueItemId => _queueClip?.queueItemId;
   String? get occurrenceId => _queueClip?.id;
   bool get playing => _sample?.playing == true;
+  bool get pausedAtStart => isCurrent && _sample?.frame == 0 && !playing;
 
   int get positionMs =>
       _sample == null ? 0 : (_sample!.frame * 1000 / _extent!.rateHz).floor();
   bool get isCurrent => _sample != null && !_retiring && !_uncertain && _owned;
+  bool get acceptsPlaybackInput => isCurrent;
+
+  /// A retained manual A pick cannot rebase to a later B traversal.
+  bool Function() capturePlayingForPrimary() {
+    final traversal = _sample?.traversal;
+    var retired = false;
+    return () {
+      retired |= !isCurrent ||
+          !playing ||
+          traversal == null ||
+          _sample?.traversal != traversal ||
+          _sample?.cueAudition != false;
+      return !retired;
+    };
+  }
+
   bool get _owned =>
       !_owner.parked && identical(_owner._peer, this) && _ownerCurrent();
   Map<String, Object> get _identity => _key.assignmentWire;
@@ -95,6 +112,9 @@ final class MacosSignedQueueDeckB {
           if (commit['status'] == 'submitted' &&
               sequence is int &&
               sequence > frontier) {
+            // An admitted assignment still owns its retire sequence even if
+            // selection was revoked while the Commit reply was in flight.
+            _assignment = sequence;
             ticket?.observeAssignment(_key.epoch, sequence);
           } else if (commit['status'] == 'pending') {
             ticket?.refusedAssignment();
@@ -102,13 +122,13 @@ final class MacosSignedQueueDeckB {
           if (!current()) return false;
           if (commit['status'] == 'pending') break; // Explicit non-admission.
           if (commit['status'] != 'submitted') return false;
-          _assignment =
-              _SignedQueue._int(commit, 'sequence', min: frontier + 1);
+          if (_assignment == null) throw _SignedQueue._badReceipt();
           final sample = await _waitForCursor(_assignment!, current);
           if (sample == null ||
               sample.traversal != _assignment ||
               sample.frame != 0 ||
-              sample.playing) {
+              sample.playing ||
+              sample.cueAudition) {
             return false;
           }
           _sample = sample;
@@ -139,6 +159,8 @@ final class MacosSignedQueueDeckB {
         _SignedQueue._int(reply, 'structuralSequence', min: traversal);
     final rendered = _SignedQueue._int(reply, 'renderedFrames');
     final playing = _SignedQueue._flag(reply, 'playing');
+    final cueAudition = reply.containsKey('cueAudition') &&
+        _SignedQueue._flag(reply, 'cueAudition');
     if (_SignedQueue._int(reply, 'assignmentSequence') != assignment ||
         _SignedQueue._int(reply, 'outputEpoch') != _key.epoch ||
         !_SignedQueue._flag(reply, 'ready') ||
@@ -161,7 +183,8 @@ final class MacosSignedQueueDeckB {
       playing: playing,
       traversal: traversal,
       sequence: sequence,
-      rendered: rendered
+      rendered: rendered,
+      cueAudition: cueAudition
     );
   }
 
@@ -251,7 +274,8 @@ final class MacosSignedQueueDeckB {
     }
   }
 
-  Future<bool> _detach(bool Function() current) async {
+  Future<bool> _detach(bool Function() current,
+      {bool requireUnassign = false}) async {
     _retiring = true;
     // Runner explicitly makes exact detach idempotent (including a retained
     // unassign sequence); do not mistake a stale-source error for a join.
@@ -259,18 +283,44 @@ final class MacosSignedQueueDeckB {
       final reply = await _call(_detachSequence == null ? 'Detach' : 'Observe');
       switch (reply['status']) {
         case 'drained':
+          // Manual replacement cannot treat a bare drain on the initial
+          // request as the unassign admission it needs to authorize Stage.
+          // Existing close/recovery callers can still reconcile a retained
+          // drain after an earlier reply was lost.
+          final sequence = _detachSequence;
+          if (requireUnassign &&
+              (sequence == null ||
+                  (reply.containsKey('sequence') &&
+                      _SignedQueue._int(reply, 'sequence') != sequence))) {
+            return false;
+          }
           // Only a preceding exact zero unassign proves no B assignment was
           // admitted. An ordinary (even joined) detach still owes Played.
-          if (_detachSequence == 0 &&
+          if (sequence == 0 &&
               !reply.containsKey('sequence') &&
               !reply.containsKey('assignmentSequence')) {
             _owner._played?.drainedUnadopted(_playedTicket);
           }
+          if (requireUnassign) {
+            _owner._pairFrontier = max(_owner._pairFrontier, sequence!);
+          }
           await _finish();
           return true;
         case 'submitted' when _detachSequence == null:
-          _detachSequence = _SignedQueue._int(reply, 'sequence',
-              min: _assignment == null ? 0 : _assignment! + 1);
+          final assignment = _assignment;
+          final floor = assignment == null
+              ? 0
+              : requireUnassign
+                  ? max(_sample?.sequence ?? assignment, _owner._pairFrontier) +
+                      1
+                  : assignment + 1;
+          final sequence = _SignedQueue._int(reply, 'sequence', min: floor);
+          // A captured candidate without an acknowledged assignment needs the
+          // explicit pre-assignment cancellation, not an unknown positive one.
+          if (requireUnassign && assignment == null && sequence != 0) {
+            return false;
+          }
+          _detachSequence = sequence;
         case 'draining' when _detachSequence != null:
           if (_SignedQueue._int(reply, 'sequence') != _detachSequence) {
             return false;
@@ -297,6 +347,7 @@ final class MacosSignedQueueDeckB {
 typedef _PeerSample = ({
   double frame,
   bool playing,
+  bool cueAudition,
   int traversal,
   int sequence,
   int rendered,
@@ -544,7 +595,8 @@ extension _OccupiedQueue on _SignedQueue {
           (!a.playing && !b.playing)) {
         return null;
       }
-      final aClip = primary?.clip ?? clip;
+      final aClip = primary == null ? clip : primary.clip;
+      if (aClip == null) return null;
       final aExtent = primary?._extent ?? extent;
       var fenced = false, consumed = false;
       return (
