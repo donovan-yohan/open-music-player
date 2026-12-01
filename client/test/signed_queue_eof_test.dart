@@ -41,6 +41,7 @@ enum _RapidNext {
   pause,
   stop,
   seek,
+  refusedSlider,
   account,
   queue,
 }
@@ -217,7 +218,8 @@ void main() {
       final tail = mode == _RapidNext.tail;
       final noSuccessor = mode == _RapidNext.noSuccessor;
       final refusal = mode == _RapidNext.drainRefused;
-      final keepPlaying = mode == _RapidNext.playing || tail;
+      final refusedSlider = mode == _RapidNext.refusedSlider;
+      final keepPlaying = mode == _RapidNext.playing || tail || refusedSlider;
       final duringLoad = mode == _RapidNext.pause || mode == _RapidNext.stop;
       final radio = tail || noSuccessor ? RadioRequestFixture() : null;
       final f = await _fixture(messenger,
@@ -235,6 +237,9 @@ void main() {
           .distinct()
           .listen(selections.add);
       addTearDown(sub.cancel);
+      final clockPositions = <int>[];
+      final clockSub = f.clock.positionMsStream.listen(clockPositions.add);
+      addTearDown(clockSub.cancel);
       f.wire.holdClose = true;
       f.wire.refuseFirstClose = refusal;
       final target = (source: f.files[tail ? 1 : 2].uri, at: 0);
@@ -243,11 +248,17 @@ void main() {
           refusal ? expectLater(initialNext, throwsStateError) : initialNext;
       late Future<void> second;
       Future<void>? newer;
+      Future<bool>? slider;
       try {
         await f.wire.closeEntered.future.timeout(_deadline);
         expect(f.engine.hasSignedQueueLease, isTrue);
         expect(state.snapshot.currentCueId, cues[0].cueId);
         expect(f.plays, [(source: f.files[0].uri, at: 0)]);
+        if (refusedSlider) {
+          slider = state.seekDesktopSlider(_seek, state.snapshot,
+              transportGeneration: state.transportCommandGeneration,
+              stillCurrent: () => true);
+        }
         newer = switch (mode) {
           _RapidNext.seek => state.seek(_seek),
           _RapidNext.account => state.retireAccount(),
@@ -275,6 +286,7 @@ void main() {
       }
       await Future.wait([first, second, if (newer != null) newer])
           .timeout(_deadline);
+      if (slider != null) expect(await slider.timeout(_deadline), isFalse);
       await f.pool.syncAt(f.engine.positionMs).timeout(_deadline);
       expect(f.signedEnds, isEmpty);
       expect(radio?.radioRequests ?? [], isEmpty);
@@ -282,11 +294,6 @@ void main() {
       expect(f.engine.hasSignedQueueLease, isFalse);
       expect(f.wire.calls.where((call) => call == 'close'),
           ['close', if (refusal) 'close']);
-      expect(f.plays, [
-        (source: f.files[0].uri, at: 0),
-        if (keepPlaying) target,
-      ]);
-      expect(f.engine.isPlaying, keepPlaying);
       if (mode == _RapidNext.account) {
         expect(state.queue, isEmpty);
       } else {
@@ -300,10 +307,22 @@ void main() {
         // earlier same-cue snapshots ahead of the final selection delivery.
         await Future<void>.delayed(Duration.zero);
         expect(selections, expected.map((cue) => cue.cueId));
+        if (refusedSlider) {
+          expect(clockPositions, everyElement(isIn([0, 1000, 2000])));
+          expect(f.engine.positionMs, 2000);
+        }
+        if (mode == _RapidNext.seek) {
+          expect(clockPositions, contains(1000 + _seek.inMilliseconds));
+        }
         if (mode == _RapidNext.queue) {
           expect(state.queue.map((item) => item.id), ['2', '1', '3']);
         }
       }
+      expect(f.plays, [
+        (source: f.files[0].uri, at: 0),
+        if (keepPlaying) target,
+      ]);
+      expect(f.engine.isPlaying, keepPlaying);
     }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
   }
 

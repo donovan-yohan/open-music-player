@@ -42,7 +42,7 @@ final class _SignedNextIntent {
   final TimelineModel model;
   final int signedSelection;
   late bool Function() isCurrent;
-  Future<void>? laneTail;
+  bool canTransfer = false;
   MixClip? positioned;
 }
 
@@ -1867,13 +1867,15 @@ class QueueTimelineController {
   /// [claimResume] advances the caller's transport intent synchronously and
   /// returns its veto, after any pending signed intent is checked for transfer.
   Future<void> skipToNext({bool Function() Function()? claimResume}) async {
-    // Only consecutive Nexts can inherit. Check the original owner before
-    // claiming a new public transport/continuation revision.
+    // Check the original transport revision before claiming a new one. A
+    // deferred command between the hops can still veto when it admits.
     final pending = _signedNextIntent;
-    final inherited = pending != null &&
-        identical(pending.laneTail, _commandChain) &&
-        pending.isCurrent();
+    final ownerCurrent =
+        pending != null && pending.canTransfer && pending.isCurrent();
     final resumeCurrent = claimResume?.call();
+    final inherited = ownerCurrent &&
+        identical(pending, _signedNextIntent) &&
+        pending.canTransfer;
     // Parking the lease hides its Play state. Sample the actual signed owner
     // before admission, but do not transfer Play until the Queue lane drains it.
     final incumbent = _engine.acceptsSignedQueueInput && _engine.isPlaying
@@ -1903,12 +1905,12 @@ class QueueTimelineController {
         (resumeCurrent?.call() ?? true);
     intent.isCurrent = current;
     try {
-      final command = _enqueueCommand(() => _skipToNext(
-          signed: sameOwner() ? intent : null,
-          inherited: inherited,
-          resumeSigned: current));
-      intent.laneTail = _commandChain;
-      await command;
+      await _enqueueCommand(
+          () => _skipToNext(
+              signed: sameOwner() ? intent : null,
+              inherited: inherited,
+              resumeSigned: current),
+          signedNext: intent);
     } finally {
       if (identical(_signedNextIntent, intent) &&
           identical(intent.isCurrent, current)) {
@@ -2114,7 +2116,8 @@ class QueueTimelineController {
 
   Future<T> _enqueueCommand<T>(Future<T> Function() command,
       {({bool Function() isCurrent, T refused})? admission,
-      bool signedCommand = false}) {
+      bool signedCommand = false,
+      _SignedNextIntent? signedNext}) {
     if (_disposed) {
       return Future.error(StateError('Playback controller disposed'));
     }
@@ -2130,6 +2133,15 @@ class QueueTimelineController {
     // Activate now. Deferred source/transport work must first prove its owner
     // on this lane; an already stale admission may not even park the lease.
     if (admission == null) parkForOrdinaryCommand();
+    final pendingNext = _signedNextIntent;
+    if (admission == null && pendingNext != null) {
+      pendingNext.canTransfer = identical(pendingNext, signedNext);
+    }
+    // Only a deferred command queued behind a linked Next can interrupt its
+    // transfer. Remember that owner, not any new intent created during a guard.
+    final competingNext = admission != null && pendingNext?.canTransfer == true
+        ? pendingNext
+        : null;
     final completer = Completer<T>();
     final next = _commandChain.then((_) async {
       // Deferred work must prove ownership before entering the command, not
@@ -2168,6 +2180,10 @@ class QueueTimelineController {
             completer.complete(admission.refused);
             return;
           }
+        }
+        if (competingNext != null &&
+            identical(_signedNextIntent, competingNext)) {
+          _signedNextIntent = null;
         }
         completer.complete(await command());
       } catch (error, stackTrace) {

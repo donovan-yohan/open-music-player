@@ -8,11 +8,12 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
       _retirementContactViewport(tester);
       await loadFlightFonts(tester);
       final typedClose = _Hold('primaryContinue', null);
+      final renewedPark = _Hold('park', null);
       final plainClose = _CloseHold();
       final cleanup = <List<Object>>[];
       const renewedToken = 'BCCE033E-1893-4D87-A75A-80F93C1393A1';
       const renewedGeneration = 7, renewedEpoch = 2;
-      double? restartFrame;
+      late double restartFrame, polledFrame;
       String? originalToken;
       var renew = false, holdPlainClose = true;
       var typedRequests = 0, renewedPrepares = 0, renewedActivates = 0;
@@ -33,7 +34,13 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
             }
             if (call.method == 'park' || call.method == 'close') {
               cleanup.add([call.method, args]);
-              if (call.method == 'park') return {'token': args['token']};
+              if (call.method == 'park') {
+                if (renew && !renewedPark.entered.isCompleted) {
+                  renewedPark.entered.complete();
+                  await renewedPark.release.future;
+                }
+                return {'token': args['token']};
+              }
               if (holdPlainClose && !plainClose.entered.isCompleted) {
                 plainClose.entered.complete();
                 await plainClose.release.future;
@@ -42,6 +49,13 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
             }
             if (renew) {
               // Repeat the paused A protocol on a new token/generation/epoch.
+              Map<String, dynamic> paused(double frame) => {
+                    ...wire._reply(wire.rows['1'] as Map),
+                    'token': renewedToken,
+                    'generation': renewedGeneration,
+                    'outputEpoch': renewedEpoch,
+                    'sourceFrame': frame,
+                  };
               switch (call.method) {
                 case 'prepare':
                   renewedPrepares++;
@@ -66,19 +80,19 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
                     'token': renewedToken,
                   });
                   return {
-                    ...wire._reply(wire.rows['1'] as Map),
-                    'token': renewedToken,
-                    'generation': renewedGeneration,
-                    'outputEpoch': renewedEpoch,
-                    'sourceFrame': restartFrame,
+                    ...paused(restartFrame),
                     'acceptedSourceFrame': restartFrame,
                   };
+                case 'snapshot':
+                  expectSync(args, {'token': renewedToken});
+                  return paused(polledFrame)..remove('acceptedSourceFrame');
               }
             }
             return wire.handle(call);
           })))!;
       final f = fixture.f;
       final state = f.state;
+      final primary = state.snapshot.cues.first;
       final target = state.snapshot.cues[1];
       final loadRefusals = <String>[];
       final statuses = f.pool.voiceStatusStream.listen((status) {
@@ -144,13 +158,42 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
           expect(loadRefusals, isNotEmpty);
           await tester.runAsync(() => parkedFile.rename(fixture.peerFile.path));
           restartFrame = state.position.inMilliseconds * 48.0;
+          // Distinguish passive readback from Activate without moving the
+          // paused Queue position to a different millisecond.
+          polledFrame = restartFrame + 0.5;
           renew = true;
           final start = _rk('queue_dj_activate');
           expect(tester.widget<FilledButton>(start).onPressed, isNotNull);
           await tester.runAsync(() => tester.tap(start));
           await _routeUntil(
               tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
+          await _routeUntil(
+              tester,
+              () =>
+                  visit.waveformSource(DesktopDjSlot.a)?.sourceFrame ==
+                      polledFrame ||
+                  cleanup.isNotEmpty);
+          expect(cleanup, isEmpty,
+              reason: 'Passive polling must not park the renewed lease');
+          expect(state.signedQueueTransportInUse, isTrue);
           expect(state.signedQueueDeckHostReady, isTrue);
+          expect(state.isPlaying, isFalse);
+          expect(state.position.inMilliseconds * 48.0, restartFrame);
+          final source = visit.waveformSource(DesktopDjSlot.a)!;
+          expect(source.sourceFrame, polledFrame);
+          expect((
+            source.key.sourceId,
+            source.key.generation,
+            source.key.outputEpoch,
+            source.key.occurrenceId,
+            source.key.queueItemId
+          ), (
+            19,
+            renewedGeneration,
+            renewedEpoch,
+            primary.cueId,
+            primary.queueItemId
+          ));
           expect(
               tester
                   .widget<DesktopQueueDjView>(find.byType(DesktopQueueDjView))
@@ -158,7 +201,6 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
               same(visit));
           expect(renewedPrepares, 1);
           expect(renewedActivates, 1);
-          expect(cleanup, isEmpty);
         } else {
           expect(loadRefusals, isEmpty);
           expect(state.signedQueueDeckHostReady, isFalse);
@@ -177,14 +219,18 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
         expect(router.routerDelegate.currentConfiguration.uri.path, '/unlock');
         expect(state.signedQueueTransportInUse, isTrue);
         if (drained) {
-          expect(plainClose.entered.isCompleted, isTrue,
-              reason:
-                  'The first output return must not suppress retirement of a renewed lease');
+          await _routeUntil(tester, () => renewedPark.entered.isCompleted);
+          final renewedParkRequest = [
+            'park',
+            {'token': renewedToken}
+          ];
+          expect(cleanup, [renewedParkRequest]);
+          expect(plainClose.entered.isCompleted, isFalse,
+              reason: 'Close must wait for the held Park reply');
+          renewedPark.release.complete();
+          await _routeUntil(tester, () => plainClose.entered.isCompleted);
           final renewedCleanup = [
-            [
-              'park',
-              {'token': renewedToken}
-            ],
+            renewedParkRequest,
             [
               'close',
               {'token': renewedToken}
@@ -210,7 +256,7 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
         unawaited(statuses.cancel());
         fixture.wire.releaseRouteHold();
         await _settleOwnershipRoute(
-            tester, f, biometrics, [typedClose, plainClose]);
+            tester, f, biometrics, [typedClose, renewedPark, plainClose]);
       }
     });
   }
