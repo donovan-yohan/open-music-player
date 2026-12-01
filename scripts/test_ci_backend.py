@@ -37,6 +37,19 @@ def row(pkg, count=1, *, statements=2, end=4):
     return f"{pkg}/production.go:2.1,3.{end} {statements} {count}\n"
 
 
+class RadioFixtureGateTests(unittest.TestCase):
+    def test_guarded_radio_wire_cannot_skip(self):
+        case = "TestRadioWireOwnedPlayableReadOnlyPostgres"
+        selected = [case, "TestOtherPassingCase"]
+        group = {API: "test"}
+        passed = events(API, [(case, "pass"), (selected[1], "pass")])
+        terminals, _ = ci.read_tests(passed, group, MODULE, selected)
+        self.assertEqual(terminals[(API, case)], "pass")
+        skipped = events(API, [(case, "skip"), (selected[1], "pass")])
+        with self.assertRaisesRegex(ValueError, f"fixture test did not pass: {API}/{case}"):
+            ci.read_tests(skipped, group, MODULE, selected)
+
+
 class ContractTests(unittest.TestCase):
     def setUp(self):
         stub = {"internal/api": {ci.CEILING_TEST, "TestFuture/marker"}}

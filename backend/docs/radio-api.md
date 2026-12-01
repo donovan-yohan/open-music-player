@@ -11,7 +11,7 @@
 - `seedTrackIds`: required, 1–8 positive signed 64-bit integer Track IDs, newest first. The first is the queue's final track; remaining IDs are earlier tracks heard in that queue. The final track alone is valid. Duplicate seeds use their first occurrence; stale, missing or unowned seeds contribute no evidence.
 - `excludeTrackIds`: optional, 0–128 positive signed 64-bit integer Track IDs. Send queued IDs and a bounded recent-history window. These and all seed IDs are excluded, including stale seed IDs. Duplicates count toward the request caps before deduplication.
 - `limit`: optional, defaults to 5; when present, it must be an integer from 1 to 10.
-- The body must be a single JSON object of at most 4,096 bytes. Unknown, duplicate or case-mismatched keys and explicit `null` are invalid.
+- The body must be a single JSON object of at most 4,096 bytes. Unknown, duplicate or case-mismatched keys and explicit `null` are invalid. The route gives the body two seconds from entry to complete. The four active request slots cover body intake through recommendation work; the separate four-second repository/storage budget starts only after body intake succeeds.
 
 ## Response
 

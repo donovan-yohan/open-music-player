@@ -19,7 +19,8 @@ import (
 
 const (
 	radioMaxRequestBytes = 4096
-	radioRequestTimeout  = 4 * time.Second
+	radioBodyTimeout     = 2 * time.Second
+	radioRequestTimeout  = 4 * time.Second // Repository and storage, after body intake.
 	radioProbeWorkers    = 8
 	radioRequestSlots    = 4
 )
@@ -56,21 +57,76 @@ type radioResponse struct {
 	Recommendations  []radioRecommendation `json:"recommendations"`
 }
 
-func (h *RadioHandlers) recommend(w http.ResponseWriter, r *http.Request) {
+// endpoint owns only radio body intake, including native HTTP/1 cleanup after
+// early auth, capacity, or parse refusals. It never changes server defaults.
+func (h *RadioHandlers) endpoint(authenticate func(http.HandlerFunc) http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		finishRead := func() error { return nil }
+		if r.Body != nil && r.Body != http.NoBody {
+			controller := http.NewResponseController(w)
+			http1 := r.ProtoMajor == 1
+			previousConnection := w.Header().Values("Connection")
+			if http1 {
+				// Prevent net/http's pre-response drain of rejected bodies.
+				w.Header().Set("Connection", "close")
+			}
+			if err := controller.SetReadDeadline(time.Now().Add(radioBodyTimeout)); err != nil {
+				writeRadioUnavailable(w)
+				return // do not read without an enforceable deadline
+			}
+			complete := false
+			defer func() {
+				if http1 && !complete {
+					// finishRequest still closes/drains the body after the response.
+					// Interrupt that read; if advancing fails, the original bound remains.
+					_ = controller.SetReadDeadline(time.Now())
+				}
+			}()
+			finishRead = func() error {
+				if err := controller.SetReadDeadline(time.Time{}); err != nil {
+					return err
+				}
+				complete = true
+				if http1 {
+					if len(previousConnection) == 0 {
+						w.Header().Del("Connection")
+					} else {
+						w.Header()["Connection"] = previousConnection
+					}
+				}
+				return nil
+			}
+		}
+		authenticate(func(w http.ResponseWriter, r *http.Request) { h.recommend(w, r, finishRead) })(w, r)
+	}
+}
+
+func (h *RadioHandlers) recommend(w http.ResponseWriter, r *http.Request, finishRead func() error) {
 	user := auth.GetUserFromContext(r.Context())
 	if user == nil || user.UserID == uuid.Nil {
 		writeErrorResponse(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated")
 		return
 	}
-	request, err := decodeRadioRequest(http.MaxBytesReader(w, r.Body, radioMaxRequestBytes))
-	if err != nil {
-		writeErrorResponse(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid radio recommendation request")
+	if r.ContentLength > radioMaxRequestBytes {
+		writeInvalidRadioRequest(w)
 		return
 	}
 	select {
 	case h.slots <- struct{}{}:
 		defer func() { <-h.slots }()
 	default:
+		writeRadioUnavailable(w)
+		return
+	}
+	request, err := decodeRadioRequest(http.MaxBytesReader(w, r.Body, radioMaxRequestBytes))
+	if err != nil || r.Context().Err() != nil {
+		writeInvalidRadioRequest(w)
+		return
+	}
+	// decodeRadioRequest only succeeds after reading the actual body EOF.
+	// No connection deadline survives into ranking or a subsequent request.
+	if err := finishRead(); err != nil {
 		writeRadioUnavailable(w)
 		return
 	}
@@ -90,6 +146,10 @@ func (h *RadioHandlers) recommend(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+func writeInvalidRadioRequest(w http.ResponseWriter) {
+	writeErrorResponse(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid radio recommendation request")
 }
 
 func writeRadioUnavailable(w http.ResponseWriter) {

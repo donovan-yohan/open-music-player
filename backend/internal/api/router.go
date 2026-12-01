@@ -464,11 +464,7 @@ func (r *Router) setupRoutes() {
 	}
 
 	if r.radioHandlers != nil {
-		recommend := r.withAuth(r.radioHandlers.recommend)
-		r.mux.HandleFunc("POST "+radioRecommendationsPath, func(w http.ResponseWriter, req *http.Request) {
-			w.Header().Set("Cache-Control", "private, no-store")
-			recommend(w, req)
-		})
+		r.mux.HandleFunc("POST "+radioRecommendationsPath, r.radioHandlers.endpoint(r.withAuth))
 	}
 
 	// Queue routes (auth required, Redis-backed)

@@ -201,7 +201,7 @@ func TestRadioWireOwnedPlayableReadOnlyPostgres(t *testing.T) {
 func newRadioWireServer(t *testing.T, h *RadioHandlers, playback *PlaybackHandlers) *httptest.Server {
 	t.Helper()
 	svc := auth.NewService(nil, nil, radioFixtureSecret)
-	s := httptest.NewServer(NewRouterWithConfig(&RouterConfig{AuthService: svc, AuthHandlers: auth.NewHandlers(svc), RadioHandlers: h, PlaybackHandlers: playback}))
+	s := httptest.NewServer(NewRouterWithConfig(&RouterConfig{AuthService: svc, AuthHandlers: auth.NewHandlers(svc), RadioHandlers: h, PlaybackHandlers: playback, ResponseTransforms: true}))
 	t.Cleanup(s.Close)
 	return s
 }
