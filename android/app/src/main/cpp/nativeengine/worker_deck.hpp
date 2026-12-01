@@ -46,6 +46,7 @@ public:
     void fenceSeek(); // revoke unpublished old-target work, never borrowed pages
     double speed() const noexcept;         // intended
     double appliedSpeed() const noexcept;  // last window/rate submitted to Engine
+    bool speedSettled(double speed, uint64_t completedStructural) const noexcept;
     bool retire(); // no new decode; caller destroys only after retired()
     bool retired() const noexcept;
     uint32_t sourceRate() const noexcept;

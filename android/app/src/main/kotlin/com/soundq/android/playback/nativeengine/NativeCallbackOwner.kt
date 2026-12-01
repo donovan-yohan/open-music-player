@@ -42,6 +42,7 @@ internal data class NativeCallbackDeck(
     val initialSeekSequence: Long = 0,
     // Null only for legacy producers. This event stamp is not a structural ACK.
     val endpointEofSeekSequence: Long? = null,
+    val appliedSpeedRequest: Long = 0,
 )
 
 internal data class NativeCallbackSnapshot(
@@ -92,6 +93,7 @@ internal data class NativeCallbackSnapshot(
                 if (ordinarySample) deck.optLong("appliedSeekSequence") else 0,
                 if (ordinarySample) deck.optLong("initialSeekSequence") else 0,
                 if (deck.has("endpointEofSeekSequence")) deck.optLong("endpointEofSeekSequence") else null,
+                if (ordinarySample) deck.optLong("appliedSpeedRequest") else 0,
             ) }
             val rate = root.optInt("sampleRate", 0)
             return NativeCallbackSnapshot(json, root.getInt("error"), decks.first(), decks,
@@ -206,6 +208,12 @@ internal class NativeCallbackOwner(
         withContext(dispatcher) {
             if (closing || handle == 0L || !current()) 0L
             else try { calls.seek(handle, deck, generation, positionMs.toDouble()) } catch (_: Throwable) { 0L }
+        }
+
+    suspend fun setSpeed(deck: Int, speed: Double, request: Long, current: () -> Boolean): Boolean =
+        withContext(dispatcher) {
+            !closing && handle != 0L && current() &&
+                try { calls.control(handle, 10, deck, speed, request) } catch (_: Throwable) { false }
         }
 
     /** Capture a Pause for this exact assignment, not the slot's latest intent. */

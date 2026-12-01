@@ -107,10 +107,12 @@ private class Metadata(val extras:Extras)
 private class Item(val mediaId:String,val ref:PlaybackRef) {val mediaMetadata=Metadata(Extras(ref));val localConfiguration=Config(mediaId)}
 private data class Config(val uri:String)
 private typealias MediaItem=Item
-private class Successor(val item:Item,val speed:Double)
+private class Successor(val item:Item,val speed:Double,val natural:Any?=null)
 private class NativeCallbackPlayer {
  var currentMediaItem:Item?=null;val listeningSpeedBounds=0.5 to 2.0;var rate=1.0;var requests=0;var preferenceEvents=0;var cancels=0
  var position=42000L;var playing=true;var successor:Successor?=null;var preference:(Item)->Double={1.0}
+ private val pendingNaturalProjection:Any?=null;private val ordinaryIdentity=1L;private var reconcileNaturalSpeedOn:Long?=null
+ private fun naturalCommitWon(natural:Any):Boolean=error("Radio admission outside this device preference fixture")
  fun listeningSpeed()=currentMediaItem?.let {ListeningSpeedState(it.mediaId,rate,0.5,2.0)}
  fun requestSpeed(id:String,s:Double,done:(Boolean)->Unit) {requests++;check(currentMediaItem?.mediaId==id);rate=s;done(true)}
  fun loadSpeed(i:Item)=preference(i)
@@ -264,11 +266,12 @@ DRAIN
  suspend fun snapshot(current:()->Boolean)=if(current())Snapshot(decks.values.map(::Deck))else null
  data class Snapshot(val decks:List<Deck>)
 }
+private enum class NaturalDestination { HiddenRecommendation, QueuedManual }
 private class RetirementCandidate(val item:Item,val outgoing:Item,val deck:Int=1,val identity:Long=222,val outgoingDeck:Int=0,val outgoingIdentity:Long=111,val armed:Boolean=true,val arming:Boolean=false) {
  // This legacy extracted cohort has no numeric borrowed grants; the real player cohort covers those.
  val bindingFollowsSource=false
  val grant:Grant?=null;val outgoingGrant:Grant?=null
- data class Natural(val token:Long,val published:Boolean=false)
+ data class Natural(val token:Long,val destination:NaturalDestination,val published:Boolean=false)
  val natural:Natural?=null;val uri=item.mediaId // Private parked playback is covered by the real Player cohort.
 }
 private class RetirementJournal {val retired=mutableListOf<Int>();fun retire(slot:Int,drain:Boolean=false){retired+=slot}}

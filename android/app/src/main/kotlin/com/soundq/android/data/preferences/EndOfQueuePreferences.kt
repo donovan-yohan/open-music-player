@@ -19,12 +19,14 @@ class EndOfQueuePreferences(private val file:File) {
     private var accepted:ByteArray?=null
     private var writable=false
     internal var beforeModeChange: (() -> Unit)?=null // Main only.
+    internal var beforeQueuedFrameChange: (() -> Unit)?=null // Main; independent of recommendation request custody.
     @Volatile internal var modeChangeInProgress=false
         private set
 
     internal suspend fun <T> duringModeChange(block:suspend ()->T):T? {
         if(modeChangeInProgress)return null
         beforeModeChange?.invoke() // Withdraw silent native work before opening the write window.
+        beforeQueuedFrameChange?.invoke()
         modeChangeInProgress=true
         try {return block()} finally {modeChangeInProgress=false}
     }

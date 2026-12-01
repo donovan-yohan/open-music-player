@@ -131,9 +131,9 @@ internal class RadioTailPolicy {
         return duration - position in 1..25_000L
     }
 
-    fun request(finalTrack: Long, queued: Set<Long>): RadioRequest {
+    fun request(finalTrack: Long, queued: Set<Long>, withdrawn: Collection<Long> = emptyList()): RadioRequest {
         val recent = listOf(finalTrack) + heard.filter { it != finalTrack }
-        return RadioRequest(recent.take(8), (recent.asSequence() + queued.asSequence())
+        return RadioRequest(recent.take(8), (recent.asSequence() + withdrawn.asSequence() + queued.asSequence())
             .filter { it > 0 }.distinct().take(128).toList())
     }
 }
@@ -155,10 +155,11 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
     private val stage: (Scope, Owner, Candidate, () -> Boolean) -> RadioStandby?,
     private val sameAccount: (Scope, Scope) -> Boolean = { a, b -> a === b },
 ) {
+    private data class Staged(val track: Long, val standby: RadioStandby)
     private class Attempt {
         val live = AtomicBoolean(true)
         var job: Job? = null
-        var standby: RadioStandby? = null
+        var staged: Staged? = null
     }
 
     private val policy = RadioTailPolicy()
@@ -166,8 +167,9 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
     private var account: Scope? = null
     private var attemptedMode: Long? = null
     private val attemptedOccurrences = mutableSetOf<String>()
+    private val withdrawnStandbys = ArrayDeque<Long>()
     private var promoted = false
-    val privateGrantUri: String? get() = attempt?.standby?.uri
+    val privateGrantUri: String? get() = attempt?.staged?.standby?.uri
 
     fun nativePromotionAccepted() { promoted = true }
 
@@ -176,10 +178,19 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         val old = attempt ?: return
         attempt = null
         // Withdraw the renderer token before changing the service intent predicate.
-        val kept = old.standby?.let { it.revoke() || it.published() } == true
+        val staged = old.staged
+        val kept = staged?.standby?.let { it.revoke() || it.published() } == true
         old.live.set(false)
         old.job?.cancel()
-        old.standby?.let { if (kept) promoted = true else it.release() }
+        if (staged != null) {
+            if (kept) promoted = true else {
+                // A retained queue may gain a new tail, but must not re-offer its withdrawn standby.
+                withdrawnStandbys.remove(staged.track)
+                withdrawnStandbys.addFirst(staged.track)
+                if (withdrawnStandbys.size > 20) withdrawnStandbys.removeLast()
+                staged.standby.release()
+            }
+        }
     }
 
     fun topologyChanged(retainsQueue: Boolean) {
@@ -187,6 +198,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         attemptedOccurrences.clear()
         if (!retainsQueue) {
             promoted = false
+            withdrawnStandbys.clear()
             policy.replaceQueue()
         }
     }
@@ -201,7 +213,7 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
         val owner = capture() ?: return
         val queued = queuedTracks() ?: return
         if (track !in queued) return
-        val request = policy.request(track, queued)
+        val request = policy.request(track, queued, withdrawnStandbys)
         val denied = queued + request.excludeTrackIds
         attemptedOccurrences.add(occurrence)
         val active = Attempt().also { attempt = it }
@@ -213,18 +225,18 @@ internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
                     runInterruptible(Dispatchers.IO) { if (current()) read(scope, request, ::current) else emptyList() }
                 } ?: return@launch
                 if (!current() || capture() != owner) return@launch
-                val candidate = ranked.firstOrNull { row -> eligibleId(row)?.let { it > 0 && it !in denied } == true }
+                val candidate = ranked.firstNotNullOfOrNull { row -> eligibleId(row)?.takeIf { it > 0 && it !in denied }?.let { row to it } }
                     ?: return@launch
                 // Stage is synchronous on the same looper; the native owner rechecks the exact lease.
-                val standby = stage(scope, owner, candidate, ::current)
-                if (attempt === active) active.standby = standby
+                val standby = stage(scope, owner, candidate.first, ::current)
+                if (attempt === active) active.staged = standby?.let { Staged(candidate.second, it) }
                 else standby?.let { if (!it.revoke() && !it.published()) it.release() }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // Optional continuation never changes ordinary EOF into an error or a fallback read.
             } finally {
-                if (active.standby == null) {
+                if (active.staged == null) {
                     active.live.set(false)
                     if (attempt === active) attempt = null
                 }

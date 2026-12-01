@@ -11,6 +11,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.ListenableFuture
 import com.soundq.android.AppGraph
 import com.soundq.android.data.ApiEndpoint
@@ -19,7 +20,11 @@ import com.soundq.android.data.SecretTokens
 import com.soundq.android.data.SessionStore
 import com.soundq.android.data.TrackId
 import com.soundq.android.data.deviceaudio.*
+import com.soundq.android.data.preferences.EndOfQueue
+import com.soundq.android.playback.ListeningSpeedKey
+import com.soundq.android.playback.ListeningSpeedPreferences
 import com.soundq.android.playback.MediaGrant
+import com.soundq.android.playback.PlaybackRef
 import com.soundq.android.playback.ServiceLibraryContinuation
 import com.soundq.android.playback.SoundQLibraryService
 import com.soundq.android.playback.system.ServiceTransportPlayer
@@ -87,6 +92,372 @@ class NativeSuccessorJournalTest {
         assertEquals(listOf(0, 0), f.hardware.plays)
         assertTrue(f.readers[1].closed)
         assertFalse(f.grants.containsKey(f.uris[1]))
+    }
+
+    @Test fun radioPlayNextArmsExactQueuedOccurrenceBeforeOutgoingEof() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+        f.armNatural()
+        val hiddenToken = f.hardware.naturalArm
+        val hiddenAssignment = f.hardware.assignment(1)
+        val manualGrant = f.grants.getValue(f.uris[2])
+        f.player.addMediaItem(f.player.currentMediaItemIndex + 1, f.items[2])
+        f.drain("manual successor armed on the drained spare before outgoing EOF") {
+            f.hardware.naturalArm > hiddenToken && f.hardware.assignment(1) != hiddenAssignment
+        }
+        val manualAssignment = checkNotNull(f.hardware.assignment(1))
+        assertFalse(f.encodedFiles[1].single().exists())
+        assertFalse(f.grants.containsKey(f.uris[1]))
+        assertSame(manualGrant, f.grants[f.uris[2]])
+        assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+        assertEquals(f.items[0], f.player.currentMediaItem)
+        assertTrue(f.hardware.crossNatural())
+        f.drain("exact queued occurrence and receipt published") { f.player.currentMediaItem == f.items[2] && f.accepted.size == 1 }
+        assertEquals(manualAssignment, f.accepted.single().receipt.incomingAssignment)
+        assertEquals(f.items[2], f.accepted.single().incoming)
+        assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+        assertSame(manualGrant, f.grants[f.uris[2]])
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(listOf(f.items[0].mediaId), f.completed)
+    }
+
+    @Test fun queuedManualCutSurvivesPassiveBufferingAndHeldReceiptThenPausesExactDeck() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val assignment = f.armQueuedManual()
+        val token = f.hardware.naturalArm
+        f.hardware.coherent = false
+        f.drain("unready observation published with unchanged Play intent") { f.player.playbackState == Player.STATE_BUFFERING }
+        assertTrue(f.player.playWhenReady)
+        assertEquals(token, f.hardware.naturalArm)
+        assertEquals(assignment, f.hardware.assignment(1))
+        f.hardware.coherent = true
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural())
+        val priorPauses = f.hardware.pauses.size
+        f.player.pause()
+        f.drain("Pause reached the committed gate with receipt still held") { f.hardware.sawCommittedRevoke }
+        assertTrue(f.accepted.isEmpty())
+        assertEquals(priorPauses, f.hardware.pauses.size)
+        f.hardware.publishNaturalReceipt = true
+        f.drain("held cut followed by Pause on the incoming assignment") {
+            f.accepted.size == 1 && f.hardware.pauses.size > priorPauses && !f.player.isPlaying
+        }
+        assertEquals(f.items[2], f.player.currentMediaItem)
+        assertEquals(assignment, f.accepted.single().receipt.incomingAssignment)
+        assertEquals(listOf(1), f.hardware.pauses.drop(priorPauses))
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+    }
+
+    @Test fun savedQueuedSpeedKeepsCommittedCutAndSettlesOnThePausedIncomingAssignment() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val save = f.installSongSpeed()
+        val assignment = f.armQueuedManual()
+        val token = f.hardware.naturalArm
+        val grant = f.grants.getValue(f.uris[2])
+        val loads = f.hardware.loads.toList()
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural())
+        f.hardware.advance(1, 700)
+
+        save(1.25)
+        assertTrue("Speed invalidation met the native committed token", f.hardware.sawCommittedRevoke)
+        assertTrue("Committed manual Grant lost exact decoder custody during the save",
+            f.player.retainsNaturalSourceGrant(f.uris[2], grant))
+        assertSame(grant, f.grants[f.uris[2]])
+        assertEquals(f.items[0], f.player.currentMediaItem)
+        assertTrue(f.accepted.isEmpty())
+        // A fresh user Pause after the save must still queue behind this exact receipt.
+        val priorPauses = f.hardware.pauses.size
+        f.player.pause()
+        val pause = f.pendingOperations().single()
+        val heldPoll = f.hardware.polls.get()
+        f.drain("native observation while the cut receipt is withheld") { f.hardware.polls.get() > heldPoll }
+        assertFalse(pause.isDone)
+        assertEquals(priorPauses, f.hardware.pauses.size)
+        assertTrue(f.hardware.speedCommands.isEmpty())
+
+        f.hardware.publishNaturalReceipt = true
+        f.drain("original cut, queued Pause, and incoming speed admission") {
+            pause.isDone && f.accepted.size == 1 && f.hardware.pauses.size > priorPauses && f.hardware.speedCommands.isNotEmpty()
+        }
+        pause.get(1, TimeUnit.SECONDS)
+        assertEquals(token, f.accepted.single().receipt.token)
+        assertEquals(assignment, f.accepted.single().receipt.incomingAssignment)
+        assertEquals(listOf(1), f.hardware.pauses.drop(priorPauses))
+        assertEquals(listOf(Triple(1, assignment, 1.25)), f.hardware.speedCommands)
+        assertEquals(1.0, f.player.listeningSpeed()!!.accepted, 0.0)
+        f.hardware.applySpeed()
+        f.drain("same incoming assignment reports the applied speed and paused cursor") {
+            f.player.listeningSpeed()?.accepted == 1.25 && f.player.currentPosition == 700L && !f.player.isPlaying
+        }
+        assertFalse(f.player.playWhenReady)
+        assertEquals(f.items[2], f.player.currentMediaItem)
+        assertEquals(assignment, f.hardware.assignment(1))
+        assertSame(grant, f.grants[f.uris[2]])
+        assertEquals(loads, f.hardware.loads)
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun staleOwnerPollCannotAcceptResetAheadOfAdmittedSuccessorRate() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val save = f.installSongSpeed()
+        val assignment = f.armQueuedManual()
+        val grant = f.grants.getValue(f.uris[2])
+        val loads = f.hardware.loads.toList()
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural())
+        save(1.25)
+        f.hardware.publishNaturalReceipt = true
+        f.captureOwnerPoll()
+        f.runMainThrough("promotion") { f.player.currentMediaItem == f.items[2] }
+        assertTrue(f.hardware.speedCommands.isEmpty())
+
+        // Capture P1 and P2 on the actual owner while the renderer is still at
+        // 1x. Distinct cursors positively witness each delivery to the Player.
+        f.hardware.advance(1, 700)
+        assertEquals(1.0, f.captureOwnerPoll().decks[1].rate, 0.0)
+        f.hardware.advance(1, 701)
+        val p2 = f.captureOwnerPoll().decks[1]
+        assertEquals(701L, p2.positionMs)
+        assertEquals(1.0, p2.speed, 0.0)
+        assertEquals(1.0, p2.rate, 0.0)
+        f.runMainThrough("P1") { f.player.currentPosition == 700L }
+        // Execute the older control on the owner but withhold its renderer apply.
+        f.captureOwnerPoll()
+        assertEquals(listOf(Triple(1, assignment, 1.25)), f.hardware.speedCommands)
+
+        val reset = f.setSelectedSpeed(1.0)
+        assertFalse(reset.isDone)
+        f.runMainThrough("pre-captured P2") { f.player.currentPosition == 701L }
+        assertFalse("P2 acknowledged reset before native ordering against admitted 1.25x", reset.isDone)
+        assertEquals(1.25, f.savedManualSpeed()!!, 0.0)
+
+        f.drain("reset submitted behind the older rate") { f.hardware.speedCommands.size == 2 }
+        assertEquals(listOf(Triple(1, assignment, 1.25), Triple(1, assignment, 1.0)), f.hardware.speedCommands)
+        f.hardware.advance(1, 702)
+        val fresh = f.captureOwnerPoll().decks[1]
+        assertEquals(702L, fresh.positionMs)
+        assertEquals(1.0, fresh.speed, 0.0)
+        assertEquals(1.0, fresh.rate, 0.0)
+        f.runMainThrough("fresh equal-valued poll before either apply") { f.player.currentPosition == 702L }
+        assertFalse("A fresh 1x poll is not a receipt while the old apply is held", reset.isDone)
+
+        val pauses = f.hardware.pauses.size
+        f.player.pause()
+        f.drain("native Pause admitted") { f.hardware.pauses.size > pauses }
+        assertFalse(f.captureOwnerPoll().decks[1].playing)
+        f.hardware.applySpeed(0)
+        f.drain("older renderer apply observed") { f.player.listeningSpeed()?.accepted == 1.25 }
+        assertFalse(reset.isDone)
+        f.hardware.applySpeed(1)
+        f.drain("exact reset receipt") { reset.isDone }
+        val reply = reset.get(1, TimeUnit.SECONDS)
+        assertEquals(SessionResult.RESULT_SUCCESS, reply.resultCode)
+        assertTrue(reply.extras.getBoolean("persisted"))
+        assertNull("1x clears the stored override", f.savedManualSpeed())
+        assertEquals(1.0, f.player.listeningSpeed()!!.accepted, 0.0)
+        assertEquals(702L, f.player.currentPosition)
+        assertFalse(f.player.playWhenReady)
+        assertFalse(f.player.isPlaying)
+        assertEquals(listOf(1), f.hardware.pauses.drop(pauses))
+        assertEquals(assignment, f.hardware.assignment(1))
+        assertSame(grant, f.grants[f.uris[2]])
+        assertEquals(loads, f.hardware.loads)
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun selectedSpeedWithoutAnAssignmentIsAcceptedForTheNextLoad() = Fixture(encoded = true).use { f ->
+        f.installSongSpeed()
+        f.drain("native speed capability before source load") { f.player.listeningSpeedBounds.second == 2.0 }
+        assertEquals(SessionResult.RESULT_SUCCESS, f.setSelectedSpeed(1.25).get(1, TimeUnit.SECONDS).resultCode)
+        assertTrue(f.hardware.loads.isEmpty())
+        assertTrue(f.hardware.speedCommands.isEmpty())
+        f.player.prepare()
+        f.drain("first source is loaded at the saved speed") { f.player.playbackState == Player.STATE_READY }
+        assertEquals(1.25, f.captureOwnerPoll().decks[0].rate, 0.0)
+        assertEquals(0, f.hardware.speedCommands.size)
+        assertTrue(f.hardware.plays.isEmpty())
+    }
+
+    @Test fun savedQueuedSpeedRevokesUncommittedCutAndRepreparesAtTheNewSpeed() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val save = f.installSongSpeed()
+        val original = f.armQueuedManual()
+        val token = f.hardware.naturalArm
+        val grant = f.grants.getValue(f.uris[2])
+        save(1.25)
+        assertEquals(token, f.hardware.lastRevokedToken)
+        assertFalse(f.hardware.sawCommittedRevoke)
+        f.drain("a different cut and prepared assignment own the saved speed") { f.hardware.naturalArm > token }
+        assertNotEquals(original, f.hardware.assignment(1))
+        assertSame(grant, f.grants[f.uris[2]])
+        assertTrue(f.hardware.crossNatural())
+        f.drain("reprepared cut publishes at its saved speed") { f.accepted.size == 1 && f.player.listeningSpeed()?.accepted == 1.25 }
+        assertEquals(f.hardware.assignment(1), f.accepted.single().receipt.incomingAssignment)
+        assertTrue(f.hardware.speedCommands.isEmpty())
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun queuedManualCutRetainsExactGrantsAcrossHeldReceiptAndNewerQueueEdit() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val assignment = f.armQueuedManual()
+        val outgoingGrant = f.grants.getValue(f.uris[0])
+        val manualGrant = f.grants.getValue(f.uris[2])
+        val prune = f.installServiceGrantPruning(bindRetirement = true, hiddenCandidate = false)
+        f.hardware.heldUnloadDeck = 0
+        try {
+            f.hardware.publishNaturalReceipt = false
+            assertTrue(f.hardware.crossNatural())
+            f.player.removeMediaItem(0)
+            val edit = f.pendingOperations().single()
+            prune()
+            assertSame(outgoingGrant, f.grants[f.uris[0]])
+            assertSame(manualGrant, f.grants[f.uris[2]])
+            f.hardware.publishNaturalReceipt = true
+            f.drain("edit accepted after commit, outgoing decoder still held") {
+                edit.isDone && f.accepted.size == 1 && f.hardware.unassignPending() == 0
+            }
+            edit.get(1, TimeUnit.SECONDS)
+            assertEquals(listOf(f.items[2]), f.queue())
+            assertSame(outgoingGrant, f.grants[f.uris[0]])
+            assertSame(manualGrant, f.grants[f.uris[2]])
+            assertEquals(assignment, f.hardware.assignment(1))
+        } finally { f.hardware.heldUnloadDeck = -1 }
+        f.drain("exact outgoing drain and grant-retirement callback settled") { f.retiredGrants.any { it.first == f.uris[0] } && f.retirementSettled() }
+        assertEquals(listOf(f.uris[0] to outgoingGrant), f.retiredGrants)
+        assertFalse(f.grants.containsKey(f.uris[0]))
+        assertSame(manualGrant, f.grants[f.uris[2]])
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun queuedManualRetiredCutDrainsWithoutDeletingQueueRow() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val assignment = f.armQueuedManual()
+        val manualGrant = f.grants.getValue(f.uris[2])
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural(buffered = true))
+        f.failSaveThenRetryOffMain()
+        f.drain("same-realm revoked cut stopped and exact slot drain settled") {
+            f.hardware.cutPauses.contains(1 to assignment) && f.retirementSettled()
+        }
+        assertFalse(f.encodedFiles[2].single().exists())
+        assertFalse(f.hardware.bufferedOutput(1))
+        assertTrue(f.accepted.isEmpty())
+        assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+        assertEquals(f.items[0], f.player.currentMediaItem)
+        assertSame(manualGrant, f.grants[f.uris[2]])
+        f.player.seekToNextMediaItem()
+        f.player.play()
+        f.hardware.publishNaturalReceipt = true
+        f.drain("explicit fresh selection, not replay of the retired cut") { f.player.currentMediaItem == f.items[2] && f.player.isPlaying }
+        assertNotEquals(assignment, f.hardware.assignment(0))
+        assertTrue(f.accepted.isEmpty())
+        assertSame(manualGrant, f.grants[f.uris[2]])
+    }
+
+    @Test fun queuedManualLateOrFailedDecoderFallsBackToOrdinaryDWithoutC() {
+        for (failDecoder in listOf(false, true)) Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+            f.armNatural()
+            val hiddenToken = f.hardware.naturalArm
+            val hiddenAssignment = f.hardware.assignment(1)
+            val manualGrant = f.grants.getValue(f.uris[2])
+            f.hardware.incomingReady = false
+            f.hardware.heldUnloadDeck = 1
+            try {
+                f.insertManual()
+                f.drain("C revoke issued and its unassign receipt withheld") { f.hardware.unassignPending() == 1 }
+                assertEquals(hiddenToken, f.hardware.lastRevokedToken)
+                assertTrue(f.encodedFiles[1].single().exists())
+                assertFalse(f.acquired.contains(f.items[2].mediaId))
+            } finally { f.hardware.heldUnloadDeck = -1 }
+            f.drain("D assigned on drained spare before EOF with readiness held") {
+                f.hardware.assignment(1)?.let { it != hiddenAssignment } == true
+            }
+            if (failDecoder) {
+                f.hardware.incomingError = 7
+                f.drain("failed optional D fully drained before ordinary fallback") { f.hardware.assignment(1) == null && f.retirementSettled() }
+                assertFalse(f.encodedFiles[2].single().exists())
+                assertSame(manualGrant, f.grants[f.uris[2]])
+            }
+            synchronized(f.hardware) {
+                f.hardware.eof(0)
+                f.hardware.incomingError = 0
+                f.hardware.incomingReady = true
+            }
+            f.drain("ordinary D starts after EOF, with no speculative commit") { f.player.currentMediaItem == f.items[2] && f.player.isPlaying }
+            assertEquals(hiddenToken, f.hardware.naturalArm)
+            assertEquals(listOf(0, 0), f.hardware.plays)
+            assertEquals(2, f.acquired.count { it == f.items[2].mediaId })
+            assertTrue(f.accepted.isEmpty())
+            assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+            assertFalse(f.grants.containsKey(f.uris[1]))
+            assertSame(manualGrant, f.grants[f.uris[2]])
+        }
+    }
+
+    @Test fun queuedManualWithKnownBookmarkDeclinesCutAndResumesThroughOrdinaryPrepare() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+        f.seedManualBookmark(14_000L)
+        f.startTail()
+        val manualGrant = f.grants.getValue(f.uris[2])
+        f.hardware.incomingReady = true
+        f.insertManual()
+        f.drain("exact standby refused and grant preserved because ordinary resume is nonzero") {
+            f.encodedFiles[2].singleOrNull()?.exists() == false && f.retirementSettled()
+        }
+        assertEquals(0L, f.hardware.naturalArm)
+        assertSame(manualGrant, f.grants[f.uris[2]])
+        f.hardware.eof(0)
+        f.drain("ordinary D is playing from the saved cursor") { f.player.currentMediaItem == f.items[2] && f.player.isPlaying }
+        assertEquals(14_000L, f.player.currentPosition)
+        assertEquals(listOf(0, 0), f.hardware.plays)
+        assertEquals(0L, f.hardware.naturalArm)
+        assertTrue(f.accepted.isEmpty())
+    }
+
+    @Test fun queuedManualZeroCutDoesNotChangeOffShuffleDefaultOrNonzeroCrossfade() {
+        for (mode in listOf(null, EndOfQueue.Off, EndOfQueue.SimilarTrackRadio)) Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            mode?.let(f::setEndOfQueue)
+            val overlaps = mode == EndOfQueue.SimilarTrackRadio
+            if (overlaps) f.setCrossfade(2)
+            f.startTail()
+            f.hardware.incomingReady = true
+            f.insertManual()
+            f.hardware.advance(0, 14_000L)
+            f.drain("ordinary B keeps advancing after insertion") { f.player.currentPosition == 14_000L }
+            if (overlaps) {
+                f.drain("ordinary crossfade arm") { f.hardware.armed }
+                assertEquals(1, f.acquired.count { it == f.items[2].mediaId })
+            } else {
+                assertFalse(f.acquired.contains(f.items[2].mediaId))
+                f.hardware.eof(0)
+                f.drain("ordinary D after EOF") { f.player.currentMediaItem == f.items[2] && f.player.isPlaying }
+                assertEquals(listOf(0, 0), f.hardware.plays)
+            }
+            assertEquals(0L, f.hardware.naturalArm)
+            assertTrue(f.accepted.isEmpty())
+        }
+    }
+
+    @Test fun queuedManualZeroCutRequiresRepeatOffAndTheCanonicalImmediateManualRow() {
+        for (repeatOne in listOf(false, true)) Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+            if (repeatOne) f.player.repeatMode = Player.REPEAT_MODE_ONE
+            f.startTail()
+            f.hardware.incomingReady = true
+            if (repeatOne) f.insertManual() else f.player.addMediaItems(listOf(f.items[1], f.items[2]))
+            f.hardware.advance(0, 22_000L)
+            f.drain("ready B observed after canonical edit") { f.player.currentPosition == 22_000L }
+            assertEquals(listOf(f.items[0].mediaId), f.acquired)
+            assertEquals(0L, f.hardware.naturalArm)
+            assertFalse(f.hardware.armed)
+            assertEquals(if (repeatOne) listOf(f.items[0], f.items[2]) else f.items, f.queue())
+        }
+    }
+
+    @Test fun queuedManualZeroCutWithdrawsBeforeNonzeroCrossfadeWriteFinishes() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        f.armQueuedManual()
+        f.setCrossfade(2, beforeCommit = { assertFalse(f.hardware.crossNatural()) })
+        f.drain("ordinary fallback to the exact queued D") { f.player.currentMediaItem == f.items[2] && f.player.isPlaying }
+        assertEquals(listOf(f.items[0], f.items[2]), f.queue())
+        assertEquals(listOf(0, 0), f.hardware.plays)
+        assertTrue(f.accepted.isEmpty())
     }
 
     @Test fun rendererReceiptPromotesExactHiddenOccurrenceWithoutExtraPlayOrLoad() = Fixture(authoredSuccessor = false).use { f ->
@@ -979,8 +1350,9 @@ class NativeSuccessorJournalTest {
 
     /** Only the JNI boundary is modeled; Player, handler owner, wire parser and journal are real. */
     private class Hardware : NativeCallbackCalls {
-        private data class Deck(val id: Long, val reader: NativePcmReader, var position: Long = 0, var playing: Boolean = false, var eof: Long = 0)
+        private data class Deck(val id: Long, val reader: NativePcmReader?, var position: Long = 0, var playing: Boolean = false, var eof: Long = 0, var traversal: Long = 1, var speed: Double = 1.0, var configuredSpeed: Double = speed, var appliedSpeedRequest: Long = 0)
         private val decks = arrayOfNulls<Deck>(2)
+        @Volatile var coherent = true
         @Volatile var incomingReady = false
         @Volatile var incomingError = 0
         @Volatile var naturalArm = 0L
@@ -1014,6 +1386,17 @@ class NativeSuccessorJournalTest {
         val loads = CopyOnWriteArrayList<Pair<Int, Long>>()
         val plays = CopyOnWriteArrayList<Int>()
         val pauses = CopyOnWriteArrayList<Int>()
+        @Volatile var variableSpeed = false
+        val speedCommands = CopyOnWriteArrayList<Triple<Int, Long, Double>>()
+        private val speedRequests = mutableListOf<Long>()
+        @Synchronized fun applySpeed(index: Int = speedCommands.lastIndex) {
+            val (slot, identity, speed) = speedCommands[index]
+            checkNotNull(decks[slot]).apply {
+                check(id == identity)
+                this.speed = speed
+                appliedSpeedRequest = if (index == speedCommands.lastIndex) speedRequests[index] else 0
+            }
+        }
         override fun open() = 1L
         @Synchronized override fun recoverOutput(handle: Long): NativeOutputRecovery {
             recoveries.incrementAndGet()
@@ -1022,10 +1405,17 @@ class NativeSuccessorJournalTest {
             outputError = 0
             return NativeOutputRecovery.Reset
         }
-        override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long) = error("Expected a borrowed original")
+        override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long) =
+            loadSpeed(handle, deck, path, identity, generation, positionMs, 1.0)
+        @Synchronized override fun loadSpeed(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean {
+            check(identity == generation && decks[deck] == null && File(path).length() == 1L)
+            decks[deck] = Deck(identity, null, positionMs, speed = speed)
+            loads += deck to identity
+            return true
+        }
         @Synchronized override fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean {
             check(identity == generation && decks[deck] == null && reader.open() == 48_000)
-            decks[deck] = Deck(identity, reader, positionMs)
+            decks[deck] = Deck(identity, reader, positionMs, speed = speed)
             loads += deck to identity
             return true
         }
@@ -1033,6 +1423,7 @@ class NativeSuccessorJournalTest {
             when (operation) {
                 1 -> { decks[deck]!!.playing = true; plays += deck }
                 2 -> { pauses += deck; decks[deck]?.playing = false }
+                3 -> checkNotNull(decks[deck]).apply { position = value.toLong(); traversal++ }
                 8 -> {
                     unloadEntered = deck
                     if (deck == refuseUnloadDeck) {
@@ -1048,6 +1439,13 @@ class NativeSuccessorJournalTest {
                         }
                     }
                     if (deck != heldUnloadDeck) decks[deck] = null else pendingUnload = deck
+                }
+                10 -> {
+                    val d = checkNotNull(decks[deck])
+                    d.configuredSpeed = value
+                    d.appliedSpeedRequest = 0
+                    speedRequests += eventNanos
+                    speedCommands += Triple(deck, d.id, value)
                 }
                 11 -> {
                     if (decks[deck]?.id != eventNanos || outputError != 0) return false
@@ -1085,7 +1483,7 @@ class NativeSuccessorJournalTest {
             // read refusal is not evidence that the native frame gate stopped it.
             if (buffered) checkNotNull(decks[0]).apply { check(playing); position = DURATION; eof++; playing = false }
             else eof(0)
-            if (!naturalLive || naturalArm == 0L || !incomingReady) return false
+            if (!naturalLive || naturalArm == 0L || naturalArm != naturalToken || !incomingReady) return false
             val a = checkNotNull(decks[0]); val b = checkNotNull(decks[1])
             check(b.position == 0L && !b.playing)
             naturalLive = false
@@ -1100,8 +1498,10 @@ class NativeSuccessorJournalTest {
         @Synchronized fun bufferedOutput(deck: Int) = outputError == 0 && decks[deck]?.playing == true
         @Synchronized fun advance(deck: Int, position: Long) {
             val d = checkNotNull(decks[deck]); check(d.playing)
-            val buffer = ByteBuffer.allocate(2)
-            check(d.reader.read(position * 48, 1, buffer) == 1 && buffer.getShort(0) == 42.toShort())
+            d.reader?.let { reader ->
+                val buffer = ByteBuffer.allocate(2)
+                check(reader.read(position * 48, 1, buffer) == 1 && buffer.getShort(0) == 42.toShort())
+            }
             d.position = position
         }
         @Synchronized fun eof(deck: Int, startIncoming: Boolean = false) {
@@ -1131,19 +1531,21 @@ class NativeSuccessorJournalTest {
             }
             val fault = outputError
             if (cut != null && (!publishNaturalReceipt || countPublishedReceiptPolls)) polls.incrementAndGet()
-            val root = JSONObject().put("error", fault).put("sampleRate", 48_000).put("coherent", true)
-                .put("naturalEndVersion", 1).put("decks", JSONArray().apply { decks.forEachIndexed { slot, d ->
+            val root = JSONObject().put("error", fault).put("sampleRate", 48_000).put("coherent", coherent)
+            if (variableSpeed) root.put("speedMin", 0.5).put("speedMax", 2.0)
+            root.put("naturalEndVersion", 1).put("decks", JSONArray().apply { decks.forEachIndexed { slot, d ->
                     val id = d?.id ?: 0L
                     put(JSONObject().put("identity", id).put("generation", id).put("positionMs", d?.position ?: 0)
                         .put("sourceFrame", (d?.position ?: 0L) * 48.0)
                         .put("durationMs", DURATION).put("sourceRate", 48_000).put("sourceFrames", DURATION * 48)
-                        .put("ready", fault == 0 && d != null && (slot == 0 || incomingReady)).put("preparing", false)
-                        .put("playing", d?.playing == true).put("rate", 1.0).put("eofCount", d?.eof ?: 0)
+                        .put("ready", coherent && fault == 0 && d != null && (slot == 0 || incomingReady)).put("preparing", false)
+                        .put("playing", d?.playing == true).put("rate", d?.speed ?: 1.0).put("speed", d?.configuredSpeed ?: 1.0).put("eofCount", d?.eof ?: 0)
+                        .put("appliedSpeedRequest", d?.appliedSpeedRequest ?: 0)
                         .put("handoffPaused", acknowledgedCutPause == (slot to id))
                         .put("error", if (slot == 1 && d != null) incomingError else 0)
-                        .put("openDecoders", if (d == null) 0 else 1).put("traversalRevision", if (fault == 0) 1 else 0)
+                        .put("openDecoders", if (d == null) 0 else 1).put("traversalRevision", if (fault == 0) d?.traversal ?: 0 else 0)
                         .put("naturalEndCount", if (fault == 0) d?.eof ?: 0 else 0).put("naturalEndIdentity", if (fault == 0) id else 0)
-                        .put("naturalEndGeneration", if (fault == 0) id else 0).put("naturalEndTraversalRevision", if (fault == 0) 1 else 0))
+                        .put("naturalEndGeneration", if (fault == 0) id else 0).put("naturalEndTraversalRevision", if (fault == 0) d?.traversal ?: 0 else 0))
                 } })
             if (publishNaturalReceipt) cut?.let { root.put("naturalHandoffToken", it.token)
                 .put("naturalHandoffFrom", it.outgoingAssignment).put("naturalHandoffTo", it.incomingAssignment)
@@ -1154,7 +1556,7 @@ class NativeSuccessorJournalTest {
         @Synchronized override fun close(handle: Long): Boolean { closeCalls.incrementAndGet(); decks.fill(null); return true }
     }
 
-    private class Fixture(authoredSuccessor: Boolean = true) : AutoCloseable {
+    private class Fixture(authoredSuccessor: Boolean = true, encoded: Boolean = false) : AutoCloseable {
         @Volatile private var refuseSave = false
         @Volatile private var gateSave: (() -> Unit)? = null
         private val root = Files.createTempDirectory("native-successor-journal-").toFile()
@@ -1177,10 +1579,12 @@ class NativeSuccessorJournalTest {
                     putLong("trackId", i + 1L)
                     if (!authoredSuccessor && i == 1) putString("radioReason", "harmonic_tempo")
                     if (i == 2) putBoolean("manual", true)
+                    if (encoded) putString("origin", if (i == 2) "Manual" else "Context")
                 }).build()).build()
         }
         val readers = CopyOnWriteArrayList<Reader>()
         val acquired = CopyOnWriteArrayList<String>()
+        val encodedFiles = List(uris.size) { CopyOnWriteArrayList<File>() }
         val completed = mutableListOf<String>()
         val retiredGrants = mutableListOf<Pair<String, MediaGrant>>()
         val accepted = mutableListOf<NativeCallbackPlayer.AcceptedNaturalSuccessor>()
@@ -1214,6 +1618,9 @@ class NativeSuccessorJournalTest {
                 override fun acquire(item: MediaItem, current: () -> Boolean): NativePlaybackSource {
                     val i = items.indexOfFirst { it.mediaId == item.mediaId }
                     acquired += item.mediaId
+                    if (encoded) return NativePlaybackSource.OwnedTemporary(File.createTempFile("source-$i-", ".encoded", root).also {
+                        it.writeBytes(byteArrayOf(i.toByte())); encodedFiles[i] += it
+                    })
                     checkNotNull(grants[uris[i]]).phoneAdmission = admissions[i]
                     val reader = Reader(current).also { readers += it }
                     return NativePlaybackSource.BorrowedOriginal(reader, 0, DURATION, admissions[i].row.canonicalId, current)
@@ -1228,13 +1635,15 @@ class NativeSuccessorJournalTest {
 
         // Only the service's Android mounting is omitted. The listener invokes the
         // same prune body over the real masked SimpleBasePlayer and grant map.
-        fun installServiceGrantPruning(bindRetirement: Boolean = false, afterPrune: () -> Unit = {}): () -> Unit {
+        fun installServiceGrantPruning(bindRetirement: Boolean = false, hiddenCandidate: Boolean = true, afterPrune: () -> Unit = {}): () -> Unit {
             val service = SoundQLibraryService()
             val continuation = ServiceLibraryContinuation(player, ServiceTransportPlayer(player) { true }, graph, jobs) { _, _ ->
                 error("Unexpected library continuation")
             }
-            val staged = grants.getValue(uris[1])
-            continuation.privateGrantUri = { uris[1].takeIf { accepted.isEmpty() && grants[it] === staged } }
+            if (hiddenCandidate) {
+                val staged = grants.getValue(uris[1])
+                continuation.privateGrantUri = { uris[1].takeIf { accepted.isEmpty() && grants[it] === staged } }
+            }
             mapOf("player" to player, "grants" to grants, "continuation" to continuation).forEach { (name, value) ->
                 SoundQLibraryService::class.java.getDeclaredField(name).apply { isAccessible = true }.set(service, value)
             }
@@ -1252,6 +1661,43 @@ class NativeSuccessorJournalTest {
         }
 
         fun retirementSettled() = (field(player, "tail") as Job?)?.isCompleted == true
+        private lateinit var speedService: SoundQLibraryService
+        private val speedFile = File(root, "listening-speed.json")
+        private fun manualSpeedTarget() = PlaybackRef.Server(graph.endpoint.identity, "fixture", 3)
+        fun savedManualSpeed() = ListeningSpeedPreferences(speedFile).speed(ListeningSpeedKey.of(manualSpeedTarget()))
+        @Suppress("UNCHECKED_CAST")
+        fun setSelectedSpeed(speed: Double): ListenableFuture<SessionResult> = SoundQLibraryService::class.java
+            .getDeclaredMethod("setListeningSpeed", Bundle::class.java).apply { isAccessible = true }
+            .invoke(speedService, Bundle().apply {
+                putString("occurrence", player.currentMediaItem!!.mediaId)
+                putDouble("speed", speed)
+            }) as ListenableFuture<SessionResult>
+        fun installSongSpeed(): (Double) -> Unit {
+            val service = SoundQLibraryService()
+            speedService = service
+            val speeds = ListeningSpeedPreferences(speedFile)
+            val serviceType = SoundQLibraryService::class.java
+            mapOf("player" to player, "graph" to graph, "grants" to grants, "speeds" to speeds).forEach { (name, value) ->
+                serviceType.getDeclaredField(name).apply { isAccessible = true }.set(service, value)
+            }
+            player.speedFor = { item ->
+                item.localConfiguration?.uri?.toString()?.let(grants::get)?.let { grant ->
+                    speeds.speed(ListeningSpeedKey.server(graph.endpoint.identity, grant.scope.accountId, grant.track.value))
+                } ?: 1.0
+            }
+            hardware.variableSpeed = true
+            val command = serviceType.getDeclaredMethod("songSpeed", Bundle::class.java).apply { isAccessible = true }
+            val target = manualSpeedTarget()
+            return { speed ->
+                val reply = (command.invoke(service, Bundle().apply {
+                    putLong("version", graph.session.version())
+                    putString("target", target.wire())
+                    putDouble("speed", speed)
+                }) as ListenableFuture<*>).get(1, TimeUnit.SECONDS) as SessionResult
+                assertEquals(SessionResult.RESULT_SUCCESS, reply.resultCode)
+                assertEquals(speed, savedManualSpeed()!!, 0.0)
+            }
+        }
         fun replaceAfterHeldCut() {
             hardware.publishNaturalReceipt = false
             assertTrue(hardware.crossNatural())
@@ -1271,6 +1717,37 @@ class NativeSuccessorJournalTest {
             return (field.get(player) as Set<*>).filterIsInstance<ListenableFuture<*>>()
         }
         fun startTail() { player.prepare(); player.play(); drain("active outgoing tail") { player.isPlaying } }
+        fun queue() = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+        fun setEndOfQueue(mode: EndOfQueue) = graph.listeningPreferences.run {
+            load()
+            check(setMode(checkNotNull(capture()), mode) { true })
+        }
+        fun insertManual() = player.addMediaItem(player.currentMediaItemIndex + 1, items[2])
+        fun armQueuedManual(): Long {
+            setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+            armNatural()
+            val previous = hardware.naturalArm
+            insertManual()
+            drain("exact queued manual cut armed after withdrawing C") { hardware.naturalArm > previous }
+            return checkNotNull(hardware.assignment(1))
+        }
+        fun setCrossfade(seconds: Int, beforeCommit: () -> Unit = {}) = graph.crossfadePreferences.run {
+            var validations = 0
+            check(setSeconds(checkNotNull(capture()), seconds) {
+                if (++validations == 2) beforeCommit()
+                true
+            })
+        }
+        fun seedManualBookmark(positionMs: Long) = runBlocking {
+            val key = HistoryKey.Server(ServerAccount(graph.endpoint.identity, "fixture"), ServerAudioId(3))
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(byteArrayOf(2)).joinToString("") { "%02x".format(it) }
+            checkNotNull(graph.phoneAudio.journal { store, access ->
+                val source = checkNotNull(store.bindServerContent(access, key, ContentRevision(digest, 1), DURATION))
+                val traversal = checkNotNull(store.beginTraversal(source, UUID.randomUUID(), 1, 0, 0, DURATION))
+                check(store.played(SuccessfulPlaybackReceipt(traversal, 1, 1_000)) == Mutation.APPLIED)
+                check(store.checkpoint(SourcePositionCheckpoint(traversal, 2, positionMs)) == Mutation.APPLIED)
+            })
+        }
         fun armNatural() {
             startTail()
             val permit = captureNaturalOwner()
@@ -1362,10 +1839,28 @@ class NativeSuccessorJournalTest {
             }
             drain("fresh journal observation completed") { checkNotNull(next).isCompleted }
         }
+        fun captureOwnerPoll(): NativeCallbackSnapshot {
+            shadowOf(ownerThread.looper).idleFor(Duration.ofMillis(50))
+            return NativeCallbackSnapshot.parse(player.nativeDiagnostics())
+        }
+        fun runMainThrough(stage: String, predicate: () -> Boolean) {
+            val main = shadowOf(Looper.getMainLooper())
+            repeat(100) {
+                if (predicate()) return
+                // Run only queued Main turns at the current virtual time, not a deadline.
+                check(!main.isIdle) { "Missing Main publication: $stage" }
+                main.runOneTask()
+            }
+            fail("Main did not deliver $stage")
+        }
         fun drain(stage: String, predicate: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
             do {
-                ownerThread.looper?.let { shadowOf(it).idleFor(Duration.ofMillis(50)) }
+                // Once close has acknowledged on Main, the owner can already be quitting.
+                // Main still needs pumping for any subsequent grant settlement.
+                if (!player.nativeReleased.isDone) {
+                    ownerThread.looper?.let { shadowOf(it).idleFor(Duration.ofMillis(50)) }
+                }
                 shadowOf(Looper.getMainLooper()).idle()
                 if (predicate()) return
                 Thread.sleep(5) // real repository IO is not a shadow looper

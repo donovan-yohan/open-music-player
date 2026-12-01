@@ -95,6 +95,46 @@ class RadioTailDriverTest {
         } finally { jobs.coroutineContext[Job]!!.cancelAndJoin() }
     }
 
+    @Test fun withdrawnStandbyIsNotOfferedAgainAfterPlayNextButFreshQueueCanUseIt() = runBlocking {
+        val scope = Any()
+        val requests = java.util.concurrent.CopyOnWriteArrayList<RadioRequest>()
+        val staged = mutableListOf<Long>()
+        var releases = 0
+        var rows = (100L..310L).toSet() + 2L
+        val jobs = CoroutineScope(SupervisorJob() + coroutineContext.minusKey(Job))
+        val driver = RadioTailDriver(
+            jobs, { 1L }, { 1L }, { s: Any -> s === scope }, { 1 }, { rows },
+            { _, request, _ -> requests += request; listOf(3L, 5L) }, { it },
+            { _, _, id, _ -> staged += id; RadioStandby("private/$id", { false }) { releases++ } },
+        )
+        suspend fun advance(occurrence: String, track: Long) {
+            driver.observe(scope, occurrence, track, 70_000, 90_000)
+            driver.observe(scope, occurrence, track, 70_200, 90_000)
+            jobs.coroutineContext[Job]!!.children.toList().joinAll()
+        }
+        try {
+            advance("B", 2L)
+            assertEquals(listOf(3L), staged)
+            driver.retire() // Play Next intent precedes its timeline publication.
+            assertEquals(1, releases)
+            rows = rows + 4L
+            driver.topologyChanged(true)
+            advance("D", 4L)
+            assertEquals(listOf(4L, 2L), requests[1].seedTrackIds)
+            assertEquals(128, requests[1].excludeTrackIds.size)
+            assertTrue("the withdrawn standby must be sent even with a full exclusion list", 3L in requests[1].excludeTrackIds)
+            assertEquals(listOf(3L, 5L), staged) // Ignore a server that returns the withdrawn track anyway.
+
+            driver.topologyChanged(false)
+            rows = setOf(6L)
+            advance("fresh", 6L)
+            assertEquals(2, releases)
+            assertEquals(listOf(6L), requests[2].seedTrackIds)
+            assertFalse(3L in requests[2].excludeTrackIds)
+            assertEquals(listOf(3L, 5L, 3L), staged)
+        } finally { jobs.coroutineContext[Job]!!.cancelAndJoin() }
+    }
+
     @Test fun invalidatedLeaseRejectsHeldReadAndFreshTopologyCanTry() = runBlocking {
         val scope = Any()
         val held = CountDownLatch(1)

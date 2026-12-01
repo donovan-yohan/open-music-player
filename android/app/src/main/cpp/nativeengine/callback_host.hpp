@@ -99,6 +99,10 @@ public:
     uint64_t testStemRefillPending(uint64_t handle);
 #endif
     std::string state(uint64_t handle);
+#ifdef SOUNDQ_CALLBACK_TEST_BARRIERS
+    // Host-only witness for a rate-bearing window already submitted to the FIFO.
+    double testSubmittedSpeed(uint64_t handle, int deck);
+#endif
 #ifdef SOUNDQ_CALLBACK_TEST_SCHEDULE_DRIVER
     // Host-only offline fixture. Pumps real maintenance and observes outstanding
     // worker/command completion; does not render, wait or manufacture readiness.

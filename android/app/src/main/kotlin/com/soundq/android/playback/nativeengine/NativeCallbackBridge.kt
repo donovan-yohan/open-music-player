@@ -12,9 +12,9 @@ internal object NativeCallbackBridge {
     @JvmStatic external fun loadSpeed(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean
-    // Operation 10 sets an assigned ordinary deck's listening speed (admission only).
     // Explicit paused recovery, independent of diagnostic state JSON.
     @JvmStatic external fun recoverOutput(handle: Long): Int
+    // Operation 10 carries its listening-speed request token in eventNanos (admission only).
     @JvmStatic external fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean
     @JvmStatic external fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long
     // Six longs/clip: globalStart, sourceIn, sourceOut, fadeIn, fadeOut,

@@ -41,7 +41,7 @@ struct Intent {
     std::string path;
     double gain = 1, speed = 1;
     bool play = false, gainDirty = false, playDirty = false, unloading = false;
-    uint64_t handoffPause = 0;
+    uint64_t handoffPause = 0, speedRequest = 0;
 };
 struct Host final : Callbacks {
     std::unique_ptr<Output> output;
@@ -681,11 +681,11 @@ struct Host final : Callbacks {
         if(schedule || scheduleRetiring)return false;
         auto& w = workers[deck]; auto& intent = intents[deck];
         if (operation == 10) {
-            // Ordinary listening speed for this exact assignment. Admission is
-            // not acceptance: the snapshot's engine rate is the receipt.
+            // The last argument is this ordinary rate request's token. Admission
+            // only changes intent; state returns it after the renderer fence.
             if (!w || !admittedSpeed(value) || error.load(std::memory_order_acquire) != 0 || intent.unloading ||
                 intent.identity == 0 || intent.gesture != 0 || !w->setSpeed(value)) return false;
-            intent.speed = value; pump(); return true;
+            intent.speed = value; intent.speedRequest = eventNanos; pump(); return true;
         }
         if (!w) return operation == 8;
         // Cleanup remains available after a route error, but no new motion/load.
@@ -819,6 +819,8 @@ struct Host final : Callbacks {
                 error.load() == 0 && stats.error == 0;
             const bool handoffPaused = completionSource && intent.handoffPause != 0 &&
                 structural >= intent.handoffPause && !d.playing && !d.scratching;
+            const auto appliedSpeedRequest = ready && completionSource && intent.speedRequest && !d.scratching &&
+                d.rate == intent.speed && w->speedSettled(intent.speed, structural) ? intent.speedRequest : 0;
             const auto frame = matching ? d.sourceFrame : 0;
             const auto rate = w ? w->sourceRate() : 0;
             const auto extent = w ? w->sourceFrames() : 0;
@@ -840,6 +842,7 @@ struct Host final : Callbacks {
                 << ",\"playing\":" << (matching && d.playing ? "true" : "false")
                 << ",\"handoffPaused\":" << (handoffPaused ? "true" : "false")
                 << ",\"speed\":" << intent.speed
+                << ",\"appliedSpeedRequest\":" << appliedSpeedRequest
                 << ",\"rate\":" << d.rate << ",\"scratching\":" << (d.scratching ? "true" : "false")
                 << ",\"ready\":" << (ready ? "true" : "false")
                 << ",\"preparing\":" << (stats.preparing || intent.unloading ? "true" : "false")
@@ -943,6 +946,14 @@ bool Registry::control(uint64_t h, int op, int d, double v, uint64_t t) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->valid(h) && impl_->host->control(op, d, v, t);
 }
+#ifdef SOUNDQ_CALLBACK_TEST_BARRIERS
+double Registry::testSubmittedSpeed(uint64_t h, int deck) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->valid(h) || deck < 0 || deck >= 4) return 0;
+    const auto& worker = impl_->host->workers[deck];
+    return worker ? worker->appliedSpeed() : 0;
+}
+#endif
 uint64_t Registry::seek(uint64_t h, int deck, uint64_t generation, double positionMs) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->valid(h) ? impl_->host->seek(deck, generation, positionMs) : 0;
