@@ -404,8 +404,8 @@ void exercise(const std::string &a_wav, const std::string &b_wav) {
 // Resolve the additive ABI at runtime so the identical fixture can exercise the
 // occupied-v2-stage blocker on the predecessor (not just fail to link).
 template<class Fn> Fn symbol(const char *name) { return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, name)); }
-void replace_a(const std::string &a_wav, const std::string &b_wav,
-               const std::string &next_wav, bool renew_pair) {
+int replace_a(const std::string &a_wav, const std::string &b_wav,
+              const std::string &next_wav, bool renew_pair) {
   auto stage = symbol<decltype(&sq_transport_replace_stage_fd_v1)>("sq_transport_replace_stage_fd_v1");
   auto observe = symbol<decltype(&sq_transport_replace_poll_v1)>("sq_transport_replace_poll_v1");
   auto swap = symbol<decltype(&sq_transport_replace_commit_v1)>("sq_transport_replace_commit_v1");
@@ -433,7 +433,7 @@ void replace_a(const std::string &a_wav, const std::string &b_wav,
   if (!stage || !observe || !swap || !cancel) {
     fprintf(stderr, "RED: occupied v2 stage returned BUSY and consumed fd with exact incumbent A+B PCM; no safe staging primitive\n");
     assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
-    std::exit(23);
+    return 23;
   }
   auto key = sq_transport_replacement_key_v1{epoch, a_id, a_gen, a_id + 1, a_gen + 1, a, 0};
   auto state = [&]() {
@@ -596,8 +596,9 @@ void replace_a(const std::string &a_wav, const std::string &b_wav,
       static_cast<unsigned long long>(key.source_id), static_cast<unsigned long long>(key.generation),
       static_cast<unsigned long long>(b_id), static_cast<unsigned long long>(b_gen), b_frame,
       renew_pair ? "B (renewed pair)" : "unavailable (old pair)");
+  return 0;
 }
-void replace_vacant(const std::string &a_wav, const std::string &b_wav, const std::string &next_wav, bool retry_close) {
+int replace_vacant(const std::string &a_wav, const std::string &b_wav, const std::string &next_wav, bool retry_close) {
   auto vacancy = symbol<decltype(&sq_transport_vacant_peer_v1_read)>("sq_transport_vacant_peer_v1_read");
   auto stage = symbol<decltype(&sq_transport_replace_stage_fd_v2)>("sq_transport_replace_stage_fd_v2");
   auto swap = symbol<decltype(&sq_transport_replace_commit_v2)>("sq_transport_replace_commit_v2");
@@ -619,7 +620,7 @@ void replace_vacant(const std::string &a_wav, const std::string &b_wav, const st
     closed(rejected); render(13);
     fprintf(stderr, "RED: no vacancy-qualified replacement ABI; incumbent A returned exact PCM and B stayed empty\n");
     assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
-    std::exit(23);
+    return 23;
   }
   auto read = [&](sq_transport_result want) {
     sq_transport_vacant_peer_v1 proof{UINT64_MAX, UINT64_MAX, UINT64_MAX};
@@ -779,6 +780,7 @@ void replace_vacant(const std::string &a_wav, const std::string &b_wav, const st
       static_cast<unsigned long long>(second.callback_generation), static_cast<unsigned long long>(second.accepted_generation),
       static_cast<unsigned long long>(third.callback_generation), static_cast<unsigned long long>(third.accepted_generation),
       before_close.source_frame, retry_close ? "sticky device fault" : "vacant v1", close_attempts);
+      return 0;
 }
 }
 
@@ -793,18 +795,20 @@ int main(int argc, char **argv) {
   assert(mkdtemp(dir.data()));
   const auto a_wav = dir + "/a.wav", b_wav = dir + "/b.wav";
   wav(a_wav, a); wav(b_wav, b);
+  int status = 0;
   if (argc == 3) {
     const auto next_wav = dir + "/next.wav";
     wav(next_wav, 2);
     raw = fopen((std::string(argv[1]) + "/" + argv[2] + "-a-pcm.csv").c_str(), "w"); assert(raw);
     fputs("phase,compared_frame,channel,a_frame,b_frame,expected,actual\n", raw);
     if (std::string(argv[2]) == "vacant" || std::string(argv[2]) == "vacant_close_retry")
-      replace_vacant(a_wav, b_wav, next_wav, std::string(argv[2]) == "vacant_close_retry");
-    else replace_a(a_wav, b_wav, next_wav, std::string(argv[2]) == "replace_renewed");
+      status = replace_vacant(a_wav, b_wav, next_wav, std::string(argv[2]) == "vacant_close_retry");
+    else status = replace_a(a_wav, b_wav, next_wav, std::string(argv[2]) == "replace_renewed");
     assert(fclose(raw) == 0);
     assert(unlink(next_wav.c_str()) == 0);
   } else {
     exercise(a_wav, b_wav);
   }
   assert(unlink(a_wav.c_str()) == 0 && unlink(b_wav.c_str()) == 0 && rmdir(dir.c_str()) == 0);
+  return status;
 }

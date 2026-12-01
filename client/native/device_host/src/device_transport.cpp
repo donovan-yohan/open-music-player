@@ -489,7 +489,8 @@ sq_transport_result replacement_key(const sq_transport_device *h, uint64_t owner
   if (!key || key->reserved || key->slot >= SQ_TRANSPORT_SLOT_COUNT || !key->output_stream_epoch ||
       !key->incumbent_source_id || !key->incumbent_generation || !key->source_id || !key->generation)
     return SQ_TRANSPORT_INVALID;
-  return key->output_stream_epoch == h->output.epoch ? SQ_TRANSPORT_OK : SQ_TRANSPORT_STALE_EPOCH;
+  if (key->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  return SQ_TRANSPORT_OK;
 }
 
 bool same_vacancy(const sq_transport_vacant_peer_v1 &a, const sq_transport_vacant_peer_v1 &b) {

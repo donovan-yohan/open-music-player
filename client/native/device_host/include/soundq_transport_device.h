@@ -278,9 +278,10 @@ SQ_API sq_transport_result sq_transport_replace_cancel_v1(sq_transport_device *h
     const sq_transport_replacement_key_v1 *key);
 
 /* Positive B vacancy on the running output. A successful observation binds
- * the callback tombstone and producer frontier (including never-assigned
- * stages). Zero generations are valid only in that first incarnation, not a
- * synthetic wildcard. No file, reader join or structural command may be owed.
+ * the callback tombstone and producer frontier separately. The callback
+ * generation is zero until B has bound; the accepted generation can already
+ * be nonzero after a never-bound stage drains. Neither zero is a wildcard.
+ * No file, reader join or structural command may be owed.
  * This is replacement admission, never a mixer or terminal master key. */
 typedef struct sq_transport_vacant_peer_v1 {
   uint64_t output_stream_epoch, callback_generation, accepted_generation;
