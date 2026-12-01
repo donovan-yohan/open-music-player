@@ -192,7 +192,8 @@ sq_transport_result check(const sq_transport_device *host, uint64_t owner) {
 
 sq_transport_result check_deck_traversal(const tr::DeckSnapshot &deck, const tr::MasterSlotKey &key) {
   if (deck.identity != key.identity || deck.generation != key.generation) return SQ_TRANSPORT_STALE_SOURCE;
-  return deck.traversalRevision == key.traversalRevision ? SQ_TRANSPORT_OK : SQ_TRANSPORT_STALE_TRAVERSAL;
+  if (deck.traversalRevision != key.traversalRevision) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  return SQ_TRANSPORT_OK;
 }
 
 sq_transport_result attach_file(sq_transport_device *h, uint64_t owner, uint32_t slot,
