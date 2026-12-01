@@ -195,9 +195,12 @@ class PlaybackCacheManager {
   /// Pins an already-resolved path only if it exactly names a verified current
   /// cache row. No basename/track-id inference and no external-file ownership.
   /// Failed verification leaves both the row and bytes untouched.
-  Future<PlaybackCacheLease?> acquirePath(String path) => _commit(() async {
+  Future<PlaybackCacheLease?> acquirePath(String path, {int? trackId}) =>
+      _commit(() async {
         try {
-          final entries = await _store.getAllEntries();
+          final entries = trackId == null
+              ? await _store.getAllEntries()
+              : [if (await _store.getEntry(trackId) case final row?) row];
           for (final entry in entries) {
             if (entry.localPath != path) continue;
             final file = File(path);

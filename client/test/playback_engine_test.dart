@@ -13,6 +13,57 @@ import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/models/timeline_clip.dart';
 
 void main() {
+  test('signed Queue cannot stage while native prepared output is opening',
+      () async {
+    final clock = DefaultTimelineClock(
+        now: () => DateTime.utc(2026),
+        uiTickInterval: const Duration(hours: 1));
+    final pool = _HeldStopPool(clock);
+    final failedOpen = StateError('prepared device open refused');
+    var opened = 0;
+    final engine = PlaybackEngine(
+        clock: clock,
+        voicePool: pool,
+        nativeBackendFactory: () {
+          opened++;
+          throw failedOpen;
+        });
+    final sequential = TimelineModel.sequential(['a', 'b'],
+        sourceDurationMsFor: (_) => 5000,
+        audioSourceRefFor: (id, _) => 'https://example.invalid/$id.mp3');
+    final queue = TimelineModel(
+        clips: sequential.clips.map((clip) => MixClip(
+              placement: clip.placement,
+              audioSourceRef: clip.audioSourceRef,
+              tempoPolicy: TempoPolicy.volumeOnly,
+            )),
+        fromUneditedListeningQueue: true);
+    await engine.start();
+    await engine.loadMix(queue);
+    expect(engine.canStageSignedQueueBackend, true);
+
+    final selecting = engine.selectPreparedBackend();
+    final refused = expectLater(selecting, throwsA(same(failedOpen)));
+    try {
+      await pool.enteredStop.future;
+      expect(opened, 0);
+      expect(engine.usesNativeBackend, false);
+      expect(engine.canStageSignedQueueBackend, false);
+    } finally {
+      pool.releaseStop.complete();
+      await refused;
+      expect(opened, 1);
+      expect(engine.canStageSignedQueueBackend, true);
+      await engine.start();
+      await engine.loadMix(queue);
+      await engine.play();
+      expect(engine.isPlaying, true);
+      expect(engine.activeClips.map((clip) => clip.trackId), ['a']);
+      await engine.dispose();
+      await clock.dispose();
+    }
+  });
+
   test('loadMix sets duration and play/pause/seek delegate through the clock',
       () async {
     final clock = DefaultTimelineClock(
@@ -399,6 +450,23 @@ void main() {
 Future<void> _settleClickAudition() async {
   for (var index = 0; index < 8; index++) {
     await Future<void>.delayed(Duration.zero);
+  }
+}
+
+class _HeldStopPool extends VoicePool {
+  _HeldStopPool(TimelineClock clock)
+      : super(clock: clock, voiceFactory: () => _FakeVoice('v'));
+
+  final enteredStop = Completer<void>();
+  final releaseStop = Completer<void>();
+
+  @override
+  Future<void> stop() async {
+    if (!enteredStop.isCompleted) {
+      enteredStop.complete();
+      await releaseStop.future;
+    }
+    await super.stop();
   }
 }
 

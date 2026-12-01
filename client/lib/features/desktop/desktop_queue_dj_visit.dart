@@ -1,0 +1,562 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+
+import '../../core/audio/playback_queue_projection.dart';
+import '../../core/audio/playback_session.dart';
+import '../../core/audio/playback_state.dart';
+import '../../core/auth/auth_state.dart';
+import '../../core/engine/macos_signed_queue_transport.dart';
+
+/// Per-router route-exit hook. The mounted desktop host owns the visit and
+/// dialog; a route that has no desktop host has nothing to retire.
+class DesktopQueueDjExit {
+  DesktopQueueDjExit(this.auth);
+
+  final AuthState auth;
+  FutureOr<bool> Function()? confirm;
+  bool Function()? keepDesktop;
+}
+
+// Holds only the UI's outstanding return work, not a copy of native custody.
+// A shell removed by auth can still own that Future when a new shell mounts.
+class _OutputReturn extends ChangeNotifier {
+  bool _pending = false;
+  bool get pending => _pending;
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    assert(!_pending);
+    _pending = true;
+    notifyListeners();
+    try {
+      return await action();
+    } finally {
+      _pending = false;
+      notifyListeners();
+    }
+  }
+}
+
+/// Presentation and in-flight intent only. PlaybackState and the signed
+/// tickets remain the only owners of output, assignments and handback.
+class DesktopQueueDjVisit extends ChangeNotifier {
+  DesktopQueueDjVisit(
+      this.playback, this._isQueueRoute, this._auth, this._captureAuthScope) {
+    _observedBlock = blocksOrdinaryTransport;
+    playback.addListener(_observe);
+    _return.addListener(_observe);
+  }
+
+  static final _returns = Expando<_OutputReturn>();
+  final PlaybackState playback;
+  late final _OutputReturn _return = _returns[playback] ??= _OutputReturn();
+  final bool Function() _isQueueRoute;
+  final AuthState _auth;
+  final bool Function() Function() _captureAuthScope;
+  bool _disposed = false, _shown = false, _acknowledged = false;
+  bool _compactRail = false;
+  bool get compactRail => _compactRail;
+  void toggleRail() {
+    if (!_shown) return;
+    _compactRail = !_compactRail;
+    _changed();
+  }
+
+  bool _observing = false, _observedBlock = false, _activating = false;
+  bool _returnAttempted = false;
+  Object? _leaveIntent;
+  bool _aUncertain = false, _bUncertain = false, _mixerUncertain = false;
+  int _visit = 0;
+  int? _generation;
+  Future<void>? _operation;
+  PlaybackCue? _parked, _a, _b;
+  MacosSignedQueueDeckA? _primary;
+  MacosSignedQueueDeckB? _peer;
+  ({
+    MacosSignedQueueDeckA? primary,
+    MacosSignedQueueDeckB peer,
+    double value
+  })? _appliedMix;
+  String? _notice;
+
+  // The console can reparent its panel on resize; selection belongs to the
+  // visit, not to either of the console layouts.
+  final _queuePanelShowsPlayed = ValueNotifier(false);
+  ValueListenable<bool> get queuePanelShowsPlayed => _queuePanelShowsPlayed;
+
+  void selectQueuePanel({required bool played}) {
+    if (!_disposed && _shown && macosSignedQueuePlayedEnabled) {
+      _queuePanelShowsPlayed.value = played;
+    }
+  }
+
+  final _playedVisitChanges = ValueNotifier<int>(0);
+  late final playedChanges = Listenable.merge([
+    playback.signedQueuePlayedChanges,
+    _playedVisitChanges,
+    _auth,
+  ]);
+
+  ({int incarnation, List<PlaybackCue> cues})? get playedRows => !_disposed &&
+          _shown &&
+          _isQueueRoute() &&
+          _auth.isAuthenticated &&
+          !_auth.isBiometricLocked
+      ? playback.signedQueuePlayedRows
+      : null;
+
+  bool get available => playback.signedQueueTransportAvailable;
+  bool get shown => _shown || (_isQueueRoute() && blocksOrdinaryTransport);
+  bool get busy => _operation != null || _return.pending;
+  bool get _custody => playback.signedQueueTransportInUse;
+  bool get _ready => playback.signedQueueDeckHostReady;
+  bool get ownsDock => _acknowledged && (_custody || busy);
+  // Starting DJ has not yet parked the ordinary dock at the UI boundary.
+  // Only this visit's live activation gets that exception, never a remount.
+  bool get blocksOrdinaryTransport =>
+      ownsDock || _ready || (!_activating && _custody) || _return.pending;
+  bool get keepDesktop => shown && (busy || blocksOrdinaryTransport);
+  bool get needsLeave => !_activating && (_custody || _return.pending);
+  int _inputEpoch = 0;
+  int get inputEpoch => _inputEpoch;
+  bool get _acceptsInput => !busy && _leaveIntent == null && _isQueueRoute();
+  bool get canActivate =>
+      _shown &&
+      _acceptsInput &&
+      !_custody &&
+      currentCueFor(playback.snapshot)?.audioUri.isScheme('file') == true;
+  String? get notice =>
+      _notice ??
+      (!_shown && needsLeave
+          ? (_return.pending
+              ? 'Releasing DJ output…'
+              : 'DJ output is still held')
+          : null);
+  bool get aUncertain => _aUncertain;
+  bool get bUncertain => _bUncertain;
+  PlaybackCue? get parked => ownsDock ? _parked : null;
+  PlaybackCue? get a =>
+      !_ready || _aUncertain || _primary?.isCurrent == false || !_contains(_a)
+          ? null
+          : _a;
+  PlaybackCue? get b =>
+      !_ready || _bUncertain || _peer?.isCurrent != true || !_contains(_b)
+          ? null
+          : _b;
+
+  DesktopDjSourceSnapshot? waveformSource(DesktopDjSlot slot) {
+    if (!_current(_visit) ||
+        !_acknowledged ||
+        _leaveIntent != null ||
+        !_auth.isAuthenticated ||
+        _auth.isBiometricLocked) {
+      return null;
+    }
+    final cue = slot == DesktopDjSlot.a ? a : b;
+    return cue == null
+        ? null
+        : playback.signedQueueWaveformSource(slot, cue,
+            primary: _primary, peer: _peer);
+  }
+
+  // Original A is the signed clock bound by PlaybackEngine at activation. It
+  // is NOT a source-position read. Once replaced, only the exact ticket may
+  // describe its acknowledged play intent.
+  bool get aPlaying => a != null && (_primary?.playing ?? playback.isPlaying);
+  bool get bPlaying => b != null && _peer!.playing;
+  bool get canToggleA => _acceptsInput && a != null;
+  bool get canToggleB => _acceptsInput && b != null;
+  bool get canMix =>
+      _acceptsInput && !_mixerUncertain && a != null && b != null;
+  double? get appliedMix {
+    final mix = _appliedMix;
+    if (mix == null ||
+        _mixerUncertain ||
+        a == null ||
+        b == null ||
+        !identical(mix.primary, _primary) ||
+        !identical(mix.peer, _peer)) {
+      return null;
+    }
+    return mix.value;
+  }
+
+  bool get canContinue {
+    // _acceptsInput stays false through a newer mix command and its ACK.
+    if (!_acceptsInput ||
+        _aUncertain ||
+        _bUncertain ||
+        _mixerUncertain ||
+        a == null ||
+        (_peer != null && b == null)) {
+      return false;
+    }
+    final playingA = aPlaying, playingB = bPlaying;
+    if (!playingA || !playingB) return playingA || playingB;
+    // An exact endpoint ACK only enables this action. The drained native
+    // certificate, not this value, decides whether and where Queue resumes.
+    final mix = appliedMix;
+    return mix == 0.0 || mix == 1.0;
+  }
+
+  bool _contains(PlaybackCue? cue) =>
+      cue != null &&
+      playback.sessionGeneration == _generation &&
+      _sameCue(
+          playback.snapshot.cues
+              .where((live) =>
+                  live.cueId == cue.cueId &&
+                  live.queueItemId == cue.queueItemId)
+              .singleOrNull,
+          cue);
+
+  static bool _sameCue(PlaybackCue? live, PlaybackCue saved) =>
+      live != null &&
+      live.cueId == saved.cueId &&
+      live.queueItemId == saved.queueItemId &&
+      live.audioUri == saved.audioUri &&
+      identical(live.mediaItem, saved.mediaItem);
+
+  bool _current(int visit) =>
+      !_disposed && _shown && _visit == visit && _isQueueRoute();
+
+  void show() {
+    if (_disposed || shown || !available || !_isQueueRoute()) {
+      return;
+    }
+    _shown = true;
+    _changed();
+  }
+
+  void activate() {
+    if (!canActivate || !_isQueueRoute()) return;
+    // Admission requires no signed custody or pending return. The old
+    // lease's return must not suppress retirement of a new lease.
+    _returnAttempted = false;
+    final cue = currentCueFor(playback.snapshot)!;
+    final visit = _visit;
+    _generation = playback.sessionGeneration;
+    bool current() =>
+        _current(visit) &&
+        playback.sessionGeneration == _generation &&
+        (_acknowledged || _sameCue(currentCueFor(playback.snapshot), cue));
+    _run(() async {
+      var accepted = false;
+      try {
+        accepted = await playback.activateSignedQueueTransport(current);
+      } catch (_) {
+        // The core retains unproved custody. Never assume a failed ACK drains.
+      }
+      if (!_current(visit)) return;
+      if (accepted && _ready) {
+        _acknowledged = true;
+        _parked = _a = cue;
+      } else {
+        _notice = _custody
+            ? 'DJ output could not be confirmed'
+            : 'DJ unavailable for this track';
+      }
+    }, activating: true);
+  }
+
+  // This slice proves one replacement A with vacant B, or one B with the
+  // original A. Do not admit replacement-A-plus-B as a qualified pair.
+  bool canLoad(PlaybackCue cue) =>
+      _acceptsInput &&
+      a != null &&
+      !_bUncertain &&
+      _contains(cue) &&
+      cue.audioUri.isScheme('file') &&
+      _peer == null &&
+      _primary == null &&
+      cue.queueItemId != _a!.queueItemId;
+
+  void load(PlaybackCue cue, {required bool primary}) {
+    if (!canLoad(cue) || !_isQueueRoute()) return;
+    final visit = _visit;
+    bool current() => _current(visit);
+    bool selection() => current() && _contains(cue);
+    _run(() async {
+      if (primary) {
+        MacosSignedQueueDeckA? ticket;
+        try {
+          ticket = await playback.loadSignedQueuePrimary(cue.queueItemId,
+              routeCurrent: current, selectionCurrent: selection);
+        } catch (_) {/* An unknown outcome is not a deck assignment. */}
+        if (!current()) return;
+        if (ticket == null || !ticket.isCurrent || !selection()) {
+          _aUncertain = true;
+          _notice = 'Deck A load not confirmed';
+        } else {
+          _primary = ticket;
+          _a = cue;
+        }
+      } else {
+        MacosSignedQueueDeckB? ticket;
+        try {
+          ticket = await playback.loadSignedQueuePeer(cue.queueItemId,
+              routeCurrent: current, selectionCurrent: selection);
+        } catch (_) {/* An unknown outcome is not a deck assignment. */}
+        if (!current()) return;
+        if (ticket == null || !ticket.isCurrent || !selection()) {
+          _bUncertain = true;
+          _notice = 'Deck B load not confirmed';
+        } else {
+          _peer = ticket;
+          _b = cue;
+        }
+      }
+    });
+  }
+
+  void toggle({required bool primary}) {
+    if (!(primary ? canToggleA : canToggleB) || !_isQueueRoute()) return;
+    final visit = _visit;
+    final aTicket = _primary;
+    final bTicket = _peer;
+    final playing = primary ? aPlaying : bPlaying;
+    _run(() async {
+      if (!_current(visit)) return;
+      final accepted = primary
+          ? await playback.setSignedQueuePrimaryPlaying(aTicket, !playing,
+              routeCurrent: () => _current(visit))
+          : await bTicket!.setPlaying(!playing);
+      if (_current(visit) && !accepted) {
+        if (primary) {
+          _aUncertain = true;
+        } else {
+          _bUncertain = true;
+        }
+        _notice = 'Deck ${primary ? 'A' : 'B'} transport not confirmed';
+      }
+    });
+  }
+
+  void mix(double value, {int? capturedInput}) {
+    if (!canMix || (capturedInput != null && capturedInput != _inputEpoch)) {
+      return;
+    }
+    final visit = _visit;
+    final aTicket = _primary;
+    final bTicket = _peer!;
+    _run(() async {
+      final accepted = await playback.setSignedQueueCrossfader(
+          aTicket, bTicket, value,
+          routeCurrent: () => _current(visit));
+      if (!_current(visit)) return;
+      if (accepted) {
+        _appliedMix = (primary: aTicket, peer: bTicket, value: value);
+      } else {
+        _mixerUncertain = true;
+        _notice = 'Crossfader change not confirmed';
+      }
+    });
+  }
+
+  void continueQueue() {
+    if (!canContinue || !_isQueueRoute()) return;
+    final visit = _visit;
+    final primary = _primary;
+    final peer = _peer;
+    _run(() async {
+      var resumed = false;
+      try {
+        // The vacant A cutoff validates against the latest keyed sample.
+        // The original A already has a core-owned observation cadence.
+        if (primary != null && !await primary.refresh()) {
+          if (_current(visit)) _notice = 'Deck A position not confirmed';
+          return;
+        }
+        if (!_current(visit)) return;
+        _returnAttempted = true;
+        resumed = await _return.run(() => playback.continueQueueFromDj(primary,
+            peer: peer, routeCurrent: () => _current(visit)));
+      } catch (_) {
+        /* Retained custody can only be left through guarded cleanup. */
+      }
+      if (!_current(visit)) return;
+      if (resumed) {
+        _reset();
+      } else {
+        if (!_custody) _clearAssignments();
+        _notice = 'Queue did not resume';
+      }
+    });
+  }
+
+  Future<bool> requestLeave(BuildContext context) async {
+    if (!shown) return true;
+    if (busy ||
+        _leaveIntent != null ||
+        !_isQueueRoute() ||
+        !_auth.isAuthenticated ||
+        _auth.isBiometricLocked) {
+      return false;
+    }
+    if (!needsLeave) {
+      _reset();
+      _changed();
+      return true;
+    }
+    final scopeCurrent = _captureAuthScope();
+    if (!scopeCurrent()) return false;
+    final intent = _leaveIntent = Object();
+    ++_inputEpoch;
+    final visit = _visit;
+    final revision = _auth.sessionRevision;
+    var retiredByAuth = false;
+    void observeAuth() {
+      retiredByAuth |= !_auth.isAuthenticated ||
+          _auth.isBiometricLocked ||
+          _auth.sessionRevision != revision;
+    }
+
+    bool current() =>
+        !_disposed &&
+        _visit == visit &&
+        _isQueueRoute() &&
+        identical(_leaveIntent, intent) &&
+        !retiredByAuth &&
+        scopeCurrent();
+    _auth.addListener(observeAuth);
+    try {
+      final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+                title: const Text('Return to Queue paused?'),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Cancel')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Return paused')),
+                ],
+              ));
+      if (confirmed != true || !current() || busy) return false;
+      var released = false;
+      await _run(() async {
+        if (!current()) return;
+        try {
+          _returnAttempted = true;
+          await _return.run(playback.returnToLegacyQueueBackend);
+          released = !_custody;
+        } catch (_) {/* The exact lease remains held. */}
+      });
+      // A retired visit can also be hidden and drained. Only a successful
+      // paused return owned by this still-current request approves the exit.
+      if (!current()) return false;
+      if (!released || _custody) {
+        _notice = 'DJ output is still held';
+        return false;
+      }
+      _reset();
+      return true;
+    } finally {
+      _auth.removeListener(observeAuth);
+      if (identical(_leaveIntent, intent)) _leaveIntent = null;
+      _changed();
+    }
+  }
+
+  /// Retire the visit immediately. If a return already entered, its receipt
+  /// owns settlement even on failure; only new explicit intent can retry it.
+  void retire() {
+    if (!_shown) {
+      if (_leaveIntent != null) _reset();
+      return;
+    }
+    final pending = _operation;
+    final attempted = _returnAttempted || _return.pending;
+    _reset();
+    if (attempted || (!_custody && pending == null)) return;
+    unawaited(_return.run(() async {
+      try {
+        try {
+          await pending;
+        } catch (_) {/* Check custody through the core. */}
+        if (_custody) await playback.returnToLegacyQueueBackend();
+      } catch (_) {
+        // Unproved custody remains blocked and can be released explicitly.
+      }
+    }));
+  }
+
+  void _reset() {
+    ++_visit;
+    ++_inputEpoch;
+    _leaveIntent = null;
+    _returnAttempted = false;
+    final wasShown = _shown;
+    _shown = false;
+    _compactRail = false;
+    _notice = null;
+    _clearAssignments();
+    if (wasShown && macosSignedQueuePlayedEnabled) {
+      _queuePanelShowsPlayed.value = false;
+      _playedVisitChanges.value++;
+    }
+  }
+
+  void _clearAssignments() {
+    _acknowledged = false;
+    _aUncertain = _bUncertain = _mixerUncertain = false;
+    _parked = _a = _b = null;
+    _primary = null;
+    _peer = null;
+    _appliedMix = null;
+  }
+
+  Future<void> _run(Future<void> Function() action, {bool activating = false}) {
+    assert(!busy);
+    _notice = null;
+    _activating = activating;
+    ++_inputEpoch;
+    final operation = _operation = Future<void>.microtask(() async {
+      try {
+        if (!_disposed) await action();
+      } finally {
+        _operation = null;
+        _activating = false;
+        _changed();
+      }
+    });
+    _changed();
+    return operation;
+  }
+
+  void _observe() {
+    if (_disposed ||
+        _observing ||
+        (!_shown && !_observedBlock && !blocksOrdinaryTransport)) {
+      return;
+    }
+    _observing = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _observing = false;
+      if (_disposed) return;
+      _observedBlock = blocksOrdinaryTransport;
+      if (!busy && !_custody && _acknowledged) {
+        _clearAssignments();
+      }
+      _changed();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    retire();
+    _disposed = true;
+    playback.removeListener(_observe);
+    _return.removeListener(_observe);
+    _queuePanelShowsPlayed.dispose();
+    _playedVisitChanges.dispose();
+    super.dispose();
+  }
+}

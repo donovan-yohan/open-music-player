@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../audio/playback_state.dart';
+import '../engine/macos_signed_queue_transport.dart'
+    show macosSignedQueueEnabled;
 import 'app_command.dart';
 import 'command_shortcuts.dart';
 
@@ -19,6 +21,24 @@ class CommandRegistry {
   final PlaybackState _playbackState;
   final TargetPlatform platform;
   late final List<AppCommand> _commands;
+
+  bool Function()? _allowsOrdinaryTransport;
+
+  VoidCallback registerOrdinaryTransportGuard(bool Function() allows) {
+    _allowsOrdinaryTransport = allows;
+    return () {
+      if (identical(_allowsOrdinaryTransport, allows)) {
+        _allowsOrdinaryTransport = null;
+      }
+    };
+  }
+
+  CommandAvailability _ordinaryTransport(CommandContext _) =>
+      (_allowsOrdinaryTransport?.call() ??
+              !(macosSignedQueueEnabled &&
+                  _playbackState.signedQueueTransportInUse))
+          ? const CommandAvailability.enabled()
+          : const CommandAvailability.disabled('Queue is paused in DJ');
 
   List<AppCommand> get commands => List.unmodifiable(_commands);
 
@@ -55,6 +75,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.playPauseToggle,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Play / Pause',
         icon: Icons.play_arrow,
         shortcutHint: 'Space',
@@ -64,6 +85,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.play,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Play',
         icon: Icons.play_arrow,
         availability: _hasTrack('Nothing is queued'),
@@ -72,6 +94,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.pause,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Pause',
         icon: Icons.pause,
         availability: _derived(() {
@@ -88,6 +111,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.next,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Next',
         icon: Icons.skip_next,
         shortcutHint: 'Alt+Right',
@@ -97,6 +121,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.previous,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Previous',
         icon: Icons.skip_previous,
         shortcutHint: 'Alt+Left',
@@ -106,6 +131,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.seekForward,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Seek forward 10 seconds',
         icon: Icons.forward_10,
         shortcutHint: '$primaryModifier+Right',
@@ -121,6 +147,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.seekBackward,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Seek back 10 seconds',
         icon: Icons.replay_10,
         shortcutHint: '$primaryModifier+Left',
@@ -134,6 +161,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.toggleShuffle,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Toggle shuffle',
         icon: Icons.shuffle,
         availability: _hasTrack('Nothing is queued'),
@@ -142,6 +170,7 @@ class CommandRegistry {
       AppCommand(
         id: CommandId.cycleRepeat,
         category: CommandCategory.transport,
+        contextAvailability: _ordinaryTransport,
         label: 'Cycle repeat mode',
         icon: Icons.repeat,
         availability: _hasTrack('Nothing is queued'),

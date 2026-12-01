@@ -287,6 +287,7 @@ struct SignedQueueError: Error {
   var decoderStatus: Int32?
   var token: String?
   fileprivate var refusedBStage: SignedQueueTransport.DeckBSource?
+  fileprivate var prepareSettlement: [String: Any]?
 
   init(_ code: String, nativeResult: UInt32? = nil, decoderStatus: Int32? = nil) {
     self.code = code
@@ -295,7 +296,7 @@ struct SignedQueueError: Error {
   }
 
   var details: [String: Any] {
-    var result: [String: Any] = [:]
+    var result: [String: Any] = prepareSettlement ?? [:]
     if let token { result["token"] = token; result["drained"] = false }
     if let nativeResult { result["nativeResult"] = Int64(nativeResult) }
     if let decoderStatus { result["decoderStatus"] = Int64(decoderStatus) }
@@ -2409,9 +2410,19 @@ final class SignedQueueTransport {
     }
   }
 
+  private struct PrepareKey: Equatable {
+    let id: String
+    let source, generation: UInt64
+
+    func settled(_ status: String) -> [String: Any] {
+      ["prepareRequestId": id, "sourceId": Int64(source), "generation": Int64(generation), "status": status]
+    }
+  }
+
   private enum Request {
     case pflOutputs
-    case prepare(String, UInt64, UInt64, Double, HeadphoneOutput?, playedTicket: String?)
+    case prepare(String, UInt64, UInt64, Double, HeadphoneOutput?, playedTicket: String?, recovery: PrepareKey?)
+    case recoverPrepare(PrepareKey)
     case activate(Double), snapshot, play, pause, seek(Double, Bool?), park, close(terminalObservation: Bool)
     case playedRead(UInt64?), playedAck(UInt64?, through: Int64, final: Bool)
     case deckBAvailability(DeckBSource), deckB(DeckBRequest), unqualifiedDeckBPlayback
@@ -2451,6 +2462,7 @@ final class SignedQueueTransport {
   }
   private final class Lease {
     let token = UUID().uuidString
+    let prepareKey: PrepareKey?
     // Strong custody even if a native failure prevents release.
     let driver: SignedQueueFileDriver
     var claim: FLX4TransportControl.Claim?
@@ -2470,7 +2482,10 @@ final class SignedQueueTransport {
     var replacedPrimary = false
     var continueCutoff: ContinueCutoff?
 
-    init(_ driver: SignedQueueFileDriver) { self.driver = driver }
+    init(_ driver: SignedQueueFileDriver, prepareKey: PrepareKey?) {
+      self.driver = driver
+      self.prepareKey = prepareKey
+    }
   }
 
   private let lane = DispatchQueue(label: "soundq.signed-queue.stage", qos: .userInitiated)
@@ -2484,7 +2499,9 @@ final class SignedQueueTransport {
   private var timer: DispatchSourceTimer?
   private var lease: Lease?
   // Replay only the most recent exact close ACK if its reply was lost.
-  private var lastClose: (token: String, cutoff: ContinueCutoff?, wire: [String: Any])?
+  private var lastClose: (token: String, cutoff: ContinueCutoff?, wire: [String: Any], prepare: PrepareKey?)?
+  // One positive non-admission receipt; missing history is never non-admission.
+  private var lastRejectedPrepare: PrepareKey?
   // Journals have their own retention and never confer transport authority.
   private static let playedMailboxLimit = 8
   private var closedPlayed: [String: SignedQueuePlayedJournal] = [:]
@@ -2820,7 +2837,7 @@ final class SignedQueueTransport {
 
   func handle(_ method: String, _ arguments: Any?, reply: @escaping Reply) -> Bool {
     if Self.primaryMethods.contains(method) { handlePrimary(method, arguments, reply: reply); return true }
-    let known = ["prepare", "activate", "snapshot", "play", "pause", "seek", "park", "close", "playedRead", "playedAck",
+    let known = ["prepare", "recoverPrepare", "activate", "snapshot", "play", "pause", "seek", "park", "close", "playedRead", "playedAck",
       "deckBAvailability", "deckBStage", "deckBObserve", "deckBCommit", "deckBPlay", "deckBPause", "deckBDetach",
       "mixerState", "mixerSubmit", "mixerObserve", "loopState", "loopSubmit", "loopObserve",
       "hotCueState", "hotCueSubmit", "hotCueObserve", "pflState", "pflSubmit", "pflObserve", "pflOutputs"]
@@ -2854,7 +2871,17 @@ final class SignedQueueTransport {
       guard let n = number(key), let value = Int64(n.stringValue), value > 0 else { return nil }
       return UInt64(value)
     }
+    func prepareKey(_ source: UInt64, _ generation: UInt64) -> PrepareKey? {
+      guard let request = f["prepareRequestId"] as? String, request.utf8.count == 36,
+        UUID(uuidString: request) != nil else { return nil }
+      return PrepareKey(id: request, source: source, generation: generation)
+    }
     if method == "pflOutputs" { return f.isEmpty ? .pflOutputs : nil }
+    if method == "recoverPrepare" {
+      guard f.count == 3, let source = id("sourceId"), let generation = id("generation"),
+        let key = prepareKey(source, generation) else { return nil }
+      return .recoverPrepare(key)
+    }
     if method == "prepare" {
       guard flag("localFileAuthorized") == true, let path = f["path"] as? String,
         path.hasPrefix("/"), !path.utf8.contains(0), path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES),
@@ -2868,8 +2895,9 @@ final class SignedQueueTransport {
           let hz = UInt32(rate.stringValue), (8_000...192_000).contains(hz) else { return nil }
         output = HeadphoneOutput(uid: uid, rate: hz)
       }
-      guard validOptionalPlayedTicket(f) else { return nil }
-      return .prepare(path, source, generation, base, output, playedTicket: f["playedTicket"] as? String)
+      let recovery = prepareKey(source, generation)
+      guard validOptionalPlayedTicket(f), f["prepareRequestId"] == nil || recovery != nil else { return nil }
+      return .prepare(path, source, generation, base, output, playedTicket: f["playedTicket"] as? String, recovery: recovery)
     }
     guard let token = f["token"] as? String, UUID(uuidString: token) != nil else { return nil }
     if method == "playedRead" || method == "playedAck" {
@@ -3033,8 +3061,24 @@ final class SignedQueueTransport {
       readHeadphoneInventory(reply)
       return
     }
-    if case let .prepare(path, source, generation, rate, output, ticket) = request {
-      guard lease == nil else { reply(.failure(SignedQueueError("occupied"))); return }
+    if case .recoverPrepare(let key) = request {
+      recoverPrepare(key, reply: reply)
+      return
+    }
+    if case let .prepare(path, source, generation, rate, output, ticket, key) = request {
+      if let key, lease?.prepareKey == key || lastClose?.prepare == key || lastRejectedPrepare == key {
+        // A retry is cleanup-only. Never restage or rewrite this request's proof.
+        reply(.failure(SignedQueueError("duplicate_prepare"))); return
+      }
+      func refuse(_ error: SignedQueueError) {
+        var failure = error
+        if let key {
+          lastRejectedPrepare = key
+          failure.prepareSettlement = key.settled("not_admitted")
+        }
+        reply(.failure(failure))
+      }
+      guard lease == nil else { refuse(SignedQueueError("occupied")); return }
       do {
         let api = try load()
         if output != nil, api.headphoneRoute == nil { throw SignedQueueError("route_unavailable") }
@@ -3044,12 +3088,12 @@ final class SignedQueueTransport {
         }
         let d = SignedQueueFileDriver(api: api, source: source, generation: generation, baseRate: rate,
           headphoneOutput: output, playedTicket: ticket, hasPlayedCapacity: closedPlayed.count < Self.playedMailboxLimit)
-        let candidate = Lease(d)
+        let candidate = Lease(d, prepareKey: key)
         lease = candidate
         candidate.preparing = (.now() + timeout, reply)
         startTimer()
         do { try d.stage(path) } catch { rejectPreparation(candidate, asError(error)) }
-      } catch { reply(.failure(asError(error))) }
+      } catch { refuse(asError(error)) }
       return
     }
     if case .close = request, let closed = lastClose, closed.token == token {
@@ -3070,7 +3114,7 @@ final class SignedQueueTransport {
       reply(.failure(SignedQueueError("stale_lease"))); return
     }
     switch request {
-    case .prepare, .pflOutputs, .playedRead, .playedAck: break
+    case .prepare, .recoverPrepare, .pflOutputs, .playedRead, .playedAck: break
     case .close(let terminalObservation):
       guard lease.closing == nil else { reply(.failure(ownedError("busy", lease))); return }
       // A Continue close fences new input, but neither flushes a gesture into
@@ -3374,9 +3418,11 @@ final class SignedQueueTransport {
         if try lease.driver.warm(), let extent = lease.driver.extent {
           lease.prepared = true
           lease.preparing = nil
-          preparing.1(.success(["token": lease.token, "sourceId": Int64(lease.driver.source),
+          var wire: [String: Any] = ["token": lease.token, "sourceId": Int64(lease.driver.source),
             "generation": Int64(lease.driver.generation), "sourceRateHz": Int64(extent.rate),
-            "sourceFrames": Int64(clamping: extent.frames)]))
+            "sourceFrames": Int64(clamping: extent.frames)]
+          if let key = lease.prepareKey { wire["prepareRequestId"] = key.id }
+          preparing.1(.success(wire))
         }
       } catch { rejectPreparation(lease, asError(error)) }
       return
@@ -3549,8 +3595,31 @@ final class SignedQueueTransport {
     lease.parked = true
     lease.closing = (.now() + timeout, { result in
       if case .failure(let failure) = result { pending.1(.failure(failure)) }
-      else { pending.1(.failure(error)) }
+      else {
+        var drained = error
+        drained.prepareSettlement = lease.prepareKey?.settled("drained")
+        pending.1(.failure(drained))
+      }
     })
+  }
+
+  private func recoverPrepare(_ key: PrepareKey, reply: @escaping Reply) {
+    if lastClose?.prepare == key { reply(.success(key.settled("drained"))); return }
+    if lastRejectedPrepare == key { reply(.success(key.settled("not_admitted"))); return }
+    guard let lease, lease.prepareKey == key, !lease.activationSpent,
+      lease.preparing == nil, lease.closing == nil else {
+      reply(.success(["status": "unknown"])); return
+    }
+    // Match and reserve Close in the same owner-lane turn. No token is exposed
+    // to the recovery caller and no output may open once Close parks the lease.
+    receive(.close(terminalObservation: false), token: lease.token) { result in
+      switch result {
+      case .success: reply(.success(key.settled("drained")))
+      case .failure(var failure):
+        failure.token = nil
+        reply(.failure(failure))
+      }
+    }
   }
 
   private func drain(_ lease: Lease, forReply: Bool) throws -> Bool {
@@ -3592,7 +3661,7 @@ final class SignedQueueTransport {
         }
       }
       if !stopped {
-        lastClose = (lease.token, lease.continueCutoff, wire)
+        lastClose = (lease.token, lease.continueCutoff, wire, lease.prepareKey)
         let journal = lease.driver.played
         if journal.opened { closedPlayed[lease.token] = journal }
         else { lastUnopenedPlayed = (lease.token, journal) }

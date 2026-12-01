@@ -1,0 +1,568 @@
+part of 'macos_signed_queue_transport.dart';
+
+/// An exact Queue assignment installed in slot B. A detached ticket cannot
+/// be rebound.
+final class MacosSignedQueueDeckB {
+  MacosSignedQueueDeckB._(
+      this._owner, this._queueClip, this._key, this._ownerCurrent);
+
+  final _SignedQueue _owner;
+  final MixClip? _queueClip;
+  final _PrimaryKey _key;
+  final bool Function() _ownerCurrent;
+  SignedQueueExtent? _extent;
+  PlaybackCacheLease? _pin;
+  int? _assignment;
+  _PeerSample? _sample;
+  bool _retiring = false, _uncertain = false;
+  int? _detachSequence;
+  String? _playedTicket;
+
+  bool get hasQueueOrigin => _queueClip != null;
+  String? get queueItemId => _queueClip?.queueItemId;
+  String? get occurrenceId => _queueClip?.id;
+  bool get playing => _sample?.playing == true;
+
+  int get positionMs =>
+      _sample == null ? 0 : (_sample!.frame * 1000 / _extent!.rateHz).floor();
+  bool get isCurrent => _sample != null && !_retiring && !_uncertain && _owned;
+  bool get _owned =>
+      !_owner.parked && identical(_owner._peer, this) && _ownerCurrent();
+  Map<String, Object> get _identity => _key.assignmentWire;
+
+  Future<Map<Object?, Object?>> _call(String verb,
+      [Map<String, Object> fields = const {}]) async {
+    final reply =
+        await _owner._command('deckB$verb', {..._identity, ...fields});
+    if (reply['token'] != _owner._token || !_key.matchesAssignment(reply)) {
+      throw _SignedQueue._badReceipt();
+    }
+    return reply;
+  }
+
+  Future<bool> _load(
+      PlaybackCacheLease pin,
+      SignedQueueExtent extent,
+      bool Function() current,
+      int frontier,
+      SignedQueuePlayedLoad? played) async {
+    _pin = pin;
+    _extent = extent;
+    _owner._pins.add(pin);
+    final ticket = _owner._played?.reserve(
+        played,
+        (slot: 'B', source: _key.sourceId, generation: _key.generation),
+        _key.epoch);
+    _playedTicket = ticket?.ticket;
+    Map<Object?, Object?> stage;
+    try {
+      stage = await _call('Stage', {
+        'path': pin.localPath,
+        'localFileAuthorized': true,
+        'baseRate': 1.0,
+        if (ticket != null) 'playedTicket': ticket.ticket,
+      });
+    } on PlatformException catch (error) {
+      final details = error.details;
+      if (details is Map<Object?, Object?> &&
+          details['token'] == _owner._token &&
+          details['stageNotAdopted'] == true &&
+          _key.matchesAssignment(details)) {
+        _owner._played?.notAdopted(ticket);
+        await _finish();
+      }
+      return false;
+    }
+    if (stage['status'] == 'pending') {
+      _owner._played?.notAdopted(ticket);
+      // Runner did not take the descriptor; nothing may reuse this ticket.
+      await _finish();
+      return false;
+    }
+    if (!current() || stage['status'] != 'staged') return false;
+    for (var i = 0; i < _SignedQueue._pairAttempts && current(); ++i) {
+      final observed = await _call('Observe');
+      if (!current()) return false;
+      switch (observed['status']) {
+        case 'pending':
+        case 'preparing':
+          break;
+        case 'primed':
+          _checkExtent(observed);
+          ticket?.enteringAssignment(frontier);
+          final commit = await _call('Commit');
+          final sequence = commit['sequence'];
+          if (commit['status'] == 'submitted' &&
+              sequence is int &&
+              sequence > frontier) {
+            ticket?.observeAssignment(_key.epoch, sequence);
+          } else if (commit['status'] == 'pending') {
+            ticket?.refusedAssignment();
+          }
+          if (!current()) return false;
+          if (commit['status'] == 'pending') break; // Explicit non-admission.
+          if (commit['status'] != 'submitted') return false;
+          _assignment =
+              _SignedQueue._int(commit, 'sequence', min: frontier + 1);
+          final sample = await _waitForCursor(_assignment!, current);
+          if (sample == null ||
+              sample.traversal != _assignment ||
+              sample.frame != 0 ||
+              sample.playing) {
+            return false;
+          }
+          _sample = sample;
+          return true;
+        default:
+          return false;
+      }
+      await Future<void>.delayed(_owner.pollInterval);
+    }
+    return false;
+  }
+
+  void _checkExtent(Map<Object?, Object?> reply) {
+    if (_SignedQueue._int(reply, 'sourceFrames') != _extent!.frames ||
+        _SignedQueue._int(reply, 'sourceRateHz') != _extent!.rateHz) {
+      throw _SignedQueue._badReceipt();
+    }
+  }
+
+  _PeerSample _read(Map<Object?, Object?> reply) {
+    _checkExtent(reply);
+    final assignment = _assignment!;
+    final previous = _sample;
+    final frame = reply['sourceFrame'];
+    final traversal =
+        _SignedQueue._int(reply, 'traversalRevision', min: assignment);
+    final sequence =
+        _SignedQueue._int(reply, 'structuralSequence', min: traversal);
+    final rendered = _SignedQueue._int(reply, 'renderedFrames');
+    final playing = _SignedQueue._flag(reply, 'playing');
+    if (_SignedQueue._int(reply, 'assignmentSequence') != assignment ||
+        _SignedQueue._int(reply, 'outputEpoch') != _key.epoch ||
+        !_SignedQueue._flag(reply, 'ready') ||
+        _SignedQueue._flag(reply, 'inGesture') ||
+        _SignedQueue._flag(reply, 'eof') ||
+        _SignedQueue._int(reply, 'naturalEndCount') != 0 ||
+        frame is! double ||
+        !frame.isFinite ||
+        frame < 0 ||
+        frame >= _extent!.frames ||
+        (previous != null &&
+            (traversal != previous.traversal ||
+                sequence < previous.sequence ||
+                rendered < previous.rendered ||
+                frame < previous.frame))) {
+      throw _SignedQueue._badReceipt();
+    }
+    return (
+      frame: frame,
+      playing: playing,
+      traversal: traversal,
+      sequence: sequence,
+      rendered: rendered
+    );
+  }
+
+  Future<_PeerSample?> _waitForCursor(
+      int floor, bool Function() current) async {
+    for (var i = 0; i < _SignedQueue._pairAttempts && current(); ++i) {
+      final reply = await _call('Observe');
+      if (!current()) return null;
+      switch (reply['status']) {
+        case 'cursor':
+          final next = _read(reply);
+          if (next.sequence >= floor) return next;
+        case 'pending':
+          break;
+        case 'committing' when _sample == null:
+          if (_SignedQueue._int(reply, 'sequence', min: 1) != _assignment) {
+            return null;
+          }
+        default:
+          return null;
+      }
+      await Future<void>.delayed(_owner.pollInterval);
+    }
+    return null;
+  }
+
+  /// Explicit Play/Pause; admission alone never publishes an intent.
+  Future<bool> setPlaying(bool playing) async {
+    if (!isCurrent || this.playing == playing || !_owner._beginPairWork()) {
+      return false;
+    }
+    var admitted = false;
+    try {
+      final previous = _sample!;
+      final key = {
+        'outputEpoch': _key.epoch,
+        'traversalRevision': previous.traversal,
+      };
+      for (var i = 0; i < _SignedQueue._pairAttempts && isCurrent; ++i) {
+        admitted = true; // A lost submit can have entered the native owner.
+        final reply = await _call(playing ? 'Play' : 'Pause', key);
+        if (reply['status'] == 'pending') {
+          admitted = false;
+          // Retry only explicit non-admission with the original intent key.
+          await Future<void>.delayed(_owner.pollInterval);
+          continue;
+        }
+        if (!isCurrent || reply['status'] != 'submitted') return false;
+        final sequence = _SignedQueue._int(reply, 'sequence',
+            min: (previous.sequence > _owner._pairFrontier
+                    ? previous.sequence
+                    : _owner._pairFrontier) +
+                1);
+        final next = await _waitForCursor(sequence, () => isCurrent);
+        if (next == null || next.playing != playing) return false;
+        _sample = next;
+        admitted = false;
+        return true;
+      }
+      return false;
+    } on PlatformException catch (error) {
+      final details = error.details;
+      if ((error.code == 'at_end' || error.code == 'not_ready') &&
+          details is Map<Object?, Object?> &&
+          details['token'] == _owner._token) {
+        admitted = false;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      if (admitted) _uncertain = true;
+      _owner._pairBusy = false;
+    }
+  }
+
+  /// Retire B only. Failure retains its native and cache custody. A successor
+  /// may only stage after this exact generation's worker join.
+  Future<bool> detach() async {
+    if (!_owned || !_owner._beginPairWork()) return false;
+    try {
+      return await _detach(() => !_owner.parked);
+    } catch (_) {
+      return false;
+    } finally {
+      _owner._pairBusy = false;
+    }
+  }
+
+  Future<bool> _detach(bool Function() current) async {
+    _retiring = true;
+    // Runner explicitly makes exact detach idempotent (including a retained
+    // unassign sequence); do not mistake a stale-source error for a join.
+    for (var i = 0; i < _SignedQueue._pairAttempts && current(); ++i) {
+      final reply = await _call(_detachSequence == null ? 'Detach' : 'Observe');
+      switch (reply['status']) {
+        case 'drained':
+          // Only a preceding exact zero unassign proves no B assignment was
+          // admitted. An ordinary (even joined) detach still owes Played.
+          if (_detachSequence == 0 &&
+              !reply.containsKey('sequence') &&
+              !reply.containsKey('assignmentSequence')) {
+            _owner._played?.drainedUnadopted(_playedTicket);
+          }
+          await _finish();
+          return true;
+        case 'submitted' when _detachSequence == null:
+          _detachSequence = _SignedQueue._int(reply, 'sequence',
+              min: _assignment == null ? 0 : _assignment! + 1);
+        case 'draining' when _detachSequence != null:
+          if (_SignedQueue._int(reply, 'sequence') != _detachSequence) {
+            return false;
+          }
+        case 'pending':
+          break;
+        default:
+          return false;
+      }
+      await Future<void>.delayed(_owner.pollInterval);
+    }
+    return false;
+  }
+
+  Future<void> _finish() async {
+    if (_pin case final pin?) {
+      await _owner._releasePin(pin);
+      _pin = null;
+    }
+    if (identical(_owner._peer, this)) _owner._peer = null;
+  }
+}
+
+typedef _PeerSample = ({
+  double frame,
+  bool playing,
+  int traversal,
+  int sequence,
+  int rendered,
+});
+
+extension _AssignmentWire on _PrimaryKey {
+  Map<String, Object> get assignmentWire => {
+        'sourceId': sourceId,
+        'generation': generation,
+      };
+
+  bool matchesAssignment(Object? reply) =>
+      reply is Map<Object?, Object?> &&
+      assignmentWire.entries
+          .every((e) => reply[e.key] is int && reply[e.key] == e.value);
+}
+
+extension _OccupiedQueue on _SignedQueue {
+  bool _ownsPair(_PrimaryKey a, MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB peer) =>
+      _primaryKey == a &&
+      identical(_primary, primary) &&
+      identical(_peer, peer) &&
+      peer.isCurrent &&
+      peer._key.epoch == a.epoch &&
+      !_legacyPrimaryUncertain &&
+      primary?._uncertain != true;
+
+  Future<bool> _setPairCrossfader(
+      MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB peer,
+      double value,
+      bool Function() ownerCurrent) async {
+    final a = _primaryKey;
+    if (a == null ||
+        !value.isFinite ||
+        value < 0 ||
+        value > 1 ||
+        _mixerUncertain ||
+        !_ownsPair(a, primary, peer) ||
+        !ownerCurrent() ||
+        !_beginPairWork()) {
+      return false;
+    }
+    bool current() => ownerCurrent() && _ownsPair(a, primary, peer);
+    var possiblyAdmitted = false;
+    try {
+      final state = await _command('mixerState');
+      if (!current() ||
+          state['token'] != _token ||
+          state['status'] != 'ready' ||
+          _SignedQueue._int(state, 'outputEpoch') != a.epoch ||
+          !a.matchesAssignment(state['slotA']) ||
+          !peer._key.matchesAssignment(state['slotB'])) {
+        return false;
+      }
+      final aSample = primary?._sample ?? _accepted!;
+      final bSample = peer._sample!;
+      final floor = [aSample.sequence, bSample.sequence, _pairFrontier]
+          .reduce((a, b) => a > b ? a : b);
+      possiblyAdmitted = true;
+      final admission = await _command('mixerSubmit', {
+        'outputEpoch': a.epoch,
+        'operation': 'crossfader',
+        'value': value,
+        'slotA': a.assignmentWire,
+        'slotB': peer._identity,
+      });
+      if (admission['token'] != _token) return false;
+      if (admission['status'] == 'pending' ||
+          admission['status'] == 'unavailable') {
+        possiblyAdmitted = false;
+        return false;
+      }
+      if (admission['status'] != 'submitted' ||
+          _SignedQueue._int(admission, 'outputEpoch') != a.epoch) {
+        return false;
+      }
+      final sequence = _SignedQueue._int(admission, 'sequence', min: floor + 1);
+      // Read only the original admission, even if its caller retired while
+      // Submit or Observe was held. No successor can enter this mixer lane.
+      for (var i = 0; i < _SignedQueue._pairAttempts && !parked; ++i) {
+        final reply = await _command('mixerObserve', {
+          'outputEpoch': a.epoch,
+          'sequence': sequence,
+        });
+        if (reply['token'] != _token) return false;
+        if (reply['status'] == 'pending') {
+          await Future<void>.delayed(pollInterval);
+          continue;
+        }
+        if ((reply['status'] != 'applied' && reply['status'] != 'refused') ||
+            _SignedQueue._int(reply, 'outputEpoch') != a.epoch ||
+            _SignedQueue._int(reply, 'sequence') != sequence) {
+          return false;
+        }
+        _pairFrontier =
+            _SignedQueue._int(reply, 'structuralSequence', min: sequence);
+        possiblyAdmitted = false;
+        return current() && reply['status'] == 'applied';
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      if (possiblyAdmitted) _mixerUncertain = true;
+      _pairBusy = false;
+    }
+  }
+
+  Future<SignedQueueHandbackRequest?> _capturePairReturn(
+      MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB peer,
+      bool Function() ownerCurrent) async {
+    final key = _primaryKey;
+    final bClip = peer._queueClip;
+    if (key == null ||
+        bClip == null ||
+        _mixerUncertain ||
+        !_ownsPair(key, primary, peer) ||
+        !ownerCurrent() ||
+        !_beginPairWork()) {
+      return null;
+    }
+    final revision = _pairRevision, aRevision = _revision;
+    bool current() =>
+        ownerCurrent() &&
+        _ownsPair(key, primary, peer) &&
+        _pairRevision == revision &&
+        _revision == aRevision;
+    try {
+      final priorA = primary?._sample ?? _accepted!;
+      final priorB = peer._sample!;
+      final wireA = await _command('primarySnapshot', key.wire);
+      if (!current()) return null;
+      final a = primary?._read(wireA) ?? _readSample(wireA);
+      if (a.epoch != key.epoch ||
+          a.traversal != priorA.traversal ||
+          a.sequence < priorA.sequence ||
+          a.rendered < priorA.rendered ||
+          a.frame < priorA.frame ||
+          !a.ready ||
+          a.cueAudition ||
+          a.eof ||
+          a.playing != priorA.playing ||
+          a.rendererPlaying != a.playing) {
+        return null;
+      }
+      final b = await peer._waitForCursor(a.sequence, current);
+      if (!current() ||
+          b == null ||
+          b.playing != priorB.playing ||
+          b.sequence != a.sequence ||
+          a.sequence < _pairFrontier ||
+          (!a.playing && !b.playing)) {
+        return null;
+      }
+      final aClip = primary?.clip ?? clip;
+      final aExtent = primary?._extent ?? extent;
+      var fenced = false, consumed = false;
+      return (
+        backend: this,
+        fence: () {
+          if (!current() ||
+              _pairBusy ||
+              _commandPending ||
+              _primary?._busy == true ||
+              _work != null) {
+            return false;
+          }
+          _fenceInput(); // Do not Park or detach either slot before cutoff.
+          return fenced = true;
+        },
+        close: () async {
+          if (!fenced || consumed || drained || _closing != null) {
+            throw _SignedQueue._badReceipt();
+          }
+          consumed = true;
+          SignedQueueHandbackCursor? cursor;
+          await (_closing = _close(
+              pair: {
+                ...key.wire,
+                'primaryTraversal': a.traversal,
+                'peerSourceId': peer._key.sourceId,
+                'peerGeneration': peer._key.generation,
+                'peerTraversal': b.traversal,
+              },
+              read: (wire) {
+                cursor = _readPairTerminal(
+                    wire, key, a, aClip, aExtent, peer, bClip, b);
+              }).whenComplete(() => _closing = null));
+          return cursor;
+        },
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      _pairBusy = false;
+    }
+  }
+
+  SignedQueueHandbackCursor? _readPairTerminal(
+      Object? wire,
+      _PrimaryKey key,
+      _Sample a,
+      MixClip aClip,
+      SignedQueueExtent aExtent,
+      MacosSignedQueueDeckB peer,
+      MixClip bClip,
+      _PeerSample b) {
+    if (wire is! Map<Object?, Object?>) return null;
+    try {
+      final rendered = _SignedQueue._int(wire, 'renderedFrames', min: 1);
+      if (_SignedQueue._int(wire, 'schema') != 1 ||
+          _SignedQueue._int(wire, 'outputEpoch') != key.epoch ||
+          _SignedQueue._int(wire, 'structuralSequence') != a.sequence ||
+          rendered < a.rendered ||
+          rendered < b.rendered) {
+        return null;
+      }
+
+      SignedQueueHandbackCursor slot(
+          String name,
+          _PrimaryKey key,
+          MixClip clip,
+          SignedQueueExtent extent,
+          int traversal,
+          double observed,
+          bool playing) {
+        final slot = wire[name];
+        if (slot is! Map<Object?, Object?> ||
+            !key.matchesAssignment(slot) ||
+            _SignedQueue._int(slot, 'sourceRateHz') != extent.rateHz ||
+            _SignedQueue._int(slot, 'traversalRevision') != traversal ||
+            _SignedQueue._flag(slot, 'playing') != playing) {
+          throw _SignedQueue._badReceipt();
+        }
+        final frame = slot['sourceFrame'];
+        if (frame is! double ||
+            !frame.isFinite ||
+            frame < observed ||
+            frame >= extent.frames ||
+            (!playing && frame != observed)) {
+          throw _SignedQueue._badReceipt();
+        }
+        return (
+          cueId: clip.id,
+          queueItemId: clip.queueItemId!,
+          sourceFrame: frame,
+          sourceRateHz: extent.rateHz
+        );
+      }
+
+      final left =
+          slot('slotA', key, aClip, aExtent, a.traversal, a.frame, a.playing);
+      final right = slot('slotB', peer._key, bClip, peer._extent!, b.traversal,
+          b.frame, b.playing);
+      // APPLIED is a command receipt, never an exclusive rendered route.
+      // Only the terminal producer may select a slot, from the drained block.
+      return switch (wire['onAir']) {
+        'A' when a.playing && left.sourceFrame > 0 => left,
+        'B' when b.playing && right.sourceFrame > 0 => right,
+        _ => null,
+      };
+    } on StateError {
+      return null; // Optional malformed certificate cannot revoke a drain.
+    }
+  }
+}

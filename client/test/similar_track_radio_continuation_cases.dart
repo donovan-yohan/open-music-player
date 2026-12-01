@@ -5,8 +5,8 @@ void _testSimilarTrackRadio() {
     _testRadioReviewRegressions();
 
     test('natural EOF signs and plays the exact backend rank', () async {
-      final fixture = _RadioFixture();
-      final h = fixture.harness();
+      final fixture = RadioRequestFixture();
+      final h = fixture.ordinaryHarness();
       addTearDown(h.dispose);
       // A previous queue is recent enough to exclude, but not to seed Radio.
       await h.playback.playTrack(_track(7, seconds: 5));
@@ -49,8 +49,8 @@ void _testSimilarTrackRadio() {
 
     test('deliberate Next at the tail does not produce Radio; natural EOF does',
         () async {
-      final fixture = _RadioFixture();
-      final h = fixture.harness();
+      final fixture = RadioRequestFixture();
+      final h = fixture.ordinaryHarness();
       addTearDown(h.dispose);
       await h.playback
           .playQueue([_track(1, seconds: 5), _track(2, seconds: 5)]);
@@ -69,11 +69,11 @@ void _testSimilarTrackRadio() {
 
     for (final mode in [EndOfQueueMode.off, EndOfQueueMode.shuffleLibrary]) {
       test('${mode.name} never requests Radio', () async {
-        final fixture = _RadioFixture();
+        final fixture = RadioRequestFixture();
         final shuffle = _RecordingContinuationSource(batches: [
           [_track(80, seconds: 5)]
         ]);
-        final h = fixture.harness(mode: mode, shuffle: shuffle);
+        final h = fixture.ordinaryHarness(mode: mode, shuffle: shuffle);
         addTearDown(h.dispose);
         await h.playback.playTrack(_track(1, seconds: 5));
         await h.playToEndOfQueue();
@@ -98,19 +98,21 @@ void _testSimilarTrackRadio() {
     for (final outcome in ['empty', '503', 'malformed', 'unavailable']) {
       test('$outcome settles silently without falling back to Shuffle',
           () async {
-        final fixture = _RadioFixture(
+        final fixture = RadioRequestFixture(
           radioReply: () async => switch (outcome) {
-            'empty' => _radioReply([]),
+            'empty' => radioReplyWithRanks([]),
             '503' => http.Response('{"code":"RADIO_UNAVAILABLE"}', 503),
-            'malformed' => _radioReply([_rankedTrack(91), _rankedTrack('90')]),
-            _ => _radioReply([_rankedTrack(91), _rankedTrack(90)]),
+            'malformed' => radioReplyWithRanks(
+                [rankedRadioTrack(91), rankedRadioTrack('90')]),
+            _ =>
+              radioReplyWithRanks([rankedRadioTrack(91), rankedRadioTrack(90)]),
           },
           unavailableId: outcome == 'unavailable' ? 90 : null,
         );
         final shuffle = _RecordingContinuationSource(batches: [
           [_track(80, seconds: 5)]
         ]);
-        final h = fixture.harness(shuffle: shuffle);
+        final h = fixture.ordinaryHarness(shuffle: shuffle);
         addTearDown(h.dispose);
         await h.playback.playTrack(_track(1, seconds: 5));
         await h.playToEndOfQueue();
@@ -141,8 +143,8 @@ void _testSimilarTrackRadio() {
     ]) {
       test('held recommendation cannot sign after $ownerChange', () async {
         final reply = Completer<http.Response>();
-        final fixture = _RadioFixture(radioReply: () => reply.future);
-        final h = fixture.harness();
+        final fixture = RadioRequestFixture(radioReply: () => reply.future);
+        final h = fixture.ordinaryHarness();
         addTearDown(h.dispose);
         await h.playback.playTrack(_track(1, seconds: 5));
         await h.playToEndOfQueue();
@@ -160,7 +162,7 @@ void _testSimilarTrackRadio() {
         } else {
           h.playback.setEndOfQueueMode(EndOfQueueMode.off);
         }
-        reply.complete(_radioReply([_rankedTrack(91)]));
+        reply.complete(radioReplyWithRanks([rankedRadioTrack(91)]));
         await pumpEventQueue();
         expect(
             fixture.signingBatches,
@@ -180,8 +182,8 @@ void _testSimilarTrackRadio() {
 
     test('repeat keeps ownership of natural EOF without requesting Radio',
         () async {
-      final fixture = _RadioFixture();
-      final h = fixture.harness();
+      final fixture = RadioRequestFixture();
+      final h = fixture.ordinaryHarness();
       addTearDown(h.dispose);
       await h.playback.playTrack(_track(1, seconds: 5));
       await h.playback.setLoopMode(LoopMode.one);
@@ -197,8 +199,8 @@ void _testSimilarTrackRadio() {
     test('auth retirement during signed preparation cannot start Radio',
         () async {
       final signing = Completer<void>();
-      final fixture = _RadioFixture(signingGate: signing);
-      final h = fixture.harness();
+      final fixture = RadioRequestFixture(signingGate: signing);
+      final h = fixture.ordinaryHarness();
       addTearDown(h.dispose);
       await h.playback.playTrack(_track(1, seconds: 5));
       await h.playToEndOfQueue();
@@ -221,8 +223,8 @@ void _testSimilarTrackRadio() {
     test('manual enqueue during signing wins without a duplicate Radio row',
         () async {
       final signing = Completer<void>();
-      final fixture = _RadioFixture(signingGate: signing);
-      final h = fixture.harness();
+      final fixture = RadioRequestFixture(signingGate: signing);
+      final h = fixture.ordinaryHarness();
       addTearDown(h.dispose);
       await h.playback.playTrack(_track(1, seconds: 5));
       await h.playToEndOfQueue();
@@ -242,9 +244,9 @@ void _testSimilarTrackRadio() {
 
     test('wire bounds and numeric IDs do not weaken local exclusions',
         () async {
-      final fixture = _RadioFixture(
-        radioReply: () async =>
-            _radioReply([_rankedTrack(1000), _rankedTrack(900)]),
+      final fixture = RadioRequestFixture(
+        radioReply: () async => radioReplyWithRanks(
+            [rankedRadioTrack(1000), rankedRadioTrack(900)]),
       );
       final source = SimilarTrackRadioContinuationSource(fixture.api);
       final result = await source.inRequestAuthSession((valid) => source.fetch(
@@ -298,12 +300,12 @@ void _testRadioReviewRegressions() {
       () async {
     final heldRank = Completer<http.Response>();
     var first = true;
-    final fixture = _RadioFixture(radioReply: () async {
-      if (!first) return _radioReply([_rankedTrack(92)]);
+    final fixture = RadioRequestFixture(radioReply: () async {
+      if (!first) return radioReplyWithRanks([rankedRadioTrack(92)]);
       first = false;
       return heldRank.future;
     });
-    final h = fixture.harness();
+    final h = fixture.ordinaryHarness();
     addTearDown(h.dispose);
     await h.playback.playQueue([_track(1, seconds: 5), _track(2, seconds: 5)]);
     h.advance(const Duration(seconds: 5));
@@ -318,7 +320,7 @@ void _testRadioReviewRegressions() {
       await h.playback.removeFromQueueByQueueItemId(finalRow.queueItemId);
       incumbent = h.playback.timelineModel;
     } finally {
-      heldRank.complete(_radioReply([_rankedTrack(91)]));
+      heldRank.complete(radioReplyWithRanks([rankedRadioTrack(91)]));
     }
     await pumpEventQueue();
     expect(h.playback.queue.map((item) => item.id), ['1']);
@@ -342,9 +344,9 @@ void _testRadioReviewRegressions() {
     test('review: signed Radio model load stays private ($action)', () async {
       final entered = Completer<void>();
       final release = Completer<void>();
-      final fixture = _RadioFixture(
-          radioReply: () async => _radioReply([_rankedTrack(91)]));
-      final h = fixture.harness(beforeVoiceLoad: (uri) async {
+      final fixture = RadioRequestFixture(
+          radioReply: () async => radioReplyWithRanks([rankedRadioTrack(91)]));
+      final h = fixture.ordinaryHarness(beforeVoiceLoad: (uri) async {
         if (uri.path != '/91.mp3' || entered.isCompleted) return;
         entered.complete();
         await release.future;
@@ -434,11 +436,11 @@ void _testRadioReviewRegressions() {
   for (final mode in EndOfQueueMode.values) {
     test('review: playing endpoint Seek retains ${mode.name} completion policy',
         () async {
-      final fixture = _RadioFixture();
+      final fixture = RadioRequestFixture();
       final shuffle = _RecordingContinuationSource(batches: [
         [_track(80, seconds: 5)]
       ]);
-      final h = fixture.harness(mode: mode, shuffle: shuffle);
+      final h = fixture.ordinaryHarness(mode: mode, shuffle: shuffle);
       addTearDown(h.dispose);
       await h.playback.playTrack(_track(1, seconds: 5));
       h.advance(const Duration(seconds: 1));
@@ -474,8 +476,8 @@ void _testRadioReviewRegressions() {
   for (final repeat in [LoopMode.one, LoopMode.all]) {
     test('review: playing endpoint Seek still honors repeat ${repeat.name}',
         () async {
-      final fixture = _RadioFixture();
-      final h = fixture.harness();
+      final fixture = RadioRequestFixture();
+      final h = fixture.ordinaryHarness();
       addTearDown(h.dispose);
       await h.playback
           .playQueue([_track(1, seconds: 5), _track(2, seconds: 5)]);
@@ -495,8 +497,8 @@ void _testRadioReviewRegressions() {
   test(
       'review: an earlier advancing row seeds Radio but immediate Next does not',
       () async {
-    final fixture = _RadioFixture();
-    final h = fixture.harness();
+    final fixture = RadioRequestFixture();
+    final h = fixture.ordinaryHarness();
     addTearDown(h.dispose);
     await h.playback
         .playQueue([for (var id = 1; id <= 3; id++) _track(id, seconds: 5)]);
@@ -519,70 +521,8 @@ void _testRadioReviewRegressions() {
   });
 }
 
-Map<String, dynamic> _rankedTrack(Object id) => {
-      'track': {'id': id, 'title': 'Ranked $id', 'durationMs': 5412},
-      'reason': id == 90 ? 'same_artist' : 'harmonic_tempo',
-    };
-
-http.Response _radioReply(List<Map<String, dynamic>> ranked) => http.Response(
-    jsonEncode(
-        {'algorithmVersion': 'owned-radio-v1', 'recommendations': ranked}),
-    200);
-
-class _RadioFixture {
-  _RadioFixture({this.radioReply, this.signingGate, this.unavailableId});
-
-  final Future<http.Response> Function()? radioReply;
-  final Completer<void>? signingGate;
-  final int? unavailableId;
-  final storage = SecureStorage(tokenStorage: _RadioTokens());
-  final radioRequests = <http.Request>[];
-  final signingRequests = <http.Request>[];
-  final signingBatches = <List<int>>[];
-
-  late final api = ApiClient(
-      storage: storage,
-      dio: mockQueueDio((request) async {
-        expect(request.method, 'POST');
-        switch (request.url.path) {
-          case '/api/v1/radio/recommendations':
-            radioRequests.add(request);
-            return await radioReply?.call() ??
-                _radioReply([_rankedTrack(91), _rankedTrack(90)]);
-          case '/api/v1/playback/urls':
-            signingRequests.add(request);
-            final ids =
-                (jsonDecode(request.body)['trackIds'] as List).cast<int>();
-            signingBatches.add(ids);
-            if (ids.contains(91)) await signingGate?.future;
-            return http.Response(
-                jsonEncode({
-                  // The descriptor reply need not be in rank order.
-                  'urls': [
-                    for (final id
-                        in ids.reversed.where((id) => id != unavailableId))
-                      {
-                        'trackId': id,
-                        'url': 'https://example.com/$id.mp3',
-                        'expiresAt': DateTime.now()
-                            .toUtc()
-                            .add(const Duration(hours: 1))
-                            .toIso8601String(),
-                        'sourceRevision': 'a' * 64
-                      },
-                  ],
-                  'unavailable': [
-                    if (ids.contains(unavailableId))
-                      {'trackId': unavailableId, 'code': 'AUDIO_UNAVAILABLE'},
-                  ],
-                }),
-                200);
-          default:
-            fail('Unexpected wire request: ${request.url.path}');
-        }
-      }));
-
-  _Harness harness(
+extension on RadioRequestFixture {
+  _Harness ordinaryHarness(
           {EndOfQueueMode mode = EndOfQueueMode.similarRadio,
           QueueContinuationSource? shuffle,
           Future<void> Function(Uri)? beforeVoiceLoad}) =>
@@ -593,32 +533,4 @@ class _RadioFixture {
         accountIdProvider: () async => 'same-account',
         beforeVoiceLoad: beforeVoiceLoad,
       )..playback.setEndOfQueueMode(mode);
-}
-
-class _RadioTokens implements TokenStorageBackend {
-  String? _access = 'fixture-A';
-  String? _refresh = 'A';
-
-  @override
-  Future<String?> getAccessToken() async => _access;
-  @override
-  Future<String?> getRefreshToken() async => _refresh;
-  @override
-  Future<void> saveTokens(
-      {required String accessToken, required String refreshToken}) async {
-    _access = accessToken;
-    _refresh = refreshToken;
-  }
-
-  @override
-  Future<void> clearTokens() async {
-    _access = _refresh = null;
-  }
-
-  @override
-  Future<bool> hasTokens() async => _access != null;
-  @override
-  Future<bool> isBiometricUnlockEnabled() async => false;
-  @override
-  Future<void> setBiometricUnlockEnabled(bool enabled) async {}
 }
