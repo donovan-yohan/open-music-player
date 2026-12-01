@@ -222,6 +222,10 @@ private class Journal {fun initialResume(s:NativePlaybackSource.BorrowedOriginal
 internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<String,MediaGrant>,val items:List<MediaItem>,val lifetime:CoroutineScope) {
  // Ordinary phone preparation has no parked or preview selection.
  private var preview:Any?=null;private var restoredPark:Any?=null
+ private class NaturalCommands // No private radio cut in the source lookup fixture.
+ private class ClockSeek(val target:Long,var loadedAtTarget:Boolean=false)
+ private fun pendingClockSeek():ClockSeek?=null
+ private fun advanceSelectionEpoch(next:Long,replay:NaturalCommands?){check(replay==null);epoch=next}
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  val source=GrantedNativeCallbackSource(graph,grants);val owner=Hardware();private val journal=Journal()
@@ -231,8 +235,8 @@ internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<
  fun dispatchIntent(generation:Long=epoch,recoverOutput:Boolean=false){}
  fun retireSelection(){epoch++;selectedLoaded=false};fun fail(m:String){error=m};fun currentScope()=graph.phoneAudio.current(graph.session.version());fun invalidateState(){};private fun done()=ListenableFuture<Any>()
  private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,source:NativePlaybackSource,deck:Int,generation:Long,resume:Boolean,current:()->Boolean){check(current())}
-'''+block('playback/nativeengine/NativeCallbackPlayer.kt','    override fun handlePrepare(').replace('override fun','private fun',1)+'''
- suspend fun prepare(){handlePrepare();tail?.join()}
+'''+block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun applyPrepare(')+'''
+ suspend fun prepare(){applyPrepare(null);tail?.join()}
 }
 ''')
 put('Work.kt','''package com.soundq.android.lookupprobe

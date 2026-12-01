@@ -1,22 +1,25 @@
 package com.soundq.android.playback.nativeengine
 
+import android.os.Bundle
 import android.os.Looper
 import androidx.media3.common.*
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.soundq.android.AppGraph
 import com.soundq.android.data.AccountScope
 import com.soundq.android.data.AuthState
 import com.soundq.android.data.DiscoveryPreviewInput
 import com.soundq.android.data.DiscoveryReadState
+import com.soundq.android.data.RemoteReadiness
 import com.soundq.android.data.SafeFailure
+import com.soundq.android.data.observeAccountState
 import com.soundq.android.data.deviceaudio.HistoryKey
 import com.soundq.android.playback.*
 import com.soundq.android.playback.QueuePolicy
 import com.soundq.android.data.timeline.*
 import com.soundq.android.playback.listening.ListeningCompletionPlayer
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.combine
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -33,6 +36,7 @@ internal class NativeCallbackPlayer(
     calls: NativeCallbackCalls = JniNativeCallbackCalls,
     private val source: NativeCallbackSource = OriginalAwareNativeSource(graph, grants),
     private val random: Random = Random.Default,
+    accountObserverDispatcher: MainCoroutineDispatcher = Dispatchers.Main,
 ) : SimpleBasePlayer(Looper.getMainLooper()), ListeningCompletionPlayer {
     private var items = emptyList<MediaItem>()
     private var order = emptyList<Int>()
@@ -131,6 +135,7 @@ internal class NativeCallbackPlayer(
         }
         val request = PreviewPreparation(input, scope)
         previewPreparation = request
+        cancelNaturalSuccessor()
         val deck = if (ordinaryDeck == 2) 3 else 2
         val generation = maxOf(epoch, sourceSequence) + 2
         sourceSequence = generation
@@ -195,10 +200,26 @@ internal class NativeCallbackPlayer(
         error = failure?.let { PlaybackException(it, null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED) }
         invalidateState()
     }
+    /** Main-only capture before recommendation IO. Playback and topology ABA are distinct. */
+    internal data class NaturalSuccessorOwner(
+        val occurrence: String, val assignment: Long, val transport: Long, val seek: Long, val queue: Long, val eof: Long,
+    )
+    internal data class NaturalSuccessorReady(val item: MediaItem, val deck: Int, val assignment: Long)
+    internal data class AcceptedNaturalSuccessor(val outgoing: MediaItem, val incoming: MediaItem, val receipt: NativeNaturalHandoffReceipt)
+    internal var onNaturalSuccessorAccepted: ((AcceptedNaturalSuccessor) -> Unit)? = null
+    private class NaturalPreparation(val owner: NaturalSuccessorOwner, val admissionCurrent: () -> Boolean) {
+        var ready: NaturalSuccessorReady? = null // Main only; evidence, not permission to Play
+        @Volatile var handoff: NativeCallbackOwner.NaturalHandoff? = null
+        val token get() = handoff?.token ?: 0L
+        var source: NativePlaybackSource? = null
+        @Volatile var committed = false // The exact decoder may outlive the recommendation intent.
+        var published = false // Main only; a removed standby is not publication.
+    }
+
     private class Successor(val item: MediaItem, val grant: MediaGrant, val uri: String,
         val deck: Int, val identity: Long, val outgoing: MediaItem, val outgoingGrant: MediaGrant,
         val outgoingUri: String, val outgoingDeck: Int, val outgoingIdentity: Long, val outgoingEof: Long,
-        val speed: Double = 1.0) {
+        val speed: Double = 1.0, val natural: NaturalPreparation? = null) {
         var canArm = false
         var bindingFollowsSource = false
         var armed = false
@@ -206,28 +227,256 @@ internal class NativeCallbackPlayer(
         var completed = false
         var playAlongRevision: String? = null
     }
+    // A committed pair can outlive both the speculative Media3 timeline and
+    // the foreground assignment. Keep only this exact pair through canonical
+    // admission and the existing outgoing/incoming decoder retirement paths.
+    private class AcceptedNaturalGrants(val candidate: Successor) {
+        var outgoingDraining = true
+        var incomingDraining = true
+    }
+    private var acceptedNaturalGrants: AcceptedNaturalGrants? = null
+    internal var onNaturalGrantRetired: ((String, MediaGrant) -> Unit)? = null
+
+    internal fun retainsNaturalSourceGrant(uri: String, grant: MediaGrant): Boolean {
+        retiringUnprojectedCut?.let {
+            if (uri == it.uri && grant === it.grant && grants[uri] === grant)
+                return graph.session.radioRealmReadiness(grant.scope) != RemoteReadiness.Retired
+        }
+        if (grants[uri] !== grant) return false
+        val staged = successor?.takeIf { !released && it.natural != null }
+        if (staged != null && (uri == staged.outgoingUri && grant === staged.outgoingGrant || uri == staged.uri && grant === staged.grant) &&
+            grants[staged.outgoingUri] === staged.outgoingGrant && grants[staged.uri] === staged.grant)
+            return graph.session.radioRealmReadiness(grant.scope) != RemoteReadiness.Retired
+        val accepted = acceptedNaturalGrants ?: return false
+        val c = accepted.candidate
+        val required = when {
+            uri == c.outgoingUri && grant === c.outgoingGrant -> accepted.outgoingDraining || (!released && hasNaturalRow(c.outgoing, uri))
+            uri == c.uri && grant === c.grant -> accepted.incomingDraining || (!released && hasNaturalRow(c.item, uri))
+            else -> false
+        }
+        // A same-realm secure save may withhold a bearer without ending custody.
+        // Retention alone cannot admit playback or publish a receipt.
+        return required && graph.session.radioRealmReadiness(grant.scope) != RemoteReadiness.Retired
+    }
+
+    private fun hasNaturalRow(item: MediaItem, uri: String): Boolean = items.any {
+        it.mediaId == item.mediaId && it.localConfiguration?.uri?.toString() == uri
+    }
+
+    private fun settleNaturalGrantRetirement(record: AcceptedNaturalGrants, outgoing: Boolean) {
+        if (acceptedNaturalGrants !== record) return
+        val owed = if (outgoing) record.outgoingDraining else record.incomingDraining
+        if (!owed) return // A later full unload/close must not duplicate a per-deck receipt.
+        if (outgoing) record.outgoingDraining = false else record.incomingDraining = false
+        val c = record.candidate
+        if (!record.outgoingDraining && !record.incomingDraining &&
+            (released || !hasNaturalRow(c.outgoing, c.outgoingUri) && !hasNaturalRow(c.item, c.uri))) {
+            acceptedNaturalGrants = null
+        }
+        val grant = if (outgoing) c.outgoingGrant else c.grant
+        // Actual realm teardown owns its grant map. Only report to a still-current realm.
+        if (graph.session.radioRealmReadiness(grant.scope) != RemoteReadiness.Retired) {
+            onNaturalGrantRetired?.invoke(if (outgoing) c.outgoingUri else c.uri, grant)
+        }
+    }
+
+    private fun settleNaturalGrantPair(record: AcceptedNaturalGrants?) {
+        if (record == null) return
+        settleNaturalGrantRetirement(record, outgoing = true)
+        settleNaturalGrantRetirement(record, outgoing = false)
+    }
+
     @Volatile private var successor: Successor? = null
     @Volatile private var retainedSuccessor: Successor? = null
     private var successorJob: Job? = null
     private var successorRevision = 0L
     private var successorAttempt: String? = null
-    private fun successorCurrent(c: Successor) = successor === c && currentScope() &&
-        grants[c.uri] === c.grant && c.grant.current(graph) &&
-        grants[c.outgoingUri] === c.outgoingGrant && c.outgoingGrant.current(graph)
+    private enum class NaturalCommand(val readsTopology: Boolean = false, val writesTopology: Boolean = false,
+        val startsPlayback: Boolean? = null) {
+        Set(writesTopology = true), Edit(readsTopology = true, writesTopology = true),
+        Prepare(readsTopology = true), Seek(readsTopology = true), Play(readsTopology = true, startsPlayback = true),
+        Pause(startsPlayback = false), Stop(startsPlayback = false), Mode,
+    }
+    private class NaturalTopology { var accepted = false }
+    private class NaturalTransport(val startsPlayback: Boolean)
+    private class NaturalCommands(val preparation: NaturalPreparation, val accountVersion: Long, @Volatile var generation: Long) {
+        var tail: Job? = null
+        var unsettledTopology: NaturalTopology? = null
+        @Volatile var transport: NaturalTransport? = null
+    }
+    @Volatile private var naturalCommands: NaturalCommands? = null
+    private fun successorCurrent(c: Successor): Boolean {
+        if (successor !== c || grants[c.uri] !== c.grant || grants[c.outgoingUri] !== c.outgoingGrant) return false
+        val natural = c.natural ?: return currentScope() && c.grant.current(graph) && c.outgoingGrant.current(graph)
+        val reservation = natural.handoff
+        val realmCurrent = if (reservation == null) graph.session.remoteCurrent(c.grant.scope)
+            else graph.session.radioFrameReadiness(c.grant.scope, reservation) != RemoteReadiness.Retired
+        return realmCurrent && natural.owner.transport == transportRevision && natural.admissionCurrent()
+    }
+
+    private fun naturalIncumbentCurrent(c: Successor) = selectedLoaded && ordinaryDeck == c.outgoingDeck &&
+        ordinaryIdentity == c.outgoingIdentity && selected()?.mediaId == c.outgoing.mediaId &&
+        activeGrant === c.outgoingGrant && activeUri == c.outgoingUri && arrangement == null && preview == null
+
+    private fun naturalAssignmentCurrent(c: Successor) = naturalIncumbentCurrent(c) &&
+        grants[c.outgoingUri] === c.outgoingGrant && grants[c.uri] === c.grant
+
+
+    internal fun captureNaturalSuccessorOwner(): NaturalSuccessorOwner? {
+        val outgoing = selected() ?: return null
+        val grant = activeGrant ?: return null
+        if (released || arrangement != null || preview != null || previewPreparation != null || previewQueueTransient ||
+            !selectedLoaded || playback != Player.STATE_READY || !intent || !acknowledgedPlaying || seekAwaitingObservation() || cueReserved || naturalCommands != null ||
+            repeat != Player.REPEAT_MODE_OFF || NativeCallbackTraversal.next(activeOrder(), index, repeat, true) != null ||
+            grant.device != null || grant.localOnly || grant.originalOnly || !assignmentCurrent() || !graph.session.remoteCurrent(grant.scope) ||
+            !QueuePolicy.acceptsAppend(items.size, 1)) return null
+        return NaturalSuccessorOwner(outgoing.mediaId, ordinaryIdentity, transportRevision, explicitSeek, successorRevision, eofCount)
+    }
+
+    /** Uses the service-issued full-source grant, never a caller URL or preview.
+     * [admissionCurrent] must be nonblocking/thread-safe and fence the captured mode/deadline.
+     * The spare stays hidden until an exact renderer-owned natural handoff. */
+    internal fun stageNaturalSuccessor(capture: NaturalSuccessorOwner, item: MediaItem, admissionCurrent: () -> Boolean): Boolean {
+        if (capture != captureNaturalSuccessorOwner() || successor != null || successorJob != null || retiringSuccessors != 0 || !admissionCurrent()) return false
+        val uri = item.localConfiguration?.uri?.takeIf { it.scheme == "soundq" }?.toString() ?: return false
+        val grant = grants[uri] ?: return false
+        val outgoing = activeGrant ?: return false
+        val metadata = item.mediaMetadata.extras ?: return false
+        if (grant.device != null || grant.localOnly || grant.originalOnly || !grant.current(graph) ||
+            grant.scope.epoch != outgoing.scope.epoch || grant.scope.accountId != outgoing.scope.accountId ||
+            grant.track == outgoing.track || metadata.getLong("trackId") != grant.track.value ||
+            metadata.getBoolean("localOnly") || metadata.getString("originalImportOperation") != null || item.mediaId.isBlank() ||
+            items.any { it.mediaId == item.mediaId || it.localConfiguration?.uri?.toString() == uri }) return false
+        return startSuccessor(item, grant, uri, NaturalPreparation(capture, admissionCurrent))
+    }
+
+    internal fun preparedNaturalSuccessor(capture: NaturalSuccessorOwner): NaturalSuccessorReady? {
+        val candidate = successor ?: return null
+        val preparation = candidate.natural ?: return null
+        return preparation.ready?.takeIf { preparation.owner == capture && capture == captureNaturalSuccessorOwner() && successorCurrent(candidate) }
+    }
+
+    private fun cancelNaturalSuccessor() {
+        if (successor?.natural != null) cancelSuccessor()
+    }
+
+    private fun naturalCommitWon(natural: NaturalPreparation): Boolean =
+        natural.committed || (natural.handoff?.revokeExact() == true).also { if (it) natural.committed = true }
+
+    private fun finishNaturalAdmission(natural: NaturalPreparation) {
+        naturalCommitWon(natural)
+        natural.handoff?.takeUnless { pendingNaturalProjection?.reservation === it }
+            ?.let(graph.session::unregisterRadioFrame)
+    }
+
+    /** Service command/preference admission calls this *before* advancing its
+     * own intent stamp. No lock, coroutine dispatch or queued cancel can win
+     * this race for it. True means native frame-zero commitment already won. */
+    internal fun revokeNaturalSuccessor(): Boolean {
+        val natural = successor?.natural ?: return false
+        if (naturalCommitWon(natural)) return true
+        cancelNaturalSuccessor()
+        return false
+    }
+
+    private fun ownsNaturalCommands(batch: NaturalCommands): Boolean =
+        !released && naturalCommands === batch && batch.generation == epoch && graph.session.version() == batch.accountVersion
+
+    // Only the private effect crossing its own epoch boundary can carry replay
+    // forward. A public call from a listener is a new admission, not that effect.
+    private fun advanceSelectionEpoch(next: Long, replay: NaturalCommands?) {
+        if (replay != null) check(ownsNaturalCommands(replay))
+        epoch = next
+        if (replay != null) replay.generation = next
+    }
+
+    /** Serialize command admission behind the exact cut, not Media3's optimistic
+     * timeline. A dependent command captures the unsettled topology it was
+     * admitted against; a later deliberate retry does not inherit that debt. */
+    private fun admitNaturalCommand(command: NaturalCommand, action: (NaturalCommands?) -> ListenableFuture<*>): ListenableFuture<*> {
+        val batch = naturalCommands?.takeIf(::ownsNaturalCommands) ?: run {
+            val preparation = successor?.natural?.takeIf(::naturalCommitWon) ?: return action(null)
+            NaturalCommands(preparation, graph.session.version(), epoch).also { naturalCommands = it }
+        }
+        val predecessor = batch.tail
+        val dependency = batch.unsettledTopology.takeIf { command.readsTopology }
+        val topology = if (command.writesTopology) NaturalTopology().also { batch.unsettledTopology = it } else null
+        val transport = command.startsPlayback?.let { NaturalTransport(it).also { batch.transport = it } }
+        val result = SettableFuture.create<Any?>()
+        fun settleTopology(accepted: Boolean) {
+            if (topology == null) return
+            topology.accepted = accepted
+            // Clear before completing the public future: completion can admit a fresh retry.
+            if (batch.unsettledTopology === topology) batch.unsettledTopology = null
+        }
+        val job = lifetime.launch(start = CoroutineStart.LAZY) {
+            try {
+                predecessor?.join()
+                if (!batch.preparation.published && ownsNaturalCommands(batch)) {
+                    val timedOut = withTimeoutOrNull(2_000) {
+                        while (successor?.natural === batch.preparation && ownsNaturalCommands(batch)) {
+                            val sample = owner.snapshot { !released }
+                            if (!ownsNaturalCommands(batch)) break
+                            observe(sample)
+                            if (successor?.natural === batch.preparation) delay(10)
+                        }
+                        true
+                    } == null
+                    if (!batch.preparation.published && ownsNaturalCommands(batch)) {
+                        // Fail this queue, not the renderer receipt.
+                        naturalCommands = null
+                        if (timedOut) result.setException(IllegalStateException("Committed successor receipt is unavailable"))
+                        else result.cancel(false)
+                        return@launch
+                    }
+                }
+                if (!ownsNaturalCommands(batch) || result.isCancelled || dependency?.accepted == false) {
+                    settleTopology(false)
+                    result.cancel(false)
+                    return@launch
+                }
+                if (command == NaturalCommand.Play && batch.transport !== transport) {
+                    result.set(null) // Superseded intent is settled, but never sent to native.
+                    return@launch
+                }
+                // Private handlers synchronously admit their effect (native readiness is separate).
+                // Never accept topology from an exception or a still-pending effect future.
+                val applied = Futures.getDone(action(batch))
+                val owned = ownsNaturalCommands(batch)
+                settleTopology(owned)
+                if (owned) result.set(applied) else result.cancel(false)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                settleTopology(false)
+                result.setException(e)
+            } finally {
+                if (topology != null && batch.unsettledTopology === topology) settleTopology(false)
+                if (naturalCommands === batch && batch.tail === coroutineContext[Job]) naturalCommands = null
+            }
+        }
+        job.invokeOnCompletion { if (!result.isDone && it != null) result.cancel(false) }
+        batch.tail = job
+        job.start()
+        return result
+    }
 
     /** Explicit edits permit retry; a failed optional source stays latched across polls. */
     private fun cancelSuccessor(preserveAttempt: Boolean = false,natural:Boolean=false) {
         val c = successor
+        c?.natural?.let(::finishNaturalAdmission)
         // Publish the exact kept deck to the reader before revoking pair authority.
         // This also covers an edit after the overlap already selected the incoming deck.
         val kept = c?.takeIf { ordinaryDeck == it.deck && ordinaryIdentity == it.identity }
         if (kept != null) retainedSuccessor = kept
+        if (kept?.natural?.published == true) acceptedNaturalGrants = AcceptedNaturalGrants(kept)
+        val radioGrants = acceptedNaturalGrants
         val keepBinding = kept?.bindingFollowsSource == true
         val preparation = successorJob
         successorRevision++
         if (c != null && !keepBinding) preparation?.cancel()
         if (!preserveAttempt) successorAttempt = null
         successor = null
+        if (c?.natural != null && kept == null) grants.remove(c.uri, c.grant)
         if (c != null) {
             val keepDeck = ordinaryDeck; val keepIdentity = ordinaryIdentity
             val otherDeck = if (keepDeck == c.deck) c.outgoingDeck else c.deck
@@ -241,8 +490,19 @@ internal class NativeCallbackPlayer(
                 predecessor?.join()
                 if (c.armed || c.arming) owner.crossfade(keepDeck, keepIdentity, otherDeck, otherIdentity, 0) { true }
                 val unloaded = owner.unloadDeck(otherDeck)
-                if (unloaded) retiringSuccessors--
-                if (!unloaded && !released) fail("Crossfade source could not be released")
+                if (unloaded) {
+                    retiringSuccessors--
+                    // A positive serialized slot drain also covers a matching accepted debt
+                    // left by an earlier refusal. A false result leaves the backing owned.
+                    radioGrants?.let { record ->
+                        when (otherDeck) {
+                            record.candidate.outgoingDeck -> settleNaturalGrantRetirement(record, outgoing = true)
+                            record.candidate.deck -> settleNaturalGrantRetirement(record, outgoing = false)
+                            else -> Unit
+                        }
+                    }
+                }
+                if (!unloaded && !released && c.natural == null) fail("Crossfade source could not be released")
                 if (unloaded && ordinaryIdentity == keepIdentity && playAlongOverlap) {
                     playAlongOverlap = false
                     publishPlayAlongSource()
@@ -255,7 +515,7 @@ internal class NativeCallbackPlayer(
     private fun prepareSuccessor() {
         val preference = graph.crossfadePreferences.state.value
         if (!preference.ready || preference.error || preference.seconds == 0 || released || arrangement != null || preview != null ||
-            !selectedLoaded || playback != Player.STATE_READY || successor != null || successorJob != null || seekAwaitingObservation() || cueReserved) return
+            !selectedLoaded || playback != Player.STATE_READY || successor != null || successorJob != null || retiringSuccessors != 0 || seekAwaitingObservation() || cueReserved) return
         // Finite crossfade scheduling needs sealed endpoints. Do not repeatedly
         // acquire/cancel successors while this local source end is still unknown.
         if(activeGrant?.device!=null && selected()?.mediaId !in durations)return
@@ -266,15 +526,20 @@ internal class NativeCallbackPlayer(
         val attempt = "$ordinaryIdentity/${item.mediaId}/${preference.revision}"
         if (successorAttempt == attempt) return
         successorAttempt = attempt
+        startSuccessor(item, grant, uri)
+    }
+
+    private fun startSuccessor(item: MediaItem, grant: MediaGrant, uri: String, natural: NaturalPreparation? = null): Boolean {
         val generation = epoch; val revision = successorRevision
         sourceSequence = maxOf(sourceSequence, epoch) + 2
-        val c = Successor(item, grant, uri, 1 - ordinaryDeck, sourceSequence, selected() ?: return,
-            activeGrant ?: return, activeUri ?: return, ordinaryDeck, ordinaryIdentity, eofCount, loadSpeed(item))
+        val c = Successor(item, grant, uri, 1 - ordinaryDeck, sourceSequence, selected() ?: return false,
+            activeGrant ?: return false, activeUri ?: return false, ordinaryDeck, ordinaryIdentity, eofCount, loadSpeed(item), natural)
         successor = c
         fun current() = !released && epoch == generation && successorRevision == revision && successorCurrent(c)
         // Acquisition/JNI still need the pair. A kept decoder and listening binding
         // outlive that pair and require only their own grant and the selection lifetime.
-        fun sourceCurrent() = current() || (!released && epoch == generation && retainedSuccessor === c &&
+        fun sourceCurrent() = current() || (!released && epoch == generation &&
+            (retainedSuccessor === c || successor === c && natural?.committed == true) &&
             currentScope() && grants[uri] === grant && grant.current(graph))
         val predecessor = tail
         preparing.incrementAndGet()
@@ -285,11 +550,21 @@ internal class NativeCallbackPlayer(
                 withContext(NonCancellable + Dispatchers.IO) { file = source.acquire(item, ::sourceCurrent) }
                 ensureActive(); check(current())
                 val acquired = requireNotNull(file)
+                val initialPosition = if (natural == null) journal.initialResume(acquired, grant, c.deck) else 0L
                 transferred = true
-                check(withContext(NonCancellable) { owner.loadDeck(c.deck, acquired, c.identity, c.identity, journal.initialResume(acquired,grant,c.deck), ::current, c.speed) })
+                check(withContext(NonCancellable) { owner.loadDeck(c.deck, acquired, c.identity, c.identity, initialPosition, ::current, c.speed) })
                 check(current())
                 c.playAlongRevision = (acquired as? NativePlaybackSource.OwnedTemporary)?.playAlongRevision
-                if (acquired is NativePlaybackSource.BorrowedOriginal) {
+                if (natural != null) {
+                    check(owner.controlDeck(c.deck, 7, volume.toDouble(), ::current))
+                    check(current())
+                    // A bounded wait uses the same native receipt as ordinary load.
+                    // Only a subsequent coherent pair sample records pre-EOF readiness.
+                    awaitDeckReady(c.deck, c.identity, ::current)
+                    check(current())
+                    natural.source = acquired
+                    c.canArm = true
+                } else if (acquired is NativePlaybackSource.BorrowedOriginal) {
                     owner.controlDeck(c.deck, 7, volume.toDouble(), ::current)
                     check(current())
                     c.bindingFollowsSource = true
@@ -303,7 +578,7 @@ internal class NativeCallbackPlayer(
                     bindJournal(item,grant,acquired,c.deck,c.identity,true,::current,::sourceCurrent)
                     owner.controlDeck(c.deck, 7, volume.toDouble(), ::current)
                 }
-            } catch (_: CancellationException) { }
+            } catch (_: CancellationException) { if (natural != null && current()) cancelNaturalSuccessor() }
             catch (_: Exception) {
                 if (c.bindingFollowsSource && ordinaryDeck == c.deck && ordinaryIdentity == c.identity && sourceCurrent())
                     fail("Audio source could not be prepared. Check Local audio access or choose the file again.")
@@ -321,11 +596,239 @@ internal class NativeCallbackPlayer(
         }
         job.invokeOnCompletion { preparing.decrementAndGet() }
         successorJob = job; tail = job; job.start()
+        return true
+    }
+
+    /** A failed secure save can retire the reservation without retiring the
+     * incumbent realm: a successful same-epoch retry may hide both auth edges
+     * from Main. Drain the exact cut even if its receipt has not arrived. */
+    private fun drainRetiredNaturalCut(snapshot: NativeCallbackSnapshot?): Boolean {
+        val c = successor ?: return false
+        val preparation = c.natural?.takeUnless { it.published } ?: return false
+        val reservation = preparation.handoff ?: return false
+        if (!naturalIncumbentCurrent(c)) return false
+        val retiredInLiveRealm = synchronized(graph.session) {
+            graph.session.radioRealmReadiness(c.grant.scope) == RemoteReadiness.Ready &&
+                graph.session.radioFrameReadiness(c.grant.scope, reservation) == RemoteReadiness.Retired
+        }
+        if (!retiredInLiveRealm || !naturalCommitWon(preparation)) return false
+
+        // The cut proves A crossed EOF, not that B may become visible. Keep A
+        // selected, spend its crossing without dispatching completion, and let
+        // the ordinary per-slot drain close B before that slot can be reused.
+        val ended = snapshot?.decks?.getOrNull(c.outgoingDeck)?.takeIf {
+            it.identity == c.outgoingIdentity && it.generation == c.outgoingIdentity && it.eofCount > c.outgoingEof
+        }
+        position = ended?.positionMs?.coerceAtLeast(0) ?: duration(c.outgoing).takeIf { it > 0 } ?: position
+        eofCount = maxOf(eofCount, ended?.eofCount ?: (c.outgoingEof + 1))
+        if (naturalCommands?.preparation === preparation) naturalCommands = null
+        transportRevision++
+        intent = false; acknowledgedPlaying = false
+        if (!outputUnavailable && snapshot?.error == 0) playback = Player.STATE_ENDED
+        retireAudibleUnprojectedCut(c, preparation)
+        return true
+    }
+
+    private var retiringUnprojectedCut: Successor? = null
+    private var unprojectedCutCloseAfter: Job? = null
+
+    private fun settleUnprojectedCut(c: Successor) {
+        if (retiringUnprojectedCut !== c) return
+        retiringUnprojectedCut = null
+        grants.remove(c.uri, c.grant)
+    }
+
+    private fun retireAudibleUnprojectedCut(c: Successor, preparation: NaturalPreparation) {
+        // Detach publication/command authority immediately, but pin the exact
+        // hidden backing until the serialized slot (or owner) releases it.
+        retiringUnprojectedCut = c
+        finishNaturalAdmission(preparation)
+        successor = null; successorRevision++; successorAttempt = null
+        successorJob?.cancel()
+        retiringSuccessors++
+        journal.retire(c.deck)
+        val predecessor = tail
+        val drain = lifetime.launch(start = CoroutineStart.LAZY) {
+            predecessor?.join()
+            // Operation 11 names B's generation. FIFO admission is not quiet;
+            // handoffPaused is the native post-block structural acknowledgement.
+            val paused = owner.pauseForHandoff(c.deck, c.identity) && withTimeoutOrNull(2_000) {
+                var acknowledged = false
+                while (!acknowledged) {
+                    val state = owner.snapshot { true } ?: break
+                    if (state.error != 0) break
+                    val deck = state.decks.getOrNull(c.deck) ?: break
+                    if (deck.identity != c.identity || deck.generation != c.identity) break
+                    acknowledged = deck.error == 0 && deck.handoffPaused && !deck.playing
+                    if (!acknowledged) delay(10)
+                }
+                acknowledged
+            } == true
+            // One fallback on the same reserved slot, not a retry loop. A
+            // decoder/reader release, not silence, authorizes removing the grant.
+            if (owner.unloadDeck(c.deck) || owner.unloadDeck(c.deck)) {
+                retiringSuccessors--
+                settleUnprojectedCut(c)
+            } else if (!released) {
+                // No new slot can load ahead of this tail. Close the owner if
+                // the exact cut cannot be drained; never reopen it for old work.
+                unprojectedCutCloseAfter = coroutineContext[Job]
+                error = PlaybackException(if (paused) "Audio source could not be released" else "Audio output could not be stopped",
+                    null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+                handleRelease()
+                invalidateState()
+            }
+        }
+        tail = drain
+        drain.start()
+    }
+
+    private fun observeNaturalReceipt(snapshot: NativeCallbackSnapshot): Boolean {
+        val c = successor ?: return false
+        val preparation = c.natural ?: return false
+        val receipt = snapshot.naturalHandoff ?: return false
+        // The cut itself proves a natural crossing, even when the route error
+        // masks the ordinary deck's readiness and journal end projection.
+        val a = snapshot.decks.getOrNull(c.outgoingDeck)
+        val b = snapshot.decks.getOrNull(c.deck)
+        if (receipt.token != preparation.token || receipt.outgoingAssignment != c.outgoingIdentity ||
+            receipt.incomingAssignment != c.identity || receipt.endCount <= 0 || receipt.firstOutputFrame <= 0 ||
+            a?.identity != c.outgoingIdentity || a.generation != c.outgoingIdentity || a.eofCount <= c.outgoingEof ||
+            b?.identity != c.identity || b.generation != c.identity || b.sourceRate <= 0 || b.sourceFrames <= 0) return false
+        preparation.committed = true
+        val reservation = preparation.handoff ?: return false
+        if (graph.session.radioFrameReadiness(c.grant.scope, reservation) != RemoteReadiness.Ready) return false
+        // Policy/deadline may revoke pending work, not a frame already returned.
+        // The actual ordinary selection and both live account grants still own publication.
+        if (!naturalAssignmentCurrent(c)) {
+            if (graph.session.radioRealmReadiness(c.grant.scope) == RemoteReadiness.Ready) cancelNaturalSuccessor()
+            return false
+        }
+        return promoteNatural(c, preparation, b, receipt)
+    }
+
+    private fun observeNaturalPreparation(c: Successor, preparation: NaturalPreparation, snapshot: NativeCallbackSnapshot): Boolean {
+        preparation.handoff?.let { reservation ->
+            when (graph.session.radioFrameReadiness(c.grant.scope, reservation)) {
+                RemoteReadiness.Saving -> return true // Hold the standby/receipt through same-realm secure save.
+                RemoteReadiness.Retired -> {
+                    if (naturalCommitWon(preparation)) return true // Only realm cleanup owns this grant now.
+                    cancelNaturalSuccessor()
+                    return false
+                }
+                RemoteReadiness.Ready -> Unit
+            }
+        }
+        val a = snapshot.decks.getOrNull(c.outgoingDeck)
+        val b = snapshot.decks.getOrNull(c.deck)
+        val ended = a?.let { it.identity == c.outgoingIdentity && it.generation == c.outgoingIdentity && it.eofCount > c.outgoingEof } == true
+        if (!successorCurrent(c) || b?.let { it.identity == c.identity && it.generation == c.identity && it.error != 0 } == true) {
+            // A published older poll may be missing a commitment that already won.
+            if (assignmentCurrent() && grants[c.uri] === c.grant && naturalCommitWon(preparation)) return true
+            cancelNaturalSuccessor()
+            return false
+        }
+        if (ended) {
+            if (preparation.token != 0L && (snapshot.naturalHandoffPending == preparation.token || naturalCommitWon(preparation))) return true
+            cancelNaturalSuccessor()
+            return false
+        }
+        preparation.ready = if (c.canArm && a != null && b != null && a.identity == c.outgoingIdentity && a.generation == c.outgoingIdentity &&
+            a.playing && a.ready && a.error == 0 && a.eofCount == c.outgoingEof && b.identity == c.identity && b.generation == c.identity &&
+            b.ready && !b.preparing && !b.playing && b.sourceRate > 0 && b.sourceFrames > 0 && b.sourceFrame == 0.0 && b.eofCount == 0L)
+            NaturalSuccessorReady(c.item, c.deck, c.identity) else null
+        if (preparation.ready != null && preparation.token == 0L && a != null && b != null && a.traversalRevision > 0 && b.traversalRevision > 0) {
+            val reservation = owner.reserveNaturalHandoff()
+            if (reservation != null) {
+                if (!graph.session.registerRadioFrame(c.grant.scope, reservation)) {
+                    reservation.revokeExact() // Never armed; the account monitor did not adopt it.
+                    cancelNaturalSuccessor()
+                    return false
+                }
+                preparation.handoff = reservation
+                lifetime.launch {
+                    if (!owner.armNaturalHandoff(reservation, c.outgoingDeck, c.outgoingIdentity, a.traversalRevision,
+                            c.deck, c.identity, b.traversalRevision) { successorCurrent(c) } && successor === c) cancelNaturalSuccessor()
+                }
+            }
+        }
+        return false
+    }
+
+    // Media3 may defer getState while a command is pending. A native commitment is
+    // not yet a public row; keep its preimage until the first realm-qualified read.
+    private class NaturalProjection(val grant: MediaGrant, val uri: String, val occurrence: String,
+        val priorOccurrence: String, val priorPosition: Long, val reservation: NativeCallbackOwner.NaturalHandoff) {
+        fun matches(item: MediaItem) = item.mediaId == occurrence && item.localConfiguration?.uri?.toString() == uri
+    }
+    private var pendingNaturalProjection: NaturalProjection? = null
+    private fun discardUnprojectedNatural() {
+        val projection = pendingNaturalProjection ?: return
+        pendingNaturalProjection = null
+        graph.session.unregisterRadioFrame(projection.reservation)
+        val removed = items.indexOfFirst(projection::matches)
+        if (removed < 0) return
+        items = items.filterIndexed { i, _ -> i != removed }
+        order = order.filter { it != removed }.map { if (it > removed) it - 1 else it }
+        if (index == removed) {
+            val prior = items.indexOfFirst { it.mediaId == projection.priorOccurrence }
+            index = if (prior >= 0) prior else removed.coerceAtMost(items.lastIndex).coerceAtLeast(0)
+            position = if (prior >= 0) projection.priorPosition else 0
+        } else if (index > removed) index--
+        durations.remove(projection.occurrence)
+        grants.remove(projection.uri, projection.grant)
+    }
+    private fun promoteNatural(c: Successor, preparation: NaturalPreparation, b: NativeCallbackDeck, receipt: NativeNaturalHandoffReceipt): Boolean {
+        val reservation = preparation.handoff ?: return false
+        if (graph.session.radioFrameReadiness(c.grant.scope, reservation) != RemoteReadiness.Ready) return true
+        val acquired = preparation.source ?: return false
+        val extras = (c.item.mediaMetadata.extras?.let(::Bundle) ?: Bundle()).apply {
+            putString("origin", "Continuation")
+        }
+        val incoming = c.item.buildUpon().setMediaMetadata(c.item.mediaMetadata.buildUpon().setExtras(extras).build()).build()
+        val oldSize = items.size
+        val projection = NaturalProjection(c.grant, c.uri, incoming.mediaId, c.outgoing.mediaId, position, reservation)
+        pendingNaturalProjection = projection
+        order = NativeCallbackTraversal.insert(order, oldSize, 1, index, false, true, emptySet(), shuffle)
+        items = items + incoming
+        index = oldSize
+        ordinaryDeck = c.deck; ordinaryIdentity = c.identity; activeGrant = c.grant; activeUri = c.uri
+        durations[c.item.mediaId] = b.durationMs
+        ordinaryPlayAlongRevision = c.playAlongRevision
+        position = b.positionMs; eofCount = 0
+        // A faulted route cannot authorize transport; keep its error/IDLE while
+        // publishing the decoder and consumed cursor that explicit retry owns.
+        acknowledgedPlaying = !outputUnavailable && b.playing
+        if (!outputUnavailable) playback = if (b.ready) Player.STATE_READY else Player.STATE_BUFFERING
+        preparation.published = true
+        cancelSuccessor(natural = true) // keep B, drain accepted A evidence, then unassign/join A
+        val retirement = tail
+        val generation = epoch
+        fun journalCurrent() = !released && epoch == generation && retainedSuccessor === c && grants[c.uri] === c.grant && c.grant.current(graph)
+        tail = lifetime.launch {
+            retirement?.join()
+            if (journalCurrent()) try { journal.bind(incoming, c.grant, acquired, b, c.deck, ::journalCurrent) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Optional history must not interrupt admitted audio. */ }
+        }
+        val accepted = AcceptedNaturalSuccessor(c.outgoing, incoming, receipt)
+        val revision = transportRevision
+        invalidateState()
+        if (graph.session.radioRealmReadiness(c.grant.scope) == RemoteReadiness.Retired ||
+            pendingNaturalProjection === projection && graph.session.radioFrameReadiness(c.grant.scope, reservation) == RemoteReadiness.Retired) return true
+        onNaturalSuccessorAccepted?.invoke(accepted)
+        for (callback in completions.toList()) {
+            if (epoch != generation || transportRevision != revision ||
+                graph.session.radioRealmReadiness(c.grant.scope) == RemoteReadiness.Retired) break
+            callback(c.outgoing)
+        }
+        return true
     }
 
     /** Native gains and cursors, never a UI/poll gain scheduler. Returns true on EOF handoff. */
     private fun observeSuccessor(snapshot: NativeCallbackSnapshot): Boolean {
         val c = successor ?: return false
+        c.natural?.let { return observeNaturalReceipt(snapshot) || successor === c && observeNaturalPreparation(c, it, snapshot) }
         if (!successorCurrent(c)) { intent = false; retireSelection(); playback = Player.STATE_IDLE; return true }
         val a = snapshot.decks.getOrNull(c.outgoingDeck) ?: return false
         val b = snapshot.decks.getOrNull(c.deck) ?: return false
@@ -457,7 +960,7 @@ internal class NativeCallbackPlayer(
         if(logicalRows) {
             val remaining=items.filterNot(::logical)
             val fallback=index.coerceIn(0,(remaining.size-1).coerceAtLeast(0))
-            mutate(remaining,rebuilt(remaining,fallback),fallback,!selectedLogical)
+            mutate(remaining,rebuilt(remaining,fallback),fallback,null,!selectedLogical)
         }
         invalidateState()
         val retired = tail
@@ -559,28 +1062,27 @@ internal class NativeCallbackPlayer(
     @JvmName("nativeDiagnostics")
     internal fun nativeDiagnostics(): String = owner.diagnostics
     internal fun nativeTraversalForTest(): List<Int> = order.toList()
-    private val accountJob = jobs.launch {
-        combine(graph.session.state, graph.session.scopeRevision) { state, _ -> state }.collect { auth ->
-            preview?.let { installed ->
-                if (graph.session.previewOwnerCurrent(installed.scope)) return@collect
-                finishDiscoveryPreview(restore =
-                    graph.session.rotationCurrent(installed.scope) || graph.session.resumesLocal(installed.scope))
-            }
-            val scope = queueScope
-            if(items.isNotEmpty()&&scope==null&&!graph.phoneAudio.current(queueVersion)){clearQueue();invalidateState()}
-            if (items.isNotEmpty() && scope != null && !graph.session.current(scope)) {
-                // A same-account secure save can withdraw ordinary authority while
-                // the already-admitted preview still owns its pending handoff.
-                if (previewPreparation?.let { !it.input.canceled && graph.session.previewOwnerCurrent(it.scope) } == true &&
-                    graph.session.previewOwnerCurrent(scope)) return@collect
-                if (auth is AuthState.LocalLocked || graph.session.resumesLocal(scope)) {
-                    retireSelection()
-                    intent = false
-                    playback = Player.STATE_IDLE
-                    if (graph.session.resumesLocal(scope)) queueScope = graph.session.capture()
-                } else clearQueue()
-                invalidateState()
-            }
+    private val accountJob = jobs.observeAccountState(graph.session, accountObserverDispatcher) { (auth, _) ->
+        preview?.let { installed ->
+            if (graph.session.previewOwnerCurrent(installed.scope)) return@observeAccountState
+            finishDiscoveryPreview(restore =
+                graph.session.rotationCurrent(installed.scope) || graph.session.resumesLocal(installed.scope))
+        }
+        val scope = queueScope
+        if(items.isNotEmpty()&&scope==null&&!graph.phoneAudio.current(queueVersion)){clearQueue();invalidateState()}
+        if (items.isNotEmpty() && scope != null && !graph.session.current(scope)) {
+            // A same-account secure save can withdraw ordinary authority while
+            // the already-admitted preview still owns its pending handoff.
+            if (previewPreparation?.let { !it.input.canceled && graph.session.previewOwnerCurrent(it.scope) } == true &&
+                graph.session.previewOwnerCurrent(scope)) return@observeAccountState
+            if (auth is AuthState.LocalLocked || graph.session.resumesLocal(scope)) {
+                discardUnprojectedNatural()
+                retireSelection()
+                intent = false
+                playback = Player.STATE_IDLE
+                if (graph.session.resumesLocal(scope)) queueScope = graph.session.capture()
+            } else clearQueue()
+            invalidateState()
         }
     }
 
@@ -1057,6 +1559,15 @@ internal class NativeCallbackPlayer(
             Player.COMMAND_SEEK_TO_MEDIA_ITEM, Player.COMMAND_SEEK_TO_DEFAULT_POSITION, Player.COMMAND_SEEK_TO_NEXT,
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         val commands = commandBuilder.build()
+        fun qualifyNaturalProjection(state: State): State {
+            val projection = pendingNaturalProjection ?: return state
+            if (items.any(projection::matches)) {
+                if (!graph.session.takeRadioFrameProjection(projection.grant.scope, projection.reservation))
+                    return State.Builder().setAvailableCommands(commands).build()
+            } else graph.session.unregisterRadioFrame(projection.reservation)
+            pendingNaturalProjection = null
+            return state
+        }
         val rows = items.map { item ->
             val duration = duration(item)
             MediaItemData.Builder(item.mediaId).setMediaItem(item).setIsSeekable(preview == null)
@@ -1102,9 +1613,9 @@ internal class NativeCallbackPlayer(
             // Publish genuine current metadata without replacing the installed row, UID, URI or grants.
             val currentMetadata = metadata?.let { built.currentMetadata.buildUpon().setTitle(it.title).setArtist(it.artist).build() }
                 ?: built.currentMetadata
-            return built.buildUpon().setPlaylist(TraversalTimeline(built.timeline, activeOrder()), built.currentTracks, currentMetadata).build()
+            return qualifyNaturalProjection(built.buildUpon().setPlaylist(TraversalTimeline(built.timeline, activeOrder()), built.currentTracks, currentMetadata).build())
         }
-        return base.build()
+        return qualifyNaturalProjection(base.build())
     }
 
     /** Acquire/probe a frozen candidate without changing the accepted selection. */
@@ -1197,11 +1708,15 @@ internal class NativeCallbackPlayer(
     }
 
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Set) { applySetMediaItems(mediaItems, startIndex, startPositionMs, it) }
+    }
+
+    private fun applySetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long, replay: NaturalCommands?): ListenableFuture<*> {
         val next = mediaItems.toList()
         validate(next)
         val selected = if (startIndex == C.INDEX_UNSET) 0 else startIndex
         require(next.isEmpty() || selected in next.indices)
-        retireSelection()
+        retireSelection(replay = replay)
         preview = null
         previewQueueTransient = false
         items = next
@@ -1220,7 +1735,7 @@ internal class NativeCallbackPlayer(
 
     /** Revocation is synchronous. The old acquisition then joins before any successor is admitted. */
     private fun retireSelection(natural:Boolean=false, forPreview:Boolean=false, park:ParkedCursor?=null,
-        keepPending: Boolean = false, keepPark: Boolean = false) {
+        keepPending: Boolean = false, keepPark: Boolean = false, replay: NaturalCommands? = null) {
         if (!natural && !forPreview && !keepPending) previewPreparation?.input?.cancel()
         if (!keepPark) restoredPark = null
         val needsHandoffPause = forPreview && selectedLoaded
@@ -1231,7 +1746,9 @@ internal class NativeCallbackPlayer(
         cancelSuccessor(natural=natural)
         revokePerformance()
         performanceIdentity = null; durablePerformanceDocument = null; syncQualifications.clear(); performanceDecks = emptyMap(); onPerformanceChanged?.invoke()
-        epoch++
+        advanceSelectionEpoch(epoch + 1, replay)
+        // Decoder debt can still be owed after the prior selection dropped retainedSuccessor.
+        val radioRetirement = acceptedNaturalGrants
         retainedSuccessor = null
         successorJob?.cancel()
         transportRevision++
@@ -1259,6 +1776,7 @@ internal class NativeCallbackPlayer(
         val startFence = if (forPreview) CompletableDeferred<Boolean>().also { previewStartFence = it } else null
         tail = lifetime.launch {
             predecessor?.join()
+            if (unprojectedCutCloseAfter != null) { startFence?.complete(false); return@launch }
             var pauseAccepted = !needsHandoffPause
             if (needsHandoffPause && owner.pauseForHandoff(retiringDeck, retiringIdentity)) {
                 val cursor = withTimeoutOrNull(2_000) {
@@ -1296,7 +1814,10 @@ internal class NativeCallbackPlayer(
                 journal.finalCursor(final)
             }
             val drained = if (retiringPreview != null) owner.unloadDeck(retiringDeck) else owner.unload()
-            if (drained && retiringPreview == null) retiringSuccessors = 0
+            if (drained && retiringPreview == null) {
+                retiringSuccessors = 0
+                settleNaturalGrantPair(radioRetirement) // Full unload proves both ordinary slots; preview-only unload does not.
+            }
             // Outage/refusal restores paused at the explicitly degraded entry
             // checkpoint. Drain proves custody only, never authorizes Play.
             startFence?.complete(pauseAccepted && drained)
@@ -1304,8 +1825,9 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    private fun clearQueue() {
-        retireSelection()
+    private fun clearQueue(replay: NaturalCommands? = null) {
+        discardUnprojectedNatural()
+        retireSelection(replay = replay)
         preview = null
         previewQueueTransient = false
         items = emptyList(); order = emptyList(); index = 0; position = 0
@@ -1314,6 +1836,10 @@ internal class NativeCallbackPlayer(
     }
 
     override fun handlePrepare(): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Prepare) { applyPrepare(it) }
+    }
+
+    private fun applyPrepare(replay: NaturalCommands?): ListenableFuture<*> {
         if (released || items.isEmpty() || pending != null) return done()
         if (selectedLoaded) { dispatchIntent(recoverOutput = true); return done() }
         if (arrangement != null || preview != null) return done()
@@ -1324,7 +1850,7 @@ internal class NativeCallbackPlayer(
         activeGrant = grant
         activeUri = uri
         queueScope = if(grant.device==null)grant.scope else null
-        epoch = maxOf(epoch, sourceSequence) + 2
+        advanceSelectionEpoch(maxOf(epoch, sourceSequence) + 2, replay)
         val generation = epoch
         ordinaryDeck = 0; ordinaryIdentity = generation; sourceSequence = generation
         val predecessor = tail
@@ -1448,6 +1974,10 @@ internal class NativeCallbackPlayer(
         return attempt.ready
     }
 
+    private fun naturalPauseOwed(generation: Long): Boolean = naturalCommands?.let { batch ->
+        batch.generation == generation && batch.transport?.startsPlayback == false
+    } == true
+
     private fun dispatchIntent(generation: Long = epoch, recoverOutput: Boolean = false) {
         val revision = transportRevision
         val batch = if (recoverOutput) {
@@ -1479,7 +2009,10 @@ internal class NativeCallbackPlayer(
                 if (batch != null) recovered = settleRecovery(batch)
             }
             if ((batch != null && !recovered) || outputUnavailable) return@launch
-            val current = { !released && generation == epoch && revision == transportRevision && (!playing || intent && assignmentCurrent()) }
+            val current = {
+                !released && generation == epoch && revision == transportRevision && (!playing ||
+                    intent && assignmentCurrent() && !naturalPauseOwed(generation))
+            }
             if (!current()) return@launch
             if (desiredSeek != null) { seekNative(requireNotNull(desiredSeek)); return@launch }
             if (playing) cueApplication?.let { it.resumeRevision = revision; return@launch }
@@ -1489,7 +2022,7 @@ internal class NativeCallbackPlayer(
                 playing && preview == null -> owner.playOrdinary(ordinaryDeck, ordinaryIdentity, revision, seekRevision, current)
                 else -> owner.controlDeck(ordinaryDeck, if (playing) 1 else 2, current = current)
             }
-            if (!accepted && generation == epoch && revision == transportRevision) {
+            if (!accepted && generation == epoch && revision == transportRevision && !naturalPauseOwed(generation)) {
                 val state = owner.snapshot { !released && generation == epoch && revision == transportRevision }
                 if (released || generation != epoch || revision != transportRevision) return@launch
                 if (state?.error != 0) failOutput() else fail("Audio output refused transport")
@@ -1498,7 +2031,12 @@ internal class NativeCallbackPlayer(
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        return admitNaturalCommand(if (playWhenReady) NaturalCommand.Play else NaturalCommand.Pause) { applySetPlayWhenReady(playWhenReady, it) }
+    }
+
+    private fun applySetPlayWhenReady(playWhenReady: Boolean, replay: NaturalCommands?): ListenableFuture<*> {
         if (!playWhenReady && preview != null) { finishDiscoveryPreview(); return done() }
+        cancelNaturalSuccessor()
         if (preview == null) {
             previewPreparation?.input?.cancel()
             if (playWhenReady) previewQueueTransient = false
@@ -1510,20 +2048,24 @@ internal class NativeCallbackPlayer(
         pausePosition = if (!playWhenReady && selectedLoaded) position else null
         intent = playWhenReady && items.isNotEmpty() && currentScope()
         if (intent && playback == Player.STATE_ENDED) {
-            handleSeek(index, 0, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+            applySeek(index, 0, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, replay)
         }
         dispatchIntent(recoverOutput = playWhenReady)
         return done()
     }
 
     override fun handleStop(): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Stop) { applyStop(it) }
+    }
+
+    private fun applyStop(replay: NaturalCommands?): ListenableFuture<*> {
         if (preview != null) { finishDiscoveryPreview(); return done() }
         // A stopped synthetic row has no ordinary source capability. Restore the
         // exact authorized originals paused; service timeline observation retires
         // accepted arrangement metadata. Native bytes still drain via old owner.
         val sources = arrangementSourceItems.takeIf { arrangement != null && assignmentCurrent() }
         intent = false
-        retireSelection(keepPark = true)
+        retireSelection(keepPark = true, replay = replay)
         if (sources != null) {
             items = sources; index = 0; position = 0
             order = if (shuffle) NativeCallbackTraversal.permutation(items.size, index, random) else items.indices.toList()
@@ -1540,20 +2082,37 @@ internal class NativeCallbackPlayer(
         playback = Player.STATE_IDLE
         released = true
         accountJob.cancel()
-        retireSelection()
-        val predecessor = tail
+        discardUnprojectedNatural()
+        val forcedClose = unprojectedCutCloseAfter
+        if (forcedClose == null) retireSelection() else journal.freeze()
+        val predecessor = forcedClose ?: tail
         val preparingPreview = previewPreparation
         lifetime.launch {
             predecessor?.join()
             preparingPreview?.drained?.await()
+            val radioRetirement = acceptedNaturalGrants
             owner.close()
+            // Closing the JNI handle alone is insufficient: this receipt also covers borrowed storage destruction.
+            if (owner.released.getNow(false)) settleNaturalGrantPair(radioRetirement)
+            if (owner.released.getNow(false)) retiringUnprojectedCut?.let(::settleUnprojectedCut)
             lifetime.cancel()
         }
         return done()
     }
 
-    override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> { if (preview == null) { previewQueueTransient = false; cancelSuccessor(); repeat = repeatMode }; return done() }
+    override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Mode) { applySetRepeatMode(repeatMode) }
+    }
+
+    private fun applySetRepeatMode(repeatMode: Int): ListenableFuture<*> {
+        if (preview == null) { previewQueueTransient = false; cancelSuccessor(); repeat = repeatMode }
+        return done()
+    }
     override fun handleSetShuffleModeEnabled(shuffleModeEnabled: Boolean): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Mode) { applySetShuffleModeEnabled(shuffleModeEnabled) }
+    }
+
+    private fun applySetShuffleModeEnabled(shuffleModeEnabled: Boolean): ListenableFuture<*> {
         if (preview != null) return done()
         previewQueueTransient = false
         cancelSuccessor()
@@ -1576,58 +2135,79 @@ internal class NativeCallbackPlayer(
         return done()
     }
 
-    private fun mutate(next: List<MediaItem>, nextOrder: List<Int>, fallback: Int, preserveCurrent: Boolean = true): ListenableFuture<*> {
+    private fun mutate(next: List<MediaItem>, nextOrder: List<Int>, fallback: Int, replay: NaturalCommands?, preserveCurrent: Boolean = true): ListenableFuture<*> {
         validate(next)
         previewQueueTransient = false
         cancelSuccessor()
-        if (next.isEmpty()) { clearQueue(); return done() }
+        if (next.isEmpty()) { clearQueue(replay); return done() }
         val previous = selected()?.mediaId
         val retained = if (preserveCurrent) next.indexOfFirst {
             it.mediaId == previous && it.localConfiguration == selected()?.localConfiguration
         } else -1
         val needsPreparation = selectedLoaded || pending != null || playback != Player.STATE_IDLE
-        if (retained < 0) retireSelection()
+        if (retained < 0) retireSelection(replay = replay)
         items = next
         order = nextOrder
         index = if (retained >= 0) retained else fallback.coerceIn(next.indices)
         queueScope = grants.getValue(next.first().localConfiguration!!.uri.toString()).let { if (it.device == null) it.scope else null }
-        if (retained < 0) { position = 0; playback = Player.STATE_IDLE; error = null; if (needsPreparation) handlePrepare() }
+        if (retained < 0) { position = 0; playback = Player.STATE_IDLE; error = null; if (needsPreparation) applyPrepare(replay) }
         durations.keys.retainAll(next.map { it.mediaId }.toSet())
         return done()
     }
 
     override fun handleAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Edit) { applyAddMediaItems(insertionIndex, mediaItems, it) }
+    }
+
+    private fun applyAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>, replay: NaturalCommands?): ListenableFuture<*> {
         if (preview != null || mediaItems.isEmpty()) return done()
         val next = items.toMutableList().apply { addAll(insertionIndex, mediaItems) }
         val nextOrder = NativeCallbackTraversal.insert(order, insertionIndex, mediaItems.size, index,
             mediaItems.all { it.mediaMetadata.extras?.getBoolean("manual") == true },
             mediaItems.all { it.mediaMetadata.extras?.getString("origin") == "Continuation" },
             items.indices.filter { items[it].mediaMetadata.extras?.getBoolean("manual") == true }.toSet(), shuffle)
-        return mutate(next, nextOrder, 0)
+        return mutate(next, nextOrder, 0, replay)
     }
     private fun rebuilt(next: List<MediaItem>, fallback: Int): List<Int> {
         val selected = next.indexOfFirst { it.mediaId == selected()?.mediaId }.takeIf { it >= 0 } ?: fallback
         return if (shuffle) NativeCallbackTraversal.permutation(next.size, selected, random) else next.indices.toList()
     }
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Edit) { applyRemoveMediaItems(fromIndex, toIndex, it) }
+    }
+
+    private fun applyRemoveMediaItems(fromIndex: Int, toIndex: Int, replay: NaturalCommands?): ListenableFuture<*> {
         if (preview != null) { if (fromIndex == 0 && toIndex == 1) finishDiscoveryPreview(); return done() }
         val next = items.toMutableList().apply { subList(fromIndex, toIndex).clear() }
-        return mutate(next, rebuilt(next, fromIndex), fromIndex, index !in fromIndex until toIndex)
+        return mutate(next, rebuilt(next, fromIndex), fromIndex, replay, index !in fromIndex until toIndex)
     }
     override fun handleMoveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Edit) { applyMoveMediaItems(fromIndex, toIndex, newIndex, it) }
+    }
+
+    private fun applyMoveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int, replay: NaturalCommands?): ListenableFuture<*> {
         if (preview != null) return done()
         val next = items.toMutableList().apply { val moved = subList(fromIndex, toIndex).toList(); subList(fromIndex, toIndex).clear(); addAll(newIndex, moved) }
-        return mutate(next, rebuilt(next, 0), 0)
+        return mutate(next, rebuilt(next, 0), 0, replay)
     }
     override fun handleReplaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Edit) { applyReplaceMediaItems(fromIndex, toIndex, mediaItems, it) }
+    }
+
+    private fun applyReplaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: List<MediaItem>, replay: NaturalCommands?): ListenableFuture<*> {
         if (preview != null) return done()
         val next = items.toMutableList().apply { subList(fromIndex, toIndex).clear(); addAll(fromIndex, mediaItems) }
-        return mutate(next, rebuilt(next, fromIndex), fromIndex, index !in fromIndex until toIndex)
+        return mutate(next, rebuilt(next, fromIndex), fromIndex, replay, index !in fromIndex until toIndex)
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        return admitNaturalCommand(NaturalCommand.Seek) { applySeek(mediaItemIndex, positionMs, seekCommand, it) }
+    }
+
+    private fun applySeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int, replay: NaturalCommands?): ListenableFuture<*> {
         if (items.isEmpty()) return done()
         if (preview != null) return done()
+        cancelNaturalSuccessor() // Includes a manual Next that finds no visible successor.
         previewPreparation?.input?.cancel()
         restoredPark = null
         previewQueueTransient = false
@@ -1656,9 +2236,9 @@ internal class NativeCallbackPlayer(
             dispatchIntent()
         } else {
             val prepare = selectedLoaded || pending != null || playback != Player.STATE_IDLE
-            retireSelection()
+            retireSelection(replay = replay)
             index = next; position = target; playback = Player.STATE_IDLE; error = null
-            if (prepare) handlePrepare()
+            if (prepare) applyPrepare(replay)
         }
         return done()
     }
@@ -1803,9 +2383,10 @@ internal class NativeCallbackPlayer(
     }
 
     /** A route error is not a source-release receipt. Keep selection and cursor. */
-    private fun failOutput() {
+    private fun failOutput(snapshot: NativeCallbackSnapshot? = null) {
         if (released) return
         if (preview != null) { outputUnavailable = true; finishDiscoveryPreview("Preview audio output is unavailable"); return }
+        revokeNaturalSuccessor() // retain a winning token even if its snapshot has not arrived
         if (!outputUnavailable) {
             revokePerformance()
             performanceTransportHeld = true; performanceDecks = emptyMap()
@@ -1815,7 +2396,7 @@ internal class NativeCallbackPlayer(
         intent = false; acknowledgedPlaying = false; playback = Player.STATE_IDLE
         submittedSeek = null
         error = PlaybackException("Audio output is unavailable. Press Play to retry.", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
-        invalidateState()
+        if (snapshot == null || !observeNaturalReceipt(snapshot)) invalidateState()
     }
 
     /** Publish the final native Pause cursor once, not each in-flight moving poll. */
@@ -1834,14 +2415,28 @@ internal class NativeCallbackPlayer(
 
     private fun observePlayback(snapshot: NativeCallbackSnapshot?) {
         if (released) return
+        pendingNaturalProjection?.let { projection ->
+            if (items.none(projection::matches)) discardUnprojectedNatural()
+            else if (graph.session.radioFrameReadiness(projection.grant.scope, projection.reservation) == RemoteReadiness.Retired) {
+                // A same-epoch failed save and retry may coalesce at the auth observer.
+                // Dispose only the exact never-published radio occurrence.
+                discardUnprojectedNatural()
+                intent = false; retireSelection(); playback = Player.STATE_IDLE; invalidateState()
+                return
+            }
+        }
+        if (drainRetiredNaturalCut(snapshot)) {
+            if ((snapshot == null || snapshot.error != 0) && outputRecovery == null) failOutput() else invalidateState()
+            return
+        }
         if (snapshot == null || snapshot.error != 0) {
             // A queued old-route observation cannot cancel fresh explicit intent
             // while its serialized recovery is waiting to start or settle.
-            if (outputRecovery == null) failOutput()
+            if (outputRecovery == null) failOutput(snapshot)
             return
         }
         // Healthy observation alone never resumes an interrupted intent.
-        if (outputUnavailable) return
+        if (outputUnavailable) { observeNaturalReceipt(snapshot); return }
         val activeArrangement = arrangement
         if (activeArrangement != null) {
             if (!selectedLoaded || snapshot.scheduleRevision != activeArrangement.revision) return
@@ -1957,7 +2552,7 @@ internal class NativeCallbackPlayer(
             else if (successor == index) { playAlongBoundary++; desiredSeek = 0; seekNative(0,naturalRepeat=true); dispatchIntent() }
             else {
                 retireSelection(natural=true); index = successor; position = 0; playback = Player.STATE_IDLE
-                handlePrepare()
+                applyPrepare(null)
                 // Only this sample's exact Seek ACK may cross its own natural
                 // advance. A later command must still invalidate the waiter.
                 if (transportRevision == revision + 1 && index == successor)

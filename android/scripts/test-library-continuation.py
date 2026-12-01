@@ -15,6 +15,7 @@ service=(a.service or base/'playback/SoundQLibraryService.kt').read_text()
 callbacks=block(service,'        override fun onPlayerCommandRequest(').replace('override fun','fun',1)
 listener=block(service,'        player.addListener(object:Player.Listener').replace('player.addListener(','',1)
 resolve=block(service,'    private fun resolve(').replace('private fun resolve','fun resolve',1)
+prune=block(service,'    internal fun prunePlaybackGrants(') if '    internal fun prunePlaybackGrants(' in service else ''
 # Boundaries are declared independently; no production callback bodies are rewritten.
 prelude='''package com.soundq.android.continuationprobe
 import com.soundq.android.data.*
@@ -57,6 +58,7 @@ private open class Player {
  fun naturalEnd(){isPlaying=false;playbackState=STATE_ENDED;listeners.toList().forEach{it.onIsPlayingChanged(false);it.onPlaybackStateChanged(STATE_ENDED)}}
 }
 private class ServiceQueuePlayer:Player()
+private open class NativeCallbackPlayer:Player() {open fun retainsNaturalSourceGrant(uri:String, grant:MediaGrant)=false}
 private class ListeningServicePlayer:Player() {fun continueExhaustedQueue(items:List<MediaItem>,accepted:()->Boolean,current:()->Boolean):Deferred<Boolean>?=error("Rolling owner outside sequential fixture")}
 // The retained sequential player facade keeps its eager 500-item capacity.
 private object QueuePolicy {const val MAX_CONTEXT_TRACKS=500;fun acceptsAppend(n:Int,a:Int)=n.toLong()+a<=MAX_CONTEXT_TRACKS}
@@ -86,8 +88,9 @@ private class ExtractedService(val graph:Graph,val jobs:CoroutineScope) {fun ren
  val continuation=ServiceLibraryContinuation(player,transport,graph,jobs){tracks,_ -> graph.rememberTracks(tracks);resolve(tracks.map{MediaItem.Builder().setMediaId(it.id.value.toString()).build()})}
  fun bind(){transport.onIntentChanged=continuation::command;player.addListener(LISTENER)}
  RESOLVE
+ PRUNE
 }
-'''.replace('LISTENER',listener).replace('RESOLVE',resolve)
+'''.replace('LISTENER',listener).replace('RESOLVE',resolve).replace('PRUNE',prune)
 fixture='''
 private class Store:SessionStore {override fun load(endpoint:ApiEndpoint):SecretTokens?=null;override fun save(endpoint:ApiEndpoint,tokens:SecretTokens){};override fun clear(){}}
 private class Harness:AutoCloseable {

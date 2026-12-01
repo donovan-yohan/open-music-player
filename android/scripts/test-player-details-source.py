@@ -61,8 +61,43 @@ class Harness {
  fun emit(){listener.onEvents(device,Player.Events())}
  fun transition(index:Int){device.index=index;listener.onMediaItemTransition(device.currentMediaItem,1)}
  fun reorder(){device.items=device.items.reversed();device.index=1;listener.onTimelineChanged(Timeline(),0);emit()}
+ fun publishRows(rows:List<MediaItem>,index:Int) {device.items=rows;device.index=index;listener.onTimelineChanged(Timeline(),0);emit()}
 }
 class PlayerDetailsSourceObservationTest {
+ private fun radioRow(occurrence:String,origin:String?,reason:String?,manual:Boolean=false)=MediaItem(occurrence,Meta(Bundle().apply {
+  fields["trackId"]=7L
+  if(origin!=null)fields["origin"]=origin
+  if(reason!=null)fields["radioReason"]=reason
+  if(manual)fields["manual"]=true
+ }))
+ @org.junit.Test fun radioReasonBelongsToTheNativePublishedOccurrenceNotTheRecordingOrPrivateContender() {
+  val h=Harness()
+  val authored=radioRow("authored","Context",null)
+  val staged=radioRow("successor","Context",RadioReason.HarmonicTempo.wire)
+  h.publishRows(listOf(authored),0)
+  assertEquals(listOf("authored"),h.state.value.queue.map {it.occurrenceId})
+  assertNull(h.state.value.queue.single().radioReason)
+  val published=radioRow(staged.mediaId,"Continuation",staged.mediaMetadata.extras!!.getString("radioReason"))
+  h.publishRows(listOf(authored,published),1)
+  val p=h.state.value
+  assertEquals(PlaybackSource.Queue,p.source)
+  assertEquals(staged.mediaId,p.selectedOccurrence)
+  assertEquals(listOf(7L,7L),p.queue.map {it.trackId})
+  assertEquals(listOf(null,RadioReason.HarmonicTempo.wire),p.queue.map {it.radioReason})
+  assertEquals(QueueOrigin.Continuation,p.queue.single {it.occurrenceId==p.selectedOccurrence}.origin)
+ }
+ @org.junit.Test fun radioAttributionDoesNotRecognizeOrdinaryShuffleManualOrUnknownMarkers() {
+  val h=Harness()
+  val reason=RadioReason.SameArtist.wire
+  h.publishRows(listOf(radioRow("ordinary","Context",reason),radioRow("manual","Manual",reason,true),
+   radioRow("legacy-shuffle","Continuation",null),radioRow("unknown-reason","Continuation","unknown"),
+   radioRow("unknown-origin","Radio",reason),radioRow("conflicting-manual","Continuation",reason,true),
+   radioRow("accepted","Continuation",reason)),6)
+  val p=h.state.value
+  assertEquals("accepted",p.selectedOccurrence)
+  assertEquals(List(6){null}+reason,p.queue.map {it.radioReason})
+  assertEquals(QueueOrigin.Continuation,p.queue[2].origin)
+ }
  @org.junit.Test fun mixedPlaybackCapabilitiesFollowActualSessionAdmission() {
   supportedSessionCommands.clear()
   val h=Harness();h.emit()

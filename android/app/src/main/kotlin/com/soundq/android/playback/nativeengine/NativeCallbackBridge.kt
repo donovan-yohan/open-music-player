@@ -33,6 +33,9 @@ internal object NativeCallbackBridge {
     @JvmStatic external fun releaseTempo(handle: Long, reservation: Long): Boolean
     @JvmStatic external fun close(handle: Long): Boolean
     @JvmStatic external fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean
+    @JvmStatic external fun reserveNaturalHandoff(handle: Long): Long
+    @JvmStatic external fun revokeNaturalHandoff(handle: Long, token: Long): Boolean
+    @JvmStatic external fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long): Boolean
 }
 
 internal enum class NativeOutputRecovery(val ready: Boolean) {
@@ -61,6 +64,9 @@ internal interface NativeCallbackCalls {
     fun releaseTempo(handle: Long, reservation: Long): Boolean = false
     fun close(handle: Long): Boolean
     fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean = false
+    fun reserveNaturalHandoff(handle: Long): Long = 0
+    fun revokeNaturalHandoff(handle: Long, token: Long): Boolean = false
+    fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long): Boolean = false
 }
 
 internal object JniNativeCallbackCalls : NativeCallbackCalls {
@@ -96,4 +102,8 @@ internal object JniNativeCallbackCalls : NativeCallbackCalls {
     override fun close(handle: Long) = NativeCallbackBridge.close(handle)
     override fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long) =
         NativeCallbackBridge.crossfade(handle, outgoing, outgoingGeneration, incoming, incomingGeneration, milliseconds)
+    override fun reserveNaturalHandoff(handle: Long) = NativeCallbackBridge.reserveNaturalHandoff(handle)
+    override fun revokeNaturalHandoff(handle: Long, token: Long) = NativeCallbackBridge.revokeNaturalHandoff(handle, token)
+    override fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long) =
+        NativeCallbackBridge.armNaturalHandoff(handle, token, out, og, ot, incoming, ig, it)
 }

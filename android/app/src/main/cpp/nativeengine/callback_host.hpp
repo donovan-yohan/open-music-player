@@ -56,6 +56,9 @@ public:
     uint64_t seek(uint64_t handle, int deck, uint64_t generation, double positionMs);
     bool crossfade(uint64_t handle, int outgoing, uint64_t outgoingGeneration,
                    int incoming, uint64_t incomingGeneration, uint64_t milliseconds);
+    uint64_t reserveNaturalHandoff(uint64_t handle) noexcept;
+    bool revokeNaturalHandoff(uint64_t handle,uint64_t token) noexcept; // true: first frame already committed
+    bool armNaturalHandoff(uint64_t handle,int out,uint64_t og,uint64_t ot,int in,uint64_t ig,uint64_t it,uint64_t token);
     // Six values per clip: startMs, trimInMs, trimOutMs, fadeInMs, fadeOutMs,
     // fullSourceDurationMs (zero for explicit trim). Legacy five-value payloads are strict.
     bool prepareSchedule(uint64_t handle, uint64_t revision, const std::vector<std::string>& paths, const std::vector<int64_t>& values);

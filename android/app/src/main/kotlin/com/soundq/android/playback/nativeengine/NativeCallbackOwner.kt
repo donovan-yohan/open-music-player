@@ -3,6 +3,7 @@ package com.soundq.android.playback.nativeengine
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import com.soundq.android.data.AccountSession
 import com.soundq.android.data.DiscoveryPreviewInput
 import kotlinx.coroutines.*
 import kotlinx.coroutines.android.asCoroutineDispatcher
@@ -14,6 +15,9 @@ import java.util.concurrent.CompletableFuture
  * and seek intent at journal admission; a queued snapshot can be superseded. */
 internal data class NativeNaturalEndReceipt(
     val count: Long, val generation: Long, val identity: Long, val traversalRevision: Long,
+)
+internal data class NativeNaturalHandoffReceipt(
+    val token: Long, val outgoingAssignment: Long, val incomingAssignment: Long, val endCount: Long, val firstOutputFrame: Long,
 )
 
 internal data class NativeCallbackDeck(
@@ -49,6 +53,7 @@ internal data class NativeCallbackSnapshot(
     val tempoApplied: Long = 0, val tempoRefused: Long = 0, val sampleRate: Int = 0,
     val naturalEndVersion: Int = 0,
     val speedMin: Double = 1.0, val speedMax: Double = 1.0,
+    val naturalHandoff: NativeNaturalHandoffReceipt? = null, val naturalHandoffPending: Long = 0,
 ) {
     companion object {
         private fun naturalEnd(root: JSONObject, deck: JSONObject): NativeNaturalEndReceipt? {
@@ -93,7 +98,12 @@ internal data class NativeCallbackSnapshot(
                 root.optLong("scheduleRevision"), if (rate > 0) root.optLong("globalFrame") * 1000 / rate else 0,
                 if (rate > 0) root.optLong("durationFrames") * 1000 / rate else 0,
                 root.optBoolean("scheduleReady"), root.optBoolean("schedulePlaying"), root.optBoolean("scheduleEnded"), root.optInt("scheduleError"), root.optLong("tempoApplied"), root.optLong("tempoRefused"), rate, root.optInt("naturalEndVersion"),
-                root.optDouble("speedMin", 1.0), root.optDouble("speedMax", 1.0))
+                root.optDouble("speedMin", 1.0), root.optDouble("speedMax", 1.0),
+                // This is a post-render receipt, not a current-route readiness sample.
+                root.optLong("naturalHandoffToken").takeIf { ordinarySample && it > 0 }?.let {
+                    NativeNaturalHandoffReceipt(it, root.optLong("naturalHandoffFrom"), root.optLong("naturalHandoffTo"),
+                        root.optLong("naturalHandoffEndCount"), root.optLong("naturalHandoffFirstFrame"))
+                }, if (ordinarySample) root.optLong("naturalHandoffPending") else 0)
         }
     }
 }
@@ -113,7 +123,7 @@ internal class NativeCallbackOwner(
     private val handler = Handler(thread.looper)
     private val dispatcher = handler.asCoroutineDispatcher("SoundQ-native-control")
     private val main = Handler(Looper.getMainLooper())
-    private var handle = 0L
+    @Volatile private var handle = 0L
     private var openingFailed = false
     private var closing = false
     private val borrowed = mutableSetOf<File>()
@@ -206,6 +216,27 @@ internal class NativeCallbackOwner(
 
     suspend fun crossfade(outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long, current: () -> Boolean): Boolean = withContext(dispatcher) {
         !closing && handle != 0L && current() && try { calls.crossfade(handle, outgoing, outgoingGeneration, incoming, incomingGeneration, milliseconds) } catch (_: Throwable) { false }
+    }
+
+    // Registry lifetime exceeds Host/Player lifetime. Both handle and token must be exact:
+    // the CAS never takes the producer mutex or dereferences the closing Host.
+    class NaturalHandoff internal constructor(internal val handle: Long, val token: Long, private val calls: NativeCallbackCalls) :
+        AccountSession.RadioFrameAdmission {
+        @Volatile private var committed = false
+        override fun revokeExact(): Boolean = committed || calls.revokeNaturalHandoff(handle, token).also {
+            if (it) committed = true
+        }
+    }
+    fun reserveNaturalHandoff(): NaturalHandoff? {
+        val capturedHandle = handle
+        if (capturedHandle == 0L) return null
+        val token = calls.reserveNaturalHandoff(capturedHandle)
+        return if (token > 0) NaturalHandoff(capturedHandle, token, calls) else null
+    }
+    suspend fun armNaturalHandoff(reservation: NaturalHandoff, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long,
+        current: () -> Boolean): Boolean = withContext(dispatcher) {
+        !closing && handle == reservation.handle && current() &&
+            calls.armNaturalHandoff(reservation.handle, reservation.token, out, og, ot, incoming, ig, it)
     }
 
     /** Per-slot unassign ACK plus concrete WorkerDeck destruction, never EOF alone. */

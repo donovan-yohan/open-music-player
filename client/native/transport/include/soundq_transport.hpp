@@ -3,6 +3,7 @@
 #define SOUNDQ_NATURAL_END_API 1
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -248,6 +249,23 @@ struct MasterChunk {
             endFrame > prefix.endFrame && endFrame - prefix.endFrame == frames && slots == prefix.slots;
     }
 };
+// The gate outlives the Engine's queued arm and renderer. The one-shot token
+// orders a synchronous revocation against commitment of the first incoming frame.
+class NaturalHandoffGate {
+public:
+    uint64_t reserve() noexcept;
+    bool live(uint64_t token) const noexcept;
+    bool revoke(uint64_t token) noexcept; // true: this exact token already committed
+    bool commit(uint64_t token) noexcept;
+    void retireLive() noexcept;
+private:
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    std::atomic<uint64_t> word_{0};
+};
+struct NaturalHandoffReceipt {
+    uint64_t token = 0, outgoingGeneration = 0, incomingGeneration = 0, naturalEndCount = 0, firstOutputFrame = 0;
+};
+
 struct Snapshot {
     uint64_t scheduleRevision = 0, globalFrame = 0, durationFrames = 0;
     bool schedulePlaying = false, scheduleEnded = false, scheduleBuffering = false;
@@ -262,6 +280,8 @@ struct Snapshot {
     uint64_t latencyCount = 0, movesCoalesced = 0, syncReschedules = 0;
     StemReceipt stem{};
     MixerReceipt mixer{}; // Latest callback outcome; pair has one receipt.
+    NaturalHandoffReceipt naturalHandoff{};
+    uint64_t naturalHandoffPending = 0; // EOF at last frame; next output frame has not been committed
 };
 
 enum class Operation : uint32_t {
@@ -332,6 +352,11 @@ public:
     // Zero frames cancels the ordinary pair, keeping outgoing at its current cursor.
     bool crossfade(uint64_t sequence, uint32_t outgoing, uint64_t outgoingGeneration,
                    uint32_t incoming, uint64_t incomingGeneration, uint64_t frames) noexcept;
+    // Admission is FIFO only. The renderer certifies both assignments, exact
+    // traversal and zero-frame taps before consuming the one-shot live token.
+    bool armNaturalHandoff(uint64_t sequence, uint32_t outgoing, uint64_t outgoingGeneration, uint64_t outgoingTraversal,
+                           uint32_t incoming, uint64_t incomingGeneration, uint64_t incomingTraversal,
+                           uint64_t token, NaturalHandoffGate& gate) noexcept;
     // Callback timestamp is CLOCK_MONOTONIC / Android uptime. Zero uses steady_clock.
     void renderAt(float* stereoOutput, uint32_t frames, uint64_t callbackNanos) noexcept;
     // Return false on malformed command or full fixed-capacity structural queue.

@@ -61,11 +61,14 @@ elif legacy_claim:
     player_state += '\n' + '\n'.join(line for line in source.splitlines()
                                       if line.startswith(('    private data class OrdinaryPlay(', '    private var submittedOrdinaryPlay:')))
 fail_old = method(source, '    private fun fail(message: String)')
-fail = (method(source, '    private fun failOutput()') if '    private fun failOutput()' in source else
+fail = (method(source, '    private fun failOutput(') if '    private fun failOutput(' in source else
         fail_old.replace('private fun fail(message: String)', 'private fun failOutput(message: String = "Audio output is unavailable")'))
 dispatch = method(source, '    private fun dispatchIntent(')
 recover = owner_state if typed else method(owner, '    suspend fun recoverOutput(') if has_recovery else ''
-entry = method(source, '    override fun handleSetPlayWhenReady(').replace('override fun', 'fun')
+radio_replay = '    private fun applySetPlayWhenReady(' in source
+entry = (method(source, '    private fun applySetPlayWhenReady(') +
+         '\n fun handleSetPlayWhenReady(playWhenReady:Boolean)=applySetPlayWhenReady(playWhenReady,null)' if radio_replay else
+         method(source, '    override fun handleSetPlayWhenReady(').replace('override fun', 'fun'))
 observe = method(source, '    private fun observe(').replace('private fun', 'fun')
 if '    private fun observePlayback(' in source:
     observe += '\n' + method(source, '    private fun observePlayback(')
@@ -81,7 +84,7 @@ assignment = source[
 if has_recovery:
     preparation = method(source, '    internal suspend fun prepareArrangement(')
     prepare_recovery = preparation[preparation.index('        val beforeRecovery ='):preparation.index('        val budget =')]
-    assert 'owner.recoverOutput(::current)' in method(source, '    override fun handlePrepare(')
+    assert 'owner.recoverOutput(::current)' in method(source, '    private fun applyPrepare(' if radio_replay else '    override fun handlePrepare(')
 else:
     prepare_recovery = '        error("not executed in predecessor observer probe")'
 fixture = '''
@@ -187,6 +190,15 @@ class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  fun revokePerformance(){performanceRevoked++}
  fun invalidateState(){}
  fun seekNative(t:Long,naturalRepeat:Boolean=false){submittedSeek=t}
+ // This route fixture never admits radio, so it cannot supply a replay permit.
+ class NaturalTransport(val startsPlayback:Boolean)
+ class NaturalCommands(val generation:Long,val transport:NaturalTransport?)
+ val naturalCommands:NaturalCommands?=null
+ fun cancelNaturalSuccessor() {}
+ fun revokeNaturalSuccessor()=false
+ fun observeNaturalReceipt(snapshot:NativeCallbackSnapshot?)=false
+ fun applyPrepare(replay:NaturalCommands?){check(replay==null);handlePrepare()}
+ fun applySeek(i:Int,p:Long,c:Int,replay:NaturalCommands?){check(replay==null);handleSeek(i,p,c)}
  fun handleSeek(i:Int,p:Long,c:Int){error("unexpected seek")}
  fun done()=ListenableFuture<Unit>()
  suspend fun prepareRecovery() {

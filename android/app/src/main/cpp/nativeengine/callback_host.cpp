@@ -93,6 +93,7 @@ struct Host final : Callbacks {
     bool scheduleRetiring=false, scheduleReady=false;
     bool routeRecovery = false, outputQuiesced = false;
     uint64_t sequence = 0;
+    uint64_t observedNaturalHandoff = 0;
     uint32_t sampleRate = 0;
     std::atomic<int32_t> error{0};
     // Set before releasing the gate; changed only after the old callback exits.
@@ -389,6 +390,14 @@ struct Host final : Callbacks {
             for(auto& w:scheduleWorkers) {w->pump(snap);ready=ready&&w->ready(snap);}
             scheduleReady=ready;pumpTempo(snap);return;
         }
+        const auto& cut=snap.naturalHandoff;
+        if (cut.token && cut.token!=observedNaturalHandoff) {
+            observedNaturalHandoff=cut.token;
+            for (uint32_t i=0;i<2;++i) if (!intents[i].playDirty && !intents[i].unloading) {
+                if (intents[i].generation==cut.outgoingGeneration && !snap.decks[i].playing) intents[i].play=false;
+                if (intents[i].generation==cut.incomingGeneration) intents[i].play=snap.decks[i].playing;
+            }
+        }
         for (uint32_t i = 0; i < 4; ++i) {
             auto& worker = workers[i];
             auto& intent = intents[i];
@@ -636,6 +645,16 @@ struct Host final : Callbacks {
         intents[in].play=false;intents[in].playDirty=false;
         return true;
     }
+    bool armNaturalHandoff(int out,uint64_t og,uint64_t ot,int in,uint64_t ig,uint64_t it,uint64_t token,NaturalHandoffGate& gate) {
+        if (schedule || scheduleRetiring || out<0 || out>1 || in<0 || in>1 || out==in || error.load()!=0 || !gate.live(token)) return false;
+        pump();
+        Snapshot s;
+        if (error.load()!=0 || !capture(s) || !workers[out] || !workers[in] || intents[out].unloading || intents[in].unloading ||
+            intents[out].playDirty || intents[in].playDirty || intents[out].generation!=og || intents[in].generation!=ig ||
+            !workers[out]->ready(s) || !workers[in]->ready(s) || !s.decks[out].playing || s.decks[in].playing ||
+            s.decks[out].traversalRevision!=ot || s.decks[in].traversalRevision!=it || s.decks[in].sourceFrame!=0) return false;
+        return engine->armNaturalHandoff(next(),static_cast<uint32_t>(out),og,ot,static_cast<uint32_t>(in),ig,it,token,gate);
+    }
     bool scratch(int op,uint64_t instance,uint64_t gesture,uint64_t event,double rate) {
         const auto now=nanos();
         if(!schedule || scheduleRetiring || error.load()!=0 || event==0 || event>now || now-event>2000000000ULL)return false;
@@ -744,6 +763,12 @@ struct Host final : Callbacks {
         out << "{\"error\":" << outputError << ",\"sampleRate\":" << sampleRate
             << ",\"outputStreamEpoch\":" << outputStreamEpoch
             << ",\"naturalEndVersion\":1"
+            << ",\"naturalHandoffToken\":" << (coherent?snap.naturalHandoff.token:0)
+            << ",\"naturalHandoffFrom\":" << snap.naturalHandoff.outgoingGeneration
+            << ",\"naturalHandoffTo\":" << snap.naturalHandoff.incomingGeneration
+            << ",\"naturalHandoffEndCount\":" << snap.naturalHandoff.naturalEndCount
+            << ",\"naturalHandoffFirstFrame\":" << snap.naturalHandoff.firstOutputFrame
+            << ",\"naturalHandoffPending\":" << (coherent?snap.naturalHandoffPending:0)
             << ",\"speedMin\":" << minSpeed << ",\"speedMax\":" << maxSpeed
             << ",\"renderedFrames\":" << snap.renderedFrames << ",\"xRuns\":" << xRuns
             << ",\"callbackOverruns\":" << callbackOverruns
@@ -852,6 +877,8 @@ struct Host final : Callbacks {
 }
 struct Registry::Impl {
     std::mutex mutex; // Defends accidental concurrent JNI callers, never callback.
+    NaturalHandoffGate naturalGate; // Must outlive the Host and its FIFO.
+    std::atomic<uint64_t> naturalHandle{0};
     std::unique_ptr<Host> host;
     uint64_t handle = 0, counter = 0;
     // Registry-owned so that replacing the entire Host cannot reuse an epoch.
@@ -886,6 +913,7 @@ uint64_t Registry::open(std::unique_ptr<Output> output) {
         if (impl_->host->open(impl_->outputStreamEpoch + 1)) {
             ++impl_->outputStreamEpoch;
             impl_->handle = ++impl_->counter;
+            impl_->naturalHandle.store(impl_->handle,std::memory_order_release);
             return impl_->handle;
         }
     } catch (...) { impl_->host->outputError(internalError); }
@@ -922,6 +950,19 @@ uint64_t Registry::seek(uint64_t h, int deck, uint64_t generation, double positi
 bool Registry::crossfade(uint64_t h,int out,uint64_t og,int in,uint64_t ig,uint64_t ms) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->valid(h) && impl_->host->crossfade(out,og,in,ig,ms);
+}
+uint64_t Registry::reserveNaturalHandoff(uint64_t h) noexcept {
+    if (!h || impl_->naturalHandle.load(std::memory_order_acquire)!=h) return 0;
+    const auto token=impl_->naturalGate.reserve();
+    if (impl_->naturalHandle.load(std::memory_order_acquire)==h) return token;
+    impl_->naturalGate.revoke(token);return 0;
+}
+bool Registry::revokeNaturalHandoff(uint64_t h,uint64_t token) noexcept {
+    return h && impl_->naturalHandle.load(std::memory_order_acquire)==h && impl_->naturalGate.revoke(token);
+}
+bool Registry::armNaturalHandoff(uint64_t h,int out,uint64_t og,uint64_t ot,int in,uint64_t ig,uint64_t it,uint64_t token) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->valid(h) && impl_->host->armNaturalHandoff(out,og,ot,in,ig,it,token,impl_->naturalGate);
 }
 bool Registry::prepareSchedule(uint64_t h,uint64_t revision,const std::vector<std::string>& paths,const std::vector<int64_t>& values) {
     std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->valid(h)&&impl_->host->prepareSchedule(revision,paths,values);
@@ -1017,7 +1058,10 @@ std::string Registry::state(uint64_t h) {
 }
 bool Registry::close(uint64_t h) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->valid(h) || !impl_->host->close()) return false;
+    if (!impl_->valid(h)) return false;
+    impl_->naturalHandle.store(0,std::memory_order_release);
+    impl_->naturalGate.retireLive();
+    if (!impl_->host->close()) return false;
     impl_->host.reset(); impl_->handle = 0; return true;
 }
 }

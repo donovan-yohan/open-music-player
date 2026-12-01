@@ -16,7 +16,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.concurrent.Executor
 
-@kotlinx.serialization.Serializable data class QueueOccurrence(val occurrenceId:String,val trackId:Long,val title:String,val artist:String,val manual:Boolean,val durationMs:Long=0,val origin:QueueOrigin=if(manual)QueueOrigin.Manual else QueueOrigin.Context,val ref:PlaybackRef?=null)
+@kotlinx.serialization.Serializable data class QueueOccurrence(val occurrenceId:String,val trackId:Long,val title:String,val artist:String,val manual:Boolean,val durationMs:Long=0,val origin:QueueOrigin=if(manual)QueueOrigin.Manual else QueueOrigin.Context,val ref:PlaybackRef?=null,
+    val radioReason:String?=null)
 enum class PlaybackSource {Queue,Arrangement,SavedMix,DiscoveryPreview}
 data class PlaybackProjection(val connection:Connection=Connection.Connecting,val title:String?=null,val isPlaying:Boolean=false,val canPlay:Boolean=false,
     val artist:String="",val queue:List<QueueOccurrence> = emptyList(),val selectedOccurrence:String?=null,val positionMs:Long=0,val durationMs:Long=0,
@@ -584,7 +585,14 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         if(projectedRevision!=queueRevision) {
             projectedQueue=(0 until c.mediaItemCount).mapNotNull {i -> val m=c.getMediaItemAt(i)
                 if(m.mediaId.startsWith(DISCOVERY_PREVIEW_PREFIX))return@mapNotNull null
-                QueueOccurrence(m.mediaId,m.mediaMetadata.extras?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),m.mediaMetadata.extras?.getBoolean("manual")==true,m.mediaMetadata.extras?.getLong("durationMs") ?: 0,QueueOrigin.read(m.mediaMetadata.extras?.getString("origin"),m.mediaMetadata.extras?.getBoolean("manual")==true),PlaybackRef.read(m.mediaMetadata.extras?.getString("playbackRef")))}
+                val extras=m.mediaMetadata.extras
+                val manual=extras?.getBoolean("manual")==true
+                val origin=QueueOrigin.read(extras?.getString("origin"),manual)
+                val reason=extras?.getString("radioReason").takeIf {origin==QueueOrigin.Continuation && !manual}
+                QueueOccurrence(m.mediaId,extras?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),
+                    manual,extras?.getLong("durationMs") ?: 0,origin,PlaybackRef.read(extras?.getString("playbackRef")),
+                    RadioReason.entries.firstOrNull {it.wire==reason}?.wire)
+            }
             projectedRevision=queueRevision
         }
         val accepted=c.sessionExtras.getString("acceptedArrangement")?.let {runCatching {Json.decodeFromString<AcceptedArrangement>(it).withProjectedDocument()}.getOrNull()}?.takeIf {
