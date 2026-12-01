@@ -28,6 +28,7 @@ def facade(before, after):
 
 # Extend only fixture declarations; the original service callback bodies remain intact.
 facade('interface Listener {', 'interface Listener {fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int){};')
+facade('const val STATE_READY=3;', 'const val STATE_BUFFERING=2;const val STATE_READY=3;')
 facade('var currentPosition=0L;', 'var clockReads=0; var currentPosition=0L\n get(){clockReads++;return field};')
 facade('private class MediaGrant(val scope:AccountScope,val id:TrackId,val localOnly:Boolean)',
        'private class MediaGrant(val scope:AccountScope,val track:TrackId,val localOnly:Boolean) {val device:Any?=null;val originalOnly=false}')
@@ -254,6 +255,40 @@ class RadioTailExtractedTest {
             }
             h.graph.session.saving=false
             h.onMain {h.player.naturalEnd();assertFalse(h.service.grants.containsKey(uri))}
+        }
+    }
+
+    @Test fun passiveBufferingStopsClockWithoutRevokingStandbyButPauseRevokesIt()=runBlocking {
+        Harness({_,_->listOf(Track(TrackId(500)))}).use {h->
+            h.tail();h.until {h.player.stageCalls==1}
+            val uri=h.onMain {h.player.stagedItem!!.localConfiguration!!.uri.toString()}
+            fun NativeCallbackPlayer.publishState(state:Int, playing:Boolean) {
+                playbackState=state;isPlaying=playing
+                event(state);listeners.toList().forEach {it.onIsPlayingChanged(playing)}
+            }
+            h.onMain {
+                h.player.publishState(Player.STATE_BUFFERING,false)
+                assertTrue("a buffering observation cannot revoke the live standby",h.player.stageCurrent!!())
+                assertTrue(h.player.nativeStageLive)
+                assertTrue(h.service.grants.containsKey(uri))
+            }
+            val reads=h.onMain {h.player.clockReads}
+            delay(450) // More than two clock periods; no native position reads while buffering.
+            assertEquals(reads,h.onMain {h.player.clockReads})
+            h.onMain {h.player.publishState(Player.STATE_READY,true)}
+            h.position(72_000)
+            h.onMain {
+                assertTrue(h.player.nativeStageLive)
+                assertEquals(1,h.player.stageCalls)
+                assertEquals(1,h.attempts.size)
+                h.player.publishState(Player.STATE_BUFFERING,false)
+                // Already not playing: Pause is observable as a playWhenReady change.
+                h.player.playWhenReady=false
+                h.player.listeners.toList().forEach {it.onPlayWhenReadyChanged(false,0)}
+                assertFalse(h.player.stageCurrent!!())
+                assertFalse(h.player.nativeStageLive)
+                assertFalse(h.service.grants.containsKey(uri))
+            }
         }
     }
 

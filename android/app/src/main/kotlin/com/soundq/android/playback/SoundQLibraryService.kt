@@ -423,7 +423,9 @@ class SoundQLibraryService : MediaLibraryService() {
         fun updateClock() {
             if (!playing()) {
                 clock?.cancel(); clock = null
-                driver.retire()
+                // A passive readiness observation can suspend the clock without withdrawing Play intent.
+                // Explicit transport, topology and account changes still revoke the exact standby.
+                if (!native.playWhenReady || native.playbackState != Player.STATE_BUFFERING) driver.retire()
             } else if (clock == null) {
                 clock = jobs.launch {
                     while (isActive && playing()) {

@@ -624,9 +624,33 @@ class NativeSuccessorJournalTest {
             val deferred = f.pendingOperations()
             assertEquals(3, deferred.size)
             if (faulted) f.hardware.outputError = -899
-            f.failSaveThenRetryOffMain()
-            f.drain("exact retired cut drains while receipt remains withheld") {
-                f.readers[1].closed && f.hardware.assignment(1) == null && deferred.all { it.isDone }
+            val closeEntered = java.util.concurrent.CountDownLatch(1)
+            val allowClose = java.util.concurrent.CountDownLatch(1)
+            val readerClosed = java.util.concurrent.CountDownLatch(1)
+            val candidateGrant = f.grants.getValue(f.uris[1])
+            f.readers[1].beforeClose = {
+                closeEntered.countDown()
+                check(allowClose.await(8, TimeUnit.SECONDS))
+            }
+            f.readers[1].afterClose = { readerClosed.countDown() }
+            // Reader destruction is observed on IO; the exact grant settles on Main afterward.
+            fun settled() =
+                f.readers[1].closed && f.hardware.assignment(1) == null && deferred.all { it.isDone } &&
+                    f.retirementSettled()
+            try {
+                f.failSaveThenRetryOffMain()
+                f.drain("retired cut has entered reader destruction") {
+                    closeEntered.count == 0L && deferred.all { it.isDone }
+                }
+                assertNull(f.hardware.assignment(1))
+                assertSame(candidateGrant, f.grants[f.uris[1]])
+                allowClose.countDown()
+                assertTrue(readerClosed.await(4, TimeUnit.SECONDS)) // Do not pump Main before checking settlement.
+                assertSame(candidateGrant, f.grants[f.uris[1]])
+                assertFalse("reader destruction is not Main grant settlement", settled())
+                f.drain("exact retired cut drains while receipt remains withheld", ::settled)
+            } finally {
+                allowClose.countDown()
             }
             assertTrue(deferred.all { it.isCancelled })
             assertEquals(f.items[0], f.player.currentMediaItem)
@@ -949,7 +973,8 @@ class NativeSuccessorJournalTest {
         override fun longFormConfirmed(): Boolean { binds.incrementAndGet(); return true }
         override fun revoke() { revoked = true }
         @Volatile var beforeClose: (() -> Unit)? = null
-        override fun closeReader(): Boolean { beforeClose?.invoke(); closed = true; return true }
+        @Volatile var afterClose: (() -> Unit)? = null
+        override fun closeReader(): Boolean { beforeClose?.invoke(); closed = true; afterClose?.invoke(); return true }
     }
 
     /** Only the JNI boundary is modeled; Player, handler owner, wire parser and journal are real. */
