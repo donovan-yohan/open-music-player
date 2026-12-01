@@ -19,6 +19,7 @@ private var calls: (@convention(c) (UInt32) -> UInt32)!
 private var reset: (@convention(c) () -> Int32)!
 private var holdRead: (@convention(c) (UInt32, UInt64, UInt64) -> Void)!
 private var enteredRead: (@convention(c) () -> UInt32)!
+private var sample: (@convention(c) (UInt32) -> Float)!
 private let instrumentation = NSLock()
 private func locked<T>(_ action: () -> T) -> T { instrumentation.lock(); defer { instrumentation.unlock() }; return action() }
 private var stages = [(source: UInt64, generation: UInt64, result: UInt32)]()
@@ -26,6 +27,9 @@ private var controls = [(operation: UInt32, result: UInt32, sequence: UInt64)]()
 private var file: sq_transport_file_state_v1?
 private var raceOperation: UInt32?
 private var raceRead: sq_transport_snapshot_v1?
+private var pair: sq_transport_snapshot_v2?
+private var playbackCalls = [(command: sq_transport_play_pause_command_v1, result: UInt32, sequence: UInt64)]()
+private var beforePlayback: ((OpaquePointer, UInt64, sq_transport_play_pause_command_v1) -> Void)?
 
 private func need(_ condition: Bool, _ message: String, line: Int = #line) {
   if !condition {
@@ -82,19 +86,35 @@ private func wrap(_ api: API) -> API {
     return result
   }, detach: api.twoSlot!.detach, poll: { h, owner, out in
     let result = native.twoSlot!.poll(h, owner, out)
-    if result == SQ_TRANSPORT_OK { locked { file = out.pointee.slots.1.file } }
+    if result == SQ_TRANSPORT_OK { locked { pair = out.pointee; file = out.pointee.slots.1.file } }
     return result
   })
-  return API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
+  var wrapped = API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
     openPaused: api.openPaused, startOutput: api.startOutput, control: api.control, snapshot: api.snapshot,
     close: api.close, terminalClose: api.terminalClose, vacantClose: api.vacantClose, twoSlot: v2,
     mixer: api.mixer, headphoneRoute: api.headphoneRoute, manualLoop: api.manualLoop, hotCue: api.hotCue,
     replacement: api.replacement, vacantReplacement: api.vacantReplacement)
+  if api.playPause != nil {
+    wrapped.playPause = { host, owner, command, sequence in
+      let before = locked { let f = beforePlayback; beforePlayback = nil; return f }
+      before?(host, owner, command.pointee)
+      let result = native.playPause!(host, owner, command, sequence)
+      locked { playbackCalls.append((command.pointee, result, sequence.pointee)) }
+      return result
+    }
+  }
+  return wrapped
 }
 
-private func makePeerWAV(_ url: URL) throws {
+private func pcm(_ peer: Bool, _ frame: Int, _ channel: Int) -> Int {
+  let n = frame % 61
+  if peer { return channel == 0 ? -2100 + 13 * n : 4100 - 9 * n }
+  return channel == 0 ? 3000 + 7 * n : -1200 + 19 * n
+}
+
+private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
   // Stereo PCM16, long enough for a real nonresident seek during the test.
-  let bytes = Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7 * 4
+  let bytes = frames * 4
   var data = Data()
   func tag(_ value: String) { data.append(contentsOf: value.utf8) }
   func u32(_ value: Int) {
@@ -102,7 +122,14 @@ private func makePeerWAV(_ url: URL) throws {
   }
   tag("RIFF"); u32(36 + bytes); tag("WAVEfmt "); u32(16)
   u32(0x0002_0001); u32(48_000); u32(48_000 * 4); u32(0x0010_0004)
-  tag("data"); u32(bytes); data.append(Data(repeating: 0x01, count: bytes))
+  tag("data"); u32(bytes)
+  for frame in 0..<frames {
+    for channel in 0..<2 {
+      let code = pcm(peer, frame, channel)
+      data.append(UInt8(truncatingIfNeeded: code))
+      data.append(UInt8(truncatingIfNeeded: code >> 8))
+    }
+  }
   try data.write(to: url)
 }
 
@@ -110,9 +137,24 @@ private func makePeerWAV(_ url: URL) throws {
   static func main() throws {
     setbuf(stdout, nil)
     let a = CommandLine.arguments
-    let modes = ["activation-refused", "refill-health", "range-source", "range-generation", "cue-play", "cue-pause"]
+    let modes = ["activation-refused", "refill-health", "range-source", "range-generation", "cue-play", "cue-pause",
+                 "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-unavailable"]
     need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
     let mode = a[1]
+    let keyed = mode.hasPrefix("keyed-")
+    guard let tmp = ProcessInfo.processInfo.environment["TMPDIR"], tmp.hasPrefix("/") else {
+      fatalError("set TMPDIR to an absolute private scratch directory")
+    }
+    let dir = URL(fileURLWithPath: tmp, isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let aURL = dir.appendingPathComponent("primary.wav")
+    let bURL = dir.appendingPathComponent("peer.wav")
+    let peerFrames = 96
+    if keyed { try makeWAV(aURL, frames: 4096, peer: false) }
+    if mode != "activation-refused" {
+      try makeWAV(bURL, frames: keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7, peer: true)
+    }
     let bundleURL = URL(fileURLWithPath: a[2], isDirectory: true)
     let bundle = Bundle(url: bundleURL)!
     let image = bundleURL.appendingPathComponent("Contents/Frameworks/libsoundq_device.dylib").resolvingSymlinksInPath()
@@ -131,6 +173,7 @@ private func makePeerWAV(_ url: URL) throws {
       render = hook("sq_ffi_test_callback", (@convention(c) (UInt32) -> Int32).self)
       calls = hook("sq_ffi_test_calls", (@convention(c) (UInt32) -> UInt32).self)
       reset = hook("sq_ffi_test_reset", (@convention(c) () -> Int32).self)
+      sample = hook("sq_ffi_test_raw_sample", (@convention(c) (UInt32) -> Float).self)
       holdRead = hook("sq_ffi_test_hold_file_source_read", (@convention(c) (UInt32, UInt64, UInt64) -> Void).self)
       enteredRead = hook("sq_ffi_test_entered_file_read", (@convention(c) () -> UInt32).self)
       need(reset() == 0, "idle before acquire")
@@ -173,7 +216,7 @@ private func makePeerWAV(_ url: URL) throws {
     }
     let batch = flx4.capture(UnsafePointer(list), binding: binding, openedAt: 1)!
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
-    let input: Wire = ["path": a[3], "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
+    let input: Wire = ["path": keyed ? aURL.path : a[3], "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
     let prepared = try dispatch("prepare", input).get()
     let token = prepared["token"] as! String
     let leased: Wire = ["token": token]
@@ -195,14 +238,7 @@ private func makePeerWAV(_ url: URL) throws {
     }
     let epoch = number(try activation.get(), "outputEpoch")
     need(!flx4.mayPublish(batch) && calls(0) == 1 && calls(1) == 1, "explicit fake claim/open/start")
-    guard let tmp = ProcessInfo.processInfo.environment["TMPDIR"], tmp.hasPrefix("/") else {
-      fatalError("set TMPDIR to an absolute private scratch directory")
-    }
-    let dir = URL(fileURLWithPath: tmp, isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let bURL = dir.appendingPathComponent("peer.wav")
-    try makePeerWAV(bURL)
+
     let bID = Driver.DeckBSource(source: 31, generation: 7)
     func wire(_ id: Driver.DeckBSource) -> Wire {
       ["token": token, "sourceId": Int64(id.source), "generation": Int64(id.generation)]
@@ -252,6 +288,152 @@ private func makePeerWAV(_ url: URL) throws {
       need(closed["drained"] as? Bool == true && loads == 1 && calls(3) == 1 && reset() == 0, "exactly one close, fake owner drained")
       runner!.shutdown(); runner = nil
       wait("coordinator deallocated") { weakRunner == nil }
+    }
+    if keyed {
+      _ = try dispatch("play", leased, pump: true).get()
+      let assignment = try configure(bID, throughWire: true)
+      func key(_ traversal: Int64) -> Wire {
+        bWire.merging(["outputEpoch": epoch, "traversalRevision": traversal]) { _, right in right }
+      }
+      func observe() throws -> sq_transport_snapshot_v2 {
+        let reply = try dispatch("deckBObserve", bWire).get()
+        need(status(reply) == "cursor", "exact wire B cursor")
+        return locked { pair! }
+      }
+      let start = try observe()
+      need(start.slots.1.transport.source_frame == 0 && start.slots.1.transport.playing == 0 &&
+           start.slots.1.transport.completed_structural_sequence == UInt64(assignment), "B commit ACK remains paused at zero")
+      var checkedSamples = 0
+      func block(_ frames: Int, bStart: Int? = nil) throws -> sq_transport_snapshot_v2 {
+        let a = try observe().slots.0.transport
+        tick(UInt32(frames))
+        for i in 0..<frames {
+          for ch in 0..<2 {
+            var value = pcm(false, Int(a.source_frame) + i, ch)
+            if let bStart, bStart + i < peerFrames { value += pcm(true, bStart + i, ch) }
+            let expected = Float(value) / 32768
+            need(sample(UInt32(i * 2 + ch)).bitPattern == expected.bitPattern,
+                 "exact returned stereo at A \(a.source_frame)+\(i), B \(String(describing: bStart)) ch \(ch)")
+            checkedSamples += 1
+          }
+        }
+        let after = try observe()
+        let next = after.slots.0.transport
+        need(a.source_id == 19 && a.generation == 5 && next.source_id == a.source_id && next.generation == a.generation &&
+             next.traversal_revision == a.traversal_revision && next.output_stream_epoch == a.output_stream_epoch &&
+             next.playing == 1 && next.source_frame == a.source_frame + Double(frames), "A PCM and owner are uninterrupted")
+        return after
+      }
+      _ = try block(4)
+      func refusal(_ method: String, _ fields: Wire, _ code: String, owned: Bool = true) {
+        let reply = dispatch(method, fields)
+        need(error(reply)?.code == code && (!owned || error(reply)?.token == token), "\(method) \(code), got \(show(reply))")
+      }
+      func submit(_ method: String, _ traversal: Int64) throws -> Int64 {
+        let reply = try dispatch(method, key(traversal)).get()
+        need(status(reply) == "submitted" && reply["token"] as? String == token &&
+             number(reply, "sourceId") == 31 && number(reply, "generation") == 7, "on-wire admission \(method)")
+        let seq = number(reply, "sequence")
+        let hit = locked { playbackCalls.last! }
+        need(hit.command.slot == bSlot && Int64(hit.command.output_stream_epoch) == epoch &&
+             hit.command.source_id == 31 && hit.command.generation == 7 && Int64(hit.command.traversal_revision) == traversal &&
+             hit.command.operation == UInt32(method == "deckBPlay" ? SQ_TRANSPORT_PLAY : SQ_TRANSPORT_PAUSE) &&
+             hit.result == SQ_TRANSPORT_OK && hit.sequence == UInt64(seq), "same-image v1 forwarded exactly the captured key")
+        return seq
+      }
+      if mode == "keyed-unavailable" {
+        need(native.playPause == nil, "actual predecessor image has no keyed export")
+        refusal("deckBPlay", key(assignment), "unavailable")
+        refusal("deckBPause", key(assignment), "unavailable")
+        try expectPlayback(false, assignment, assignment, assignment)
+        _ = try block(8)
+      } else if mode == "keyed-play-pause" {
+        refusal("deckBPlay", bWire, "unavailable")
+        let malformed: [(String, Any)] = [("slot", "A"), ("traversalRevision", true), ("traversalRevision", 0),
+                                         ("outputEpoch", UInt64(Int64.max) + 1)]
+        for (field, value) in malformed {
+          refusal("deckBPlay", key(assignment).merging([field: value]) { _, r in r }, "invalid_arguments", owned: false)
+        }
+        refusal("deckBPlay", key(assignment).merging(["outputEpoch": epoch + 1]) { _, r in r }, "stale_epoch")
+        for field in ["sourceId", "generation"] {
+          refusal("deckBPlay", key(assignment).merging([field: 999]) { _, r in r }, "stale_source")
+        }
+        need(locked { playbackCalls.isEmpty }, "malformed and wrong keys never reach native submit")
+        let play = try submit("deckBPlay", assignment)
+        let pending = try observe().slots.1.transport
+        need(pending.playing == 0 && pending.source_frame == 0 && pending.accepted_structural_sequence == UInt64(play) &&
+             pending.completed_structural_sequence == UInt64(assignment), "admission is not audible before callback ACK")
+        _ = try block(8, bStart: 0)
+        try expectPlayback(true, assignment, assignment, play)
+        let pause = try submit("deckBPause", assignment)
+        _ = try block(7)
+        try expectPlayback(false, assignment, assignment, pause)
+        let parked = try observe().slots.1.transport
+        need(parked.source_frame == 8 && play + 1 == pause && locked { playbackCalls.count == 2 }, "one deliberate Play and one Pause")
+      } else if mode.hasPrefix("keyed-stale-") {
+        let pause = mode.hasSuffix("pause")
+        if pause { _ = try submit("deckBPlay", assignment); _ = try block(5, bStart: 0) }
+        let method = pause ? "deckBPause" : "deckBPlay"
+        let cut = locked { playbackCalls.count }
+        // Introduce a real structural Hot Cue at the v1 seam after the Runner
+        // poll. C, not a fabricated status, must report BUSY on the old key.
+        locked {
+          beforePlayback = { host, owner, command in
+            var cue = sq_transport_hotcue_command_v1(output_stream_epoch: command.output_stream_epoch,
+              source_id: command.source_id, generation: command.generation, traversal_revision: command.traversal_revision,
+              target_frame: 24, slot: command.slot, reserved: 0)
+            var sequence: UInt64 = 0
+            need(native.hotCue!.submit(host, owner, &cue, &sequence) == SQ_TRANSPORT_OK && sequence != 0,
+                 "real Hot Cue queued between poll and keyed admission")
+          }
+        }
+        let request = key(assignment)
+        let busy = try dispatch(method, request).get()
+        let hit = locked { playbackCalls.last! }
+        need(status(busy) == "pending" && hit.result == SQ_TRANSPORT_BUSY && hit.sequence == 0 &&
+             hit.command.traversal_revision == UInt64(assignment), "native BUSY refused original key")
+        let after = try block(4, bStart: pause ? 24 : nil).slots.1.transport
+        let traversal = Int64(after.traversal_revision)
+        need(traversal > assignment && after.completed_structural_sequence == UInt64(traversal), "real cue settled on new traversal")
+        refusal(method, request, "stale_traversal")
+        need(locked { playbackCalls.count == cut + 1 }, "stale BUSY retry did not fall back or resubmit with latest key")
+        _ = try block(3, bStart: pause ? 28 : nil)
+        let admitted = try submit(method, traversal)
+        _ = try block(3, bStart: pause ? nil : 24)
+        try expectPlayback(!pause, traversal, assignment, admitted)
+      } else {
+        let play = try submit("deckBPlay", assignment)
+        let tail = try block(peerFrames - 1, bStart: 0)
+        need(tail.slots.1.transport.source_frame == Double(peerFrames - 1), "pre-submit sample is before EOF")
+        locked { beforePlayback = { _, _, _ in tick() } }
+        refusal("deckBPlay", key(assignment), "at_end")
+        let hit = locked { playbackCalls.last! }
+        need(hit.result == SQ_TRANSPORT_BAD_STATE && hit.sequence == 0 && locked { playbackCalls.count == 2 },
+             "same-key EOF between poll and C: no admission or replay")
+        let aTail = Int(tail.slots.0.transport.source_frame)
+        for ch in 0..<2 {
+          let value = pcm(false, aTail, ch) + pcm(true, peerFrames - 1, ch)
+          need(sample(UInt32(ch)).bitPattern == (Float(value) / 32768).bitPattern, "EOF block preserves A and last B sample")
+          checkedSamples += 1
+        }
+        let ended = try block(7).slots.1.transport
+        need(ended.traversal_revision == UInt64(assignment) && ended.natural_end_count == 1 &&
+             ended.natural_end_traversal_revision == UInt64(assignment) && ended.playing == 0 &&
+             ended.accepted_structural_sequence == UInt64(play) && ended.completed_structural_sequence == UInt64(play),
+             "native natural end is same-traversal; no frontier advance")
+        refusal("deckBPlay", key(assignment), "at_end")
+        let back = try dispatch("hotCueSubmit", key(assignment).merging(["slot": "B", "targetFrame": 3.0]) { l, _ in l }).get()
+        need(status(back) == "submitted", "deliberate seek-back enters FIFO")
+        _ = try block(3)
+        let seek = number(back, "sequence")
+        let resumed = try submit("deckBPlay", seek)
+        _ = try block(3, bStart: 3)
+        try expectPlayback(true, seek, assignment, resumed)
+      }
+      need(locked { controls.isEmpty }, "no Deck B control_v2 fallback")
+      try finish()
+      print("PASS \(mode) (\(checkedSamples) bit-exact stereo values, \(locked { playbackCalls.count }) v1 calls, zero B v2 calls)")
+      return
     }
     var pass = true
     if mode.hasPrefix("range-") {

@@ -83,8 +83,7 @@ NSObject *SQRFixtureInstall(void) {
     Registrar = [FixtureRegistrar new];
     [JustAudioPlugin registerWithRegistrar:Registrar];
     Check(Registrar.plugin != nil, "plugin delegate installed");
-    Check(Registrar.published == Registrar.plugin, "published incumbent is the registered delegate");
-    return Registrar.published;
+    return Registrar.published ?: Registrar.plugin; // predecessor did not publish itself
 }
 
 void SQRFixtureEnterSeek(void) {

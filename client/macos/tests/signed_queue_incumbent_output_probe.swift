@@ -18,9 +18,11 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
 @main private enum IncumbentOutputProbe {
   static func main() throws {
     let args = CommandLine.arguments
-    check(args.count == 4 && ["seek-last", "backing-last"].contains(args[3]),
-      "usage: probe <pinned no-HAL bundle> <fixture.wav> seek-last|backing-last")
-    let seekLast = args[3] == "seek-last"
+    check(args.count == 4 && ["seek-last", "backing-last", "one-path"].contains(args[3]),
+      "usage: probe <pinned no-HAL bundle> <fixture.wav> seek-last|backing-last|one-path")
+    let onePath = args[3] == "one-path"
+    let seekLast = args[3] != "backing-last"
+    let aTicket = UUID().uuidString, bTicket = UUID().uuidString
     let bundle = Bundle(path: args[1])!
     let flx4 = FLX4TransportControl()
     let api = try SignedQueueNativeAPI.bundled(in: bundle)
@@ -62,7 +64,7 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
     _ = bytes.withUnsafeBufferPointer { MIDIPacketListAdd(packets, 512, first, mach_absolute_time(), $0.count, $0.baseAddress!) }
     let batch = flx4.capture(UnsafePointer(packets), binding: binding, openedAt: 1)!
 
-    func send(_ method: String, _ fields: Wire) -> Result<Wire, SignedQueueError> {
+    func send(_ method: String, _ fields: Wire, pump: Bool = true) -> Result<Wire, SignedQueueError> {
       var result: Result<Wire, SignedQueueError>?
       check(runner.handle(method, fields) { reply in
         check(Thread.isMainThread && result == nil, "one Main reply")
@@ -71,14 +73,16 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
       let deadline = DispatchTime.now() + .seconds(8)
       while result == nil {
         check(DispatchTime.now() < deadline, "reply: \(method)")
-        if calls(1) > calls(3) { check(render(1) == 0, "fake callback only") }
+        if pump, calls(1) > calls(3) { check(render(1) == 0, "fake callback only") }
         _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
       }
       return result!
     }
     func prepare() throws -> String {
-      let reply = try send("prepare", ["path": args[2], "localFileAuthorized": true,
-        "sourceId": 19, "generation": 5, "baseRate": 1.0]).get()
+      var fields: Wire = ["path": args[2], "localFileAuthorized": true,
+        "sourceId": 19, "generation": 5, "baseRate": 1.0]
+      if onePath { fields["playedTicket"] = aTicket }
+      let reply = try send("prepare", fields).get()
       check(reply["sourceFrames"] as? Int64 == 4096, "exact staged WAV")
       return reply["token"] as! String
     }
@@ -142,6 +146,77 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
     plugin.releaseRetiredOutput(token: fresh, owner: owner ^ 1)
     check(!SQRFixtureLegacyInit(), "foreign token and owner cannot clear the current seal")
     #endif
+    if onePath {
+      let epoch = ready["outputEpoch"] as! Int64
+      let a: Wire = ["sourceId": Int64(19), "generation": Int64(5)]
+      let b: Wire = ["sourceId": Int64(27), "generation": Int64(6)]
+      func request(_ method: String, _ fields: Wire = [:], pump: Bool = false) throws -> Wire {
+        try send(method, ["token": fresh].merging(fields) { _, right in right }, pump: pump).get()
+      }
+      func until(_ method: String, _ fields: Wire, _ predicate: (Wire) -> Bool) throws -> Wire {
+        let deadline = DispatchTime.now() + .seconds(5)
+        while DispatchTime.now() < deadline {
+          let wire = try request(method, fields)
+          if predicate(wire) { return wire }
+        }
+        throw SignedQueueError("probe_unsettled_\(method)")
+      }
+      func status(_ wire: Wire, _ value: String) -> Bool { wire["status"] as? String == value }
+      func step(_ frames: UInt32) { check(render(frames) == 0, "fake callback succeeds") }
+      let stage = b.merging(["path": args[2], "baseRate": 1.0,
+        "localFileAuthorized": true, "playedTicket": bTicket]) { _, right in right }
+      let staged = try request("deckBStage", stage)
+      check(status(staged, "staged"), "B stages on the original signed output")
+      _ = try until("deckBObserve", b) { status($0, "primed") }
+      let commit = try request("deckBCommit", b)
+      check(status(commit, "submitted"), "B has a real commit sequence")
+      step(8)
+      let paused = try until("deckBObserve", b) { status($0, "cursor") && $0["ready"] as? Bool == true }
+      check(paused["playing"] as? Bool == false && paused["sourceFrame"] as? Double == 0 &&
+        paused["assignmentSequence"] as? Int64 == commit["sequence"] as? Int64, "exact B commit ACK, paused at zero")
+      let pageKey: Wire = ["outputEpoch": epoch]
+      let silent = try request("playedRead", pageKey)
+      check(silent["status"] as? String == "available" && (silent["receipts"] as? [Wire])?.isEmpty == true,
+        "paused READY earned neither ticket")
+      _ = try request("play", pump: true)  // Keep A playing through the B-only fade and Continue.
+      let playback = b.merging(["outputEpoch": epoch, "traversalRevision": paused["traversalRevision"]!]) { _, right in right }
+      let play = try request("deckBPlay", playback)
+      check(status(play, "submitted"), "explicit keyed B Play admitted")
+      step(8)
+      let playing = try until("deckBObserve", b) { status($0, "cursor") && $0["playing"] as? Bool == true }
+      check(playing["sourceFrame"] as? Double == 8 &&
+        (playing["structuralSequence"] as! Int64) >= (play["sequence"] as! Int64), "B advances only after Play receives its block ACK")
+      let mix = try request("mixerSubmit", ["operation": "crossfader", "outputEpoch": epoch,
+        "slotA": a, "slotB": b, "value": 1.0])
+      check(status(mix, "submitted"), "exact A/B crossfader pair admitted")
+      step(256); step(256); step(32)
+      let applied = try request("mixerObserve", ["outputEpoch": epoch, "sequence": mix["sequence"]!])
+      check(status(applied, "applied"), "same mix sequence applied after block")
+      let primary = a.merging(pageKey) { _, right in right }
+      let aNow = try request("primarySnapshot", primary), bNow = try request("deckBObserve", b)
+      let pair = primary.merging(["peerSourceId": b["sourceId"]!, "peerGeneration": b["generation"]!,
+        "primaryTraversal": aNow["traversalRevision"]!, "peerTraversal": bNow["traversalRevision"]!]) { _, right in right }
+      let closed = try request("primaryContinue", pair)
+      let terminal = closed["terminal"] as? Wire
+      let slotB = terminal?["slotB"] as? Wire
+      check(closed["token"] as? String == fresh && closed["drained"] as? Bool == true &&
+        terminal?["onAir"] as? String == "B" && slotB?["sourceId"] as? Int64 == b["sourceId"] as? Int64 &&
+        slotB?["generation"] as? Int64 == b["generation"] as? Int64 && slotB?["sourceFrame"] as? Double == bNow["sourceFrame"] as? Double,
+        "typed drain must return B's exact rendered cutoff: \(closed)")
+      let final = try request("playedRead", pageKey)
+      let receipts = final["receipts"] as? [Wire]
+      check(final["finished"] as? Bool == true && receipts?.compactMap { $0["playedTicket"] as? String } == [aTicket, bTicket],
+        "both actual output tickets survive the same drain: \(final)")
+      let ack = try request("playedAck", ["outputEpoch": epoch, "through": final["deliveredThrough"]!, "final": true])
+      let cleanup = try request("close")
+      check(ack["finalAcknowledged"] as? Bool == true && cleanup["terminal"] == nil && calls(3) == 1 && reset() == 0,
+        "exact final credit, cleanup cannot replay Continue or reclose")
+      check(SQRFixtureLegacyInit(), "exact signed drain reopens the registered ordinary owner")
+      SQRFixtureLegacyStop()
+      print("PASS one-path: incumbent release, paused B, keyed Play, B cutoff, final Played ACK, ordinary reopen")
+      runner.shutdown()
+      return
+    }
     check(setResult(3, Int32(SQ_DEVICE_CLOSE_FAILED.rawValue), -123) == 0, "hold the actual device close")
     check(refuses(send("close", ["token": fresh]), "close_failed", token: fresh) && calls(3) == 1,
       "failed Close acknowledges no settled drain")
