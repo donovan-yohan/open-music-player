@@ -2087,9 +2087,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       case SQ_TRANSPORT_STALE_SOURCE: try check(result, code: "stale_source")
       case SQ_TRANSPORT_BAD_STATE where playing:
         // Natural EOF can advance after the poll without changing traversal.
-        // Re-observe only to classify the refusal; never submit from this read.
-        if let latest = try pollBoth(host, v2)?.slots.1,
-          case .cursor(let end) = try observeB(b, latest), end.outputEpoch == epoch,
+        // A busy read cannot classify the refusal. Keep the original key
+        // pending without admitting or resubmitting anything in this turn.
+        guard let latest = try pollBoth(host, v2)?.slots.1 else { return .pending }
+        if case .cursor(let end) = try observeB(b, latest), end.outputEpoch == epoch,
           end.traversal == traversal, end.sourceFrame == Double(end.extent.frames) {
           throw SignedQueueError("at_end")
         }

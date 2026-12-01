@@ -205,12 +205,19 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
         "typed drain must return B's exact rendered cutoff: \(closed)")
       let final = try request("playedRead", pageKey)
       let receipts = final["receipts"] as? [Wire]
-      check(final["finished"] as? Bool == true && receipts?.compactMap { $0["playedTicket"] as? String } == [aTicket, bTicket],
-        "both actual output tickets survive the same drain: \(final)")
-      let ack = try request("playedAck", ["outputEpoch": epoch, "through": final["deliveredThrough"]!, "final": true])
+      check(final["status"] as? String == "available" && final["finished"] as? Bool == true &&
+        final["hasMore"] as? Bool == false && receipts?.count == 2 &&
+        receipts?.allSatisfy { $0["binding"] as? String == "bound" } == true &&
+        receipts?.compactMap { $0["playedTicket"] as? String } == [aTicket, bTicket],
+        "complete final Played page contains exactly both bound output tickets: \(final)")
+      let through = final["deliveredThrough"] as? Int64
+      check(through != nil, "final Played delivery has an exact frontier")
+      let ack = try request("playedAck", ["outputEpoch": epoch, "through": through!, "final": true])
+      check(ack["token"] as? String == fresh && ack["outputEpoch"] as? Int64 == epoch &&
+        ack["acknowledgedThrough"] as? Int64 == through && ack["finalAcknowledged"] as? Bool == true,
+        "exact final Played ACK")
       let cleanup = try request("close")
-      check(ack["finalAcknowledged"] as? Bool == true && cleanup["terminal"] == nil && calls(3) == 1 && reset() == 0,
-        "exact final credit, cleanup cannot replay Continue or reclose")
+      check(cleanup["terminal"] == nil && calls(3) == 1 && reset() == 0, "cleanup cannot replay Continue or reclose")
       check(SQRFixtureLegacyInit(), "exact signed drain reopens the registered ordinary owner")
       SQRFixtureLegacyStop()
       print("PASS one-path: incumbent release, paused B, keyed Play, B cutoff, final Played ACK, ordinary reopen")

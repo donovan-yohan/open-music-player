@@ -28,12 +28,23 @@ private var file: sq_transport_file_state_v1?
 private var raceOperation: UInt32?
 private var raceRead: sq_transport_snapshot_v1?
 private var pair: sq_transport_snapshot_v2?
-private var playbackCalls = [(command: sq_transport_play_pause_command_v1, result: UInt32, sequence: UInt64)]()
+private var playbackCalls = [(command: sq_transport_play_pause_command_v1, result: sq_transport_result, sequence: UInt64)]()
 private var beforePlayback: ((OpaquePointer, UInt64, sq_transport_play_pause_command_v1) -> Void)?
+private var busyAfterBadState = false
+private var refuseNextPoll = false
+private var busyFollowUps = 0
+// Set once after creation, before entering any native callback.
+private var ownedScratch: URL?
+
+private func removeOwnedScratch() {
+  if let ownedScratch { try? FileManager.default.removeItem(at: ownedScratch) }
+}
 
 private func need(_ condition: Bool, _ message: String, line: Int = #line) {
   if !condition {
     FileHandle.standardError.write(Data("FAIL \(line): \(message)\n".utf8))
+    // Native callbacks cannot throw to unwind the main scope.
+    removeOwnedScratch()
     exit(1)
   }
 }
@@ -85,6 +96,14 @@ private func wrap(_ api: API) -> API {
     if slot == bSlot { locked { controls.append((command.pointee.operation, result, sequence.pointee)) } }
     return result
   }, detach: api.twoSlot!.detach, poll: { h, owner, out in
+    // The C snapshot read can be BUSY during callback publication. Inject
+    // only that read result, after a witnessed real BAD_STATE submission.
+    if locked({
+      guard refuseNextPoll else { return false }
+      refuseNextPoll = false
+      busyFollowUps += 1
+      return true
+    }) { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     let result = native.twoSlot!.poll(h, owner, out)
     if result == SQ_TRANSPORT_OK { locked { pair = out.pointee; file = out.pointee.slots.1.file } }
     return result
@@ -99,7 +118,11 @@ private func wrap(_ api: API) -> API {
       let before = locked { let f = beforePlayback; beforePlayback = nil; return f }
       before?(host, owner, command.pointee)
       let result = native.playPause!(host, owner, command, sequence)
-      locked { playbackCalls.append((command.pointee, result, sequence.pointee)) }
+      locked {
+        playbackCalls.append((command.pointee, result, sequence.pointee))
+        if busyAfterBadState && result == SQ_TRANSPORT_BAD_STATE { refuseNextPoll = true }
+        busyAfterBadState = false
+      }
       return result
     }
   }
@@ -138,7 +161,8 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     setbuf(stdout, nil)
     let a = CommandLine.arguments
     let modes = ["activation-refused", "refill-health", "range-source", "range-generation", "cue-play", "cue-pause",
-                 "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-unavailable"]
+                 "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-eof-busy",
+                 "keyed-native-refused", "keyed-unavailable"]
     need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
     let mode = a[1]
     let keyed = mode.hasPrefix("keyed-")
@@ -147,7 +171,8 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     }
     let dir = URL(fileURLWithPath: tmp, isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-    defer { try? FileManager.default.removeItem(at: dir) }
+    ownedScratch = dir
+    defer { removeOwnedScratch() }
     let aURL = dir.appendingPathComponent("primary.wav")
     let bURL = dir.appendingPathComponent("peer.wav")
     let peerFrames = 96
@@ -401,27 +426,70 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
         let admitted = try submit(method, traversal)
         _ = try block(3, bStart: pause ? nil : 24)
         try expectPlayback(!pause, traversal, assignment, admitted)
+      } else if mode == "keyed-native-refused" {
+        _ = try submit("deckBPlay", assignment)
+        _ = try block(5, bStart: 0)
+        locked {
+          beforePlayback = { host, owner, key in
+            var rim = sq_transport_command_v1(source_id: key.source_id, generation: key.generation,
+              gesture: 1, event_order: 1, event_time_ns: 0, value: 1,
+              operation: UInt32(SQ_TRANSPORT_RIM_STEP), reserved: 0)
+            var seq: UInt64 = 0
+            need(native.twoSlot!.control(host, owner, key.slot, &rim, &seq) == SQ_TRANSPORT_OK && seq != 0,
+                 "active native rim entered after the first poll")
+            tick()
+          }
+        }
+        let refused = dispatch("deckBPlay", key(assignment))
+        let (hit, count, followUp) = locked { (playbackCalls.last!, playbackCalls.count, pair!.slots.1.transport) }
+        need(hit.result == SQ_TRANSPORT_BAD_STATE && hit.sequence == 0 && count == 2 &&
+          followUp.output_stream_epoch == UInt64(epoch) && followUp.source_id == bID.source &&
+          followUp.generation == bID.generation && followUp.traversal_revision == UInt64(assignment) &&
+          followUp.source_frame < Double(peerFrames), "conclusive same-key read after genuine non-EOF BAD_STATE")
+        need(error(refused)?.code == "native_refused" && error(refused)?.token == token &&
+          error(refused)?.nativeResult == UInt32(SQ_TRANSPORT_BAD_STATE), "genuine native refusal is not EOF or pending")
       } else {
         let play = try submit("deckBPlay", assignment)
         let tail = try block(peerFrames - 1, bStart: 0)
         need(tail.slots.1.transport.source_frame == Double(peerFrames - 1), "pre-submit sample is before EOF")
-        locked { beforePlayback = { _, _, _ in tick() } }
-        refusal("deckBPlay", key(assignment), "at_end")
+        let busy = mode == "keyed-eof-busy"
+        let request = key(assignment)
+        locked {
+          beforePlayback = { _, _, _ in tick() }
+          busyAfterBadState = busy
+        }
+        let raced = dispatch("deckBPlay", request)
         let hit = locked { playbackCalls.last! }
-        need(hit.result == SQ_TRANSPORT_BAD_STATE && hit.sequence == 0 && locked { playbackCalls.count == 2 },
+        need(hit.result == SQ_TRANSPORT_BAD_STATE && hit.sequence == 0 && locked { playbackCalls.count == 2 } &&
+          hit.command.output_stream_epoch == UInt64(epoch) && hit.command.source_id == bID.source &&
+          hit.command.generation == bID.generation && hit.command.traversal_revision == UInt64(assignment),
              "same-key EOF between poll and C: no admission or replay")
+        need(locked { busyFollowUps == (busy ? 1 : 0) }, "only the post-BAD_STATE poll sees BUSY")
+        if busy {
+          let pending = try? raced.get()
+          need(pending.map(status) == "pending" && pending?["sequence"] == nil && pending?["token"] as? String == token &&
+            pending?["sourceId"] as? Int64 == Int64(bID.source) && pending?["generation"] as? Int64 == Int64(bID.generation),
+            "settle inconclusive EOF as pending for the original key, got \(show(raced))")
+        } else {
+          need(error(raced)?.code == "at_end" && error(raced)?.token == token, "conclusive same-key EOF")
+        }
         let aTail = Int(tail.slots.0.transport.source_frame)
         for ch in 0..<2 {
           let value = pcm(false, aTail, ch) + pcm(true, peerFrames - 1, ch)
           need(sample(UInt32(ch)).bitPattern == (Float(value) / 32768).bitPattern, "EOF block preserves A and last B sample")
           checkedSamples += 1
         }
+        let observed = try dispatch("deckBObserve", bWire).get()
+        need(status(observed) == "cursor" && observed["eof"] as? Bool == true && observed["playing"] as? Bool == false &&
+          number(observed, "outputEpoch") == epoch && number(observed, "traversalRevision") == assignment &&
+          observed["sourceFrame"] as? Double == Double(peerFrames), "next observation proves same-key EOF before retry")
         let ended = try block(7).slots.1.transport
         need(ended.traversal_revision == UInt64(assignment) && ended.natural_end_count == 1 &&
              ended.natural_end_traversal_revision == UInt64(assignment) && ended.playing == 0 &&
              ended.accepted_structural_sequence == UInt64(play) && ended.completed_structural_sequence == UInt64(play),
              "native natural end is same-traversal; no frontier advance")
-        refusal("deckBPlay", key(assignment), "at_end")
+        refusal("deckBPlay", request, "at_end")
+        need(locked { playbackCalls.count == 2 }, "retry cannot dispatch or start retired EOF")
         let back = try dispatch("hotCueSubmit", key(assignment).merging(["slot": "B", "targetFrame": 3.0]) { l, _ in l }).get()
         need(status(back) == "submitted", "deliberate seek-back enters FIFO")
         _ = try block(3)

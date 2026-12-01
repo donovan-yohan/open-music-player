@@ -1,5 +1,9 @@
-// Standalone no-HAL wire probe. Compile with Runner/{FLX4TransportControl,
-// SignedQueueTransport}.swift and -import-objc-header Runner/FLX4TransportABI.h.
+// From client/macos, compile the standalone no-HAL wire probe with:
+// MACOSX_DEPLOYMENT_TARGET=11.0 swiftc -swift-version 5 -D SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS \
+//   -I ../native/mix_renderer/include -import-objc-header Runner/FLX4TransportABI.h \
+//   Runner/FLX4TransportControl.swift Runner/SignedQueueTransport.swift \
+//   RunnerTests/SignedQueuePlayedProbe.swift -o <scratch>/played
+// Run: played <no-HAL fake dylib> <empty owned fixture directory> <mode>.
 import Darwin
 import Foundation
 
@@ -10,6 +14,27 @@ private func check(_ value: Bool, _ why: @autoclosure () -> String, line: UInt =
   guard !value else { return }
   FileHandle.standardError.write(Data("FAIL \(line): \(why())\n".utf8))
   exit(1)
+}
+
+// Write each observed record before an assertion can exit the process. Failure
+// may originate in a C-facing callback, which cannot unwind through main.
+private final class TraceFile {
+  private let handle: FileHandle
+
+  init(_ url: URL) throws {
+    try Data().write(to: url, options: .withoutOverwriting)
+    handle = try FileHandle(forWritingTo: url)
+  }
+
+  func line(_ data: Data) {
+    do { try handle.write(contentsOf: data + Data([10])) }
+    catch { check(false, "writing probe evidence: \(error)") }
+  }
+
+  func json(_ fields: Wire) {
+    do { line(try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])) }
+    catch { check(false, "encoding probe evidence: \(error)") }
+  }
 }
 
 private func until<T>(_ why: String, _ step: () throws -> T?) rethrows -> T {
@@ -80,6 +105,7 @@ private final class Forward {
   let refuseOpen: Bool
   let smallBlock: Bool
   let refuseFirstRelease: Bool
+  private let nativeTrace: TraceFile
   private let gate = NSLock()
   private var held = false
 
@@ -90,9 +116,11 @@ private final class Forward {
   private var _plays: [UInt64] = []
   private var _records: [sq_transport_master_contribution_v1] = []
 
-  init(_ api: SignedQueueNativeAPI, _ io: Endpoint, refuseOpen: Bool, smallBlock: Bool, refuseFirstRelease: Bool) {
+  init(_ api: SignedQueueNativeAPI, _ io: Endpoint, refuseOpen: Bool, smallBlock: Bool, refuseFirstRelease: Bool,
+       nativeTrace: TraceFile) {
     self.api = api; self.io = io; self.refuseOpen = refuseOpen; self.smallBlock = smallBlock
     self.refuseFirstRelease = refuseFirstRelease
+    self.nativeTrace = nativeTrace
   }
   func holdReads(_ value: Bool) { gate.withLock { held = value } }
 
@@ -118,7 +146,16 @@ private final class Forward {
     if gate.withLock({ held }) { out.pointee = .init(); return sq_transport_result(SQ_TRANSPORT_OK) }
     gate.withLock { _nativeReads += 1 }
     let result = api.masterReader!.next(reader, owner, epoch, out)
-    if out.pointee.source_id != 0 { gate.withLock { _records.append(out.pointee) } }
+    let r = out.pointee
+    if r.source_id != 0 {
+      gate.withLock {
+        _records.append(r)
+        nativeTrace.json(["outputEpoch": r.output_stream_epoch, "sourceId": r.source_id,
+          "generation": r.generation, "assignmentSequence": r.assignment_sequence,
+          "traversalRevision": r.traversal_revision, "structuralSequence": r.structural_sequence,
+          "outputFrame": r.output_frame, "slot": r.slot, "reserved": r.reserved])
+      }
+    }
     return result
   }
   func release(_ reader: UnsafeMutablePointer<OpaquePointer?>, _ owner: UInt64) -> sq_transport_result {
@@ -175,11 +212,15 @@ private final class Forward {
     let io = Endpoint(api, path: path)
     let mode = args[3]
     let finalCase = ["final", "close-refused", "release-refused"].contains(mode)
+    let dir = URL(fileURLWithPath: args[2], isDirectory: true)
+    let wireTrace = try TraceFile(dir.appendingPathComponent("wire.ndjson"))
+    let nativeTrace = try TraceFile(dir.appendingPathComponent("native.ndjson"))
+    let pcmTrace = try TraceFile(dir.appendingPathComponent("pcm.csv"))
+    pcmTrace.line(Data("phase,frame,channel,actual,expected".utf8))
     let forward = Forward(api, io, refuseOpen: mode == "reader-refused", smallBlock: finalCase,
-      refuseFirstRelease: mode == "release-refused")
+      refuseFirstRelease: mode == "release-refused", nativeTrace: nativeTrace)
     Forward.instance = forward
     let wrapped = forward.wrapped()
-    let dir = URL(fileURLWithPath: args[2], isDirectory: true)
     let aFile = dir.appendingPathComponent("a.wav"), a = WAV(variant: 0)
     try a.write(aFile)
     let control = FLX4TransportControl(automatic: false)
@@ -188,7 +229,6 @@ private final class Forward {
       discoverHeadphones: { fatalError("no OS inventory") })
     let aTicket = "db2a5171-5dee-4d42-9390-24275fe682bf"
 
-    var wire = Data()
     func send(_ method: String, _ fields: Wire, _ reply: @escaping Runner.Reply) -> Bool {
       runner.handle(method, fields) { result in
         var record: Wire = ["method": method, "request": fields]
@@ -197,23 +237,11 @@ private final class Forward {
         case .failure(let failure):
           record["failure"] = ["code": failure.code, "details": failure.details]
         }
-        wire.append(try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]))
-        wire.append(10)
+        wireTrace.json(record)
         reply(result)
       }
     }
     defer {
-      try! wire.write(to: dir.appendingPathComponent("wire.ndjson"), options: .withoutOverwriting)
-      var native = Data()
-      for r in forward.records {
-        let fields: Wire = ["outputEpoch": r.output_stream_epoch, "sourceId": r.source_id,
-          "generation": r.generation, "assignmentSequence": r.assignment_sequence,
-          "traversalRevision": r.traversal_revision, "structuralSequence": r.structural_sequence,
-          "outputFrame": r.output_frame, "slot": r.slot, "reserved": r.reserved]
-        native.append(try! JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]))
-        native.append(10)
-      }
-      try! native.write(to: dir.appendingPathComponent("native.ndjson"), options: .withoutOverwriting)
       print("native opens=\(forward.opens) next=\(forward.nativeReads) records=\(forward.records.count) releaseAttempts=\(forward.releaseAttempts) releases=\(forward.releases) platformCloses=\(io.calls(3))")
     }
     func call(_ method: String, _ fields: Wire, pump: () -> Void = {}) throws -> Wire {
@@ -232,18 +260,17 @@ private final class Forward {
     var rendered: Int64 = 0
     func step(_ frames: UInt32 = 17) { io.step(frames); rendered += Int64(frames) }
     func pump() { if io.calls(1) > io.calls(3) { step() } }
-    var pcmCSV = "phase,frame,channel,actual,expected\n"
     func pcm(_ phase: String, _ frames: Int, _ left: (WAV, Int)? = nil, _ right: (WAV, Int)? = nil,
              tail: Int = 0) {
       for f in 0..<(frames + tail) { for c in 0..<2 {
         let expected: Float = f < frames ?
           (left.map { $0.0.sample($0.1 + f, c) } ?? 0) + (right.map { $0.0.sample($0.1 + f, c) } ?? 0) : 0
         let actual = io.sample(UInt32(2 * f + c))
-        pcmCSV += "\(phase),\(f),\(c),\(actual),\(expected)\n"
+        pcmTrace.line(Data("\(phase),\(f),\(c),\(actual),\(expected)".utf8))
         check(actual.bitPattern == expected.bitPattern, "\(phase) exact PCM \(f)/\(c): \(actual) != \(expected)")
       } }
     }
-    defer { try? pcmCSV.write(to: dir.appendingPathComponent("pcm.csv"), atomically: false, encoding: .utf8) }
+
     func opening(_ ticket: String? = nil) throws -> String {
       var fields: Wire = ["sourceId": 71, "generation": 1, "baseRate": 1.0, "localFileAuthorized": true, "path": aFile.path]
       if let ticket { fields["playedTicket"] = ticket }
