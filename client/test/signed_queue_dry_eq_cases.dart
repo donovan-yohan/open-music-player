@@ -6,6 +6,7 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
     (compact, 'v1'),
     (wide, 'v1'),
     (compact, 'legacy'),
+    (compact, 'future activation version'),
     (compact, 'no discovery version'),
     (compact, 'stale discovery epoch'),
     (compact, 'wrong discovery generation'),
@@ -35,7 +36,11 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
             final aKey = recordedState['slotA'] as Map;
             if (call.method == 'activate') {
               final reply = await wire.handle(call) as Map;
-              return {...reply, if (mode != 'legacy') 'mixerEqVersion': 1};
+              return {
+                ...reply,
+                if (mode != 'legacy')
+                  'mixerEqVersion': mode == 'future activation version' ? 2 : 1,
+              };
             }
             switch (call.method) {
               case 'mixerState':
@@ -153,7 +158,9 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
         expect(writes, isEmpty);
         expect(value('B', 'Low'), 'Unavailable');
         if (mode != 'v1' && mode != 'old ACK' && mode != 'A only') {
-          expect(discoveryCount, mode == 'legacy' ? 0 : 1);
+          // Legacy still discovers the separate v1 Filter; that read cannot
+          // enable EQ without both parts of the version handshake.
+          expect(discoveryCount, 1);
           expect(value('A', 'High'), 'Unavailable');
           await mouse('A', 'High', 14);
           expect(writes, isEmpty);

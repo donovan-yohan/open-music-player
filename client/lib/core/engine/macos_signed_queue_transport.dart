@@ -38,7 +38,17 @@ String _newSignedQueueId() {
       '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
 
-enum SignedQueueEqBand { eqHigh, eqMid, eqLow }
+enum SignedQueueToneControl {
+  eqHigh(-6, 6, 1),
+  eqMid(-6, 6, 1),
+  eqLow(-6, 6, 1),
+  filter(-1, 1, .05);
+
+  const SignedQueueToneControl(this.minimum, this.maximum, this.step);
+
+  final double minimum, maximum, step;
+  bool get requiresEq => this != filter;
+}
 
 enum SignedQueueMixerOutcome { applied, refused, uncertain }
 
@@ -283,20 +293,22 @@ final class MacosSignedQueueTransport {
           bool Function() current) async =>
       await _lease?._setPairCrossfader(primary, peer, value, current) ?? false;
 
-  bool hasEq(DesktopDjSlot slot) => _lease?._hasEq(slot) == true;
+  bool hasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
+      _lease?._hasTone(slot, control) == true;
 
-  Future<void> discoverEq(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
+  Future<void> discoverTone(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
           MacosSignedQueueDeckB? peer, bool Function() current) async =>
-      await _lease?._discoverEq(slot, primary, peer, current);
+      await _lease?._discoverTone(slot, primary, peer, current);
 
-  Future<SignedQueueMixerOutcome> setEq(
+  Future<SignedQueueMixerOutcome> setTone(
           DesktopDjSlot slot,
-          SignedQueueEqBand band,
-          double db,
+          SignedQueueToneControl control,
+          double value,
           MacosSignedQueueDeckA? primary,
           MacosSignedQueueDeckB? peer,
           bool Function() current) async =>
-      await _lease?._setMixer(primary, peer, db, current, eq: (slot, band)) ??
+      await _lease
+          ?._setMixer(primary, peer, value, current, tone: (slot, control)) ??
       SignedQueueMixerOutcome.refused;
 
   Future<SignedQueueHandbackRequest?> capturePairTerminalReturn(
@@ -530,7 +542,7 @@ class _SignedQueue implements SignedQueueBackend {
       _prepareKey.entries.every((e) => reply[e.key] == e.value);
 
   int? _assignment, _eqEpoch;
-  final _eqAssignments = <DesktopDjSlot, _PrimaryKey>{};
+  final _toneAssignments = <DesktopDjSlot, ({_PrimaryKey key, bool eq})>{};
 
   static bool _supportsEq(Map<Object?, Object?> reply) =>
       reply['mixerEqVersion'] is int && reply['mixerEqVersion'] == 1;

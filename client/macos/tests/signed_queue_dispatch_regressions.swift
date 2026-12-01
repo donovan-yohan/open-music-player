@@ -379,19 +379,40 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
         return locked { pair! }
       }
       func settleTone() { for _ in 0..<2 { tick(256) } }
-      func compare(_ peer: Bool, _ count: Int = 128) throws -> Double {
+      // Independent direct-form bilinear transform of two first-order
+      // sections. Use a long warm-up from the known stereo source rather
+      // than importing the renderer's TPT implementation or state.
+      func swept(_ peer: Bool, _ high: Bool, _ start: Int, _ count: Int, _ channel: Int) -> [Float] {
+        need(start >= 2048, "the settled oracle has a full input history")
+        let g = tan(Double.pi * (high ? 8_000 : 70) / 48_000)
+        let b = (high ? 1 : g) / (1 + g), feedback = (1 - g) / (1 + g)
+        var x1 = 0.0, y1 = 0.0, y2 = 0.0
+        return (start - 2048 ..< start + count).compactMap { index in
+          let x = Double(pcm(peer, index, channel)) / 32768
+          let y = b * (x + (high ? -x1 : x1)) + feedback * y1
+          let z = b * (y + (high ? -y1 : y1)) + feedback * y2
+          (x1, y1, y2) = (x, y, z)
+          return index < start ? nil : Float(z)
+        }
+      }
+      func compare(_ peer: Bool, _ count: Int = 128, filter: (peer: Bool, high: Bool)? = nil) throws -> Double {
         let before = try cursorPair()
         let aStart = Int(before.slots.0.transport.source_frame)
         let bStart = Int(before.slots.1.transport.source_frame)
+        let expectedFilter = filter.map { strip in
+          (peer: strip.peer, samples: (0..<2).map { swept(strip.peer, strip.high, strip.peer ? bStart : aStart, count, $0) })
+        }
         tick(UInt32(count))
         var sum = 0.0
         for i in 0..<count {
           for channel in 0..<2 {
-            let code = pcm(false, aStart+i, channel) + (peer ? pcm(true, bStart+i, channel) : 0)
-            let expected = Float(code) / 32768
+            let rawA = Float(pcm(false, aStart+i, channel)) / 32768
+            let rawB = peer ? Float(pcm(true, bStart+i, channel)) / 32768 : 0
+            let expected = expectedFilter.map { $0.samples[channel][i] + ($0.peer ? rawA : rawB) } ?? (rawA + rawB)
             let actual = sample(UInt32(2*i+channel))
             need(actual.isFinite, "finite returned PCM")
             let delta = Double(actual - expected)
+            if expectedFilter != nil { need(abs(delta) < 1e-7, "each returned sample matches the selected strip plus its dry peer") }
             sum += delta * delta
             if delta == 0 { need(actual.bitPattern == expected.bitPattern, "bit exact nonzero dry PCM") }
           }
@@ -405,9 +426,14 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
         return sqrt(sum / Double(2*count))
       }
       try checkState(false)
+      let beforeUnsupported = try cursorPair()
       let invalidGain = dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch,
         "operation": "gain", "slot": "A", "slotA": aKey, "value": 1.0])
       need(error(invalidGain)?.code == "invalid_arguments", "unsupported Gain never reaches the mixer")
+      let afterUnsupported = try cursorPair()
+      need(beforeUnsupported.slots.0.transport.accepted_structural_sequence == afterUnsupported.slots.0.transport.accepted_structural_sequence &&
+           beforeUnsupported.slots.0.transport.completed_structural_sequence == afterUnsupported.slots.0.transport.completed_structural_sequence,
+           "Gain leaves both frontiers unchanged")
       let dryA = try compare(false)
       need(dryA == 0, "old and new A start bit exact")
       if supported {
@@ -430,6 +456,25 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
       settleTone()
       let dryBoth = try compare(true)
       need(dryBoth == 0, "exact nonzero A+B at flat, both images")
+      let beforeStale = try cursorPair()
+      let stale = dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch,
+        "operation": "filter", "slot": "B", "slotB": ["sourceId": Int64(31), "generation": Int64(6)], "value": -1.0])
+      need(error(stale)?.nativeResult == UInt32(SQ_TRANSPORT_STALE_SOURCE), "same source with old generation is refused")
+      let afterStale = try cursorPair()
+      need(beforeStale.slots.1.transport.accepted_structural_sequence == afterStale.slots.1.transport.accepted_structural_sequence &&
+           beforeStale.slots.1.transport.completed_structural_sequence == afterStale.slots.1.transport.completed_structural_sequence,
+           "stale Filter leaves both frontiers unchanged")
+      for (side, value) in [("A", -1.0), ("B", 1.0)] {
+        try apply(side, "filter", value, held: true)
+        for _ in 0..<10 { tick(256) }
+        let error = try compare(true, filter: (side == "B", value > 0))
+        need(error < 1e-7, "\(side) Filter matches its per-channel poles plus the untouched peer")
+        try apply(side, "filter", 0)
+        settleTone()
+        let dryAgain = try compare(true)
+        need(dryAgain == 0, "\(side) Filter returns to bit-exact stereo Dry")
+        print("sweep \(side) target=\(value) stereo rms error=\(error); exact dry reset")
+      }
       if supported {
         for op in ["eqMid", "eqHigh"] {
           try apply("B", op, -6)

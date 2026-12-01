@@ -9,6 +9,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
   }
   if (_enabled) {
     _dryEqCases(binding);
+    _filterCases(binding);
     testWidgets('desktop /queue Played is switchable only under both flags',
         (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -895,6 +896,8 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
     }))!;
     final state = f.state;
     final ready = f.wire.routeLoadAReady = _Hold('primaryObserve', 'ready');
+    final semantics = tester.ensureSemantics();
+    final filterA = _rk('queue_dj_strip_A_filter');
     try {
       final router = await _mountQueue(tester, state);
       await _routeFrames(tester);
@@ -909,6 +912,12 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
       final sibling = state.snapshot.cues[2];
       expect(old.trackId, target.trackId);
       expect(target.trackId, sibling.trackId);
+      await _routeUntil(
+          tester, () => tester.getSemantics(filterA).value == 'Dry');
+      final dialOwner = tester.element(filterA);
+      final contact = await tester.startGesture(
+          tester.getCenter(filterA) + const Offset(14, 0),
+          kind: ui.PointerDeviceKind.mouse);
       await _tapUntil(
           tester, _rk('queue_dj_load_A_${target.queueItemId}'), ready);
       expect(_rk('queue_dj_assignment_A_${target.queueItemId}'), findsNothing);
@@ -919,6 +928,12 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
           () => _rk('queue_dj_assignment_A_${target.queueItemId}')
               .evaluate()
               .isNotEmpty);
+      await _routeUntil(
+          tester, () => tester.getSemantics(filterA).value == 'Dry');
+      expect(tester.element(filterA), same(dialOwner));
+      await contact.up();
+      await _routeFrames(tester);
+      expect(f.wire.calls.where((m) => m == 'mixerSubmit'), isEmpty);
       expect(_rk('queue_dj_assignment_A_${sibling.queueItemId}'), findsNothing);
       expect(_rk('queue_dj_assignment_A_${old.queueItemId}'), findsNothing);
       expect(state.snapshot.currentCueId, old.cueId);
@@ -955,6 +970,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
       expect(tester.takeException(), isNull);
     } finally {
       if (!ready.release.isCompleted) ready.release.complete();
+      semantics.dispose();
       await tester.pumpWidget(const SizedBox.shrink());
       debugDefaultTargetPlatformOverride = null;
     }

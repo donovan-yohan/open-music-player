@@ -10,7 +10,7 @@ import '../../shared/models/track.dart'
     show TrackArtworkKind, trackArtworkKindFromPayload;
 import '../../shared/widgets/song_list_item.dart';
 import '../../shared/widgets/track_artwork.dart';
-import 'desktop_queue_dj_eq.dart';
+import 'desktop_queue_dj_tone.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
 
@@ -690,24 +690,27 @@ class _Mixer extends StatelessWidget {
                     'Headphones',
                     'Level'
                   ])
-                    Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(children: [
-                          Expanded(
+                    if (control == 'Filter')
+                      DesktopQueueDjFilterRow(visit: visit)
+                    else
+                      Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: Row(children: [
+                            Expanded(
+                                child: Icon(Icons.horizontal_rule,
+                                    size: 16, color: colors.outlineVariant)),
+                            Text(control,
+                                style: Theme.of(context).textTheme.bodySmall),
+                            Expanded(
                               child: Icon(Icons.horizontal_rule,
-                                  size: 16, color: colors.outlineVariant)),
-                          Text(control,
-                              style: Theme.of(context).textTheme.bodySmall),
-                          Expanded(
-                            child: Icon(Icons.horizontal_rule,
-                                key: control == 'Headphones'
-                                    ? const ValueKey(
-                                        'queue_dj_headphone_B_unavailable')
-                                    : null,
-                                size: 16,
-                                color: colors.outlineVariant),
-                          ),
-                        ])),
+                                  key: control == 'Headphones'
+                                      ? const ValueKey(
+                                          'queue_dj_headphone_B_unavailable')
+                                      : null,
+                                  size: 16,
+                                  color: colors.outlineVariant),
+                            ),
+                          ])),
                 ])),
             if (ack != null)
               Text('Crossfader • ${(ack * 100).round()}% B applied',

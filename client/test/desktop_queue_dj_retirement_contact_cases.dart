@@ -303,6 +303,12 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
     await _mountQueue(tester, state);
     try {
       await _retirementContactOpenPair(tester, fixture, checkDisabled: true);
+      final discover = fixture.wire.rows['23']['request'] as Map;
+      expect(requests.map((row) => [row.$1, row.$2]), [
+        ['mixerState', discover], // Accepted A on activation.
+        ['mixerState', discover], // Accepted B on its own READY.
+      ]);
+      requests.clear();
       final track = _rk('queue_dj_mix_track');
       final rect = tester.getRect(track);
       final right = rect.centerRight - const Offset(1, 0);
@@ -371,7 +377,6 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
           () => find.text('Crossfader • 100% B applied').evaluate().isNotEmpty);
       expect(tester.getRect(track), rect);
       final submit = fixture.wire.rows['24']['request'] as Map;
-      final discover = fixture.wire.rows['23']['request'] as Map;
       final observe = fixture.wire.rows['26']['request'] as Map;
       expect(requests.map((row) => [row.$1, row.$2]), [
         ['mixerState', discover],

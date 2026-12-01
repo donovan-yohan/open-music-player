@@ -359,7 +359,7 @@ final class _PairFixture {
     expect(cues[1].trackId, cues[2].trackId);
     expect(cues[1].queueItemId, isNot(cues[2].queueItemId));
     await f.store.upsertEntry(f.entry(peer, trackId: 27));
-    final wire = _PairWire(mode, f.wire);
+    final wire = _PairWire(mode, f.wire, discoverStrips: !activate);
     binding.defaultBinaryMessenger.setMockMethodCallHandler(
         _channel, wrap == null ? wire.handle : (call) => wrap(wire, call));
     if (activate) {
@@ -410,7 +410,7 @@ final class _PairFixture {
 }
 
 final class _PairWire {
-  _PairWire(this.mode, this.core)
+  _PairWire(this.mode, this.core, {this.discoverStrips = false})
       : rows = (jsonDecode(signedQueuePairRunnerReplies)
             as Map<String, dynamic>)[mode] {
     // Omit fixture-only reads (PCM anchors) but preserve every invoked Runner
@@ -422,12 +422,14 @@ final class _PairWire {
   }
   final String mode;
   final _Wire core;
+  final bool discoverStrips;
   final Map<String, dynamic> rows;
   final indices = <String, List<int>>{};
   final calls = <String>[];
   final pendingPlayback = <String>{};
   final playbackRequests = <String, List<Map<String, dynamic>>>{};
   Map<String, dynamic>? _peerCursor;
+  Map<String, dynamic>? _stripRead;
   int count(String method) => calls.where((m) => m == method).length;
   int _aState = 2;
   _Hold? _hold;
@@ -465,6 +467,15 @@ final class _PairWire {
           .handle(call); // The vacant fixture's unadmitted generation setup.
     }
     calls.add(call.method);
+    if (call.method == 'mixerState' && _stripRead != null) {
+      final a = (rows['1']['reply'] as Map).cast<String, dynamic>();
+      final b = _stripRead!;
+      _stripRead = null;
+      expectSync(args, {'token': a['token']});
+      // These new read-only calls were not in the historical crossfader tape.
+      // Project only its admitted assignments; never consume a recorded mix.
+      return _stripDiscovery(a, b);
+    }
     if (call.method == 'snapshot') {
       // Both Runner endpoints project the same lease.lastSnapshot. Anchor its
       // passive cadence to the last actual A observation in the replay.
@@ -521,7 +532,13 @@ final class _PairWire {
       _aState = index;
     }
     final reply = _reply(row);
+    if (discoverStrips && call.method == 'activate') _stripRead = {};
     if (call.method == 'deckBObserve' && reply['status'] == 'cursor') {
+      if (discoverStrips &&
+          reply['ready'] == true &&
+          _peerCursor?['generation'] != reply['generation']) {
+        _stripRead = reply;
+      }
       _peerCursor = reply;
     }
     if (mutateMixer &&

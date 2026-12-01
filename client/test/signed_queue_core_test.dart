@@ -67,6 +67,7 @@ part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
+part 'signed_queue_filter_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 
@@ -637,6 +638,17 @@ void _wholeQueueFixtureExtents(Map<String, dynamic> reply) {
   }
 }
 
+Map<String, dynamic> _stripDiscovery(Map a, Map b) => {
+      'token': a['token'],
+      'outputEpoch': a['outputEpoch'],
+      'status': 'ready',
+      'slotA': {'sourceId': a['sourceId'], 'generation': a['generation']},
+      'slotB': {
+        'sourceId': b['sourceId'] ?? 0,
+        'generation': b['generation'] ?? 0,
+      },
+    };
+
 final class _Wire {
   final data = jsonDecode(signedQueueRunnerReplies) as Map<String, dynamic>;
   final calls = <String>[];
@@ -650,6 +662,11 @@ final class _Wire {
 
   Future<Object?> handle(MethodCall call) async {
     final args = Map<String, dynamic>.from(call.arguments as Map);
+    if (call.method == 'mixerState') {
+      final a = data[observe >= 3 ? 'stereo:13' : 'stereo:1']['reply'] as Map;
+      expectSync(args, {'token': a['token']});
+      return _stripDiscovery(a, const {});
+    }
     calls.add(call.method);
     if (call.method == 'prepare' && (args['generation'] as int) < 5) {
       throw PlatformException(code: 'unavailable', details: <String, Object>{});
