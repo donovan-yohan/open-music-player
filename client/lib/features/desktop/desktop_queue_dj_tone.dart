@@ -75,6 +75,7 @@ class _ToneDial extends StatefulWidget {
 }
 
 class _ToneDialState extends State<_ToneDial> {
+  final _downPointers = <int>{};
   int? _pointer, _epoch;
   double? _draft;
   void Function(double)? _contact;
@@ -180,9 +181,13 @@ class _ToneDialState extends State<_ToneDial> {
                       child: Listener(
                         behavior: HitTestBehavior.opaque,
                         onPointerDown: (event) {
-                          if (!mounted) return;
-                          if (_pointer != null) {
-                            _cancel();
+                          if (!mounted || !_downPointers.add(event.pointer)) {
+                            return;
+                          }
+                          if (_downPointers.length > 1) {
+                            // Cancel only the draft; the entire contact group
+                            // must lift before this dial can claim again.
+                            if (_pointer != null) _cancel();
                             return;
                           }
                           if (!enabled ||
@@ -207,10 +212,14 @@ class _ToneDialState extends State<_ToneDial> {
                           }
                         },
                         onPointerCancel: (event) {
-                          if (mounted && event.pointer == _pointer) _cancel();
+                          if (!mounted) return;
+                          _downPointers.remove(event.pointer);
+                          if (event.pointer == _pointer) _cancel();
                         },
                         onPointerUp: (event) {
-                          if (!mounted || event.pointer != _pointer) return;
+                          if (!mounted) return;
+                          _downPointers.remove(event.pointer);
+                          if (event.pointer != _pointer) return;
                           final contact = _contact;
                           _cancel();
                           contact?.call(_at(event, bounds.maxWidth));

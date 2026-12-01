@@ -6,6 +6,7 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
     ('legacy image', const Size(1440, 900)),
     ('wrong discovery generation', const Size(1280, 740)),
     ('older exact receipt', const Size(1280, 740)),
+    ('overlapping contacts', const Size(1280, 740)),
   ]) {
     testWidgets('desktop /queue sweep Filter $mode', (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -120,6 +121,37 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
         expect(writes, isEmpty);
         expect(tester.getSemantics(_rk('queue_dj_eq_A_High')).value,
             supportsEq ? '0 dB' : 'Unavailable');
+
+        if (mode == 'overlapping contacts') {
+          final first = await tester.startGesture(at('A', -14));
+          final second = await tester.startGesture(at('A'));
+          try {
+            final third = await tester.startGesture(at('A', 5));
+            await third.moveTo(at('A', 14));
+            await tester.runAsync(third.up);
+            await _routeFrames(tester);
+            expect(writes, isEmpty,
+                reason: 'Third contact released while first and second held');
+          } finally {
+            await first.cancel();
+            await second.up();
+          }
+          await _routeFrames(tester);
+          expect(writes, isEmpty, reason: 'Draining the group must not submit');
+
+          final fresh = await tester.startGesture(at('A'));
+          await fresh.moveTo(at('A', -14));
+          expect(writes, isEmpty, reason: 'Fresh contact previews before up');
+          await tester.runAsync(fresh.up);
+          await _routeUntil(tester, () => held.entered.isCompleted);
+          expect(writes, [('A', 'filter', -1.0)]);
+          expect(readback('A'), 'Dry');
+          held.release.complete();
+          await _routeUntil(tester, () => readback('A') == 'Low-pass 100%');
+          expect(writes, [('A', 'filter', -1.0)]);
+          expect(reads, 1);
+          return;
+        }
 
         // Keep the original mounted contact across B's distinct duplicate
         // occurrence admission, including readiness withheld at the channel.
