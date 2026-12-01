@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <string>
 #include <thread>
@@ -38,11 +39,16 @@ sq_transport_device *host = nullptr;
 uint64_t b_gen = 1, epoch = 0, seen_frames = 0, compared = 0;
 double a_frame = 0, b_frame = 0, peak = 0;
 const char *phase = "initial";
+uint32_t a_wave = a;
+bool a_muted = false;
+FILE *raw = nullptr;
 
 int pcm(uint32_t deck, uint64_t i, unsigned ch) {
-  const int sample = static_cast<int>((i * (deck == a ? (ch ? 67 : 29) : (ch ? 83 : 101))) % 4703);
+  const int sample = static_cast<int>((i * (deck == a ? (ch ? 67 : 29) :
+      deck == b ? (ch ? 83 : 101) : (ch ? 17 : 31))) % 4703);
   if (deck == a) return ch ? -5100 - sample : 4100 + sample;
-  return ch ? 7000 + sample : -7100 - sample;
+  if (deck == b) return ch ? 7000 + sample : -7100 - sample;
+  return ch ? -2100 + sample : 2100 - sample;
 }
 void little(FILE *file, uint32_t bits, unsigned bytes) {
   for (unsigned n = 0; n < bytes; ++n) assert(fputc((bits >> (8 * n)) & 255, file) != EOF);
@@ -68,11 +74,13 @@ void check_pcm(uint32_t n, bool play_a = true, bool play_b = false, bool reverse
   for (uint32_t i = 0; i < n; ++i) {
     const double speed = reverse ? -std::min(1., (i + 1) / 128.) : 1.;
     for (unsigned ch = 0; ch < 2; ++ch) {
-      const auto expected = (play_a && a_frame < extent ? tap(a, a_frame, ch) : 0.) +
+      const auto expected = (play_a && !a_muted && a_frame < extent ? tap(a_wave, a_frame, ch) : 0.) +
           (play_b && b_frame < extent ? std::abs(speed) * tap(b, b_frame, ch) : 0.);
       const double actual = sq_ffi_test_sample(2 * i + ch);
+      if (raw) fprintf(raw, "%s,%llu,%u,%.5f,%.5f,%.9g,%.9g\n", phase,
+          static_cast<unsigned long long>(compared + i), ch, a_frame, b_frame, expected, actual);
       const auto error = std::abs(actual - expected);
-      if (!std::isfinite(actual) || error > 1e-7) {
+      if (!std::isfinite(actual) || error > (raw ? 0 : 1e-7)) {
         fprintf(stderr, "%s: frame %llu ch %u A=%.5f B=%.5f expected %.9f got %.9f\n", phase,
             static_cast<unsigned long long>(compared + i), ch, a_frame, b_frame, expected, actual);
         std::abort();
@@ -393,14 +401,414 @@ void exercise(const std::string &a_wav, const std::string &b_wav) {
   printf("two-slot real stereo: %llu every-frame comparisons, max absolute error %.9g; one open/start, close retry proved\n",
       static_cast<unsigned long long>(compared), peak);
 }
+// Resolve the additive ABI at runtime so the identical fixture can exercise the
+// occupied-v2-stage blocker on the predecessor (not just fail to link).
+template<class Fn> Fn symbol(const char *name) { return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, name)); }
+int replace_a(const std::string &a_wav, const std::string &b_wav,
+              const std::string &next_wav, bool renew_pair) {
+  auto stage = symbol<decltype(&sq_transport_replace_stage_fd_v1)>("sq_transport_replace_stage_fd_v1");
+  auto observe = symbol<decltype(&sq_transport_replace_poll_v1)>("sq_transport_replace_poll_v1");
+  auto swap = symbol<decltype(&sq_transport_replace_commit_v1)>("sq_transport_replace_commit_v1");
+  auto cancel = symbol<decltype(&sq_transport_replace_cancel_v1)>("sq_transport_replace_cancel_v1");
+  assert(sq_transport_create(owner, rate, block, &host) == SQ_TRANSPORT_OK);
+  const int incumbent = fd(a_wav), peer = fd(b_wav);
+  assert(sq_transport_stage_fd_v2(host, owner, a, a_id, a_gen, incumbent, 1) == SQ_TRANSPORT_OK);
+  assert(sq_transport_stage_fd_v2(host, owner, b, b_id, b_gen, peer, 1) == SQ_TRANSPORT_OK);
+  assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+  assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
+  for (uint32_t slot : {a, b}) {
+    wait_phase(slot, SQ_TRANSPORT_FILE_PRIMED, false, false);
+    commit(slot, slot == a ? a_id : b_id, slot == a ? a_gen : b_gen);
+    render(1, false, false);
+    assert(poll().slots[slot].file.phase == SQ_TRANSPORT_FILE_READY);
+  }
+  control(a, a_id, a_gen, SQ_TRANSPORT_PLAY); render(9);
+  control(b, b_id, b_gen, SQ_TRANSPORT_PLAY); render(11, true, true);
+  const auto cutoff = poll().slots[a].transport.completed_structural_sequence;
+  phase = "occupied v2 stage blocker";
+  const int occupied = fd(b_wav);
+  assert(sq_transport_stage_fd_v2(host, owner, a, a_id + 1, a_gen + 1, occupied, 1) == SQ_TRANSPORT_BUSY);
+  closed(occupied); render(13, true, true);
+  assert(poll().slots[a].transport.completed_structural_sequence == cutoff);
+  if (!stage || !observe || !swap || !cancel) {
+    fprintf(stderr, "RED: occupied v2 stage returned BUSY and consumed fd with exact incumbent A+B PCM; no safe staging primitive\n");
+    assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
+    return 23;
+  }
+  auto key = sq_transport_replacement_key_v1{epoch, a_id, a_gen, a_id + 1, a_gen + 1, a, 0};
+  auto state = [&]() {
+    sq_transport_replacement_state_v1 read{};
+    assert(observe(host, owner, &key, &read) == SQ_TRANSPORT_OK);
+    assert(read.candidate.source_id == key.source_id && read.candidate.generation == key.generation);
+    return read;
+  };
+  auto replace = [&](sq_transport_result want) {
+    uint64_t seq = UINT64_MAX;
+    const auto got = swap(host, owner, &key, &seq);
+    return receipt(got, want, seq);
+  };
+  phase = "retire off-renderer candidate during captured callback";
+  sq_ffi_test_hold_file_source_read(1, key.source_id, key.generation);
+  const int cancelled = fd(b_wav);
+  assert(stage(host, owner, &key, cancelled, 1) == SQ_TRANSPORT_OK);
+  until([] { return sq_ffi_test_entered_file_read() == 1; }, [&] { render(1, true, true); });
+  assert(state().candidate.phase == SQ_TRANSPORT_FILE_PREPARING);
+  replace(SQ_TRANSPORT_BUSY);
+  assert(sq_ffi_test_hold_signed(17, 1) == 0);
+  const auto peer_pending = control(b, b_id, b_gen, SQ_TRANSPORT_SET_BASE_SPEED, 1);
+  assert(cancel(host, owner, &key) == SQ_TRANSPORT_OK);
+  assert(state().candidate.phase == SQ_TRANSPORT_FILE_DRAINING);
+  replace(SQ_TRANSPORT_BAD_STATE);
+  auto hold = poll();
+  assert(hold.slots[a].transport.generation == a_gen && hold.slots[a].transport.playing &&
+      hold.slots[a].transport.completed_structural_sequence == cutoff);
+  sq_ffi_test_finish_block(); check_pcm(17, true, true);
+  render(19, true, true);
+  assert(poll().slots[b].transport.completed_structural_sequence == peer_pending);
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_DRAINED; }, [] {});
+  closed(cancelled);
+  const int stale_retry = fd(b_wav);
+  assert(stage(host, owner, &key, stale_retry, 1) == SQ_TRANSPORT_STALE_SOURCE);
+  closed(stale_retry);
+
+  phase = "reject malformed original without taking incumbent";
+  ++key.generation;
+  // A real acquired descriptor that the decoder must reject (read-only dir).
+  const auto slash = a_wav.find_last_of('/');
+  const int bad = fd(a_wav.substr(0, slash));
+  assert(stage(host, owner, &key, bad, 1) == SQ_TRANSPORT_OK);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_FAILED; }, [&] { render(1, true, true); });
+  assert(state().candidate.decoder_status != 0);
+  replace(SQ_TRANSPORT_BAD_STATE);
+  assert(poll().slots[a].transport.completed_structural_sequence == peer_pending);
+  assert(cancel(host, owner, &key) == SQ_TRANSPORT_OK);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_DRAINED; }, [] {});
+  closed(bad);
+
+  phase = "prime without borrowing incumbent slot";
+  ++key.generation;
+  const int candidate = fd(next_wav);
+  assert(stage(host, owner, &key, candidate, 1) == SQ_TRANSPORT_OK);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_PRIMED; }, [&] { render(1, true, true); });
+  assert(state().candidate.assignment_sequence == 0 && state().candidate.source_frames == extent);
+  auto wrong = key; ++wrong.output_stream_epoch;
+  uint64_t seq = UINT64_MAX;
+  assert(swap(host, owner, &wrong, &seq) == SQ_TRANSPORT_STALE_EPOCH && seq == 0);
+  wrong = key; ++wrong.incumbent_generation;
+  assert(swap(host, owner, &wrong, &seq) == SQ_TRANSPORT_STALE_SOURCE && seq == 0);
+  assert(cancel(host, owner, &wrong) == SQ_TRANSPORT_STALE_SOURCE);
+
+  phase = "commit after callback captured incumbent FIFO";
+  assert(sq_ffi_test_hold_signed(31, 1) == 0);
+  const auto accepted = replace(SQ_TRANSPORT_OK);
+  assert(replace(SQ_TRANSPORT_OK) == accepted);
+  assert(cancel(host, owner, &key) == SQ_TRANSPORT_BAD_STATE);
+  assert(!state().outgoing_drained && fcntl(incumbent, F_GETFD) >= 0);
+  control(a, a_id, a_gen, SQ_TRANSPORT_PLAY, 0, 0, 0, SQ_TRANSPORT_STALE_SOURCE);
+  sq_ffi_test_finish_block(); check_pcm(31, true, true);
+  phase = "new snapshot held before structural ACK";
+  assert(sq_ffi_test_hold_signed(23, 3) == 0);
+  hold = poll();
+  assert(hold.slots[a].transport.generation == key.generation);
+  assert(hold.slots[a].transport.completed_structural_sequence < accepted);
+  assert(hold.slots[a].file.phase != SQ_TRANSPORT_FILE_READY);
+  control(a, key.source_id, key.generation, SQ_TRANSPORT_PLAY, 0, 0, 0, SQ_TRANSPORT_BUSY);
+  assert(!state().outgoing_drained && fcntl(incumbent, F_GETFD) >= 0);
+  sq_ffi_test_finish_block(); check_pcm(23, false, true);
+  auto assert_ready = [&](uint64_t accepted_sequence) {
+    const auto both = poll();
+    const auto &x = both.slots[a], &y = both.slots[b];
+    assert(x.file.phase == SQ_TRANSPORT_FILE_READY && x.file.source_rate_hz == rate &&
+           x.file.source_frames == extent && x.file.assignment_sequence == accepted_sequence);
+    assert(x.transport.source_id == key.source_id && x.transport.generation == key.generation &&
+           x.transport.accepted_source_id == key.source_id && x.transport.accepted_generation == key.generation &&
+           x.transport.traversal_revision == accepted_sequence &&
+           x.transport.completed_structural_sequence == accepted_sequence &&
+           !x.transport.playing && !x.transport.source_frame && !x.transport.natural_end_count);
+    assert(y.transport.source_id == b_id && y.transport.generation == b_gen &&
+           y.transport.source_frame == b_frame && y.transport.playing && !y.transport.natural_end_count);
+  };
+  assert_ready(accepted);
+  until([&] { return state().outgoing_drained != 0; }, [] {});
+  closed(incumbent);
+  phase = "explicit Play of new A PCM and unchanged peer";
+  a_frame = 0; a_wave = 2;
+  control(a, key.source_id, key.generation, SQ_TRANSPORT_PLAY);
+  render(43, true, true);
+  const auto before_repeat = key;
+
+  phase = "repeat same source id with a distinct generation and B-only master";
+  sq_transport_mixer_command_v1 mix{epoch, {{key.source_id, key.generation}, {b_id, b_gen}},
+      1, SQ_TRANSPORT_MIXER_CROSSFADER, SQ_TRANSPORT_MIXER_PAIR};
+  assert(sq_transport_mixer_submit_v1(host, owner, &mix, &seq) == SQ_TRANSPORT_OK);
+  // 10 ms master slew at 48 kHz; resume the independent PCM comparison
+  // after all 480 ramp frames (which still advance both source cursors).
+  for (unsigned n = 0; n < 2; ++n) assert(sq_ffi_test_callback(240) == 0);
+  a_frame += 480; b_frame += 480;
+  a_muted = true;
+  render(29, true, true);
+  key.incumbent_source_id = key.source_id; key.incumbent_generation = key.generation; ++key.generation;
+  const int repeated = fd(next_wav);
+  assert(stage(host, owner, &key, repeated, 1) == SQ_TRANSPORT_OK);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_PRIMED; }, [&] { render(1, true, true); });
+  assert(swap(host, owner, &before_repeat, &seq) == SQ_TRANSPORT_STALE_SOURCE && seq == 0);
+  // Primed does not authorize queuing over the peer's entered structural work.
+  assert(sq_ffi_test_hold_signed(7, 1) == 0);
+  const auto pace = control(b, b_id, b_gen, SQ_TRANSPORT_SET_BASE_SPEED, 1);
+  replace(SQ_TRANSPORT_BUSY);
+  sq_ffi_test_finish_block(); check_pcm(7, true, true);
+  render(9, true, true);
+  assert(poll().slots[b].transport.completed_structural_sequence == pace);
+  const auto repeated_seq = replace(SQ_TRANSPORT_OK);
+  a_frame = 0;
+  render(37, false, true);
+  assert_ready(repeated_seq);
+  until([&] { return state().outgoing_drained != 0; }, [] {});
+  closed(candidate);
+  assert(sq_transport_mixer_submit_v1(host, owner, &mix, &seq) == SQ_TRANSPORT_STALE_SOURCE && seq == 0);
+  uint64_t terminal_sequence = repeated_seq;
+  if (renew_pair) {
+    phase = "fresh pair re-certifies B without touching B PCM";
+    mix.slots[a].generation = key.generation;
+    assert(sq_transport_mixer_submit_v1(host, owner, &mix, &terminal_sequence) == SQ_TRANSPORT_OK);
+    for (unsigned n = 0; n < 2; ++n) render(240, false, true);
+  }
+  render(23, false, true);
+  assert(sq_ffi_test_calls(0) == 1 && sq_ffi_test_calls(1) == 1 && sq_ffi_test_calls(2) == 0 && sq_ffi_test_calls(3) == 0);
+  sq_transport_close_outcome_v1 terminal{};
+  assert(sq_transport_close_v1(&host, owner, epoch, &terminal) == SQ_TRANSPORT_OK && !host);
+  assert(sq_ffi_test_calls(3) == 1 && terminal.drained && terminal.owner == owner && terminal.output_stream_epoch == epoch);
+  assert(terminal.terminal_state == SQ_TRANSPORT_TERMINAL_OBSERVED &&
+         terminal.on_air == (renew_pair ? SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY :
+             SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER));
+  assert(terminal.accepted_structural_sequence == terminal_sequence && terminal.completed_structural_sequence == terminal_sequence);
+  assert(terminal.slots[a].state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
+         terminal.slots[a].source_id == key.source_id && terminal.slots[a].generation == key.generation &&
+         terminal.slots[a].source_frame == 0 && terminal.slots[a].intent == SQ_TRANSPORT_TERMINAL_INTENT_PAUSED);
+  assert(terminal.slots[b].state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
+         terminal.slots[b].source_id == b_id && terminal.slots[b].generation == b_gen &&
+         terminal.slots[b].source_frame == b_frame && terminal.slots[b].intent == SQ_TRANSPORT_TERMINAL_INTENT_PLAYING);
+  closed(repeated); closed(peer);
+  printf("A replacement: %llu stereo frames max error %.9g; assignment ACKs %llu,%llu; epoch %llu; terminal A=%llu/%llu@0 B=%llu/%llu@%.0f; selector %s; open/start/pause/close 1/1/0/1\n",
+      static_cast<unsigned long long>(compared), peak, static_cast<unsigned long long>(accepted),
+      static_cast<unsigned long long>(repeated_seq), static_cast<unsigned long long>(epoch),
+      static_cast<unsigned long long>(key.source_id), static_cast<unsigned long long>(key.generation),
+      static_cast<unsigned long long>(b_id), static_cast<unsigned long long>(b_gen), b_frame,
+      renew_pair ? "B (renewed pair)" : "unavailable (old pair)");
+  return 0;
+}
+int replace_vacant(const std::string &a_wav, const std::string &b_wav, const std::string &next_wav, bool retry_close) {
+  auto vacancy = symbol<decltype(&sq_transport_vacant_peer_v1_read)>("sq_transport_vacant_peer_v1_read");
+  auto stage = symbol<decltype(&sq_transport_replace_stage_fd_v2)>("sq_transport_replace_stage_fd_v2");
+  auto swap = symbol<decltype(&sq_transport_replace_commit_v2)>("sq_transport_replace_commit_v2");
+  auto observe = symbol<decltype(&sq_transport_replace_poll_v1)>("sq_transport_replace_poll_v1");
+  auto swap_v1 = symbol<decltype(&sq_transport_replace_commit_v1)>("sq_transport_replace_commit_v1");
+  assert(sq_transport_create(owner, rate, block, &host) == SQ_TRANSPORT_OK);
+  const int incumbent = fd(a_wav);
+  assert(sq_transport_stage_fd_v2(host, owner, a, a_id, a_gen, incumbent, 1) == SQ_TRANSPORT_OK);
+  assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+  assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
+  until([] { return poll().slots[a].file.phase == SQ_TRANSPORT_FILE_PRIMED; }, [] {});
+  if (!vacancy || !stage || !swap || !observe || !swap_v1) {
+    commit(a, a_id, a_gen);
+    render(7, false);
+    assert(poll().slots[a].file.phase == SQ_TRANSPORT_FILE_READY && !poll().slots[b].transport.source_id);
+    control(a, a_id, a_gen, SQ_TRANSPORT_PLAY); render(9);
+    const int rejected = fd(next_wav);
+    assert(sq_transport_stage_fd_v2(host, owner, a, a_id, a_gen + 1, rejected, 1) == SQ_TRANSPORT_BUSY);
+    closed(rejected); render(13);
+    fprintf(stderr, "RED: no vacancy-qualified replacement ABI; incumbent A returned exact PCM and B stayed empty\n");
+    assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
+    return 23;
+  }
+  auto read = [&](sq_transport_result want) {
+    sq_transport_vacant_peer_v1 proof{UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    assert(vacancy(host, owner, epoch, &proof) == want);
+    assert(proof.output_stream_epoch == (want == SQ_TRANSPORT_OK ? epoch : 0));
+    return proof;
+  };
+  read(SQ_TRANSPORT_BAD_STATE); // Started but no rendered callback.
+  commit(a, a_id, a_gen);
+  read(SQ_TRANSPORT_BUSY);
+  phase = "initial A and render-vacant B";
+  render(7, false);
+  assert(poll().slots[a].file.phase == SQ_TRANSPORT_FILE_READY);
+  const auto first = read(SQ_TRANSPORT_OK);
+  assert(!first.callback_generation && !first.accepted_generation);
+  sq_transport_vacant_peer_v1 bad{};
+  assert(vacancy(host, owner + 1, epoch, &bad) == SQ_TRANSPORT_WRONG_OWNER);
+  assert(vacancy(host, owner, epoch + 1, &bad) == SQ_TRANSPORT_STALE_EPOCH);
+  control(a, a_id, a_gen, SQ_TRANSPORT_PLAY); render(9);
+  auto key = sq_transport_replacement_key_v1{epoch, a_id, a_gen, a_id, a_gen + 1, a, 0};
+  auto state = [&] {
+    sq_transport_replacement_state_v1 s{};
+    assert(observe(host, owner, &key, &s) == SQ_TRANSPORT_OK);
+    return s;
+  };
+  auto replace = [&](const sq_transport_vacant_peer_v1 &proof, sq_transport_result want) {
+    uint64_t seq = UINT64_MAX;
+    const auto result = swap(host, owner, &key, &proof, &seq);
+    return receipt(result, want, seq);
+  };
+  auto prepare = [&](const sq_transport_vacant_peer_v1 &proof) {
+    auto file = fd(next_wav);
+    assert(stage(host, owner, &key, &proof, file, 1) == SQ_TRANSPORT_OK);
+    return file;
+  };
+  auto drain_b = [&](int peer) {
+    read(SQ_TRANSPORT_BAD_STATE);
+    assert(poll().slots[b].file.phase == SQ_TRANSPORT_FILE_DRAINING && fcntl(peer, F_GETFD) >= 0);
+    b_hold(0);
+    until([] { return poll().slots[b].file.phase == SQ_TRANSPORT_FILE_DRAINED; }, [] {});
+    closed(peer);
+    return read(SQ_TRANSPORT_OK);
+  };
+  auto drain_candidate = [&](int file) {
+    until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_DRAINED; }, [] {});
+    assert(state().candidate.flags == SQ_TRANSPORT_FILE_WORKER_JOINED);
+    closed(file);
+    ++key.generation;
+  };
+  phase = "render-empty B stage and held reader invalidate first vacancy";
+  auto candidate = prepare(first);
+  b_hold(1);
+  auto peer = fd(b_wav);
+  assert(sq_transport_stage_fd_v2(host, owner, b, b_id, b_gen, peer, 1) == SQ_TRANSPORT_OK);
+  until([] { return sq_ffi_test_entered_file_read() == 1; }, [] {});
+  assert(!poll().slots[b].transport.source_id);
+  read(SQ_TRANSPORT_BAD_STATE);
+  replace(first, SQ_TRANSPORT_STALE_SOURCE);
+  assert(detach(b, b_id, b_gen) == 0);
+  const auto second = drain_b(peer);
+  assert(!second.callback_generation && second.accepted_generation == b_gen);
+  drain_candidate(candidate);
+  candidate = prepare(second);
+  phase = "occupied B then callback tombstone held past unassign ACK";
+  ++b_gen;
+  peer = fd(b_wav);
+  assert(sq_transport_stage_fd_v2(host, owner, b, b_id, b_gen, peer, 1) == SQ_TRANSPORT_OK);
+  until([] { return poll().slots[b].file.phase == SQ_TRANSPORT_FILE_PRIMED; }, [] {});
+  commit(b, b_id, b_gen); read(SQ_TRANSPORT_BUSY); render(11);
+  assert(poll().slots[b].file.phase == SQ_TRANSPORT_FILE_READY);
+  read(SQ_TRANSPORT_BAD_STATE);
+  b_hold(2);
+  control(b, b_id, b_gen, SQ_TRANSPORT_SEEK_PAUSED, 2 * page + .25); render(7); poll();
+  until([] { return sq_ffi_test_entered_file_read() == 2; }, [] {});
+  const auto retired = detach(b, b_id, b_gen);
+  read(SQ_TRANSPORT_BUSY);
+  assert(sq_ffi_test_hold_signed(13, 3) == 0);
+  assert(!poll().slots[b].transport.source_id); read(SQ_TRANSPORT_BUSY);
+  sq_ffi_test_finish_block(); check_pcm(13);
+  const auto draining = poll().slots[b];
+  assert(draining.transport.completed_structural_sequence == retired && draining.transport.generation == b_gen);
+  const auto third = drain_b(peer);
+  assert(third.callback_generation == b_gen && third.accepted_generation == b_gen);
+  replace(second, SQ_TRANSPORT_STALE_SOURCE); // delayed commit after vacant -> occupied -> vacant
+  drain_candidate(candidate);
+  const int rejected = fd(next_wav);
+  assert(stage(host, owner, &key, &second, rejected, 1) == SQ_TRANSPORT_STALE_SOURCE);
+  closed(rejected);
+  phase = "current vacancy commits A only";
+  candidate = prepare(third);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_PRIMED; }, [] {});
+  uint64_t seq = UINT64_MAX;
+  assert(swap_v1(host, owner, &key, &seq) == SQ_TRANSPORT_STALE_SOURCE && !seq);
+  replace(second, SQ_TRANSPORT_STALE_SOURCE); // wrong ticket cannot cancel the legitimate one
+  assert(sq_ffi_test_hold_signed(17, 1) == 0);
+  const auto accepted = replace(third, SQ_TRANSPORT_OK);
+  assert(replace(third, SQ_TRANSPORT_OK) == accepted);
+  control(a, a_id, a_gen, SQ_TRANSPORT_PLAY, 0, 0, 0, SQ_TRANSPORT_STALE_SOURCE);
+  sq_ffi_test_finish_block(); check_pcm(17);
+  phase = "new A callback publication held before READY";
+  assert(sq_ffi_test_hold_signed(19, 3) == 0);
+  auto x = poll().slots[a];
+  assert(x.transport.generation == key.generation && x.file.phase != SQ_TRANSPORT_FILE_READY);
+  assert(x.transport.completed_structural_sequence < accepted && fcntl(incumbent, F_GETFD) >= 0);
+  assert(!state().outgoing_drained); read(SQ_TRANSPORT_BUSY);
+  sq_ffi_test_finish_block(); check_pcm(19, false);
+  x = poll().slots[a];
+  assert(x.file.phase == SQ_TRANSPORT_FILE_READY && x.file.assignment_sequence == accepted);
+  assert(x.transport.source_id == key.source_id && x.transport.generation == key.generation &&
+      x.transport.traversal_revision == accepted && !x.transport.source_frame && !x.transport.playing);
+  assert(read(SQ_TRANSPORT_OK).callback_generation == third.callback_generation);
+  until([&] { return state().outgoing_drained != 0; }, [] {});
+  closed(incumbent);
+  phase = "no implicit Play"; render(23, false);
+  phase = "explicit Play current A with B still empty";
+  a_frame = 0; a_wave = 2;
+  const auto played = control(a, key.source_id, key.generation, SQ_TRANSPORT_PLAY); render(31);
+  phase = "shared close with the live file and an unadmitted replacement";
+  key.incumbent_generation = key.generation;
+  ++key.generation;
+  const auto pending_fd = prepare(third);
+  until([&] { return state().candidate.phase == SQ_TRANSPORT_FILE_PRIMED; }, [] {});
+  assert(state().candidate.assignment_sequence == 0);
+  const auto before_close = poll().slots[a].transport;
+  assert(before_close.source_id == a_id && before_close.generation == key.incumbent_generation &&
+      before_close.source_frame == 31 && before_close.playing &&
+      before_close.accepted_structural_sequence == played && before_close.completed_structural_sequence == played);
+  sq_transport_close_outcome_v1 terminal{};
+  if (retry_close) {
+    assert(sq_ffi_test_set_result(3, SQ_DEVICE_CLOSE_FAILED, -909) == 0);
+    assert(sq_transport_close_v1(&host, owner, epoch, &terminal) == SQ_TRANSPORT_DEVICE_ERROR && host);
+    assert(!terminal.drained && fcntl(candidate, F_GETFD) >= 0 && fcntl(pending_fd, F_GETFD) >= 0);
+    assert(sq_ffi_test_set_result(3, SQ_DEVICE_OK, 0) == 0);
+  }
+  assert(sq_transport_close_v1(&host, owner, epoch, &terminal) == SQ_TRANSPORT_OK && !host);
+  assert(terminal.drained && terminal.owner == owner && terminal.output_stream_epoch == epoch);
+  if (retry_close) {
+    assert(terminal.terminal_state == SQ_TRANSPORT_TERMINAL_DEVICE_FAULT &&
+        terminal.device_result == SQ_DEVICE_CLOSE_FAILED && terminal.native_error == -909 &&
+        terminal.on_air == SQ_TRANSPORT_TERMINAL_ON_AIR_NONE && !terminal.rendered_frames);
+  } else {
+    assert(terminal.terminal_state == SQ_TRANSPORT_TERMINAL_OBSERVED &&
+        terminal.accepted_structural_sequence == played && terminal.completed_structural_sequence == played);
+    assert(terminal.slots[a].source_id == key.source_id && terminal.slots[a].generation == key.incumbent_generation &&
+        terminal.slots[a].source_frame == 31 && terminal.slots[a].intent == SQ_TRANSPORT_TERMINAL_INTENT_PLAYING);
+    assert(terminal.slots[b].state == SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED &&
+        terminal.on_air == SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER);
+  }
+  closed(candidate); closed(pending_fd);
+  const unsigned close_attempts = retry_close ? 2 : 1;
+  assert(sq_ffi_test_calls(0) == 1 && sq_ffi_test_calls(1) == 1 && sq_ffi_test_calls(2) == 0 &&
+      sq_ffi_test_calls(3) == close_attempts);
+  printf("vacancy: %llu stereo frames max error %.9g; B tombstones %llu/%llu -> %llu/%llu -> %llu/%llu; "
+         "explicit A at %.0f; no selector (%s); open/start/pause/close attempts 1/1/0/%u\n",
+      static_cast<unsigned long long>(compared), peak,
+      static_cast<unsigned long long>(first.callback_generation), static_cast<unsigned long long>(first.accepted_generation),
+      static_cast<unsigned long long>(second.callback_generation), static_cast<unsigned long long>(second.accepted_generation),
+      static_cast<unsigned long long>(third.callback_generation), static_cast<unsigned long long>(third.accepted_generation),
+      before_close.source_frame, retry_close ? "sticky device fault" : "vacant v1", close_attempts);
+      return 0;
+}
 }
 
 int main(int argc, char **argv) {
-  assert(argc == 2);
+  if (argc != 2 && (argc != 3 || (std::string(argv[2]) != "replace" &&
+                                   std::string(argv[2]) != "replace_renewed" && std::string(argv[2]) != "vacant" &&
+                                   std::string(argv[2]) != "vacant_close_retry"))) {
+    fprintf(stderr, "usage: %s directory [replace|replace_renewed|vacant|vacant_close_retry]\n", argv[0]);
+    return 2;
+  }
   std::string dir = std::string(argv[1]) + "/two-slot-XXXXXX";
   assert(mkdtemp(dir.data()));
   const auto a_wav = dir + "/a.wav", b_wav = dir + "/b.wav";
   wav(a_wav, a); wav(b_wav, b);
-  exercise(a_wav, b_wav);
+  int status = 0;
+  if (argc == 3) {
+    const auto next_wav = dir + "/next.wav";
+    wav(next_wav, 2);
+    raw = fopen((std::string(argv[1]) + "/" + argv[2] + "-a-pcm.csv").c_str(), "w"); assert(raw);
+    fputs("phase,compared_frame,channel,a_frame,b_frame,expected,actual\n", raw);
+    if (std::string(argv[2]) == "vacant" || std::string(argv[2]) == "vacant_close_retry")
+      status = replace_vacant(a_wav, b_wav, next_wav, std::string(argv[2]) == "vacant_close_retry");
+    else status = replace_a(a_wav, b_wav, next_wav, std::string(argv[2]) == "replace_renewed");
+    assert(fclose(raw) == 0);
+    assert(unlink(next_wav.c_str()) == 0);
+  } else {
+    exercise(a_wav, b_wav);
+  }
   assert(unlink(a_wav.c_str()) == 0 && unlink(b_wav.c_str()) == 0 && rmdir(dir.c_str()) == 0);
+  return status;
 }

@@ -83,6 +83,7 @@ sq_device_result close_device(sq_device *device, DeviceDrainState *terminal) {
   if (terminal) {
     terminal->returned_master = device->render.returned_master;
     terminal->returned_a_end = device->render.returned_a_end;
+    terminal->returned_vacant_a = device->render.returned_vacant_a;
   }
 #endif
   delete device;

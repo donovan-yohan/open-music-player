@@ -246,6 +246,58 @@ SQ_API sq_transport_result sq_transport_detach_v2(sq_transport_device *host, uin
 SQ_API sq_transport_result sq_transport_poll_v2(sq_transport_device *host, uint64_t owner,
     sq_transport_snapshot_v2 *out);
 
+/* One off-renderer candidate per occupied, explicitly committed file slot.
+ * Stage consumes the FD under v2 rules, without changing either live deck.
+ * Every operation is keyed to the same output, incumbent and candidate. */
+typedef struct sq_transport_replacement_key_v1 {
+  uint64_t output_stream_epoch;
+  uint64_t incumbent_source_id, incumbent_generation;
+  uint64_t source_id, generation;
+  uint32_t slot, reserved;
+} sq_transport_replacement_key_v1;
+typedef struct sq_transport_replacement_state_v1 {
+  /* Before commit, this is the off-renderer file. After commit, use poll_v2
+   * for the current deck's exact paused READY and assignment receipt. */
+  sq_transport_file_state_v1 candidate;
+  uint32_t outgoing_drained, reserved;
+} sq_transport_replacement_state_v1;
+SQ_API sq_transport_result sq_transport_replace_stage_fd_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, int owned_fd, double base_speed);
+SQ_API sq_transport_result sq_transport_replace_poll_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, sq_transport_replacement_state_v1 *out);
+/* Commit is the irreversible admission point: one FIFO entry replaces only
+ * this slot at paused source-frame zero. BUSY does not queue intent. Exact
+ * retry returns the same sequence; no implicit bridge to another incumbent. */
+SQ_API sq_transport_result sq_transport_replace_commit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, uint64_t *sequence);
+/* Cancel retires only an uncommitted candidate, even while the FIFO is busy.
+ * Wait for exact candidate DRAINED after cancel, or outgoing_drained after
+ * commit, before releasing the corresponding caller file pin. Shared close
+ * drains both as well. Candidate receipt is retained until the next stage. */
+SQ_API sq_transport_result sq_transport_replace_cancel_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key);
+
+/* Positive B vacancy on the running output. A successful observation binds
+ * the callback tombstone and producer frontier separately. The callback
+ * generation is zero until B has bound; the accepted generation can already
+ * be nonzero after a never-bound stage drains. Neither zero is a wildcard.
+ * No file, reader join or structural command may be owed.
+ * This is replacement admission, never a mixer or terminal master key. */
+typedef struct sq_transport_vacant_peer_v1 {
+  uint64_t output_stream_epoch, callback_generation, accepted_generation;
+} sq_transport_vacant_peer_v1;
+SQ_API sq_transport_result sq_transport_vacant_peer_v1_read(sq_transport_device *host, uint64_t owner,
+    uint64_t expected_output_stream_epoch, sq_transport_vacant_peer_v1 *out);
+/* A-only replacement that retains the exact vacancy through FIFO admission.
+ * Stage consumes the FD on all returns. A stale vacancy at commit retires
+ * the candidate; poll/cancel and drain custody use the existing v1 endpoints.
+ * The v1 commit cannot bypass a vacancy-qualified stage. */
+SQ_API sq_transport_result sq_transport_replace_stage_fd_v2(sq_transport_device *host, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, const sq_transport_vacant_peer_v1 *peer,
+    int owned_fd, double base_speed);
+SQ_API sq_transport_result sq_transport_replace_commit_v2(sq_transport_device *host, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, const sq_transport_vacant_peer_v1 *peer, uint64_t *sequence);
+
 /* Additive mixer ABI on the same owner lane and output as v1/v2. */
 enum {
   SQ_TRANSPORT_MIXER_FILTER = 1, SQ_TRANSPORT_MIXER_FADER = 2,
@@ -330,6 +382,32 @@ typedef struct sq_transport_close_outcome_v1 {
  * None of these fields are hardware presentation timing. */
 SQ_API sq_transport_result sq_transport_close_v1(sq_transport_device **host, uint64_t owner,
     uint64_t expected_output_stream_epoch, sq_transport_close_outcome_v1 *out);
+
+/* Additive explicit Continue request. Capture current A and the exact
+ * positively observed B vacancy under the same output epoch; structural_sequence
+ * must be accepted AND completed when the request enters and at cutoff. */
+typedef struct sq_transport_vacant_a_continue_key_v1 {
+  sq_transport_vacant_peer_v1 peer;
+  uint64_t source_id, generation, traversal_revision, structural_sequence;
+} sq_transport_vacant_a_continue_key_v1;
+typedef struct sq_transport_vacant_a_continue_v1 {
+  sq_transport_vacant_peer_v1 peer;
+  uint64_t master_block_first_frame; /* Output-frame clock, not a source cursor. */
+  double master_gain;
+  uint32_t master_block_frames, certified;
+} sq_transport_vacant_a_continue_v1;
+typedef struct sq_transport_vacant_a_close_outcome_v1 {
+  sq_transport_close_outcome_v1 terminal;
+  sq_transport_vacant_a_continue_v1 vacant_a;
+} sq_transport_vacant_a_close_outcome_v1;
+/* Same one-close operation and unchanged v1 terminal projection; a valid
+ * same-epoch request still drains on semantic refusal. Only certified == 1
+ * authorizes explicit A continuation using terminal.slots[A]'s final interior
+ * cursor. No natural EOF or device presentation timestamp is certified here.
+ * Incomplete/suppressed callbacks and quanta split into multiple Engine blocks
+ * are not certified by this version. Shape, owner or epoch errors don't close. */
+SQ_API sq_transport_result sq_transport_close_vacant_a_v1(sq_transport_device **host, uint64_t owner,
+    const sq_transport_vacant_a_continue_key_v1 *key, sq_transport_vacant_a_close_outcome_v1 *out);
 
 /* FILTER: [-1,1] = LP / exact dry center / HP. FADER: linear [0,1].
  * Both address one assigned slot (A/B); zero the other key. CROSSFADER and

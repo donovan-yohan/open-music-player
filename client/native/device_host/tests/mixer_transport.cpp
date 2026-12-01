@@ -731,6 +731,274 @@ void pfl_route(const std::array<std::string, 2> &paths) {
 }
 
 using Close = sq_transport_close_outcome_v1;
+constexpr uint32_t played_cutoff_lead = 2;
+bool vacant_positive(const std::string &mode) {
+  return mode == "stereo" || mode == "retained" || mode == "replace" || mode == "replace_quad";
+}
+template<class Fn> Fn symbol(const char *name) { return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, name)); }
+int vacant_continue(const std::array<std::string, 2> &paths, const std::string &mode,
+                    const std::string &evidence_dir, bool compare_predecessor, Played *played = nullptr) {
+  const auto close = symbol<decltype(&sq_transport_close_vacant_a_v1)>("sq_transport_close_vacant_a_v1");
+  const auto read_vacancy = symbol<decltype(&sq_transport_vacant_peer_v1_read)>("sq_transport_vacant_peer_v1_read");
+  const auto stage = symbol<decltype(&sq_transport_replace_stage_fd_v2)>("sq_transport_replace_stage_fd_v2");
+  const auto observe = symbol<decltype(&sq_transport_replace_poll_v1)>("sq_transport_replace_poll_v1");
+  const auto commit = symbol<decltype(&sq_transport_replace_commit_v2)>("sq_transport_replace_commit_v2");
+  Dl_info image{};
+  assert(dladdr(dlsym(RTLD_DEFAULT, "sq_transport_create"), &image));
+  printf("loaded %s; vacant close capability=%d, vacancy read capability=%d\n",
+      image.dli_fname, close != nullptr, read_vacancy != nullptr);
+  const bool has_load_a = read_vacancy && stage && observe && commit;
+  // The pre-Load A base can only compare the never-bound stereo cutoff.
+  // A Load A predecessor can also prove the retained and replaced schedules.
+  const bool base_stereo = mode == "stereo" && !read_vacancy && !stage && !observe && !commit;
+  if (compare_predecessor ? close || !(has_load_a || base_stereo) : !close || !has_load_a) {
+    fprintf(stderr, "%s: %s\n", mode.c_str(), compare_predecessor
+        ? "unsupported predecessor capability set for vacant Continue comparison"
+        : "candidate fixture requires vacant close, vacancy read and replacement ABI");
+    return 1;
+  }
+  const bool replace = mode == "replace" || mode == "replace_quad" || mode == "stale_a";
+  const bool retained = mode == "retained" || mode == "stale_b" || mode == "phones_only";
+  const bool quad = mode == "replace_quad" || mode == "suppress_quad" || mode == "phones_only" || mode == "eof";
+  const bool truncated = mode == "truncate_stereo", split = mode == "split_stereo";
+  const bool suppress = mode == "suppress_quad", eof = mode == "eof", occupied = mode == "occupied";
+  const bool pending = mode == "pending", retry = mode == "retry";
+  const bool staged = mode == "staged", stage_aba = mode == "stage_aba";
+  const bool positive = vacant_positive(mode);
+  const uint32_t lead = played && !replace ? played_cutoff_lead : 0;
+  if (played) assert(close && (mode == "replace" || truncated || split || suppress));
+  const auto opens = sq_ffi_test_calls(0), starts = sq_ffi_test_calls(1), closes = sq_ffi_test_calls(3);
+  Fixture f(paths, rate, {1, 1}, quad, block, played);
+  f.start(); f.stage(a);
+  const auto first_load = f.ready(a);
+  const auto first_frame = f.rendered;
+  f.silent_a = lead != 0;
+  f.play(a);
+  f.silent_a = false;
+  const auto first_play = f.poll().slots[a].transport;
+  uint64_t next_load = 0, next_play = 0, next_frame = 0;
+  const auto vacancy = [&](sq_transport_result want = SQ_TRANSPORT_OK) {
+    sq_transport_vacant_peer_v1 result{};
+    assert(read_vacancy && read_vacancy(f.host, owner, f.epoch, &result) == want);
+    if (want != SQ_TRANSPORT_OK) assert(!result.output_stream_epoch && !result.callback_generation && !result.accepted_generation);
+    return result;
+  };
+  sq_transport_vacant_peer_v1 first{};
+  if (read_vacancy) {
+    first = vacancy();
+    assert(first.output_stream_epoch == f.epoch && !first.callback_generation && !first.accepted_generation);
+  }
+  auto peer = first;
+  double gain = 1;
+  if (replace || retained || occupied) {
+    f.stage(b); f.ready(b); vacancy(SQ_TRANSPORT_BAD_STATE);
+    const auto old_pair = f.pair(.5);
+    const auto mix = f.submit(old_pair);
+    f.advance_ramp(); f.outcome(mix);
+    f.render(13, center, 0); // Exact PCM from the actual acknowledged pair, B paused.
+    gain = center;
+    if (!occupied) {
+      uint64_t seq = UINT64_MAX;
+      const auto result = sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &seq);
+      f.admit(result, SQ_TRANSPORT_OK, seq);
+      vacancy(SQ_TRANSPORT_BUSY);
+      f.render(7, center, 0); f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
+      const auto retired = f.poll().slots[b];
+      peer = vacancy();
+      assert(!retired.transport.source_id && (retired.file.flags & SQ_TRANSPORT_FILE_WORKER_JOINED));
+      assert(retired.transport.completed_structural_sequence == seq && peer.callback_generation == f.generations[b] &&
+          peer.accepted_generation == f.generations[b]);
+      f.submit(old_pair, SQ_TRANSPORT_STALE_SOURCE); // A fresh mixed pair cannot be required to resume.
+      printf("old pair=%" PRIu64 " retired B=%" PRIu64 "/%" PRIu64 " frontier=%" PRIu64 "\n",
+          mix, peer.callback_generation, peer.accepted_generation, seq);
+    }
+  }
+  if (staged || stage_aba) {
+    f.stage(b);
+    vacancy(SQ_TRANSPORT_BAD_STATE); // No rendered B, but the worker owns storage.
+    if (stage_aba) {
+      uint64_t seq = UINT64_MAX;
+      assert(sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &seq) == SQ_TRANSPORT_OK && !seq);
+      f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
+      peer = vacancy();
+      assert(peer.callback_generation == first.callback_generation && peer.accepted_generation == f.generations[b]);
+    }
+  }
+  if (occupied) {
+    const auto mix = f.submit(f.pair(0)); f.advance_ramp(); f.outcome(mix);
+    gain = 1; // The new Close must still produce the incumbent valid paired A selection.
+  }
+  const auto old_a = f.poll().slots[a].transport;
+  if (replace) {
+    const sq_transport_replacement_key_v1 key{f.epoch, ids[a], f.generations[a], ids[a], f.generations[a] + 1, a, 0};
+    // Same source ID, distinct stereo waveform: no stale strip or PCM by identity collision.
+    const int fd = open(paths[b].c_str(), O_RDONLY | O_CLOEXEC); assert(fd >= 0);
+    assert(stage(f.host, owner, &key, &peer, fd, 1) == SQ_TRANSPORT_OK);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    sq_transport_replacement_state_v1 status{};
+    do {
+      assert(observe(f.host, owner, &key, &status) == SQ_TRANSPORT_OK);
+      assert(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    } while (status.candidate.phase != SQ_TRANSPORT_FILE_PRIMED);
+    uint64_t seq = UINT64_MAX;
+    const auto result = commit(f.host, owner, &key, &peer, &seq);
+    f.admit(result, SQ_TRANSPORT_OK, seq);
+    f.control(a, SQ_TRANSPORT_PLAY, 0, SQ_TRANSPORT_STALE_SOURCE);
+    ++f.generations[a];
+    f.playing[a] = false;
+    f.render(3); f.wait(a, SQ_TRANSPORT_FILE_READY);
+    const auto now = f.poll().slots[a].transport;
+    assert(now.generation == key.generation && now.traversal_revision == seq && !now.playing && !now.source_frame);
+    gain = 1;
+    next_load = seq;
+    next_frame = now.rendered_frames;
+    next_play = f.control(a, SQ_TRANSPORT_PLAY);
+    f.callback(17);
+    if (played) {
+      assert(now.source_id == ids[a] && now.completed_structural_sequence == next_load &&
+          f.poll().slots[a].file.assignment_sequence == next_load);
+      for (uint32_t i = 0; i < 17; ++i) for (unsigned ch = 0; ch < 2; ++ch)
+        Fixture::exact(sq_ffi_test_sample(2 * i + ch), sample16(b, i, ch) / 32768.);
+    }
+  }
+  if (retained) {
+    const auto mixed = f.submit(f.strip(fader, a, mode == "phones_only" ? 0. : .5));
+    f.advance_ramp(); f.outcome(mixed);
+    gain *= mode == "phones_only" ? 0 : .5;
+  }
+  if (quad) {
+    const auto cue = f.submit(f.strip(pfl, a, 1)); f.callback(1); f.outcome(cue);
+  }
+  if (eof) {
+    f.control(a, SQ_TRANSPORT_PAUSE); f.callback(1);
+    f.control(a, SQ_TRANSPORT_SEEK_PAUSED, extent - 10.); f.callback(1);
+    f.control(a, SQ_TRANSPORT_PLAY); f.callback(1);
+  }
+  const auto before = f.poll().slots[a].transport;
+  assert(before.playing && before.generation == f.generations[a] && before.source_id == ids[a]);
+  assert(before.completed_structural_sequence == f.last && before.accepted_structural_sequence == f.last);
+  if (lead) {
+    // The settled assignment has crossed only silent taps. Its first eligible
+    // master summand is in the cutoff callback, not a previously credited pull.
+    assert(before.source_frame == (suppress ? 2. : 1.));
+    played->empty();
+  }
+  if (read_vacancy && !occupied && !staged) {
+    const auto current = vacancy();
+    assert(current.callback_generation == peer.callback_generation && current.accepted_generation == peer.accepted_generation);
+  } else if (base_stereo) {
+    // Legacy poll can observe the unassigned deck, but not certify vacancy.
+    assert(!f.poll().slots[b].transport.source_id);
+  }
+  if (pending) {
+    f.submit(f.strip(fader, a, 1));
+    vacancy(SQ_TRANSPORT_BUSY);
+  }
+  sq_transport_vacant_a_continue_key_v1 key{};
+  sq_transport_vacant_a_close_outcome_v1 out{};
+  const auto zero = [](const sq_transport_vacant_a_continue_v1 &x) {
+    assert(!x.certified && !x.master_block_frames && !x.master_block_first_frame && !x.master_gain &&
+        !x.peer.output_stream_epoch && !x.peer.callback_generation && !x.peer.accepted_generation);
+  };
+  if (!compare_predecessor) {
+    key = {mode == "stale_b" || stage_aba ? first : peer, ids[a], mode == "stale_a" ? old_a.generation : before.generation,
+        mode == "stale_a" ? old_a.traversal_revision : before.traversal_revision, f.last};
+    auto wrong = key;
+    wrong.traversal_revision = 0;
+    assert(close(&f.host, owner, &wrong, &out) == SQ_TRANSPORT_INVALID && f.host && !out.terminal.drained);
+    wrong = key; ++wrong.peer.output_stream_epoch;
+    assert(close(&f.host, owner, &wrong, &out) == SQ_TRANSPORT_STALE_EPOCH && f.host && !out.terminal.drained);
+    assert(close(&f.host, owner + 1, &key, &out) == SQ_TRANSPORT_WRONG_OWNER && f.host && !out.terminal.drained);
+    zero(out.vacant_a);
+  }
+  const auto n = truncated || split ? block + 1 : 31u;
+  const bool held = truncated || suppress || pending || mode == "stereo" || mode == "replace";
+  // At cutoff, stereo still returns the in-flight first pull; a split loses
+  // its final frame. Discrete instead zeros the entire in-flight return.
+  if (held) assert(sq_ffi_test_hold_signed(n, 1) == 0);
+  else f.callback(n);
+  if (lead && held) played->empty(); // Snapshot published, callback has not returned.
+  int gate = -1;
+  std::thread release;
+  if (held) release = std::thread([&] {
+    gate = sq_ffi_test_wait_signed_close_gate(); sq_ffi_test_finish_block();
+  });
+  const auto drain = [&] {
+    if (compare_predecessor) return sq_transport_close_v1(&f.host, owner, f.epoch, &out.terminal);
+    return close(&f.host, owner, &key, &out);
+  };
+  if (retry) {
+    assert(sq_ffi_test_set_result(3, SQ_DEVICE_CLOSE_FAILED, -51) == 0);
+    assert(drain() == SQ_TRANSPORT_DEVICE_ERROR && f.host && !out.terminal.drained);
+    zero(out.vacant_a);
+    assert(sq_ffi_test_set_result(3, SQ_DEVICE_OK, 0) == 0);
+  }
+  const auto result = drain();
+  if (held) { release.join(); assert(gate == 0); }
+  const auto &t = out.terminal;
+  assert(result == SQ_TRANSPORT_OK && !f.host && t.drained && t.owner == owner && t.output_stream_epoch == f.epoch);
+  assert(sq_ffi_test_calls(0) == opens + 1 && sq_ffi_test_calls(1) == starts + 1 && sq_ffi_test_calls(3) == closes + (retry ? 2 : 1));
+  assert(sq_ffi_test_output_frames() == n);
+  const auto advanced = truncated ? block : n;
+  const auto end = std::min(static_cast<double>(extent), before.source_frame + advanced);
+  if (retry) assert(t.terminal_state == SQ_TRANSPORT_TERMINAL_DEVICE_FAULT && t.device_result == SQ_DEVICE_CLOSE_FAILED);
+  else {
+    const auto &current = t.slots[a];
+    assert(t.terminal_state == SQ_TRANSPORT_TERMINAL_OBSERVED && !t.device_result && !t.native_error);
+    assert(t.accepted_structural_sequence == f.last && t.completed_structural_sequence == f.last);
+    assert(t.rendered_frames == before.rendered_frames + advanced && t.output_rate_hz == rate);
+    assert(t.on_air == (eof ? uint32_t{SQ_TRANSPORT_TERMINAL_ON_AIR_A_NATURAL_END}
+                            : occupied ? a_only : unavailable));
+    assert(t.slots[b].state == (occupied ? SQ_TRANSPORT_TERMINAL_SLOT_CURRENT : SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED));
+    assert(current.state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT && current.source_id == ids[a] &&
+        current.generation == before.generation && current.traversal_revision == before.traversal_revision &&
+        current.source_frame == end && current.intent == (eof ? SQ_TRANSPORT_TERMINAL_INTENT_ENDED : SQ_TRANSPORT_TERMINAL_INTENT_PLAYING));
+  }
+  auto *pcm = fopen((evidence_dir + "/vacant_continue_" + (played ? "played-" : "") + mode + ".pcm.csv").c_str(), "w"); assert(pcm);
+  fprintf(pcm, "frame,lane,wave,source_frame,gain,actual\n");
+  for (uint32_t i = 0; i < n; ++i) for (uint32_t ch = 0; ch < f.width; ++ch) {
+    const auto frame = static_cast<uint32_t>(before.source_frame) + i;
+    const auto wave = replace ? b : a;
+    const double scale = !suppress && i < advanced && frame >= lead && frame < extent ? (ch < 2 ? gain : 1.) : 0.;
+    const auto got = quad ? sq_ffi_test_raw_sample(f.width * i + ch) : sq_ffi_test_sample(f.width * i + ch);
+    Fixture::exact(got, scale ? scale * sample16(wave, frame, ch % 2) / 32768. : 0.);
+    fprintf(pcm, "%u,%u,%u,%u,%a,%a\n", i, ch, wave, frame, scale, static_cast<double>(got));
+  }
+  assert(fclose(pcm) == 0);
+  printf("cutoff mode=%s terminal=%u on_air=%u A=%g gain=%.17g rendered=%" PRIu64 " certified=%u; %u x %u exact PCM\n",
+      mode.c_str(), t.terminal_state, t.on_air, t.slots[a].source_frame, gain, t.rendered_frames, out.vacant_a.certified, n, f.width);
+  if (!positive || compare_predecessor) zero(out.vacant_a);
+  else {
+    const auto &c = out.vacant_a;
+    assert(c.certified == 1 && c.master_gain == gain && c.master_block_frames == n && c.master_block_first_frame == before.rendered_frames);
+    assert(c.peer.output_stream_epoch == f.epoch && c.peer.callback_generation == peer.callback_generation &&
+        c.peer.accepted_generation == peer.accepted_generation);
+  }
+  if (compare_predecessor) puts("RED: one real drained close, exact returned PCM and no v1 selector; additive capability absent");
+  if (played) {
+    bool credit = true;
+    if (replace) {
+      // The first event was never read while replacing, reaching paused READY,
+      // playing the new incarnation, or draining. Do not restamp it to live A.
+      assert(before.traversal_revision == next_load && before.completed_structural_sequence == next_play);
+      credit = played->expect(a, first_play.generation, first_load, first_play.traversal_revision,
+                              first_play.completed_structural_sequence, first_frame);
+      credit = played->expect(a, before.generation, next_load, before.traversal_revision, next_play, next_frame) && credit;
+    } else if (split || truncated) {
+      const auto offset = lead - static_cast<uint32_t>(before.source_frame);
+      assert(offset < advanced);
+      credit = played->expect(a, before.generation, first_load, before.traversal_revision,
+                              before.completed_structural_sequence, before.rendered_frames + offset);
+    }
+    // No third/peer event on replacement, no duplicate for the split tail,
+    // and no event at all for the suppressed four-channel return.
+    played->empty();
+    if (!credit) return 1;
+    printf("joint cutoff %s: exact Played FIFO drained with no extra event\n", mode.c_str());
+  }
+  return compare_predecessor ? 23 : 0;
+}
 
 void close_race(const std::array<std::string, 2> &paths) {
   Fixture f(paths, rate / 2);
@@ -1857,10 +2125,7 @@ void played_saturation() {
 int main(int argc, char **argv) {
   assert(argc == 3 || argc == 4);
   const std::string test(argv[2]);
-  // Only the exact discrete PCM comparison opts into the old, reader-less ABI.
-  const bool compare_predecessor = argc == 4 && test == "played_discrete" &&
-      std::strcmp(argv[3], "--compare-predecessor") == 0;
-  if (argc == 4 && !compare_predecessor) return 2;
+  const bool compare_predecessor = argc == 4 && std::strcmp(argv[3], "--compare-predecessor") == 0;
   constexpr std::array release_cases{
       "close_release_a_end", "close_release_a_cancel", "close_release_b_end", "close_release_b_cancel",
       "close_release_mixed", "close_release_forward_unsettled", "close_release_settled_a", "close_release_settled_b",
@@ -1894,6 +2159,14 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "unknown mixer transport case: %s\n", test.c_str());
     return 2;
   }
+  constexpr std::array vacant_cases{
+      "stereo", "retained", "replace", "replace_quad", "truncate_stereo", "split_stereo", "suppress_quad",
+      "occupied", "eof", "stale_a", "stale_b", "staged", "stage_aba", "phones_only", "pending", "retry", "played"};
+  constexpr char vacant_prefix[] = "vacant_continue_";
+  const bool vacant = test.rfind(vacant_prefix, 0) == 0;
+  const auto vacant_mode = vacant ? test.substr(sizeof(vacant_prefix) - 1) : std::string{};
+  if (vacant && std::find(vacant_cases.begin(), vacant_cases.end(), vacant_mode) == vacant_cases.end()) return 2;
+  if (argc == 4 && !(compare_predecessor && (test == "played_discrete" || vacant_positive(vacant_mode)))) return 2;
   std::string dir = std::string(argv[1]) + "/host-mixer-XXXXXX";
   assert(mkdtemp(dir.data()));
   const std::array<std::string, 2> paths{dir + "/a.wav", dir + "/b.wav"};
@@ -1903,7 +2176,15 @@ int main(int argc, char **argv) {
   wav(paths[b], b, (test == "neutral" || test == "close_race") ? rate / 2 : rate,
       test == "close_master_silence", length, lead, test == "played_cancel");
   bool passed = true;
-  if (test == "crossfader") crossfader(paths);
+  int vacant_status = 0;
+  if (vacant_mode == "played") {
+    for (const std::string mode : {"replace", "split_stereo", "truncate_stereo", "suppress_quad"}) {
+      if (mode == "split_stereo") wav(paths[a], a, rate, false, extent, played_cutoff_lead);
+      Played receipts;
+      passed = vacant_continue(paths, mode, argv[1], false, &receipts) == 0 && passed;
+    }
+  } else if (vacant) vacant_status = vacant_continue(paths, vacant_mode, argv[1], compare_predecessor);
+  else if (test == "crossfader") crossfader(paths);
   else if (test == "strips") strips(paths);
   else if (test == "custody") custody(paths);
   else if (test == "neutral") neutral(paths);
@@ -1942,5 +2223,5 @@ int main(int argc, char **argv) {
   else if (test == "played_reader_destination") passed = played_reader_destination();
   else assert(false);
   assert(unlink(paths[a].c_str()) == 0 && unlink(paths[b].c_str()) == 0 && rmdir(dir.c_str()) == 0);
-  return passed ? 0 : 1; // Report evidence failures after the fixture has cleaned up.
+  return passed ? vacant_status : 1;
 }

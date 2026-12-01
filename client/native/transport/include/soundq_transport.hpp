@@ -223,6 +223,14 @@ struct NaturalAEnd {
     NaturalASpan span{};
     uint64_t crossingFrame = 0, eofCount = 0; // crossing is exclusive on the output clock
 };
+// Independent of paired selection, tagged EOF and Played. Only a copied,
+// unbroken single-pull device return may promote this proposal.
+struct VacantAMasterChunk {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, firstFrame = 0, endFrame = 0;
+    MasterSlotKey a{};
+    uint64_t bGeneration = 0;
+    double gain = 0;
+};
 // Evidence about one rendered chunk, not about copying or returning output.
 // Passed directly to the serialized output consumer, never via the snapshot.
 struct MasterChunk {
@@ -232,6 +240,7 @@ struct MasterChunk {
 
     NaturalAPhase naturalPhase = NaturalAPhase::Unavailable;
     NaturalAEnd natural{};
+    VacantAMasterChunk vacantA{};
 
     bool continues(const MasterChunk& prefix, uint32_t frames) const noexcept {
         return route != MasterRoute::Unavailable && route == prefix.route &&

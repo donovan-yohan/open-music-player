@@ -31,11 +31,42 @@ struct Source {
   double base_speed = 1;
   uint32_t rate = 0;
 };
+struct FileReplacement {
+  sq_transport_replacement_key_v1 key{};
+  sq_transport_vacant_peer_v1 vacant_peer{};
+  sq_transport_file_state_v1 receipt{};
+  // Before commit this is unborrowed candidate storage; after commit it pins
+  // the outgoing file/pages until the replacing block is acknowledged.
+  std::unique_ptr<TransportFile> other;
+
+  bool matches(const sq_transport_replacement_key_v1 &k) const {
+    return key.output_stream_epoch == k.output_stream_epoch && key.slot == k.slot &&
+        key.incumbent_source_id == k.incumbent_source_id && key.incumbent_generation == k.incumbent_generation &&
+        key.source_id == k.source_id && key.generation == k.generation;
+  }
+
+  void reap(uint64_t complete) {
+    if (!other) return;
+    if (receipt.assignment_sequence) {
+      if (complete < receipt.assignment_sequence) return;
+      other->stop();
+    } else if (receipt.phase != SQ_TRANSPORT_FILE_DRAINING) {
+      return;
+    }
+    if (!other->join_exited()) return;
+    other.reset();
+    if (!receipt.assignment_sequence) {
+      receipt.phase = SQ_TRANSPORT_FILE_DRAINED;
+      receipt.flags = SQ_TRANSPORT_FILE_WORKER_JOINED;
+    }
+  }
+};
 struct DeckSlot {
   Source source;
   std::unique_ptr<float[]> retiring_pcm;
   std::unique_ptr<TransportFile> file;
   sq_transport_file_state_v1 last_file{};
+  FileReplacement replacement;
   uint64_t last_generation = 0;
   uint64_t last_gesture = 0, top = 0, rim = 0, event_order = 0;
   bool explicit_commit = false, play_admitted = false;
@@ -170,7 +201,7 @@ sq_transport_result attach_file(sq_transport_device *h, uint64_t owner, uint32_t
   auto &d = h->slots[slot];
   if (gen <= d.last_generation) return SQ_TRANSPORT_STALE_SOURCE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
-  if (d.file || (!explicit_commit && h->pending())) return SQ_TRANSPORT_BUSY;
+  if (d.file || d.replacement.other || (!explicit_commit && h->pending())) return SQ_TRANSPORT_BUSY;
   if (d.source.identity) return SQ_TRANSPORT_BAD_STATE;
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
   if (!h->pending()) d.retiring_pcm.reset();
@@ -191,9 +222,8 @@ sq_transport_result attach_file(sq_transport_device *h, uint64_t owner, uint32_t
 
 // Caller holds the one host-wide structural admission and has established
 // file readiness. Keep the mailbox's pages reserved on any Engine refusal.
-sq_transport_result bind_file(sq_transport_device &h, uint32_t slot) {
+sq_transport_result bind_file(sq_transport_device &h, uint32_t slot, TransportFile &f) {
   auto &d = h.slots[slot];
-  auto &f = *d.file;
   auto &s = f.state;
   const auto &reply = *f.ready;
   if (h.sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
@@ -215,6 +245,7 @@ sq_transport_result bind_file(sq_transport_device &h, uint32_t slot) {
 sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t complete,
                               const tr::DeckSnapshot &deck) {
   auto &d = h.slots[slot];
+  d.replacement.reap(complete);
   if (!d.file) return SQ_TRANSPORT_OK;
   auto &f = *d.file;
   auto &s = f.state;
@@ -270,7 +301,7 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
     } else if (!s.assignment_sequence) {
       s.source_frames = f.ready->frames;
       s.source_rate_hz = f.ready->rate;
-      if (idle && h.started() && !d.explicit_commit) return bind_file(h, slot);
+      if (idle && h.started() && !d.explicit_commit) return bind_file(h, slot, f);
       s.phase = SQ_TRANSPORT_FILE_PRIMED;
     } else if (idle && h.started()) {
       if (assigned && f.ready->plan.covers(deck.sourceFrame, s.source_frames)) {
@@ -448,20 +479,105 @@ sq_transport_close_outcome_v1 terminal_close(const sq_transport_device &h, const
   return out;
 }
 
+bool has_vacant_storage(const DeckSlot &b) {
+  return !b.file && !b.replacement.other && !b.retiring_pcm && !b.source.identity;
+}
+
+sq_transport_result replacement_key(const sq_transport_device *h, uint64_t owner,
+                                    const sq_transport_replacement_key_v1 *key) {
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!key || key->reserved || key->slot >= SQ_TRANSPORT_SLOT_COUNT || !key->output_stream_epoch ||
+      !key->incumbent_source_id || !key->incumbent_generation || !key->source_id || !key->generation)
+    return SQ_TRANSPORT_INVALID;
+  if (key->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  return SQ_TRANSPORT_OK;
+}
+
+bool same_vacancy(const sq_transport_vacant_peer_v1 &a, const sq_transport_vacant_peer_v1 &b) {
+  return a.output_stream_epoch == b.output_stream_epoch &&
+      a.callback_generation == b.callback_generation && a.accepted_generation == b.accepted_generation;
+}
+
+sq_transport_result read_vacancy(const sq_transport_device &h, uint64_t epoch, sq_transport_vacant_peer_v1 &out) {
+  if (epoch != h.output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (h.device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h.started()) return SQ_TRANSPORT_BAD_STATE;
+  if (h.pending()) return SQ_TRANSPORT_BUSY;
+  const auto &b = h.slots[SQ_TRANSPORT_SLOT_B];
+  if (!has_vacant_storage(b)) return SQ_TRANSPORT_BAD_STATE;
+  tr::Snapshot snapshot;
+  if (!h.output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  const auto &deck = snapshot.decks[SQ_TRANSPORT_SLOT_B];
+  if (!snapshot.renderedFrames || deck.identity) return SQ_TRANSPORT_BAD_STATE;
+  out = {epoch, deck.generation, b.last_generation};
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result check_vacancy(const sq_transport_device &h, const sq_transport_vacant_peer_v1 &peer) {
+  if (peer.output_stream_epoch != h.output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  // Changes even if B was staged then joined without ever reaching render.
+  if (peer.accepted_generation != h.slots[SQ_TRANSPORT_SLOT_B].last_generation)
+    return SQ_TRANSPORT_STALE_SOURCE;
+  sq_transport_vacant_peer_v1 current{};
+  const auto status = read_vacancy(h, peer.output_stream_epoch, current);
+  if (status != SQ_TRANSPORT_OK) return status;
+  return same_vacancy(peer, current) ? SQ_TRANSPORT_OK : SQ_TRANSPORT_STALE_SOURCE;
+}
+
+bool has_incumbent(const DeckSlot &d, const sq_transport_replacement_key_v1 &key) {
+  return d.source.identity == key.incumbent_source_id && d.source.generation == key.incumbent_generation;
+}
+
+sq_transport_vacant_a_continue_v1 vacant_a_continue(const sq_transport_device &h,
+    const sq_host::DeviceDrainState &device, const sq_transport_close_outcome_v1 &terminal,
+    const sq_transport_vacant_a_continue_key_v1 &key) {
+  const auto &a = h.slots[SQ_TRANSPORT_SLOT_A], &b = h.slots[SQ_TRANSPORT_SLOT_B];
+  const auto &slot = terminal.slots[SQ_TRANSPORT_SLOT_A];
+  const auto &master = device.returned_vacant_a;
+  if (terminal.terminal_state != SQ_TRANSPORT_TERMINAL_OBSERVED ||
+      terminal.on_air != SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER ||
+      terminal.slots[SQ_TRANSPORT_SLOT_B].state != SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED ||
+      master.outputStreamEpoch != key.peer.output_stream_epoch || master.endFrame != terminal.rendered_frames ||
+      master.firstFrame >= master.endFrame || !(master.gain > 0) || !std::isfinite(master.gain) ||
+      master.structuralSequence != key.structural_sequence ||
+      terminal.accepted_structural_sequence != key.structural_sequence ||
+      terminal.completed_structural_sequence != key.structural_sequence ||
+      slot.state != SQ_TRANSPORT_TERMINAL_SLOT_CURRENT || slot.intent != SQ_TRANSPORT_TERMINAL_INTENT_PLAYING ||
+      slot.source_id != key.source_id || slot.generation != key.generation || slot.traversal_revision != key.traversal_revision ||
+      !(master.a == tr::MasterSlotKey{key.source_id, key.generation, key.traversal_revision}) ||
+      !(slot.source_frame > 0 && slot.source_frame < a.source.frames) ||
+      !a.explicit_commit || !a.file || a.top || a.rim ||
+      (a.replacement.other && !a.replacement.receipt.assignment_sequence) || !has_vacant_storage(b) ||
+      master.bGeneration != key.peer.callback_generation || b.last_generation != key.peer.accepted_generation)
+    return {};
+  return {key.peer, master.firstFrame, master.gain, static_cast<uint32_t>(master.endFrame - master.firstFrame), 1};
+}
+
 sq_transport_result close_transport(sq_transport_device **host, uint64_t owner,
-    uint64_t epoch, sq_transport_close_outcome_v1 *out) {
+    uint64_t epoch, sq_transport_close_outcome_v1 *out,
+    const sq_transport_vacant_a_continue_key_v1 *key = nullptr,
+    sq_transport_vacant_a_continue_v1 *certificate = nullptr) {
   if (!host) return SQ_TRANSPORT_INVALID;
   auto *h = *host;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
   if (out && epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  // Drain even on semantic refusal, but never let the last callback complete
+  // a pending frontier or B retirement and thereby admit this request.
+  if (key && (key->structural_sequence != h->structural || check_vacancy(*h, key->peer) != SQ_TRANSPORT_OK))
+    key = nullptr;
   sq_host::DeviceDrainState device{h->failed_open, h->failed_open_native};
   if (sq_host::close_device(h->device, out ? &device : nullptr) != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
   h->device = nullptr;
   const auto terminal = out ? terminal_close(*h, device) : sq_transport_close_outcome_v1{};
-  for (auto &d : h->slots) if (d.file) d.file->stop();
+  const auto vacant_a = key ? vacant_a_continue(*h, device, terminal, *key) : sq_transport_vacant_a_continue_v1{};
+  for (auto &d : h->slots) {
+    if (d.file) d.file->stop();
+    if (d.replacement.other) d.replacement.other->stop();
+  }
   delete h;
   *host = nullptr;
   if (out) *out = terminal;
+  if (certificate) *certificate = vacant_a;
   return SQ_TRANSPORT_OK;
 }
 }
@@ -543,7 +659,7 @@ sq_transport_result sq_transport_attach_pcm(sq_transport_device *h, uint64_t own
   auto &d = h->slots[SQ_TRANSPORT_SLOT_A];
   if (gen <= d.last_generation) return SQ_TRANSPORT_STALE_SOURCE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
-  if (h->pending() || d.file) return SQ_TRANSPORT_BUSY;
+  if (h->pending() || d.file || d.replacement.other) return SQ_TRANSPORT_BUSY;
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
   d.retiring_pcm.reset(); // previous replacement's post-block receipt is complete
   Source next;
@@ -604,9 +720,159 @@ sq_transport_result sq_transport_commit_v2(sq_transport_device *h, uint64_t owne
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
   if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
   if (h->pending() || f.state.phase != SQ_TRANSPORT_FILE_PRIMED) return SQ_TRANSPORT_BUSY;
-  const auto result = bind_file(*h, slot);
+  const auto result = bind_file(*h, slot, *d.file);
   if (result == SQ_TRANSPORT_OK) *sequence = h->structural;
   return result;
+}
+
+sq_transport_result sq_transport_vacant_peer_v1_read(sq_transport_device *h, uint64_t owner,
+    uint64_t epoch, sq_transport_vacant_peer_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  return read_vacancy(*h, epoch, *out);
+}
+
+static sq_transport_result replace_stage(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, const sq_transport_vacant_peer_v1 *peer, int fd, double base) {
+  TransportFile::Input input(fd, nullptr);
+  if (const auto status = replacement_key(h, owner, key); status != SQ_TRANSPORT_OK) return status;
+  if (fd < 0 || !valid_speed(base)) return SQ_TRANSPORT_INVALID;
+  auto &d = h->slots[key->slot];
+  if (!has_incumbent(d, *key) || key->generation <= d.last_generation) return SQ_TRANSPORT_STALE_SOURCE;
+  if (h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h->started() || !d.explicit_commit || !d.file || d.file->retiring) return SQ_TRANSPORT_BAD_STATE;
+  if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  auto &r = d.replacement;
+  r.reap(h->output.engine.completedStructuralSequence());
+  if (r.other) return SQ_TRANSPORT_BUSY;
+  if (peer) {
+    if (key->slot != SQ_TRANSPORT_SLOT_A) return SQ_TRANSPORT_INVALID;
+    if (const auto status = check_vacancy(*h, *peer); status != SQ_TRANSPORT_OK) return status;
+  }
+  try {
+    auto candidate = std::make_unique<TransportFile>(input, key->source_id, key->generation, base);
+    candidate->start();
+    r.key = *key;
+    r.vacant_peer = peer ? *peer : sq_transport_vacant_peer_v1{};
+    r.receipt = candidate->state;
+    r.other = std::move(candidate);
+  } catch (const std::bad_alloc &) {
+    return SQ_TRANSPORT_NO_MEMORY;
+  } catch (const std::system_error &) {
+    return SQ_TRANSPORT_EXHAUSTED;
+  }
+  d.last_generation = key->generation;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_replace_stage_fd_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, int fd, double base) {
+  return replace_stage(h, owner, key, nullptr, fd, base);
+}
+
+sq_transport_result sq_transport_replace_stage_fd_v2(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, const sq_transport_vacant_peer_v1 *peer, int fd, double base) {
+  if (!peer) { TransportFile::Input input(fd, nullptr); return SQ_TRANSPORT_INVALID; }
+  return replace_stage(h, owner, key, peer, fd, base);
+}
+
+sq_transport_result sq_transport_replace_poll_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, sq_transport_replacement_state_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = replacement_key(h, owner, key); status != SQ_TRANSPORT_OK) return status;
+  auto &r = h->slots[key->slot].replacement;
+  if (!r.matches(*key)) return SQ_TRANSPORT_STALE_SOURCE;
+  r.reap(h->output.engine.completedStructuralSequence());
+  auto &s = r.receipt;
+  TransportFile::Reply reply;
+  if (s.phase == SQ_TRANSPORT_FILE_PREPARING && r.other->harvest(reply)) {
+    if (reply.status != SQ_FILE_OK) {
+      s.phase = SQ_TRANSPORT_FILE_FAILED;
+      s.decoder_status = reply.status;
+      s.failure_frame = reply.failure_frame;
+    } else {
+      s.phase = SQ_TRANSPORT_FILE_PRIMED;
+      s.source_frames = reply.frames;
+      s.source_rate_hz = reply.rate;
+      r.other->ready = reply;
+      r.other->state = s;
+    }
+  }
+  out->candidate = s;
+  out->outgoing_drained = s.assignment_sequence && !r.other ? 1u : 0u;
+  return SQ_TRANSPORT_OK;
+}
+
+static sq_transport_result replace_commit(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, const sq_transport_vacant_peer_v1 *peer, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = replacement_key(h, owner, key); status != SQ_TRANSPORT_OK) return status;
+  auto &d = h->slots[key->slot];
+  auto &r = d.replacement;
+  if (!r.matches(*key) || (peer ? !same_vacancy(r.vacant_peer, *peer) : r.vacant_peer.output_stream_epoch != 0))
+    return SQ_TRANSPORT_STALE_SOURCE;
+  if (r.receipt.assignment_sequence) {
+    *sequence = r.receipt.assignment_sequence;
+    return SQ_TRANSPORT_OK;
+  }
+  if (!has_incumbent(d, *key)) return SQ_TRANSPORT_STALE_SOURCE;
+  if (h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
+  if (!h->started() || !d.file || d.file->retiring || r.receipt.phase == SQ_TRANSPORT_FILE_FAILED ||
+      r.receipt.phase == SQ_TRANSPORT_FILE_DRAINING || r.receipt.phase == SQ_TRANSPORT_FILE_DRAINED)
+    return SQ_TRANSPORT_BAD_STATE;
+  if (peer) {
+    const auto status = check_vacancy(*h, *peer);
+    if (status != SQ_TRANSPORT_OK) {
+      if (status != SQ_TRANSPORT_BUSY) {
+        r.receipt.phase = SQ_TRANSPORT_FILE_DRAINING;
+        r.other->stop();
+      }
+      return status;
+    }
+  }
+  if (h->pending() || r.receipt.phase != SQ_TRANSPORT_FILE_PRIMED) return SQ_TRANSPORT_BUSY;
+  if (d.top || d.rim) return SQ_TRANSPORT_BAD_STATE;
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  const auto &deck = snapshot.decks[key->slot];
+  if (deck.identity != key->incumbent_source_id || deck.generation != key->incumbent_generation)
+    return SQ_TRANSPORT_STALE_SOURCE;
+  const auto status = bind_file(*h, key->slot, *r.other);
+  if (status != SQ_TRANSPORT_OK) return status;
+  d.file.swap(r.other);
+  r.receipt = d.file->state;
+  d.play_admitted = false;
+  d.submitted_loop = d.completed_loop = {};
+  d.submitted_hotcue = d.completed_hotcue = {};
+  *sequence = r.receipt.assignment_sequence;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_replace_commit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, uint64_t *sequence) {
+  return replace_commit(h, owner, key, nullptr, sequence);
+}
+
+sq_transport_result sq_transport_replace_commit_v2(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key, const sq_transport_vacant_peer_v1 *peer, uint64_t *sequence) {
+  if (!peer || !peer->output_stream_epoch) { if (sequence) *sequence = 0; return SQ_TRANSPORT_INVALID; }
+  return replace_commit(h, owner, key, peer, sequence);
+}
+
+sq_transport_result sq_transport_replace_cancel_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_replacement_key_v1 *key) {
+  if (const auto status = replacement_key(h, owner, key); status != SQ_TRANSPORT_OK) return status;
+  auto &r = h->slots[key->slot].replacement;
+  if (!r.matches(*key)) return SQ_TRANSPORT_STALE_SOURCE;
+  if (r.receipt.assignment_sequence) return SQ_TRANSPORT_BAD_STATE;
+  if (r.receipt.phase != SQ_TRANSPORT_FILE_DRAINED) {
+    r.receipt.phase = SQ_TRANSPORT_FILE_DRAINING;
+    r.other->stop();
+  }
+  return SQ_TRANSPORT_OK;
 }
 
 sq_transport_result sq_transport_file_poll(sq_transport_device *h, uint64_t owner,
@@ -616,7 +882,7 @@ sq_transport_result sq_transport_file_poll(sq_transport_device *h, uint64_t owne
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
   auto &d = h->slots[SQ_TRANSPORT_SLOT_A];
   sq_transport_result status = SQ_TRANSPORT_OK;
-  if (d.file) {
+  if (d.file || d.replacement.other) {
     const auto complete = h->output.engine.completedStructuralSequence();
     tr::Snapshot snapshot;
     if (h->output.engine.snapshot(snapshot))
@@ -1123,5 +1389,15 @@ sq_transport_result sq_transport_close_v1(sq_transport_device **host, uint64_t o
   *out = {};
   if (!expected_output_stream_epoch) return SQ_TRANSPORT_INVALID;
   return close_transport(host, owner, expected_output_stream_epoch, out);
+}
+
+sq_transport_result sq_transport_close_vacant_a_v1(sq_transport_device **host, uint64_t owner,
+    const sq_transport_vacant_a_continue_key_v1 *key, sq_transport_vacant_a_close_outcome_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (!key || !key->peer.output_stream_epoch || key->peer.callback_generation > key->peer.accepted_generation ||
+      !key->source_id || !key->generation || !key->traversal_revision || key->structural_sequence < key->traversal_revision)
+    return SQ_TRANSPORT_INVALID;
+  return close_transport(host, owner, key->peer.output_stream_epoch, &out->terminal, key, &out->vacant_a);
 }
 }
