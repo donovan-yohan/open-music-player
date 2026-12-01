@@ -1947,6 +1947,13 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 }
 
+// Only the registered incumbent native player owner can grant this seal.
+// Consume and release run on Main, serialized with legacy player admission.
+protocol SignedQueueLegacyOutput: AnyObject {
+  func consumeRetiredOutput(token: String, owner: UInt64) -> Bool
+  func releaseRetiredOutput(token: String, owner: UInt64)
+}
+
 // Low-rate wire coordinator; no Flutter dependency or audio callback enters
 // this queue. It owns the candidate, then only the token and command progress.
 // After Main's claim, the pointer and all native reads/mutations are FLX4-only.
@@ -2195,6 +2202,7 @@ final class SignedQueueTransport {
     let driver: SignedQueueFileDriver
     var claim: FLX4TransportControl.Claim?
     var handoff = false
+    var activationSpent = false
     var prepared = false
     var active = false
     var parked = false
@@ -2216,8 +2224,7 @@ final class SignedQueueTransport {
   private let inventoryLane = DispatchQueue(label: "soundq.signed-queue.endpoint-inventory", qos: .userInitiated)
   private var inventoryInFlight = false
   private let flx4: FLX4TransportControl
-  private typealias ActivationClaim = (SignedQueueFileDriver, UInt64) -> FLX4TransportControl.Ticket?
-  private let claimForActivation: ActivationClaim?
+  private let legacyOutput: SignedQueueLegacyOutput?
   private let load: () throws -> SignedQueueNativeAPI
   private let discoverHeadphones: () -> [SignedQueueHeadphoneCandidate]?
   private let timeout: DispatchTimeInterval
@@ -2230,32 +2237,29 @@ final class SignedQueueTransport {
   // until native confirms drain, even if the window has dropped its reference.
   private var teardownCustody: SignedQueueTransport?
 
-  convenience init(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
-                   load: @escaping () throws -> SignedQueueNativeAPI = { try .bundled() },
-                   discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = SignedQueueHeadphoneCandidate.readCoreAudio) {
-    // Standalone Runner has no authority that can certify legacy output retirement.
-    // A prepared file (or an input-lane epoch) does not grant that authority.
-    self.init(control: control, timeout: timeout, load: load, discoverHeadphones: discoverHeadphones, claimForActivation: nil)
-  }
-
-  private init(control: FLX4TransportControl, timeout: DispatchTimeInterval,
-               load: @escaping () throws -> SignedQueueNativeAPI,
-               discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]?,
-               claimForActivation: ActivationClaim?) {
+  init(control: FLX4TransportControl, legacyOutput: SignedQueueLegacyOutput? = nil,
+       timeout: DispatchTimeInterval = .seconds(5),
+       load: @escaping () throws -> SignedQueueNativeAPI = { try .bundled() },
+       discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = SignedQueueHeadphoneCandidate.readCoreAudio) {
     flx4 = control
     self.timeout = timeout
     self.load = load
     self.discoverHeadphones = discoverHeadphones
-    self.claimForActivation = claimForActivation
+    self.legacyOutput = legacyOutput
   }
 
   #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+  private final class NoHALIncumbent: SignedQueueLegacyOutput {
+    func consumeRetiredOutput(token: String, owner: UInt64) -> Bool { true }
+    func releaseRetiredOutput(token: String, owner: UInt64) {}
+  }
+
   // Standalone fixtures only: no incumbent output and an explicitly supplied fake image.
   static func forNoHALTests(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
                             load: @escaping () throws -> SignedQueueNativeAPI,
                             discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = { nil }) -> SignedQueueTransport {
-    SignedQueueTransport(control: control, timeout: timeout, load: load, discoverHeadphones: discoverHeadphones,
-      claimForActivation: { control.claimQuiescedLegacy($0, owner: $1) })
+    SignedQueueTransport(control: control, legacyOutput: NoHALIncumbent(), timeout: timeout, load: load,
+      discoverHeadphones: discoverHeadphones)
   }
   #endif
 
@@ -2813,16 +2817,24 @@ final class SignedQueueTransport {
         let extent = lease.driver.extent, frame <= Double(extent.frames) else {
         reply(.failure(ownedError("not_prepared", lease))); return
       }
-      guard let claimForActivation else {
+      guard let legacyOutput, !lease.activationSpent else {
         reply(.failure(ownedError("activation_refused", lease))); return
       }
+      lease.activationSpent = true
       lease.handoff = true
       // No other candidate-lane work may touch the driver from here. Claim on
       // Main to serialize invalidation of already queued legacy raw batches.
       let driver = lease.driver
       let owner = driver.owner
       DispatchQueue.main.async { [self] in
-        let ticket = claimForActivation(driver, owner)
+        let current = lane.sync { self.lease === lease && !stopped && !lease.parked }
+        let ticket: FLX4TransportControl.Ticket?
+        if current && legacyOutput.consumeRetiredOutput(token: lease.token, owner: owner) {
+          ticket = flx4.claimQuiescedLegacy(driver, owner: owner)
+          if ticket == nil { legacyOutput.releaseRetiredOutput(token: lease.token, owner: owner) }
+        } else {
+          ticket = nil
+        }
         lane.async { [self] in
           lease.claim = ticket?.claim
           lease.handoff = false
@@ -3286,6 +3298,13 @@ final class SignedQueueTransport {
   }
 
   private func retireDrainedLease() {
+    if let lease, lease.claim != nil, let legacyOutput {
+      let token = lease.token
+      let owner = lease.driver.owner
+      // Same Main FIFO as the Close reply. Failed or automatic output-only
+      // drain never relinquishes the incumbent admission seal.
+      DispatchQueue.main.async { legacyOutput.releaseRetiredOutput(token: token, owner: owner) }
+    }
     lease = nil
     timer?.cancel()
     timer = nil
