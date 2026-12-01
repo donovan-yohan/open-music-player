@@ -1,0 +1,43 @@
+package radio
+
+import (
+	"errors"
+	"slices"
+)
+
+var ErrInvalidRequest = errors.New("invalid radio recommendation request")
+
+// Request can only be constructed with positive, bounded IDs and an explicit
+// valid result limit. Its zero value is not a valid request.
+type Request struct {
+	seeds, exclusions []int64
+	limit             int
+}
+
+func NewRequest(seeds, exclusions []int64, limit int) (Request, error) {
+	if len(seeds) < 1 || len(seeds) > MaxSeeds || len(exclusions) > MaxExclusions || limit < 1 || limit > MaxLimit {
+		return Request{}, ErrInvalidRequest
+	}
+	out := Request{seeds: make([]int64, 0, len(seeds)), exclusions: make([]int64, 0, len(exclusions)), limit: limit}
+	for _, id := range seeds {
+		if id <= 0 {
+			return Request{}, ErrInvalidRequest
+		}
+		if !slices.Contains(out.seeds, id) {
+			out.seeds = append(out.seeds, id)
+		}
+	}
+	for _, id := range exclusions {
+		if id <= 0 {
+			return Request{}, ErrInvalidRequest
+		}
+		if !slices.Contains(out.exclusions, id) {
+			out.exclusions = append(out.exclusions, id)
+		}
+	}
+	return out, nil
+}
+
+func (r Request) Seeds() []int64      { return slices.Clone(r.seeds) }
+func (r Request) Exclusions() []int64 { return slices.Clone(r.exclusions) }
+func (r Request) Limit() int          { return r.limit }

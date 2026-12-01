@@ -44,6 +44,7 @@ type Router struct {
 	playAlongHandlers       *PlayAlongHandlers
 	stemsHandlers           *StemsHandlers
 	playbackHandlers        *PlaybackHandlers
+	radioHandlers           *RadioHandlers
 	queueHandlers           *queue.Handlers
 	discoveryHandlers       *discovery.Handlers
 	discoveryPreview        *preview.Catalog
@@ -101,6 +102,7 @@ type RouterConfig struct {
 	PlayAlongHandlers       *PlayAlongHandlers
 	StemsHandlers           *StemsHandlers
 	PlaybackHandlers        *PlaybackHandlers
+	RadioHandlers           *RadioHandlers
 	QueueHandlers           *queue.Handlers
 	DiscoveryHandlers       *discovery.Handlers
 	DiscoveryPreview        *preview.Catalog
@@ -175,6 +177,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		playAlongHandlers:       cfg.PlayAlongHandlers,
 		stemsHandlers:           cfg.StemsHandlers,
 		playbackHandlers:        cfg.PlaybackHandlers,
+		radioHandlers:           cfg.RadioHandlers,
 		queueHandlers:           cfg.QueueHandlers,
 		discoveryHandlers:       cfg.DiscoveryHandlers,
 		discoveryPreview:        cfg.DiscoveryPreview,
@@ -458,6 +461,10 @@ func (r *Router) setupRoutes() {
 		r.mux.HandleFunc("POST /api/v1/playback/urls", r.withAuth(r.playbackHandlers.CreatePlaybackURLs))
 	} else {
 		r.mux.HandleFunc("POST /api/v1/playback/urls", r.withAuth(unavailableHandler("Playback URL issuance is unavailable")))
+	}
+
+	if r.radioHandlers != nil {
+		r.mux.HandleFunc("POST "+radioRecommendationsPath, r.radioHandlers.endpoint(r.withAuth))
 	}
 
 	// Queue routes (auth required, Redis-backed)
