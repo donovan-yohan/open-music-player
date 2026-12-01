@@ -564,7 +564,15 @@ final class FLX4TransportControl {
       }
     }
     if deck.held?.terminal != nil { flushTerminal(deck); return }
-    guard !suspended, let assignment = deck.assignment else { return }
+    if suspended {
+      // Pending detents cannot renew a bend while new commands are suspended.
+      if let gesture = deck.held, !gesture.top, let until = gesture.motionUntil, nanos(clock()) >= until {
+        deck.held?.terminal = .rimReturn
+        flushTerminal(deck)
+      }
+      return
+    }
+    guard let assignment = deck.assignment else { return }
     let now = nanos(clock())
     if let latest = deck.motion, now >= deadline(for: latest) { deck.motion = nil }
     if deck.right {
@@ -675,13 +683,15 @@ final class FLX4TransportControl {
     let command = sq_transport_command_v1(source_id: a.source, generation: a.generation,
       gesture: gesture.id, event_order: order, event_time_ns: time, value: value,
       operation: op.wire, reserved: 0)
+    let terminal = op == .end || op == .cancel || op == .rimReturn
+    // Invalidation can clear the inbox after take() has handed us a batch.
+    // Only a terminal may still use its captured lease after that cutoff.
+    if !terminal {
+      guard let binding, inbox.isCurrent(binding, right: deck.right) else { return false }
+    }
     if deck.right {
-      let terminal = op == .end || op == .cancel || op == .rimReturn
       guard let anchor = gesture.anchor else { return false }
-      if !terminal {
-        guard let binding, inbox.isCurrent(binding, right: true),
-          rightInput?.anchor == anchor else { return false }
-      }
+      guard terminal || rightInput?.anchor == anchor else { return false }
       let expires: UInt64?
       switch op {
       case .begin: expires = deck.downTime.map { $0 + Self.rimIdleNs }
@@ -990,6 +1000,9 @@ final class FLX4TransportControl {
     private var contact: Contact = .up
     private var notBefore: MIDITimeStamp = 0
     private var latest: MIDITimeStamp = 0
+    // The measured prefix at delivery of an untimed suppressed down, not
+    // a device timestamp for that down. Releases must be newer than it.
+    private var untimedDownReleaseFloor: MIDITimeStamp?
     private var latestTempo: MIDITimeStamp = 0
     private var lastTop: UInt64?
     private var intents: [Intent] = []
@@ -1000,8 +1013,10 @@ final class FLX4TransportControl {
     private var top = false
 
     func configure(armed: Bool, top: Bool, notBefore: MIDITimeStamp, newBinding: Bool) {
-      if newBinding { contact = .up }
-      else if contact == .down { contact = .awaitingUp }
+      if newBinding {
+        contact = .up
+        untimedDownReleaseFloor = nil
+      } else if contact == .down { contact = .awaitingUp }
       self.armed = armed
       self.top = top
       self.notBefore = notBefore
@@ -1038,20 +1053,17 @@ final class FLX4TransportControl {
     private func ingest(_ jog: FLX4MIDIMessage.Jog, at time: MIDITimeStamp,
                         now: MIDITimeStamp, nanos: (MIDITimeStamp) -> UInt64, suspended: Bool) {
       if !armed || !top || suspended {
-        switch jog {
-        case .up, .shiftUp:
-          if time != 0, time >= latest, time <= now { contact = .up; latest = time }
-        case .down, .shiftDown:
-          if time == 0 || (time >= latest && time <= now) {
-            contact = .awaitingUp
-            latest = max(latest, time)
-          }
-        default: break
-        }
+        trackSuppressedContact(jog, at: time, now: now)
         return
       }
-      guard !overflowed, now > notBefore else { return }
+      guard now > notBefore else { return }
       if time != 0 && time <= notBefore { return }
+      if overflowed {
+        // Keep the queued cancel intact, but don't lose the physical release.
+        // A subsequent down before the drain is suppressed until its own up.
+        trackSuppressedContact(jog, at: time, now: now)
+        return
+      }
       guard time != 0, time >= latest, time <= now else {
         if jog.isEdge { cancel(at: time == 0 ? 0 : nanos(time)) }
         return
@@ -1067,7 +1079,7 @@ final class FLX4TransportControl {
         append(Intent(kind: .down, time: ns))
       case .up, .shiftUp:
         let wasDown = contact == .down
-        contact = .up
+        guard releaseContact(at: time) else { return }
         lastTop = nil
         if wasDown { append(Intent(kind: jog == .up ? .up : .cancel, time: ns)) }
       case .shiftDown, .shiftMotion:
@@ -1086,6 +1098,27 @@ final class FLX4TransportControl {
       case .vinylOff:
         break
       }
+    }
+
+    private func trackSuppressedContact(_ jog: FLX4MIDIMessage.Jog, at time: MIDITimeStamp, now: MIDITimeStamp) {
+      switch jog {
+      case .up, .shiftUp:
+        if time != 0, time >= latest, time <= now, releaseContact(at: time) { latest = time }
+      case .down, .shiftDown:
+        if time == 0 || (time >= latest && time <= now) {
+          contact = .awaitingUp
+          if time == 0 { untimedDownReleaseFloor = max(untimedDownReleaseFloor ?? 0, latest) }
+          else { latest = time }
+        }
+      default: break
+      }
+    }
+
+    private func releaseContact(at time: MIDITimeStamp) -> Bool {
+      if let floor = untimedDownReleaseFloor, time <= floor { return false }
+      untimedDownReleaseFloor = nil
+      contact = .up
+      return true
     }
 
     private func cancel(at time: UInt64) {

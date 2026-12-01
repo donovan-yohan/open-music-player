@@ -444,7 +444,6 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     var firstPlayAcknowledged = false
     var lastGesture: UInt64 = 0
     var ordinary: (sequence: UInt64, action: Queue.DeckBControl)?
-    var lastWireTraversal: UInt64?
     var pendingTraversal: PendingTraversal?
     var traversalRimReturn: (anchor: FLX4DeckBAnchor, gesture: UInt64, traversal: UInt64)?
     // Per-B authority, not the host-wide FIFO frontier. Play/Pause and a rim
@@ -1217,6 +1216,9 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       let traversal = Int64(exactly: t.traversal_revision), traversal > 0 else {
       throw SignedQueueError("native_identity")
     }
+    if f.phase == SQ_TRANSPORT_FILE_FAILED {
+      throw SignedQueueError("decode_failed", decoderStatus: f.decoder_status)
+    }
     return ["status": "ready", "sourceId": Int64(id.source), "generation": Int64(id.generation),
       "outputEpoch": epoch, "traversalRevision": traversal]
   }
@@ -1377,7 +1379,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         b.traversalRimReturn = (old, t.rim_gesture, sequence)
       }
     }
-    observeDeckBInput(b, status, wire: false)
+    observeDeckBInput(b, status)
   }
 
   func deckBInput() -> FLX4DeckBInput? {
@@ -1469,7 +1471,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return (result == transportOK ? badState : result, 0)
   }
 
-  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt, wire: Bool) {
+  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt) {
     guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal else { return }
     let t = cursor.native
     let inGesture = t.top_gesture != 0 || t.rim_gesture != 0
@@ -1487,7 +1489,6 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       }
       b.ordinary = nil
     }
-    if wire { b.lastWireTraversal = cursor.traversal }
     if !b.midiVisible {
       // Do not adopt a gesture driven through the explicit typed test seam
       // or republish a retired lease while its terminal is still in flight.
@@ -1765,14 +1766,17 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   // Runs on the same FLX4 owner lane as every v1 call after A's claim. No B
   // request can create/close output, publish A's jog assignment, or auto-Play.
-  func deckB(_ request: SignedQueueTransport.DeckBRequest, wire: Bool, fence: () -> Bool)
+  func deckB(_ request: SignedQueueTransport.DeckBRequest, fence: () -> Bool)
     throws -> SignedQueueTransport.DeckBReceipt {
     guard let v2 = api.twoSlot else { throw SignedQueueError("unavailable") }
     guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
     let slot = Self.slotB
     if case let .stage(id, localFile, base, lease) = request {
       let path = localFile.path
-      guard id.source != 0, id.generation != 0, (0.25...4).contains(base),
+      // Typed ingress shares the wire's identity range, including the generation
+      // retained in the vacancy receipt after this assignment drains.
+      let wireIDs = 1...UInt64(Int64.max)
+      guard wireIDs.contains(id.source), wireIDs.contains(id.generation), (0.25...4).contains(base),
         localFile.isFileURL, [nil, "", "localhost"].contains(localFile.host),
         path.hasPrefix("/"), !path.utf8.contains(0), path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES) else {
         throw SignedQueueError("invalid_arguments")
@@ -1833,7 +1837,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         cursor.completed < cursor.traversal || cursor.traversal < (b.midiAnchor?.traversal ?? 0) {
         return .pending
       }
-      observeDeckBInput(b, status, wire: wire)
+      observeDeckBInput(b, status)
       return status
     case .commit:
       guard b.assignment == nil else { throw SignedQueueError("already_committed") }
@@ -1844,11 +1848,6 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       }
     case .control(_, let action):
       guard case .cursor(let cursor) = status else { throw SignedQueueError("not_ready") }
-      if wire, b.ordinary != nil || b.lastWireTraversal != cursor.traversal {
-        // Dart matches Play/Pause against its prior observed traversal. A
-        // hand grab may have advanced it before the caller got that sample.
-        return .pending
-      }
       var command = sq_transport_command_v1(source_id: id.source, generation: id.generation,
         gesture: 0, event_order: 0, event_time_ns: 0, value: 0, operation: 0, reserved: 0)
       switch action {
@@ -2155,7 +2154,7 @@ final class SignedQueueTransport {
     case pflOutputs
     case prepare(String, UInt64, UInt64, Double, HeadphoneOutput?)
     case activate(Double), snapshot, play, pause, seek(Double, Bool?), park, close(terminalObservation: Bool)
-    case deckBAvailability(DeckBSource), deckB(DeckBRequest)
+    case deckBAvailability(DeckBSource), deckB(DeckBRequest), unqualifiedDeckBPlayback
     case mixer(MixerRequest)
     case pfl(PFLRequest)
     case loop(LoopRequest), hotCue(HotCueRequest)
@@ -2217,6 +2216,8 @@ final class SignedQueueTransport {
   private let inventoryLane = DispatchQueue(label: "soundq.signed-queue.endpoint-inventory", qos: .userInitiated)
   private var inventoryInFlight = false
   private let flx4: FLX4TransportControl
+  private typealias ActivationClaim = (SignedQueueFileDriver, UInt64) -> FLX4TransportControl.Ticket?
+  private let claimForActivation: ActivationClaim?
   private let load: () throws -> SignedQueueNativeAPI
   private let discoverHeadphones: () -> [SignedQueueHeadphoneCandidate]?
   private let timeout: DispatchTimeInterval
@@ -2229,14 +2230,34 @@ final class SignedQueueTransport {
   // until native confirms drain, even if the window has dropped its reference.
   private var teardownCustody: SignedQueueTransport?
 
-  init(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
-       load: @escaping () throws -> SignedQueueNativeAPI = { try .bundled() },
-       discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = SignedQueueHeadphoneCandidate.readCoreAudio) {
+  convenience init(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
+                   load: @escaping () throws -> SignedQueueNativeAPI = { try .bundled() },
+                   discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = SignedQueueHeadphoneCandidate.readCoreAudio) {
+    // Standalone Runner has no authority that can certify legacy output retirement.
+    // A prepared file (or an input-lane epoch) does not grant that authority.
+    self.init(control: control, timeout: timeout, load: load, discoverHeadphones: discoverHeadphones, claimForActivation: nil)
+  }
+
+  private init(control: FLX4TransportControl, timeout: DispatchTimeInterval,
+               load: @escaping () throws -> SignedQueueNativeAPI,
+               discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]?,
+               claimForActivation: ActivationClaim?) {
     flx4 = control
     self.timeout = timeout
     self.load = load
     self.discoverHeadphones = discoverHeadphones
+    self.claimForActivation = claimForActivation
   }
+
+  #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+  // Standalone fixtures only: no incumbent output and an explicitly supplied fake image.
+  static func forNoHALTests(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
+                            load: @escaping () throws -> SignedQueueNativeAPI,
+                            discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = { nil }) -> SignedQueueTransport {
+    SignedQueueTransport(control: control, timeout: timeout, load: load, discoverHeadphones: discoverHeadphones,
+      claimForActivation: { control.claimQuiescedLegacy($0, owner: $1) })
+  }
+  #endif
 
   // Calls from a non-owner lane only. The host token remains lifetime
   // authority; an A command additionally requires an accepted assignment key.
@@ -2358,12 +2379,12 @@ final class SignedQueueTransport {
     return claim
   }
 
-  private func deckBOnLane(_ lease: Lease, _ request: DeckBRequest, wire: Bool = false) throws -> DeckBReceipt {
+  private func deckBOnLane(_ lease: Lease, _ request: DeckBRequest) throws -> DeckBReceipt {
     let claim = try deckBClaim(lease)
     let retiringStrip: Bool
     if case .detach = request { retiringStrip = true } else { retiringStrip = false }
     guard let result = flx4.withDeckBDriver(claim: claim, retiringStrip: retiringStrip, { fence in
-      Result { try lease.driver.deckB(request, wire: wire, fence: fence) }
+      Result { try lease.driver.deckB(request, fence: fence) }
     }) else {
       throw ownedError("stale_lease", lease)
     }
@@ -2669,8 +2690,7 @@ final class SignedQueueTransport {
         return .deckB(.stage(captured, URL(fileURLWithPath: path, isDirectory: false), base, NSObject()))
       case "deckBObserve": return .deckB(.observe(captured))
       case "deckBCommit": return .deckB(.commit(captured))
-      case "deckBPlay": return .deckB(.control(captured, .play))
-      case "deckBPause": return .deckB(.control(captured, .pause))
+      case "deckBPlay", "deckBPause": return .unqualifiedDeckBPlayback
       case "deckBDetach": return .deckB(.detach(captured))
       default: return nil
       }
@@ -2793,13 +2813,16 @@ final class SignedQueueTransport {
         let extent = lease.driver.extent, frame <= Double(extent.frames) else {
         reply(.failure(ownedError("not_prepared", lease))); return
       }
+      guard let claimForActivation else {
+        reply(.failure(ownedError("activation_refused", lease))); return
+      }
       lease.handoff = true
       // No other candidate-lane work may touch the driver from here. Claim on
       // Main to serialize invalidation of already queued legacy raw batches.
       let driver = lease.driver
       let owner = driver.owner
       DispatchQueue.main.async { [self] in
-        let ticket = flx4.claimQuiescedLegacy(driver, owner: owner)
+        let ticket = claimForActivation(driver, owner)
         lane.async { [self] in
           lease.claim = ticket?.claim
           lease.handoff = false
@@ -2847,15 +2870,23 @@ final class SignedQueueTransport {
         wire["status"] = lease.driver.supportsDeckB ? "available" : "unavailable"
         reply(.success(wire))
       } catch { reply(.failure(asError(error))) }
+    case .unqualifiedDeckBPlayback:
+      // These wire requests carry no caller-observed traversal, and v2.control
+      // cannot enforce one at admission. A fresh poll cannot make either true.
+      // Refuse without constructing a native Play/Pause command.
+      do {
+        _ = try deckBClaim(lease)
+        reply(.failure(ownedError("unavailable", lease)))
+      } catch { reply(.failure(asError(error))) }
     case .deckB(let request):
       do {
         _ = try deckBClaim(lease)
         // An A operation spans multiple ticks. Do not insert B work into
         // it, except detach: retirement must fence B even on native BUSY.
         let receipt: DeckBReceipt
-        if case .detach = request { receipt = try deckBOnLane(lease, request, wire: true) }
+        if case .detach = request { receipt = try deckBOnLane(lease, request) }
         else if lease.operation != nil { receipt = .pending }
-        else { receipt = try deckBOnLane(lease, request, wire: true) }
+        else { receipt = try deckBOnLane(lease, request) }
         reply(.success(deckBWire(lease, request.source, receipt)))
       } catch {
         var error = asError(error)
