@@ -386,6 +386,35 @@ private func overflowKeepsCancelAndPhysicalUp() throws {
     callA(Int(SQ_TRANSPORT_TOP_END), 2, 3)], "fresh contact move and release preserve time and sequence")
 }
 
+private func overflowTriggeredByUp(_ releaseControl: UInt8) throws {
+  let f = try Fixture()
+  let begin = callA(Int(SQ_TRANSPORT_TOP_BEGIN), 1, 1)
+  try f.capture([MIDI(f.tick(), 0x90, 0x36, 0x7f)])
+  f.control.service()
+  try f.expect([begin], "original contact is admitted before filling the mailbox")
+
+  let time = f.tick()
+  // 29 alternating edges end up; rim, down and top motion bring the queue
+  // to exactly 32 without coalescing, with the last contact still down.
+  let edges = (0..<29).map { MIDI(time, 0x90, 0x36, $0 % 2 == 0 ? 0 : 0x7f) }
+  try f.capture(edges + [MIDI(time, 0xb0, 0x21, 0x44), MIDI(time, 0x90, 0x36, 0x7f), MIDI(time, 0xb0, 0x22, 0x44)])
+  let released = f.tick(2)
+  try f.capture([MIDI(released, 0x90, releaseControl, 0)]) // The 33rd intent.
+  try f.capture([MIDI(released - 1, 0x90, 0x36, 0x7f)]) // A stale down cannot undo that release.
+  let canceled = [begin, callA(Int(SQ_TRANSPORT_TOP_CANCEL), 1, 2)]
+  f.control.service()
+  f.control.service()
+  try f.expect(canceled, "the 33rd release leaves one owed cancel, not a replay of the full queue")
+
+  try f.capture([MIDI(f.tick(), 0x90, 0x36, 0x7f)])
+  f.control.service()
+  let fresh = canceled + [callA(Int(SQ_TRANSPORT_TOP_BEGIN), 2, 1)]
+  try f.expect(fresh, "first fresh down after cancel drain must not need a second release")
+  try f.capture([MIDI(f.tick(), 0x90, 0x36, 0)])
+  f.control.service()
+  try f.expect(fresh + [callA(Int(SQ_TRANSPORT_TOP_END), 2, 2)], "the fresh gesture releases normally")
+}
+
 private func overflowRejectsStaleUps() throws {
   let f = try Fixture()
   let time = try overflowA(f)
@@ -473,6 +502,8 @@ private enum Probe {
       ("b-rechecks-inside-driver", bRechecksInsideDriver),
       ("owed-terminals-survive-port-cutoff", owedTerminalsSurvivePortCutoff),
       ("overflow-keeps-cancel-and-physical-up", overflowKeepsCancelAndPhysicalUp),
+      ("overflow-triggered-by-up", { try overflowTriggeredByUp(0x36) }),
+      ("overflow-triggered-by-shift-up", { try overflowTriggeredByUp(0x67) }),
       ("overflow-rejects-stale-ups", overflowRejectsStaleUps),
       ("overflow-suppresses-regrab-until-release", overflowSuppressesRegrabUntilRelease),
       ("overflow-untimed-regrab-rejects-replayed-up", { try overflowUntimedRegrabRejectsReplayedUp(replayBeforeDrain: true) }),

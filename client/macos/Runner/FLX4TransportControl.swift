@@ -1131,9 +1131,9 @@ final class FLX4TransportControl {
       if intent.isMotion && intents.last?.kind == intent.kind {
         intents[intents.count - 1] = intent
       } else if intents.count == Self.limit {
-        // Overflow is a canceled gesture, never a truncated set of press edges.
+        // Cancel the gesture, but keep physical release already accepted by ingress.
         intents.removeAll(keepingCapacity: true)
-        contact = .awaitingUp
+        if contact == .down { contact = .awaitingUp }
         lastTop = nil
         overflowed = true
         intents.append(Intent(kind: .cancel, time: intent.time))
