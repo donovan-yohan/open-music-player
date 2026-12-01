@@ -133,7 +133,7 @@ func TestPlaybackExactLibrarySourceRevision(t *testing.T) {
 			}
 			descriptor := body.URLs[0]
 			if descriptor.TrackID != id || descriptor.LibrarySourceRevision != revision ||
-				descriptor.SourceSHA256 != source.StoredSourceSHA256 || descriptor.SourceDurationMs != 1000 ||
+				descriptor.SourceSHA256 != source.StoredSourceSHA256 || descriptor.SourceDurationMs != 0 ||
 				descriptor.SourceRevision != db.StoredPlaybackRevision(id, key, source.StoredSourceSHA256, 192044, uuid.Nil) ||
 				len(objects.presignKeys) != 1 || objects.presignKeys[0] != key {
 				t.Fatalf("descriptor did not bind source: %+v", descriptor)

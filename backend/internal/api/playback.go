@@ -65,9 +65,27 @@ func NewPlaybackHandlers(trackRepo playbackTrackRepository, libraryRepo playback
 }
 
 type PlaybackURLRequest struct {
-	TrackIDs              []int64 `json:"trackIds"`
-	TTLSeconds            int     `json:"ttlSeconds,omitempty"`
-	LibrarySourceRevision string  `json:"librarySourceRevision,omitempty"`
+	TrackIDs              []int64                 `json:"trackIds"`
+	TTLSeconds            int                     `json:"ttlSeconds,omitempty"`
+	LibrarySourceRevision libraryPlaybackRevision `json:"librarySourceRevision,omitempty"`
+}
+
+// Only an omitted field leaves the zero value and selects ordinary playback.
+type libraryPlaybackRevision string
+
+func (revision *libraryPlaybackRevision) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return errors.New("invalid Library source revision")
+	}
+	if _, err := hex.DecodeString(value); err != nil {
+		return errors.New("invalid Library source revision")
+	}
+	*revision = libraryPlaybackRevision(value)
+	return nil
 }
 
 type PlaybackURLResponse struct {
@@ -90,7 +108,7 @@ type PlaybackURLItem struct {
 	SourceRevision        string    `json:"sourceRevision,omitempty"`
 	LibrarySourceRevision string    `json:"librarySourceRevision,omitempty"`
 	SourceSHA256          string    `json:"sourceSha256,omitempty"`
-	SourceDurationMs      int64     `json:"sourceDurationMs,omitempty"` // Opt-in source extent; exact Library also binds the stored duration.
+	SourceDurationMs      int64     `json:"sourceDurationMs,omitempty"` // Opt-in, byte-proven source extent.
 }
 
 type PlaybackUnavailableItem struct {
@@ -143,14 +161,11 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 		includeDuration = err == nil && len(values) == 1 && values[0] == "1"
 	}
 
-	exact := req.LibrarySourceRevision != ""
-	if exact {
-		_, err := hex.DecodeString(req.LibrarySourceRevision)
-		if len(req.TrackIDs) != 1 || err != nil || len(req.LibrarySourceRevision) != 64 ||
-			strings.ToLower(req.LibrarySourceRevision) != req.LibrarySourceRevision {
-			writePlaybackError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid exact Library source selection")
-			return
-		}
+	revision := string(req.LibrarySourceRevision)
+	exact := revision != ""
+	if exact && len(req.TrackIDs) != 1 {
+		writePlaybackError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid exact Library source selection")
+		return
 	}
 	ttl := clampPlaybackTTL(req.TTLSeconds)
 	expiresAt := h.now().Add(ttl).UTC()
@@ -161,25 +176,10 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 	for _, trackID := range trackIDs {
 		var track *db.Track
 		if exact {
-			repository, ok := h.libraryRepo.(exactPlaybackLibraryRepository)
-			if !ok {
-				writePlaybackError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "exact Library playback is unavailable")
+			track = h.requireExactLibrarySource(w, r.Context(), userCtx.UserID, trackID, revision)
+			if track == nil {
 				return
 			}
-			row, err := repository.ExactLibraryPlayback(r.Context(), userCtx.UserID, trackID)
-			if errors.Is(err, db.ErrTrackNotInLibrary) {
-				writePlaybackError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
-				return
-			}
-			if err != nil {
-				writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify Library source")
-				return
-			}
-			if row == nil || row.ID != trackID || row.ExactPlaybackRevision(userCtx.UserID) != req.LibrarySourceRevision {
-				writePlaybackError(w, http.StatusConflict, "LIBRARY_SOURCE_CHANGED", "Library source is no longer current")
-				return
-			}
-			track = &row.Track
 		} else {
 			inLibrary, err := h.libraryRepo.IsTrackInLibrary(r.Context(), userCtx.UserID, trackID)
 			if err != nil {
@@ -232,6 +232,9 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 			writePlaybackError(w, http.StatusConflict, "LIBRARY_SOURCE_CHANGED", "stored audio no longer matches the Library source")
 			return
 		}
+		if exact && h.requireExactLibrarySource(w, r.Context(), userCtx.UserID, trackID, revision) == nil {
+			return
+		}
 		url, err := h.storage.PresignGetObject(r.Context(), storageKey, ttl)
 		if err != nil {
 			if r.Context().Err() != nil {
@@ -258,14 +261,13 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 				privateOwner = userCtx.UserID
 			}
 			item.SourceRevision = db.StoredPlaybackRevision(track.ID, storageKey, track.StoredSourceSHA256, objInfo.Size, privateOwner)
-			if !exact && includeDuration && item.SourceRevision != "" {
+			if includeDuration && item.SourceRevision != "" {
 				item.SourceDurationMs = h.storedWAVSourceDuration(r.Context(), storageKey, track.StoredSourceSHA256, objInfo.Size)
 			}
 		}
 		if exact {
-			item.LibrarySourceRevision = req.LibrarySourceRevision
+			item.LibrarySourceRevision = revision
 			item.SourceSHA256 = track.StoredSourceSHA256
-			item.SourceDurationMs = int64(track.DurationMs.Int32)
 		}
 		if track.Codec.Valid {
 			item.Codec = track.Codec.String
@@ -285,7 +287,40 @@ func (h *PlaybackHandlers) CreatePlaybackURLs(w http.ResponseWriter, r *http.Req
 		resp.URLs = append(resp.URLs, item)
 	}
 
+	// The final statement snapshot is the issuance decision, after signing and
+	// optional proof I/O. No row locks span storage I/O, and later retirement
+	// does not revoke a URL that has already been issued.
+	if exact && len(resp.URLs) != 0 && h.requireExactLibrarySource(w, r.Context(), userCtx.UserID, trackIDs[0], revision) == nil {
+		return
+	}
 	writePlaybackJSON(w, http.StatusOK, resp)
+}
+
+// Each read independently checks the same owner, membership and rendition
+// in one snapshot. Keep the admitted revision; never refresh it in flight.
+func (h *PlaybackHandlers) requireExactLibrarySource(w http.ResponseWriter, ctx context.Context, userID uuid.UUID, trackID int64, revision string) *db.Track {
+	if ctx.Err() != nil {
+		return nil
+	}
+	repository, ok := h.libraryRepo.(exactPlaybackLibraryRepository)
+	if !ok {
+		writePlaybackError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "exact Library playback is unavailable")
+		return nil
+	}
+	row, err := repository.ExactLibraryPlayback(ctx, userID, trackID)
+	switch {
+	case ctx.Err() != nil:
+		return nil
+	case errors.Is(err, db.ErrTrackNotInLibrary):
+		writePlaybackError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
+	case err != nil:
+		writePlaybackError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify Library source")
+	case row == nil || row.ID != trackID || row.ExactPlaybackRevision(userID) != revision:
+		writePlaybackError(w, http.StatusConflict, "LIBRARY_SOURCE_CHANGED", "Library source is no longer current")
+	default:
+		return &row.Track
+	}
+	return nil
 }
 
 func validateAndDedupeTrackIDs(ids []int64) ([]int64, error) {
