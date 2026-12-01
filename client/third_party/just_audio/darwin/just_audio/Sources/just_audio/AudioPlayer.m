@@ -1426,6 +1426,7 @@
 - (void)dispose:(BOOL)calledFromDealloc {
 #if TARGET_OS_OSX
     _soundqObservedPlayer = nil;_soundqObservedItem = nil;
+    _playing = NO;
 #endif
     if (!_player) return;
     if (_processingState != psIdle) {
@@ -1465,6 +1466,10 @@
         if (@available(macOS 10.12, iOS 10.0, *)) {
             [_player removeObserver:self forKeyPath:@"timeControlStatus"];
         }
+#if TARGET_OS_OSX
+        // Stop the exact backing queue, not just the plugin's Dart projection.
+        [_player removeAllItems];
+#endif
         _player = nil;
     }
     // Untested:
