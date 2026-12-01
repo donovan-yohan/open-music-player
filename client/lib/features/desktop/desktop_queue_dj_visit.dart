@@ -78,7 +78,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     MacosSignedQueueDeckB peer,
     double value
   })? _appliedMix;
-  final _appliedEq = <(DesktopDjSlot, SignedQueueEqBand), double>{};
+  final _appliedTone = <(DesktopDjSlot, SignedQueueToneControl), double>{};
   String? _notice;
 
   // The console can reparent its panel on resize; selection belongs to the
@@ -171,33 +171,35 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool get canMix =>
       _acceptsInput && !_mixerUncertain && a != null && b != null;
 
-  double? appliedEq(DesktopDjSlot slot, SignedQueueEqBand band) {
+  double? appliedTone(DesktopDjSlot slot, SignedQueueToneControl control) {
     if (!_current(_visit) ||
         !_acknowledged ||
         _mixerUncertain ||
         !_auth.isAuthenticated ||
         _auth.isBiometricLocked ||
         (slot == DesktopDjSlot.a ? a : b) == null ||
-        !playback.signedQueueHasEq(slot)) {
+        !playback.signedQueueHasTone(slot, control)) {
       return null;
     }
     // Each newly admitted native assignment starts flat. All edits come
     // from this visit's exact post-block mixer receipts.
-    return _appliedEq[(slot, band)] ?? 0;
+    return _appliedTone[(slot, control)] ?? 0;
   }
 
-  bool canEq(DesktopDjSlot slot, SignedQueueEqBand band) =>
-      _acceptsInput && appliedEq(slot, band) != null;
+  bool _canSetTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
+      _acceptsInput && appliedTone(slot, control) != null;
 
-  Future<void> _discoverEq(DesktopDjSlot slot, int visit) async {
-    _appliedEq.removeWhere((key, _) => key.$1 == slot);
+  Future<void> _discoverTone(DesktopDjSlot slot, int visit) async {
+    _appliedTone.removeWhere((key, _) => key.$1 == slot);
     final scope = _captureAuthScope();
-    await playback.discoverSignedQueueEq(slot, _primary, _peer,
+    await playback.discoverSignedQueueTone(slot, _primary, _peer,
         routeCurrent: () => _current(visit) && scope());
   }
 
-  void Function(double)? captureEq(DesktopDjSlot slot, SignedQueueEqBand band) {
-    if (!canEq(slot, band)) return null;
+  void Function(double)? captureTone(
+      DesktopDjSlot slot, SignedQueueToneControl control) {
+    if (!_canSetTone(slot, control)) return null;
+    final label = control.requiresEq ? 'EQ' : 'Filter';
     final visit = _visit, primary = _primary, peer = _peer;
     final input = _inputEpoch, authRevision = _auth.sessionRevision;
     final scope = _captureAuthScope();
@@ -210,22 +212,24 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         (slot == DesktopDjSlot.a
             ? identical(primary, _primary)
             : identical(peer, _peer));
-    return (db) {
-      if (_inputEpoch != input || !current() || !canEq(slot, band)) return;
+    return (value) {
+      if (_inputEpoch != input || !current() || !_canSetTone(slot, control)) {
+        return;
+      }
       _run(() async {
         if (!current()) return;
-        final result = await playback.setSignedQueueEq(
-            slot, band, db, primary, peer,
+        final result = await playback.setSignedQueueTone(
+            slot, control, value, primary, peer,
             routeCurrent: current);
         if (!current()) return;
         switch (result) {
           case SignedQueueMixerOutcome.applied:
-            _appliedEq[(slot, band)] = db;
+            _appliedTone[(slot, control)] = value;
           case SignedQueueMixerOutcome.uncertain:
             _mixerUncertain = true;
-            _notice = 'EQ change not confirmed';
+            _notice = '$label change not confirmed';
           case SignedQueueMixerOutcome.refused:
-            _notice = 'EQ change not applied';
+            _notice = '$label change not applied';
         }
       });
     };
@@ -314,7 +318,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       if (accepted && _ready) {
         _acknowledged = true;
         _parked = _a = cue;
-        await _discoverEq(DesktopDjSlot.a, visit);
+        await _discoverTone(DesktopDjSlot.a, visit);
       } else {
         _notice = _custody
             ? 'DJ output could not be confirmed'
@@ -354,7 +358,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         } else {
           _primary = ticket;
           _a = cue;
-          await _discoverEq(DesktopDjSlot.a, visit);
+          await _discoverTone(DesktopDjSlot.a, visit);
         }
       } else {
         MacosSignedQueueDeckB? ticket;
@@ -369,7 +373,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         } else {
           _peer = ticket;
           _b = cue;
-          await _discoverEq(DesktopDjSlot.b, visit);
+          await _discoverTone(DesktopDjSlot.b, visit);
         }
       }
     });
@@ -571,7 +575,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _primary = null;
     _peer = null;
     _appliedMix = null;
-    _appliedEq.clear();
+    _appliedTone.clear();
   }
 
   Future<void> _run(Future<void> Function() action, {bool activating = false}) {

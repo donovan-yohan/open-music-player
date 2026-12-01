@@ -333,24 +333,27 @@ extension _OccupiedQueue on _SignedQueue {
       await _setMixer(primary, peer, value, ownerCurrent) ==
       SignedQueueMixerOutcome.applied;
 
-  _PrimaryKey? _currentEqKey(DesktopDjSlot slot) {
+  _PrimaryKey? _currentToneKey(DesktopDjSlot slot) {
     final key = switch (slot) {
       DesktopDjSlot.a => _legacyPrimaryUncertain || _primary?._uncertain == true
           ? null
           : _primaryKey,
       DesktopDjSlot.b => _peer?.isCurrent == true ? _peer!._key : null,
     };
-    return !parked && key?.epoch == _eqEpoch ? key : null;
+    return parked ? null : key;
   }
 
-  bool _hasEq(DesktopDjSlot slot) {
-    final key = _currentEqKey(slot);
-    return !_mixerUncertain && key != null && _eqAssignments[slot] == key;
+  bool _hasTone(DesktopDjSlot slot, SignedQueueToneControl control) {
+    final discovered = _toneAssignments[slot];
+    return !_mixerUncertain &&
+        discovered != null &&
+        _currentToneKey(slot) == discovered.key &&
+        (!control.requiresEq || discovered.eq);
   }
 
   bool _ownsStrip(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
           MacosSignedQueueDeckB? peer, _PrimaryKey key) =>
-      _currentEqKey(slot) == key &&
+      _currentToneKey(slot) == key &&
       (slot == DesktopDjSlot.a
           ? identical(primary, _primary)
           : identical(peer, _peer));
@@ -364,12 +367,13 @@ extension _OccupiedQueue on _SignedQueue {
       (a == null || a.matchesAssignment(state['slotA'])) &&
       (b == null || b.matchesAssignment(state['slotB']));
 
-  Future<void> _discoverEq(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
+  Future<void> _discoverTone(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer, bool Function() ownerCurrent) async {
-    final key = _currentEqKey(slot);
+    final key = _currentToneKey(slot);
     if (key == null) return;
     bool current() => ownerCurrent() && _ownsStrip(slot, primary, peer, key);
     if (!current() || !_beginPairWork()) return;
+    _toneAssignments.remove(slot);
     try {
       for (var i = 0; i < _SignedQueue._pairAttempts && current(); i++) {
         final state = await _command('mixerState');
@@ -383,8 +387,13 @@ extension _OccupiedQueue on _SignedQueue {
             key.epoch,
             slot == DesktopDjSlot.a ? key : null,
             slot == DesktopDjSlot.b ? key : null,
-            eq: true)) {
-          _eqAssignments[slot] = key;
+            eq: false)) {
+          // Filter uses the incumbent v1 mixer. EQ still requires the
+          // supported version both at activation and on this keyed read.
+          _toneAssignments[slot] = (
+            key: key,
+            eq: _eqEpoch == key.epoch && _SignedQueue._supportsEq(state),
+          );
         }
         return;
       }
@@ -397,8 +406,9 @@ extension _OccupiedQueue on _SignedQueue {
 
   Future<SignedQueueMixerOutcome> _setMixer(MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer, double value, bool Function() ownerCurrent,
-      {(DesktopDjSlot, SignedQueueEqBand)? eq}) async {
-    final slot = eq?.$1;
+      {(DesktopDjSlot, SignedQueueToneControl)? tone}) async {
+    final slot = tone?.$1;
+    final control = tone?.$2;
     final a = slot == DesktopDjSlot.b ? null : _primaryKey;
     final b = slot == DesktopDjSlot.a ? null : peer?._key;
     final key = a ?? b;
@@ -407,12 +417,12 @@ extension _OccupiedQueue on _SignedQueue {
         (slot == null
             ? a != null && peer != null && _ownsPair(a, primary, peer)
             : key != null &&
-                _hasEq(slot) &&
+                _hasTone(slot, control!) &&
                 _ownsStrip(slot, primary, peer, key));
     if (key == null ||
         !value.isFinite ||
-        value < (eq == null ? 0 : -6) ||
-        value > (eq == null ? 1 : 6) ||
+        value < (control?.minimum ?? 0) ||
+        value > (control?.maximum ?? 1) ||
         _mixerUncertain ||
         !current() ||
         !_beginPairWork()) {
@@ -425,7 +435,8 @@ extension _OccupiedQueue on _SignedQueue {
     try {
       final state = await _command('mixerState');
       if (!current() ||
-          !_matchesMixerState(state, key.epoch, a, b, eq: eq != null)) {
+          !_matchesMixerState(state, key.epoch, a, b,
+              eq: control?.requiresEq == true)) {
         return missed();
       }
       final floor = [
@@ -436,7 +447,7 @@ extension _OccupiedQueue on _SignedQueue {
       possiblyAdmitted = true;
       final admission = await _command('mixerSubmit', {
         'outputEpoch': key.epoch,
-        'operation': eq?.$2.name ?? 'crossfader',
+        'operation': control?.name ?? 'crossfader',
         'value': value,
         if (slot != null) 'slot': slot.name.toUpperCase(),
         if (a != null) 'slotA': a.assignmentWire,

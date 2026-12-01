@@ -54,7 +54,7 @@ void _playlistAfterDjJourney(
       f.paths.overrides.addAll({90: null, 91: null});
       await f.store.upsertEntry(f.entry(echo, trackId: 27));
       await f.store.upsertEntry(f.entry(f.replacement, trackId: 32));
-      final wire = _PairWire('b', f.wire);
+      final wire = _PairWire('b', f.wire, discoverStrips: true);
       // This journey does not pause/restart either deck after B's first Play.
       // Skip the two B cursor reads specific to those recorded controls, but
       // keep the recorded mixer and exact drain replies unmodified.

@@ -619,32 +619,33 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return transport.setCrossfader(primary, peer, value, () => a() && b());
   }
 
-  bool signedQueueHasEq(DesktopDjSlot slot) =>
-      signedQueueDeckHostReady && _signedQueueTransport?.hasEq(slot) == true;
+  bool signedQueueHasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
+      signedQueueDeckHostReady &&
+      _signedQueueTransport?.hasTone(slot, control) == true;
 
-  Future<void> discoverSignedQueueEq(DesktopDjSlot slot,
+  Future<void> discoverSignedQueueTone(DesktopDjSlot slot,
       MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer,
       {required bool Function() routeCurrent}) async {
     final transport = _signedQueueTransport;
-    final owner = _captureEqOwner(slot, transport, peer, routeCurrent);
+    final owner = _captureToneOwner(slot, transport, peer, routeCurrent);
     if (owner == null) return;
-    await transport!.discoverEq(slot, primary, peer, owner);
+    await transport!.discoverTone(slot, primary, peer, owner);
   }
 
-  Future<SignedQueueMixerOutcome> setSignedQueueEq(
+  Future<SignedQueueMixerOutcome> setSignedQueueTone(
       DesktopDjSlot slot,
-      SignedQueueEqBand band,
-      double db,
+      SignedQueueToneControl control,
+      double value,
       MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer,
       {required bool Function() routeCurrent}) async {
     final transport = _signedQueueTransport;
-    final owner = _captureEqOwner(slot, transport, peer, routeCurrent);
+    final owner = _captureToneOwner(slot, transport, peer, routeCurrent);
     if (owner == null) return SignedQueueMixerOutcome.refused;
-    return transport!.setEq(slot, band, db, primary, peer, owner);
+    return transport!.setTone(slot, control, value, primary, peer, owner);
   }
 
-  bool Function()? _captureEqOwner(
+  bool Function()? _captureToneOwner(
       DesktopDjSlot slot,
       MacosSignedQueueTransport? transport,
       MacosSignedQueueDeckB? peer,
