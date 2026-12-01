@@ -199,6 +199,8 @@ public:
         if (eqMask_) for (auto& eq : eq_) eq.primed = false;
     }
 
+    bool eqActive() const noexcept { return eqMask_ != 0; }
+
     // A settled hard zero masks a moving channel fader. The strip can attest
     // to routing, not waveform amplitude or the availability of source PCM.
     std::optional<double> settledMasterGain() const noexcept {

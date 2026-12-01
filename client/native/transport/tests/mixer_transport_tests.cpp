@@ -539,6 +539,93 @@ bool playedSummands() {
     return ok;
 }
 
+bool eqMasterEgress() {
+    constexpr float max = std::numeric_limits<float>::max();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    const double boosted = std::pow(10., 6. / 20.);
+    using Pair = std::array<float, 2>;
+    bool ok = true;
+    const auto check = [&](const char* name, float got, float expected) {
+        if (got != expected) {
+            std::printf("%s: expected %a, got %a\n", name, expected, got);
+            ok = false;
+        }
+    };
+    const auto run = [&](Pair inputA, Pair inputB, double gainB, bool eq, Pair expected,
+                         bool checkRamp = false, bool muteA = false) {
+        Engine engine{rate};
+        constexpr uint32_t frames = 2048;
+        std::array<float, 2 * frames> pcmA{}, pcmB{};
+        for (uint32_t i = 0; i < frames; ++i) {
+            pcmA[2 * i] = inputA[0]; pcmA[2 * i + 1] = inputA[1];
+            pcmB[2 * i] = inputB[0]; pcmB[2 * i + 1] = inputB[1];
+        }
+        uint64_t seq = 0;
+        const auto assign = [&](uint32_t slot, MixerAssignment key, const auto& pcm) {
+            PcmWindow window;
+            window.pages[0] = {pcm.data(), 0, frames}; window.count = 1;
+            assert(engine.assignPaged(slot, ++seq, key.generation, {frames, rate, key.identity}, window));
+        };
+        const auto submit = [&](uint32_t slot, MixerAssignment key, Operation op, double value = 0) {
+            Command c;
+            c.deck = slot; c.sequence = ++seq; c.generation = key.generation; c.operation = op; c.value = value;
+            assert(engine.submit(c));
+        };
+        const auto ack = [&] {
+            const auto r = snapshot(engine).mixer;
+            assert(engine.completedStructuralSequence() == seq && r.sequence == seq &&
+                   r.outputStreamEpoch == epoch && r.result == MixerResult::Applied);
+        };
+        assign(0, a, pcmA); assign(1, b, pcmB);
+        submit(1, b, Operation::SetGain, gainB);
+        if (muteA) assert(engine.setMixerFader(++seq, epoch, MixerDeck::A, a, 0));
+        engine.renderOutput(nullptr, ramp, epoch); // settle gains while paused
+        submit(0, a, Operation::Play); submit(1, b, Operation::Play);
+        Pair pcm{};
+        engine.renderOutput(pcm.data(), 1, epoch);
+        if (checkRamp) assert(pcm == inputA); // raw extremes are exact, not pre-clamped or normalized
+        if (eq) {
+            const auto before = seq;
+            assert(engine.setMixerEq(++seq, epoch, MixerDeck::A, a, mixer::EqBand::Low, 6));
+            assert(engine.completedStructuralSequence() == before);
+            std::array<float, 2 * ramp> attack{};
+            engine.renderOutput(attack.data(), ramp, epoch);
+            ack();
+            if (checkRamp) {
+                assert(attack[0] > inputA[0] && attack[0] < max);
+                assert(attack[1] < inputA[1] && attack[1] > -max);
+                check("left before EQ settles", attack[2 * (ramp - 2)], max);
+                check("right before EQ settles", attack[2 * (ramp - 2) + 1], -max);
+            }
+        }
+        engine.renderOutput(pcm.data(), 1, epoch);
+        check("settled left", pcm[0], expected[0]);
+        check("settled right", pcm[1], expected[1]);
+        if (checkRamp) {
+            assert(engine.setMixerEq(++seq, epoch, MixerDeck::A, a, mixer::EqBand::Low, 0));
+            std::array<float, 2 * ramp> release{};
+            engine.renderOutput(release.data(), ramp, epoch);
+            ack();
+            check("left during EQ release", release[0], max);
+            check("right during EQ release", release[1], -max);
+            engine.renderOutput(pcm.data(), 1, epoch);
+            assert(pcm == inputA);
+        }
+    };
+    run({.75f * max, -.625f * max}, {}, 1, true, {max, -max}, true);
+    // A's left summand is wider than float, but B brings the final sum in range.
+    const Pair high{.75f * max, -.125f * max}, peer{-.625f * max, .25f * max};
+    run(high, peer, 1, true, {static_cast<float>(boosted * high[0] + peer[0]),
+                            static_cast<float>(boosted * high[1] + peer[1])});
+    const Pair widePeer{.75f * max, -.625f * max};
+    run({}, widePeer, 2, false, {inf, -inf}); // legacy, no EQ command
+    run({}, widePeer, 2, true, {inf, -inf}); // resident digital silence on the EQ deck
+    run(high, widePeer, 2, true, {inf, -inf}, false, true); // post-fader mute
+    run({.25f * max, 0}, widePeer, 2, true, {max, -inf}); // only left is EQ-affected
+    if (ok) std::puts("EQ master egress bounds only contributing lanes, after the double sum");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -551,6 +638,7 @@ int main(int argc, char** argv) {
     else if (test == "capacity") oneSlotAdmissionAndFullRefusal();
     else if (test == "authored") authoredPathRemainsDry();
     else if (test == "eq") independentToneControls();
+    else if (test == "eq_master_egress") return eqMasterEgress() ? 0 : 1;
     else if (test == "played_summands") return playedSummands() ? 0 : 1;
     else assert(false);
 }
