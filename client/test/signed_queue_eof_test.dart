@@ -1,20 +1,26 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
+import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/cache/playback_cache_entry.dart';
 import 'package:open_music_player/core/cache/playback_cache_manager.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/voice_pool.dart';
+import 'package:open_music_player/core/models/settings_model.dart';
 
 import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
+import 'support/radio_request_fixture.dart';
+import 'support/signed_queue_legacy_prepare_replay.dart';
 
 const _channel = MethodChannel('soundq/signed_queue_transport');
 const _seek = Duration(milliseconds: 350);
@@ -23,6 +29,10 @@ const _rate = 48000;
 const _frames = _rate;
 
 enum _Intent { next, seek, uncanceled }
+
+enum _Next { playing, paused, drainRefused, pauseDuringDrain, pauseDuringLoad }
+
+enum _Tail { natural, endpointSeek, manualDuringSigning }
 
 typedef _Submission = ({Uri source, int at});
 
@@ -40,60 +50,18 @@ void main() {
   for (final intent in _Intent.values) {
     test('signed natural EOF: ${intent.name} during ordinary successor Load',
         () async {
-      final temp = await Directory.systemTemp.createTemp('signed-queue-eof-');
-      addTearDown(() => temp.delete(recursive: true));
-      final path = await temp.resolveSymbolicLinks();
-      final files = [
-        for (final name in ['native', 'successor', 'next'])
-          File('$path/$name.wav')
-      ];
-      for (final file in files) {
-        await file.writeAsBytes(_pcmWave());
-      }
-      final wire = _Runner(files.first.path);
-      messenger.setMockMethodCallHandler(_channel, wire.handle);
-      final store = FakePlaybackCacheStore();
-      await store.upsertEntry(PlaybackCacheEntry(
-        trackId: 1,
-        localPath: files.first.path,
-        fileSizeBytes: files.first.lengthSync(),
-        lastAccessedAt: DateTime.utc(2026),
-      ));
-      final clock = DefaultTimelineClock(
-          now: () => DateTime.utc(2026),
-          uiTickInterval: const Duration(hours: 1));
-      final load = _Load(files[1].uri);
-      final plays = <_Submission>[];
-      final voice = _Voice(load, plays);
-      final pool = VoicePool(
-          clock: clock,
-          voiceFactory: () => voice,
-          maxVoices: 1,
-          warmSpareVoices: 0);
-      final engine = PlaybackEngine(clock: clock, voicePool: pool);
-      final state = PlaybackState(engine,
-          cacheManager: PlaybackCacheManager(
-              store: store, cacheDirectoryProvider: () async => path),
-          localResolver: _Paths(files),
-          signedAudioUrlService: SignedAudioUrlService.withRequester(
-              (_) async =>
-                  throw StateError('No remote source in EOF fixture')));
-      final signedEnds = <String?>[];
-      final ends = engine.signedQueueEnds
-          .listen((clip) => signedEnds.add(clip.queueItemId));
-      addTearDown(() async {
-        load.release();
-        await ends.cancel();
-        await state.retireAccount();
-        state.dispose();
-        await engine.dispose();
-        await clock.dispose();
-      });
-      await state.restore();
-      await state.playQueue([
-        for (var i = 0; i < files.length; i++)
-          {'id': i + 1, 'title': 'Track ${i + 1}', 'duration': 1},
-      ]);
+      final (
+        :files,
+        :wire,
+        clock: _,
+        :load,
+        :plays,
+        :voice,
+        :pool,
+        :engine,
+        :state,
+        :signedEnds
+      ) = await _fixture(messenger);
       final cues = state.snapshot.cues;
       expect(plays, [(source: files.first.uri, at: 0)]);
       expect(await state.activateSignedQueueTransport(() => true), isTrue);
@@ -169,14 +137,346 @@ void main() {
       expect(wire.calls.where((call) => call == 'play'), ['play']);
     }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
   }
+
+  for (final mode in _Next.values) {
+    test('ordinary Next from signed A: ${mode.name}', () async {
+      final f = await _fixture(messenger, count: 2);
+      final state = f.state;
+      if (mode == _Next.paused) await state.pause();
+      final cues = state.snapshot.cues;
+      expect(await state.activateSignedQueueTransport(() => true), isTrue);
+      expect(f.engine.isPlaying, mode != _Next.paused);
+      f.wire.holdClose = true;
+      f.wire.drain = mode != _Next.drainRefused;
+      final next = state.skipToNext();
+      final refusal = mode == _Next.drainRefused
+          ? expectLater(next, throwsStateError)
+          : null;
+      Future<void>? pause;
+      try {
+        await f.wire.closeEntered.future.timeout(_deadline);
+        expect(f.engine.hasSignedQueueLease, isTrue);
+        expect(state.snapshot.currentCueId, cues[0].cueId);
+        expect(f.voice.loads, [f.files[0].uri]);
+        expect(f.plays, [(source: f.files[0].uri, at: 0)]);
+        if (mode == _Next.pauseDuringDrain) pause = state.pause();
+        f.wire.releaseClose();
+        if (mode == _Next.pauseDuringLoad) {
+          expect(
+              await Future.any<_Submission?>([
+                f.load.entered.future,
+                next.then((_) => null),
+              ]).timeout(_deadline),
+              (source: f.files[1].uri, at: 0));
+          expect(f.engine.hasSignedQueueLease, isFalse);
+          expect(state.snapshot.currentCueId, cues[1].cueId);
+          expect(f.plays, [(source: f.files[0].uri, at: 0)]);
+          pause = state.pause();
+        }
+      } finally {
+        f.load.release();
+        f.wire.releaseClose();
+      }
+      await (refusal ?? next).timeout(_deadline);
+      await pause?.timeout(_deadline);
+      await f.pool.syncAt(f.engine.positionMs).timeout(_deadline);
+      expect(f.wire.calls.where((call) => call == 'close'), ['close']);
+      expect(f.signedEnds, isEmpty);
+      if (refusal != null) {
+        expect(f.engine.hasSignedQueueLease, isTrue);
+        expect(state.snapshot.currentCueId, cues[0].cueId);
+        expect(f.voice.loads, [f.files[0].uri]);
+      } else {
+        expect(f.engine.hasSignedQueueLease, isFalse);
+        expect(state.snapshot.currentCueId, cues[1].cueId);
+        expect(f.engine.positionMs, 1000);
+        expect(f.engine.isPlaying, mode == _Next.playing);
+      }
+      expect(f.plays, [
+        (source: f.files[0].uri, at: 0),
+        if (mode == _Next.playing) (source: f.files[1].uri, at: 0),
+      ]);
+    }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  }
+
+  test('fresh ordinary Play renews expired selection after signed drain',
+      () async {
+    final expired = Uri.parse('https://example.com/expired-2.mp3');
+    final fresh = Uri.parse('https://example.com/fresh-2.mp3');
+    final requests = <List<int>>[];
+    late DateTime expiresAt;
+    final f = await _fixture(messenger, count: 2, remote: 2,
+        signedUrls: SignedAudioUrlService.withRequester((body) async {
+      requests.add((body['trackIds'] as List).cast<int>());
+      final first = requests.length == 1;
+      if (first) expiresAt = DateTime.now().add(const Duration(seconds: 2));
+      return {
+        'urls': [
+          {
+            'trackId': 2,
+            'url': (first ? expired : fresh).toString(),
+            'expiresAt':
+                (first ? expiresAt : DateTime.utc(2100)).toIso8601String(),
+          }
+        ],
+        'unavailable': [],
+      };
+    }));
+    final state = f.state;
+    expect(await state.activateSignedQueueTransport(() => true), isTrue);
+    await state.returnToLegacyQueueBackend();
+    await state.skipToNext();
+    await state.seek(_seek);
+    final cue = state.snapshot.cues[1];
+    expect(state.snapshot.currentCueId, cue.cueId);
+    expect(f.engine.positionMs, 1000 + _seek.inMilliseconds);
+    expect(f.engine.isPlaying, isFalse);
+    expect(f.plays, [(source: f.files[0].uri, at: 0)]);
+    final loadsBeforePlay = f.voice.loads.length;
+    expect(requests, [
+      [2]
+    ]);
+    expect(state.snapshot.currentMediaItem?.extras?['url'], expired.toString());
+    // The real descriptor parser requires a live URL on initial admission.
+    await _until(() => !DateTime.now().isBefore(expiresAt),
+        'Initially valid selected descriptor expires');
+
+    await state.play().timeout(_deadline);
+    expect(requests, [
+      [2],
+      [2]
+    ]);
+    expect(f.wire.calls.where((call) => call == 'close'), ['close']);
+    expect(f.engine.hasSignedQueueLease, isFalse);
+    expect(state.snapshot.currentCueId, cue.cueId);
+    expect(f.voice.loads.skip(loadsBeforePlay), [fresh]);
+    expect(f.plays, [
+      (source: f.files[0].uri, at: 0),
+      (source: fresh, at: _seek.inMilliseconds),
+    ]);
+    expect(f.engine.isPlaying, isTrue);
+  }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+
+  for (final mode in _Tail.values) {
+    test('signed natural EOF at Queue tail: ${mode.name}', () async {
+      final signing = Completer<void>();
+      final radio = RadioRequestFixture(signingGate: signing);
+      final f = await _fixture(messenger, count: 1, radio: radio);
+      final state = f.state;
+      void releaseSigning() {
+        if (!signing.isCompleted) signing.complete();
+      }
+
+      final cue = state.snapshot.cues.single;
+      expect(await state.activateSignedQueueTransport(() => true), isTrue);
+      try {
+        if (mode == _Tail.endpointSeek) {
+          // Public Queue Seek drains signed output and positions the stopped
+          // ordinary clock. An explicit Play then produces a clock EOF, not
+          // a traversal of the selected source.
+          await state.seek(cue.sourceDuration);
+          await state.play();
+          await f.pool.syncAt(f.engine.positionMs);
+          expect(f.engine.isPlaying, isTrue);
+          final completed = f.engine.completedStream.first;
+          f.clock.tickForTest();
+          await completed.timeout(_deadline);
+          await state.returnToLegacyQueueBackend().timeout(_deadline);
+          expect(f.signedEnds, isEmpty);
+          expect(f.engine.positionMs, 1000);
+          expect(f.engine.isPlaying, isFalse);
+          expect(radio.radioRequests, isEmpty);
+          expect(radio.signingRequests, isEmpty);
+          expect(state.snapshot.cues.single.cueId, cue.cueId);
+          return;
+        }
+
+        f.wire.atEnd = true;
+        await f.wire.closeEntered.future.timeout(_deadline);
+        // A user-issued Return is not a passive barrier while Close is live:
+        // it would revoke this EOF before the completion can be published.
+        await _until(
+            () =>
+                !f.engine.hasSignedQueueLease &&
+                state.snapshot.continuationDisposition !=
+                    ContinuationDisposition.none,
+            'Signed EOF publishes exhausted Queue after exact drain');
+        expect(f.signedEnds, [cue.queueItemId]);
+        expect(f.wire.calls.skip(f.wire.calls.indexOf('eof')),
+            ['eof', 'park', 'close']);
+        expect(f.engine.hasSignedQueueLease, isFalse);
+        expect(f.engine.positionMs, 1000);
+        expect(f.engine.isPlaying, isFalse);
+        expect(state.snapshot.cues.single.cueId, cue.cueId);
+        // The Queue lane has processed the actual signed EOF. Wait for the
+        // authenticated client to reach signing while the response is held.
+        await _until(() => radio.signingRequests.isNotEmpty,
+            'Signed natural tail must reach Radio signing');
+        final rank = radio.radioRequests.single;
+        expect(rank.headers['authorization'], 'Bearer fixture-A');
+        expect(jsonDecode(rank.body), {
+          'seedTrackIds': [1],
+          'excludeTrackIds': [1],
+          'limit': 2,
+        });
+        expect(radio.signingRequests.single.headers['authorization'],
+            'Bearer fixture-A');
+        expect(radio.signingBatches, [
+          [91, 90]
+        ]);
+        final nativeCalls = List<String>.of(f.wire.calls);
+        final initial = (source: f.files[0].uri, at: 0);
+        expect(f.plays, [initial]);
+        final manual = mode == _Tail.manualDuringSigning;
+        String? manualCue;
+        if (manual) {
+          await state.enqueue({'id': 90, 'title': 'Manual 90', 'duration': 5});
+          manualCue = state.snapshot.cues.last.cueId;
+          expect(state.snapshot.cues.first.cueId, cue.cueId);
+        }
+        releaseSigning();
+        final nextId = manual ? 90 : 91;
+        final nextPlay =
+            (source: Uri.parse('https://example.com/$nextId.mp3'), at: 0);
+        await _until(
+            () =>
+                state.snapshot.continuationDisposition ==
+                ContinuationDisposition.none,
+            'Ordinary Radio successor settles');
+        expect(f.plays, [initial, nextPlay]);
+        expect(f.engine.isPlaying, isTrue);
+        expect(state.snapshot.cues.first.cueId, cue.cueId);
+        expect(state.queue.map((item) => item.id),
+            ['1', '$nextId', manual ? '91' : '90']);
+        if (manual) expect(state.snapshot.currentCueId, manualCue);
+        expect(f.wire.calls, nativeCalls,
+            reason: 'Radio must stay on the ordinary engine');
+        expect(radio.radioRequests, hasLength(1));
+        expect(radio.signingBatches, [
+          [91, 90],
+          if (manual) [90]
+        ]);
+      } finally {
+        releaseSigning();
+      }
+    }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  }
+}
+
+Future<void> _until(bool Function() done, String reason) async {
+  final elapsed = Stopwatch()..start();
+  while (!done() && elapsed.elapsed < _deadline) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  expect(done(), isTrue, reason: reason);
+}
+
+Future<
+        ({
+          List<File> files,
+          _Runner wire,
+          DefaultTimelineClock clock,
+          _Load load,
+          List<_Submission> plays,
+          _Voice voice,
+          VoicePool pool,
+          PlaybackEngine engine,
+          PlaybackState state,
+          List<String?> signedEnds,
+        })>
+    _fixture(TestDefaultBinaryMessenger messenger,
+        {int count = 3,
+        int? remote,
+        RadioRequestFixture? radio,
+        SignedAudioUrlService? signedUrls}) async {
+  final temp = await Directory.systemTemp.createTemp('signed-queue-eof-');
+  addTearDown(() => temp.delete(recursive: true));
+  final path = await temp.resolveSymbolicLinks();
+  final files = [
+    for (final name in ['native', 'successor', 'next']) File('$path/$name.wav')
+  ];
+  for (final file in files.take(count)) {
+    await file.writeAsBytes(_pcmWave());
+  }
+  final wire = _Runner(files.first.path);
+  messenger.setMockMethodCallHandler(_channel, wire.handle);
+  final store = FakePlaybackCacheStore();
+  await store.upsertEntry(PlaybackCacheEntry(
+    trackId: 1,
+    localPath: files.first.path,
+    fileSizeBytes: files.first.lengthSync(),
+    lastAccessedAt: DateTime.utc(2026),
+  ));
+  final clock = DefaultTimelineClock(
+      now: () => DateTime.utc(2026), uiTickInterval: const Duration(hours: 1));
+  final load = _Load(files[1].uri);
+  final plays = <_Submission>[];
+  final voice = _Voice(load, plays);
+  final pool = VoicePool(
+      clock: clock,
+      voiceFactory: () => voice,
+      maxVoices: 1,
+      warmSpareVoices: 0);
+  final engine = PlaybackEngine(clock: clock, voicePool: pool);
+  final state = PlaybackState(engine,
+      cacheManager: PlaybackCacheManager(
+          store: store,
+          cacheDirectoryProvider: () async => path,
+          downloader: (_, __, {cancelToken, onProgress}) async =>
+              throw StateError('No network download in signed EOF fixture')),
+      localResolver: _Paths(files, remote),
+      accountIdProvider: radio == null ? null : () async => 'same-account',
+      radioContinuationSource:
+          radio == null ? null : SimilarTrackRadioContinuationSource(radio.api),
+      continuationBatchSize: 2,
+      signedAudioUrlService: signedUrls ??
+          (radio == null
+              ? SignedAudioUrlService.withRequester((_) async =>
+                  throw StateError('No remote source in EOF fixture'))
+              : SignedAudioUrlService(radio.api)));
+  final signedEnds = <String?>[];
+  final ends =
+      engine.signedQueueEnds.listen((clip) => signedEnds.add(clip.queueItemId));
+  addTearDown(() async {
+    load.release();
+    wire.drain = true;
+    wire.releaseClose();
+    await ends.cancel();
+    await state.retireAccount();
+    state.dispose();
+    await engine.dispose();
+    await clock.dispose();
+  });
+  await state.restore();
+  if (radio != null) state.setEndOfQueueMode(EndOfQueueMode.similarRadio);
+  await state.playQueue([
+    for (var i = 0; i < count; i++)
+      {'id': i + 1, 'title': 'Track ${i + 1}', 'duration': 1},
+  ]);
+  return (
+    files: files,
+    wire: wire,
+    clock: clock,
+    load: load,
+    plays: plays,
+    voice: voice,
+    pool: pool,
+    engine: engine,
+    state: state,
+    signedEnds: signedEnds,
+  );
 }
 
 final class _Paths implements LocalAudioArtifactResolver {
-  _Paths(this.files);
+  _Paths(this.files, this.remote);
   final List<File> files;
+  final int? remote;
 
   @override
-  Future<String?> localAudioPath(int trackId) async => files[trackId - 1].path;
+  Future<String?> localAudioPath(int trackId) async =>
+      trackId == remote || trackId > files.length
+          ? null
+          : files[trackId - 1].path;
 }
 
 final class _Load {
@@ -218,6 +518,16 @@ final class _Runner {
   final String incumbent;
   final calls = <String>[];
   bool atEnd = false;
+  bool holdClose = false;
+  bool drain = true;
+  bool _playing = false;
+  final closeEntered = Completer<void>();
+  final _closeReleased = Completer<void>();
+
+  void releaseClose() {
+    if (!_closeReleased.isCompleted) _closeReleased.complete();
+  }
+
   static const _identity = {
     'token': 'signed-eof-test',
     'sourceId': 1,
@@ -247,7 +557,9 @@ final class _Runner {
   Future<Object?> handle(MethodCall call) async {
     calls.add(call.method == 'snapshot' && atEnd ? 'eof' : call.method);
     if (call.method == 'prepare') {
-      expect(call.arguments, {
+      final args = Map<String, Object?>.from(call.arguments as Map);
+      expectCapturedPrepareKey(call.method, args);
+      expect(args, {
         'path': incumbent,
         'localFileAuthorized': true,
         'sourceId': 1,
@@ -260,14 +572,21 @@ final class _Runner {
       'token': _identity['token'],
       if (call.method == 'activate') 'sourceFrame': 0.0,
     });
+    if (call.method == 'play') _playing = true;
+    if (call.method == 'close') {
+      if (!closeEntered.isCompleted) closeEntered.complete();
+      if (holdClose) await _closeReleased.future;
+      return {'token': _identity['token'], 'drained': drain};
+    }
     return switch (call.method) {
       'activate' => {..._sample(2, 0.0), 'acceptedSourceFrame': 0.0},
       'play' => _sample(3, 1.0, playing: true),
       'snapshot' => atEnd
           ? _sample(4, _frames.toDouble(), eof: true)
-          : _sample(3, 1.0, playing: true),
+          : _playing
+              ? _sample(3, 1.0, playing: true)
+              : _sample(2, 0.0),
       'park' => <String, Object>{},
-      'close' => {'token': _identity['token'], 'drained': true},
       _ => throw StateError('Unexpected signed Runner call: ${call.method}'),
     };
   }

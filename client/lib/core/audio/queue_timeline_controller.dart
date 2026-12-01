@@ -393,18 +393,9 @@ class QueueTimelineController {
       if (!incumbentCurrent()) return;
       final next = _nextQueueIndex();
       if (next == null) {
-        await _handleCompleted(earnReplay: false);
+        await _handleCompleted(signedNaturalEnd: clip);
       } else {
-        final successor = model.dominantClipAt(_clipStartForQueueIndex(next));
-        if (successor == null) return;
-        await _skipToIndex(next);
-        // The expected hop changes selection, not the original EOF intent.
-        // Leave its veto in force through ordinary Load and Voice.play.
-        await _engine.playGuarded(
-            stillCurrent: () =>
-                intentCurrent() &&
-                _currentIndex == next &&
-                identical(successor, _currentClip()));
+        await _skipToIndexAndResume(next, model, intentCurrent);
       }
     }, signedCommand: true)
         .catchError((Object error) {
@@ -1861,22 +1852,56 @@ class QueueTimelineController {
     return _engine.endScrub(globalMs);
   }
 
-  Future<void> skipToNext() async {
-    await _enqueueCommand(_skipToNext);
+  Future<void> skipToNext({bool Function()? resumeCurrent}) async {
+    // Parking the lease hides its Play state. Sample the actual signed owner
+    // before admission, but do not transfer Play until the Queue lane drains it.
+    final incumbent = _engine.acceptsSignedQueueInput && _engine.isPlaying
+        ? _currentClip()
+        : null;
+    final model = _engine.model;
+    final continuation = _continuationRevision;
+    final signedSelection = _signedSelectionRevision;
+    bool intentCurrent() =>
+        !_disposed &&
+        continuation == _continuationRevision &&
+        signedSelection == _signedSelectionRevision &&
+        identical(model, _engine.model) &&
+        (resumeCurrent?.call() ?? true);
+
+    await _enqueueCommand(() => _skipToNext(
+        resumeSigned: incumbent != null && identical(incumbent, _currentClip())
+            ? intentCurrent
+            : null));
   }
 
-  Future<void> _skipToNext() async {
+  Future<void> _skipToNext({bool Function()? resumeSigned}) async {
     if (_queue.isEmpty) return;
-    final next = _nextQueueIndex();
-    if (next == null) {
-      if (_loopMode == LoopMode.one) {
-        await _skipToIndex(_currentIndex ?? 0);
-      } else if (_loopMode == LoopMode.all) {
-        await _skipToIndex(_playOrder.isEmpty ? 0 : _playOrder.first);
-      }
-      return;
+    final next = _nextQueueIndex() ??
+        switch (_loopMode) {
+          LoopMode.one => _currentIndex ?? 0,
+          LoopMode.all => _playOrder.isEmpty ? 0 : _playOrder.first,
+          LoopMode.off => null,
+        };
+    if (next == null) return;
+    if (resumeSigned != null && resumeSigned()) {
+      await _skipToIndexAndResume(next, _engine.model, resumeSigned);
+    } else {
+      await _skipToIndex(next);
     }
-    await _skipToIndex(next);
+  }
+
+  Future<void> _skipToIndexAndResume(
+      int index, TimelineModel model, bool Function() intentCurrent) async {
+    final successor = model.dominantClipAt(_clipStartForQueueIndex(index));
+    if (successor == null) return;
+    await _skipToIndex(index);
+    // The expected hop changes selection, not the original transport intent.
+    // Leave its veto in force through ordinary Load and Voice.play.
+    await _engine.playGuarded(
+        stillCurrent: () =>
+            intentCurrent() &&
+            _currentIndex == index &&
+            identical(successor, _currentClip()));
   }
 
   Future<void> skipToPrevious() async {
@@ -2908,11 +2933,12 @@ class QueueTimelineController {
         return;
       }
       await _handleCompleted(
-          earnReplay: observedEof && _isStoppedAtEof(model, clock));
+          ordinaryNaturalEnd: observedEof && _isStoppedAtEof(model, clock));
     });
   }
 
-  Future<void> _handleCompleted({required bool earnReplay}) async {
+  Future<void> _handleCompleted(
+      {bool ordinaryNaturalEnd = false, MixClip? signedNaturalEnd}) async {
     if (_loopMode == LoopMode.one && _currentIndex != null) {
       await _skipToIndex(_currentIndex!);
       await _engine.play();
@@ -2927,9 +2953,10 @@ class QueueTimelineController {
     _processingState = ProcessingState.completed;
     _syncCurrentIndexFromGlobal(_engine.positionMs);
     final cue = _currentCue();
-    _eofRenewalReplay = earnReplay &&
-            cue != null &&
-            _currentClip()?.timelineEndMs == _engine.durationMs
+    final clip = _currentClip();
+    final ordinaryTraversed =
+        ordinaryNaturalEnd && clip?.timelineEndMs == _engine.durationMs;
+    _eofRenewalReplay = ordinaryTraversed && cue != null
         ? (
             cue: cue,
             model: _engine.model,
@@ -2942,8 +2969,14 @@ class QueueTimelineController {
     // listener that declines to continue leaves the historical silent-stop
     // behavior exactly as it was.
     if (_queue.isNotEmpty && !_queueExhaustedController.isClosed) {
-      final event = _QueueExhaustion(
-          cue?.queueItemId, _selectionRevision, _eofRenewalReplay != null);
+      // Only the signed clock's confirmed natural-end event can supply this
+      // evidence. It grants Radio eligibility, not ordinary renewal replay.
+      final signedTraversed = signedNaturalEnd != null &&
+          identical(clip, signedNaturalEnd) &&
+          signedNaturalEnd.timelineEndMs == _engine.durationMs &&
+          _engine.positionMs == signedNaturalEnd.timelineEndMs;
+      final event = _QueueExhaustion(cue?.queueItemId, _selectionRevision,
+          signedTraversed || ordinaryTraversed);
       _exhaustion = event;
       _queueExhaustedController.add(event);
     }

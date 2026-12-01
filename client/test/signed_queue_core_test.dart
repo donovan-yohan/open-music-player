@@ -58,6 +58,7 @@ import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
 import 'support/mock_dio_client.dart' show mockQueueDio;
 import 'support/radio_request_fixture.dart';
+import 'support/signed_queue_legacy_prepare_replay.dart';
 import 'support/signed_queue_pair_runner_replies.dart';
 import 'support/signed_queue_runner_replies.dart';
 
@@ -66,6 +67,7 @@ part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
+part 'desktop_queue_dj_retirement_contact_cases.dart';
 
 const _enabled = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
 const _channel = MethodChannel('soundq/signed_queue_transport');
@@ -96,6 +98,7 @@ void main() {
   _routeCases(binding);
   _waveformRouteCases(binding);
   if (!_enabled) return;
+  _retirementContactCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);
 
@@ -711,6 +714,7 @@ final class _Wire {
       request['sourceId'] = 19;
     }
     if (call.method == 'close') request.remove('terminalObservation');
+    expectCapturedPrepareKey(call.method, args);
     expectSync(args, request, reason: 'captured Runner request for $key');
     if (call.method == 'activate' && refuseActivation) {
       throw PlatformException(

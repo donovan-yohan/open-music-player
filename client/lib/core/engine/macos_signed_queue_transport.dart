@@ -27,6 +27,17 @@ bool get macosSignedQueuePlayedEnabled =>
     macosSignedQueueEnabled &&
     const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED');
 
+String _newSignedQueueId() {
+  final random = Random.secure();
+  final bytes = List.generate(16, (_) => random.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  final hex =
+      bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+      '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
+
 /// One signed Runner output with independently pinned Queue occurrences.
 /// The app still owns ordinary Queue selection and transport.
 final class MacosSignedQueueTransport {
@@ -304,7 +315,9 @@ final class MacosSignedQueueTransport {
 
   Future<void> retryParkedClose() async {
     final lease = _lease;
-    if (!_preparing && lease != null && lease.parked) await lease.close();
+    if (!_preparing && lease != null && lease.parked) {
+      await lease._closeOnce(recoverPrepare: true);
+    }
   }
 }
 
@@ -356,6 +369,11 @@ class _SignedQueue implements SignedQueueBackend {
   bool _activated = false, _polling = false, _commandPending = false;
   bool parked = false, drained = false, _legacyAFrozen = false;
   bool _preparePossiblyEntered = false;
+  late final _prepareKey = <String, Object>{
+    'prepareRequestId': _newSignedQueueId(),
+    'sourceId': sourceId,
+    'generation': generation,
+  };
   Future<void>? _parkReply, _closing;
   MacosSignedQueueDeckA? _primary, _work;
   MacosSignedQueueDeckB? _peer;
@@ -439,40 +457,57 @@ class _SignedQueue implements SignedQueueBackend {
   Map<String, Map<String, double>> get liveStemOverrides => const {};
 
   Future<void> prime() async {
+    final key = _prepareKey;
     try {
       _preparePossiblyEntered = true;
       final reply = await _call('prepare', {
         'path': original.localPath,
         'localFileAuthorized': true,
-        'sourceId': sourceId,
-        'generation': generation,
+        ...key,
         'baseRate': 1.0,
         if (_initialPlayed case final binding?) 'playedTicket': binding.ticket,
       });
-      _token = _tokenFrom(reply);
-      _played?.attach(_token);
-      _checkIdentity(reply);
-      if (_int(reply, 'sourceRateHz') != _rate ||
+      final token = _tokenFrom(reply);
+      // Old Runner ignores the optional ID on a directly delivered Prepare.
+      // Neither an unvalidated success nor an error token can authorize Close.
+      if (token == null ||
+          _int(reply, 'sourceId') != sourceId ||
+          _int(reply, 'generation') != generation ||
+          (reply.containsKey('prepareRequestId') &&
+              reply['prepareRequestId'] != key['prepareRequestId']) ||
+          _int(reply, 'sourceRateHz') != _rate ||
           _int(reply, 'sourceFrames') != _frames) {
         throw _badReceipt();
       }
-    } on MissingPluginException {
-      _preparePossiblyEntered = false;
-      rethrow;
+      _token = token;
+      _played?.attach(token);
     } on PlatformException catch (error) {
-      if (error.details case final Map<dynamic, dynamic> details) {
-        _token = _tokenFrom(details);
-        _played?.attach(_token);
-      }
-      // Runner's errors attach a token iff a failed Prepare retained custody.
-      if (_token == null &&
-          error.details is Map &&
-          (error.details as Map)['drained'] != false) {
-        _preparePossiblyEntered = false;
+      if (error.details case final Map<Object?, Object?> details) {
+        // Legacy Runner's specific direct refusals never retain a token in
+        // this empty shape. A generic map/error is not non-admission.
+        final legacyRefusal = details.isEmpty &&
+            const {
+              'unavailable',
+              'occupied',
+              'invalid_arguments',
+              'route_unavailable',
+              'file_unavailable',
+            }.contains(error.code);
+        if (legacyRefusal || _settlesPrepare(details)) {
+          _preparePossiblyEntered = false;
+        }
       }
       rethrow;
     }
   }
+
+  bool _settlesPrepare(Map<Object?, Object?> reply) =>
+      (reply['status'] == 'drained' || reply['status'] == 'not_admitted') &&
+      !reply.containsKey('token') &&
+      !reply.containsKey('drained') &&
+      reply['sourceId'] is int &&
+      reply['generation'] is int &&
+      _prepareKey.entries.every((e) => reply[e.key] == e.value);
 
   int? _assignment;
   @override
@@ -805,13 +840,19 @@ class _SignedQueue implements SignedQueueBackend {
   @override
   Future<void> close() {
     park();
+    return _closeOnce();
+  }
+
+  Future<void> _closeOnce({bool recoverPrepare = false}) {
     if (drained) return Future.value();
-    return _closing ??= _close().whenComplete(() => _closing = null);
+    return _closing ??= _close(recoverPrepare: recoverPrepare)
+        .whenComplete(() => _closing = null);
   }
 
   Future<void> _close(
       {Map<String, Object>? vacant,
       Map<String, Object>? pair,
+      bool recoverPrepare = false,
       void Function(Object?)? read}) async {
     await _parkReply;
     if (_token != null) {
@@ -862,7 +903,12 @@ class _SignedQueue implements SignedQueueBackend {
         read?.call(reply['terminal']);
       }
     } else if (_preparePossiblyEntered) {
-      throw StateError('Signed Queue Prepare has no recoverable token');
+      if (!recoverPrepare) {
+        throw StateError('Signed Queue Prepare outcome is uncertain');
+      }
+      final receipt = await _call('recoverPrepare', _prepareKey);
+      if (!_settlesPrepare(receipt)) throw _badReceipt();
+      _preparePossiblyEntered = false;
     }
     _played?.closeVerified();
     for (final pin in _pins.toList()) {

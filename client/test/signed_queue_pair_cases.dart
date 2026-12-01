@@ -494,6 +494,7 @@ final class _PairWire {
       expectSync(args['peerGeneration'], 6);
       args['peerGeneration'] = 7;
     }
+    expectCapturedPrepareKey(call.method, args);
     expectSync(args, request, reason: '$mode:$index ${call.method}');
     if (playback) {
       (playbackRequests[call.method] ??= []).add(args);

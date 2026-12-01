@@ -231,6 +231,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   void activate() {
     if (!canActivate || !_isQueueRoute()) return;
+    // Admission requires no signed custody or pending return. The old
+    // lease's return must not suppress retirement of a new lease.
+    _returnAttempted = false;
     final cue = currentCueFor(playback.snapshot)!;
     final visit = _visit;
     _generation = playback.sessionGeneration;

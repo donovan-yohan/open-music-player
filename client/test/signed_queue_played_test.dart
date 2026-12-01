@@ -5,6 +5,9 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+// ignore: depend_on_referenced_packages
+import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
@@ -740,9 +743,18 @@ void main() {
     test('$slot exact pre-assignment drain restores ticket capacity', () async {
       final f = await _Fixture.create(binding, duplicates: true);
       final gate = _Gate(f);
-      expect(await f.activate(), true);
+      // Force the first read to enter while Activate is still pending.
+      f.transportHook = (call) async {
+        if (call.method == 'activate') {
+          await gate.firstRead.future.timeout(const Duration(seconds: 2));
+        }
+        return null;
+      };
       gate.autoEmpty = true;
+      expect(await f.activate(), true);
       await gate.firstRead.future.timeout(const Duration(seconds: 2));
+      expect(gate.entries, isEmpty,
+          reason: 'the early read must be answered before the capacity loop');
       var cancelA = false;
       var drained = 0;
       var notAssignedB = false;

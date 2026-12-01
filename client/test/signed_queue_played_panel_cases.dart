@@ -619,6 +619,7 @@ class _PanelWire {
       request['token'] = _successorToken;
       if (method == 'snapshot') request.remove('sourceFrame');
     }
+    expectCapturedPrepareKey(method, args);
     expectSync(args, request, reason: 'successor $method');
     if (method == 'play') _successorState = 2;
     return transport._reply(row)

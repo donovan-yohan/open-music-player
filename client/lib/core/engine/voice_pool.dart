@@ -360,7 +360,7 @@ class VoicePool {
     }
   }
 
-  Future<void> start() async {
+  Future<void> start({bool syncInitialPosition = true}) async {
     if (_disposeFuture != null) return;
     await _stopFuture;
     if (_started) return;
@@ -396,7 +396,7 @@ class VoicePool {
       _gainUpdateInterval,
       (_) => _scheduleActiveVoiceLevels(_clock.positionMs),
     );
-    await syncAt(_clock.positionMs, forceSeek: true);
+    if (syncInitialPosition) await syncAt(_clock.positionMs, forceSeek: true);
   }
 
   Future<void> loadMix(

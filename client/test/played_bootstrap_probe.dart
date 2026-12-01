@@ -4,6 +4,25 @@ const _bound = _signed && _played;
 const _keychain = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
 
 void _bootstrapProbes(TestWidgetsFlutterBinding binding) {
+  test('bootstrap takes and restores secure-storage platform ownership',
+      () async {
+    final original = FlutterSecureStoragePlatform.instance;
+    FlutterSecureStorage.setMockInitialValues({});
+    final prior = FlutterSecureStoragePlatform.instance;
+    addTearDown(() {
+      try {
+        expect(FlutterSecureStoragePlatform.instance, same(prior));
+      } finally {
+        FlutterSecureStoragePlatform.instance = original;
+      }
+    });
+
+    final startup = await _StartupAuth.check(binding);
+    final f = await _Fixture.create(binding, startup: startup);
+    expect(await f.activate(), _signed);
+    expect(f.tickets[1] != null, _bound);
+  });
+
   for (final mode in [
     'app owner',
     'ordinary omitted owner',
@@ -618,8 +637,16 @@ final class _StartupAuth {
   static _StartupAuth mount(TestWidgetsFlutterBinding binding,
       {bool applicationOwner = false}) {
     final s = _StartupAuth(applicationOwner: applicationOwner);
+    // Own the platform implementation as well as its channel: a previously
+    // installed adapter need not dispatch to this fixture's messenger.
+    final previous = FlutterSecureStoragePlatform.instance;
+    FlutterSecureStoragePlatform.instance = MethodChannelFlutterSecureStorage();
     binding.defaultBinaryMessenger
         .setMockMethodCallHandler(_keychain, s._keychainCall);
+    addTearDown(() {
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_keychain, null);
+      FlutterSecureStoragePlatform.instance = previous;
+    });
     s.api = auth_fixture.client(s.storage, auth_fixture.Wire((request) async {
       s.requests.add(request.path);
       switch (request.path) {
@@ -656,10 +683,7 @@ final class _StartupAuth {
             api: s.api,
             storage: s.storage,
             biometricUnlockService: auth_fixture.NoBiometrics()));
-    addTearDown(() {
-      s.auth.dispose();
-      binding.defaultBinaryMessenger.setMockMethodCallHandler(_keychain, null);
-    });
+    addTearDown(s.auth.dispose);
     return s;
   }
 
@@ -692,7 +716,13 @@ final class _StartupAuth {
     final qualifiedKey = args['key'] as String;
     final key = qualifiedKey.split(':').first;
     expect(qualifiedKey, '$key:${ApiClient.baseUrl}');
-    expect(args['options']['useDataProtectionKeyChain'], 'false');
+    // The plugin selects options using dart:io Platform, not Flutter's
+    // target-platform override used above to exercise the signed Queue gates.
+    if (Platform.isMacOS) {
+      expect(args['options']['useDataProtectionKeyChain'], 'false');
+    } else if (Platform.isLinux) {
+      expect(args['options'], isEmpty);
+    }
     switch (call.method) {
       case 'read':
         _reads.update(key, (value) => value + 1, ifAbsent: () => 1);

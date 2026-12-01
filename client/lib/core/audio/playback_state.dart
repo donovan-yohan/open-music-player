@@ -2239,8 +2239,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   Future<void> skipToNext() async {
     _cancelContinuation();
-    _transportCommandGeneration++;
-    await _queueController.skipToNext();
+    final command = ++_transportCommandGeneration;
+    await _queueController.skipToNext(
+        resumeCurrent: () =>
+            !_disposed && command == _transportCommandGeneration);
   }
 
   Future<void> skipToPrevious() async {

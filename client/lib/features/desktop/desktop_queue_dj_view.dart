@@ -744,10 +744,10 @@ class _CrossfaderTrack extends StatefulWidget {
 }
 
 class _CrossfaderTrackState extends State<_CrossfaderTrack> {
+  final _downPointers = <int>{};
   int? _pointer, _epoch;
   double? _draft;
-
-  void _clear() => setState(() {
+  void _clearDraft() => setState(() {
         _pointer = _epoch = null;
         _draft = null;
       });
@@ -775,8 +775,11 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
             key: const ValueKey('queue_dj_mix_track'),
             behavior: HitTestBehavior.opaque,
             onPointerDown: (event) {
-              if (_pointer != null) {
-                _clear();
+              if (!_downPointers.add(event.pointer)) return;
+              if (_downPointers.length > 1) {
+                // Retire the draft but retain every down contact. Only a
+                // press after the whole overlapping group ends can start one.
+                if (_pointer != null) _clearDraft();
                 return;
               }
               if (!visit.canMix ||
@@ -796,12 +799,14 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
               }
             },
             onPointerCancel: (event) {
-              if (event.pointer == _pointer) _clear();
+              _downPointers.remove(event.pointer);
+              if (event.pointer == _pointer) _clearDraft();
             },
             onPointerUp: (event) {
+              _downPointers.remove(event.pointer);
               if (event.pointer != _pointer) return;
               final epoch = _epoch;
-              _clear();
+              _clearDraft();
               visit.mix(at(event), capturedInput: epoch);
             },
             child: SizedBox(

@@ -285,9 +285,9 @@ class PlaybackEngine implements PlaybackEngineControls {
     }
   }
 
-  Future<void> _startLegacyPool() async {
+  Future<void> _startLegacyPool({bool syncInitialPosition = true}) async {
     if (!_legacyPoolNeedsStart) return;
-    await _pool.start();
+    await _pool.start(syncInitialPosition: syncInitialPosition);
     _legacyPoolNeedsStart = false;
   }
 
@@ -551,6 +551,13 @@ class PlaybackEngine implements PlaybackEngineControls {
   }) async {
     _requireNoSignedQueueLease();
     assert(!usesNativeBackend);
+    if (_legacyPoolNeedsStart) {
+      if (!canPublish()) return false;
+      // Only after certified drain. The parked preparation owns the first
+      // sync: starting at the incumbent cursor would load the old URL first.
+      await _startLegacyPool(syncInitialPosition: false);
+      if (!canPublish()) return false;
+    }
     var replacement = _clickAuditioner.beginModelReplacement(_model);
     try {
       return await _pool.prepareSourceRenewal(model, positionMs, cueId: cueId,
