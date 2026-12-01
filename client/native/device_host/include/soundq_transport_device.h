@@ -538,6 +538,18 @@ SQ_API sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *ho
 SQ_API sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *host, uint64_t owner,
     uint32_t slot, sq_transport_hotcue_receipt_v1 *out);
 
+/* Ordinary Play/Pause on an explicitly committed v2 file. Use the exact
+ * poll_v2 key captured with the intent. Only SQ_TRANSPORT_PLAY and
+ * SQ_TRANSPORT_PAUSE are accepted. A BUSY retry must keep the same key.
+ * OK queues on the shared structural lane; failures set sequence to zero.
+ * Observe the post-block frontier and current state via poll_v2. */
+typedef struct sq_transport_play_pause_command_v1 {
+  uint64_t output_stream_epoch, source_id, generation, traversal_revision;
+  uint32_t operation, slot;
+} sq_transport_play_pause_command_v1;
+SQ_API sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_play_pause_command_v1 *command, uint64_t *sequence);
+
 #ifdef __cplusplus
 }
 #endif
