@@ -840,7 +840,8 @@ class QueueTimelineController {
   /// IO stays outside serialization. Mutation and next-occurrence selection
   /// are one command, and user cancellation is rechecked after engine awaits.
   Future<void> continueExhaustedQueue(Object event, List<MediaItem> items,
-          {required bool Function() stillCurrent}) =>
+          {required bool Function() stillCurrent,
+          bool skipQueuedTracks = false}) =>
       _enqueueCommand(() async {
         bool valid() =>
             isCurrentExhaustion(event) &&
@@ -853,7 +854,17 @@ class QueueTimelineController {
         final pendingId =
             pending == null ? null : _session.clipAt(pending)?.queueItemId;
         final oldLength = _queue.length;
-        await _appendToQueue(items, guard: valid);
+        // Radio excluded the queue at fetch time. A manual enqueue can land
+        // during signing; honor it without appending a duplicate occurrence.
+        final List<MediaItem> additions;
+        if (skipQueuedTracks) {
+          final existingIds = _queue.map((item) => item.id).toSet();
+          additions =
+              items.where((item) => !existingIds.contains(item.id)).toList();
+        } else {
+          additions = items;
+        }
+        await _appendToQueue(additions, guard: valid);
         if (!valid()) return;
         final nextId = pendingId ?? _session.clipAt(oldLength)?.queueItemId;
         if (nextId == null || currentId == null) return;

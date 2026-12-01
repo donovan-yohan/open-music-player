@@ -3,9 +3,9 @@
 /// When the listening queue plays past its last item with repeat off,
 /// [PlaybackState] asks a [QueueContinuationSource] for more tracks and appends
 /// them as an auto-continuation segment instead of going silent. Keeping the
-/// source behind this interface means the playback core never learns about the
-/// library API, and phase 2 (similar-track radio) is a second implementation
-/// rather than a change to the completion path.
+/// shuffle source behind this interface keeps its Library scan out of the
+/// playback core. Radio uses the same completion path but also needs the
+/// final track, ordered seeds, and the original request's audio auth scope.
 library;
 
 /// How many tracks one continuation batch appends.

@@ -433,10 +433,6 @@ class SettingsPlaybackSection extends ConsumerWidget {
     );
   }
 
-  /// Picker over [EndOfQueueMode.values]. Phase 2's similar-track radio will
-  /// appear here automatically once the enum value exists (#352); it is left
-  /// out rather than shown disabled, because an option that cannot be honored
-  /// is a worse answer than an option that is not offered yet.
   void _showEndOfQueuePicker(
     BuildContext context,
     EndOfQueueMode currentMode,

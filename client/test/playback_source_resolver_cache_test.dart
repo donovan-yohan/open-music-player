@@ -24,6 +24,7 @@ class _MissingDescriptorService extends SignedAudioUrlService {
   Future<Map<int, SignedAudioDescriptor>> requireDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
+    bool Function()? stillCurrent,
   }) async {
     return const {};
   }
