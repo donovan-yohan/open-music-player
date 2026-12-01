@@ -148,6 +148,11 @@ struct sq_transport_device {
   }
 };
 
+struct sq_transport_master_reader_v1 {
+  uint64_t owner, epoch;
+  std::shared_ptr<sq_host::MasterContributions> queue;
+};
+
 namespace {
 sq_transport_result check(const sq_transport_device *host, uint64_t owner) {
   if (!host || !owner) return SQ_TRANSPORT_INVALID;
@@ -487,6 +492,43 @@ sq_transport_result sq_transport_create(uint64_t owner, uint32_t rate, uint32_t 
   } catch (const std::bad_alloc &) {
     return SQ_TRANSPORT_NO_MEMORY;
   }
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_master_reader_open_v1(sq_transport_device *h, uint64_t owner,
+    uint64_t epoch, sq_transport_master_reader_v1 **out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (h->device || h->opened || h->output.contributions || *out) return SQ_TRANSPORT_BAD_STATE;
+  try {
+    auto reader = std::make_unique<sq_transport_master_reader_v1>();
+    reader->owner = owner;
+    reader->epoch = epoch;
+    reader->queue = std::make_shared<sq_host::MasterContributions>();
+    h->output.contributions = reader->queue;
+    *out = reader.release();
+  } catch (const std::bad_alloc &) {
+    return SQ_TRANSPORT_NO_MEMORY;
+  }
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_master_reader_next_v1(sq_transport_master_reader_v1 *reader, uint64_t owner,
+    uint64_t epoch, sq_transport_master_contribution_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (!reader || !owner) return SQ_TRANSPORT_INVALID;
+  if (owner != reader->owner) return SQ_TRANSPORT_WRONG_OWNER;
+  if (epoch != reader->epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  return reader->queue->next(*out);
+}
+
+sq_transport_result sq_transport_master_reader_release_v1(sq_transport_master_reader_v1 **reader, uint64_t owner) {
+  if (!reader || !*reader || !owner) return SQ_TRANSPORT_INVALID;
+  if (owner != (*reader)->owner) return SQ_TRANSPORT_WRONG_OWNER;
+  delete *reader;
+  *reader = nullptr;
   return SQ_TRANSPORT_OK;
 }
 

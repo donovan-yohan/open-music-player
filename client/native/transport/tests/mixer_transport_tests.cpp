@@ -363,6 +363,74 @@ void authoredPathRemainsDry() {
     std::puts("authored_overlap_exact_stereo_and_retired_strip_keys");
 }
 
+bool playedSummands() {
+    constexpr float max = std::numeric_limits<float>::max();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr uint64_t loadA = 1, loadB = 2, seekB = 4, frontier = 6;
+    const auto run = [&](const char* name, std::array<float, 2> pcmA, std::array<float, 2> pcmB, double gain,
+                         std::array<float, 2> expected, bool creditA, bool creditB, bool output = true) {
+        // Repeat each stereo tap so B can seek independently of A without
+        // depending on interpolation or the decoded EOF boundary.
+        const auto repeat = [](auto pcm) {
+            return std::array<float, 6>{pcm[0], pcm[1], pcm[0], pcm[1], pcm[0], pcm[1]};
+        };
+        const auto left = repeat(pcmA), right = repeat(pcmB);
+        Engine engine(rate);
+        const auto assign = [&](uint32_t deck, MixerAssignment key, uint64_t load, const float* pcm) {
+            PcmWindow window{};
+            window.count = 1;
+            window.pages[0] = {pcm, 0, 3};
+            assert(engine.assignPaged(deck, load, key.generation, {3, rate, key.identity}, window));
+        };
+        const auto command = [&](uint32_t deck, MixerAssignment key, uint64_t sequence, Operation op, double value = 0) {
+            Command c{};
+            c.deck = deck; c.generation = key.generation; c.sequence = sequence; c.operation = op; c.value = value;
+            assert(engine.submit(c));
+        };
+        assign(0, a, loadA, left.data());
+        assign(1, b, loadB, right.data());
+        command(0, a, 3, Operation::SetGain, gain);
+        command(1, b, seekB, Operation::Seek, 1);
+        engine.renderOutput(nullptr, ramp, epoch); // settle transport gain while both decks are paused
+        command(0, a, 5, Operation::Play);
+        command(1, b, frontier, Operation::Play);
+        std::array<float, 2> pcm{9, 9};
+        PlayedChunk played{};
+        engine.renderOutputWithCue(output ? pcm.data() : nullptr, nullptr, 1, epoch, nullptr, &played);
+        const auto s = snapshot(engine);
+        assert(s.decks[0].sourceFrame == 1 && s.decks[1].sourceFrame == 2);
+        assert(engine.completedStructuralSequence() == frontier);
+        assert(pcm == expected);
+        assert(played.outputStreamEpoch == epoch && played.structuralSequence == frontier &&
+            played.firstFrame == ramp && played.endFrame == ramp + 1);
+        std::printf("%s: pcm=(%a,%a) epoch=%llu frontier=%llu frame=%llu\n", name, pcm[0], pcm[1],
+            static_cast<unsigned long long>(played.outputStreamEpoch), static_cast<unsigned long long>(played.structuralSequence),
+            static_cast<unsigned long long>(played.firstFrame));
+        bool correct = true;
+        for (unsigned slot = 0; slot < 2; ++slot) {
+            const auto& tag = played.slots[slot];
+            const bool credit = slot == 0 ? creditA : creditB;
+            const auto key = slot == 0 ? a : b;
+            const MasterSlotKey expectedKey = credit ? MasterSlotKey{key.identity, key.generation, slot == 0 ? loadA : seekB}
+                : MasterSlotKey{};
+            std::printf("  slot %u: source=%llu gen=%llu load=%llu traversal=%llu offset=%u\n", slot,
+                static_cast<unsigned long long>(tag.key.identity), static_cast<unsigned long long>(tag.key.generation),
+                static_cast<unsigned long long>(tag.assignmentSequence), static_cast<unsigned long long>(tag.key.traversalRevision),
+                tag.offsetPlusOne);
+            correct &= tag.key == expectedKey && tag.assignmentSequence == (credit ? (slot == 0 ? loadA : loadB) : 0)
+                && tag.offsetPlusOne == (credit ? 1u : 0u);
+        }
+        if (!correct) std::printf("RED: %s exact PCM but incorrect Played tags\n", name);
+        return correct;
+    };
+    bool ok = run("wide finite summands", {max, -max}, {-max, max}, 2, {max, -max}, true, true);
+    ok = run("zero PCM", {0, 0}, {.25f, -.5f}, 2, {.25f, -.5f}, false, true) && ok;
+    ok = run("exact cancellation", {max, -max}, {-max, max}, 1, {0, 0}, true, true) && ok;
+    ok = run("nonfinite right output", {0, max}, {.25f, 0}, 2, {.25f, inf}, false, false) && ok;
+    ok = run("no output buffer", {max, -max}, {-max, max}, 2, {9, 9}, false, false, false) && ok;
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -374,5 +442,6 @@ int main(int argc, char** argv) {
     else if (test == "ownership") assignmentAndEpochOwnership();
     else if (test == "capacity") oneSlotAdmissionAndFullRefusal();
     else if (test == "authored") authoredPathRemainsDry();
+    else if (test == "played_summands") return playedSummands() ? 0 : 1;
     else assert(false);
 }

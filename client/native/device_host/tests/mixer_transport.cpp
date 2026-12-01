@@ -4,10 +4,12 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits>
 #include <string>
@@ -63,7 +65,8 @@ int sample16(uint32_t slot, uint32_t frame, unsigned ch) {
 void little(FILE *file, uint32_t bits, unsigned bytes) {
   for (unsigned n = 0; n < bytes; ++n) assert(fputc((bits >> (8 * n)) & 255, file) != EOF);
 }
-void wav(const std::string &path, uint32_t slot, uint32_t hz, bool silent = false, uint32_t length = extent) {
+void wav(const std::string &path, uint32_t slot, uint32_t hz, bool silent = false,
+    uint32_t length = extent, uint32_t leading_silence = 0, bool oppose_a = false) {
   auto *file = fopen(path.c_str(), "wb"); assert(file);
   assert(fwrite("RIFF", 1, 4, file) == 4); little(file, 36 + 4 * length, 4);
   assert(fwrite("WAVEfmt ", 1, 8, file) == 8); little(file, 16, 4);
@@ -71,7 +74,10 @@ void wav(const std::string &path, uint32_t slot, uint32_t hz, bool silent = fals
   little(file, 4, 2); little(file, 16, 2);
   assert(fwrite("data", 1, 4, file) == 4); little(file, 4 * length, 4);
   for (uint32_t frame = 0; frame < length; ++frame)
-    for (unsigned ch = 0; ch < 2; ++ch) little(file, silent ? 0 : static_cast<uint16_t>(sample16(slot, frame, ch)), 2);
+    for (unsigned ch = 0; ch < 2; ++ch) {
+      const int sample = oppose_a ? -sample16(a, frame, ch) : sample16(slot, frame, ch);
+      little(file, silent || frame < leading_silence ? 0 : static_cast<uint16_t>(sample), 2);
+    }
   assert(fclose(file) == 0);
 }
 float tap(uint32_t slot, double frame, unsigned ch, uint32_t length) {
@@ -82,6 +88,75 @@ float tap(uint32_t slot, double frame, unsigned ch, uint32_t length) {
   return static_cast<float>(x + (y - x) * (frame - i));
 }
 
+struct Played {
+  using Event = sq_transport_master_contribution_v1;
+  using Reader = sq_transport_master_reader_v1;
+  decltype(&sq_transport_master_reader_open_v1) open = nullptr;
+  decltype(&sq_transport_master_reader_next_v1) next = nullptr;
+  decltype(&sq_transport_master_reader_release_v1) release = nullptr;
+  Reader *reader = nullptr;
+  uint64_t epoch = 0;
+  bool compare_predecessor = false;
+
+  void bind(sq_transport_device *host, uint64_t stream_epoch) {
+    Dl_info info{};
+    assert(dladdr(dlsym(RTLD_DEFAULT, "sq_transport_create"), &info) != 0);
+    printf("loaded %s\n", info.dli_fname);
+    open = reinterpret_cast<decltype(open)>(dlsym(RTLD_DEFAULT, "sq_transport_master_reader_open_v1"));
+    next = reinterpret_cast<decltype(next)>(dlsym(RTLD_DEFAULT, "sq_transport_master_reader_next_v1"));
+    release = reinterpret_cast<decltype(release)>(dlsym(RTLD_DEFAULT, "sq_transport_master_reader_release_v1"));
+    assert((open && next && release) || (!open && !next && !release));
+    epoch = stream_epoch;
+    if (!open) {
+      assert(compare_predecessor && "candidate fixture requires the Played reader ABI");
+      return;
+    }
+    assert(open(host, owner + 1, epoch, &reader) == SQ_TRANSPORT_WRONG_OWNER && !reader);
+    assert(open(host, owner, epoch + 1, &reader) == SQ_TRANSPORT_STALE_EPOCH && !reader);
+    assert(open(host, owner, epoch, &reader) == SQ_TRANSPORT_OK && reader);
+    Reader *second = nullptr;
+    assert(open(host, owner, epoch, &second) == SQ_TRANSPORT_BAD_STATE && !second);
+  }
+  ~Played() {
+    if (reader) assert(release(&reader, owner) == SQ_TRANSPORT_OK && !reader);
+  }
+  Event read(sq_transport_result want = SQ_TRANSPORT_OK) {
+    Event out{};
+    if (reader) assert(next(reader, owner, epoch, &out) == want);
+    else assert(compare_predecessor && !open && want == SQ_TRANSPORT_OK);
+    return out;
+  }
+  void empty(sq_transport_result want = SQ_TRANSPORT_OK) {
+    const Event zero{};
+    const auto out = read(want);
+    assert(std::memcmp(&out, &zero, sizeof out) == 0);
+  }
+  bool expect(uint32_t slot, uint64_t gen, uint64_t assignment, uint64_t traversal,
+      uint64_t frontier, uint64_t frame) {
+    if (reader) {
+      Event out{1, 2, 3, 4, 5, 6, 7, 8, 9};
+      const Event zero{};
+      assert(next(reader, owner + 1, epoch, &out) == SQ_TRANSPORT_WRONG_OWNER);
+      assert(std::memcmp(&out, &zero, sizeof out) == 0);
+      assert(next(reader, owner, epoch + 1, &out) == SQ_TRANSPORT_STALE_EPOCH);
+      assert(std::memcmp(&out, &zero, sizeof out) == 0);
+    }
+    const auto out = read();
+    printf("Played: epoch=%" PRIu64 " slot=%u source=%" PRIu64 " gen=%" PRIu64 " load=%" PRIu64
+        " traversal=%" PRIu64 " frontier=%" PRIu64 " frame=%" PRIu64 "\n",
+        out.output_stream_epoch, out.slot, out.source_id, out.generation, out.assignment_sequence,
+        out.traversal_revision, out.structural_sequence, out.output_frame);
+    if (!out.source_id) {
+      printf("RED: exact returned PCM but no receipt for slot=%u gen=%" PRIu64 " frame=%" PRIu64 "\n", slot, gen, frame);
+      return false;
+    }
+    assert(out.output_stream_epoch == epoch && out.source_id == ids[slot] && out.generation == gen);
+    assert(out.assignment_sequence == assignment && out.traversal_revision == traversal &&
+        out.structural_sequence == frontier && out.output_frame == frame && out.slot == slot && !out.reserved);
+    return true;
+  }
+};
+
 struct Fixture {
   const std::array<std::string, 2> paths;
   const std::array<uint32_t, 2> rates;
@@ -90,17 +165,19 @@ struct Fixture {
   std::array<uint64_t, 2> generations{5, 8};
   std::array<double, 2> cursors{};
   std::array<bool, 2> playing{};
-  bool silent_b = false;
+  bool silent_a = false, silent_b = false;
   uint32_t length = extent;
   sq_transport_device *host = nullptr;
   uint64_t epoch = 0, rendered = 0, last = 0;
 
   Fixture(const std::array<std::string, 2> &files, uint32_t b_rate = rate,
-      std::array<double, 2> base = {1, 1}, bool phones = false, uint32_t limit = block)
+      std::array<double, 2> base = {1, 1}, bool phones = false, uint32_t limit = block,
+      Played *played = nullptr)
       : paths(files), rates{rate, b_rate}, speeds(base), width(phones ? 4 : 2) {
     assert(sq_transport_create(owner, rate, limit, &host) == SQ_TRANSPORT_OK);
     epoch = poll().slots[a].transport.output_stream_epoch;
     assert(epoch != 0);
+    if (played) played->bind(host, epoch);
     if (phones) {
       route(SQ_TRANSPORT_ROUTE_NONE);
       assert(sq_ffi_test_route(1, 4, true, true, true, true) == 0);
@@ -187,7 +264,7 @@ struct Fixture {
   template<class Check> void samples(uint32_t n, Check check) {
     for (uint32_t i = 0; i < n; ++i) {
       for (unsigned ch = 0; ch < 2; ++ch) {
-        const double va = playing[a] ? tap(a, cursors[a], ch, length) : 0;
+        const double va = playing[a] && !silent_a ? tap(a, cursors[a], ch, length) : 0;
         const double vb = playing[b] && !silent_b ? tap(b, cursors[b], ch, length) : 0;
         const float actual = width == 2 ? sq_ffi_test_sample(2 * i + ch) : sq_ffi_test_raw_sample(4 * i + ch);
         assert(std::isfinite(actual));
@@ -234,13 +311,14 @@ struct Fixture {
       callback(block); samples(block, [](auto, auto, auto, auto, auto) {});
     }
   }
-  void ready(uint32_t slot, double gain_a = 1, double gain_b = 1) {
+  uint64_t ready(uint32_t slot, double gain_a = 1, double gain_b = 1) {
     const auto seq = commit(slot);
     render(1, gain_a, gain_b);
     const auto p = poll().slots[slot];
     assert(p.file.phase == SQ_TRANSPORT_FILE_READY && p.transport.completed_structural_sequence == seq);
     assert(!p.transport.playing && p.transport.source_frame == 0);
     cursors[slot] = 0;
+    return seq;
   }
   void play(uint32_t slot, double gain_a = 1, double gain_b = 1) {
     control(slot, SQ_TRANSPORT_PLAY);
@@ -1444,11 +1522,345 @@ void close_custody(const std::array<std::string, 2> &paths) {
   }
   puts("close custody: stale owner/epoch, retained failed close, faulted retry and in-drain disconnect, unsettled/queued mixer, detached and unassigned controls");
 }
+bool played_direction(const std::array<std::string, 2> &paths, uint32_t selected) {
+  Played receipts;
+  Fixture f(paths, rate, {1, 1}, false, block, &receipts); f.start();
+  f.stage(a); const auto load_a = f.ready(a);
+  f.stage(b); const auto load_b = f.ready(b);
+  receipts.empty(); // loaded/acknowledged, but never played
+  const auto seek = f.control(selected, SQ_TRANSPORT_SEEK_PAUSED, 8);
+  f.render(1, 0, 0); f.cursors[selected] = 8;
+  f.submit(f.pair(selected == a ? 0 : 1)); f.advance_ramp();
+  const auto ga = selected == a ? 1 : 0, gb = 1 - ga;
+  f.play(1 - selected, ga, gb); // muted but running with resident nonzero PCM
+  receipts.empty();
+  f.check_clocks();
+  const auto first = f.rendered;
+  const auto play = f.control(selected, SQ_TRANSPORT_PLAY); f.playing[selected] = true;
+  assert(sq_ffi_test_hold_signed(block + 1, 3) == 0);
+  assert(f.poll().slots[selected].transport.completed_structural_sequence < play);
+  receipts.empty(); // Engine rendered and published snapshot, but no ACK or copy
+  assert(sq_ffi_test_step_signed_split() == 0);
+  assert(f.poll().slots[selected].transport.completed_structural_sequence == play);
+  receipts.empty(); // first chunk ACKed and copied, entire callback still in flight
+  sq_ffi_test_finish_block(); f.exact_samples(block + 1, ga, gb); f.check_clocks();
+  printf("exclusive %c: exact %u returned stereo frames, moving muted peer, no pre-handback receipt\n",
+      selected == a ? 'A' : 'B', block + 1);
+  const auto ok = receipts.expect(selected, f.generations[selected], selected == a ? load_a : load_b, seek, play, first);
+  receipts.empty();
+  // Reverse the ownership: the formerly hard-muted deck earns credit on
+  // the first nonzero slew sample, not when the exclusive endpoint settles.
+  const auto first_slew = f.rendered;
+  const auto cross_sequence = f.submit(f.pair(selected == a ? 1 : 0));
+  ramp_pair(f, ga, gb, gb, ga);
+  f.render(13, gb, ga); f.check_clocks();
+  const auto peer = 1 - selected;
+  const auto peer_load = peer == a ? load_a : load_b;
+  const auto slewed = receipts.expect(peer, f.generations[peer], peer_load, peer_load, cross_sequence, first_slew);
+  receipts.empty();
+  assert(close_final(f).on_air == (peer == a ? a_only : b_only));
+  return ok && slewed;
+}
+
+bool played_both(const std::array<std::string, 2> &paths, bool tie, bool cancels = false) {
+  constexpr auto lead = 32u;
+  Played receipts;
+  Fixture f(paths, rate, {1, 1}, false, block, &receipts); f.start();
+  f.stage(a); const auto load_a = f.ready(a);
+  f.stage(b); const auto load_b = f.ready(b);
+  const auto seek = f.control(b, SQ_TRANSPORT_SEEK_PAUSED, tie ? 1 : 4);
+  f.render(1); f.cursors[b] = tie ? 1 : 4;
+  // Unity in the cancellation case gives exact binary zero even with a
+  // fused multiply-add; the other two cases exercise the equal-power center.
+  if (!cancels) { f.submit(f.pair(.5)); f.advance_ramp(); }
+  const double gain = cancels ? 1 : center;
+  f.silent_a = f.silent_b = true;
+  f.play(a, gain, gain); f.play(b, gain, gain);
+  receipts.empty(); // both active but initial decoded samples are zero
+  const auto first = f.rendered;
+  const auto cursor = f.cursors;
+  f.callback(48);
+  f.samples(48, [&](uint32_t i, unsigned ch, double, double, float actual) {
+    const auto pa = cursor[a] + i, pb = cursor[b] + i;
+    Fixture::exact(actual, gain * (pa < lead ? 0 : tap(a, pa, ch, extent)) +
+        gain * (pb < lead ? 0 : cancels ? -tap(a, pb, ch, extent) : tap(b, pb, ch, extent)));
+  });
+  f.check_clocks();
+  printf("mixed: %s, exact 48 stereo frames with decoded silent prefix\n", cancels ? "opposing summands cancel to zero" : tie ? "same-frame A/B" : "B precedes A");
+  const auto read_a = [&] { return receipts.expect(a, f.generations[a], load_a, load_a, f.last, first + lead - 2); };
+  const auto read_b = [&] { return receipts.expect(b, f.generations[b], load_b, seek, f.last, first + lead - (tie ? 2 : 5)); };
+  bool ok;
+  if (tie) { ok = read_a(); ok = read_b() && ok; }
+  else { ok = read_b(); ok = read_a() && ok; }
+  receipts.empty();
+  assert(close_final(f).on_air == unavailable); // not an exclusive Continue
+  return ok;
+}
+
+void played_refusals(const std::array<std::string, 2> &paths) {
+  Played receipts;
+  Fixture f(paths, rate, {1, 1}, true, block, &receipts); f.start();
+  f.stage(a); f.ready(a); f.stage(b); f.ready(b);
+  f.submit(f.strip(fader, b, 0)); f.advance_ramp();
+  f.submit(f.strip(pfl, b, 1)); f.phones(1, 1, 0, false, true);
+  f.silent_a = true;
+  f.play(a, 1, 0); f.play(b, 1, 0);
+  f.phones(19, 1, 0, false, true); f.check_clocks(); receipts.empty();
+  f.submit(f.strip(fader, a, 0)); f.advance_ramp();
+  f.phones(block + 1, 0, 0, false, true); f.check_clocks(); receipts.empty();
+  assert(close_final(f).on_air == unavailable); receipts.empty();
+  puts("silent PCM, both faders down and PFL-only: nonzero returned cue with zero master, no receipts");
+}
+
+void played_missing(const std::array<std::string, 2> &paths) {
+  Played receipts;
+  Fixture f(paths, rate, {1, 1}, false, block, &receipts); f.length = long_extent; f.start();
+  f.stage(a); f.ready(a);
+  const auto end = f.poll().slots[a].file.window_end_frame;
+  assert(end > 9 && end < long_extent);
+  f.submit(f.strip(fader, a, 0)); f.advance_ramp();
+  f.control(a, SQ_TRANSPORT_SEEK_PAUSED, end - 9); f.render(1); f.cursors[a] = end - 9;
+  f.play(a, 0, 0); f.render(7, 0, 0);
+  assert(f.cursors[a] == end - 1); receipts.empty();
+  // The next interpolation guard is absent. Lift the fader without an
+  // intervening poll or refill; transport stays admitted but produces no tap.
+  const auto lifted = f.submit(f.strip(fader, a, 1));
+  f.playing[a] = false; f.render(13, 0, 0);
+  const auto s = f.poll().slots[a];
+  assert(s.transport.playing && s.transport.source_frame == end - 1 &&
+      s.transport.completed_structural_sequence == lifted && s.file.missing_pcm_frames == 13);
+  receipts.empty(); close_final(f); receipts.empty();
+  puts("missing interpolation guard: 13 exact silent frames after fader lift; no receipt");
+}
+
+bool played_eof(const std::array<std::string, 2> &paths) {
+  Played receipts;
+  Fixture f(paths, rate, {1, 1}, false, block, &receipts); f.start();
+  f.stage(a); const auto load = f.ready(a); f.stage(b); f.ready(b);
+  f.submit(f.pair(0)); f.advance_ramp();
+  for (auto slot : {b, a}) {
+    const auto traversal = f.control(slot, SQ_TRANSPORT_SEEK_PAUSED, extent - 1); f.render(1);
+    const auto first = f.rendered;
+    const auto play = f.control(slot, SQ_TRANSPORT_PLAY); f.callback(1); ++f.rendered;
+    for (unsigned ch = 0; ch < 2; ++ch)
+      Fixture::exact(sq_ffi_test_sample(ch), slot == b ? 0 : sample16(a, extent - 1, ch) / 32768.);
+    const auto s = f.poll().slots[slot].transport;
+    assert(!s.playing && s.source_frame == extent && s.natural_end_count == 1 &&
+        s.natural_end_source_id == ids[slot] && s.natural_end_generation == f.generations[slot] &&
+        s.natural_end_traversal_revision == traversal && s.natural_end_output_stream_epoch == f.epoch);
+    if (slot == b) { receipts.empty(); continue; }
+    // The keyed EOF is intact in both cases; only A's returned last tap earns Played.
+    const auto ok = receipts.expect(a, f.generations[a], load, traversal, play, first);
+    f.render(3); receipts.empty();
+    assert(close_final(f).on_air == unavailable);
+    puts("both keyed natural EOFs observed, but only the nonzero returned A tap credited");
+    return ok;
+  }
+  return false;
+}
+
+bool played_replacement(const std::array<std::string, 2> &paths) {
+  Played receipts;
+  Fixture f(paths, rate, {1, 1}, false, block, &receipts); f.start();
+  f.stage(b); const auto load = f.ready(b);
+  const auto traversal = f.control(b, SQ_TRANSPORT_SEEK_PAUSED, 8); f.render(1); f.cursors[b] = 8;
+  const auto gen = f.generations[b];
+  const auto first = f.rendered;
+  const auto play = f.control(b, SQ_TRANSPORT_PLAY); f.playing[b] = true;
+  assert(sq_ffi_test_hold_signed(block + 1, 3) == 0);
+  assert(sq_ffi_test_step_signed_split() == 0); // next pull already captured the old FIFO head
+  receipts.empty();
+  uint64_t detach = UINT64_MAX;
+  const auto result = sq_transport_detach_v2(f.host, owner, b, ids[b], gen, &detach);
+  f.admit(result, SQ_TRANSPORT_OK, detach);
+  sq_ffi_test_finish_block(); f.exact_samples(block + 1, 0, 1);
+  f.playing[b] = false; f.render(1, 0, 0); f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
+  const auto retired = f.poll().slots[b];
+  assert(!retired.transport.source_id && retired.transport.completed_structural_sequence == detach);
+  ++f.generations[b]; f.stage(b); const auto next_load = f.ready(b);
+  const auto now = f.poll().slots[b];
+  assert(now.file.assignment_sequence == next_load && now.transport.traversal_revision == next_load &&
+      now.transport.generation == gen + 1 && now.transport.source_frame == 0 && !now.transport.playing);
+  const auto first_new = f.rendered;
+  f.play(b); const auto new_play = f.last;
+  f.control(b, SQ_TRANSPORT_PAUSE); f.playing[b] = false; f.render(1);
+  f.control(b, SQ_TRANSPORT_SEEK_PAUSED, 13); f.render(1); f.cursors[b] = 13;
+  f.play(b); f.render(2); f.check_clocks();
+  close_final(f);
+  const auto old_ok = receipts.expect(b, gen, load, traversal, play, first);
+  const auto new_ok = receipts.expect(b, gen + 1, next_load, next_load, new_play, first_new);
+  receipts.empty(); // no duplicate after seek/replay; both unread receipts survived host close
+  return old_ok && new_ok;
+}
+
+bool played_handback(const std::array<std::string, 2> &paths) {
+  bool ok = true;
+  for (bool discrete : {false, true}) {
+    Played receipts;
+    Fixture f(paths, rate, {1, 1}, discrete, block, &receipts); f.start();
+    f.stage(a); const auto load = f.ready(a);
+    const auto first = f.rendered;
+    const auto play = f.control(a, SQ_TRANSPORT_PLAY); f.playing[a] = true;
+    assert(sq_ffi_test_hold_signed(block + 1, 1) == 0);
+    receipts.empty();
+    const auto close = close_held(f);
+    assert(close.on_air == unavailable && close.rendered_frames == first + block);
+    if (discrete) {
+      for (uint32_t i = 0; i < 4 * (block + 1); ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+      receipts.empty(); // the real Engine prefix was zeroed before return
+    } else {
+      f.exact_samples(block, 1, 0);
+      for (uint32_t i = 2 * block; i < 2 * (block + 1); ++i) Fixture::exact(sq_ffi_test_sample(i), 0);
+      ok = receipts.expect(a, f.generations[a], load, load, play, first) && ok;
+      receipts.empty(); // uncopied tail does not prevent credit for copied stereo prefix
+    }
+    printf("held close %s: exact returned buffer; Continue unavailable\n", discrete ? "suppressed discrete" : "stereo prefix");
+  }
+  return ok;
+}
+
+bool played_reader_open() {
+  Played receipts;
+  sq_transport_device *host = nullptr;
+  assert(sq_transport_create(owner, rate, block, &host) == SQ_TRANSPORT_OK);
+  Snapshot state{};
+  assert(sq_transport_poll_v2(host, owner, &state) == SQ_TRANSPORT_OK);
+  const auto epoch = state.slots[a].transport.output_stream_epoch;
+  assert(epoch);
+  receipts.bind(host, epoch);
+  assert(receipts.reader);
+  const auto original = receipts.reader;
+  assert(receipts.release(&receipts.reader, owner + 1) == SQ_TRANSPORT_WRONG_OWNER && receipts.reader == original);
+  // Output has never opened: the live reader alone must refuse the duplicate.
+  const auto duplicate = receipts.open(host, owner, epoch, &receipts.reader);
+  const bool preserved = receipts.reader == original;
+  printf("duplicate open: status=%d preserved=%d\n", static_cast<int>(duplicate), preserved);
+  assert(duplicate == SQ_TRANSPORT_BAD_STATE);
+  // Keep the actual observation separate from cleanup: on RED only this test
+  // has a spare copy, so it can still prove and release the stranded reader.
+  if (!preserved) receipts.reader = original;
+  assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+  assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
+  constexpr float pcm[]{.125f, -.25f, .125f, -.25f};
+  uint64_t load = 0, play = 0;
+  assert(sq_transport_attach_pcm(host, owner, ids[a], 5, rate, pcm, 2, 1, &load) == SQ_TRANSPORT_OK && load);
+  assert(sq_ffi_test_callback(1) == 0 && sq_ffi_test_sample(0) == 0 && sq_ffi_test_sample(1) == 0);
+  receipts.empty();
+  const sq_transport_command_v1 go{ids[a], 5, 0, 0, 0, 0, SQ_TRANSPORT_PLAY, 0};
+  assert(sq_transport_control(host, owner, &go, &play) == SQ_TRANSPORT_OK && play > load);
+  assert(sq_ffi_test_callback(1) == 0 && sq_ffi_test_sample(0) == pcm[0] && sq_ffi_test_sample(1) == pcm[1]);
+  Close closed{};
+  assert(sq_transport_close_v1(&host, owner, epoch, &closed) == SQ_TRANSPORT_OK && !host && closed.drained);
+  const bool earned = receipts.expect(a, 5, load, load, play, 1);
+  receipts.empty();
+  assert(receipts.release(&receipts.reader, owner) == SQ_TRANSPORT_OK && !receipts.reader);
+  return preserved && earned;
+}
+
+bool played_reader_destination() {
+  Played receipts;
+  Fixture f({}, rate, {1, 1}, false, block, &receipts);
+  assert(receipts.reader);
+  const auto original = receipts.reader;
+  constexpr auto peer = owner + 1;
+  sq_transport_device *other = nullptr;
+  assert(sq_transport_create(peer, rate, block, &other) == SQ_TRANSPORT_OK);
+  Snapshot other_state{};
+  assert(sq_transport_poll_v2(other, peer, &other_state) == SQ_TRANSPORT_OK);
+  const auto epoch = other_state.slots[a].transport.output_stream_epoch;
+  assert(epoch && epoch != f.epoch);
+  // Even a different vacant host must not replace a caller's occupied output.
+  auto destination = original;
+  const auto wrong_owner = receipts.open(other, owner, epoch, &destination);
+  const bool owner_preserved = destination == original;
+  destination = original;
+  const auto stale = receipts.open(other, peer, f.epoch, &destination);
+  const bool epoch_preserved = destination == original;
+  destination = original;
+  const auto occupied = receipts.open(other, peer, epoch, &destination);
+  const bool occupied_preserved = destination == original;
+  printf("occupied output: wrong owner=%d preserved=%d stale epoch=%d preserved=%d valid peer=%d preserved=%d\n",
+      static_cast<int>(wrong_owner), owner_preserved, static_cast<int>(stale), epoch_preserved,
+      static_cast<int>(occupied), occupied_preserved);
+  assert(wrong_owner == SQ_TRANSPORT_WRONG_OWNER && stale == SQ_TRANSPORT_STALE_EPOCH);
+  // If a regression admitted the occupied call, release that new handle too.
+  if (occupied == SQ_TRANSPORT_OK) assert(receipts.release(&destination, peer) == SQ_TRANSPORT_OK && !destination);
+  Played::Reader *fresh = nullptr;
+  assert(receipts.open(other, peer, epoch, nullptr) == SQ_TRANSPORT_INVALID);
+  const auto first = receipts.open(other, peer, epoch, &fresh);
+  const bool opened = first == SQ_TRANSPORT_OK && fresh;
+  printf("null-initialized peer first open: status=%d opened=%d\n", static_cast<int>(first), opened);
+  assert(sq_transport_close(&other, peer) == SQ_TRANSPORT_OK && !other);
+  if (fresh) assert(receipts.release(&fresh, peer) == SQ_TRANSPORT_OK && !fresh);
+  return owner_preserved && epoch_preserved && occupied == SQ_TRANSPORT_BAD_STATE && occupied_preserved && opened;
+}
+
+bool played_discrete(const std::array<std::string, 2> &paths, bool compare_predecessor) {
+  Played receipts;
+  receipts.compare_predecessor = compare_predecessor;
+  Fixture f(paths, rate, {1, 1}, true, block, &receipts); f.start();
+  f.stage(a); f.ready(a); f.stage(b); const auto load = f.ready(b);
+  const auto traversal = f.control(b, SQ_TRANSPORT_SEEK_PAUSED, 8);
+  f.phones(1, 0, 1, false, false); f.cursors[b] = 8;
+  f.submit(f.pair(1)); f.advance_ramp(); // A hard-muted on master, B at unity
+  f.submit(f.strip(pfl, a, 1)); f.phones(1, 0, 1, true, false);
+  const auto cue_play = f.control(a, SQ_TRANSPORT_PLAY); f.playing[a] = true;
+  f.phones(1, 0, 1, true, false);
+  f.check_clocks(); receipts.empty(); // A is already playing, but only on phones
+
+  constexpr auto frames = block + 1;
+  const auto first = f.rendered;
+  const auto play = f.control(b, SQ_TRANSPORT_PLAY); f.playing[b] = true;
+  assert(sq_ffi_test_hold_signed(frames, 3) == 0);
+  const auto held = f.poll().slots[b].transport;
+  assert(held.rendered_frames == first + block && held.completed_structural_sequence == cue_play);
+  receipts.empty(); // first pull published, not yet ACKed or copied
+  assert(sq_ffi_test_step_signed_split() == 0);
+  const auto prefix = f.poll().slots[b].transport;
+  assert(prefix.rendered_frames == first + block && prefix.completed_structural_sequence == play);
+  receipts.empty(); // ACKed and copied prefix, but no whole callback return
+
+  sq_ffi_test_finish_block();
+  f.pfl_samples(frames, 0, 1, true, false); f.check_clocks();
+  printf("discrete: exact %u returned frames, B master and A phones, no receipt while held\n", frames);
+  const auto ok = receipts.expect(b, f.generations[b], load, traversal, play, first);
+  receipts.empty(); // no A receipt and no second B receipt
+  f.phones(1, 0, 1, true, false); receipts.empty(); // same assignment stays credited once
+  close_final(f); receipts.empty();
+  return ok;
+}
+
+void played_saturation() {
+  Played receipts;
+  Fixture f({}, rate, {1, 1}, false, block, &receipts);
+  assert(receipts.reader); // successor-only capacity/control check
+  f.start();
+  constexpr float pcm[]{.125f, -.25f, .125f, -.25f};
+  bool ok = true;
+  const auto step = [&](uint64_t gen) {
+    uint64_t seq = 0;
+    assert(sq_transport_attach_pcm(f.host, owner, ids[a], gen, rate, pcm, 2, 1, &seq) == SQ_TRANSPORT_OK);
+    f.admit(SQ_TRANSPORT_OK, SQ_TRANSPORT_OK, seq);
+    f.callback(1); Fixture::exact(sq_ffi_test_sample(0), 0);
+    f.control(a, SQ_TRANSPORT_PLAY);
+    f.callback(1); Fixture::exact(sq_ffi_test_sample(0), pcm[0]); Fixture::exact(sq_ffi_test_sample(1), pcm[1]);
+  };
+  for (uint64_t gen = 1; gen <= 65; ++gen) { f.generations[a] = gen; step(gen); }
+  for (uint64_t gen = 1; gen <= 64; ++gen)
+    ok = receipts.expect(a, gen, gen * 2 - 1, gen * 2 - 1, gen * 2, gen * 2 - 1) && ok;
+  assert(ok); receipts.empty(SQ_TRANSPORT_EXHAUSTED);
+  f.generations[a] = 66; step(66); receipts.empty(SQ_TRANSPORT_EXHAUSTED);
+  close_final(f); receipts.empty(SQ_TRANSPORT_EXHAUSTED);
+}
 }
 
 int main(int argc, char **argv) {
-  assert(argc == 3);
+  assert(argc == 3 || argc == 4);
   const std::string test(argv[2]);
+  // Only the exact discrete PCM comparison opts into the old, reader-less ABI.
+  const bool compare_predecessor = argc == 4 && test == "played_discrete" &&
+      std::strcmp(argv[3], "--compare-predecessor") == 0;
+  if (argc == 4 && !compare_predecessor) return 2;
   constexpr std::array release_cases{
       "close_release_a_end", "close_release_a_cancel", "close_release_b_end", "close_release_b_cancel",
       "close_release_mixed", "close_release_forward_unsettled", "close_release_settled_a", "close_release_settled_b",
@@ -1474,12 +1886,22 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "unknown mixer transport case: %s\n", test.c_str());
     return 2;
   }
+  constexpr std::array played_cases{
+      "played_a", "played_b", "played_both", "played_order", "played_cancel", "played_refusals",
+      "played_missing", "played_eof", "played_replacement", "played_handback", "played_discrete",
+      "played_saturation", "played_reader_open", "played_reader_destination"};
+  if (test.rfind("played_", 0) == 0 && !listed(played_cases)) {
+    std::fprintf(stderr, "unknown mixer transport case: %s\n", test.c_str());
+    return 2;
+  }
   std::string dir = std::string(argv[1]) + "/host-mixer-XXXXXX";
   assert(mkdtemp(dir.data()));
   const std::array<std::string, 2> paths{dir + "/a.wav", dir + "/b.wav"};
-  const auto length = test == "close_master_window" ? long_extent : extent;
-  wav(paths[a], a, rate, false, length);
-  wav(paths[b], b, (test == "neutral" || test == "close_race") ? rate / 2 : rate, test == "close_master_silence", length);
+  const auto length = test == "close_master_window" || test == "played_missing" ? long_extent : extent;
+  const auto lead = test == "played_both" || test == "played_order" || test == "played_cancel" ? 32u : 0u;
+  wav(paths[a], a, rate, test == "played_refusals", length, lead);
+  wav(paths[b], b, (test == "neutral" || test == "close_race") ? rate / 2 : rate,
+      test == "close_master_silence", length, lead, test == "played_cancel");
   bool passed = true;
   if (test == "crossfader") crossfader(paths);
   else if (test == "strips") strips(paths);
@@ -1506,7 +1928,19 @@ int main(int argc, char **argv) {
   else if (release) passed = close_release(paths, test);
   else if (test == "close_master_window") close_master_window(paths);
   else if (test == "close_custody") close_custody(paths);
+  else if (test == "played_a" || test == "played_b") passed = played_direction(paths, test == "played_a" ? a : b);
+  else if (test == "played_both" || test == "played_order" || test == "played_cancel")
+    passed = played_both(paths, test != "played_order", test == "played_cancel");
+  else if (test == "played_refusals") played_refusals(paths);
+  else if (test == "played_missing") played_missing(paths);
+  else if (test == "played_eof") passed = played_eof(paths);
+  else if (test == "played_replacement") passed = played_replacement(paths);
+  else if (test == "played_handback") passed = played_handback(paths);
+  else if (test == "played_discrete") passed = played_discrete(paths, compare_predecessor);
+  else if (test == "played_saturation") played_saturation();
+  else if (test == "played_reader_open") passed = played_reader_open();
+  else if (test == "played_reader_destination") passed = played_reader_destination();
   else assert(false);
   assert(unlink(paths[a].c_str()) == 0 && unlink(paths[b].c_str()) == 0 && rmdir(dir.c_str()) == 0);
-  return passed ? 0 : 1; // A route-only RED, after every PCM, cursor and ACK assertion passed.
+  return passed ? 0 : 1; // Report evidence failures after the fixture has cleaned up.
 }

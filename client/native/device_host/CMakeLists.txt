@@ -110,7 +110,7 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       add_executable(device_mixer_transport tests/mixer_transport.cpp)
       target_include_directories(device_mixer_transport PRIVATE include "${MIX_ROOT}/include")
       target_compile_options(device_mixer_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
-      target_link_libraries(device_mixer_transport PRIVATE soundq_device_ffi_fake Threads::Threads)
+      target_link_libraries(device_mixer_transport PRIVATE soundq_device_ffi_fake Threads::Threads ${CMAKE_DL_LIBS})
       foreach(case crossfader strips custody neutral close_race close_custody
           stereo_pfl_refused pfl_exact pfl_replacement pfl_refusal pfl_route close_master_pfl
           close_quantum_peer_eof_later close_quantum_peer_eof_late_a close_quantum_peer_eof_same
@@ -124,7 +124,10 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
           close_release_split_end close_release_split_cancel close_release_split_later
           close_master_split_a close_master_split_b close_master_split_mixed close_master_split_frontier
           close_master_split_traversal close_master_split_route close_master_split_retire
-          close_master_split_silent_prefix)
+          close_master_split_silent_prefix
+          played_a played_b played_both played_order played_cancel played_refusals played_missing played_eof
+          played_replacement played_handback played_discrete played_saturation
+          played_reader_open played_reader_destination)
         add_test(NAME device_mixer_${case} COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_mixer_${case} PROPERTIES TIMEOUT 30)
       endforeach()
