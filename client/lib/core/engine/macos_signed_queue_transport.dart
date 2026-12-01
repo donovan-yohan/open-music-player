@@ -38,6 +38,10 @@ String _newSignedQueueId() {
       '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
 
+enum SignedQueueEqBand { eqHigh, eqMid, eqLow }
+
+enum SignedQueueMixerOutcome { applied, refused, uncertain }
+
 /// One signed Runner output with independently pinned Queue occurrences.
 /// The app still owns ordinary Queue selection and transport.
 final class MacosSignedQueueTransport {
@@ -279,6 +283,22 @@ final class MacosSignedQueueTransport {
           bool Function() current) async =>
       await _lease?._setPairCrossfader(primary, peer, value, current) ?? false;
 
+  bool hasEq(DesktopDjSlot slot) => _lease?._hasEq(slot) == true;
+
+  Future<void> discoverEq(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB? peer, bool Function() current) async =>
+      await _lease?._discoverEq(slot, primary, peer, current);
+
+  Future<SignedQueueMixerOutcome> setEq(
+          DesktopDjSlot slot,
+          SignedQueueEqBand band,
+          double db,
+          MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB? peer,
+          bool Function() current) async =>
+      await _lease?._setMixer(primary, peer, db, current, eq: (slot, band)) ??
+      SignedQueueMixerOutcome.refused;
+
   Future<SignedQueueHandbackRequest?> capturePairTerminalReturn(
           MacosSignedQueueDeckA? primary,
           MacosSignedQueueDeckB peer,
@@ -509,7 +529,12 @@ class _SignedQueue implements SignedQueueBackend {
       reply['generation'] is int &&
       _prepareKey.entries.every((e) => reply[e.key] == e.value);
 
-  int? _assignment;
+  int? _assignment, _eqEpoch;
+  final _eqAssignments = <DesktopDjSlot, _PrimaryKey>{};
+
+  static bool _supportsEq(Map<Object?, Object?> reply) =>
+      reply['mixerEqVersion'] is int && reply['mixerEqVersion'] == 1;
+
   @override
   Future<int?> activate({
     required int globalPositionMs,
@@ -536,6 +561,7 @@ class _SignedQueue implements SignedQueueBackend {
       _played?.observeEpoch(paused.epoch);
       if (!active) return null;
       _assignment = assignment;
+      _eqEpoch = _supportsEq(reply) ? paused.epoch : null;
       _accepted = paused;
       clock.durationMs = canonicalDurationMs;
       clock.anchor(globalPositionMs, frame);

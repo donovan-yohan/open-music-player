@@ -61,6 +61,35 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  test(
+      'off-profile Next plays the ordinary successor without signed or Radio wire',
+      () async {
+    if (enabled) debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final radio = RadioRequestFixture();
+    final f = await _fixture(messenger, count: 2, radio: radio);
+    final state = f.state;
+    final successor = state.snapshot.cues[1].cueId;
+    expect(state.signedQueueTransportAvailable, isFalse);
+    expect(await state.activateSignedQueueTransport(() => true), isFalse);
+    f.load.release();
+
+    await state.skipToNext().timeout(_deadline);
+    await f.pool.syncAt(f.engine.positionMs).timeout(_deadline);
+    expect(state.snapshot.currentCueId, successor);
+    expect(f.engine.isPlaying, isTrue);
+    expect(f.plays, [
+      (source: f.files[0].uri, at: 0),
+      (source: f.files[1].uri, at: 0),
+    ]);
+
+    await state.skipToNext().timeout(_deadline); // Deliberate Next at the tail.
+    expect(state.snapshot.currentCueId, successor);
+    expect(f.engine.hasSignedQueueLease, isFalse);
+    expect(f.signedEnds, isEmpty);
+    expect(f.wire.calls, isEmpty);
+    expect(radio.radioRequests, isEmpty);
+  });
+
   for (final intent in _Intent.values) {
     test('signed natural EOF: ${intent.name} during ordinary successor Load',
         () async {

@@ -2,6 +2,7 @@
 #include "device_transport_file.h"
 #include "device_transport_output.h"
 #include "soundq_transport_device.h"
+#include "soundq_deck_mixer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1076,20 +1077,22 @@ sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *h, uint64_t
   return SQ_TRANSPORT_OK;
 }
 
-sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_t owner,
-    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence, bool allow_eq) {
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  if (!c || !c->output_stream_epoch || !std::isfinite(c->value) ||
-      c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_PFL)
+  if (!c || !c->output_stream_epoch || !std::isfinite(c->value)) return SQ_TRANSPORT_INVALID;
+  const bool eq = allow_eq && c->operation >= SQ_TRANSPORT_MIXER_EQ_LOW &&
+      c->operation <= SQ_TRANSPORT_MIXER_EQ_HIGH;
+  if (!eq && (c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_PFL))
     return SQ_TRANSPORT_INVALID;
   const bool pair = c->operation == SQ_TRANSPORT_MIXER_CROSSFADER ||
       c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
   const bool filter = c->operation == SQ_TRANSPORT_MIXER_FILTER;
   const bool pfl = c->operation == SQ_TRANSPORT_MIXER_PFL;
   if ((pair ? c->slot != SQ_TRANSPORT_MIXER_PAIR : c->slot >= SQ_TRANSPORT_SLOT_COUNT) ||
-      c->value < (filter ? -1 : 0) || c->value > 1 ||
+      c->value < (eq ? -6 : filter ? -1 : 0) || c->value > (eq ? 6 : 1) ||
       (pfl && c->value != 0 && c->value != 1) ||
       (c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS && c->value != 0))
     return SQ_TRANSPORT_INVALID;
@@ -1143,10 +1146,25 @@ sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_
       accepted = engine.bypassMixerCrossfader(next, epoch, {key(0), key(1)}); break;
     case SQ_TRANSPORT_MIXER_PFL:
       accepted = engine.setMixerCue(next, epoch, slot, key(c->slot), c->value == 1); break;
+    case SQ_TRANSPORT_MIXER_EQ_LOW: case SQ_TRANSPORT_MIXER_EQ_MID: case SQ_TRANSPORT_MIXER_EQ_HIGH: {
+      const auto band = c->operation == SQ_TRANSPORT_MIXER_EQ_LOW ? tr::mixer::EqBand::Low :
+        c->operation == SQ_TRANSPORT_MIXER_EQ_MID ? tr::mixer::EqBand::Mid : tr::mixer::EqBand::High;
+      accepted = engine.setMixerEq(next, epoch, slot, key(c->slot), band, c->value); break;
+    }
   }
   if (!accepted) return SQ_TRANSPORT_CORE_REJECTED;
   *sequence = h->structural = ++h->sequence;
   return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  return mixer_submit(h, owner, c, sequence, false);
+}
+
+sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  return mixer_submit(h, owner, c, sequence, true);
 }
 
 sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *h, uint64_t owner,

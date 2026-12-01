@@ -8,6 +8,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
     _playedPanelCases(binding);
   }
   if (_enabled) {
+    _dryEqCases(binding);
     testWidgets('desktop /queue Played is switchable only under both flags',
         (tester) async {
       tester.view.devicePixelRatio = 1;

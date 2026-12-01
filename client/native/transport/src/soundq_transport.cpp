@@ -87,7 +87,7 @@ struct Ramp {
 };
 enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer };
 struct CueTarget { bool enabled; };
-using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::FaderTarget,
+using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::EqTarget, mixer::FaderTarget,
                                  mixer::CrossfaderTarget, CueTarget>;
 static_assert(std::is_trivially_copyable_v<MixerTarget>);
 struct MixerChange {
@@ -472,6 +472,7 @@ struct Engine::Impl {
         } else {
             if (!matches(i)) { reject(); return; }
             if (const auto* filter = std::get_if<mixer::FilterTarget>(&update.target)) strip(i).applyFilter(*filter);
+            else if (const auto* eq = std::get_if<mixer::EqTarget>(&update.target)) strip(i).applyEq(*eq);
             else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
             else if (const auto* cue = std::get_if<CueTarget>(&update.target)) decks[i].cueSelected = cue->enabled;
             else { reject(); return; }
@@ -1506,6 +1507,14 @@ bool Engine::setMixerFilter(uint64_t sequence, uint64_t epoch, MixerDeck deck,
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
 }
+bool Engine::setMixerEq(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                        MixerAssignment assignment, mixer::EqBand band, double db) noexcept {
+    auto& p = *impl_;
+    const auto rate = mixer::ControlRate::fromHz(p.outputRate);
+    const auto target = rate ? rate->eq(band, db) : std::nullopt;
+    const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+    return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
+}
 bool Engine::setMixerFader(uint64_t sequence, uint64_t epoch, MixerDeck deck,
                            MixerAssignment assignment, double gain) noexcept {
     auto& p = *impl_;
@@ -1903,9 +1912,14 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     bool silentEndTail = true;
     uint32_t contributionOffsets[2]{};
     const bool observePlayed = played && output && outputStreamEpoch;
+    const auto toBoundedFloat = [](double sample) noexcept {
+        constexpr double limit = std::numeric_limits<float>::max();
+        return std::isfinite(sample) ? static_cast<float>(std::clamp(sample, -limit, limit)) : 0.0f;
+    };
     for (uint32_t frame = 0; frame < frames; ++frame) {
         double left = 0; double right = 0;
         double cueLeft = 0, cueRight = 0;
+        bool eqLeft = false, eqRight = false;
         bool contributes[2]{};
         const bool boundaryReady=p.schedule || p.boundarySample();
         const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
@@ -1968,6 +1982,12 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             }
             left += mainLevel * l;
             right += mainLevel * r;
+            // A muted or silent EQ strip must not change another deck's dry
+            // headroom. The mask also covers an in-flight EQ ramp.
+            if (d.strip && d.strip->eqActive() && mainLevel != 0) {
+                eqLeft |= mainLevel * l != 0;
+                eqRight |= mainLevel * r != 0;
+            }
             if (observePlayed && &d <= &p.decks[1]) {
                 const uint32_t slot = stemDeck ? 0 : 1;
                 if (!contributionOffsets[slot] && mainLevel > 0) {
@@ -2030,7 +2050,10 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         }
         if (output) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
-            output[offset] = static_cast<float>(left); output[offset + 1] = static_cast<float>(right);
+            // Bound only the EQ-affected final sum, not a deck's wide summand:
+            // an opposing peer can bring it back into range before narrowing.
+            output[offset] = eqLeft ? toBoundedFloat(left) : static_cast<float>(left);
+            output[offset + 1] = eqRight ? toBoundedFloat(right) : static_cast<float>(right);
             if ((contributes[0] || contributes[1]) && std::isfinite(output[offset]) && std::isfinite(output[offset + 1]))
                 for (uint32_t slot = 0; slot < 2; ++slot)
                     if (contributes[slot]) contributionOffsets[slot] = frame + 1;
@@ -2038,12 +2061,8 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         if (cue) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
             // Bound only the final narrowing, after all unity taps can cancel.
-            const auto toCueSample = [](double sample) noexcept {
-                constexpr double limit = std::numeric_limits<float>::max();
-                return std::isfinite(sample) ? static_cast<float>(std::clamp(sample, -limit, limit)) : 0.0f;
-            };
-            cue[offset] = toCueSample(cueLeft);
-            cue[offset + 1] = toCueSample(cueRight);
+            cue[offset] = toBoundedFloat(cueLeft);
+            cue[offset + 1] = toBoundedFloat(cueRight);
         }
         if (observeEnd && (startedEnded || (crossing && frame >= crossing))) {
             const auto offset = static_cast<std::size_t>(frame) * 2;

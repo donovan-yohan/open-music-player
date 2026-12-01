@@ -66,6 +66,7 @@ part 'signed_queue_pair_cases.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
+part 'signed_queue_dry_eq_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 

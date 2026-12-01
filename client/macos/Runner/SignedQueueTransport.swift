@@ -110,6 +110,7 @@ struct SignedQueueNativeAPI {
 
     let submit: Submit
     let read: Read
+    let eqSubmit: Submit?
   }
 
 
@@ -229,7 +230,8 @@ struct SignedQueueNativeAPI {
       poll: symbol("sq_transport_poll_v2", TwoSlot.Poll.self))
     let mixer = twoSlot.flatMap { _ in
       try? Mixer(submit: symbol("sq_transport_mixer_submit_v1", Mixer.Submit.self),
-        read: symbol("sq_transport_mixer_read_v1", Mixer.Read.self))
+        read: symbol("sq_transport_mixer_read_v1", Mixer.Read.self),
+        eqSubmit: try? symbol("sq_transport_mixer_submit_v2", Mixer.Submit.self))
     }
     let headphoneRoute = mixer.flatMap { _ in
       try? HeadphoneRoute(open: symbol("sq_transport_open_headphones_v1", HeadphoneRoute.Open.self),
@@ -1062,10 +1064,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       sourceRateHz: $0.rate, baseSpeed: baseRate, playback: playing ? .playing : .paused) }
   }
 
-  func wire(_ sample: Sample, token: String) -> [String: Any] {
+  func wire(_ sample: Sample, token: String, activating: Bool = false) -> [String: Any] {
     let t = sample.transport
     let f = sample.file
-    return ["token": token, "sourceId": Int64(source), "generation": Int64(generation),
+    var wire: [String: Any] = ["token": token, "sourceId": Int64(source), "generation": Int64(generation),
       "assignmentSequence": Int64(clamping: f.assignment_sequence),
       "sourceRateHz": Int64(f.source_rate_hz), "sourceFrames": Int64(clamping: f.source_frames),
       "sourceFrame": t.source_frame, "playing": playing, "rendererPlaying": t.playing != 0,
@@ -1077,6 +1079,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "missingPcm": f.flags & UInt32(SQ_TRANSPORT_FILE_NO_DATA) != 0,
       "renderedFrames": Int64(clamping: t.rendered_frames),
       "structuralSequence": Int64(clamping: t.completed_structural_sequence)]
+    if activating, api.mixer?.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
+    return wire
   }
 
   private func pollBoth(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_snapshot_v2? {
@@ -1117,6 +1121,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         ["sourceId": Int64(t.source_id), "generation": Int64(t.generation)]
       }
       var wire: [String: Any] = ["status": "ready", "outputEpoch": epoch, "slotA": key(a), "slotB": key(b)]
+      if mixer.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
       if let stripVisit {
         func strip(_ t: sq_transport_snapshot_v1) -> FLX4MixerStripKey {
           .init(outputEpoch: epoch, source: Int64(t.source_id), generation: Int64(t.generation))
@@ -1128,6 +1133,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       return wire
     case .submit(var command):
       if replacingPrimary && command.slot != Self.slotB { return pending }
+      let submit: SignedQueueNativeAPI.Mixer.Submit
+      if command.operation >= UInt32(SQ_TRANSPORT_MIXER_EQ_LOW) {
+        guard let eqSubmit = mixer.eqSubmit else { return ["status": "unavailable"] }
+        submit = eqSubmit
+      } else { submit = mixer.submit }
       // Runner retires B even if its native detach hits BUSY.
       if command.slots.1.source_id != 0, standby?.retiring == true { throw SignedQueueError("retiring") }
       if let epoch = primaryOutputEpoch, epoch != command.output_stream_epoch {
@@ -1138,7 +1148,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       let scope: MixerScope = command.slot == SQ_TRANSPORT_MIXER_PAIR ? .pair(a, b) :
         command.slot == Self.slotB ? .standby(b) : .primary(a)
       let epoch = command.output_stream_epoch
-      let wireSequence = try submitMixer(host, mixer, &command) {
+      let wireSequence = try submitMixer(host, mixer, &command, submit: submit) {
         .normal(MixerAdmission(sequence: $0, epoch: epoch, scope: scope))
       }
       guard let wireSequence else { return pending }
@@ -1228,10 +1238,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   // The sole producer write for both families: a successful native submit
   // records one typed obligation before either family can write again.
   private func submitMixer(_ host: OpaquePointer, _ mixer: SignedQueueNativeAPI.Mixer,
-      _ command: inout sq_transport_mixer_command_v1, _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
+      _ command: inout sq_transport_mixer_command_v1, submit: SignedQueueNativeAPI.Mixer.Submit? = nil,
+      _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
     guard try settleMixerJournal(host, mixer) else { return nil }
     var sequence: UInt64 = 0
-    let result = mixer.submit(host, owner, &command, &sequence)
+    let result = (submit ?? mixer.submit)(host, owner, &command, &sequence)
     guard result == transportOK else {
       guard sequence == 0 else { throw SignedQueueError("native_receipt") }
       if result == transportBusy { return nil }
@@ -3028,14 +3039,21 @@ final class SignedQueueTransport {
       }
       return .init(source_id: source, generation: generation)
     }
-    guard let value, let operation = f["operation"] as? String,
-      ((operation == "filter" ? -1.0 : 0)...1).contains(value) else { return nil }
+    guard let value, let operation = f["operation"] as? String else { return nil }
+    let eq = operation == "eqLow" || operation == "eqMid" || operation == "eqHigh"
+    guard ((eq ? -6.0 : operation == "filter" ? -1.0 : 0)...(eq ? 6.0 : 1.0)).contains(value) else { return nil }
     var command = sq_transport_mixer_command_v1()
     command.output_stream_epoch = epoch
     command.value = value
     switch operation {
-    case "filter", "fader":
-      command.operation = UInt32(operation == "filter" ? SQ_TRANSPORT_MIXER_FILTER : SQ_TRANSPORT_MIXER_FADER)
+    case "filter", "fader", "eqLow", "eqMid", "eqHigh":
+      switch operation {
+      case "filter": command.operation = UInt32(SQ_TRANSPORT_MIXER_FILTER)
+      case "eqLow": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_LOW)
+      case "eqMid": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_MID)
+      case "eqHigh": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_HIGH)
+      default: command.operation = UInt32(SQ_TRANSPORT_MIXER_FADER)
+      }
       switch f["slot"] as? String {
       case "A":
         guard let a = key("slotA"), a.source_id != 0, f["slotB"] == nil else { return nil }
@@ -3560,7 +3578,10 @@ final class SignedQueueTransport {
       op.step = .publish
     case .publish: break
     }
-    if case .publish = op.step { return d.wire(sample, token: token) }
+    if case .publish = op.step {
+      if case .activate = op.action { return d.wire(sample, token: token, activating: true) }
+      return d.wire(sample, token: token)
+    }
     return nil
   }
 
