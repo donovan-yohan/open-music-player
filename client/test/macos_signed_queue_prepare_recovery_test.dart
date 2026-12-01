@@ -16,9 +16,8 @@ import 'support/fake_playback_cache_store.dart';
 
 const _channel = MethodChannel('soundq/signed_queue_transport');
 const _token = '00000000-0000-4000-8000-000000000001';
-const _skip = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT')
-    ? false
-    : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT';
+const _enabled = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+const _skip = _enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT';
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
@@ -27,6 +26,24 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(_channel, null);
     debugDefaultTargetPlatformOverride = null;
+  });
+
+  test('off-profile Prepare leaves the local WAV unpinned and sends no wire',
+      () async {
+    if (_enabled) debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final f = await _Fixture.create();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      calls.add(call.method);
+      return null;
+    });
+    expect(macosSignedQueueEnabled, isFalse);
+    expect(await f.prepare(), isNull);
+    await f.transport.retryParkedClose();
+    expect(f.transport.hasCustody, isFalse);
+    expect((await f.cache.clear()).deferredFiles, 0);
+    expect(await f.file.exists(), isFalse);
+    expect(calls, isEmpty);
   });
 
   test(

@@ -303,6 +303,8 @@ enum {
   SQ_TRANSPORT_MIXER_FILTER = 1, SQ_TRANSPORT_MIXER_FADER = 2,
   SQ_TRANSPORT_MIXER_CROSSFADER = 3, SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS = 4,
   SQ_TRANSPORT_MIXER_PFL = 5,
+  /* Opcode 6 is intentionally unsupported here. */
+  SQ_TRANSPORT_MIXER_EQ_LOW = 7, SQ_TRANSPORT_MIXER_EQ_MID = 8, SQ_TRANSPORT_MIXER_EQ_HIGH = 9,
   SQ_TRANSPORT_MIXER_PAIR = 2,
   SQ_TRANSPORT_STALE_EPOCH = 11,
   SQ_TRANSPORT_ROUTE_UNAVAILABLE = 12
@@ -423,6 +425,11 @@ SQ_API sq_transport_result sq_transport_close_vacant_a_v1(sq_transport_device **
  * OK means queued in the shared structural FIFO; any failure sets *sequence
  * to 0. BUSY does not retain intent. No mixer control starts a deck. */
 SQ_API sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Same command and post-block receipt as v1. Additionally admits ±6 dB
+ * EQ_LOW/MID/HIGH on one exact deck. 0 dB is flat. EQ precedes the sweep
+ * filter and all DJ attenuation; PFL uses the same pre-fader tone tap. */
+SQ_API sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *host, uint64_t owner,
     const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has

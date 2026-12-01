@@ -78,6 +78,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     MacosSignedQueueDeckB peer,
     double value
   })? _appliedMix;
+  final _appliedEq = <(DesktopDjSlot, SignedQueueEqBand), double>{};
   String? _notice;
 
   // The console can reparent its panel on resize; selection belongs to the
@@ -169,6 +170,67 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool get canToggleB => _acceptsInput && b != null;
   bool get canMix =>
       _acceptsInput && !_mixerUncertain && a != null && b != null;
+
+  double? appliedEq(DesktopDjSlot slot, SignedQueueEqBand band) {
+    if (!_current(_visit) ||
+        !_acknowledged ||
+        _mixerUncertain ||
+        !_auth.isAuthenticated ||
+        _auth.isBiometricLocked ||
+        (slot == DesktopDjSlot.a ? a : b) == null ||
+        !playback.signedQueueHasEq(slot)) {
+      return null;
+    }
+    // Each newly admitted native assignment starts flat. All edits come
+    // from this visit's exact post-block mixer receipts.
+    return _appliedEq[(slot, band)] ?? 0;
+  }
+
+  bool canEq(DesktopDjSlot slot, SignedQueueEqBand band) =>
+      _acceptsInput && appliedEq(slot, band) != null;
+
+  Future<void> _discoverEq(DesktopDjSlot slot, int visit) async {
+    _appliedEq.removeWhere((key, _) => key.$1 == slot);
+    final scope = _captureAuthScope();
+    await playback.discoverSignedQueueEq(slot, _primary, _peer,
+        routeCurrent: () => _current(visit) && scope());
+  }
+
+  void Function(double)? captureEq(DesktopDjSlot slot, SignedQueueEqBand band) {
+    if (!canEq(slot, band)) return null;
+    final visit = _visit, primary = _primary, peer = _peer;
+    final input = _inputEpoch, authRevision = _auth.sessionRevision;
+    final scope = _captureAuthScope();
+    bool current() =>
+        _current(visit) &&
+        scope() &&
+        _auth.sessionRevision == authRevision &&
+        _auth.isAuthenticated &&
+        !_auth.isBiometricLocked &&
+        (slot == DesktopDjSlot.a
+            ? identical(primary, _primary)
+            : identical(peer, _peer));
+    return (db) {
+      if (_inputEpoch != input || !current() || !canEq(slot, band)) return;
+      _run(() async {
+        if (!current()) return;
+        final result = await playback.setSignedQueueEq(
+            slot, band, db, primary, peer,
+            routeCurrent: current);
+        if (!current()) return;
+        switch (result) {
+          case SignedQueueMixerOutcome.applied:
+            _appliedEq[(slot, band)] = db;
+          case SignedQueueMixerOutcome.uncertain:
+            _mixerUncertain = true;
+            _notice = 'EQ change not confirmed';
+          case SignedQueueMixerOutcome.refused:
+            _notice = 'EQ change not applied';
+        }
+      });
+    };
+  }
+
   double? get appliedMix {
     final mix = _appliedMix;
     if (mix == null ||
@@ -252,6 +314,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       if (accepted && _ready) {
         _acknowledged = true;
         _parked = _a = cue;
+        await _discoverEq(DesktopDjSlot.a, visit);
       } else {
         _notice = _custody
             ? 'DJ output could not be confirmed'
@@ -291,6 +354,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         } else {
           _primary = ticket;
           _a = cue;
+          await _discoverEq(DesktopDjSlot.a, visit);
         }
       } else {
         MacosSignedQueueDeckB? ticket;
@@ -305,6 +369,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         } else {
           _peer = ticket;
           _b = cue;
+          await _discoverEq(DesktopDjSlot.b, visit);
         }
       }
     });
@@ -506,6 +571,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _primary = null;
     _peer = null;
     _appliedMix = null;
+    _appliedEq.clear();
   }
 
   Future<void> _run(Future<void> Function() action, {bool activating = false}) {

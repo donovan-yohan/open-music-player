@@ -87,7 +87,7 @@ struct Ramp {
 };
 enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer };
 struct CueTarget { bool enabled; };
-using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::FaderTarget,
+using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::EqTarget, mixer::FaderTarget,
                                  mixer::CrossfaderTarget, CueTarget>;
 static_assert(std::is_trivially_copyable_v<MixerTarget>);
 struct MixerChange {
@@ -472,6 +472,7 @@ struct Engine::Impl {
         } else {
             if (!matches(i)) { reject(); return; }
             if (const auto* filter = std::get_if<mixer::FilterTarget>(&update.target)) strip(i).applyFilter(*filter);
+            else if (const auto* eq = std::get_if<mixer::EqTarget>(&update.target)) strip(i).applyEq(*eq);
             else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
             else if (const auto* cue = std::get_if<CueTarget>(&update.target)) decks[i].cueSelected = cue->enabled;
             else { reject(); return; }
@@ -1503,6 +1504,14 @@ bool Engine::setMixerFilter(uint64_t sequence, uint64_t epoch, MixerDeck deck,
     auto& p = *impl_;
     const auto rate = mixer::ControlRate::fromHz(p.outputRate);
     const auto target = rate ? rate->filter(position) : std::nullopt;
+    const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+    return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
+}
+bool Engine::setMixerEq(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                        MixerAssignment assignment, mixer::EqBand band, double db) noexcept {
+    auto& p = *impl_;
+    const auto rate = mixer::ControlRate::fromHz(p.outputRate);
+    const auto target = rate ? rate->eq(band, db) : std::nullopt;
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
 }

@@ -162,10 +162,11 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     let a = CommandLine.arguments
     let modes = ["activation-refused", "refill-health", "range-source", "range-generation", "cue-play", "cue-pause",
                  "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-eof-busy",
-                 "keyed-native-refused", "keyed-unavailable"]
+                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy"]
     need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
     let mode = a[1]
     let keyed = mode.hasPrefix("keyed-")
+    let eqCase = mode.hasPrefix("dry-eq")
     guard let tmp = ProcessInfo.processInfo.environment["TMPDIR"], tmp.hasPrefix("/") else {
       fatalError("set TMPDIR to an absolute private scratch directory")
     }
@@ -176,9 +177,9 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     let aURL = dir.appendingPathComponent("primary.wav")
     let bURL = dir.appendingPathComponent("peer.wav")
     let peerFrames = 96
-    if keyed { try makeWAV(aURL, frames: 4096, peer: false) }
+    if keyed || eqCase { try makeWAV(aURL, frames: eqCase ? 32_768 : 4096, peer: false) }
     if mode != "activation-refused" {
-      try makeWAV(bURL, frames: keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7, peer: true)
+      try makeWAV(bURL, frames: eqCase ? 32_768 : keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7, peer: true)
     }
     let bundleURL = URL(fileURLWithPath: a[2], isDirectory: true)
     let bundle = Bundle(url: bundleURL)!
@@ -241,8 +242,15 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     }
     let batch = flx4.capture(UnsafePointer(list), binding: binding, openedAt: 1)!
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
-    let input: Wire = ["path": keyed ? aURL.path : a[3], "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
+    var input: Wire = ["path": keyed || eqCase ? aURL.path : a[3], "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
+    let prepareRequestId = "9C55B61C-3A84-4902-99FD-4EAA0A000618"
+    if eqCase { input["prepareRequestId"] = prepareRequestId }
     let prepared = try dispatch("prepare", input).get()
+    if eqCase {
+      need(prepared["prepareRequestId"] as? String == prepareRequestId &&
+        number(prepared, "sourceId") == 19 && number(prepared, "generation") == 5 &&
+        prepared["mixerEqVersion"] == nil, "exact Prepare receipt does not advertise EQ before activation")
+    }
     let token = prepared["token"] as! String
     let leased: Wire = ["token": token]
     need(loads == 1 && calls(0) == 0 && calls(1) == 0 && flx4.mayPublish(batch), "prepare did not claim or start")
@@ -313,6 +321,131 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
       need(closed["drained"] as? Bool == true && loads == 1 && calls(3) == 1 && reset() == 0, "exactly one close, fake owner drained")
       runner!.shutdown(); runner = nil
       wait("coordinator deallocated") { weakRunner == nil }
+    }
+    if eqCase {
+      let supported = mode == "dry-eq"
+      need((native.mixer?.eqSubmit != nil) == supported, "exact optional export")
+      let activationWire = try activation.get()
+      need(activationWire["prepareRequestId"] == nil &&
+        activationWire["mixerEqVersion"] as? Int == (supported ? 1 : nil), "activation advertises only the real export")
+      _ = try dispatch("play", leased, pump: true).get()
+      let aKey: [String: Int64] = ["sourceId": 19, "generation": 5]
+      let bKey: [String: Int64] = ["sourceId": 31, "generation": 7]
+      func checkState(_ occupied: Bool) throws {
+        let state = try dispatch("mixerState", leased).get()
+        let peer = state["slotB"] as? [String: Int64]
+        need(status(state) == "ready" && number(state, "outputEpoch") == epoch &&
+             state["slotA"] as? [String: Int64] == aKey &&
+             peer == (occupied ? bKey : ["sourceId": 0, "generation": 0]) &&
+             state["mixerEqVersion"] as? Int == (supported ? 1 : nil), "exact discovered epoch and strip keys")
+      }
+      func submitStrip(_ side: String, _ op: String, _ value: Double) throws -> Wire {
+        try dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch, "operation": op,
+          "slot": side, "slot\(side)": side == "A" ? aKey : bKey, "value": value]).get()
+      }
+      func observeMixer(_ admission: Wire) throws -> Wire {
+        try dispatch("mixerObserve", ["token": token, "outputEpoch": epoch,
+          "sequence": number(admission, "sequence")]).get()
+      }
+      func confirmed(_ admission: Wire) throws {
+        let got = try observeMixer(admission)
+        need(status(got) == "applied" && got["token"] as? String == token &&
+             number(got, "outputEpoch") == epoch && number(got, "sequence") == number(admission, "sequence") &&
+             number(got, "structuralSequence") >= number(admission, "sequence"), "post-block exact receipt")
+      }
+      func apply(_ side: String, _ op: String, _ target: Double, held: Bool = false) throws {
+        let admission = try submitStrip(side, op, target)
+        need(status(admission) == "submitted", "one mixer admission for \(side) \(op)")
+        let pending = try observeMixer(admission)
+        need(status(pending) == "pending", "no receipt before the callback")
+        if held {
+          typealias Hold = @convention(c) (UInt32, UInt32) -> Int32
+          typealias Release = @convention(c) () -> Void
+          let hold = unsafeBitCast(dlsym(native.image.handle, "sq_ffi_test_hold_signed")!, to: Hold.self)
+          let release = unsafeBitCast(dlsym(native.image.handle, "sq_ffi_test_finish_block")!, to: Release.self)
+          need(hold(32, 3) == 0, "real block published its snapshot before ACK")
+          let mid = try observeMixer(admission)
+          release()
+          need(status(mid) == "pending", "staged snapshot is not an ACK")
+        } else {
+          tick(32)
+        }
+        try confirmed(admission)
+      }
+      var pcmFrames = 0
+      func cursorPair() throws -> sq_transport_snapshot_v2 {
+        let state = try dispatch("mixerState", leased).get()
+        need(status(state) == "ready", "cursor sample from current device poll")
+        return locked { pair! }
+      }
+      func settleTone() { for _ in 0..<2 { tick(256) } }
+      func compare(_ peer: Bool, _ count: Int = 128) throws -> Double {
+        let before = try cursorPair()
+        let aStart = Int(before.slots.0.transport.source_frame)
+        let bStart = Int(before.slots.1.transport.source_frame)
+        tick(UInt32(count))
+        var sum = 0.0
+        for i in 0..<count {
+          for channel in 0..<2 {
+            let code = pcm(false, aStart+i, channel) + (peer ? pcm(true, bStart+i, channel) : 0)
+            let expected = Float(code) / 32768
+            let actual = sample(UInt32(2*i+channel))
+            need(actual.isFinite, "finite returned PCM")
+            let delta = Double(actual - expected)
+            sum += delta * delta
+            if delta == 0 { need(actual.bitPattern == expected.bitPattern, "bit exact nonzero dry PCM") }
+          }
+        }
+        let after = try cursorPair()
+        need(Int(after.slots.0.transport.source_frame) == aStart + count, "A cursor advances exactly once")
+        if peer {
+          need(Int(after.slots.1.transport.source_frame) == bStart + count, "B cursor advances exactly once")
+        }
+        pcmFrames += count
+        return sqrt(sum / Double(2*count))
+      }
+      try checkState(false)
+      let invalidGain = dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch,
+        "operation": "gain", "slot": "A", "slotA": aKey, "value": 1.0])
+      need(error(invalidGain)?.code == "invalid_arguments", "unsupported Gain never reaches the mixer")
+      let dryA = try compare(false)
+      need(dryA == 0, "old and new A start bit exact")
+      if supported {
+        try apply("A", "eqLow", 6, held: true)
+        settleTone()
+        let lowError = try compare(false)
+        need(lowError > 0.04, "A low shelf shapes DC and bass")
+        try apply("A", "eqLow", 0)
+      } else {
+        let refusal = try submitStrip("A", "eqLow", 6)
+        need(status(refusal) == "unavailable" && refusal["sequence"] == nil, "old dylib refuses without admission")
+      }
+      // Both images retain the v1 filter and fader through the same dispatcher.
+      try apply("A", "filter", 0)
+      try apply("A", "fader", 1)
+      let assignment = try configure(bID, throughWire: true)
+      try checkState(true)
+      let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": assignment]) { x, _ in x }).get()
+      need(status(play) == "submitted", "EQ/discovery did not play B")
+      settleTone()
+      let dryBoth = try compare(true)
+      need(dryBoth == 0, "exact nonzero A+B at flat, both images")
+      if supported {
+        for op in ["eqMid", "eqHigh"] {
+          try apply("B", op, -6)
+          settleTone()
+          let difference = try compare(true)
+          need(difference > 0.0002, "B \(op) changes returned stereo")
+          print("shape B \(op) rms=\(difference)")
+          try apply("B", op, 0)
+          settleTone()
+          let dryAgain = try compare(true)
+          need(dryAgain == 0, "exact neutral after warmed B \(op)")
+        }
+      }
+      try finish()
+      print("PASS \(mode) exact keyed stereo, \(pcmFrames) compared frames, one drained endpoint")
+      return
     }
     if keyed {
       _ = try dispatch("play", leased, pump: true).get()

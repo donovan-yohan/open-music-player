@@ -326,81 +326,160 @@ extension _OccupiedQueue on _SignedQueue {
       primary?._uncertain != true;
 
   Future<bool> _setPairCrossfader(
-      MacosSignedQueueDeckA? primary,
-      MacosSignedQueueDeckB peer,
-      double value,
-      bool Function() ownerCurrent) async {
-    final a = _primaryKey;
-    if (a == null ||
-        !value.isFinite ||
-        value < 0 ||
-        value > 1 ||
-        _mixerUncertain ||
-        !_ownsPair(a, primary, peer) ||
-        !ownerCurrent() ||
-        !_beginPairWork()) {
-      return false;
+          MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB peer,
+          double value,
+          bool Function() ownerCurrent) async =>
+      await _setMixer(primary, peer, value, ownerCurrent) ==
+      SignedQueueMixerOutcome.applied;
+
+  _PrimaryKey? _currentEqKey(DesktopDjSlot slot) {
+    final key = switch (slot) {
+      DesktopDjSlot.a => _legacyPrimaryUncertain || _primary?._uncertain == true
+          ? null
+          : _primaryKey,
+      DesktopDjSlot.b => _peer?.isCurrent == true ? _peer!._key : null,
+    };
+    return !parked && key?.epoch == _eqEpoch ? key : null;
+  }
+
+  bool _hasEq(DesktopDjSlot slot) {
+    final key = _currentEqKey(slot);
+    return !_mixerUncertain && key != null && _eqAssignments[slot] == key;
+  }
+
+  bool _ownsStrip(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB? peer, _PrimaryKey key) =>
+      _currentEqKey(slot) == key &&
+      (slot == DesktopDjSlot.a
+          ? identical(primary, _primary)
+          : identical(peer, _peer));
+
+  bool _matchesMixerState(Map<Object?, Object?> state, int epoch,
+          _PrimaryKey? a, _PrimaryKey? b, {required bool eq}) =>
+      state['token'] == _token &&
+      state['status'] == 'ready' &&
+      (!eq || _SignedQueue._supportsEq(state)) &&
+      _SignedQueue._int(state, 'outputEpoch') == epoch &&
+      (a == null || a.matchesAssignment(state['slotA'])) &&
+      (b == null || b.matchesAssignment(state['slotB']));
+
+  Future<void> _discoverEq(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB? peer, bool Function() ownerCurrent) async {
+    final key = _currentEqKey(slot);
+    if (key == null) return;
+    bool current() => ownerCurrent() && _ownsStrip(slot, primary, peer, key);
+    if (!current() || !_beginPairWork()) return;
+    try {
+      for (var i = 0; i < _SignedQueue._pairAttempts && current(); i++) {
+        final state = await _command('mixerState');
+        if (!current() || state['token'] != _token) return;
+        if (state['status'] == 'pending') {
+          await Future<void>.delayed(pollInterval);
+          continue;
+        }
+        if (_matchesMixerState(
+            state,
+            key.epoch,
+            slot == DesktopDjSlot.a ? key : null,
+            slot == DesktopDjSlot.b ? key : null,
+            eq: true)) {
+          _eqAssignments[slot] = key;
+        }
+        return;
+      }
+    } catch (_) {
+      // Optional discovery never faults or retires the ordinary dry output.
+    } finally {
+      _pairBusy = false;
     }
-    bool current() => ownerCurrent() && _ownsPair(a, primary, peer);
+  }
+
+  Future<SignedQueueMixerOutcome> _setMixer(MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB? peer, double value, bool Function() ownerCurrent,
+      {(DesktopDjSlot, SignedQueueEqBand)? eq}) async {
+    final slot = eq?.$1;
+    final a = slot == DesktopDjSlot.b ? null : _primaryKey;
+    final b = slot == DesktopDjSlot.a ? null : peer?._key;
+    final key = a ?? b;
+    bool current() =>
+        ownerCurrent() &&
+        (slot == null
+            ? a != null && peer != null && _ownsPair(a, primary, peer)
+            : key != null &&
+                _hasEq(slot) &&
+                _ownsStrip(slot, primary, peer, key));
+    if (key == null ||
+        !value.isFinite ||
+        value < (eq == null ? 0 : -6) ||
+        value > (eq == null ? 1 : 6) ||
+        _mixerUncertain ||
+        !current() ||
+        !_beginPairWork()) {
+      return SignedQueueMixerOutcome.refused;
+    }
     var possiblyAdmitted = false;
+    SignedQueueMixerOutcome missed() => possiblyAdmitted
+        ? SignedQueueMixerOutcome.uncertain
+        : SignedQueueMixerOutcome.refused;
     try {
       final state = await _command('mixerState');
       if (!current() ||
-          state['token'] != _token ||
-          state['status'] != 'ready' ||
-          _SignedQueue._int(state, 'outputEpoch') != a.epoch ||
-          !a.matchesAssignment(state['slotA']) ||
-          !peer._key.matchesAssignment(state['slotB'])) {
-        return false;
+          !_matchesMixerState(state, key.epoch, a, b, eq: eq != null)) {
+        return missed();
       }
-      final aSample = primary?._sample ?? _accepted!;
-      final bSample = peer._sample!;
-      final floor = [aSample.sequence, bSample.sequence, _pairFrontier]
-          .reduce((a, b) => a > b ? a : b);
+      final floor = [
+        if (a != null) (primary?._sample ?? _accepted!).sequence,
+        if (b != null) peer!._sample!.sequence,
+        _pairFrontier,
+      ].reduce((a, b) => a > b ? a : b);
       possiblyAdmitted = true;
       final admission = await _command('mixerSubmit', {
-        'outputEpoch': a.epoch,
-        'operation': 'crossfader',
+        'outputEpoch': key.epoch,
+        'operation': eq?.$2.name ?? 'crossfader',
         'value': value,
-        'slotA': a.assignmentWire,
-        'slotB': peer._identity,
+        if (slot != null) 'slot': slot.name.toUpperCase(),
+        if (a != null) 'slotA': a.assignmentWire,
+        if (b != null) 'slotB': b.assignmentWire,
       });
-      if (admission['token'] != _token) return false;
+      if (admission['token'] != _token) return missed();
       if (admission['status'] == 'pending' ||
           admission['status'] == 'unavailable') {
         possiblyAdmitted = false;
-        return false;
+        return missed();
       }
       if (admission['status'] != 'submitted' ||
-          _SignedQueue._int(admission, 'outputEpoch') != a.epoch) {
-        return false;
+          _SignedQueue._int(admission, 'outputEpoch') != key.epoch) {
+        return missed();
       }
       final sequence = _SignedQueue._int(admission, 'sequence', min: floor + 1);
       // Read only the original admission, even if its caller retired while
       // Submit or Observe was held. No successor can enter this mixer lane.
       for (var i = 0; i < _SignedQueue._pairAttempts && !parked; ++i) {
         final reply = await _command('mixerObserve', {
-          'outputEpoch': a.epoch,
+          'outputEpoch': key.epoch,
           'sequence': sequence,
         });
-        if (reply['token'] != _token) return false;
+        if (reply['token'] != _token) return missed();
         if (reply['status'] == 'pending') {
           await Future<void>.delayed(pollInterval);
           continue;
         }
         if ((reply['status'] != 'applied' && reply['status'] != 'refused') ||
-            _SignedQueue._int(reply, 'outputEpoch') != a.epoch ||
+            _SignedQueue._int(reply, 'outputEpoch') != key.epoch ||
             _SignedQueue._int(reply, 'sequence') != sequence) {
-          return false;
+          return missed();
         }
         _pairFrontier =
             _SignedQueue._int(reply, 'structuralSequence', min: sequence);
         possiblyAdmitted = false;
-        return current() && reply['status'] == 'applied';
+        return current() && reply['status'] == 'applied'
+            ? SignedQueueMixerOutcome.applied
+            : missed();
       }
-      return false;
+      return missed();
     } catch (_) {
-      return false;
+      return missed();
     } finally {
       if (possiblyAdmitted) _mixerUncertain = true;
       _pairBusy = false;

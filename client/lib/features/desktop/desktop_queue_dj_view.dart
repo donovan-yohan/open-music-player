@@ -10,6 +10,7 @@ import '../../shared/models/track.dart'
     show TrackArtworkKind, trackArtworkKindFromPayload;
 import '../../shared/widgets/song_list_item.dart';
 import '../../shared/widgets/track_artwork.dart';
+import 'desktop_queue_dj_eq.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
 
@@ -681,7 +682,8 @@ class _Mixer extends StatelessWidget {
                   const Row(
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                       children: [Text('A'), Text('Channel'), Text('B')]),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
+                  DesktopQueueDjEq(visit: visit),
                   for (final control in [
                     'Gain',
                     'Filter',
@@ -689,7 +691,7 @@ class _Mixer extends StatelessWidget {
                     'Level'
                   ])
                     Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        padding: const EdgeInsets.symmetric(vertical: 2),
                         child: Row(children: [
                           Expanded(
                               child: Icon(Icons.horizontal_rule,
@@ -706,9 +708,6 @@ class _Mixer extends StatelessWidget {
                                 color: colors.outlineVariant),
                           ),
                         ])),
-                  const SizedBox(height: 3),
-                  Text('Channel controls unavailable',
-                      style: Theme.of(context).textTheme.labelSmall),
                 ])),
             if (ack != null)
               Text('Crossfader • ${(ack * 100).round()}% B applied',

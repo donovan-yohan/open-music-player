@@ -106,7 +106,7 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
         expect(inside('No played tracks'), findsOneWidget);
         // This routed slice has no headphone/PFL ingress. Exercise the area
         // as unavailable; no command, even after an exact Deck B load.
-        expect(find.text('Channel controls unavailable'), findsOneWidget);
+        expect(_rk('queue_dj_headphone_B_unavailable'), findsOneWidget);
         final beforeHeadphones =
             fixture.wire.calls.where((m) => m != 'snapshot').toList();
         await tester.tap(find.text('Headphones'), warnIfMissed: false);

@@ -619,6 +619,47 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return transport.setCrossfader(primary, peer, value, () => a() && b());
   }
 
+  bool signedQueueHasEq(DesktopDjSlot slot) =>
+      signedQueueDeckHostReady && _signedQueueTransport?.hasEq(slot) == true;
+
+  Future<void> discoverSignedQueueEq(DesktopDjSlot slot,
+      MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer,
+      {required bool Function() routeCurrent}) async {
+    final transport = _signedQueueTransport;
+    final owner = _captureEqOwner(slot, transport, peer, routeCurrent);
+    if (owner == null) return;
+    await transport!.discoverEq(slot, primary, peer, owner);
+  }
+
+  Future<SignedQueueMixerOutcome> setSignedQueueEq(
+      DesktopDjSlot slot,
+      SignedQueueEqBand band,
+      double db,
+      MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB? peer,
+      {required bool Function() routeCurrent}) async {
+    final transport = _signedQueueTransport;
+    final owner = _captureEqOwner(slot, transport, peer, routeCurrent);
+    if (owner == null) return SignedQueueMixerOutcome.refused;
+    return transport!.setEq(slot, band, db, primary, peer, owner);
+  }
+
+  bool Function()? _captureEqOwner(
+      DesktopDjSlot slot,
+      MacosSignedQueueTransport? transport,
+      MacosSignedQueueDeckB? peer,
+      bool Function() routeCurrent) {
+    if (transport == null || !signedQueueDeckHostReady) return null;
+    final cue = slot == DesktopDjSlot.a
+        ? _signedPrimaryCue(transport)
+        : peer == null
+            ? null
+            : _signedPeerCue(peer);
+    if (cue == null) return null;
+    final current = _captureSignedQueueCue(cue, routeCurrent);
+    return () => signedQueueDeckHostReady && current();
+  }
+
   PlaybackCue? _signedPrimaryCue(MacosSignedQueueTransport? transport) =>
       snapshot.cues
           .where((cue) => cue.cueId == transport?.primaryOccurrenceId)
