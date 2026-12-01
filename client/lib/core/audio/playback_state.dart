@@ -1938,7 +1938,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             loopMode: _loopMode,
             session: _queueController.session,
           );
-    unawaited(store.save(snapshot));
+    unawaited(store.save(snapshot).catchError((Object _) {
+      if (kDebugMode) debugPrint('Queue checkpoint save failed');
+    }));
   }
 
   Future<void> skipToIndex(int index) async {

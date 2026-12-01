@@ -1956,8 +1956,10 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             if (observePlayed && &d <= &p.decks[1]) {
                 const uint32_t slot = stemDeck ? 0 : 1;
                 if (!contributionOffsets[slot] && mainLevel > 0) {
-                    const auto lMaster = static_cast<float>(mainLevel * l);
-                    const auto rMaster = static_cast<float>(mainLevel * r);
+                    // Classify the summands at mix precision: a wide finite
+                    // product can cancel with its peer before float egress.
+                    const auto lMaster = mainLevel * l;
+                    const auto rMaster = mainLevel * r;
                     contributes[slot] = std::isfinite(lMaster) && std::isfinite(rMaster) &&
                         (lMaster != 0 || rMaster != 0);
                 }

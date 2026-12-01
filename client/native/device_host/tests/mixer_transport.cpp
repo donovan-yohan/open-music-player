@@ -96,10 +96,9 @@ struct Played {
   decltype(&sq_transport_master_reader_release_v1) release = nullptr;
   Reader *reader = nullptr;
   uint64_t epoch = 0;
+  bool compare_predecessor = false;
 
   void bind(sq_transport_device *host, uint64_t stream_epoch) {
-    // Allow the exact executable to exercise real predecessor PCM with no
-    // contribution API. Zero is the only evidence the old interface supplies.
     Dl_info info{};
     assert(dladdr(dlsym(RTLD_DEFAULT, "sq_transport_create"), &info) != 0);
     printf("loaded %s\n", info.dli_fname);
@@ -108,7 +107,10 @@ struct Played {
     release = reinterpret_cast<decltype(release)>(dlsym(RTLD_DEFAULT, "sq_transport_master_reader_release_v1"));
     assert((open && next && release) || (!open && !next && !release));
     epoch = stream_epoch;
-    if (!open) return;
+    if (!open) {
+      assert(compare_predecessor && "candidate fixture requires the Played reader ABI");
+      return;
+    }
     assert(open(host, owner + 1, epoch, &reader) == SQ_TRANSPORT_WRONG_OWNER && !reader);
     assert(open(host, owner, epoch + 1, &reader) == SQ_TRANSPORT_STALE_EPOCH && !reader);
     assert(open(host, owner, epoch, &reader) == SQ_TRANSPORT_OK && reader);
@@ -121,6 +123,7 @@ struct Played {
   Event read(sq_transport_result want = SQ_TRANSPORT_OK) {
     Event out{};
     if (reader) assert(next(reader, owner, epoch, &out) == want);
+    else assert(compare_predecessor && !open && want == SQ_TRANSPORT_OK);
     return out;
   }
   void empty(sq_transport_result want = SQ_TRANSPORT_OK) {
@@ -1716,8 +1719,85 @@ bool played_handback(const std::array<std::string, 2> &paths) {
   return ok;
 }
 
-bool played_discrete(const std::array<std::string, 2> &paths) {
+bool played_reader_open() {
   Played receipts;
+  sq_transport_device *host = nullptr;
+  assert(sq_transport_create(owner, rate, block, &host) == SQ_TRANSPORT_OK);
+  Snapshot state{};
+  assert(sq_transport_poll_v2(host, owner, &state) == SQ_TRANSPORT_OK);
+  const auto epoch = state.slots[a].transport.output_stream_epoch;
+  assert(epoch);
+  receipts.bind(host, epoch);
+  assert(receipts.reader);
+  const auto original = receipts.reader;
+  assert(receipts.release(&receipts.reader, owner + 1) == SQ_TRANSPORT_WRONG_OWNER && receipts.reader == original);
+  // Output has never opened: the live reader alone must refuse the duplicate.
+  const auto duplicate = receipts.open(host, owner, epoch, &receipts.reader);
+  const bool preserved = receipts.reader == original;
+  printf("duplicate open: status=%d preserved=%d\n", static_cast<int>(duplicate), preserved);
+  assert(duplicate == SQ_TRANSPORT_BAD_STATE);
+  // Keep the actual observation separate from cleanup: on RED only this test
+  // has a spare copy, so it can still prove and release the stranded reader.
+  if (!preserved) receipts.reader = original;
+  assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+  assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
+  constexpr float pcm[]{.125f, -.25f, .125f, -.25f};
+  uint64_t load = 0, play = 0;
+  assert(sq_transport_attach_pcm(host, owner, ids[a], 5, rate, pcm, 2, 1, &load) == SQ_TRANSPORT_OK && load);
+  assert(sq_ffi_test_callback(1) == 0 && sq_ffi_test_sample(0) == 0 && sq_ffi_test_sample(1) == 0);
+  receipts.empty();
+  const sq_transport_command_v1 go{ids[a], 5, 0, 0, 0, 0, SQ_TRANSPORT_PLAY, 0};
+  assert(sq_transport_control(host, owner, &go, &play) == SQ_TRANSPORT_OK && play > load);
+  assert(sq_ffi_test_callback(1) == 0 && sq_ffi_test_sample(0) == pcm[0] && sq_ffi_test_sample(1) == pcm[1]);
+  Close closed{};
+  assert(sq_transport_close_v1(&host, owner, epoch, &closed) == SQ_TRANSPORT_OK && !host && closed.drained);
+  const bool earned = receipts.expect(a, 5, load, load, play, 1);
+  receipts.empty();
+  assert(receipts.release(&receipts.reader, owner) == SQ_TRANSPORT_OK && !receipts.reader);
+  return preserved && earned;
+}
+
+bool played_reader_destination() {
+  Played receipts;
+  Fixture f({}, rate, {1, 1}, false, block, &receipts);
+  assert(receipts.reader);
+  const auto original = receipts.reader;
+  constexpr auto peer = owner + 1;
+  sq_transport_device *other = nullptr;
+  assert(sq_transport_create(peer, rate, block, &other) == SQ_TRANSPORT_OK);
+  Snapshot other_state{};
+  assert(sq_transport_poll_v2(other, peer, &other_state) == SQ_TRANSPORT_OK);
+  const auto epoch = other_state.slots[a].transport.output_stream_epoch;
+  assert(epoch && epoch != f.epoch);
+  // Even a different vacant host must not replace a caller's occupied output.
+  auto destination = original;
+  const auto wrong_owner = receipts.open(other, owner, epoch, &destination);
+  const bool owner_preserved = destination == original;
+  destination = original;
+  const auto stale = receipts.open(other, peer, f.epoch, &destination);
+  const bool epoch_preserved = destination == original;
+  destination = original;
+  const auto occupied = receipts.open(other, peer, epoch, &destination);
+  const bool occupied_preserved = destination == original;
+  printf("occupied output: wrong owner=%d preserved=%d stale epoch=%d preserved=%d valid peer=%d preserved=%d\n",
+      static_cast<int>(wrong_owner), owner_preserved, static_cast<int>(stale), epoch_preserved,
+      static_cast<int>(occupied), occupied_preserved);
+  assert(wrong_owner == SQ_TRANSPORT_WRONG_OWNER && stale == SQ_TRANSPORT_STALE_EPOCH);
+  // If a regression admitted the occupied call, release that new handle too.
+  if (occupied == SQ_TRANSPORT_OK) assert(receipts.release(&destination, peer) == SQ_TRANSPORT_OK && !destination);
+  Played::Reader *fresh = nullptr;
+  assert(receipts.open(other, peer, epoch, nullptr) == SQ_TRANSPORT_INVALID);
+  const auto first = receipts.open(other, peer, epoch, &fresh);
+  const bool opened = first == SQ_TRANSPORT_OK && fresh;
+  printf("null-initialized peer first open: status=%d opened=%d\n", static_cast<int>(first), opened);
+  assert(sq_transport_close(&other, peer) == SQ_TRANSPORT_OK && !other);
+  if (fresh) assert(receipts.release(&fresh, peer) == SQ_TRANSPORT_OK && !fresh);
+  return owner_preserved && epoch_preserved && occupied == SQ_TRANSPORT_BAD_STATE && occupied_preserved && opened;
+}
+
+bool played_discrete(const std::array<std::string, 2> &paths, bool compare_predecessor) {
+  Played receipts;
+  receipts.compare_predecessor = compare_predecessor;
   Fixture f(paths, rate, {1, 1}, true, block, &receipts); f.start();
   f.stage(a); f.ready(a); f.stage(b); const auto load = f.ready(b);
   const auto traversal = f.control(b, SQ_TRANSPORT_SEEK_PAUSED, 8);
@@ -1775,8 +1855,12 @@ void played_saturation() {
 }
 
 int main(int argc, char **argv) {
-  assert(argc == 3);
+  assert(argc == 3 || argc == 4);
   const std::string test(argv[2]);
+  // Only the exact discrete PCM comparison opts into the old, reader-less ABI.
+  const bool compare_predecessor = argc == 4 && test == "played_discrete" &&
+      std::strcmp(argv[3], "--compare-predecessor") == 0;
+  if (argc == 4 && !compare_predecessor) return 2;
   constexpr std::array release_cases{
       "close_release_a_end", "close_release_a_cancel", "close_release_b_end", "close_release_b_cancel",
       "close_release_mixed", "close_release_forward_unsettled", "close_release_settled_a", "close_release_settled_b",
@@ -1805,7 +1889,7 @@ int main(int argc, char **argv) {
   constexpr std::array played_cases{
       "played_a", "played_b", "played_both", "played_order", "played_cancel", "played_refusals",
       "played_missing", "played_eof", "played_replacement", "played_handback", "played_discrete",
-      "played_saturation"};
+      "played_saturation", "played_reader_open", "played_reader_destination"};
   if (test.rfind("played_", 0) == 0 && !listed(played_cases)) {
     std::fprintf(stderr, "unknown mixer transport case: %s\n", test.c_str());
     return 2;
@@ -1852,9 +1936,11 @@ int main(int argc, char **argv) {
   else if (test == "played_eof") passed = played_eof(paths);
   else if (test == "played_replacement") passed = played_replacement(paths);
   else if (test == "played_handback") passed = played_handback(paths);
-  else if (test == "played_discrete") passed = played_discrete(paths);
+  else if (test == "played_discrete") passed = played_discrete(paths, compare_predecessor);
   else if (test == "played_saturation") played_saturation();
+  else if (test == "played_reader_open") passed = played_reader_open();
+  else if (test == "played_reader_destination") passed = played_reader_destination();
   else assert(false);
   assert(unlink(paths[a].c_str()) == 0 && unlink(paths[b].c_str()) == 0 && rmdir(dir.c_str()) == 0);
-  return passed ? 0 : 1; // A route-only RED, after every PCM, cursor and ACK assertion passed.
+  return passed ? 0 : 1; // Report evidence failures after the fixture has cleaned up.
 }

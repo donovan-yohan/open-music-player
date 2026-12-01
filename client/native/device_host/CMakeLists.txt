@@ -126,7 +126,8 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
           close_master_split_traversal close_master_split_route close_master_split_retire
           close_master_split_silent_prefix
           played_a played_b played_both played_order played_cancel played_refusals played_missing played_eof
-          played_replacement played_handback played_discrete played_saturation)
+          played_replacement played_handback played_discrete played_saturation
+          played_reader_open played_reader_destination)
         add_test(NAME device_mixer_${case} COMMAND device_mixer_transport "${CMAKE_CURRENT_BINARY_DIR}" ${case})
         set_tests_properties(device_mixer_${case} PROPERTIES TIMEOUT 30)
       endforeach()

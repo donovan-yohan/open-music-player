@@ -199,7 +199,9 @@ typedef struct sq_transport_master_contribution_v1 {
 } sq_transport_master_contribution_v1;
 
 /* Optional, one reader per host, acquired before opening output. Use only on
- * the serialized control lane. This reader stays valid after host close;
+ * the serialized control lane. Pass a pointer to a NULL-initialized handle on
+ * first open. An occupied destination is refused; failure leaves *out unchanged.
+ * This reader stays valid after host close;
  * drain after a successful close, then release. No operation implicitly
  * closes or controls audio. A released reader cannot be reopened. */
 SQ_API sq_transport_result sq_transport_master_reader_open_v1(sq_transport_device *host,

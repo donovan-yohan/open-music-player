@@ -498,10 +498,9 @@ sq_transport_result sq_transport_create(uint64_t owner, uint32_t rate, uint32_t 
 sq_transport_result sq_transport_master_reader_open_v1(sq_transport_device *h, uint64_t owner,
     uint64_t epoch, sq_transport_master_reader_v1 **out) {
   if (!out) return SQ_TRANSPORT_INVALID;
-  *out = nullptr;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
   if (epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
-  if (h->device || h->opened || h->output.contributions) return SQ_TRANSPORT_BAD_STATE;
+  if (h->device || h->opened || h->output.contributions || *out) return SQ_TRANSPORT_BAD_STATE;
   try {
     auto reader = std::make_unique<sq_transport_master_reader_v1>();
     reader->owner = owner;
