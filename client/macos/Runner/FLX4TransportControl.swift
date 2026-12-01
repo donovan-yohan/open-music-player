@@ -1,0 +1,1297 @@
+import CoreMIDI
+import Foundation
+
+// This is a Swift-only handshake with the *selected* signed transport driver.
+// No native handle crosses Flutter or enters the MIDI mailbox.
+// After claim, all calls on that handle (including snapshot/close) use this lane.
+// Implementations must not synchronously reenter the lane or wait for Main.
+protocol FLX4SignedTransportDriver: AnyObject {
+  func submitJog(owner: UInt64, command: sq_transport_command_v1) -> sq_transport_result
+  func readTransport(owner: UInt64, into snapshot: inout sq_transport_snapshot_v1) -> sq_transport_result
+
+  func deckBInput() -> FLX4DeckBInput?
+  func submitDeckBJog(_ anchor: FLX4DeckBAnchor, command: sq_transport_command_v1, admit: () -> Bool)
+    -> (result: sq_transport_result, sequence: UInt64)
+
+  // Window teardown or an unexpected non-BUSY ABI refusal. Gate/drain the *owned*
+  // output here; the driver owns any later close retry, never Runner or Dart.
+  func revokeJogDriver(failure: sq_transport_result?)
+}
+
+extension FLX4SignedTransportDriver {
+  func deckBInput() -> FLX4DeckBInput? { nil }
+  func submitDeckBJog(_ anchor: FLX4DeckBAnchor, command: sq_transport_command_v1, admit: () -> Bool)
+    -> (result: sq_transport_result, sequence: UInt64) { (sq_transport_result(SQ_TRANSPORT_BAD_STATE), 0) }
+}
+
+struct FLX4DeckBAnchor: Equatable {
+  let owner: UInt64
+  let source: UInt64
+  let generation: UInt64
+  let outputEpoch: UInt64
+  var traversal: UInt64
+}
+
+struct FLX4DeckBInput {
+  var anchor: FLX4DeckBAnchor
+  let assignment: FLX4TransportControl.Assignment
+  let topEnabled: Bool
+  let lastGesture: UInt64
+}
+
+// Exact callback assignment, independent of jog traversal and the peer slot.
+struct FLX4MixerStripKey: Equatable {
+  let outputEpoch, source, generation: Int64
+}
+
+fileprivate struct FLX4MixerStripStamp: Equatable {
+  let visit: Int64
+  let key: FLX4MixerStripKey
+  let notBefore: MIDITimeStamp
+  let incarnation: UUID
+}
+
+final class FLX4TransportControl {
+  enum Playback { case playing, paused }
+  struct Assignment {
+    let owner: UInt64
+    let source: UInt64
+    let generation: UInt64
+    let sourceRateHz: UInt32
+    let baseSpeed: Double
+    let playback: Playback
+
+    fileprivate var isValid: Bool {
+      owner != 0 && source != 0 && generation != 0 &&
+        (8_000...192_000).contains(sourceRateHz) && (0.25...4).contains(baseSpeed)
+    }
+  }
+
+  struct Claim: Equatable {
+    fileprivate let id: UUID
+    fileprivate let owner: UInt64
+  }
+  struct Ticket: Equatable {
+    let claim: Claim
+    fileprivate let epoch: UUID
+  }
+  enum Update {
+    // Only publish an assignment from the driver's currently accepted attach and
+    // transport receipt. A queued/Busy Pause, Play, Seek or Attach is not acceptance.
+    case accepted(Assignment)
+    case parked
+    // Only after the signed output is drained and the old prototype is safe again.
+    case relinquished
+  }
+  enum Transition {
+    case stale
+    // No driver operation ran. Retry using only this successor ticket.
+    case draining(Ticket)
+    case rejectedAssignment(Ticket)
+    case updated(Ticket?)
+  }
+  enum Observation {
+    case snapshot(sq_transport_snapshot_v1, Ticket)
+    case refused(sq_transport_result)
+  }
+  struct LegacyBatch {
+    fileprivate let epoch: UUID
+    let messages: [FLX4MIDIMessage]
+  }
+
+  private let lane = DispatchQueue(label: "soundq.flx4.signed-controls", qos: .userInteractive)
+  private let inbox: Inbox
+  private let clock: () -> MIDITimeStamp
+  private let nanos: (MIDITimeStamp) -> UInt64
+  private let automatic: Bool
+  private var timer: DispatchSourceTimer?
+  private var driver: FLX4SignedTransportDriver?
+  private var driverRevoked = false
+  private var claim: Claim?
+  private var epoch = UUID()
+  private var closed = false
+  private var foreground = false
+  private var binding: UUID?
+  private let left = GestureLane(right: false)
+  private let right = GestureLane(right: true)
+  private var rightInput: FLX4DeckBInput?
+  private var rightParked = false
+  private var leftTransaction = false
+  private var lastAccepted: Assignment?
+
+  private final class GestureLane {
+    let right: Bool
+    var assignment: Assignment?
+    var wantsTop = false
+    var downTime: UInt64?
+    var motion: Intent?
+    var tempo: Intent?
+    var held: Held?
+    var lastGesture: UInt64 = 0
+
+    init(right: Bool) { self.right = right }
+
+    func retire() {
+      assignment = nil
+      wantsTop = false
+      downTime = nil
+      motion = nil
+      tempo = nil
+      if let gesture = held, gesture.terminal == nil {
+        held?.terminal = gesture.top ? .cancel : .rimReturn
+      }
+    }
+  }
+
+  private enum Op: Equatable {
+    case begin, move, end, cancel, rim, rimReturn
+    var wire: UInt32 {
+      switch self {
+      case .begin: return UInt32(SQ_TRANSPORT_TOP_BEGIN)
+      case .move: return UInt32(SQ_TRANSPORT_TOP_MOVE)
+      case .end: return UInt32(SQ_TRANSPORT_TOP_END)
+      case .cancel: return UInt32(SQ_TRANSPORT_TOP_CANCEL)
+      case .rim: return UInt32(SQ_TRANSPORT_RIM_STEP)
+      case .rimReturn: return UInt32(SQ_TRANSPORT_RIM_RETURN)
+      }
+    }
+  }
+  private struct Held {
+    let assignment: Assignment
+    let id: UInt64
+    let top: Bool
+    var anchor: FLX4DeckBAnchor?
+    var order: UInt64 = 1
+    var terminal: Op?
+    var motionUntil: UInt64?
+  }
+
+  // Holds are wall-clock bounded when native control is responsive. An ABI Busy
+  // retains the owed zero/return/terminal (not a delayed queue of old detents).
+  private static let topIdleNs: UInt64 = 40_000_000
+  private static let rimIdleNs: UInt64 = 80_000_000
+  private static let rightTempoIdleNs: UInt64 = 160_000_000
+
+  init(automatic: Bool = true, clock: @escaping () -> MIDITimeStamp = mach_absolute_time,
+       nanos: @escaping (MIDITimeStamp) -> UInt64 = FLX4TransportControl.hostNanos) {
+    self.automatic = automatic
+    self.clock = clock
+    self.nanos = nanos
+    inbox = Inbox(nanos: nanos)
+  }
+
+  // Call only after the legacy playback and already-delivered fallback seeks are
+  // quiesced, and with exclusive custody of the native handle. This is not an
+  // activation probe. With no caller the EventChannel prototype is unchanged.
+  func claimQuiescedLegacy(_ candidate: FLX4SignedTransportDriver, owner: UInt64) -> Ticket? {
+    dispatchPrecondition(condition: .onQueue(.main)) // Serialize with legacy delivery.
+    return lane.sync {
+      guard !closed, driver == nil, owner != 0 else { return nil }
+      let next = Claim(id: UUID(), owner: owner)
+      inbox.useLegacy(false)
+      claim = next
+      driver = candidate
+      driverRevoked = false
+      rightParked = false
+      leftTransaction = false
+      startTimer()
+      return Ticket(claim: next, epoch: epoch)
+    }
+  }
+
+  // Capture synchronously before starting work; refresh only from authoritative
+  // current driver/route state, not to make an old completion current again.
+  func ticket(for candidate: Claim) -> Ticket? {
+    lane.sync { claim == candidate ? Ticket(claim: candidate, epoch: epoch) : nil }
+  }
+
+  // Polling must not create a new jog epoch or interrupt an accepted gesture.
+  func observe(_ candidate: Claim) -> Observation? {
+    lane.sync {
+      guard candidate == claim, let driver, !driverRevoked else { return nil }
+      var snapshot = sq_transport_snapshot_v1()
+      let result = driver.readTransport(owner: candidate.owner, into: &snapshot)
+      let ticket = Ticket(claim: candidate, epoch: epoch)
+      return result == SQ_TRANSPORT_OK ? .snapshot(snapshot, ticket) : .refused(result)
+    }
+  }
+
+  // Assignment, rate and Play/Pause/Seek changes go through this barrier before the
+  // native operation. The old gesture may finish only on its original assignment.
+  // The operation may return .parked while waiting for a callback receipt, then a
+  // later operation updates the lane with a fresh ticket and the accepted state.
+  func reconfigure(_ ticket: Ticket, _ change: (FLX4SignedTransportDriver) -> Update) -> Transition {
+    lane.sync {
+      guard let driver, let claim, ticket == Ticket(claim: claim, epoch: epoch) else {
+        return .stale
+      }
+      retireAssignment()
+      leftTransaction = true
+      let next = Ticket(claim: claim, epoch: epoch)
+      flushTerminal(left)
+      guard epoch == next.epoch else { return .stale }
+      guard left.held == nil else { return .draining(next) }
+      switch change(driver) {
+      case .accepted(let accepted):
+        guard !driverRevoked, accepted.owner == claim.owner, accept(accepted) else {
+          return .rejectedAssignment(next)
+        }
+        lastAccepted = accepted
+        if foreground && binding != nil { left.assignment = accepted }
+        leftTransaction = false
+        updateInbox()
+      case .parked:
+        leftTransaction = true
+      case .relinquished:
+        retireRight()
+        right.held = nil
+        self.driver = nil
+        self.claim = nil
+        lastAccepted = nil
+        timer?.cancel()
+        timer = nil
+        inbox.useLegacy(true)
+        return .updated(nil)
+      }
+      return .updated(next)
+    }
+  }
+
+  // The low-rate endpoint calls these off Main. Busy/ACK retries must keep
+  // the original admitted epoch, even if the claim is still the same.
+  func withOwnedDriver<T>(
+    claim expected: Claim, ticket: Ticket? = nil,
+    _ body: (FLX4SignedTransportDriver) -> T
+  ) -> T? {
+    lane.sync {
+      guard expected == claim, let driver,
+        ticket == nil || ticket == Ticket(claim: expected, epoch: epoch) else { return nil }
+      return body(driver)
+    }
+  }
+
+  enum PrimaryCutover {
+    case admitted
+    case ready(Assignment)
+  }
+
+  // The commit and the left-input cutoff share this owner turn. Unlike an
+  // ordinary multi-step A operation, the replacement must not suspend B.
+  func withPrimaryCutover<T>(claim expected: Claim,
+                            _ body: () throws -> (T, PrimaryCutover?)) rethrows -> T? {
+    try lane.sync {
+      guard expected == claim, driver != nil, !driverRevoked else { return nil }
+      let (result, update) = try body()
+      switch update {
+      case .admitted:
+        // Native admits replacement only without an active A top/rim. Do not
+        // flush any old terminal or reinterpret an old packet on the new file.
+        inbox.setPrimaryPublication(false)
+        retireAssignment()
+        left.held = nil
+      case .ready(let accepted):
+        precondition(accepted.owner == expected.owner && accept(accepted))
+        lastAccepted = accepted
+        if foreground && binding != nil { left.assignment = accepted }
+        updateInbox()
+        // A discrete edge captured while no A was accepted cannot be
+        // delivered to a consumer after the new assignment is published.
+        inbox.setPrimaryPublication(true)
+      case nil: break
+      }
+      return result
+    }
+  }
+
+  // The driver invokes the barrier only after checking the exact B request's
+  // source/generation. Wrong or stale channel requests cannot cancel its peer.
+  func withDeckBDriver<T>(claim expected: Claim, retiringStrip: Bool = false,
+                           _ body: (_ fence: () -> Bool) -> T) -> T? {
+    lane.sync {
+      guard expected == claim, driver != nil, !driverRevoked else { return nil }
+      let result = body {
+        // The driver calls this only after validating the exact B request.
+        if retiringStrip { inbox.retireMixerStrips(onlyB: true) }
+        retireRight()
+        flushTerminal(right)
+        return right.held == nil
+      }
+      if !leftTransaction { refreshRight() }
+      return result
+    }
+  }
+
+  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true) {
+    lane.sync {
+      guard expected == claim else { return }
+      rightParked = true
+      inbox.retireMixerStrips()
+      if flushGestures {
+        retireBoth()
+      } else {
+        retireAssignment()
+        retireRight()
+        left.held = nil
+        right.held = nil
+        driverRevoked = true
+      }
+    }
+  }
+
+  // A concrete close gates the callback and drains its storage; it does not
+  // require a gesture callback that a failed HAL might never deliver.
+  func closeOwnedDriver(
+    _ expected: Claim, releasing: Bool, _ drain: (FLX4SignedTransportDriver) -> Bool
+  ) -> Bool {
+    lane.sync {
+      guard expected == claim, let driver else { return false }
+      rightParked = true
+      inbox.retireMixerStrips()
+      retireAssignment()
+      retireRight()
+      left.held = nil
+      right.held = nil
+      driverRevoked = true
+      guard drain(driver) else { return false }
+      if releasing {
+        self.driver = nil
+        claim = nil
+        lastAccepted = nil
+        timer?.cancel()
+        timer = nil
+        inbox.useLegacy(!closed)
+      }
+      return true
+    }
+  }
+
+  // Do not retire an in-flight ordinary command or revive input after a
+  // lifecycle change just because a passive poll observes EOF.
+  func endedOwnedPlayback(_ expected: Claim) {
+    lane.sync {
+      guard expected == claim, let a = left.assignment, a.playback == .playing else { return }
+      if left.held?.top == false { left.held?.terminal = .rimReturn }
+      if left.motion?.kind == .rim { left.motion = nil }
+      let paused = Assignment(owner: a.owner, source: a.source, generation: a.generation,
+        sourceRateHz: a.sourceRateHz, baseSpeed: a.baseSpeed, playback: .paused)
+      lastAccepted = paused
+      left.assignment = paused
+    }
+  }
+
+  func setForeground(_ active: Bool) {
+    let request = inbox.requestForeground(active, notBefore: clock())
+    lane.sync { changeForeground(active, request: request) }
+  }
+
+  func setForegroundAsync(_ active: Bool) {
+    let request = inbox.requestForeground(active, notBefore: clock())
+    lane.async { [self] in changeForeground(active, request: request) }
+  }
+
+  private func changeForeground(_ active: Bool, request: UUID) {
+    guard !closed else { return }
+    inbox.settleForeground(active, request: request)
+    guard active != foreground else { return }
+    foreground = active
+    retireBoth()
+  }
+
+  // A listener cancellation/port replacement retires both the route assignment
+  // and any work from that exact port incarnation before disposing the port.
+  func setBinding(_ generation: UUID?) {
+    lane.sync { changeBinding(generation) }
+  }
+
+  func setBindingFromAppKit(_ generation: UUID?) {
+    // Preserve ordinary capture from the first connected fallback packet.
+    // When signed work owns the lane, do not wait for HAL/worker calls on Main.
+    if inbox.legacyEnabled() { setBinding(generation) }
+    else { lane.async { [self] in changeBinding(generation) } }
+  }
+
+  private func changeBinding(_ generation: UUID?) {
+    guard !closed, generation != binding else { return }
+    binding = generation
+    retireBoth()
+  }
+
+  func shutdown() {
+    lane.sync {
+      guard !closed else { return }
+      closed = true
+      binding = nil
+      retireAssignment()
+      retireRight()
+      inbox.useLegacy(false)
+      timer?.cancel()
+      timer = nil
+      if !driverRevoked { driver?.revokeJogDriver(failure: nil) }
+      driver = nil
+      claim = nil
+      left.held = nil
+      right.held = nil
+    }
+  }
+
+  // Called inside the existing CoreMIDI input block. The borrowed list is never
+  // retained. This bounded mailbox never calls the driver, Main or an FFI hop.
+  func capture(_ packets: UnsafePointer<MIDIPacketList>, binding: UUID,
+               openedAt: MIDITimeStamp) -> LegacyBatch? {
+    inbox.capture(packets, binding: binding, openedAt: openedAt, now: clock())
+  }
+
+  func mayPublish(_ batch: LegacyBatch) -> Bool { inbox.mayPublish(batch) }
+
+  func messagesForPublication(_ batch: LegacyBatch) -> [FLX4MIDIMessage] { inbox.messagesForPublication(batch) }
+
+  // Called only on the FLX4 owner lane by signed mixer discovery, using the
+  // actual callback-acknowledged assignment keys. No driver read in capture.
+  func registerMixerStrips(visit: Int64, a: FLX4MixerStripKey, b: FLX4MixerStripKey?) -> Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    guard claim != nil, !driverRevoked, !rightParked else { return false }
+    return inbox.registerMixerStrips(visit: visit, a: a, b: b, notBefore: clock())
+  }
+
+  // CoreMIDI topology callback can cut off a known port before AppKit handles
+  // its notification. The lane still owns cancellation and terminal retries.
+  func invalidateInput(_ generation: UUID) { inbox.invalidate(generation) }
+
+  // The deterministic test pump and the actual DispatchSourceTimer share drain().
+  func service() { lane.sync { drain() } }
+
+  private func startTimer() {
+    guard automatic else { return }
+    let timer = DispatchSource.makeTimerSource(queue: lane)
+    timer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
+    timer.setEventHandler { [weak self] in self?.drain() }
+    self.timer = timer
+    timer.resume()
+  }
+
+  private func updateInbox() {
+    inbox.configure(binding: binding, generation: left.assignment?.generation, notBefore: clock())
+  }
+
+  private func accept(_ next: Assignment) -> Bool {
+    guard next.isValid else { return false }
+    guard let previous = lastAccepted else { return true }
+    guard previous.owner == next.owner else { return false }
+    if next.generation > previous.generation { return true }
+    // Seek/Play/Pause can acknowledge the same attachment, but may not change
+    // the parameters established by its accepted PCM attach.
+    return next.generation == previous.generation && next.source == previous.source &&
+      next.baseSpeed == previous.baseSpeed && next.sourceRateHz == previous.sourceRateHz
+  }
+
+  private func retireAssignment() {
+    epoch = UUID()
+    left.retire()
+    updateInbox()
+  }
+
+  private func retireRight() {
+    rightInput = nil
+    right.retire()
+    inbox.configureRight(generation: nil, top: false, notBefore: clock())
+  }
+
+  private func retireBoth() {
+    retireAssignment()
+    retireRight()
+    flushTerminal(left)
+    flushTerminal(right)
+  }
+
+  private func refreshRight() {
+    let next = foreground && binding != nil && !rightParked && !driverRevoked
+      ? driver?.deckBInput() : nil
+    if next?.anchor != rightInput?.anchor {
+      retireRight()
+    }
+    guard let next, right.held?.terminal == nil else { return }
+    if rightInput == nil || rightInput?.topEnabled != next.topEnabled {
+      inbox.configureRight(generation: next.assignment.generation, top: next.topEnabled, notBefore: clock())
+    }
+    if next.assignment.playback == .paused, right.held?.top == false {
+      right.held?.terminal = .rimReturn
+      right.motion = nil
+    }
+    rightInput = next
+    right.assignment = next.assignment
+    right.lastGesture = max(right.lastGesture, next.lastGesture)
+  }
+
+  private func drain() {
+    // Reconcile before extracting packets: replacing authority clears the old
+    // mailbox, so an already-captured batch cannot be interpreted on its successor.
+    if !leftTransaction { refreshRight() }
+    let (a, b, revoked) = inbox.take()
+    if let revoked, revoked == binding {
+      binding = nil
+      retireBoth()
+      return
+    }
+    drain(left, a)
+    // Do not interleave new B commands into the incumbent multi-step A wire
+    // transaction. Consume B's edges and keep the latest bounded target so
+    // a release cannot disappear, but only service its owed terminal here.
+    drain(right, b, suspended: leftTransaction)
+  }
+
+  private func drain(_ deck: GestureLane, _ batch: [Intent], suspended: Bool = false) {
+    for intent in batch {
+      switch intent.kind {
+      case .down:
+        deck.wantsTop = true
+        deck.downTime = intent.time
+        deck.motion = nil
+        if deck.held?.top == false { deck.held?.terminal = .rimReturn }
+      case .up, .cancel:
+        deck.wantsTop = false
+        deck.downTime = nil
+        deck.motion = nil
+        if let gesture = deck.held, gesture.terminal == nil {
+          if gesture.top { deck.held?.terminal = intent.kind == .up ? .end : .cancel }
+          else if intent.kind == .cancel { deck.held?.terminal = .rimReturn }
+        }
+      case .top:
+        if deck.wantsTop { deck.motion = intent }
+      case .rim:
+        if !deck.wantsTop && deck.assignment?.playback == .playing { deck.motion = intent }
+      case .tempo:
+        deck.tempo = intent
+      }
+    }
+    if deck.held?.terminal != nil { flushTerminal(deck); return }
+    if suspended {
+      // Pending detents cannot renew a bend while new commands are suspended.
+      if let gesture = deck.held, !gesture.top, let until = gesture.motionUntil, nanos(clock()) >= until {
+        deck.held?.terminal = .rimReturn
+        flushTerminal(deck)
+      }
+      return
+    }
+    guard let assignment = deck.assignment else { return }
+    let now = nanos(clock())
+    if let latest = deck.motion, now >= deadline(for: latest) { deck.motion = nil }
+    if deck.right {
+      if let target = deck.tempo, now - min(now, target.time) >= Self.rightTempoIdleNs {
+        deck.tempo = nil
+      }
+      // Busy can hold a Begin, but it cannot turn an old finger-down into a
+      // fresh grab. The mailbox still waits for the real edge up.
+      if deck.held?.top != true, let down = deck.downTime,
+        now - min(now, down) >= Self.rimIdleNs {
+        deck.wantsTop = false
+        deck.downTime = nil
+        deck.motion = nil
+      }
+    }
+
+    if deck.wantsTop {
+      if let gesture = deck.held {
+        if let latest = deck.motion, latest.kind == .top {
+          if send(.move, to: gesture, deck: deck, order: gesture.order + 1,
+                  time: latest.time, value: latest.value) {
+            deck.held?.order += 1
+            deck.held?.motionUntil = deadline(for: latest)
+            deck.motion = nil
+          }
+        } else if let until = gesture.motionUntil, now >= until {
+          // Synthetic stationary target: no packet timestamp is fabricated.
+          if send(.move, to: gesture, deck: deck, order: gesture.order + 1) {
+            deck.held?.order += 1
+            deck.held?.motionUntil = nil
+          }
+        }
+      } else {
+        start(.begin, deck: deck, on: assignment, value: 0, until: nil)
+      }
+    } else if let latest = deck.motion, latest.kind == .rim {
+      let value = min(4, max(0.25, assignment.baseSpeed * (1 + latest.value)))
+      if let gesture = deck.held {
+        if send(.rim, to: gesture, deck: deck, order: gesture.order + 1, value: value) {
+          deck.held?.order += 1
+          deck.held?.motionUntil = deadline(for: latest)
+          deck.motion = nil
+        }
+      } else if start(.rim, deck: deck, on: assignment, value: value, until: deadline(for: latest)) {
+        deck.motion = nil
+      }
+    } else if let gesture = deck.held, !gesture.top, let until = gesture.motionUntil, now >= until {
+      deck.held?.terminal = .rimReturn
+      flushTerminal(deck)
+    } else if deck.held == nil, let target = deck.tempo {
+      applyTempo(target, to: assignment, deck: deck)
+    }
+  }
+
+  private func applyTempo(_ target: Intent, to current: Assignment, deck: GestureLane) {
+    guard let driver, let binding, inbox.isCurrent(binding, right: deck.right) else { return }
+    let speed = target.value
+    if speed == current.baseSpeed { deck.tempo = nil; return }
+    let command = sq_transport_command_v1(source_id: current.source, generation: current.generation,
+      gesture: 0, event_order: 0, event_time_ns: 0, value: speed,
+      operation: UInt32(SQ_TRANSPORT_SET_BASE_SPEED), reserved: 0)
+    let result: sq_transport_result
+    if deck.right {
+      guard let anchor = rightInput?.anchor else { return }
+      result = driver.submitDeckBJog(anchor, command: command) {
+        let now = nanos(clock())
+        return now - min(now, target.time) < Self.rightTempoIdleNs && inbox.isCurrent(binding, right: true)
+      }.result
+    } else {
+      result = driver.submitJog(owner: current.owner, command: command)
+    }
+    if result == SQ_TRANSPORT_BUSY { return }
+    deck.tempo = nil
+    // The driver serializes controls behind the callback's structural receipt.
+    // Keep the accepted base coherent for the next rim/transport command.
+    guard result == SQ_TRANSPORT_OK else { return }
+    let updated = Assignment(owner: current.owner, source: current.source, generation: current.generation,
+      sourceRateHz: current.sourceRateHz, baseSpeed: speed, playback: current.playback)
+    deck.assignment = updated
+    if !deck.right { lastAccepted = updated }
+  }
+
+  private func deadline(for intent: Intent) -> UInt64 {
+    intent.time + (intent.kind == .top ? Self.topIdleNs : Self.rimIdleNs)
+  }
+
+  @discardableResult
+  private func start(_ op: Op, deck: GestureLane, on assignment: Assignment, value: Double, until: UInt64?) -> Bool {
+    guard deck.lastGesture < UInt64.max else { return false }
+    var gesture = Held(assignment: assignment, id: deck.lastGesture + 1, top: op == .begin,
+                       anchor: deck.right ? rightInput?.anchor : nil, motionUntil: until)
+    guard send(op, to: gesture, deck: deck, order: gesture.order, value: value) else { return false }
+    if deck.right { gesture.anchor = rightInput?.anchor }
+    deck.lastGesture = gesture.id
+    deck.held = gesture
+    return true
+  }
+
+  private func flushTerminal(_ deck: GestureLane) {
+    guard let gesture = deck.held, let terminal = gesture.terminal else { return }
+    if send(terminal, to: gesture, deck: deck, order: gesture.order + 1) { deck.held = nil }
+  }
+
+  private func send(_ op: Op, to gesture: Held, deck: GestureLane, order: UInt64,
+                    time: UInt64 = 0, value: Double = 0) -> Bool {
+    guard let driver else { return false }
+    let a = gesture.assignment
+    let command = sq_transport_command_v1(source_id: a.source, generation: a.generation,
+      gesture: gesture.id, event_order: order, event_time_ns: time, value: value,
+      operation: op.wire, reserved: 0)
+    let terminal = op == .end || op == .cancel || op == .rimReturn
+    // Invalidation can clear the inbox after take() has handed us a batch.
+    // Only a terminal may still use its captured lease after that cutoff.
+    if !terminal {
+      guard let binding, inbox.isCurrent(binding, right: deck.right) else { return false }
+    }
+    if deck.right {
+      guard let anchor = gesture.anchor else { return false }
+      guard terminal || rightInput?.anchor == anchor else { return false }
+      let expires: UInt64?
+      switch op {
+      case .begin: expires = deck.downTime.map { $0 + Self.rimIdleNs }
+      case .rim: expires = deck.motion.map(deadline)
+      case .move: expires = time == 0 ? nil : time + Self.topIdleNs
+      case .end, .cancel, .rimReturn: expires = nil
+      }
+      let receipt = driver.submitDeckBJog(anchor, command: command) {
+        terminal || ((expires.map { nanos(clock()) < $0 } ?? true) &&
+          binding.map { inbox.isCurrent($0, right: true) } == true)
+      }
+      if receipt.result == SQ_TRANSPORT_OK {
+        if op == .begin { rightInput?.anchor.traversal = receipt.sequence }
+        return true
+      }
+      if receipt.result != SQ_TRANSPORT_BUSY {
+        // B never revokes or submits to A. A definitive B refusal retires
+        // the gesture and requires a physical release before a fresh grab.
+        retireRight()
+        // Only stale native custody proves there is no terminal left to send.
+        if terminal || receipt.result == SQ_TRANSPORT_STALE_SOURCE ||
+          receipt.result == SQ_TRANSPORT_STALE_GESTURE { deck.held = nil }
+      }
+      return false
+    }
+    let result = driver.submitJog(owner: a.owner, command: command)
+    if result == SQ_TRANSPORT_OK { return true }
+    if result == SQ_TRANSPORT_BUSY { return false }
+    // A stale/invalid/bad-state response is not a cue to retry on the new source or
+    // to go back to legacy playback. Fail closed and transfer drain to the driver.
+    retireAssignment()
+    retireRight()
+    left.held = nil
+    driverRevoked = true
+    inbox.retireMixerStrips()
+    driver.revokeJogDriver(failure: result)
+    return false
+  }
+
+  static func hostNanos(_ ticks: MIDITimeStamp) -> UInt64 {
+    let ratio = timebase
+    let product = ticks.multipliedFullWidth(by: ratio.numerator)
+    if product.high >= ratio.denominator { return .max }
+    return ratio.denominator.dividingFullWidth(product).quotient
+  }
+
+  private static let timebase: (numerator: UInt64, denominator: UInt64) = {
+    var info = mach_timebase_info_data_t()
+    precondition(mach_timebase_info(&info) == KERN_SUCCESS && info.denom != 0)
+    return (UInt64(info.numer), UInt64(info.denom))
+  }()
+
+  private struct Intent {
+    enum Kind { case down, up, cancel, top, rim, tempo }
+    let kind: Kind
+    let time: UInt64  // Original packet time converted to host nanoseconds.
+    var value: Double = 0
+    var isMotion: Bool { kind == .top || kind == .rim }
+  }
+
+  private final class Inbox {
+    private let lock = NSLock()
+    private let nanos: (MIDITimeStamp) -> UInt64
+    private var binding: UUID?
+    private var invalidated: UUID?
+    private var legacy = true
+    private var legacyEpoch = UUID()
+    private var primaryEpoch = UUID()
+    private var publishesPrimary = true
+    private var rekeyedPrimary = false
+    private var foregroundRequest = UUID()
+    private var rightForeground = false
+    private let left = Mailbox()
+    private let right = Mailbox()
+    private typealias DiscreteOwner = (generation: UInt64, notBefore: MIDITimeStamp)
+    private var leftDiscreteOwner: DiscreteOwner?, rightDiscreteOwner: DiscreteOwner?
+    private var stripVisit: Int64 = 0
+    private var stripA: FLX4MixerStripStamp?, stripB: FLX4MixerStripStamp?
+    private var stripStream = UUID()
+    private var stripForegroundSince: MIDITimeStamp = 0
+
+    init(nanos: @escaping (MIDITimeStamp) -> UInt64) { self.nanos = nanos }
+
+    func requestForeground(_ active: Bool, notBefore: MIDITimeStamp) -> UUID {
+      lock.lock()
+      defer { lock.unlock() }
+      foregroundRequest = UUID()
+      stripStream = UUID()
+      stripForegroundSince = notBefore
+      if !active { rightForeground = false; right.clear() }
+      return foregroundRequest
+    }
+
+    func settleForeground(_ active: Bool, request: UUID) {
+      lock.lock()
+      defer { lock.unlock() }
+      if request == foregroundRequest { rightForeground = active }
+    }
+
+    func configure(binding next: UUID?, generation: UInt64?, notBefore: MIDITimeStamp) {
+      lock.lock()
+      defer { lock.unlock() }
+      let newBinding = next != binding
+      if newBinding {
+        invalidated = nil
+        legacyEpoch = UUID()
+        rightDiscreteOwner = nil
+        right.configure(armed: false, top: false, notBefore: notBefore, newBinding: true)
+      }
+      binding = next
+      leftDiscreteOwner = generation.map { ($0, notBefore) }
+      left.configure(armed: generation != nil, top: generation != nil, notBefore: notBefore, newBinding: newBinding)
+    }
+
+    func configureRight(generation: UInt64?, top: Bool, notBefore: MIDITimeStamp) {
+      lock.lock()
+      defer { lock.unlock() }
+      rightDiscreteOwner = generation.map { ($0, notBefore) }
+      right.configure(armed: generation != nil, top: top, notBefore: notBefore, newBinding: false)
+    }
+
+    func useLegacy(_ value: Bool) {
+      lock.lock()
+      defer { lock.unlock() }
+      legacy = value
+      legacyEpoch = UUID()
+      stripVisit = 0
+      stripA = nil
+      stripB = nil
+      publishesPrimary = true
+      rekeyedPrimary = false
+    }
+
+    func registerMixerStrips(visit: Int64, a: FLX4MixerStripKey, b: FLX4MixerStripKey?,
+                             notBefore: MIDITimeStamp) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !legacy, publishesPrimary, visit > 0, visit >= stripVisit else { return false }
+      func stamp(_ old: FLX4MixerStripStamp?, _ key: FLX4MixerStripKey) -> FLX4MixerStripStamp {
+        if let old, old.visit == visit, old.key == key { return old }
+        return .init(visit: visit, key: key, notBefore: notBefore, incarnation: UUID())
+      }
+      stripA = stamp(stripA, a)
+      stripB = b.map { stamp(stripB, $0) }
+      stripVisit = visit
+      return true
+    }
+
+    func retireMixerStrips(onlyB: Bool = false) {
+      lock.lock()
+      defer { lock.unlock() }
+      if !onlyB { stripA = nil }
+      stripB = nil
+    }
+
+    func legacyEnabled() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return legacy
+    }
+
+    func setPrimaryPublication(_ enabled: Bool) {
+      lock.lock()
+      primaryEpoch = UUID()
+      publishesPrimary = enabled
+      rekeyedPrimary = true
+      if !enabled { stripA = nil }
+      lock.unlock()
+    }
+
+    func mayPublish(_ batch: LegacyBatch) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return legacyEpoch == batch.epoch && batch.messages.allSatisfy(canPublish)
+    }
+
+    func messagesForPublication(_ batch: LegacyBatch) -> [FLX4MIDIMessage] {
+      lock.lock()
+      defer { lock.unlock() }
+      guard legacyEpoch == batch.epoch else { return [] }
+      return batch.messages.filter(canPublish)
+    }
+
+    // A delayed CoreMIDI delivery can contain both decks. Stamp at receipt
+    // and retire only the addressed work. Old transport CUE edges retain
+    // their capture generation (or no stamp on release) for Dart's physical
+    // contact tombstone, never the successor's command authority.
+    private func canPublish(_ message: FLX4MIDIMessage) -> Bool {
+      if let capture = message.mixerStripCapture, let right = message.mixerStripSlot {
+        return !legacy && rightForeground && stripStream == capture.stream &&
+          (right ? stripB : stripA) == capture.stamp
+      }
+      if let primary = message.primaryCapture {
+        return publishesPrimary && primary.eligible && primary.epoch == primaryEpoch
+      }
+      return true
+    }
+
+    func invalidate(_ generation: UUID) {
+      lock.lock()
+      defer { lock.unlock() }
+      guard binding == generation, invalidated != generation else { return }
+      invalidated = generation
+      legacyEpoch = UUID()
+      left.clear()
+      right.clear()
+    }
+
+    func isCurrent(_ expected: UUID, right useRight: Bool) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return (!useRight || rightForeground) && (useRight ? right : left).armed &&
+        binding == expected && invalidated != expected
+    }
+
+    func take() -> ([Intent], [Intent], UUID?) {
+      lock.lock()
+      defer { lock.unlock() }
+      return (left.take(), right.take(), invalidated)
+    }
+
+    func capture(_ packets: UnsafePointer<MIDIPacketList>, binding expected: UUID,
+                 openedAt: MIDITimeStamp, now: MIDITimeStamp) -> LegacyBatch? {
+      lock.lock()
+      defer { lock.unlock() }
+      guard binding == expected, invalidated != expected else { return nil }
+      var raw: [FLX4MIDIMessage] = []
+      FLX4MIDIMessage.visit(packets, openedAt: openedAt) { message in
+        if !legacy, let right = message.mixerStripSlot {
+          guard rightForeground, let stamp = right ? stripB : stripA,
+            message.time != 0, message.time >= max(stamp.notBefore, stripForegroundSince) else { return }
+          var event = message
+          event.mixerStripCapture = (stamp, stripStream)
+          raw.append(event)
+          return
+        }
+        // The routed UI owns discrete controls and mixer MSBs. Native jog and
+        // tempo remain on their existing signed mailboxes.
+        if Self.isBrowse(message) || legacy || message.isPlay || message.isManualLoop
+          || message.isHotCuePad || message.isTransportCue || message.isCrossfaderMSB {
+          var event = message
+          if message.isBeatLoopPress || message.isTransportCuePress {
+            // Stamp at packet capture, never main-queue publication. A
+            // timestamped old packet cannot borrow a newer assignment, and an
+            // unassigned press still reaches Dart to consume its physical hold.
+            let owner = message.status == 0x90 ? leftDiscreteOwner : rightDiscreteOwner
+            let generation = owner.flatMap { owner in
+              message.time != 0 && message.time >= owner.notBefore ? Int(clamping: owner.generation) : nil
+            } ?? 0
+            if message.isBeatLoopPress, !legacy { event.loopGeneration = generation }
+            if message.isTransportCuePress { event.cueGeneration = !legacy && rightForeground ? generation : 0 }
+          }
+          if Self.addressesPrimary(message) && !Self.isPrimaryRelease(message) {
+            let eligible = !rekeyedPrimary ||
+              leftDiscreteOwner.map { message.time != 0 && message.time >= $0.notBefore } == true
+            event.primaryCapture = (primaryEpoch, eligible)
+          }
+          raw.append(event)
+        }
+        switch message.status {
+        case 0x90, 0xb0:
+          // Observe contact release even while signed A is between assignments.
+          // Mailbox will not turn disabled motion or an old held down into work.
+          if left.armed || !legacy { left.ingest(message, now: now, nanos: nanos) }
+        case 0x91, 0x81, 0xb1:
+          // Track release while unarmed; never reinterpret a held finger as a
+          // new physical grab after the first Play, Pause or assignment change.
+          right.ingest(message, now: now, nanos: nanos, suspended: !rightForeground)
+        default: break
+        }
+      }
+      return raw.isEmpty ? nil : LegacyBatch(epoch: legacyEpoch, messages: raw)
+    }
+
+    private static func addressesPrimary(_ message: FLX4MIDIMessage) -> Bool {
+      // Include pair controls in the primary cutoff, not B-only traffic.
+      if message.isCrossfaderMSB { return true }
+      if (message.status == 0x96 || message.status == 0x86) && message.data1 == 0x46 { return true }
+      if message.isHotCuePad { return [0x97, 0x98, 0x87, 0x88].contains(message.status) }
+      return (message.status == 0x90 || message.status == 0x80) &&
+        (message.isPlay || message.isManualLoop)
+    }
+
+    private static func isPrimaryRelease(_ message: FLX4MIDIMessage) -> Bool {
+      addressesPrimary(message) && !message.isCrossfaderMSB && (message.status < 0x90 || message.data2 == 0)
+    }
+
+    // AlphaTheta DDJ-FLX4 MIDI Message List E1, section 4. These discrete
+    // UI messages remain on the existing port/sink when signed jog owns MIDI.
+    private static func isBrowse(_ message: FLX4MIDIMessage) -> Bool {
+      switch (message.status, message.data1, message.data2) {
+      case (0xb6, 0x40, 1...63), (0xb6, 0x40, 65...127): return true
+      case (0x96, 0x41, 0), (0x96, 0x42, 0), (0x96, 0x46, 0), (0x96, 0x47, 0),
+           (0x96, 0x41, 127), (0x96, 0x42, 127), (0x96, 0x46, 127), (0x96, 0x47, 127),
+           (0x86, 0x41, _), (0x86, 0x42, _), (0x86, 0x46, _), (0x86, 0x47, _): return true
+      default: return false
+      }
+    }
+
+  }
+
+  // Accessed only while Inbox owns its lock. Each deck has independent packet
+  // bounds, contact, timestamps and coalesced targets.
+  private final class Mailbox {
+    private enum Contact { case up, down, awaitingUp }
+    private var contact: Contact = .up
+    private var notBefore: MIDITimeStamp = 0
+    private var latest: MIDITimeStamp = 0
+    // The measured prefix at delivery of an untimed suppressed down, not
+    // a device timestamp for that down. Releases must be newer than it.
+    private var untimedDownReleaseFloor: MIDITimeStamp?
+    private var latestTempo: MIDITimeStamp = 0
+    private var lastTop: UInt64?
+    private var intents: [Intent] = []
+    private var tempo: Intent?
+    private var overflowed = false
+    private static let limit = 32
+    private(set) var armed = false
+    private var top = false
+
+    func configure(armed: Bool, top: Bool, notBefore: MIDITimeStamp, newBinding: Bool) {
+      if newBinding {
+        contact = .up
+        untimedDownReleaseFloor = nil
+      } else if contact == .down { contact = .awaitingUp }
+      self.armed = armed
+      self.top = top
+      self.notBefore = notBefore
+      latest = notBefore
+      latestTempo = notBefore
+      lastTop = nil
+      clear()
+    }
+
+    func clear() {
+      intents.removeAll(keepingCapacity: true)
+      tempo = nil
+      overflowed = false
+    }
+
+    func take() -> [Intent] {
+      var result = intents
+      if let tempo { result.append(tempo) }
+      clear()
+      return result
+    }
+
+    func ingest(_ message: FLX4MIDIMessage, now: MIDITimeStamp, nanos: (MIDITimeStamp) -> UInt64,
+                suspended: Bool = false) {
+      let time = message.time
+      if let jog = message.jog { ingest(jog, at: time, now: now, nanos: nanos, suspended: suspended) }
+      if armed, !suspended, let speed = message.tempoSpeed, time > notBefore,
+        time >= latestTempo, time <= now {
+        latestTempo = time
+        tempo = Intent(kind: .tempo, time: nanos(time), value: speed)
+      }
+    }
+
+    private func ingest(_ jog: FLX4MIDIMessage.Jog, at time: MIDITimeStamp,
+                        now: MIDITimeStamp, nanos: (MIDITimeStamp) -> UInt64, suspended: Bool) {
+      if !armed || !top || suspended {
+        trackSuppressedContact(jog, at: time, now: now)
+        return
+      }
+      guard now > notBefore else { return }
+      if time != 0 && time <= notBefore { return }
+      if overflowed {
+        // Keep the queued cancel intact, but don't lose the physical release.
+        // A subsequent down before the drain is suppressed until its own up.
+        trackSuppressedContact(jog, at: time, now: now)
+        return
+      }
+      guard time != 0, time >= latest, time <= now else {
+        if jog.isEdge { cancel(at: time == 0 ? 0 : nanos(time)) }
+        return
+      }
+      latest = time  // Equal timestamp is allowed; order is the actual wire order.
+      let ns = nanos(time)
+      guard ns <= UInt64.max - FLX4TransportControl.rimIdleNs else { return }
+      switch jog {
+      case .down:
+        guard contact == .up else { return }
+        contact = .down
+        lastTop = nil
+        append(Intent(kind: .down, time: ns))
+      case .up, .shiftUp:
+        let wasDown = contact == .down
+        guard releaseContact(at: time) else { return }
+        lastTop = nil
+        if wasDown { append(Intent(kind: jog == .up ? .up : .cancel, time: ns)) }
+      case .shiftDown, .shiftMotion:
+        if contact == .down || jog == .shiftDown { cancel(at: ns) }
+      case .top(let delta):
+        guard contact == .down, delta != 0 else { return }
+        // First and same-tick samples share the nominal interval; never fake
+        // their timestamps or deduplicate equal counts. Tuning needs hardware.
+        let dt = lastTop.map { ns > $0 ? ns - $0 : 4_000_000 } ?? 4_000_000
+        lastTop = ns
+        let speed = Double(delta) * 2_000_000 / Double(min(20_000_000, max(1_000_000, dt)))
+        append(Intent(kind: .top, time: ns, value: min(8, max(-8, speed))))
+      case .rim(let delta):
+        guard contact == .up, delta != 0 else { return }
+        append(Intent(kind: .rim, time: ns, value: min(0.20, max(-0.20, Double(delta) * 0.025))))
+      case .vinylOff:
+        break
+      }
+    }
+
+    private func trackSuppressedContact(_ jog: FLX4MIDIMessage.Jog, at time: MIDITimeStamp, now: MIDITimeStamp) {
+      switch jog {
+      case .up, .shiftUp:
+        if time != 0, time >= latest, time <= now, releaseContact(at: time) { latest = time }
+      case .down, .shiftDown:
+        if time == 0 || (time >= latest && time <= now) {
+          contact = .awaitingUp
+          if time == 0 { untimedDownReleaseFloor = max(untimedDownReleaseFloor ?? 0, latest) }
+          else { latest = time }
+        }
+      default: break
+      }
+    }
+
+    private func releaseContact(at time: MIDITimeStamp) -> Bool {
+      if let floor = untimedDownReleaseFloor, time <= floor { return false }
+      untimedDownReleaseFloor = nil
+      contact = .up
+      return true
+    }
+
+    private func cancel(at time: UInt64) {
+      contact = .awaitingUp
+      lastTop = nil
+      append(Intent(kind: .cancel, time: time))
+    }
+
+    private func append(_ intent: Intent) {
+      if intent.isMotion && intents.last?.kind == intent.kind {
+        intents[intents.count - 1] = intent
+      } else if intents.count == Self.limit {
+        // Cancel the gesture, but keep physical release already accepted by ingress.
+        intents.removeAll(keepingCapacity: true)
+        if contact == .down { contact = .awaitingUp }
+        lastTop = nil
+        overflowed = true
+        intents.append(Intent(kind: .cancel, time: intent.time))
+      } else {
+        intents.append(intent)
+      }
+    }
+  }
+}
+
+struct FLX4MIDIMessage {
+  let time: MIDITimeStamp
+  let status: UInt8
+  let data1: UInt8
+  let data2: UInt8
+
+  fileprivate var loopGeneration: Int? = nil
+  fileprivate var cueGeneration: Int? = nil
+  fileprivate var mixerStripCapture: (stamp: FLX4MixerStripStamp, stream: UUID)? = nil
+  fileprivate var primaryCapture: (epoch: UUID, eligible: Bool)? = nil
+
+  var eventFields: [String: Int] {
+    var fields = ["status": Int(status), "data1": Int(data1), "data2": Int(data2)]
+    if let loopGeneration { fields["loopGeneration"] = loopGeneration }
+    if let cueGeneration { fields["cueGeneration"] = cueGeneration }
+    if let stamp = mixerStripCapture?.stamp {
+      fields["stripVisit"] = Int(stamp.visit)
+      fields["stripOutputEpoch"] = Int(stamp.key.outputEpoch)
+      fields["stripSourceId"] = Int(stamp.key.source)
+      fields["stripGeneration"] = Int(stamp.key.generation)
+    }
+    return fields
+  }
+
+  var isBeatLoopPress: Bool {
+    (status == 0x90 || status == 0x91) && data1 == 0x4d && data2 != 0
+  }
+
+  // Canonical Play/Pause for each deck remains on the existing Dart event sink.
+  var isPlay: Bool {
+    (status == 0x90 || status == 0x80 || status == 0x91 || status == 0x81) && data1 == 0x0b
+  }
+
+  // Normal deck CUE only; not shifted transport, Hot Cue, or mixer PFL.
+  var isTransportCue: Bool {
+    data1 == 0x0c && ((0x80...0x81).contains(status) ||
+      ((0x90...0x91).contains(status) && (data2 == 0x7f || data2 == 0)))
+  }
+
+  var isTransportCuePress: Bool {
+    data1 == 0x0c && (status == 0x90 || status == 0x91) && data2 == 0x7f
+  }
+
+  // DDJ-FLX4 E1, Figs. 1-5...1-7. Only the unshifted controls, with either
+  // MIDI release encoding; publish the original bytes to the shell edge owner.
+  var isManualLoop: Bool {
+    switch (status, data1) {
+    case (0x80...0x81, 0x10), (0x80...0x81, 0x11), (0x80...0x81, 0x4d),
+         (0x90...0x91, 0x10), (0x90...0x91, 0x11), (0x90...0x91, 0x4d): return true
+    default: return false
+    }
+  }
+
+  // DDJ-FLX4 E1, section 5-5: first four Hot Cue pads, normal/shifted on
+  // both decks. Preserve both release encodings and leave held edges to Dart.
+  var isHotCuePad: Bool {
+    guard data1 <= 0x03 else { return false }
+    switch (status, data2) {
+    case (0x97...0x9a, 0x7f), (0x97...0x9a, 0x00), (0x87...0x8a, _): return true
+    default: return false
+    }
+  }
+
+  // DDJ-FLX4 E1, Figs. 3-5/3-7 and the Mixxx FLX4 preset. Only the four
+  // 7-bit MSBs; channel faders are deck-local, CFX uses the common channel.
+  var mixerStripSlot: Bool? {
+    guard data2 <= 0x7f else { return nil }
+    switch (status, data1) {
+    case (0xb0, 0x13), (0xb6, 0x17): return false
+    case (0xb1, 0x13), (0xb6, 0x18): return true
+    default: return nil
+    }
+  }
+
+  // DDJ-FLX4 E1, Fig. 3-8: only B6/1F (7-bit absolute MSB), not the
+  // standalone 3F LSB, shifted fader-start notes, or either channel fader.
+  var isCrossfaderMSB: Bool { status == 0xb6 && data1 == 0x1f && data2 <= 0x7f }
+
+  // DDJ-FLX4 E1, Fig. 1-11: both TEMPO MSBs; 0x20 alone is LSB.
+  // Preserve exact unity at the center detent.
+  var tempoSpeed: Double? {
+    guard (status == 0xb0 || status == 0xb1), data1 == 0, data2 <= 0x7f else { return nil }
+    let delta = Double(data2) - 64
+    return 1 + 0.08 * delta / (delta > 0 ? 63 : 64)
+  }
+
+  enum Jog: Equatable {
+    case down, up, shiftDown, shiftUp, shiftMotion, top(Int), rim(Int), vinylOff
+    var isEdge: Bool {
+      switch self {
+      case .down, .up, .shiftDown, .shiftUp, .shiftMotion: return true
+      case .top, .rim, .vinylOff: return false
+      }
+    }
+  }
+
+  // AlphaTheta DDJ-FLX4 E1, Fig. 1-4: decks use channels 1/2, same
+  // controls. Shift rim is wire-identical. Never apply rim under top contact.
+  var jog: Jog? {
+    switch (status, data1, data2) {
+    case (0x90, 0x36, 0x7f), (0x91, 0x36, 0x7f): return .down
+    case (0x90, 0x36, 0), (0x91, 0x36, 0), (0x81, 0x36, _): return .up
+    case (0x90, 0x67, 0x7f), (0x91, 0x67, 0x7f): return .shiftDown
+    case (0x90, 0x67, 0), (0x91, 0x67, 0), (0x81, 0x67, _): return .shiftUp
+    case (0xb0, 0x29, _), (0xb1, 0x29, _): return .shiftMotion
+    case (0xb0, 0x22, _), (0xb1, 0x22, _): return .top(Int(data2) - 0x40)
+    case (0xb0, 0x21, _), (0xb1, 0x21, _): return .rim(Int(data2) - 0x40)
+    case (0xb0, 0x23, _), (0xb1, 0x23, _): return .vinylOff
+    default: return nil
+    }
+  }
+
+  static func visit(_ list: UnsafePointer<MIDIPacketList>, openedAt: MIDITimeStamp,
+                    emit: (FLX4MIDIMessage) -> Void) {
+    // Variable-length CoreMIDI packets: don't copy the imported fixed-size tuple.
+    let packetOffset = MemoryLayout<MIDIPacketList>.offset(of: \.packet)!
+    let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \.data)!
+    var packet = UnsafeRawPointer(list).advanced(by: packetOffset).assumingMemoryBound(to: MIDIPacket.self)
+    for index in 0..<list.pointee.numPackets {
+      let time = packet.pointee.timeStamp
+      if time == 0 || time >= openedAt {
+        let bytes = UnsafeRawBufferPointer(
+          start: UnsafeRawPointer(packet).advanced(by: dataOffset), count: Int(packet.pointee.length))
+        visitPacket(bytes, at: time, emit: emit)
+      }
+      if index + 1 < list.pointee.numPackets { packet = UnsafePointer(MIDIPacketNext(packet)) }
+    }
+  }
+
+  private static func visitPacket(_ bytes: UnsafeRawBufferPointer, at time: MIDITimeStamp,
+                                  emit: (FLX4MIDIMessage) -> Void) {
+    var offset = 0
+    while offset < bytes.count {
+      let status = bytes[offset]
+      offset += 1
+      let count: Int
+      switch status {
+      case 0x80...0xBF, 0xE0...0xEF, 0xF2: count = 2
+      case 0xC0...0xDF, 0xF1, 0xF3: count = 1
+      case 0xF6, 0xF8...0xFF: count = 0
+      default: return // No running status; SysEx occupies its own packet.
+      }
+      guard offset + count <= bytes.count else { return }
+      let data1 = count > 0 ? bytes[offset] : 0
+      let data2 = count > 1 ? bytes[offset + 1] : 0
+      guard data1 < 0x80, data2 < 0x80 else { return }
+      if status < 0xF0 { emit(FLX4MIDIMessage(time: time, status: status, data1: data1, data2: data2)) }
+      offset += count
+    }
+  }
+}
