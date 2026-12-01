@@ -26,10 +26,24 @@ typedef _EofRenewalReplay = ({
   int selectionRevision,
 });
 
+final class _QueueExhaustion {
+  _QueueExhaustion(this.queueItemId, this.selectionRevision, this.traversed);
+
+  final String? queueItemId;
+  final int selectionRevision;
+  final bool traversed;
+  bool radio = false;
+}
+
 class QueueTimelineController {
-  QueueTimelineController(this._engine, {math.Random? shuffleRandom})
+  QueueTimelineController(this._engine,
+      {math.Random? shuffleRandom, int radioSeedCapacity = 0})
       : _shuffleRandom = shuffleRandom ?? math.Random() {
     _bind();
+    if (radioSeedCapacity > 0) {
+      _subscriptions.add(_engine.ordinaryPlaybackAdvances.listen(
+          (advance) => _recordRadioAdvance(advance, radioSeedCapacity)));
+    }
   }
 
   final PlaybackEngine _engine;
@@ -68,7 +82,7 @@ class QueueTimelineController {
   /// subscriber must not be handed a stale "the queue already ended".
   final StreamController<Object> _queueExhaustedController =
       StreamController<Object>.broadcast();
-  Object? _exhaustion;
+  _QueueExhaustion? _exhaustion;
   int _continuationRevision = 0;
 
   bool _disposed = false;
@@ -78,14 +92,29 @@ class QueueTimelineController {
   bool isCurrentExhaustion(Object event) =>
       !_disposed && identical(event, _exhaustion);
 
-  void beginContinuation(Object event) {
+  /// Radio requires a real traversal and the same occurrence at settlement.
+  /// Shuffle keeps the historical repeat-off completion contract.
+  bool isCurrentRadioExhaustion(Object event) =>
+      isCurrentExhaustion(event) &&
+      event is _QueueExhaustion &&
+      event.traversed &&
+      event.queueItemId != null &&
+      event.selectionRevision == _selectionRevision &&
+      _currentCue()?.queueItemId == event.queueItemId;
+
+  void beginContinuation(Object event, {bool radio = false}) {
     if (!isCurrentExhaustion(event)) return;
+    _exhaustion!.radio = radio;
     _continuationDisposition = ContinuationDisposition.waiting;
     _publishSnapshot(_engine.positionMs);
   }
 
   void finishContinuation(Object event) {
     if (!isCurrentExhaustion(event)) return;
+    if (_exhaustion!.radio && !isCurrentRadioExhaustion(event)) {
+      cancelContinuation();
+      return;
+    }
     _continuationDisposition = ContinuationDisposition.completed;
     _processingState = ProcessingState.completed;
     _publishPlayerState();
@@ -104,6 +133,9 @@ class QueueTimelineController {
   CueTimeline _cueTimeline = CueTimeline.empty;
   int _sessionGeneration = 0;
   int _queueIncarnation = 0;
+  int? _radioSeedIncarnation;
+  // Ordered by most recent advancing playback; retain the exact occurrence.
+  final Map<String, String> _radioSeedOccurrences = {};
   int _queueSourceGeneration = 0;
   int _playAlongQueueLifetime = 0;
   String _sessionId = 'session_0';
@@ -151,6 +183,45 @@ class QueueTimelineController {
 
   /// Increments on replacement, not ordinary edits or descriptor renewals.
   int get queueIncarnation => _queueIncarnation;
+
+  List<String> radioSeedsNewestFirst() =>
+      _radioSeedIncarnation != _queueIncarnation
+          ? const []
+          : [
+              for (final seed
+                  in _radioSeedOccurrences.entries.toList().reversed)
+                if (_cueTimeline.cueForQueueItemId(seed.value) != null)
+                  seed.key,
+            ];
+
+  void _recordRadioAdvance(({int fromMs, int toMs}) advance, int capacity) {
+    if (_disposed ||
+        _suppressPositionSync ||
+        _engine.usesNativeBackend ||
+        _engine.isPreparingQueueContinuation) {
+      return;
+    }
+    // Credit the occurrence sounding at the start of the sampled interval only.
+    // A coarse tick can cross other cues without identifying their playback.
+    final clip = _engine.model.dominantClipAt(advance.fromMs);
+    final occurrence = clip?.queueItemId;
+    if (clip == null ||
+        occurrence == null ||
+        _cueTimeline.cueForQueueItemId(occurrence) == null ||
+        clip.sourcePositionAt(advance.toMs) <=
+            clip.sourcePositionAt(advance.fromMs)) {
+      return;
+    }
+    if (_radioSeedIncarnation != _queueIncarnation) {
+      _radioSeedOccurrences.clear();
+      _radioSeedIncarnation = _queueIncarnation;
+    }
+    _radioSeedOccurrences.remove(clip.trackId);
+    _radioSeedOccurrences[clip.trackId] = occurrence;
+    if (_radioSeedOccurrences.length > capacity) {
+      _radioSeedOccurrences.remove(_radioSeedOccurrences.keys.first);
+    }
+  }
 
   /// Unlike the canonical session generation, this is unchanged by analysis
   /// that retains the ordinary Queue's sources and mapping.
@@ -220,14 +291,9 @@ class QueueTimelineController {
   ValueStream<PlaybackSnapshot> get snapshotStream => _snapshotSubject.stream;
   PlaybackSnapshot get snapshot => _snapshotSubject.value;
 
-  /// Emits once each time playback runs past the last item of a non-empty queue
-  /// with repeat off — the natural end of the queue (#352).
-  ///
-  /// This is the *only* path that emits, which is what makes it a trustworthy
-  /// end-of-queue trigger: pause, stop, and skip never reach [_handleCompleted]
-  /// (they pause the clock, and the clock only completes by playing past its
-  /// duration), and the clock latches its own completion so a queue that sits
-  /// finished cannot re-emit without playing again.
+  /// Emits the historical repeat-off completion once per clock traversal.
+  /// A Seek to the endpoint may also complete the clock; Radio additionally
+  /// requires [isCurrentRadioExhaustion] before it can start work.
   Stream<Object> get queueExhaustedStream => _queueExhaustedController.stream;
 
   Future<void> start() async {
@@ -708,13 +774,15 @@ class QueueTimelineController {
         () => _insertAllIntoQueue(index, items, guard: guard));
   }
 
-  Future<void> _insertAllIntoQueue(int index, List<MediaItem> items,
+  Future<bool> _insertAllIntoQueue(int index, List<MediaItem> items,
       {bool appendOnly = false,
       bool Function()? guard,
+      ({int nextIndex, bool Function() canPublish})? stagedContinuation,
       void Function()? beforeMutation}) async {
-    if (items.isEmpty) return;
+    if (items.isEmpty) return false;
     await start();
-    if (guard != null && !guard()) return;
+    final canInstall = stagedContinuation?.canPublish ?? guard;
+    if (canInstall != null && !canInstall()) return false;
     final insertIndex = index.clamp(0, _queue.length).toInt();
     final previousCurrent = _currentIndex;
     final previousCurrentQueueItemId = previousCurrent == null
@@ -749,20 +817,47 @@ class QueueTimelineController {
     nextSession = _refineSessionRuntimeBeatAlignments(nextSession,
         queue: nextQueue, playOrder: nextPlayOrder);
     _validateSession(nextSession, queue: nextQueue, playOrder: nextPlayOrder);
-    if (guard != null && !guard()) return;
-    beforeMutation?.call();
-    _queueSourceGeneration++;
-    _queue = List.unmodifiable(nextQueue);
-    _currentIndex = nextCurrentIndex;
-    _playOrder = nextPlayOrder;
-    _session = nextSession;
-    _processingState = ProcessingState.ready;
+    if (canInstall != null && !canInstall()) return false;
+    void install(int? index) {
+      beforeMutation?.call();
+      _queueSourceGeneration++;
+      _queue = List.unmodifiable(nextQueue);
+      _currentIndex = index;
+      _playOrder = nextPlayOrder;
+      _session = nextSession;
+      _processingState = ProcessingState.ready;
+    }
+
+    if (stagedContinuation != null) {
+      final timeline = CueTimeline.fromSession(
+          session: nextSession, queue: nextQueue, playOrder: nextPlayOrder);
+      final cue = timeline.cueForQueueIndex(stagedContinuation.nextIndex);
+      if (cue == null) return false;
+      var published = false;
+      try {
+        published = await _engine.prepareQueueContinuation(
+            timeline.toTimelineModel(), cue.timelineStart.inMilliseconds,
+            cueId: cue.cueId,
+            canPublish: stagedContinuation.canPublish, publish: () {
+          install(cue.queueIndex);
+          _cueTimeline = timeline;
+          _positionEofTraversal(_engine.positionMs);
+          _publishPosition(_engine.positionMs);
+          _publishQueueState();
+        });
+      } finally {
+        if (!published && !_disposed) _publishPlayerState();
+      }
+      return published;
+    }
+    install(nextCurrentIndex);
     await _loadModel(
       seekToCurrent: !preserveActivePlayback,
       localPositionMs: localPosition,
       preserveActivePlayback: preserveActivePlayback,
     );
     _publishQueueState();
+    return true;
   }
 
   /// Appends one approved occurrence; source IO belongs outside this command.
@@ -840,15 +935,15 @@ class QueueTimelineController {
   /// IO stays outside serialization. Mutation and next-occurrence selection
   /// are one command, and user cancellation is rechecked after engine awaits.
   Future<void> continueExhaustedQueue(Object event, List<MediaItem> items,
-          {required bool Function() stillCurrent,
-          bool skipQueuedTracks = false}) =>
+          {required bool Function() stillCurrent, bool radio = false}) =>
       _enqueueCommand(() async {
         bool valid() =>
             isCurrentExhaustion(event) &&
             stillCurrent() &&
             _session.continuationAllowed &&
             _loopMode == LoopMode.off;
-        if (!valid()) return;
+        bool ownsRadioCandidate() => valid() && isCurrentRadioExhaustion(event);
+        if (!(radio ? ownsRadioCandidate() : valid())) return;
         final currentId = _session.clipAt(_currentIndex ?? -1)?.queueItemId;
         final pending = _nextQueueIndex();
         final pendingId =
@@ -857,21 +952,31 @@ class QueueTimelineController {
         // Radio excluded the queue at fetch time. A manual enqueue can land
         // during signing; honor it without appending a duplicate occurrence.
         final List<MediaItem> additions;
-        if (skipQueuedTracks) {
+        if (radio) {
           final existingIds = _queue.map((item) => item.id).toSet();
           additions =
               items.where((item) => !existingIds.contains(item.id)).toList();
         } else {
           additions = items;
         }
-        await _appendToQueue(additions, guard: valid);
-        if (!valid()) return;
-        final nextId = pendingId ?? _session.clipAt(oldLength)?.queueItemId;
-        if (nextId == null || currentId == null) return;
-        final next =
-            _session.clips.indexWhere((clip) => clip.queueItemId == nextId);
-        if (next < 0) return;
-        await _skipToIndex(next);
+        if (radio && additions.isNotEmpty) {
+          final accepted = await _insertAllIntoQueue(oldLength, additions,
+              appendOnly: true,
+              stagedContinuation: (
+                nextIndex: pending ?? oldLength,
+                canPublish: ownsRadioCandidate,
+              ));
+          if (!accepted) return;
+        } else {
+          await _appendToQueue(additions, guard: valid);
+          if (!(radio ? ownsRadioCandidate() : valid())) return;
+          final nextId = pendingId ?? _session.clipAt(oldLength)?.queueItemId;
+          if (nextId == null || currentId == null) return;
+          final next =
+              _session.clips.indexWhere((clip) => clip.queueItemId == nextId);
+          if (next < 0) return;
+          await _skipToIndex(next);
+        }
         if (!valid()) return;
         await _engine.playGuarded(stillCurrent: valid);
         if (!valid()) return;
@@ -887,11 +992,23 @@ class QueueTimelineController {
   Future<void> _insertIntoQueue(int index, MediaItem item) =>
       _insertAllIntoQueue(index, [item]);
 
+  void _retireRadioForRemoval(String? queueItemId) {
+    final exhaustion = _exhaustion;
+    if (exhaustion != null &&
+        exhaustion.radio &&
+        queueItemId != null &&
+        exhaustion.queueItemId == queueItemId) {
+      cancelContinuation();
+    }
+  }
+
   Future<void> removeFromQueue(int index) async {
+    _retireRadioForRemoval(_session.clipAt(index)?.queueItemId);
     await _enqueueCommand(() => _removeFromQueue(index));
   }
 
   Future<void> removeFromQueueByQueueItemId(String queueItemId) async {
+    _retireRadioForRemoval(queueItemId);
     await _enqueueCommand(() async {
       final index = _queueIndexForQueueItemId(queueItemId);
       if (index == null) return;
@@ -901,6 +1018,7 @@ class QueueTimelineController {
 
   Future<void> _removeFromQueue(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    _retireRadioForRemoval(_session.clipAt(index)?.queueItemId);
     final previousCurrent = _currentIndex;
     final previousCurrentQueueItemId = previousCurrent == null
         ? null
@@ -2300,6 +2418,7 @@ class QueueTimelineController {
     // Runtime/continuation events may arrive during a forced renewal sync.
     // Keep the incumbent published until the replacement audio has settled.
     if (_nativeCandidatePending ||
+        _engine.isPreparingQueueContinuation ||
         (_pendingSourceRenewal != null && _suppressPositionSync)) {
       return;
     }
@@ -2544,7 +2663,8 @@ class QueueTimelineController {
     // listener that declines to continue leaves the historical silent-stop
     // behavior exactly as it was.
     if (_queue.isNotEmpty && !_queueExhaustedController.isClosed) {
-      final event = Object();
+      final event = _QueueExhaustion(
+          cue?.queueItemId, _selectionRevision, _eofRenewalReplay != null);
       _exhaustion = event;
       _queueExhaustedController.add(event);
     }

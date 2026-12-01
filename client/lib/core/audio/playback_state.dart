@@ -149,7 +149,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _playbackContext = null;
     _playbackError = null;
     _recentTrackIds.clear();
-    _radioSeedTrackIds.clear();
     final previous = _accountRetirement;
     final generation = _accountGeneration;
     final retirement = () async {
@@ -198,8 +197,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Object? _continuationAttempt;
   bool _disposed = false;
   final List<String> _recentTrackIds = [];
-  final Set<String> _radioSeedTrackIds = {};
-  int? _radioSeedQueueIncarnation;
   final Duration _continuationTimeout;
   final Future<String?> Function()? _accountIdProvider;
 
@@ -592,7 +589,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     int continuationBatchSize = defaultQueueContinuationBatchSize,
     Duration continuationTimeout = const Duration(seconds: 15),
     Duration persistenceDebounce = const Duration(milliseconds: 500),
-  })  : _queueController = QueueTimelineController(engine),
+  })  : _queueController = QueueTimelineController(engine,
+            radioSeedCapacity: radioContinuationSource == null
+                ? 0
+                : SimilarTrackRadioContinuationSource.maxSeedTrackIds),
         _signedAudioUrlService = signedAudioUrlService,
         _persistence = persistence,
         _persistenceReady = persistence == null,
@@ -624,8 +624,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           .map((snapshot) => snapshot.continuationDisposition)
           .distinct()
           .listen((_) => notifyListeners()),
-      if (_radioContinuationSource != null)
-        _queueController.snapshotStream.listen(_recordRadioSeed),
       _queueController.playerStateStream.listen((state) {
         final wasPlaying = _isPlaying;
         _isPlaying = state.playing;
@@ -735,32 +733,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return unplayedManualItems(queue, currentIndex);
   }
 
-  /// Keep the Radio seed window separate from cross-queue history. A selected
-  /// but paused row is not an earlier seed, and a replaced queue is not a seed
-  /// source even when it reused the same track IDs.
-  void _recordRadioSeed(PlaybackSnapshot snapshot) {
-    if (_disposed ||
-        _accountRetirement != null ||
-        !snapshot.playing ||
-        !identical(snapshot, _queueController.snapshot)) {
-      return;
-    }
-    final id = snapshot.currentMediaItem?.id;
-    if (id == null) return;
-    final incarnation = _queueController.queueIncarnation;
-    if (_radioSeedQueueIncarnation != incarnation) {
-      _radioSeedTrackIds.clear();
-      _radioSeedQueueIncarnation = incarnation;
-    }
-    if (_radioSeedTrackIds.lastOrNull == id) return;
-    _radioSeedTrackIds.remove(id);
-    _radioSeedTrackIds.add(id);
-    if (_radioSeedTrackIds.length >
-        SimilarTrackRadioContinuationSource.maxSeedTrackIds) {
-      _radioSeedTrackIds.remove(_radioSeedTrackIds.first);
-    }
-  }
-
   void _cancelContinuation() {
     _continuationAttempt = null;
     _queueController.cancelContinuation();
@@ -768,9 +740,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   /// Continues playback past the natural end of the queue.
   ///
-  /// Runs only for a natural completion: [QueueTimelineController]
-  /// .queueExhaustedStream is fed exclusively by the repeat-off completion path,
-  /// so a manual stop, pause, or skip never reaches here.
+  /// The shared repeat-off completion path preserves Shuffle's behavior.
+  /// Radio additionally requires an earned traversal of the owning row.
   ///
   /// Every failure degrades to the historical silent stop. The listener did not
   /// ask for this fetch, so an offline library must not raise a
@@ -786,6 +757,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (_disposed ||
         (shuffle == null && radio == null) ||
         !_queueController.isCurrentExhaustion(event) ||
+        (radio != null && !_queueController.isCurrentRadioExhaustion(event)) ||
         !_queueController.session.continuationAllowed ||
         _mixPreview != null ||
         _continuationAttempt != null ||
@@ -794,7 +766,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
     final attempt = Object();
     _continuationAttempt = attempt;
-    _queueController.beginContinuation(event);
+    _queueController.beginContinuation(event, radio: radio != null);
     final playGeneration = _playRequestGeneration;
     final transportGeneration = _transportCommandGeneration;
     final accountGeneration = _accountGeneration;
@@ -813,10 +785,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
     final queueIds =
         radio == null ? const <String>[] : [for (final item in queue) item.id];
-    final radioSeeds =
-        radio != null && _radioSeedQueueIncarnation == queueIncarnation
-            ? _radioSeedTrackIds.toList().reversed
-            : const <String>[];
+    final radioSeeds = radio == null
+        ? const <String>[]
+        : _queueController.radioSeedsNewestFirst();
     final deadline = DateTime.now().add(_continuationTimeout);
     Duration remaining() => deadline.difference(DateTime.now());
     Future<void> continuePlayback(bool Function() authCurrent) async {
@@ -830,9 +801,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           queueIncarnation == _queueController.queueIncarnation &&
           playGeneration == _playRequestGeneration &&
           transportGeneration == _transportCommandGeneration;
-      if (!stillCurrent()) return;
+      bool ownsExhaustion() =>
+          stillCurrent() &&
+          (radio == null || _queueController.isCurrentRadioExhaustion(event));
+      if (!ownsExhaustion()) return;
       final account = await _accountIdProvider?.call();
-      if (!stillCurrent() ||
+      if (!ownsExhaustion() ||
           (radio != null && _accountIdProvider != null && account == null)) {
         return;
       }
@@ -847,25 +821,25 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
                   queueTrackIds: queueIds.reversed,
                   recentTrackIdsNewestFirst: recent.reversed,
                   limit: _continuationBatchSize,
-                  stillCurrent: stillCurrent)
+                  stillCurrent: ownsExhaustion)
               : shuffle!.fetch(
                   excludeTrackIds: hardExcluded,
                   recentTrackIds: recent,
                   limit: _continuationBatchSize))
           .timeout(remaining());
-      if (tracks.isEmpty || !await sameAccount() || !stillCurrent()) return;
+      if (tracks.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
       final resolved = await _sourceResolver
           .resolveQueue(tracks,
-              stillCurrent: radio == null ? null : stillCurrent)
+              stillCurrent: radio == null ? null : ownsExhaustion)
           .timeout(remaining());
-      if (resolved.isEmpty || !await sameAccount() || !stillCurrent()) return;
+      if (resolved.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
       await _queueController.continueExhaustedQueue(
           event,
           [
             for (final item in resolved)
               markOrigin(item, queueOriginContinuation),
           ],
-          skipQueuedTracks: radio != null,
+          radio: radio != null,
           stillCurrent: stillCurrent);
     }
 

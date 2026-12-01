@@ -1058,12 +1058,14 @@ class _Harness {
       QueuePersistenceStore? persistence,
       Future<String?> Function()? accountIdProvider,
       Completer<void>? signingGate,
+      Future<void> Function(Uri)? beforeVoiceLoad,
       Duration continuationTimeout = const Duration(seconds: 15)}) {
     clock = DefaultTimelineClock(
       now: () => now,
       uiTickInterval: const Duration(hours: 1),
     );
-    engine = _GatedEngine(clock, voices: voices);
+    engine =
+        _GatedEngine(clock, voices: voices, beforeVoiceLoad: beforeVoiceLoad);
     playback = PlaybackState(
       engine,
       signedAudioUrlService: signedAudioUrlService ??
@@ -1119,11 +1121,13 @@ class _Harness {
 
 // The real engine and controller run; only the async engine boundary is held.
 class _GatedEngine extends PlaybackEngine {
-  _GatedEngine(DefaultTimelineClock clock, {List<_CountingVoice>? voices})
+  _GatedEngine(DefaultTimelineClock clock,
+      {List<_CountingVoice>? voices,
+      Future<void> Function(Uri)? beforeVoiceLoad})
       : super.withClock(
             clock: clock,
             voiceFactory: () {
-              final voice = _CountingVoice();
+              final voice = _CountingVoice(beforeVoiceLoad);
               voices?.add(voice);
               return voice;
             });
@@ -1189,8 +1193,15 @@ class _IntentAuthService extends AuthService {
 }
 
 class _CountingVoice extends FakeVoice {
-  _CountingVoice() : super('counting');
+  _CountingVoice(this.beforeLoad) : super('counting');
+  final Future<void> Function(Uri)? beforeLoad;
   final playedSources = <String>[];
+  @override
+  Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
+    if (beforeLoad != null) await beforeLoad!(source);
+    await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
+  }
+
   @override
   Future<void> play() async {
     playedSources.add(loads.last.toString());
