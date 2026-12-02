@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import '../../models/track_analysis.dart';
@@ -11,6 +13,7 @@ class SongListItem extends StatelessWidget {
       {super.key,
       required this.title,
       required this.leading,
+      this.fullRowArtwork = false,
       this.subtitle,
       this.trailing,
       this.analysis,
@@ -18,6 +21,9 @@ class SongListItem extends StatelessWidget {
       this.onLongPress});
   final Widget title;
   final Widget leading;
+
+  /// Leading is a cover in a square the height of the row, not an inset control.
+  final bool fullRowArtwork;
   final Widget? subtitle;
   final Widget? trailing;
   final TrackAnalysis? analysis;
@@ -28,88 +34,136 @@ class SongListItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final desktop = MediaQuery.sizeOf(context).width >= 960;
-    final content = ConstrainedBox(
-      constraints: BoxConstraints(minHeight: desktop ? 56 : 72),
-      child: Padding(
-        padding: EdgeInsets.symmetric(
-            horizontal: desktop ? 8 : 16, vertical: desktop ? 4 : 8),
+    final minHeight = desktop ? 56.0 : 72.0;
+    final horizontal = desktop ? 8.0 : 16.0;
+    final vertical = desktop ? 4.0 : 8.0;
+    final details = LayoutBuilder(builder: (context, constraints) {
+      final enlarged = MediaQuery.textScalerOf(context).scale(1) > 1.3;
+      final summary = analysis?.summary;
+      final metadata = summary?.bpm?.numericValue != null ||
+          summary?.key?.textValue != null ||
+          summary?.camelot?.textValue != null;
+      return Row(children: [
+        Expanded(
+            child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DefaultTextStyle.merge(
+                style: ListTileTheme.of(context).titleTextStyle ??
+                    theme.textTheme.bodyLarge!,
+                child: title),
+            if (subtitle != null)
+              DefaultTextStyle(
+                  style: theme.textTheme.bodySmall!, child: subtitle!),
+          ],
+        )),
+        const SizedBox(width: 8),
+        ConstrainedBox(
+          key: const ValueKey('track_tile_trailing'),
+          // Reserve 72px of title plus its 8px separation. Let short
+          // readable values use the remainder instead of shrinking.
+          constraints: BoxConstraints(
+              maxWidth: enlarged
+                  ? constraints.maxWidth * 0.60
+                  : (constraints.maxWidth - 80).clamp(0, double.infinity)),
+          child: enlarged
+              ? Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    if (metadata)
+                      SizedBox(
+                          width: constraints.maxWidth * 0.60,
+                          child: SongMetadataChips(
+                              analysis: analysis,
+                              listRow: true,
+                              singleLine: true,
+                              compact: true)),
+                    if (trailing != null) trailing!,
+                  ],
+                )
+              : Row(mainAxisSize: MainAxisSize.min, children: [
+                  if (metadata) ...[
+                    Flexible(
+                        child: SongMetadataChips(
+                            analysis: analysis,
+                            listRow: true,
+                            singleLine: true,
+                            compact: true)),
+                    const SizedBox(width: 6),
+                  ],
+                  if (trailing != null) trailing!,
+                ]),
+        ),
+      ]);
+    });
+    final Widget content;
+    if (fullRowArtwork) {
+      // Keep the standard pitch; allow two scaled single-line labels and their
+      // inset to grow the row. One extent sizes both the row and the cover.
+      final line = MediaQuery.textScalerOf(context).scale(20);
+      final extent =
+          math.max(minHeight, (2 * line + 2 * vertical).ceilToDouble());
+      content = SizedBox(
+        height: extent,
         child: Row(children: [
-          ConstrainedBox(
-              constraints: BoxConstraints(minWidth: desktop ? 40 : 48),
-              child: leading),
-          SizedBox(width: desktop ? 8 : 12),
-          Expanded(child: LayoutBuilder(builder: (context, constraints) {
-            final enlarged = MediaQuery.textScalerOf(context).scale(1) > 1.3;
-            final summary = analysis?.summary;
-            final metadata = summary?.bpm?.numericValue != null ||
-                summary?.key?.textValue != null ||
-                summary?.camelot?.textValue != null;
-            return Row(children: [
-              Expanded(
-                  child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  DefaultTextStyle.merge(
-                      style: ListTileTheme.of(context).titleTextStyle ??
-                          theme.textTheme.bodyLarge!,
-                      child: title),
-                  if (subtitle != null)
-                    DefaultTextStyle(
-                        style: theme.textTheme.bodySmall!, child: subtitle!),
-                ],
-              )),
-              const SizedBox(width: 8),
-              ConstrainedBox(
-                key: const ValueKey('track_tile_trailing'),
-                // Reserve 72px of title plus its 8px separation. Let short
-                // readable values use the remainder instead of shrinking.
-                constraints: BoxConstraints(
-                    maxWidth: enlarged
-                        ? constraints.maxWidth * 0.60
-                        : (constraints.maxWidth - 80)
-                            .clamp(0, double.infinity)),
-                child: enlarged
-                    ? Wrap(
-                        alignment: WrapAlignment.end,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: [
-                          if (metadata)
-                            SizedBox(
-                                width: constraints.maxWidth * 0.60,
-                                child: SongMetadataChips(
-                                    analysis: analysis,
-                                    listRow: true,
-                                    singleLine: true,
-                                    compact: true)),
-                          if (trailing != null) trailing!,
-                        ],
-                      )
-                    : Row(mainAxisSize: MainAxisSize.min, children: [
-                        if (metadata) ...[
-                          Flexible(
-                              child: SongMetadataChips(
-                                  analysis: analysis,
-                                  listRow: true,
-                                  singleLine: true,
-                                  compact: true)),
-                          const SizedBox(width: 6),
-                        ],
-                        if (trailing != null) trailing!,
-                      ]),
-              ),
-            ]);
-          })),
+          SizedBox.square(
+            dimension: extent,
+            child: ColoredBox(
+              // The shared missing-art placeholder can have rounded corners.
+              color: theme.colorScheme.surfaceContainerHighest,
+              child: leading,
+            ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: EdgeInsetsDirectional.fromSTEB(
+                  desktop ? 8 : 12, vertical, horizontal, vertical),
+              child: details,
+            ),
+          ),
         ]),
-      ),
-    );
+      );
+    } else {
+      content = ConstrainedBox(
+        constraints: BoxConstraints(minHeight: minHeight),
+        child: Padding(
+          padding:
+              EdgeInsets.symmetric(horizontal: horizontal, vertical: vertical),
+          child: Row(children: [
+            ConstrainedBox(
+                constraints: BoxConstraints(minWidth: desktop ? 40 : 48),
+                child: leading),
+            SizedBox(width: desktop ? 8 : 12),
+            Expanded(child: details),
+          ]),
+        ),
+      );
+    }
     if (desktop) {
       return _DesktopSongSurface(
-          onTap: onTap, onLongPress: onLongPress, child: content);
+          onTap: onTap,
+          onLongPress: onLongPress,
+          foregroundRule: fullRowArtwork,
+          child: content);
     }
-    return InkWell(onTap: onTap, onLongPress: onLongPress, child: content);
+    return InkWell(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: fullRowArtwork
+          ? DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                  border: Border(
+                      bottom:
+                          BorderSide(color: theme.colorScheme.outlineVariant))),
+              child: content,
+            )
+          : content,
+    );
   }
 }
 
@@ -117,8 +171,12 @@ class SongListItem extends StatelessWidget {
 /// lives here. Selection and playback decoration remain with NowPlayingRow.
 class _DesktopSongSurface extends StatefulWidget {
   const _DesktopSongSurface(
-      {required this.child, this.onTap, this.onLongPress});
+      {required this.child,
+      required this.foregroundRule,
+      this.onTap,
+      this.onLongPress});
   final Widget child;
+  final bool foregroundRule;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
 
@@ -161,6 +219,19 @@ class _DesktopSongSurfaceState extends State<_DesktopSongSurface> {
     final hoverSurface = Theme.of(context).brightness == Brightness.dark
         ? colors.outline
         : Color.lerp(colors.surface, colors.outline, .12)!;
+    final border = active
+        ? Border(
+            top: BorderSide(color: colors.secondary, width: focused ? 2 : 1),
+            right: BorderSide(color: colors.secondary, width: focused ? 2 : 1),
+            bottom: BorderSide(color: colors.secondary, width: focused ? 2 : 1),
+            left: BorderSide(
+                color: selected ? colors.primary : colors.secondary,
+                width: selected
+                    ? 3
+                    : focused
+                        ? 2
+                        : 1))
+        : Border(bottom: BorderSide(color: colors.outlineVariant));
     return InkWell(
       statesController: _states,
       onHover: (_) => _updateInteraction(),
@@ -178,26 +249,18 @@ class _DesktopSongSurfaceState extends State<_DesktopSongSurface> {
               key: const ValueKey('song_list_item_outline'),
               decoration: BoxDecoration(
                 color: active ? hoverSurface : null,
-                border: active
-                    ? Border(
-                        top: BorderSide(
-                            color: colors.secondary, width: focused ? 2 : 1),
-                        right: BorderSide(
-                            color: colors.secondary, width: focused ? 2 : 1),
-                        bottom: BorderSide(
-                            color: colors.secondary, width: focused ? 2 : 1),
-                        left: BorderSide(
-                            color: selected ? colors.primary : colors.secondary,
-                            width: selected
-                                ? 3
-                                : focused
-                                    ? 2
-                                    : 1))
-                    : Border(bottom: BorderSide(color: colors.outlineVariant)),
+                border: widget.foregroundRule ? null : border,
               ),
             ),
           ),
-          widget.child,
+          if (widget.foregroundRule)
+            DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(border: border),
+              child: widget.child,
+            )
+          else
+            widget.child,
         ],
       ),
     );

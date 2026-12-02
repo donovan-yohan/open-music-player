@@ -284,64 +284,57 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
                                       itemCount: tracks.length,
                                       itemBuilder: (context, index) {
                                         final cue = tracks[index];
-                                        return _Rule(
+                                        return SongListItem(
                                           key: ValueKey(cue.queueItemId),
-                                          bottom: true,
-                                          child: SongListItem(
-                                            leading: TrackArtwork(
-                                                url: cue.mediaItem.artUri
-                                                    ?.toString(),
-                                                kind:
-                                                    trackArtworkKindFromPayload(
-                                                            cue.mediaItem
-                                                                .extras) ??
-                                                        TrackArtworkKind.none,
-                                                width: 40,
-                                                height: 40,
-                                                borderRadius:
-                                                    BorderRadius.zero),
-                                            title: _label(cue.mediaItem.title),
-                                            subtitle: _artist(cue),
-                                            trailing: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  SizedBox(
-                                                      width: 48,
-                                                      child: Center(
-                                                          child: _bpm(
-                                                              context, cue))),
-                                                  SizedBox(
-                                                      width: 57,
-                                                      child: Center(
-                                                          child: _time(
-                                                              context, cue))),
-                                                  _LoadCell(
-                                                      side: 'A',
-                                                      replacing: visit.hasDeckA,
-                                                      cue: cue,
-                                                      assigned:
-                                                          a?.queueItemId ==
-                                                              cue.queueItemId,
-                                                      load: visit.queueLoadAction(
-                                                          cue,
-                                                          primary: true,
-                                                          browserCurrent:
-                                                              queueBrowserCurrent)),
-                                                  const SizedBox(width: 6),
-                                                  _LoadCell(
-                                                      side: 'B',
-                                                      cue: cue,
-                                                      replacing: visit.hasDeckB,
-                                                      assigned:
-                                                          b?.queueItemId ==
-                                                              cue.queueItemId,
-                                                      load: visit.queueLoadAction(
-                                                          cue,
-                                                          primary: false,
-                                                          browserCurrent:
-                                                              queueBrowserCurrent)),
-                                                ]),
-                                          ),
+                                          fullRowArtwork: true,
+                                          leading: TrackArtwork(
+                                              url: cue.mediaItem.artUri
+                                                  ?.toString(),
+                                              kind: trackArtworkKindFromPayload(
+                                                      cue.mediaItem.extras) ??
+                                                  TrackArtworkKind.none,
+                                              width: null,
+                                              height: null,
+                                              borderRadius: BorderRadius.zero),
+                                          title: _label(cue.mediaItem.title),
+                                          subtitle: _artist(cue),
+                                          trailing: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                SizedBox(
+                                                    width: 48,
+                                                    child: Center(
+                                                        child: _bpm(
+                                                            context, cue))),
+                                                SizedBox(
+                                                    width: 57,
+                                                    child: Center(
+                                                        child: _time(
+                                                            context, cue))),
+                                                _LoadCell(
+                                                    side: 'A',
+                                                    replacing: visit.hasDeckA,
+                                                    cue: cue,
+                                                    assigned: a?.queueItemId ==
+                                                        cue.queueItemId,
+                                                    load: visit.queueLoadAction(
+                                                        cue,
+                                                        primary: true,
+                                                        browserCurrent:
+                                                            queueBrowserCurrent)),
+                                                const SizedBox(width: 6),
+                                                _LoadCell(
+                                                    side: 'B',
+                                                    cue: cue,
+                                                    replacing: visit.hasDeckB,
+                                                    assigned: b?.queueItemId ==
+                                                        cue.queueItemId,
+                                                    load: visit.queueLoadAction(
+                                                        cue,
+                                                        primary: false,
+                                                        browserCurrent:
+                                                            queueBrowserCurrent)),
+                                              ]),
                                         );
                                       },
                                     ))),
