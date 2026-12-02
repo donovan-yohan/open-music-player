@@ -129,6 +129,7 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
     _setAdmission(null);
     _playback = playback;
     _api = api;
+    _dj?.syncFLX4Authority();
     playback?.addListener(_playbackChanged);
     api?.authSessionChanges.addListener(_playbackChanged);
     if (_fits) {
@@ -225,6 +226,7 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
   }
 
   void _playbackChanged() {
+    _dj?.syncFLX4Authority();
     if (!_fits) return;
     final old = _admitted;
     final now = _capture();

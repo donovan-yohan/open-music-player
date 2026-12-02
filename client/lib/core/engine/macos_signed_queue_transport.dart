@@ -59,6 +59,13 @@ enum SignedQueueToneControl {
 
 enum SignedQueueMixerOutcome { applied, refused, uncertain }
 
+typedef _AcquiredQueueSource = ({
+  PlaybackCacheLease pin,
+  SignedQueueExtent extent,
+  bool Function()? admissionCurrent,
+  bool Function()? ordinaryRollbackAuthorized,
+});
+
 /// One signed Runner output with independently pinned Queue occurrences.
 /// The app still owns ordinary Queue selection and transport.
 final class MacosSignedQueueTransport {
@@ -66,6 +73,21 @@ final class MacosSignedQueueTransport {
 
   final PlaybackCacheManager _cache;
   static const _channel = MethodChannel('soundq/signed_queue_transport');
+  static const _mp3Preparation = MethodChannel('soundq/queue_mp3_preparation');
+
+  // Do not queue this behind output RPCs or await the previous edge: the
+  // window's native MIDI inbox must see a close even during a false/true turn.
+  static Future<void> setFLX4RouteAuthority(bool active) async {
+    try {
+      await _channel
+          .invokeMethod<void>('flx4RouteAuthority', {'active': active});
+    } on MissingPluginException {
+      // No matching Runner (e.g. an engine-only fixture).
+    } on PlatformException catch (error) {
+      debugPrint('Could not publish FLX4 route authority: ${error.code}');
+    }
+  }
+
   static const _maxFileBytes = 256 * 1024 * 1024;
   static const _pollInterval = Duration(milliseconds: 75);
   _SignedQueue? _lease;
@@ -75,7 +97,7 @@ final class MacosSignedQueueTransport {
 
   bool get hasCustody => _preparing || _lease != null;
 
-  Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> _acquire(
+  Future<_AcquiredQueueSource?> _acquire(
       MixClip clip, MediaItem item, bool Function() current) async {
     final path = localArtifactPath(item);
     final track = int.tryParse(clip.trackId);
@@ -94,22 +116,51 @@ final class MacosSignedQueueTransport {
         Uri.file(path, windows: false).toString() != clip.audioSourceRef) {
       return null;
     }
-    // Exact path + track under the existing cache commit lane. No remote URL,
-    // explicit download path, or same-track replacement row grants a pin.
-    final pin = await _cache.acquirePath(path, trackId: track);
+    final grant = cachedQueueMp3GrantFor(item);
+    bool sourceCurrent() =>
+        current() && identical(cachedQueueMp3GrantFor(item), grant);
+    final derived = grant == null
+        ? null
+        : await _cache.prepareCachedQueueMp3(
+            path,
+            grant.descriptor,
+            sourceCurrent,
+            (output, limit) => _mp3Preparation.invokeMethod<int>('prepare', {
+                  'input': path,
+                  'output': output,
+                  'encodedBytes': grant.descriptor.sizeBytes,
+                  'etag': grant.descriptor.etag,
+                  'maxWaveBytes': limit,
+                  'durationMs': clip.placement.sourceDurationMs,
+                }));
+    // No compressed source (including a download) can fall through to WAV.
+    // The legacy WAV branch still pins and validates its original cache row.
+    final pin = grant == null
+        ? await _cache.acquirePath(path, trackId: track)
+        : derived?.pin;
     if (pin == null) return null;
+    final admissible = derived?.current ?? current;
     var accepted = false;
     try {
-      if (!current() || pin.sizeBytes > _maxFileBytes) return null;
+      if (!admissible() || pin.sizeBytes > _maxFileBytes) return null;
       final extent = await readSignedQueueWaveExtent(pin);
-      if (!current() ||
+      if (!admissible() ||
           extent == null ||
           extent.frames * 1000 ~/ extent.rateHz !=
-              clip.placement.sourceDurationMs) {
+              clip.placement.sourceDurationMs ||
+          (derived != null &&
+              extent.frames * 1000 !=
+                  extent.rateHz * clip.placement.sourceDurationMs)) {
         return null;
       }
       accepted = true;
-      return (pin: pin, extent: extent);
+      return (
+        pin: pin,
+        extent: extent,
+        admissionCurrent: derived?.current,
+        ordinaryRollbackAuthorized:
+            grant == null ? null : () => grant.authorizationCurrent,
+      );
     } finally {
       if (!accepted) await pin.release();
     }
@@ -124,8 +175,14 @@ final class MacosSignedQueueTransport {
     try {
       final source = await _acquire(clip, selected, stillCurrent);
       if (source == null) return null;
-      final candidate = _lease = _SignedQueue(clip, source.pin, source.extent,
-          int.parse(clip.trackId), ++_generation);
+      final candidate = _lease = _SignedQueue(
+          clip,
+          source.pin,
+          source.extent,
+          int.parse(clip.trackId),
+          ++_generation,
+          source.admissionCurrent,
+          source.ordinaryRollbackAuthorized);
       if (straight != null) {
         candidate._straight = _StraightQueueRun(this, candidate, straight);
       }
@@ -150,9 +207,12 @@ final class MacosSignedQueueTransport {
       candidate.onDrained = () {
         if (identical(_lease, candidate)) _lease = null;
       };
+      if (!candidate.sourceAdmissionCurrent) {
+        await candidate.close();
+        return null;
+      }
       try {
         await candidate.prime();
-        return candidate;
       } catch (error, stack) {
         // An entered Prepare can keep a token on a failed drain. An unknown
         // tokenless reply cannot open output (Activate requires the token),
@@ -163,6 +223,11 @@ final class MacosSignedQueueTransport {
         if (error is MissingPluginException) return null;
         Error.throwWithStackTrace(error, stack);
       }
+      if (!candidate.sourceAdmissionCurrent) {
+        await candidate.close();
+        return null;
+      }
+      return candidate;
     } finally {
       _preparing = false;
     }
@@ -340,7 +405,7 @@ final class MacosSignedQueueTransport {
       source.sizeBytes > 0 &&
       source.sizeBytes <= _maxFileBytes;
 
-  Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> _acquireLibrary(
+  Future<_AcquiredQueueSource?> _acquireLibrary(
       LibraryDeckSource source, bool Function() current) async {
     final cancel = CancelToken();
     final deadline = Timer(const Duration(seconds: 20), cancel.cancel);
@@ -362,7 +427,12 @@ final class MacosSignedQueueTransport {
           return null;
         }
         accepted = true;
-        return (pin: pin, extent: extent);
+        return (
+          pin: pin,
+          extent: extent,
+          admissionCurrent: null,
+          ordinaryRollbackAuthorized: null,
+        );
       } finally {
         if (!accepted) await pin.release();
       }
@@ -380,9 +450,7 @@ final class MacosSignedQueueTransport {
       int track,
       bool Function() ownerCurrent,
       bool Function() selectionCurrent,
-      Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> Function(
-              bool Function())
-          acquire,
+      Future<_AcquiredQueueSource?> Function(bool Function()) acquire,
       {required bool capturedPick,
       MixClip? queueClip,
       SignedQueuePlayedLoad? played,
@@ -410,9 +478,13 @@ final class MacosSignedQueueTransport {
       if (!current() || available['status'] != 'available') return null;
       final candidate = await acquire(current);
       if (candidate == null) return null;
+      bool admissionCurrent() =>
+          current() && (candidate.admissionCurrent?.call() ?? true);
       var transferred = false;
       try {
-        if (!current() || !identical(lease._peer, outgoing)) return null;
+        if (!admissionCurrent() || !identical(lease._peer, outgoing)) {
+          return null;
+        }
         // Once retirement is entered, finish only that exact old B's drain.
         // A selection lost during the join must not stage a successor.
         if (outgoing != null &&
@@ -421,20 +493,22 @@ final class MacosSignedQueueTransport {
                 requireUnassign: capturedPick)) {
           return null;
         }
-        if (!current()) return null;
+        if (!admissionCurrent()) return null;
         lease._peer = peer;
         transferred = true;
         final a = lease._primary?._sample ?? lease._accepted!;
         final floor =
             a.sequence > lease._pairFrontier ? a.sequence : lease._pairFrontier;
         final loaded = await peer._load(
-            candidate.pin, candidate.extent, current, floor, played,
+            candidate.pin, candidate.extent, admissionCurrent, floor, played,
             onStagePending: onStagePending);
-        if (loaded && current()) return peer;
+        if (loaded && admissionCurrent()) return peer;
         // Retire the captured candidate even when B was vacant at admission.
         // The stale selection cannot adopt it or prove its file is no longer
         // borrowed. Only the exact detach and worker join can release its pin.
-        if (capturedPick && !current() && identical(lease._peer, peer)) {
+        if ((capturedPick || candidate.admissionCurrent != null) &&
+            !admissionCurrent() &&
+            identical(lease._peer, peer)) {
           await peer._detach(() => !lease.parked, requireUnassign: true);
         }
         return null;
@@ -601,8 +675,8 @@ extension on _Vacancy {
 }
 
 class _SignedQueue implements SignedQueueBackend {
-  _SignedQueue(
-      this.clip, this.original, this.extent, this.sourceId, this.generation) {
+  _SignedQueue(this.clip, this.original, this.extent, this.sourceId,
+      this.generation, this._sourceAdmission, this.ordinaryRollbackAuthorized) {
     clock = _SignedQueueClock(clip, _clockCommand, seek, _beginObserving);
     _pins.add(original);
   }
@@ -610,6 +684,11 @@ class _SignedQueue implements SignedQueueBackend {
   final PlaybackCacheLease original;
   final SignedQueueExtent extent;
   final int sourceId, generation;
+  final bool Function()? _sourceAdmission;
+  @override
+  bool get sourceAdmissionCurrent => _sourceAdmission?.call() ?? true;
+  @override
+  final bool Function()? ordinaryRollbackAuthorized;
   final _errors = StreamController<Object>.broadcast();
   final _pins = <PlaybackCacheLease>{};
   final pollInterval = MacosSignedQueueTransport._pollInterval;

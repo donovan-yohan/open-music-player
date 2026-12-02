@@ -9,6 +9,7 @@ class MainFlutterWindow: NSWindow {
   private var signedQueueChannel: FlutterMethodChannel?
   private var flx4Input: FLX4MIDIInput?
   private var flx4Observers: [NSObjectProtocol] = []
+  private var queueMP3Channel: FlutterMethodChannel?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -39,6 +40,20 @@ class MainFlutterWindow: NSWindow {
     }
     signedQueueTransport = signedQueue
     signedQueueChannel = queueChannel
+
+    let worker = DispatchQueue(label: "soundq.queue.mp3", qos: .userInitiated)
+    let mp3Channel = FlutterMethodChannel(
+      name: "soundq/queue_mp3_preparation",
+      binaryMessenger: flutterViewController.engine.binaryMessenger,
+      codec: FlutterStandardMethodCodec.sharedInstance())
+    mp3Channel.setMethodCallHandler { call, result in
+      guard call.method == "prepare" else { result(FlutterMethodNotImplemented); return }
+      worker.async {
+        let bytes = QueueMP3Preparation.prepare(call.arguments)
+        DispatchQueue.main.async { result(bytes) }
+      }
+    }
+    queueMP3Channel = mp3Channel
 
     super.awakeFromNib()
     registerFLX4Input(control)
@@ -76,6 +91,7 @@ class MainFlutterWindow: NSWindow {
 
   deinit {
     retireFLX4Input()
+    queueMP3Channel?.setMethodCallHandler(nil)
     signedQueueChannel?.setMethodCallHandler(nil)
     signedQueueTransport?.shutdown()
   }

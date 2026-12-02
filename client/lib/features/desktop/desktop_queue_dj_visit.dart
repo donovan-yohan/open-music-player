@@ -52,6 +52,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _observedBlock = blocksOrdinaryTransport;
     playback.addListener(_observe);
     _return.addListener(_observe);
+    _auth.addListener(syncFLX4Authority);
   }
 
   static final _returns = Expando<_OutputReturn>();
@@ -72,6 +73,29 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool _observing = false, _observedBlock = false, _activating = false;
   bool _returnAttempted = false;
   Object? _leaveIntent;
+  bool Function()? _flx4Scope;
+  bool _flx4Active = false;
+  Future<void>? _flx4RoutePublication;
+
+  void syncFLX4Authority() {
+    if (_flx4Scope != null &&
+        (!_auth.isAuthenticated || _auth.isBiometricLocked || !_flx4Scope!())) {
+      _flx4Scope = null;
+    }
+    final active = !_disposed &&
+        _shown &&
+        _acknowledged &&
+        _ready &&
+        _leaveIntent == null &&
+        !_return.pending &&
+        _flx4Scope != null &&
+        _isQueueRoute();
+    if (_flx4Active == active) return;
+    _flx4Active = active;
+    _flx4RoutePublication =
+        MacosSignedQueueTransport.setFLX4RouteAuthority(active);
+  }
+
   bool _aUncertain = false, _bUncertain = false, _mixerUncertain = false;
   int _visit = 0;
   int? _generation;
@@ -360,6 +384,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final cue = currentCueFor(playback.snapshot)!;
     final visit = _visit;
     _generation = playback.sessionGeneration;
+    final accountCurrent = _captureAuthScope();
+    final authRevision = _auth.sessionRevision;
     bool current() =>
         _current(visit) &&
         playback.sessionGeneration == _generation &&
@@ -374,6 +400,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       if (!_current(visit)) return;
       if (accepted && _ready) {
         _acknowledged = true;
+        _flx4Scope =
+            () => _auth.sessionRevision == authRevision && accountCurrent();
         _parked = _a = cue;
         await _discoverTone(DesktopDjSlot.a, visit);
       } else {
@@ -732,6 +760,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     if (!scopeCurrent()) return false;
     final intent = _leaveIntent = Object();
     ++_inputEpoch;
+    syncFLX4Authority();
     final visit = _visit;
     final revision = _auth.sessionRevision;
     var retiredByAuth = false;
@@ -750,6 +779,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         scopeCurrent();
     _auth.addListener(observeAuth);
     try {
+      // The native cut must be installed before presenting the modal. This
+      // orders the cutoff after in-progress submissions, not their PCM ACKs.
+      final cutoff = _flx4RoutePublication;
+      if (cutoff != null) await cutoff;
+      if (!current() || !context.mounted) return false;
       final confirmed = await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
@@ -819,6 +853,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _returnAttempted = false;
     final wasShown = _shown;
     _shown = false;
+    _flx4Scope = null;
+    syncFLX4Authority();
     _compactRail = false;
     _notice = null;
     _clearAssignments();
@@ -885,6 +921,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   }
 
   void _observe() {
+    syncFLX4Authority();
     if (_disposed ||
         _observing ||
         (!_shown && !_observedBlock && !blocksOrdinaryTransport)) {
@@ -927,13 +964,17 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   }
 
   void _changed() {
-    if (!_disposed) notifyListeners();
+    if (!_disposed) {
+      syncFLX4Authority();
+      notifyListeners();
+    }
   }
 
   @override
   void dispose() {
     retire();
     _disposed = true;
+    _auth.removeListener(syncFLX4Authority);
     playback.removeListener(_observe);
     _return.removeListener(_observe);
     _queuePanelShowsPlayed.dispose();

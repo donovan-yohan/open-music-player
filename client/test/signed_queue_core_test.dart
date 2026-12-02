@@ -73,6 +73,7 @@ import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
 part 'signed_queue_playlist_journey_case.dart';
+part 'signed_queue_cached_mp3_cases.dart';
 part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
@@ -128,6 +129,7 @@ void main() {
   _rotatedContinueCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);
+  _cachedMp3Cases(binding);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {
@@ -416,16 +418,28 @@ final class _Paths implements LocalAudioArtifactResolver {
 typedef _Played = ({Uri source, int? at});
 
 final class _Voice extends FakeVoice {
-  _Voice(this.plays) : super('queue-fixture');
+  _Voice(this.plays, [this.beforeLoad]) : super('queue-fixture');
   final List<_Played> plays;
+  final Future<void> Function(Uri, int)? beforeLoad;
+  final unloaded = <Uri>[];
   late Uri source;
   @override
   Future<void> load(Uri uri, {int initialLocalPositionMs = 0}) async {
+    if (beforeLoad case final observe?) {
+      await observe(uri, initialLocalPositionMs);
+    }
     if (uri.isScheme('file') && !File.fromUri(uri).existsSync()) {
       throw StateError('Missing assigned bytes');
     }
     source = uri;
     await super.load(uri, initialLocalPositionMs: initialLocalPositionMs);
+  }
+
+  @override
+  Future<void> release() async {
+    final wasLoaded = isLoaded;
+    await super.release();
+    if (wasLoaded) unloaded.add(source);
   }
 
   @override
@@ -481,6 +495,8 @@ final class _Fixture {
       RadioRequestFixture? radio,
       SignedAudioUrlService? signedUrls,
       AudioArtifactDownloader? downloader,
+      Future<void> Function(Uri, int)? beforeLoad,
+      bool pinOrdinaryCache = false,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
     addTearDown(() => root.delete(recursive: true));
@@ -513,9 +529,10 @@ final class _Fixture {
     final pool = _FixtureVoicePool(
         clock: clock,
         resolver: DirectEngineAudioSourceResolver(
-            acquireLocal: radio == null ? null : cache.acquirePath),
+            acquireLocal:
+                radio != null || pinOrdinaryCache ? cache.acquirePath : null),
         voiceFactory: () {
-          final voice = _Voice(plays);
+          final voice = _Voice(plays, beforeLoad);
           voices.add(voice);
           return voice;
         });
@@ -691,6 +708,7 @@ final class _Wire {
 
   Future<Object?> handle(MethodCall call) async {
     final args = Map<String, dynamic>.from(call.arguments as Map);
+    if (call.method == 'flx4RouteAuthority') return null;
     if (call.method == 'mixerState') {
       final a = data[observe >= 3 ? 'stereo:13' : 'stereo:1']['reply'] as Map;
       expectSync(args, {'token': a['token']});

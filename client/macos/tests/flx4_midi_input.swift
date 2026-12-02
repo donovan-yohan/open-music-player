@@ -24,7 +24,8 @@ private final class Driver: FLX4SignedTransportDriver {
   var anchor = FLX4DeckBAnchor(owner: 1, source: 12, generation: 22, outputEpoch: 31, traversal: 41)
   var lastBGesture: UInt64 = 0
   var commands: [sq_transport_command_v1] = []
-  func submitJog(owner: UInt64, command: sq_transport_command_v1) -> sq_transport_result {
+  func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result {
+    guard admit() else { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     precondition(owner == Self.a.owner)
     commands.append(command)
     return sq_transport_result(SQ_TRANSPORT_OK)
@@ -130,6 +131,7 @@ private final class Fixture {
 
   init() throws {
     control = FLX4TransportControl(automatic: false, clock: clock.now, nanos: { $0 })
+    control.setRoutedInput(true)
     input = FLX4MIDIInput(control: control, ops: ops, clock: clock.now)
     guard let claim = control.claimQuiescedLegacy(driver, owner: Driver.a.owner),
       case .updated(let ticket?) = control.reconfigure(claim, { _ in .accepted(Driver.a) }) else {

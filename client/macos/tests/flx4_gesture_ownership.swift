@@ -74,8 +74,9 @@ private final class Driver: FLX4SignedTransportDriver {
   var beforeBAdmission: (() -> Void)?
   var bAdmissionRefusals = 0
 
-  func submitJog(owner: UInt64, command: sq_transport_command_v1) -> sq_transport_result {
-    record(command, owner: owner, anchor: nil)
+  func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result {
+    guard admit() else { return sq_transport_result(SQ_TRANSPORT_BUSY) }
+    return record(command, owner: owner, anchor: nil)
   }
 
   func readTransport(owner: UInt64, into snapshot: inout sq_transport_snapshot_v1) -> sq_transport_result {
@@ -155,6 +156,7 @@ private final class Fixture {
     }
     ticket = initial
     control.setBinding(binding)
+    control.setRoutedInput(true)
     control.setForeground(true)
     try rearmA()
   }

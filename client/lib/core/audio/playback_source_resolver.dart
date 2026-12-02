@@ -99,6 +99,7 @@ class PlaybackSourceResolver {
     // queue does not serialize a store read + file stat per track.
     final cachePaths = <int, String>{};
     final cache = _cacheManager;
+    final captureCacheCurrent = cache?.captureQueueSourceEpoch();
     if (cache != null) {
       final resolved = await Future.wait(
         remoteIds.map((id) async {
@@ -131,14 +132,18 @@ class PlaybackSourceResolver {
         cachePath: (_) => cachePaths[id],
       );
       if (resolution.isLocal) {
-        items.add(
-          buildLocalMediaItem(
-            track,
-            id,
-            resolution.localPath!,
-            likedAccountId: likedAccountId,
-          ),
+        final item = buildLocalMediaItem(
+          track,
+          id,
+          resolution.localPath!,
+          likedAccountId: likedAccountId,
         );
+        if (resolution.tier == AudioSourceResolutionTier.cache &&
+            captureCacheCurrent != null) {
+          bindCachedQueueMp3(
+              item, resolution.remoteSource!, captureCacheCurrent);
+        }
+        items.add(item);
       } else {
         items.add(
           buildRemoteMediaItem(
