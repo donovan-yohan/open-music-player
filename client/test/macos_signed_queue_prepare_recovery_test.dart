@@ -13,10 +13,11 @@ import 'package:open_music_player/core/engine/timeline_model.dart';
 import 'package:open_music_player/models/timeline_clip.dart';
 
 import 'support/fake_playback_cache_store.dart';
+import 'support/signed_queue_build.dart';
 
 const _channel = MethodChannel('soundq/signed_queue_transport');
 const _token = '00000000-0000-4000-8000-000000000001';
-const _enabled = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+const _enabled = signedQueueInBuild;
 const _skip = _enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT';
 
 void main() {

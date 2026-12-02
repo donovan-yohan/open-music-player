@@ -20,14 +20,18 @@ part 'macos_signed_queue_peer.dart';
 part 'macos_signed_queue_played.dart';
 part 'macos_signed_queue_waveform_readback.dart';
 
+// Normal macOS builds expose DJ. The build overrides are for explicit opt-out
+// (including CI refusal tests); neither bypasses runtime output admission.
 bool get macosSignedQueueEnabled =>
-    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT') &&
+    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT',
+        defaultValue: true) &&
     !kIsWeb &&
     defaultTargetPlatform == TargetPlatform.macOS;
 
 bool get macosSignedQueuePlayedEnabled =>
     macosSignedQueueEnabled &&
-    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED');
+    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED',
+        defaultValue: true);
 
 String _newSignedQueueId() {
   final random = Random.secure();
@@ -673,29 +677,21 @@ class _SignedQueue implements SignedQueueBackend {
 
   Future<void> prime() async {
     final key = _prepareKey;
+    final Map<Object?, Object?> reply;
+    _preparePossiblyEntered = true;
     try {
-      _preparePossiblyEntered = true;
-      final reply = await _call('prepare', {
+      reply = await _call('prepare', {
         'path': original.localPath,
         'localFileAuthorized': true,
         ...key,
         'baseRate': 1.0,
         if (_initialPlayed case final binding?) 'playedTicket': binding.ticket,
       });
-      final token = _tokenFrom(reply);
-      // Old Runner ignores the optional ID on a directly delivered Prepare.
-      // Neither an unvalidated success nor an error token can authorize Close.
-      if (token == null ||
-          _int(reply, 'sourceId') != sourceId ||
-          _int(reply, 'generation') != generation ||
-          (reply.containsKey('prepareRequestId') &&
-              reply['prepareRequestId'] != key['prepareRequestId']) ||
-          _int(reply, 'sourceRateHz') != _rate ||
-          _int(reply, 'sourceFrames') != _frames) {
-        throw _badReceipt();
-      }
-      _token = token;
-      _played?.attach(token);
+    } on MissingPluginException {
+      // An unimplemented initial Prepare cannot have acquired native custody.
+      // The caller can close locally without a token or a recovery request.
+      _preparePossiblyEntered = false;
+      rethrow;
     } on PlatformException catch (error) {
       if (error.details case final Map<Object?, Object?> details) {
         // Legacy Runner's specific direct refusals never retain a token in
@@ -714,6 +710,20 @@ class _SignedQueue implements SignedQueueBackend {
       }
       rethrow;
     }
+    final token = _tokenFrom(reply);
+    // Old Runner ignores the optional ID on a directly delivered Prepare.
+    // Neither an unvalidated success nor an error token can authorize Close.
+    if (token == null ||
+        _int(reply, 'sourceId') != sourceId ||
+        _int(reply, 'generation') != generation ||
+        (reply.containsKey('prepareRequestId') &&
+            reply['prepareRequestId'] != key['prepareRequestId']) ||
+        _int(reply, 'sourceRateHz') != _rate ||
+        _int(reply, 'sourceFrames') != _frames) {
+      throw _badReceipt();
+    }
+    _token = token;
+    _played?.attach(token);
   }
 
   bool _settlesPrepare(Map<Object?, Object?> reply) =>

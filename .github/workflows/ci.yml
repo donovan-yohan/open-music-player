@@ -362,8 +362,16 @@ jobs:
       - name: Test opted-in fixture refusal and credential-session isolation
         run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_PERFORMANCE_FIXTURE=true test/performance_fixture_test.dart test/performance_fixture_source_test.dart test/performance_fixture_export_test.dart
 
-      - name: Test opted-in dry Queue DJ and Played ownership
-        run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_SIGNED_QUEUE_TRANSPORT=true --dart-define=SOUNDQ_SIGNED_QUEUE_PLAYED=true test/signed_queue_core_test.dart test/signed_queue_played_test.dart test/desktop_queue_dj_waveform_test.dart test/signed_queue_eof_test.dart test/macos_signed_queue_prepare_recovery_test.dart
+      - name: Test default dry Queue DJ and Played ownership
+        run: flutter test --no-pub --concurrency=1 test/signed_queue_core_test.dart test/signed_queue_played_test.dart test/desktop_queue_dj_waveform_test.dart test/signed_queue_eof_test.dart test/macos_signed_queue_prepare_recovery_test.dart
+
+      # The VM shards now exercise the default-on cases. Keep the prior
+      # transport-off controls and test Played's opt-out with DJ still enabled.
+      - name: Test ordinary Queue with signed transport disabled
+        run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_SIGNED_QUEUE_TRANSPORT=false test/signed_queue_core_test.dart test/signed_queue_played_test.dart test/signed_queue_eof_test.dart test/macos_signed_queue_prepare_recovery_test.dart
+
+      - name: Test dry Queue DJ with Played disabled
+        run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_SIGNED_QUEUE_PLAYED=false test/signed_queue_core_test.dart test/signed_queue_played_test.dart
 
       # On full PRs reuse setup; a contract failure must not hide the web result.
       - name: Build Flutter web (pull request)

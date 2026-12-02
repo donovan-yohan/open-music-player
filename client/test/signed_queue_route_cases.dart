@@ -4,13 +4,13 @@ const _routeRasterRoot = ValueKey('signed_queue_route_raster');
 Finder _rk(String name) => find.byKey(ValueKey(name));
 
 void _routeCases(TestWidgetsFlutterBinding binding) {
-  if (_enabled && const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED')) {
+  if (_enabled && signedQueuePlayedInBuild) {
     _playedPanelCases(binding);
   }
   if (_enabled) {
     _dryEqCases(binding);
     _filterCases(binding);
-    testWidgets('desktop /queue Played is switchable only under both flags',
+    testWidgets('desktop /queue Played is switchable when Played is enabled',
         (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1280, 740);
@@ -24,7 +24,8 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
         await tester.tap(_rk('queue_dj_view_switch'));
         await _routeFrames(tester);
         final tab = find.widgetWithText(TextButton, 'Played');
-        if (!macosSignedQueuePlayedEnabled) {
+        expect(macosSignedQueuePlayedEnabled, signedQueuePlayedInBuild);
+        if (!signedQueuePlayedInBuild) {
           expect(tester.widget<TextButton>(tab).onPressed, isNull);
           return;
         }
@@ -42,6 +43,173 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
         expect(fixture.wire.count('activate'), 0);
       } finally {
         semantics.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+    testWidgets(
+        'desktop /queue unsupported native Prepare keeps ordinary playback',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final f = (await tester.runAsync(() async {
+        final f = await _Fixture.create(binding);
+        await f.appendDuplicates();
+        return f;
+      }))!;
+      final calls = <String>[];
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
+          (call) async {
+        calls.add(call.method);
+        throw PlatformException(code: 'unavailable', details: {});
+      });
+      await _mountQueue(tester, f.state);
+      try {
+        await _routeFrames(tester);
+        final incumbent = f.state.snapshot.currentCueId;
+        final successor = f.state.snapshot.cues[1].cueId;
+        final played = List<_Played>.of(f.plays);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        expect(calls, isEmpty);
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+        await _routeUntil(
+            tester,
+            () => find
+                .text('DJ unavailable for this track')
+                .evaluate()
+                .isNotEmpty);
+        expect(calls, ['prepare']);
+        expect(f.state.signedQueueTransportInUse, isFalse);
+        expect(f.state.signedQueueDeckHostReady, isFalse);
+        expect(f.state.snapshot.currentCueId, incumbent);
+        expect(f.state.isPlaying, isTrue);
+        expect(f.plays, played);
+        expect(_rk('soundq_desktop_transport'), findsOneWidget);
+        expect(_rk('queue_dj_dock'), findsNothing);
+        await tester.runAsync(() => tester.tap(find.byTooltip('Next')));
+        await _routeUntil(
+            tester,
+            () =>
+                f.state.snapshot.currentCueId == successor &&
+                f.state.isPlaying &&
+                f.plays.length == played.length + 1);
+        expect(f.plays, [...played, (source: f.replacement.uri, at: 0)]);
+        expect(calls, ['prepare']);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+    testWidgets(
+        'desktop /queue missing native Prepare leaves no custody and allows Next and Settings',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final f = (await tester.runAsync(() async {
+        final f = await _Fixture.create(binding);
+        await f.appendDuplicates();
+        return f;
+      }))!;
+      final calls = <MethodCall>[];
+      final messenger = binding.defaultBinaryMessenger;
+      messenger.setMockMessageHandler(_channel.name, (message) async {
+        calls.add(_channel.codec.decodeMethodCall(message!));
+        return null; // Empty binary reply: Flutter decodes this as unimplemented.
+      });
+      final auth = AuthState(authService: _RouteBiometrics());
+      await auth.checkAuthStatus();
+      expect(await auth.unlockWithBiometrics(), isTrue);
+      final router = await _mountQueue(tester, f.state, auth: auth);
+      try {
+        await _routeFrames(tester);
+        final incumbent = f.state.snapshot.currentCueId;
+        final successor = f.state.snapshot.cues[1].cueId;
+        final played = List<_Played>.of(f.plays);
+        expect(f.state.signedQueueTransportInUse, isFalse);
+        expect(f.old.existsSync(), isTrue);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        expect(calls, isEmpty);
+        final start = _rk('queue_dj_activate');
+        expect(tester.widget<FilledButton>(start).onPressed, isNotNull);
+        await tester.runAsync(() => tester.tap(start));
+        final unavailable = find.text('DJ unavailable for this track');
+        final uncertain = find.text('DJ output could not be confirmed');
+        await _routeUntil(
+            tester,
+            () =>
+                unavailable.evaluate().isNotEmpty ||
+                uncertain.evaluate().isNotEmpty);
+        expect(calls.map((call) => call.method), ['prepare']);
+        expect((calls.single.arguments as Map)['path'], f.old.path);
+        // Invalidate the old cache row without sweeping the ordinary Next WAV.
+        final retainedBytes = await tester.runAsync(() async {
+          expect(
+              await f.cache.get(
+                  19,
+                  SignedAudioDescriptor(
+                      trackId: 19,
+                      url: f.replacement.uri.toString(),
+                      expiresAt: DateTime.utc(2026),
+                      sizeBytes: f.replacement.lengthSync())),
+              isNull);
+          return f.cache.currentSizeBytes();
+        });
+        expect((
+          custody: f.state.signedQueueTransportInUse,
+          retainedBytes: retainedBytes,
+          wavExists: f.old.existsSync(),
+        ), (
+          custody: false,
+          retainedBytes: 0,
+          wavExists: false
+        ),
+            reason:
+                'an unimplemented Prepare must release custody and the exact WAV pin');
+        expect(unavailable, findsOneWidget);
+        expect(f.replacement.existsSync(), isTrue);
+        expect(f.state.signedQueueDeckHostReady, isFalse);
+        expect(f.state.snapshot.currentCueId, incumbent);
+        expect(f.state.isPlaying, isTrue);
+        expect(f.plays, played);
+        expect(_rk('soundq_desktop_transport'), findsOneWidget);
+        expect(_rk('queue_dj_dock'), findsNothing);
+        await tester.runAsync(() => tester.tap(find.byTooltip('Next')));
+        await _routeUntil(
+            tester,
+            () =>
+                f.state.snapshot.currentCueId == successor &&
+                f.state.isPlaying &&
+                f.plays.length == played.length + 1);
+        expect(f.plays, [...played, (source: f.replacement.uri, at: 0)]);
+        expect(router.routerDelegate.currentConfiguration.uri.path, '/queue');
+        await tester.runAsync(() => _routeShortcut(
+            tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.digit8));
+        await _routeUntil(
+            tester, () => find.byType(SettingsScreen).evaluate().isNotEmpty);
+        expect(
+            router.routerDelegate.currentConfiguration.uri.path, '/settings');
+        expect(f.state.snapshot.currentCueId, successor);
+        expect(f.state.isPlaying, isTrue);
+        expect(f.state.signedQueueTransportInUse, isFalse);
+        expect(calls.map((call) => call.method), ['prepare']);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (f.state.signedQueueTransportInUse) {
+          // Teardown only: retire the predecessor's held pin after RED.
+          messenger.setMockMethodCallHandler(_channel, (call) async {
+            expect(call.method, 'recoverPrepare');
+            return {...(call.arguments as Map), 'status': 'not_admitted'};
+          });
+          await tester.runAsync(() => f.state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 4)));
+        }
         await tester.pumpWidget(const SizedBox.shrink());
         debugDefaultTargetPlatformOverride = null;
       }

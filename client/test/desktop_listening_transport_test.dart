@@ -612,6 +612,10 @@ class DesktopPlayback extends Fake implements PlaybackState {
   @override
   bool get isResolvingSignedUrl => pending;
   @override
+  bool get signedQueueTransportAvailable => false;
+  @override
+  bool get signedQueueTransportInUse => false;
+  @override
   ActivePlayAlongSource? capturePlayAlongSource() => null;
   @override
   Duration get position => cursor;

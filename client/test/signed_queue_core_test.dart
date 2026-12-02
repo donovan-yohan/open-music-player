@@ -61,6 +61,7 @@ import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
 import 'support/mock_dio_client.dart' show mockQueueDio;
 import 'support/radio_request_fixture.dart';
+import 'support/signed_queue_build.dart';
 import 'support/signed_queue_legacy_prepare_replay.dart';
 import 'support/signed_queue_pair_runner_replies.dart';
 import 'support/signed_queue_runner_replies.dart';
@@ -78,7 +79,7 @@ part 'signed_queue_manual_occupied_a_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 
-const _enabled = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+const _enabled = signedQueueInBuild;
 const _channel = MethodChannel('soundq/signed_queue_transport');
 
 void main() {
@@ -90,7 +91,7 @@ void main() {
     binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel, null);
   });
 
-  test('unopted platform uses ordinary Queue and sends no signed calls',
+  test('unavailable profile uses ordinary Queue and sends no signed calls',
       () async {
     if (_enabled) debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     expect(macosSignedQueueEnabled, false);

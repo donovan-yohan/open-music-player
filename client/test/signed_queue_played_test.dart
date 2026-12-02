@@ -31,11 +31,12 @@ import 'package:open_music_player/models/track_analysis.dart';
 import 'connect_auth_scope_test.dart' as auth_fixture;
 import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
+import 'support/signed_queue_build.dart';
 
 part 'played_bootstrap_probe.dart';
 
-const _signed = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
-const _played = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED');
+const _signed = signedQueueInBuild;
+const _played = signedQueuePlayedInBuild;
 const _channel = MethodChannel('soundq/signed_queue_transport');
 const _finalToken = 'BE10776C-834C-49E3-8905-19CF050802CD';
 const _vacantToken = 'D60BB9E4-E060-4E24-9C25-AFCAC01B5DFE';
@@ -52,7 +53,9 @@ void main() {
     binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel, null);
   });
 
-  test('exact authenticated load opts in only under both flags', () async {
+  test(
+      'exact authenticated Prepare attaches a Played ticket only when permitted',
+      () async {
     final f = await _Fixture.create(binding);
     expect(await f.activate(), _signed);
     final prepare = f.calls.where((c) => c.method == 'prepare').singleOrNull;
