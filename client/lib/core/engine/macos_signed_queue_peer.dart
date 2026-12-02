@@ -255,14 +255,17 @@ final class MacosSignedQueueDeckB {
       );
 
   /// Explicit Play/Pause; admission alone never publishes an intent.
-  Future<bool> setPlaying(bool playing) async {
+  Future<bool> setPlaying(bool playing,
+      {SignedQueueFLX4Command? flx4Intent}) async {
     _owner._straight?.veto();
-    return _setPlaying(playing);
+    return _setPlaying(playing, flx4Intent: flx4Intent);
   }
 
-  Future<bool> _setPlaying(bool playing, {bool Function()? automatic}) async {
+  Future<bool> _setPlaying(bool playing,
+      {bool Function()? automatic, SignedQueueFLX4Command? flx4Intent}) async {
     bool current() => isCurrent && (automatic?.call() ?? true);
     if (!current() || this.playing == playing || !_owner._beginPairWork()) {
+      if (flx4Intent != null) throw const SignedQueueFLX4Unadmitted();
       return false;
     }
     var admitted = false, submitted = false;
@@ -272,8 +275,12 @@ final class MacosSignedQueueDeckB {
         'outputEpoch': _key.epoch,
         'traversalRevision': previous.traversal,
         if (automatic != null) 'straightPlay': true,
+        if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
       };
       for (var i = 0; i < _SignedQueue._pairAttempts && current(); ++i) {
+        if (flx4Intent?.canSubmit() == false) {
+          throw const SignedQueueFLX4Unadmitted();
+        }
         admitted = true; // A lost submit can have entered the native owner.
         final reply = await _call(playing ? 'Play' : 'Pause', key);
         if (reply['status'] == 'pending') {
@@ -301,8 +308,17 @@ final class MacosSignedQueueDeckB {
         admitted = false;
         return true;
       }
+      if (flx4Intent != null && !admitted) {
+        throw const SignedQueueFLX4Unadmitted();
+      }
       return false;
+    } on SignedQueueFLX4Unadmitted {
+      rethrow;
     } on PlatformException catch (error) {
+      if (!submitted && flx4Intent != null && _owner._expiredFLX4(error)) {
+        admitted = false;
+        throw const SignedQueueFLX4Unadmitted();
+      }
       final details = error.details;
       if (!submitted &&
           (error.code == 'at_end' || error.code == 'not_ready') &&
@@ -438,13 +454,16 @@ extension _OccupiedQueue on _SignedQueue {
       !_legacyPrimaryUncertain &&
       primary?._uncertain != true;
 
-  Future<bool> _setPairCrossfader(
-          MacosSignedQueueDeckA? primary,
-          MacosSignedQueueDeckB peer,
-          double value,
-          bool Function() ownerCurrent) async =>
-      await _setMixer(primary, peer, value, ownerCurrent) ==
-      SignedQueueMixerOutcome.applied;
+  Future<bool> _setPairCrossfader(MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB peer, double value, bool Function() ownerCurrent,
+      {SignedQueueFLX4Command? flx4Intent}) async {
+    final outcome = await _setMixer(primary, peer, value, ownerCurrent,
+        flx4Intent: flx4Intent);
+    if (flx4Intent != null && outcome == SignedQueueMixerOutcome.refused) {
+      throw const SignedQueueFLX4Unadmitted();
+    }
+    return outcome == SignedQueueMixerOutcome.applied;
+  }
 
   _PrimaryKey? _currentToneKey(DesktopDjSlot slot) {
     final key = switch (slot) {
@@ -519,7 +538,8 @@ extension _OccupiedQueue on _SignedQueue {
 
   Future<SignedQueueMixerOutcome> _setMixer(MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer, double value, bool Function() ownerCurrent,
-      {(DesktopDjSlot, SignedQueueToneControl)? tone}) async {
+      {(DesktopDjSlot, SignedQueueToneControl)? tone,
+      SignedQueueFLX4Command? flx4Intent}) async {
     final slot = tone?.$1;
     final control = tone?.$2;
     final a = slot == DesktopDjSlot.b ? null : _primaryKey;
@@ -548,6 +568,7 @@ extension _OccupiedQueue on _SignedQueue {
     try {
       final state = await _command('mixerState');
       if (!current() ||
+          flx4Intent?.canSubmit() == false ||
           !_matchesMixerState(state, key.epoch, a, b,
               eq: control?.requiresEq == true)) {
         return missed();
@@ -561,6 +582,7 @@ extension _OccupiedQueue on _SignedQueue {
       final admission = await _command('mixerSubmit', {
         'outputEpoch': key.epoch,
         'operation': control?.name ?? 'crossfader',
+        if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
         'value': value,
         if (slot != null) 'slot': slot.name.toUpperCase(),
         if (a != null) 'slotA': a.assignmentWire,
@@ -600,6 +622,11 @@ extension _OccupiedQueue on _SignedQueue {
         return current() && reply['status'] == 'applied'
             ? SignedQueueMixerOutcome.applied
             : missed();
+      }
+      return missed();
+    } on PlatformException catch (error) {
+      if (flx4Intent != null && _expiredFLX4(error)) {
+        possiblyAdmitted = false;
       }
       return missed();
     } catch (_) {

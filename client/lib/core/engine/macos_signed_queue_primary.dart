@@ -393,7 +393,9 @@ final class MacosSignedQueueDeckA {
   }
 
   Future<bool> _control(String verb,
-      {bool? playing, bool Function()? stillCurrent}) async {
+      {bool? playing,
+      bool Function()? stillCurrent,
+      SignedQueueFLX4Command? flx4Intent}) async {
     bool current() => isCurrent && (stillCurrent?.call() ?? true);
     if (!current() ||
         _busy ||
@@ -405,7 +407,10 @@ final class MacosSignedQueueDeckA {
     if (playing != null && playing == this.playing) return false;
     _busy = true;
     try {
-      final reply = await _owner._command('primary$verb', _key.wire);
+      final reply = await _owner._command('primary$verb', {
+        ..._key.wire,
+        if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
+      });
       if (!current() || _owner._work != null) {
         if (playing != null) _uncertain = true;
         return false;
@@ -424,6 +429,9 @@ final class MacosSignedQueueDeckA {
       _sample = next;
       return true;
     } on PlatformException catch (error) {
+      if (flx4Intent != null && _owner._expiredFLX4(error)) {
+        throw const SignedQueueFLX4Unadmitted();
+      }
       if (playing == true &&
           error.code == 'at_end' &&
           error.details is Map &&

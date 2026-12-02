@@ -191,7 +191,7 @@ final class FLX4MIDIInput {
     let openedAt = clock()
     guard let port = ops.createPort(client, { [weak control] packets, _ in
       // Decode on the CoreMIDI callback while packet memory is borrowed. There
-      // is no Flutter consumer for discrete controls/raw MIDI in this Runner.
+      // are no raw Flutter events: basic input uses the signed lease inbox.
       _ = control?.capture(packets, binding: token, openedAt: openedAt, projectRaw: false)
     }) else { return }
     guard ops.connect(port, source.endpoint) else { ops.disposePort(port); return }

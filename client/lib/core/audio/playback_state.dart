@@ -707,27 +707,38 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         selected.ownerCurrent();
   }
 
+  bool get supportsSignedQueueFLX4 =>
+      _signedQueueTransport?.supportsFLX4 == true;
+
+  Future<SignedQueueFLX4Intent?> pollSignedQueueFLX4(int visit,
+          MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer) async =>
+      await _signedQueueTransport?.pollFLX4(visit, primary, peer);
+
   Future<bool> setSignedQueuePrimaryPlaying(
       MacosSignedQueueDeckA? primary, bool playing,
-      {required bool Function() routeCurrent}) async {
+      {required bool Function() routeCurrent,
+      SignedQueueFLX4Command? flx4Intent}) async {
     vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
     if (transport == null || !signedQueueDeckHostReady) return false;
     if (primary?.hasQueueOrigin == false) {
       // This exact ticket carries its own account and route owner.
       return transport.setPrimaryPlaying(
-          primary, playing, () => signedQueueDeckHostReady && routeCurrent());
+          primary, playing, () => signedQueueDeckHostReady && routeCurrent(),
+          flx4Intent: flx4Intent);
     }
     final target = _signedPrimaryCue(transport);
     if (target == null) return false;
     final owner = _captureSignedQueueCue(target, routeCurrent);
     return transport.setPrimaryPlaying(
-        primary, playing, () => signedQueueDeckHostReady && owner());
+        primary, playing, () => signedQueueDeckHostReady && owner(),
+        flx4Intent: flx4Intent);
   }
 
   Future<bool> setSignedQueueCrossfader(
       MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer, double value,
-      {required bool Function() routeCurrent}) async {
+      {required bool Function() routeCurrent,
+      SignedQueueFLX4Command? flx4Intent}) async {
     vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
     if (transport == null || !signedQueueDeckHostReady) return false;
@@ -736,7 +747,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final b = _captureSignedQueueMixerDeck(
         transport, primary, peer, DesktopDjSlot.b, routeCurrent);
     if (a == null || b == null) return false;
-    return transport.setCrossfader(primary, peer, value, () => a() && b());
+    return transport.setCrossfader(primary, peer, value, () => a() && b(),
+        flx4Intent: flx4Intent);
   }
 
   bool signedQueueHasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
