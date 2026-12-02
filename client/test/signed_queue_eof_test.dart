@@ -20,6 +20,7 @@ import 'package:open_music_player/core/models/settings_model.dart';
 import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
 import 'support/radio_request_fixture.dart';
+import 'support/signed_queue_build.dart';
 import 'support/signed_queue_legacy_prepare_replay.dart';
 
 const _channel = MethodChannel('soundq/signed_queue_transport');
@@ -51,7 +52,7 @@ enum _Tail { natural, endpointSeek, manualDuringSigning }
 typedef _Submission = ({Uri source, int at});
 
 void main() {
-  const enabled = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  const enabled = signedQueueInBuild;
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

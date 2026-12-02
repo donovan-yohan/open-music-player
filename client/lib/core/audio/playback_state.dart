@@ -499,7 +499,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         });
   }
 
-  /// Explicit opt-in entry only. Mounting Queue or listening never opens this
+  /// Explicit DJ entry only. Mounting Queue or listening never opens this
   /// output. Play Along retains its ordinary voice and analysis ownership.
   Future<bool> activateSignedQueueTransport(bool Function() viewCurrent,
       {bool straightPlay = true}) async {
