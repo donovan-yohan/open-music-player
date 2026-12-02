@@ -74,6 +74,20 @@ final class MacosSignedQueueTransport {
   final PlaybackCacheManager _cache;
   static const _channel = MethodChannel('soundq/signed_queue_transport');
   static const _mp3Preparation = MethodChannel('soundq/queue_mp3_preparation');
+
+  // Do not queue this behind output RPCs or await the previous edge: the
+  // window's native MIDI inbox must see a close even during a false/true turn.
+  static Future<void> setFLX4RouteAuthority(bool active) async {
+    try {
+      await _channel
+          .invokeMethod<void>('flx4RouteAuthority', {'active': active});
+    } on MissingPluginException {
+      // No matching Runner (e.g. an engine-only fixture).
+    } on PlatformException catch (error) {
+      debugPrint('Could not publish FLX4 route authority: ${error.code}');
+    }
+  }
+
   static const _maxFileBytes = 256 * 1024 * 1024;
   static const _pollInterval = Duration(milliseconds: 75);
   _SignedQueue? _lease;

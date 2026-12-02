@@ -7,6 +7,8 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
 class MainFlutterWindow: NSWindow {
   private var signedQueueTransport: SignedQueueTransport?
   private var signedQueueChannel: FlutterMethodChannel?
+  private var flx4Input: FLX4MIDIInput?
+  private var flx4Observers: [NSObjectProtocol] = []
   private var queueMP3Channel: FlutterMethodChannel?
 
   override func awakeFromNib() {
@@ -18,7 +20,8 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     let legacyOutput = flutterViewController.valuePublished(byPlugin: "JustAudioPlugin") as? JustAudioPlugin
-    let signedQueue = SignedQueueTransport(control: FLX4TransportControl(), legacyOutput: legacyOutput)
+    let control = FLX4TransportControl()
+    let signedQueue = SignedQueueTransport(control: control, legacyOutput: legacyOutput)
     let queueChannel = FlutterMethodChannel(
       name: SignedQueueTransport.channel,
       binaryMessenger: flutterViewController.engine.binaryMessenger,
@@ -53,9 +56,41 @@ class MainFlutterWindow: NSWindow {
     queueMP3Channel = mp3Channel
 
     super.awakeFromNib()
+    registerFLX4Input(control)
+  }
+
+  private func registerFLX4Input(_ control: FLX4TransportControl) {
+    let input = FLX4MIDIInput(control: control)
+    flx4Input = input
+    let app = NSApplication.shared
+    let center = NotificationCenter.default
+    for (name, object) in [(NSApplication.didBecomeActiveNotification, app as AnyObject),
+                           (NSWindow.didBecomeKeyNotification, self as AnyObject)] {
+      flx4Observers.append(center.addObserver(forName: name, object: object, queue: nil) { [weak self] _ in
+        guard let self, self.isKeyWindow, NSApplication.shared.isActive else { return }
+        self.flx4Input?.start(foreground: true)
+      })
+    }
+    for (name, object) in [(NSApplication.willResignActiveNotification, app as AnyObject),
+                           (NSWindow.didResignKeyNotification, self as AnyObject)] {
+      flx4Observers.append(center.addObserver(forName: name, object: object, queue: nil) { [weak input] _ in
+        input?.setForeground(false)
+      })
+    }
+    flx4Observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: self, queue: nil) {
+      [weak self] _ in self?.retireFLX4Input()
+    })
+    input.start(foreground: app.isActive && isKeyWindow)
+  }
+
+  private func retireFLX4Input() {
+    for observer in flx4Observers { NotificationCenter.default.removeObserver(observer) }
+    flx4Observers.removeAll()
+    flx4Input?.stop()
   }
 
   deinit {
+    retireFLX4Input()
     queueMP3Channel?.setMethodCallHandler(nil)
     signedQueueChannel?.setMethodCallHandler(nil)
     signedQueueTransport?.shutdown()

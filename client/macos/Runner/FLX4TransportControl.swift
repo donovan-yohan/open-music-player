@@ -6,7 +6,7 @@ import Foundation
 // After claim, all calls on that handle (including snapshot/close) use this lane.
 // Implementations must not synchronously reenter the lane or wait for Main.
 protocol FLX4SignedTransportDriver: AnyObject {
-  func submitJog(owner: UInt64, command: sq_transport_command_v1) -> sq_transport_result
+  func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result
   func readTransport(owner: UInt64, into snapshot: inout sq_transport_snapshot_v1) -> sq_transport_result
 
   func deckBInput() -> FLX4DeckBInput?
@@ -133,6 +133,10 @@ final class FLX4TransportControl {
 
     func retire() {
       assignment = nil
+      retireGesture()
+    }
+
+    func retireGesture() {
       wantsTop = false
       downTime = nil
       motion = nil
@@ -180,9 +184,8 @@ final class FLX4TransportControl {
     inbox = Inbox(nanos: nanos)
   }
 
-  // Call only after the legacy playback and already-delivered fallback seeks are
-  // quiesced, and with exclusive custody of the native handle. This is not an
-  // activation probe. With no caller the EventChannel prototype is unchanged.
+  // Call only after legacy playback is quiesced and with exclusive custody of
+  // the native handle. Claiming the driver does not activate output or open MIDI.
   func claimQuiescedLegacy(_ candidate: FLX4SignedTransportDriver, owner: UInt64) -> Ticket? {
     dispatchPrecondition(condition: .onQueue(.main)) // Serialize with legacy delivery.
     return lane.sync {
@@ -237,7 +240,7 @@ final class FLX4TransportControl {
           return .rejectedAssignment(next)
         }
         lastAccepted = accepted
-        if foreground && binding != nil { left.assignment = accepted }
+        left.assignment = accepted
         leftTransaction = false
         updateInbox()
       case .parked:
@@ -292,7 +295,7 @@ final class FLX4TransportControl {
       case .ready(let accepted):
         precondition(accepted.owner == expected.owner && accept(accepted))
         lastAccepted = accepted
-        if foreground && binding != nil { left.assignment = accepted }
+        left.assignment = accepted
         updateInbox()
         // A discrete edge captured while no A was accepted cannot be
         // delivered to a consumer after the new assignment is published.
@@ -403,29 +406,43 @@ final class FLX4TransportControl {
 
   private func changeForeground(_ active: Bool, request: UUID) {
     guard !closed else { return }
+    if active != foreground {
+      foreground = active
+      retireInputGestures()
+    }
     inbox.settleForeground(active, request: request)
-    guard active != foreground else { return }
-    foreground = active
-    retireBoth()
   }
 
-  // A listener cancellation/port replacement retires both the route assignment
-  // and any work from that exact port incarnation before disposing the port.
+  // Cut capture on Main. Acknowledge on the owner lane after any in-progress
+  // submission, not after its audio callback receipt. A final admission check
+  // that raced the cut cannot put a new command past this acknowledgement.
+  func setRoutedInput(_ active: Bool, acknowledged: @escaping () -> Void = {}) {
+    dispatchPrecondition(condition: .onQueue(.main))
+    let request = inbox.requestRoute(notBefore: clock())
+    lane.async { [self] in
+      defer { acknowledged() }
+      guard !closed else { return }
+      retireInputGestures()
+      inbox.settleRoute(active, request: request, notBefore: clock())
+    }
+  }
+
+  // An input lifetime must not supersede an in-flight transport command. Cut
+  // capture immediately, and let the signed lane retire gestures, not claims.
   func setBinding(_ generation: UUID?) {
+    inbox.requestBinding(generation)
     lane.sync { changeBinding(generation) }
   }
 
   func setBindingFromAppKit(_ generation: UUID?) {
-    // Preserve ordinary capture from the first connected fallback packet.
-    // When signed work owns the lane, do not wait for HAL/worker calls on Main.
-    if inbox.legacyEnabled() { setBinding(generation) }
-    else { lane.async { [self] in changeBinding(generation) } }
+    inbox.requestBinding(generation)
+    lane.async { [self] in changeBinding(generation) }
   }
 
   private func changeBinding(_ generation: UUID?) {
     guard !closed, generation != binding else { return }
     binding = generation
-    retireBoth()
+    retireInputGestures()
   }
 
   func shutdown() {
@@ -449,8 +466,8 @@ final class FLX4TransportControl {
   // Called inside the existing CoreMIDI input block. The borrowed list is never
   // retained. This bounded mailbox never calls the driver, Main or an FFI hop.
   func capture(_ packets: UnsafePointer<MIDIPacketList>, binding: UUID,
-               openedAt: MIDITimeStamp) -> LegacyBatch? {
-    inbox.capture(packets, binding: binding, openedAt: openedAt, now: clock())
+               openedAt: MIDITimeStamp, projectRaw: Bool = true) -> LegacyBatch? {
+    inbox.capture(packets, binding: binding, openedAt: openedAt, now: clock(), projectRaw: projectRaw)
   }
 
   func mayPublish(_ batch: LegacyBatch) -> Bool { inbox.mayPublish(batch) }
@@ -482,7 +499,8 @@ final class FLX4TransportControl {
   }
 
   private func updateInbox() {
-    inbox.configure(binding: binding, generation: left.assignment?.generation, notBefore: clock())
+    let generation = foreground && binding != nil ? left.assignment?.generation : nil
+    inbox.configure(binding: binding, generation: generation, notBefore: clock())
   }
 
   private func accept(_ next: Assignment) -> Bool {
@@ -515,8 +533,18 @@ final class FLX4TransportControl {
     flushTerminal(right)
   }
 
+  private func retireInputGestures() {
+    // Preserve the last ACKed A assignment (or its parked state). A fresh
+    // port/focus can use it without a second Play or a new transport ticket.
+    left.retireGesture()
+    updateInbox()
+    retireRight()
+    flushTerminal(left)
+    flushTerminal(right)
+  }
+
   private func refreshRight() {
-    let next = foreground && binding != nil && !rightParked && !driverRevoked
+    let next = foreground && inbox.isRouted && binding != nil && !rightParked && !driverRevoked
       ? driver?.deckBInput() : nil
     if next?.anchor != rightInput?.anchor {
       retireRight()
@@ -541,7 +569,7 @@ final class FLX4TransportControl {
     let (a, b, revoked) = inbox.take()
     if let revoked, revoked == binding {
       binding = nil
-      retireBoth()
+      retireInputGestures()
       return
     }
     drain(left, a)
@@ -654,7 +682,9 @@ final class FLX4TransportControl {
         return now - min(now, target.time) < Self.rightTempoIdleNs && inbox.isCurrent(binding, right: true)
       }.result
     } else {
-      result = driver.submitJog(owner: current.owner, command: command)
+      result = driver.submitJog(owner: current.owner, command: command) {
+        inbox.isCurrent(binding, right: false)
+      }
     }
     if result == SQ_TRANSPORT_BUSY { return }
     deck.tempo = nil
@@ -729,7 +759,9 @@ final class FLX4TransportControl {
       }
       return false
     }
-    let result = driver.submitJog(owner: a.owner, command: command)
+    let result = driver.submitJog(owner: a.owner, command: command) {
+      terminal || binding.map { inbox.isCurrent($0, right: false) } == true
+    }
     if result == SQ_TRANSPORT_OK { return true }
     if result == SQ_TRANSPORT_BUSY { return false }
     // A stale/invalid/bad-state response is not a cue to retry on the new source or
@@ -768,6 +800,7 @@ final class FLX4TransportControl {
     private let lock = NSLock()
     private let nanos: (MIDITimeStamp) -> UInt64
     private var binding: UUID?
+    private var requestedBinding: UUID?
     private var invalidated: UUID?
     private var legacy = true
     private var legacyEpoch = UUID()
@@ -775,7 +808,10 @@ final class FLX4TransportControl {
     private var publishesPrimary = true
     private var rekeyedPrimary = false
     private var foregroundRequest = UUID()
-    private var rightForeground = false
+    private var inputForeground = false
+    private var routeRequest = UUID()
+    private var inputRouted = false
+    private var routeSince: MIDITimeStamp = 0
     private let left = Mailbox()
     private let right = Mailbox()
     private typealias DiscreteOwner = (generation: UInt64, notBefore: MIDITimeStamp)
@@ -787,20 +823,59 @@ final class FLX4TransportControl {
 
     init(nanos: @escaping (MIDITimeStamp) -> UInt64) { self.nanos = nanos }
 
+    var isRouted: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return inputRouted
+    }
+
+    func requestRoute(notBefore: MIDITimeStamp) -> UUID {
+      lock.lock()
+      defer { lock.unlock() }
+      routeRequest = UUID()
+      inputRouted = false
+      left.suspend(notBefore: notBefore)
+      right.suspend(notBefore: notBefore)
+      return routeRequest
+    }
+
+    func settleRoute(_ active: Bool, request: UUID, notBefore: MIDITimeStamp) {
+      lock.lock()
+      defer { lock.unlock() }
+      guard routeRequest == request else { return }
+      routeSince = notBefore
+      inputRouted = active
+    }
+
     func requestForeground(_ active: Bool, notBefore: MIDITimeStamp) -> UUID {
       lock.lock()
       defer { lock.unlock() }
       foregroundRequest = UUID()
       stripStream = UUID()
       stripForegroundSince = notBefore
-      if !active { rightForeground = false; right.clear() }
+      if !active {
+        inputForeground = false
+        left.clear()
+        right.clear()
+      }
       return foregroundRequest
     }
 
     func settleForeground(_ active: Bool, request: UUID) {
       lock.lock()
       defer { lock.unlock() }
-      if request == foregroundRequest { rightForeground = active }
+      if request == foregroundRequest { inputForeground = active }
+    }
+
+    func requestBinding(_ next: UUID?) {
+      lock.lock()
+      defer { lock.unlock() }
+      guard next != requestedBinding else { return }
+      requestedBinding = next
+      invalidated = nil
+      legacyEpoch = UUID()
+      left.clear()
+      right.clear()
     }
 
     func configure(binding next: UUID?, generation: UInt64?, notBefore: MIDITimeStamp) {
@@ -808,7 +883,6 @@ final class FLX4TransportControl {
       defer { lock.unlock() }
       let newBinding = next != binding
       if newBinding {
-        invalidated = nil
         legacyEpoch = UUID()
         rightDiscreteOwner = nil
         right.configure(armed: false, top: false, notBefore: notBefore, newBinding: true)
@@ -859,12 +933,6 @@ final class FLX4TransportControl {
       stripB = nil
     }
 
-    func legacyEnabled() -> Bool {
-      lock.lock()
-      defer { lock.unlock() }
-      return legacy
-    }
-
     func setPrimaryPublication(_ enabled: Bool) {
       lock.lock()
       primaryEpoch = UUID()
@@ -893,7 +961,7 @@ final class FLX4TransportControl {
     // contact tombstone, never the successor's command authority.
     private func canPublish(_ message: FLX4MIDIMessage) -> Bool {
       if let capture = message.mixerStripCapture, let right = message.mixerStripSlot {
-        return !legacy && rightForeground && stripStream == capture.stream &&
+        return !legacy && inputForeground && stripStream == capture.stream &&
           (right ? stripB : stripA) == capture.stamp
       }
       if let primary = message.primaryCapture {
@@ -905,7 +973,9 @@ final class FLX4TransportControl {
     func invalidate(_ generation: UUID) {
       lock.lock()
       defer { lock.unlock() }
-      guard binding == generation, invalidated != generation else { return }
+      // Topology may revoke a newly connected port before the signed lane has
+      // processed AppKit's bind. Its pending UUID is already visible here.
+      guard requestedBinding == generation, invalidated != generation else { return }
       invalidated = generation
       legacyEpoch = UUID()
       left.clear()
@@ -915,8 +985,8 @@ final class FLX4TransportControl {
     func isCurrent(_ expected: UUID, right useRight: Bool) -> Bool {
       lock.lock()
       defer { lock.unlock() }
-      return (!useRight || rightForeground) && (useRight ? right : left).armed &&
-        binding == expected && invalidated != expected
+      return inputRouted && inputForeground && (useRight ? right : left).armed &&
+        requestedBinding == expected && binding == expected && invalidated != expected
     }
 
     func take() -> ([Intent], [Intent], UUID?) {
@@ -926,14 +996,14 @@ final class FLX4TransportControl {
     }
 
     func capture(_ packets: UnsafePointer<MIDIPacketList>, binding expected: UUID,
-                 openedAt: MIDITimeStamp, now: MIDITimeStamp) -> LegacyBatch? {
+                 openedAt: MIDITimeStamp, now: MIDITimeStamp, projectRaw: Bool) -> LegacyBatch? {
       lock.lock()
       defer { lock.unlock() }
-      guard binding == expected, invalidated != expected else { return nil }
+      guard requestedBinding == expected, binding == expected, invalidated != expected else { return nil }
       var raw: [FLX4MIDIMessage] = []
       FLX4MIDIMessage.visit(packets, openedAt: openedAt) { message in
-        if !legacy, let right = message.mixerStripSlot {
-          guard rightForeground, let stamp = right ? stripB : stripA,
+        if projectRaw, !legacy, let right = message.mixerStripSlot {
+          guard inputForeground, let stamp = right ? stripB : stripA,
             message.time != 0, message.time >= max(stamp.notBefore, stripForegroundSince) else { return }
           var event = message
           event.mixerStripCapture = (stamp, stripStream)
@@ -942,8 +1012,8 @@ final class FLX4TransportControl {
         }
         // The routed UI owns discrete controls and mixer MSBs. Native jog and
         // tempo remain on their existing signed mailboxes.
-        if Self.isBrowse(message) || legacy || message.isPlay || message.isManualLoop
-          || message.isHotCuePad || message.isTransportCue || message.isCrossfaderMSB {
+        if projectRaw && (Self.isBrowse(message) || legacy || message.isPlay || message.isManualLoop
+          || message.isHotCuePad || message.isTransportCue || message.isCrossfaderMSB) {
           var event = message
           if message.isBeatLoopPress || message.isTransportCuePress {
             // Stamp at packet capture, never main-queue publication. A
@@ -954,7 +1024,7 @@ final class FLX4TransportControl {
               message.time != 0 && message.time >= owner.notBefore ? Int(clamping: owner.generation) : nil
             } ?? 0
             if message.isBeatLoopPress, !legacy { event.loopGeneration = generation }
-            if message.isTransportCuePress { event.cueGeneration = !legacy && rightForeground ? generation : 0 }
+            if message.isTransportCuePress { event.cueGeneration = !legacy && inputForeground ? generation : 0 }
           }
           if Self.addressesPrimary(message) && !Self.isPrimaryRelease(message) {
             let eligible = !rekeyedPrimary ||
@@ -963,15 +1033,19 @@ final class FLX4TransportControl {
           }
           raw.append(event)
         }
+        // Keep physical contact while closed, but don't let an old measured
+        // packet delivered after rearm affect even the new contact state.
+        if inputRouted, message.time != 0, message.time <= routeSince { return }
+        let suspended = !inputRouted || !inputForeground
         switch message.status {
         case 0x90, 0xb0:
           // Observe contact release even while signed A is between assignments.
           // Mailbox will not turn disabled motion or an old held down into work.
-          if left.armed || !legacy { left.ingest(message, now: now, nanos: nanos) }
+          if left.armed || !legacy { left.ingest(message, now: now, nanos: nanos, suspended: suspended) }
         case 0x91, 0x81, 0xb1:
           // Track release while unarmed; never reinterpret a held finger as a
           // new physical grab after the first Play, Pause or assignment change.
-          right.ingest(message, now: now, nanos: nanos, suspended: !rightForeground)
+          right.ingest(message, now: now, nanos: nanos, suspended: suspended)
         default: break
         }
       }
@@ -1042,6 +1116,12 @@ final class FLX4TransportControl {
       intents.removeAll(keepingCapacity: true)
       tempo = nil
       overflowed = false
+    }
+
+    func suspend(notBefore: MIDITimeStamp) {
+      if contact == .down { contact = .awaitingUp }
+      latest = max(latest, notBefore)
+      clear()
     }
 
     func take() -> [Intent] {

@@ -65,6 +65,12 @@ void _playlistAfterDjJourney(
         // Only rebase the opaque generations (recorded A=5/B=6, fresh A=1/B=2).
         // No warm-up Prepare, fabricated selector or Dart return authority.
         try {
+          // Route authority is a separate Runner acknowledgement, not a row
+          // in the recorded playback/mixer transcript or a generation field.
+          if (call.method == 'flx4RouteAuthority') {
+            expectSync(call.arguments, {'active': isA<bool>()});
+            return null;
+          }
           final reply = await wire.handle(MethodCall(
               call.method, _playlistWireGenerations(call.arguments, 4)));
           return _playlistWireGenerations(reply, -4);

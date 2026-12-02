@@ -708,6 +708,7 @@ final class _Wire {
 
   Future<Object?> handle(MethodCall call) async {
     final args = Map<String, dynamic>.from(call.arguments as Map);
+    if (call.method == 'flx4RouteAuthority') return null;
     if (call.method == 'mixerState') {
       final a = data[observe >= 3 ? 'stereo:13' : 'stereo:1']['reply'] as Map;
       expectSync(args, {'token': a['token']});
