@@ -167,6 +167,8 @@ struct SignedQueueNativeAPI {
   let hotCue: HotCue?
   typealias PlayPause = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_play_pause_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
   var playPause: PlayPause? = nil
+  typealias PollPlay = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_play_snapshot_v1>) -> sq_transport_result
+  var pollPlay: PollPlay? = nil
 
   struct Replacement {
     typealias Stage = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, Int32, Double) -> sq_transport_result
@@ -259,6 +261,9 @@ struct SignedQueueNativeAPI {
       headphoneRoute: headphoneRoute, manualLoop: manualLoop, hotCue: hotCue)
     api.playPause = twoSlot.flatMap { _ in
       try? symbol("sq_transport_play_pause_submit_v1", PlayPause.self)
+    }
+    api.pollPlay = twoSlot.flatMap { _ in
+      try? symbol("sq_transport_poll_play_v1", PollPlay.self)
     }
     api.replacement = twoSlot.flatMap { _ in
       try? Replacement(stage: symbol("sq_transport_replace_stage_fd_v1", Replacement.Stage.self),
@@ -731,10 +736,23 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private(set) var vacantReceipt: SignedQueueVacantReceipt?
 
   var supportsDeckB: Bool { api.twoSlot != nil }
+  var supportsStraightPlay: Bool {
+    supportsDeckB && api.playPause != nil && api.pollPlay != nil && api.replacement != nil
+  }
+  private var straightPrimaryPlay: (sequence: UInt64, traversal: UInt64)?
+  // Native jog/pitch can be consumed without going through a Flutter control.
+  // Keep their intent on this driver, never as a new scheduler or a global flag.
+  private(set) var straightPlayVetoed = false
+
+  private func recordManualMotion(_ operation: UInt32) {
+    if operation == SQ_TRANSPORT_TOP_BEGIN || operation == SQ_TRANSPORT_RIM_STEP ||
+      operation == SQ_TRANSPORT_SET_BASE_SPEED { straightPlayVetoed = true }
+  }
 
   struct Sample {
     let transport: sq_transport_snapshot_v1
     let file: sq_transport_file_state_v1
+    var appliedPlaySequence: UInt64 = 0
     var eof: Bool {
       transport.natural_end_count != 0 && transport.source_id == transport.natural_end_source_id &&
         transport.generation == transport.natural_end_generation &&
@@ -861,8 +879,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     guard starting, !replacingPrimary, let host, let extent else { return nil }
     let file: sq_transport_file_state_v1
     var read = sq_transport_snapshot_v1()
+    var appliedPlaySequence: UInt64 = 0
     if (standby != nil || explicitlyCommitsPrimary), let twoSlot = api.twoSlot {
-      guard let both = try pollBoth(host, twoSlot) else { return nil }
+      guard let poll = try pollBothWithPlay(host, twoSlot) else { return nil }
+      let both = poll.snapshot
+      appliedPlaySequence = poll.applied_play_sequences.0
       file = both.slots.0.file
       read = both.slots.0.transport
       if let b = standby { reconcileBTraversal(b, both.slots.1) }
@@ -906,9 +927,64 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       throw SignedQueueError("native_identity")
     }
     if primaryOutputEpoch == nil { primaryOutputEpoch = read.output_stream_epoch }
-    let sample = Sample(transport: read, file: file)
+    let sample = Sample(transport: read, file: file, appliedPlaySequence: appliedPlaySequence)
+    if let pending = straightPrimaryPlay, read.completed_structural_sequence >= pending.sequence {
+      straightPrimaryPlay = nil
+      if sample.appliedPlaySequence == pending.sequence, read.traversal_revision == pending.traversal {
+        playing = read.playing != 0
+      }
+    }
     if sample.eof && read.top_gesture == 0 { playing = false }
     return sample
+  }
+
+  // Only the automatic successor uses this exact paused-at-zero envelope.
+  // Never rebase a stale traversal against a fresh observation.
+  func submitStraightPrimary(_ key: SignedQueueTransport.PrimaryKey, traversal: UInt64) throws -> UInt64? {
+    guard primaryKey == key else { throw SignedQueueError("stale_source") }
+    guard supportsStraightPlay, let host, let submit = api.playPause, let v2 = api.twoSlot, explicitlyCommitsPrimary else {
+      throw SignedQueueError("unavailable")
+    }
+    guard straightPrimaryPlay == nil, let both = try pollBoth(host, v2) else { return nil }
+    guard !straightPlayVetoed, isStoppedNaturalEnd(both.slots.1) else { throw SignedQueueError("not_ready") }
+    let sample = Sample(transport: both.slots.0.transport, file: both.slots.0.file)
+    let t = sample.transport
+    guard t.completed_structural_sequence == t.accepted_structural_sequence else { return nil }
+    guard t.traversal_revision == traversal, sample.file.assignment_sequence == traversal else {
+      throw SignedQueueError("stale_traversal")
+    }
+    guard sample.ready, t.source_frame == 0, t.playing == 0, !sample.eof,
+      t.top_gesture == 0, t.rim_gesture == 0,
+      !hasManualPFL(slot: Self.slotA, source: key.source, epoch: key.epoch) else {
+      throw SignedQueueError("not_ready")
+    }
+    var command = sq_transport_play_pause_command_v1(output_stream_epoch: key.epoch,
+      source_id: key.source.source, generation: key.source.generation, traversal_revision: traversal,
+      operation: UInt32(SQ_TRANSPORT_PLAY), slot: Self.slotA)
+    var sequence: UInt64 = 0
+    let result = submit(host, owner, &command, &sequence)
+    if result == transportBusy { return nil }
+    if result == SQ_TRANSPORT_STALE_TRAVERSAL { throw SignedQueueError("stale_traversal") }
+    try check(result)
+    guard sequence > t.completed_structural_sequence else { throw SignedQueueError("native_receipt") }
+    primaryPlayAdmitted = true
+    straightPrimaryPlay = (sequence, traversal)
+    return sequence
+  }
+
+  private func isStoppedNaturalEnd(_ slot: sq_transport_slot_state_v2) -> Bool {
+    let t = slot.transport
+    let f = slot.file
+    return t.owner == owner && t.source_id != 0 && f.source_id == t.source_id && f.generation == t.generation &&
+      f.assignment_sequence > 0 && t.completed_structural_sequence >= max(f.assignment_sequence, t.traversal_revision) &&
+      t.source_frame == Double(f.source_frames) && t.playing == 0 && t.top_gesture == 0 && t.rim_gesture == 0 &&
+      Sample(transport: t, file: f).eof
+  }
+
+  private func hasManualPFL(slot: UInt32, source: Queue.DeckBSource, epoch: UInt64) -> Bool {
+    let key = Queue.PFLKey(slot: slot, source: source, epoch: epoch)
+    if case .phones(let pending) = pendingMixer, pending.key == key { return true }
+    return settledPFL[slot]?.admission.key == key
   }
 
   enum Submission {
@@ -946,6 +1022,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     var command = command
     var sequence: UInt64 = 0
     let result = api.control(host, owner, &command, &sequence)
+    if result == SQ_TRANSPORT_OK, sequence != 0 { recordManualMotion(command.operation) }
     if result == SQ_TRANSPORT_OK, command.operation == SQ_TRANSPORT_SET_BASE_SPEED {
       baseRate = command.value
     }
@@ -1079,6 +1156,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "missingPcm": f.flags & UInt32(SQ_TRANSPORT_FILE_NO_DATA) != 0,
       "renderedFrames": Int64(clamping: t.rendered_frames),
       "structuralSequence": Int64(clamping: t.completed_structural_sequence)]
+    if sample.appliedPlaySequence != 0 { wire["appliedPlaySequence"] = Int64(exactly: sample.appliedPlaySequence) }
+    if straightPlayVetoed { wire["straightPlayVetoed"] = true }
     if activating, api.mixer?.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
     return wire
   }
@@ -1086,6 +1165,19 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private func pollBoth(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_snapshot_v2? {
     var read = sq_transport_snapshot_v2()
     let result = v2.poll(host, owner, &read)
+    if result == transportBusy { return nil }
+    try check(result)
+    return read
+  }
+
+  private func pollBothWithPlay(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_play_snapshot_v1? {
+    var read = sq_transport_play_snapshot_v1()
+    guard let poll = api.pollPlay else {
+      guard let snapshot = try pollBoth(host, v2) else { return nil }
+      read.snapshot = snapshot
+      return read
+    }
+    let result = poll(host, owner, &read)
     if result == transportBusy { return nil }
     try check(result)
     return read
@@ -1677,6 +1769,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let result = v2.control(host, owner, Self.slotB, &argument, &sequence)
     if result == transportOK, sequence != 0 {
       b.recordPeerCommand(sequence)
+      recordManualMotion(op)
       if op == SQ_TRANSPORT_RIM_RETURN { b.traversalRimReturn = nil }
       if op == SQ_TRANSPORT_TOP_BEGIN { b.midiAnchor?.traversal = sequence }
       b.lastGesture = max(b.lastGesture, command.gesture)
@@ -2049,9 +2142,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       b.midiVisible = false
       guard fence() else { return .pending }
     }
-    guard let read = try pollBoth(host, v2)?.slots.1 else { return .pending }
+    guard let poll = try pollBothWithPlay(host, v2) else { return .pending }
+    let both = poll.snapshot
+    let read = both.slots.1
     reconcileBTraversal(b, read)
-    let status = try observeB(b, read)
+    let status = try observeB(b, read, appliedPlaySequence: poll.applied_play_sequences.1)
     var sequence: UInt64 = 0
     let result: sq_transport_result
     switch request {
@@ -2071,7 +2166,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         played.admit(slot: slot, source: id.source, generation: id.generation, sequence: sequence,
           ticket: b.playedTicket)
       }
-    case .playback(_, let epoch, let traversal, let playing):
+    case .playback(_, let epoch, let traversal, let playing, let onlyAtStart):
       guard let submit = api.playPause else { throw SignedQueueError("unavailable") }
       guard case .cursor(let cursor) = status else { throw SignedQueueError("not_ready") }
       guard cursor.outputEpoch == epoch else { throw SignedQueueError("stale_epoch") }
@@ -2079,6 +2174,13 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       // Return non-admission while the lane is busy, never recapture on retry.
       guard cursor.completed == cursor.native.accepted_structural_sequence else { return .pending }
       guard cursor.traversal == traversal else { throw SignedQueueError("stale_traversal") }
+      if onlyAtStart {
+        guard supportsStraightPlay else { throw SignedQueueError("unavailable") }
+        guard playing, !straightPlayVetoed, isStoppedNaturalEnd(both.slots.0),
+          cursor.assignmentSequence == traversal, cursor.sourceFrame == 0,
+          !cursor.playing, cursor.primaryPeerFence != nil,
+          !hasManualPFL(slot: slot, source: id, epoch: epoch) else { throw SignedQueueError("not_ready") }
+      }
       if playing {
         guard cursor.sourceFrame < Double(cursor.extent.frames) else { throw SignedQueueError("at_end") }
         guard cursor.ready else { throw SignedQueueError("not_ready") }
@@ -2152,7 +2254,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return .submitted(sequence)
   }
 
-  private func observeB(_ b: Standby, _ read: sq_transport_slot_state_v2) throws -> Queue.DeckBReceipt {
+  private func observeB(_ b: Standby, _ read: sq_transport_slot_state_v2,
+                        appliedPlaySequence: UInt64 = 0) throws -> Queue.DeckBReceipt {
     let f = read.file, t = read.transport, id = b.source
     guard f.source_id == id.source, f.generation == id.generation,
       t.owner == owner, t.output_stream_epoch > 0 else { throw SignedQueueError("native_identity") }
@@ -2205,7 +2308,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       t.completed_structural_sequence >= max(t.traversal_revision, b.peerSequence)
     let peer: Queue.PrimaryPeerFence? = stable
       ? .init(revision: b.peerRevision, traversal: t.traversal_revision, playing: t.playing != 0) : nil
-    return .cursor(.init(source: id, extent: extent, ready: ready, assignmentSequence: sequence, native: t, primaryPeerFence: peer))
+    return .cursor(.init(source: id, extent: extent, ready: ready, assignmentSequence: sequence, native: t,
+      primaryPeerFence: peer, appliedPlaySequence: appliedPlaySequence))
   }
 }
 
@@ -2238,6 +2342,7 @@ final class SignedQueueTransport {
     let assignmentSequence: UInt64
     let native: sq_transport_snapshot_v1
     var primaryPeerFence: PrimaryPeerFence? = nil
+    var appliedPlaySequence: UInt64 = 0
     var sourceFrame: Double { native.source_frame }
     // Renderer motion, not the ordinary Play intent that a top grab restores.
     var playing: Bool { native.playing != 0 }
@@ -2256,12 +2361,12 @@ final class SignedQueueTransport {
     // destruction on drain must not reenter either owner lane or wait for Main.
     case stage(DeckBSource, URL, Double, AnyObject, playedTicket: String? = nil)
     case observe(DeckBSource), commit(DeckBSource), control(DeckBSource, DeckBControl), detach(DeckBSource)
-    case playback(DeckBSource, epoch: UInt64, traversal: UInt64, playing: Bool)
+    case playback(DeckBSource, epoch: UInt64, traversal: UInt64, playing: Bool, onlyAtStart: Bool)
 
     fileprivate var source: DeckBSource {
       switch self {
       case .stage(let id, _, _, _, _), .observe(let id), .commit(let id), .control(let id, _),
-           .detach(let id), .playback(let id, _, _, _): return id
+           .detach(let id), .playback(let id, _, _, _, _): return id
       }
     }
   }
@@ -2680,7 +2785,7 @@ final class SignedQueueTransport {
     return try result.get()
   }
 
-  private static let primaryMethods: Set<String> = ["primaryAvailability", "primaryVacancy", "primaryStage", "primaryObserve",
+  private static let primaryMethods: Set<String> = ["primaryAvailability", "primaryVacancy", "primaryStage", "primaryObserve", "primaryAutoPlay",
     "primaryCommit", "primaryCancel", "primarySnapshot", "primaryPlay", "primaryPause", "primaryContinue", "primaryContinueVacant"]
 
   // Only assignment-keyed commands cross this adapter. Dart retains the real
@@ -2736,6 +2841,26 @@ final class SignedQueueTransport {
     }
     if method == "primarySnapshot" {
       perform { [self] in try primarySnapshotOnLane(token, key: primary) }; return
+    }
+    if method == "primaryAutoPlay" {
+      guard let traversal = id("traversalRevision") else { invalid(); return }
+      perform { [self] in
+        guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+        let claim = try deckBClaim(lease)
+        var wire: [String: Any] = ["token": token, "outputEpoch": Int64(epoch),
+          "sourceId": Int64(source), "generation": Int64(generation),
+          "traversalRevision": Int64(traversal), "status": "pending"]
+        guard lease.operation == nil else { return wire }
+        guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+          Result { try lease.driver.submitStraightPrimary(primary, traversal: traversal) }
+        }) else { throw SignedQueueError("stale_lease") }
+        if let sequence = try result.get() {
+          guard let exact = Int64(exactly: sequence) else { throw SignedQueueError("native_receipt") }
+          wire["status"] = "submitted"
+          wire["sequence"] = exact
+        }
+        return wire
+      }; return
     }
     if method == "primaryPlay" || method == "primaryPause" {
       primaryCommand(token, key: primary, method == "primaryPlay" ? .play : .pause, reply: reply); return
@@ -3003,7 +3128,14 @@ final class SignedQueueTransport {
         if f["outputEpoch"] == nil && f["traversalRevision"] == nil { return .unqualifiedDeckBPlayback }
         guard (f["slot"] == nil || f["slot"] as? String == "B"),
           let epoch = id("outputEpoch"), let traversal = id("traversalRevision") else { return nil }
-        return .deckB(.playback(captured, epoch: epoch, traversal: traversal, playing: method == "deckBPlay"))
+        let onlyAtStart: Bool
+        if let raw = f["straightPlay"] {
+          guard method == "deckBPlay", let flag = raw as? NSNumber,
+            CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { return nil }
+          onlyAtStart = true
+        } else { onlyAtStart = false }
+        return .deckB(.playback(captured, epoch: epoch, traversal: traversal,
+          playing: method == "deckBPlay", onlyAtStart: onlyAtStart))
       case "deckBDetach": return .deckB(.detach(captured))
       default: return nil
       }
@@ -3360,10 +3492,12 @@ final class SignedQueueTransport {
       wire["ready"] = cursor.ready
       wire["playing"] = cursor.playing
       wire["primaryPeerRevision"] = Int64(clamping: cursor.primaryPeerFence?.revision ?? 0)
+      if lease.driver.straightPlayVetoed { wire["straightPlayVetoed"] = true }
       wire["inGesture"] = t.top_gesture != 0 || t.rim_gesture != 0
       wire["outputEpoch"] = Int64(clamping: cursor.outputEpoch)
       wire["traversalRevision"] = Int64(clamping: cursor.traversal)
       wire["structuralSequence"] = Int64(clamping: cursor.completed)
+      if cursor.appliedPlaySequence != 0 { wire["appliedPlaySequence"] = Int64(exactly: cursor.appliedPlaySequence) }
       wire["renderedFrames"] = Int64(clamping: t.rendered_frames)
       wire["naturalEndCount"] = Int64(clamping: t.natural_end_count)
       wire["eof"] = t.natural_end_count != 0 && t.natural_end_source_id == id.source &&
@@ -3502,6 +3636,7 @@ final class SignedQueueTransport {
     }
     guard case .updated(.some) = transition else { throw SignedQueueError("stale_command") }
     if let frame = op.acceptedFrame { wire["acceptedSourceFrame"] = frame }
+    if case .activate = op.action, d.supportsStraightPlay { wire["straightPlayWithReceipt"] = true }
     lease.active = true
     lease.lastSnapshot = wire
     lease.operation = nil

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
@@ -77,12 +78,15 @@ part 'signed_queue_manual_replace_route_cases.dart';
 part 'signed_queue_manual_occupied_a_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
+part 'signed_queue_straight_play_cases.dart';
+part 'signed_queue_rotated_continue_cases.dart';
 
 const _enabled = bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT');
 const _channel = MethodChannel('soundq/signed_queue_transport');
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  _straightPlayCases(binding);
 
   setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.macOS);
   tearDown(() {
@@ -112,6 +116,7 @@ void main() {
   _waveformRouteCases(binding);
   if (!_enabled) return;
   _retirementContactCases(binding);
+  _rotatedContinueCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);
 

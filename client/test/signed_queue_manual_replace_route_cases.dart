@@ -167,6 +167,7 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         await _routeUntil(
             tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
         final before = state.snapshot;
+        final oldContinue = tester.widget<FilledButton>(cont).onPressed!;
         final oldLoad = tester.widget<OutlinedButton>(load).onPressed!;
         await click(_rk('queue_dj_load_B_${first.queueItemId}'));
         await _routeUntil(tester, () => firstAssignment.evaluate().isNotEmpty);
@@ -238,7 +239,8 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         }
 
         final oldPlay = icon(playB).onPressed!;
-        final oldContinue = tester.widget<FilledButton>(cont).onPressed!;
+        expect(tester.widget<FilledButton>(cont).onPressed, isNull,
+            reason: 'Occupied B without a pair endpoint cannot Continue');
         final libraryTab =
             find.widgetWithText(TextButton, 'Library').hitTestable();
         final queueTab = find.widgetWithText(TextButton, 'Queue').hitTestable();
@@ -296,7 +298,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         expect(wire.count('deckBStage'), 1,
             reason: 'no staging before old drain');
         expect(wire.count('deckBPlay'), 1);
-        expect(wire.count('primaryContinue'), 0);
+        expect(
+            wire.count('primaryContinue') + wire.count('primaryContinueVacant'),
+            0);
         expect(icon(playB).onPressed, isNull);
         expect(state.isPlaying, true);
         expect(state.currentIndex, 0);
@@ -400,7 +404,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         oldContinue();
         await _routeFrames(tester);
         expect(wire.count('deckBPlay'), 1);
-        expect(wire.count('primaryContinue'), 0);
+        expect(
+            wire.count('primaryContinue') + wire.count('primaryContinueVacant'),
+            0);
         expect(wire._peerCursor!['sourceFrame'], 0.0);
         expect(wire._peerCursor!['generation'], 7);
         expect(state.isPlaying, true);

@@ -235,9 +235,11 @@ final class MacosSignedQueueDeckA {
               if (_owner.parked) return false;
               canRelease = true;
               _commitFenced = false;
-              // The canonical clock was the incumbent A; replacement is a
-              // distinct, parked deck until a terminal receipt clears Queue.
-              _owner.clock.setPlaying(false);
+              // A manual load parks the incumbent projection. Straight
+              // play already follows the still-playing B, not the old A.
+              if (_owner._straight?.promoted != true) {
+                _owner.clock.setPlaying(false);
+              }
               if (!current()) {
                 _owner._primary =
                     null; // Irreversible native adoption, cleanup only.
@@ -313,8 +315,78 @@ final class MacosSignedQueueDeckA {
   }
 
   Future<bool> refresh() => _control('Snapshot');
-  Future<bool> setPlaying(bool playing) =>
-      _control(playing ? 'Play' : 'Pause', playing: playing);
+  Future<bool> setPlaying(bool playing) {
+    _owner._straight?.veto();
+    return _control(playing ? 'Play' : 'Pause', playing: playing);
+  }
+
+  Future<bool> _autoPlay(bool Function() ownerCurrent) async {
+    bool current() => isCurrent && ownerCurrent();
+    final initial = _sample;
+    if (!current() ||
+        initial == null ||
+        initial.frame != 0 ||
+        initial.playing ||
+        initial.traversal != _assignment ||
+        !_owner._beginPairWork()) {
+      return false;
+    }
+    var mayHaveStarted = false, submitted = false;
+    try {
+      final key = {..._key.wire, 'traversalRevision': initial.traversal};
+      int? sequence;
+      for (var i = 0; i < _SignedQueue._pairAttempts && current(); ++i) {
+        mayHaveStarted = true;
+        final wire = await _owner._command('primaryAutoPlay', key);
+        if (!_owner._matchesKey(wire, _key) ||
+            wire['traversalRevision'] != initial.traversal) {
+          return false;
+        }
+        if (wire['status'] == 'pending') {
+          mayHaveStarted = false;
+          await Future<void>.delayed(_owner.pollInterval);
+          continue;
+        }
+        if (wire['status'] != 'submitted') return false;
+        submitted = true;
+        sequence = _SignedQueue._int(wire, 'sequence',
+            min: max(initial.sequence, _owner._pairFrontier) + 1);
+        break;
+      }
+      if (sequence == null) return false;
+      for (var i = 0; i < _SignedQueue._pairAttempts && isCurrent; ++i) {
+        final wire = await _owner._command('primarySnapshot', _key.wire);
+        if (!isCurrent) return false;
+        if (wire['straightPlayVetoed'] == true) _owner._straight?.veto();
+        final sample = _read(wire);
+        if (sample.sequence >= sequence) {
+          if (!_isStraightPlayAck(sample, initial,
+              sequence: sequence, frames: _extent!.frames)) {
+            return false;
+          }
+          _sample = sample;
+          mayHaveStarted = false;
+          return true;
+        }
+        await Future<void>.delayed(_owner.pollInterval);
+      }
+      return false;
+    } on PlatformException catch (error) {
+      if (!submitted &&
+          const {'stale_traversal', 'stale_source', 'not_ready', 'unavailable'}
+              .contains(error.code) &&
+          error.details is Map &&
+          (error.details as Map)['token'] == _owner._token) {
+        mayHaveStarted = false;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      if (mayHaveStarted) _uncertain = true;
+      _owner._pairBusy = false;
+    }
+  }
 
   Future<bool> _control(String verb,
       {bool? playing, bool Function()? stillCurrent}) async {

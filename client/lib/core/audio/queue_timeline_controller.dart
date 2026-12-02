@@ -386,6 +386,10 @@ class QueueTimelineController {
     }, signedCommand: true);
   }
 
+  void finishSignedStraightPlay(MixClip clip) {
+    if (_nextQueueIndex() == null) _onSignedQueueEnd(clip);
+  }
+
   void _onSignedQueueEnd(MixClip clip) {
     final revision = _signedCommandRevision;
     final continuation = _continuationRevision;
@@ -2550,6 +2554,41 @@ class QueueTimelineController {
   /// different track than the one that will actually play.
   int? nextQueueIndexInPlayOrder(int queueIndex) =>
       _nextQueueIndexAfter(queueIndex);
+
+  MixClip? signedStraightSuccessor(MixClip incumbent) {
+    if (_disposed ||
+        !_engine.acceptsSignedQueueInput ||
+        !identical(incumbent, _currentClip()) ||
+        !_engine.model.isStraightListeningQueue) {
+      return null;
+    }
+    final next = _nextQueueIndex();
+    if (next == null) return null;
+    final id = _session.clipAt(next)?.queueItemId;
+    return id == null
+        ? null
+        : _engine.model.clips
+            .where((clip) => clip.queueItemId == id)
+            .singleOrNull;
+  }
+
+  Future<bool> advanceSignedStraightPlay(MixClip incumbent, MixClip target,
+      bool Function() owner, Future<bool> Function(bool Function()) play) {
+    final revision = _signedCommandRevision;
+    final continuation = _continuationRevision;
+    bool current() =>
+        owner() &&
+        revision == _signedCommandRevision &&
+        continuation == _continuationRevision &&
+        identical(target, signedStraightSuccessor(incumbent));
+    return _enqueueCommand(() async {
+      if (!current() || !await play(current) || !current()) return false;
+      _currentIndex = _nextQueueIndex();
+      _processingState = ProcessingState.ready;
+      _publishQueueState(includeQueue: false);
+      return true;
+    }, signedCommand: true);
+  }
 
   int? _nextQueueIndexAfter(int current) {
     final orderIndex = _playOrder.indexOf(current);

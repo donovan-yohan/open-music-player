@@ -326,12 +326,13 @@ class PlaybackEngine implements PlaybackEngineControls {
       {Future<void> Function()? close}) async {
     final lease = _signed;
     if (lease == null) return;
+    final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
     parkSignedQueueBackend();
     await (close ?? lease.backend.close)();
     final observed = lease.backend.clock.positionMs;
     final position = lease.accepted &&
-            observed >= lease.clip.timelineStartMs &&
-            observed <= lease.clip.timelineEndMs
+            observed >= onAir.timelineStartMs &&
+            observed <= onAir.timelineEndMs
         ? observed
         : lease.position;
     _signed = null;

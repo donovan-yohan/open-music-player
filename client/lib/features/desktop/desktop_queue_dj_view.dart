@@ -807,13 +807,19 @@ class _Mixer extends StatelessWidget {
               IconButton(
                   key: const ValueKey('queue_dj_mix_A'),
                   tooltip: 'Set crossfader to A',
-                  onPressed: visit.canMix ? () => visit.mix(0) : null,
+                  onPressed: switch (visit.captureMix()) {
+                    final mix? => () => mix(0),
+                    null => null,
+                  },
                   icon: const Text('A')),
               Expanded(child: _CrossfaderTrack(visit: visit)),
               IconButton(
                   key: const ValueKey('queue_dj_mix_B'),
                   tooltip: 'Set crossfader to B',
-                  onPressed: visit.canMix ? () => visit.mix(1) : null,
+                  onPressed: switch (visit.captureMix()) {
+                    final mix? => () => mix(1),
+                    null => null,
+                  },
                   icon: const Text('B')),
             ]),
           ]),
@@ -834,9 +840,11 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
   final _downPointers = <int>{};
   int? _pointer, _epoch;
   double? _draft;
+  ValueChanged<double>? _commit;
   void _clearDraft() => setState(() {
         _pointer = _epoch = null;
         _draft = null;
+        _commit = null;
       });
 
   @override
@@ -869,7 +877,8 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
                 if (_pointer != null) _clearDraft();
                 return;
               }
-              if (!visit.canMix ||
+              final commit = visit.captureMix();
+              if (commit == null ||
                   event.buttons != kPrimaryButton ||
                   range <= 0) {
                 return;
@@ -878,6 +887,7 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
                 _pointer = event.pointer;
                 _epoch = visit.inputEpoch;
                 _draft = at(event);
+                _commit = commit;
               });
             },
             onPointerMove: (event) {
@@ -892,9 +902,9 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
             onPointerUp: (event) {
               _downPointers.remove(event.pointer);
               if (event.pointer != _pointer) return;
-              final epoch = _epoch;
+              final commit = _commit;
               _clearDraft();
-              visit.mix(at(event), capturedInput: epoch);
+              commit?.call(at(event));
             },
             child: SizedBox(
                 height: 40,

@@ -163,13 +163,12 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
             tester, _rk('queue_dj_load_B_${target.queueItemId}'), load);
         expect(readback('B'), 'Unavailable');
         load.release.complete();
+        final playB = _rk('queue_dj_play_B');
         await _routeUntil(
             tester,
             () =>
-                tester
-                    .widget<FilledButton>(_rk('queue_dj_continue'))
-                    .onPressed !=
-                null);
+                playB.hitTestable().evaluate().isNotEmpty &&
+                tester.widget<IconButton>(playB).onPressed != null);
         await stale.up();
         await _routeFrames(tester);
         expect(writes, isEmpty);
