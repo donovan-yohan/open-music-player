@@ -13,6 +13,13 @@ import 'native_playback_backend.dart';
 /// A single staged listening occurrence, not a prepared-stem mix. Its clock
 /// uses canonical global milliseconds (including the occurrence's offset).
 abstract class SignedQueueBackend implements NativePlaybackBackend {
+  /// A preparation-only fence; it does not replace accepted output custody.
+  bool get sourceAdmissionCurrent;
+
+  /// The cached MP3 authorization for an already-owned ordinary source.
+  /// Cache retirement revokes DJ admission, not an incumbent renderer lease.
+  bool Function()? get ordinaryRollbackAuthorized;
+
   /// Once activated, [activeClips] reports exactly the staged [MixClip]. The
   /// clock's `isPlaying` reports canonical play intent, not paused jog motion.
   /// Emit `completedStream` only for acknowledged forward source EOF.
@@ -79,6 +86,9 @@ class _SignedQueueLease {
   final bool Function() ownerCurrent;
   int position;
   final bool wasPlaying;
+  // While signed output is accepted, its original is independently pinned
+  // already. Retire this reference on Close, without widening READY admission.
+  ResolvedAudioSource? rollbackSource;
   bool parked = false;
   bool accepted = false;
 }
@@ -259,6 +269,10 @@ class PlaybackEngine implements PlaybackEngineControls {
       }
       final global = clip.timelineStartMs + local;
       lease.position = global;
+      if (lease.wasPlaying && backend.ordinaryRollbackAuthorized != null) {
+        lease.rollbackSource = _pool.retainSignedQueueRollbackSource(clip);
+        if (lease.rollbackSource == null) return false;
+      }
       _legacyPoolNeedsStart = true;
       await _pool.stop();
       await _pool
@@ -336,8 +350,36 @@ class PlaybackEngine implements PlaybackEngineControls {
         ? observed
         : lease.position;
     _signed = null;
+    if (lease.rollbackSource case final source?) await source.release();
     await _rebind();
     await rebaseSignedQueueHandback(position);
+  }
+
+  /// Settle only the failed Start command. Later cleanup of an uncertain native
+  /// Close does not inherit the original automatic Play intent.
+  Future<void> rollbackSignedQueueActivation({
+    required bool Function() stillCurrent,
+  }) async {
+    final lease = _signed;
+    if (lease == null) return;
+    final source = lease.rollbackSource;
+    lease.rollbackSource = null;
+    try {
+      await releaseSignedQueueBackend();
+      final authorized = lease.backend.ordinaryRollbackAuthorized;
+      bool current() => stillCurrent() && (authorized?.call() ?? true);
+      if (!lease.wasPlaying ||
+          !current() ||
+          isPlaying ||
+          (authorized != null && _legacyPoolNeedsStart && source == null)) {
+        return;
+      }
+      await _playGuarded(
+          stillCurrent: current,
+          rollback: source == null ? null : (clip: lease.clip, source: source));
+    } finally {
+      if (source != null) await source.release();
+    }
   }
 
   Future<void> rebaseSignedQueueHandback(int globalMs) async {
@@ -637,7 +679,8 @@ class PlaybackEngine implements PlaybackEngineControls {
 
   Future<void> _playGuarded(
       {required bool Function() stillCurrent,
-      MixClip? requiredReadyClip}) async {
+      MixClip? requiredReadyClip,
+      ({MixClip clip, ResolvedAudioSource source})? rollback}) async {
     _requireNoSignedQueueLease();
     if (!stillCurrent()) return;
     if (_native != null) {
@@ -652,19 +695,24 @@ class PlaybackEngine implements PlaybackEngineControls {
           'Prepared stem playback requires the native backend.');
     }
     if (_legacyPoolNeedsStart) {
-      await _startLegacyPool();
+      await _startLegacyPool(syncInitialPosition: rollback == null);
       if (!stillCurrent()) return;
     }
     _pool.beginCoordinatedResume(stillCurrent: stillCurrent);
     var completed = false;
     try {
-      await _pool.syncAt(_clock.positionMs, forceSeek: true);
+      if (rollback == null) {
+        await _pool.syncAt(_clock.positionMs, forceSeek: true);
+      } else if (!await _pool.prepareSignedQueueRollback(
+          rollback.clip, _clock.positionMs, rollback.source,
+          stillCurrent: stillCurrent)) {
+        return;
+      }
+      final readyClip = rollback?.clip ?? requiredReadyClip;
       if (!stillCurrent() ||
-          (requiredReadyClip != null &&
+          (readyClip != null &&
               _pool.captureSingleSourceRead(
-                      requiredReadyClip.id,
-                      requiredReadyClip.queueItemId,
-                      requiredReadyClip.trackId) ==
+                      readyClip.id, readyClip.queueItemId, readyClip.trackId) ==
                   null)) {
         return;
       }

@@ -1015,7 +1015,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   func acknowledgePlaying(_ value: Bool) { playing = value }
 
-  func submitJog(owner: UInt64, command: sq_transport_command_v1) -> sq_transport_result {
+  func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result {
     guard let host, failure == nil else { return sq_transport_result(SQ_TRANSPORT_BAD_STATE) }
     guard !replacingPrimary, command.source_id == source, command.generation == generation else {
       return sq_transport_result(SQ_TRANSPORT_STALE_SOURCE)
@@ -1027,6 +1027,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     }
     var command = command
     var sequence: UInt64 = 0
+    guard admit() else { return transportBusy }
     let result = api.control(host, owner, &command, &sequence)
     if result == SQ_TRANSPORT_OK, sequence != 0 { recordManualMotion(command.operation) }
     if result == SQ_TRANSPORT_OK, command.operation == SQ_TRANSPORT_SET_BASE_SPEED {
@@ -3003,6 +3004,17 @@ final class SignedQueueTransport {
   }
 
   func handle(_ method: String, _ arguments: Any?, reply: @escaping Reply) -> Bool {
+    if method == "flx4RouteAuthority" {
+      guard let fields = arguments as? [String: Any], fields.count == 1,
+        let active = fields["active"] as? NSNumber, CFGetTypeID(active) == CFBooleanGetTypeID() else {
+        reply(.failure(SignedQueueError("invalid_arguments")))
+        return true
+      }
+      flx4.setRoutedInput(active.boolValue) {
+        DispatchQueue.main.async { reply(.success([:])) }
+      }
+      return true
+    }
     if Self.primaryMethods.contains(method) { handlePrimary(method, arguments, reply: reply); return true }
     let known = ["prepare", "recoverPrepare", "activate", "snapshot", "play", "pause", "seek", "park", "close", "playedRead", "playedAck",
       "deckBAvailability", "deckBStage", "deckBObserve", "deckBCommit", "deckBPlay", "deckBPause", "deckBDetach",

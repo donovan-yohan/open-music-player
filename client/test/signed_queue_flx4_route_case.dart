@@ -9,14 +9,19 @@ void _flx4RouteCase(TestWidgetsFlutterBinding binding) {
     const a = {'sourceId': 19, 'generation': 5};
     const b = {'sourceId': 27, 'generation': 6};
     final commands = <(String, String)>[];
+    final authority = <bool>[];
     Map<String, Object>? pending;
     Completer<void>? holdPoll;
-    final enteredPoll = Completer<void>();
+    var enteredPoll = Completer<void>();
     final visits = <int>[];
     final fixture = (await tester.runAsync(() =>
         _PairFixture.create(binding, 'b', activate: false,
             wrap: (wire, call) async {
           final args = Map<String, dynamic>.from(call.arguments as Map);
+          if (call.method == 'flx4RouteAuthority') {
+            authority.add(args['active'] as bool);
+            return null;
+          }
           if (call.method == 'flx4Input') {
             visits.add(args['visit'] as int);
             final next = pending;
@@ -70,6 +75,7 @@ void _flx4RouteCase(TestWidgetsFlutterBinding binding) {
     try {
       await _mountQueue(tester, state);
       await _retirementContactOpenPair(tester, fixture);
+      expect(authority, [true]);
       await press('b-on', 'B', true, 'deckBPlay');
       await press('a-off', 'A', false, 'primaryPause');
       await press('a-on', 'A', true, 'primaryPlay');
@@ -82,16 +88,33 @@ void _flx4RouteCase(TestWidgetsFlutterBinding binding) {
       expect(fixture.wire.count('mixerSubmit'), 0);
 
       holdPoll = Completer<void>();
+      offer('before-modal', 'pair');
+      await _routeUntil(tester, () => enteredPoll.isCompleted);
+      await tester.tap(_rk('queue_dj_return_list'));
+      await _routeUntil(tester,
+          () => find.text('Return to Queue paused?').evaluate().isNotEmpty);
+      expect(authority, [true, false]);
+      await tester.tap(find.text('Cancel'));
+      await _routeUntil(tester, () => authority.length == 3);
+      expect(authority, [true, false, true]);
+      holdPoll.complete();
+      await _routeFrames(tester);
+      expect(fixture.wire.count('mixerSubmit'), 0);
+
+      holdPoll = Completer<void>();
+      enteredPoll = Completer<void>();
       offer('retired-view', 'pair');
       await _routeUntil(tester, () => enteredPoll.isCompleted);
       final retiredVisit = visits.last;
       binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      expect(authority, [true, false, true, false]);
       holdPoll.complete();
       await _routeFrames(tester);
       expect(fixture.wire.count('mixerSubmit'), 0);
       holdPoll = null;
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await _routeUntil(tester, () => visits.last > retiredVisit);
+      expect(authority, [true, false, true, false, true]);
 
       final ack = fixture.wire.hold('mixerObserve', status: 'applied');
       offer('fresh-pair', 'pair');

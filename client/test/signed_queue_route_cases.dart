@@ -597,6 +597,74 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
     });
   }
 
+  testWidgets('desktop /queue FLX4 authority follows mounted confirmation',
+      (tester) async {
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final edges = <bool>[];
+    final cutoffAck = Completer<void>();
+    final (f, router, auth, biometrics) = await _openOwnershipRoute(
+        tester, binding, flx4Authority: (active) async {
+      edges.add(active);
+      if (!active) await cutoffAck.future;
+    });
+    try {
+      final beforeModal = List<bool>.of(edges);
+      await tester.tap(_rk('queue_dj_return_list'));
+      await _routeFrames(tester);
+      expect(find.text('Return to Queue paused?'), findsNothing,
+          reason: 'the modal must wait for the producer cutoff');
+      expect(edges.skip(beforeModal.length), [false]);
+      expect(beforeModal, [true]);
+      cutoffAck.complete();
+      await _routeUntil(tester,
+          () => find.text('Return to Queue paused?').evaluate().isNotEmpty);
+      expect(edges, [true, false]);
+      expect(f.wire.calls.where((method) => method == 'close'), isEmpty);
+      expect(f.state.signedQueueTransportInUse, isTrue);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.idle();
+      expect(edges, [true, false, true]);
+      expect(f.wire.calls.where((method) => method == 'close'), isEmpty);
+      expect(router.routerDelegate.currentConfiguration.uri.path, '/queue');
+
+      await tester.runAsync(() async => auth.lockIfBiometricRequired());
+      await tester.idle();
+      expect(edges, [true, false, true, false]);
+      await _routeUntil(
+          tester,
+          () =>
+              router.routerDelegate.currentConfiguration.uri.path == '/unlock');
+      expect(edges, [true, false, true, false]);
+      await _routeUntil(tester, () => !f.state.signedQueueTransportInUse);
+    } finally {
+      if (!cutoffAck.isCompleted) cutoffAck.complete();
+      await _settleOwnershipRoute(tester, f, biometrics, []);
+    }
+  });
+
+  testWidgets('desktop /queue FLX4 authority retires on host disposal',
+      (tester) async {
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final edges = <bool>[];
+    final (f, _, _, biometrics) =
+        await _openOwnershipRoute(tester, binding, flx4Authority: edges.add);
+    try {
+      expect(edges, [true]);
+      final close = f.wire.routeClose = _CloseHold();
+      await tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
+      await _routeUntil(tester, () => close.entered.isCompleted);
+      expect(edges, [true, false]);
+      expect(f.state.signedQueueTransportInUse, isTrue);
+      close.release.complete();
+      await _routeUntil(tester, () => !f.state.signedQueueTransportInUse);
+      expect(edges, [true, false]);
+    } finally {
+      await _settleOwnershipRoute(tester, f, biometrics,
+          [if (f.wire.routeClose case final close?) close]);
+    }
+  });
+
   for (final (name, freshLockedRequest, newerRejected) in [
     ('settled Cancel cannot become the Unlock return target', false, false),
     ('fresh same-URI request while locked can return to Settings', true, false),
@@ -1212,7 +1280,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
 
 Future<(_Fixture, GoRouter, AuthState, _RouteBiometrics)> _openOwnershipRoute(
     WidgetTester tester, TestWidgetsFlutterBinding binding,
-    {ApiClient? api}) async {
+    {ApiClient? api, FutureOr<void> Function(bool)? flx4Authority}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1440, 900);
   addTearDown(tester.view.reset);
@@ -1223,6 +1291,16 @@ Future<(_Fixture, GoRouter, AuthState, _RouteBiometrics)> _openOwnershipRoute(
     await f.seedRecordedGeneration();
     return f;
   }))!;
+  if (flx4Authority != null) {
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
+        (call) async {
+      if (call.method != 'flx4RouteAuthority') return f.wire.handle(call);
+      final fields = call.arguments as Map;
+      expectSync(fields.keys, ['active']);
+      await flx4Authority(fields['active'] as bool);
+      return null;
+    });
+  }
   final biometrics = _RouteBiometrics();
   final auth = AuthState(authService: biometrics);
   await auth.checkAuthStatus();

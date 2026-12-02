@@ -119,6 +119,9 @@ private func recordPoll(_ out: sq_transport_snapshot_v2) {
   locked { pair = out; file = out.slots.1.file }
 }
 
+private var beforePairPoll: (() -> Void)?
+private var beforePrimaryTempoControl: (() -> Void)?
+
 private func wrap(_ api: API) -> API {
   let v2 = API.TwoSlot(stage: { h, owner, slot, source, generation, fd, speed in
     let result = native.twoSlot!.stage(h, owner, slot, source, generation, fd, speed)
@@ -147,12 +150,18 @@ private func wrap(_ api: API) -> API {
     // The C snapshot read can be BUSY during callback publication. Inject
     // only that read result, after a witnessed real BAD_STATE submission.
     if rejectNextPoll() { return sq_transport_result(SQ_TRANSPORT_BUSY) }
+    let before = locked { let f = beforePairPoll; beforePairPoll = nil; return f }
+    before?()
     let result = native.twoSlot!.poll(h, owner, out)
     if result == SQ_TRANSPORT_OK { recordPoll(out.pointee) }
     return result
   })
   var wrapped = API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
     openPaused: api.openPaused, startOutput: api.startOutput, control: { h, owner, command, sequence in
+      if command.pointee.operation == SQ_TRANSPORT_SET_BASE_SPEED {
+        let before = locked { let f = beforePrimaryTempoControl; beforePrimaryTempoControl = nil; return f }
+        before?()
+      }
       let result = native.control(h, owner, command, sequence)
       if command.pointee.operation == SQ_TRANSPORT_RIM_STEP || command.pointee.operation == SQ_TRANSPORT_RIM_RETURN {
         locked { primaryRim.append((command.pointee, result, sequence.pointee)) }
@@ -270,7 +279,7 @@ private struct ManualPickPCM {
                  "manual-pick-a", "manual-pick-b",
                  "keyed-straight-rotation", "keyed-straight-stale", "keyed-straight-manual-a", "keyed-straight-native-veto",
                  "keyed-straight-fast-end-b", "keyed-straight-fast-end-a",
-                 "keyed-straight-midi-a", "keyed-straight-midi-a-foreign",
+                 "keyed-straight-midi-a", "keyed-straight-midi-a-foreign", "keyed-flx4-authority",
                  "keyed-straight-refill-b", "keyed-straight-refill-a", "keyed-straight-legacy", "flx4-basic"]
     need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
     let mode = a[1]
@@ -293,6 +302,7 @@ private struct ManualPickPCM {
     let refillA = mode == "keyed-straight-refill-a", refillB = mode == "keyed-straight-refill-b"
     let refill = refillA || refillB
     let midiA = mode == "keyed-straight-midi-a" || mode == "keyed-straight-midi-a-foreign"
+    let flx4Authority = mode == "keyed-flx4-authority"
     let foreignA = mode == "keyed-straight-midi-a-foreign"
     let peerFrames = refillB ? 144_000 : 96
     if keyed || eqCase || basic { try makeWAV(aURL, frames: eqCase || basic ? 32_768 : 4096, peer: false, oscillator: basic) }
@@ -305,7 +315,7 @@ private struct ManualPickPCM {
     let image = bundleURL.appendingPathComponent("Contents/Frameworks/libsoundq_device.dylib").resolvingSymlinksInPath()
     var loads = 0
     var midiTime: MIDITimeStamp = 1
-    let flx4 = midiA || basic ? FLX4TransportControl(automatic: false, clock: { locked { midiTime } }, nanos: { $0 })
+    let flx4 = midiA || basic || flx4Authority ? FLX4TransportControl(automatic: false, clock: { locked { midiTime } }, nanos: { $0 })
       : FLX4TransportControl()
     let load = {
       loads += 1
@@ -360,7 +370,10 @@ private struct ManualPickPCM {
     // The packet witnesses a claim; it does not attest retirement of legacy output.
     let binding = UUID()
     flx4.setBinding(binding)
-    if midiA || mode == "keyed-straight-native-veto" { flx4.setForeground(true) }
+    if midiA || mode == "keyed-straight-native-veto" {
+      _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
+    }
+    if midiA || flx4Authority || mode == "keyed-straight-native-veto" { flx4.setForeground(true) }
     let storage = UnsafeMutableRawPointer.allocate(byteCount: 512, alignment: 8)
     defer { storage.deallocate() }
     let list = storage.bindMemory(to: MIDIPacketList.self, capacity: 1)
@@ -467,7 +480,11 @@ private struct ManualPickPCM {
       let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
       midi.start(foreground: true)
       defer { midi.stop() }
-      flx4.service()
+      func route(_ active: Bool) throws {
+        _ = try dispatch("flx4RouteAuthority", ["active": active]).get()
+        flx4.service()
+      }
+      try route(true)
       let visit = leased.merging(["visit": Int64(1)]) { x, _ in x }
       func poll() throws -> Wire { try dispatch("flx4Input", visit).get() }
       func send(_ events: [[UInt8]], at time: UInt64? = nil, to receiver: MIDIReadBlock? = nil) {
@@ -529,15 +546,14 @@ private struct ManualPickPCM {
           need(holdSigned(32, 3) == 0, "real block held after snapshot, before ACK")
           let observed = try mixerAck(seq)
           // Even revoking the controller after submit cannot erase its receipt.
-          midi.setForeground(false)
+          try route(false)
           finishSigned()
           need(status(observed) == "pending", "snapshot does not acknowledge the write")
-          midi.setForeground(true)
-          flx4.service()
         } else { tick(32) }
         let ack = try mixerAck(seq)
         need(status(ack) == "applied" && ack["token"] as? String == token && number(ack, "sequence") == seq &&
           number(ack, "outputEpoch") == epoch && number(ack, "structuralSequence") == seq, "exact V1 post-block receipt")
+        if held { try route(true) }
         need(error(dispatch("mixerSubmit", mixArgs(event)))?.code == "flx4_expired", "cannot replay an admitted offer")
         for _ in 0..<2 { tick(256) } // Settle gain separately from the ACK.
       }
@@ -573,6 +589,23 @@ private struct ManualPickPCM {
       send([[0x91, 0x0b, 127]])
       try playB(input("B"), bID, bTraversal, true)
       try stereo(1, 1, true, true)
+
+      send([[0xb6, 0x1f, 127]])
+      let issuedBeforeModal = try input("pair")
+      send([[0x81, 0x0b, 0], [0x91, 0x0b, 127]])
+      let beforeModal = locked { midiTime }
+      try route(false)
+      send([[0xb6, 0x1f, 0]])
+      try idle("routed-off port must not issue a pending or fresh offer")
+      try route(true)
+      need(error(dispatch("mixerSubmit", mixArgs(issuedBeforeModal)))?.code == "flx4_expired",
+           "false/true retires an already issued but unadmitted intent")
+      send([[0x81, 0x0b, 0], [0xb6, 0x1f, 127]], at: beforeModal)
+      send([[0x91, 0x0b, 127]])
+      try idle("stale release/movement and held Play cannot cross rearm")
+      send([[0x81, 0x0b, 0], [0x91, 0x0b, 127]])
+      _ = try input("B")
+      try idle("a real fresh Play edge is offered exactly once")
 
       send([[0xb6, 0x1f, 127], [0xb6, 0x1f, 0], [0xb6, 0x3f, 127]])
       let left = try input("pair")
@@ -953,8 +986,146 @@ private struct ManualPickPCM {
       }
       func observe() throws -> sq_transport_snapshot_v2 {
         let reply = try dispatch("deckBObserve", bWire).get()
-        need(status(reply) == "cursor", "exact wire B cursor")
+        need(status(reply) == "cursor", "exact wire B cursor, got \(reply)")
         return locked { pair! }
+      }
+      if flx4Authority {
+        func requestRoute(_ active: Bool, allowAbsentOnPredecessor: Bool = false) -> () -> Reply? {
+          var reply: Reply?
+          let recognized = runner!.handle("flx4RouteAuthority", ["active": active]) { reply = $0 }
+          if !recognized && allowAbsentOnPredecessor { return { .success([:]) } }
+          need(recognized, "Runner recognizes the routed authority edge")
+          return { reply }
+        }
+        func acknowledgeRoute(_ reply: () -> Reply?) {
+          wait("routed authority reply") { reply() != nil }
+          need(error(reply()!) == nil, "valid edge acknowledged")
+        }
+        func route(_ active: Bool, allowAbsentOnPredecessor: Bool = false) {
+          acknowledgeRoute(requestRoute(active, allowAbsentOnPredecessor: allowAbsentOnPredecessor))
+        }
+        func packets(_ bytes: [UInt8], at stamp: UInt64? = nil) {
+          let time = locked { midiTime += 1_000_000; return midiTime }
+          let start = MIDIPacketListInit(list)
+          let appended: UnsafeMutablePointer<MIDIPacket>? = bytes.withUnsafeBufferPointer {
+            MIDIPacketListAdd(list, 512, start, stamp ?? time, $0.count, $0.baseAddress!)
+          }
+          need(appended != nil && list.pointee.numPackets == 1, "allocated real MIDI packet memory")
+          _ = flx4.capture(UnsafePointer(list), binding: binding, openedAt: 1)
+        }
+        let before = try observe().slots.0.transport
+        route(false, allowAbsentOnPredecessor: true)
+        packets([0xb0, 0x00, 0x7f])
+        flx4.service()
+        tick(1)
+        let blocked = try observe().slots.0.transport
+        print("modal frontier \(before.accepted_structural_sequence) -> \(blocked.accepted_structural_sequence)")
+        need(blocked.accepted_structural_sequence == before.accepted_structural_sequence,
+             "unanswered modal must block real A tempo admission")
+        need(blocked.source_frame == before.source_frame + 1 && blocked.playing == 1 &&
+             blocked.traversal_revision == before.traversal_revision, "modal leaves ordinary playback advancing")
+        for ch in 0..<2 {
+          need(sample(UInt32(ch)).bitPattern == (Float(pcm(false, Int(before.source_frame), ch)) / 32768).bitPattern,
+               "modal preserves exact ordinary PCM")
+        }
+        route(true)
+        flx4.service()
+        let reachedControl = DispatchSemaphore(value: 0), resumeControl = DispatchSemaphore(value: 0)
+        locked {
+          beforePrimaryTempoControl = {
+            reachedControl.signal()
+            need(resumeControl.wait(timeout: .now() + 3) == .success, "release held A control")
+          }
+        }
+        packets([0xb0, 0x00, 0x7f])
+        DispatchQueue.global().async { flx4.service() }
+        need(reachedControl.wait(timeout: .now() + 3) == .success,
+             "A tempo passed final predicate but has not entered real C control")
+        let cutoff = requestRoute(false)
+        need(cutoff() == nil, "cutoff cannot acknowledge ahead of an in-progress native submission")
+        resumeControl.signal()
+        acknowledgeRoute(cutoff)
+        let admitted = try observe().slots.0.transport
+        need(admitted.accepted_structural_sequence > blocked.accepted_structural_sequence &&
+             admitted.completed_structural_sequence < admitted.accepted_structural_sequence,
+             "cutoff ordered after the native admission but did not wait for callback completion")
+        tick(1)
+        let settled = try observe().slots.0.transport
+        need(settled.completed_structural_sequence == admitted.accepted_structural_sequence,
+             "cutoff preserves the already admitted receipt")
+
+        let playB = try dispatch("deckBPlay", key(assignment)).get()
+        need(status(playB) == "submitted", "ordinary explicit B Play unaffected while routed MIDI closed")
+        tick(1)
+        let playingB = try observe().slots.1.transport
+        need(playingB.playing == 1, "acknowledged ordinary B Play")
+        route(true)
+        flx4.service()
+        packets([0x91, 0x36, 0x7f])
+        flx4.service()
+        let began = locked { controls.last! }
+        need(began.operation == SQ_TRANSPORT_TOP_BEGIN && began.result == SQ_TRANSPORT_OK &&
+             began.sequence > playingB.completed_structural_sequence,
+             "fresh B top Begin admitted but not yet rendered")
+        route(false)
+        flx4.service() // Terminal cannot overtake the unacknowledged B Begin.
+        tick(1)
+        let held = try observe().slots.1.transport
+        need(held.top_gesture != 0 && held.completed_structural_sequence == began.sequence,
+             "first callback completes Begin before its owed Cancel")
+        flx4.service() // Retry the captured terminal while the modal is still open, no new packet.
+        tick(1)
+        let ended = try observe().slots.1.transport
+        need(ended.top_gesture == 0 && ended.playing == 1 &&
+             ended.completed_structural_sequence > held.completed_structural_sequence &&
+             locked { controls.filter { $0.operation == SQ_TRANSPORT_TOP_CANCEL && $0.result == SQ_TRANSPORT_OK }.count } == 1,
+             "exactly one accepted Cancel drains the held contact and restores play")
+
+        let oldStamp = locked { midiTime }
+        route(true)
+        flx4.service()
+        packets([0x91, 0x36, 0, 0xb1, 0, 0x7f], at: oldStamp)
+        packets([0x91, 0x36, 0x7f, 0xb1, 0x22, 0x44])
+        flx4.service()
+        need(try observe().slots.1.transport.accepted_structural_sequence == ended.accepted_structural_sequence,
+             "late release and tempo cannot authorize a held repeat or its motion")
+        packets([0x91, 0x36, 0])
+        flx4.service()
+
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        locked {
+          beforePairPoll = {
+            entered.signal()
+            need(resume.wait(timeout: .now() + 3) == .success, "release held owner read")
+          }
+        }
+        let submitsBefore = locked { controls.count }
+        packets([0xb1, 0, 0x7f])
+        DispatchQueue.global().async { flx4.service() }
+        need(entered.wait(timeout: .now() + 3) == .success, "B tempo reached held native preflight")
+        let closeDuringPreflight = requestRoute(false)
+        let reopenDuringPreflight = requestRoute(true)
+        packets([0xb0, 0, 0, 0xb1, 0, 0]) // Rearm requested, not settled.
+        resume.signal()
+        acknowledgeRoute(closeDuringPreflight)
+        acknowledgeRoute(reopenDuringPreflight)
+        flx4.service()
+        let afterABA = try observe().slots.1.transport
+        need(locked { controls.count } == submitsBefore &&
+             afterABA.accepted_structural_sequence == ended.accepted_structural_sequence,
+             "false/true cannot revive work already taken or work captured during rearm")
+        packets([0x91, 0x36, 0x7f])
+        flx4.service()
+        tick(1)
+        let fresh = try observe().slots.1.transport
+        need(fresh.top_gesture > held.top_gesture, "fresh post-release B contact starts a different gesture")
+        packets([0x91, 0x36, 0])
+        flx4.service()
+        tick(1)
+        need(try observe().slots.1.transport.top_gesture == 0, "ordinary release ends fresh gesture")
+        try finish()
+        print("PASS \(mode): modal cutoff, exact stereo, retained receipt, B terminal retry, hold, in-owner ABA and fresh release/grab")
+        return
       }
       if mode.hasPrefix("keyed-straight-") {
         let activationWire = try activation.get()

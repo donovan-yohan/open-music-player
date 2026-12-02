@@ -41,9 +41,17 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
   bool _routeCurrent = true;
   ModalRoute<dynamic>? _route;
 
+  bool get _ownsFLX4Route =>
+      _route?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  void _publishFLX4Route() =>
+      widget.visit.updateFLX4View(this, current: _ownsFLX4Route);
+
   @override
   void initState() {
     super.initState();
+    widget.visit.attachFLX4View(this);
     WidgetsBinding.instance.addObserver(this);
     _flx4Timer = Timer.periodic(const Duration(milliseconds: 32), (_) async {
       if (_flx4Reading || !widget.visit.playback.supportsSignedQueueFLX4) {
@@ -55,8 +63,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           mounted &&
           identical(owner, widget.visit) &&
           inputVisit == _flx4Visit &&
-          _route?.isCurrent != false &&
-          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+          _ownsFLX4Route;
       if (!active()) return;
       _flx4Reading = true;
       try {
@@ -76,6 +83,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
       _routeCurrent = current;
       _flx4Visit = ++_nextFLX4Visit;
     }
+    _publishFLX4Route();
   }
 
   @override
@@ -83,12 +91,16 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     super.didUpdateWidget(oldWidget);
     if (!identical(widget.visit, oldWidget.visit)) {
       _flx4Visit = ++_nextFLX4Visit;
+      oldWidget.visit.detachFLX4View(this);
+      widget.visit.attachFLX4View(this);
+      _publishFLX4Route();
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _flx4Visit = ++_nextFLX4Visit;
+    _publishFLX4Route();
   }
 
   final _queueSearch = TextEditingController();
@@ -115,6 +127,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
 
   @override
   void dispose() {
+    widget.visit.detachFLX4View(this);
     WidgetsBinding.instance.removeObserver(this);
     _flx4Timer?.cancel();
     _queueSearch.dispose();

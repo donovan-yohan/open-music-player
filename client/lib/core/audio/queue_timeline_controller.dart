@@ -249,13 +249,12 @@ class QueueTimelineController {
     }
     return _enqueueCommand(() async {
       _nativeCandidatePending = true;
-      final wasPlaying = _engine.isPlaying;
       var accepted = false;
       Object? failure;
       StackTrace? failureStack;
       try {
         accepted = await _engine.activateSignedQueueBackend(backend, clip,
-            stillCurrent: current,
+            stillCurrent: () => current() && backend.sourceAdmissionCurrent,
             ownerCurrent: () =>
                 !_disposed &&
                 ownerCurrent() &&
@@ -268,10 +267,7 @@ class QueueTimelineController {
       try {
         if (!accepted) {
           if (_engine.hasSignedQueueLease) {
-            await _engine.releaseSignedQueueBackend();
-            if (wasPlaying && current() && !_engine.isPlaying) {
-              await _engine.playGuarded(stillCurrent: current);
-            }
+            await _engine.rollbackSignedQueueActivation(stillCurrent: current);
           } else {
             backend.park();
             await backend.close();
