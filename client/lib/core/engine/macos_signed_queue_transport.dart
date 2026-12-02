@@ -1,10 +1,12 @@
 import 'dart:async';
-import 'dart:math' show Random;
+import 'dart:math' show Random, max;
 
 import 'package:audio_service/audio_service.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../audio/library_deck_source.dart';
 import '../audio/playback_media_item_source.dart';
 import '../cache/playback_cache_manager.dart';
 import 'native_playback_backend.dart';
@@ -160,7 +162,9 @@ final class MacosSignedQueueTransport {
   Future<MacosSignedQueueDeckA?> loadPrimary(MixClip clip, MediaItem selected,
       {required bool Function() ownerCurrent,
       required bool Function() selectionCurrent,
-      SignedQueuePlayedLoad? played}) async {
+      SignedQueuePlayedLoad? played,
+      MacosSignedQueueDeckB? playingPeer,
+      SignedQueueTrackPickHost? host}) async {
     final owner = _lease;
     final key = owner?._primaryKey;
     final track = int.tryParse(clip.trackId);
@@ -169,24 +173,69 @@ final class MacosSignedQueueTransport {
         '$track' != clip.trackId ||
         owner == null ||
         key == null ||
-        owner._peer != null ||
+        (host != null && (!identical(owner, host._owner) || !host.isCurrent)) ||
+        !identical(owner._peer, playingPeer) ||
+        (playingPeer != null &&
+            (!playingPeer.isCurrent || !playingPeer.playing)) ||
         owner._pairBusy ||
         owner._work != null ||
         !ownerCurrent() ||
         !selectionCurrent()) {
       return null;
     }
-    final work = owner._work = MacosSignedQueueDeckA._(owner, clip, key,
-        ++_generation, ownerCurrent, selectionCurrent, _acquire);
-    return await work._load(selected, played) ? work : null;
+    final work = owner._work = MacosSignedQueueDeckA._(
+        owner,
+        key,
+        track,
+        ++_generation,
+        ownerCurrent,
+        selectionCurrent,
+        (current) => _acquire(clip, selected, current),
+        clip: clip);
+    return await work._load(played, playingPeer: playingPeer) ? work : null;
   }
 
-  String? get primaryOccurrenceId =>
-      _lease?._primary?.occurrenceId ?? _lease?.clip.id;
+  String? get primaryOccurrenceId {
+    final lease = _lease;
+    final primary = lease?._primary;
+    return primary == null ? lease?.clip.id : primary.occurrenceId;
+  }
+
+  Future<MacosSignedQueueDeckA?> loadLibraryPrimary(
+      LibraryDeckSource source, SignedQueueTrackPickHost host,
+      {required bool Function() ownerCurrent,
+      required bool Function() selectionCurrent,
+      MacosSignedQueueDeckB? playingPeer}) async {
+    final lease = host._owner;
+    if (!identical(_lease, lease) ||
+        !host.isCurrent ||
+        !identical(host._outgoing, playingPeer) ||
+        (playingPeer != null && !playingPeer.playing) ||
+        lease._pairBusy ||
+        lease._work != null ||
+        !ownerCurrent() ||
+        !selectionCurrent() ||
+        !source.selectionCurrent() ||
+        !_validLibrarySource(source)) {
+      return null;
+    }
+    // Owner (route/account) survives ACK. The captured original A and browser
+    // selection authorize this admission only, not the lifetime of new A.
+    final work = lease._work = MacosSignedQueueDeckA._(
+        lease,
+        host._key,
+        source.trackId,
+        ++_generation,
+        ownerCurrent,
+        () => source.selectionCurrent() && selectionCurrent(),
+        (current) => _acquireLibrary(source, current));
+    return await work._load(null, playingPeer: playingPeer) ? work : null;
+  }
 
   Future<MacosSignedQueueDeckB?> loadPeer(MixClip clip, MediaItem item,
       {required bool Function() ownerCurrent,
       required bool Function() selectionCurrent,
+      SignedQueueTrackPickHost? host,
       SignedQueuePlayedLoad? played}) async {
     final lease = _lease;
     final incumbent = lease?._primaryKey;
@@ -196,10 +245,109 @@ final class MacosSignedQueueTransport {
         track == null ||
         track <= 0 ||
         '$track' != clip.trackId ||
+        (host != null && (!identical(lease, host._owner) || !host.isCurrent)) ||
         !ownerCurrent() ||
         !selectionCurrent()) {
       return null;
     }
+    final outgoing = host == null ? lease._peer : host._outgoing;
+    return _loadPeer(lease, incumbent, outgoing, track, ownerCurrent,
+        selectionCurrent, (current) => _acquire(clip, item, current),
+        queueClip: clip, played: played, capturedPick: host != null);
+  }
+
+  // The exact host and outgoing B represented by a rendered track action.
+  SignedQueueTrackPickHost? captureTrackPickHost(
+      {MacosSignedQueueDeckB? outgoing}) {
+    final owner = _lease;
+    final key = owner?._primaryKey;
+    if (owner == null ||
+        key == null ||
+        !identical(owner._peer, outgoing) ||
+        (outgoing != null && !outgoing.acceptsPlaybackInput) ||
+        owner._legacyPrimaryUncertain ||
+        owner._primary?._uncertain == true ||
+        owner._pairBusy ||
+        owner._work != null) {
+      return null;
+    }
+    return SignedQueueTrackPickHost._(owner, key, outgoing);
+  }
+
+  Future<MacosSignedQueueDeckB?> loadLibraryPeer(
+      LibraryDeckSource source, SignedQueueTrackPickHost host,
+      {required bool Function() ownerCurrent}) async {
+    final lease = host._owner;
+    if (!identical(_lease, lease) ||
+        !host.isCurrent ||
+        !_validLibrarySource(source)) {
+      return null;
+    }
+    return _loadPeer(
+        lease,
+        host._key,
+        host._outgoing,
+        source.trackId,
+        // _loadPeer fences admission against this A. Once B is accepted,
+        // its Library ticket owns B independently of a later A replacement.
+        ownerCurrent,
+        source.selectionCurrent,
+        (current) => _acquireLibrary(source, current),
+        capturedPick: true);
+  }
+
+  bool _validLibrarySource(LibraryDeckSource source) =>
+      source.trackId > 0 &&
+      source.durationMs > 0 &&
+      source.sizeBytes > 0 &&
+      source.sizeBytes <= _maxFileBytes;
+
+  Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> _acquireLibrary(
+      LibraryDeckSource source, bool Function() current) async {
+    final cancel = CancelToken();
+    final deadline = Timer(const Duration(seconds: 20), cancel.cancel);
+    try {
+      final descriptor = await source.resolve(current, cancel);
+      if (descriptor == null || !current()) return null;
+      final pin = await _cache.acquireExactStored(descriptor, cancel);
+      if (pin == null) return null;
+      var accepted = false;
+      try {
+        if (!current() || cancel.isCancelled) return null;
+        // The Library revision binds catalog duration, not the stored WAV's
+        // extent. Match these byte-derived frames/rate against Runner instead.
+        final extent = await readSignedQueueWaveExtent(pin);
+        if (extent == null ||
+            !current() ||
+            cancel.isCancelled ||
+            descriptor.isExpired()) {
+          return null;
+        }
+        accepted = true;
+        return (pin: pin, extent: extent);
+      } finally {
+        if (!accepted) await pin.release();
+      }
+    } finally {
+      deadline.cancel();
+    }
+  }
+
+  // Queue and Library share the one B reservation and staged/paused-zero ACK.
+  // Only the acquisition and the optional canonical Queue origin differ.
+  Future<MacosSignedQueueDeckB?> _loadPeer(
+      _SignedQueue lease,
+      _PrimaryKey incumbent,
+      MacosSignedQueueDeckB? outgoing,
+      int track,
+      bool Function() ownerCurrent,
+      bool Function() selectionCurrent,
+      Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> Function(
+              bool Function())
+          acquire,
+      {required bool capturedPick,
+      MixClip? queueClip,
+      SignedQueuePlayedLoad? played}) async {
     var retired = false;
     bool current() {
       retired |= lease._primaryKey != incumbent ||
@@ -208,32 +356,48 @@ final class MacosSignedQueueTransport {
       return !retired;
     }
 
-    if (!current() || !lease._beginPairWork()) return null;
+    if (!current() ||
+        !identical(lease._peer, outgoing) ||
+        !lease._beginPairWork()) {
+      return null;
+    }
     try {
       final peer = MacosSignedQueueDeckB._(
           lease,
-          clip,
+          queueClip,
           (epoch: incumbent.epoch, sourceId: track, generation: ++_generation),
           ownerCurrent);
       final available = await peer._call('Availability');
       if (!current() || available['status'] != 'available') return null;
-      final candidate = await _acquire(clip, item, current);
+      final candidate = await acquire(current);
       if (candidate == null) return null;
       var transferred = false;
       try {
-        if (!current()) return null;
-        final outgoing = lease._peer;
-        if (outgoing != null && !await outgoing._detach(current)) return null;
+        if (!current() || !identical(lease._peer, outgoing)) return null;
+        // Once retirement is entered, finish only that exact old B's drain.
+        // A selection lost during the join must not stage a successor.
+        if (outgoing != null &&
+            !await outgoing._detach(
+                capturedPick ? () => !lease.parked : current,
+                requireUnassign: capturedPick)) {
+          return null;
+        }
         if (!current()) return null;
         lease._peer = peer;
         transferred = true;
         final a = lease._primary?._sample ?? lease._accepted!;
         final floor =
             a.sequence > lease._pairFrontier ? a.sequence : lease._pairFrontier;
-        return await peer._load(
-                candidate.pin, candidate.extent, current, floor, played)
-            ? peer
-            : null;
+        final loaded = await peer._load(
+            candidate.pin, candidate.extent, current, floor, played);
+        if (loaded && current()) return peer;
+        // Retire the captured candidate even when B was vacant at admission.
+        // The stale selection cannot adopt it or prove its file is no longer
+        // borrowed. Only the exact detach and worker join can release its pin.
+        if (capturedPick && !current() && identical(lease._peer, peer)) {
+          await peer._detach(() => !lease.parked, requireUnassign: true);
+        }
+        return null;
       } finally {
         if (!transferred) await candidate.pin.release();
       }
@@ -325,6 +489,7 @@ final class MacosSignedQueueTransport {
         key == null ||
         !current() ||
         !identical(lease._primary, primary) ||
+        primary?.hasQueueOrigin == false ||
         lease._peer != null ||
         lease._pairBusy ||
         lease._work != null ||
@@ -351,6 +516,24 @@ final class MacosSignedQueueTransport {
       await lease._closeOnce(recoverPrepare: true);
     }
   }
+}
+
+/// Exact rendered A host and B assignment (or vacancy); never retargets a pick.
+final class SignedQueueTrackPickHost {
+  const SignedQueueTrackPickHost._(this._owner, this._key, this._outgoing);
+  final _SignedQueue _owner;
+  final _PrimaryKey _key;
+  final MacosSignedQueueDeckB? _outgoing;
+  bool get _ownsPrimary =>
+      _owner._primaryKey == _key &&
+      !_owner._legacyPrimaryUncertain &&
+      _owner._primary?._uncertain != true;
+  bool get isCurrent =>
+      _ownsPrimary &&
+      identical(_owner._peer, _outgoing) &&
+      (_outgoing?.acceptsPlaybackInput ?? true);
+  bool get peerVacant => _ownsPrimary && _owner._peer == null;
+  bool get primaryLoadUnconfirmed => !isCurrent || _owner._work != null;
 }
 
 typedef _PrimaryKey = ({int epoch, int sourceId, int generation});
@@ -756,7 +939,8 @@ class _SignedQueue implements SignedQueueBackend {
       MacosSignedQueueDeckA? primary, bool Function() current) {
     final key = vacancy.key;
     final sample = primary?._sample ?? _accepted;
-    final target = primary?.clip ?? clip;
+    final target = primary == null ? clip : primary.clip;
+    if (target == null) return null;
     final item = target.queueItemId;
     final sourceExtent = primary?._extent ?? extent;
     final rate = sourceExtent.rateHz, frames = sourceExtent.frames;

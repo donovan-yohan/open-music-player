@@ -223,7 +223,7 @@ class DesktopTransport extends StatelessWidget {
                       label: const Text('Leave DJ')),
                   FilledButton.icon(
                       key: const ValueKey('queue_dj_continue'),
-                      onPressed: visit.canContinue ? visit.continueQueue : null,
+                      onPressed: visit.continueAction,
                       icon: const Icon(Icons.play_arrow_outlined, size: 16),
                       label: const Text('Continue Queue')),
                 ]);

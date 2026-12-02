@@ -3,7 +3,9 @@
 // swiftc -D SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS -I ../native/mix_renderer/include \
 //   -import-objc-header Runner/FLX4TransportABI.h Runner/FLX4TransportControl.swift \
 //   Runner/SignedQueueTransport.swift tests/signed_queue_dispatch_regressions.swift -o <scratch>/dispatch
-// Run: dispatch <case> <fake bundle> <primable PCM WAV>. Use a private TMPDIR.
+// Run: dispatch <case> <fake bundle> <primable PCM WAV>. For manual-pick-a/b,
+// pass the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE instead of a WAV.
+// Use a private TMPDIR and a fake-only bundle.
 import CoreMIDI
 import Darwin
 import Foundation
@@ -156,17 +158,55 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
   try data.write(to: url)
 }
 
+// Independent decoder for the mounted fixture's canonical stereo PCM16 WAV.
+private struct ManualPickPCM {
+  let bytes: [UInt8]
+  let rate: Int, frames: Int
+
+  init(_ url: URL) throws {
+    let data = [UInt8](try Data(contentsOf: url))
+    need(data.count >= 44, "PCM16 header exists")
+    func le(_ offset: Int, _ count: Int) -> Int {
+      (0..<count).reduce(0) { $0 | (Int(data[offset+$1]) << (8*$1)) }
+    }
+    need(String(decoding: data[0..<4], as: UTF8.self) == "RIFF" &&
+         String(decoding: data[8..<16], as: UTF8.self) == "WAVEfmt " &&
+         String(decoding: data[36..<40], as: UTF8.self) == "data" &&
+         le(16, 4) == 16 && le(20, 2) == 1 && le(22, 2) == 2 && le(34, 2) == 16 &&
+         le(4, 4) == data.count - 8 && le(40, 4) == data.count - 44 && (data.count - 44) % 4 == 0,
+         "exact stereo PCM16 extent")
+    bytes = data; rate = le(24, 4); frames = le(40, 4) / 4
+    need(rate == 24_000 || rate == 48_000, "exact fixture sample rate")
+  }
+
+  func sample(_ frame: Double, _ channel: Int) -> Float {
+    func code(_ f: Int) -> Float {
+      need(f >= 0 && f < frames, "PCM oracle frame in file")
+      let offset = 44 + f*4 + channel*2
+      return Float(Int16(bitPattern: UInt16(bytes[offset]) | UInt16(bytes[offset+1]) << 8)) / 32768
+    }
+    let floor = Int(frame)
+    let fraction = Float(frame - Double(floor))
+    return code(floor) + fraction * (code(floor+1) - code(floor))
+  }
+}
+
 @main private enum SignedQueueDispatchRegressions {
   static func main() throws {
     setbuf(stdout, nil)
     let a = CommandLine.arguments
     let modes = ["activation-refused", "refill-health", "range-source", "range-generation", "cue-play", "cue-pause",
                  "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-eof-busy",
-                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy"]
+                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy",
+                 "manual-pick-a", "manual-pick-b"]
     need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
     let mode = a[1]
     let keyed = mode.hasPrefix("keyed-")
     let eqCase = mode.hasPrefix("dry-eq")
+    let manualPick = mode.hasPrefix("manual-pick-")
+    let fixture = URL(fileURLWithPath: a[3], isDirectory: true)
+    let pickSlot = mode == "manual-pick-a" ? "a" : "b"
+    let incumbentURL = fixture.appendingPathComponent("\(pickSlot)-incumbent.wav")
     guard let tmp = ProcessInfo.processInfo.environment["TMPDIR"], tmp.hasPrefix("/") else {
       fatalError("set TMPDIR to an absolute private scratch directory")
     }
@@ -175,10 +215,10 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     ownedScratch = dir
     defer { removeOwnedScratch() }
     let aURL = dir.appendingPathComponent("primary.wav")
-    let bURL = dir.appendingPathComponent("peer.wav")
+    let bURL = manualPick ? fixture.appendingPathComponent("a-peer.wav") : dir.appendingPathComponent("peer.wav")
     let peerFrames = 96
     if keyed || eqCase { try makeWAV(aURL, frames: eqCase ? 32_768 : 4096, peer: false) }
-    if mode != "activation-refused" {
+    if mode != "activation-refused" && !manualPick {
       try makeWAV(bURL, frames: eqCase ? 32_768 : keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7, peer: true)
     }
     let bundleURL = URL(fileURLWithPath: a[2], isDirectory: true)
@@ -242,7 +282,8 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
     }
     let batch = flx4.capture(UnsafePointer(list), binding: binding, openedAt: 1)!
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
-    var input: Wire = ["path": keyed || eqCase ? aURL.path : a[3], "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
+    var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase ? aURL.path : a[3],
+      "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
     let prepareRequestId = "9C55B61C-3A84-4902-99FD-4EAA0A000618"
     if eqCase { input["prepareRequestId"] = prepareRequestId }
     let prepared = try dispatch("prepare", input).get()
@@ -321,6 +362,141 @@ private func makeWAV(_ url: URL, frames: Int, peer: Bool) throws {
       need(closed["drained"] as? Bool == true && loads == 1 && calls(3) == 1 && reset() == 0, "exactly one close, fake owner drained")
       runner!.shutdown(); runner = nil
       wait("coordinator deallocated") { weakRunner == nil }
+    }
+    if manualPick {
+      let receipt = try JSONSerialization.jsonObject(with:
+        Data(contentsOf: fixture.appendingPathComponent("\(pickSlot)-wire.json"))) as! Wire
+      let pickedURL = fixture.appendingPathComponent("\(pickSlot)-picked.wav")
+      let picked = try ManualPickPCM(pickedURL), incumbent = try ManualPickPCM(incumbentURL)
+      var stage = receipt["stage"] as! Wire
+      stage["token"] = token
+      stage["path"] = pickedURL.path
+      let identity = stage.filter { ["token", "sourceId", "generation"].contains($0.key) }
+      _ = try dispatch("play", leased, pump: true).get()
+      var checked = 0
+      func compare(_ aPCM: ManualPickPCM?, _ aFrame: Double, _ bPCM: ManualPickPCM?, _ bFrame: Double) {
+        tick(16)
+        for i in 0..<16 { for ch in 0..<2 {
+          let x = aPCM.map { $0.sample(aFrame + Double(i * $0.rate) / 48000, ch) } ?? 0
+          let y = bPCM.map { $0.sample(bFrame + Double(i * $0.rate) / 48000, ch) } ?? 0
+          let expected = x + y
+          let actual = sample(UInt32(i*2+ch))
+          need(actual.bitPattern == expected.bitPattern,
+               "\(pickSlot) exact stereo frame \(i)/\(ch): \(actual.bitPattern) vs \(expected.bitPattern)")
+          checked += 1
+        } }
+      }
+      if pickSlot == "b" {
+        need(status(try dispatch("deckBStage", stage).get()) == "staged", "mounted B Stage admitted")
+        try wait("mounted B PRIMED exact extent") {
+          let observed = try dispatch("deckBObserve", identity).get()
+          return status(observed) == "primed" && number(observed, "sourceRateHz") == Int64(picked.rate) &&
+            number(observed, "sourceFrames") == Int64(picked.frames)
+        }
+        let commit = try dispatch("deckBCommit", identity).get()
+        need(status(commit) == "submitted", "B exact Commit")
+        let seq = number(commit, "sequence")
+        let before = try dispatch("deckBObserve", identity).get()
+        need(status(before) == "committing", "no B READY before returned block")
+        let aStart = locked { pair!.slots.0.transport.source_frame }
+        compare(incumbent, aStart, nil, 0)
+        let ready = try dispatch("deckBObserve", identity).get()
+        need(status(ready) == "cursor" && ready["playing"] as? Bool == false && ready["ready"] as? Bool == true &&
+             ready["sourceFrame"] as? Double == 0 && number(ready, "assignmentSequence") == seq &&
+             number(ready, "structuralSequence") >= seq && number(ready, "traversalRevision") == seq,
+             "exact decoded B already installed but paused at zero")
+        var play = receipt["play"] as! Wire
+        play["token"] = token
+        need(number(play, "traversalRevision") == seq && number(play, "outputEpoch") == epoch,
+             "same captured mounted Play key")
+        var wrong = play
+        wrong["generation"] = number(play, "generation") + 1
+        need(error(dispatch("deckBPlay", wrong))?.code == "stale_source", "foreign generation refused")
+        let submitted = try dispatch("deckBPlay", play).get()
+        need(status(submitted) == "submitted", "captured B Play enters FIFO")
+        let playStart = locked { pair!.slots.0.transport.source_frame }
+        compare(incumbent, playStart, picked, 0)
+        let playing = try dispatch("deckBObserve", identity).get()
+        need(playing["playing"] as? Bool == true && playing["sourceFrame"] as? Double == 16 &&
+             number(playing, "structuralSequence") >= number(submitted, "sequence"), "keyed B Play ACK")
+        let detach = try dispatch("deckBDetach", identity).get()
+        need(status(detach) == "submitted" && number(detach, "sequence") > number(submitted, "sequence"), "captured B unassign")
+        let pending = try dispatch("deckBObserve", identity).get()
+        need(status(pending) == "draining" && number(pending, "sequence") == number(detach, "sequence"), "same unassign pending")
+        var next = stage
+        next["generation"] = number(stage, "generation") + 1
+        need(error(dispatch("deckBStage", next))?.code == "occupied", "no B Stage before exact join")
+        tick()
+        try wait("exact B worker joined") { try status(dispatch("deckBObserve", identity).get()) == "drained" }
+        need(status(try dispatch("deckBStage", next).get()) == "staged", "successor B can stage after worker join")
+      } else {
+        let peer = try ManualPickPCM(bURL)
+        let b = Driver.DeckBSource(source: UInt64(number(stage, "peerSourceId")), generation: UInt64(number(stage, "peerGeneration")))
+        let bKey = wire(b)
+        let assignment = try configure(b, throughWire: true)
+        let bPlay = try dispatch("deckBPlay", bKey.merging(["outputEpoch": epoch, "traversalRevision": assignment]) { l, _ in l }).get()
+        need(status(bPlay) == "submitted", "captured B begins from explicit keyed Play")
+        let beforeA = locked { pair!.slots.0.transport.source_frame }
+        compare(incumbent, beforeA, peer, 0)
+        var bCursor: Wire = [:]
+        try wait("accepted B Play and stable peer revision") {
+          bCursor = try dispatch("deckBObserve", bKey).get()
+          return bCursor["playing"] as? Bool == true && number(bCursor, "primaryPeerRevision") > 0
+        }
+        need(number(stage, "outputEpoch") == epoch && number(stage, "peerTraversal") == assignment &&
+             number(stage, "peerRevision") == number(bCursor, "primaryPeerRevision"),
+             "same captured B traversal and revision (native: \(bCursor))")
+        var wrong = stage
+        wrong["peerRevision"] = number(stage, "peerRevision") + 1
+        need(status(try dispatch("primaryStage", wrong).get()) == "pending", "wrong B revision cannot stage A")
+        need(status(try dispatch("primaryStage", stage).get()) == "staged", "mounted occupied A Stage admitted")
+        let admission = stage.filter { !["path", "localFileAuthorized", "baseRate"].contains($0.key) }
+        try wait("mounted A PRIMED exact extent") {
+          let read = try dispatch("primaryObserve", admission).get()
+          return status(read) == "primed" && number(read, "sourceRateHz") == Int64(picked.rate) &&
+            number(read, "sourceFrames") == Int64(picked.frames)
+        }
+        let commit = try dispatch("primaryCommit", admission).get()
+        let sequence = number(commit, "sequence")
+        need(status(commit) == "submitted", "manual A exact Commit")
+        let pre = try dispatch("primaryObserve", admission).get()
+        need(status(pre) == "committing", "A not READY before callback")
+        let bStart = bCursor["sourceFrame"] as! Double
+        compare(nil, 0, peer, bStart)
+        try wait("paused-zero A with exact outgoing join") {
+          let read = try dispatch("primaryObserve", admission).get()
+          return status(read) == "ready" && read["outgoingDrained"] as? Bool == true &&
+            read["sourceFrame"] as? Double == 0 && read["playing"] as? Bool == false &&
+            number(read, "sequence") == sequence && number(read, "traversalRevision") == sequence &&
+            number(read, "assignmentSequence") == sequence
+        }
+        let aKey = identity.merging(["outputEpoch": epoch]) { l, _ in l }
+        var staleA = aKey
+        staleA["sourceId"] = number(admission, "incumbentSourceId")
+        staleA["generation"] = number(admission, "incumbentGeneration")
+        need(error(dispatch("primaryPlay", staleA))?.code == "stale_source", "old A cannot rebase")
+        var reply: Reply?
+        let oldControlCount = locked { controls.count }
+        need(runner!.handle("primaryPlay", aKey) { reply = $0 }, "explicit keyed A Play")
+        // The v1 driver may poll/submit on its timer; wait until the accepted
+        // structural sequence is observable, without rendering a sample.
+        try wait("A Play enters FIFO") {
+          _ = try dispatch("deckBObserve", bKey).get()
+          return locked { pair!.slots.0.transport.accepted_structural_sequence > UInt64(sequence) }
+        }
+        need(reply == nil && locked { controls.count == oldControlCount }, "admission is not a Play ACK or a B mutation")
+        compare(picked, 0, peer, bStart + 16 * Double(peer.rate) / 48000)
+        wait("post-block A wire Play ACK") { reply != nil }
+        let played = try reply!.get()
+        let finalB = try dispatch("deckBObserve", bKey).get()
+        need(played["playing"] as? Bool == true && number(played, "traversalRevision") == sequence &&
+             finalB["playing"] as? Bool == true && number(finalB, "traversalRevision") == assignment &&
+             finalB["sourceFrame"] as? Double == bStart + 32 * Double(peer.rate) / 48000,
+             "one explicit A Play and unchanged advancing B")
+      }
+      try finish()
+      print("PASS \(mode): \(checked) exact stereo values, exact Stage, paused READY, keyed Play, worker join, one close")
+      return
     }
     if eqCase {
       let supported = mode == "dry-eq"

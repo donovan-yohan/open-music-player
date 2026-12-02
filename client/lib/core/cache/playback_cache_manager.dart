@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -158,6 +159,94 @@ class PlaybackCacheManager {
       } else {
         _incoming[trackId] = remaining;
       }
+    }
+  }
+
+  /// Acquire a byte-qualified stored rendition without replacing ordinary
+  /// Queue's track-keyed row. A differing rendition lives only as a lease.
+  Future<PlaybackCacheLease?> acquireExactStored(
+      SignedAudioDescriptor descriptor, CancelToken cancel) async {
+    final size = descriptor.sizeBytes;
+    final digest = descriptor.sourceSha256;
+    if (size == null ||
+        size <= 0 ||
+        size > maxBytes ||
+        digest == null ||
+        descriptor.isExpired() ||
+        cancel.isCancelled) {
+      return null;
+    }
+    final epoch = _epoch;
+    bool current() => epoch == _epoch && !cancel.isCancelled;
+    Future<bool> verified(File file) async =>
+        current() &&
+        await file.exists() &&
+        await file.length() == size &&
+        'sha256:${await sha256.bind(file.openRead(0, size)).first}' == digest &&
+        current();
+
+    final transfer = 'exact:${_nextFileId++}';
+    _transfers[transfer] = cancel;
+    String? part;
+    try {
+      final cached = await _commit(() async {
+        if (!current()) return null;
+        final row = await _store.getEntry(descriptor.trackId);
+        if (row == null ||
+            row.fileSizeBytes != size ||
+            row.isStaleAgainstDescriptor(
+                etag: descriptor.etag,
+                storageKeyVersion: descriptor.storageKeyVersion,
+                sizeBytes: size,
+                urlIdentity: audioObjectIdentity(descriptor.url))) {
+          return null;
+        }
+        return _pin(row);
+      });
+      if (cached != null) {
+        var retained = false;
+        try {
+          retained = await verified(File(cached.localPath));
+          if (retained) return cached;
+        } finally {
+          if (!retained) await cached.release();
+        }
+      }
+      if (!current()) return null;
+      final dir = await _cacheDirectoryProvider();
+      await Directory(dir).create(recursive: true);
+      final extension = audioFileExtension(descriptor);
+      final path = p.join(dir, 'exact-${_nextFileId++}.$extension');
+      final staged = File(part = '$path.part');
+      if (!current()) return null;
+      await _downloader(descriptor.url, staged.path, cancelToken: cancel,
+          onProgress: (received, _) {
+        if (received > size && !cancel.isCancelled) cancel.cancel();
+      });
+      if (!await verified(staged)) return null;
+      return await _commit(() async {
+        final bytes = await _store.totalSizeBytes() +
+            _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes);
+        // Do not evict an ordinary playback row to make this lease fit.
+        if (!current() || bytes + size > maxBytes) return null;
+        await staged.rename(path);
+        final entry = PlaybackCacheEntry(
+            trackId: descriptor.trackId,
+            localPath: path,
+            fileSizeBytes: size,
+            lastAccessedAt: _clock().toUtc());
+        _retired[path] = entry; // Accounted until the last native lease drains.
+        if (!current()) {
+          await _deleteRetired(entry);
+          return null;
+        }
+        return _pin(entry);
+      });
+    } catch (_) {
+      return null;
+    } finally {
+      if (part != null) await deleteFileQuietly(part);
+      _transfers.remove(transfer);
     }
   }
 

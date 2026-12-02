@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/audio/playback_queue_projection.dart';
 import '../../core/audio/playback_session.dart';
+import '../../core/audio/library_deck_source.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
@@ -136,6 +137,33 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           : null);
   bool get aUncertain => _aUncertain;
   bool get bUncertain => _bUncertain;
+  ({String title, String? artist})? _libraryTrackA, _libraryTrackB;
+  ({String title, String? artist, bool pausedAtStart})? get libraryA {
+    final track = _libraryTrackA;
+    final ticket = _primary;
+    return !_ready || _aUncertain || ticket?.isCurrent != true || track == null
+        ? null
+        : (
+            title: track.title,
+            artist: track.artist,
+            pausedAtStart: ticket!.pausedAtStart
+          );
+  }
+
+  ({String title, String? artist, bool pausedAtStart})? get libraryB {
+    final track = _libraryTrackB;
+    final ticket = _peer;
+    return !_ready || _bUncertain || ticket?.isCurrent != true || track == null
+        ? null
+        : (
+            title: track.title,
+            artist: track.artist,
+            pausedAtStart: ticket!.pausedAtStart
+          );
+  }
+
+  bool get hasDeckA => a != null || libraryA != null;
+  bool get hasDeckB => b != null || libraryB != null;
   PlaybackCue? get parked => ownsDock ? _parked : null;
   PlaybackCue? get a =>
       !_ready || _aUncertain || _primary?.isCurrent == false || !_contains(_a)
@@ -164,12 +192,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   // Original A is the signed clock bound by PlaybackEngine at activation. It
   // is NOT a source-position read. Once replaced, only the exact ticket may
   // describe its acknowledged play intent.
-  bool get aPlaying => a != null && (_primary?.playing ?? playback.isPlaying);
-  bool get bPlaying => b != null && _peer!.playing;
-  bool get canToggleA => _acceptsInput && a != null;
-  bool get canToggleB => _acceptsInput && b != null;
-  bool get canMix =>
-      _acceptsInput && !_mixerUncertain && a != null && b != null;
+  bool get aPlaying => hasDeckA && (_primary?.playing ?? playback.isPlaying);
+  bool get bPlaying => hasDeckB && _peer!.playing;
+  bool get canToggleA => _acceptsInput && hasDeckA;
+  bool get canToggleB => _acceptsInput && hasDeckB;
+  bool get canMix => _acceptsInput && !_mixerUncertain && hasDeckA && hasDeckB;
 
   double? appliedTone(DesktopDjSlot slot, SignedQueueToneControl control) {
     if (!_current(_visit) ||
@@ -177,7 +204,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _mixerUncertain ||
         !_auth.isAuthenticated ||
         _auth.isBiometricLocked ||
-        (slot == DesktopDjSlot.a ? a : b) == null ||
+        !(slot == DesktopDjSlot.a ? hasDeckA : hasDeckB) ||
         !playback.signedQueueHasTone(slot, control)) {
       return null;
     }
@@ -239,8 +266,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final mix = _appliedMix;
     if (mix == null ||
         _mixerUncertain ||
-        a == null ||
-        b == null ||
+        !hasDeckA ||
+        !hasDeckB ||
         !identical(mix.primary, _primary) ||
         !identical(mix.peer, _peer)) {
       return null;
@@ -255,6 +282,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _bUncertain ||
         _mixerUncertain ||
         a == null ||
+        _primary?.hasQueueOrigin == false ||
         (_peer != null && b == null)) {
       return false;
     }
@@ -327,60 +355,222 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     }, activating: true);
   }
 
-  // This slice proves one replacement A with vacant B, or one B with the
-  // original A. Do not admit replacement-A-plus-B as a qualified pair.
-  bool canLoad(PlaybackCue cue) =>
-      _acceptsInput &&
-      a != null &&
-      !_bUncertain &&
+  bool get _canPickTrack =>
+      libraryBrowserActive && _acceptsInput && hasDeckA && !_bUncertain;
+
+  bool get _canPickA =>
+      _canPickTrack &&
+      (_peer == null
+          ? _primary == null
+          : hasDeckB && _peer!.capturePlayingForPrimary()());
+  bool get _canPickB =>
+      _canPickTrack &&
+      (_peer == null
+          ? _primary == null
+          : hasDeckB && _peer!.acceptsPlaybackInput);
+
+  bool _canLoad(PlaybackCue cue, {required bool primary}) =>
+      (primary ? _canPickA : _canPickB) &&
       _contains(cue) &&
       cue.audioUri.isScheme('file') &&
-      _peer == null &&
-      _primary == null &&
-      cue.queueItemId != _a!.queueItemId;
+      cue.queueItemId != a?.queueItemId &&
+      cue.queueItemId != b?.queueItemId;
 
-  void load(PlaybackCue cue, {required bool primary}) {
-    if (!canLoad(cue) || !_isQueueRoute()) return;
-    final visit = _visit;
-    bool current() => _current(visit);
-    bool selection() => current() && _contains(cue);
+  bool Function() _captureTrackPickOwner() {
+    final visit = _visit, generation = playback.sessionGeneration;
+    final account = _auth.sessionRevision;
+    final authCurrent = _captureAuthScope();
+    return () =>
+        _current(visit) &&
+        authCurrent() &&
+        _auth.isAuthenticated &&
+        !_auth.isBiometricLocked &&
+        _auth.sessionRevision == account &&
+        playback.sessionGeneration == generation;
+  }
+
+  VoidCallback? queueLoadAction(PlaybackCue cue,
+      {required bool primary, required bool Function() browserCurrent}) {
+    if (!_canLoad(cue, primary: primary)) return null;
+    final peer = _peer;
+    final host = playback.captureSignedQueueTrackPickHost(outgoing: peer);
+    if (host == null) return null;
+    final playingPeer = primary ? peer : null;
+    final peerCurrent = playingPeer?.capturePlayingForPrimary();
+    final current = _captureTrackPickOwner();
+    final input = _inputEpoch;
+    bool selection() =>
+        current() &&
+        browserCurrent() &&
+        _contains(cue) &&
+        (peerCurrent?.call() ?? true);
+    return () {
+      if (input == _inputEpoch &&
+          selection() &&
+          host.isCurrent &&
+          _canLoad(cue, primary: primary)) {
+        _loadQueue(cue,
+            primary: primary,
+            host: host,
+            current: current,
+            selection: selection,
+            playingPeer: playingPeer);
+      }
+    };
+  }
+
+  void _loadQueue(PlaybackCue cue,
+      {required bool primary,
+      required SignedQueueTrackPickHost host,
+      required bool Function() current,
+      required bool Function() selection,
+      required MacosSignedQueueDeckB? playingPeer}) {
     _run(() async {
       if (primary) {
         MacosSignedQueueDeckA? ticket;
         try {
           ticket = await playback.loadSignedQueuePrimary(cue.queueItemId,
-              routeCurrent: current, selectionCurrent: selection);
+              routeCurrent: current,
+              selectionCurrent: selection,
+              host: host,
+              playingPeer: playingPeer);
         } catch (_) {/* An unknown outcome is not a deck assignment. */}
         if (!current()) return;
         if (ticket == null || !ticket.isCurrent || !selection()) {
-          _aUncertain = true;
-          _notice = 'Deck A load not confirmed';
+          _aUncertain = host.primaryLoadUnconfirmed;
+          if (_aUncertain || selection()) _notice = 'Deck A load not confirmed';
         } else {
           _primary = ticket;
           _a = cue;
-          await _discoverTone(DesktopDjSlot.a, visit);
+          _libraryTrackA = null;
+          _appliedMix = null;
+          await _discoverTone(DesktopDjSlot.a, _visit);
         }
       } else {
         MacosSignedQueueDeckB? ticket;
         try {
           ticket = await playback.loadSignedQueuePeer(cue.queueItemId,
-              routeCurrent: current, selectionCurrent: selection);
+              routeCurrent: current, selectionCurrent: selection, host: host);
         } catch (_) {/* An unknown outcome is not a deck assignment. */}
         if (!current()) return;
         if (ticket == null || !ticket.isCurrent || !selection()) {
-          _bUncertain = true;
-          _notice = 'Deck B load not confirmed';
+          _refuseB(host, showNotice: selection());
         } else {
-          _peer = ticket;
+          _renewB(ticket);
           _b = cue;
-          await _discoverTone(DesktopDjSlot.b, visit);
+          await _discoverTone(DesktopDjSlot.b, _visit);
         }
       }
     });
   }
 
-  void toggle({required bool primary}) {
-    if (!(primary ? canToggleA : canToggleB) || !_isQueueRoute()) return;
+  bool get libraryBrowserActive =>
+      _current(_visit) && _auth.isAuthenticated && !_auth.isBiometricLocked;
+
+  void _renewB(MacosSignedQueueDeckB? ticket) {
+    _peer = ticket;
+    _b = null;
+    _libraryTrackB = null;
+    _appliedMix = null; // Retire the old pair's indication, not the mixer.
+    if (ticket == null) {
+      _appliedTone.removeWhere((key, _) => key.$1 == DesktopDjSlot.b);
+    }
+  }
+
+  void _refuseB(SignedQueueTrackPickHost host, {required bool showNotice}) {
+    if (!host.isCurrent) {
+      _bUncertain = !host.peerVacant;
+      if (!_bUncertain) _renewB(null);
+    }
+    if (_bUncertain || showNotice) _notice = 'Deck B load not confirmed';
+  }
+
+  ValueChanged<LibraryDeckSource>? libraryLoadAction({required bool primary}) {
+    if (!(primary ? _canPickA : _canPickB)) return null;
+    final peer = _peer;
+    final host = playback.captureSignedQueueTrackPickHost(outgoing: peer);
+    if (host == null) return null;
+    final playingPeer = primary ? peer : null;
+    final peerCurrent = playingPeer?.capturePlayingForPrimary();
+    final current = _captureTrackPickOwner();
+    final input = _inputEpoch;
+    return (source) {
+      bool selection() =>
+          source.selectionCurrent() && (peerCurrent?.call() ?? true);
+      if (input == _inputEpoch &&
+          current() &&
+          host.isCurrent &&
+          selection() &&
+          (primary ? _canPickA : _canPickB)) {
+        _loadLibrary(source, host,
+            primary: primary,
+            current: current,
+            selection: selection,
+            playingPeer: playingPeer);
+      }
+    };
+  }
+
+  void _loadLibrary(LibraryDeckSource source, SignedQueueTrackPickHost host,
+      {required bool primary,
+      required bool Function() current,
+      required bool Function() selection,
+      required MacosSignedQueueDeckB? playingPeer}) {
+    _run(() async {
+      if (primary) {
+        MacosSignedQueueDeckA? ticket;
+        try {
+          ticket = await playback.loadSignedLibraryPrimary(source, host,
+              routeCurrent: current,
+              selectionCurrent: selection,
+              playingPeer: playingPeer);
+        } catch (_) {/* Core keeps potentially borrowed pins. */}
+        if (!current()) return;
+        if (ticket == null || !ticket.isCurrent || !selection()) {
+          _aUncertain = host.primaryLoadUnconfirmed;
+          if (_aUncertain || selection()) {
+            _notice = 'Deck A load not confirmed';
+          }
+          return;
+        }
+        _primary = ticket;
+        _a = null; // The parked Queue cue is not the Library deck's origin.
+        _appliedMix = null;
+        _libraryTrackA = (title: source.title, artist: source.artist);
+        await _discoverTone(DesktopDjSlot.a, _visit);
+        return;
+      }
+      MacosSignedQueueDeckB? ticket;
+      try {
+        ticket = await playback.loadSignedLibraryPeer(source, host,
+            routeCurrent: current);
+      } catch (_) {/* Core keeps potentially borrowed pins. */}
+      if (!current()) return;
+      if (ticket == null || !ticket.isCurrent || !source.selectionCurrent()) {
+        _refuseB(host, showNotice: source.selectionCurrent());
+        return;
+      }
+      _renewB(ticket);
+      _libraryTrackB = (title: source.title, artist: source.artist);
+      await _discoverTone(DesktopDjSlot.b, _visit);
+    });
+  }
+
+  VoidCallback? toggleAction({required bool primary}) {
+    bool allowed() => primary ? canToggleA : canToggleB;
+    if (!allowed()) return null;
+    final input = _inputEpoch;
+    final deck = primary ? _primary : _peer;
+    return () {
+      if (input == _inputEpoch &&
+          allowed() &&
+          identical(deck, primary ? _primary : _peer)) {
+        _toggle(primary: primary);
+      }
+    };
+  }
+
+  void _toggle({required bool primary}) {
     final visit = _visit;
     final aTicket = _primary;
     final bTicket = _peer;
@@ -423,7 +613,21 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     });
   }
 
-  void continueQueue() {
+  VoidCallback? get continueAction {
+    if (!canContinue) return null;
+    final input = _inputEpoch;
+    final a = _primary, b = _peer;
+    return () {
+      if (input == _inputEpoch &&
+          canContinue &&
+          identical(a, _primary) &&
+          identical(b, _peer)) {
+        _continueQueue();
+      }
+    };
+  }
+
+  void _continueQueue() {
     if (!canContinue || !_isQueueRoute()) return;
     final visit = _visit;
     final primary = _primary;
@@ -572,6 +776,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _acknowledged = false;
     _aUncertain = _bUncertain = _mixerUncertain = false;
     _parked = _a = _b = null;
+    _libraryTrackA = _libraryTrackB = null;
     _primary = null;
     _peer = null;
     _appliedMix = null;

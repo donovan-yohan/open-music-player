@@ -10,6 +10,7 @@ import '../../shared/models/track.dart'
     show TrackArtworkKind, trackArtworkKindFromPayload;
 import '../../shared/widgets/song_list_item.dart';
 import '../../shared/widgets/track_artwork.dart';
+import 'desktop_queue_dj_library.dart';
 import 'desktop_queue_dj_tone.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
@@ -31,13 +32,60 @@ class DesktopQueueDjView extends StatefulWidget {
 }
 
 class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
+  final _queueSearch = TextEditingController();
   String _query = '';
+  bool _library = false;
+  int _browserRevision = 0;
+
+  void _selectLibrary(bool value) {
+    if (_library == value) return;
+    setState(() {
+      _library = value;
+      ++_browserRevision;
+    });
+  }
+
+  void _searchQueue(String text) {
+    final query = text.toLowerCase().trim();
+    if (_query == query) return;
+    setState(() {
+      _query = query;
+      ++_browserRevision;
+    });
+  }
+
+  @override
+  void dispose() {
+    _queueSearch.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final visit = widget.visit;
     final theme = Theme.of(context);
     final snapshot = visit.playback.snapshot;
     final a = visit.a, b = visit.b;
+    final libraryA = visit.libraryA, libraryB = visit.libraryB;
+    final browserRevision = _browserRevision;
+    bool queueBrowserCurrent() =>
+        mounted &&
+        !_library &&
+        browserRevision == _browserRevision &&
+        identical(widget.visit, visit);
+    final libraryBrowser = _library
+        ? DesktopQueueDjLibrary(
+            active: () =>
+                mounted &&
+                _library &&
+                browserRevision == _browserRevision &&
+                identical(widget.visit, visit) &&
+                visit.libraryBrowserActive,
+            loadA: visit.libraryLoadAction(primary: true),
+            loadB: visit.libraryLoadAction(primary: false),
+            replaceA: visit.hasDeckA,
+            replaceB: visit.hasDeckB)
+        : null;
     final current = currentCueFor(snapshot);
     final tracks = snapshot.cues
         .where((cue) =>
@@ -97,13 +145,13 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
           _SourceLane(
               slot: DesktopDjSlot.a,
               height: short ? 46 : 57,
-              loaded: a != null,
+              loaded: a != null || libraryA != null,
               uncertain: visit.aUncertain,
               source: visit.waveformSource(DesktopDjSlot.a)),
           _SourceLane(
               slot: DesktopDjSlot.b,
               height: short ? 46 : 57,
-              loaded: b != null,
+              loaded: b != null || libraryB != null,
               uncertain: visit.bUncertain,
               source: visit.waveformSource(DesktopDjSlot.b)),
           _Rule(
@@ -117,11 +165,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
                           child: _DeckPanel(
                               side: 'A',
                               cue: a,
+                              library: libraryA,
                               uncertain: visit.aUncertain,
                               playing: visit.aPlaying,
-                              toggle: visit.canToggleA
-                                  ? () => visit.toggle(primary: true)
-                                  : null)),
+                              toggle: visit.toggleAction(primary: true))),
                       SizedBox(
                           key: const ValueKey('queue_dj_mixer'),
                           width: 264,
@@ -130,11 +177,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
                           child: _DeckPanel(
                               side: 'B',
                               cue: b,
+                              library: libraryB,
                               uncertain: visit.bUncertain,
                               playing: visit.bPlaying,
-                              toggle: visit.canToggleB
-                                  ? () => visit.toggle(primary: false)
-                                  : null)),
+                              toggle: visit.toggleAction(primary: false))),
                     ]),
               )),
           Expanded(
@@ -152,41 +198,51 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
                                 horizontal: 12, vertical: 4),
                             child: Row(children: [
                               Text('Tracks', style: theme.textTheme.titleSmall),
+                              const SizedBox(width: 10),
+                              _QueuePanelTab('Queue',
+                                  selected: !_library,
+                                  onPressed: () => _selectLibrary(false)),
+                              _QueuePanelTab('Library',
+                                  selected: _library,
+                                  onPressed: () => _selectLibrary(true)),
                               const Spacer(),
-                              SizedBox(
-                                  width: 275,
-                                  child: TextField(
-                                    key: const ValueKey('queue_dj_search'),
-                                    decoration: const InputDecoration(
-                                        isDense: true,
-                                        contentPadding:
-                                            EdgeInsets.symmetric(vertical: 9),
-                                        prefixIcon:
-                                            Icon(Icons.search, size: 17),
-                                        hintText: 'Search Queue tracks'),
-                                    onChanged: (text) => setState(() =>
-                                        _query = text.toLowerCase().trim()),
-                                  )),
+                              if (!_library)
+                                SizedBox(
+                                    width: 275,
+                                    child: TextField(
+                                      key: const ValueKey('queue_dj_search'),
+                                      controller: _queueSearch,
+                                      decoration: const InputDecoration(
+                                          isDense: true,
+                                          contentPadding:
+                                              EdgeInsets.symmetric(vertical: 9),
+                                          prefixIcon:
+                                              Icon(Icons.search, size: 17),
+                                          hintText: 'Search Queue tracks'),
+                                      onChanged: _searchQueue,
+                                    )),
                             ]),
                           )),
-                      _Rule(
-                          bottom: true,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-                            child: Row(children: [
-                              Expanded(
-                                  child: Text('Track',
-                                      style: theme.textTheme.labelSmall)),
-                              const SizedBox(
-                                  width: 48, child: Center(child: Text('BPM'))),
-                              const SizedBox(
-                                  width: 57,
-                                  child: Center(child: Text('Time'))),
-                              const SizedBox(
-                                  width: 86,
-                                  child: Center(child: Text('Load deck'))),
-                            ]),
-                          )),
+                      if (!_library)
+                        _Rule(
+                            bottom: true,
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                              child: Row(children: [
+                                Expanded(
+                                    child: Text('Track',
+                                        style: theme.textTheme.labelSmall)),
+                                const SizedBox(
+                                    width: 48,
+                                    child: Center(child: Text('BPM'))),
+                                const SizedBox(
+                                    width: 57,
+                                    child: Center(child: Text('Time'))),
+                                const SizedBox(
+                                    width: 86,
+                                    child: Center(child: Text('Load deck'))),
+                              ]),
+                            )),
                       if (!visit.ownsDock)
                         _Rule(
                             bottom: true,
@@ -217,67 +273,78 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
                               ]),
                             )),
                       Expanded(
-                          child: tracks.isEmpty
-                              ? const Center(
-                                  child: Text('No matching Queue tracks'))
-                              : ListView.builder(
-                                  key: const PageStorageKey('queue_dj_tracks'),
-                                  primary: false,
-                                  itemCount: tracks.length,
-                                  itemBuilder: (context, index) {
-                                    final cue = tracks[index];
-                                    return _Rule(
-                                      key: ValueKey(cue.queueItemId),
-                                      bottom: true,
-                                      child: SongListItem(
-                                        leading: TrackArtwork(
-                                            url: cue.mediaItem.artUri
-                                                ?.toString(),
-                                            kind: trackArtworkKindFromPayload(
-                                                    cue.mediaItem.extras) ??
-                                                TrackArtworkKind.none,
-                                            width: 40,
-                                            height: 40,
-                                            borderRadius: BorderRadius.zero),
-                                        title: _label(cue.mediaItem.title),
-                                        subtitle: _artist(cue),
-                                        trailing: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              SizedBox(
-                                                  width: 48,
-                                                  child: Center(
-                                                      child:
-                                                          _bpm(context, cue))),
-                                              SizedBox(
-                                                  width: 57,
-                                                  child: Center(
-                                                      child:
-                                                          _time(context, cue))),
-                                              _LoadCell(
-                                                  side: 'A',
-                                                  cue: cue,
-                                                  assigned: a?.queueItemId ==
-                                                      cue.queueItemId,
-                                                  load: visit.canLoad(cue)
-                                                      ? () => visit.load(cue,
-                                                          primary: true)
-                                                      : null),
-                                              const SizedBox(width: 6),
-                                              _LoadCell(
-                                                  side: 'B',
-                                                  cue: cue,
-                                                  assigned: b?.queueItemId ==
-                                                      cue.queueItemId,
-                                                  load: visit.canLoad(cue)
-                                                      ? () => visit.load(cue,
-                                                          primary: false)
-                                                      : null),
-                                            ]),
-                                      ),
-                                    );
-                                  },
-                                )),
+                          child: libraryBrowser ??
+                              (tracks.isEmpty
+                                  ? const Center(
+                                      child: Text('No matching Queue tracks'))
+                                  : ListView.builder(
+                                      key: const PageStorageKey(
+                                          'queue_dj_tracks'),
+                                      primary: false,
+                                      itemCount: tracks.length,
+                                      itemBuilder: (context, index) {
+                                        final cue = tracks[index];
+                                        return _Rule(
+                                          key: ValueKey(cue.queueItemId),
+                                          bottom: true,
+                                          child: SongListItem(
+                                            leading: TrackArtwork(
+                                                url: cue.mediaItem.artUri
+                                                    ?.toString(),
+                                                kind:
+                                                    trackArtworkKindFromPayload(
+                                                            cue.mediaItem
+                                                                .extras) ??
+                                                        TrackArtworkKind.none,
+                                                width: 40,
+                                                height: 40,
+                                                borderRadius:
+                                                    BorderRadius.zero),
+                                            title: _label(cue.mediaItem.title),
+                                            subtitle: _artist(cue),
+                                            trailing: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  SizedBox(
+                                                      width: 48,
+                                                      child: Center(
+                                                          child: _bpm(
+                                                              context, cue))),
+                                                  SizedBox(
+                                                      width: 57,
+                                                      child: Center(
+                                                          child: _time(
+                                                              context, cue))),
+                                                  _LoadCell(
+                                                      side: 'A',
+                                                      replacing: visit.hasDeckA,
+                                                      cue: cue,
+                                                      assigned:
+                                                          a?.queueItemId ==
+                                                              cue.queueItemId,
+                                                      load: visit.queueLoadAction(
+                                                          cue,
+                                                          primary: true,
+                                                          browserCurrent:
+                                                              queueBrowserCurrent)),
+                                                  const SizedBox(width: 6),
+                                                  _LoadCell(
+                                                      side: 'B',
+                                                      cue: cue,
+                                                      replacing: visit.hasDeckB,
+                                                      assigned:
+                                                          b?.queueItemId ==
+                                                              cue.queueItemId,
+                                                      load: visit.queueLoadAction(
+                                                          cue,
+                                                          primary: false,
+                                                          browserCurrent:
+                                                              queueBrowserCurrent)),
+                                                ]),
+                                          ),
+                                        );
+                                      },
+                                    ))),
                     ])),
                 SizedBox(
                   width: short ? 274 : 315,
@@ -537,11 +604,13 @@ class _DeckPanel extends StatelessWidget {
   const _DeckPanel(
       {required this.side,
       required this.cue,
+      this.library,
       required this.uncertain,
       required this.playing,
       required this.toggle});
   final String side;
   final PlaybackCue? cue;
+  final ({String title, String? artist, bool pausedAtStart})? library;
   final bool uncertain, playing;
   final VoidCallback? toggle;
 
@@ -614,20 +683,36 @@ class _DeckPanel extends StatelessWidget {
                       children: [
                     _label(
                         cue?.mediaItem.title ??
+                            library?.title ??
                             (uncertain ? 'Deck unavailable' : 'Empty deck'),
                         theme.textTheme.titleMedium),
-                    if (cue == null)
+                    if (library
+                        case (
+                          title: _,
+                          artist: final String artist,
+                          pausedAtStart: _
+                        ))
+                      _label(artist, theme.textTheme.bodySmall)
+                    else if (cue == null && library == null)
                       _label(
                           uncertain ? 'Load not confirmed' : 'Load from Tracks',
                           theme.textTheme.bodySmall)
-                    else if (_artist(cue!) case final artist?)
+                    else if ((cue == null ? null : _artist(cue!))
+                        case final artist?)
                       artist,
                   ])),
-              Tooltip(
-                  message: 'Live source clock unavailable',
-                  child: Text('—:—',
-                      style: theme.textTheme.titleMedium
-                          ?.copyWith(fontFamily: 'IBM Plex Mono'))),
+              if (library?.pausedAtStart == true)
+                Text('0:00.0',
+                    key:
+                        ValueKey('queue_dj_library_${side.toLowerCase()}_zero'),
+                    style: theme.textTheme.titleMedium
+                        ?.copyWith(fontFamily: 'IBM Plex Mono'))
+              else
+                Tooltip(
+                    message: 'Live source clock unavailable',
+                    child: Text('—:—',
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontFamily: 'IBM Plex Mono'))),
             ]),
             const SizedBox(height: 6),
             SizedBox(
@@ -841,10 +926,11 @@ class _LoadCell extends StatelessWidget {
       {required this.side,
       required this.cue,
       required this.assigned,
+      this.replacing = false,
       required this.load});
   final String side;
   final PlaybackCue cue;
-  final bool assigned;
+  final bool assigned, replacing;
   final VoidCallback? load;
   @override
   Widget build(BuildContext context) {
@@ -852,7 +938,7 @@ class _LoadCell extends StatelessWidget {
     return Tooltip(
       message: assigned
           ? 'Deck $side: ${cue.mediaItem.title}'
-          : 'Load Deck $side: ${cue.mediaItem.title}',
+          : '${replacing ? 'Replace' : 'Load'} Deck $side: ${cue.mediaItem.title}',
       child: OutlinedButton(
         key: ValueKey('queue_dj_load_${side}_${cue.queueItemId}'),
         onPressed: load,

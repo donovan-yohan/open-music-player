@@ -103,10 +103,16 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
     final key = owner._primaryKey;
     if (key == null || !identical(owner._primary, primary)) return null;
     if (primary != null) {
+      final clip = primary.clip;
       final sample = primary._sample;
-      if (sample == null || !sample.ready || primary._uncertain) return null;
+      if (clip == null ||
+          sample == null ||
+          !sample.ready ||
+          primary._uncertain) {
+        return null;
+      }
       return capture(
-        clip: primary.clip,
+        clip: clip,
         key: key,
         pin: primary._pin,
         extent: primary._extent,
