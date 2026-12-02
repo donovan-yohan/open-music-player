@@ -75,6 +75,7 @@ part 'signed_queue_pair_cases.dart';
 part 'signed_queue_flx4_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
+part 'signed_queue_cold_mp3_cases.dart';
 part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
@@ -132,6 +133,7 @@ void main() {
   _pairCases(binding);
   _playlistJourneyCase(binding);
   _cachedMp3Cases(binding);
+  _coldMp3Cases(binding);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {
@@ -420,11 +422,19 @@ final class _Paths implements LocalAudioArtifactResolver {
 typedef _Played = ({Uri source, int? at});
 
 final class _Voice extends FakeVoice {
-  _Voice(this.plays, [this.beforeLoad]) : super('queue-fixture');
+  _Voice(this.plays, [this.beforeLoad, this.beforeVolume])
+      : super('queue-fixture');
   final List<_Played> plays;
   final Future<void> Function(Uri, int)? beforeLoad;
+  final Future<void> Function()? beforeVolume;
   final unloaded = <Uri>[];
   late Uri source;
+  @override
+  Future<void> setVolume(double linearGain) async {
+    await beforeVolume?.call();
+    await super.setVolume(linearGain);
+  }
+
   @override
   Future<void> load(Uri uri, {int initialLocalPositionMs = 0}) async {
     if (beforeLoad case final observe?) {
@@ -498,6 +508,8 @@ final class _Fixture {
       SignedAudioUrlService? signedUrls,
       AudioArtifactDownloader? downloader,
       Future<void> Function(Uri, int)? beforeLoad,
+      Future<void> Function()? beforeVolume,
+      Set<int> restoreFromRemote = const {},
       bool pinOrdinaryCache = false,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
@@ -524,6 +536,9 @@ final class _Fixture {
                 : (_, __, {cancelToken, onProgress}) async => throw StateError(
                     'No cache download in the Radio journey')));
     final paths = _Paths(old.path, old.path);
+    for (final id in restoreFromRemote) {
+      paths.overrides[id] = null;
+    }
     final plays = <_Played>[], voices = <_Voice>[];
     final clock = DefaultTimelineClock(
         now: now ?? () => DateTime.utc(2026),
@@ -534,7 +549,7 @@ final class _Fixture {
             acquireLocal:
                 radio != null || pinOrdinaryCache ? cache.acquirePath : null),
         voiceFactory: () {
-          final voice = _Voice(plays, beforeLoad);
+          final voice = _Voice(plays, beforeLoad, beforeVolume);
           voices.add(voice);
           return voice;
         });

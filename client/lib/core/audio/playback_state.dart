@@ -511,7 +511,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final authScope = _playedAuthScope;
     final intent = _transportCommandGeneration;
     final play = _playRequestGeneration;
+    final initial = currentCueFor(snapshot);
+    final cold =
+        initial == null ? null : coldQueueMp3GrantFor(initial.mediaItem);
+    final coldAdmission = cold == null
+        ? null
+        : transport.captureColdQueueAdmission(initial!.mediaItem);
     bool owner() => _isCurrentAccount(account) && viewCurrent();
+    // Accepted bytes belong to the issuer session, not the original URL's TTL.
+    // Acquisition and a fresh ordinary read keep their own expiry fences.
+    bool signerCurrent() =>
+        cold == null || isCachedMp3IssuingSessionCurrent(cold);
     bool currentIntent() =>
         owner() &&
         intent == _transportCommandGeneration &&
@@ -539,17 +549,20 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
 
     return _queueController.trySelectSignedQueueBackend(
-      ownerCurrent: owner,
-      transportCurrent: currentIntent,
+      ownerCurrent: () => owner() && signerCurrent(),
+      transportCurrent: () => currentIntent() && signerCurrent(),
       prepare: (clip, current) async {
         final cue = currentCueFor(snapshot);
         if (cue == null ||
             cue.cueId != clip.id ||
-            cue.queueItemId != clip.queueItemId) {
+            cue.queueItemId != clip.queueItemId ||
+            !identical(coldQueueMp3GrantFor(cue.mediaItem), cold) ||
+            cold != null && !identical(cue.mediaItem, initial?.mediaItem)) {
           return null;
         }
         final valid = _captureSignedQueueCue(cue, owner);
-        bool loadCurrent() => current() && valid();
+        bool loadCurrent() =>
+            current() && valid() && (coldAdmission?.call() ?? true);
         final played = authScope == null
             ? null
             : _capturePlayedLoad(cue, authScope, account, loadCurrent);
@@ -557,8 +570,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             played: played,
             straight: straightPlay
                 ? (
-                    owner: owner,
-                    current: currentIntent,
+                    owner: () => owner() && signerCurrent(),
+                    current: () => currentIntent() && signerCurrent(),
                     next: next,
                     advance: _queueController.advanceSignedStraightPlay,
                     exhaust: _queueController.finishSignedStraightPlay,
@@ -614,7 +627,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         played: played);
   }
 
-  /// Load only the clicked, cache-owned Queue occurrence into B. This never
+  /// Load only the clicked, byte-qualified Queue occurrence into B. This never
   /// asks the ordinary Queue to select it, and never changes A's Play intent.
   Future<MacosSignedQueueDeckB?> loadSignedQueuePeer(String queueItemId,
       {required bool Function() routeCurrent,
@@ -832,6 +845,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final route = _signedQueueRouteRevision;
     final extras =
         Map<String, dynamic>.of(selected.mediaItem.extras ?? const {});
+    final cold = issuedColdQueueMp3Source(selected.mediaItem);
     var retired = false;
     return () {
       if (retired) return false;
@@ -841,6 +855,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
               cue.cueId == selected.cueId)
           .singleOrNull;
       retired = !_isCurrentAccount(account) ||
+          cold != null && !isCachedMp3IssuingSessionCurrent(cold) ||
           route != _signedQueueRouteRevision ||
           !routeCurrent() ||
           generation != sessionGeneration ||
@@ -882,31 +897,79 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     bool owner() => primaryOwner() && (peerOwner?.call() ?? true);
     final intent = _transportCommandGeneration;
     final play = _playRequestGeneration;
-    bool preflight() =>
-        owner() &&
-        intent == _transportCommandGeneration &&
-        play == _playRequestGeneration;
-    final request = peer == null
-        ? await transport.captureVacantTerminalReturn(primary, preflight)
-        : await transport.capturePairTerminalReturn(primary, peer, preflight);
-    if (request == null || !preflight()) return false;
-    // The captured reply must still be admissible when the Queue lane fences
-    // input; a refusal does not retire other ordinary queued intentions.
+    final account = _accountGeneration;
+    final route = _signedQueueRouteRevision;
+    final coldSources = {
+      for (final cue in [target, if (companion != null) companion])
+        if (issuedColdQueueMp3Source(cue.mediaItem) case final descriptor?)
+          cue.queueItemId: descriptor,
+    };
+    // The capture lives through the source install; its old item identity
+    // intentionally does not. Only the exact install transfers this intent.
     int? claimed;
-    bool current() =>
-        owner() &&
+    bool intentCurrent() =>
+        _isCurrentAccount(account) &&
+        route == _signedQueueRouteRevision &&
+        routeCurrent() &&
         (claimed ?? intent) == _transportCommandGeneration &&
-        play == _playRequestGeneration;
+        play == _playRequestGeneration &&
+        coldSources.values.every(isCachedMp3IssuingSessionCurrent);
+    bool current() => owner() && intentCurrent();
+    final request = peer == null
+        ? await transport.captureVacantTerminalReturn(primary, current)
+        : await transport.capturePairTerminalReturn(primary, peer, current);
+    if (request == null || !current()) return false;
     try {
       return await _queueController.continueFromSignedQueue((
         backend: request.backend,
         close: request.close,
         fence: () {
-          if (!preflight() || !request.fence()) return false;
+          if (!current() || !request.fence()) return false;
           claimed = ++_transportCommandGeneration;
           return true;
         },
-      ), stillCurrent: current);
+      ),
+          stillCurrent: current,
+          requiresRemoteRead: (cue) => coldSources.containsKey(cue.queueItemId),
+          resolveRemoteRead: (cue) async {
+            final source = coldSources[cue.queueItemId];
+            if (source == null ||
+                !identical(issuedColdQueueMp3Source(cue.mediaItem), source) ||
+                !current()) {
+              return null;
+            }
+            final SignedAudioDescriptor fresh;
+            try {
+              fresh = hasIssuedColdQueueMp3Grant(source)
+                  ? source
+                  : (await _signedAudioUrlService.requireDescriptors(
+                      [source.trackId],
+                      stillCurrent: current))[source.trackId]!;
+            } on SignedAudioUrlException {
+              return null;
+            }
+            bool mayRead() =>
+                intentCurrent() && hasIssuedColdQueueMp3Grant(fresh);
+            final priorRevision = source.sourceBinding?.sourceRevision;
+            if (!current() ||
+                !mayRead() ||
+                fresh.trackId != source.trackId ||
+                fresh.sizeBytes != source.sizeBytes ||
+                fresh.etag != source.etag ||
+                fresh.storageKeyVersion != source.storageKeyVersion ||
+                (source.sourceSha256 != null &&
+                    fresh.sourceSha256 != source.sourceSha256) ||
+                (priorRevision != null &&
+                    fresh.sourceBinding?.sourceRevision != priorRevision) ||
+                audioObjectIdentity(fresh.url) !=
+                    audioObjectIdentity(source.url)) {
+              return null;
+            }
+            final item = identical(fresh, source)
+                ? cue.mediaItem
+                : _withRenewedDescriptor(cue.mediaItem, fresh).item;
+            return (item: item, mayRead: mayRead);
+          });
     } catch (_) {
       // Pair refusal/uncertainty is not a second native call or ordinary Play.
       // Explicit route cleanup may later retire the original token.
@@ -2550,7 +2613,31 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       // startup snapshot. Leave it authoritative and replay it in [finally].
       if (_persistenceDirty) return;
       final index = snapshot.currentIndex.clamp(0, items.length - 1);
-      if (snapshot.session?.clips.any((clip) => clip.stemEdits != null) ==
+      var restoredSession = snapshot.session;
+      if (!kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.macOS &&
+          restoredSession != null) {
+        final lostPlaylistDurations = <int, int>{
+          for (final (i, track) in snapshot.tracks.indexed)
+            if (track['playlistDurationMs'] case final int ms
+                when ms > 0 &&
+                    ms % 1000 != 0 &&
+                    ms ~/ 1000 == track['duration'] &&
+                    items[i].extras?['playlistDurationMs'] != ms)
+              i: ms,
+        };
+        if (lostPlaylistDurations.isNotEmpty) {
+          if (snapshot.shuffleEnabled) return;
+          final downgraded = restoredSession.restorePlaylistDurationDowngrade(
+              items, lostPlaylistDurations,
+              selectedIndex: index, localPositionMs: snapshot.positionMs);
+          // No safe automatic restore for authored/incompatible geometry or
+          // a position in a missing tail. Leave the durable checkpoint alone.
+          if (downgraded == null) return;
+          restoredSession = downgraded;
+        }
+      }
+      if (restoredSession?.clips.any((clip) => clip.stemEdits != null) ==
           true) {
         await _queueController.engine.selectPreparedBackend();
       }
@@ -2558,7 +2645,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       await _queueController.setQueue(
         items,
         initialIndex: index,
-        session: snapshot.session,
+        session: restoredSession,
       );
       if (!_isCurrentAccount(accountGeneration)) return;
       // Playback modes are restored against the rebuilt queue: shuffle has to

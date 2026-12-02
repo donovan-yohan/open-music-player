@@ -20,6 +20,10 @@ abstract class SignedQueueBackend implements NativePlaybackBackend {
   /// Cache retirement revokes DJ admission, not an incumbent renderer lease.
   bool Function()? get ordinaryRollbackAuthorized;
 
+  /// Exact ordinary remote URI qualified for an automatic failed-Start
+  /// rollback. Its authorization includes URL freshness at a new Load.
+  Uri? get ordinaryRollbackRemoteUri;
+
   /// Once activated, [activeClips] reports exactly the staged [MixClip]. The
   /// clock's `isPlaying` reports canonical play intent, not paused jog motion.
   /// Emit `completedStream` only for acknowledged forward source EOF.
@@ -270,7 +274,8 @@ class PlaybackEngine implements PlaybackEngineControls {
       final global = clip.timelineStartMs + local;
       lease.position = global;
       if (lease.wasPlaying && backend.ordinaryRollbackAuthorized != null) {
-        lease.rollbackSource = _pool.retainSignedQueueRollbackSource(clip);
+        lease.rollbackSource = _pool.retainSignedQueueRollbackSource(clip,
+            remoteUri: backend.ordinaryRollbackRemoteUri);
         if (lease.rollbackSource == null) return false;
       }
       _legacyPoolNeedsStart = true;
@@ -591,6 +596,7 @@ class PlaybackEngine implements PlaybackEngineControls {
     required String cueId,
     required bool Function() canPublish,
     required void Function() publish,
+    bool Function()? canLoad,
   }) async {
     _requireNoSignedQueueLease();
     assert(!usesNativeBackend);
@@ -603,8 +609,8 @@ class PlaybackEngine implements PlaybackEngineControls {
     }
     var replacement = _clickAuditioner.beginModelReplacement(_model);
     try {
-      return await _pool.prepareSourceRenewal(model, positionMs, cueId: cueId,
-          commit: () {
+      return await _pool.prepareSourceRenewal(model, positionMs,
+          cueId: cueId, canLoad: canLoad, commit: () {
         if (!canPublish()) return false;
         _model = model;
         replacement = _clickAuditioner.beginModelReplacement(model);
@@ -674,12 +680,17 @@ class PlaybackEngine implements PlaybackEngineControls {
       _playGuarded(stillCurrent: stillCurrent);
 
   Future<void> playQueueHandbackGuarded(MixClip clip,
-          {required bool Function() stillCurrent}) =>
-      _playGuarded(stillCurrent: stillCurrent, requiredReadyClip: clip);
+          {required bool Function() stillCurrent,
+          bool alreadyPrepared = false}) =>
+      _playGuarded(
+          stillCurrent: stillCurrent,
+          requiredReadyClip: clip,
+          alreadyPrepared: alreadyPrepared);
 
   Future<void> _playGuarded(
       {required bool Function() stillCurrent,
       MixClip? requiredReadyClip,
+      bool alreadyPrepared = false,
       ({MixClip clip, ResolvedAudioSource source})? rollback}) async {
     _requireNoSignedQueueLease();
     if (!stillCurrent()) return;
@@ -702,7 +713,9 @@ class PlaybackEngine implements PlaybackEngineControls {
     var completed = false;
     try {
       if (rollback == null) {
-        await _pool.syncAt(_clock.positionMs, forceSeek: true);
+        if (!alreadyPrepared) {
+          await _pool.syncAt(_clock.positionMs, forceSeek: true);
+        }
       } else if (!await _pool.prepareSignedQueueRollback(
           rollback.clip, _clock.positionMs, rollback.source,
           stillCurrent: stillCurrent)) {

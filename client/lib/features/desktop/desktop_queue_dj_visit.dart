@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/audio/playback_media_item_source.dart';
 import '../../core/audio/playback_queue_projection.dart';
 import '../../core/audio/playback_session.dart';
 import '../../core/audio/library_deck_source.dart';
@@ -184,7 +185,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       _shown &&
       _acceptsInput &&
       !_custody &&
-      currentCueFor(playback.snapshot)?.audioUri.isScheme('file') == true;
+      _canPrepare(currentCueFor(playback.snapshot));
+  static bool _canPrepare(PlaybackCue? cue) =>
+      cue != null &&
+      (cue.audioUri.isScheme('file') ||
+          coldQueueMp3GrantFor(cue.mediaItem) != null);
   String? get notice =>
       _notice ??
       (!_shown && needsLeave
@@ -451,7 +456,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool _canLoad(PlaybackCue cue, {required bool primary}) =>
       (primary ? _canPickA : _canPickB) &&
       _contains(cue) &&
-      cue.audioUri.isScheme('file') &&
+      _canPrepare(cue) &&
       cue.queueItemId != a?.queueItemId &&
       cue.queueItemId != b?.queueItemId;
 
