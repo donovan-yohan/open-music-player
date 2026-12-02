@@ -89,6 +89,331 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
     expect(state.isPlaying, true);
   }, skip: !_enabled);
 
+  test('straight B publishes only snapshots with the new clock and occurrence',
+      () async {
+    final sim = _StraightWire();
+    final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+    final state = p.f.state;
+    final [first, next, _] = state.snapshot.cues;
+    final seen = <PlaybackSnapshot>[];
+    final sub = state.snapshotStream
+        .where((snapshot) => snapshot.currentCueId == next.cueId)
+        .listen(seen.add);
+    try {
+      await _waitStraight(() => sim.initialArmRead, sim.calls);
+      await state.settleSignedStraightPlay();
+      expect(state.snapshot.currentCueId, first.cueId);
+      sim.endA = true;
+      await _waitStraight(() => seen.isNotEmpty, sim.calls);
+      for (final snapshot in seen) {
+        expect(snapshot.playing, true);
+        expect(snapshot.globalPosition, next.timelineStart);
+        expect(snapshot.localPosition, Duration.zero);
+        expect(snapshot.clipTempoStates.keys, [next.cueId]);
+      }
+    } finally {
+      await sub.cancel();
+      await state.returnToLegacyQueueBackend();
+    }
+  }, skip: !_enabled);
+
+  test('straight Play settles across a queued ordinary Play on the old cue',
+      () async {
+    final sim = _StraightWire()
+      ..raceSlot = 'B'
+      ..race = 'manual after admission';
+    final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+    final state = p.f.state;
+    final [first, next, _] = state.snapshot.cues;
+    try {
+      await _waitStraight(() => sim.initialArmRead, sim.calls);
+      await state.settleSignedStraightPlay();
+      sim.endA = true;
+      await sim.raceEntered.future.timeout(const Duration(seconds: 2));
+      final turn = state.settleSignedStraightPlay();
+      final generation = state.transportCommandGeneration;
+      final play = state.play();
+      expect(state.transportCommandGeneration, greaterThan(generation));
+      expect(state.snapshot.currentCueId, first.cueId);
+      expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+      expect(sim.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+      sim.raceRelease.complete();
+      final receipt = await turn;
+      await play;
+      expect(receipt?.satisfiesPlayFor(state.signedStraightPeer), true);
+      expect(state.snapshot.currentCueId, next.cueId);
+      expect(state.isPlaying, true);
+      expect(p.f.plays, hasLength(1));
+      expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+      expect(sim.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+    } finally {
+      if (!sim.raceRelease.isCompleted) sim.raceRelease.complete();
+      await state.returnToLegacyQueueBackend();
+    }
+  }, skip: !_enabled);
+
+  test(
+      'ordinary Pause still retires the lease during an admitted straight Play',
+      () async {
+    final sim = _StraightWire()
+      ..raceSlot = 'B'
+      ..race = 'manual after admission';
+    final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+    final state = p.f.state;
+    final first = state.snapshot.cues.first;
+    try {
+      await _waitStraight(() => sim.initialArmRead, sim.calls);
+      await state.settleSignedStraightPlay();
+      sim.endA = true;
+      await sim.raceEntered.future.timeout(const Duration(seconds: 2));
+      final turn = state.settleSignedStraightPlay();
+      final pause = state.pause();
+      await _waitStraight(() => sim.calls.contains('park'), sim.calls);
+      sim.raceRelease.complete();
+      expect(await turn, isNull);
+      await pause;
+      expect(state.snapshot.currentCueId, first.cueId);
+      expect(state.isPlaying, false);
+      expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+      expect(sim.calls.where((m) => m == 'close'), hasLength(1));
+      expect(p.f.plays, hasLength(1));
+    } finally {
+      if (!sim.raceRelease.isCompleted) sim.raceRelease.complete();
+      await state.returnToLegacyQueueBackend();
+    }
+  }, skip: !_enabled);
+
+  for (final slot in ['A', 'B']) {
+    for (final exit in ['ready', 'terminal', 'foreign receipt']) {
+      test('straight $slot holds an exact unready Play receipt until $exit',
+          () async {
+        final sim = _StraightWire();
+        final p = await _PairFixture.create(binding, 'rate',
+            activate: false, wrap: sim.handle);
+        final state = p.f.state;
+        final isA = slot == 'A';
+        if (isA) {
+          await state.enqueue({'id': 27, 'title': 'Fourth', 'duration': 6});
+        }
+        final [first, second, third] = state.snapshot.cues.take(3).toList();
+        final method = isA ? 'primaryAutoPlay' : 'deckBPlay';
+        try {
+          expect(await state.activateSignedQueueTransport(() => true), true);
+          await _waitStraight(() => sim.initialArmRead, sim.calls);
+          await state.settleSignedStraightPlay();
+          if (isA) {
+            sim.endA = true;
+            await _waitStraight(
+                () =>
+                    sim.occupiedArmRead &&
+                    state.signedStraightPrimary?.pausedAtStart == true,
+                sim.calls);
+            await state.settleSignedStraightPlay();
+          }
+          sim.raceSlot = slot;
+          sim.race = 'unready receipt';
+          sim.exitUnready = exit;
+          if (isA) {
+            sim.endB = true;
+          } else {
+            sim.endA = true;
+          }
+          await sim.raceEntered.future.timeout(const Duration(seconds: 2));
+          var settled = false;
+          final turn = state.settleSignedStraightPlay().then((value) {
+            settled = true;
+            return value;
+          });
+          await _waitStraight(
+              () => sim.unreadyReads >= 2 || settled, sim.calls);
+          expect(settled, false,
+              reason: 'The exact callback receipt is not yet a ready cursor');
+          expect(state.snapshot.currentCueId, (isA ? second : first).cueId);
+          expect(sim.calls.where((m) => m == method), hasLength(1));
+          sim.raceRelease.complete();
+          final result = await turn;
+          final deck =
+              isA ? state.signedStraightPrimary : state.signedStraightPeer;
+          if (exit == 'foreign receipt') {
+            expect(result, isNull);
+            expect(state.snapshot.currentCueId, (isA ? second : first).cueId);
+            final retry = isA
+                ? state.setSignedQueuePrimaryPlaying(
+                    state.signedStraightPrimary, true,
+                    routeCurrent: _PairFixture.route)
+                : state.signedStraightPeer!.setPlaying(true);
+            expect(await retry, false);
+            expect(sim.calls.where((m) => m == 'primaryPlay'), isEmpty);
+          } else {
+            expect(result?.satisfiesPlayFor(deck), true);
+            expect(state.snapshot.currentCueId, (isA ? third : second).cueId);
+          }
+          expect(state.isPlaying, exit == 'ready');
+          expect(sim.calls.where((m) => m == method), hasLength(1));
+          expect(sim.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+        } finally {
+          if (!sim.raceRelease.isCompleted) sim.raceRelease.complete();
+          await state.returnToLegacyQueueBackend();
+        }
+      }, skip: !_enabled);
+    }
+  }
+
+  test('a settled native B jog can rekey the promoted clock and Continue',
+      () async {
+    final sim = _StraightWire()..blockA = true;
+    final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+    final state = p.f.state;
+    final next = state.snapshot.cues[1];
+    try {
+      await _waitStraight(() => sim.initialArmRead, sim.calls);
+      await state.settleSignedStraightPlay();
+      sim.endA = true;
+      await _waitStraight(
+          () => state.snapshot.currentCueId == next.cueId, sim.calls);
+      final peer = state.signedStraightPeer!;
+      // First drive a settled live point, then move backwards on a new native
+      // traversal. The active gesture itself is not a settled cursor.
+      sim.jogFrame = 2400;
+      await _waitStraight(() => peer.positionMs == 100, sim.calls);
+      sim.jogTraversal = ++sim.frontier;
+      sim.jogActive = true;
+      sim.jogFrame = 1200;
+      await _waitStraight(() => sim.jogReads != 0, sim.calls);
+      await state.settleSignedStraightPlay();
+      expect(peer.positionMs, 100);
+      sim.jogActive = false;
+      final beforeRelease = sim.jogReads;
+      await _waitStraight(() => sim.jogReads > beforeRelease, sim.calls);
+      await state.settleSignedStraightPlay();
+      expect(peer.positionMs, 50);
+      expect(state.timelinePositionMs, next.timelineStart.inMilliseconds + 50);
+      expect(state.signedStraightPeer, same(peer));
+      expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+      final handedBack = p.continueWith(peer);
+      await _waitStraight(() => sim.continueEntered.isCompleted, sim.calls);
+      sim.continueRelease.complete();
+      expect(await handedBack, false,
+          reason: 'An exact drain without an on-air certificate is not Play');
+      expect(state.snapshot.currentCueId, next.cueId);
+      expect(p.f.plays, hasLength(1));
+    } finally {
+      if (!sim.continueRelease.isCompleted) sim.continueRelease.complete();
+      await state.returnToLegacyQueueBackend();
+    }
+  }, skip: !_enabled);
+
+  for (final schedule in ['live', 'ended', 'uncertain', 'contradictory']) {
+    test(
+        'straight B Stage retry requires proven non-admission and live A: $schedule',
+        () async {
+      final sim = _StraightWire()
+        ..blockA = true
+        ..firstBStage = schedule;
+      final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+      final state = p.f.state;
+      final [first, next, _] = state.snapshot.cues;
+      try {
+        await sim.firstStageEntered.future.timeout(const Duration(seconds: 2));
+        if (schedule == 'ended') sim.endA = true;
+        sim.firstStageRelease.complete();
+        if (schedule == 'live') {
+          await _waitStraight(
+              () =>
+                  sim.stageGenerations.length == 2 ||
+                  sim.afterStageLiveReads >= 2,
+              sim.calls);
+          expect(sim.stageGenerations, [6, 7]);
+          await _waitStraight(
+              () =>
+                  sim.initialArmRead &&
+                  state.signedStraightPeer?.pausedAtStart == true,
+              sim.calls);
+          await state.settleSignedStraightPlay();
+          expect(state.signedStraightPeer?.queueItemId, next.queueItemId);
+          sim.endA = true;
+          await _waitStraight(
+              () => state.snapshot.currentCueId == next.cueId, sim.calls);
+          expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+        } else {
+          if (schedule != 'ended') {
+            await _waitStraight(() => sim.afterStageLiveReads >= 2, sim.calls);
+            sim.endA = true;
+          }
+          await _waitStraight(() => sim.endedAReads >= 2, sim.calls);
+          expect(sim.stageGenerations, [6]);
+          if (schedule == 'ended') {
+            expect(state.signedStraightPeer, isNull);
+          } else {
+            expect(state.signedStraightPeer?.isCurrent, false,
+                reason: 'Uncertain Stage retains the possibly adopted handle');
+          }
+          expect(state.snapshot.currentCueId, first.cueId);
+          expect(sim.calls.where((m) => m == 'deckBPlay' || m == 'deckBDetach'),
+              isEmpty);
+        }
+        expect(sim.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+        expect(p.f.plays, hasLength(1));
+      } finally {
+        if (!sim.firstStageRelease.isCompleted) {
+          sim.firstStageRelease.complete();
+        }
+        await state.returnToLegacyQueueBackend();
+      }
+    }, skip: !_enabled);
+  }
+
+  for (final liveAAtPreloadFrontier in [false, true]) {
+    test(
+        'straight arming uses the raw live A frontier: $liveAAtPreloadFrontier',
+        () async {
+      final sim = _StraightWire()
+        ..liveAAtPreloadFrontier = liveAAtPreloadFrontier;
+      final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+      final state = p.f.state;
+      final [first, next, _] = state.snapshot.cues;
+      try {
+        await _waitStraight(() => sim.initialArmRead, sim.calls);
+        await state.settleSignedStraightPlay();
+        expect(state.signedStraightPeer?.pausedAtStart, true);
+        expect(sim.calls.where((m) => m == 'deckBPlay'), isEmpty);
+        sim.endA = true;
+        await _waitStraight(() => sim.endedAReads >= 1, sim.calls);
+        await state.settleSignedStraightPlay();
+        expect(sim.calls.where((m) => m == 'deckBPlay'),
+            hasLength(liveAAtPreloadFrontier ? 1 : 0));
+        expect(state.snapshot.currentCueId,
+            (liveAAtPreloadFrontier ? next : first).cueId);
+      } finally {
+        await state.returnToLegacyQueueBackend();
+      }
+    }, skip: !_enabled);
+  }
+
+  test('tagged EOF on first signed poll cannot auto-start an unarmed successor',
+      () async {
+    final sim = _StraightWire()..endA = true;
+    final p = await _PairFixture.create(binding, 'rate', wrap: sim.handle);
+    final state = p.f.state;
+    final first = state.snapshot.cues.first;
+    try {
+      await _waitStraight(() => sim.endedAReads >= 2, sim.calls);
+      expect(state.snapshot.currentCueId, first.cueId);
+      expect(state.timelinePositionMs, first.timelineEnd.inMilliseconds);
+      expect(state.isPlaying, false);
+      expect(
+          sim.calls.where((m) =>
+              m == 'deckBStage' ||
+              m == 'deckBPlay' ||
+              m == 'park' ||
+              m == 'close'),
+          isEmpty);
+      expect(p.f.plays, hasLength(1));
+    } finally {
+      await state.returnToLegacyQueueBackend();
+    }
+  }, skip: !_enabled);
+
   test('old straight Play capability cannot arm without the receipt capability',
       () async {
     final sim = _StraightWire()..legacyCapability = true;
@@ -261,7 +586,8 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
       'manual after admission',
       'manual after non-admission',
       'natural EOF',
-      'stale end count',
+      if (slot == 'A') 'stale tagged end count',
+      if (slot == 'B') 'untagged endpoint carrying an end count',
       'positioned endpoint',
       'foreign traversal',
       'later frontier without Play receipt',
@@ -316,6 +642,14 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
             await until(() =>
                 state.signedStraightPrimary?.pausedAtStart == true &&
                 sim.occupiedArmRead);
+          }
+          if (race == 'stale tagged end count') {
+            // A fresh native standby starts with count zero. Seed a
+            // parser-valid retained count to exercise the Play freshness
+            // guard itself rather than failing untagged endpoint parsing.
+            sim.primaryBaselineEndCount = 1;
+            expect(await tester.runAsync(state.signedStraightPrimary!.refresh),
+                true);
           }
           sim.raceSlot = slot;
           sim.race = race;
@@ -697,7 +1031,17 @@ final class _StraightWire {
   final endEntered = Completer<void>(), endRelease = Completer<void>();
   bool endA = false, endB = false, endReplacement = false, endLast = false;
   bool initialArmRead = false, occupiedArmRead = false, reuseArmRead = false;
-  bool refuseB = false, untaggedA = false;
+  bool refuseB = false, untaggedA = false, blockA = false;
+  bool? liveAAtPreloadFrontier;
+  String? firstBStage;
+  final stageGenerations = <int>[];
+  final firstStageEntered = Completer<void>(),
+      firstStageRelease = Completer<void>();
+  int afterStageLiveReads = 0, unreadyReads = 0, primaryBaselineEndCount = 0;
+  int? jogTraversal;
+  double? jogFrame;
+  bool jogActive = false;
+  int jogReads = 0;
   int untaggedReads = 0;
   bool allowBJoin = false, _replaced = false, _committedA = false;
   bool _detach = false, _joined = false, _stagedNewB = false;
@@ -705,7 +1049,7 @@ final class _StraightWire {
   int frontier = 0, _assignmentA = 0, _assignmentB = 0;
   int _playA = 0, _playB = 0, _playNewB = 0, mixSequence = 0;
   bool bOnly = false;
-  String? raceSlot, race;
+  String? raceSlot, race, exitUnready;
   final raceEntered = Completer<void>(), raceRelease = Completer<void>();
   bool _autoAdmitted = false, _paused = false;
 
@@ -726,6 +1070,21 @@ final class _StraightWire {
           : cursor;
     }
     if (!raceEntered.isCompleted) raceEntered.complete();
+    if (race == 'unready receipt') {
+      if (!raceRelease.isCompleted) {
+        unreadyReads++;
+        return {...cursor, 'ready': false};
+      }
+      return switch (exitUnready) {
+        'terminal' => {..._end(cursor), 'ready': false},
+        'foreign receipt' => {
+            ...cursor,
+            'structuralSequence': frontier + 1,
+            'appliedPlaySequence': frontier + 1,
+          },
+        _ => cursor,
+      };
+    }
     await raceRelease.future;
     if (nativeWire case final wire?) {
       return switch (race) {
@@ -740,7 +1099,7 @@ final class _StraightWire {
     }
     final end = _end(cursor);
     return switch (race) {
-      'stale end count' => {...end, 'eof': false},
+      'untagged endpoint carrying an end count' => {...end, 'eof': false},
       'positioned endpoint' => {...end, 'eof': false, 'naturalEndCount': 0},
       'foreign traversal' => {...end, 'traversalRevision': frontier},
       _ => end,
@@ -752,7 +1111,43 @@ final class _StraightWire {
 
   Future<Object?> handle(_PairWire wire, MethodCall call) async {
     final captured = nativeWire;
-    if (captured == null) return _handle(wire, call);
+    if (captured == null) {
+      final args = Map<Object?, Object?>.of(call.arguments as Map);
+      if (firstBStage != null && call.method.startsWith('deckB')) {
+        final generation = args['generation'];
+        if (call.method == 'deckBStage') {
+          stageGenerations.add(generation as int);
+          if (stageGenerations.length == 1) {
+            calls.add(call.method);
+            firstStageEntered.complete();
+            await firstStageRelease.future;
+            if (firstBStage == 'uncertain') {
+              throw PlatformException(code: 'unknown_stage_reply');
+            }
+            return {
+              ...args,
+              'status': 'pending',
+              if (firstBStage == 'contradictory') 'sequence': 4,
+            };
+          }
+        }
+        if (generation == 7) {
+          if (call.method == 'deckBAvailability') {
+            calls.add(call.method);
+            return {...args, 'status': 'available'};
+          }
+          // The retired unadmitted ticket is not the recorded assignment.
+          // Adapt only its successor generation at this channel boundary.
+          args['generation'] = 6;
+          final reply = await _handle(wire, MethodCall(call.method, args));
+          if (reply is Map && reply['generation'] == 6) {
+            return {...reply, 'generation': generation};
+          }
+          return reply;
+        }
+      }
+      return _handle(wire, call);
+    }
     final tapeToken = wire.rows['1']['reply']['token'];
     final args = Map<Object?, Object?>.of(call.arguments as Map);
     if ((raceSlot == 'A' && call.method == 'primaryAutoPlay') ||
@@ -797,10 +1192,12 @@ final class _StraightWire {
           return {..._end(value), 'eof': false, 'naturalEndCount': 0};
         }
         if (!endA) {
+          if (firstStageRelease.isCompleted) afterStageLiveReads++;
           return {
             ...value,
-            'structuralSequence':
-                max(frontier, value['structuralSequence'] as int)
+            'structuralSequence': liveAAtPreloadFrontier == false
+                ? value['structuralSequence']
+                : max(frontier, value['structuralSequence'] as int)
           };
         }
         if (holdEnd && !endEntered.isCompleted) {
@@ -843,6 +1240,12 @@ final class _StraightWire {
           'status': 'applied',
           'structuralSequence': mixSequence
         };
+      case 'primaryContinue' when jogTraversal != null:
+        expectSync(args, containsPair('peerGeneration', 6));
+        expectSync(args, containsPair('peerTraversal', jogTraversal));
+        continueEntered.complete();
+        await continueRelease.future;
+        return {'token': args['token'], 'drained': true};
       case 'primaryContinue':
         expectSync(bOnly, true,
             reason: 'Only the existing settled master selector may choose B');
@@ -882,7 +1285,7 @@ final class _StraightWire {
       case 'primaryAvailability':
         return {
           'token': args['token'],
-          'status': _newBPlaying ? 'unavailable' : 'available'
+          'status': blockA || _newBPlaying ? 'unavailable' : 'available'
         };
       case 'primaryStage':
         expect(args['peerSourceId'], 27);
@@ -935,6 +1338,9 @@ final class _StraightWire {
         _paused = true;
         ++frontier;
         return {...args, ..._cursor(_assignmentA, 5, false)};
+      case 'primarySnapshot' when jogTraversal != null:
+        return _end(Map<Object?, Object?>.of(await wire
+            .handle(MethodCall('snapshot', {'token': args['token']})) as Map));
       case 'primarySnapshot':
         final playing = _playA != 0 && allowAPlayAck;
         if (_playA != 0 && !allowAPlayAck) heldAPlayAck = true;
@@ -943,6 +1349,7 @@ final class _StraightWire {
           ..._cursor(_assignmentA, playing ? 5 : 0, playing),
           if (!allowAPlayAck) 'structuralSequence': _assignmentA,
           if (playing) 'appliedPlaySequence': _playA,
+          'naturalEndCount': primaryBaselineEndCount,
         };
         if (_committedNewB && !endReplacement) reuseArmRead = true;
         if (raceSlot == 'A' && _autoAdmitted) return _raceRead(cursor);
@@ -1035,6 +1442,19 @@ final class _StraightWire {
             'structuralSequence': frontier,
             if (_playB != 0) 'appliedPlaySequence': _playB,
           };
+          if (jogFrame != null) {
+            if (jogTraversal != null) jogReads++;
+            return {
+              ...cursor,
+              'sourceFrame': jogFrame,
+              'renderedFrames': 200000 + frontier + jogReads,
+              if (jogTraversal != null) ...{
+                'straightPlayVetoed': true,
+                'traversalRevision': jogTraversal,
+                'inGesture': jogActive,
+              }
+            };
+          }
           if (raceSlot == 'B' && _autoAdmitted) return _raceRead(cursor);
           if (raceSlot == 'B' && _paused) return {...cursor, 'playing': false};
           return endB ? _end(cursor) : cursor;

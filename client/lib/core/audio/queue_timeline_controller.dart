@@ -2572,19 +2572,30 @@ class QueueTimelineController {
             .singleOrNull;
   }
 
-  Future<bool> advanceSignedStraightPlay(MixClip incumbent, MixClip target,
-      bool Function() owner, Future<bool> Function(bool Function()) play) {
+  Future<bool> advanceSignedStraightPlay(
+      MixClip incumbent,
+      MixClip target,
+      bool Function() owner,
+      Future<bool> Function(bool Function()) play,
+      void Function() commitClock) {
     final revision = _signedCommandRevision;
     final continuation = _continuationRevision;
-    bool current() =>
-        owner() &&
+    bool ownsOccurrence() =>
+        owner() && identical(target, signedStraightSuccessor(incumbent));
+    bool maySubmit() =>
         revision == _signedCommandRevision &&
         continuation == _continuationRevision &&
-        identical(target, signedStraightSuccessor(incumbent));
+        ownsOccurrence();
     return _enqueueCommand(() async {
-      if (!current() || !await play(current) || !current()) return false;
+      // A newer intent can veto an unsubmitted Play but cannot erase an exact
+      // application on the still-owned successor. Lease/Queue retirement can.
+      if (!maySubmit() || !await play(maySubmit) || !ownsOccurrence()) {
+        return false;
+      }
       _currentIndex = _nextQueueIndex();
       _processingState = ProcessingState.ready;
+      commitClock();
+      _publishPosition(_engine.positionMs);
       _publishQueueState(includeQueue: false);
       return true;
     }, signedCommand: true);

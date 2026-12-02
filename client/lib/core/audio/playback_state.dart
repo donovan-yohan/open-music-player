@@ -527,8 +527,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           .singleOrNull;
       if (cue == null) return null;
       final capture = _captureSignedQueueCue(cue, owner);
-      bool current() =>
-          currentIntent() && capture() && signedQueueDeckHostReady;
+      bool current() => capture() && signedQueueDeckHostReady;
       return (
         clip: target,
         item: cue.mediaItem,
@@ -558,6 +557,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             played: played,
             straight: straightPlay
                 ? (
+                    owner: owner,
                     current: currentIntent,
                     next: next,
                     advance: _queueController.advanceSignedStraightPlay,

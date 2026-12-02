@@ -1,6 +1,7 @@
 part of 'signed_queue_core_test.dart';
 
 void _retirementContactCases(TestWidgetsFlutterBinding binding) {
+  _straightRetirementAndContactCases(binding);
   for (final drained in [true, false]) {
     testWidgets(
         'desktop /queue DJ retirement after ${drained ? 'renewed custody' : 'current typed Close refusal'}',
@@ -418,6 +419,257 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
       debugDefaultTargetPlatformOverride = null;
     }
   });
+}
+
+void _straightRetirementAndContactCases(TestWidgetsFlutterBinding binding) {
+  for (final action in ['Return paused', 'Return refusal', 'Play Deck B']) {
+    testWidgets('desktop /queue straight poll failure: $action',
+        (tester) async {
+      _retirementContactViewport(tester);
+      await loadFlightFonts(tester);
+      final sim = _StraightWire();
+      final poll = _Hold('snapshot', null);
+      final park = _Hold('park', null);
+      final close = _Hold('close', null);
+      final cleanup = <(String, Object?)>[];
+      final returnMethods = {
+        'park',
+        'close',
+        'primaryContinue',
+        'primaryContinueVacant'
+      };
+      var failNextPoll = false;
+      var refuseClose = action == 'Return refusal';
+      final fixture = (await tester.runAsync(() =>
+          _PairFixture.create(binding, 'rate', activate: false,
+              wrap: (wire, call) async {
+            if (call.method == 'snapshot' && failNextPoll) {
+              failNextPoll = false;
+              poll.entered.complete();
+              await poll.release.future;
+              throw PlatformException(code: 'poll_failed');
+            }
+            if (returnMethods.contains(call.method)) {
+              cleanup.add((call.method, (call.arguments as Map)['token']));
+            }
+            if (call.method == 'park' && !park.entered.isCompleted) {
+              park.entered.complete();
+              await park.release.future;
+            }
+            if (call.method == 'close' && !close.entered.isCompleted) {
+              close.entered.complete();
+              await close.release.future;
+              if (refuseClose) throw PlatformException(code: 'close_refused');
+            }
+            return sim.handle(wire, call);
+          })))!;
+      final f = fixture.f, state = fixture.f.state;
+      final original = state.snapshot.currentCueId;
+      final token = fixture.wire.rows['1']['reply']['token'];
+      final leave = find.widgetWithText(OutlinedButton, 'Leave DJ');
+      final confirm = find.widgetWithText(FilledButton, 'Return paused');
+      Future<void> tap(Finder target) =>
+          tester.runAsync(() => tester.tap(target));
+      Future<void> openReturn() async {
+        await tap(leave);
+        await _routeUntil(tester, () => confirm.evaluate().isNotEmpty);
+      }
+
+      try {
+        await _mountQueue(tester, state);
+        await _openStraightContactRoute(
+            tester,
+            () =>
+                sim.initialArmRead &&
+                state.signedStraightPeer?.pausedAtStart == true);
+        final playB = action == 'Play Deck B';
+        if (!playB) await openReturn();
+        failNextPoll = true;
+        await _routeUntil(tester, () => poll.entered.isCompleted);
+        final click = playB ? _rk('queue_dj_play_B') : confirm;
+        expect(click.hitTestable(), findsOneWidget);
+        await tap(click);
+        await _routeFrames(tester);
+        expect(tester.widget<OutlinedButton>(leave).onPressed, isNull,
+            reason:
+                'The actual input has entered and is joining the held poll');
+        expect(cleanup, isEmpty);
+        expect(sim.calls.where((m) => m == 'deckBPlay'), isEmpty);
+
+        poll.release.complete();
+        await _routeUntil(tester, () => park.entered.isCompleted);
+        expect(cleanup, [('park', token)]);
+        expect(state.signedQueueTransportInUse, true);
+        if (playB) {
+          await _routeUntil(tester,
+              () => tester.widget<OutlinedButton>(leave).onPressed != null);
+          expect(find.text('DJ transport not confirmed'), findsOneWidget);
+          expect(cleanup, [('park', token)],
+              reason: 'Play cannot initiate a return');
+          expect(sim.calls.where((m) => m == 'deckBPlay' || m == 'primaryPlay'),
+              isEmpty);
+          await openReturn();
+          await tap(confirm);
+        }
+        park.release.complete();
+        await _routeUntil(tester, () => close.entered.isCompleted);
+        expect(cleanup, [('park', token), ('close', token)]);
+        expect(state.signedQueueTransportInUse, true,
+            reason: 'Entering Close does not release output');
+        expect(_rk('queue_dj_dock'), findsOneWidget);
+        close.release.complete();
+        if (refuseClose) {
+          await _routeUntil(tester,
+              () => find.text('DJ output is still held').evaluate().isNotEmpty);
+          expect(state.signedQueueTransportInUse, true);
+          expect(cleanup, [('park', token), ('close', token)]);
+          await _routeCapture(tester, 'straight-return-refused');
+          refuseClose = false;
+          await openReturn();
+          await tap(confirm);
+        }
+        await _routeUntil(tester,
+            () => _rk('soundq_desktop_transport').evaluate().isNotEmpty);
+        expect(state.signedQueueTransportInUse, false);
+        expect(state.isPlaying, false);
+        expect(state.snapshot.currentCueId, original);
+        expect(f.plays, [(source: f.old.uri, at: 0)]);
+        expect(
+            sim.calls.where((m) =>
+                m == 'deckBPlay' || m == 'primaryPlay' || m == 'mixerSubmit'),
+            isEmpty);
+        expect(cleanup, [
+          ('park', token),
+          ('close', token),
+          if (action == 'Return refusal') ('close', token),
+        ]);
+        expect(tester.takeException(), isNull);
+      } finally {
+        for (final hold in [poll, park, close]) {
+          if (!hold.release.isCompleted) hold.release.complete();
+        }
+        if (state.signedQueueTransportInUse) {
+          await tester.runAsync(() => state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 4)));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+
+  testWidgets(
+      'desktop /queue straight replacement hides the held crossfader draft',
+      (tester) async {
+    _retirementContactViewport(tester);
+    await loadFlightFonts(tester);
+    final sim = _StraightWire();
+    final fixture = (await tester.runAsync(() =>
+        _PairFixture.create(binding, 'rate', activate: false,
+            wrap: (wire, call) async {
+          if (call.method != 'mixerSubmit') return sim.handle(wire, call);
+          // This positive control deliberately mixes A3 + its still-live B2,
+          // rather than rotating to B4 as the longer straight fixture does.
+          final args = Map<Object?, Object?>.of(call.arguments as Map);
+          expectSync(args, containsPair('operation', 'crossfader'));
+          expectSync(args, containsPair('value', 1.0));
+          expectSync(args['slotA'], {'sourceId': 27, 'generation': 7});
+          expectSync(args['slotB'], {'sourceId': 27, 'generation': 6});
+          sim.calls.add(call.method);
+          sim.mixSequence = ++sim.frontier;
+          return {
+            'token': args['token'],
+            'status': 'submitted',
+            'outputEpoch': 1,
+            'sequence': sim.mixSequence,
+          };
+        })))!;
+    final state = fixture.f.state;
+    final [_, second, third] = state.snapshot.cues;
+    final track = _rk('queue_dj_mix_track');
+    final thumb = find.descendant(of: track, matching: find.byType(Positioned));
+    bool getMixEnabled() =>
+        tester.widget<IconButton>(_rk('queue_dj_mix_B')).onPressed != null;
+    TestGesture? held;
+    try {
+      await _mountQueue(tester, state);
+      await _openStraightContactRoute(
+          tester,
+          () =>
+              sim.initialArmRead &&
+              _rk('queue_dj_assignment_B_${second.queueItemId}')
+                  .evaluate()
+                  .isNotEmpty &&
+              getMixEnabled());
+      final oldB = state.signedStraightPeer;
+      final trackElement = tester.element(track);
+      final rect = tester.getRect(track);
+      held = await tester.startGesture(rect.centerLeft + const Offset(1, 0));
+      await tester.pump();
+      expect(thumb, findsOneWidget);
+      final firstX = tester.getTopLeft(thumb).dx;
+      await held.moveTo(rect.center);
+      await _routeFrames(tester);
+      expect(tester.getTopLeft(thumb).dx, greaterThan(firstX),
+          reason: 'The same live pair keeps the preview responsive');
+      expect(sim.calls.where((m) => m == 'mixerSubmit'), isEmpty);
+      await _routeCapture(tester, 'straight-crossfader-held-preview');
+
+      sim.endA = true;
+      await _routeUntil(
+          tester,
+          () =>
+              sim.occupiedArmRead &&
+              _rk('queue_dj_assignment_A_${third.queueItemId}')
+                  .evaluate()
+                  .isNotEmpty &&
+              getMixEnabled());
+      expect(state.signedStraightPeer, same(oldB));
+      expect(tester.element(track), same(trackElement));
+      await _routeCapture(tester, 'straight-crossfader-A3-held-contact');
+      expect(thumb, findsNothing,
+          reason:
+              'A3+B2 is live, but the still-down pointer owns original A+B2');
+      await held.moveTo(tester.getRect(track).centerRight - const Offset(1, 0));
+      await tester.pump();
+      expect(thumb, findsNothing,
+          reason: 'Old movement cannot revive the draft');
+
+      await tester.runAsync(held.up);
+      held = null;
+      await _routeFrames(tester);
+      expect(sim.calls.where((m) => m == 'mixerSubmit'), isEmpty);
+      expect(_rk('queue_dj_mix_ack'), findsNothing);
+
+      final right = tester.getRect(track).centerRight - const Offset(1, 0);
+      held = await tester.startGesture(right);
+      await tester.pump();
+      expect(thumb, findsOneWidget);
+      expect(sim.calls.where((m) => m == 'mixerSubmit'), isEmpty);
+      await tester.runAsync(held.up);
+      held = null;
+      await _routeUntil(tester,
+          () => find.text('Crossfader • 100% B applied').evaluate().isNotEmpty);
+      expect(sim.calls.where((m) => m == 'mixerSubmit'), hasLength(1));
+      expect(tester.takeException(), isNull);
+    } finally {
+      await held?.cancel();
+      await tester.runAsync(state.returnToLegacyQueueBackend);
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+}
+
+Future<void> _openStraightContactRoute(
+    WidgetTester tester, bool Function() ready) async {
+  await _routeFrames(tester);
+  await tester.tap(_rk('queue_dj_view_switch'));
+  await _routeFrames(tester);
+  await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+  await _routeUntil(
+      tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty && ready());
 }
 
 void _retirementContactViewport(WidgetTester tester) {

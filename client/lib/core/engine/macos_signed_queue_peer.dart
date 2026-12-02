@@ -57,12 +57,9 @@ final class MacosSignedQueueDeckB {
     return reply;
   }
 
-  Future<bool> _load(
-      PlaybackCacheLease pin,
-      SignedQueueExtent extent,
-      bool Function() current,
-      int frontier,
-      SignedQueuePlayedLoad? played) async {
+  Future<bool> _load(PlaybackCacheLease pin, SignedQueueExtent extent,
+      bool Function() current, int frontier, SignedQueuePlayedLoad? played,
+      {VoidCallback? onStagePending}) async {
     _pin = pin;
     _extent = extent;
     _owner._pins.add(pin);
@@ -90,10 +87,13 @@ final class MacosSignedQueueDeckB {
       }
       return false;
     }
-    if (stage['status'] == 'pending') {
+    if (stage['status'] == 'pending' &&
+        !stage.containsKey('sequence') &&
+        !stage.containsKey('assignmentSequence')) {
       _owner._played?.notAdopted(ticket);
       // Runner did not take the descriptor; nothing may reuse this ticket.
       await _finish();
+      onStagePending?.call();
       return false;
     }
     if (!current() || stage['status'] != 'staged') return false;
@@ -148,7 +148,12 @@ final class MacosSignedQueueDeckB {
     }
   }
 
-  _PeerSample _read(Map<Object?, Object?> reply, {bool straight = false}) {
+  // Only the vetoed on-air passive reader may follow a settled jog traversal.
+  // Operation waits and handback still validate against their captured key.
+  _PeerSample _read(Map<Object?, Object?> reply,
+      {bool straight = false,
+      bool allowUnready = false,
+      bool followTraversal = false}) {
     _checkExtent(reply);
     final assignment = _assignment!;
     final previous = _sample;
@@ -163,9 +168,10 @@ final class MacosSignedQueueDeckB {
         _SignedQueue._flag(reply, 'cueAudition');
     final eof = _SignedQueue._flag(reply, 'eof');
     final endCount = _SignedQueue._int(reply, 'naturalEndCount');
+    final ready = _SignedQueue._flag(reply, 'ready');
     if (_SignedQueue._int(reply, 'assignmentSequence') != assignment ||
         _SignedQueue._int(reply, 'outputEpoch') != _key.epoch ||
-        !_SignedQueue._flag(reply, 'ready') ||
+        (!allowUnready && !ready) ||
         _SignedQueue._flag(reply, 'inGesture') ||
         (!straight && (eof || endCount != 0)) ||
         frame is! double ||
@@ -175,15 +181,17 @@ final class MacosSignedQueueDeckB {
             ? (frame != _extent!.frames || playing || endCount == 0)
             : frame >= _extent!.frames) ||
         (previous != null &&
-            (traversal != previous.traversal ||
+            (traversal < previous.traversal ||
+                (!followTraversal && traversal != previous.traversal) ||
                 sequence < previous.sequence ||
                 rendered < previous.rendered ||
-                frame < previous.frame ||
+                (!followTraversal && frame < previous.frame) ||
                 endCount < previous.endCount))) {
       throw _SignedQueue._badReceipt();
     }
     return (
       frame: frame,
+      ready: ready,
       playing: playing,
       traversal: traversal,
       sequence: sequence,
@@ -196,17 +204,26 @@ final class MacosSignedQueueDeckB {
   }
 
   Future<_PeerSample?> _waitForCursor(int floor, bool Function() current,
-      {bool straight = false}) async {
+      {bool straight = false, _PeerSample? automaticFrom}) async {
+    final automatic = automaticFrom != null;
     for (var i = 0; i < _SignedQueue._pairAttempts && current(); ++i) {
       final reply = await _call('Observe');
       if (!current()) return null;
-      if (straight && reply['straightPlayVetoed'] == true) {
+      if ((straight || automatic) && reply['straightPlayVetoed'] == true) {
         _owner._straight?.veto();
       }
       switch (reply['status']) {
         case 'cursor':
-          final next = _read(reply, straight: straight);
-          if (next.sequence >= floor) return next;
+          final next = _read(reply,
+              straight: straight || automatic, allowUnready: automatic);
+          if (next.sequence < floor) break;
+          if (automaticFrom != null &&
+              !_isStraightPlayApplication(
+                  _straightSample(next), _straightSample(automaticFrom),
+                  sequence: floor, frames: _extent!.frames)) {
+            return null;
+          }
+          if (next.ready || (automatic && next.eof)) return next;
         case 'pending':
           break;
         case 'committing' when _sample == null:
@@ -228,7 +245,7 @@ final class MacosSignedQueueDeckB {
         traversal: sample.traversal,
         sequence: sample.sequence,
         rendered: sample.rendered,
-        ready: true,
+        ready: sample.ready,
         playing: sample.playing,
         rendererPlaying: sample.playing,
         cueAudition: sample.cueAudition,
@@ -275,15 +292,9 @@ final class MacosSignedQueueDeckB {
         // The intent predicate limits submission/retries, not observation of
         // a command already admitted by Runner on this still-owned deck.
         final next = await _waitForCursor(sequence, () => isCurrent,
-            straight: automatic != null);
-        if (next == null) return false;
-        if (automatic != null) {
-          if (!_isStraightPlayAck(
-              _straightSample(next), _straightSample(previous),
-              sequence: sequence, frames: _extent!.frames)) {
-            return false;
-          }
-        } else if (next.playing != playing || next.eof) {
+            automaticFrom: automatic != null ? previous : null);
+        if (next == null ||
+            (automatic == null && (next.playing != playing || next.eof))) {
           return false;
         }
         _sample = next;
@@ -396,6 +407,7 @@ typedef _PeerSample = ({
   bool eof,
   int endCount,
   double frame,
+  bool ready,
   bool playing,
   bool cueAudition,
   int traversal,

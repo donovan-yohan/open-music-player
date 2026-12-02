@@ -10,6 +10,11 @@ import '../../core/audio/playback_state.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
 
+typedef DesktopQueueDjMixInput = ({
+  bool Function() isCurrent,
+  ValueChanged<double> commit,
+});
+
 /// Per-router route-exit hook. The mounted desktop host owns the visit and
 /// dialog; a route that has no desktop host has nothing to retire.
 class DesktopQueueDjExit {
@@ -208,7 +213,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   // Original A is the signed clock bound by PlaybackEngine at activation. It
   // is NOT a source-position read. Once replaced, only the exact ticket may
   // describe its acknowledged play intent.
-  bool get aPlaying => hasDeckA && (_primary?.playing ?? playback.signedStraightOriginalAPlaying ?? playback.isPlaying);
+  bool get aPlaying =>
+      hasDeckA &&
+      (_primary?.playing ??
+          playback.signedStraightOriginalAPlaying ??
+          playback.isPlaying);
   bool get bPlaying => hasDeckB && _peer!.playing;
   bool get canToggleA => _acceptsInput && hasDeckA;
   bool get canToggleB => _acceptsInput && hasDeckB;
@@ -595,7 +604,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final aTicket = _primary;
     final bTicket = _peer;
     final playing = primary ? aPlaying : bPlaying;
-    bool ownsDeck() => _current(visit) &&
+    bool ownsDeck() =>
+        _current(visit) &&
         (primary ? identical(_primary, aTicket) : identical(_peer, bTicket));
     _run(() async {
       if (!ownsDeck()) return;
@@ -618,15 +628,20 @@ class DesktopQueueDjVisit extends ChangeNotifier {
             settled.satisfiesPlayFor(primary ? aTicket : bTicket));
   }
 
-  ValueChanged<double>? captureMix() {
+  DesktopQueueDjMixInput? captureMix() {
     if (!canMix) return null;
     final input = _inputEpoch, a = _primary, b = _peer;
-    return (value) {
-      if (input == _inputEpoch && canMix &&
-          identical(a, _primary) && identical(b, _peer)) {
-        _mix(value);
-      }
-    };
+    bool current() =>
+        input == _inputEpoch &&
+        canMix &&
+        identical(a, _primary) &&
+        identical(b, _peer);
+    return (
+      isCurrent: current,
+      commit: (value) {
+        if (current()) _mix(value);
+      },
+    );
   }
 
   void _mix(double value) {
@@ -757,7 +772,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           await _return.run(playback.returnToLegacyQueueBackend);
           released = !_custody;
         } catch (_) {/* The exact lease remains held. */}
-      });
+      }, returningPaused: true);
       // A retired visit can also be hidden and drained. Only a successful
       // paused return owned by this still-current request approves the exit.
       if (!current()) return false;
@@ -828,7 +843,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   Future<void> _run(Future<void> Function() action,
       {bool activating = false,
-      bool Function(SignedStraightPlaySettlement)? settledPlaySatisfiesAction}) {
+      bool returningPaused = false,
+      bool Function(SignedStraightPlaySettlement)?
+          settledPlaySatisfiesAction}) {
     assert(!busy);
     if (!activating) playback.vetoSignedStraightPlay();
     // Capture this turn at input admission; it may finish before the action
@@ -838,9 +855,20 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _notice = null;
     _activating = activating;
     ++_inputEpoch;
+    final visit = _visit;
     final operation = _operation = Future<void>.microtask(() async {
       try {
-        final settled = await straightTurn;
+        SignedStraightPlaySettlement? settled;
+        try {
+          settled = await straightTurn;
+        } catch (_) {
+          // A failed turn cannot authorize another transport or mixer action.
+          // Paused return still joins it, then uses the existing guarded drain.
+          if (!returningPaused) {
+            if (_current(visit)) _notice = 'DJ transport not confirmed';
+            return;
+          }
+        }
         if (settled != null &&
             settledPlaySatisfiesAction?.call(settled) == true) {
           return;

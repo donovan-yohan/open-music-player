@@ -8,10 +8,11 @@ typedef SignedStraightQueueCandidate = ({
 });
 
 typedef SignedStraightQueuePlan = ({
+  bool Function() owner,
   bool Function() current,
   SignedStraightQueueCandidate? Function(MixClip) next,
   Future<bool> Function(MixClip, MixClip, bool Function(),
-      Future<bool> Function(bool Function())) advance,
+      Future<bool> Function(bool Function()), void Function()) advance,
   void Function(MixClip) exhaust,
   void Function() assignmentsChanged,
 });
@@ -26,14 +27,14 @@ final class SignedStraightPlaySettlement {
   bool satisfiesPlayFor(Object? deck) => identical(_deck, deck);
 }
 
-bool _isStraightPlayAck(_Sample sample, _Sample previous,
+bool _isStraightPlayApplication(_Sample sample, _Sample previous,
     {required int sequence, required int frames}) {
   // File work can move the shared frontier past Play before our first read.
   // Only the callback receipt identifies the operation; the frontier fences it.
+  // Readiness is separate so an applied Play can wait for its original refill.
   if (sample.sequence < sequence ||
       sample.appliedPlaySequence != sequence ||
       sample.traversal != previous.traversal ||
-      !sample.ready ||
       sample.cueAudition) {
     return false;
   }
@@ -58,7 +59,7 @@ final class _StraightQueueRun {
   final SignedStraightQueuePlan plan;
   bool _vetoed = false, _requested = false, _armed = false, _spent = false;
   int? initialTraversal;
-  int _endCount = 0;
+  int _endCount = 0, _bStageAttempts = 0;
   SignedStraightQueueCandidate? _next;
 
   bool get current => !_vetoed && !lease.parked && plan.current();
@@ -85,7 +86,7 @@ final class _StraightQueueRun {
           return null;
         }
         if (wire['straightPlayVetoed'] == true) veto();
-        final cursor = b._read(wire, straight: true);
+        final cursor = b._read(wire, straight: true, followTraversal: _vetoed);
         b._sample = cursor;
         sample = b._straightSample(cursor);
         traversal = b._assignment;
@@ -124,15 +125,18 @@ final class _StraightQueueRun {
     if (!current || _spent) return null;
 
     if (!_requested) {
+      // A pending B stage grants another attempt only at a qualified live
+      // sample. A transient A refill doesn't use up that attempt.
+      if (_bStageAttempts != 0 && !sample.eof && !sample.ready) return null;
       _requested = true;
-      _next = plan.next(onAir);
-      final target = _next;
+      final target = _next ??= plan.next(onAir);
       if (target != null && sample.playing && sample.rendererPlaying) {
         bool ownsLoad() => current && target.current();
+        var stagePending = false;
         try {
           if (playingB) {
             await transport.loadPrimary(target.clip, target.item,
-                ownerCurrent: plan.current,
+                ownerCurrent: plan.owner,
                 selectionCurrent: ownsLoad,
                 played: target.played,
                 playingPeer: b);
@@ -141,16 +145,23 @@ final class _StraightQueueRun {
             // reusing B. A already owns playback, never the outgoing B.
             final host = transport.captureTrackPickHost(outgoing: b);
             if (host != null) {
-              await transport.loadPeer(target.clip, target.item,
-                  ownerCurrent: plan.current,
+              ++_bStageAttempts;
+              await transport._loadQueuePeer(target.clip, target.item,
+                  ownerCurrent: plan.owner,
                   selectionCurrent: ownsLoad,
                   host: host,
-                  played: target.played);
+                  played: target.played,
+                  onStagePending: () => stagePending = true);
             }
           }
         } catch (_) {
           // This occurrence remains pending. A failed load is not exhaustion.
         } finally {
+          // Only keyed Stage BUSY with released custody can reopen acquisition.
+          // The next passive on-air read must still show playback before EOF.
+          if (stagePending && _bStageAttempts < _SignedQueue._pairAttempts) {
+            _requested = false;
+          }
           if (!lease.parked) plan.assignmentsChanged();
         }
         return null;
@@ -165,6 +176,7 @@ final class _StraightQueueRun {
         !nextA._uncertain &&
         identical(nextA.clip, target?.clip) &&
         nextA._sample?.frame == 0 &&
+        nextA._sample?.ready == true &&
         !nextA.playing &&
         nextA._sample?.traversal == nextA._assignment;
     final readyB = nextB != null &&
@@ -198,7 +210,7 @@ final class _StraightQueueRun {
     // exact application while it still owns the occurrence and assignment.
     bool ownsTarget() =>
         !lease.parked &&
-        plan.current() &&
+        identical(lease.clock.clip, onAir) &&
         target.current() &&
         (readyA ? nextA.isCurrent : nextB!.isCurrent);
     final settled = await plan.advance(onAir, target.clip, ownsTarget, (owns) {
@@ -206,16 +218,18 @@ final class _StraightQueueRun {
       return readyA
           ? nextA._autoPlay(maySubmit)
           : nextB!._setPlaying(true, automatic: maySubmit);
+    }, () {
+      // Commit on the Queue lane, not in the poll's later continuation.
+      final start =
+          readyA ? nextA._sample! : nextB!._straightSample(nextB._sample!);
+      lease.clock.follow(target.clip);
+      lease.clock.accept(start, allowCompletion: false);
+      _requested = _armed = _spent = false;
+      _endCount = _bStageAttempts = 0;
+      _next = null;
     });
-    if (!settled || !ownsTarget()) return null;
-    lease.clock.follow(target.clip);
-    final start =
-        readyA ? nextA._sample! : nextB!._straightSample(nextB._sample!);
-    lease.clock.accept(start, allowCompletion: false);
-    _requested = _armed = _spent = false;
-    _endCount = 0;
-    _next = null;
-    plan.assignmentsChanged();
+    if (!settled) return null;
+    if (!lease.parked) plan.assignmentsChanged();
     return SignedStraightPlaySettlement._(readyA ? nextA : nextB!);
   }
 }

@@ -325,6 +325,7 @@ final class MacosSignedQueueDeckA {
     final initial = _sample;
     if (!current() ||
         initial == null ||
+        !initial.ready ||
         initial.frame != 0 ||
         initial.playing ||
         initial.traversal != _assignment ||
@@ -359,14 +360,17 @@ final class MacosSignedQueueDeckA {
         if (!isCurrent) return false;
         if (wire['straightPlayVetoed'] == true) _owner._straight?.veto();
         final sample = _read(wire);
+        if (sample.traversal != initial.traversal) return false;
         if (sample.sequence >= sequence) {
-          if (!_isStraightPlayAck(sample, initial,
+          if (!_isStraightPlayApplication(sample, initial,
               sequence: sequence, frames: _extent!.frames)) {
             return false;
           }
-          _sample = sample;
-          mayHaveStarted = false;
-          return true;
+          if (sample.ready || sample.eof) {
+            _sample = sample;
+            mayHaveStarted = false;
+            return true;
+          }
         }
         await Future<void>.delayed(_owner.pollInterval);
       }

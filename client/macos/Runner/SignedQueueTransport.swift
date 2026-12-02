@@ -739,7 +739,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   var supportsStraightPlay: Bool {
     supportsDeckB && api.playPause != nil && api.pollPlay != nil && api.replacement != nil
   }
-  private var straightPrimaryPlay: (sequence: UInt64, traversal: UInt64)?
+  private var straightPrimaryPlay: (key: Queue.PrimaryKey, sequence: UInt64, traversal: UInt64)?
   // Native jog/pitch can be consumed without going through a Flutter control.
   // Keep their intent on this driver, never as a new scheduler or a global flag.
   private(set) var straightPlayVetoed = false
@@ -930,7 +930,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let sample = Sample(transport: read, file: file, appliedPlaySequence: appliedPlaySequence)
     if let pending = straightPrimaryPlay, read.completed_structural_sequence >= pending.sequence {
       straightPrimaryPlay = nil
-      if sample.appliedPlaySequence == pending.sequence, read.traversal_revision == pending.traversal {
+      if primaryKey == pending.key, read.output_stream_epoch == pending.key.epoch,
+        sample.appliedPlaySequence == pending.sequence, read.traversal_revision == pending.traversal {
         playing = read.playing != 0
       }
     }
@@ -968,7 +969,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     try check(result)
     guard sequence > t.completed_structural_sequence else { throw SignedQueueError("native_receipt") }
     primaryPlayAdmitted = true
-    straightPrimaryPlay = (sequence, traversal)
+    straightPrimaryPlay = (key, sequence, traversal)
     return sequence
   }
 
@@ -3591,6 +3592,12 @@ final class SignedQueueTransport {
           lease.driver.played.drain(owner: lease.driver.owner)
           let wasPlaying = lease.driver.playing
           guard let sample = try lease.driver.sample() else { return nil }
+          // A passive sample can enter playing only from its exact automatic
+          // Play receipt. Publish on this claim's turn, not via the ordinary
+          // command barrier that retires captured FLX4 input.
+          if !wasPlaying, lease.driver.playing, let accepted = lease.driver.assignment {
+            flx4.acknowledgeAutomaticPrimaryPlay(accepted)
+          }
           return (lease.driver.wire(sample, token: lease.token), wasPlaying && !lease.driver.playing)
         }
       }

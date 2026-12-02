@@ -252,10 +252,22 @@ final class MacosSignedQueueTransport {
       _lease?._straight?.promoted == true ? _lease?._accepted?.playing : null;
 
   Future<MacosSignedQueueDeckB?> loadPeer(MixClip clip, MediaItem item,
+          {required bool Function() ownerCurrent,
+          required bool Function() selectionCurrent,
+          SignedQueueTrackPickHost? host,
+          SignedQueuePlayedLoad? played}) =>
+      _loadQueuePeer(clip, item,
+          ownerCurrent: ownerCurrent,
+          selectionCurrent: selectionCurrent,
+          host: host,
+          played: played);
+
+  Future<MacosSignedQueueDeckB?> _loadQueuePeer(MixClip clip, MediaItem item,
       {required bool Function() ownerCurrent,
       required bool Function() selectionCurrent,
       SignedQueueTrackPickHost? host,
-      SignedQueuePlayedLoad? played}) async {
+      SignedQueuePlayedLoad? played,
+      VoidCallback? onStagePending}) async {
     final lease = _lease;
     final incumbent = lease?._primaryKey;
     final track = int.tryParse(clip.trackId);
@@ -272,7 +284,10 @@ final class MacosSignedQueueTransport {
     final outgoing = host == null ? lease._peer : host._outgoing;
     return _loadPeer(lease, incumbent, outgoing, track, ownerCurrent,
         selectionCurrent, (current) => _acquire(clip, item, current),
-        queueClip: clip, played: played, capturedPick: host != null);
+        queueClip: clip,
+        played: played,
+        capturedPick: host != null,
+        onStagePending: onStagePending);
   }
 
   // The exact host and outgoing B represented by a rendered track action.
@@ -366,7 +381,8 @@ final class MacosSignedQueueTransport {
           acquire,
       {required bool capturedPick,
       MixClip? queueClip,
-      SignedQueuePlayedLoad? played}) async {
+      SignedQueuePlayedLoad? played,
+      VoidCallback? onStagePending}) async {
     var retired = false;
     bool current() {
       retired |= lease._primaryKey != incumbent ||
@@ -408,7 +424,8 @@ final class MacosSignedQueueTransport {
         final floor =
             a.sequence > lease._pairFrontier ? a.sequence : lease._pairFrontier;
         final loaded = await peer._load(
-            candidate.pin, candidate.extent, current, floor, played);
+            candidate.pin, candidate.extent, current, floor, played,
+            onStagePending: onStagePending);
         if (loaded && current()) return peer;
         // Retire the captured candidate even when B was vacant at admission.
         // The stale selection cannot adopt it or prove its file is no longer
@@ -621,7 +638,10 @@ class _SignedQueue implements SignedQueueBackend {
   void Function()? onDrained;
 
   bool get _pairIdle =>
-      !parked && !_pairBusy && _work == null && !_commandPending &&
+      !parked &&
+      !_pairBusy &&
+      _work == null &&
+      !_commandPending &&
       _primary?._busy != true;
 
   bool _beginPairWork() {
