@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 
 import '../api/api_client.dart';
 import '../storage/secure_storage.dart';
+import 'audio_file_extension.dart';
 
 const int defaultSignedAudioTtlSeconds = 5 * 60;
 
@@ -30,6 +31,18 @@ final class SignedAudioSourceBinding {
 }
 
 final _sourceBindings = Expando<SignedAudioSourceBinding>();
+final _cachedMp3Issuers = Expando<AuthSessionScope>();
+final _singlePartETag = RegExp(r'^[0-9a-f]{32}$');
+const _cachedQueueMp3MaxBytes = 32 * 1024 * 1024;
+
+/// Checks the issuer of an existing local lease without renewing its URL.
+bool isCachedMp3IssuingSessionCurrent(SignedAudioDescriptor descriptor) =>
+    _cachedMp3Issuers[descriptor]?.isCurrent == true;
+
+/// Only the authenticated signer can qualify cached MP3 bytes. An ETag is a
+/// checksum candidate, not account or source authority.
+bool hasIssuedCachedMp3Grant(SignedAudioDescriptor descriptor) =>
+    isCachedMp3IssuingSessionCurrent(descriptor) && !descriptor.isExpired();
 
 class SignedAudioDescriptor {
   final int trackId;
@@ -257,6 +270,25 @@ class SignedAudioUrlService {
         for (final descriptor in response.urls) {
           final revision = descriptor.sourceRevision;
           final uri = Uri.tryParse(descriptor.url);
+          final tag = descriptor.etag;
+          final size = descriptor.sizeBytes;
+          if (normalizedIds.contains(descriptor.trackId) &&
+              uri != null &&
+              (uri.scheme == 'https' || uri.scheme == 'http') &&
+              uri.host.isNotEmpty &&
+              uri.userInfo.isEmpty &&
+              !uri.hasFragment &&
+              tag != null &&
+              tag.length == 32 &&
+              _singlePartETag.hasMatch(tag) &&
+              size != null &&
+              size > 0 &&
+              size <= _cachedQueueMp3MaxBytes &&
+              audioFileExtension(descriptor) == 'mp3') {
+            // This does not authorize a new remote read. Only a pinned cache
+            // row that hashes to the authenticated tag can enter DJ.
+            _cachedMp3Issuers[descriptor] = scope;
+          }
           if (revision != null &&
               uri != null &&
               uri.scheme == 'https' &&

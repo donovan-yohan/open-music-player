@@ -262,7 +262,113 @@ class PlaybackCacheManager {
   // The SQLite surface intentionally retains one current row per track. Older
   // leased versions live here until release; process death also ends all leases.
   final Map<String, PlaybackCacheEntry> _retired = {};
+  final _invalidating = <String>{};
+  String? _queueWavePath;
   int _nextFileId = DateTime.now().microsecondsSinceEpoch;
+
+  bool Function() captureQueueSourceEpoch() {
+    final epoch = _epoch;
+    return () => epoch == _epoch;
+  }
+
+  /// Qualify an existing cache row without fetching, replacing or evicting
+  /// one. The derivation callback closes its private WAV before acknowledging
+  /// it. Both pins then belong to the same native admission/drain lifetime.
+  Future<({PlaybackCacheLease pin, bool Function() current})?>
+      prepareCachedQueueMp3(
+    String path,
+    SignedAudioDescriptor descriptor,
+    bool Function() stillCurrent,
+    Future<int?> Function(String output, int limit) derive,
+  ) async {
+    final size = descriptor.sizeBytes;
+    bool current() =>
+        stillCurrent() &&
+        hasIssuedCachedMp3Grant(descriptor) &&
+        !_retired.containsKey(path) &&
+        !_invalidating.contains(path);
+    if (_queueWavePath != null || !current() || size == null) return null;
+    final directory = p.dirname(path);
+    final output =
+        _queueWavePath = p.join(directory, 'dj-pcm-${_nextFileId++}.wav');
+    PlaybackCacheLease? input;
+    var made = false, retained = false;
+    try {
+      if (await _cacheDirectoryProvider() != directory ||
+          await Directory(directory).resolveSymbolicLinks() != directory ||
+          await FileSystemEntity.type(output, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+        return null;
+      }
+      final encoded = input = await _commit(() async {
+        final row = await _store.getEntry(descriptor.trackId);
+        if (!current() ||
+            row == null ||
+            row.localPath != path ||
+            row.fileSizeBytes != size ||
+            row.etag != descriptor.etag ||
+            row.isStaleAgainstDescriptor(
+                etag: descriptor.etag,
+                storageKeyVersion: descriptor.storageKeyVersion,
+                sizeBytes: size,
+                urlIdentity: audioObjectIdentity(descriptor.url))) {
+          return null;
+        }
+        return _pin(row);
+      });
+      if (encoded == null) return null;
+      final limit =
+          (maxBytes - await currentSizeBytes()).clamp(0, 128 * 1024 * 1024);
+      if (!current() || limit <= 44) return null;
+      final bytes = await derive(output, limit);
+      made = bytes != null;
+      if (bytes == null || bytes <= 44 || bytes > limit || !current()) {
+        return null;
+      }
+      return await _commit(() async {
+        if (await FileSystemEntity.type(output, followLinks: false) !=
+                FileSystemEntityType.file ||
+            await File(output).length() != bytes ||
+            await _store.totalSizeBytes() +
+                    _retired.values
+                        .fold<int>(0, (sum, e) => sum + e.fileSizeBytes) +
+                    bytes >
+                maxBytes ||
+            !current()) {
+          return null;
+        }
+        final row = PlaybackCacheEntry(
+            trackId: descriptor.trackId,
+            localPath: output,
+            fileSizeBytes: bytes,
+            lastAccessedAt: _clock().toUtc());
+        _retired[output] = row; // Private lease, never a playback-cache hit.
+        final wave = _pin(row);
+        retained = true;
+        return (
+          pin: PlaybackCacheLease._(output, bytes, () async {
+            try {
+              await wave.release();
+            } finally {
+              await encoded.release();
+            }
+          }),
+          current: current
+        );
+      });
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        if (!retained) {
+          if (made) await deleteFileQuietly(output);
+          await input?.release();
+        }
+      } finally {
+        _queueWavePath = null;
+      }
+    }
+  }
 
   Future<PlaybackCacheLease?> acquire(
     int trackId,
@@ -641,6 +747,7 @@ class PlaybackCacheManager {
         if (await directory.exists()) {
           await for (final entity in directory.list(followLinks: false)) {
             if (entity is File &&
+                entity.path != _queueWavePath &&
                 !_pins.containsKey(entity.path) &&
                 !_retired.containsKey(entity.path)) {
               try {
@@ -660,7 +767,7 @@ class PlaybackCacheManager {
         deferredFiles: deferred.length,
         deferredBytes: deferred.fold(0, (sum, e) => sum + e.fileSizeBytes),
         failedFiles: failedFiles,
-        pendingTransfers: _transfers.length,
+        pendingTransfers: _transfers.length + (_queueWavePath == null ? 0 : 1),
       );
     });
   }
@@ -670,9 +777,14 @@ class PlaybackCacheManager {
       _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes));
 
   Future<void> _invalidate(PlaybackCacheEntry entry) async {
-    await _store.deleteEntry(entry.trackId);
-    _retired[entry.localPath] = entry;
-    if (!_pins.containsKey(entry.localPath)) await _deleteRetired(entry);
+    _invalidating.add(entry.localPath);
+    try {
+      await _store.deleteEntry(entry.trackId);
+      _retired[entry.localPath] = entry;
+      if (!_pins.containsKey(entry.localPath)) await _deleteRetired(entry);
+    } finally {
+      _invalidating.remove(entry.localPath);
+    }
   }
 
   Future<void> _deleteRetired(PlaybackCacheEntry entry) async {
