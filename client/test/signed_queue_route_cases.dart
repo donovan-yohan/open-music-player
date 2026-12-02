@@ -1301,7 +1301,10 @@ Future<bool> _routeShortcut(WidgetTester tester, LogicalKeyboardKey modifier,
 }
 
 Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
-    {AuthState? auth, ApiClient? api, String location = '/queue'}) async {
+    {AuthState? auth,
+    ApiClient? api,
+    ThemeData? theme,
+    String location = '/queue'}) async {
   final session = auth ?? _RouteAuth();
   final router = createRouter(session)..go(location);
   final commands = CommandRegistry(playbackState: state);
@@ -1331,6 +1334,7 @@ Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
             key: _routeRasterRoot,
             child: MaterialApp.router(
               routerConfig: router,
+              theme: theme,
               debugShowCheckedModeBanner: false,
               builder: (context, child) => CommandHost(
                   registry: commands,

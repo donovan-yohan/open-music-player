@@ -16,11 +16,19 @@ class AuthSessionScope {
   final int epoch;
   final bool _admitted;
   bool get isCurrent => _admitted && _owner.ready && epoch == _owner.epoch;
+
+  /// Failure feedback only, never permission to dispatch authenticated work.
+  /// A subsequent intent (including same-token reauthentication) clears it.
+  bool get wasRetiredByFailedRefresh =>
+      _admitted &&
+      _owner.failedRefreshEpoch == epoch &&
+      _owner.epoch == epoch + 1;
 }
 
 class _TokenSession extends ChangeNotifier {
   int epoch = 0;
   int credentials = 0;
+  int? failedRefreshEpoch;
   bool ready = true;
   // A null record means no admitted credentials in this epoch. A record with
   // no ID means this epoch cannot establish a consistent Played owner.
@@ -61,7 +69,8 @@ class _TokenSession extends ChangeNotifier {
     }
   }
 
-  void revoke() {
+  void revoke({bool failedRefresh = false}) {
+    failedRefreshEpoch = failedRefresh ? epoch : null;
     epoch++;
     credentials++;
     ready = false;
@@ -189,7 +198,7 @@ class SecureStorage {
         final current = await _tokens.getRefreshToken();
         if (!accepts(scope) || current != attempted) return false;
         if (tokens == null) {
-          _session.revoke();
+          _session.revoke(failedRefresh: true);
           final retiredEpoch = _session.epoch;
           await _tokens.clearTokens();
           // Legacy callers without tokens may still make an unauthenticated

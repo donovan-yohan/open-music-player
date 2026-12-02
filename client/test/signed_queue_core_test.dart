@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' show max;
 import 'dart:ui' as ui;
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
@@ -16,6 +17,7 @@ import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import 'package:open_music_player/app/router.dart';
+import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
@@ -52,6 +54,8 @@ import 'package:open_music_player/core/commands/command_widgets.dart';
 import 'package:open_music_player/models/queue_state.dart';
 import 'package:open_music_player/models/track_analysis.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
+import 'package:open_music_player/shared/widgets/song_list_item.dart';
+import 'package:open_music_player/shared/widgets/track_artwork.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -69,8 +73,10 @@ import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
 part 'signed_queue_playlist_journey_case.dart';
+part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
+part 'signed_queue_dj_artwork_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
 part 'signed_queue_library_route_cases.dart';
@@ -110,6 +116,8 @@ void main() {
   });
 
   _routeCases(binding);
+  _djArtworkCases(binding);
+  _transientStartCases(binding);
   _libraryRouteCases(binding);
   _libraryContactCases(binding);
   _manualReplaceRouteCases(binding);
@@ -471,6 +479,7 @@ final class _Fixture {
       SecureStorage? playedAuth,
       bool startPlaying = true,
       RadioRequestFixture? radio,
+      SignedAudioUrlService? signedUrls,
       AudioArtifactDownloader? downloader,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
@@ -522,10 +531,11 @@ final class _Fixture {
             : SimilarTrackRadioContinuationSource(radio.api),
         continuationBatchSize:
             radio == null ? defaultQueueContinuationBatchSize : 2,
-        signedAudioUrlService: radio == null
-            ? SignedAudioUrlService.withRequester(
-                (_) async => throw StateError('No remote requests'))
-            : SignedAudioUrlService(radio.api));
+        signedAudioUrlService: signedUrls ??
+            (radio == null
+                ? SignedAudioUrlService.withRequester(
+                    (_) async => throw StateError('No remote requests'))
+                : SignedAudioUrlService(radio.api)));
     final f = _Fixture(state, cache, store, paths, wire, old, replacement,
         voices, plays, pool, clock);
     addTearDown(() async {
