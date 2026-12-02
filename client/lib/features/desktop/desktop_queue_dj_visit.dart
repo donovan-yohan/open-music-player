@@ -76,6 +76,27 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool Function()? _flx4Scope;
   bool _flx4Active = false;
   Future<void>? _flx4RoutePublication;
+  Object? _flx4View;
+  bool _flx4ViewCurrent = false;
+
+  void attachFLX4View(Object view) {
+    _flx4View = view;
+    _flx4ViewCurrent = false;
+    syncFLX4Authority();
+  }
+
+  void updateFLX4View(Object view, {required bool current}) {
+    if (!identical(_flx4View, view)) return;
+    _flx4ViewCurrent = current;
+    syncFLX4Authority();
+  }
+
+  void detachFLX4View(Object view) {
+    if (!identical(_flx4View, view)) return;
+    _flx4View = null;
+    _flx4ViewCurrent = false;
+    syncFLX4Authority();
+  }
 
   void syncFLX4Authority() {
     if (_flx4Scope != null &&
@@ -83,6 +104,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       _flx4Scope = null;
     }
     final active = !_disposed &&
+        _flx4ViewCurrent &&
         _shown &&
         _acknowledged &&
         _ready &&
@@ -613,6 +635,43 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     });
   }
 
+  Future<void> pollFLX4(int inputVisit, bool Function() viewCurrent) async {
+    final visit = _visit;
+    final accountCurrent = _captureAuthScope();
+    bool current() =>
+        _current(visit) &&
+        _flx4Active &&
+        _acknowledged &&
+        _leaveIntent == null &&
+        viewCurrent() &&
+        accountCurrent();
+    if (!current() || busy || !playback.supportsSignedQueueFLX4) return;
+    final inputEpoch = _inputEpoch;
+    final event =
+        await playback.pollSignedQueueFLX4(inputVisit, _primary, _peer);
+    if (event == null ||
+        !current() ||
+        busy ||
+        inputEpoch != _inputEpoch ||
+        !event.isCurrent()) {
+      return;
+    }
+    final command =
+        (id: event.id, canSubmit: () => current() && event.isCurrent());
+    switch (event.slot) {
+      case DesktopDjSlot.a:
+        if (canToggleA) {
+          _toggle(primary: true, flx4Intent: command);
+        }
+      case DesktopDjSlot.b:
+        if (canToggleB) {
+          _toggle(primary: false, flx4Intent: command);
+        }
+      case null:
+        if (canMix) _mix(event.value!, flx4Intent: command);
+    }
+  }
+
   VoidCallback? toggleAction({required bool primary}) {
     bool allowed() => primary ? canToggleA : canToggleB;
     if (!allowed()) return null;
@@ -627,7 +686,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     };
   }
 
-  void _toggle({required bool primary}) {
+  void _toggle({required bool primary, SignedQueueFLX4Command? flx4Intent}) {
     final visit = _visit;
     final aTicket = _primary;
     final bTicket = _peer;
@@ -636,11 +695,16 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _current(visit) &&
         (primary ? identical(_primary, aTicket) : identical(_peer, bTicket));
     _run(() async {
-      if (!ownsDeck()) return;
-      final accepted = primary
-          ? await playback.setSignedQueuePrimaryPlaying(aTicket, !playing,
-              routeCurrent: () => _current(visit))
-          : await bTicket!.setPlaying(!playing);
+      if (!ownsDeck() || flx4Intent?.canSubmit() == false) return;
+      final bool accepted;
+      try {
+        accepted = primary
+            ? await playback.setSignedQueuePrimaryPlaying(aTicket, !playing,
+                routeCurrent: () => _current(visit), flx4Intent: flx4Intent)
+            : await bTicket!.setPlaying(!playing, flx4Intent: flx4Intent);
+      } on SignedQueueFLX4Unadmitted {
+        return;
+      }
       if (_current(visit) && !accepted) {
         if (primary) {
           _aUncertain = true;
@@ -672,14 +736,20 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     );
   }
 
-  void _mix(double value) {
+  void _mix(double value, {SignedQueueFLX4Command? flx4Intent}) {
     final visit = _visit;
     final aTicket = _primary;
     final bTicket = _peer!;
     _run(() async {
-      final accepted = await playback.setSignedQueueCrossfader(
-          aTicket, bTicket, value,
-          routeCurrent: () => _current(visit));
+      if (flx4Intent?.canSubmit() == false) return;
+      final bool accepted;
+      try {
+        accepted = await playback.setSignedQueueCrossfader(
+            aTicket, bTicket, value,
+            routeCurrent: () => _current(visit), flx4Intent: flx4Intent);
+      } on SignedQueueFLX4Unadmitted {
+        return;
+      }
       if (!_current(visit)) return;
       if (accepted) {
         _appliedMix = (primary: aTicket, peer: bTicket, value: value);

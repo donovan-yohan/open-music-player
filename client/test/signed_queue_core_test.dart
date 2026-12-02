@@ -72,6 +72,7 @@ import 'support/signed_queue_pair_runner_replies.dart';
 import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
+part 'signed_queue_flx4_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
 part 'signed_queue_transient_start_cases.dart';
@@ -126,6 +127,7 @@ void main() {
   _waveformRouteCases(binding);
   if (!_enabled) return;
   _retirementContactCases(binding);
+  _flx4RouteCase(binding);
   _rotatedContinueCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);

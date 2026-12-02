@@ -99,6 +99,29 @@ final class FLX4TransportControl {
     let messages: [FLX4MIDIMessage]
   }
 
+  enum BasicSlot: String, CaseIterable { case a = "A", b = "B", pair }
+
+  struct BasicIntent {
+    let id = UUID()
+    let slot: BasicSlot
+    let time: MIDITimeStamp
+    let value: Double?
+    fileprivate let a, b: FLX4MixerStripStamp?
+
+    private func wire(_ stamp: FLX4MixerStripStamp) -> [String: Int64] {
+      ["sourceId": stamp.key.source, "generation": stamp.key.generation]
+    }
+
+    var fields: [String: Any] {
+      var result: [String: Any] = ["status": "intent", "intent": id.uuidString, "slot": slot.rawValue,
+        "outputEpoch": (a ?? b)!.key.outputEpoch]
+      if let a { result["slotA"] = wire(a) }
+      if let b { result["slotB"] = wire(b) }
+      if let value { result["value"] = value }
+      return result
+    }
+  }
+
   private let lane = DispatchQueue(label: "soundq.flx4.signed-controls", qos: .userInteractive)
   private let inbox: Inbox
   private let clock: () -> MIDITimeStamp
@@ -482,6 +505,26 @@ final class FLX4TransportControl {
     return inbox.registerMixerStrips(visit: visit, a: a, b: b, notBefore: clock())
   }
 
+  // The lease's Flutter visit takes at most one intent and returns its ID on
+  // the incumbent command. Checking at native submit also fences the time
+  // an intent spent waiting in Flutter or behind another native receipt.
+  func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?) -> BasicIntent? {
+    dispatchPrecondition(condition: .onQueue(lane))
+    guard claim != nil, !driverRevoked, !rightParked else { return nil }
+    return inbox.pollBasicInput(visit: visit, a: a, b: b, now: clock())
+  }
+
+  func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey? = nil,
+                       b: FLX4MixerStripKey? = nil, value: Double? = nil) -> Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, now: clock())
+  }
+
+  func finishBasicInput(_ id: UUID) {
+    dispatchPrecondition(condition: .onQueue(lane))
+    inbox.finishBasicInput(id)
+  }
+
   // CoreMIDI topology callback can cut off a known port before AppKit handles
   // its notification. The lane still owns cancellation and terminal retries.
   func invalidateInput(_ generation: UUID) { inbox.invalidate(generation) }
@@ -820,6 +863,15 @@ final class FLX4TransportControl {
     private var stripA: FLX4MixerStripStamp?, stripB: FLX4MixerStripStamp?
     private var stripStream = UUID()
     private var stripForegroundSince: MIDITimeStamp = 0
+    // One latest intent per control, never a backlog of audible actions.
+    private var basicVisit: Int64 = 0
+    private var basicA: FLX4MixerStripStamp?, basicB: FLX4MixerStripStamp?
+    private var basicPending: [BasicSlot: BasicIntent] = [:]
+    private var basicIssued: BasicIntent?
+    // Physical contacts survive a track/visit/focus cutoff until release.
+    private var basicHeld: Set<BasicSlot> = []
+    private var basicEdgeTime: [BasicSlot: MIDITimeStamp] = [:]
+    private var basicFaderTime: MIDITimeStamp = 0
 
     init(nanos: @escaping (MIDITimeStamp) -> UInt64) { self.nanos = nanos }
 
@@ -834,6 +886,8 @@ final class FLX4TransportControl {
       defer { lock.unlock() }
       routeRequest = UUID()
       inputRouted = false
+      routeSince = notBefore
+      clearBasicInput() // Offers only; accepted driver operations own their receipts.
       left.suspend(notBefore: notBefore)
       right.suspend(notBefore: notBefore)
       return routeRequest
@@ -843,7 +897,7 @@ final class FLX4TransportControl {
       lock.lock()
       defer { lock.unlock() }
       guard routeRequest == request else { return }
-      routeSince = notBefore
+      if active { routeSince = notBefore }
       inputRouted = active
     }
 
@@ -853,6 +907,7 @@ final class FLX4TransportControl {
       foregroundRequest = UUID()
       stripStream = UUID()
       stripForegroundSince = notBefore
+      clearBasicInput()
       if !active {
         inputForeground = false
         left.clear()
@@ -874,6 +929,7 @@ final class FLX4TransportControl {
       requestedBinding = next
       invalidated = nil
       legacyEpoch = UUID()
+      clearBasicInput()
       left.clear()
       right.clear()
     }
@@ -909,6 +965,10 @@ final class FLX4TransportControl {
       stripB = nil
       publishesPrimary = true
       rekeyedPrimary = false
+      basicVisit = 0
+      basicA = nil
+      basicB = nil
+      clearBasicInput()
     }
 
     func registerMixerStrips(visit: Int64, a: FLX4MixerStripKey, b: FLX4MixerStripKey?,
@@ -931,6 +991,8 @@ final class FLX4TransportControl {
       defer { lock.unlock() }
       if !onlyB { stripA = nil }
       stripB = nil
+      if !onlyB { basicA = nil }
+      basicB = nil
     }
 
     func setPrimaryPublication(_ enabled: Bool) {
@@ -938,8 +1000,95 @@ final class FLX4TransportControl {
       primaryEpoch = UUID()
       publishesPrimary = enabled
       rekeyedPrimary = true
-      if !enabled { stripA = nil }
+      if !enabled { stripA = nil; basicA = nil }
       lock.unlock()
+    }
+
+    private func clearBasicInput() {
+      basicPending.removeAll()
+      basicIssued = nil
+    }
+
+    func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
+                        now: MIDITimeStamp) -> BasicIntent? {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !legacy, inputRouted, visit >= basicVisit, visit > 0 else { return nil }
+      if visit != basicVisit {
+        basicVisit = visit
+        clearBasicInput()
+      }
+      func arm(_ previous: FLX4MixerStripStamp?, _ key: FLX4MixerStripKey?) -> FLX4MixerStripStamp? {
+        guard let key else { return nil }
+        if let previous, previous.visit == visit, previous.key == key { return previous }
+        return .init(visit: visit, key: key, notBefore: now, incarnation: UUID())
+      }
+      basicA = arm(basicA, a)
+      basicB = arm(basicB, b)
+      // The consumer has one command in flight. A subsequent read retires
+      // any offered but unclaimed intent, including one rejected by Dart.
+      basicIssued = nil
+      for slot in BasicSlot.allCases {
+        guard let next = basicPending.removeValue(forKey: slot), basicCurrent(next, now: now) else { continue }
+        basicIssued = next
+        return next
+      }
+      return nil
+    }
+
+    func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
+                         value: Double?, now: MIDITimeStamp) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      guard let offer = basicIssued, offer.id == id, offer.slot == slot,
+        offer.a?.key == a, offer.b?.key == b, offer.value == value else { return false }
+      return basicCurrent(offer, now: now)
+    }
+
+    func finishBasicInput(_ id: UUID) {
+      lock.lock()
+      if basicIssued?.id == id { basicIssued = nil }
+      lock.unlock()
+    }
+
+    private func basicCurrent(_ input: BasicIntent, now: MIDITimeStamp) -> Bool {
+      guard !legacy, inputRouted, inputForeground, input.time > routeSince, input.time >= stripForegroundSince,
+        input.time <= now, nanos(now - input.time) <= 160_000_000 else { return false }
+      if let a = input.a, a != basicA { return false }
+      if let b = input.b, b != basicB { return false }
+      return true
+    }
+
+    private func captureBasic(_ message: FLX4MIDIMessage, now: MIDITimeStamp) {
+      // While closed still track fresh Play contacts, never mint an offer.
+      // A delayed pre-cutoff release must not unblock a held button on rearm.
+      guard message.time > routeSince, message.time <= now else { return }
+      let slot: BasicSlot
+      let value: Double?
+      if message.isPlay {
+        slot = message.status & 1 == 0 ? .a : .b
+        guard message.time >= basicEdgeTime[slot, default: 0] else { return }
+        basicEdgeTime[slot] = message.time
+        if message.status < 0x90 || message.data2 == 0 {
+          basicHeld.remove(slot)
+          return
+        }
+        guard message.data2 == 0x7f, basicHeld.insert(slot).inserted else { return }
+        value = nil
+      } else if message.isCrossfaderMSB {
+        slot = .pair
+        guard message.time >= basicFaderTime else { return }
+        basicFaderTime = message.time
+        // Independence from the LSB is intentional. 64/127 is not exact
+        // mathematical centre; the vendor table does not qualify a detent.
+        value = Double(message.data2) / 127
+      } else { return }
+      let a = slot == .b ? nil : basicA
+      let b = slot == .a ? nil : basicB
+      guard (slot == .b || a != nil), (slot == .a || b != nil),
+        message.time > max(a?.notBefore ?? 0, b?.notBefore ?? 0) else { return }
+      let input = BasicIntent(slot: slot, time: message.time, value: value, a: a, b: b)
+      if basicCurrent(input, now: now) { basicPending[slot] = input }
     }
 
     func mayPublish(_ batch: LegacyBatch) -> Bool {
@@ -978,6 +1127,7 @@ final class FLX4TransportControl {
       guard requestedBinding == generation, invalidated != generation else { return }
       invalidated = generation
       legacyEpoch = UUID()
+      clearBasicInput()
       left.clear()
       right.clear()
     }
@@ -1002,6 +1152,7 @@ final class FLX4TransportControl {
       guard requestedBinding == expected, binding == expected, invalidated != expected else { return nil }
       var raw: [FLX4MIDIMessage] = []
       FLX4MIDIMessage.visit(packets, openedAt: openedAt) { message in
+        if !projectRaw { captureBasic(message, now: now) }
         if projectRaw, !legacy, let right = message.mixerStripSlot {
           guard inputForeground, let stamp = right ? stripB : stripA,
             message.time != 0, message.time >= max(stamp.notBefore, stripForegroundSince) else { return }
@@ -1264,7 +1415,7 @@ struct FLX4MIDIMessage {
     (status == 0x90 || status == 0x91) && data1 == 0x4d && data2 != 0
   }
 
-  // Canonical Play/Pause for each deck remains on the existing Dart event sink.
+  // DDJ-FLX4 E1 Fig. 1-1: unshifted Play/Pause, with either release encoding.
   var isPlay: Bool {
     (status == 0x90 || status == 0x80 || status == 0x91 || status == 0x81) && data1 == 0x0b
   }

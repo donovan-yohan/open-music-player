@@ -599,6 +599,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
 
   testWidgets('desktop /queue FLX4 authority follows mounted confirmation',
       (tester) async {
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final edges = <bool>[];
     final cutoffAck = Completer<void>();
     final (f, router, auth, biometrics) = await _openOwnershipRoute(
@@ -644,6 +645,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
 
   testWidgets('desktop /queue FLX4 authority retires on host disposal',
       (tester) async {
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final edges = <bool>[];
     final (f, _, _, biometrics) =
         await _openOwnershipRoute(tester, binding, flx4Authority: edges.add);

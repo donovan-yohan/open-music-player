@@ -34,6 +34,22 @@ bool get macosSignedQueuePlayedEnabled =>
     const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED',
         defaultValue: true);
 
+/// The physical request did not write the renderer. A fresh gesture may retry.
+final class SignedQueueFLX4Unadmitted implements Exception {
+  const SignedQueueFLX4Unadmitted();
+}
+
+// The submission guard is not receipt authority. An already-admitted write
+// still owes its observation even when the physical input scope retires.
+typedef SignedQueueFLX4Command = ({String id, bool Function() canSubmit});
+
+typedef SignedQueueFLX4Intent = ({
+  String id,
+  DesktopDjSlot? slot, // null = pair
+  double? value,
+  bool Function() isCurrent,
+});
+
 String _newSignedQueueId() {
   final random = Random.secure();
   final bytes = List.generate(16, (_) => random.nextInt(256));
@@ -522,8 +538,9 @@ final class MacosSignedQueueTransport {
     }
   }
 
-  Future<bool> setPrimaryPlaying(MacosSignedQueueDeckA? primary, bool playing,
-      bool Function() current) async {
+  Future<bool> setPrimaryPlaying(
+      MacosSignedQueueDeckA? primary, bool playing, bool Function() current,
+      {SignedQueueFLX4Command? flx4Intent}) async {
     final lease = _lease;
     final key = lease?._primaryKey;
     if (lease == null ||
@@ -536,7 +553,7 @@ final class MacosSignedQueueTransport {
     }
     if (primary != null) {
       return primary._control(playing ? 'Play' : 'Pause',
-          playing: playing, stillCurrent: current);
+          playing: playing, stillCurrent: current, flx4Intent: flx4Intent);
     }
     if (lease._legacyPrimaryUncertain ||
         lease._commandPending ||
@@ -544,8 +561,11 @@ final class MacosSignedQueueTransport {
       return false;
     }
     try {
-      final accepted = await lease._runControl(
-          playing ? 'primaryPlay' : 'primaryPause', key.wire, (reply, sample) {
+      final accepted =
+          await lease._runControl(playing ? 'primaryPlay' : 'primaryPause', {
+        ...key.wire,
+        if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
+      }, (reply, sample) {
         final old = lease._accepted!;
         if (sample.sequence <= old.sequence ||
             sample.traversal != old.traversal ||
@@ -558,18 +578,87 @@ final class MacosSignedQueueTransport {
       }, stillCurrent: () => current() && lease._primaryKey == key);
       if (!accepted) lease._legacyPrimaryUncertain = true;
       return accepted;
+    } on PlatformException catch (error) {
+      if (flx4Intent != null && lease._expiredFLX4(error)) {
+        throw const SignedQueueFLX4Unadmitted();
+      }
+      lease._legacyPrimaryUncertain = true;
+      return false;
     } catch (_) {
       lease._legacyPrimaryUncertain = true;
       return false;
     }
   }
 
-  Future<bool> setCrossfader(
-          MacosSignedQueueDeckA? primary,
-          MacosSignedQueueDeckB peer,
-          double value,
-          bool Function() current) async =>
-      await _lease?._setPairCrossfader(primary, peer, value, current) ?? false;
+  bool get supportsFLX4 => _lease?._supportsFLX4 == true;
+
+  Future<SignedQueueFLX4Intent?> pollFLX4(int visit,
+      MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer) async {
+    final lease = _lease;
+    if (lease == null || !lease._supportsFLX4 || !lease._pairIdle) return null;
+    final a = identical(primary, lease._primary) ? lease._primaryKey : null;
+    final b = identical(peer, lease._peer) && peer?.isCurrent == true
+        ? peer!._key
+        : null;
+    if (a == null && b == null) return null;
+    try {
+      final reply = await lease._command('flx4Input', {'visit': visit});
+      if (reply['token'] != lease._token ||
+          reply['status'] != 'intent' ||
+          reply['intent'] is! String ||
+          reply['outputEpoch'] is! int) {
+        return null;
+      }
+      final epoch = reply['outputEpoch'];
+      bool currentA() =>
+          a != null &&
+          epoch == a.epoch &&
+          a.matchesAssignment(reply['slotA']) &&
+          lease._primaryKey == a &&
+          identical(primary, lease._primary);
+      bool currentB() =>
+          b != null &&
+          epoch == b.epoch &&
+          b.matchesAssignment(reply['slotB']) &&
+          peer!.isCurrent &&
+          identical(peer, lease._peer);
+      final slot = switch (reply['slot']) {
+        'A' => DesktopDjSlot.a,
+        'B' => DesktopDjSlot.b,
+        'pair' => null,
+        _ => throw _SignedQueue._badReceipt(),
+      };
+      final value = reply['value'];
+      if (slot == null &&
+          (value is! double || !value.isFinite || value < 0 || value > 1)) {
+        return null;
+      }
+      bool current() =>
+          identical(lease, _lease) &&
+          !lease.parked &&
+          (slot == DesktopDjSlot.a
+              ? currentA()
+              : slot == DesktopDjSlot.b
+                  ? currentB()
+                  : currentA() && currentB());
+      if (!current()) return null;
+      return (
+        id: reply['intent'] as String,
+        slot: slot,
+        value: slot == null ? value as double : null,
+        isCurrent: current
+      );
+    } catch (_) {
+      return null; // Optional ingress; never disturb the incumbent transport.
+    }
+  }
+
+  Future<bool> setCrossfader(MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB peer, double value, bool Function() current,
+          {SignedQueueFLX4Command? flx4Intent}) async =>
+      await _lease?._setPairCrossfader(primary, peer, value, current,
+          flx4Intent: flx4Intent) ??
+      false;
 
   bool hasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
       _lease?._hasTone(slot, control) == true;
@@ -857,6 +946,13 @@ class _SignedQueue implements SignedQueueBackend {
   int? _assignment, _eqEpoch;
   final _toneAssignments = <DesktopDjSlot, ({_PrimaryKey key, bool eq})>{};
 
+  bool _supportsFLX4 = false;
+
+  bool _expiredFLX4(PlatformException error) =>
+      error.code == 'flx4_expired' &&
+      error.details is Map &&
+      (error.details as Map)['token'] == _token;
+
   static bool _supportsEq(Map<Object?, Object?> reply) =>
       reply['mixerEqVersion'] is int && reply['mixerEqVersion'] == 1;
 
@@ -891,6 +987,7 @@ class _SignedQueue implements SignedQueueBackend {
       if (!active) return null;
       _assignment = assignment;
       _eqEpoch = _supportsEq(reply) ? paused.epoch : null;
+      _supportsFLX4 = reply['flx4BasicInput'] == true;
       _accepted = paused;
       clock.durationMs = canonicalDurationMs;
       clock.anchor(globalPositionMs, frame);

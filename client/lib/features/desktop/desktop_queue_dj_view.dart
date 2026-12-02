@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
@@ -15,8 +16,8 @@ import 'desktop_queue_dj_tone.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
 
-/// The existing Queue route's DJ presentation. No player, analysis fetch, MIDI
-/// session or new navigation destination is created by mounting this widget.
+/// The existing Queue route's DJ presentation. It borrows physical input only
+/// from the already active signed output; mounting creates no MIDI port.
 class DesktopQueueDjView extends StatefulWidget {
   const DesktopQueueDjView(
       {super.key,
@@ -31,7 +32,77 @@ class DesktopQueueDjView extends StatefulWidget {
   State<DesktopQueueDjView> createState() => _DesktopQueueDjViewState();
 }
 
-class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
+class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
+    with WidgetsBindingObserver {
+  static int _nextFLX4Visit = 0;
+  int _flx4Visit = ++_nextFLX4Visit;
+  Timer? _flx4Timer;
+  bool _flx4Reading = false;
+  bool _routeCurrent = true;
+  ModalRoute<dynamic>? _route;
+
+  bool get _ownsFLX4Route =>
+      _route?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  void _publishFLX4Route() =>
+      widget.visit.updateFLX4View(this, current: _ownsFLX4Route);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.visit.attachFLX4View(this);
+    WidgetsBinding.instance.addObserver(this);
+    _flx4Timer = Timer.periodic(const Duration(milliseconds: 32), (_) async {
+      if (_flx4Reading || !widget.visit.playback.supportsSignedQueueFLX4) {
+        return;
+      }
+      final inputVisit = _flx4Visit;
+      final owner = widget.visit;
+      bool active() =>
+          mounted &&
+          identical(owner, widget.visit) &&
+          inputVisit == _flx4Visit &&
+          _ownsFLX4Route;
+      if (!active()) return;
+      _flx4Reading = true;
+      try {
+        await owner.pollFLX4(inputVisit, active);
+      } finally {
+        _flx4Reading = false;
+      }
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+    final current = ModalRoute.isCurrentOf(context) != false;
+    if (_routeCurrent != current) {
+      _routeCurrent = current;
+      _flx4Visit = ++_nextFLX4Visit;
+    }
+    _publishFLX4Route();
+  }
+
+  @override
+  void didUpdateWidget(covariant DesktopQueueDjView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.visit, oldWidget.visit)) {
+      _flx4Visit = ++_nextFLX4Visit;
+      oldWidget.visit.detachFLX4View(this);
+      widget.visit.attachFLX4View(this);
+      _publishFLX4Route();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _flx4Visit = ++_nextFLX4Visit;
+    _publishFLX4Route();
+  }
+
   final _queueSearch = TextEditingController();
   String _query = '';
   bool _library = false;
@@ -56,6 +127,9 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView> {
 
   @override
   void dispose() {
+    widget.visit.detachFLX4View(this);
+    WidgetsBinding.instance.removeObserver(this);
+    _flx4Timer?.cancel();
     _queueSearch.dispose();
     super.dispose();
   }
