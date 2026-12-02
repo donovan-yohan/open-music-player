@@ -1,5 +1,8 @@
 import Cocoa
 import FlutterMacOS
+import just_audio
+
+extension JustAudioPlugin: SignedQueueLegacyOutput {}
 
 class MainFlutterWindow: NSWindow {
   private var signedQueueTransport: SignedQueueTransport?
@@ -13,7 +16,8 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
-    let signedQueue = SignedQueueTransport(control: FLX4TransportControl())
+    let legacyOutput = flutterViewController.valuePublished(byPlugin: "JustAudioPlugin") as? JustAudioPlugin
+    let signedQueue = SignedQueueTransport(control: FLX4TransportControl(), legacyOutput: legacyOutput)
     let queueChannel = FlutterMethodChannel(
       name: SignedQueueTransport.channel,
       binaryMessenger: flutterViewController.engine.binaryMessenger,

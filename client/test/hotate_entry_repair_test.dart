@@ -39,15 +39,15 @@ void main() {
   test(
       'accepted playback header/FC2/list/timeline and Home content bytes stay frozen',
       () {
-    // Keep the full #485 Queue suffix frozen. PR #603 updates only the
-    // baseline for the reviewed analysis request-origin changes.
+    // Keep the full #485 Queue suffix frozen. The dry Queue DJ entry updates
+    // the baseline only for the opt-in button in the desktop playback header.
     final queue = File('lib/screens/queue_screen.dart').readAsStringSync();
     expect(
         sha256
             .convert(utf8.encode(queue
                 .substring(queue.indexOf('  Widget _buildPlaybackQueueView('))))
             .toString(),
-        '37971c876550fe8d41f067b4aa5a8b0672cfd737005e4c4de40aaa905c9a2435');
+        '4d1180e42d107953ecef703bd5042776ecc756dd36e1476dc1c4aed4246d086b');
     final home = File('lib/features/home/home_screen.dart').readAsStringSync();
     final unchangedHome = home.substring(
             0, home.indexOf('/// The single, terminal empty state')) +

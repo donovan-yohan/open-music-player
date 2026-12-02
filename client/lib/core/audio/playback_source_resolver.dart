@@ -55,8 +55,11 @@ class PlaybackSourceResolver {
   Future<List<MediaItem>> resolveQueue(
     List<Map<String, dynamic>> tracks, {
     int startIndex = 0,
+    bool Function()? stillCurrent,
   }) async {
+    bool allowed() => stillCurrent?.call() ?? true;
     final likedAccountId = await _accountIdProvider?.call();
+    if (!allowed()) return const [];
     final trackIds = tracks.map(readTrackId).toList();
 
     // Local-first: resolve on-device artifacts before any network call.
@@ -82,9 +85,12 @@ class PlaybackSourceResolver {
     ];
 
     Map<int, SignedAudioDescriptor> descriptors = const {};
+    if (!allowed()) return const [];
     if (remoteIds.isNotEmpty) {
-      descriptors = await _signedAudioUrlService.requireDescriptors(remoteIds);
+      descriptors = await _signedAudioUrlService.requireDescriptors(remoteIds,
+          stillCurrent: stillCurrent);
     }
+    if (!allowed()) return const [];
 
     // Cache layer (only for tracks without an explicit download, which already
     // won above). A hit must still match the fresh descriptor metadata; a
@@ -144,6 +150,7 @@ class PlaybackSourceResolver {
       }
     }
 
+    if (!allowed()) return const [];
     if (cache != null && trackIds.isNotEmpty) {
       final startAt = startIndex.clamp(0, trackIds.length - 1);
       final prioritizedIds = {

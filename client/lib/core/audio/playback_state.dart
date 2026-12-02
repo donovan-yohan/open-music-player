@@ -8,10 +8,11 @@ import 'package:rxdart/rxdart.dart';
 import '../cache/playback_cache_manager.dart';
 import '../engine/click_audition_projection.dart';
 import '../engine/click_auditioner.dart';
+import '../engine/macos_signed_queue_transport.dart';
 import '../engine/playback_engine.dart';
 import '../engine/voice.dart' show JustAudioVoice;
 import '../engine/voice_pool.dart' show VoicePlayAlongCapture;
-import '../storage/secure_storage.dart' show AuthSessionScope;
+import '../storage/secure_storage.dart' show AuthSessionScope, SecureStorage;
 import '../engine/native_playback_backend.dart';
 import '../engine/tempo_automation.dart';
 import '../engine/timeline_model.dart';
@@ -24,6 +25,8 @@ import '../../models/trim_range.dart';
 import '../models/settings_model.dart';
 import 'audio_focus_playback.dart';
 import 'queue_continuation.dart';
+import 'similar_track_radio_continuation.dart';
+import 'library_deck_source.dart';
 import 'local_audio_artifact_resolver.dart';
 import 'playback_analysis_origin.dart';
 import 'playback_media_item_source.dart';
@@ -89,6 +92,13 @@ final class ActivePlayAlongSource {
 
 class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   final QueueTimelineController _queueController;
+  final MacosSignedQueueTransport? _signedQueueTransport;
+  int _signedQueueRouteRevision = 0;
+  final SecureStorage? _signedQueuePlayedAuth;
+  _PlayedAccount? _playedAccount;
+  final _signedQueuePlayedChanges = ValueNotifier<int>(0);
+  AuthSessionScope? _playedAuthScope;
+  bool _playedAwaitingSession = false;
   final SignedAudioUrlService _signedAudioUrlService;
   final PlaybackSourceResolver _sourceResolver;
 
@@ -137,6 +147,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// mutable token storage, or erase the retired account's resumable queue.
   Future<void> retireAccount() {
     _accountGeneration++;
+    _revokePlayedAccount();
+    _playedAuthScope = null;
+    _playedAwaitingSession = false;
     _accountPersistenceSuppressed = true;
     _persistenceTimer?.cancel();
     _persistenceTimer = null;
@@ -156,10 +169,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           await previous;
         } catch (_) {/* Retry teardown only. */}
       }
+      if (signedQueueTransportInUse) await returnToLegacyQueueBackend();
       await _queueController.stop();
       await _queueController.engine.selectLegacyBackend();
       await _queueController.setQueue(const []);
       if (generation == _accountGeneration) {
+        // Only the cleared Queue may join a new credential incarnation.
+        _playedAwaitingSession = _signedQueuePlayedAuth != null;
+        _playedAuthChanged();
         _playbackContext = null;
         // Retiring a held startup restore also completes its storage decision.
         _persistenceReady = true;
@@ -177,11 +194,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _persistQueue();
   }
 
-  /// End-of-queue continuation (#352). The source is injected so the playback
-  /// core never learns about the library API; a null source (tests, or a build
-  /// without a continuation wired up) makes the feature inert regardless of the
-  /// selected mode.
+  /// Missing sources leave their respective end-of-queue modes inert.
   final QueueContinuationSource? _continuationSource;
+  final SimilarTrackRadioContinuationSource? _radioContinuationSource;
   final int _continuationBatchSize;
   EndOfQueueMode _endOfQueueMode = EndOfQueueMode.shuffleLibrary;
   QueueInsertMode _swipeQueueMode = QueueInsertMode.addToQueue;
@@ -353,8 +368,554 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         this, voice, current, queueLifetime, stopEpoch, cue.queueItemId);
   }
 
+  bool get signedQueueTransportAvailable => _signedQueueTransport != null;
+  void vetoSignedStraightPlay() => _signedQueueTransport?.vetoStraightPlay();
+  Future<SignedStraightPlaySettlement?> settleSignedStraightPlay() async =>
+      _signedQueueTransport?.settleStraightPlay();
+  MacosSignedQueueDeckA? get signedStraightPrimary =>
+      _signedQueueTransport?.straightPrimary;
+  MacosSignedQueueDeckB? get signedStraightPeer =>
+      _signedQueueTransport?.straightPeer;
+  bool get signedStraightToneDiscoveryIdle =>
+      _signedQueueTransport?.straightToneDiscoveryIdle == true;
+  bool? get signedStraightOriginalAPlaying =>
+      _signedQueueTransport?.straightOriginalAPlaying;
+  bool get signedQueueTransportInUse =>
+      _signedQueueTransport?.hasCustody == true;
+  bool get signedQueueDeckHostReady =>
+      _queueController.engine.acceptsSignedQueueInput;
+
+  DesktopDjSourceSnapshot? signedQueueWaveformSource(
+    DesktopDjSlot slot,
+    PlaybackCue cue, {
+    required MacosSignedQueueDeckA? primary,
+    required MacosSignedQueueDeckB? peer,
+  }) =>
+      !signedQueueDeckHostReady
+          ? null
+          : _signedQueueTransport?.acceptedWaveformSource(
+              slot,
+              occurrenceId: cue.cueId,
+              queueItemId: cue.queueItemId,
+              primary: primary,
+              peer: peer,
+            );
+
+  /// In-memory input to an account-owned DJ setlist, not listening history.
+  /// A replacement Queue does not retire the authenticated account's credits.
+  Set<SignedQueuePlayedOccurrence> get signedQueuePlayedOccurrences {
+    final owner = _currentPlayedAccount;
+    return owner == null ? const {} : Set.unmodifiable(owner.occurrences);
+  }
+
+  _PlayedAccount? get _currentPlayedAccount {
+    final owner = _playedAccount;
+    return owner != null && _ownsPlayedAccount(owner) ? owner : null;
+  }
+
+  /// Credit publication and retirement, independent of position ticks. The
+  /// current metadata still follows the ordinary Queue snapshot notifications.
+  Listenable get signedQueuePlayedChanges => _signedQueuePlayedChanges;
+
+  /// Read during rendering; a previously returned value cannot be revoked.
+  /// Join by occurrence in the installed Queue, not by title, track or slot.
+  /// Physical Queue order is a stable presentation order, not play chronology.
+  ({int incarnation, List<PlaybackCue> cues})? get signedQueuePlayedRows {
+    final owner = _currentPlayedAccount;
+    if (owner == null || owner.occurrences.isEmpty) return null;
+    final incarnation = _queueController.queueIncarnation;
+    final cues = snapshot.cues
+        .where((cue) => owner.occurrences.contains((
+              queueIncarnation: incarnation,
+              queueItemId: cue.queueItemId,
+            )))
+        .toList()
+      ..sort((a, b) => a.queueIndex.compareTo(b.queueIndex));
+    return (incarnation: incarnation, cues: cues);
+  }
+
+  bool _ownsPlayedAccount(_PlayedAccount owner) =>
+      identical(owner, _playedAccount) &&
+      _signedQueuePlayedAuth?.acceptedPlayedAccountIdFor(owner.scope) ==
+          owner.accountId &&
+      _isCurrentAccount(owner.playbackAccount);
+
+  void _revokePlayedAccount() {
+    final owner = _playedAccount;
+    _playedAccount = null;
+    final hadCredit = owner?.occurrences.isNotEmpty == true;
+    owner?.occurrences.clear();
+    if (!_disposed && hadCredit) _signedQueuePlayedChanges.value++;
+  }
+
+  void _playedProjectionInvalidated() {
+    if (_playedAccount != null && _currentPlayedAccount == null) {
+      _revokePlayedAccount();
+    }
+  }
+
+  void _playedAuthChanged() {
+    if (_disposed) return;
+    if (_playedAccount?.scope.isCurrent == false) _revokePlayedAccount();
+    // A credential-only retirement revokes immediately, but cannot rebind
+    // the incumbent Queue on its own. A cleared playback account can rearm.
+    if (!_playedAwaitingSession) return;
+    final scope = _signedQueuePlayedAuth?.captureSession();
+    if (scope?.isCurrent == true) {
+      _playedAuthScope = scope;
+      _playedAwaitingSession = false;
+    }
+  }
+
+  SignedQueuePlayedLoad? _capturePlayedLoad(PlaybackCue cue,
+      AuthSessionScope scope, int account, bool Function() current) {
+    final occurrence = (
+      queueIncarnation: _queueController.queueIncarnation,
+      queueItemId: cue.queueItemId
+    );
+    if (!current() ||
+        !_isCurrentAccount(account) ||
+        occurrence.queueIncarnation != _queueController.queueIncarnation) {
+      return null;
+    }
+    final accountId = _signedQueuePlayedAuth?.acceptedPlayedAccountIdFor(scope);
+    if (accountId == null) return null;
+    final owner = _playedAccount;
+    final captured = owner != null && _ownsPlayedAccount(owner)
+        ? owner
+        : _playedAccount = _PlayedAccount(accountId, account, scope);
+    return SignedQueuePlayedLoad(
+        account: captured,
+        occurrence: occurrence,
+        isCurrent: () => _ownsPlayedAccount(captured),
+        publish: (played) {
+          // The publication fence is intentionally independent of route, deck and
+          // Queue generation after assignment. Account/session retirement is not.
+          if (_ownsPlayedAccount(captured) &&
+              captured.occurrences.add(played) &&
+              played.queueIncarnation == _queueController.queueIncarnation) {
+            _signedQueuePlayedChanges.value++;
+          }
+        });
+  }
+
+  /// Explicit DJ entry only. Mounting Queue or listening never opens this
+  /// output. Play Along retains its ordinary voice and analysis ownership.
+  Future<bool> activateSignedQueueTransport(bool Function() viewCurrent,
+      {bool straightPlay = true}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null || _mixPreview != null || _isResolvingSignedUrl) {
+      return false;
+    }
+    final account = _accountGeneration;
+    final authScope = _playedAuthScope;
+    final intent = _transportCommandGeneration;
+    final play = _playRequestGeneration;
+    bool owner() => _isCurrentAccount(account) && viewCurrent();
+    bool currentIntent() =>
+        owner() &&
+        intent == _transportCommandGeneration &&
+        play == _playRequestGeneration &&
+        _mixPreview == null &&
+        !_isResolvingSignedUrl;
+    SignedStraightQueueCandidate? next(MixClip incumbent) {
+      final target = _queueController.signedStraightSuccessor(incumbent);
+      if (target == null) return null;
+      final cue = snapshot.cues
+          .where((cue) =>
+              cue.cueId == target.id && cue.queueItemId == target.queueItemId)
+          .singleOrNull;
+      if (cue == null) return null;
+      final capture = _captureSignedQueueCue(cue, owner);
+      bool current() => capture() && signedQueueDeckHostReady;
+      return (
+        clip: target,
+        item: cue.mediaItem,
+        current: current,
+        played: authScope == null
+            ? null
+            : _capturePlayedLoad(cue, authScope, account, current)
+      );
+    }
+
+    return _queueController.trySelectSignedQueueBackend(
+      ownerCurrent: owner,
+      transportCurrent: currentIntent,
+      prepare: (clip, current) async {
+        final cue = currentCueFor(snapshot);
+        if (cue == null ||
+            cue.cueId != clip.id ||
+            cue.queueItemId != clip.queueItemId) {
+          return null;
+        }
+        final valid = _captureSignedQueueCue(cue, owner);
+        bool loadCurrent() => current() && valid();
+        final played = authScope == null
+            ? null
+            : _capturePlayedLoad(cue, authScope, account, loadCurrent);
+        return transport.prepare(clip, cue.mediaItem, loadCurrent,
+            played: played,
+            straight: straightPlay
+                ? (
+                    owner: owner,
+                    current: currentIntent,
+                    next: next,
+                    advance: _queueController.advanceSignedStraightPlay,
+                    exhaust: _queueController.finishSignedStraightPlay,
+                    assignmentsChanged: () {
+                      if (!_disposed) notifyListeners();
+                    },
+                  )
+                : null);
+      },
+    );
+  }
+
+  /// Called with the clicked occurrence, never by track ID or selection index.
+  Future<MacosSignedQueueDeckA?> loadSignedQueuePrimary(String queueItemId,
+      {required bool Function() routeCurrent,
+      required bool Function() selectionCurrent,
+      SignedQueueTrackPickHost? host,
+      MacosSignedQueueDeckB? playingPeer}) async {
+    if (!routeCurrent() || !selectionCurrent()) return null;
+    vetoSignedStraightPlay();
+    final transport = _signedQueueTransport;
+    final selected = snapshot.cues
+        .where((cue) => cue.queueItemId == queueItemId)
+        .singleOrNull;
+    final clip = _queueController.engine.model.clips
+        .where((clip) =>
+            clip.queueItemId == queueItemId && clip.id == selected?.cueId)
+        .singleOrNull;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        selected == null ||
+        clip == null) {
+      return Future.value(null);
+    }
+    final current = _captureSignedQueueCue(selected, routeCurrent);
+    bool owner() => signedQueueDeckHostReady && current();
+    final scope = _playedAuthScope;
+    final played = scope == null
+        ? null
+        : _capturePlayedLoad(selected, scope, _accountGeneration,
+            () => owner() && selectionCurrent());
+    final companion = playingPeer == null ? null : _signedPeerCue(playingPeer);
+    if (playingPeer?.hasQueueOrigin == true && companion == null) return null;
+    final peerCurrent = companion == null
+        ? null
+        : _captureSignedQueueCue(companion, routeCurrent);
+    return transport.loadPrimary(clip, selected.mediaItem,
+        ownerCurrent: owner,
+        selectionCurrent: () =>
+            selectionCurrent() && (peerCurrent?.call() ?? true),
+        host: host,
+        playingPeer: playingPeer,
+        played: played);
+  }
+
+  /// Load only the clicked, cache-owned Queue occurrence into B. This never
+  /// asks the ordinary Queue to select it, and never changes A's Play intent.
+  Future<MacosSignedQueueDeckB?> loadSignedQueuePeer(String queueItemId,
+      {required bool Function() routeCurrent,
+      required bool Function() selectionCurrent,
+      SignedQueueTrackPickHost? host}) async {
+    final transport = _signedQueueTransport;
+    final selected = snapshot.cues
+        .where((cue) => cue.queueItemId == queueItemId)
+        .singleOrNull;
+    final model = _queueController.engine.model;
+    final clip = model.clips
+        .where((clip) =>
+            clip.queueItemId == queueItemId && clip.id == selected?.cueId)
+        .singleOrNull;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        selected == null ||
+        clip == null ||
+        !model.isStraightListeningQueue) {
+      return Future.value(null);
+    }
+    final current = _captureSignedQueueCue(selected, routeCurrent);
+    bool owner() => signedQueueDeckHostReady && current();
+    final scope = _playedAuthScope;
+    final played = scope == null
+        ? null
+        : _capturePlayedLoad(selected, scope, _accountGeneration,
+            () => owner() && selectionCurrent());
+    return transport.loadPeer(clip, selected.mediaItem,
+        ownerCurrent: owner,
+        selectionCurrent: selectionCurrent,
+        host: host,
+        played: played);
+  }
+
+  SignedQueueTrackPickHost? captureSignedQueueTrackPickHost(
+          {MacosSignedQueueDeckB? outgoing}) =>
+      signedQueueDeckHostReady &&
+              _queueController.engine.model.isStraightListeningQueue
+          ? _signedQueueTransport!.captureTrackPickHost(outgoing: outgoing)
+          : null;
+
+  Future<MacosSignedQueueDeckB?> loadSignedLibraryPeer(
+      LibraryDeckSource selected, SignedQueueTrackPickHost host,
+      {required bool Function() routeCurrent}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        !_queueController.engine.model.isStraightListeningQueue) {
+      return null;
+    }
+    return transport.loadLibraryPeer(selected, host,
+        ownerCurrent: _captureSignedLibraryOwner(selected, routeCurrent));
+  }
+
+  Future<MacosSignedQueueDeckA?> loadSignedLibraryPrimary(
+      LibraryDeckSource selected, SignedQueueTrackPickHost host,
+      {required bool Function() routeCurrent,
+      required bool Function() selectionCurrent,
+      MacosSignedQueueDeckB? playingPeer}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        !_queueController.engine.model.isStraightListeningQueue) {
+      return null;
+    }
+    final companion = playingPeer == null ? null : _signedPeerCue(playingPeer);
+    if (playingPeer?.hasQueueOrigin == true && companion == null) return null;
+    final peerCurrent = companion == null
+        ? null
+        : _captureSignedQueueCue(companion, routeCurrent);
+    return transport.loadLibraryPrimary(selected, host,
+        ownerCurrent: _captureSignedLibraryOwner(selected, routeCurrent),
+        selectionCurrent: () =>
+            selectionCurrent() && (peerCurrent?.call() ?? true),
+        playingPeer: playingPeer);
+  }
+
+  bool Function() _captureSignedLibraryOwner(
+      LibraryDeckSource selected, bool Function() routeCurrent) {
+    final account = _accountGeneration;
+    final route = _signedQueueRouteRevision;
+    final session = sessionGeneration;
+    return () =>
+        signedQueueDeckHostReady &&
+        _isCurrentAccount(account) &&
+        route == _signedQueueRouteRevision &&
+        session == sessionGeneration &&
+        routeCurrent() &&
+        selected.ownerCurrent();
+  }
+
+  Future<bool> setSignedQueuePrimaryPlaying(
+      MacosSignedQueueDeckA? primary, bool playing,
+      {required bool Function() routeCurrent}) async {
+    vetoSignedStraightPlay();
+    final transport = _signedQueueTransport;
+    if (transport == null || !signedQueueDeckHostReady) return false;
+    if (primary?.hasQueueOrigin == false) {
+      // This exact ticket carries its own account and route owner.
+      return transport.setPrimaryPlaying(
+          primary, playing, () => signedQueueDeckHostReady && routeCurrent());
+    }
+    final target = _signedPrimaryCue(transport);
+    if (target == null) return false;
+    final owner = _captureSignedQueueCue(target, routeCurrent);
+    return transport.setPrimaryPlaying(
+        primary, playing, () => signedQueueDeckHostReady && owner());
+  }
+
+  Future<bool> setSignedQueueCrossfader(
+      MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer, double value,
+      {required bool Function() routeCurrent}) async {
+    vetoSignedStraightPlay();
+    final transport = _signedQueueTransport;
+    if (transport == null || !signedQueueDeckHostReady) return false;
+    final a = _captureSignedQueueMixerDeck(
+        transport, primary, peer, DesktopDjSlot.a, routeCurrent);
+    final b = _captureSignedQueueMixerDeck(
+        transport, primary, peer, DesktopDjSlot.b, routeCurrent);
+    if (a == null || b == null) return false;
+    return transport.setCrossfader(primary, peer, value, () => a() && b());
+  }
+
+  bool signedQueueHasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
+      signedQueueDeckHostReady &&
+      _signedQueueTransport?.hasTone(slot, control) == true;
+
+  Future<void> discoverSignedQueueTone(DesktopDjSlot slot,
+      MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer,
+      {required bool Function() routeCurrent}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null) return;
+    final owner = _captureSignedQueueMixerDeck(
+        transport, primary, peer, slot, routeCurrent);
+    if (owner == null) return;
+    await transport.discoverTone(slot, primary, peer, owner);
+  }
+
+  Future<SignedQueueMixerOutcome> setSignedQueueTone(
+      DesktopDjSlot slot,
+      SignedQueueToneControl control,
+      double value,
+      MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB? peer,
+      {required bool Function() routeCurrent}) async {
+    final transport = _signedQueueTransport;
+    if (transport == null) return SignedQueueMixerOutcome.refused;
+    final owner = _captureSignedQueueMixerDeck(
+        transport, primary, peer, slot, routeCurrent);
+    if (owner == null) return SignedQueueMixerOutcome.refused;
+    return transport.setTone(slot, control, value, primary, peer, owner);
+  }
+
+  bool Function()? _captureSignedQueueMixerDeck(
+      MacosSignedQueueTransport transport,
+      MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB? peer,
+      DesktopDjSlot slot,
+      bool Function() routeCurrent) {
+    if (!signedQueueDeckHostReady) return null;
+    final target = slot == DesktopDjSlot.a
+        ? _signedPrimaryCue(transport)
+        : peer != null
+            ? _signedPeerCue(peer)
+            : null;
+    if (target != null) {
+      final current = _captureSignedQueueCue(target, routeCurrent);
+      return () => signedQueueDeckHostReady && current();
+    }
+    final left = slot == DesktopDjSlot.a;
+    if ((left ? primary?.hasQueueOrigin : peer?.hasQueueOrigin) != false) {
+      return null;
+    }
+    // Library tickets authorize mixing their own exact assignment, not
+    // Continue or any synthetic Queue occurrence.
+    final account = _accountGeneration;
+    final route = _signedQueueRouteRevision;
+    final generation = sessionGeneration;
+    return () =>
+        signedQueueDeckHostReady &&
+        _isCurrentAccount(account) &&
+        route == _signedQueueRouteRevision &&
+        generation == sessionGeneration &&
+        routeCurrent() &&
+        (left ? primary!.isCurrent : peer!.isCurrent);
+  }
+
+  PlaybackCue? _signedPrimaryCue(MacosSignedQueueTransport? transport) =>
+      snapshot.cues
+          .where((cue) => cue.cueId == transport?.primaryOccurrenceId)
+          .singleOrNull;
+
+  PlaybackCue? _signedPeerCue(MacosSignedQueueDeckB peer) => snapshot.cues
+      .where((cue) =>
+          cue.queueItemId == peer.queueItemId && cue.cueId == peer.occurrenceId)
+      .singleOrNull;
+
+  bool Function() _captureSignedQueueCue(
+      PlaybackCue selected, bool Function() routeCurrent) {
+    final account = _accountGeneration;
+    final generation = sessionGeneration;
+    final route = _signedQueueRouteRevision;
+    final extras =
+        Map<String, dynamic>.of(selected.mediaItem.extras ?? const {});
+    var retired = false;
+    return () {
+      if (retired) return false;
+      final live = snapshot.cues
+          .where((cue) =>
+              cue.queueItemId == selected.queueItemId &&
+              cue.cueId == selected.cueId)
+          .singleOrNull;
+      retired = !_isCurrentAccount(account) ||
+          route != _signedQueueRouteRevision ||
+          !routeCurrent() ||
+          generation != sessionGeneration ||
+          _mixPreview != null ||
+          _isResolvingSignedUrl ||
+          !identical(live?.mediaItem, selected.mediaItem) ||
+          !mapEquals(live?.mediaItem.extras ?? const {}, extras);
+      return !retired;
+    };
+  }
+
+  Future<bool> continueQueueFromDj(MacosSignedQueueDeckA? primary,
+      {MacosSignedQueueDeckB? peer,
+      required bool Function() routeCurrent}) async {
+    vetoSignedStraightPlay();
+    final transport = _signedQueueTransport;
+    if (transport == null ||
+        !signedQueueDeckHostReady ||
+        !routeCurrent() ||
+        primary?.hasQueueOrigin == false ||
+        peer?.hasQueueOrigin == false) {
+      return false;
+    }
+    final target = peer != null
+        ? _signedPrimaryCue(transport)
+        : primary == null
+            ? currentCueFor(snapshot)
+            : snapshot.cues
+                .where((cue) =>
+                    cue.queueItemId == primary.queueItemId &&
+                    cue.cueId == primary.occurrenceId)
+                .singleOrNull;
+    final companion = peer == null ? null : _signedPeerCue(peer);
+    if (target == null || (peer != null && companion == null)) return false;
+    final primaryOwner = _captureSignedQueueCue(target, routeCurrent);
+    final peerOwner = companion == null
+        ? null
+        : _captureSignedQueueCue(companion, routeCurrent);
+    bool owner() => primaryOwner() && (peerOwner?.call() ?? true);
+    final intent = _transportCommandGeneration;
+    final play = _playRequestGeneration;
+    bool preflight() =>
+        owner() &&
+        intent == _transportCommandGeneration &&
+        play == _playRequestGeneration;
+    final request = peer == null
+        ? await transport.captureVacantTerminalReturn(primary, preflight)
+        : await transport.capturePairTerminalReturn(primary, peer, preflight);
+    if (request == null || !preflight()) return false;
+    // The captured reply must still be admissible when the Queue lane fences
+    // input; a refusal does not retire other ordinary queued intentions.
+    int? claimed;
+    bool current() =>
+        owner() &&
+        (claimed ?? intent) == _transportCommandGeneration &&
+        play == _playRequestGeneration;
+    try {
+      return await _queueController.continueFromSignedQueue((
+        backend: request.backend,
+        close: request.close,
+        fence: () {
+          if (!preflight() || !request.fence()) return false;
+          claimed = ++_transportCommandGeneration;
+          return true;
+        },
+      ), stillCurrent: current);
+    } catch (_) {
+      // Pair refusal/uncertainty is not a second native call or ordinary Play.
+      // Explicit route cleanup may later retire the original token.
+      if (peer != null && _queueController.engine.hasSignedQueueLease) {
+        return false;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> returnToLegacyQueueBackend() async {
+    if (_signedQueueTransport == null) return;
+    ++_signedQueueRouteRevision;
+    ++_transportCommandGeneration;
+    await _queueController.returnToLegacyQueueBackend();
+    await _signedQueueTransport?.retryParkedClose();
+  }
+
   bool _playAlongSelectionAvailable(PlaybackSnapshot selection) {
     final engine = _queueController.engine;
+    if (engine.hasSignedQueueLease) return false;
     return !_disposed &&
         _accountRetirement == null &&
         _playAlongStopping == null &&
@@ -585,16 +1146,31 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     PlaybackCacheManager? cacheManager,
     QueuePersistenceStore? persistence,
     Future<String?> Function()? accountIdProvider,
+    // Supply the same authenticated storage owner as the app, not a new
+    // credential store. A missing binding never falls back to track metadata.
+    SecureStorage? signedQueuePlayedAuth,
     QueueContinuationSource? continuationSource,
+    SimilarTrackRadioContinuationSource? radioContinuationSource,
     int continuationBatchSize = defaultQueueContinuationBatchSize,
     Duration continuationTimeout = const Duration(seconds: 15),
     Duration persistenceDebounce = const Duration(milliseconds: 500),
-  })  : _queueController = QueueTimelineController(engine),
+  })  : _queueController = QueueTimelineController(engine,
+            radioSeedCapacity: radioContinuationSource == null
+                ? 0
+                : SimilarTrackRadioContinuationSource.maxSeedTrackIds),
+        _signedQueueTransport = macosSignedQueueEnabled && cacheManager != null
+            ? MacosSignedQueueTransport(cacheManager)
+            : null,
+        _signedQueuePlayedAuth =
+            macosSignedQueuePlayedEnabled && cacheManager != null
+                ? signedQueuePlayedAuth
+                : null,
         _signedAudioUrlService = signedAudioUrlService,
         _persistence = persistence,
         _persistenceReady = persistence == null,
         _persistenceDebounce = persistenceDebounce,
         _continuationSource = continuationSource,
+        _radioContinuationSource = radioContinuationSource,
         _continuationBatchSize = continuationBatchSize,
         _continuationTimeout = continuationTimeout,
         _accountIdProvider = accountIdProvider,
@@ -604,6 +1180,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           cacheManager: cacheManager,
           accountIdProvider: accountIdProvider,
         ) {
+    _playedAuthScope = _signedQueuePlayedAuth?.captureSession();
+    _signedQueuePlayedAuth?.sessionChanges.addListener(_playedAuthChanged);
+    _signedQueuePlayedAuth?.playedProjectionInvalidations
+        .addListener(_playedProjectionInvalidated);
     _init();
   }
 
@@ -650,6 +1230,15 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         }
         notifyListeners();
       }),
+      if (_signedQueuePlayedAuth != null)
+        _queueController.queueRetirements.listen((retired) {
+          if (!_disposed &&
+              _playedAccount?.occurrences
+                      .any((entry) => entry.queueIncarnation == retired) ==
+                  true) {
+            _signedQueuePlayedChanges.value++;
+          }
+        }),
       _queueController.queueStream.listen((q) {
         final isStartupSeed = !_receivedInitialQueueEmission;
         _receivedInitialQueueEmission = true;
@@ -729,79 +1318,126 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return unplayedManualItems(queue, currentIndex);
   }
 
-  /// Continues playback past the natural end of the queue.
-  ///
-  /// Runs only for a natural completion: [QueueTimelineController]
-  /// .queueExhaustedStream is fed exclusively by the repeat-off completion path,
-  /// so a manual stop, pause, or skip never reaches here.
-  ///
-  /// Every failure degrades to the historical silent stop. The listener did not
-  /// ask for this fetch, so an offline library must not raise a
-  /// [playbackError] or a toast — the queue simply ends, exactly as it did
-  /// before the feature existed.
   void _cancelContinuation() {
     _continuationAttempt = null;
     _queueController.cancelContinuation();
   }
 
+  /// Continues playback past the natural end of the queue.
+  ///
+  /// The shared repeat-off completion path preserves Shuffle's behavior.
+  /// Radio additionally requires an earned traversal of the owning row.
+  ///
+  /// Every failure degrades to the historical silent stop. The listener did not
+  /// ask for this fetch, so an offline library must not raise a
+  /// [playbackError] or a toast — the queue simply ends, exactly as it did
+  /// before the feature existed.
   Future<void> _handleQueueExhausted(Object event) async {
-    final source = _continuationSource;
+    final mode = _endOfQueueMode;
+    final shuffle =
+        mode == EndOfQueueMode.shuffleLibrary ? _continuationSource : null;
+    final radio =
+        mode == EndOfQueueMode.similarRadio ? _radioContinuationSource : null;
+    final finalItem = currentItem;
     if (_disposed ||
-        _endOfQueueMode == EndOfQueueMode.off ||
-        source == null ||
+        (shuffle == null && radio == null) ||
         !_queueController.isCurrentExhaustion(event) ||
+        (radio != null && !_queueController.isCurrentRadioExhaustion(event)) ||
         !_queueController.session.continuationAllowed ||
         _mixPreview != null ||
         _continuationAttempt != null ||
-        currentItem == null) {
+        finalItem == null) {
       return;
     }
     final attempt = Object();
     _continuationAttempt = attempt;
-    _queueController.beginContinuation(event);
+    _queueController.beginContinuation(event, radio: radio != null);
     final playGeneration = _playRequestGeneration;
     final transportGeneration = _transportCommandGeneration;
-    bool stillCurrent() =>
-        !_disposed &&
-        identical(_continuationAttempt, attempt) &&
-        _endOfQueueMode != EndOfQueueMode.off &&
-        _queueController.isCurrentExhaustion(event) &&
-        playGeneration == _playRequestGeneration &&
-        transportGeneration == _transportCommandGeneration;
-    final hardExcluded = <String>{currentItem!.id};
-    var next =
-        currentIndex == null ? null : nextQueueIndexInPlayOrder(currentIndex!);
-    while (next != null) {
-      hardExcluded.add(queue[next].id);
-      next = nextQueueIndexInPlayOrder(next);
+    final accountGeneration = _accountGeneration;
+    final queueIncarnation = _queueController.queueIncarnation;
+    final finalScope =
+        radio == null ? null : signedSourceBindingForItem(finalItem)?.authScope;
+    final hardExcluded = <String>{finalItem.id};
+    if (shuffle != null) {
+      var next = currentIndex == null
+          ? null
+          : nextQueueIndexInPlayOrder(currentIndex!);
+      while (next != null) {
+        hardExcluded.add(queue[next].id);
+        next = nextQueueIndexInPlayOrder(next);
+      }
     }
+    final queueIds =
+        radio == null ? const <String>[] : [for (final item in queue) item.id];
+    final radioSeeds = radio == null
+        ? const <String>[]
+        : _queueController.radioSeedsNewestFirst();
     final deadline = DateTime.now().add(_continuationTimeout);
     Duration remaining() => deadline.difference(DateTime.now());
-    try {
+    Future<void> continuePlayback(bool Function() authCurrent) async {
+      bool stillCurrent() =>
+          _isCurrentAccount(accountGeneration) &&
+          authCurrent() &&
+          (finalScope?.isCurrent ?? true) &&
+          identical(_continuationAttempt, attempt) &&
+          _endOfQueueMode == mode &&
+          _queueController.isCurrentExhaustion(event) &&
+          queueIncarnation == _queueController.queueIncarnation &&
+          playGeneration == _playRequestGeneration &&
+          transportGeneration == _transportCommandGeneration;
+      bool ownsExhaustion() =>
+          stillCurrent() &&
+          (radio == null || _queueController.isCurrentRadioExhaustion(event));
+      if (!ownsExhaustion()) return;
       final account = await _accountIdProvider?.call();
-      if (!stillCurrent()) return;
+      if (!ownsExhaustion() ||
+          (radio != null && _accountIdProvider != null && account == null)) {
+        return;
+      }
       Future<bool> sameAccount() async =>
           _accountIdProvider == null ||
           (account != null && account == await _accountIdProvider!.call());
-      final tracks = await source
-          .fetch(
-              excludeTrackIds: hardExcluded,
-              recentTrackIds: List.of(_recentTrackIds),
-              limit: _continuationBatchSize)
+      final recent = List.of(_recentTrackIds);
+      final tracks = await (radio != null
+              ? radio.fetch(
+                  finalTrackId: finalItem.id,
+                  earlierTrackIdsNewestFirst: radioSeeds,
+                  queueTrackIds: queueIds.reversed,
+                  recentTrackIdsNewestFirst: recent.reversed,
+                  limit: _continuationBatchSize,
+                  stillCurrent: ownsExhaustion)
+              : shuffle!.fetch(
+                  excludeTrackIds: hardExcluded,
+                  recentTrackIds: recent,
+                  limit: _continuationBatchSize))
           .timeout(remaining());
-      if (tracks.isEmpty || !await sameAccount() || !stillCurrent()) return;
-      final resolved =
-          await _sourceResolver.resolveQueue(tracks).timeout(remaining());
-      if (resolved.isEmpty || !await sameAccount() || !stillCurrent()) return;
+      if (tracks.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
+      final resolved = await _sourceResolver
+          .resolveQueue(tracks,
+              stillCurrent: radio == null ? null : ownsExhaustion)
+          .timeout(remaining());
+      if (resolved.isEmpty || !await sameAccount() || !ownsExhaustion()) return;
       await _queueController.continueExhaustedQueue(
           event,
           [
             for (final item in resolved)
               markOrigin(item, queueOriginContinuation),
           ],
+          radio: radio != null,
           stillCurrent: stillCurrent);
+    }
+
+    try {
+      if (radio != null) {
+        await radio.inRequestAuthSession(continuePlayback);
+      } else {
+        await continuePlayback(() => true);
+      }
     } catch (error) {
-      if (kDebugMode) debugPrint('End-of-queue continuation skipped: $error');
+      if (kDebugMode) {
+        debugPrint('End-of-queue continuation skipped (${error.runtimeType})');
+      }
     } finally {
       if (identical(_continuationAttempt, attempt)) {
         _continuationAttempt = null;
@@ -1392,10 +2028,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final commandGeneration = ++_transportCommandGeneration;
     final playRequest = _playRequestGeneration;
     final account = _accountGeneration;
+    final signedSelection = _queueController.signedSelectionRevision;
     bool stillOrdinary() =>
         _isCurrentAccount(account) &&
         commandGeneration == _transportCommandGeneration &&
         playRequest == _playRequestGeneration &&
+        signedSelection == _queueController.signedSelectionRevision &&
         (incumbentScope?.isCurrent ?? true);
     await accountRetirement;
     if (!stillOrdinary()) return;
@@ -1786,9 +2424,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   Future<void> skipToNext() async {
-    _cancelContinuation();
-    _transportCommandGeneration++;
-    await _queueController.skipToNext();
+    await _queueController.skipToNext(claimResume: () {
+      _cancelContinuation();
+      final command = ++_transportCommandGeneration;
+      final playRequest = _playRequestGeneration;
+      return () =>
+          !_disposed &&
+          _accountRetirement == null &&
+          command == _transportCommandGeneration &&
+          playRequest == _playRequestGeneration;
+    });
   }
 
   Future<void> skipToPrevious() async {
@@ -1999,6 +2644,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   void dispose() {
     _disposed = true;
+    _revokePlayedAccount();
+    _signedQueuePlayedAuth?.sessionChanges.removeListener(_playedAuthChanged);
+    _signedQueuePlayedAuth?.playedProjectionInvalidations
+        .removeListener(_playedProjectionInvalidated);
+    _signedQueuePlayedChanges.dispose();
     _cancelContinuation();
     if (_persistenceTimer != null) _flushPersistence();
     for (final sub in _subscriptions) {
@@ -2007,6 +2657,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     unawaited(_queueController.dispose());
     super.dispose();
   }
+}
+
+final class _PlayedAccount {
+  _PlayedAccount(this.accountId, this.playbackAccount, this.scope);
+  final String accountId;
+  final int playbackAccount;
+  final AuthSessionScope scope;
+  final occurrences = <SignedQueuePlayedOccurrence>{};
 }
 
 /// The DJ deck's lane signal, projected from one [PlaybackSnapshot].

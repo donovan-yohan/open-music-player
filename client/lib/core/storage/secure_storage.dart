@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../auth/auth_tokens.dart' show accountIdFromAccessToken;
 import 'token_storage_backend.dart';
 import 'token_storage_platform.dart';
 import '../platform/desktop_initialization.dart';
@@ -21,6 +22,10 @@ class _TokenSession extends ChangeNotifier {
   int epoch = 0;
   int credentials = 0;
   bool ready = true;
+  // A null record means no admitted credentials in this epoch. A record with
+  // no ID means this epoch cannot establish a consistent Played owner.
+  ({String? accountId})? playedAccount;
+  final playedProjectionInvalidations = ValueNotifier<int>(0);
   Future<void>? tail;
   Future<bool>? refresh;
   int? refreshEpoch;
@@ -39,11 +44,28 @@ class _TokenSession extends ChangeNotifier {
     return result;
   }
 
-  void changed() => notifyListeners();
+  void commit(String accessToken, {required bool opensSession}) {
+    final id = accountIdFromAccessToken(accessToken);
+    final previous = playedAccount;
+    final acceptedId = previous == null || previous.accountId == id ? id : null;
+    playedAccount = (accountId: acceptedId);
+    credentials++;
+    if (opensSession) {
+      ready = true;
+      notifyListeners();
+    }
+    if (previous?.accountId != null && acceptedId == null) {
+      // Same-epoch credit can retire without retiring the ordinary session
+      // or interrupting bearer publication, including a repeated intent commit.
+      playedProjectionInvalidations.value++;
+    }
+  }
+
   void revoke() {
     epoch++;
     credentials++;
     ready = false;
+    playedAccount = null;
     notifyListeners();
   }
 }
@@ -72,6 +94,11 @@ class SecureStorage {
                 : _defaultSession;
 
   Listenable get sessionChanges => _session;
+
+  /// Optional presentation invalidation when a credential commit loses
+  /// accepted Played identity in the same epoch. No credential is exposed.
+  Listenable get playedProjectionInvalidations =>
+      _session.playedProjectionInvalidations;
   int get sessionEpoch => _session.epoch;
   AuthSessionScope captureSession() =>
       AuthSessionScope._(_session, _session.epoch, _session.ready);
@@ -84,6 +111,10 @@ class SecureStorage {
       identical(scope._owner, _session) && scope.epoch == _session.epoch;
   bool accepts(AuthSessionScope scope) => ownsIntent(scope) && scope.isCurrent;
 
+  /// Nonsecret Played scoping only, never bearer or authentication authority.
+  String? acceptedPlayedAccountIdFor(AuthSessionScope scope) =>
+      accepts(scope) ? _session.playedAccount?.accountId : null;
+
   Future<void> saveTokens(
       {required String accessToken, required String refreshToken}) async {
     final scope = beginAuthIntent();
@@ -95,21 +126,19 @@ class SecureStorage {
           {required String accessToken, required String refreshToken}) =>
       _session.serial(() async {
         if (!ownsIntent(scope)) return false;
-        if (!await _publishTokens(scope,
-            accessToken: accessToken, refreshToken: refreshToken)) {
-          return false;
-        }
-        _session.credentials++;
-        _session.ready = true;
-        _session.changed();
-        return true;
+        return _publishTokens(scope,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            opensSession: true);
       });
 
   /// Called only inside the credential lane. A backend may publish one token
   /// before another write fails, so every failed save must finish cleanup before
   /// a queued replacement can run. Revoke locally even if deletion also fails.
   Future<bool> _publishTokens(AuthSessionScope scope,
-      {required String accessToken, required String refreshToken}) async {
+      {required String accessToken,
+      required String refreshToken,
+      required bool opensSession}) async {
     try {
       await _tokens.saveTokens(
           accessToken: accessToken, refreshToken: refreshToken);
@@ -122,6 +151,7 @@ class SecureStorage {
       await _tokens.clearTokens();
       return false;
     }
+    _session.commit(accessToken, opensSession: opensSession);
     return true;
   }
 
@@ -168,13 +198,10 @@ class SecureStorage {
           if (_session.epoch == retiredEpoch) _session.ready = true;
           return false;
         }
-        if (!await _publishTokens(scope,
+        return _publishTokens(scope,
             accessToken: tokens.accessToken,
-            refreshToken: tokens.refreshToken)) {
-          return false;
-        }
-        _session.credentials++;
-        return true;
+            refreshToken: tokens.refreshToken,
+            opensSession: false);
       });
     })()
         .whenComplete(() {

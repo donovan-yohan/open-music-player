@@ -85,6 +85,7 @@ struct PerformanceReceipt {
 // The two signed output slots. A vacant slot's key is {0, last generation};
 // before its first assignment the generation is also zero.
 enum class MixerDeck : uint32_t { A = 0, B = 1 };
+namespace mixer { enum class EqBand : std::uint32_t; }
 struct MixerAssignment { uint64_t identity = 0, generation = 0; };
 struct MixerPair { MixerAssignment a, b; };
 enum class MixerResult : uint64_t { None, Applied, Refused };
@@ -96,6 +97,8 @@ struct MixerReceipt {
 struct DeckSnapshot {
     uint64_t generation = 0;
     uint64_t identity = 0;
+    // Most recent successful Play applied to this assignment and traversal.
+    uint64_t appliedPlaySequence = 0;
     double sourceFrame = 0;
     double rate = 0;
     bool playing = false;
@@ -408,6 +411,8 @@ public:
     // Independent of signedPerformance (loops/cues), not for authored schedules.
     bool setMixerFilter(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                         MixerAssignment assignment, double position) noexcept;
+    bool setMixerEq(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                    MixerAssignment assignment, mixer::EqBand band, double db) noexcept;
     bool setMixerFader(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                        MixerAssignment assignment, double gain) noexcept;
     bool setMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair,
@@ -447,7 +452,7 @@ public:
     void renderOutput(float* stereoOutput, uint32_t frames, uint64_t outputStreamEpoch,
                       MasterChunk* chunk) noexcept;
     // Two non-overlapping interleaved stereo destinations, each 2 * frames.
-    // Cue gets the unity sum of selected resident post-filter taps, without
+    // Cue gets the unity sum of selected resident post-EQ/filter taps, without
     // another render clock or transport/DJ attenuation. Null discards the bus.
     void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
                              uint64_t outputStreamEpoch, MasterChunk* chunk = nullptr) noexcept;

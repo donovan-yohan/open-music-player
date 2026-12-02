@@ -102,16 +102,24 @@ void main() {
     expect(storedMode(preferences), EndOfQueueMode.off);
   });
 
-  testWidgets('only implemented modes are offered', (tester) async {
-    await pumpPlaybackSettings(tester);
-
+  testWidgets('choosing Similar tracks radio persists and restores the choice',
+      (tester) async {
+    final preferences = await pumpPlaybackSettings(tester);
     await tester.tap(find.byKey(const ValueKey('settings_end_of_queue')));
     await tester.pumpAndSettle();
 
-    // Phase 2's similar-track radio has no source yet, so it must not be
-    // selectable — an option the playback core cannot honor is worse than an
-    // option that is not offered.
-    expect(find.byType(RadioListTile<EndOfQueueMode>), findsNWidgets(2));
-    expect(find.textContaining('radio', findRichText: true), findsNothing);
+    final radio =
+        find.byKey(const ValueKey('settings_end_of_queue_similarRadio'));
+    expect(radio, findsOneWidget);
+    expect(find.byType(RadioListTile<EndOfQueueMode>), findsNWidgets(3));
+    await tester.tap(radio);
+    await tester.pumpAndSettle();
+    expect(storedMode(preferences)?.name, 'similarRadio');
+    expect(find.textContaining('Similar tracks radio ·'), findsOneWidget);
+
+    final saved = preferences.getString('app_settings')!;
+    await tester.pumpWidget(const SizedBox.shrink());
+    await pumpPlaybackSettings(tester, initialValues: {'app_settings': saved});
+    expect(find.textContaining('Similar tracks radio ·'), findsOneWidget);
   });
 }

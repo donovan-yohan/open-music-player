@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../features/desktop/desktop_listening_shell.dart';
 import '../features/desktop/desktop_play_along_host.dart';
+import '../features/desktop/desktop_queue_dj_visit.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -43,12 +44,33 @@ GoRouter createRouter(
 }) {
   final mixEditorKey = GlobalKey<DesktopMixEditorScreenState>();
   final rootRouteObserver = RouteObserver<ModalRoute<dynamic>>();
-  return GoRouter(
+  final queueDjExit = DesktopQueueDjExit(authState);
+  final pendingQueueExits = <Object, RouteInformation>{};
+  RouteInformation? rejectedQueueExit;
+  late final GoRouter router;
+  router = GoRouter(
     navigatorKey: _rootNavigatorKey,
     observers: [rootRouteObserver],
     initialLocation: _initialRoute,
     refreshListenable: authState,
-    redirect: (context, state) => _authRedirect(authState, state),
+    redirect: (context, state) {
+      final requested = router.routeInformationProvider.value;
+      if (!identical(rejectedQueueExit, requested)) rejectedQueueExit = null;
+      Uri? unlockReturn;
+      if (authState.isBiometricLocked) {
+        final committed = router.routerDelegate.currentConfiguration.uri;
+        // Auth refresh can reparse a pending or rejected exit before Flutter
+        // reports the committed Queue back to the provider after the frame.
+        // Only that exact request is excluded from Unlock's return target.
+        if (committed.path == '/queue' &&
+            (identical(rejectedQueueExit, requested) ||
+                pendingQueueExits.values
+                    .any((attempt) => identical(attempt, requested)))) {
+          unlockReturn = committed;
+        }
+      }
+      return _authRedirect(authState, state, unlockReturn: unlockReturn);
+    },
     routes: [
       GoRoute(path: '/', builder: (context, state) => const SplashScreen()),
       GoRoute(
@@ -144,7 +166,7 @@ GoRouter createRouter(
       ShellRoute(
         navigatorKey: _shellNavigatorKey,
         builder: (context, state, child) {
-          return ScaffoldWithNavBar(child: child);
+          return ScaffoldWithNavBar(queueDjExit: queueDjExit, child: child);
         },
         routes: [
           GoRoute(
@@ -193,6 +215,31 @@ GoRouter createRouter(
           ),
           GoRoute(
             path: '/queue',
+            onExit: (_) {
+              // Auth retirement must not wait for an interactive dialog.
+              if (!authState.isAuthenticated || authState.isBiometricLocked) {
+                return true;
+              }
+              final requested = router.routeInformationProvider.value;
+              final decision = queueDjExit.confirm?.call() ?? true;
+              if (decision is! Future<bool>) return decision;
+              final intent = Object();
+              pendingQueueExits[intent] = requested;
+              Future<bool> settleExit() async {
+                try {
+                  final approved = await decision;
+                  if (identical(
+                      router.routeInformationProvider.value, requested)) {
+                    rejectedQueueExit = approved ? null : requested;
+                  }
+                  return approved;
+                } finally {
+                  pendingQueueExits.remove(intent);
+                }
+              }
+
+              return settleExit();
+            },
             pageBuilder: (context, state) =>
                 const NoTransitionPage(child: QueueScreen()),
           ),
@@ -210,15 +257,17 @@ GoRouter createRouter(
       ),
     ],
   );
+  return router;
 }
 
-String? _authRedirect(AuthState authState, GoRouterState state) {
+String? _authRedirect(AuthState authState, GoRouterState state,
+    {Uri? unlockReturn}) {
   final path = state.uri.path;
   const publicPaths = {'/', '/unlock', '/login', '/register', '/share'};
   final isPublicPath = publicPaths.contains(path);
 
   if (authState.isBiometricLocked && path != '/unlock') {
-    final next = Uri.encodeComponent(state.uri.toString());
+    final next = Uri.encodeComponent((unlockReturn ?? state.uri).toString());
     return '/unlock?next=$next';
   }
 
@@ -261,6 +310,7 @@ class ScaffoldWithNavBar extends StatelessWidget {
     super.key,
     required this.child,
     this.miniPlayer,
+    this.queueDjExit,
   });
 
   final Widget child;
@@ -268,12 +318,14 @@ class ScaffoldWithNavBar extends StatelessWidget {
   /// Optional chrome override for embedded/test shells. Production selects the
   /// mobile mini-player or desktop transport without changing playback owners.
   final Widget? miniPlayer;
+  final DesktopQueueDjExit? queueDjExit;
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 960) {
+        if (constraints.maxWidth < 960 &&
+            !(queueDjExit?.keepDesktop?.call() ?? false)) {
           return _MobileShell(
             miniPlayer: miniPlayer ?? const MiniPlayer(),
             selectedIndex: _calculateSelectedIndex(context),
@@ -295,6 +347,7 @@ class ScaffoldWithNavBar extends StatelessWidget {
                   compact: compact,
                   selectedIndex: selectedIndex,
                   onDestinationSelected: onDestinationSelected,
+                  queueDjExit: queueDjExit,
                   child: child,
                 )
               : DesktopListeningShell(

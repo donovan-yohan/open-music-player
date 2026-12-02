@@ -390,7 +390,7 @@ RenderParagraph _paragraph(WidgetTester tester, Finder text) =>
     tester.renderObject<RenderParagraph>(
         find.descendant(of: text, matching: find.byType(RichText)));
 
-Future<_FixtureHttp> _pump(WidgetTester tester,
+Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
     {double width = 960,
     double scale = 1,
     bool empty = true,
@@ -403,7 +403,7 @@ Future<_FixtureHttp> _pump(WidgetTester tester,
     ..devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  final http = _FixtureHttp(empty: empty, name: name);
+  final http = PlaylistFixtureHttp(empty: empty, name: name);
   HttpOverrides.global = http;
   final playback = _Playback();
   final downloads = _Downloads();
@@ -499,8 +499,8 @@ class _Downloads extends ChangeNotifier implements DownloadState {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _Call {
-  _Call(this.method, this.uri);
+class PlaylistFixtureCall {
+  PlaylistFixtureCall(this.method, this.uri);
   final String method;
   final Uri uri;
   String body = '';
@@ -508,12 +508,15 @@ class _Call {
 
 // Controlled transport only: actual route, PlaylistService, ApiClient and JSON
 // decoder are production. This is widget evidence, not backend/native proof.
-class _FixtureHttp extends HttpOverrides {
-  _FixtureHttp({required this.empty, required this.name});
+class PlaylistFixtureHttp extends HttpOverrides {
+  PlaylistFixtureHttp(
+      {required this.empty, required this.name, this.tracks = const {}})
+      : ids = tracks.keys.toList();
   final bool empty;
+  final Map<int, ({String title, int durationMs})> tracks;
   String name;
-  final requests = <_Call>[];
-  final ids = <int>[];
+  final requests = <PlaylistFixtureCall>[];
+  final List<int> ids;
   Map<String, Object> get playlist => {
         'id': 7,
         'name': name,
@@ -526,9 +529,9 @@ class _FixtureHttp extends HttpOverrides {
   Map<String, Object> track(int id) => {
         'id': id,
         'identity_hash': 'fixture-$id',
-        'title': 'Harbour recording $id',
+        'title': tracks[id]?.title ?? 'Harbour recording $id',
         'artist': 'Field ensemble',
-        'duration_ms': 200000,
+        'duration_ms': tracks[id]?.durationMs ?? 200000,
         'created_at': '2026-01-01T00:00:00Z',
         'updated_at': '2026-01-01T00:00:00Z',
       };
@@ -538,7 +541,7 @@ class _FixtureHttp extends HttpOverrides {
     return _Http(this);
   }
 
-  Object respond(_Call call) {
+  Object respond(PlaylistFixtureCall call) {
     if (call.method == 'GET' && call.uri.path == '/api/v1/playlists/7') {
       return playlist;
     }
@@ -578,14 +581,14 @@ class _FixtureHttp extends HttpOverrides {
 
 class _Http extends Fake implements HttpClient {
   _Http(this.fixture);
-  final _FixtureHttp fixture;
+  final PlaylistFixtureHttp fixture;
   @override
   set idleTimeout(Duration value) {}
   @override
   set connectionTimeout(Duration? value) {}
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
-    final call = _Call(method, url);
+    final call = PlaylistFixtureCall(method, url);
     fixture.requests.add(call);
     return _Request(call, () => fixture.respond(call));
   }
@@ -604,7 +607,7 @@ class _Headers extends Fake implements HttpHeaders {
 
 class _Request extends Fake implements HttpClientRequest {
   _Request(this.call, this.response);
-  final _Call call;
+  final PlaylistFixtureCall call;
   final Object Function() response;
   @override
   final headers = _Headers();

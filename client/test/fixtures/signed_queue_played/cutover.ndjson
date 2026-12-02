@@ -1,0 +1,2 @@
+{"method":"playedAck","request":{"final":false,"outputEpoch":1,"through":2,"token":"5C0B5C35-8B32-41AA-93E9-F79888C3362B"},"success":{"acknowledgedThrough":2,"finalAcknowledged":false,"outputEpoch":1,"schema":1,"token":"5C0B5C35-8B32-41AA-93E9-F79888C3362B"}}
+{"method":"playedAck","request":{"final":true,"outputEpoch":1,"through":4,"token":"5C0B5C35-8B32-41AA-93E9-F79888C3362B"},"success":{"acknowledgedThrough":4,"finalAcknowledged":true,"outputEpoch":1,"schema":1,"token":"5C0B5C35-8B32-41AA-93E9-F79888C3362B"}}

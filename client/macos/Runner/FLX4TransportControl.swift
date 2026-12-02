@@ -365,6 +365,18 @@ final class FLX4TransportControl {
     }
   }
 
+  // Called in the same withOwnedDriver turn that observed the exact automatic
+  // A Play receipt. Only playback intent changes; keep the route, epoch and
+  // any captured gesture on the already accepted attachment.
+  func acknowledgeAutomaticPrimaryPlay(_ accepted: Assignment) {
+    dispatchPrecondition(condition: .onQueue(lane))
+    guard !driverRevoked, !leftTransaction, accepted.owner == claim?.owner,
+      accepted.playback == .playing, lastAccepted?.generation == accepted.generation,
+      accept(accepted) else { return }
+    lastAccepted = accepted
+    if left.assignment != nil { left.assignment = accepted }
+  }
+
   // Do not retire an in-flight ordinary command or revive input after a
   // lifecycle change just because a passive poll observes EOF.
   func endedOwnedPlayback(_ expected: Claim) {

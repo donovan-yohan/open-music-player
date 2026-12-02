@@ -43,7 +43,8 @@ class SignedAudioDescriptor {
   final int? channels;
   final String? etag;
   final String? storageKeyVersion;
-  final String? sourceRevision;
+  final String? sourceRevision, librarySourceRevision, sourceSha256;
+  final int? sourceDurationMs;
   SignedAudioSourceBinding? get sourceBinding => _sourceBindings[this];
 
   const SignedAudioDescriptor({
@@ -59,6 +60,9 @@ class SignedAudioDescriptor {
     this.etag,
     this.storageKeyVersion,
     this.sourceRevision,
+    this.librarySourceRevision,
+    this.sourceSha256,
+    this.sourceDurationMs,
   });
 
   factory SignedAudioDescriptor.fromJson(Map<String, dynamic> json) {
@@ -89,6 +93,10 @@ class SignedAudioDescriptor {
       etag: json['etag'] as String?,
       storageKeyVersion: json['storageKeyVersion'] as String?,
       sourceRevision: parsePlaybackRevision(json['sourceRevision']),
+      librarySourceRevision:
+          parsePlaybackRevision(json['librarySourceRevision']),
+      sourceSha256: json['sourceSha256'] as String?,
+      sourceDurationMs: json['sourceDurationMs'] as int?,
     );
   }
 
@@ -211,6 +219,7 @@ class SignedAudioUrlService {
   Future<SignedAudioUrlResponse> requestDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
+    bool Function()? stillCurrent,
   }) async {
     final normalizedIds = _normalizeTrackIds(trackIds);
     if (normalizedIds.isEmpty) {
@@ -228,9 +237,7 @@ class SignedAudioUrlService {
     try {
       final api = _api;
       final scope = api?.captureRequestAuthSession();
-      final data = api == null || scope == null
-          ? await _request(body)
-          : await api.inAuthSession(scope, () => _request(body));
+      final data = await _request(body, scope, stillCurrent);
       final response = SignedAudioUrlResponse.fromJson(data);
       if (scope != null && api!.acceptsAuthSession(scope)) {
         for (final descriptor in response.urls) {
@@ -304,11 +311,13 @@ class SignedAudioUrlService {
   Future<Map<int, SignedAudioDescriptor>> requireDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
+    bool Function()? stillCurrent,
   }) async {
     final normalizedIds = _normalizeTrackIds(trackIds);
     final response = await requestDescriptors(
       normalizedIds,
       ttlSeconds: ttlSeconds,
+      stillCurrent: stillCurrent,
     );
     final descriptors = response.byTrackId;
 
@@ -342,7 +351,8 @@ class SignedAudioUrlService {
     return descriptors;
   }
 
-  Future<Map<String, dynamic>> _request(Map<String, dynamic> body) async {
+  Future<Map<String, dynamic>> _request(Map<String, dynamic> body,
+      AuthSessionScope? scope, bool Function()? stillCurrent) async {
     final requester = _requester;
     if (requester != null) {
       return requester(body);
@@ -356,10 +366,16 @@ class SignedAudioUrlService {
       );
     }
 
-    final response = await api.post<Map<String, dynamic>>(
-      '/playback/urls',
-      data: body,
-    );
+    final response = stillCurrent == null
+        ? await api.inAuthSession(scope!,
+            () => api.post<Map<String, dynamic>>('/playback/urls', data: body))
+        : await api.sessionRequest<Map<String, dynamic>>(
+            scope!,
+            '/playback/urls',
+            method: 'POST',
+            data: body,
+            stillCurrent: stillCurrent,
+          );
     final data = response.data;
     if (data == null) {
       throw const SignedAudioUrlException(
