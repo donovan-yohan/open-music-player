@@ -1473,18 +1473,41 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // The passive queue is being replaced; the active one is not. Read it
     // before _beginPlaybackReplacement empties the controller.
     final carriedOver = _manualCarryOver();
+    final recoverSigner = !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.macOS &&
+        context?.kind == PlaybackContextKind.playlist;
+    final scope =
+        recoverSigner ? _signedAudioUrlService.captureRequestScope() : null;
 
     // Stamp (or clear) the attribution before playback starts so the player
     // updates immediately and a context-less play never leaves a stale label.
     final generation = await _beginPlaybackReplacement(context: context);
+    bool current() =>
+        _isCurrentPlayRequest(generation) && (scope?.isCurrent ?? true);
+    final guard = recoverSigner ? current : null;
 
     await _resolveSignedUrls(() async {
+      var resolvingSources = true;
+      bool canRetry(Object error) {
+        if (!current()) return false;
+        if (resolvingSources && error is SignedAudioUrlException) {
+          // Only the blocking signer may replay this explicit refusal. It
+          // spends the same one retry as existing expired-link recovery.
+          return error.code == 'PLAYBACK_URL_EXPIRED' ||
+              (error.statusCode == 503 && error.code == 'SERVICE_UNAVAILABLE');
+        }
+        return _isRecoverableObjectUrlFailure(error);
+      }
+
       await _startWithRecovery(() async {
+        if (!current()) return;
         final resolved = await _sourceResolver.resolveQueue(
           tracks,
           startIndex: startIndex,
+          stillCurrent: guard,
         );
-        if (!_isCurrentPlayRequest(generation)) return;
+        resolvingSources = false;
+        if (!current()) return;
         final startAt = resolved.isEmpty
             ? 0
             : startIndex.clamp(0, resolved.length - 1).toInt();
@@ -1493,12 +1516,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           carriedOver,
           startIndex: startAt,
         );
-        await _queueController.setQueue(items, initialIndex: startAt);
-        if (!_isCurrentPlayRequest(generation)) return;
+        await _queueController.setQueue(items,
+            initialIndex: startAt, guard: guard);
+        if (!current()) return;
         _persistAdmittedQueue();
-        await _queueController.play();
-      });
-    }, generation: generation);
+        await _queueController.play(guard: guard);
+      }, shouldRetry: recoverSigner ? canRetry : null);
+    },
+        generation: generation,
+        stillCurrent: guard,
+        reportFailedRefreshRetirement: scope != null);
   }
 
   /// Validates that the persisted plan retains Slice 1's canonical playlist
@@ -1933,15 +1960,15 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         guard: () => _isCurrentAccount(accountGeneration));
   }
 
-  /// Runs [start], retrying it once if the failure looks like a stale/expired
-  /// signed URL. The retry re-runs [start], which re-resolves the queue from
-  /// scratch — re-validating local artifacts and re-requesting fresh signed
-  /// descriptors for the remote tracks.
-  Future<void> _startWithRecovery(Future<void> Function() start) async {
+  /// Runs [start], retrying it once for a stale/expired signed URL or according
+  /// to the caller's [shouldRetry] policy. The retry re-resolves the queue from
+  /// scratch — re-validating local artifacts and requesting fresh descriptors.
+  Future<void> _startWithRecovery(Future<void> Function() start,
+      {bool Function(Object)? shouldRetry}) async {
     try {
       await start();
     } catch (error) {
-      if (!_isRecoverableObjectUrlFailure(error)) rethrow;
+      if (!(shouldRetry ?? _isRecoverableObjectUrlFailure)(error)) rethrow;
       await start();
     }
   }
@@ -1959,12 +1986,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> _resolveSignedUrls(
     Future<void> Function() action, {
     int? generation,
+    bool Function()? stillCurrent,
+    bool reportFailedRefreshRetirement = false,
   }) async {
     bool requestIsCurrent() =>
         generation == null || _isCurrentPlayRequest(generation);
+    bool canPublish() => requestIsCurrent() && (stillCurrent?.call() ?? true);
 
-    // A pause/stop or newer replacement may have won during the queue clear.
-    if (!requestIsCurrent()) return;
+    // A pause/stop, newer replacement, or auth retirement may have won during
+    // the queue clear. Only the generation that owns pending feedback may
+    // clear it; its auth scope need not still be current for cleanup.
+    if (!canPublish()) {
+      if (requestIsCurrent() && _isResolvingSignedUrl) {
+        _isResolvingSignedUrl = false;
+        notifyListeners();
+      }
+      return;
+    }
     _isResolvingSignedUrl = true;
     _playbackError = null;
     notifyListeners();
@@ -1973,13 +2011,20 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       await action();
     } on SignedAudioUrlException catch (error) {
       if (!requestIsCurrent()) return;
-      _playbackError = _userFacingPlaybackError(error);
+      // A rejected refresh can revoke this Play's own auth, without a newer
+      // Play or account taking over. The receipt is for feedback only.
+      final failedRefresh =
+          reportFailedRefreshRetirement && error.isFailedRefreshRetirement;
+      if (!failedRefresh && !canPublish()) return;
+      _playbackError = failedRefresh
+          ? 'Your session expired. Sign in again to play this playlist.'
+          : _userFacingPlaybackError(error);
       if (kDebugMode) {
         debugPrint('Playback URL resolution failed: ${error.code}');
       }
       rethrow;
     } catch (error) {
-      if (!requestIsCurrent()) return;
+      if (!canPublish()) return;
       _playbackError = error is UnsupportedError || error is StateError
           ? error.toString()
           : 'Playback failed before audio could start.';

@@ -243,6 +243,7 @@ void main() {
           '(revoked: $revoked)', () async {
         final backend = _PartialMemory();
         final storage = SecureStorage(tokenStorage: backend);
+        final oldScope = storage.captureSession();
         final outcome = _outcome(_publish(storage, publication));
         await backend.started.future;
         if (revoked) storage.beginAuthIntent();
@@ -254,6 +255,8 @@ void main() {
         expect(backend.clears, 1);
         expect(backend.access, isNull);
         expect(backend.refresh, isNull);
+        expect(oldScope.isCurrent, isFalse);
+        expect(oldScope.wasRetiredByFailedRefresh, isFalse);
         expect(storage.captureSession().isCurrent, isFalse);
       });
 
