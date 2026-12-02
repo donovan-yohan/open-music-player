@@ -20,14 +20,18 @@ part 'macos_signed_queue_peer.dart';
 part 'macos_signed_queue_played.dart';
 part 'macos_signed_queue_waveform_readback.dart';
 
+// Normal macOS builds expose DJ. The build overrides are for explicit opt-out
+// (including CI refusal tests); neither bypasses runtime output admission.
 bool get macosSignedQueueEnabled =>
-    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT') &&
+    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_TRANSPORT',
+        defaultValue: true) &&
     !kIsWeb &&
     defaultTargetPlatform == TargetPlatform.macOS;
 
 bool get macosSignedQueuePlayedEnabled =>
     macosSignedQueueEnabled &&
-    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED');
+    const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED',
+        defaultValue: true);
 
 String _newSignedQueueId() {
   final random = Random.secure();
