@@ -5,6 +5,41 @@ import 'signed_audio_url_service.dart';
 
 // Never put authority in serializable/public extras or restore it from storage.
 final _remoteBindings = Expando<SignedAudioSourceBinding>();
+final _cachedMp3Grants = Expando<CachedQueueMp3Grant>();
+
+final class CachedQueueMp3Grant {
+  const CachedQueueMp3Grant._(this.path, this.descriptor, this._cacheCurrent);
+
+  final String path;
+  final SignedAudioDescriptor descriptor;
+  final bool Function() _cacheCurrent;
+
+  // Rollback uses the ordinary voice's retained local lease, not the URL.
+  bool get authorizationCurrent => isCachedMp3IssuingSessionCurrent(descriptor);
+  bool get isCurrent => hasIssuedCachedMp3Grant(descriptor) && _cacheCurrent();
+
+  bool _matches(MediaItem item) =>
+      item.id == descriptor.trackId.toString() &&
+      item.extras?['preparedAudio'] != true &&
+      localArtifactPath(item) == path;
+}
+
+void bindCachedQueueMp3(MediaItem item, SignedAudioDescriptor descriptor,
+    bool Function() cacheCurrent) {
+  final path = localArtifactPath(item);
+  if (path == null || !hasIssuedCachedMp3Grant(descriptor) || !cacheCurrent()) {
+    return;
+  }
+  final grant = CachedQueueMp3Grant._(path, descriptor, cacheCurrent);
+  if (grant._matches(item)) _cachedMp3Grants[item] = grant;
+}
+
+CachedQueueMp3Grant? cachedQueueMp3GrantFor(MediaItem item) {
+  final grant = _cachedMp3Grants[item];
+  return grant != null && grant._matches(item) && grant.isCurrent
+      ? grant
+      : null;
+}
 
 SignedAudioSourceBinding? signedSourceBindingForItem(MediaItem item) {
   final binding = _remoteBindings[item];
@@ -30,6 +65,8 @@ MediaItem bindRemotePlaybackItem(
 /// a URL refresh. The receiver still checks the exact admitted URI and owner.
 MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
   _remoteBindings[to] = signedSourceBindingForItem(from);
+  final grant = cachedQueueMp3GrantFor(from);
+  _cachedMp3Grants[to] = grant != null && grant._matches(to) ? grant : null;
   copyPlaybackAnalysisOrigin(from, to);
   return to;
 }

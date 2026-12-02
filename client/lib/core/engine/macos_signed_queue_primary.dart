@@ -13,8 +13,7 @@ final class MacosSignedQueueDeckA {
   final MixClip? clip;
   final _PrimaryKey _incumbent, _key;
   final bool Function() _ownerCurrent, _selectionCurrent;
-  final Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> Function(
-      bool Function()) _acquire;
+  final Future<_AcquiredQueueSource?> Function(bool Function()) _acquire;
   PlaybackCacheLease? _pin;
   SignedQueueExtent? _extent;
   _Sample? _sample;
@@ -34,11 +33,13 @@ final class MacosSignedQueueDeckA {
   Future<bool> _load(SignedQueuePlayedLoad? played,
       {MacosSignedQueueDeckB? playingPeer}) async {
     final peerCurrent = playingPeer?.capturePlayingForPrimary();
-    bool current() =>
+    bool Function()? sourceCurrent;
+    bool selectionCurrent() =>
         _current &&
         _selectionCurrent() &&
         (peerCurrent?.call() ?? true) &&
         identical(_owner._work, this);
+    bool current() => selectionCurrent() && (sourceCurrent?.call() ?? true);
     Future<Map<String, Object>?> admission() async {
       if (playingPeer case final peer?) {
         try {
@@ -98,8 +99,9 @@ final class MacosSignedQueueDeckA {
       }
       final capturedAdmission = await admission();
       if (capturedAdmission == null || !current()) return false;
-      final source = await _acquire(current);
+      final source = await _acquire(selectionCurrent);
       if (source == null) return false;
+      sourceCurrent = source.admissionCurrent;
       final pin = _pin = source.pin;
       _owner._pins.add(pin);
       if (!current() ||
