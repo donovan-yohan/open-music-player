@@ -369,6 +369,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   bool get signedQueueTransportAvailable => _signedQueueTransport != null;
+  void vetoSignedStraightPlay() => _signedQueueTransport?.vetoStraightPlay();
+  Future<SignedStraightPlaySettlement?> settleSignedStraightPlay() async =>
+      _signedQueueTransport?.settleStraightPlay();
+  MacosSignedQueueDeckA? get signedStraightPrimary =>
+      _signedQueueTransport?.straightPrimary;
+  MacosSignedQueueDeckB? get signedStraightPeer =>
+      _signedQueueTransport?.straightPeer;
+  bool get signedStraightToneDiscoveryIdle =>
+      _signedQueueTransport?.straightToneDiscoveryIdle == true;
+  bool? get signedStraightOriginalAPlaying =>
+      _signedQueueTransport?.straightOriginalAPlaying;
   bool get signedQueueTransportInUse =>
       _signedQueueTransport?.hasCustody == true;
   bool get signedQueueDeckHostReady =>
@@ -490,7 +501,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   /// Explicit DJ entry only. Mounting Queue or listening never opens this
   /// output. Play Along retains its ordinary voice and analysis ownership.
-  Future<bool> activateSignedQueueTransport(bool Function() viewCurrent) async {
+  Future<bool> activateSignedQueueTransport(bool Function() viewCurrent,
+      {bool straightPlay = true}) async {
     final transport = _signedQueueTransport;
     if (transport == null || _mixPreview != null || _isResolvingSignedUrl) {
       return false;
@@ -500,13 +512,35 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final intent = _transportCommandGeneration;
     final play = _playRequestGeneration;
     bool owner() => _isCurrentAccount(account) && viewCurrent();
+    bool currentIntent() =>
+        owner() &&
+        intent == _transportCommandGeneration &&
+        play == _playRequestGeneration &&
+        _mixPreview == null &&
+        !_isResolvingSignedUrl;
+    SignedStraightQueueCandidate? next(MixClip incumbent) {
+      final target = _queueController.signedStraightSuccessor(incumbent);
+      if (target == null) return null;
+      final cue = snapshot.cues
+          .where((cue) =>
+              cue.cueId == target.id && cue.queueItemId == target.queueItemId)
+          .singleOrNull;
+      if (cue == null) return null;
+      final capture = _captureSignedQueueCue(cue, owner);
+      bool current() => capture() && signedQueueDeckHostReady;
+      return (
+        clip: target,
+        item: cue.mediaItem,
+        current: current,
+        played: authScope == null
+            ? null
+            : _capturePlayedLoad(cue, authScope, account, current)
+      );
+    }
+
     return _queueController.trySelectSignedQueueBackend(
       ownerCurrent: owner,
-      transportCurrent: () =>
-          intent == _transportCommandGeneration &&
-          play == _playRequestGeneration &&
-          _mixPreview == null &&
-          !_isResolvingSignedUrl,
+      transportCurrent: currentIntent,
       prepare: (clip, current) async {
         final cue = currentCueFor(snapshot);
         if (cue == null ||
@@ -520,7 +554,19 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             ? null
             : _capturePlayedLoad(cue, authScope, account, loadCurrent);
         return transport.prepare(clip, cue.mediaItem, loadCurrent,
-            played: played);
+            played: played,
+            straight: straightPlay
+                ? (
+                    owner: owner,
+                    current: currentIntent,
+                    next: next,
+                    advance: _queueController.advanceSignedStraightPlay,
+                    exhaust: _queueController.finishSignedStraightPlay,
+                    assignmentsChanged: () {
+                      if (!_disposed) notifyListeners();
+                    },
+                  )
+                : null);
       },
     );
   }
@@ -531,6 +577,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       required bool Function() selectionCurrent,
       SignedQueueTrackPickHost? host,
       MacosSignedQueueDeckB? playingPeer}) async {
+    if (!routeCurrent() || !selectionCurrent()) return null;
+    vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
     final selected = snapshot.cues
         .where((cue) => cue.queueItemId == queueItemId)
@@ -662,6 +710,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<bool> setSignedQueuePrimaryPlaying(
       MacosSignedQueueDeckA? primary, bool playing,
       {required bool Function() routeCurrent}) async {
+    vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
     if (transport == null || !signedQueueDeckHostReady) return false;
     if (primary?.hasQueueOrigin == false) {
@@ -679,6 +728,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<bool> setSignedQueueCrossfader(
       MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer, double value,
       {required bool Function() routeCurrent}) async {
+    vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
     if (transport == null || !signedQueueDeckHostReady) return false;
     final a = _captureSignedQueueMixerDeck(
@@ -793,6 +843,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<bool> continueQueueFromDj(MacosSignedQueueDeckA? primary,
       {MacosSignedQueueDeckB? peer,
       required bool Function() routeCurrent}) async {
+    vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
     if (transport == null ||
         !signedQueueDeckHostReady ||

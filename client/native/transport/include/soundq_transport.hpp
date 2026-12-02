@@ -96,6 +96,8 @@ struct MixerReceipt {
 struct DeckSnapshot {
     uint64_t generation = 0;
     uint64_t identity = 0;
+    // Most recent successful Play applied to this assignment and traversal.
+    uint64_t appliedPlaySequence = 0;
     double sourceFrame = 0;
     double rate = 0;
     bool playing = false;

@@ -386,6 +386,10 @@ class QueueTimelineController {
     }, signedCommand: true);
   }
 
+  void finishSignedStraightPlay(MixClip clip) {
+    if (_nextQueueIndex() == null) _onSignedQueueEnd(clip);
+  }
+
   void _onSignedQueueEnd(MixClip clip) {
     final revision = _signedCommandRevision;
     final continuation = _continuationRevision;
@@ -2550,6 +2554,52 @@ class QueueTimelineController {
   /// different track than the one that will actually play.
   int? nextQueueIndexInPlayOrder(int queueIndex) =>
       _nextQueueIndexAfter(queueIndex);
+
+  MixClip? signedStraightSuccessor(MixClip incumbent) {
+    if (_disposed ||
+        !_engine.acceptsSignedQueueInput ||
+        !identical(incumbent, _currentClip()) ||
+        !_engine.model.isStraightListeningQueue) {
+      return null;
+    }
+    final next = _nextQueueIndex();
+    if (next == null) return null;
+    final id = _session.clipAt(next)?.queueItemId;
+    return id == null
+        ? null
+        : _engine.model.clips
+            .where((clip) => clip.queueItemId == id)
+            .singleOrNull;
+  }
+
+  Future<bool> advanceSignedStraightPlay(
+      MixClip incumbent,
+      MixClip target,
+      bool Function() owner,
+      Future<bool> Function(bool Function()) play,
+      void Function() commitClock) {
+    final revision = _signedCommandRevision;
+    final continuation = _continuationRevision;
+    bool ownsOccurrence() =>
+        owner() && identical(target, signedStraightSuccessor(incumbent));
+    bool maySubmit() =>
+        revision == _signedCommandRevision &&
+        continuation == _continuationRevision &&
+        ownsOccurrence();
+    return _enqueueCommand(() async {
+      // A newer intent can veto an unsubmitted Play but cannot erase an exact
+      // application on the still-owned successor. Lease/Queue retirement can.
+      if (!maySubmit() || !await play(maySubmit) || !ownsOccurrence()) {
+        return false;
+      }
+      _currentIndex = _nextQueueIndex();
+      _processingState = ProcessingState.ready;
+      commitClock();
+      _publishPosition(_engine.positionMs);
+      _publishQueueState(includeQueue: false);
+      return true;
+    }, signedCommand: true);
+  }
 
   int? _nextQueueIndexAfter(int current) {
     final orderIndex = _playOrder.indexOf(current);

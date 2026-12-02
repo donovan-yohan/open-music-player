@@ -246,6 +246,17 @@ SQ_API sq_transport_result sq_transport_detach_v2(sq_transport_device *host, uin
 SQ_API sq_transport_result sq_transport_poll_v2(sq_transport_device *host, uint64_t owner,
     sq_transport_snapshot_v2 *out);
 
+/* Optional extension of the same poll. Index each receipt by its slot in
+ * snapshot, whose callback owner, epoch, source, generation and traversal
+ * are its key. Zero means no matching post-block Play; a refill, Pause or
+ * natural end never writes a Play receipt. v1 and v2 layouts are unchanged. */
+typedef struct sq_transport_play_snapshot_v1 {
+  sq_transport_snapshot_v2 snapshot;
+  uint64_t applied_play_sequences[SQ_TRANSPORT_SLOT_COUNT];
+} sq_transport_play_snapshot_v1;
+SQ_API sq_transport_result sq_transport_poll_play_v1(sq_transport_device *host, uint64_t owner,
+    sq_transport_play_snapshot_v1 *out);
+
 /* One off-renderer candidate per occupied, explicitly committed file slot.
  * Stage consumes the FD under v2 rules, without changing either live deck.
  * Every operation is keyed to the same output, incumbent and candidate. */

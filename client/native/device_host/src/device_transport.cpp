@@ -900,8 +900,8 @@ sq_transport_result sq_transport_file_poll(sq_transport_device *h, uint64_t owne
   return status;
 }
 
-sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
-                                         sq_transport_snapshot_v2 *out) {
+static sq_transport_result poll_slots(sq_transport_device *h, uint64_t owner,
+                                      sq_transport_snapshot_v2 *out, uint64_t *plays) {
   if (!out) return SQ_TRANSPORT_INVALID;
   *out = {};
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
@@ -922,8 +922,29 @@ sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
     out->slots[slot].transport = common;
     fill_snapshot(h->slots[slot], snapshot.decks[slot], out->slots[slot].transport);
     out->slots[slot].file = h->slots[slot].file_state();
+    if (plays) {
+      const auto &d = h->slots[slot];
+      const auto &deck = snapshot.decks[slot];
+      // Snapshot publication can precede the post-block frontier. Also do
+      // not carry old callback evidence across an accepted replacement.
+      if (deck.appliedPlaySequence <= complete && d.file && !d.file->retiring &&
+          deck.identity == d.source.identity && deck.generation == d.source.generation)
+        plays[slot] = deck.appliedPlaySequence;
+    }
   }
   return status;
+}
+
+sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
+                                         sq_transport_snapshot_v2 *out) {
+  return poll_slots(h, owner, out, nullptr);
+}
+
+sq_transport_result sq_transport_poll_play_v1(sq_transport_device *h, uint64_t owner,
+                                              sq_transport_play_snapshot_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  return poll_slots(h, owner, &out->snapshot, out->applied_play_sequences);
 }
 
 sq_transport_result sq_transport_loop_submit_v1(sq_transport_device *h, uint64_t owner,

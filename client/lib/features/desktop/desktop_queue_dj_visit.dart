@@ -10,6 +10,11 @@ import '../../core/audio/playback_state.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
 
+typedef DesktopQueueDjMixInput = ({
+  bool Function() isCurrent,
+  ValueChanged<double> commit,
+});
+
 /// Per-router route-exit hook. The mounted desktop host owns the visit and
 /// dialog; a route that has no desktop host has nothing to retire.
 class DesktopQueueDjExit {
@@ -72,8 +77,14 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   int? _generation;
   Future<void>? _operation;
   PlaybackCue? _parked, _a, _b;
-  MacosSignedQueueDeckA? _primary;
-  MacosSignedQueueDeckB? _peer;
+  MacosSignedQueueDeckA? _manualPrimary, _observedStraightPrimary;
+  MacosSignedQueueDeckB? _manualPeer, _observedStraightPeer;
+  MacosSignedQueueDeckA? get _primary =>
+      _manualPrimary ?? (_acknowledged ? playback.signedStraightPrimary : null);
+  set _primary(MacosSignedQueueDeckA? value) => _manualPrimary = value;
+  MacosSignedQueueDeckB? get _peer =>
+      _manualPeer ?? (_acknowledged ? playback.signedStraightPeer : null);
+  set _peer(MacosSignedQueueDeckB? value) => _manualPeer = value;
   ({
     MacosSignedQueueDeckA? primary,
     MacosSignedQueueDeckB peer,
@@ -165,14 +176,24 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool get hasDeckA => a != null || libraryA != null;
   bool get hasDeckB => b != null || libraryB != null;
   PlaybackCue? get parked => ownsDock ? _parked : null;
-  PlaybackCue? get a =>
-      !_ready || _aUncertain || _primary?.isCurrent == false || !_contains(_a)
-          ? null
-          : _a;
-  PlaybackCue? get b =>
-      !_ready || _bUncertain || _peer?.isCurrent != true || !_contains(_b)
-          ? null
-          : _b;
+  PlaybackCue? _cue(String? cueId, String? queueItemId) =>
+      playback.snapshot.cues
+          .where((cue) => cue.cueId == cueId && cue.queueItemId == queueItemId)
+          .singleOrNull;
+  PlaybackCue? get a {
+    if (!_ready || _aUncertain || _primary?.isCurrent == false) return null;
+    final primary = _primary;
+    final cue =
+        primary == null ? _a : _cue(primary.occurrenceId, primary.queueItemId);
+    return _contains(cue) ? cue : null;
+  }
+
+  PlaybackCue? get b {
+    final peer = _peer;
+    if (!_ready || _bUncertain || peer?.isCurrent != true) return null;
+    final cue = _b ?? _cue(peer!.occurrenceId, peer.queueItemId);
+    return _contains(cue) ? cue : null;
+  }
 
   DesktopDjSourceSnapshot? waveformSource(DesktopDjSlot slot) {
     if (!_current(_visit) ||
@@ -192,7 +213,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   // Original A is the signed clock bound by PlaybackEngine at activation. It
   // is NOT a source-position read. Once replaced, only the exact ticket may
   // describe its acknowledged play intent.
-  bool get aPlaying => hasDeckA && (_primary?.playing ?? playback.isPlaying);
+  bool get aPlaying =>
+      hasDeckA &&
+      (_primary?.playing ??
+          playback.signedStraightOriginalAPlaying ??
+          playback.isPlaying);
   bool get bPlaying => hasDeckB && _peer!.playing;
   bool get canToggleA => _acceptsInput && hasDeckA;
   bool get canToggleB => _acceptsInput && hasDeckB;
@@ -286,13 +311,17 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         (_peer != null && b == null)) {
       return false;
     }
-    final playingA = aPlaying, playingB = bPlaying;
-    if (!playingA || !playingB) return playingA || playingB;
-    // An exact endpoint ACK only enables this action. The drained native
-    // certificate, not this value, decides whether and where Queue resumes.
-    final mix = appliedMix;
-    return mix == 0.0 || mix == 1.0;
+    return _peer == null ? aPlaying : _hasPairedContinueEndpoint;
   }
+
+  bool get _hasPairedContinueEndpoint => switch (appliedMix) {
+        // A paused or ended peer still has an occupied strip. Require the
+        // exact current pair's endpoint on a playing deck before draining.
+        // Only the native returned-master receipt can authorize resuming.
+        0.0 => aPlaying,
+        1.0 => bPlaying,
+        _ => false,
+      };
 
   bool _contains(PlaybackCue? cue) =>
       cue != null &&
@@ -575,8 +604,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final aTicket = _primary;
     final bTicket = _peer;
     final playing = primary ? aPlaying : bPlaying;
+    bool ownsDeck() =>
+        _current(visit) &&
+        (primary ? identical(_primary, aTicket) : identical(_peer, bTicket));
     _run(() async {
-      if (!_current(visit)) return;
+      if (!ownsDeck()) return;
       final accepted = primary
           ? await playback.setSignedQueuePrimaryPlaying(aTicket, !playing,
               routeCurrent: () => _current(visit))
@@ -589,13 +621,30 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         }
         _notice = 'Deck ${primary ? 'A' : 'B'} transport not confirmed';
       }
-    });
+    },
+        settledPlaySatisfiesAction: (settled) =>
+            !playing &&
+            ownsDeck() &&
+            settled.satisfiesPlayFor(primary ? aTicket : bTicket));
   }
 
-  void mix(double value, {int? capturedInput}) {
-    if (!canMix || (capturedInput != null && capturedInput != _inputEpoch)) {
-      return;
-    }
+  DesktopQueueDjMixInput? captureMix() {
+    if (!canMix) return null;
+    final input = _inputEpoch, a = _primary, b = _peer;
+    bool current() =>
+        input == _inputEpoch &&
+        canMix &&
+        identical(a, _primary) &&
+        identical(b, _peer);
+    return (
+      isCurrent: current,
+      commit: (value) {
+        if (current()) _mix(value);
+      },
+    );
+  }
+
+  void _mix(double value) {
     final visit = _visit;
     final aTicket = _primary;
     final bTicket = _peer!;
@@ -635,13 +684,20 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _run(() async {
       var resumed = false;
       try {
+        if (!identical(primary, _primary) || !identical(peer, _peer)) return;
         // The vacant A cutoff validates against the latest keyed sample.
         // The original A already has a core-owned observation cadence.
         if (primary != null && !await primary.refresh()) {
           if (_current(visit)) _notice = 'Deck A position not confirmed';
           return;
         }
-        if (!_current(visit)) return;
+        if (!_current(visit) ||
+            (peer != null &&
+                (!identical(primary, _primary) ||
+                    !identical(peer, _peer) ||
+                    !_hasPairedContinueEndpoint))) {
+          return;
+        }
         _returnAttempted = true;
         resumed = await _return.run(() => playback.continueQueueFromDj(primary,
             peer: peer, routeCurrent: () => _current(visit)));
@@ -716,7 +772,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           await _return.run(playback.returnToLegacyQueueBackend);
           released = !_custody;
         } catch (_) {/* The exact lease remains held. */}
-      });
+      }, returningPaused: true);
       // A retired visit can also be hidden and drained. Only a successful
       // paused return owned by this still-current request approves the exit.
       if (!current()) return false;
@@ -781,15 +837,42 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _peer = null;
     _appliedMix = null;
     _appliedTone.clear();
+    _observedStraightPrimary = null;
+    _observedStraightPeer = null;
   }
 
-  Future<void> _run(Future<void> Function() action, {bool activating = false}) {
+  Future<void> _run(Future<void> Function() action,
+      {bool activating = false,
+      bool returningPaused = false,
+      bool Function(SignedStraightPlaySettlement)?
+          settledPlaySatisfiesAction}) {
     assert(!busy);
+    if (!activating) playback.vetoSignedStraightPlay();
+    // Capture this turn at input admission; it may finish before the action
+    // microtask starts. A later turn cannot satisfy the captured click.
+    final straightTurn =
+        activating ? null : playback.settleSignedStraightPlay();
     _notice = null;
     _activating = activating;
     ++_inputEpoch;
+    final visit = _visit;
     final operation = _operation = Future<void>.microtask(() async {
       try {
+        SignedStraightPlaySettlement? settled;
+        try {
+          settled = await straightTurn;
+        } catch (_) {
+          // A failed turn cannot authorize another transport or mixer action.
+          // Paused return still joins it, then uses the existing guarded drain.
+          if (!returningPaused) {
+            if (_current(visit)) _notice = 'DJ transport not confirmed';
+            return;
+          }
+        }
+        if (settled != null &&
+            settledPlaySatisfiesAction?.call(settled) == true) {
+          return;
+        }
         if (!_disposed) await action();
       } finally {
         _operation = null;
@@ -815,9 +898,32 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       if (!busy && !_custody && _acknowledged) {
         _clearAssignments();
       }
+      if (_shown && _acknowledged && !busy) unawaited(_syncStraightTone());
       _changed();
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _syncStraightTone() async {
+    if (!playback.signedStraightToneDiscoveryIdle) return;
+    final visit = _visit;
+    final primary = playback.signedStraightPrimary;
+    final a = primary?.isCurrent == true ? primary : null;
+    var changed = false;
+    if (_manualPrimary == null && !identical(a, _observedStraightPrimary)) {
+      _observedStraightPrimary = a;
+      changed = true;
+      if (a != null) await _discoverTone(DesktopDjSlot.a, visit);
+    }
+    if (!_current(visit)) return;
+    final peer = playback.signedStraightPeer;
+    final b = peer?.isCurrent == true ? peer : null;
+    if (_manualPeer == null && !identical(b, _observedStraightPeer)) {
+      _observedStraightPeer = b;
+      changed = true;
+      if (b != null) await _discoverTone(DesktopDjSlot.b, visit);
+    }
+    if (changed && _current(visit)) _changed();
   }
 
   void _changed() {

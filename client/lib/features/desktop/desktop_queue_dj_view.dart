@@ -807,13 +807,19 @@ class _Mixer extends StatelessWidget {
               IconButton(
                   key: const ValueKey('queue_dj_mix_A'),
                   tooltip: 'Set crossfader to A',
-                  onPressed: visit.canMix ? () => visit.mix(0) : null,
+                  onPressed: switch (visit.captureMix()) {
+                    final mix? => () => mix.commit(0),
+                    null => null,
+                  },
                   icon: const Text('A')),
               Expanded(child: _CrossfaderTrack(visit: visit)),
               IconButton(
                   key: const ValueKey('queue_dj_mix_B'),
                   tooltip: 'Set crossfader to B',
-                  onPressed: visit.canMix ? () => visit.mix(1) : null,
+                  onPressed: switch (visit.captureMix()) {
+                    final mix? => () => mix.commit(1),
+                    null => null,
+                  },
                   icon: const Text('B')),
             ]),
           ]),
@@ -832,11 +838,13 @@ class _CrossfaderTrack extends StatefulWidget {
 
 class _CrossfaderTrackState extends State<_CrossfaderTrack> {
   final _downPointers = <int>{};
-  int? _pointer, _epoch;
+  int? _pointer;
   double? _draft;
+  DesktopQueueDjMixInput? _mix;
   void _clearDraft() => setState(() {
-        _pointer = _epoch = null;
+        _pointer = null;
         _draft = null;
+        _mix = null;
       });
 
   @override
@@ -844,7 +852,7 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
     final visit = widget.visit;
     final colors = Theme.of(context).colorScheme;
     final ack = visit.appliedMix;
-    final draft = _epoch == visit.inputEpoch && visit.canMix ? _draft : null;
+    final draft = _mix?.isCurrent() == true ? _draft : null;
     final value = draft ?? ack;
     return Semantics(
       label: 'Crossfader',
@@ -869,19 +877,20 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
                 if (_pointer != null) _clearDraft();
                 return;
               }
-              if (!visit.canMix ||
+              final mix = visit.captureMix();
+              if (mix == null ||
                   event.buttons != kPrimaryButton ||
                   range <= 0) {
                 return;
               }
               setState(() {
                 _pointer = event.pointer;
-                _epoch = visit.inputEpoch;
                 _draft = at(event);
+                _mix = mix;
               });
             },
             onPointerMove: (event) {
-              if (event.pointer == _pointer && _epoch == visit.inputEpoch) {
+              if (event.pointer == _pointer && _mix?.isCurrent() == true) {
                 setState(() => _draft = at(event));
               }
             },
@@ -892,9 +901,9 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
             onPointerUp: (event) {
               _downPointers.remove(event.pointer);
               if (event.pointer != _pointer) return;
-              final epoch = _epoch;
+              final mix = _mix;
               _clearDraft();
-              visit.mix(at(event), capturedInput: epoch);
+              mix?.commit(at(event));
             },
             child: SizedBox(
                 height: 40,

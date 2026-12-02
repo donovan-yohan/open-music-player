@@ -33,7 +33,7 @@ namespace test { void beforeSignedCommandPublish() noexcept; }
 #endif
 namespace {
 constexpr uint64_t queueCapacity = 64;
-constexpr std::size_t deckWords = 38;
+constexpr std::size_t deckWords = 39;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t mixerAt = stemAt + 9;
 constexpr std::size_t snapshotWords = mixerAt + 3;
@@ -227,6 +227,7 @@ struct Deck {
     uint64_t moveSequence = 0;
     uint64_t eofCount = 0;
     uint64_t traversalRevision = 0, assignmentSequence = 0;
+    uint64_t appliedPlaySequence = 0, appliedPlayTraversal = 0;
     uint64_t naturalEndCount = 0, naturalEndGeneration = 0, naturalEndIdentity = 0;
     uint64_t naturalEndTraversalRevision = 0;
     uint64_t naturalEndOutputStreamEpoch = 0;
@@ -413,6 +414,7 @@ struct Engine::Impl {
             data[at+33]=d.endpointEofSeekSequence;
             data[at+34]=d.dj.sequence; data[at+35]=static_cast<uint64_t>(d.dj.result);
             data[at+36]=bits(d.dj.loopIn); data[at+37]=bits(d.dj.loopOut);
+            data[at+38]=d.appliedPlayTraversal == d.traversalRevision ? d.appliedPlaySequence : 0;
         }
         constexpr auto at=5+4*deckWords;
         data[at] = schedule ? schedule->revision : 0;
@@ -669,6 +671,10 @@ struct Engine::Impl {
             if (!applied) { reject(); return; }
         } else if (c.operation == Operation::Play) {
             d.playing = d.cursor < static_cast<double>(d.source.frames) || d.rate.target < 0 || !d.atEnd;
+            if (d.playing) {
+                d.appliedPlaySequence = c.sequence;
+                d.appliedPlayTraversal = d.traversalRevision;
+            }
         } else if (c.operation == Operation::Pause) {
             d.playing = false;
         } else if (c.operation == Operation::PauseRestorePace) {
@@ -2161,6 +2167,7 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
         d.endpointEofSeekSequence=data[at+33];
         d.performance = {data[at+34], static_cast<PerformanceResult>(data[at+35]),
                          number(data[at+36]), number(data[at+37])};
+        d.appliedPlaySequence=data[at+38];
         d.missingPcmFrames = data[at + 8]; d.residentPages = static_cast<uint32_t>(data[at + 9]);
         d.nominalSourceFrame=number(data[at+10]);d.lastMoveEventNanos=data[at+11];d.lastMoveAppliedNanos=data[at+12];d.lastMoveSequence=data[at+13];d.heldZero=data[at+14]!=0;
         d.syncReference=data[at+15];d.syncBeats=static_cast<uint32_t>(data[at+16]);d.syncState=static_cast<uint32_t>(data[at+17]);d.syncPhaseErrorFrames=number(data[at+18]);d.demandSourceFrame=number(data[at+19]);d.syncBoundaryFrame=data[at+20];d.processingEpoch=data[at+21];d.effectiveBpm=number(data[at+22]);d.tempoGeneration=data[at+23];

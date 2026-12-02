@@ -489,7 +489,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
             () => _rk('queue_dj_assignment_B_${target.queueItemId}')
                 .evaluate()
                 .isNotEmpty);
-        expect(continueAction(), isNotNull);
+        await expectBlocked(); // Occupied paused B still needs an exact pair mix.
         expect(find.byTooltip('Play Deck B'), findsOneWidget);
         final playB = p.wire.hold('deckBObserve', status: 'cursor');
         await _tapUntil(tester, _rk('queue_dj_play_B'), playB);
@@ -514,7 +514,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
           await tester.runAsync(() => tester.tap(_rk('queue_dj_play_$slot')));
           await _routeUntil(tester,
               () => find.byTooltip('$action Deck $slot').evaluate().isNotEmpty);
-          if (action == 'Play') expect(continueAction(), isNotNull);
+          if (action == 'Play') await expectBlocked();
         }
 
         final mix = mode == 'mixed'

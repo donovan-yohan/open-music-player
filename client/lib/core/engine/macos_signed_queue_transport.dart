@@ -19,6 +19,7 @@ part 'macos_signed_queue_primary.dart';
 part 'macos_signed_queue_peer.dart';
 part 'macos_signed_queue_played.dart';
 part 'macos_signed_queue_waveform_readback.dart';
+part 'macos_signed_queue_straight.dart';
 
 // Normal macOS builds expose DJ. The build overrides are for explicit opt-out
 // (including CI refusal tests); neither bypasses runtime output admission.
@@ -116,7 +117,8 @@ final class MacosSignedQueueTransport {
 
   Future<SignedQueueBackend?> prepare(
       MixClip clip, MediaItem selected, bool Function() stillCurrent,
-      {SignedQueuePlayedLoad? played}) async {
+      {SignedQueuePlayedLoad? played,
+      SignedStraightQueuePlan? straight}) async {
     if (!macosSignedQueueEnabled || hasCustody || !stillCurrent()) return null;
     _preparing = true;
     try {
@@ -124,6 +126,9 @@ final class MacosSignedQueueTransport {
       if (source == null) return null;
       final candidate = _lease = _SignedQueue(clip, source.pin, source.extent,
           int.parse(clip.trackId), ++_generation);
+      if (straight != null) {
+        candidate._straight = _StraightQueueRun(this, candidate, straight);
+      }
       if (macosSignedQueuePlayedEnabled &&
           played != null &&
           _playedJournals.length < _PlayedJournal.mailboxCapacity) {
@@ -236,11 +241,37 @@ final class MacosSignedQueueTransport {
     return await work._load(null, playingPeer: playingPeer) ? work : null;
   }
 
+  void vetoStraightPlay() => _lease?._straight?.veto();
+
+  Future<SignedStraightPlaySettlement?> settleStraightPlay() async =>
+      _lease?._straightTurn;
+
+  MacosSignedQueueDeckA? get straightPrimary =>
+      _lease?._straight != null ? _lease?._primary : null;
+  MacosSignedQueueDeckB? get straightPeer =>
+      _lease?._straight != null ? _lease?._peer : null;
+  bool get straightToneDiscoveryIdle =>
+      _lease?._straight != null && _lease?._pairIdle == true;
+  bool? get straightOriginalAPlaying =>
+      _lease?._straight?.promoted == true ? _lease?._accepted?.playing : null;
+
   Future<MacosSignedQueueDeckB?> loadPeer(MixClip clip, MediaItem item,
+          {required bool Function() ownerCurrent,
+          required bool Function() selectionCurrent,
+          SignedQueueTrackPickHost? host,
+          SignedQueuePlayedLoad? played}) =>
+      _loadQueuePeer(clip, item,
+          ownerCurrent: ownerCurrent,
+          selectionCurrent: selectionCurrent,
+          host: host,
+          played: played);
+
+  Future<MacosSignedQueueDeckB?> _loadQueuePeer(MixClip clip, MediaItem item,
       {required bool Function() ownerCurrent,
       required bool Function() selectionCurrent,
       SignedQueueTrackPickHost? host,
-      SignedQueuePlayedLoad? played}) async {
+      SignedQueuePlayedLoad? played,
+      VoidCallback? onStagePending}) async {
     final lease = _lease;
     final incumbent = lease?._primaryKey;
     final track = int.tryParse(clip.trackId);
@@ -257,7 +288,10 @@ final class MacosSignedQueueTransport {
     final outgoing = host == null ? lease._peer : host._outgoing;
     return _loadPeer(lease, incumbent, outgoing, track, ownerCurrent,
         selectionCurrent, (current) => _acquire(clip, item, current),
-        queueClip: clip, played: played, capturedPick: host != null);
+        queueClip: clip,
+        played: played,
+        capturedPick: host != null,
+        onStagePending: onStagePending);
   }
 
   // The exact host and outgoing B represented by a rendered track action.
@@ -351,7 +385,8 @@ final class MacosSignedQueueTransport {
           acquire,
       {required bool capturedPick,
       MixClip? queueClip,
-      SignedQueuePlayedLoad? played}) async {
+      SignedQueuePlayedLoad? played,
+      VoidCallback? onStagePending}) async {
     var retired = false;
     bool current() {
       retired |= lease._primaryKey != incumbent ||
@@ -393,7 +428,8 @@ final class MacosSignedQueueTransport {
         final floor =
             a.sequence > lease._pairFrontier ? a.sequence : lease._pairFrontier;
         final loaded = await peer._load(
-            candidate.pin, candidate.extent, current, floor, played);
+            candidate.pin, candidate.extent, current, floor, played,
+            onStagePending: onStagePending);
         if (loaded && current()) return peer;
         // Retire the captured candidate even when B was vacant at admission.
         // The stale selection cannot adopt it or prove its file is no longer
@@ -584,6 +620,8 @@ class _SignedQueue implements SignedQueueBackend {
   int get _frames => extent.frames;
   int _revision = 0;
   _Sample? _accepted, _earlyEnd;
+  _StraightQueueRun? _straight;
+  Future<SignedStraightPlaySettlement?>? _straightTurn;
   Timer? _poll;
   bool _activated = false, _polling = false, _commandPending = false;
   bool parked = false, drained = false, _legacyAFrozen = false;
@@ -603,14 +641,15 @@ class _SignedQueue implements SignedQueueBackend {
   int _pairRevision = 0, _pairFrontier = 0;
   void Function()? onDrained;
 
+  bool get _pairIdle =>
+      !parked &&
+      !_pairBusy &&
+      _work == null &&
+      !_commandPending &&
+      _primary?._busy != true;
+
   bool _beginPairWork() {
-    if (parked ||
-        _pairBusy ||
-        _work != null ||
-        _commandPending ||
-        _primary?._busy == true) {
-      return false;
-    }
+    if (!_pairIdle) return false;
     _pairBusy = true;
     ++_pairRevision;
     ++_revision; // An already-entered legacy read cannot park the pair.
@@ -656,8 +695,10 @@ class _SignedQueue implements SignedQueueBackend {
 
   void _fenceLegacyPrimary() {
     _legacyAFrozen = true;
-    _poll?.cancel();
-    _poll = null;
+    if (_straight?.promoted != true) {
+      _poll?.cancel();
+      _poll = null;
+    }
     _earlyEnd = null;
     _revision++;
   }
@@ -671,7 +712,7 @@ class _SignedQueue implements SignedQueueBackend {
   @override
   int get decoderCount => _token == null ? 0 : 1;
   @override
-  List<MixClip> get activeClips => _activated ? [clip] : const [];
+  List<MixClip> get activeClips => _activated ? [clock.clip] : const [];
   @override
   Map<String, Map<String, double>> get liveStemOverrides => const {};
 
@@ -760,6 +801,10 @@ class _SignedQueue implements SignedQueueBackend {
       _checkPlacement(reply, paused, frame);
       final assignment = _int(reply, 'assignmentSequence', min: 1);
       if (assignment > paused.traversal) throw _badReceipt();
+      if (!playing || reply['straightPlayWithReceipt'] != true) {
+        _straight = null;
+      }
+      _straight?.initialTraversal = paused.traversal;
       // A superseded Activate can still identify the original mailbox. It
       // must not restore transport authority or publish a playback sample.
       _initialPlayed?.observeAssignment(paused.epoch, assignment);
@@ -806,18 +851,34 @@ class _SignedQueue implements SignedQueueBackend {
       if (parked || _legacyAFrozen) return;
       final ended = _earlyEnd;
       _earlyEnd = null;
-      if (ended != null) _accept(ended);
+      if (ended != null && _straight?.current != true) _accept(ended);
     });
     _poll ??= Timer.periodic(pollInterval, (_) => unawaited(_sample()));
   }
 
   Future<void> _sample() async {
-    if (parked || _legacyAFrozen || _polling || _commandPending || _pairBusy) {
+    if (parked ||
+        (_legacyAFrozen && _straight?.promoted != true) ||
+        _polling ||
+        _commandPending ||
+        _pairBusy ||
+        _work != null ||
+        _primary?._busy == true) {
       return;
     }
     _polling = true;
     final revision = _revision;
     try {
+      if (_straight case final run? when run.current || run.promoted) {
+        final turn = _straightTurn = run.poll(revision);
+        try {
+          await turn;
+        } finally {
+          _straightTurn = null;
+        }
+        return;
+      }
+      if (!identical(clock.clip, clip)) return;
       final reply = await _command('snapshot');
       if (!parked && revision == _revision) _accept(_readSample(reply));
     } catch (error) {
@@ -845,7 +906,8 @@ class _SignedQueue implements SignedQueueBackend {
   void _accept(_Sample sample) {
     if (!_follows(sample)) return;
     _accepted = sample;
-    clock.accept(sample, allowCompletion: _peer == null);
+    clock.accept(sample,
+        allowCompletion: _peer == null && _straight?.current != true);
   }
 
   @override
@@ -1109,7 +1171,8 @@ class _SignedQueue implements SignedQueueBackend {
       }
       if (!drainedReply(reply)) throw _badReceipt();
       final snapshot = reply['snapshot'];
-      final freeze = _activated && !_legacyAFrozen;
+      final freeze =
+          _activated && !_legacyAFrozen && identical(clock.clip, clip);
       final played = _played;
       final needsEpoch =
           played?.needsTransportEpoch == true && _initialPlayed?._floor != null;
@@ -1230,7 +1293,13 @@ class _SignedQueue implements SignedQueueBackend {
       endCount: count,
       sequence: sequence,
       rendered: _int(reply, 'renderedFrames'),
+      appliedPlaySequence: _readPlaySequence(reply),
     );
+  }
+
+  static int? _readPlaySequence(Map<Object?, Object?> reply) {
+    final value = reply['appliedPlaySequence'];
+    return value is int ? value : null;
   }
 
   static int _int(Map<Object?, Object?> reply, String field, {int min = 0}) {
@@ -1278,7 +1347,9 @@ class _Sample {
       required this.eof,
       required this.endCount,
       required this.sequence,
-      required this.rendered});
+      required this.rendered,
+      this.appliedPlaySequence});
+  final int? appliedPlaySequence;
   final double frame;
   final int rate, epoch, traversal, endCount, sequence, rendered;
   final bool playing, rendererPlaying, cueAudition, ready, eof;
@@ -1289,7 +1360,7 @@ class _SignedQueueClock implements TimelineClock {
   _SignedQueueClock(
       this.clip, this.transport, this._seek, void Function() onListen)
       : _completed = StreamController<void>.broadcast(onListen: onListen);
-  final MixClip clip;
+  MixClip clip;
   final Future<void> Function(bool) transport;
   final Future<void> Function(int) _seek;
   final _positions = StreamController<int>.broadcast();
@@ -1303,6 +1374,12 @@ class _SignedQueueClock implements TimelineClock {
   void anchor(int global, double frame) {
     _anchorMs = global;
     _anchorFrame = frame;
+  }
+
+  void follow(MixClip next) {
+    clip = next;
+    anchor(next.timelineStartMs, 0);
+    _endCount = 0;
   }
 
   void setPlaying(bool playing) {
