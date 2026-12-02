@@ -1,0 +1,827 @@
+part of 'signed_queue_core_test.dart';
+
+enum _ColdMp3 {
+  sharedWarm,
+  detachedFallback,
+  detachedCanceled,
+  corrupt,
+  fractional,
+  catalogMilliseconds,
+  catalogIndexed,
+  restoreMp3,
+  restoreDownload,
+  restoreDuplicate,
+  restoreWav,
+  restoreTail,
+  restoreAuthored,
+  restoreAuthoredLost,
+  unissued,
+  clear,
+  authRetired,
+  pause,
+  activateClear,
+  activateAuthRetired,
+  rollbackHeldFresh,
+  rollbackHeldExpired,
+  rollbackHeldRetired,
+  admittedExpiry,
+  admittedAuthRetired,
+  peerClear,
+  peerAvailabilityClear,
+}
+
+final class _ColdMp3PlaylistHttp extends PlaylistFixtureHttp {
+  _ColdMp3PlaylistHttp(int aMs)
+      : super(empty: false, name: 'Imported pair', tracks: {
+          19: (title: 'Harbor', durationMs: aMs),
+          27: (title: 'Echo', durationMs: 2000),
+        });
+
+  @override
+  Map<String, Object> track(int id) {
+    final json = super.track(id);
+    // Match GetPlaylist's TrackResponse instead of the legacy fixture key.
+    json['durationMs'] = json.remove('duration_ms')!;
+    return json;
+  }
+}
+
+void _coldMp3Cases(TestWidgetsFlutterBinding binding) {
+  group('cold imported MP3 playlist', () {
+    late Directory root;
+    late String decoder;
+    setUpAll(() async {
+      if (!Platform.isMacOS) return;
+      root = await Directory.systemTemp.createTemp('cold-mp3-worker-');
+      decoder = '${root.path}/decode';
+      final build = await Process.run('xcrun', [
+        'swiftc',
+        '-swift-version',
+        '5',
+        '-module-cache-path',
+        '${root.path}/swift-cache',
+        'macos/Runner/QueueMP3Preparation.swift',
+        'macos/tests/queue_mp3_prepare_probe.swift',
+        '-o',
+        decoder,
+      ]);
+      expect(build.exitCode, 0, reason: '${build.stderr}');
+    });
+    tearDownAll(() async {
+      if (Platform.isMacOS) await root.delete(recursive: true);
+    });
+    for (final mode in _ColdMp3.values) {
+      _coldMp3Case(binding, mode, () => decoder);
+    }
+  });
+}
+
+void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
+    String Function() decoder) {
+  testWidgets(mode.name, (tester) async {
+    final restores = {
+      _ColdMp3.restoreMp3,
+      _ColdMp3.restoreDownload,
+      _ColdMp3.restoreDuplicate,
+      _ColdMp3.restoreWav,
+      _ColdMp3.restoreTail,
+      _ColdMp3.restoreAuthored,
+      _ColdMp3.restoreAuthoredLost,
+    }.contains(mode);
+    final catalogIndexed = mode == _ColdMp3.catalogIndexed ||
+        restores && mode != _ColdMp3.restoreTail;
+    final catalogMilliseconds =
+        mode == _ColdMp3.catalogMilliseconds || catalogIndexed || restores;
+    final aDuration = catalogMilliseconds ? 2250 : 2000;
+    final aFrames = catalogMilliseconds ? 108000 : 96000;
+    final refusesAtDecoder =
+        mode == _ColdMp3.corrupt || mode == _ColdMp3.fractional;
+    final previousHttp = HttpOverrides.current;
+    HttpOverrides.global = _ColdMp3PlaylistHttp(aDuration);
+    addTearDown(() => HttpOverrides.global = previousHttp);
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 900);
+    addTearDown(tester.view.reset);
+    await loadFlightFonts(tester);
+    final input = switch (mode) {
+      _ColdMp3.fractional => 'fractional',
+      _ => catalogMilliseconds ? '2250' : 'a',
+    };
+    final bytes = {
+      19: File('test/fixtures/queue-cache-$input.mp3').readAsBytesSync(),
+      27: File('test/fixtures/queue-cache-b.mp3').readAsBytesSync(),
+    };
+    Uri uri(int id, {bool renewed = false}) => Uri.parse(id == 19
+        ? 'http://127.0.0.1:17001/fixture/19.mp3?sig=${renewed ? 'fresh' : 'fixture'}'
+        : 'https://objects.invalid/27.mp3?sig=fixture');
+    final gates = {for (final id in bytes.keys) id: Completer<void>()};
+    final signed = <List<int>>[], downloads = <int>[];
+    final savesCheckpoint = catalogIndexed || restores;
+    if (savesCheckpoint) SharedPreferences.setMockInitialValues({});
+    SharedPreferences? prefs;
+    QueuePersistenceStore? checkpoint;
+    final activated = Completer<void>(), releaseActivation = Completer<void>();
+    final availability = Completer<void>(),
+        releaseAvailability = Completer<void>();
+    final detached = Completer<File>(), abortFixture = Completer<void>();
+    final rollbackExpired = mode == _ColdMp3.rollbackHeldExpired;
+    final holdRollback = rollbackExpired ||
+        mode == _ColdMp3.rollbackHeldFresh ||
+        mode == _ColdMp3.rollbackHeldRetired;
+    final heldActivate = holdRollback ||
+        mode == _ColdMp3.activateClear ||
+        mode == _ColdMp3.activateAuthRetired;
+    final admittedExpiry = mode == _ColdMp3.admittedExpiry;
+    final admittedControl =
+        admittedExpiry || mode == _ColdMp3.admittedAuthRetired;
+    DateTime? expiry;
+    Future<void> waitForExpiry() => tester.runAsync(() async {
+          final remaining = expiry!.difference(DateTime.now());
+          if (!remaining.isNegative) {
+            await Future<void>.delayed(
+                remaining + const Duration(milliseconds: 20));
+          }
+          expectSync(DateTime.now().isAfter(expiry!), isTrue);
+        });
+    final loads = <_Played>[];
+    final setup = Completer<void>(), releaseSetup = Completer<void>();
+    var holdSetup = false;
+    var now = DateTime.utc(2026);
+    final storage = SecureStorage(tokenStorage: MemoryTokens());
+    Map<String, Object> response(Map<String, Object?> payload) {
+      final ids = (payload['trackIds'] as List).cast<int>();
+      signed.add(ids);
+      final renewing = admittedExpiry && signed.length > 1;
+      if (rollbackExpired || admittedExpiry && !renewing) {
+        expiry = DateTime.now().toUtc().add(const Duration(seconds: 5));
+      }
+      return {
+        'urls': [
+          for (final id in ids)
+            {
+              'trackId': id,
+              'url': uri(id, renewed: renewing).toString(),
+              'expiresAt': (!renewing && expiry != null
+                      ? expiry!
+                      : DateTime.now().toUtc().add(const Duration(minutes: 5)))
+                  .toIso8601String(),
+              'contentType': 'audio/mpeg',
+              'etag': md5.convert(bytes[id]!).toString(),
+              'sizeBytes': bytes[id]!.length,
+            }
+        ]
+      };
+    }
+
+    final f = (await tester.runAsync(() async {
+      if (savesCheckpoint) {
+        prefs = await SharedPreferences.getInstance();
+        checkpoint = QueuePersistenceStore(prefs: Future.value(prefs!));
+      }
+      await storage.saveTokens(
+          accessToken: 'fixture-a', refreshToken: 'fixture-r');
+      final signer = mode == _ColdMp3.unissued
+          ? SignedAudioUrlService.withRequester(
+              (payload) async => response(payload))
+          : SignedAudioUrlService(ApiClient(
+              storage: storage,
+              dio: mockQueueDio((request) async {
+                expectSync(request.url.path, '/api/v1/playback/urls');
+                expectSync(
+                    request.headers['authorization'], 'Bearer fixture-a');
+                return http.Response(
+                    jsonEncode(response(
+                        jsonDecode(request.body) as Map<String, Object?>)),
+                    200);
+              }),
+            ));
+      final f = await _Fixture.create(binding,
+          startPlaying: false,
+          persistence: checkpoint,
+          signedUrls: signer,
+          now: () => now,
+          beforeLoad: (source, at) async => loads.add((source: source, at: at)),
+          beforeVolume: () async {
+            if (!holdSetup || setup.isCompleted) return;
+            setup.complete();
+            await releaseSetup.future;
+          },
+          downloader: (url, path, {cancelToken, onProgress}) async {
+            final id =
+                bytes.keys.singleWhere((id) => uri(id).toString() == url);
+            downloads.add(id);
+            final first = downloads.where((n) => n == id).length == 1;
+            await gates[id]!.future;
+            if (id == 19 &&
+                first &&
+                (mode == _ColdMp3.detachedFallback ||
+                    mode == _ColdMp3.detachedCanceled)) {
+              throw StateError('speculative warm failed');
+            }
+            if (id == 19 && mode == _ColdMp3.detachedCanceled) {
+              final part = File(path);
+              await part.writeAsBytes(bytes[id]!.take(200).toList());
+              detached.complete(part);
+              await Future.any<void>([
+                cancelToken!.whenCancel.then<void>((_) {}),
+                abortFixture.future
+              ]);
+              throw StateError('detached fixture ended');
+            }
+            final body = Uint8List.fromList(bytes[id]!);
+            if (id == 19 && mode == _ColdMp3.corrupt) body[15] ^= 1;
+            await File(path).writeAsBytes(body);
+          });
+      await f.store.deleteEntry(19);
+      f.paths.overrides.addAll({19: null, 27: null});
+      return f;
+    }))!;
+    final state = f.state;
+    final messenger = binding.defaultBinaryMessenger;
+    final wire = _PairWire('b', f.wire, discoverStrips: true);
+    const cursorMs = 375, cursorFrame = 18000.0;
+    final activation = wire.rows['1'] as Map;
+    activation['request']['sourceFrame'] = cursorFrame;
+    activation['reply']['acceptedSourceFrame'] = cursorFrame;
+    activation['reply']['sourceFrame'] = cursorFrame;
+    wire.rows['2']['reply']['sourceFrame'] = cursorFrame + 2;
+    final calls = <String>[], statuses = <int>[];
+    Map<String, Object?>? controlReceipt;
+    final encoded = <int, File>{}, derived = <int, File>{};
+    Object? wireError;
+    addTearDown(() => messenger.setMockMethodCallHandler(_mp3Channel, null));
+    messenger.setMockMethodCallHandler(_mp3Channel, (call) async {
+      try {
+        expectSync(call.method, 'prepare');
+        final args = Map<String, Object?>.from(call.arguments as Map);
+        final id = bytes.keys.singleWhere(
+            (id) => md5.convert(bytes[id]!).toString() == args['etag']);
+        expectSync(args['durationMs'], id == 19 ? aDuration : 2000);
+        expectSync(args['encodedBytes'], bytes[id]!.length);
+        final input = encoded[id] = File(args['input'] as String);
+        if (mode == _ColdMp3.detachedFallback && id == 19) {
+          expectSync(input.uri.pathSegments.last, startsWith('exact-'));
+          expectSync(f.store.entries[id], isNull);
+        } else {
+          expectSync(input.path, f.store.entries[id]!.localPath);
+        }
+        final worker = await Process.start(decoder(), []);
+        worker.stdin.write(jsonEncode(args));
+        await worker.stdin.close();
+        final [result, error, status] = await Future.wait<Object>([
+          utf8.decoder.bind(worker.stdout).join(),
+          utf8.decoder.bind(worker.stderr).join(),
+          worker.exitCode,
+        ]);
+        statuses.add(status as int);
+        if (refusesAtDecoder) {
+          expectSync(status, 2, reason: '$error');
+          expectSync(File(args['output'] as String).existsSync(), isFalse);
+          return null;
+        }
+        expectSync(status, 0, reason: '$error');
+        derived[id] = File(args['output'] as String);
+        return int.parse((result as String).trim());
+      } catch (error) {
+        wireError = error;
+        rethrow;
+      }
+    });
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      try {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        calls.add(call.method);
+        if (call.method == 'park') return {};
+        if (call.method == 'close') {
+          return {'token': args['token'], 'drained': true};
+        }
+        if (call.method == 'recoverPrepare') {
+          return {...args, 'status': 'not_admitted'};
+        }
+        if (admittedControl &&
+            call.method == 'snapshot' &&
+            controlReceipt != null) {
+          return controlReceipt;
+        }
+        if (admittedControl &&
+            (call.method == 'primaryPause' || call.method == 'primaryPlay')) {
+          final base = controlReceipt ??
+              _playlistWireGenerations(wire._reply(wire.rows['2'] as Map), -4)
+                  as Map;
+          expectSync(args, {
+            for (final field in [
+              'token',
+              'generation',
+              'sourceId',
+              'outputEpoch'
+            ])
+              field: base[field]
+          });
+          final playing = call.method == 'primaryPlay';
+          return controlReceipt = {
+            ...Map<String, Object?>.from(base),
+            'structuralSequence': (base['structuralSequence'] as int) + 1,
+            'playing': playing,
+            'rendererPlaying': playing,
+          };
+        }
+        if (admittedControl && call.method == 'primaryVacancy') {
+          return {
+            ...args,
+            'status': 'vacant',
+            'vacancyCallbackGeneration': 0,
+            'vacancyAcceptedGeneration': 0,
+            'vacantContinue': true,
+          };
+        }
+        if (admittedControl && call.method == 'primaryContinueVacant') {
+          return {
+            'token': args['token'],
+            'drained': true,
+            'vacantTerminal': {
+              'schema': 1,
+              'outputEpoch': args['outputEpoch'],
+              'structuralSequence': args['structuralSequence'],
+              'vacancyCallbackGeneration': 0,
+              'vacancyAcceptedGeneration': 0,
+              'masterBlockFirstFrame': 4000,
+              'masterBlockFrames': 64,
+              'renderedFrames': 4064,
+              'masterGain': 1.0,
+              'slotA': {
+                'sourceId': 19,
+                'generation': args['generation'],
+                'sourceRateHz': 48000,
+                'sourceFrame': 19200.0,
+                'playing': true,
+                'traversalRevision': args['primaryTraversal'],
+              },
+            },
+          };
+        }
+        if (call.method == 'prepare' || call.method == 'deckBStage') {
+          final id = call.method == 'prepare' ? 19 : 27;
+          if (derived[id]?.path != args['path']) {
+            throw PlatformException(code: 'unavailable', details: {});
+          }
+          expectSync(args['path'], isNot(encoded[id]!.path));
+          expectSync(encoded[id]!.readAsBytesSync(), bytes[id]);
+          final wave = ByteData.sublistView(derived[id]!.readAsBytesSync());
+          final frames = id == 19 ? aFrames : 96000;
+          expectSync(wave.lengthInBytes, 44 + frames * 4);
+          expectSync(wave.getUint32(24, Endian.little), 48000);
+          expectSync(wave.getUint32(40, Endian.little), frames * 4);
+          int energy(int ch) => List.generate(
+              480,
+              (i) => wave
+                  .getInt16(44 + 4 * (18000 + i) + 2 * ch, Endian.little)
+                  .abs()).reduce((a, b) => a + b);
+          final active = id == 19 ? 0 : 1;
+          expectSync(energy(active), greaterThan(4 * energy(1 - active)));
+          args['path'] = id == 19 ? 'old.wav' : 'b.wav';
+        }
+        final reply = await wire
+            .handle(MethodCall(call.method, _playlistWireGenerations(args, 4)));
+        if (catalogMilliseconds &&
+            reply is Map &&
+            reply['sourceId'] == 19 &&
+            reply['sourceFrames'] == 96000) {
+          reply['sourceFrames'] = aFrames;
+        }
+        if (heldActivate && call.method == 'activate') {
+          activated.complete();
+          await releaseActivation.future;
+        }
+        if (mode == _ColdMp3.peerAvailabilityClear &&
+            call.method == 'deckBAvailability') {
+          availability.complete();
+          await releaseAvailability.future;
+        }
+        return _playlistWireGenerations(reply, -4);
+      } catch (error) {
+        wireError = error;
+        rethrow;
+      }
+    });
+    Future<void> tap(Finder target) =>
+        tester.runAsync(() => tester.tap(target));
+    Future<void> until(bool Function() done, String phase) async {
+      try {
+        await _routeUntil(tester, () => done() || wireError != null);
+      } on TestFailure catch (error) {
+        fail('$phase: $error; signed calls=$calls; decode statuses=$statuses');
+      }
+      expect(wireError, isNull, reason: phase);
+    }
+
+    try {
+      await _mountQueue(tester, state, location: '/playlists/7');
+      final play = catalogIndexed
+          ? find.descendant(
+              of: find.byKey(const Key('playlist_queue_7_27_1')),
+              matching: find.text('Echo'),
+            )
+          : find.widgetWithText(FilledButton, 'Play');
+      await until(() => play.evaluate().isNotEmpty, 'Mount saved playlist');
+      expect(f.store.entries, isEmpty);
+      expect(signed, isEmpty);
+      expect(downloads, isEmpty);
+      expect(f.plays, isEmpty);
+      await tap(play);
+      await until(() => state.isPlaying && downloads.length == 2,
+          'Play cold A with both warms held');
+      final [a, b] = state.snapshot.cues;
+      final installed = [
+        for (final cue in [a, b])
+          (cue.queueItemId, cue.audioUri, cue.timelineStart, cue.sourceEnd)
+      ];
+      expect(a.audioUri, uri(19));
+      expect(b.audioUri, uri(27));
+      expect(a.sourceEnd.inMilliseconds, aDuration);
+      expect(b.timelineStart.inMilliseconds, aDuration);
+      if (savesCheckpoint) {
+        final tail = mode == _ColdMp3.restoreTail;
+        final authored = mode == _ColdMp3.restoreAuthored ||
+            mode == _ColdMp3.restoreAuthoredLost;
+        final losesAuthored = mode == _ColdMp3.restoreAuthoredLost;
+        expect(state.snapshot.currentCueId, tail ? a.cueId : b.cueId);
+        expect(f.plays, [(source: uri(tail ? 19 : 27), at: 0)]);
+        if (authored) {
+          await tester.runAsync(() =>
+              state.setQueueTimelineStartMs(1, 2550, snapToDownbeat: false));
+          expect(state.snapshot.cues[1].timelineStart.inMilliseconds, 2550);
+        }
+        final duplicate = mode == _ColdMp3.restoreDuplicate;
+        if (duplicate) {
+          await tester.runAsync(() => state.enqueue({
+                'id': 27,
+                'title': 'Duplicate Echo',
+                'duration': 2,
+              }));
+          expect(state.snapshot.cues, hasLength(3));
+          expect(state.snapshot.cues.last.trackId, b.trackId);
+          expect(state.snapshot.cues.last.queueItemId, isNot(b.queueItemId));
+        }
+        final occurrenceIds =
+            state.snapshot.cues.map((cue) => cue.queueItemId).toList();
+        final savedPosition = tail ? 2150 : 375;
+        if (restores) {
+          await tester.runAsync(
+              () => state.seek(Duration(milliseconds: savedPosition)));
+        }
+        await tester.runAsync(state.pause);
+        await until(() => prefs!.containsKey(QueuePersistenceStore.storageKey),
+            'Checkpoint ordinary indexed Play');
+        final saved = (await tester.runAsync(checkpoint!.load))!;
+        expect(saved.currentIndex, tail ? 0 : 1);
+        if (restores) expect(saved.positionMs, savedPosition);
+        expect(saved.tracks.first['duration'], 2);
+        expect(saved.tracks.first['playlistDurationMs'], 2250);
+        expect(
+            saved.tracks.every((track) => !track.containsKey('url')), isTrue);
+        expect(calls, isEmpty);
+        if (restores) {
+          final fresh = (await tester.runAsync(() async {
+            await prefs!.reload();
+            final raw = prefs!.getString(QueuePersistenceStore.storageKey)!;
+            SharedPreferences.setMockInitialValues(
+                {QueuePersistenceStore.storageKey: raw});
+            final reopened = await SharedPreferences.getInstance();
+            expect(reopened, isNot(same(prefs)));
+            final fixture = await _Fixture.create(
+              binding,
+              startPlaying: false,
+              persistence: QueuePersistenceStore(prefs: Future.value(reopened)),
+              restoreFromRemote: mode == _ColdMp3.restoreDownload ||
+                      duplicate ||
+                      tail ||
+                      losesAuthored
+                  ? {27}
+                  : {19, 27},
+              downloader: (_, __, {cancelToken, onProgress}) async {},
+              signedUrls: SignedAudioUrlService.withRequester((_) async => {
+                    'urls': [
+                      for (final id in [19, 27])
+                        {
+                          'trackId': id,
+                          'url': mode == _ColdMp3.restoreWav && id == 19
+                              ? 'https://objects.invalid/19.wav'
+                              : uri(id).toString(),
+                          'contentType': mode == _ColdMp3.restoreWav && id == 19
+                              ? 'audio/wav'
+                              : 'audio/mpeg',
+                          'expiresAt': DateTime.now()
+                              .toUtc()
+                              .add(const Duration(minutes: 5))
+                              .toIso8601String(),
+                        }
+                    ],
+                  }),
+            );
+            expect(reopened.getString(QueuePersistenceStore.storageKey), raw);
+            return fixture;
+          }))!;
+          expect(fresh.plays, isEmpty);
+          expect(fresh.state.isPlaying, isFalse);
+          if (tail || losesAuthored) {
+            expect(fresh.state.snapshot.cues, isEmpty);
+          } else {
+            final [newA, newB] = fresh.state.snapshot.cues.take(2).toList();
+            final expected =
+                mode == _ColdMp3.restoreMp3 || authored ? 2250 : 2000;
+            final bStart = authored ? 2550 : expected;
+            expect(newA.sourceEnd.inMilliseconds, expected);
+            expect(newB.timelineStart.inMilliseconds, bStart);
+            expect(fresh.state.snapshot.cues.map((cue) => cue.queueItemId),
+                occurrenceIds);
+            if (duplicate) {
+              expect(fresh.state.snapshot.cues.last.trackId, newB.trackId);
+              expect(
+                  fresh.state.snapshot.cues.last.timelineStart.inMilliseconds,
+                  4000);
+            }
+            expect(fresh.state.snapshot.currentCueId, b.cueId);
+            expect(fresh.state.position.inMilliseconds, 375);
+            expect(fresh.clock.positionMs, bStart + 375);
+          }
+        }
+        return;
+      }
+      final initialPlay = (source: uri(19), at: 0);
+      expect(f.plays, [initialPlay]);
+      expect(f.store.entries, isEmpty);
+      final voice = f.voices.singleWhere((v) => v.isPlaying);
+      await tap(find.byTooltip('Open queue'));
+      await until(() => _rk('queue_dj_view_switch').evaluate().isNotEmpty,
+          'Open Queue');
+      await tap(_rk('queue_dj_view_switch'));
+      final start = _rk('queue_dj_activate');
+      await until(() => start.evaluate().isNotEmpty, 'Open DJ');
+      final action = tester.widget<FilledButton>(start).onPressed;
+      if (mode == _ColdMp3.unissued) {
+        expect(action, isNull);
+        expect(
+            await tester
+                .runAsync(() => state.activateSignedQueueTransport(() => true)),
+            isFalse);
+        expect(calls, isEmpty);
+        expect(voice.isPlaying, isTrue);
+        return;
+      }
+      expect(action, isNotNull,
+          reason:
+              'cold authenticated MP3 must not require another Play or a file URL');
+      await tap(start);
+      await until(() => state.signedQueueTransportInUse,
+          'Enter DJ staging while A warm is held');
+      expect(voice.isPlaying, isTrue);
+      expect(f.plays, [initialPlay]);
+      expect(calls, isEmpty);
+      expect(encoded, isEmpty);
+      await tester.runAsync(() async {
+        now = now.add(const Duration(milliseconds: cursorMs));
+        voice.localPositionMs = cursorMs;
+        f.clock.tickForTest();
+      });
+      expect(f.clock.positionMs, cursorMs);
+      if (mode == _ColdMp3.clear) await tester.runAsync(f.cache.clear);
+      if (mode == _ColdMp3.authRetired) storage.beginAuthIntent();
+      if (mode == _ColdMp3.pause) await tester.runAsync(state.pause);
+      final deckA = _rk('queue_dj_assignment_A_${a.queueItemId}');
+      final unavailable = find.text('DJ unavailable for this track');
+      if (mode == _ColdMp3.clear ||
+          mode == _ColdMp3.authRetired ||
+          mode == _ColdMp3.pause) {
+        await until(() => unavailable.evaluate().isNotEmpty,
+            'Cancel the DJ subscriber without waiting for the ordinary warm');
+      }
+      await tester.runAsync(() async {
+        gates[19]!.complete();
+        if (mode == _ColdMp3.clear ||
+            mode == _ColdMp3.authRetired ||
+            mode == _ColdMp3.pause) {
+          await f.cache.waitForPendingWarm(19);
+        }
+      });
+      if (mode == _ColdMp3.detachedCanceled) {
+        await until(() => detached.isCompleted,
+            'Hold detached transfer after speculative failure');
+        expect(f.store.entries, isEmpty);
+        expect(voice.isPlaying, isTrue);
+        expect(f.plays, [initialPlay]);
+        expect(calls, isEmpty);
+        await tester.runAsync(state.pause);
+      }
+      if (heldActivate) {
+        await until(
+            () => activated.isCompleted, 'Hold Activate after ordinary unload');
+        expect(f.voices.expand((voice) => voice.unloaded), [uri(19)]);
+        expect(f.voices.any((voice) => voice.isLoaded), isFalse);
+        final clear = (await tester.runAsync(f.cache.clear))!;
+        expect(clear.deferredFiles, 2);
+        if (mode == _ColdMp3.activateAuthRetired) storage.beginAuthIntent();
+        holdSetup = holdRollback;
+        releaseActivation.complete();
+        if (holdRollback) {
+          await until(() => setup.isCompleted,
+              'Hold actual ordinary voice setup after verified Close');
+          expect(calls, ['prepare', 'activate', 'park', 'close']);
+          expect(loads, [initialPlay]);
+          if (mode == _ColdMp3.rollbackHeldRetired) storage.beginAuthIntent();
+          if (rollbackExpired) await waitForExpiry();
+          releaseSetup.complete();
+        }
+      }
+      await until(
+          () =>
+              deckA.evaluate().isNotEmpty || unavailable.evaluate().isNotEmpty,
+          'Settle Start');
+      switch (mode) {
+        case _ColdMp3.admittedExpiry || _ColdMp3.admittedAuthRetired:
+          expect(deckA, findsOneWidget);
+          final button = _rk('queue_dj_continue');
+          expect(tester.widget<IconButton>(_rk('queue_dj_play_A')).onPressed,
+              isNotNull);
+          if (admittedExpiry) {
+            await waitForExpiry();
+          } else {
+            storage.beginAuthIntent();
+          }
+          await tester.pump();
+          if (!admittedExpiry) {
+            expect(state.signedQueueDeckHostReady, isFalse);
+            expect(
+                await tester.runAsync(() =>
+                    state.continueQueueFromDj(null, routeCurrent: () => true)),
+                isFalse);
+            expect(calls, isNot(contains('primaryContinueVacant')));
+            break;
+          }
+          expect(state.signedQueueDeckHostReady, isTrue);
+          expect(tester.widget<IconButton>(_rk('queue_dj_play_A')).onPressed,
+              isNotNull);
+          final aControl = _rk('queue_dj_play_A');
+          await tap(aControl);
+          await until(() => find.byTooltip('Play Deck A').evaluate().isNotEmpty,
+              'Acknowledge Deck A Pause after the source URL expired');
+          await tap(aControl);
+          await until(
+              () => find.byTooltip('Pause Deck A').evaluate().isNotEmpty,
+              'Acknowledge Deck A Play after the source URL expired');
+          expect(
+              calls.where((method) =>
+                  method == 'primaryPause' || method == 'primaryPlay'),
+              ['primaryPause', 'primaryPlay']);
+          expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+          await tap(button);
+          await until(() => f.plays.length == 2,
+              'Continue through a fresh exact remote URL');
+          final resumed = (source: uri(19, renewed: true), at: 400);
+          expect(loads, [initialPlay, resumed]);
+          expect(f.plays, [initialPlay, resumed]);
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(state.position.inMilliseconds, 400);
+          expect(calls.where((method) => method == 'primaryContinueVacant'),
+              hasLength(1));
+          expect(signed, [
+            [19, 27],
+            [19]
+          ]);
+          return;
+        case _ColdMp3.sharedWarm ||
+              _ColdMp3.detachedFallback ||
+              _ColdMp3.catalogMilliseconds ||
+              _ColdMp3.peerClear ||
+              _ColdMp3.peerAvailabilityClear:
+          expect(deckA, findsOneWidget);
+          expect(calls.take(3), ['prepare', 'activate', 'play']);
+          expect(f.voices.any((voice) => voice.isPlaying), isFalse);
+          final loadB = _rk('queue_dj_load_B_${b.queueItemId}');
+          await tap(loadB);
+          await until(() => wire.count('deckBAvailability') == 1,
+              'Admit selected B while its warm is held');
+          expect(wire.count('deckBStage'), 0);
+          expect(f.store.entries, isNot(contains(27)));
+          final deckB = _rk('queue_dj_assignment_B_${b.queueItemId}');
+          expect(deckB, findsNothing);
+          if (mode == _ColdMp3.peerClear ||
+              mode == _ColdMp3.peerAvailabilityClear) {
+            if (mode == _ColdMp3.peerAvailabilityClear) {
+              await until(() => availability.isCompleted,
+                  'Hold actual B Availability reply');
+            }
+            final clear = (await tester.runAsync(f.cache.clear))!;
+            expect(clear.deferredFiles, 2);
+            if (mode == _ColdMp3.peerAvailabilityClear) {
+              releaseAvailability.complete();
+            }
+            final refused = find.text('Deck B load not confirmed');
+            await until(() => refused.evaluate().isNotEmpty,
+                'Refuse B on cache clear without waiting for its ordinary warm');
+            await tester.runAsync(() async {
+              gates[27]!.complete();
+              await f.cache.waitForPendingWarm(27);
+            });
+            expect(deckA, findsOneWidget);
+            expect(deckB, findsNothing);
+            expect(wire.count('deckBStage'), 0);
+            expect(wire.count('deckBCommit'), 0);
+            expect(wire.count('deckBPlay'), 0);
+            expect(statuses, [0]);
+            expect(downloads, unorderedEquals([19, 27]));
+            expect(f.plays, [initialPlay]);
+            expect(derived[19]!.existsSync(), isTrue);
+            await tester.runAsync(state.returnToLegacyQueueBackend);
+            expect(derived[19]!.existsSync(), isFalse);
+            expect(encoded[19]!.existsSync(), isFalse);
+            break;
+          }
+          gates[27]!.complete();
+          await until(() => deckB.evaluate().isNotEmpty,
+              'Stage and commit selected cold B');
+          expect(wire.count('deckBStage'), 1);
+          expect(wire.count('deckBCommit'), 1);
+          expect(wire.count('deckBPlay'), 0);
+          await tap(_rk('queue_dj_play_B'));
+          await until(
+              () => find.byTooltip('Pause Deck B').evaluate().isNotEmpty,
+              'Play B');
+          expect(wire.count('deckBPlay'), 1);
+          expect(statuses, [0, 0]);
+          expect(
+              downloads,
+              unorderedEquals(
+                  [19, 27, if (mode == _ColdMp3.detachedFallback) 19]));
+          expect(f.plays, [initialPlay]);
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect([
+            for (final cue in state.snapshot.cues)
+              (cue.queueItemId, cue.audioUri, cue.timelineStart, cue.sourceEnd)
+          ], installed);
+          await tester.runAsync(state.returnToLegacyQueueBackend);
+          expect(derived.values.any((file) => file.existsSync()), isFalse);
+          expect(encoded[19]!.existsSync(),
+              mode == _ColdMp3.sharedWarm || catalogMilliseconds);
+          expect(encoded[27]!.existsSync(), isTrue);
+        case _ColdMp3.activateClear ||
+              _ColdMp3.activateAuthRetired ||
+              _ColdMp3.rollbackHeldFresh ||
+              _ColdMp3.rollbackHeldExpired ||
+              _ColdMp3.rollbackHeldRetired:
+          expect(unavailable, findsOneWidget);
+          expect(deckA, findsNothing);
+          expect(calls, ['prepare', 'activate', 'park', 'close']);
+          expect(state.signedQueueTransportInUse, isFalse);
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(state.position.inMilliseconds, cursorMs);
+          final ordinary = [
+            initialPlay,
+            if (mode == _ColdMp3.activateClear ||
+                mode == _ColdMp3.rollbackHeldFresh)
+              (source: uri(19), at: cursorMs)
+          ];
+          expect(f.plays, ordinary);
+          expect(loads, ordinary);
+          expect(f.store.entries, isEmpty);
+          expect(derived[19]!.existsSync(), isFalse);
+          expect(encoded[19]!.existsSync(), isFalse);
+        default:
+          expect(unavailable, findsOneWidget);
+          expect(deckA, findsNothing);
+          expect(calls, isEmpty);
+          expect(statuses, refusesAtDecoder ? [2] : isEmpty);
+          expect(f.plays, [initialPlay]);
+          expect(voice.isPlaying,
+              mode != _ColdMp3.pause && mode != _ColdMp3.detachedCanceled);
+          expect(voice.currentLocalPositionMs, cursorMs);
+          expect(
+              downloads,
+              unorderedEquals(
+                  [19, 27, if (mode == _ColdMp3.detachedCanceled) 19]));
+          if (mode == _ColdMp3.detachedCanceled) {
+            expect((await detached.future).existsSync(), isFalse);
+          }
+          if (mode == _ColdMp3.pause) expect(f.store.entries, contains(19));
+          expect(state.signedQueueTransportInUse, isFalse);
+      }
+      expect(signed, [
+        [19, 27]
+      ]);
+    } finally {
+      for (final gate in gates.values) {
+        if (!gate.isCompleted) gate.complete();
+      }
+      if (!releaseActivation.isCompleted) releaseActivation.complete();
+      if (!releaseSetup.isCompleted) releaseSetup.complete();
+      if (!releaseAvailability.isCompleted) releaseAvailability.complete();
+      abortFixture.complete();
+      await tester.runAsync(() async {
+        await state.returnToLegacyQueueBackend();
+        await Future.wait(bytes.keys.map(f.cache.waitForPendingWarm));
+      });
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = null;
+    }
+  }, skip: !Platform.isMacOS);
+}

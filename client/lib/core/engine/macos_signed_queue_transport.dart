@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../audio/library_deck_source.dart';
 import '../audio/playback_media_item_source.dart';
+import '../audio/signed_audio_url_service.dart' show hasIssuedColdQueueMp3Grant;
 import '../cache/playback_cache_manager.dart';
 import 'native_playback_backend.dart';
 import 'playback_engine.dart';
@@ -80,6 +81,7 @@ typedef _AcquiredQueueSource = ({
   SignedQueueExtent extent,
   bool Function()? admissionCurrent,
   bool Function()? ordinaryRollbackAuthorized,
+  Uri? ordinaryRollbackRemoteUri,
 });
 
 /// One signed Runner output with independently pinned Queue occurrences.
@@ -113,6 +115,16 @@ final class MacosSignedQueueTransport {
 
   bool get hasCustody => _preparing || _lease != null;
 
+  // Capture at deck demand, before any command lane or native availability
+  // wait. A cache clear cannot turn an already-started load into a fresh read.
+  bool Function()? captureColdQueueAdmission(MediaItem item) {
+    final descriptor = coldQueueMp3GrantFor(item);
+    if (descriptor == null) return null;
+    final epochCurrent = _cache.captureQueueSourceEpoch();
+    return () =>
+        epochCurrent() && identical(coldQueueMp3GrantFor(item), descriptor);
+  }
+
   Future<_AcquiredQueueSource?> _acquire(
       MixClip clip, MediaItem item, bool Function() current) async {
     final path = localArtifactPath(item);
@@ -125,33 +137,46 @@ final class MacosSignedQueueTransport {
         clip.queueItemId == null ||
         clip.placement.sourceStartMs != 0 ||
         clip.selectedDurationMs != clip.timelineDurationMs ||
-        clip.placement.sourceEndMs != clip.placement.sourceDurationMs ||
-        path == null ||
-        !path.startsWith('/') ||
+        clip.placement.sourceEndMs != clip.placement.sourceDurationMs) {
+      return null;
+    }
+    final grant = cachedQueueMp3GrantFor(item);
+    final cold = path == null ? coldQueueMp3GrantFor(item) : null;
+    if (path == null) {
+      if (cold == null ||
+          Uri.parse(cold.url).toString() != clip.audioSourceRef) {
+        return null;
+      }
+    } else if (!path.startsWith('/') ||
         path.contains('\u0000') ||
         Uri.file(path, windows: false).toString() != clip.audioSourceRef) {
       return null;
     }
-    final grant = cachedQueueMp3GrantFor(item);
-    bool sourceCurrent() =>
-        current() && identical(cachedQueueMp3GrantFor(item), grant);
-    final derived = grant == null
-        ? null
-        : await _cache.prepareCachedQueueMp3(
-            path,
-            grant.descriptor,
-            sourceCurrent,
-            (output, limit) => _mp3Preparation.invokeMethod<int>('prepare', {
-                  'input': path,
-                  'output': output,
-                  'encodedBytes': grant.descriptor.sizeBytes,
-                  'etag': grant.descriptor.etag,
-                  'maxWaveBytes': limit,
-                  'durationMs': clip.placement.sourceDurationMs,
-                }));
-    // No compressed source (including a download) can fall through to WAV.
-    // The legacy WAV branch still pins and validates its original cache row.
-    final pin = grant == null
+    final descriptor = grant?.descriptor ?? cold;
+    Future<int?> derive(String input, String output, int limit) =>
+        _mp3Preparation.invokeMethod<int>('prepare', {
+          'input': input,
+          'output': output,
+          'encodedBytes': descriptor!.sizeBytes,
+          'etag': descriptor.etag,
+          'maxWaveBytes': limit,
+          'durationMs': clip.placement.sourceDurationMs,
+        });
+    final derived = cold != null
+        ? await _cache.prepareColdQueueMp3(
+            cold,
+            () => current() && identical(coldQueueMp3GrantFor(item), cold),
+            derive)
+        : grant != null
+            ? await _cache.prepareCachedQueueMp3(
+                path!,
+                grant.descriptor,
+                () =>
+                    current() && identical(cachedQueueMp3GrantFor(item), grant),
+                derive)
+            : null;
+    // No failed MP3 preparation falls back to the legacy WAV parser.
+    final pin = descriptor == null && path != null
         ? await _cache.acquirePath(path, trackId: track)
         : derived?.pin;
     if (pin == null) return null;
@@ -174,8 +199,12 @@ final class MacosSignedQueueTransport {
         pin: pin,
         extent: extent,
         admissionCurrent: derived?.current,
-        ordinaryRollbackAuthorized:
-            grant == null ? null : () => grant.authorizationCurrent,
+        ordinaryRollbackAuthorized: cold != null
+            ? () => hasIssuedColdQueueMp3Grant(cold)
+            : grant == null
+                ? null
+                : () => grant.authorizationCurrent,
+        ordinaryRollbackRemoteUri: cold == null ? null : Uri.parse(cold.url),
       );
     } finally {
       if (!accepted) await pin.release();
@@ -198,7 +227,8 @@ final class MacosSignedQueueTransport {
           int.parse(clip.trackId),
           ++_generation,
           source.admissionCurrent,
-          source.ordinaryRollbackAuthorized);
+          source.ordinaryRollbackAuthorized,
+          source.ordinaryRollbackRemoteUri);
       if (straight != null) {
         candidate._straight = _StraightQueueRun(this, candidate, straight);
       }
@@ -273,6 +303,7 @@ final class MacosSignedQueueTransport {
         !selectionCurrent()) {
       return null;
     }
+    final coldCurrent = captureColdQueueAdmission(selected);
     final work = owner._work = MacosSignedQueueDeckA._(
         owner,
         key,
@@ -280,7 +311,8 @@ final class MacosSignedQueueTransport {
         ++_generation,
         ownerCurrent,
         selectionCurrent,
-        (current) => _acquire(clip, selected, current),
+        (current) => _acquire(
+            clip, selected, () => current() && (coldCurrent?.call() ?? true)),
         clip: clip);
     return await work._load(played, playingPeer: playingPeer) ? work : null;
   }
@@ -367,8 +399,16 @@ final class MacosSignedQueueTransport {
       return null;
     }
     final outgoing = host == null ? lease._peer : host._outgoing;
-    return _loadPeer(lease, incumbent, outgoing, track, ownerCurrent,
-        selectionCurrent, (current) => _acquire(clip, item, current),
+    final coldCurrent = captureColdQueueAdmission(item);
+    return _loadPeer(
+        lease,
+        incumbent,
+        outgoing,
+        track,
+        ownerCurrent,
+        selectionCurrent,
+        (current) => _acquire(
+            clip, item, () => current() && (coldCurrent?.call() ?? true)),
         queueClip: clip,
         played: played,
         capturedPick: host != null,
@@ -448,6 +488,7 @@ final class MacosSignedQueueTransport {
           extent: extent,
           admissionCurrent: null,
           ordinaryRollbackAuthorized: null,
+          ordinaryRollbackRemoteUri: null,
         );
       } finally {
         if (!accepted) await pin.release();
@@ -764,8 +805,15 @@ extension on _Vacancy {
 }
 
 class _SignedQueue implements SignedQueueBackend {
-  _SignedQueue(this.clip, this.original, this.extent, this.sourceId,
-      this.generation, this._sourceAdmission, this.ordinaryRollbackAuthorized) {
+  _SignedQueue(
+      this.clip,
+      this.original,
+      this.extent,
+      this.sourceId,
+      this.generation,
+      this._sourceAdmission,
+      this.ordinaryRollbackAuthorized,
+      this.ordinaryRollbackRemoteUri) {
     clock = _SignedQueueClock(clip, _clockCommand, seek, _beginObserving);
     _pins.add(original);
   }
@@ -778,6 +826,8 @@ class _SignedQueue implements SignedQueueBackend {
   bool get sourceAdmissionCurrent => _sourceAdmission?.call() ?? true;
   @override
   final bool Function()? ordinaryRollbackAuthorized;
+  @override
+  final Uri? ordinaryRollbackRemoteUri;
   final _errors = StreamController<Object>.broadcast();
   final _pins = <PlaybackCacheLease>{};
   final pollInterval = MacosSignedQueueTransport._pollInterval;

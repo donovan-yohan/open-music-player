@@ -44,6 +44,16 @@ bool isCachedMp3IssuingSessionCurrent(SignedAudioDescriptor descriptor) =>
 bool hasIssuedCachedMp3Grant(SignedAudioDescriptor descriptor) =>
     isCachedMp3IssuingSessionCurrent(descriptor) && !descriptor.isExpired();
 
+/// Cold DJ acquisition is narrower than an already-local cache read. Only
+/// reuse an authenticated MP3 grant over HTTPS or local loopback storage.
+bool hasIssuedColdQueueMp3Grant(SignedAudioDescriptor descriptor) {
+  if (!hasIssuedCachedMp3Grant(descriptor)) return false;
+  final uri = Uri.parse(descriptor.url); // Validated by the issuer below.
+  return uri.isScheme('https') ||
+      uri.isScheme('http') &&
+          const {'127.0.0.1', 'localhost', '::1'}.contains(uri.host);
+}
+
 class SignedAudioDescriptor {
   final int trackId;
   final String url;
@@ -285,8 +295,8 @@ class SignedAudioUrlService {
               size > 0 &&
               size <= _cachedQueueMp3MaxBytes &&
               audioFileExtension(descriptor) == 'mp3') {
-            // This does not authorize a new remote read. Only a pinned cache
-            // row that hashes to the authenticated tag can enter DJ.
+            // The cached path still requires the exact pinned row and digest.
+            // The separate cold check also constrains the transport URL.
             _cachedMp3Issuers[descriptor] = scope;
           }
           if (revision != null &&
