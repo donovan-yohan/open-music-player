@@ -21,6 +21,12 @@ class ApiClient {
   static const _scopeKey = 'capturedAuthSession';
   static const _wireSettledKey = 'authWireSettled';
   static final _scopeZoneKey = Object();
+  static final _failedRefreshRetirements = Expando<AuthSessionScope>();
+
+  /// Read-only feedback custody for this particular failed request. A 401
+  /// arriving after another request already retired the scope has no receipt.
+  static AuthSessionScope? failedRefreshRetirementFor(DioException error) =>
+      _failedRefreshRetirements[error];
 
   AuthSessionScope captureAuthSession() => _storage.captureSession();
 
@@ -148,6 +154,9 @@ class ApiClient {
     final scope = requestOptions.extra[_scopeKey] as AuthSessionScope?;
     if (shouldRefresh && scope != null && _storage.accepts(scope)) {
       final refreshed = await _refreshFor(scope);
+      if (!refreshed && scope.wasRetiredByFailedRefresh) {
+        _failedRefreshRetirements[error] = scope;
+      }
       if (refreshed && _storage.accepts(scope)) {
         try {
           requestOptions.extra[_authRetryExtraKey] = true;

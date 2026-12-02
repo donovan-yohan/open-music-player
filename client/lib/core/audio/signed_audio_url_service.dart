@@ -169,29 +169,40 @@ class SignedAudioUrlException implements Exception {
   final String message;
   final int? statusCode;
   final int? trackId;
+  final AuthSessionScope? _failedRefreshScope;
 
   const SignedAudioUrlException({
     required this.code,
     required this.message,
     this.statusCode,
     this.trackId,
-  });
+  }) : _failedRefreshScope = null;
+
+  SignedAudioUrlException._fromDio(DioException error,
+      {required this.code, required this.message})
+      : statusCode = error.response?.statusCode,
+        trackId = null,
+        _failedRefreshScope = ApiClient.failedRefreshRetirementFor(error);
+
+  /// Live feedback receipt: a newer auth intent can still invalidate it.
+  bool get isFailedRefreshRetirement =>
+      _failedRefreshScope?.wasRetiredByFailedRefresh ?? false;
 
   factory SignedAudioUrlException.fromDio(DioException error) {
     final data = error.response?.data;
     if (data is Map<String, dynamic>) {
-      return SignedAudioUrlException(
+      return SignedAudioUrlException._fromDio(
+        error,
         code: data['code'] as String? ?? 'PLAYBACK_URL_REQUEST_FAILED',
         message:
             data['message'] as String? ?? 'Failed to request playback URL.',
-        statusCode: error.response?.statusCode,
       );
     }
 
-    return SignedAudioUrlException(
+    return SignedAudioUrlException._fromDio(
+      error,
       code: 'PLAYBACK_URL_REQUEST_FAILED',
       message: error.message ?? 'Failed to request playback URL.',
-      statusCode: error.response?.statusCode,
     );
   }
 
@@ -215,6 +226,9 @@ class SignedAudioUrlService {
     this.defaultTtlSeconds = defaultSignedAudioTtlSeconds,
   })  : _api = null,
         _requester = requester;
+
+  /// Captures the auth owner across both attempts of an ordinary startup.
+  AuthSessionScope? captureRequestScope() => _api?.captureRequestAuthSession();
 
   Future<SignedAudioUrlResponse> requestDescriptors(
     Iterable<int> trackIds, {

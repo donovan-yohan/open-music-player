@@ -69,6 +69,7 @@ import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
 part 'signed_queue_playlist_journey_case.dart';
+part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
@@ -110,6 +111,7 @@ void main() {
   });
 
   _routeCases(binding);
+  _transientStartCases(binding);
   _libraryRouteCases(binding);
   _libraryContactCases(binding);
   _manualReplaceRouteCases(binding);
@@ -471,6 +473,7 @@ final class _Fixture {
       SecureStorage? playedAuth,
       bool startPlaying = true,
       RadioRequestFixture? radio,
+      SignedAudioUrlService? signedUrls,
       AudioArtifactDownloader? downloader,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
@@ -522,10 +525,11 @@ final class _Fixture {
             : SimilarTrackRadioContinuationSource(radio.api),
         continuationBatchSize:
             radio == null ? defaultQueueContinuationBatchSize : 2,
-        signedAudioUrlService: radio == null
-            ? SignedAudioUrlService.withRequester(
-                (_) async => throw StateError('No remote requests'))
-            : SignedAudioUrlService(radio.api));
+        signedAudioUrlService: signedUrls ??
+            (radio == null
+                ? SignedAudioUrlService.withRequester(
+                    (_) async => throw StateError('No remote requests'))
+                : SignedAudioUrlService(radio.api)));
     final f = _Fixture(state, cache, store, paths, wire, old, replacement,
         voices, plays, pool, clock);
     addTearDown(() async {
