@@ -75,6 +75,19 @@ class PlaybackCacheLease {
   Future<void> release() => _released ??= _onRelease();
 }
 
+/// Process-local identity of one admitted MP3 cache row. A retained pathname
+/// alone cannot survive eviction and a later warm at the same filename.
+final class QueueMp3CacheRow {
+  const QueueMp3CacheRow._(this.path, this._current, this._acquire);
+
+  final String path;
+  final bool Function() _current;
+  final Future<PlaybackCacheLease?> Function() _acquire;
+
+  bool get isCurrent => _current();
+  Future<PlaybackCacheLease?> acquire() => _acquire();
+}
+
 /// Snapshot of clear completion. Pinned files are retired, not deleted, until
 /// their last owner releases. Failed deletions are reported, never called done.
 class PlaybackCacheClearResult {
@@ -280,6 +293,69 @@ class PlaybackCacheManager {
   final _invalidating = <String>{};
   String? _queueWavePath;
   int _nextFileId = DateTime.now().microsecondsSinceEpoch;
+
+  // One identity per live row observed by Queue resolution, not a tombstone
+  // per historical path. Invalidation permanently retires existing captures.
+  final _queueMp3Rows = <String, Object>{};
+
+  Future<QueueMp3CacheRow?> lookupQueueMp3(
+          int trackId, SignedAudioDescriptor descriptor) =>
+      _commit(() async {
+        final epochCurrent = captureQueueSourceEpoch();
+        final path = await _get(trackId, descriptor);
+        if (path == null || !epochCurrent()) return null;
+        try {
+          final row = await _store.getEntry(trackId);
+          if (row == null || row.localPath != path || !epochCurrent()) {
+            return null;
+          }
+          final identity = _queueMp3Rows.putIfAbsent(path, Object.new);
+          bool current() =>
+              epochCurrent() &&
+              identical(_queueMp3Rows[path], identity) &&
+              _queueMp3RowCurrent(path);
+          return QueueMp3CacheRow._(
+              path, current, () => _acquireObservedQueueRow(row, current));
+        } catch (_) {
+          return null;
+        }
+      });
+
+  Future<PlaybackCacheLease?> _acquireObservedQueueRow(
+          PlaybackCacheEntry observed, bool Function() current) =>
+      _commit(() async {
+        if (!current()) return null;
+        try {
+          final row = await _store.getEntry(observed.trackId);
+          // Keep ordinary lookup policy for sparse legacy metadata. Unlike
+          // native qualification, this proves the *same observed row*, not
+          // that sparse metadata is strong enough to certify decoded extent.
+          if (row == null ||
+              _rowIdentity(row) != _rowIdentity(observed) ||
+              await FileSystemEntity.type(row.localPath, followLinks: false) !=
+                  FileSystemEntityType.file ||
+              await File(row.localPath).length() != row.fileSizeBytes ||
+              !current()) {
+            return null;
+          }
+          await _store.touchEntry(row.trackId, _clock().toUtc());
+          return current() ? _pin(row) : null;
+        } catch (_) {
+          return null;
+        }
+      });
+
+  static (int, String, int, String?, String?, int?, String?) _rowIdentity(
+          PlaybackCacheEntry row) =>
+      (
+        row.trackId,
+        row.localPath,
+        row.fileSizeBytes,
+        row.etag,
+        row.storageKeyVersion,
+        row.expectedSizeBytes,
+        row.urlIdentity
+      );
 
   bool Function() captureQueueSourceEpoch() {
     final epoch = _epoch;
@@ -641,6 +717,7 @@ class PlaybackCacheManager {
       await file.rename(entry.localPath);
       rethrow;
     }
+    _queueMp3Rows.remove(entry.localPath);
     return target;
   }
 
@@ -826,6 +903,7 @@ class PlaybackCacheManager {
   /// downloads live outside this cache and are never deleted here.
   Future<PlaybackCacheClearResult> clear() {
     _epoch++;
+    _queueMp3Rows.clear();
     for (final token in _transfers.values) {
       token.cancel('cache cleared');
     }
@@ -873,6 +951,7 @@ class PlaybackCacheManager {
       _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes));
 
   Future<void> _invalidate(PlaybackCacheEntry entry) async {
+    _queueMp3Rows.remove(entry.localPath);
     _invalidating.add(entry.localPath);
     try {
       await _store.deleteEntry(entry.trackId);

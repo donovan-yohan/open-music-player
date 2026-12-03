@@ -120,13 +120,10 @@ public:
 
     std::optional<CrossfaderTarget> crossfader(double position) const noexcept {
         if (!unipolar(position)) return std::nullopt;
-        if (position == 0) return CrossfaderTarget(1, 0, frames_, invFrames_);
-        if (position == 1) return CrossfaderTarget(0, 1, frames_, invFrames_);
-        // Match the gain_envelope.dart law. Each deck linearly slews to the
-        // prepared gain; equal-power applies at settled positions, not to every
-        // intermediate sample of that short dezipper ramp.
-        const double angle = position * 1.57079632679489661923;
-        return CrossfaderTarget(std::cos(angle), std::sin(angle), frames_, invFrames_);
+        // Each deck stays at unity on its own half. Only its opposite
+        // half changes gain, with exact unity at the shared center.
+        return CrossfaderTarget(std::min(1., 2 * (1 - position)),
+                                std::min(1., 2 * position), frames_, invFrames_);
     }
 
     CrossfaderTarget crossfaderBypass() const noexcept {
@@ -200,6 +197,13 @@ public:
     }
 
     bool eqActive() const noexcept { return eqMask_ != 0; }
+
+    // Distance from the current rendered frame to an already-targeted mute.
+    std::uint32_t framesUntilMute() const noexcept {
+        if (fader_.target != 0) return crossfader_.target == 0 ? crossfader_.remaining : 0;
+        if (crossfader_.target != 0) return fader_.remaining;
+        return std::min(fader_.remaining, crossfader_.remaining);
+    }
 
     // A settled hard zero masks a moving channel fader. The strip can attest
     // to routing, not waveform amplitude or the availability of source PCM.

@@ -1069,6 +1069,10 @@ class VoicePool {
                     !identical(_sourceOwners[voice], owner))) {
           return;
         }
+        if (rollback == null &&
+            clip.cachedQueueMp3Source?.localReadCurrent == false) {
+          throw StateError('The selected Queue cache row retired before Load');
+        }
         enteredLoad = true;
         await voice.load(source.uri,
             initialLocalPositionMs: _localPosition(clip, globalMs));

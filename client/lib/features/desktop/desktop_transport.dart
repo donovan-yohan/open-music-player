@@ -217,15 +217,22 @@ class DesktopTransport extends StatelessWidget {
                 alignment: WrapAlignment.end,
                 children: [
                   OutlinedButton.icon(
-                      onPressed:
-                          visit.busy ? null : () => visit.requestLeave(context),
+                      onPressed: visit.structureBusy
+                          ? null
+                          : () => visit.requestLeave(context),
                       icon: const Icon(Icons.logout, size: 16),
                       label: const Text('Leave DJ')),
-                  FilledButton.icon(
-                      key: const ValueKey('queue_dj_continue'),
-                      onPressed: visit.continueAction,
-                      icon: const Icon(Icons.play_arrow_outlined, size: 16),
-                      label: const Text('Continue Queue')),
+                  RepaintBoundary(
+                    child: ListenableBuilder(
+                      listenable: visit.continueChanges,
+                      builder: (context, _) => FilledButton.icon(
+                        key: const ValueKey('queue_dj_continue'),
+                        onPressed: visit.continueAction,
+                        icon: const Icon(Icons.play_arrow_outlined, size: 16),
+                        label: const Text('Continue Queue'),
+                      ),
+                    ),
+                  ),
                 ]);
             final status = Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -241,10 +248,16 @@ class DesktopTransport extends StatelessWidget {
                                 ?.copyWith(color: colors.onSurface))),
                   ]),
                   const SizedBox(height: 5),
-                  Text(visit.notice ?? 'Parked position unavailable',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall
-                          ?.copyWith(color: colors.onSurfaceVariant)),
+                  RepaintBoundary(
+                    child: ListenableBuilder(
+                      listenable: visit.mixerNoticeChanges,
+                      builder: (context, _) => Text(
+                          visit.notice ?? 'Parked position unavailable',
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall
+                              ?.copyWith(color: colors.onSurfaceVariant)),
+                    ),
+                  ),
                 ]);
             if (width < 870) {
               return Padding(

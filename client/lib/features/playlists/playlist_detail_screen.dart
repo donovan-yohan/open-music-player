@@ -12,6 +12,8 @@ import '../../app/theme.dart';
 import '../../core/audio/playback_context.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/queue_ordering.dart';
+import '../../core/audio/signed_audio_url_service.dart'
+    show PlaylistPlaybackUnavailable;
 import '../../core/models/settings_model.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/services/library_service.dart';
@@ -955,10 +957,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         )) {
       return;
     }
-    await playback.playQueue(
-      tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
-      context: _playlistContext(),
-    );
+    await _playOrdinaryQueue(playback, tracks);
   }
 
   PlaybackContext? _playlistContext() {
@@ -994,11 +993,26 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         )) {
       return;
     }
-    await playback.playQueue(
-      tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
-      startIndex: index,
-      context: _playlistContext(),
-    );
+    await _playOrdinaryQueue(playback, tracks, startIndex: index);
+  }
+
+  Future<void> _playOrdinaryQueue(PlaybackState playback, List<Track> tracks,
+      {int startIndex = 0}) async {
+    try {
+      await playback.playQueue(
+        tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
+        startIndex: startIndex,
+        context: _playlistContext(),
+      );
+    } on PlaylistPlaybackUnavailable catch (error) {
+      if (!mounted ||
+          ModalRoute.isCurrentOf(context) != true ||
+          playback.playbackError != error.message) {
+        return;
+      }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(AppSnackBar(content: Text(error.message)));
+    }
   }
 
   @override

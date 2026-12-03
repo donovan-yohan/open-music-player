@@ -64,6 +64,42 @@ void main() {
     expect(await external.exists(), isTrue);
   });
 
+  test('a Queue row claim stays retired after warming the same pathname',
+      () async {
+    final cache = manager();
+    final prior = audio(1), next = audio(1, version: 'v2');
+    await cache.warm(1, prior);
+    final oldRow = (await cache.lookupQueueMp3(1, prior))!;
+    final readable = (await oldRow.acquire())!;
+    await readable.release();
+    await cache.warm(1, next);
+    final newRow = (await cache.lookupQueueMp3(1, next))!;
+    expect(newRow.path, oldRow.path);
+    expect(oldRow.isCurrent, isFalse);
+    expect(await oldRow.acquire(), isNull);
+    final newLease = (await newRow.acquire())!;
+    expect(await File(newLease.localPath).readAsBytes(), List.filled(100, 2));
+    await newLease.release();
+  });
+
+  test('Queue row custody does not require sparse legacy rows to certify DJ',
+      () async {
+    final cache = manager();
+    final descriptor = audio(1);
+    await cache.warm(1, descriptor);
+    final seeded = store.entries[1]!;
+    await store.upsertEntry(PlaybackCacheEntry(
+        trackId: 1,
+        localPath: seeded.localPath,
+        fileSizeBytes: seeded.fileSizeBytes,
+        lastAccessedAt: seeded.lastAccessedAt));
+    final observed = (await cache.lookupQueueMp3(1, descriptor))!;
+    final lease = (await observed.acquire())!;
+    expect(lease.localPath, observed.path);
+    expect(lease.sizeBytes, 100);
+    await lease.release();
+  });
+
   test('acquirePath rejects changed bytes without invalidating the row',
       () async {
     final cache = manager();

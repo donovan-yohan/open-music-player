@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/audio/library_deck_source.dart';
+import '../../core/engine/tempo_automation.dart';
 import '../../core/audio/signed_audio_url_service.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/network/connectivity_service.dart';
@@ -188,6 +189,9 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
       title: row.title,
       artist: row.artist,
       durationMs: duration,
+      nativeBpm: row.analysis == null
+          ? null
+          : ClipTempoMetadata.fromTrackAnalysis(row.analysis!).nativeBpm,
       sizeBytes: size,
       libraryRevision: revision,
       api: api,

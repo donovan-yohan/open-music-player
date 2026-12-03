@@ -351,8 +351,10 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
       await tester.runAsync(fresh.up);
       await _routeUntil(tester, () => ack.entered.isCompleted);
       expect(_rk('queue_dj_mix_ack'), findsNothing);
+      expect(thumb, findsOneWidget,
+          reason: 'Released target stays a preview until the exact ACK');
       expect(
-          tester.widget<IconButton>(_rk('queue_dj_mix_A')).onPressed, isNull);
+          tester.widget<IconButton>(_rk('queue_dj_mix_A')).onPressed, isNotNull);
       ack.release.complete();
       await _routeUntil(tester,
           () => find.text('Crossfader • 100% B applied').evaluate().isNotEmpty);

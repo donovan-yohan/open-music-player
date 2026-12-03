@@ -43,7 +43,10 @@ class ApiClient {
   }
 
   static const _dispatchGuardKey = 'authSessionDispatchGuard';
+  static const _guardAuthRefreshKey = 'guardAuthRefresh';
 
+  /// Opt in with [guardAuthRefresh] only when [stillCurrent] also owns
+  /// admission of new refresh work; a sent refresh settles under auth scope.
   Future<Response<T>> sessionRequest<T>(AuthSessionScope scope, String path,
       {required String method,
       Object? data,
@@ -52,12 +55,15 @@ class ApiClient {
       ResponseType? responseType,
       bool? followRedirects,
       bool Function()? stillCurrent,
+      bool guardAuthRefresh = false,
       bool retryAuthentication = true}) async {
+    assert(!guardAuthRefresh || stillCurrent != null);
     final wire = _WireLifetime();
     final extra = <String, dynamic>{
       _scopeKey: scope,
       _wireSettledKey: wire,
       if (stillCurrent != null) _dispatchGuardKey: stillCurrent,
+      if (guardAuthRefresh) _guardAuthRefreshKey: true,
       if (!retryAuthentication) _authRetryExtraKey: true,
     };
     try {
@@ -152,12 +158,18 @@ class ApiClient {
         requestOptions.extra[_authRetryExtraKey] != true;
 
     final scope = requestOptions.extra[_scopeKey] as AuthSessionScope?;
-    if (shouldRefresh && scope != null && _storage.accepts(scope)) {
-      final refreshed = await _refreshFor(scope);
+    final canStart = requestOptions.extra[_guardAuthRefreshKey] == true
+        ? requestOptions.extra[_dispatchGuardKey] as bool Function()?
+        : null;
+    if (shouldRefresh &&
+        scope != null &&
+        _storage.accepts(scope) &&
+        (canStart?.call() ?? true)) {
+      final refreshed = await _refreshFor(scope, canStart: canStart);
       if (!refreshed && scope.wasRetiredByFailedRefresh) {
         _failedRefreshRetirements[error] = scope;
       }
-      if (refreshed && _storage.accepts(scope)) {
+      if (refreshed && _storage.accepts(scope) && (canStart?.call() ?? true)) {
         try {
           requestOptions.extra[_authRetryExtraKey] = true;
           return handler.resolve(await _dio.fetch(requestOptions));
@@ -176,18 +188,34 @@ class ApiClient {
 
   Future<bool> refreshSession() => _refreshFor(captureAuthSession());
 
-  Future<bool> _refreshFor(AuthSessionScope scope) =>
+  Future<bool> _refreshFor(AuthSessionScope scope,
+          {bool Function()? canStart}) =>
       _storage.refreshSession(scope, (refreshToken) async {
-        final response = await _dio.post('/auth/refresh',
-            data: refreshTokenPayload(refreshToken),
-            options: Options(extra: {_scopeKey: scope}));
+        var refusedBeforeDispatch = false;
+        bool checkDispatch() {
+          refusedBeforeDispatch = !canStart!();
+          return !refusedBeforeDispatch;
+        }
+
+        final Response<dynamic> response;
+        try {
+          response = await _dio.post('/auth/refresh',
+              data: refreshTokenPayload(refreshToken),
+              options: Options(extra: {
+                _scopeKey: scope,
+                if (canStart != null) _dispatchGuardKey: checkDispatch,
+              }));
+        } on DioException {
+          if (refusedBeforeDispatch) throw const AuthRefreshNotDispatched();
+          rethrow;
+        }
         if (response.statusCode != 200) return null;
         final tokens = parseAuthTokens(response.data);
         return (
           accessToken: tokens.accessToken,
           refreshToken: tokens.refreshToken
         );
-      });
+      }, canStart: canStart);
 
   bool _isAuthEndpoint(RequestOptions options) {
     return _matchesAnyPath(options, _authRefreshBypassPaths);

@@ -11,6 +11,7 @@ import '../../shared/models/track.dart'
         resolveTrackArtworkDescriptor,
         trackArtworkKindFromPayload;
 import '../../models/track_analysis.dart';
+import 'playback_media_item_source.dart' show measuredQueueRendition;
 import 'playback_session.dart';
 
 export '../auth/auth_tokens.dart' show accountIdFromAccessToken;
@@ -253,6 +254,8 @@ bool _sameOrder(List<int> a, List<int> b) {
 /// queue can be persisted and later re-resolved by the source resolver. Only
 /// stable, re-resolvable fields are kept — never the signed `url`/`expiresAt`.
 Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
+  final catalogDuration =
+      measuredQueueRendition(item)?.catalogDuration ?? item.duration;
   final parsedId = int.tryParse(item.id);
   final artwork = _persistedArtwork(item);
   final analysisSummary = compactAnalysisSummary(
@@ -266,9 +269,9 @@ Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
     'title': item.title,
     if (item.artist != null) 'artist': item.artist,
     if (item.album != null) 'album': item.album,
-    'duration': item.duration?.inSeconds ?? 0,
+    'duration': catalogDuration?.inSeconds ?? 0,
     if (item.extras?['playlistDurationMs'] case final int ms
-        when ms > 0 && item.duration?.inMilliseconds == ms)
+        when ms > 0 && catalogDuration?.inMilliseconds == ms)
       'playlistDurationMs': ms,
     if (artwork.url != null) 'artwork_url': artwork.url,
     'artwork_kind': artwork.kind.wireValue,

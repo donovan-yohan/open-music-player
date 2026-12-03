@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/engine/macos_signed_queue_transport.dart';
+import 'desktop_queue_dj_control_region.dart';
 import 'desktop_queue_dj_dial.dart';
 import 'desktop_queue_dj_visit.dart';
 
@@ -26,8 +27,7 @@ class DesktopQueueDjEq extends StatelessWidget {
               Expanded(
                 child: Column(mainAxisSize: MainAxisSize.min, children: [
                   Text(title, style: Theme.of(context).textTheme.labelSmall),
-                  _ToneDial(
-                      visit: visit, slot: slot, control: control, title: title),
+                  _toneDial(visit, slot, control, title),
                 ]),
               ),
           ]),
@@ -49,12 +49,23 @@ class DesktopQueueDjFilterRow extends StatelessWidget {
         Expanded(child: _dial(DesktopDjSlot.b)),
       ]);
 
-  Widget _dial(DesktopDjSlot slot) => _ToneDial(
-      visit: visit,
-      slot: slot,
-      control: SignedQueueToneControl.filter,
-      title: 'Filter');
+  Widget _dial(DesktopDjSlot slot) =>
+      _toneDial(visit, slot, SignedQueueToneControl.filter, 'Filter');
 }
+
+Widget _toneDial(DesktopQueueDjVisit visit, DesktopDjSlot slot,
+        SignedQueueToneControl control, String title) =>
+    SizedBox(
+      width: double.infinity,
+      height: 32,
+      child: DesktopQueueDjControlRegion(
+        child: ListenableBuilder(
+          listenable: visit.stripChanges(slot, control),
+          builder: (context, _) => _ToneDial(
+              visit: visit, slot: slot, control: control, title: title),
+        ),
+      ),
+    );
 
 /// Like the existing crossfader, a pointer contact is preview-only until up.
 /// The visit owns command admission and all acknowledged values.
@@ -76,13 +87,13 @@ class _ToneDial extends StatefulWidget {
 
 class _ToneDialState extends State<_ToneDial> {
   final _downPointers = <int>{};
-  int? _pointer, _epoch;
+  int? _pointer;
   double? _draft;
-  void Function(double)? _contact;
+  DesktopQueueDjMixInput? _contact;
   bool _focused = false;
 
   void _cancel() => setState(() {
-        _pointer = _epoch = null;
+        _pointer = null;
         _draft = null;
         _contact = null;
       });
@@ -113,13 +124,13 @@ class _ToneDialState extends State<_ToneDial> {
   @override
   Widget build(BuildContext context) {
     final visit = widget.visit, slot = widget.slot, control = widget.control;
-    final epoch = visit.inputEpoch;
     final side = slot.name.toUpperCase();
     final applied = visit.appliedTone(slot, control);
     final offer = visit.captureTone(slot, control);
     final enabled = offer != null;
-    final draft = enabled && _epoch == epoch ? _draft : null;
-    final shown = draft ?? applied;
+    final draft = _contact?.isCurrent() == true ? _draft : null;
+    final preview = draft ?? visit.submittedStripPreview(slot, control);
+    final shown = preview ?? applied;
     final isEq = control.requiresEq;
     final label = 'Deck $side ${widget.title}${isEq ? ' EQ' : ''}';
     final colors = Theme.of(context).colorScheme;
@@ -136,9 +147,9 @@ class _ToneDialState extends State<_ToneDial> {
       slider: true,
       enabled: enabled,
       onTapHint: enabled ? (isEq ? 'Reset to 0 dB' : 'Reset to Dry') : null,
-      onTap: offer == null ? null : () => offer(0),
-      onIncrease: offer == null ? null : () => offer(step(1)),
-      onDecrease: offer == null ? null : () => offer(step(-1)),
+      onTap: offer == null ? null : () => offer.commit(0),
+      onIncrease: offer == null ? null : () => offer.commit(step(1)),
+      onDecrease: offer == null ? null : () => offer.commit(step(-1)),
       increasedValue: enabled ? _readback(step(1)) : null,
       decreasedValue: enabled ? _readback(step(-1)) : null,
       child: Tooltip(
@@ -169,7 +180,7 @@ class _ToneDialState extends State<_ToneDial> {
             };
             if (value == null) return KeyEventResult.ignored;
             _cancel();
-            offer(value);
+            offer.commit(value);
             return KeyEventResult.handled;
           },
           child: Builder(
@@ -190,15 +201,14 @@ class _ToneDialState extends State<_ToneDial> {
                             if (_pointer != null) _cancel();
                             return;
                           }
-                          if (!enabled ||
-                              visit.inputEpoch != epoch ||
+                          if (offer?.isCurrent() != true ||
                               event.buttons != kPrimaryButton) {
                             return;
                           }
-                          Focus.of(context).requestFocus();
+                          Focus.of(context, createDependency: false)
+                              .requestFocus();
                           setState(() {
                             _pointer = event.pointer;
-                            _epoch = epoch;
                             _contact = offer;
                             _draft = _at(event, bounds.maxWidth);
                           });
@@ -206,9 +216,9 @@ class _ToneDialState extends State<_ToneDial> {
                         onPointerMove: (event) {
                           if (mounted &&
                               event.pointer == _pointer &&
-                              _epoch == visit.inputEpoch) {
-                            setState(
-                                () => _draft = _at(event, bounds.maxWidth));
+                              _contact?.isCurrent() == true) {
+                            final next = _at(event, bounds.maxWidth);
+                            if (next != _draft) setState(() => _draft = next);
                           }
                         },
                         onPointerCancel: (event) {
@@ -222,7 +232,7 @@ class _ToneDialState extends State<_ToneDial> {
                           if (event.pointer != _pointer) return;
                           final contact = _contact;
                           _cancel();
-                          contact?.call(_at(event, bounds.maxWidth));
+                          contact?.commit(_at(event, bounds.maxWidth));
                         },
                         child: DecoratedBox(
                           decoration: BoxDecoration(
@@ -241,7 +251,7 @@ class _ToneDialState extends State<_ToneDial> {
                                       (control.maximum - control.minimum),
                               enabled: enabled,
                               neutralTick: true,
-                              preview: draft != null,
+                              preview: preview != null,
                             )),
                           ),
                         ),

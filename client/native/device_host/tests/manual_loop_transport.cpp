@@ -545,6 +545,72 @@ void hotcue(const std::string &dir, unsigned slot) {
   std::printf("slot %u paused and forward recall, exact stereo/peer, loop custody, rejected stale/nonresident keys, same-ID recovery\n", slot);
 }
 
+void hotcue_staged_eof_race(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "hotcue-staged-eof");
+  f.seek(long_extent - 2.0);
+  wait_for([&] {
+    if (f.state().file.phase == SQ_TRANSPORT_FILE_READY) return true;
+    f.render(1);
+    return false;
+  });
+  f.play(slot);
+  const auto before = f.state();
+  const auto t = before.transport;
+  assert(t.playing && t.source_frame == long_extent - 1.25 && before.file.window_first_frame > 24000);
+  const sq_transport_hotcue_command_v1 cue{t.output_stream_epoch, t.source_id, t.generation,
+      t.traversal_revision, 23999.75, slot, 0};
+  const auto window = [&](uint64_t ticket, uint32_t action, sq_transport_result want) {
+    uint64_t seq = UINT64_MAX;
+    const auto result = sq_transport_hotcue_window_v1(f.host, owner, &cue, ticket, action, &seq);
+    assert(result == want);
+    assert((seq != 0) == (action == SQ_TRANSPORT_HOTCUE_COMMIT && result == SQ_TRANSPORT_OK));
+    return seq;
+  };
+  const auto prepare = [&](uint64_t ticket) {
+    wait_for([&] {
+      uint64_t seq = UINT64_MAX;
+      const auto r = sq_transport_hotcue_window_v1(f.host, owner, &cue, ticket, SQ_TRANSPORT_HOTCUE_PREPARE, &seq);
+      assert(!seq && (r == SQ_TRANSPORT_BUSY || r == SQ_TRANSPORT_HOTCUE_PREPARED));
+      return r == SQ_TRANSPORT_HOTCUE_PREPARED;
+    });
+  };
+  const auto receipt = [&] {
+    sq_transport_hotcue_receipt_v1 r{};
+    assert(sq_transport_hotcue_read_v1(f.host, owner, slot, &r) == SQ_TRANSPORT_OK);
+    return r;
+  };
+  uint64_t seq = UINT64_MAX;
+  assert(sq_transport_hotcue_submit_v1(f.host, owner, &cue, &seq) == SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE && !seq);
+  prepare(1);
+  assert(f.state().file.window_first_frame == before.file.window_first_frame);
+  assert(f.state().transport.accepted_structural_sequence == t.accepted_structural_sequence);
+  assert(sq_ffi_test_hold_signed(4, 1) == 0); // callback already owns the old FIFO head
+  seq = window(1, SQ_TRANSPORT_HOTCUE_COMMIT, SQ_TRANSPORT_OK);
+  assert(!receipt().sequence);
+  sq_ffi_test_finish_block();
+  f.samples(4);
+  f.check_clock(1);
+  assert(!receipt().sequence);
+  f.render(11);
+  const auto refused = receipt();
+  assert(refused.sequence == seq && refused.result == SQ_TRANSPORT_HOTCUE_REFUSED &&
+      refused.traversal_revision == t.traversal_revision);
+  assert(f.state().file.window_first_frame == before.file.window_first_frame);
+  f.check_clock(1);
+  // Same exact cursor key, but an intentionally new pad intent at paused EOF.
+  window(1, SQ_TRANSPORT_HOTCUE_PREPARE, SQ_TRANSPORT_BAD_STATE);
+  prepare(2);
+  seq = window(2, SQ_TRANSPORT_HOTCUE_COMMIT, SQ_TRANSPORT_OK);
+  f.deck[slot].position = cue.target_frame;
+  f.render(11);
+  assert(receipt().sequence == seq && receipt().result == SQ_TRANSPORT_HOTCUE_APPLIED);
+  f.check_clock(1);
+  f.play(slot);
+  f.render(16); // stereo interpolates across the staged page seam while the peer advances
+  f.check_clock(1);
+  std::printf("slot %u EOF won old FIFO: no half-adoption; fresh paused jump and seam PCM verified\n", slot);
+}
+
 void traversal_play_pause(const std::string &dir) {
   constexpr auto slot = SQ_TRANSPORT_SLOT_B;
   Fixture f(dir, slot, "traversal-play-pause");
@@ -658,7 +724,10 @@ int main(int argc, char **argv) {
       (std::strcmp(argv[2], "A") == 0 || std::strcmp(argv[2], "B") == 0));
   const unsigned slot = argv[2][0] == 'A' ? 0u : 1u;
   if (argc == 4) {
-    if (std::strcmp(argv[3], "hotcue") == 0) hotcue(argv[1], slot);
+    if (std::strcmp(argv[3], "hotcue") == 0) {
+      hotcue(argv[1], slot);
+      hotcue_staged_eof_race(argv[1], slot);
+    }
     else if (slot == SQ_TRANSPORT_SLOT_B && std::strcmp(argv[3], "play_pause") == 0) traversal_play_pause(argv[1]);
     else return 2;
     return 0;

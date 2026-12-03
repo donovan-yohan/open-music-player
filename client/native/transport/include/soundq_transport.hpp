@@ -340,6 +340,9 @@ public:
     // Return false on malformed command or full fixed-capacity structural queue.
     // Sequence and assignment generations are caller-provided nonzero values.
     bool submit(const Command& command) noexcept;
+    // File-host Hot Cue only: commit both borrowed pages and the jump, or neither.
+    bool submitHotCueWithWindow(const Command&, const PcmWindow&, WindowResult&,
+                                uint64_t traversal, bool playing) noexcept;
     // Same producer/FIFO/sequence namespace as submit. Failure borrows nothing.
     // Pages are sorted, nonoverlapping and inside the exact logical source.
     bool assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,

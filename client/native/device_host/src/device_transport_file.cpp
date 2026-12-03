@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
@@ -233,5 +234,140 @@ void TransportFile::run() {
     // Both fd owners (including decoder-owned fd) exit before thread retirement.
   }
   finish(result);
+}
+
+namespace {
+// One streaming Butterworth section per cutoff, per channel. Filter state
+// spans both bin and decoder-window boundaries; no transform or allocation
+// per bin. This runs only in the independently opened waveform worker.
+class WaveBandFilter {
+ public:
+  WaveBandFilter(uint32_t rate, double hz, bool high_pass) {
+    const double w = 2 * std::acos(-1.) * hz / rate;
+    const double c = std::cos(w), alpha = std::sin(w) / std::sqrt(2.);
+    const double inverse_a0 = 1. / (1. + alpha);
+    b0_ = (high_pass ? 1 + c : 1 - c) * 0.5 * inverse_a0;
+    b1_ = (high_pass ? -2 : 2) * b0_;
+    a1_ = -2 * c * inverse_a0;
+    a2_ = (1 - alpha) * inverse_a0;
+  }
+
+  double step(int channel, double sample) {
+    auto &s = delay_[channel];
+    const double result = b0_ * sample + s[0];
+    s[0] = b1_ * sample - a1_ * result + s[1];
+    s[1] = b0_ * sample - a2_ * result;
+    return result;
+  }
+
+ private:
+  double b0_, b1_, a1_, a2_;
+  double delay_[2][2]{};
+};
+
+uint32_t measure_waveform(int fd, uint32_t capacity, float *pairs,
+                          uint32_t *rate, uint64_t *frames, float *bands,
+                          uint32_t *band_bins) {
+  if (band_bins) *band_bins = 0;
+  struct stat before{};
+  if (fd < 0) return 0;
+  if (!capacity || capacity > 32768 || !pairs || !rate || !frames ||
+      fstat(fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size <= 0) {
+    close(fd);
+    return 0;
+  }
+  *frames = 0;
+  *rate = 0;
+  const auto started = std::chrono::steady_clock::now();
+  const auto deadline = started + std::chrono::seconds(6);
+  const auto band_deadline = started + std::chrono::seconds(4);
+  sq_file_decoder *raw = nullptr;
+  if (sq_file_decoder_open_fd(fd, SQ_TRANSPORT_FILE_MAX_BYTES, &raw) != SQ_FILE_OK) return 0;
+  std::unique_ptr<sq_file_decoder, decltype(&sq_file_decoder_destroy)> decoder(raw, sq_file_decoder_destroy);
+  const auto count = sq_file_decoder_frame_count(raw);
+  const auto hz = sq_file_decoder_sample_rate(raw);
+  if (count <= 0 || count > SQ_TRANSPORT_FILE_MAX_BYTES || hz < 8000 || hz > 192000) return 0;
+  const auto total = static_cast<uint64_t>(count);
+  const auto bins = std::min<uint64_t>(capacity, (total * 100 + hz - 1) / hz);
+  constexpr uint32_t block = 16384;
+  std::unique_ptr<float[]> pcm(new (std::nothrow) float[2 * block]);
+  if (!pcm) return 0;
+  uint64_t bin = 0, end = total / bins;
+  float lo = 1, hi = -1;
+  // Same 200/2000 Hz split and fixed perceptual weights as SoundQ analysis
+  // (audio_mir.py). Use streaming band RMS rather than its offline mel STFT.
+  WaveBandFilter low(hz, 200, false), mid_lower(hz, 200, true),
+      mid_upper(hz, 2000, false), high(hz, 2000, true);
+  constexpr double weights[]{1., 1.6, 2.8};
+  double power[3]{};
+  float shared_max = 0;
+  bool measure_bands = bands && band_bins;
+  for (uint64_t first = 0; first < total;) {
+    if (std::chrono::steady_clock::now() >= deadline || !unchanged(fd, before)) return 0;
+    const auto length = static_cast<uint32_t>(std::min<uint64_t>(block, total - first));
+    uint32_t got = 0;
+    if (sq_file_decoder_read_window(raw, static_cast<int64_t>(first), length, pcm.get(),
+        sizeof(float) * 2 * block, &got) != SQ_FILE_OK || got != length) return 0;
+    // Don't publish an incomplete spectrum or use the full decoder budget on
+    // optional work when there is still time to finish measuring amplitudes.
+    if (measure_bands && std::chrono::steady_clock::now() >= band_deadline) measure_bands = false;
+    for (uint32_t i = 0; i < length; ++i) {
+      const auto l = pcm[2 * i], r = pcm[2 * i + 1];
+      lo = std::min(lo, std::min(l, r));
+      hi = std::max(hi, std::max(l, r));
+      if (measure_bands) {
+        // Measure each channel before taking power; anti-phase stereo must
+        // not cancel and make a real band disappear.
+        for (int channel = 0; channel < 2; ++channel) {
+          const double sample = channel == 0 ? l : r;
+          const double a = low.step(channel, sample);
+          const double b = mid_upper.step(channel, mid_lower.step(channel, sample));
+          const double c = high.step(channel, sample);
+          power[0] += a * a;
+          power[1] += b * b;
+          power[2] += c * c;
+        }
+      }
+      if (first + i + 1 == end) {
+        pairs[2 * bin] = lo;
+        pairs[2 * bin + 1] = hi;
+        if (measure_bands) {
+          const auto samples = 2. * (end - bin * total / bins);
+          for (int band = 0; band < 3; ++band) {
+            const auto rms = static_cast<float>(weights[band] * std::sqrt(power[band] / samples));
+            if (!std::isfinite(rms)) measure_bands = false;
+            bands[3 * bin + band] = rms;
+            shared_max = std::max(shared_max, rms);
+            power[band] = 0;
+          }
+        }
+        ++bin;
+        end = (bin + 1) * total / bins;
+        lo = 1;
+        hi = -1;
+      }
+    }
+    first += length;
+  }
+  if (bin != bins || std::chrono::steady_clock::now() >= deadline || !unchanged(fd, before)) return 0;
+  if (measure_bands) {
+    const float scalar = shared_max > 1e-12f ? shared_max : 1;
+    for (uint64_t i = 0; i < 3 * bins; ++i) bands[i] /= scalar;
+    *band_bins = static_cast<uint32_t>(bins);
+  }
+  *frames = total;
+  *rate = hz;
+  return static_cast<uint32_t>(bins);
+}
+}  // namespace
+
+extern "C" SQ_API uint32_t sq_transport_measure_waveform_fd_v1(int fd, uint32_t capacity,
+    float *pairs, uint32_t *rate, uint64_t *frames) {
+  return measure_waveform(fd, capacity, pairs, rate, frames, nullptr, nullptr);
+}
+
+extern "C" SQ_API uint32_t sq_transport_measure_waveform_fd_v2(int fd, uint32_t capacity,
+    float *pairs, uint32_t *rate, uint64_t *frames, float *bands, uint32_t *band_bins) {
+  return measure_waveform(fd, capacity, pairs, rate, frames, bands, band_bins);
 }
 }

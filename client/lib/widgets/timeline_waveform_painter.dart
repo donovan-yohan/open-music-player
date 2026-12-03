@@ -365,7 +365,6 @@ Color stemChannelColor(String name) {
 
 /// Serato-style additive channel hue. Amplitude changes column geometry, not
 /// color brightness, so quiet and loud frames keep comparable spectral color.
-@visibleForTesting
 Color? seratoWaveformColorForChannels(Map<String, double> channels) {
   var red = 0.0;
   var green = 0.0;

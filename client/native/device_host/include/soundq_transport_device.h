@@ -30,12 +30,14 @@ enum {
   SQ_TRANSPORT_SET_BASE_SPEED = 10
 };
 enum { SQ_TRANSPORT_MAX_PCM_FRAMES = 192000 };
+#define SQ_TRANSPORT_MIN_BASE_SPEED 0.84
+#define SQ_TRANSPORT_MAX_BASE_SPEED 1.16
 
 /* Reserved bytes/fields must be zero. All time coordinates are native: value
  * is fractional source frames for SEEK_PAUSED, signed speed multiplier for
  * TOP_MOVE (-8..8; 0 holds), absolute positive multiplier for RIM_STEP
  * (0.25..4, within +/-25% of base_speed), or finite absolute multiplier for
- * SET_BASE_SPEED (0.92..1.08 inclusive). Otherwise value must be 0. Gesture
+ * SET_BASE_SPEED (0.84..1.16 inclusive). Otherwise value must be 0. Gesture
  * and event_order are nonzero for TOP/RIM only. New gesture IDs strictly
  * increase per handle; event_order strictly increases within a gesture.
  * event_time_ns is original monotonic input time or 0 if unavailable; only
@@ -137,6 +139,19 @@ SQ_API sq_transport_result sq_transport_attach_file(sq_transport_device *host, u
     uint64_t source_id, uint64_t generation, const char *absolute_path, double base_speed);
 SQ_API sq_transport_result sq_transport_attach_file_fd(sq_transport_device *host, uint64_t owner,
     uint64_t source_id, uint64_t generation, int owned_fd, double base_speed);
+/* Off-audio-thread only. Consume an independently opened immutable local FD
+ * using the same decoder as transport. Return the number of interleaved
+ * [minimum, maximum] pairs across both channels (0 on failure), the exact
+ * decoded extent, and up to 100 bins/sec, bounded by capacity (1..32768).
+ * Bin i covers [floor(i*frames/bins), floor((i+1)*frames/bins)). */
+SQ_API uint32_t sq_transport_measure_waveform_fd_v1(int owned_fd, uint32_t capacity,
+    float *pairs, uint32_t *rate, uint64_t *frames);
+/* Same signed extrema and frame grid as v1. Optionally returns interleaved
+ * [low, mid, high] weighted RMS for those exact bins (bands has room for
+ * 3 * capacity floats). Read bands only when *band_bins equals the positive
+ * return count; 0 band_bins means the extrema were measured without spectrum. */
+SQ_API uint32_t sq_transport_measure_waveform_fd_v2(int owned_fd, uint32_t capacity,
+    float *pairs, uint32_t *rate, uint64_t *frames, float *bands, uint32_t *band_bins);
 /* Call continuously on the serialized control lane (e.g. every 10 ms while
  * active), including while paused, seeking, failing, or draining. It consumes
  * bounded worker results and submits structural page updates; these may also
@@ -427,7 +442,8 @@ SQ_API sq_transport_result sq_transport_close_vacant_a_v1(sq_transport_device **
  * CROSSFADER_BYPASS use slot=MIXER_PAIR and both callback keys from poll_v2's
  * transport.source_id/generation (not accepted_* or file state). A vacant
  * slot uses {0, callback generation}; at least one slot must be assigned.
- * CROSSFADER: [0,1] = A only to B only, equal-power at settled positions.
+ * CROSSFADER: [0,1] = A only to B only. Each side remains at unity on
+ * its own half and both are at unity at 0.5, before master peak protection.
  * BYPASS: value=0, targets unity for both assigned sides. A new assignment
  * starts dry/unity with PFL off; reissue targets with the new keys. PFL
  * addresses one assigned slot (zero the other key); value is exactly 0 (off)
@@ -555,6 +571,14 @@ SQ_API sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *ho
  * Continue poll_v2 for current traversal and worker service. */
 SQ_API sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *host, uint64_t owner,
     uint32_t slot, sq_transport_hotcue_receipt_v1 *out);
+
+// Optional file-host capability. PREPARE reserves private decoder pages and
+// returns BUSY or PREPARED, always with sequence zero. Exact COMMIT alone can
+// publish a jump; CANCEL never changes the current cursor or renderer window.
+enum { SQ_TRANSPORT_HOTCUE_PREPARE = 1, SQ_TRANSPORT_HOTCUE_COMMIT = 2, SQ_TRANSPORT_HOTCUE_CANCEL = 3 };
+enum { SQ_TRANSPORT_HOTCUE_PREPARED = 16 };
+SQ_API sq_transport_result sq_transport_hotcue_window_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *command, uint64_t ticket, uint32_t action, uint64_t *sequence);
 
 /* Ordinary Play/Pause on an explicitly committed v2 file. Use the exact
  * poll_v2 key captured with the intent. Only SQ_TRANSPORT_PLAY and

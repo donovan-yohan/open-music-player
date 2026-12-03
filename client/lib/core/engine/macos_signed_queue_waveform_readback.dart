@@ -12,8 +12,8 @@ typedef DesktopDjSourceKey = ({
   int sourceId,
   int generation,
   int assignmentSequence,
-  String occurrenceId,
-  String queueItemId,
+  String? occurrenceId,
+  String? queueItemId,
   Object rendition,
 });
 
@@ -23,9 +23,66 @@ typedef DesktopDjSourceSnapshot = ({
   double? sourceFrame,
 });
 
+extension DesktopDjTimingSourceReadback on DesktopDjSourceSnapshot {
+  DesktopDjTimingSource? get timingSource {
+    final rendition = key.rendition;
+    return rendition is _WaveformIdentity ? rendition._timingSource : null;
+  }
+}
+
+/// Measured encoded input identity, not an indication that timing exists.
+/// A consumer must also match the analyzer's decoded coordinate proof.
+final class DesktopDjTimingSource {
+  const DesktopDjTimingSource._(this.trackId, this.sha256, this.encodedBytes);
+
+  static final _sha256 = RegExp(r'^sha256:[0-9a-f]{64}$');
+  final int trackId;
+  final String sha256;
+  final int encodedBytes;
+}
+
+typedef DesktopDjTempoSample = ({
+  double baseRate,
+  double rate,
+  double minSpeed,
+  double maxSpeed,
+});
+
+enum DesktopDjJogMotion { scratch, rimBend }
+
+typedef DesktopDjDeckFrame = ({
+  double sourceFrame,
+  DesktopDjTempoSample tempo,
+  DesktopDjJogMotion? jog,
+});
+
+typedef DesktopDjDeckRead = ({DesktopDjDeckFrame? frame, bool pending});
+
+enum DesktopDjTempoResult { submitted, pending, refused }
+
+/// Min/max pairs across the decoded stereo source, not a track analysis cache.
+final class DesktopDjPcmPeaks {
+  DesktopDjPcmPeaks._(this.key, this.extent, this._minMax, this._bands);
+  final DesktopDjSourceKey key;
+  final SignedQueueExtent extent;
+  final Float32List _minMax;
+  final Float32List? _bands;
+  int get count => _minMax.length ~/ 2;
+  double low(int i) => _minMax[i * 2];
+  double high(int i) => _minMax[i * 2 + 1];
+  bool get hasSpectrum => _bands != null;
+  ({double low, double mid, double high})? spectrumAt(int bin) {
+    final bands = _bands;
+    if (bands == null) return null;
+    final start = bin * 3;
+    return (low: bands[start], mid: bands[start + 1], high: bands[start + 2]);
+  }
+}
+
 final class _WaveformIdentity {
-  const _WaveformIdentity(this._owner);
+  const _WaveformIdentity(this._owner, [this._timingSource]);
   final Object _owner;
+  final DesktopDjTimingSource? _timingSource;
 
   @override
   bool operator ==(Object other) =>
@@ -36,12 +93,161 @@ final class _WaveformIdentity {
 }
 
 extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
+  bool get supportsDesktopDjPeaks => _lease?._supportsDjPeaks == true;
+
+  Future<({DesktopDjPcmPeaks? peaks, bool pending})> readDesktopDjPeaks(
+      DesktopDjSourceSnapshot source) async {
+    const unavailable = (peaks: null, pending: false);
+    final wire = _desktopDeckWire(source.key);
+    if (!supportsDesktopDjPeaks || wire == null) return unavailable;
+    try {
+      final reply = await MacosSignedQueueTransport._channel
+          .invokeMapMethod<Object?, Object?>('djDeckPeaks', wire)
+          .timeout(const Duration(seconds: 14));
+      if (reply == null ||
+          !wire.entries.every((e) => reply[e.key] == e.value)) {
+        return unavailable;
+      }
+      if (reply['status'] == 'pending') return (peaks: null, pending: true);
+      final values = reply['minMax'];
+      if (reply['status'] != 'measured' ||
+          reply['sourceRateHz'] != source.extent.rateHz ||
+          reply['sourceFrames'] != source.extent.frames ||
+          values is! List ||
+          values.isEmpty ||
+          values.length.isOdd ||
+          values.length > 65536 ||
+          values.length ~/ 2 > source.extent.frames) {
+        return unavailable;
+      }
+      final pairs = Float32List(values.length);
+      for (var i = 0; i < values.length; i += 2) {
+        final lo = values[i], hi = values[i + 1];
+        if (lo is! num ||
+            hi is! num ||
+            !lo.isFinite ||
+            !hi.isFinite ||
+            lo < -1 ||
+            hi > 1 ||
+            lo > hi) {
+          return unavailable;
+        }
+        pairs[i] = lo.toDouble();
+        pairs[i + 1] = hi.toDouble();
+      }
+      // Optional, aligned triples on the already-qualified min/max frame
+      // grid. Older peers (or invalid optional data) keep amplitude ink.
+      final wireBands = reply['lowMidHighF32V1'];
+      final bands = wireBands is Float32List &&
+              wireBands.length == pairs.length ~/ 2 * 3 &&
+              wireBands
+                  .every((value) => value.isFinite && value >= 0 && value <= 1)
+          ? wireBands // Channel-owned buffer; never exposed for mutation.
+          : null;
+      return (
+        peaks: DesktopDjPcmPeaks._(source.key, source.extent, pairs, bands),
+        pending: false
+      );
+    } catch (_) {
+      return unavailable;
+    }
+  }
+
+  Map<String, Object>? _desktopDeckWire(DesktopDjSourceKey key) {
+    final owner = _lease;
+    if (owner == null ||
+        !owner._supportsDjFrames ||
+        owner._token == null ||
+        _WaveformIdentity(owner) != key.output) {
+      return null;
+    }
+    return {
+      'token': owner._token!,
+      'slot': key.slot.name.toUpperCase(),
+      'outputEpoch': key.outputEpoch,
+      'sourceId': key.sourceId,
+      'generation': key.generation,
+      'assignmentSequence': key.assignmentSequence,
+    };
+  }
+
+  Future<DesktopDjDeckRead?> readDesktopDjDeck(
+      DesktopDjSourceSnapshot source) async {
+    final wire = _desktopDeckWire(source.key);
+    if (wire == null) return null;
+    const unavailable = (frame: null, pending: false);
+    try {
+      final reply = await _SignedQueue._call('djDeckFrame', wire);
+      if (!wire.entries.every((e) => reply[e.key] == e.value)) {
+        return unavailable;
+      }
+      if (reply['status'] == 'pending') return (frame: null, pending: true);
+      if (reply['status'] != 'sample' ||
+          reply['sourceRateHz'] != source.extent.rateHz ||
+          reply['sourceFrames'] != source.extent.frames) {
+        return unavailable;
+      }
+      double read(String field) => (reply[field] as num).toDouble();
+      final frame = read('sourceFrame'), base = read('baseRate');
+      final rate = read('rate'), min = read('minSpeed'), max = read('maxSpeed');
+      if (!frame.isFinite ||
+          frame < 0 ||
+          frame > source.extent.frames ||
+          !base.isFinite ||
+          base <= 0 ||
+          !rate.isFinite ||
+          rate <= 0 ||
+          !min.isFinite ||
+          !max.isFinite ||
+          min <= 0 ||
+          min >= 1 ||
+          max <= 1) {
+        return unavailable;
+      }
+      return (
+        frame: (
+          sourceFrame: frame,
+          tempo: (baseRate: base, rate: rate, minSpeed: min, maxSpeed: max),
+          // Optional wire field: old Runners still publish cursor and tempo.
+          jog: switch (reply['jogMotion']) {
+            'scratch' => DesktopDjJogMotion.scratch,
+            'rimBend' => DesktopDjJogMotion.rimBend,
+            _ => null,
+          },
+        ),
+        pending: false,
+      );
+    } catch (_) {
+      return unavailable;
+    }
+  }
+
+  Future<DesktopDjTempoResult> setDesktopDjTempo(
+      DesktopDjSourceKey key, double speed) async {
+    final wire = _desktopDeckWire(key);
+    if (wire == null || !speed.isFinite) return DesktopDjTempoResult.refused;
+    try {
+      final reply =
+          await _SignedQueue._call('djDeckTempo', {...wire, 'speed': speed});
+      if (!wire.entries.every((e) => reply[e.key] == e.value)) {
+        return DesktopDjTempoResult.refused;
+      }
+      return switch (reply['status']) {
+        'submitted' || 'unchanged' => DesktopDjTempoResult.submitted,
+        'pending' => DesktopDjTempoResult.pending,
+        _ => DesktopDjTempoResult.refused,
+      };
+    } catch (_) {
+      return DesktopDjTempoResult.refused;
+    }
+  }
+
   /// Pure readback of existing producer samples. Never drives a native call,
   /// changes custody, or turns the ordinary timeline into a source clock.
   DesktopDjSourceSnapshot? acceptedWaveformSource(
     DesktopDjSlot slot, {
-    required String occurrenceId,
-    required String queueItemId,
+    required String? occurrenceId,
+    required String? queueItemId,
     required MacosSignedQueueDeckA? primary,
     required MacosSignedQueueDeckB? peer,
   }) {
@@ -49,15 +255,16 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
     if (owner == null || !owner._activated || owner.parked) return null;
 
     DesktopDjSourceSnapshot? capture({
-      required MixClip clip,
+      required MixClip? clip,
       required _PrimaryKey key,
       required PlaybackCacheLease? pin,
-      required SignedQueueExtent? extent,
+      required _QueueDeckExtent? extent,
       required int? assignment,
       required double? sourceFrame,
     }) {
-      if (clip.id != occurrenceId ||
-          clip.queueItemId != queueItemId ||
+      if (clip == null && !owner._supportsDjFrames ||
+          clip?.id != occurrenceId ||
+          clip?.queueItemId != queueItemId ||
           pin == null ||
           !owner._pins.contains(pin) ||
           extent == null ||
@@ -74,9 +281,9 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
           assignmentSequence: assignment,
           occurrenceId: occurrenceId,
           queueItemId: queueItemId,
-          rendition: _WaveformIdentity(pin),
+          rendition: _WaveformIdentity(pin, extent.timingSource),
         ),
-        extent: extent,
+        extent: extent.wave,
         sourceFrame: sourceFrame,
       );
     }
@@ -86,7 +293,6 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
         return null;
       }
       final clip = peer._queueClip;
-      if (clip == null) return null;
       final sample = peer._sample!;
       return capture(
         clip: clip,
@@ -105,10 +311,7 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
     if (primary != null) {
       final clip = primary.clip;
       final sample = primary._sample;
-      if (clip == null ||
-          sample == null ||
-          !sample.ready ||
-          primary._uncertain) {
+      if (sample == null || !sample.ready || primary._uncertain) {
         return null;
       }
       return capture(

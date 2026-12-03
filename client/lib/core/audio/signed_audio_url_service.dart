@@ -233,6 +233,27 @@ class SignedAudioUrlException implements Exception {
   String toString() => 'SignedAudioUrlException($code): $message';
 }
 
+/// Locally classified ordinary-playlist failures, safe to show at the action.
+final class PlaylistPlaybackUnavailable extends SignedAudioUrlException {
+  const PlaylistPlaybackUnavailable.noPlayableTracks()
+      : super(
+          code: 'PLAYLIST_NO_PLAYABLE_TRACKS',
+          message: 'No tracks in this playlist can play. Check your Library.',
+        );
+
+  const PlaylistPlaybackUnavailable.noPlayableTrackAtOrAfterSelection()
+      : super(
+          code: 'PLAYLIST_NO_PLAYABLE_SUCCESSOR',
+          message: 'No tracks can play from here. Choose an earlier track.',
+        );
+
+  const PlaylistPlaybackUnavailable._checkLimit()
+      : super(
+          code: 'PLAYLIST_AVAILABILITY_CHECK_LIMIT',
+          message: 'Could not check every track. Try Play again.',
+        );
+}
+
 class SignedAudioUrlService {
   final ApiClient? _api;
   final PlaybackUrlRequester? _requester;
@@ -257,6 +278,17 @@ class SignedAudioUrlService {
     Iterable<int> trackIds, {
     int? ttlSeconds,
     bool Function()? stillCurrent,
+  }) =>
+      _requestDescriptors(trackIds,
+          ttlSeconds: ttlSeconds, stillCurrent: stillCurrent);
+
+  Future<SignedAudioUrlResponse> _requestDescriptors(
+    Iterable<int> trackIds, {
+    int? ttlSeconds,
+    bool Function()? stillCurrent,
+    CancelToken? cancelToken,
+    AuthSessionScope? requestScope,
+    bool guardAuthRefresh = false,
   }) async {
     final normalizedIds = _normalizeTrackIds(trackIds);
     if (normalizedIds.isEmpty) {
@@ -273,10 +305,13 @@ class SignedAudioUrlService {
 
     try {
       final api = _api;
-      final scope = api?.captureRequestAuthSession();
-      final data = await _request(body, scope, stillCurrent);
+      final scope = requestScope ?? api?.captureRequestAuthSession();
+      final data = await _request(body, scope, stillCurrent, cancelToken,
+          guardAuthRefresh: guardAuthRefresh);
       final response = SignedAudioUrlResponse.fromJson(data);
-      if (scope != null && api!.acceptsAuthSession(scope)) {
+      if (scope != null &&
+          api!.acceptsAuthSession(scope) &&
+          (requestScope == null || stillCurrent!())) {
         for (final descriptor in response.urls) {
           final revision = descriptor.sourceRevision;
           final uri = Uri.tryParse(descriptor.url);
@@ -407,8 +442,137 @@ class SignedAudioUrlService {
     return descriptors;
   }
 
-  Future<Map<String, dynamic>> _request(Map<String, dynamic> body,
-      AuthSessionScope? scope, bool Function()? stillCurrent) async {
+  /// Resolves only known, non-local rows of an ordinary playlist. The signer
+  /// gives the same opaque 404 for missing and out-of-library tracks; only that
+  /// request-level refusal permits subdivision. No URL is inferred or reused
+  /// from a failed request, and no partial result escapes a different failure.
+  Future<Map<int, SignedAudioDescriptor>> resolvePlaylistDescriptors(
+    Iterable<int> trackIds, {
+    required bool Function() stillCurrent,
+    void Function()? onSplitEntered,
+  }) async {
+    final ids = _normalizeTrackIds(trackIds);
+    final scope = captureRequestScope();
+    bool current() => stillCurrent() && (scope?.isCurrent ?? true);
+    bool isOpaqueRefusal(SignedAudioUrlException error) =>
+        error.statusCode == 404 &&
+        error.code == 'TRACK_NOT_FOUND' &&
+        error.trackId == null;
+
+    if (!current() || ids.isEmpty) return const {};
+    SignedAudioUrlResponse response;
+    try {
+      response = await _requestDescriptors(ids,
+          stillCurrent: current, requestScope: scope);
+    } on SignedAudioUrlException catch (error) {
+      if (!isOpaqueRefusal(error)) rethrow;
+      if (ids.length == 1 || !current()) return const {};
+      onSplitEntered?.call();
+
+      // A full binary split of the signer's maximum 50 unique IDs can
+      // require 99 requests (including the initial batch). Do not fan out:
+      // only one split request is in flight at a time. This deadline starts
+      // on fallback so ordinary requests and their auth retry are unchanged.
+      const splitDeadline = Duration(seconds: 10);
+      var remainingRequests = 98;
+      final cancel = CancelToken();
+      final clock = Stopwatch()..start();
+      final admitted = <int, SignedAudioDescriptor>{};
+      bool splitCurrent() =>
+          current() && !cancel.isCancelled && clock.elapsed < splitDeadline;
+
+      Future<void> check(List<int> batch) async {
+        if (!current()) return;
+        if (!splitCurrent() || remainingRequests == 0) {
+          throw const PlaylistPlaybackUnavailable._checkLimit();
+        }
+        remainingRequests--;
+        SignedAudioUrlResponse reply;
+        try {
+          reply = await _requestDescriptors(batch,
+              stillCurrent: splitCurrent,
+              cancelToken: cancel,
+              requestScope: scope,
+              guardAuthRefresh: true);
+        } on SignedAudioUrlException catch (error) {
+          if (!isOpaqueRefusal(error)) rethrow;
+          if (batch.length > 1) {
+            final mid = batch.length ~/ 2;
+            await check(batch.sublist(0, mid));
+            await check(batch.sublist(mid));
+          }
+          return;
+        }
+        if (splitCurrent()) {
+          admitted.addAll(_admittedPlaylistBatch(batch, reply));
+        }
+      }
+
+      Future<Map<int, SignedAudioDescriptor>> split() async {
+        final mid = ids.length ~/ 2;
+        await check(ids.sublist(0, mid));
+        await check(ids.sublist(mid));
+        if (!current()) return const {};
+        if (!splitCurrent()) {
+          throw const PlaylistPlaybackUnavailable._checkLimit();
+        }
+        return admitted;
+      }
+
+      return split().timeout(splitDeadline, onTimeout: () {
+        cancel.cancel();
+        throw const PlaylistPlaybackUnavailable._checkLimit();
+      });
+    }
+    return current() ? _admittedPlaylistBatch(ids, response) : const {};
+  }
+
+  Map<int, SignedAudioDescriptor> _admittedPlaylistBatch(
+      List<int> ids, SignedAudioUrlResponse response) {
+    final descriptors = response.byTrackId;
+    final unavailable = {
+      for (final row in response.unavailable) row.trackId: row
+    };
+    final admitted = <int, SignedAudioDescriptor>{};
+    for (final id in ids) {
+      final descriptor = descriptors[id];
+      final refused = unavailable[id];
+      if (descriptor == null && refused != null) {
+        if (refused.code == 'audio_unavailable' ||
+            refused.code == 'artifact_missing') {
+          continue;
+        }
+        throw SignedAudioUrlException(
+            code: refused.code, message: refused.message, trackId: id);
+      }
+      if (descriptor == null || refused != null) {
+        throw SignedAudioUrlException(
+          code: 'PLAYBACK_URL_MISSING',
+          message:
+              'Backend did not return an unambiguous playback URL for track $id.',
+          trackId: id,
+        );
+      }
+      if (descriptor.isExpired()) {
+        throw SignedAudioUrlException(
+          code: 'PLAYBACK_URL_EXPIRED',
+          message:
+              'Received an expired playback URL for track $id. Try again to refresh it.',
+          trackId: id,
+        );
+      }
+      admitted[id] = descriptor;
+    }
+    return admitted;
+  }
+
+  Future<Map<String, dynamic>> _request(
+    Map<String, dynamic> body,
+    AuthSessionScope? scope,
+    bool Function()? stillCurrent,
+    CancelToken? cancelToken, {
+    required bool guardAuthRefresh,
+  }) async {
     final requester = _requester;
     if (requester != null) {
       return requester(body);
@@ -431,6 +595,8 @@ class SignedAudioUrlService {
             method: 'POST',
             data: body,
             stillCurrent: stillCurrent,
+            guardAuthRefresh: guardAuthRefresh,
+            cancelToken: cancelToken,
           );
     final data = response.data;
     if (data == null) {

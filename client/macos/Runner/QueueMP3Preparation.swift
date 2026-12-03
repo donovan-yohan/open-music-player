@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreFoundation
 import CryptoKit
 import Darwin
 import Foundation
@@ -34,7 +35,29 @@ enum QueueMP3Preparation {
     return table.mNumberValidFrames
   }
 
+  private struct TimingSource {
+    let encodedBytes: Int
+    let sourceSha256: String
+    let rateHz: Int
+    let frames: Int64
+
+    func wire(waveBytes: Int) -> [String: Any] {
+      ["waveBytes": waveBytes, "encodedBytes": encodedBytes, "sourceSha256": sourceSha256,
+       "sourceRateHz": rateHz, "sourceFrames": frames]
+    }
+  }
+
   static func prepare(_ arguments: Any?) -> Int? {
+    prepare(arguments, timingSource: nil)
+  }
+
+  static func prepareWithTimingSource(_ arguments: Any?) -> [String: Any]? {
+    var source: TimingSource?
+    guard let bytes = prepare(arguments, timingSource: { source = $0 }) else { return nil }
+    return source?.wire(waveBytes: bytes)
+  }
+
+  private static func prepare(_ arguments: Any?, timingSource: ((TimingSource) -> Void)?) -> Int? {
     guard let a = arguments as? [String: Any], let path = a["input"] as? String,
       let destination = a["output"] as? String, let size = a["encodedBytes"] as? Int,
       let budget = a["maxWaveBytes"] as? Int, let duration = a["durationMs"] as? Int,
@@ -44,6 +67,15 @@ enum QueueMP3Preparation {
       path.hasPrefix("/"), !path.utf8.contains(0), !destination.utf8.contains(0),
       URL(fileURLWithPath: path).deletingLastPathComponent() == URL(fileURLWithPath: destination).deletingLastPathComponent(),
       URL(fileURLWithPath: destination).lastPathComponent.hasPrefix("dj-pcm-"), destination.hasSuffix(".wav") else { return nil }
+    // Only an explicit plain-Queue full-source request may use decoded EOF
+    // instead of the supplied nominal placement. All byte checks still apply.
+    let measureFullSource: Bool
+    if let mode = a["measureFullSource"] {
+      guard let flag = mode as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return nil }
+      measureFullSource = flag.boolValue
+    } else {
+      measureFullSource = false
+    }
     let deadline = ProcessInfo.processInfo.systemUptime + 20
     let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
     guard fd >= 0 else { return nil }
@@ -59,6 +91,7 @@ enum QueueMP3Preparation {
       // mutable cache pathname. A replacement between acquisition and here
       // fails even if it has the same length and plays for the same duration.
       let snapshot = temp.appendingPathComponent("source.mp3")
+      var sha256 = timingSource == nil ? nil : SHA256()
       do {
         let staged = open(snapshot.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard staged >= 0 else { return nil }
@@ -74,6 +107,7 @@ enum QueueMP3Preparation {
           guard bytes.withUnsafeBytes({ raw in
             let part = UnsafeRawBufferPointer(rebasing: raw[..<n])
             hash.update(bufferPointer: part)
+            sha256?.update(bufferPointer: part)
             return writeAll(staged, part, before: deadline)
           }) else { return nil }
           copied += n
@@ -87,7 +121,8 @@ enum QueueMP3Preparation {
       guard input.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatMPEGLayer3,
         channels == 1 || channels == 2, hz >= 8000, hz <= 48000, hz.rounded() == hz,
         validFrames(snapshot) == input.length, input.length > 0, input.length <= (budget - 44) / (2 * channels),
-        input.length * 1000 == Int64(duration) * Int64(hz),
+        // Keep every verified gapless frame; never resize decoded PCM.
+        measureFullSource || input.length * 1000 / Int64(hz) == Int64(duration),
         let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 8192) else { return nil }
       let frames = input.length, block = 2 * channels, pcmBytes = Int(frames) * block
       let out = open(destination, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -116,6 +151,11 @@ enum QueueMP3Preparation {
       openOutput = false
       guard close(out) == 0, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
       done = true
+      if let sha256, let timingSource {
+        timingSource(TimingSource(encodedBytes: size,
+          sourceSha256: "sha256:" + sha256.finalize().map({ String(format: "%02x", $0) }).joined(),
+          rateHz: Int(hz), frames: frames))
+      }
       return pcmBytes + 44
     } catch { return nil }
   }

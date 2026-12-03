@@ -384,7 +384,7 @@ private func overflowKeepsCancelAndPhysicalUp() throws {
   f.control.service()
   try f.capture([MIDI(f.tick(), 0x90, 0x36, 0)])
   f.control.service()
-  try f.expect([begin, cancel, cancel, fresh, callA(Int(SQ_TRANSPORT_TOP_MOVE), 2, 2, time: motion, value: 2),
+  try f.expect([begin, cancel, cancel, fresh, callA(Int(SQ_TRANSPORT_TOP_MOVE), 2, 2, time: motion, value: 2.5),
     callA(Int(SQ_TRANSPORT_TOP_END), 2, 3)], "fresh contact move and release preserve time and sequence")
 }
 

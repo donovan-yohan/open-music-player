@@ -336,12 +336,14 @@ final class _PairFixture {
       TestWidgetsFlutterBinding binding, String mode,
       {QueuePersistenceStore? persistence,
       bool activate = true,
+      bool withDjBpm = false,
       SecureStorage? playedAuth,
       AudioArtifactDownloader? downloader,
       Future<Object?> Function(_PairWire wire, MethodCall call)? wrap}) async {
     final f = await _Fixture.create(binding,
         persistence: persistence,
         playedAuth: playedAuth,
+        djSourceBpm: withDjBpm ? 120 : null,
         downloader: downloader);
     final peer =
         mode == 'rate' ? f.replacement : File('${f.old.parent.path}/b.wav');
@@ -355,6 +357,12 @@ final class _PairFixture {
       'title': 'Clicked',
       if (playedAuth != null) 'artist': 'Mira Vale',
       'duration': mode == 'rate' ? 6 : 2,
+      if (withDjBpm) ...{
+        'analysis_status': 'complete',
+        'analysis_summary': {
+          'bpm': {'value': 100.0}
+        },
+      },
     };
     await f.state.enqueue(clicked);
     await f.state.enqueue({...clicked, 'title': 'Sibling'});

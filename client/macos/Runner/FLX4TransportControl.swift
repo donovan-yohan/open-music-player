@@ -16,15 +16,32 @@ protocol FLX4SignedTransportDriver: AnyObject {
   // Window teardown or an unexpected non-BUSY ABI refusal. Gate/drain the *owned*
   // output here; the driver owns any later close retry, never Runner or Dart.
   func revokeJogDriver(failure: sq_transport_result?)
+
+  // Retire uncommitted private cue preparations on the native owner. This
+  // must not wait for decoder completion or for an admitted render receipt.
+  func retirePreparedHotCues()
+  func submitPhysicalCrossfader(_ motion: FLX4PhysicalCrossfader, admit: () -> Bool) -> Bool
+
+  // Distinct from scratch and playing rim: a relative, silent paused seek.
+  func navigatePausedRim(_ assignment: FLX4TransportControl.Assignment, anchor: FLX4TraversalKey,
+                         right: Bool, detents: [Int], admit: () -> Bool) -> (result: sq_transport_result, sequence: UInt64)
 }
 
 extension FLX4SignedTransportDriver {
+  func retirePreparedHotCues() {}
+  func submitPhysicalCrossfader(_ motion: FLX4PhysicalCrossfader, admit: () -> Bool) -> Bool { false }
   func deckBInput() -> FLX4DeckBInput? { nil }
   func submitDeckBJog(_ anchor: FLX4DeckBAnchor, command: sq_transport_command_v1, admit: () -> Bool)
     -> (result: sq_transport_result, sequence: UInt64) { (sq_transport_result(SQ_TRANSPORT_BAD_STATE), 0) }
+  func navigatePausedRim(_ assignment: FLX4TransportControl.Assignment, anchor: FLX4TraversalKey,
+                         right: Bool, detents: [Int], admit: () -> Bool) -> (result: sq_transport_result, sequence: UInt64) {
+    (sq_transport_result(SQ_TRANSPORT_BAD_STATE), 0)
+  }
 }
 
-struct FLX4DeckBAnchor: Equatable {
+typealias FLX4DeckBAnchor = FLX4TraversalKey
+
+struct FLX4TraversalKey: Equatable {
   let owner: UInt64
   let source: UInt64
   let generation: UInt64
@@ -42,6 +59,15 @@ struct FLX4DeckBInput {
 // Exact callback assignment, independent of jog traversal and the peer slot.
 struct FLX4MixerStripKey: Equatable {
   let outputEpoch, source, generation: Int64
+}
+
+// Absolute target captured from one measured packet on the exact pair.
+// The ID is private mailbox custody, never a Flutter submit offer.
+struct FLX4PhysicalCrossfader {
+  let id: UUID
+  let visit: Int64
+  let a, b: FLX4MixerStripKey
+  let value: Double
 }
 
 fileprivate struct FLX4MixerStripStamp: Equatable {
@@ -99,13 +125,60 @@ final class FLX4TransportControl {
     let messages: [FLX4MIDIMessage]
   }
 
-  enum BasicSlot: String, CaseIterable { case a = "A", b = "B", pair }
+  enum BasicSlot: String { case a = "A", b = "B", pair }
+
+  fileprivate enum BasicControl: CaseIterable {
+    case playA, playB, crossfader, faderA, faderB
+  }
+
+  fileprivate struct HotCueContact: Hashable {
+    let slot: BasicSlot
+    let note: UInt8
+  }
+
+  fileprivate struct HotCueEdge {
+    let contact: HotCueContact
+    let clear: Bool
+  }
+
+  fileprivate enum BasicAction {
+    case play(BasicSlot), crossfader(Double), fader(BasicSlot, Double), hotCue(HotCueEdge)
+
+    var slot: BasicSlot {
+      switch self {
+      case .play(let slot), .fader(let slot, _): return slot
+      case .crossfader: return .pair
+      case .hotCue(let edge): return edge.contact.slot
+      }
+    }
+
+    var control: BasicControl? {
+      switch self {
+      case .play(let slot): return slot == .a ? .playA : .playB
+      case .crossfader: return .crossfader
+      case .fader(let slot, _): return slot == .a ? .faderA : .faderB
+      case .hotCue: return nil
+      }
+    }
+
+    var value: Double? {
+      switch self {
+      case .crossfader(let value), .fader(_, let value): return value
+      case .play, .hotCue: return nil
+      }
+    }
+
+    var hotCue: HotCueEdge? {
+      if case .hotCue(let edge) = self { return edge }
+      return nil
+    }
+  }
 
   struct BasicIntent {
     let id = UUID()
-    let slot: BasicSlot
+    fileprivate let action: BasicAction
+    var slot: BasicSlot { action.slot }
     let time: MIDITimeStamp
-    let value: Double?
     fileprivate let a, b: FLX4MixerStripStamp?
 
     private func wire(_ stamp: FLX4MixerStripStamp) -> [String: Int64] {
@@ -117,7 +190,16 @@ final class FLX4TransportControl {
         "outputEpoch": (a ?? b)!.key.outputEpoch]
       if let a { result["slotA"] = wire(a) }
       if let b { result["slotB"] = wire(b) }
-      if let value { result["value"] = value }
+      switch action {
+      case .play: break
+      case .crossfader(let value): result["value"] = value
+      case .fader(_, let value):
+        result["operation"] = "fader"
+        result["value"] = value
+      case .hotCue(let edge):
+        result["pad"] = Int(edge.contact.note) + 1
+        result["clear"] = edge.clear
+      }
       return result
     }
   }
@@ -127,6 +209,7 @@ final class FLX4TransportControl {
   private let clock: () -> MIDITimeStamp
   private let nanos: (MIDITimeStamp) -> UInt64
   private let automatic: Bool
+  private let jogWake: DispatchSourceUserDataOr?
   private var timer: DispatchSourceTimer?
   private var driver: FLX4SignedTransportDriver?
   private var driverRevoked = false
@@ -137,6 +220,7 @@ final class FLX4TransportControl {
   private var binding: UUID?
   private let left = GestureLane(right: false)
   private let right = GestureLane(right: true)
+  private var primaryRimKey: FLX4TraversalKey?
   private var rightInput: FLX4DeckBInput?
   private var rightParked = false
   private var leftTransaction = false
@@ -196,15 +280,21 @@ final class FLX4TransportControl {
   // Holds are wall-clock bounded when native control is responsive. An ABI Busy
   // retains the owed zero/return/terminal (not a delayed queue of old detents).
   private static let topIdleNs: UInt64 = 40_000_000
+  // Hard host-side stop if output is stalled. The native sample-clock
+  // watchdog normally stops first, based on the measured packet cadence.
+  private static let topStopNs: UInt64 = 70_000_000
   private static let rimIdleNs: UInt64 = 80_000_000
   private static let rightTempoIdleNs: UInt64 = 160_000_000
 
-  init(automatic: Bool = true, clock: @escaping () -> MIDITimeStamp = mach_absolute_time,
+  init(automatic: Bool = true, inputWake: Bool? = nil, clock: @escaping () -> MIDITimeStamp = mach_absolute_time,
        nanos: @escaping (MIDITimeStamp) -> UInt64 = FLX4TransportControl.hostNanos) {
     self.automatic = automatic
     self.clock = clock
     self.nanos = nanos
     inbox = Inbox(nanos: nanos)
+    jogWake = (inputWake ?? automatic) ? DispatchSource.makeUserDataOrSource(queue: lane) : nil
+    jogWake?.setEventHandler { [weak self] in self?.drain() }
+    jogWake?.activate()
   }
 
   // Call only after legacy playback is quiesced and with exclusive custody of
@@ -347,9 +437,10 @@ final class FLX4TransportControl {
     }
   }
 
-  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true) {
+  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true, beforePark: () -> Void = {}) {
     lane.sync {
       guard expected == claim else { return }
+      beforePark()
       rightParked = true
       inbox.retireMixerStrips()
       if flushGestures {
@@ -446,8 +537,22 @@ final class FLX4TransportControl {
       defer { acknowledged() }
       guard !closed else { return }
       retireInputGestures()
+      driver?.retirePreparedHotCues()
       inbox.settleRoute(active, request: request, notBefore: clock())
     }
+  }
+
+  struct DesktopTempoRoute: Equatable {
+    fileprivate let request: UUID
+  }
+
+  // Capture before the staging hop, without waiting for the native owner.
+  func captureDesktopTempoRoute() -> DesktopTempoRoute? { inbox.desktopTempoRoute }
+
+  // No MIDI binding or AppKit focus is needed for an on-screen fader.
+  func admitsDesktopTempo(_ route: DesktopTempoRoute) -> Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return inbox.desktopTempoRoute == route
   }
 
   // An input lifetime must not supersede an in-flight transport command. Cut
@@ -476,6 +581,7 @@ final class FLX4TransportControl {
       retireAssignment()
       retireRight()
       inbox.useLegacy(false)
+      jogWake?.cancel()
       timer?.cancel()
       timer = nil
       if !driverRevoked { driver?.revokeJogDriver(failure: nil) }
@@ -490,7 +596,11 @@ final class FLX4TransportControl {
   // retained. This bounded mailbox never calls the driver, Main or an FFI hop.
   func capture(_ packets: UnsafePointer<MIDIPacketList>, binding: UUID,
                openedAt: MIDITimeStamp, projectRaw: Bool = true) -> LegacyBatch? {
-    inbox.capture(packets, binding: binding, openedAt: openedAt, now: clock(), projectRaw: projectRaw)
+    let captured = inbox.capture(packets, binding: binding, openedAt: openedAt, now: clock(), projectRaw: projectRaw)
+    // One merged wake regardless of input rate. Submit still occurs only on
+    // the serial owner; the periodic drain handles BUSY and owed terminals.
+    if captured.ownerPending { jogWake?.or(data: 1) }
+    return captured.raw
   }
 
   func mayPublish(_ batch: LegacyBatch) -> Bool { inbox.mayPublish(batch) }
@@ -508,17 +618,31 @@ final class FLX4TransportControl {
   // The lease's Flutter visit takes at most one intent and returns its ID on
   // the incumbent command. Checking at native submit also fences the time
   // an intent spent waiting in Flutter or behind another native receipt.
-  func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?) -> BasicIntent? {
+  func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
+                      nativeCrossfader: Bool = false) -> BasicIntent? {
     dispatchPrecondition(condition: .onQueue(lane))
     guard claim != nil, !driverRevoked, !rightParked else { return nil }
-    return inbox.pollBasicInput(visit: visit, a: a, b: b, now: clock())
+    return inbox.pollBasicInput(visit: visit, a: a, b: b, now: clock(), nativeCrossfader: nativeCrossfader)
+  }
+
+  func hasPhysicalCrossfaderVisit(_ visit: Int64) -> Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return inbox.hasPhysicalCrossfaderVisit(visit)
+  }
+
+  var hasPendingPhysicalCrossfader: Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return inbox.physicalCrossfader(now: clock()) != nil
   }
 
   func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey? = nil,
-                       b: FLX4MixerStripKey? = nil, value: Double? = nil) -> Bool {
+                       b: FLX4MixerStripKey? = nil, value: Double? = nil, hotCue: Bool = false,
+                        preparedHotCue: Bool = false) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, now: clock())
+    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, hotCue: hotCue, now: clock(), preparedHotCue: preparedHotCue)
   }
+
+  var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
 
   func finishBasicInput(_ id: UUID) {
     dispatchPrecondition(condition: .onQueue(lane))
@@ -543,7 +667,34 @@ final class FLX4TransportControl {
 
   private func updateInbox() {
     let generation = foreground && binding != nil ? left.assignment?.generation : nil
+    primaryRimKey = nil
     inbox.configure(binding: binding, generation: generation, notBefore: clock())
+    refreshPrimaryRim()
+  }
+
+  // Publication is on the same owner lane as seeks and performance jumps. The
+  // packet callback reads this key, never a native snapshot. Keep the old key
+  // during an unacknowledged jump so old or in-flight detents cannot acquire it.
+  func refreshPrimaryRim() {
+    dispatchPrecondition(condition: .onQueue(lane))
+    guard let current = left.assignment, current.playback == .paused, foreground,
+      binding != nil, let driver, !driverRevoked else { return }
+    var read = sq_transport_snapshot_v1()
+    guard driver.readTransport(owner: current.owner, into: &read) == SQ_TRANSPORT_OK,
+      read.owner == current.owner, read.source_id == current.source, read.generation == current.generation,
+      read.output_stream_epoch != 0, read.traversal_revision != 0,
+      read.completed_structural_sequence >= read.traversal_revision,
+      read.playing == 0 || read.top_gesture != 0 else { return }
+    let key = FLX4TraversalKey(owner: current.owner, source: current.source, generation: current.generation,
+      outputEpoch: read.output_stream_epoch, traversal: read.traversal_revision)
+    if let old = primaryRimKey, old.outputEpoch == key.outputEpoch, old.traversal > key.traversal { return }
+    publishPrimaryRim(key)
+  }
+
+  private func publishPrimaryRim(_ key: FLX4TraversalKey) {
+    guard primaryRimKey != key else { return }
+    primaryRimKey = key
+    inbox.setRimKey(key, right: false, notBefore: clock())
   }
 
   private func accept(_ next: Assignment) -> Bool {
@@ -566,7 +717,7 @@ final class FLX4TransportControl {
   private func retireRight() {
     rightInput = nil
     right.retire()
-    inbox.configureRight(generation: nil, top: false, notBefore: clock())
+    inbox.configureRight(generation: nil, top: false, rimKey: nil, notBefore: clock())
   }
 
   private func retireBoth() {
@@ -594,7 +745,8 @@ final class FLX4TransportControl {
     }
     guard let next, right.held?.terminal == nil else { return }
     if rightInput == nil || rightInput?.topEnabled != next.topEnabled {
-      inbox.configureRight(generation: next.assignment.generation, top: next.topEnabled, notBefore: clock())
+      inbox.configureRight(generation: next.assignment.generation, top: next.topEnabled,
+        rimKey: next.anchor, notBefore: clock())
     }
     if next.assignment.playback == .paused, right.held?.top == false {
       right.held?.terminal = .rimReturn
@@ -608,7 +760,10 @@ final class FLX4TransportControl {
   private func drain() {
     // Reconcile before extracting packets: replacing authority clears the old
     // mailbox, so an already-captured batch cannot be interpreted on its successor.
-    if !leftTransaction { refreshRight() }
+    if !leftTransaction {
+      refreshPrimaryRim()
+      refreshRight()
+    }
     let (a, b, revoked) = inbox.take()
     if let revoked, revoked == binding {
       binding = nil
@@ -620,6 +775,15 @@ final class FLX4TransportControl {
     // transaction. Consume B's edges and keep the latest bounded target so
     // a release cannot disappear, but only service its owed terminal here.
     drain(right, b, suspended: leftTransaction)
+    // Jog (including owed release) gets this turn first. One latest target,
+    // no packet queue and no synchronous call from CoreMIDI or the audio thread.
+    guard !leftTransaction, !rightParked, !driverRevoked, let driver,
+      let motion = inbox.physicalCrossfader(now: clock()) else { return }
+    if driver.submitPhysicalCrossfader(motion, admit: {
+      self.inbox.physicalCrossfader(now: self.clock())?.id == motion.id
+    }) {
+      inbox.finishPhysicalCrossfader(motion.id)
+    }
   }
 
   private func drain(_ deck: GestureLane, _ batch: [Intent], suspended: Bool = false) {
@@ -641,7 +805,9 @@ final class FLX4TransportControl {
       case .top:
         if deck.wantsTop { deck.motion = intent }
       case .rim:
-        if !deck.wantsTop && deck.assignment?.playback == .playing { deck.motion = intent }
+        if !deck.wantsTop, deck.assignment != nil {
+          deck.motion = deck.motion.map { $0.coalescingRim(intent) } ?? intent
+        }
       case .tempo:
         deck.tempo = intent
       }
@@ -678,7 +844,7 @@ final class FLX4TransportControl {
           if send(.move, to: gesture, deck: deck, order: gesture.order + 1,
                   time: latest.time, value: latest.value) {
             deck.held?.order += 1
-            deck.held?.motionUntil = deadline(for: latest)
+            deck.held?.motionUntil = latest.time + Self.topStopNs
             deck.motion = nil
           }
         } else if let until = gesture.motionUntil, now >= until {
@@ -692,6 +858,10 @@ final class FLX4TransportControl {
         start(.begin, deck: deck, on: assignment, value: 0, until: nil)
       }
     } else if let latest = deck.motion, latest.kind == .rim {
+      if assignment.playback == .paused {
+        if deck.held == nil { navigatePausedRim(latest, on: assignment, deck: deck) }
+        return
+      }
       let value = min(4, max(0.25, assignment.baseSpeed * (1 + latest.value)))
       if let gesture = deck.held {
         if send(.rim, to: gesture, deck: deck, order: gesture.order + 1, value: value) {
@@ -707,6 +877,28 @@ final class FLX4TransportControl {
       flushTerminal(deck)
     } else if deck.held == nil, let target = deck.tempo {
       applyTempo(target, to: assignment, deck: deck)
+    }
+  }
+
+  private func navigatePausedRim(_ target: Intent, on assignment: Assignment, deck: GestureLane) {
+    guard let rim = target.rim, let anchor = rim.key,
+      anchor == (deck.right ? rightInput?.anchor : primaryRimKey),
+      nanos(clock()) < rim.started + Self.rimIdleNs else { deck.motion = nil; return }
+    guard let driver, let binding, inbox.isCurrent(binding, right: deck.right) else { return }
+    let receipt = driver.navigatePausedRim(assignment, anchor: anchor, right: deck.right, detents: rim.runs) {
+      nanos(clock()) < rim.started + Self.rimIdleNs && inbox.isCurrent(binding, right: deck.right)
+    }
+    if receipt.result == SQ_TRANSPORT_BUSY { return }
+    deck.motion = nil
+    if receipt.result == SQ_TRANSPORT_OK, receipt.sequence != 0 {
+      var successor = anchor
+      successor.traversal = receipt.sequence
+      if deck.right {
+        rightInput?.anchor = successor
+        inbox.setRimKey(successor, right: true, notBefore: clock())
+      } else {
+        publishPrimaryRim(successor)
+      }
     }
   }
 
@@ -738,6 +930,16 @@ final class FLX4TransportControl {
       sourceRateHz: current.sourceRateHz, baseSpeed: speed, playback: current.playback)
     deck.assignment = updated
     if !deck.right { lastAccepted = updated }
+  }
+
+  // The desktop fader submitted through the same signed driver's FIFO, not
+  // through CoreMIDI. Keep A's subsequent Play/rim publication on that base.
+  func adoptDesktopTempo(_ updated: Assignment) {
+    dispatchPrecondition(condition: .onQueue(lane))
+    guard let previous = lastAccepted, previous.owner == updated.owner,
+      previous.source == updated.source, previous.generation == updated.generation else { return }
+    lastAccepted = updated
+    if left.assignment != nil { left.assignment = updated }
   }
 
   private func deadline(for intent: Intent) -> UInt64 {
@@ -789,7 +991,10 @@ final class FLX4TransportControl {
           binding.map { inbox.isCurrent($0, right: true) } == true)
       }
       if receipt.result == SQ_TRANSPORT_OK {
-        if op == .begin { rightInput?.anchor.traversal = receipt.sequence }
+        if op == .begin {
+          rightInput?.anchor.traversal = receipt.sequence
+          inbox.setRimKey(rightInput?.anchor, right: true, notBefore: clock())
+        }
         return true
       }
       if receipt.result != SQ_TRANSPORT_BUSY {
@@ -831,12 +1036,45 @@ final class FLX4TransportControl {
     return (UInt64(info.numer), UInt64(info.denom))
   }()
 
+  private struct RimDetents {
+    let key: FLX4TraversalKey?
+    let started: UInt64
+    private(set) var runs: [Int] = []
+    private var remaining = 24 // At most 480 ms of source movement per seek.
+
+    init(key: FLX4TraversalKey?, started: UInt64) {
+      self.key = key
+      self.started = started
+    }
+
+    mutating func append(_ delta: Int) {
+      let magnitude = min(remaining, abs(delta))
+      guard magnitude != 0 else { return }
+      remaining -= magnitude
+      let signed = delta < 0 ? -magnitude : magnitude
+      if let last = runs.last, (last < 0) == (signed < 0) { runs[runs.count - 1] += signed }
+      else { runs.append(signed) }
+    }
+  }
+
   private struct Intent {
     enum Kind { case down, up, cancel, top, rim, tempo }
     let kind: Kind
     let time: UInt64  // Original packet time converted to host nanoseconds.
     var value: Double = 0
-    var isMotion: Bool { kind == .top || kind == .rim }
+    var counts: Int = 0 // Same-tick top velocity counts, not paused navigation.
+    var rim: RimDetents?
+
+    func coalescingRim(_ next: Intent) -> Intent {
+      guard var batch = rim, let incoming = next.rim, batch.key == incoming.key,
+        next.time < batch.started + FLX4TransportControl.rimIdleNs else { return next }
+      // The bend uses the latest rate. Paused navigation consumes each run in
+      // wire order (including opposite runs at the source boundary), once.
+      for delta in incoming.runs { batch.append(delta) }
+      var result = next
+      result.rim = batch
+      return result
+    }
   }
 
   private final class Inbox {
@@ -865,13 +1103,27 @@ final class FLX4TransportControl {
     private var stripForegroundSince: MIDITimeStamp = 0
     // One latest intent per control, never a backlog of audible actions.
     private var basicVisit: Int64 = 0
+    private var nativeCrossfader = false
     private var basicA: FLX4MixerStripStamp?, basicB: FLX4MixerStripStamp?
-    private var basicPending: [BasicSlot: BasicIntent] = [:]
-    private var basicIssued: BasicIntent?
+    private var basicPending: [BasicControl: BasicIntent] = [:]
+    private var basicIssued: [BasicControl: BasicIntent] = [:]
     // Physical contacts survive a track/visit/focus cutoff until release.
     private var basicHeld: Set<BasicSlot> = []
     private var basicEdgeTime: [BasicSlot: MIDITimeStamp] = [:]
-    private var basicFaderTime: MIDITimeStamp = 0
+    private var basicAnalogTime: [BasicControl: MIDITimeStamp] = [:]
+    private var hotCueHeld: Set<HotCueContact> = []
+    private var hotCueEdgeTime: [HotCueContact: MIDITimeStamp] = [:]
+    // At most one pending down per physical pad. Other basic controls retain
+    // their existing coalescing policy and cannot spend a pad's authority.
+    private var hotCuePending: [BasicIntent] = []
+    private var hotCueIssued: [HotCueContact: BasicIntent] = [:]
+    private var hotCueEpoch = UUID()
+
+    var routedHotCueEpoch: UUID? {
+      lock.lock()
+      defer { lock.unlock() }
+      return !legacy && inputRouted && inputForeground ? hotCueEpoch : nil
+    }
 
     init(nanos: @escaping (MIDITimeStamp) -> UInt64) { self.nanos = nanos }
 
@@ -879,6 +1131,12 @@ final class FLX4TransportControl {
       lock.lock()
       defer { lock.unlock() }
       return inputRouted
+    }
+
+    var desktopTempoRoute: DesktopTempoRoute? {
+      lock.lock()
+      defer { lock.unlock() }
+      return inputRouted ? DesktopTempoRoute(request: routeRequest) : nil
     }
 
     func requestRoute(notBefore: MIDITimeStamp) -> UUID {
@@ -948,11 +1206,18 @@ final class FLX4TransportControl {
       left.configure(armed: generation != nil, top: generation != nil, notBefore: notBefore, newBinding: newBinding)
     }
 
-    func configureRight(generation: UInt64?, top: Bool, notBefore: MIDITimeStamp) {
+    func configureRight(generation: UInt64?, top: Bool, rimKey: FLX4TraversalKey?, notBefore: MIDITimeStamp) {
       lock.lock()
       defer { lock.unlock() }
       rightDiscreteOwner = generation.map { ($0, notBefore) }
       right.configure(armed: generation != nil, top: top, notBefore: notBefore, newBinding: false)
+      right.setRimKey(rimKey, notBefore: notBefore)
+    }
+
+    func setRimKey(_ key: FLX4TraversalKey?, right useRight: Bool, notBefore: MIDITimeStamp) {
+      lock.lock()
+      defer { lock.unlock() }
+      (useRight ? right : left).setRimKey(key, notBefore: notBefore)
     }
 
     func useLegacy(_ value: Bool) {
@@ -966,6 +1231,7 @@ final class FLX4TransportControl {
       publishesPrimary = true
       rekeyedPrimary = false
       basicVisit = 0
+      nativeCrossfader = false
       basicA = nil
       basicB = nil
       clearBasicInput()
@@ -1005,18 +1271,29 @@ final class FLX4TransportControl {
     }
 
     private func clearBasicInput() {
+      hotCueEpoch = UUID()
       basicPending.removeAll()
-      basicIssued = nil
+      basicIssued.removeAll()
+      hotCuePending.removeAll()
+      hotCueIssued.removeAll()
     }
 
     func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                        now: MIDITimeStamp) -> BasicIntent? {
+                        now: MIDITimeStamp, nativeCrossfader: Bool) -> BasicIntent? {
       lock.lock()
       defer { lock.unlock() }
       guard !legacy, inputRouted, visit >= basicVisit, visit > 0 else { return nil }
       if visit != basicVisit {
         basicVisit = visit
+        self.nativeCrossfader = false
         clearBasicInput()
+      }
+      // No downgrade on a later read from the same visit. Switching to native
+      // discards undelivered old offers rather than restamping them.
+      if nativeCrossfader, !self.nativeCrossfader {
+        self.nativeCrossfader = true
+        basicPending.removeValue(forKey: .crossfader)
+        basicIssued.removeValue(forKey: .crossfader)
       }
       func arm(_ previous: FLX4MixerStripStamp?, _ key: FLX4MixerStripKey?) -> FLX4MixerStripStamp? {
         guard let key else { return nil }
@@ -1025,48 +1302,100 @@ final class FLX4TransportControl {
       }
       basicA = arm(basicA, a)
       basicB = arm(basicB, b)
-      // The consumer has one command in flight. A subsequent read retires
-      // any offered but unclaimed intent, including one rejected by Dart.
-      basicIssued = nil
-      for slot in BasicSlot.allCases {
-        guard let next = basicPending.removeValue(forKey: slot), basicCurrent(next, now: now) else { continue }
-        basicIssued = next
-        return next
+      // Each control owns its undelivered sample and last issued offer. An
+      // unrelated poll cannot retire it while its own write is waiting.
+      // Choose the oldest surviving basic sample or the head pad contact.
+      var next: (key: BasicControl, intent: BasicIntent)?
+      for control in BasicControl.allCases {
+        if self.nativeCrossfader && control == .crossfader { continue }
+        guard let candidate = basicPending[control] else { continue }
+        if !basicCurrent(candidate, now: now) { basicPending.removeValue(forKey: control); continue }
+        if let next, next.intent.time <= candidate.time { continue }
+        next = (control, candidate)
       }
-      return nil
+      while let pad = hotCuePending.first, !basicCurrent(pad, now: now) { hotCuePending.removeFirst() }
+      if let pad = hotCuePending.first, let edge = pad.action.hotCue,
+        next.map({ pad.time < $0.intent.time }) ?? true {
+        hotCuePending.removeFirst()
+        hotCueIssued[edge.contact] = pad
+        return pad
+      }
+      guard let next else { return nil }
+      basicPending.removeValue(forKey: next.key)
+      basicIssued[next.key] = next.intent
+      return next.intent
+    }
+
+    func hasPhysicalCrossfaderVisit(_ visit: Int64) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return nativeCrossfader && basicVisit == visit && inputRouted && inputForeground
+    }
+
+    func physicalCrossfader(now: MIDITimeStamp) -> FLX4PhysicalCrossfader? {
+      lock.lock()
+      defer { lock.unlock() }
+      guard nativeCrossfader, let input = basicPending[.crossfader] else { return nil }
+      guard basicCurrent(input, now: now), let a = input.a, let b = input.b,
+        a.visit == basicVisit, b.visit == basicVisit, let value = input.action.value else {
+        basicPending.removeValue(forKey: .crossfader)
+        return nil
+      }
+      return .init(id: input.id, visit: basicVisit, a: a.key, b: b.key, value: value)
+    }
+
+    func finishPhysicalCrossfader(_ id: UUID) {
+      lock.lock()
+      defer { lock.unlock() }
+      // A newer packet may have arrived concurrently with the C call.
+      if basicPending[.crossfader]?.id == id { basicPending.removeValue(forKey: .crossfader) }
     }
 
     func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                         value: Double?, now: MIDITimeStamp) -> Bool {
+                         value: Double?, hotCue: Bool, now: MIDITimeStamp, preparedHotCue: Bool) -> Bool {
       lock.lock()
       defer { lock.unlock() }
-      guard let offer = basicIssued, offer.id == id, offer.slot == slot,
-        offer.a?.key == a, offer.b?.key == b, offer.value == value else { return false }
-      return basicCurrent(offer, now: now)
+      let candidate = hotCue ? hotCueIssued.values.first { $0.id == id && $0.action.hotCue?.clear == false }
+        : basicIssued.values.first { $0.id == id }
+      guard let offer = candidate, offer.id == id, offer.slot == slot,
+        offer.a?.key == a, offer.b?.key == b, offer.action.value == value else { return false }
+      return basicCurrent(offer, now: now, maxAge: hotCue && preparedHotCue ? 2_000_000_000 : 160_000_000)
     }
 
     func finishBasicInput(_ id: UUID) {
       lock.lock()
-      if basicIssued?.id == id { basicIssued = nil }
+      if let key = basicIssued.first(where: { $0.value.id == id })?.key { basicIssued.removeValue(forKey: key) }
+      if let pad = hotCueIssued.first(where: { $0.value.id == id })?.key { hotCueIssued.removeValue(forKey: pad) }
       lock.unlock()
     }
 
-    private func basicCurrent(_ input: BasicIntent, now: MIDITimeStamp) -> Bool {
+    private func basicCurrent(_ input: BasicIntent, now: MIDITimeStamp, maxAge: UInt64 = 160_000_000) -> Bool {
       guard !legacy, inputRouted, inputForeground, input.time > routeSince, input.time >= stripForegroundSince,
-        input.time <= now, nanos(now - input.time) <= 160_000_000 else { return false }
+        input.time <= now, nanos(now - input.time) <= maxAge else { return false }
       if let a = input.a, a != basicA { return false }
       if let b = input.b, b != basicB { return false }
       return true
     }
 
     private func captureBasic(_ message: FLX4MIDIMessage, now: MIDITimeStamp) {
-      // While closed still track fresh Play contacts, never mint an offer.
+      // While closed still track fresh Play and pad contacts, never mint an offer.
       // A delayed pre-cutoff release must not unblock a held button on rearm.
       guard message.time > routeSince, message.time <= now else { return }
-      let slot: BasicSlot
-      let value: Double?
-      if message.isPlay {
-        slot = message.status & 1 == 0 ? .a : .b
+      let action: BasicAction
+      if message.isHotCuePad {
+        let noteStatus = message.status | 0x10
+        let slot: BasicSlot = noteStatus <= 0x98 ? .a : .b
+        let contact = HotCueContact(slot: slot, note: message.data1)
+        guard message.time >= hotCueEdgeTime[contact, default: 0] else { return }
+        hotCueEdgeTime[contact] = message.time
+        if message.status < 0x90 || message.data2 == 0 {
+          hotCueHeld.remove(contact)
+          return
+        }
+        guard hotCueHeld.insert(contact).inserted else { return }
+        action = .hotCue(.init(contact: contact, clear: noteStatus == 0x98 || noteStatus == 0x9a))
+      } else if message.isPlay {
+        let slot: BasicSlot = message.status & 1 == 0 ? .a : .b
         guard message.time >= basicEdgeTime[slot, default: 0] else { return }
         basicEdgeTime[slot] = message.time
         if message.status < 0x90 || message.data2 == 0 {
@@ -1074,21 +1403,34 @@ final class FLX4TransportControl {
           return
         }
         guard message.data2 == 0x7f, basicHeld.insert(slot).inserted else { return }
-        value = nil
+        action = .play(slot)
       } else if message.isCrossfaderMSB {
-        slot = .pair
-        guard message.time >= basicFaderTime else { return }
-        basicFaderTime = message.time
-        // Independence from the LSB is intentional. 64/127 is not exact
-        // mathematical centre; the vendor table does not qualify a detent.
-        value = Double(message.data2) / 127
+        // E1 specifies the 14-bit endpoints, not a physical center reading.
+        // With MSB-only input the two central codes straddle 0.5. Map both
+        // to exact software center and retain monotone, symmetric flanks.
+        let code = Double(message.data2)
+        action = .crossfader(code <= 63 ? code / 126 : 1 - (127 - code) / 126)
+      } else if let slot = message.channelFaderSlot {
+        action = .fader(slot, Double(message.data2) / 127)
       } else { return }
+      let slot = action.slot
       let a = slot == .b ? nil : basicA
       let b = slot == .a ? nil : basicB
       guard (slot == .b || a != nil), (slot == .a || b != nil),
         message.time > max(a?.notBefore ?? 0, b?.notBefore ?? 0) else { return }
-      let input = BasicIntent(slot: slot, time: message.time, value: value, a: a, b: b)
-      if basicCurrent(input, now: now) { basicPending[slot] = input }
+      let input = BasicIntent(action: action, time: message.time, a: a, b: b)
+      guard basicCurrent(input, now: now) else { return }
+      if let hotCue = action.hotCue {
+        hotCuePending.removeAll { $0.action.hotCue?.contact == hotCue.contact }
+        hotCueIssued.removeValue(forKey: hotCue.contact)
+        hotCuePending.append(input)
+      } else if let control = action.control {
+        if action.value != nil {
+          guard message.time >= basicAnalogTime[control, default: 0] else { return }
+          basicAnalogTime[control] = message.time
+        }
+        basicPending[control] = input
+      }
     }
 
     func mayPublish(_ batch: LegacyBatch) -> Bool {
@@ -1146,11 +1488,12 @@ final class FLX4TransportControl {
     }
 
     func capture(_ packets: UnsafePointer<MIDIPacketList>, binding expected: UUID,
-                 openedAt: MIDITimeStamp, now: MIDITimeStamp, projectRaw: Bool) -> LegacyBatch? {
+                 openedAt: MIDITimeStamp, now: MIDITimeStamp, projectRaw: Bool) -> (raw: LegacyBatch?, ownerPending: Bool) {
       lock.lock()
       defer { lock.unlock() }
-      guard requestedBinding == expected, binding == expected, invalidated != expected else { return nil }
+      guard requestedBinding == expected, binding == expected, invalidated != expected else { return (nil, false) }
       var raw: [FLX4MIDIMessage] = []
+      let previousCrossfader = nativeCrossfader ? basicPending[.crossfader]?.id : nil
       FLX4MIDIMessage.visit(packets, openedAt: openedAt) { message in
         if !projectRaw { captureBasic(message, now: now) }
         if projectRaw, !legacy, let right = message.mixerStripSlot {
@@ -1200,7 +1543,8 @@ final class FLX4TransportControl {
         default: break
         }
       }
-      return raw.isEmpty ? nil : LegacyBatch(epoch: legacyEpoch, messages: raw)
+      let wakeCrossfader = nativeCrossfader && basicPending[.crossfader]?.id != previousCrossfader
+      return (raw.isEmpty ? nil : LegacyBatch(epoch: legacyEpoch, messages: raw), left.hasJog || right.hasJog || wakeCrossfader)
     }
 
     private static func addressesPrimary(_ message: FLX4MIDIMessage) -> Bool {
@@ -1241,13 +1585,18 @@ final class FLX4TransportControl {
     // a device timestamp for that down. Releases must be newer than it.
     private var untimedDownReleaseFloor: MIDITimeStamp?
     private var latestTempo: MIDITimeStamp = 0
+    private var rimKey: FLX4TraversalKey?
+    private var rimNotBefore: MIDITimeStamp = 0
+    private var tempoMSB: (value: Int, time: MIDITimeStamp)?
     private var lastTop: UInt64?
+    private var topInterval: UInt64 = 4_000_000
     private var intents: [Intent] = []
     private var tempo: Intent?
     private var overflowed = false
     private static let limit = 32
     private(set) var armed = false
     private var top = false
+    var hasJog: Bool { !intents.isEmpty }
 
     func configure(armed: Bool, top: Bool, notBefore: MIDITimeStamp, newBinding: Bool) {
       if newBinding {
@@ -1259,8 +1608,17 @@ final class FLX4TransportControl {
       self.notBefore = notBefore
       latest = notBefore
       latestTempo = notBefore
+      rimKey = nil
+      rimNotBefore = notBefore
+      tempoMSB = nil
       lastTop = nil
       clear()
+    }
+
+    func setRimKey(_ key: FLX4TraversalKey?, notBefore: MIDITimeStamp) {
+      guard key != rimKey else { return }
+      rimKey = key
+      rimNotBefore = notBefore
     }
 
     func clear() {
@@ -1272,6 +1630,8 @@ final class FLX4TransportControl {
     func suspend(notBefore: MIDITimeStamp) {
       if contact == .down { contact = .awaitingUp }
       latest = max(latest, notBefore)
+      latestTempo = max(latestTempo, notBefore)
+      tempoMSB = nil
       clear()
     }
 
@@ -1286,16 +1646,25 @@ final class FLX4TransportControl {
                 suspended: Bool = false) {
       let time = message.time
       if let jog = message.jog { ingest(jog, at: time, now: now, nanos: nanos, suspended: suspended) }
-      if armed, !suspended, let speed = message.tempoSpeed, time > notBefore,
-        time >= latestTempo, time <= now {
-        latestTempo = time
+      guard armed, !suspended, let part = message.tempoPart,
+        time > notBefore, time >= latestTempo, time <= now else { return }
+      latestTempo = time
+      if part.msb {
+        tempoMSB = (part.value, time)
+      } else if let high = tempoMSB {
+        tempoMSB = nil
+        guard nanos(time) - nanos(high.time) <= 20_000_000 else { return }
+        let delta = Double((high.value << 7 | part.value) - 0x2000)
+        let speed = delta >= 0
+          ? 1 + (SQ_TRANSPORT_MAX_BASE_SPEED - 1) * (delta / 8191)
+          : 1 + (1 - SQ_TRANSPORT_MIN_BASE_SPEED) * (delta / 8192)
         tempo = Intent(kind: .tempo, time: nanos(time), value: speed)
       }
     }
 
     private func ingest(_ jog: FLX4MIDIMessage.Jog, at time: MIDITimeStamp,
                         now: MIDITimeStamp, nanos: (MIDITimeStamp) -> UInt64, suspended: Bool) {
-      if !armed || !top || suspended {
+      if !armed || suspended || (!top && !jog.isFreeRim) {
         trackSuppressedContact(jog, at: time, now: now)
         return
       }
@@ -1329,15 +1698,23 @@ final class FLX4TransportControl {
         if contact == .down || jog == .shiftDown { cancel(at: ns) }
       case .top(let delta):
         guard contact == .down, delta != 0 else { return }
-        // First and same-tick samples share the nominal interval; never fake
-        // their timestamps or deduplicate equal counts. Tuning needs hardware.
-        let dt = lastTop.map { ns > $0 ? ns - $0 : 4_000_000 } ?? 4_000_000
+        // FLX4 reports differences, not a target. Same-tick messages in a
+        // delivery share one measured interval: keep their counts instead of
+        // dividing the last detent by a fabricated interval. As in Mixxx's
+        // FLX4 mapping, 720 detents at 33 1/3 RPM mean 2.5 ms of source/count.
+        if let previous = lastTop {
+          if ns > previous { topInterval = min(64_000_000, max(1_000_000, ns - previous)) }
+        } else { topInterval = 4_000_000 }
+        let previousCounts = intents.last.flatMap { $0.kind == .top && $0.time == ns ? $0.counts : nil } ?? 0
+        let counts = min(256, max(-256, previousCounts + delta))
         lastTop = ns
-        let speed = Double(delta) * 2_000_000 / Double(min(20_000_000, max(1_000_000, dt)))
-        append(Intent(kind: .top, time: ns, value: min(8, max(-8, speed))))
+        let speed = Double(counts) * 2_500_000 / Double(topInterval)
+        append(Intent(kind: .top, time: ns, value: min(8, max(-8, speed)), counts: counts))
       case .rim(let delta):
-        guard contact == .up, delta != 0 else { return }
-        append(Intent(kind: .rim, time: ns, value: min(0.20, max(-0.20, Double(delta) * 0.025))))
+        guard contact == .up, delta != 0, time > rimNotBefore else { return }
+        var detents = RimDetents(key: rimKey, started: ns)
+        detents.append(delta)
+        append(Intent(kind: .rim, time: ns, value: min(0.20, max(-0.20, Double(delta) * 0.025)), rim: detents))
       case .vinylOff:
         break
       }
@@ -1371,7 +1748,9 @@ final class FLX4TransportControl {
     }
 
     private func append(_ intent: Intent) {
-      if intent.isMotion && intents.last?.kind == intent.kind {
+      if intent.kind == .rim, let last = intents.last, last.kind == .rim {
+        intents[intents.count - 1] = last.coalescingRim(intent)
+      } else if intent.kind == .top && intents.last?.kind == .top {
         intents[intents.count - 1] = intent
       } else if intents.count == Self.limit {
         // Cancel the gesture, but keep physical release already accepted by ingress.
@@ -1440,23 +1819,33 @@ struct FLX4MIDIMessage {
     }
   }
 
-  // DDJ-FLX4 E1, section 5-5: first four Hot Cue pads, normal/shifted on
-  // both decks. Preserve both release encodings and leave held edges to Dart.
+  // DDJ-FLX4 E1, section 5-5: eight Hot Cue pads, normal/shifted on
+  // both decks. Other performance modes use different note numbers.
   var isHotCuePad: Bool {
-    guard data1 <= 0x03 else { return false }
+    guard data1 <= 0x07 else { return false }
     switch (status, data2) {
     case (0x97...0x9a, 0x7f), (0x97...0x9a, 0x00), (0x87...0x8a, _): return true
     default: return false
     }
   }
 
-  // DDJ-FLX4 E1, Figs. 3-5/3-7 and the Mixxx FLX4 preset. Only the four
-  // 7-bit MSBs; channel faders are deck-local, CFX uses the common channel.
+  // DDJ-FLX4 E1, Fig. 3-7; Mixxx maps these to volume, not pregain.
+  var channelFaderSlot: FLX4TransportControl.BasicSlot? {
+    guard data1 == 0x13, data2 <= 0x7f else { return nil }
+    switch status {
+    case 0xb0: return .a
+    case 0xb1: return .b
+    default: return nil
+    }
+  }
+
+  // DDJ-FLX4 E1, Figs. 3-5/3-7. Only MSBs; CFX uses the common channel.
   var mixerStripSlot: Bool? {
+    if let slot = channelFaderSlot { return slot == .b }
     guard data2 <= 0x7f else { return nil }
     switch (status, data1) {
-    case (0xb0, 0x13), (0xb6, 0x17): return false
-    case (0xb1, 0x13), (0xb6, 0x18): return true
+    case (0xb6, 0x17): return false
+    case (0xb6, 0x18): return true
     default: return nil
     }
   }
@@ -1465,16 +1854,20 @@ struct FLX4MIDIMessage {
   // standalone 3F LSB, shifted fader-start notes, or either channel fader.
   var isCrossfaderMSB: Bool { status == 0xb6 && data1 == 0x1f && data2 <= 0x7f }
 
-  // DDJ-FLX4 E1, Fig. 1-11: both TEMPO MSBs; 0x20 alone is LSB.
-  // Preserve exact unity at the center detent.
-  var tempoSpeed: Double? {
-    guard (status == 0xb0 || status == 0xb1), data1 == 0, data2 <= 0x7f else { return nil }
-    let delta = Double(data2) - 64
-    return 1 + 0.08 * delta / (delta > 0 ? 63 : 64)
+  // FLX4 E1 Fig. 1-11 and Mixxx's FLX4 mapping: CC 00 then CC 20,
+  // independently on channels 1 and 2. Only the complete pair is actionable.
+  var tempoPart: (msb: Bool, value: Int)? {
+    guard (status == 0xb0 || status == 0xb1), (data1 == 0 || data1 == 0x20),
+      data2 <= 0x7f else { return nil }
+    return (data1 == 0, Int(data2))
   }
 
   enum Jog: Equatable {
     case down, up, shiftDown, shiftUp, shiftMotion, top(Int), rim(Int), vinylOff
+    var isFreeRim: Bool {
+      if case .rim = self { return true }
+      return false
+    }
     var isEdge: Bool {
       switch self {
       case .down, .up, .shiftDown, .shiftUp, .shiftMotion: return true

@@ -10,12 +10,13 @@ final class MacosSignedQueueDeckA {
             (epoch: _incumbent.epoch, sourceId: track, generation: generation);
 
   final _SignedQueue _owner;
+  final _hotCues = _HotCueAssignment();
   final MixClip? clip;
   final _PrimaryKey _incumbent, _key;
   final bool Function() _ownerCurrent, _selectionCurrent;
   final Future<_AcquiredQueueSource?> Function(bool Function()) _acquire;
   PlaybackCacheLease? _pin;
-  SignedQueueExtent? _extent;
+  _QueueDeckExtent? _extent;
   _Sample? _sample;
   int? _assignment;
   bool _commitFenced = false, _busy = false, _uncertain = false;

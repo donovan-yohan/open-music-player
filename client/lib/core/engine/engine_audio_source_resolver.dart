@@ -97,6 +97,17 @@ class DirectEngineAudioSourceResolver implements EngineAudioSourceResolver {
     }
     if (!uri.hasScheme || uri.scheme == 'file') {
       final localUri = uri.hasScheme ? uri : Uri.file(uri.path);
+      final cached = clip.cachedQueueMp3Source;
+      if (cached != null) {
+        final lease = localUri.toFilePath() == cached.path
+            ? await cached.acquireLocal()
+            : null;
+        if (lease == null) {
+          throw StateError(
+              'The selected Queue cache row is no longer available');
+        }
+        return ResolvedAudioSource.local(localUri, onRelease: lease.release);
+      }
       final lease = await acquireLocal?.call(localUri.toFilePath());
       return ResolvedAudioSource.local(localUri, onRelease: lease?.release);
     }

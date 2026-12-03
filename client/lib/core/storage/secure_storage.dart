@@ -25,6 +25,11 @@ class AuthSessionScope {
       _owner.epoch == epoch + 1;
 }
 
+/// A guarded refresh was refused at the wire boundary, not by the server.
+final class AuthRefreshNotDispatched implements Exception {
+  const AuthRefreshNotDispatched();
+}
+
 class _TokenSession extends ChangeNotifier {
   int epoch = 0;
   int credentials = 0;
@@ -35,7 +40,8 @@ class _TokenSession extends ChangeNotifier {
   ({String? accountId})? playedAccount;
   final playedProjectionInvalidations = ValueNotifier<int>(0);
   Future<void>? tail;
-  Future<bool>? refresh;
+  // Null result: the initiating request lost admission before exchange.
+  Future<bool?>? refresh;
   int? refreshEpoch;
   Future<T> serial<T>(Future<T> Function() action) {
     final previous = tail;
@@ -177,22 +183,33 @@ class SecureStorage {
   Future<bool> refreshSession(
       AuthSessionScope scope,
       Future<({String accessToken, String refreshToken})?> Function(String)
-          exchange) {
-    if (!accepts(scope)) return Future.value(false);
-    if (_session.refresh != null && _session.refreshEpoch == scope.epoch) {
-      return _session.refresh!;
+          exchange,
+      {bool Function()? canStart}) async {
+    if (!accepts(scope) || !(canStart?.call() ?? true)) return false;
+    final shared = _session.refresh;
+    if (shared != null && _session.refreshEpoch == scope.epoch) {
+      final settled = await shared;
+      // A coalesced current caller may still start its own exchange when the
+      // original request retired before sending anything.
+      return settled ??
+          await refreshSession(scope, exchange, canStart: canStart);
     }
     final revision = _session.credentials;
-    late final Future<bool> result;
+    late final Future<bool?> result;
     result = (() async {
       final attempted = await getRefreshToken();
       if (!accepts(scope) || revision != _session.credentials) return false;
+      if (!(canStart?.call() ?? true)) return null;
       ({String accessToken, String refreshToken})? tokens;
       try {
         if (attempted != null && attempted.isNotEmpty) {
           tokens = await exchange(attempted);
         }
+      } on AuthRefreshNotDispatched {
+        return null;
       } catch (_) {/* Conditional retirement below. */}
+      // Once admitted, the auth lifetime owns settlement, not the Play that
+      // initiated it. A paused caller cannot undo an exchange already sent.
       return _session.serial(() async {
         if (!accepts(scope) || revision != _session.credentials) return false;
         final current = await _tokens.getRefreshToken();
@@ -221,7 +238,7 @@ class SecureStorage {
     });
     _session.refresh = result;
     _session.refreshEpoch = scope.epoch;
-    return result;
+    return await result ?? false;
   }
 
   Future<void> clearTokens() {

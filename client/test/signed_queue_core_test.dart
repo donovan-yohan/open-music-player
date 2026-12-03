@@ -6,7 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:crypto/crypto.dart';
-import 'package:dio/dio.dart' show CancelToken;
+import 'package:dio/dio.dart' show CancelToken, InterceptorsWrapper;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -21,6 +21,7 @@ import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
+import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/queue_continuation.dart'
@@ -44,7 +45,10 @@ import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/features/desktop/desktop_play_along_host.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_beats.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_dial.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_library.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_motion.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_view.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_waveform.dart';
 import 'package:open_music_player/features/settings/settings_screen.dart';
@@ -56,6 +60,9 @@ import 'package:open_music_player/models/track_analysis.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:open_music_player/shared/widgets/song_list_item.dart';
 import 'package:open_music_player/shared/widgets/track_artwork.dart';
+import 'package:open_music_player/shared/widgets/track_tile.dart';
+import 'package:open_music_player/widgets/timeline_waveform_painter.dart'
+    show seratoWaveformColorForChannels;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -73,20 +80,25 @@ import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
 part 'signed_queue_flx4_route_case.dart';
+part 'signed_queue_hot_cue_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
 part 'signed_queue_cold_mp3_cases.dart';
 part 'signed_queue_transient_start_cases.dart';
+part 'signed_queue_playlist_availability_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
 part 'signed_queue_dj_artwork_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
+part 'signed_queue_channel_fader_cases.dart';
 part 'signed_queue_library_route_cases.dart';
 part 'signed_queue_library_contact_cases.dart';
 part 'signed_queue_manual_replace_route_cases.dart';
 part 'signed_queue_manual_occupied_a_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
+part 'desktop_queue_dj_beat_route_cases.dart';
+part 'desktop_queue_dj_live_deck_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 part 'signed_queue_straight_play_cases.dart';
 part 'signed_queue_rotated_continue_cases.dart';
@@ -121,14 +133,18 @@ void main() {
   _routeCases(binding);
   _djArtworkCases(binding);
   _transientStartCases(binding);
+  _playlistAvailabilityCases(binding);
   _libraryRouteCases(binding);
   _libraryContactCases(binding);
   _manualReplaceRouteCases(binding);
   _manualOccupiedACases(binding);
   _waveformRouteCases(binding);
+  _liveWaveAndTempoRouteCase(binding);
+  _beatRouteCases(binding);
   if (!_enabled) return;
   _retirementContactCases(binding);
   _flx4RouteCase(binding);
+  _hotCueRouteCase(binding);
   _rotatedContinueCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);
@@ -481,6 +497,23 @@ final class _FixtureVoicePool extends VoicePool {
   }
 }
 
+final class _FixtureClock extends DefaultTimelineClock {
+  _FixtureClock({required super.now})
+      : super(uiTickInterval: const Duration(hours: 1));
+  _Hold? seekAck;
+
+  @override
+  Future<void> seek(int globalMs) async {
+    final hold = seekAck;
+    seekAck = null;
+    await super.seek(globalMs);
+    if (hold != null) {
+      hold.entered.complete();
+      await hold.release.future;
+    }
+  }
+}
+
 final class _Fixture {
   _Fixture(this.state, this.cache, this.store, this.paths, this.wire, this.old,
       this.replacement, this.voices, this.plays, this.pool, this.clock);
@@ -491,7 +524,7 @@ final class _Fixture {
   final _Wire wire;
   final File old, replacement;
   final _FixtureVoicePool pool;
-  final DefaultTimelineClock clock;
+  final _FixtureClock clock;
   final List<_Voice> voices;
   final List<_Played> plays;
   static const oldTrack = {
@@ -503,6 +536,7 @@ final class _Fixture {
   static Future<_Fixture> create(TestWidgetsFlutterBinding binding,
       {QueuePersistenceStore? persistence,
       SecureStorage? playedAuth,
+      double? djSourceBpm,
       bool startPlaying = true,
       RadioRequestFixture? radio,
       SignedAudioUrlService? signedUrls,
@@ -511,6 +545,7 @@ final class _Fixture {
       Future<void> Function()? beforeVolume,
       Set<int> restoreFromRemote = const {},
       bool pinOrdinaryCache = false,
+      int maxCacheBytes = defaultPlaybackCacheMaxBytes,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
     addTearDown(() => root.delete(recursive: true));
@@ -527,6 +562,7 @@ final class _Fixture {
     final store = FakePlaybackCacheStore();
     final cache = PlaybackCacheManager(
         store: store,
+        maxBytes: maxCacheBytes,
         cacheDirectoryProvider: () async => path,
         // Keep Radio on the signed URL path at the Voice boundary: speculative
         // cache warming cannot open network or claim a real audio artifact.
@@ -540,9 +576,7 @@ final class _Fixture {
       paths.overrides[id] = null;
     }
     final plays = <_Played>[], voices = <_Voice>[];
-    final clock = DefaultTimelineClock(
-        now: now ?? () => DateTime.utc(2026),
-        uiTickInterval: const Duration(hours: 1));
+    final clock = _FixtureClock(now: now ?? () => DateTime.utc(2026));
     final pool = _FixtureVoicePool(
         clock: clock,
         resolver: DirectEngineAudioSourceResolver(
@@ -583,7 +617,16 @@ final class _Fixture {
     await state.restore();
     if (startPlaying) {
       await state.playQueue([
-        if (playedAuth == null) oldTrack else {...oldTrack, 'artist': 'Nacre'},
+        {
+          ...oldTrack,
+          if (playedAuth != null) 'artist': 'Nacre',
+          if (djSourceBpm != null) ...{
+            'analysis_status': 'complete',
+            'analysis_summary': {
+              'bpm': {'value': djSourceBpm}
+            },
+          },
+        },
       ]);
       expect(state.isPlaying, true);
     }

@@ -105,7 +105,8 @@ required = {'sq_opus_decoder_open', 'sq_opus_decoder_sample_rate', 'sq_opus_deco
 signed_transport = {'sq_transport_create', 'sq_transport_attach_pcm', 'sq_transport_open_paused',
                     'sq_transport_start_output', 'sq_transport_control', 'sq_transport_snapshot',
                     'sq_transport_close', 'sq_transport_attach_file', 'sq_transport_attach_file_fd',
-                    'sq_transport_file_poll', 'sq_transport_detach_file',
+                    'sq_transport_file_poll', 'sq_transport_detach_file', 'sq_transport_measure_waveform_fd_v1',
+                    'sq_transport_measure_waveform_fd_v2',
                     'sq_transport_stage_fd_v2', 'sq_transport_commit_v2', 'sq_transport_control_v2',
                     'sq_transport_detach_v2', 'sq_transport_poll_v2', 'sq_transport_mixer_submit_v1',
                     'sq_transport_mixer_read_v1', 'sq_transport_close_v1',
@@ -115,6 +116,7 @@ signed_transport = {'sq_transport_create', 'sq_transport_attach_pcm', 'sq_transp
                     'sq_transport_replace_commit_v2', 'sq_transport_close_vacant_a_v1',
                     'sq_transport_loop_submit_v1', 'sq_transport_loop_read_v1',
                     'sq_transport_hotcue_submit_v1', 'sq_transport_hotcue_read_v1',
+                     'sq_transport_hotcue_window_v1',
                     'sq_transport_open_headphones_v1', 'sq_transport_route_read_v1'}
 artifacts = []
 for name, library, command in [

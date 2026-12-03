@@ -2,10 +2,23 @@ part of 'signed_queue_core_test.dart';
 
 enum _ColdMp3 {
   sharedWarm,
+  measuredBoth,
+  measuredPeerWrongRate,
+  measuredTail,
+  measuredEof,
+  measuredShortContinue,
+  measuredPastEof,
+  authoredFullLooking,
   detachedFallback,
   detachedCanceled,
   corrupt,
   fractional,
+  fractionalPeer,
+  fractionalPeerWrongRate,
+  fractionalContinue,
+  fractionalContinueAtEof,
+  fractionalEof,
+  wrongDuration,
   catalogMilliseconds,
   catalogIndexed,
   restoreMp3,
@@ -79,6 +92,17 @@ void _coldMp3Cases(TestWidgetsFlutterBinding binding) {
 void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     String Function() decoder) {
   testWidgets(mode.name, (tester) async {
+    final measuredBoth =
+        mode == _ColdMp3.measuredBoth || mode == _ColdMp3.measuredPeerWrongRate;
+    final measuredTail = mode == _ColdMp3.measuredTail;
+    final measuredEof = mode == _ColdMp3.measuredEof;
+    final measuredShort = mode == _ColdMp3.measuredShortContinue ||
+        mode == _ColdMp3.measuredPastEof;
+    final measuredHandback =
+        measuredTail || mode == _ColdMp3.measuredShortContinue;
+    final authoredFullLooking = mode == _ColdMp3.authoredFullLooking;
+    final heldClose = Completer<void>(), releaseClose = Completer<void>();
+    String? originalCheckpoint;
     final restores = {
       _ColdMp3.restoreMp3,
       _ColdMp3.restoreDownload,
@@ -92,10 +116,38 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
         restores && mode != _ColdMp3.restoreTail;
     final catalogMilliseconds =
         mode == _ColdMp3.catalogMilliseconds || catalogIndexed || restores;
-    final aDuration = catalogMilliseconds ? 2250 : 2000;
-    final aFrames = catalogMilliseconds ? 108000 : 96000;
-    final refusesAtDecoder =
-        mode == _ColdMp3.corrupt || mode == _ColdMp3.fractional;
+    final fractionalPeer = mode == _ColdMp3.fractionalPeer ||
+        mode == _ColdMp3.fractionalPeerWrongRate;
+    final fractionalContinue = mode == _ColdMp3.fractionalContinue ||
+        mode == _ColdMp3.fractionalContinueAtEof ||
+        measuredHandback;
+    final fractionalA = mode == _ColdMp3.fractional ||
+        fractionalContinue ||
+        mode == _ColdMp3.fractionalEof ||
+        mode == _ColdMp3.wrongDuration ||
+        measuredShort;
+    final aDuration = measuredShort
+        ? 3500
+        : catalogMilliseconds
+            ? 2250
+            : mode == _ColdMp3.wrongDuration
+                ? 2001
+                : 2000;
+    final framesByTrack = {
+      19: measuredBoth || measuredTail || measuredEof || authoredFullLooking
+          ? 168001
+          : catalogMilliseconds
+              ? 108000
+              : fractionalA
+                  ? 96001
+                  : 96000,
+      27: measuredBoth
+          ? 24001
+          : fractionalPeer
+              ? 96001
+              : 96000,
+    };
+    final refusesAtDecoder = mode == _ColdMp3.corrupt;
     final previousHttp = HttpOverrides.current;
     HttpOverrides.global = _ColdMp3PlaylistHttp(aDuration);
     addTearDown(() => HttpOverrides.global = previousHttp);
@@ -104,20 +156,28 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     tester.view.physicalSize = const Size(1440, 900);
     addTearDown(tester.view.reset);
     await loadFlightFonts(tester);
-    final input = switch (mode) {
-      _ColdMp3.fractional => 'fractional',
-      _ => catalogMilliseconds ? '2250' : 'a',
-    };
+    final input =
+        measuredBoth || measuredTail || measuredEof || authoredFullLooking
+            ? '3500'
+            : fractionalA || mode == _ColdMp3.wrongDuration
+                ? 'fractional'
+                : fractionalPeer
+                    ? 'b'
+                    : catalogMilliseconds
+                        ? '2250'
+                        : 'a';
     final bytes = {
       19: File('test/fixtures/queue-cache-$input.mp3').readAsBytesSync(),
-      27: File('test/fixtures/queue-cache-b.mp3').readAsBytesSync(),
+      27: File(
+              'test/fixtures/queue-cache-${measuredBoth ? '500' : fractionalPeer ? 'fractional' : 'b'}.mp3')
+          .readAsBytesSync(),
     };
     Uri uri(int id, {bool renewed = false}) => Uri.parse(id == 19
         ? 'http://127.0.0.1:17001/fixture/19.mp3?sig=${renewed ? 'fresh' : 'fixture'}'
         : 'https://objects.invalid/27.mp3?sig=fixture');
     final gates = {for (final id in bytes.keys) id: Completer<void>()};
     final signed = <List<int>>[], downloads = <int>[];
-    final savesCheckpoint = catalogIndexed || restores;
+    final savesCheckpoint = catalogIndexed || restores || measuredHandback;
     if (savesCheckpoint) SharedPreferences.setMockInitialValues({});
     SharedPreferences? prefs;
     QueuePersistenceStore? checkpoint;
@@ -135,6 +195,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     final admittedExpiry = mode == _ColdMp3.admittedExpiry;
     final admittedControl =
         admittedExpiry || mode == _ColdMp3.admittedAuthRetired;
+    var eofSnapshot = false, tailSnapshot = false;
     DateTime? expiry;
     Future<void> waitForExpiry() => tester.runAsync(() async {
           final remaining = expiry!.difference(DateTime.now());
@@ -240,7 +301,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     final state = f.state;
     final messenger = binding.defaultBinaryMessenger;
     final wire = _PairWire('b', f.wire, discoverStrips: true);
-    const cursorMs = 375, cursorFrame = 18000.0;
+    final cursorMs = mode == _ColdMp3.measuredPastEof ? 2100 : 375;
+    final cursorFrame = cursorMs * 48.0;
     final activation = wire.rows['1'] as Map;
     activation['request']['sourceFrame'] = cursorFrame;
     activation['reply']['acceptedSourceFrame'] = cursorFrame;
@@ -326,7 +388,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             'rendererPlaying': playing,
           };
         }
-        if (admittedControl && call.method == 'primaryVacancy') {
+        if ((admittedControl || fractionalContinue) &&
+            call.method == 'primaryVacancy') {
           return {
             ...args,
             'status': 'vacant',
@@ -335,7 +398,12 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             'vacantContinue': true,
           };
         }
-        if (admittedControl && call.method == 'primaryContinueVacant') {
+        if ((admittedControl || fractionalContinue) &&
+            call.method == 'primaryContinueVacant') {
+          if (measuredHandback) {
+            heldClose.complete();
+            await releaseClose.future;
+          }
           return {
             'token': args['token'],
             'drained': true,
@@ -353,7 +421,14 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
                 'sourceId': 19,
                 'generation': args['generation'],
                 'sourceRateHz': 48000,
-                'sourceFrame': 19200.0,
+                'sourceFrame': switch (mode) {
+                  _ColdMp3.fractionalContinue ||
+                  _ColdMp3.measuredShortContinue =>
+                    96000.5,
+                  _ColdMp3.measuredTail => 145200.0,
+                  _ColdMp3.fractionalContinueAtEof => 96001.0,
+                  _ => 19200.0,
+                },
                 'playing': true,
                 'traversalRevision': args['primaryTraversal'],
               },
@@ -368,7 +443,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           expectSync(args['path'], isNot(encoded[id]!.path));
           expectSync(encoded[id]!.readAsBytesSync(), bytes[id]);
           final wave = ByteData.sublistView(derived[id]!.readAsBytesSync());
-          final frames = id == 19 ? aFrames : 96000;
+          final frames = framesByTrack[id]!;
           expectSync(wave.lengthInBytes, 44 + frames * 4);
           expectSync(wave.getUint32(24, Endian.little), 48000);
           expectSync(wave.getUint32(40, Endian.little), frames * 4);
@@ -377,17 +452,31 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               (i) => wave
                   .getInt16(44 + 4 * (18000 + i) + 2 * ch, Endian.little)
                   .abs()).reduce((a, b) => a + b);
-          final active = id == 19 ? 0 : 1;
+          final active = (id == 19) != fractionalPeer ? 0 : 1;
           expectSync(energy(active), greaterThan(4 * energy(1 - active)));
           args['path'] = id == 19 ? 'old.wav' : 'b.wav';
         }
         final reply = await wire
             .handle(MethodCall(call.method, _playlistWireGenerations(args, 4)));
-        if (catalogMilliseconds &&
-            reply is Map &&
-            reply['sourceId'] == 19 &&
-            reply['sourceFrames'] == 96000) {
-          reply['sourceFrames'] = aFrames;
+        if (reply is Map && reply['sourceFrames'] == 96000) {
+          reply['sourceFrames'] = framesByTrack[reply['sourceId']]!;
+          if ((mode == _ColdMp3.fractionalPeerWrongRate ||
+                  mode == _ColdMp3.measuredPeerWrongRate) &&
+              call.method == 'deckBObserve' &&
+              reply['status'] == 'primed') {
+            reply['sourceRateHz'] = 44100;
+          }
+        }
+        if (tailSnapshot && call.method == 'snapshot' && reply is Map) {
+          reply['sourceFrame'] = 145200.0;
+        }
+        if (eofSnapshot && call.method == 'snapshot' && reply is Map) {
+          reply['sourceFrame'] = framesByTrack[19]!.toDouble();
+          reply['playing'] = reply['rendererPlaying'] = false;
+          reply['eof'] = true;
+          reply['naturalEndCount'] = 1;
+          reply['structuralSequence'] =
+              (reply['structuralSequence'] as int) + 1;
         }
         if (heldActivate && call.method == 'activate') {
           activated.complete();
@@ -440,7 +529,16 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       expect(b.audioUri, uri(27));
       expect(a.sourceEnd.inMilliseconds, aDuration);
       expect(b.timelineStart.inMilliseconds, aDuration);
-      if (savesCheckpoint) {
+      if (authoredFullLooking) {
+        await tester.runAsync(() => state.setQueueTrimEndMs(0, aDuration));
+        expect(state.timelineClipForQueueIndex(0)!.sourceEndMs, aDuration);
+        expect(state.timelineClipForQueueIndex(1)!.timelineStartMs, aDuration);
+      }
+      if (measuredHandback) {
+        await until(() => prefs!.containsKey(QueuePersistenceStore.storageKey),
+            'Commit original Queue checkpoint');
+      }
+      if (savesCheckpoint && !measuredHandback) {
         final tail = mode == _ColdMp3.restoreTail;
         final authored = mode == _ColdMp3.restoreAuthored ||
             mode == _ColdMp3.restoreAuthoredLost;
@@ -549,7 +647,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
         return;
       }
       final initialPlay = (source: uri(19), at: 0);
-      expect(f.plays, [initialPlay]);
+      if (!authoredFullLooking) expect(f.plays, [initialPlay]);
+      final playsBeforeStart = List.of(f.plays);
       expect(f.store.entries, isEmpty);
       final voice = f.voices.singleWhere((v) => v.isPlaying);
       await tap(find.byTooltip('Open queue'));
@@ -559,13 +658,23 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       final start = _rk('queue_dj_activate');
       await until(() => start.evaluate().isNotEmpty, 'Open DJ');
       final action = tester.widget<FilledButton>(start).onPressed;
-      if (mode == _ColdMp3.unissued) {
-        expect(action, isNull);
+      if (mode == _ColdMp3.unissued || authoredFullLooking) {
+        if (action != null) {
+          expect(authoredFullLooking, isTrue);
+          await tap(start);
+          await until(
+              () => find
+                  .text('DJ unavailable for this track')
+                  .evaluate()
+                  .isNotEmpty,
+              'Refuse a numerically full-looking authored trim');
+        }
         expect(
             await tester
                 .runAsync(() => state.activateSignedQueueTransport(() => true)),
             isFalse);
         expect(calls, isEmpty);
+        expect(f.plays, playsBeforeStart);
         expect(voice.isPlaying, isTrue);
         return;
       }
@@ -580,7 +689,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       expect(calls, isEmpty);
       expect(encoded, isEmpty);
       await tester.runAsync(() async {
-        now = now.add(const Duration(milliseconds: cursorMs));
+        now = now.add(Duration(milliseconds: cursorMs));
         voice.localPositionMs = cursorMs;
         f.clock.tickForTest();
       });
@@ -638,6 +747,101 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               deckA.evaluate().isNotEmpty || unavailable.evaluate().isNotEmpty,
           'Settle Start');
       switch (mode) {
+        case _ColdMp3.measuredPastEof:
+          expect(unavailable, findsOneWidget);
+          expect(statuses, [0]);
+          expect(calls, ['prepare', 'park', 'close']);
+          expect(f.voices.expand((v) => v.unloaded), isEmpty);
+          expect(f.plays.last, (source: uri(19), at: cursorMs));
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(state.position.inMilliseconds, cursorMs);
+          break;
+        case _ColdMp3.measuredTail || _ColdMp3.measuredShortContinue:
+          expect(deckA, findsOneWidget);
+          final button = _rk('queue_dj_continue');
+          expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+          await tap(button);
+          await until(() => heldClose.isCompleted, 'Hold exact terminal Close');
+          expect(derived[19]!.existsSync(), isTrue);
+          expect(f.plays, [initialPlay]);
+          expect(
+              state.snapshot.cues[1].timelineStart.inMilliseconds, aDuration);
+          await tester.pump(const Duration(seconds: 1));
+          await tester.runAsync(() => prefs!.reload());
+          originalCheckpoint =
+              prefs!.getString(QueuePersistenceStore.storageKey);
+          expect(originalCheckpoint, isNotNull);
+          releaseClose.complete();
+          await until(() => f.plays.length == 2 && state.isPlaying,
+              'Continue in measured occurrence');
+          final resume = measuredTail ? 3025 : 1999;
+          final endMs = measuredTail ? 3500 : 2000;
+          expect(f.plays, [initialPlay, (source: uri(19), at: resume)]);
+          expect(state.position.inMilliseconds, resume);
+          expect(f.clock.positionMs, resume);
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(state.snapshot.cues.map((cue) => cue.queueItemId),
+              [a.queueItemId, b.queueItemId]);
+          expect(state.snapshot.cues[0].sourceEnd.inMilliseconds, endMs);
+          final playAgain =
+              mediaItemToPlaybackJson(state.snapshot.cues[0].mediaItem);
+          expect(playAgain['duration'], aDuration ~/ 1000);
+          expect(playAgain['playlistDurationMs'], aDuration);
+          expect(state.snapshot.cues[1].timelineStart.inMilliseconds, endMs);
+          expect(derived[19]!.existsSync(), isFalse);
+          await tester.pump(const Duration(seconds: 1));
+          await tester.runAsync(() => prefs!.reload());
+          expect(prefs!.getString(QueuePersistenceStore.storageKey),
+              originalCheckpoint);
+          gates[27]!.complete();
+          await tester.runAsync(state.skipToNext);
+          expect(state.snapshot.currentCueId, b.cueId);
+          expect(f.clock.positionMs, endMs);
+          break;
+        case _ColdMp3.fractionalContinue || _ColdMp3.fractionalContinueAtEof:
+          expect(deckA, findsOneWidget);
+          final button = _rk('queue_dj_continue');
+          expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+          await tap(button);
+          await until(
+              () =>
+                  !state.signedQueueTransportInUse &&
+                  (mode == _ColdMp3.fractionalContinueAtEof ||
+                      f.plays.length == 2),
+              'Drain and map exact MP3 terminal cursor');
+          expect(
+              calls.where((m) => m == 'primaryContinueVacant'), hasLength(1));
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(f.plays, [
+            initialPlay,
+            if (mode == _ColdMp3.fractionalContinue)
+              (source: uri(19), at: 1999),
+          ]);
+          if (mode == _ColdMp3.fractionalContinue) {
+            expect(state.position.inMilliseconds, 1999);
+          }
+          break;
+        case _ColdMp3.fractionalEof || _ColdMp3.measuredEof:
+          expect(deckA, findsOneWidget);
+          if (measuredEof) {
+            final observed = calls.where((call) => call == 'snapshot').length;
+            tailSnapshot = true;
+            await until(
+                () =>
+                    calls.where((call) => call == 'snapshot').length > observed,
+                'Pass the catalog endpoint without native EOF');
+            expect(state.snapshot.currentCueId, a.cueId);
+            expect(f.plays, [initialPlay]);
+          }
+          gates[27]!.complete();
+          eofSnapshot = true;
+          await until(
+              () => f.plays.length == 2, 'Verified native EOF advances to B');
+          expect(calls.where((m) => m == 'close'), hasLength(1));
+          expect(state.snapshot.currentCueId, b.cueId);
+          expect(f.plays, [initialPlay, (source: uri(27), at: 0)]);
+          expect(f.clock.positionMs, 2000);
+          break;
         case _ColdMp3.admittedExpiry || _ColdMp3.admittedAuthRetired:
           expect(deckA, findsOneWidget);
           final button = _rk('queue_dj_continue');
@@ -690,7 +894,13 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           ]);
           return;
         case _ColdMp3.sharedWarm ||
+              _ColdMp3.measuredBoth ||
+              _ColdMp3.measuredPeerWrongRate ||
+              _ColdMp3.wrongDuration ||
               _ColdMp3.detachedFallback ||
+              _ColdMp3.fractional ||
+              _ColdMp3.fractionalPeer ||
+              _ColdMp3.fractionalPeerWrongRate ||
               _ColdMp3.catalogMilliseconds ||
               _ColdMp3.peerClear ||
               _ColdMp3.peerAvailabilityClear:
@@ -738,6 +948,21 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             break;
           }
           gates[27]!.complete();
+          if (mode == _ColdMp3.fractionalPeerWrongRate ||
+              mode == _ColdMp3.measuredPeerWrongRate) {
+            await until(
+                () => find
+                    .text('Deck B load not confirmed')
+                    .evaluate()
+                    .isNotEmpty,
+                'Reject a wrong primed sample rate before B Commit');
+            expect(wire.count('deckBStage'), 1);
+            expect(wire.count('deckBCommit'), 0);
+            expect(deckB, findsNothing);
+            expect(deckA, findsOneWidget);
+            expect(statuses, [0, 0]);
+            break;
+          }
           await until(() => deckB.evaluate().isNotEmpty,
               'Stage and commit selected cold B');
           expect(wire.count('deckBStage'), 1);
@@ -761,8 +986,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           ], installed);
           await tester.runAsync(state.returnToLegacyQueueBackend);
           expect(derived.values.any((file) => file.existsSync()), isFalse);
-          expect(encoded[19]!.existsSync(),
-              mode == _ColdMp3.sharedWarm || catalogMilliseconds);
+          expect(encoded[19]!.existsSync(), mode != _ColdMp3.detachedFallback);
           expect(encoded[27]!.existsSync(), isTrue);
         case _ColdMp3.activateClear ||
               _ColdMp3.activateAuthRetired ||
@@ -813,6 +1037,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
         if (!gate.isCompleted) gate.complete();
       }
       if (!releaseActivation.isCompleted) releaseActivation.complete();
+      if (!releaseClose.isCompleted) releaseClose.complete();
       if (!releaseSetup.isCompleted) releaseSetup.complete();
       if (!releaseAvailability.isCompleted) releaseAvailability.complete();
       abortFixture.complete();

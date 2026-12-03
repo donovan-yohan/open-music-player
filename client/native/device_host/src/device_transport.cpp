@@ -249,6 +249,26 @@ sq_transport_result bind_file(sq_transport_device &h, uint32_t slot, TransportFi
   return SQ_TRANSPORT_OK;
 }
 
+bool hotcue_refill_due(const TransportFile &f, const tr::DeckSnapshot &deck) {
+  const auto end = f.state.window_end_frame;
+  return !f.loop_window_pinned && deck.playing && end < f.state.source_frames &&
+      (!f.committed.covers(deck.sourceFrame, f.state.source_frames) ||
+       deck.sourceFrame + TransportFile::page_frames >= end);
+}
+
+void harvest_hotcue_window(TransportFile &f) {
+  if (!f.hotcue_window) return;
+  TransportFile::Reply reply;
+  if (!f.ready && f.harvest(reply)) f.ready = reply;
+  if (!f.ready) return; // Even a cancelled read owns its write bank until it exits.
+  if (f.ready->status != SQ_FILE_OK) f.hotcue_window.reset(); // ordinary decoder failure path
+  else if (!f.hotcue_window->wanted) {
+    f.ready.reset();
+    f.hotcue_window.reset();
+    f.work_pending = false;
+  }
+}
+
 sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t complete,
                               const tr::DeckSnapshot &deck) {
   auto &d = h.slots[slot];
@@ -284,6 +304,13 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
     if (s.phase != SQ_TRANSPORT_FILE_FAILED && complete >= s.assignment_sequence) {
       s.phase = !missing && complete >= f.seek_sequence ? SQ_TRANSPORT_FILE_READY : SQ_TRANSPORT_FILE_BUFFERING;
     }
+  }
+  if (f.hotcue_window) {
+    auto &stage = *f.hotcue_window;
+    if (!assigned || stage.command.traversal_revision != deck.traversalRevision ||
+        stage.playing != deck.playing || deck.scratching || hotcue_refill_due(f, deck)) stage.wanted = false;
+    harvest_hotcue_window(f);
+    if (f.hotcue_window) return SQ_TRANSPORT_OK; // private reply is not normal refill
   }
   // OUT reserves the already acknowledged descriptor from admission, before
   // the callback can see it. Existing jobs only write disjoint fresh slots;
@@ -1033,8 +1060,8 @@ sq_transport_result sq_transport_loop_read_v1(sq_transport_device *h, uint64_t o
   return SQ_TRANSPORT_OK;
 }
 
-sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *h, uint64_t owner,
-    const sq_transport_hotcue_command_v1 *c, uint64_t *sequence) {
+static sq_transport_result hotcue_submit(sq_transport_device *h, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *c, uint64_t *sequence, uint64_t ticket, uint32_t action) {
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
@@ -1047,6 +1074,21 @@ sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *h, uint64
     return SQ_TRANSPORT_STALE_SOURCE;
   if (!d.file || !d.explicit_commit || d.file->retiring || d.file->state.phase == SQ_TRANSPORT_FILE_FAILED)
     return SQ_TRANSPORT_BAD_STATE;
+  auto &f = *d.file;
+  const auto exact = [&] {
+    if (!f.hotcue_window || f.hotcue_window->ticket != ticket) return false;
+    const auto &saved = f.hotcue_window->command;
+    return saved.output_stream_epoch == c->output_stream_epoch && saved.source_id == c->source_id &&
+        saved.generation == c->generation && saved.traversal_revision == c->traversal_revision &&
+        saved.slot == c->slot && saved.target_frame == c->target_frame;
+  };
+  if (action == SQ_TRANSPORT_HOTCUE_CANCEL) {
+    if (exact()) {
+      f.hotcue_window->wanted = false;
+      harvest_hotcue_window(f);
+    }
+    return SQ_TRANSPORT_OK;
+  }
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
   if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
   const auto complete = h->output.engine.completedStructuralSequence();
@@ -1060,21 +1102,66 @@ sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *h, uint64
       status != SQ_TRANSPORT_OK) return status;
   if (d.top || deck.scratching || deck.rate <= 0) return SQ_TRANSPORT_BAD_STATE;
   d.settle_window(complete);
-  if (c->target_frame < 0 || c->target_frame >= d.source.frames ||
-      !d.file->committed.covers(c->target_frame, d.source.frames))
-    return SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE;
+  if (c->target_frame < 0 || c->target_frame >= d.source.frames) return SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE;
+  const bool commit = action == SQ_TRANSPORT_HOTCUE_COMMIT;
+  if (action) {
+    if (f.hotcue_window && (f.hotcue_window->command.traversal_revision != deck.traversalRevision ||
+        f.hotcue_window->playing != deck.playing || hotcue_refill_due(f, deck))) f.hotcue_window->wanted = false;
+    harvest_hotcue_window(f);
+    if (exact() && f.hotcue_window->wanted) {
+      if (!f.ready) return SQ_TRANSPORT_BUSY;
+      if (!f.ready->plan.covers(c->target_frame, d.source.frames)) return SQ_TRANSPORT_CORE_REJECTED;
+      if (!commit) {
+        f.hotcue_window->prepared = true;
+        return SQ_TRANSPORT_HOTCUE_PREPARED;
+      }
+      if (!f.hotcue_window->prepared) return SQ_TRANSPORT_BAD_STATE;
+    } else {
+      if (commit || ticket <= f.last_hotcue_ticket) return SQ_TRANSPORT_BAD_STATE;
+      if (f.work_pending || hotcue_refill_due(f, deck)) return SQ_TRANSPORT_BUSY;
+      f.last_hotcue_ticket = ticket;
+      f.hotcue_window = TransportFile::HotCueWindow{*c, ticket, deck.playing};
+      f.work_pending = true;
+      f.request(TransportFile::around(d.source.frames, c->target_frame, false, f.committed));
+      return SQ_TRANSPORT_BUSY;
+    }
+  } else if (!f.committed.covers(c->target_frame, d.source.frames)) return SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE;
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
   // Both commands use the same per-deck Engine result. Capture its completed
   // owner before another performance command can replace it in the callback.
   d.settle_loop(complete, deck);
   d.settle_hotcue(complete, deck);
   const auto next = h->sequence + 1;
-  if (!h->output.engine.submit({tr::Operation::HotCueJump, c->slot, next, c->generation, 0, {},
-                               c->target_frame, false, c->source_id})) return SQ_TRANSPORT_CORE_REJECTED;
+  const tr::Command jump{tr::Operation::HotCueJump, c->slot, next, c->generation, 0, {},
+                         c->target_frame, false, c->source_id};
+  if (commit) {
+    if (!h->output.engine.submitHotCueWithWindow(jump, f.window(f.ready->plan), f.window_result,
+                                                c->traversal_revision, f.hotcue_window->playing))
+      return SQ_TRANSPORT_CORE_REJECTED;
+    f.submitted = f.ready->plan;
+    f.window_sequence = next;
+    f.ready.reset();
+    f.hotcue_window.reset();
+    f.work_pending = false;
+  } else if (!h->output.engine.submit(jump)) return SQ_TRANSPORT_CORE_REJECTED;
   d.submitted_hotcue.command = *c;
   d.submitted_hotcue.sequence = next;
   *sequence = h->structural = ++h->sequence;
   return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *c, uint64_t *sequence) {
+  return hotcue_submit(h, owner, c, sequence, 0, 0);
+}
+
+sq_transport_result sq_transport_hotcue_window_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *c, uint64_t ticket, uint32_t action, uint64_t *sequence) {
+  if (!sequence || !ticket || action < SQ_TRANSPORT_HOTCUE_PREPARE || action > SQ_TRANSPORT_HOTCUE_CANCEL) {
+    if (sequence) *sequence = 0;
+    return SQ_TRANSPORT_INVALID;
+  }
+  return hotcue_submit(h, owner, c, sequence, ticket, action);
 }
 
 sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *h, uint64_t owner,
@@ -1347,7 +1434,7 @@ static sq_transport_result control(sq_transport_device *h, uint64_t owner, uint3
   }
   if ((op == SQ_TRANSPORT_SEEK_PAUSED && (v < 0 || v > d.source.frames)) ||
       (op == SQ_TRANSPORT_TOP_MOVE && (v < -8 || v > 8)) ||
-      (op == SQ_TRANSPORT_SET_BASE_SPEED && (v < .92 || v > 1.08)) ||
+      (op == SQ_TRANSPORT_SET_BASE_SPEED && (v < SQ_TRANSPORT_MIN_BASE_SPEED || v > SQ_TRANSPORT_MAX_BASE_SPEED)) ||
       (op == SQ_TRANSPORT_RIM_STEP && (!valid_speed(v) || v < d.source.base_speed * .75 ||
                                       v > d.source.base_speed * 1.25))) return SQ_TRANSPORT_INVALID;
   if (h->pending()) return SQ_TRANSPORT_BUSY;
@@ -1417,6 +1504,9 @@ static sq_transport_result control(sq_transport_device *h, uint64_t owner, uint3
       break;
   }
   if (!accepted) return SQ_TRANSPORT_CORE_REJECTED;
+  if (d.file && d.file->hotcue_window &&
+      (op == SQ_TRANSPORT_PLAY || op == SQ_TRANSPORT_PAUSE || op == SQ_TRANSPORT_SEEK_PAUSED ||
+       op == SQ_TRANSPORT_TOP_BEGIN)) d.file->hotcue_window->wanted = false;
   if (op == SQ_TRANSPORT_PLAY) d.play_admitted = true;
   if (op == SQ_TRANSPORT_SEEK_PAUSED && d.file) d.file->seek_sequence = h->structural;
   if (gesture_op) d.event_order = c->event_order;

@@ -65,6 +65,13 @@ class TransportFile final {
   soundq::transport::WindowResult window_result = soundq::transport::WindowResult::Refused;
   bool work_pending = true, retiring = false, fault_paused = false;
   bool loop_window_pinned = false;
+  struct HotCueWindow {
+    sq_transport_hotcue_command_v1 command;
+    uint64_t ticket;
+    bool playing, wanted = true, prepared = false;
+  };
+  std::optional<HotCueWindow> hotcue_window;
+  uint64_t last_hotcue_ticket = 0;
 
  private:
   struct Page { float stereo[page_frames * 2]; };
