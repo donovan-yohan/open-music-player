@@ -14,6 +14,8 @@ import androidx.media3.common.util.UnstableApi
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class ServiceTransportPlayer(player:Player,private val current:()->Boolean):ForwardingPlayer(player) {
+    interface SessionQueueClear { fun clearSessionQueue() }
+    private val queueClear = player as? SessionQueueClear
     internal class Read(val current:()->Boolean) {
         var prepare=false
         var play=false
@@ -101,5 +103,7 @@ internal class ServiceTransportPlayer(player:Player,private val current:()->Bool
     override fun setPlayWhenReady(playWhenReady:Boolean) {if(playWhenReady)play() else pause()}
     override fun pause() {retire();super.pause()}
     override fun stop() {retire();super.stop()}
-    override fun clearMediaItems() {retire();super.clearMediaItems()}
+    // BasePlayer reduces Clear to a bounded removal against the visible timeline.
+    // Preserve the session command when a renderer-owned row is still hidden.
+    override fun clearMediaItems() {retire();queueClear?.clearSessionQueue() ?: super.clearMediaItems()}
 }

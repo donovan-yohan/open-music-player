@@ -96,7 +96,11 @@ val String.mediaId:String get()=this
 // This output-recovery fixture has a server grant and no pending Discover preview/save.
 class Grant(val scope:Int) { val device:Any?=null;fun current(graph:Graph)=graph.session.current(scope) }
 sealed interface DiscoveryReadState { object Saving:DiscoveryReadState }
+enum class RemoteReadiness { Retired }
+interface RadioFrame
+interface NaturalProjection { val grant:Grant;val reservation:RadioFrame;fun matches(item:String):Boolean }
 class Session {
+ fun radioFrameReadiness(scope:Int,frame:RadioFrame):RemoteReadiness=error("unexpected radio frame")
  var scope=1;fun current(s:Int)=s==scope;fun previewOwnerCurrent(s:Int)=current(s)
  fun discoveryReadState(s:Int):DiscoveryReadState=error("unexpected pending preview")
 }
@@ -191,6 +195,10 @@ class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  fun invalidateState(){}
  fun seekNative(t:Long,naturalRepeat:Boolean=false){submittedSeek=t}
  // This route fixture never admits radio, so it cannot supply a replay permit.
+ // No radio successor is installed: production drainRetiredNaturalCut returns false before reading the snapshot.
+ val pendingNaturalProjection:NaturalProjection?=null
+ fun discardUnprojectedNatural():Unit=error("unexpected radio projection")
+ fun drainRetiredNaturalCut(snapshot:NativeCallbackSnapshot?)=false
  class NaturalTransport(val startsPlayback:Boolean)
  class NaturalCommands(val generation:Long,val transport:NaturalTransport?)
  val naturalCommands:NaturalCommands?=null

@@ -39,10 +39,10 @@ class Request(val extras:Bundle) {class Builder {var extras=Bundle();fun setExtr
 class Metadata(val extras:Bundle)
 class Uri(val value:String) {val scheme="soundq";override fun toString()=value}
 class Local(val uri:Uri)
-class MediaItem(val mediaId:String,val localConfiguration:Local?=Local(Uri(mediaId)),val manual:Boolean=false,val track:Long=7) {
+class MediaItem(val mediaId:String,val localConfiguration:Local?=Local(Uri(mediaId)),val manual:Boolean=false,val track:Long=7,val playNext:Boolean=false) {
  val mediaMetadata=Metadata(Bundle(track).apply{putBoolean("manual",manual)})
  object RequestMetadata {class Builder {private val delegate=Request.Builder();fun setExtras(e:Bundle)=apply{delegate.setExtras(e)};fun build()=delegate.build()}}
- class Builder {var id="";var request=Request(Bundle());fun setMediaId(v:String)=apply{id=v};fun setRequestMetadata(r:Request)=apply{request=r};fun build()=MediaItem(id,manual=request.extras.getBoolean("manual"))}
+ class Builder {var id="";var request=Request(Bundle());fun setMediaId(v:String)=apply{id=v};fun setRequestMetadata(r:Request)=apply{request=r};fun build()=MediaItem(id,manual=request.extras.getBoolean("manual"),playNext=request.extras.getBoolean("playNext"))}
 }
 class Grant(val scope:Int=1,val track:TrackId=TrackId(7),val localOnly:Boolean=false) {val device:Any?=null} // Server-only queue fixture.
 typealias MediaGrant=Grant
@@ -125,7 +125,8 @@ fun main() {
  // Play next inserts before existing manual items. Add inserts after the manual run.
  p.items=listOf(MediaItem("current"),MediaItem("manual",manual=true),MediaItem("context"));p.index=0;p.order=listOf(0,1,2);p.position=4300;p.validate(p.items)
  c.enqueue(Track(TrackId(11)),true);check(p.items.map{it.mediaId}==listOf("current","11","manual","context"));check(p.position==4300L)
- c.enqueue(Track(TrackId(12)),false);check(p.items.map{it.mediaId}==listOf("current","11","manual","12","context"));check(p.position==4300L);check(!p.intent)
+ check(p.items[1].playNext)
+ c.enqueue(Track(TrackId(12)),false);check(!p.items[3].playNext);check(p.items.map{it.mediaId}==listOf("current","11","manual","12","context"));check(p.position==4300L);check(!p.intent)
  c.clear();check(p.items.isEmpty());check(!p.intent)
  val shuffled=NativeCallbackTraversal.permutation(5,2,Random(19))
  check(shuffled.first()==2);check(shuffled.sorted()==(0..4).toList());check(shuffled.drop(1)!=listOf(0,1,3,4))

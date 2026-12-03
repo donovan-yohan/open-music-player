@@ -58,7 +58,7 @@ private open class Player {
  fun naturalEnd(){isPlaying=false;playbackState=STATE_ENDED;listeners.toList().forEach{it.onIsPlayingChanged(false);it.onPlaybackStateChanged(STATE_ENDED)}}
 }
 private class ServiceQueuePlayer:Player()
-private open class NativeCallbackPlayer:Player() {open fun retainsNaturalSourceGrant(uri:String, grant:MediaGrant)=false}
+private open class NativeCallbackPlayer:Player() {fun takeClockAppendPublication():Any?=null;open fun retainsNaturalSourceGrant(uri:String, grant:MediaGrant)=false}
 private class ListeningServicePlayer:Player() {fun continueExhaustedQueue(items:List<MediaItem>,accepted:()->Boolean,current:()->Boolean):Deferred<Boolean>?=error("Rolling owner outside sequential fixture")}
 // The retained sequential player facade keeps its eager 500-item capacity.
 private object QueuePolicy {const val MAX_CONTEXT_TRACKS=500;fun acceptsAppend(n:Int,a:Int)=n.toLong()+a<=MAX_CONTEXT_TRACKS}
@@ -72,7 +72,7 @@ private class Transport {private val counter=AtomicLong();val revision get()=cou
 private class ArrangementIdentity(val install:String)
 private class AcceptedArrangement(val identity:ArrangementIdentity)
 private class ExtractedService(val graph:Graph,val jobs:CoroutineScope) {fun renewPhoneGrants(){};fun localAccess()=false;var undoVersion=-1L;fun resolveDevice(item:MediaItem):MediaItem=error("Phone source separately tested");fun grantFor(item:MediaItem,scope:AccountScope?)=MediaGrant(requireNotNull(scope),TrackId(item.mediaMetadata.extras!!.getLong("trackId")),item.mediaMetadata.extras!!.getBoolean("localOnly"));
- var clockRevision=0L
+ var clockRevision=0L;val sourceQueueIncarnation="fixture";var clockAppendEdge:Pair<String,Any>?=null
  fun validateSelection(items:List<MediaItem>,index:Int,position:Long){}
  fun updatePlaybackWakeLock(){} // OS power ownership is outside this continuation fixture.
  fun supportsSourceActions()=true

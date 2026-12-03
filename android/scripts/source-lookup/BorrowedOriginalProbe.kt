@@ -77,6 +77,7 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private val journal=Journal()
     private class Journal {
         var sourceCurrent:(()->Boolean)?=null
+        fun bind(item:MediaItem,g:MediaGrant,s:NativePlaybackSource,ready:NativeCallbackDeck,d:Int,current:()->Boolean):Long=error("unexpected radio binding")
         fun initialResume(s:NativePlaybackSource,g:MediaGrant,d:Int)=0L
         fun retire(deck:Int,drain:Boolean) {}
     }
@@ -115,7 +116,28 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private fun invalidateState(){}
     private fun finishDiscoveryPreview():Nothing=error("preview outside this fixture")
     private fun rebuilt(rows:List<MediaItem>,fallback:Int)=rows.indices.toList()
-    private fun mutate(rows:List<MediaItem>,order:List<Int>,fallback:Int,preserve:Boolean){items=rows;index=fallback}
+    private fun mutate(rows:List<MediaItem>,order:List<Int>,fallback:Int,replay:Nothing?,preserve:Boolean){items=rows;index=fallback}
+    // These fixtures use a finite non-zero ordinary crossfade; no radio handoff is staged.
+    private enum class NaturalDestination { HiddenRecommendation, QueuedManual }
+    private interface NaturalPreparation {
+        val handoff:AccountSession.RadioFrameAdmission?; val committed:Boolean; val published:Boolean
+        val destination:NaturalDestination; val owner:OwnerStamp; var source:NativePlaybackSource?
+        fun admissionCurrent():Boolean
+    }
+    private class OwnerStamp(val transport:Long)
+    private class AcceptedNaturalGrants(val candidate:Successor)
+    private var acceptedNaturalGrants:AcceptedNaturalGrants?=null
+    private var retiringSuccessors=0
+    private val cueReserved=false
+    private fun seekAwaitingObservation()=false
+    private fun queuedManualMode():Long?=error("zero-crossfade mode outside fixture")
+    private fun prepareQueuedManual(mode:Long,revision:Long):Unit=error("unexpected manual cut")
+    private fun finishNaturalAdmission(n:NaturalPreparation):Unit=error("unexpected radio admission")
+    private fun settleNaturalGrantRetirement(r:AcceptedNaturalGrants,outgoing:Boolean):Unit=error("unexpected radio grant")
+    private fun cancelNaturalSuccessor():Unit=error("unexpected radio successor")
+    private fun observeNaturalReceipt(s:NativeCallbackSnapshot):Boolean=error("unexpected radio receipt")
+    private fun observeNaturalPreparation(c:Successor,n:NaturalPreparation,s:NativeCallbackSnapshot):Boolean=error("unexpected radio preparation")
+    private fun awaitDeckReady(deck:Int,id:Long,current:()->Boolean):NativeCallbackDeck=error("unexpected radio preparation")
     // INSERT_CROSSFADE
     // INSERT_RETIRE_FILE
     suspend fun arm():OriginalAudioReadLease {

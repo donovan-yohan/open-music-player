@@ -287,6 +287,20 @@ class PhoneCanonicalConsumersTest {
   }finally{scope.cancel();graph.phoneAudio.store.close();dir.deleteRecursively()}
  }
 
+ @Test fun serviceKeepsPlayNextDistinctFromOrdinaryManualInsertion() {
+  val dir=java.nio.file.Files.createTempDirectory("queue-command-").toFile();val graph=Graph(dir)
+  try {
+   assertTrue(graph.session.accept(graph.session.beginIntent(),SecretTokens("a","b","fixture")))
+   graph.phoneAudio.accepted=graph.session.version();val service=Service(graph);val track=Track(TrackId(7),"fixture")
+   for(next in listOf(false,true)) {
+    val device=request(graph);device.requestMetadata.extras!!.apply {putBoolean("manual",true);putBoolean("playNext",next)}
+    val server=MediaItem.Builder().setMediaId("7").setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {putBoolean("manual",true);putBoolean("playNext",next)}).build()).build()
+    for(item in service.resolve(listOf(server,device),remoteTrack=track)) {
+     assertTrue(item.mediaMetadata.extras!!.getBoolean("manual"));assertEquals(next,item.mediaMetadata.extras!!.getBoolean("playNext"))
+    }
+   }
+  } finally {graph.phoneAudio.store.close();dir.deleteRecursively()}
+ }
  @Test fun signedOutTypedServiceResolutionReachesCanonicalPreparationAndStartWithoutTrackId()=runBlocking {
   val dir=java.nio.file.Files.createTempDirectory("phone-canonical-").toFile();val graph=Graph(dir);val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
   try {

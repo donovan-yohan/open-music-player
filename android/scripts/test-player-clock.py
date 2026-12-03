@@ -45,6 +45,7 @@ private class ServicePlayer {
  val rows=mutableListOf(Item("a1"),Item("b"),Item("a2"));var index=1;var currentPosition=5000L;val duration=20000L
  val currentMediaItem get()=rows.getOrNull(index);val mediaItemCount get()=rows.size;fun getMediaItemAt(i:Int)=rows[i]
  var spans:List<ClockSpan>?=listOf(ClockSpan("a1",10000),ClockSpan("b",20000),ClockSpan("a2",10000))
+ fun captureClockAppend():Any?=null // No private successor in the standalone command fixture.
  fun acceptedClockSpans()=spans
  var playAlongSource:SelectedPlayAlongSource?=null
  fun selectedPlayAlongSource()=playAlongSource
@@ -57,6 +58,7 @@ private class ServicePlayer {
 }
 private class Service {
  val graph=Graph();var player:Any=ServicePlayer();var account:Scope?=graph.session.scope
+ val clockAppendEdge:Pair<String,Any>?=null
  val serviceIncarnation="service";var sourceQueueIncarnation="queue";var clockRevision=8L;var selectionEpoch=0L
  var acceptedArrangement:Any?=null;var pendingArrangement:Any?=null
  val continuation=Cancel();val interruptions=Cancel();val transport=Cancel()
@@ -92,13 +94,21 @@ private class Controller(p:PlaybackProjection) {
  fun retireScratch(observedSelection:Boolean=false){if(!observedSelection)contextIntent++;scratchRequest++;scratch++};fun publish(){}
  CONTROLLER
 }
-private object Player {const val STATE_IDLE=1;const val STATE_READY=3;const val STATE_ENDED=4;const val STATE_BUFFERING=2}
+private object Player {const val COMMAND_SEEK_TO_MEDIA_ITEM=4;const val STATE_IDLE=1;const val STATE_READY=3;const val STATE_ENDED=4;const val STATE_BUFFERING=2}
 private class Native {
  val items=listOf("a1","b","a2");var index=1;var position=5000L;var epoch=1L;var transportRevision=1L;var released=false;var error:String?=null
  var selectedLoaded=true;var pending:Any?=null;var desiredSeek:Long?=null;var playback=Player.STATE_READY;var intent=false
  var dispatches=0;var prepares=0
- fun seekTo(i:Int,p:Long){dispatches++;index=i;transportRevision++;desiredSeek=p}
- fun prepare(){prepares++;playback=Player.STATE_BUFFERING}
+ val mediaItemCount get()=items.size
+ val String.mediaId get()=this
+ val preview:Any?=null
+ fun getMediaItemAt(i:Int)=items[i]
+ enum class NaturalCommand {Seek}
+ fun admitNaturalCommand(command:NaturalCommand,action:(Unit?)->ListenableFuture<*>)=action(null)
+ fun done()=Futures.immediateVoidFuture()
+ fun invalidateState(){}
+ fun applySeek(i:Int,p:Long,command:Int,replay:Unit?){dispatches++;index=i;transportRevision++;desiredSeek=p}
+ fun applyPrepare(replay:Unit?){prepares++;playback=Player.STATE_BUFFERING}
  fun bounded(item:String,position:Long)=position
  fun snapshot(ready:Boolean,cursor:Long){if(ready)acknowledgeClockSeek(cursor)}
  NATIVE

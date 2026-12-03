@@ -167,6 +167,7 @@ internal class AppGraph(val directory:java.io.File) {
  val crossfadePreferences=CrossfadePreferencesFixture()
 }
 internal class CrossfadePreferencesFixture {
+ val changeInProgress=false
  data class Choice(val ready:Boolean=true,val error:Boolean=false,val seconds:Int=2,val revision:Long=1)
  val state=kotlinx.coroutines.flow.MutableStateFlow(Choice())
 }
@@ -261,7 +262,14 @@ if a.borrowed_originals:
      section(owner,'internal data class NativeNaturalEndReceipt','internal data class NativeCallbackSnapshot')+
      section(owner,'internal data class NativeCallbackSnapshot','    companion object {').rstrip().removesuffix('{').rstrip()+'\n')
  delete_file='data/device/PhoneFileActions.kt'
- templates={'CROSSFADE':section(native,'    private class Successor(', '    private var seekRevision'),
+ # Extract the ordinary pair's complete owners, not the unrelated radio command queue
+ # that now lives between these methods. The no-radio fixture rejects radio-only calls.
+ crossfade=[block(native,'    private class Successor('),
+     section(native,'    @Volatile private var successor:', '    private enum class NaturalCommand('),
+     block(native,'    private fun successorCurrent('), block(native,'    private fun cancelSuccessor('),
+     block(native,'    private fun prepareSuccessor('), block(native,'    private fun startSuccessor('),
+     block(native,'    private fun observeSuccessor(')]
+ templates={'CROSSFADE':'\n'.join(crossfade),
      'RETIRE_FILE':block(native,'    internal suspend fun retirePhoneFile('),
      'DRAIN':section(owner,'    suspend fun sourcesDrained(', '    suspend fun retainedBytes('),
      'DELETE':section(delete_file,'    suspend fun delete(', '\n}'),

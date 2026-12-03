@@ -96,7 +96,7 @@ void parkedBoundary() {
     std::cout<<"PASS parked source: 16 returned silent frames after mid-block EOF before separate Play\n";
 }
 // Run both deck orders: the cut cannot depend on which deck is mixed first.
-void naturalBoundary(unsigned out, unsigned revocation, bool endpointSeek, bool late, bool split=false) {
+void naturalBoundary(unsigned out, unsigned revocation, bool endpointSeek, bool late, bool split=false, bool pauseRestore=false) {
     const unsigned in=1-out;
     Engine e(48000);NaturalHandoffGate gate;
     std::array<float,128> a{}, b{}, pcm{};
@@ -121,6 +121,7 @@ void naturalBoundary(unsigned out, unsigned revocation, bool endpointSeek, bool 
         e.render(pcm.data(),16);
         assert(e.snapshot(atEdge));
         if(late) assert(e.publishWindow(in,6,12,bw));
+        if(pauseRestore) assert(e.submit({Operation::PauseRestorePace,out,5,11,0,{},1.0}));
         e.render(pcm.data()+32,16);
     } else if(revocation) {
         soundq::transport::test::reachedStage=0;soundq::transport::test::holdStage=revocation;
@@ -130,7 +131,7 @@ void naturalBoundary(unsigned out, unsigned revocation, bool endpointSeek, bool 
         soundq::transport::test::holdStage=0;
         render.join();
     } else e.render(pcm.data(),32);
-    const bool committed=(!revocation || revocation==7)&&!endpointSeek&&!late;
+    const bool committed=(!revocation || revocation==7)&&!endpointSeek&&!late&&!pauseRestore;
     for(unsigned i=0;i<32;++i)assert(pcm[i]==(endpointSeek?0:a[96+i]));
     for(unsigned i=0;i<32;++i)assert(pcm[32+i]==(committed?b[i]:0));
     if(split) assert(!atEdge.naturalHandoff.token && atEdge.naturalHandoffPending==(late?0:token) &&
@@ -190,6 +191,7 @@ void faultedReceipt() {
 int main() {
     naturalBoundary(0,0,false,false);naturalBoundary(1,0,false,false);
     naturalBoundary(1,0,false,false,true);
+    naturalBoundary(1,0,false,false,true,true);
     naturalBoundary(0,1,false,false);naturalBoundary(0,6,false,false);naturalBoundary(1,7,false,false);
     naturalBoundary(0,0,true,false);naturalBoundary(0,0,false,true);
     naturalBoundary(1,0,false,true,true);

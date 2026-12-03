@@ -226,9 +226,9 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         if(!valid()||!connection.accepts(c)||!QueuePolicy.acceptsAppend(c.mediaItemCount,1))return
         val origins=(0 until c.mediaItemCount).map {c.getMediaItemAt(it).mediaMetadata.extras?.getBoolean("manual")==true}
         val index=if(next)(c.currentMediaItemIndex+1).coerceIn(0,c.mediaItemCount)else QueuePolicy.manualInsert(origins,c.currentMediaItemIndex)
-        c.addMediaItem(index,deviceRequest(ref,true))
+        c.addMediaItem(index,deviceRequest(ref,true,next))
     }
-    private fun deviceRequest(ref:PlaybackRef.Device,manual:Boolean)=MediaItem.Builder().setMediaId("device:${ref.id}").setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {putString("playbackRef",ref.wire());putBoolean("manual",manual);putBoolean("localOnly",true)}).build()).build()
+    private fun deviceRequest(ref:PlaybackRef.Device,manual:Boolean,next:Boolean=false)=MediaItem.Builder().setMediaId("device:${ref.id}").setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {putString("playbackRef",ref.wire());putBoolean("playNext",next);putBoolean("manual",manual);putBoolean("localOnly",true)}).build()).build()
     internal fun playOriginal(binding:com.soundq.android.data.originalimport.OriginalAssociation,valid:()->Boolean) {
         contextIntent++;contextError=null
         val c=controller ?: return
@@ -240,17 +240,17 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         if(!valid()||!connection.accepts(c)||!QueuePolicy.acceptsAppend(c.mediaItemCount,1))return
         val origins=(0 until c.mediaItemCount).map {c.getMediaItemAt(it).mediaMetadata.extras?.getBoolean("manual")==true}
         val index=if(next)(c.currentMediaItemIndex+1).coerceIn(0,c.mediaItemCount)else QueuePolicy.manualInsert(origins,c.currentMediaItemIndex)
-        c.addMediaItem(index,originalRequest(binding,true))
+        c.addMediaItem(index,originalRequest(binding,true,next))
     }
-    private fun originalRequest(binding:com.soundq.android.data.originalimport.OriginalAssociation,manual:Boolean)=MediaItem.Builder()
+    private fun originalRequest(binding:com.soundq.android.data.originalimport.OriginalAssociation,manual:Boolean,next:Boolean=false)=MediaItem.Builder()
         .setMediaId(binding.track.value.toString()).setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {
-            putString("originalImportOperation",binding.intent.operation.toString());putBoolean("manual",manual);putBoolean("localOnly",true)
+            putString("originalImportOperation",binding.intent.operation.toString());putBoolean("playNext",next);putBoolean("manual",manual);putBoolean("localOnly",true)
         }).build()).build()
     fun enqueue(track:Track,next:Boolean,localOnly:Boolean=false) {
         contextIntent++
         val c=controller ?: return
         if(!QueuePolicy.acceptsAppend(c.mediaItemCount,1))return
-        val extras=Bundle().apply {putBoolean("manual",true);putBoolean("localOnly",localOnly)}
+        val extras=Bundle().apply {putBoolean("manual",true);putBoolean("playNext",next);putBoolean("localOnly",localOnly)}
         val item=MediaItem.Builder().setMediaId(track.id.value.toString()).setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build()).build()
         val origins=(0 until c.mediaItemCount).map {c.getMediaItemAt(it).mediaMetadata.extras?.getBoolean("manual")==true}
         val index=if(next) (c.currentMediaItemIndex+1).coerceIn(0,c.mediaItemCount) else QueuePolicy.manualInsert(origins,c.currentMediaItemIndex)

@@ -1105,7 +1105,8 @@ struct Engine::Impl {
             }
         } else if (envelope.kind == EnvelopeKind::Command) {
             if (naturalCut.gate && (c.deck==naturalCut.out || c.deck==naturalCut.in) && c.generation==decks[c.deck].generation &&
-                (c.operation==Operation::Pause || c.operation==Operation::Play || c.operation==Operation::Seek)) naturalCut={};
+                (c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace ||
+                 c.operation==Operation::Play || c.operation==Operation::Seek)) naturalCut={};
             if (c.operation == Operation::Assign) windowAttempts.supersede(c.deck);
             apply(c);
             if(boundaryCurrent() && (c.deck==boundary.out || c.deck==boundary.in)) {

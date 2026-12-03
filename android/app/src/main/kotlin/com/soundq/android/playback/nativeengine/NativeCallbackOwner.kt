@@ -446,10 +446,16 @@ internal class NativeCallbackOwner(
     suspend fun arrangement(operation: Int, value: Long = 0, current: () -> Boolean = { true }): Boolean = withContext(dispatcher) {
         !closing && handle != 0L && current() && try { calls.arrangement(handle, operation, value) } catch (_: Throwable) { false }
     }
-    /** No successor can load until this exact source's concrete decoder-release receipt. */
-    suspend fun unload(): Boolean {
-        val ordinary = withContext(dispatcher) { (ordinaryFiles.keys+ordinaryOriginals.keys).toList() }
-        for (deck in ordinary) if (!unloadDeck(deck)) return false
+    data class UnloadReceipt(val fullyDrained: Boolean, val releasedOrdinaryDecks: Set<Int>)
+
+    /** Report each concrete decoder release even if a later slot or source refuses. */
+    suspend fun unload(): UnloadReceipt {
+        val ordinary = withContext(dispatcher) { ordinaryFiles.keys + ordinaryOriginals.keys }
+        val releasedOrdinaryDecks = mutableSetOf<Int>()
+        for (deck in ordinary) {
+            if (!unloadDeck(deck)) return UnloadReceipt(false, releasedOrdinaryDecks)
+            releasedOrdinaryDecks += deck
+        }
         val result = withContext(dispatcher) {
             if (borrowed.isEmpty() && borrowedOriginals.isEmpty()) return@withContext true
             if (closing || handle == 0L) return@withContext false
@@ -470,8 +476,8 @@ internal class NativeCallbackOwner(
                 } ?: false
             } catch (_: Throwable) { false }
         }
-        if (result) { arrangementBorrowed = false; return deleteBorrowed() }
-        return false
+        val drained = if (result) { arrangementBorrowed = false; deleteBorrowed() } else false
+        return UnloadReceipt(drained, releasedOrdinaryDecks)
     }
 
     private suspend fun deleteBorrowed():Boolean {
