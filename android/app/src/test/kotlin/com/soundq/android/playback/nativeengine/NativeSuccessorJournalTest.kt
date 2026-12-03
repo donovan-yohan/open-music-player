@@ -189,6 +189,45 @@ class NativeSuccessorJournalTest {
         assertEquals(next, f.player.getMediaItemAt(f.player.nextMediaItemIndex))
     }
 
+    @Test fun deferredShuffledPlayNextPrecedesTheRemainingManualPrefix() =
+        Fixture(authoredSuccessor = false, encoded = true, includePlayNextRow = true).use { f ->
+            val (a, rawB, c, rawD) = f.items
+            val b = rawB.buildUpon().setMediaMetadata(rawB.mediaMetadata.buildUpon()
+                .setExtras(Bundle(rawB.mediaMetadata.extras!!).apply {
+                    putBoolean("manual", true); putString("origin", "Manual")
+                }).build()).build()
+            val d = rawD.buildUpon().setMediaMetadata(rawD.mediaMetadata.buildUpon()
+                .setExtras(Bundle(rawD.mediaMetadata.extras!!).apply { putBoolean("playNext", true) }).build()).build()
+            val transport = ServiceTransportPlayer(f.player) { true }
+            transport.setMediaItems(listOf(a, c, b))
+            // For three rows with A selected the permutation swaps C and B,
+            // including the canonical-random-order fallback.
+            transport.shuffleModeEnabled = true
+            f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
+            f.hardware.incomingReady = true
+            f.startTail()
+            f.drain("queued manual B armed ahead of physical C") { f.hardware.naturalArm > 0 }
+            val incoming = checkNotNull(f.hardware.assignment(1))
+            assertEquals(listOf(a, c, b), f.queue())
+            assertEquals(a, transport.currentMediaItem)
+            assertEquals(b.mediaId, transport.getMediaItemAt(transport.nextMediaItemIndex).mediaId)
+            f.hardware.publishNaturalReceipt = false
+            assertTrue(f.hardware.crossNatural(buffered = true))
+            transport.addMediaItem(transport.currentMediaItemIndex + 1, d)
+            val operation = f.pendingOperations().single()
+            assertFalse(operation.isDone)
+            assertTrue(f.accepted.isEmpty())
+
+            f.hardware.publishNaturalReceipt = true
+            f.drain("B receipt and deferred public Play Next settle") { operation.isDone && f.accepted.size == 1 }
+            operation.get(1, TimeUnit.SECONDS)
+            assertEquals(incoming, f.accepted.single().receipt.incomingAssignment)
+            assertEquals(listOf(a, c, b, d), f.queue())
+            assertEquals(b.mediaId, transport.currentMediaItem?.mediaId)
+            assertEquals(d.mediaId, transport.getMediaItemAt(transport.nextMediaItemIndex).mediaId)
+            assertEquals(listOf(0, 2, 3, 1), f.player.nativeTraversalForTest())
+        }
+
     @Test fun committedExplicitClearAndSingleRemovalAreDistinct() {
         for (clear in listOf(false, true)) Fixture(authoredSuccessor = false).use { f ->
             f.armNatural(); f.hardware.publishNaturalReceipt = false
@@ -258,6 +297,120 @@ class NativeSuccessorJournalTest {
             assertTrue(f.readers.take(2).all { it.closed })
             assertEquals(listOf(0), f.hardware.plays)
             assertEquals(listOf(1 to incoming), f.hardware.cutPauses)
+        }
+    }
+
+    @Test fun admittedStopOutlivesWithdrawalOfOnlyTheCommittedIncomingGrant() = Fixture(authoredSuccessor = false).use { f ->
+        f.armNatural()
+        val outgoing = checkNotNull(f.hardware.assignment(0))
+        val incoming = checkNotNull(f.hardware.assignment(1))
+        val outgoingGrant = f.grants.getValue(f.uris[0])
+        val incomingGrant = f.grants.getValue(f.uris[1])
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural(buffered = true))
+        f.hardware.holdCutPause = true
+        f.hardware.heldUnloadDeck = 1
+        val transport = ServiceTransportPlayer(f.player) { true }
+        val stop: ListenableFuture<*>
+        val play: ListenableFuture<*>
+        val stopSettledBeforeBDrain: Boolean
+        try {
+            transport.stop()
+            stop = f.pendingOperations().single()
+            f.drain("the public Stop entered its exact B Pause") { f.hardware.cutPauses.isNotEmpty() }
+            assertEquals(listOf(1 to incoming), f.hardware.cutPauses)
+            assertTrue(f.hardware.bufferedOutput(1))
+            assertNull(f.hardware.acknowledgedHandoffPause())
+            transport.play()
+            play = f.pendingOperations().single { it !== stop }
+            assertTrue(f.grants.remove(f.uris[1], incomingGrant))
+            f.drain("observer detached B while its native Pause ACK remained held") { field(f.player, "successor") == null }
+            assertTrue(f.hardware.bufferedOutput(1))
+            assertSame(outgoingGrant, f.grants[f.uris[0]])
+            assertTrue(f.accountCurrent(outgoingGrant))
+            assertTrue(f.accepted.isEmpty())
+
+            f.hardware.holdCutPause = false
+            f.drain("B Pause ACK arrived and exact B unassign is now held") { f.hardware.unassignPending() == 1 }
+            assertEquals(1 to incoming, f.hardware.acknowledgedHandoffPause())
+            assertEquals(incoming, f.hardware.assignment(1))
+            assertEquals(outgoing, f.hardware.assignment(0))
+            assertFalse(f.readers[0].closed); assertFalse(f.readers[1].closed)
+            stopSettledBeforeBDrain = stop.isDone
+        } finally {
+            f.hardware.holdCutPause = false
+            f.hardware.heldUnloadDeck = -1
+        }
+        f.drain("Stop, dependent Play and the retirement tail settled") {
+            stop.isDone && play.isDone && f.retirementSettled()
+        }
+        assertEquals(Player.STATE_IDLE, transport.playbackState)
+        assertFalse("Stop finished before B's exact drain", stopSettledBeforeBDrain)
+        stop.get(1, TimeUnit.SECONDS)
+        assertTrue("deferred Play must not inherit an unavailable receipt", runCatching { play.get(1, TimeUnit.SECONDS) }.isFailure)
+        assertNull(f.hardware.assignment(0)); assertNull(f.hardware.assignment(1))
+        assertTrue(f.readers.take(2).all { it.closed })
+        assertEquals(listOf(1 to incoming), f.hardware.cutPauses)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertFalse(transport.playWhenReady)
+
+        f.hardware.countPublishedReceiptPolls = true
+        val before = f.hardware.polls.get()
+        f.hardware.publishNaturalReceipt = true
+        f.drain("withheld receipt arrived after exact Stop drains") { f.hardware.polls.get() > before }
+        assertEquals(Player.STATE_IDLE, transport.playbackState)
+        assertEquals(listOf(f.items[0]), f.queue())
+        assertSame(outgoingGrant, f.grants[f.uris[0]])
+        assertFalse(f.grants.containsKey(f.uris[1]))
+        assertTrue(f.accepted.isEmpty()); assertTrue(f.completed.isEmpty())
+    }
+
+    @Test fun newerSelectionOrAccountSupersedesStopWhileDetachedBDrains() {
+        for (replaceAccount in listOf(false, true)) Fixture(authoredSuccessor = false).use { f ->
+            f.armNatural()
+            val transport = ServiceTransportPlayer(f.player) { true }
+            val outgoingGrant = f.grants.getValue(f.uris[0])
+            f.hardware.publishNaturalReceipt = false
+            assertTrue(f.hardware.crossNatural(buffered = true))
+            f.hardware.holdCutPause = true
+            f.hardware.heldUnloadDeck = 1
+            val stop: ListenableFuture<*>
+            try {
+                transport.stop()
+                stop = f.pendingOperations().single()
+                f.drain("Stop entered B's exact Pause") { f.hardware.cutPauses.isNotEmpty() }
+                assertNotNull(f.grants.remove(f.uris[1]))
+                f.drain("B detached before newer ownership") { field(f.player, "successor") == null }
+                f.hardware.holdCutPause = false
+                f.drain("B drain entered and remains held") { f.hardware.unassignPending() == 1 }
+                assertFalse(stop.isDone)
+                val previousEpoch = field(f.player, "epoch")
+                if (replaceAccount) {
+                    f.retireAccount()
+                    f.drain("account retirement advanced canonical selection") { field(f.player, "epoch") != previousEpoch }
+                    assertFalse(f.accountCurrent(outgoingGrant))
+                } else {
+                    transport.setMediaItem(f.items[2])
+                    assertNotEquals(previousEpoch, field(f.player, "epoch"))
+                    transport.prepare()
+                    transport.play()
+                }
+            } finally {
+                f.hardware.holdCutPause = false
+                f.hardware.heldUnloadDeck = -1
+            }
+            f.drain("old Stop settled behind B's drain") { stop.isDone && f.readers.take(2).all { it.closed } }
+            assertTrue(stop.isCancelled)
+            assertTrue(f.accepted.isEmpty())
+            if (replaceAccount) {
+                assertEquals(emptyList<MediaItem>(), f.queue())
+                assertEquals(listOf(0), f.hardware.plays)
+            } else {
+                f.drain("new explicit selection reached playback despite old Stop") { f.player.isPlaying }
+                assertEquals(f.items[2], f.player.currentMediaItem)
+                assertEquals(listOf(0, 0), f.hardware.plays)
+                assertFalse(f.readers[2].closed)
+            }
         }
     }
 
@@ -1996,7 +2149,7 @@ class NativeSuccessorJournalTest {
         @Synchronized override fun close(handle: Long): Boolean { closeCalls.incrementAndGet(); decks.fill(null); return true }
     }
 
-    private class Fixture(authoredSuccessor: Boolean = true, encoded: Boolean = false) : AutoCloseable {
+    private class Fixture(authoredSuccessor: Boolean = true, encoded: Boolean = false, includePlayNextRow: Boolean = false) : AutoCloseable {
         @Volatile private var refuseSave = false
         @Volatile private var gateSave: (() -> Unit)? = null
         private val root = Files.createTempDirectory("native-successor-journal-").toFile()
@@ -2011,15 +2164,15 @@ class NativeSuccessorJournalTest {
         }, openPhoneAudioStore = { store })
         val hardware = Hardware()
         val grants = ConcurrentHashMap<String, MediaGrant>()
-        val uris = listOf("soundq://track/1/outgoing", "soundq://track/2/incoming", "soundq://track/3/manual")
-            .take(if (authoredSuccessor) 2 else 3)
+        val uris = listOf("soundq://track/1/outgoing", "soundq://track/2/incoming", "soundq://track/3/manual", "soundq://track/4/play-next")
+            .take(if (authoredSuccessor) 2 else if (includePlayNextRow) 4 else 3)
         val items = uris.mapIndexed { i, uri ->
             MediaItem.Builder().setMediaId(UUID(0, i + 1L).toString()).setUri(Uri.parse(uri))
                 .setMediaMetadata(MediaMetadata.Builder().setExtras(Bundle().apply {
                     putLong("trackId", i + 1L)
                     if (!authoredSuccessor && i == 1) putString("radioReason", "harmonic_tempo")
-                    if (i == 2) putBoolean("manual", true)
-                    if (encoded) putString("origin", if (i == 2) "Manual" else "Context")
+                    if (i >= 2) putBoolean("manual", true)
+                    if (encoded) putString("origin", if (i >= 2) "Manual" else "Context")
                 }).build()).build()
         }
         val readers = CopyOnWriteArrayList<Reader>()
@@ -2260,6 +2413,8 @@ class NativeSuccessorJournalTest {
                 try { probe() } finally { release.countDown(); assertTrue(result.get(5, TimeUnit.SECONDS)) }
             } finally { release.countDown(); gateSave=null; worker.shutdownNow() }
         }
+        fun accountCurrent(grant: MediaGrant) = graph.session.remoteCurrent(grant.scope)
+
         fun retireAccount() {
             graph.session.revoke()
             check(graph.session.accept(graph.session.beginIntent(), SecretTokens("fixture", "fixture", "fixture")))

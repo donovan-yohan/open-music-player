@@ -33,13 +33,16 @@ internal object NativeCallbackTraversal {
     fun insert(
         order: List<Int>, index: Int, count: Int, current: Int,
         manual: Boolean, continuation: Boolean, oldManual: Set<Int>, shuffled: Boolean,
+        prioritizePlayNext: Boolean = false,
     ): List<Int> {
         if (!shuffled || order.isEmpty()) return (0 until order.size + count).toList()
         val retained = order.map { if (it >= index) it + count else it }.toMutableList()
         var slot = retained.size
-        if (!continuation && manual) {
+        if (!continuation && (manual || prioritizePlayNext)) {
             slot = order.indexOf(current) + 1
-            while (slot < order.size && order[slot] < index && order[slot] in oldManual) slot++
+            if (!prioritizePlayNext) {
+                while (slot < order.size && order[slot] < index && order[slot] in oldManual) slot++
+            }
         } else if (!continuation && index < order.size) {
             slot = retained.indexOf(index + count)
         }

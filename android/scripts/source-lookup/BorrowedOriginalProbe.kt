@@ -133,7 +133,9 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private fun queuedManualMode():Long?=error("zero-crossfade mode outside fixture")
     private fun prepareQueuedManual(mode:Long,revision:Long):Unit=error("unexpected manual cut")
     private fun finishNaturalAdmission(n:NaturalPreparation):Unit=error("unexpected radio admission")
-    private fun settleNaturalGrantRetirement(r:AcceptedNaturalGrants,outgoing:Boolean):Unit=error("unexpected radio grant")
+    private fun settleNaturalGrantSlot(record:AcceptedNaturalGrants?,deck:Int) {
+        check(record==null) { "Unexpected radio grant debt on deck $deck" }
+    }
     private fun cancelNaturalSuccessor():Unit=error("unexpected radio successor")
     private fun observeNaturalReceipt(s:NativeCallbackSnapshot):Boolean=error("unexpected radio receipt")
     private fun observeNaturalPreparation(c:Successor,n:NaturalPreparation,s:NativeCallbackSnapshot):Boolean=error("unexpected radio preparation")

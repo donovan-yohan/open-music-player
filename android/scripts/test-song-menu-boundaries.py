@@ -288,7 +288,9 @@ private class Retirement(val graph:AppGraph,var items:List<Item>) {
  private class NaturalCommands // No radio command is admitted in file-retirement controls.
  private class AcceptedNaturalGrants(val candidate:RetirementCandidate)
  private var acceptedNaturalGrants:AcceptedNaturalGrants?=null
- private fun settleNaturalGrantRetirement(record:AcceptedNaturalGrants,outgoing:Boolean):Unit=error("Radio outside file-retirement fixture")
+ private fun settleNaturalGrantSlot(record:AcceptedNaturalGrants?,deck:Int) {
+  check(record==null) { "Radio grant debt on deck $deck is outside this file-retirement fixture" }
+ }
  var ordinaryIdentity=111L;var ordinaryDeck=0;var selectedLoaded=true;var playback=3;var position=42000L;var released=false;var error:Any?=null
  var playAlongOverlap=false;fun publishPlayAlongSource() {} // device/overlap ownership only, no encoded descriptor
  var stopped=0;var pauses=0;var retired=0;var prepares=0;var order=items.indices.toList();var queueScope:Session?=null

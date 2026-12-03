@@ -319,7 +319,10 @@ internal class NativeCallbackPlayer(
     private class NaturalCommands(val preparation: NaturalPreparation, val accountVersion: Long, @Volatile var generation: Long) {
         var tail: Job? = null
         var unsettledTopology: NaturalTopology? = null
-        var receiptTimedOut = false
+        var receiptUnavailable = false
+        val pendingStops = mutableSetOf<SettableFuture<Any?>>()
+        var cutPause: Deferred<Boolean>? = null
+        var unprojectedDrain: Job? = null
         @Volatile var transport: NaturalTransport? = null
     }
     @Volatile private var naturalCommands: NaturalCommands? = null
@@ -436,10 +439,14 @@ internal class NativeCallbackPlayer(
 
     /** Silence an already committed assignment even if its public row cannot yet be read.
      * This runs ahead of topology replay, but cannot stop a replacement occupying the slot. */
-    private suspend fun pauseCommittedCut(batch: NaturalCommands, stopping: Boolean): Boolean {
+    private suspend fun pauseCommittedCut(batch: NaturalCommands): Boolean {
         if (!ownsNaturalCommands(batch)) return false
         val c = successor?.takeIf { it.natural === batch.preparation } ?: return false
-        val quiet = pauseNaturalDeck(c)
+        // The retirement observer may detach B while this exact Pause is in flight.
+        // Its drain can join the same acknowledgement instead of sending a second Pause.
+        val pause = batch.cutPause ?: lifetime.async(start = CoroutineStart.LAZY) { pauseNaturalDeck(c) }
+            .also { batch.cutPause = it }
+        val quiet = pause.await()
         // The FIFO keeps later Play effects behind this job. A newer *request* can
         // refuse or time out; it cannot undo an acknowledged Pause on this assignment.
         if (!ownsNaturalCommands(batch) || successor !== c) return false
@@ -448,8 +455,7 @@ internal class NativeCallbackPlayer(
         if (!quiet) {
             // The reserved reader is still ours. Revoke publication and serialize its drain;
             // an unqualified Pause on the public (outgoing) row would not stop this slot.
-            if (stopping) batch.receiptTimedOut = true
-            endUnprojectedCut(c, batch.preparation, null, alreadyTriedPause = true, stopReplay = batch.takeIf { stopping })
+            endUnprojectedCut(c, batch.preparation, null)
             invalidateState()
         }
         return quiet
@@ -463,11 +469,16 @@ internal class NativeCallbackPlayer(
             val preparation = successor?.natural?.takeIf(::naturalCommitWon) ?: return action(null)
             NaturalCommands(preparation, graph.session.version(), epoch).also { naturalCommands = it }
         }
+        // A fresh explicit selection after detachment is not dependent on B's receipt.
+        // Its successful Set advances the selection epoch and supersedes the old Stop.
+        if (batch.unprojectedDrain != null && command == NaturalCommand.Set) return action(null)
+        val stopping = command == NaturalCommand.Stop
         val predecessor = batch.tail
         val dependency = batch.unsettledTopology.takeIf { command.readsTopology }
         val topology = if (command.writesTopology) NaturalTopology().also { batch.unsettledTopology = it } else null
         val transport = command.startsPlayback?.let { NaturalTransport(it).also { batch.transport = it } }
         val result = SettableFuture.create<Any?>()
+        if (stopping) batch.pendingStops += result
         fun settleTopology(accepted: Boolean) {
             if (topology == null) return
             topology.accepted = accepted
@@ -477,10 +488,9 @@ internal class NativeCallbackPlayer(
         val job = lifetime.launch(start = CoroutineStart.LAZY) {
             try {
                 // Neither a delayed Set nor held row publication owns safety silence.
-                val stopping = command == NaturalCommand.Stop
-                val cutPaused = (command == NaturalCommand.Pause || stopping) && pauseCommittedCut(batch, stopping)
+                val cutPaused = (command == NaturalCommand.Pause || stopping) && pauseCommittedCut(batch)
                 predecessor?.join()
-                if (!batch.receiptTimedOut && !batch.preparation.published && ownsNaturalCommands(batch)) {
+                if (!batch.receiptUnavailable && !batch.preparation.published && ownsNaturalCommands(batch)) {
                     val timedOut = withTimeoutOrNull(2_000) {
                         while (successor?.natural === batch.preparation && ownsNaturalCommands(batch)) {
                             val sample = owner.snapshot { !released }
@@ -490,10 +500,10 @@ internal class NativeCallbackPlayer(
                         }
                         true
                     } == null
-                    if (!batch.preparation.published && !batch.receiptTimedOut && ownsNaturalCommands(batch)) {
+                    if (!batch.preparation.published && !batch.receiptUnavailable && ownsNaturalCommands(batch)) {
                         // Refuse this batch's timeline effects, not its exact safety silence.
                         // An earlier edit may be the first waiter to hit the deadline.
-                        if (timedOut) batch.receiptTimedOut = true
+                        if (timedOut) batch.receiptUnavailable = true
                         else { naturalCommands = null; result.cancel(false); return@launch }
                     }
                 }
@@ -502,7 +512,7 @@ internal class NativeCallbackPlayer(
                     result.cancel(false)
                     return@launch
                 }
-                if (batch.receiptTimedOut) {
+                if (batch.receiptUnavailable) {
                     if (!stopping) {
                         if (cutPaused) result.set(null)
                         else result.setException(IllegalStateException("Committed successor receipt is unavailable"))
@@ -511,7 +521,12 @@ internal class NativeCallbackPlayer(
                     // Stop does not require a public B row. Detach only its exact
                     // unpublished cut, then run the normal full Stop retirement.
                     successor?.takeIf { it.natural === batch.preparation }?.let {
-                        endUnprojectedCut(it, batch.preparation, null, alreadyTriedPause = cutPaused, stopReplay = batch)
+                        endUnprojectedCut(it, batch.preparation, null)
+                    }
+                    batch.unprojectedDrain?.join()
+                    if (!ownsNaturalCommands(batch) || result.isCancelled) {
+                        result.cancel(false)
+                        return@launch
                     }
                 }
                 if (command == NaturalCommand.Play && batch.transport !== transport) {
@@ -529,6 +544,7 @@ internal class NativeCallbackPlayer(
                 settleTopology(false)
                 result.setException(e)
             } finally {
+                if (stopping) batch.pendingStops -= result
                 if (topology != null && batch.unsettledTopology === topology) settleTopology(false)
                 if (naturalCommands === batch && batch.tail === coroutineContext[Job]) naturalCommands = null
             }
@@ -738,8 +754,7 @@ internal class NativeCallbackPlayer(
         return true
     }
 
-    private fun endUnprojectedCut(c: Successor, preparation: NaturalPreparation, snapshot: NativeCallbackSnapshot?,
-        alreadyTriedPause: Boolean = false, stopReplay: NaturalCommands? = null) {
+    private fun endUnprojectedCut(c: Successor, preparation: NaturalPreparation, snapshot: NativeCallbackSnapshot?) {
         // The cut proves A crossed EOF, not that B may become visible. Keep A
         // selected, spend its crossing without dispatching completion, and let
         // the ordinary per-slot drain close B before that slot can be reused.
@@ -748,11 +763,16 @@ internal class NativeCallbackPlayer(
         }
         position = ended?.positionMs?.coerceAtLeast(0) ?: duration(c.outgoing).takeIf { it > 0 } ?: position
         eofCount = maxOf(eofCount, ended?.eofCount ?: (c.outgoingEof + 1))
-        if (naturalCommands?.preparation === preparation && naturalCommands !== stopReplay) naturalCommands = null
+        val batch = naturalCommands?.takeIf { it.preparation === preparation }
+        val stopReplay = batch?.takeIf { ownsNaturalCommands(it) && it.pendingStops.any { stop -> !stop.isDone } }
+        if (stopReplay != null) stopReplay.receiptUnavailable = true
+        else if (batch != null) naturalCommands = null
         transportRevision++
         intent = false; acknowledgedPlaying = false
         if (!outputUnavailable && (snapshot == null || snapshot.error == 0)) playback = Player.STATE_ENDED
-        retireAudibleUnprojectedCut(c, preparation, alreadyTriedPause)
+        val drain = retireAudibleUnprojectedCut(c, preparation, batch?.cutPause)
+        stopReplay?.unprojectedDrain = drain
+        drain.start()
     }
 
     private var retiringUnprojectedCut: Successor? = null
@@ -779,7 +799,7 @@ internal class NativeCallbackPlayer(
         acknowledged
     } == true
 
-    private fun retireAudibleUnprojectedCut(c: Successor, preparation: NaturalPreparation, alreadyTriedPause: Boolean) {
+    private fun retireAudibleUnprojectedCut(c: Successor, preparation: NaturalPreparation, cutPause: Deferred<Boolean>?): Job {
         // Detach publication/command authority immediately, but pin the exact
         // hidden backing until the serialized slot (or owner) releases it.
         retiringUnprojectedCut = c
@@ -791,7 +811,7 @@ internal class NativeCallbackPlayer(
         val predecessor = tail
         val drain = lifetime.launch(start = CoroutineStart.LAZY) {
             predecessor?.join()
-            val paused = !alreadyTriedPause && pauseNaturalDeck(c)
+            val paused = cutPause?.await() ?: pauseNaturalDeck(c)
             // One fallback on the same reserved slot, not a retry loop. A
             // decoder/reader release, not silence, authorizes removing the grant.
             if (owner.unloadDeck(c.deck) || owner.unloadDeck(c.deck)) {
@@ -808,7 +828,7 @@ internal class NativeCallbackPlayer(
             }
         }
         tail = drain
-        drain.start()
+        return drain
     }
 
     private fun observeNaturalReceipt(snapshot: NativeCallbackSnapshot): Boolean {
@@ -2330,18 +2350,24 @@ internal class NativeCallbackPlayer(
     override fun handleAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
         val playNext = mediaItems.isNotEmpty() && mediaItems.all { it.mediaMetadata.extras?.getBoolean("playNext") == true }
         return admitNaturalCommand(NaturalCommand.Edit) { replay ->
-            val at = if (playNext && replay != null) (index + 1).coerceAtMost(items.size) else insertionIndex
-            applyAddMediaItems(at, mediaItems, replay)
+            val playNextReplay = replay?.takeIf { playNext }
+            val at = if (playNextReplay != null) (index + 1).coerceAtMost(items.size) else insertionIndex
+            val prioritizePlayNext = playNextReplay != null && retainedSuccessor?.let {
+                it.natural === playNextReplay.preparation && it.deck == ordinaryDeck && it.identity == ordinaryIdentity
+            } == true
+            applyAddMediaItems(at, mediaItems, replay, prioritizePlayNext)
         }
     }
 
-    private fun applyAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>, replay: NaturalCommands?): ListenableFuture<*> {
+    private fun applyAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>, replay: NaturalCommands?,
+        prioritizePlayNext: Boolean = false): ListenableFuture<*> {
         if (preview != null || mediaItems.isEmpty()) return done()
         val next = items.toMutableList().apply { addAll(insertionIndex, mediaItems) }
         val nextOrder = NativeCallbackTraversal.insert(order, insertionIndex, mediaItems.size, index,
             mediaItems.all { it.mediaMetadata.extras?.getBoolean("manual") == true },
             mediaItems.all { it.mediaMetadata.extras?.getString("origin") == "Continuation" },
-            items.indices.filter { items[it].mediaMetadata.extras?.getBoolean("manual") == true }.toSet(), shuffle)
+            items.indices.filter { items[it].mediaMetadata.extras?.getBoolean("manual") == true }.toSet(), shuffle,
+            prioritizePlayNext = prioritizePlayNext)
         return mutate(next, nextOrder, 0, replay)
     }
     private fun rebuilt(next: List<MediaItem>, fallback: Int): List<Int> {
