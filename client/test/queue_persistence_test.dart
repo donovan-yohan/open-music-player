@@ -9,6 +9,7 @@ import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/models/timeline_clip.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 Map<String, dynamic> _track(int id) => {
       'id': id,
@@ -732,6 +733,181 @@ void main() {
   });
 
   group('QueuePersistenceStore', () {
+    test('held then refused save cannot become the next checkpoint read',
+        () async {
+      final (prefs, platform) = await _checkpointPreferences();
+      final store = QueuePersistenceStore(prefs: Future.value(prefs));
+      final save = store.save(_checkpoint(2));
+      final rejected = expectLater(save, throwsStateError);
+      final write = await platform.nextWrite.future;
+      expect(write.trackId, 2);
+
+      final read = store.load();
+      final samePluginStore = QueuePersistenceStore(prefs: Future.value(prefs));
+      final samePluginRead = samePluginStore.load();
+      final blocked = await _pendingAtNextTurn(read);
+      final samePluginBlocked = await _pendingAtNextTurn(samePluginRead);
+      write.refuse();
+      await rejected;
+      expect((await read).tracks.single['id'], 1);
+      expect(blocked, isTrue);
+      expect((await samePluginRead).tracks.single['id'], 1);
+      expect(samePluginBlocked, isTrue);
+      // The pinned plugin changed its cache, but not the platform value.
+      expect(_trackId(prefs.getString(QueuePersistenceStore.storageKey)), 2);
+      expect(_trackId((await platform.getAll())[_checkpointKey] as String?), 1);
+      expect((await store.load()).tracks.single['id'], 1);
+    });
+
+    for (final useClear in [true, false]) {
+      final action = useClear ? 'clear' : 'empty save';
+      test('held then refused $action preserves the accepted checkpoint',
+          () async {
+        final (prefs, platform) = await _checkpointPreferences();
+        final store = QueuePersistenceStore(prefs: Future.value(prefs));
+        final removal = useClear ? store.clear() : store.save(_checkpointEmpty);
+        final failure = StateError('platform threw');
+        final rejected = expectLater(
+            removal, useClear ? throwsStateError : throwsA(same(failure)));
+        final write = await platform.nextWrite.future;
+        expect(write.trackId, isNull);
+        final read = store.load();
+        final blocked = await _pendingAtNextTurn(read);
+        if (useClear) {
+          write.refuse();
+        } else {
+          write.outcome.completeError(failure);
+        }
+        await rejected;
+        expect((await read).tracks.single['id'], 1);
+        expect(blocked, isTrue);
+        expect(prefs.getString(QueuePersistenceStore.storageKey), isNull);
+        expect(
+            _trackId((await platform.getAll())[_checkpointKey] as String?), 1);
+        expect((await store.load()).tracks.single['id'], 1);
+      });
+    }
+
+    for (final remove in [false, true]) {
+      final action = remove ? 'remove' : 'save';
+      test('entered $action cannot publish across account A-B-A', () async {
+        const oldSource = 'https://source/1';
+        final old = QueueSnapshot(
+          tracks: [
+            {..._track(1), 'isLiked': true, 'sourceUrl': oldSource},
+          ],
+          accountId: 'a',
+          positionMs: 1234,
+        );
+        final (prefs, platform) = await _checkpointPreferences(initial: old);
+        var account = 'a';
+        final store = QueuePersistenceStore(
+          prefs: Future.value(prefs),
+          accountIdProvider: () async => account,
+        );
+        final entered = remove ? store.clear() : store.save(_checkpoint(2));
+        final first = await platform.nextWrite.future;
+        expect(first.trackId, remove ? isNull : 2);
+        expect((await platform.getAll())[_checkpointKey], old.encode());
+        final retiredRead = store.load();
+
+        account = 'b';
+        store.invalidateAccountId();
+        final otherRead = store.load();
+        // Must not dispatch: this clear is queued in B, not in the returning A.
+        final retiredClear = store.clear();
+        account = 'a';
+        store.invalidateAccountId();
+        final returnedRead = store.load();
+        final nextWrite = platform.nextWrite.future;
+        final freshestSave = store.save(_checkpoint(3));
+        final newestRead = store.load();
+        final blocked = await _pendingAtNextTurn(newestRead);
+        final writesWhileHeld = platform.writes.map((e) => e.trackId).toList();
+
+        first.accept();
+        await entered;
+        final fresh = await nextWrite;
+        final platformAfterRetirement =
+            (await platform.getAll())[_checkpointKey];
+        // Drain even an unexpected write so the oracle can report a mismatch.
+        fresh.accept();
+        expect(fresh.trackId, 3);
+        await freshestSave;
+        await retiredClear;
+        expect(writesWhileHeld, [first.trackId]);
+        expect(blocked, isTrue);
+        expect((await retiredRead).isEmpty, isTrue);
+        expect((await otherRead).isEmpty, isTrue);
+        final restored = await returnedRead;
+        expect(restored.tracks.single['id'], 1);
+        expect(restored.tracks.single['sourceUrl'], oldSource);
+        expect(restored.tracks.single['isLiked'], isTrue);
+        expect(restored.positionMs, 1234);
+        expect(restored.toJson(), old.toJson());
+        // Retirement blocked publication, not the already entered platform call.
+        expect(_trackId(platformAfterRetirement as String?), first.trackId);
+        expect(platform.writes.map((e) => e.trackId), [first.trackId, 3]);
+        expect((await newestRead).tracks.single['id'], 3);
+        expect(
+            _trackId((await platform.getAll())[_checkpointKey] as String?), 3);
+      });
+    }
+
+    test('save, read, clear and read settle in call order', () async {
+      final (prefs, platform) = await _checkpointPreferences();
+      final store = QueuePersistenceStore(prefs: Future.value(prefs));
+      final save = store.save(_checkpoint(2));
+      final set = await platform.nextWrite.future;
+      final before = store.load();
+      final next = platform.nextWrite.future;
+      final clear = store.clear();
+      final after = store.load();
+      final beforeBlocked = await _pendingAtNextTurn(before);
+      final writesWhileSaving = platform.writes.map((e) => e.trackId).toList();
+      set.accept();
+      await save;
+      final removal = await next;
+      final afterBlocked = await _pendingAtNextTurn(after);
+      final beforeClear = await before;
+      expect(beforeClear.tracks.single['id'], 2);
+      expect((await platform.getAll())[_checkpointKey], beforeClear.encode());
+      removal.accept();
+      await clear;
+      expect(writesWhileSaving, [2]);
+      expect(beforeBlocked, isTrue);
+      expect(afterBlocked, isTrue);
+      expect(removal.trackId, isNull);
+      expect((await after).isEmpty, isTrue);
+      expect((await platform.getAll()).containsKey(_checkpointKey), isFalse);
+    });
+
+    test('entered account lookup cannot publish a retired read across A-B-A',
+        () async {
+      final (prefs, _) = await _checkpointPreferences();
+      final entered = Completer<void>();
+      final release = Completer<String?>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete('a');
+      });
+      final store = QueuePersistenceStore(
+        prefs: Future.value(prefs),
+        accountIdProvider: () {
+          if (entered.isCompleted) return Future.value('a');
+          entered.complete();
+          return release.future;
+        },
+      );
+      final original = store.load();
+      await entered.future;
+      store.invalidateAccountId(); // B
+      store.invalidateAccountId(); // returning A, different incarnation
+      final current = store.load();
+      release.complete('a');
+      expect((await original).isEmpty, isTrue);
+      expect((await current).tracks.single['id'], 1);
+    });
+
     test('save then load round-trips a snapshot through SharedPreferences',
         () async {
       SharedPreferences.setMockInitialValues({});
@@ -929,4 +1105,72 @@ void main() {
     expect(accountIdFromAccessToken('$header.$payload.signature'), 'user-123');
     expect(accountIdFromAccessToken('invalid'), isNull);
   });
+}
+
+const _checkpointKey = 'flutter.${QueuePersistenceStore.storageKey}';
+const _checkpointEmpty = QueueSnapshot();
+
+QueueSnapshot _checkpoint(int id) => QueueSnapshot(tracks: [_track(id)]);
+
+int? _trackId(String? raw) =>
+    QueueSnapshot.decode(raw).tracks.firstOrNull?['id'] as int?;
+
+Future<(SharedPreferences, _CheckpointPlatform)> _checkpointPreferences(
+    {QueueSnapshot? initial}) async {
+  final previous = SharedPreferencesStorePlatform.instance;
+  SharedPreferences.resetStatic();
+  final platform = _CheckpointPlatform((initial ?? _checkpoint(1)).encode());
+  SharedPreferencesStorePlatform.instance = platform;
+  addTearDown(() {
+    for (final write in platform.writes) {
+      if (!write.outcome.isCompleted) write.refuse();
+    }
+    SharedPreferencesStorePlatform.instance = previous;
+    SharedPreferences.resetStatic();
+  });
+  return (await SharedPreferences.getInstance(), platform);
+}
+
+Future<bool> _pendingAtNextTurn<T>(Future<T> result) async {
+  var settled = false;
+  unawaited(result.then<void>((_) => settled = true,
+      onError: (Object _, StackTrace __) => settled = true));
+  await Future<void>.delayed(Duration.zero);
+  return !settled;
+}
+
+class _CheckpointPlatform extends InMemorySharedPreferencesStore {
+  _CheckpointPlatform(String initial)
+      : super.withData({_checkpointKey: initial});
+
+  final writes = <_CheckpointWrite>[];
+  var nextWrite = Completer<_CheckpointWrite>();
+
+  Future<bool> _hold(
+      String key, String? value, Future<bool> Function() commit) async {
+    expect(key, _checkpointKey);
+    final write = _CheckpointWrite(_trackId(value));
+    writes.add(write);
+    final entered = nextWrite;
+    nextWrite = Completer<_CheckpointWrite>();
+    entered.complete(write);
+    return await write.outcome.future && await commit();
+  }
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) =>
+      _hold(key, value as String, () => super.setValue(valueType, key, value));
+
+  @override
+  Future<bool> remove(String key) => _hold(key, null, () => super.remove(key));
+}
+
+class _CheckpointWrite {
+  _CheckpointWrite(this.trackId);
+
+  final int? trackId;
+  final outcome = Completer<bool>();
+
+  void accept() => outcome.complete(true);
+  void refuse() => outcome.complete(false);
 }

@@ -31,28 +31,24 @@ enum KeyNotation {
 ///
 /// [off] is the historical behavior: the player publishes `completed` and goes
 /// silent. [shuffleLibrary] appends a shuffled batch of library tracks as an
-/// auto-continuation segment and keeps playing.
-///
-/// Phase 2 of #352 adds a third mode, similar-track radio. It is deliberately
-/// NOT declared here yet: no recommendation source exists, so a selectable
-/// option would be a lie in the UI and would persist a value the playback core
-/// could not honor on the next launch. Adding it is a one-line enum value plus
-/// a `QueueContinuationSource` implementation — see
-/// `lib/core/audio/queue_continuation.dart`.
+/// auto-continuation segment and keeps playing. [similarRadio] continues
+/// with ranked matches from the listener's library when available.
 enum EndOfQueueMode {
   off,
-  shuffleLibrary;
-  // similarRadio, — phase 2 (#352).
+  shuffleLibrary,
+  similarRadio;
 
   String get displayName => switch (this) {
         EndOfQueueMode.off => 'Off',
         EndOfQueueMode.shuffleLibrary => 'Shuffle library',
+        EndOfQueueMode.similarRadio => 'Similar tracks radio',
       };
 
   String get description => switch (this) {
         EndOfQueueMode.off => 'Playback stops when the queue runs out',
         EndOfQueueMode.shuffleLibrary =>
           'Keep playing shuffled tracks from your library',
+        EndOfQueueMode.similarRadio => 'Play similar tracks from your library',
       };
 }
 
@@ -342,17 +338,16 @@ KeyNotation _keyNotationFromJson(Object? value) {
   };
 }
 
-/// Reads a persisted [EndOfQueueMode], defaulting to [EndOfQueueMode.off].
+/// Absent preferences default to [EndOfQueueMode.shuffleLibrary].
 ///
 /// Unknown names fall back to `off` on purpose: a snapshot written by a newer
-/// build (phase 2's radio mode, say) must degrade to "stop at the end of the
-/// queue" rather than to some other continuation the running build would drive
-/// without the listener having chosen it.
+/// build must degrade to stopping rather than a mode the listener did not pick.
 EndOfQueueMode _endOfQueueModeFromJson(Object? value) {
   if (value == null) return EndOfQueueMode.shuffleLibrary;
   final normalized = value.toString().trim().toLowerCase();
   return switch (normalized) {
     'shufflelibrary' || 'shuffle_library' => EndOfQueueMode.shuffleLibrary,
+    'similarradio' => EndOfQueueMode.similarRadio,
     _ => EndOfQueueMode.off,
   };
 }

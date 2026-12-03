@@ -270,10 +270,10 @@ class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val o
 }
 /** Shared in compact and full surfaces; no media/service types in visual module. */
 @Composable fun SoundQTransport(playing:Boolean,available:Boolean,preparing:Boolean,onPrimary:()->Unit,onPrevious:(()->Unit)?=null,onNext:(()->Unit)?=null,canPrevious:Boolean=false,canNext:Boolean=false,
-    shuffle:Boolean=false,repeat:Int=0,onShuffle:(()->Unit)?=null,onRepeat:(()->Unit)?=null,modifier:Modifier=Modifier) {
+    shuffle:Boolean=false,repeat:Int=0,onShuffle:(()->Unit)?=null,onRepeat:(()->Unit)?=null,modifier:Modifier=Modifier,basicOnly:Boolean=false) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(if(maxWidth<350.dp)0.dp else 8.dp,Alignment.CenterHorizontally),verticalAlignment=Alignment.CenterVertically) {
-            PlayerControl("Shuffle ${if(shuffle)"on" else "off"}",onShuffle,available&&onShuffle!=null,active=shuffle) {
+            if(!basicOnly)PlayerControl("Shuffle ${if(shuffle)"on" else "off"}",onShuffle,available&&onShuffle!=null,active=shuffle) {
                 SoundQIcon(SoundQPlayerIcon.Shuffle,null,tint=it)
             }
             PlayerControl("Previous track",onPrevious,available&&canPrevious&&onPrevious!=null) {SoundQIcon(SoundQIcon.Previous,null,tint=it)}
@@ -282,7 +282,7 @@ class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val o
             }
             PlayerControl("Next track",onNext,available&&canNext&&onNext!=null) {SoundQIcon(SoundQIcon.Next,null,tint=it)}
             val repeatLabel="Repeat ${when(repeat){1->"one";2->"all";else->"off"}}"
-            PlayerControl(repeatLabel,onRepeat,available&&onRepeat!=null,active=repeat==1||repeat==2) {
+            if(!basicOnly)PlayerControl(repeatLabel,onRepeat,available&&onRepeat!=null,active=repeat==1||repeat==2) {
                 Box(contentAlignment=Alignment.Center) {
                     SoundQIcon(SoundQPlayerIcon.Repeat,null,tint=it)
                     if(repeat==1)Text("1",modifier=Modifier.clearAndSetSemantics {},style=SoundQ.typography.mono,color=it)

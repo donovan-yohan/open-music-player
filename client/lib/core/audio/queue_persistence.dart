@@ -13,6 +13,8 @@ import '../../shared/models/track.dart'
 import '../../models/track_analysis.dart';
 import 'playback_session.dart';
 
+export '../auth/auth_tokens.dart' show accountIdFromAccessToken;
+
 /// Pure, testable decisions and (de)serialization for resumable playback:
 ///   * [QueueSnapshot] — the persisted listening queue (track playback-json
 ///     list + current index + last position), with round-trip encode/decode.
@@ -265,6 +267,9 @@ Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
     if (item.artist != null) 'artist': item.artist,
     if (item.album != null) 'album': item.album,
     'duration': item.duration?.inSeconds ?? 0,
+    if (item.extras?['playlistDurationMs'] case final int ms
+        when ms > 0 && item.duration?.inMilliseconds == ms)
+      'playlistDurationMs': ms,
     if (artwork.url != null) 'artwork_url': artwork.url,
     'artwork_kind': artwork.kind.wireValue,
     // The queue-item origin is persisted so a restored queue keeps telling the
@@ -482,18 +487,21 @@ List<int> _boundedIntList(Object? value, int limit) {
 
 /// Persists and restores the [QueueSnapshot] via [SharedPreferences].
 ///
-/// Saving an empty snapshot clears the stored value, so a stopped/cleared queue
-/// does not resurrect on the next launch.
+/// Saving an empty snapshot requests removal. Reads only advance after a
+/// successful platform result in the current auth generation.
 class QueuePersistenceStore {
   static const String storageKey = 'playback.queue.snapshot.v1';
+  static final _checkpoints = Expando<_QueueCheckpoint>();
 
   final Future<SharedPreferences> _prefs;
+  late final Future<_QueueCheckpoint> _checkpoint = _prefs.then(
+    (prefs) => _checkpoints[prefs] ??= _QueueCheckpoint(prefs),
+  );
   final Future<String?> Function()? _accountIdProvider;
   bool _hasCachedAccountId = false;
   String? _cachedAccountId;
   Future<String?>? _accountIdLookup;
   int _accountIdGeneration = 0;
-  Future<void> _saveChain = Future<void>.value();
 
   QueuePersistenceStore({
     Future<SharedPreferences>? prefs,
@@ -501,31 +509,41 @@ class QueuePersistenceStore {
   })  : _prefs = prefs ?? SharedPreferences.getInstance(),
         _accountIdProvider = accountIdProvider;
 
-  Future<void> save(QueueSnapshot snapshot) {
-    final save = _saveChain.then((_) => _save(snapshot));
-    _saveChain = save.catchError((Object _, StackTrace __) {});
-    return save;
-  }
+  Future<void> save(QueueSnapshot snapshot) async {
+    final generation = _accountIdGeneration;
+    final checkpoint = await _checkpoint;
+    await checkpoint.inOrder(() async {
+      if (generation != _accountIdGeneration) return;
+      final accountId = snapshot.isEmpty ? null : await _accountId();
+      if (generation != _accountIdGeneration) return;
+      final raw = snapshot.isEmpty
+          ? null
+          : snapshot.scopedTo(accountId).withAccountId(accountId).encode();
 
-  Future<void> _save(QueueSnapshot snapshot) async {
-    final prefs = await _prefs;
-    if (snapshot.isEmpty) {
-      await prefs.remove(storageKey);
-      return;
-    }
-    final accountId = await _accountId();
-    final scopedSnapshot = snapshot.scopedTo(accountId);
-    await prefs.setString(
-      storageKey,
-      scopedSnapshot.withAccountId(accountId).encode(),
-    );
+      final saved = await (raw == null
+          ? checkpoint.prefs.remove(storageKey)
+          : checkpoint.prefs.setString(storageKey, raw));
+      if (!saved) {
+        throw StateError(raw == null
+            ? 'Queue checkpoint could not be cleared'
+            : 'Queue checkpoint could not be saved');
+      }
+      // An entered platform mutation cannot be withdrawn. Its result only
+      // advances the in-process checkpoint if its auth incarnation survived.
+      if (generation == _accountIdGeneration) checkpoint.accepted = raw;
+    });
   }
 
   Future<QueueSnapshot> load() async {
-    final prefs = await _prefs;
-    final snapshot = QueueSnapshot.decode(prefs.getString(storageKey));
-    final accountId = await _accountId();
-    return snapshot.scopedTo(accountId);
+    final generation = _accountIdGeneration;
+    final checkpoint = await _checkpoint;
+    return checkpoint.inOrder(() async {
+      if (generation != _accountIdGeneration) return const QueueSnapshot();
+      final snapshot = QueueSnapshot.decode(checkpoint.accepted as String?);
+      final accountId = await _accountId();
+      if (generation != _accountIdGeneration) return const QueueSnapshot();
+      return snapshot.scopedTo(accountId);
+    });
   }
 
   /// Drops the session-scoped account cache after any authentication change.
@@ -559,9 +577,25 @@ class QueuePersistenceStore {
     return accountId;
   }
 
-  Future<void> clear() async {
-    final prefs = await _prefs;
-    await prefs.remove(storageKey);
+  Future<void> clear() => save(const QueueSnapshot());
+}
+
+/// One lane and one accepted value per legacy preferences instance. Seed once
+/// before the first mutation: the plugin changes its own cache on dispatch,
+/// even when the platform later refuses the mutation.
+class _QueueCheckpoint {
+  _QueueCheckpoint(this.prefs)
+      : accepted = prefs.get(QueuePersistenceStore.storageKey);
+
+  final SharedPreferences prefs;
+  Object? accepted;
+  Future<void> _tail = Future<void>.value();
+
+  Future<T> inOrder<T>(Future<T> Function() run) {
+    final result = _tail.then((_) => run());
+    // Keep the lane usable after a failure without hiding it from the caller.
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return result;
   }
 }
 
@@ -584,22 +618,4 @@ Map<String, dynamic> _scopePlaybackTrack(
       ..remove('likedAccountId');
   }
   return scoped;
-}
-
-/// Reads the stable backend user id from an OMP access token for local
-/// account-scoping only. Authentication still belongs to the backend.
-String? accountIdFromAccessToken(String? token) {
-  if (token == null) return null;
-  final parts = token.split('.');
-  if (parts.length != 3) return null;
-  try {
-    final payload = jsonDecode(
-      utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
-    );
-    if (payload is! Map) return null;
-    final accountId = payload['user_id'];
-    return accountId is String && accountId.isNotEmpty ? accountId : null;
-  } catch (_) {
-    return null;
-  }
 }

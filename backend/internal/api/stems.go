@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -126,6 +127,9 @@ type StemsStatusResponse struct {
 	CompletedAt       string               `json:"completedAt,omitempty"`
 	UpdatedAt         string               `json:"updatedAt"`
 	QueuePosition     int64                `json:"queuePosition"`
+
+	// Opt-in, commit-time source/publication provenance, not a playback grant.
+	PublicationSourceRevision string `json:"publicationSourceRevision,omitempty"`
 }
 
 // RequestStems triggers separation for one track. It is idempotent: repeated
@@ -238,11 +242,21 @@ func (h *StemsHandlers) RequestStems(w http.ResponseWriter, r *http.Request) {
 // GetStems returns the durable separation state for a track's channel set.
 func (h *StemsHandlers) GetStems(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		// A malformed revision value must not silently become an unscoped read.
+		writeLibraryError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid stems query")
+		return
+	}
+	if revisions, optedIn := query["sourceRevision"]; optedIn {
+		h.getStemsForPlaybackRevision(w, r, query, revisions)
+		return
+	}
 	_, trackID, ok := h.authorize(w, r, false)
 	if !ok {
 		return
 	}
-	identity, ok := resolveStemsIdentity(w, r.URL.Query().Get("channelSet"))
+	identity, ok := resolveStemsIdentity(w, query.Get("channelSet"))
 	if !ok {
 		return
 	}
@@ -258,7 +272,7 @@ func (h *StemsHandlers) GetStems(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response := newStemsStatusResponse(row)
-	if r.URL.Query().Get("includeUrls") == "1" {
+	if query.Get("includeUrls") == "1" {
 		if h.storage == nil {
 			writeLibraryError(w, http.StatusServiceUnavailable, "SERVICE_DISABLED", "stem member downloads are unavailable")
 			return
@@ -277,31 +291,13 @@ func (h *StemsHandlers) GetStems(w http.ResponseWriter, r *http.Request) {
 			writeLibraryError(w, http.StatusServiceUnavailable, "STEMS_SOURCE_UNVERIFIED", "cannot verify current source")
 			return
 		}
-		var manifest stems.Manifest
-		if err := json.Unmarshal(row.PublishedManifestJSON, &manifest); err != nil || hash == "" || manifest.SourceFileHash != row.SourceFileHash || stems.ValidateManifest(&manifest, stems.Request{TrackID: trackID, ChannelSet: identity.ChannelSet, StorageKey: track.StorageKey.String, Generation: row.Generation, ExpectedSourceFileHash: hash}) != nil {
-			writeLibraryError(w, http.StatusConflict, "STEMS_MANIFEST_INVALID", "stem publication requires regeneration or source changed")
+		_, members, problem := validateStemPublication(row, trackID, identity, track.StorageKey.String, hash)
+		if problem == nil {
+			response.MemberDownloads, problem = h.signStemMembers(r.Context(), members)
+		}
+		if problem != nil {
+			problem.write(w)
 			return
-		}
-		var artifacts stems.Artifacts
-		_ = json.Unmarshal(manifest.Artifacts, &artifacts)
-		// Validate all members before signing any. The digest is checked again by
-		// the downloading client; S3 ETags are not content hashes.
-		for _, member := range artifacts.Objects {
-			info, err := h.storage.StatObject(r.Context(), member.Key)
-			if err != nil || info == nil || info.Size != member.Bytes {
-				writeLibraryError(w, http.StatusConflict, "STEMS_MEMBER_UNAVAILABLE", "stem member missing or wrong size")
-				return
-			}
-		}
-		ttl := 10 * time.Minute
-		expires := time.Now().UTC().Add(ttl)
-		for _, member := range artifacts.Objects {
-			url, err := h.storage.PresignGetObject(r.Context(), member.Key, ttl)
-			if err != nil {
-				writeLibraryError(w, http.StatusServiceUnavailable, "STEMS_DOWNLOAD_UNAVAILABLE", "cannot issue stem download")
-				return
-			}
-			response.MemberDownloads = append(response.MemberDownloads, StemMemberDownload{Channel: member.Channel, Key: member.Key, SHA256: member.SHA256, Bytes: member.Bytes, URL: url, ExpiresAt: expires})
 		}
 	}
 	if h.queue != nil {
@@ -312,10 +308,77 @@ func (h *StemsHandlers) GetStems(w http.ResponseWriter, r *http.Request) {
 	writeLibraryJSON(w, http.StatusOK, response)
 }
 
+type stemStatusProblem struct {
+	status        int
+	code, message string
+}
+
+func (p *stemStatusProblem) Error() string { return p.message }
+func (p *stemStatusProblem) write(w http.ResponseWriter) {
+	writeLibraryError(w, p.status, p.code, p.message)
+}
+
+func invalidStemPublication() *stemStatusProblem {
+	return &stemStatusProblem{http.StatusConflict, "STEMS_MANIFEST_INVALID", "stem publication requires regeneration or source changed"}
+}
+
+func validateStemPublication(row *db.TrackStems, trackID int64, identity db.StemsIdentity, key, hash string) (stems.Manifest, []stems.Member, *stemStatusProblem) {
+	var manifest stems.Manifest
+	if err := json.Unmarshal(row.PublishedManifestJSON, &manifest); err != nil || hash == "" || manifest.SourceFileHash != row.SourceFileHash || stems.ValidateManifest(&manifest, stems.Request{TrackID: trackID, ChannelSet: identity.ChannelSet, StorageKey: key, Generation: row.Generation, ExpectedSourceFileHash: hash}) != nil {
+		return manifest, nil, invalidStemPublication()
+	}
+	var artifacts stems.Artifacts
+	if err := json.Unmarshal(manifest.Artifacts, &artifacts); err != nil {
+		return manifest, nil, invalidStemPublication()
+	}
+	return manifest, artifacts.Objects, nil
+}
+
+func (h *StemsHandlers) signStemMembers(ctx context.Context, members []stems.Member) ([]StemMemberDownload, *stemStatusProblem) {
+	// Validate all members before signing any. The downloading client checks
+	// content digests; object sizes and ETags are not hashes.
+	for _, member := range members {
+		info, err := h.storage.StatObject(ctx, member.Key)
+		if err != nil || info == nil || info.Size != member.Bytes {
+			return nil, &stemStatusProblem{http.StatusConflict, "STEMS_MEMBER_UNAVAILABLE", "stem member missing or wrong size"}
+		}
+	}
+	ttl := 10 * time.Minute
+	expires := time.Now().UTC().Add(ttl)
+	downloads := make([]StemMemberDownload, 0, len(members))
+	for _, member := range members {
+		url, err := h.storage.PresignGetObject(ctx, member.Key, ttl)
+		if err != nil {
+			return nil, &stemStatusProblem{http.StatusServiceUnavailable, "STEMS_DOWNLOAD_UNAVAILABLE", "cannot issue stem download"}
+		}
+		downloads = append(downloads, StemMemberDownload{Channel: member.Channel, Key: member.Key, SHA256: member.SHA256, Bytes: member.Bytes, URL: url, ExpiresAt: expires})
+	}
+	return downloads, nil
+}
+
 // authorize resolves the caller and enforces library ownership, mirroring the
 // analysis/playback handlers: a track outside the caller's library is reported
 // as missing rather than forbidden.
 func (h *StemsHandlers) authorize(w http.ResponseWriter, r *http.Request, requireQueue bool) (*auth.UserContext, int64, bool) {
+	userCtx, trackID, ok := h.stemsCaller(w, r, requireQueue)
+	if !ok {
+		return nil, 0, false
+	}
+	inLibrary, err := h.libraryRepo.IsTrackInLibrary(r.Context(), userCtx.UserID, trackID)
+	if err != nil {
+		writeLibraryError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify library membership")
+		return nil, 0, false
+	}
+	if !inLibrary {
+		writeLibraryError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
+		return nil, 0, false
+	}
+	return userCtx, trackID, true
+}
+
+// Resolve the authenticated principal and target without deciding membership.
+// The revision path resolves membership with the rendition and publication.
+func (h *StemsHandlers) stemsCaller(w http.ResponseWriter, r *http.Request, requireQueue bool) (*auth.UserContext, int64, bool) {
 	userCtx := auth.GetUserFromContext(r.Context())
 	if userCtx == nil {
 		writeLibraryError(w, http.StatusUnauthorized, "UNAUTHORIZED", "user not authenticated")
@@ -334,15 +397,6 @@ func (h *StemsHandlers) authorize(w http.ResponseWriter, r *http.Request, requir
 	trackID, err := strconv.ParseInt(r.PathValue("track_id"), 10, 64)
 	if err != nil || trackID <= 0 {
 		writeLibraryError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid track_id format")
-		return nil, 0, false
-	}
-	inLibrary, err := h.libraryRepo.IsTrackInLibrary(r.Context(), userCtx.UserID, trackID)
-	if err != nil {
-		writeLibraryError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify library membership")
-		return nil, 0, false
-	}
-	if !inLibrary {
-		writeLibraryError(w, http.StatusNotFound, "TRACK_NOT_FOUND", "track not found")
 		return nil, 0, false
 	}
 	return userCtx, trackID, true

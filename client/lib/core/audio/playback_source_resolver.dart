@@ -1,12 +1,16 @@
 import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, TargetPlatform;
 
 import '../cache/playback_cache_manager.dart';
 import '../../shared/models/track.dart'
     show resolveTrackArtworkDescriptor, trackArtworkKindFromPayload;
+import 'audio_file_extension.dart';
 import 'audio_source_resolution_policy.dart';
 import 'local_audio_artifact_resolver.dart';
+import 'playback_media_item_source.dart';
 import 'queue_persistence.dart';
 import 'signed_audio_url_service.dart';
 
@@ -54,9 +58,16 @@ class PlaybackSourceResolver {
   Future<List<MediaItem>> resolveQueue(
     List<Map<String, dynamic>> tracks, {
     int startIndex = 0,
+    bool Function()? stillCurrent,
     bool keepUnavailableClips = false,
   }) async {
+    final authoredScope = keepUnavailableClips
+        ? _signedAudioUrlService.captureRequestScope()
+        : null;
+    bool allowed() =>
+        (stillCurrent?.call() ?? true) && (authoredScope?.isCurrent ?? true);
     final likedAccountId = await _accountIdProvider?.call();
+    if (!allowed()) return const [];
     final trackIds = tracks.map(readTrackId).toList();
 
     // Local-first: resolve on-device artifacts before any network call.
@@ -82,16 +93,21 @@ class PlaybackSourceResolver {
     ];
 
     Map<int, SignedAudioDescriptor> descriptors = const {};
+    if (!allowed()) return const [];
     if (remoteIds.isNotEmpty) {
       descriptors = keepUnavailableClips
-          ? await _signedAudioUrlService.availableDescriptors(remoteIds)
-          : await _signedAudioUrlService.requireDescriptors(remoteIds);
+          ? await _signedAudioUrlService.availableDescriptors(remoteIds,
+              stillCurrent: allowed, scope: authoredScope)
+          : await _signedAudioUrlService.requireDescriptors(remoteIds,
+              stillCurrent: stillCurrent);
+      if (!allowed()) return const [];
       if (keepUnavailableClips && descriptors.isEmpty && localPaths.isEmpty) {
         throw const SignedAudioUrlException(
             code: 'AUDIO_UNAVAILABLE',
             message: 'None of the arrangement clips have available audio.');
       }
     }
+    if (!allowed()) return const [];
 
     // Cache layer (only for tracks without an explicit download, which already
     // won above). A hit must still match the fresh descriptor metadata; a
@@ -100,6 +116,7 @@ class PlaybackSourceResolver {
     // queue does not serialize a store read + file stat per track.
     final cachePaths = <int, String>{};
     final cache = _cacheManager;
+    final captureCacheCurrent = cache?.captureQueueSourceEpoch();
     if (cache != null) {
       final resolved = await Future.wait(
         remoteIds.map((id) async {
@@ -139,14 +156,20 @@ class PlaybackSourceResolver {
         cachePath: (_) => cachePaths[id],
       );
       if (resolution.isLocal) {
-        items.add(
-          buildLocalMediaItem(
-            track,
-            id,
-            resolution.localPath!,
-            likedAccountId: likedAccountId,
-          ),
+        final item = buildLocalMediaItem(
+          track,
+          id,
+          resolution.localPath!,
+          likedAccountId: likedAccountId,
+          playlistMp3: resolution.tier == AudioSourceResolutionTier.cache &&
+              audioFileExtension(resolution.remoteSource!) == 'mp3',
         );
+        if (resolution.tier == AudioSourceResolutionTier.cache &&
+            captureCacheCurrent != null) {
+          bindCachedQueueMp3(
+              item, resolution.remoteSource!, captureCacheCurrent);
+        }
+        items.add(item);
       } else {
         items.add(
           buildRemoteMediaItem(
@@ -158,6 +181,12 @@ class PlaybackSourceResolver {
       }
     }
 
+    if (!allowed()) return const [];
+    if (authoredScope != null) {
+      for (final item in items) {
+        bindAuthoredPlaybackScope(item, authoredScope);
+      }
+    }
     if (cache != null && trackIds.isNotEmpty) {
       final startAt = startIndex.clamp(0, trackIds.length - 1);
       final prioritizedIds = {
@@ -217,8 +246,9 @@ class PlaybackSourceResolver {
     Map<String, dynamic> track,
     int trackId,
     Map<String, dynamic> extras,
-    String? likedAccountId,
-  ) {
+    String? likedAccountId, {
+    bool playlistMp3 = false,
+  }) {
     final bitrateKbps = track['bitrateKbps'] ?? track['bitrate_kbps'];
     final sampleRateHz = track['sampleRateHz'] ?? track['sample_rate_hz'];
     final contentType = track['contentType'] ?? track['content_type'];
@@ -237,8 +267,21 @@ class PlaybackSourceResolver {
     final analysisOverrides = compactAnalysisOverrides(
       track['analysisOverrides'] ?? track['analysis_overrides'],
     );
+    final seconds = track['duration'] as int? ?? 0;
+    final milliseconds = track['playlistDurationMs'];
+    // Queue DJ's catalog geometry is not an extent proof. Keep the existing
+    // seconds geometry for unrelated sources and clients.
+    final playlistDuration = playlistMp3 &&
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.macOS &&
+            milliseconds is int &&
+            milliseconds > 0 &&
+            milliseconds ~/ 1000 == seconds
+        ? milliseconds
+        : null;
     final playbackExtras = {
       ...extras,
+      if (playlistDuration != null) 'playlistDurationMs': playlistDuration,
       if (track['analysisStatus'] != null)
         'analysisStatus': track['analysisStatus'],
       if (track['analysis_status'] != null)
@@ -276,7 +319,9 @@ class PlaybackSourceResolver {
       title: track['title'] as String? ?? 'Unknown',
       artist: track['artist'] as String? ?? 'Unknown Artist',
       album: track['album'] as String? ?? 'Unknown Album',
-      duration: Duration(seconds: track['duration'] as int? ?? 0),
+      duration: playlistDuration == null
+          ? Duration(seconds: seconds)
+          : Duration(milliseconds: playlistDuration),
       artUri: artworkUri,
       extras: playbackExtras,
     );
@@ -304,10 +349,12 @@ class PlaybackSourceResolver {
     int trackId,
     String localPath, {
     String? likedAccountId,
+    bool playlistMp3 = false,
   }) {
     // No `url`/`expiresAt`: a local artifact never expires and must not be
     // refreshed against a signed URL. `localPath` is the local-source marker.
-    return _mediaItem(track, trackId, {'localPath': localPath}, likedAccountId);
+    return _mediaItem(track, trackId, {'localPath': localPath}, likedAccountId,
+        playlistMp3: playlistMp3);
   }
 
   static MediaItem buildRemoteMediaItem(
@@ -315,25 +362,29 @@ class PlaybackSourceResolver {
     SignedAudioDescriptor descriptor, {
     String? likedAccountId,
   }) {
-    return _mediaItem(
-        track,
-        descriptor.trackId,
-        {
-          'url': descriptor.url,
-          'expiresAt': descriptor.expiresAt.toIso8601String(),
-          if (descriptor.contentType != null)
-            'contentType': descriptor.contentType,
-          if (descriptor.sizeBytes != null) 'sizeBytes': descriptor.sizeBytes,
-          if (descriptor.codec != null) 'codec': descriptor.codec,
-          if (descriptor.bitrateKbps != null)
-            'bitrateKbps': descriptor.bitrateKbps,
-          if (descriptor.sampleRateHz != null)
-            'sampleRateHz': descriptor.sampleRateHz,
-          if (descriptor.channels != null) 'channels': descriptor.channels,
-          if (descriptor.etag != null) 'etag': descriptor.etag,
-          if (descriptor.storageKeyVersion != null)
-            'storageKeyVersion': descriptor.storageKeyVersion,
-        },
-        likedAccountId);
+    return bindRemotePlaybackItem(
+        _mediaItem(
+            track,
+            descriptor.trackId,
+            {
+              'url': descriptor.url,
+              'expiresAt': descriptor.expiresAt.toIso8601String(),
+              if (descriptor.contentType != null)
+                'contentType': descriptor.contentType,
+              if (descriptor.sizeBytes != null)
+                'sizeBytes': descriptor.sizeBytes,
+              if (descriptor.codec != null) 'codec': descriptor.codec,
+              if (descriptor.bitrateKbps != null)
+                'bitrateKbps': descriptor.bitrateKbps,
+              if (descriptor.sampleRateHz != null)
+                'sampleRateHz': descriptor.sampleRateHz,
+              if (descriptor.channels != null) 'channels': descriptor.channels,
+              if (descriptor.etag != null) 'etag': descriptor.etag,
+              if (descriptor.storageKeyVersion != null)
+                'storageKeyVersion': descriptor.storageKeyVersion,
+            },
+            likedAccountId,
+            playlistMp3: audioFileExtension(descriptor) == 'mp3'),
+        descriptor);
   }
 }

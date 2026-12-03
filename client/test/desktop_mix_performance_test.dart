@@ -1396,7 +1396,7 @@ void main() {
               for (final id in body['trackIds'] as List)
                 {
                   'trackId': id,
-                  'url': 'https://fixture.invalid/$id-v$requests.mp3',
+                  'url': 'https://fixture.invalid/$id.mp3?grant=$requests',
                   'expiresAt': (id == 42 && requests == 1
                           ? laterClipExpiry
                           : now.add(const Duration(hours: 1)))
@@ -1474,9 +1474,9 @@ void main() {
               () => engine.pool.activeVoices['later']?.isPlaying == true);
           final lastLaterLoad = voices
               .expand((voice) => voice.loads)
-              .where((uri) => uri.path.startsWith('/42-v'))
+              .where((uri) => uri.path == '/42.mp3')
               .last;
-          expect(lastLaterLoad.path, '/42-v2.mp3');
+          expect(lastLaterLoad.queryParameters, {'grant': '2'});
           expect(requests, 2);
         } finally {
           await tester.pumpWidget(const SizedBox.shrink());
@@ -1508,6 +1508,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(owner.timelineSeeks, [4000]);
     expect(tester.getTopLeft(playhead).dx, target.dx);
+
+    // Rebind the same saved ID to new cue objects while contact is held.
+    final held = await tester.startGesture(target);
+    owner.publish();
+    await tester.pump();
+    await held.up();
+    await tester.pumpAndSettle();
+    expect(owner.timelineSeeks, [4000]);
 
     owner.publish(session: 'another-session');
     await tester.pumpAndSettle();

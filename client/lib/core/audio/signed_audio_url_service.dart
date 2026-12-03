@@ -2,6 +2,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../api/api_client.dart';
+import '../storage/secure_storage.dart';
+import 'audio_file_extension.dart';
 
 const int defaultSignedAudioTtlSeconds = 5 * 60;
 // Mirrors the /playback/urls endpoint's maxPlaybackURLBatch.
@@ -9,6 +11,50 @@ const int _maxPlaybackUrlBatch = 50;
 
 typedef PlaybackUrlRequester = Future<Map<String, dynamic>> Function(
     Map<String, dynamic> body);
+
+final _revisionPattern = RegExp(r'^[0-9a-f]{64}$');
+
+/// No normalization: this opaque token is shared verbatim with the Go producer.
+String? parsePlaybackRevision(Object? value) =>
+    value is String && value.length == 64 && _revisionPattern.hasMatch(value)
+        ? value
+        : null;
+
+/// A private-to-this-process remote source receipt. A descriptor parsed from
+/// JSON alone, fixture requester or library metadata does not mint authority.
+final class SignedAudioSourceBinding {
+  const SignedAudioSourceBinding._(
+      this.trackId, this.uri, this.sourceRevision, this.authScope);
+
+  final int trackId;
+  final Uri uri;
+  final String sourceRevision;
+  final AuthSessionScope authScope;
+}
+
+final _sourceBindings = Expando<SignedAudioSourceBinding>();
+final _cachedMp3Issuers = Expando<AuthSessionScope>();
+final _singlePartETag = RegExp(r'^[0-9a-f]{32}$');
+const _cachedQueueMp3MaxBytes = 32 * 1024 * 1024;
+
+/// Checks the issuer of an existing local lease without renewing its URL.
+bool isCachedMp3IssuingSessionCurrent(SignedAudioDescriptor descriptor) =>
+    _cachedMp3Issuers[descriptor]?.isCurrent == true;
+
+/// Only the authenticated signer can qualify cached MP3 bytes. An ETag is a
+/// checksum candidate, not account or source authority.
+bool hasIssuedCachedMp3Grant(SignedAudioDescriptor descriptor) =>
+    isCachedMp3IssuingSessionCurrent(descriptor) && !descriptor.isExpired();
+
+/// Cold DJ acquisition is narrower than an already-local cache read. Only
+/// reuse an authenticated MP3 grant over HTTPS or local loopback storage.
+bool hasIssuedColdQueueMp3Grant(SignedAudioDescriptor descriptor) {
+  if (!hasIssuedCachedMp3Grant(descriptor)) return false;
+  final uri = Uri.parse(descriptor.url); // Validated by the issuer below.
+  return uri.isScheme('https') ||
+      uri.isScheme('http') &&
+          const {'127.0.0.1', 'localhost', '::1'}.contains(uri.host);
+}
 
 class SignedAudioDescriptor {
   final int trackId;
@@ -22,6 +68,9 @@ class SignedAudioDescriptor {
   final int? channels;
   final String? etag;
   final String? storageKeyVersion;
+  final String? sourceRevision, librarySourceRevision, sourceSha256;
+  final int? sourceDurationMs;
+  SignedAudioSourceBinding? get sourceBinding => _sourceBindings[this];
 
   const SignedAudioDescriptor({
     required this.trackId,
@@ -35,6 +84,10 @@ class SignedAudioDescriptor {
     this.channels,
     this.etag,
     this.storageKeyVersion,
+    this.sourceRevision,
+    this.librarySourceRevision,
+    this.sourceSha256,
+    this.sourceDurationMs,
   });
 
   factory SignedAudioDescriptor.fromJson(Map<String, dynamic> json) {
@@ -64,6 +117,11 @@ class SignedAudioDescriptor {
       channels: json['channels'] as int?,
       etag: json['etag'] as String?,
       storageKeyVersion: json['storageKeyVersion'] as String?,
+      sourceRevision: parsePlaybackRevision(json['sourceRevision']),
+      librarySourceRevision:
+          parsePlaybackRevision(json['librarySourceRevision']),
+      sourceSha256: json['sourceSha256'] as String?,
+      sourceDurationMs: json['sourceDurationMs'] as int?,
     );
   }
 
@@ -91,7 +149,15 @@ class SignedAudioUnavailable {
     required this.message,
   });
 
-  factory SignedAudioUnavailable.fromJson(Map<String, dynamic> json) {
+  factory SignedAudioUnavailable.fromJson(Map<String, dynamic> json,
+      {bool requireExplicitCode = false}) {
+    if (requireExplicitCode &&
+        (json['code'] is! String || (json['code'] as String).isEmpty)) {
+      throw const SignedAudioUrlException(
+        code: 'INVALID_UNAVAILABLE_ROW',
+        message: 'Missing playback availability code.',
+      );
+    }
     return SignedAudioUnavailable(
       trackId: json['trackId'] as int,
       code: json['code'] as String? ?? 'AUDIO_UNAVAILABLE',
@@ -106,7 +172,8 @@ class SignedAudioUrlResponse {
 
   const SignedAudioUrlResponse({required this.urls, required this.unavailable});
 
-  factory SignedAudioUrlResponse.fromJson(Map<String, dynamic> json) {
+  factory SignedAudioUrlResponse.fromJson(Map<String, dynamic> json,
+      {bool requireExplicitUnavailableCode = false}) {
     final urlsJson = json['urls'] as List<dynamic>? ?? const [];
     final unavailableJson = json['unavailable'] as List<dynamic>? ?? const [];
 
@@ -119,8 +186,9 @@ class SignedAudioUrlResponse {
           .toList(),
       unavailable: unavailableJson
           .map(
-            (item) =>
-                SignedAudioUnavailable.fromJson(item as Map<String, dynamic>),
+            (item) => SignedAudioUnavailable.fromJson(
+                item as Map<String, dynamic>,
+                requireExplicitCode: requireExplicitUnavailableCode),
           )
           .toList(),
     );
@@ -136,29 +204,40 @@ class SignedAudioUrlException implements Exception {
   final String message;
   final int? statusCode;
   final int? trackId;
+  final AuthSessionScope? _failedRefreshScope;
 
   const SignedAudioUrlException({
     required this.code,
     required this.message,
     this.statusCode,
     this.trackId,
-  });
+  }) : _failedRefreshScope = null;
+
+  SignedAudioUrlException._fromDio(DioException error,
+      {required this.code, required this.message})
+      : statusCode = error.response?.statusCode,
+        trackId = null,
+        _failedRefreshScope = ApiClient.failedRefreshRetirementFor(error);
+
+  /// Live feedback receipt: a newer auth intent can still invalidate it.
+  bool get isFailedRefreshRetirement =>
+      _failedRefreshScope?.wasRetiredByFailedRefresh ?? false;
 
   factory SignedAudioUrlException.fromDio(DioException error) {
     final data = error.response?.data;
     if (data is Map<String, dynamic>) {
-      return SignedAudioUrlException(
+      return SignedAudioUrlException._fromDio(
+        error,
         code: data['code'] as String? ?? 'PLAYBACK_URL_REQUEST_FAILED',
         message:
             data['message'] as String? ?? 'Failed to request playback URL.',
-        statusCode: error.response?.statusCode,
       );
     }
 
-    return SignedAudioUrlException(
+    return SignedAudioUrlException._fromDio(
+      error,
       code: 'PLAYBACK_URL_REQUEST_FAILED',
       message: error.message ?? 'Failed to request playback URL.',
-      statusCode: error.response?.statusCode,
     );
   }
 
@@ -183,9 +262,14 @@ class SignedAudioUrlService {
   })  : _api = null,
         _requester = requester;
 
+  /// Captures the auth owner across both attempts of an ordinary startup.
+  AuthSessionScope? captureRequestScope() => _api?.captureRequestAuthSession();
+
   Future<SignedAudioUrlResponse> requestDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
+    bool Function()? stillCurrent,
+    bool authored = false,
   }) async {
     final normalizedIds = _normalizeTrackIds(trackIds);
     if (normalizedIds.isEmpty) {
@@ -201,8 +285,46 @@ class SignedAudioUrlService {
     };
 
     try {
-      final data = await _request(body);
-      return SignedAudioUrlResponse.fromJson(data);
+      final api = _api;
+      final scope = api?.captureRequestAuthSession();
+      final data = await _request(body, scope, stillCurrent);
+      final response = SignedAudioUrlResponse.fromJson(data,
+          requireExplicitUnavailableCode: authored);
+      if (scope != null && api!.acceptsAuthSession(scope)) {
+        for (final descriptor in response.urls) {
+          final revision = descriptor.sourceRevision;
+          final uri = Uri.tryParse(descriptor.url);
+          final tag = descriptor.etag;
+          final size = descriptor.sizeBytes;
+          if (normalizedIds.contains(descriptor.trackId) &&
+              uri != null &&
+              (uri.scheme == 'https' || uri.scheme == 'http') &&
+              uri.host.isNotEmpty &&
+              uri.userInfo.isEmpty &&
+              !uri.hasFragment &&
+              tag != null &&
+              tag.length == 32 &&
+              _singlePartETag.hasMatch(tag) &&
+              size != null &&
+              size > 0 &&
+              size <= _cachedQueueMp3MaxBytes &&
+              audioFileExtension(descriptor) == 'mp3') {
+            // The cached path still requires the exact pinned row and digest.
+            // The separate cold check also constrains the transport URL.
+            _cachedMp3Issuers[descriptor] = scope;
+          }
+          if (revision != null &&
+              uri != null &&
+              uri.scheme == 'https' &&
+              uri.host.isNotEmpty &&
+              uri.userInfo.isEmpty &&
+              !uri.hasFragment) {
+            _sourceBindings[descriptor] = SignedAudioSourceBinding._(
+                descriptor.trackId, uri, revision, scope);
+          }
+        }
+      }
+      return response;
     } on DioException catch (error) {
       final mapped = SignedAudioUrlException.fromDio(error);
       _debugPlaybackUrlFailure(mapped);
@@ -259,93 +381,131 @@ class SignedAudioUrlService {
   Future<Map<int, SignedAudioDescriptor>> requireDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
+    bool Function()? stillCurrent,
   }) =>
-      _collectDescriptors(trackIds, ttlSeconds: ttlSeconds);
+      _collectDescriptors(trackIds,
+          ttlSeconds: ttlSeconds, stillCurrent: stillCurrent);
 
-  /// Missing stored audio may be silent in an authored arrangement, but a
-  /// malformed response or a failed request still fails source resolution.
+  /// Only explicit producer rows can become silent authored slots.
   Future<Map<int, SignedAudioDescriptor>> availableDescriptors(
-    Iterable<int> trackIds,
-  ) =>
-      _collectDescriptors(trackIds, allowMissingAudio: true);
+    Iterable<int> trackIds, {
+    bool Function()? stillCurrent,
+    AuthSessionScope? scope,
+  }) =>
+      _collectDescriptors(trackIds,
+          authored: true,
+          allowMissingAudio: true,
+          stillCurrent: stillCurrent,
+          requestScope: scope);
+
+  Future<Map<int, SignedAudioDescriptor>> requireAuthoredDescriptors(
+    Iterable<int> trackIds, {
+    required bool Function() stillCurrent,
+    AuthSessionScope? scope,
+  }) =>
+      _collectDescriptors(trackIds,
+          authored: true, stillCurrent: stillCurrent, requestScope: scope);
 
   Future<Map<int, SignedAudioDescriptor>> _collectDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
+    bool authored = false,
     bool allowMissingAudio = false,
+    bool Function()? stillCurrent,
+    AuthSessionScope? requestScope,
   }) async {
-    final normalizedIds = _normalizeTrackIds(trackIds);
-    if (normalizedIds.isEmpty) {
+    final ids = _normalizeTrackIds(trackIds);
+    if (ids.isEmpty) {
       throw const SignedAudioUrlException(
         code: 'INVALID_TRACK_IDS',
         message: 'At least one track ID is required for playback URL issuance.',
       );
     }
+    final api = _api;
+    final scope = requestScope ?? captureRequestScope();
+    bool current() =>
+        (stillCurrent?.call() ?? true) &&
+        (scope == null || api?.acceptsAuthSession(scope) == true);
+    void requireCurrent() {
+      if (!current()) {
+        throw const SignedAudioUrlException(
+          code: 'PLAYBACK_URL_REQUEST_RETIRED',
+          message: 'Playback URL request is no longer current.',
+        );
+      }
+    }
+
     Future<Map<int, SignedAudioDescriptor>> collect() async {
       final descriptors = <int, SignedAudioDescriptor>{};
       for (var offset = 0;
-          offset < normalizedIds.length;
+          offset < ids.length;
           offset += _maxPlaybackUrlBatch) {
-        final batch = normalizedIds.skip(offset).take(_maxPlaybackUrlBatch);
-        descriptors.addAll(await _requireDescriptorBatch(batch, ttlSeconds,
-            allowMissingAudio: allowMissingAudio));
+        requireCurrent();
+        final batch = ids.skip(offset).take(_maxPlaybackUrlBatch);
+        final response = await requestDescriptors(batch,
+            ttlSeconds: ttlSeconds, stillCurrent: current, authored: authored);
+        requireCurrent();
+        if (authored) _validateAuthoredRows(batch, response);
+        final available = response.byTrackId;
+        final missing = <int>{};
+        for (final row in response.unavailable) {
+          final code = row.code.toLowerCase();
+          if (allowMissingAudio &&
+              (code == 'audio_unavailable' || code == 'artifact_missing')) {
+            missing.add(row.trackId);
+            continue;
+          }
+          throw SignedAudioUrlException(
+              code: row.code, message: row.message, trackId: row.trackId);
+        }
+        for (final id in batch) {
+          final descriptor = available[id];
+          if (descriptor == null && missing.contains(id)) continue;
+          if (descriptor == null || descriptor.isExpired()) {
+            throw SignedAudioUrlException(
+              code: descriptor == null
+                  ? 'PLAYBACK_URL_MISSING'
+                  : 'PLAYBACK_URL_EXPIRED',
+              message: descriptor == null
+                  ? 'Backend did not return a playback URL for track $id.'
+                  : 'Received an expired playback URL for track $id. Try again to refresh it.',
+              trackId: id,
+            );
+          }
+        }
+        descriptors.addAll(available);
       }
       return descriptors;
     }
 
-    return _api?.inCapturedAuthSession(collect) ?? collect();
+    return scope == null ? collect() : api!.inAuthSession(scope, collect);
   }
 
-  Future<Map<int, SignedAudioDescriptor>> _requireDescriptorBatch(
-    Iterable<int> trackIds,
-    int? ttlSeconds, {
-    required bool allowMissingAudio,
-  }) async {
-    final response = await requestDescriptors(
-      trackIds,
-      ttlSeconds: ttlSeconds,
-    );
-    final descriptors = response.byTrackId;
-    final missingAudio = <int>{};
+  void _validateAuthoredRows(
+      Iterable<int> ids, SignedAudioUrlResponse response) {
+    final expected = ids.toSet();
+    bool validUri(String url) {
+      final uri = Uri.tryParse(url);
+      return uri != null &&
+          (uri.isScheme('https') || uri.isScheme('http')) &&
+          uri.host.isNotEmpty &&
+          uri.userInfo.isEmpty &&
+          !uri.hasFragment;
+    }
 
-    for (final unavailable in response.unavailable) {
-      final code = unavailable.code.toLowerCase();
-      if (allowMissingAudio &&
-          (code == 'audio_unavailable' || code == 'artifact_missing')) {
-        missingAudio.add(unavailable.trackId);
-        continue;
-      }
-      throw SignedAudioUrlException(
-        code: unavailable.code,
-        message: unavailable.message,
-        trackId: unavailable.trackId,
+    if (response.urls.any(
+            (row) => !expected.remove(row.trackId) || !validUri(row.url)) ||
+        response.unavailable.any((row) => !expected.remove(row.trackId)) ||
+        expected.isNotEmpty) {
+      throw const SignedAudioUrlException(
+        code: 'INVALID_PLAYBACK_URL_ROWS',
+        message: 'Playback URL response did not match the requested tracks.',
       );
     }
-
-    for (final trackId in trackIds) {
-      final descriptor = descriptors[trackId];
-      if (descriptor == null && missingAudio.contains(trackId)) continue;
-      if (descriptor == null) {
-        throw SignedAudioUrlException(
-          code: 'PLAYBACK_URL_MISSING',
-          message: 'Backend did not return a playback URL for track $trackId.',
-          trackId: trackId,
-        );
-      }
-      if (descriptor.isExpired()) {
-        throw SignedAudioUrlException(
-          code: 'PLAYBACK_URL_EXPIRED',
-          message:
-              'Received an expired playback URL for track $trackId. Try again to refresh it.',
-          trackId: trackId,
-        );
-      }
-    }
-
-    return descriptors;
   }
 
-  Future<Map<String, dynamic>> _request(Map<String, dynamic> body) async {
+  Future<Map<String, dynamic>> _request(Map<String, dynamic> body,
+      AuthSessionScope? scope, bool Function()? stillCurrent) async {
     final requester = _requester;
     if (requester != null) {
       return requester(body);
@@ -359,10 +519,16 @@ class SignedAudioUrlService {
       );
     }
 
-    final response = await api.post<Map<String, dynamic>>(
-      '/playback/urls',
-      data: body,
-    );
+    final response = stillCurrent == null
+        ? await api.inAuthSession(scope!,
+            () => api.post<Map<String, dynamic>>('/playback/urls', data: body))
+        : await api.sessionRequest<Map<String, dynamic>>(
+            scope!,
+            '/playback/urls',
+            method: 'POST',
+            data: body,
+            stillCurrent: stillCurrent,
+          );
     final data = response.data;
     if (data == null) {
       throw const SignedAudioUrlException(

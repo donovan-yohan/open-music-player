@@ -616,14 +616,15 @@ import com.soundq.android.product.preferences.*
                             if(playerEntry.get()&&panel=="Player")model.graph.trackDetails.open(infoCapture)?.let {detailsRoute=it;model.loadTrackDetails(it);panel="Details"}
                         }}
                         val speed=rememberFullPlayerSpeed(playback,model.controller::setListeningSpeed)
+                        val playAlong=rememberPlayerPlayAlong(model,playback) {playerEntry.get()&&panel=="Player"}
                         SoundQFullPlayer(playback.title ?: "No track selected",playback.artist,playback.isPlaying,
                             playback.canPlay,playback.preparing,playback.positionMs,playback.durationMs,playback.selectedOccurrence,
-                            onClose={panel=transportReturn;transportReturn=null},onPrimary=model.controller::toggle,onSeek=model.controller::seek,onQueue={transportReturn="Player";panel="Queue"},
+                            onClose={if(!playAlong.close()){panel=transportReturn;transportReturn=null}},onPrimary=model.controller::toggle,onSeek=model.controller::seek,onQueue={transportReturn="Player";panel="Queue"},
                             onPrevious=model.controller::previous,onNext=model.controller::next,canPrevious=playback.canPrevious,canNext=playback.canNext,
                             shuffle=playback.shuffle,repeat=playback.repeat,onShuffle=model.controller::shuffle,onRepeat=model.controller::repeat,
                             onDevices=if(auth is AuthState.SignedIn){{panel="Devices"}}else null,onInfo=openInfo,error=playback.error,
                             clockContent=if(playback.source==com.soundq.android.playback.PlaybackSource.Queue&&playback.clockAuthority!=null){{FullPlayerClock(playback,model.controller::seekClock)}}else null,
-                            speedCell=speed.cell,speedContent=speed.content,
+                            speedCell=speed.cell,speedContent=speed.content,onPlayAlong=playAlong.open,alternateContent=playAlong.content,
                             artwork={BoxWithConstraints(Modifier.fillMaxSize()) {
                                 com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,maxWidth,{playerEntry.get()&&panel=="Player"})
                             }})

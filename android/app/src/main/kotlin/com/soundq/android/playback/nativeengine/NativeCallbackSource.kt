@@ -25,7 +25,7 @@ internal open class GrantedNativeCallbackSource(
     override fun acquire(item:MediaItem,current:()->Boolean):NativePlaybackSource {
         val uri=item.localConfiguration?.uri.toString()
         val permit=grants[uri] ?: error("Source grant required")
-        val device=permit.device ?: return NativePlaybackSource.OwnedTemporary(prepareBounded(item,MAX_BYTES,current))
+        val device=permit.device ?: return acquireServer(item,MAX_BYTES,current)
         return kotlinx.coroutines.runBlocking {
             check(current() && permit.current(graph))
             val row=graph.phoneAudio.observed(device) ?: error("Phone audio unavailable")
@@ -46,7 +46,10 @@ internal open class GrantedNativeCallbackSource(
             catch(failure:Exception){if(current()&&permit.current(graph))graph.phoneAudio.reportFailure(admission,failure);throw failure}
         }
     }
-    internal fun prepareBounded(item: MediaItem, maxBytes: Long, current: () -> Boolean): File {
+    internal fun prepareBounded(item: MediaItem, maxBytes: Long, current: () -> Boolean): File =
+        acquireServer(item,maxBytes,current).file
+
+    private fun acquireServer(item: MediaItem, maxBytes: Long, current: () -> Boolean): NativePlaybackSource.OwnedTemporary {
         require(maxBytes in 1..MAX_BYTES)
         // Finite consumers are not authorized to replace a borrowed-original action with a copy.
         require(item.mediaMetadata.extras?.getString("originalImportOperation")==null)
@@ -84,7 +87,7 @@ internal open class GrantedNativeCallbackSource(
             }
             checkCurrent()
             accepted = true
-            return file
+            return NativePlaybackSource.OwnedTemporary(file,source.playAlongRevision(file.length()))
         } finally {
             try { source.close() }
             catch (failure: Exception) { accepted = false; throw failure }

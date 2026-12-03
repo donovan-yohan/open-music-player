@@ -61,6 +61,7 @@ type analyzeRequest struct {
 type analyzerServer struct {
 	storage    analyzerObjectStore
 	authToken  string
+	chords     *chordRuntime
 	sampleRate int
 	waveformHz int
 	mirHelper  string
@@ -114,6 +115,7 @@ type waveformAnalysis struct {
 	decodedMs    int
 	sampleRate   int
 	sampleCount  int
+	sourceTiming *sourceTimingReceipt
 }
 
 type mirAnalysis struct {
@@ -129,6 +131,8 @@ type mirAnalysis struct {
 	SpectralNormalization float64              `json:"spectral_normalization"`
 	SpectralProvenance    string               `json:"spectral_provenance"`
 	SpectralChannelSet    string               `json:"spectral_channel_set"`
+	SourcePCMOffer        bool                 `json:"source_pcm_offer,omitempty"`
+	sourceTiming          *sourceTimingReceipt
 }
 
 type timeRange struct {
@@ -174,7 +178,10 @@ func main() {
 		beatModel:  env("ANALYZER_BEAT_MODEL", defaultBeatModel),
 		spectral:   spectral,
 		mirSlots:   make(chan struct{}, concurrency),
-		analyzeMIR: runMIRAnalysis,
+	}
+	server.chords, err = loadChordRuntime(ctx, os.Getenv("ANALYZER_CHORDINO_BIN"), os.Getenv("ANALYZER_CHORDINO_VERSION"), server.authToken)
+	if err != nil {
+		log.Printf("chord analysis disabled: %v", err)
 	}
 	checkCtx, checkCancel := context.WithTimeout(ctx, 60*time.Second)
 	defer checkCancel()
@@ -182,6 +189,14 @@ func main() {
 		log.Fatalf("MIR runtime readiness check failed: %v", err)
 	}
 
+	addr := env("ANALYZER_ADDR", defaultAddr)
+	log.Printf("audio analyzer listening on %s", addr)
+	if err := http.ListenAndServe(addr, server.routes()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func (s *analyzerServer) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -194,16 +209,13 @@ func main() {
 			"spectral_channel_set": spectralChannelSet,
 		})
 	})
-	mux.HandleFunc("/analyze", server.handleAnalyze)
-
-	addr := env("ANALYZER_ADDR", defaultAddr)
-	log.Printf("audio analyzer listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
-	}
+	mux.HandleFunc("/analyze", s.handleAnalyze)
+	mux.HandleFunc("/chords", s.handleChords)
+	return mux
 }
 
 func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
+	received := time.Now()
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
@@ -234,8 +246,9 @@ func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), analyzeRequestTimeout)
 	defer cancel()
+	cutoff := sourceTimingCutoff(ctx, received, r.Header.Values(analyzer.SourceTimingBudgetHeader), r.Header.Get(analyzer.SourceTimingDeadlineHeader))
 	select {
 	case s.mirSlots <- struct{}{}:
 		defer func() { <-s.mirSlots }()
@@ -244,33 +257,26 @@ func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpPath, cleanup, err := s.downloadObject(ctx, req.StorageKey)
+	source, cleanup, err := s.downloadObject(ctx, req.StorageKey)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
 		return
 	}
 	defer cleanup()
 
-	samples, err := decodePCM(ctx, tmpPath, s.sampleRate)
+	samples, err := decodePCM(ctx, source.path, s.sampleRate)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
 		return
 	}
 	analysis := analyzeSamples(samples, s.sampleRate, req.DurationMs, s.waveformHz)
 	analysis.spectral = s.spectral
-	analyzeMIR := s.analyzeMIR
-	if analyzeMIR == nil {
-		analyzeMIR = runMIRAnalysis
+	var mir mirAnalysis
+	if s.analyzeMIR != nil {
+		mir, err = s.analyzeMIR(ctx, s.mirHelper, s.beatModel, source.path, analysis.sampleCount, len(samples), s.spectral)
+	} else {
+		mir, err = runMIRAnalysis(ctx, s.mirHelper, s.beatModel, source, analysis.sampleCount, len(samples), s.spectral, cutoff)
 	}
-	mir, err := analyzeMIR(
-		ctx,
-		s.mirHelper,
-		s.beatModel,
-		tmpPath,
-		analysis.sampleCount,
-		len(samples),
-		s.spectral,
-	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -280,6 +286,7 @@ func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	analysis.sourceTiming = mir.sourceTiming
 	writeJSON(w, http.StatusOK, buildResponse(req, analysis))
 }
 
@@ -290,32 +297,33 @@ func (s *analyzerServer) authorized(r *http.Request) bool {
 	return strings.TrimSpace(r.Header.Get("Authorization")) == "Bearer "+s.authToken
 }
 
-func (s *analyzerServer) downloadObject(ctx context.Context, key string) (string, func(), error) {
+func (s *analyzerServer) downloadObject(ctx context.Context, key string) (downloadedAnalysisSource, func(), error) {
 	reader, _, err := s.storage.GetObject(ctx, key)
 	if err != nil {
-		return "", func() {}, err
+		return downloadedAnalysisSource{}, func() {}, err
 	}
 	defer reader.Close()
 
 	tmp, err := os.CreateTemp("", "omp-analyzer-*")
 	if err != nil {
-		return "", func() {}, err
+		return downloadedAnalysisSource{}, func() {}, err
 	}
 	path := tmp.Name()
 	cleanup := func() { _ = os.Remove(path) }
-	if _, err := io.Copy(tmp, reader); err != nil {
+	count, err := io.Copy(tmp, reader)
+	if err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return "", func() {}, err
+		return downloadedAnalysisSource{}, func() {}, err
 	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
-		return "", func() {}, err
+		return downloadedAnalysisSource{}, func() {}, err
 	}
-	return path, cleanup, nil
+	return downloadedAnalysisSource{path: path, encodedBytes: count}, cleanup, nil
 }
 
-func runMIRAnalysis(ctx context.Context, helperPath, modelPath, audioPath string, waveformFrames, pcmSamples int, spectral spectralConfig) (mirAnalysis, error) {
+func runMIRAnalysis(ctx context.Context, helperPath, modelPath string, source downloadedAnalysisSource, waveformFrames, pcmSamples int, spectral spectralConfig, cutoff time.Time) (mirAnalysis, error) {
 	if strings.TrimSpace(helperPath) == "" {
 		return mirAnalysis{}, fmt.Errorf("MIR helper path is required")
 	}
@@ -342,8 +350,16 @@ func runMIRAnalysis(ctx context.Context, helperPath, modelPath, audioPath string
 		strconv.FormatFloat(spectral.MidWeight, 'f', -1, 64),
 		"--high-weight",
 		strconv.FormatFloat(spectral.HighWeight, 'f', -1, 64),
-		audioPath,
+		source.path,
 	)
+	// Explicitly suppress the unbudgeted predecessor protocol, even if it
+	// was inherited in the service environment.
+	cmd.Env = append(cmd.Environ(), "OMP_MIR_SOURCE_TIMING=0")
+	if cutoff.After(time.Now()) && source.canProveTiming() {
+		cmd.Env = append(cmd.Env, "OMP_MIR_SOURCE_TIMING_OFFER=1")
+		return runMIRTimingOffer(ctx, cmd, source, cutoff)
+	}
+	cmd.Env = append(cmd.Env, "OMP_MIR_SOURCE_TIMING_OFFER=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
@@ -357,6 +373,10 @@ func runMIRAnalysis(ctx context.Context, helperPath, modelPath, audioPath string
 	if len(output) > maxMIRResponseBytes {
 		return mirAnalysis{}, fmt.Errorf("MIR response exceeds %d byte limit", maxMIRResponseBytes)
 	}
+	return parseMIRResponse(output)
+}
+
+func parseMIRResponse(output []byte) (mirAnalysis, error) {
 	var result mirAnalysis
 	if err := json.Unmarshal(output, &result); err != nil {
 		return mirAnalysis{}, fmt.Errorf("parse MIR response: %w", err)
@@ -944,6 +964,9 @@ func buildResponse(req analyzeRequest, a waveformAnalysis) map[string]any {
 			"key":      keyModelVersion,
 			"sections": "beat-grid-proxy-v1",
 		},
+	}
+	if a.sourceTiming != nil {
+		provenance["source_timing_receipt"] = a.sourceTiming
 	}
 	return map[string]any{
 		"schema_version": analyzer.SchemaVersion,

@@ -303,7 +303,80 @@ class MixSession {
     );
   }
 
-  MixSession normalizedForQueue(List<MediaItem> queue) {
+  /// A marked extent lost on fresh source resolution is not legacy rounding.
+  /// Only a plain saved layout can shrink and shift its sequential suffix
+  /// without guessing authored geometry or selecting a different occurrence.
+  MixSession? restorePlaylistDurationDowngrade(
+    List<MediaItem> items,
+    Map<int, int> priorDurations, {
+    required int selectedIndex,
+    required int localPositionMs,
+  }) {
+    if (!continuationAllowed ||
+        defaultCrossfadeMs != 0 ||
+        _adoptLegacyDefaultCrossfade ||
+        _explicitPlacementClipIds.isNotEmpty ||
+        _deferredDefaultTransitionClipIds.isNotEmpty ||
+        items.length != clips.length ||
+        selectedIndex < 0 ||
+        selectedIndex >= clips.length) {
+      return null;
+    }
+    if (localPositionMs < 0 ||
+        localPositionMs >= clips[selectedIndex].selectedDurationMs) {
+      return null;
+    }
+    final next = <MixSessionClip>[];
+    final clipIds = <String>{}, occurrenceIds = <String>{};
+    var oldStart = 0, newStart = 0;
+    for (final (index, clip) in clips.indexed) {
+      final priorMs = priorDurations[index];
+      final nextMs = priorMs == null
+          ? clip.sourceDurationMs
+          : items[index].duration?.inMilliseconds ?? 0;
+      if (clip.trackId != items[index].id ||
+          !clipIds.add(clip.clipId) ||
+          !occurrenceIds.add(clip.queueItemId) ||
+          clip.timelineStartMs != oldStart ||
+          clip.sourceStartMs != 0 ||
+          clip.sourceEndMs != clip.sourceDurationMs ||
+          clip.gainDb != 0 ||
+          clip.fadeInMs != null ||
+          clip.fadeOutMs != null ||
+          clip.playbackRate != 1 ||
+          clip.pitchMode != pitchModePreserve ||
+          clip.tempoPolicy != TempoPolicy.volumeOnly ||
+          clip.stemEdits != null ||
+          nextMs <= 0 ||
+          (priorMs != null &&
+              (clip.sourceDurationMs != priorMs || nextMs >= priorMs)) ||
+          (index == selectedIndex && localPositionMs >= nextMs)) {
+        return null;
+      }
+      next.add(clip.withPlacement(TimelineClip.clamped(
+        id: clip.clipId,
+        trackId: clip.trackId,
+        sourceDurationMs: nextMs,
+        sourceStartMs: 0,
+        sourceEndMs: nextMs,
+        timelineStartMs: newStart,
+      )));
+      oldStart = clip.timelineEndMs;
+      newStart += nextMs;
+    }
+    return MixSession(
+      sessionId: sessionId,
+      schemaVersion: schemaVersion,
+      clips: List.unmodifiable(next),
+      nextClipOrdinal: nextClipOrdinal,
+      transitionSnapMode: transitionSnapMode,
+    );
+  }
+
+  MixSession normalizedForQueue(List<MediaItem> queue,
+      {int? replacedSourceIndex,
+      Set<int> replacedSourceIndices = const {},
+      bool reflowTempoChanges = true}) {
     var cursorMs = 0;
     var nextOrdinal = nextClipOrdinal;
     final normalized = <MixSessionClip>[];
@@ -313,6 +386,8 @@ class MixSession {
     for (var i = 0; i < queue.length; i++) {
       final existing = i < clips.length ? clips[i] : null;
       final item = queue[i];
+      final sourceReplaced =
+          i == replacedSourceIndex || replacedSourceIndices.contains(i);
       final clip = existing == null
           ? MixSessionClip.fromMediaItem(
               sessionId: sessionId,
@@ -320,9 +395,12 @@ class MixSession {
               item: item,
               timelineStartMs: cursorMs,
             )
-          : existing.reconciledWithMediaItem(item);
+          : existing.reconciledWithMediaItem(item,
+              retainPreviousAnalysis: !sourceReplaced);
       if (existing == null) firstNewIndex ??= i;
-      if (existing != null && clip.tempo != existing.tempo) {
+      // A descriptor replacement invalidates derived knowledge only. It is
+      // not a new tempo edit and must not reflow the Queue's placements.
+      if (!sourceReplaced && existing != null && clip.tempo != existing.tempo) {
         firstTempoChangedIndex ??= i;
       }
       normalized.add(clip);
@@ -338,7 +416,7 @@ class MixSession {
             defaultCrossfadeMs: defaultCrossfadeMs,
             onReflowed: reflowedIndices.add,
           )
-        : firstTempoChangedIndex == null
+        : !reflowTempoChanges || firstTempoChangedIndex == null
             ? normalized
             : _reflowDefaultTransitions(
                 normalized,
@@ -382,32 +460,63 @@ class MixSession {
     );
   }
 
-  MixSession reflowDefaultTransitionsFrom(int startIndex) {
+  /// Reflow from a position in [playOrder] without changing the physical clip
+  /// indices that bind the session to the Queue. When metadata changed, use
+  /// the prior session to distinguish its defaults from authored placements.
+  MixSession reflowDefaultTransitionsFrom(
+    int startIndex, {
+    List<int>? playOrder,
+    MixSession? placementBaseline,
+    MixSession? Function()? realizePriorDefaults,
+    void Function(int queueIndex)? onReflowed,
+    Set<int> retainedQueueIndices = const {},
+  }) {
     if (clips.isEmpty) return this;
-    final reflowedIndices = <int>{};
-    final reflowed = _reflowDefaultTransitions(
-      clips,
+    final order = playOrder ?? [for (var i = 0; i < clips.length; i++) i];
+    final ordered = [for (final index in order) clips[index]];
+    final prior = placementBaseline == null
+        ? ordered
+        : [for (final index in order) placementBaseline.clips[index]];
+    bool matchesRealizedDefault(int index) {
+      if (index == 0) return false;
+      final realized = realizePriorDefaults?.call();
+      // A match must be the realized transition, not just a similar start:
+      // a different outgoing placement does not establish its ownership.
+      return realized != null &&
+          realized.clipAt(order[index - 1])?.placement ==
+              prior[index - 1].placement &&
+          realized.clipAt(order[index])?.placement == prior[index].placement;
+    }
+
+    final reflowedIds = <String>{};
+    final orderedResult = _reflowDefaultTransitions(
+      ordered,
       startIndex: startIndex,
       snapMode: transitionSnapMode,
       defaultCrossfadeMs: defaultCrossfadeMs,
       preserveEditedPlacements: true,
+      retainPlacementAt: (index) => retainedQueueIndices.contains(order[index]),
       wasAutoManagedPlacement: (index) =>
-          !_explicitPlacementClipIds.contains(clips[index].clipId) &&
-          (_deferredDefaultTransitionClipIds.contains(clips[index].clipId) ||
+          !_explicitPlacementClipIds.contains(ordered[index].clipId) &&
+          (_deferredDefaultTransitionClipIds.contains(ordered[index].clipId) ||
               _wasAutoManagedPlacement(
-                clips,
+                prior,
                 index,
                 snapMode: transitionSnapMode,
                 defaultCrossfadeMs: defaultCrossfadeMs,
-              )),
-      onReflowed: reflowedIndices.add,
+              ) ||
+              matchesRealizedDefault(index)),
+      onReflowed: (index) {
+        reflowedIds.add(ordered[index].clipId);
+        onReflowed?.call(order[index]);
+      },
     );
-    final retainedDeferredClipIds = {
-      for (var index = 0; index < clips.length; index++)
-        if (!reflowedIndices.contains(index) &&
-            _deferredDefaultTransitionClipIds.contains(clips[index].clipId))
-          clips[index].clipId,
-    };
+    final reflowed = List<MixSessionClip>.of(clips);
+    for (var index = 0; index < order.length; index++) {
+      reflowed[order[index]] = orderedResult[index];
+    }
+    final retainedDeferredClipIds =
+        _deferredDefaultTransitionClipIds.difference(reflowedIds);
     if (_sameClipPlacements(clips, reflowed) &&
         retainedDeferredClipIds.length ==
             _deferredDefaultTransitionClipIds.length) {
@@ -1072,7 +1181,8 @@ class MixSessionClip {
         timelineStartMs: timelineStartMs,
       );
 
-  MixSessionClip reconciledWithMediaItem(MediaItem item) {
+  MixSessionClip reconciledWithMediaItem(MediaItem item,
+      {bool retainPreviousAnalysis = true}) {
     final itemDurationMs = item.duration?.inMilliseconds ?? 0;
     final durationMs = switch (itemDurationMs) {
       <= 0 => sourceDurationMs,
@@ -1105,9 +1215,13 @@ class MixSessionClip {
       playbackRate: playbackRate,
       pitchMode: pitchMode,
       tempoPolicy: tempoPolicy,
-      tempo: refreshedTempo.isEmpty ? tempo : refreshedTempo,
-      analysisRef: _analysisRefForMediaItem(item) ?? analysisRef,
-      analysisVersion: _analysisVersionForMediaItem(item) ?? analysisVersion,
+      tempo: refreshedTempo.isEmpty && retainPreviousAnalysis
+          ? tempo
+          : refreshedTempo,
+      analysisRef: _analysisRefForMediaItem(item) ??
+          (retainPreviousAnalysis ? analysisRef : null),
+      analysisVersion: _analysisVersionForMediaItem(item) ??
+          (retainPreviousAnalysis ? analysisVersion : null),
       stemEdits: stemEdits,
     );
   }
@@ -1390,15 +1504,34 @@ class PlaybackCue {
     return raw is String ? DateTime.tryParse(raw) : null;
   }
 
+  ({String? etag, int? size, String? version}) get _authoredObjectIdentity {
+    final etag = mediaItem.extras?['etag'];
+    final size = mediaItem.extras?['sizeBytes'];
+    final version = mediaItem.extras?['storageKeyVersion'];
+    return (
+      etag: etag is String ? etag : null,
+      size: size is int ? size : null,
+      version: version is String ? version : null,
+    );
+  }
+
   bool get audioUnavailable => mediaItem.extras?['audioUnavailable'] == true;
 
-  MixClip toMixClip({GainEnvelope envelope = const GainEnvelope.flat()}) =>
+  MixClip toMixClip({
+    GainEnvelope envelope = const GainEnvelope.flat(),
+    bool authored = false,
+  }) =>
       MixClip(
         placement: placement,
         envelope: envelope,
         audioSourceRef: audioUri.toString(),
-        audioSourceExpiresAt: _audioSourceExpiresAt,
-        audioUnavailable: audioUnavailable,
+        signedSource: signedSourceBindingForItem(mediaItem),
+        authoredArrangement: authored,
+        authoredAuthScope:
+            authored ? authoredPlaybackScopeForItem(mediaItem) : null,
+        audioSourceExpiresAt: authored ? _audioSourceExpiresAt : null,
+        authoredObjectIdentity: authored ? _authoredObjectIdentity : null,
+        audioUnavailable: authored && audioUnavailable,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,
@@ -1453,7 +1586,14 @@ class PlaybackCue {
 }
 
 class CueTimeline {
-  const CueTimeline._(this.cues);
+  const CueTimeline._(
+    this.cues, {
+    bool fromUneditedListeningQueue = false,
+    bool authored = false,
+  })  : _fromUneditedListeningQueue = fromUneditedListeningQueue,
+        _authored = authored;
+
+  final bool _authored;
 
   factory CueTimeline({Iterable<PlaybackCue> cues = const []}) =>
       CueTimeline._(List.unmodifiable(cues));
@@ -1511,7 +1651,8 @@ class CueTimeline {
         queueIndex: queueIndex,
         trackId: placement.trackId,
         mediaItem: item,
-        audioUri: audioSourceUriForItem(item),
+        audioUri: audioSourceUriForItem(item,
+            authored: !normalizedSession.continuationAllowed),
         sourceDuration: Duration(milliseconds: placement.sourceDurationMs),
         sourceStart: Duration(milliseconds: placement.sourceStartMs),
         sourceEnd: Duration(milliseconds: placement.sourceEndMs),
@@ -1528,12 +1669,20 @@ class CueTimeline {
       cues.add(cue);
       cursor = cue.timelineEnd;
     }
-    return CueTimeline(cues: cues);
+    return CueTimeline._(
+      List.unmodifiable(cues),
+      authored: !normalizedSession.continuationAllowed,
+      // Saved mixes disable continuation. Explicitly placed queue clips also
+      // stay synced, even when their compiled timing looks like a plain queue.
+      fromUneditedListeningQueue: normalizedSession.continuationAllowed &&
+          normalizedSession._explicitPlacementClipIds.isEmpty,
+    );
   }
 
   static const empty = CueTimeline._([]);
 
   final List<PlaybackCue> cues;
+  final bool _fromUneditedListeningQueue;
 
   Duration get duration => cues.fold<Duration>(
         Duration.zero,
@@ -1545,14 +1694,17 @@ class CueTimeline {
     // retains every cue (including unknown/empty sources) and reuses the engine's
     // duplicate-ID and capacity rules without applying tempo transitions twice.
     final validated = TimelineModel(
-      clips: cues.map((cue) => cue.toMixClip()),
+      clips: cues.map((cue) => cue.toMixClip(authored: _authored)),
       autoTempoTransitions: false,
     );
     final envelopes = _envelopesFor();
-    return TimelineModel(clips: [
-      for (final clip in validated.clips)
-        clip.withEnvelope(envelopes[clip.id]!),
-    ]);
+    return TimelineModel(
+      fromUneditedListeningQueue: _fromUneditedListeningQueue,
+      clips: [
+        for (final clip in validated.clips)
+          clip.withEnvelope(envelopes[clip.id]!),
+      ],
+    );
   }
 
   Map<String, GainEnvelope> _envelopesFor() {
@@ -1816,6 +1968,7 @@ List<MixSessionClip> _reflowDefaultTransitions(
   bool preserveEditedPlacements = false,
   bool Function(int index)? wasAutoManagedPlacement,
   void Function(int index)? onReflowed,
+  bool Function(int index)? retainPlacementAt,
 }) {
   if (clips.isEmpty) return clips;
   final next = List<MixSessionClip>.from(clips);
@@ -1837,6 +1990,9 @@ List<MixSessionClip> _reflowDefaultTransitions(
       reflowingContiguousDefaults = false;
       continue;
     }
+    // This automatic placement was not admitted for this reflow. Keep it as
+    // the predecessor for the remaining suffix, without consuming deferral.
+    if (retainPlacementAt?.call(index) ?? false) continue;
 
     final previous = index == 0 ? null : next[index - 1];
     final fallbackStartMs = previous?.timelineEndMs ?? 0;

@@ -278,8 +278,10 @@ private class Retirement(val graph:AppGraph,var items:List<Item>) {
  private fun finishDiscoveryPreview():Unit=error("Preview teardown is outside this fixture")
  var index=0;val arrangement:Any?=null;val arrangementSourceItems=emptyList<Item>();var successor:RetirementCandidate?=null
  var pending:Job?=null;var tail:Job?=null;var successorJob:Job?=null;var successorAttempt:String?=null;var successorRevision=0L
+ var retiringSuccessors=0
  @Volatile private var retainedSuccessor:RetirementCandidate?=null
  var ordinaryIdentity=111L;var ordinaryDeck=0;var selectedLoaded=true;var playback=3;var position=42000L;var released=false;var error:Any?=null
+ var playAlongOverlap=false;fun publishPlayAlongSource() {} // device/overlap ownership only, no encoded descriptor
  var stopped=0;var pauses=0;var retired=0;var prepares=0;var order=items.indices.toList();var queueScope:Session?=null
  val durations=mutableMapOf<String,Long>();val lifetime=CoroutineScope(SupervisorJob()+Dispatchers.Unconfined);val journal=RetirementJournal();val owner=RetirementHardware()
  val grants=items.associate {it.mediaId to Grant(it.ref as? PlaybackRef.Device,1,graph.phoneAudio.sourceAuthority(it.ref as PlaybackRef.Device),graph.session)}

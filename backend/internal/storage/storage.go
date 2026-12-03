@@ -64,7 +64,7 @@ func New(cfg *Config) (*Client, error) {
 		return nil, fmt.Errorf("failed to create minio transport: %w", err)
 	}
 	readOptions := internalOptions
-	readOptions.Transport = privateImportTransport{transport}
+	readOptions.Transport = privateImportTransport{playbackSourceReadTransport{transport}}
 	client, err := minio.New(endpoint, &readOptions)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create minio client: %w", err)
@@ -85,9 +85,9 @@ func New(cfg *Config) (*Client, error) {
 		}
 	}
 
-	// MinIO counts attempts, including the first, in MaxRetries. The staged
-	// write and cleanup policy/delete calls are one-shot; ordinary storage
-	// and presign keep their defaults.
+	// MinIO counts attempts, including the first, in MaxRetries. Create-only
+	// source writes and private cleanup policy/delete calls are one-shot;
+	// ordinary storage and presign keep their defaults.
 	privateImportOptions := readOptions
 	privateImportOptions.MaxRetries = 1
 	privateImportClient, err := minio.New(endpoint, &privateImportOptions)
@@ -244,6 +244,9 @@ func (c *Client) PresignGetObject(ctx context.Context, key string, expires time.
 
 // PutObject uploads an object to storage.
 func (c *Client) PutObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
+	if strings.HasPrefix(key, downloadSourcePrefix) {
+		return fmt.Errorf("download source objects require a create-only upload")
+	}
 	opts := minio.PutObjectOptions{
 		ContentType: contentType,
 	}
@@ -260,16 +263,23 @@ func (c *Client) PutObject(ctx context.Context, key string, reader io.Reader, si
 // previously reserved attempt key. A failed response is uncertain: the
 // caller must not replay the write or authorize deletion on that basis.
 func (c *Client) PutPrivateImportObject(ctx context.Context, key string, reader io.Reader, size int64) error {
-	opts := minio.PutObjectOptions{ContentType: "audio/mpeg", DisableMultipart: true}
+	if strings.HasPrefix(key, downloadSourcePrefix) {
+		return fmt.Errorf("download source key is not a private import attempt")
+	}
+	if err := c.putObjectOnce(ctx, key, reader, size, "audio/mpeg"); err != nil {
+		return privatePutError{err}
+	}
+	return nil
+}
+
+func (c *Client) putObjectOnce(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
+	opts := minio.PutObjectOptions{ContentType: contentType, DisableMultipart: true}
 	opts.SetMatchETagExcept("*")
 	// The spool belongs to the producer. Hiding Seek alone does not prevent
 	// replay: the SDK wraps readers in an io.Seeker with a no-op Seek.
 	// Use the one-attempt client, with the SDK's redirect refusal intact.
 	_, err := c.privateImportClient.PutObject(ctx, c.bucket, key, struct{ io.Reader }{reader}, size, opts)
-	if err != nil {
-		return privatePutError{err}
-	}
-	return nil
+	return err
 }
 
 // The cause can contain the attempted key (in an SDK or transport message).

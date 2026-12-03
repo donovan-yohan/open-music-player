@@ -612,6 +612,12 @@ class DesktopPlayback extends Fake implements PlaybackState {
   @override
   bool get isResolvingSignedUrl => pending;
   @override
+  bool get signedQueueTransportAvailable => false;
+  @override
+  bool get signedQueueTransportInUse => false;
+  @override
+  ActivePlayAlongSource? capturePlayAlongSource() => null;
+  @override
   Duration get position => cursor;
   @override
   Duration get duration => totalDuration;
@@ -657,6 +663,22 @@ class DesktopPlayback extends Fake implements PlaybackState {
   @override
   Future<void> seek(Duration target) async {
     calls.add('seek:${target.inMilliseconds}');
+  }
+
+  @override
+  int get transportCommandGeneration => 0;
+
+  @override
+  Future<bool> seekDesktopSlider(Duration target, PlaybackSnapshot selected,
+      {required int transportGeneration,
+      required bool Function() stillCurrent}) async {
+    if (!stillCurrent() ||
+        transportGeneration != transportCommandGeneration ||
+        selected.currentCueId != snapshot.currentCueId) {
+      return false;
+    }
+    await seek(target);
+    return true;
   }
 
   @override

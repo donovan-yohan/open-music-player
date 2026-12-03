@@ -802,6 +802,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// storage/CDN through short-lived signed URLs; the backend does not register a
 	// byte-proxy streaming route in the normal playback path.
 	playbackHandlers := api.NewPlaybackHandlers(trackRepo, libraryRepo, storageClient)
+	radioHandlers := api.NewRadioHandlers(libraryRepo, storageClient)
 
 	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub()
@@ -824,11 +825,12 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	})
 	matcherHandlers := matcher.NewHandler(matcherService, trackRepo)
 	serviceAnalyzerClient, err := analyzer.NewServiceClient(analyzer.ServiceConfig{
-		Enabled:   cfg.AnalyzerEnabled,
-		BaseURL:   cfg.AnalyzerBaseURL,
-		AuthToken: cfg.AnalyzerAuthToken,
-		Timeout:   cfg.AnalyzerTimeout,
-		Client:    fixtureAnalyzerHTTP,
+		Enabled:           cfg.AnalyzerEnabled,
+		BaseURL:           cfg.AnalyzerBaseURL,
+		AuthToken:         cfg.AnalyzerAuthToken,
+		Timeout:           cfg.AnalyzerTimeout,
+		SourceTimingProof: cfg.AnalyzerSourceTimingProof,
+		Client:            fixtureAnalyzerHTTP,
 	})
 	if err != nil {
 		log.Error(ctx, "Failed to initialize analyzer client", map[string]interface{}{
@@ -839,6 +841,14 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	var analyzerClient analyzer.Client
 	if serviceAnalyzerClient != nil {
 		analyzerClient = serviceAnalyzerClient
+	}
+	playAlongHandlers, err := newPlayAlongHandlers(ctx, cfg, database, mbClient, serviceAnalyzerClient)
+	if err != nil {
+		log.Error(ctx, "Failed to initialize Play Along", nil, err)
+		return 1
+	}
+	if playAlongHandlers != nil {
+		defer playAlongHandlers.Close()
 	}
 	log.Info(ctx, "Initialized audio analyzer client", map[string]interface{}{
 		"analyzer_enabled": analyzerClient != nil,
@@ -1095,7 +1105,9 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		TrackOverrideHandlers:   trackOverrideHandlers,
 		AnalysisHandlers:        analysisHandlers,
 		StemsHandlers:           stemsHandlers,
+		PlayAlongHandlers:       playAlongHandlers,
 		PlaybackHandlers:        playbackHandlers,
+		RadioHandlers:           radioHandlers,
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
 		DiscoveryPreview:        discoveryPreview,

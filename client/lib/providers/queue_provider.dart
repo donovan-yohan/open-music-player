@@ -8,6 +8,9 @@ import '../models/waveform.dart';
 import '../core/api/api_client.dart';
 import '../core/analysis/track_analysis_store.dart';
 import '../core/analysis/waveform_peak_cache.dart';
+import '../core/audio/playback_analysis_origin.dart'
+    show playbackAnalysisOriginOf;
+import '../core/audio/playback_state.dart';
 
 /// The client's view of the server's import (download) queue.
 ///
@@ -48,6 +51,7 @@ class QueueProvider extends ChangeNotifier {
 
   QueueProvider(
     this._apiClient, {
+    PlaybackState? playback,
     DateTime Function()? analysisClock,
     Duration analysisRetryCooldown = defaultAnalysisRetryCooldown,
     WaveformPeakCache? waveformCache,
@@ -61,7 +65,24 @@ class QueueProvider extends ChangeNotifier {
       onChanged: _notifyListeners,
       queueTracks: () => _queue.tracks,
     );
+    if (playback != null) bindPlaybackAnalysis(playback);
   }
+
+  void bindPlaybackAnalysis(PlaybackState playback) {
+    _analysis.capturePlayback = playback.captureTrackAnalysisOrigin;
+  }
+
+  PlaybackAnalysisOrigin? playbackOriginOf(TrackAnalysis analysis) =>
+      playbackAnalysisOriginOf(analysis);
+
+  PlaybackAnalysisOrigin capturePlaybackProjection(
+    PlaybackState playback,
+    String trackId,
+  ) =>
+      playback.captureTrackAnalysisOrigin(
+        trackId,
+        _apiClient.captureRequestAuthSession(),
+      );
 
   QueueState get queue => _queue;
   bool get isLoading => _isLoading;

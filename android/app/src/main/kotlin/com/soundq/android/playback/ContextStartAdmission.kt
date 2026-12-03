@@ -65,5 +65,11 @@ internal class ContextStartAdmission(private val directory:File) {
     @Synchronized fun claim(ticket:String):Capture?=active?.takeIf {it.ticket==ticket && it.claim()}
     fun read(c:Capture)=store(c).read(c.endpoint,c.account){current(c)}
     fun finish(c:Capture) {synchronized(this){c.revoke();if(active===c)active=null};store(c).delete()}
+    /** An admitted command may settle after a newer metadata read has started,
+     * even if that read has not sent its START_CONTEXT ticket yet. */
+    @Synchronized fun captureRetirement():()->Unit {
+        val revision=generation
+        return {synchronized(this){if(generation==revision)retire()}}
+    }
     @Synchronized fun retire(){generation++;active?.revoke();active=null}
 }

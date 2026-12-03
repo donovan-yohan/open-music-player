@@ -172,6 +172,14 @@ class DesktopMixEditorScreenState extends State<DesktopMixEditorScreen> {
   bool _preparingAudio = false;
   int _audioGeneration = 0;
   int? _preparationTransportGeneration;
+  ({
+    PlaybackState owner,
+    PlaybackSnapshot arrangement,
+    int transport,
+    int generation,
+    double scale,
+    int duration
+  })? _rulerPress;
   bool _recording = false;
   bool _gestureEnded = false;
   bool _gestureWasLive = false;
@@ -195,6 +203,7 @@ class DesktopMixEditorScreenState extends State<DesktopMixEditorScreen> {
       unawaited(owner.pause().catchError((Object _) {}));
     }
     _preparationTransportGeneration = null;
+    _rulerPress = null;
     _audioGeneration++;
     _preparingAudio = false;
   }
@@ -702,10 +711,18 @@ class DesktopMixEditorScreenState extends State<DesktopMixEditorScreen> {
     if (_preparingAudio || !_arrangementApplied || _dragOrigin != null) return;
     final owner = _playback!;
     setState(() => _closePerformance(invalidate: true));
+    int? transport;
     try {
-      await owner.seekSessionTimeline(arrangement, positionMs);
+      final seek = owner.seekSessionTimeline(arrangement, positionMs);
+      transport = owner.transportCommandGeneration;
+      await seek;
     } catch (error) {
-      if (mounted && _sessionId == arrangement.sessionId && _bound) {
+      if (mounted &&
+          identical(owner, _playback) &&
+          transport == owner.transportCommandGeneration &&
+          identical(owner.snapshot.cues, arrangement.cues) &&
+          _sessionId == arrangement.sessionId &&
+          _bound) {
         setState(() => _draft!.error = 'Could not seek in mix. $error');
       }
     }
@@ -1375,41 +1392,93 @@ class DesktopMixEditorScreenState extends State<DesktopMixEditorScreen> {
                                               right: 0,
                                               top: 0,
                                               height: rulerHeight,
-                                              child: GestureDetector(
+                                              child: Listener(
                                                 key: const ValueKey(
                                                     'mix-time-ruler'),
-                                                behavior:
-                                                    HitTestBehavior.opaque,
-                                                onTapUp: arrangement == null
-                                                    ? null
-                                                    : (event) =>
-                                                        _seekArrangement(
-                                                            arrangement,
-                                                            (event.localPosition
-                                                                        .dx /
-                                                                    _scale)
-                                                                .round()
-                                                                .clamp(
-                                                                    0,
-                                                                    duration -
-                                                                        1)),
-                                                child: Stack(children: [
-                                                  // Seconds only; no fabricated beats.
-                                                  for (var tick = 0;
-                                                      tick <= 10;
-                                                      tick++)
-                                                    Positioned(
-                                                      left: tick *
-                                                          (width - 80) /
-                                                          10,
-                                                      top: 6,
-                                                      child: Text(
-                                                        '${(tick * (width - 80) / 10 / _scale / 1000).toStringAsFixed(1)}s',
-                                                        style: const TextStyle(
-                                                            fontSize: 11),
+                                                onPointerDown: (_) {
+                                                  _rulerPress = _rulerPress !=
+                                                              null ||
+                                                          arrangement == null ||
+                                                          positionOwner == null
+                                                      ? null
+                                                      : (
+                                                          owner: positionOwner,
+                                                          arrangement:
+                                                              arrangement,
+                                                          transport: positionOwner
+                                                              .transportCommandGeneration,
+                                                          generation:
+                                                              _audioGeneration,
+                                                          scale: _scale,
+                                                          duration: duration
+                                                        );
+                                                },
+                                                onPointerCancel: (_) =>
+                                                    _rulerPress = null,
+                                                child: GestureDetector(
+                                                  behavior:
+                                                      HitTestBehavior.opaque,
+                                                  onTapCancel: () =>
+                                                      _rulerPress = null,
+                                                  onTapUp: arrangement == null
+                                                      ? null
+                                                      : (event) {
+                                                          final press =
+                                                              _rulerPress;
+                                                          _rulerPress = null;
+                                                          if (press == null ||
+                                                              !identical(
+                                                                  press.owner,
+                                                                  _playback) ||
+                                                              !identical(
+                                                                  press
+                                                                      .owner
+                                                                      .snapshot
+                                                                      .cues,
+                                                                  press
+                                                                      .arrangement
+                                                                      .cues) ||
+                                                              press.generation !=
+                                                                  _audioGeneration ||
+                                                              press.transport !=
+                                                                  press.owner
+                                                                      .transportCommandGeneration ||
+                                                              press.scale !=
+                                                                  _scale ||
+                                                              press.duration !=
+                                                                  duration)
+                                                            return;
+                                                          unawaited(_seekArrangement(
+                                                              press.arrangement,
+                                                              (event.localPosition
+                                                                          .dx /
+                                                                      press
+                                                                          .scale)
+                                                                  .round()
+                                                                  .clamp(
+                                                                      0,
+                                                                      press.duration -
+                                                                          1)));
+                                                        },
+                                                  child: Stack(children: [
+                                                    // Seconds only; no fabricated beats.
+                                                    for (var tick = 0;
+                                                        tick <= 10;
+                                                        tick++)
+                                                      Positioned(
+                                                        left: tick *
+                                                            (width - 80) /
+                                                            10,
+                                                        top: 6,
+                                                        child: Text(
+                                                          '${(tick * (width - 80) / 10 / _scale / 1000).toStringAsFixed(1)}s',
+                                                          style:
+                                                              const TextStyle(
+                                                                  fontSize: 11),
+                                                        ),
                                                       ),
-                                                    ),
-                                                ]),
+                                                  ]),
+                                                ),
                                               ),
                                             ),
                                             for (final clip in clips)

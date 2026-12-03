@@ -52,6 +52,7 @@ public:
     uint64_t generation() const noexcept;
     uint64_t identity() const noexcept;
     uint64_t sourceFrames() const noexcept;
+    uint64_t initialSeekSequence() const noexcept;
     WorkerStats stats() const noexcept;
     // Exact same-assignment interpolation taps in callback-acknowledged pages.
     bool ready(const soundq::transport::Snapshot& snapshot) const noexcept;

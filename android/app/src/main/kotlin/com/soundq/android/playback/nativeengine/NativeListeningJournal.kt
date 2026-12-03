@@ -82,9 +82,28 @@ internal class NativeListeningJournal(private val graph:AppGraph,private val job
         val b=bindings[slot] ?: return true
         return graph.phoneAudio.journal {_,_->b.current()&&b.binding.beginSeek(identity,b.binding.consumedCount())}==true
     }
+    suspend fun stageCueSeek(slot:Int):Boolean {
+        val b=bindings[slot] ?: return true
+        return graph.phoneAudio.journal {_,_->b.current()}==true && bindings[slot]===b
+    }
+    /** Only a positively admitted cue fences old journal evidence. Order its
+     * traversal before the matching renderer ACK and all later observations. */
+    fun beginAdmittedCueSeek(slot:Int,identity:Long) {
+        val b=bindings[slot]?.takeIf {it.current()} ?: return
+        val stamp=b.binding.fenceSeek();val before=tail
+        tail=jobs.launch {before?.join();graph.phoneAudio.journal {_,_->
+            if(b.binding.stamp()==stamp)b.binding.beginSeek(identity,b.binding.consumedCount())
+        }}
+    }
     fun acknowledgeSeek(slot:Int,revision:Long,position:Long) {
-        val b=bindings[slot] ?: return;val before=tail
-        tail=jobs.launch {before?.join();graph.phoneAudio.journal {_,_->if(b.current())b.binding.acknowledgeSeek(revision,position)}}
+        // Capture assignment authority before a same-sample natural end advances
+        // the selection. IO still checks the binding's seek/retirement stamp and
+        // live source authority; only natural retirement drains admitted evidence.
+        val b=bindings[slot]?.takeIf {it.current()} ?: return
+        val stamp=b.binding.stamp();val before=tail
+        tail=jobs.launch {before?.join();graph.phoneAudio.journal {_,_->
+            if(b.binding.stamp()==stamp)b.binding.acknowledgeSeek(revision,position)
+        }}
     }
     fun retire(slot:Int?=null,drain:Boolean=false) {
         val removed=if(slot==null)bindings.values.toList().also {bindings.clear()}else listOfNotNull(bindings.remove(slot))

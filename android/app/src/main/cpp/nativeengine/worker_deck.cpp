@@ -705,6 +705,7 @@ uint32_t WorkerDeck::sourceRate() const noexcept { return impl_->rate; }
 uint64_t WorkerDeck::generation() const noexcept { return impl_->intended.generation; }
 uint64_t WorkerDeck::identity() const noexcept { return impl_->intended.identity; }
 uint64_t WorkerDeck::sourceFrames() const noexcept { return impl_->extent; }
+uint64_t WorkerDeck::initialSeekSequence() const noexcept { return impl_->seekReceipt; }
 bool WorkerDeck::ready(const transport::Snapshot& snapshot) const noexcept {
     const auto& p=*impl_;const auto& d=snapshot.decks[p.deck];
     if(!p.controlStats.ready || p.controlStats.error || p.unloading ||

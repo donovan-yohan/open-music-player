@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import '../../models/mix_plan.dart';
 import '../../models/stem_edits.dart';
 import '../../models/timeline_clip.dart';
+import '../storage/secure_storage.dart';
+import '../audio/signed_audio_url_service.dart';
 import 'gain_envelope.dart';
 import 'tempo_automation.dart';
 
@@ -13,7 +15,12 @@ class MixClip {
   final TimelineClip placement;
   final GainEnvelope envelope;
   final String audioSourceRef;
+  // Adjacent provenance only; not part of transport placement/equality.
+  final SignedAudioSourceBinding? signedSource;
+  final AuthSessionScope? authoredAuthScope;
+  final bool authoredArrangement;
   final DateTime? audioSourceExpiresAt;
+  final ({String? etag, int? size, String? version})? authoredObjectIdentity;
   final bool audioUnavailable;
   final String? queueItemId;
   final double playbackRate;
@@ -28,7 +35,11 @@ class MixClip {
     required this.placement,
     this.envelope = const GainEnvelope.flat(),
     String? audioSourceRef,
+    this.signedSource,
+    this.authoredAuthScope,
+    this.authoredArrangement = false,
     this.audioSourceExpiresAt,
+    this.authoredObjectIdentity,
     this.audioUnavailable = false,
     this.queueItemId,
     double playbackRate = 1,
@@ -140,7 +151,11 @@ class MixClip {
         placement: placement,
         envelope: envelope,
         audioSourceRef: audioSourceRef,
+        signedSource: signedSource,
+        authoredAuthScope: authoredAuthScope,
+        authoredArrangement: authoredArrangement,
         audioSourceExpiresAt: audioSourceExpiresAt,
+        authoredObjectIdentity: authoredObjectIdentity,
         audioUnavailable: audioUnavailable,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
@@ -155,7 +170,11 @@ class MixClip {
         placement: placement,
         envelope: nextEnvelope,
         audioSourceRef: audioSourceRef,
+        signedSource: signedSource,
+        authoredAuthScope: authoredAuthScope,
+        authoredArrangement: authoredArrangement,
         audioSourceExpiresAt: audioSourceExpiresAt,
+        authoredObjectIdentity: authoredObjectIdentity,
         audioUnavailable: audioUnavailable,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
@@ -172,7 +191,9 @@ class MixClip {
       other.placement == placement &&
       other.envelope == envelope &&
       other.audioSourceRef == audioSourceRef &&
+      other.authoredArrangement == authoredArrangement &&
       other.audioSourceExpiresAt == audioSourceExpiresAt &&
+      other.authoredObjectIdentity == authoredObjectIdentity &&
       other.audioUnavailable == audioUnavailable &&
       other.queueItemId == queueItemId &&
       other.playbackRate == playbackRate &&
@@ -187,7 +208,9 @@ class MixClip {
         placement,
         envelope,
         audioSourceRef,
+        authoredArrangement,
         audioSourceExpiresAt,
+        authoredObjectIdentity,
         audioUnavailable,
         queueItemId,
         playbackRate,
@@ -284,9 +307,13 @@ class TimelineModel {
 
   final List<MixClip> clips;
 
+  /// True only for a known listening queue with straight compiled timing.
+  final bool isStraightListeningQueue;
+
   factory TimelineModel({
     Iterable<MixClip> clips = const [],
     bool autoTempoTransitions = true,
+    bool fromUneditedListeningQueue = false,
   }) {
     final ordered = List<MixClip>.from(clips)..sort(_compareClips);
     final ids = <String>{};
@@ -300,10 +327,32 @@ class TimelineModel {
           'timeline would exceed $maxConcurrentVoices concurrent voices');
     }
     final model = TimelineModel._(List.unmodifiable(ordered));
-    return autoTempoTransitions ? model._withStandardTempoTransitions() : model;
+    final compiled =
+        autoTempoTransitions ? model._withStandardTempoTransitions() : model;
+    return fromUneditedListeningQueue && _hasStraightQueueTiming(compiled.clips)
+        ? TimelineModel._(compiled.clips, isStraightListeningQueue: true)
+        : compiled;
   }
 
-  const TimelineModel._(this.clips);
+  const TimelineModel._(this.clips, {this.isStraightListeningQueue = false});
+
+  static bool _hasStraightQueueTiming(List<MixClip> clips) {
+    var nextStartMs = 0;
+    for (final clip in clips) {
+      if (clip.timelineStartMs != nextStartMs ||
+          clip.placement.sourceStartMs != 0 ||
+          clip.placement.sourceEndMs != clip.placement.sourceDurationMs ||
+          clip.selectedDurationMs <= 0 ||
+          clip.envelope != const GainEnvelope.flat() ||
+          clip.tempoPolicy != TempoPolicy.volumeOnly ||
+          clip.rateAutomation != const PlaybackRateAutomation() ||
+          clip.stemEdits != null) {
+        return false;
+      }
+      nextStartMs = clip.timelineEndMs;
+    }
+    return clips.isNotEmpty;
+  }
 
   factory TimelineModel.sequential(
     Iterable<String> trackIds, {

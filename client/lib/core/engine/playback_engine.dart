@@ -10,6 +10,93 @@ import 'voice.dart';
 import 'voice_pool.dart';
 import 'native_playback_backend.dart';
 
+/// A single staged listening occurrence, not a prepared-stem mix. Its clock
+/// uses canonical global milliseconds (including the occurrence's offset).
+abstract class SignedQueueBackend implements NativePlaybackBackend {
+  /// A preparation-only fence; it does not replace accepted output custody.
+  bool get sourceAdmissionCurrent;
+
+  /// The cached MP3 authorization for an already-owned ordinary source.
+  /// Cache retirement revokes DJ admission, not an incumbent renderer lease.
+  bool Function()? get ordinaryRollbackAuthorized;
+
+  /// Exact ordinary remote URI qualified for an automatic failed-Start
+  /// rollback. Its authorization includes URL freshness at a new Load.
+  Uri? get ordinaryRollbackRemoteUri;
+
+  /// Once activated, [activeClips] reports exactly the staged [MixClip]. The
+  /// clock's `isPlaying` reports canonical play intent, not paused jog motion.
+  /// Emit `completedStream` only for acknowledged forward source EOF.
+  ///
+  /// Claim the Runner lane and bind the final cursor after legacy drain. A
+  /// successful receipt returns the exact accepted initial global cursor,
+  /// independently of any subsequently published position. Null is refusal.
+  /// Check [stillCurrent] at native admission/receipt, not just at dispatch.
+  /// Until that receipt, neither jog input nor output may be enabled.
+  Future<int?> activate({
+    required int globalPositionMs,
+    required int canonicalDurationMs,
+    required bool playing,
+    required bool Function() stillCurrent,
+  });
+
+  /// Apply Play/Pause to the active assignment without reopening output.
+  /// Return true only after its own native ACK passed [stillCurrent]. Never
+  /// publish a late receipt or retry an uncertain command on another owner.
+  Future<bool> setTransportPlaying(bool playing,
+      {required bool Function() stillCurrent});
+
+  /// Retire jog input and any unaccepted activation immediately. Does not
+  /// imply drain. Retain the last accepted cursor until [close] acknowledges
+  /// output drain and lane release. A failed close must be retryable.
+  void park();
+
+  /// Also relinquishes the Runner lane. Keep [clock.positionMs] readable and
+  /// frozen at the final accepted cursor after drain, including on pause/EOF.
+  @override
+  Future<void> close();
+}
+
+/// Terminal renderer time, not a Queue seek coordinate. Fraction and the
+/// selected slot's decoded sample rate survive until canonical conversion.
+typedef SignedQueueHandbackCursor = ({
+  String cueId,
+  String queueItemId,
+  double sourceFrame,
+  int sourceRateHz,
+});
+
+/// An intent against the incumbent backend, captured before input retirement.
+typedef SignedQueueHandbackRequest = ({
+  SignedQueueBackend backend,
+  bool Function() fence,
+  // Null is a confirmed drain without a usable observation; throw on uncertainty.
+  Future<SignedQueueHandbackCursor?> Function() close,
+});
+
+/// Resolve and stage the exact supplied occurrence with input/output disabled.
+/// Preparation is bounded by the provider (IO, bytes and time); honor the
+/// predicate while staging and clean up if throwing or returning null.
+/// Returning transfers custody even if the request has since retired.
+typedef PrepareSignedQueueBackend = Future<SignedQueueBackend?> Function(
+    MixClip clip, bool Function() stillCurrent);
+
+class _SignedQueueLease {
+  _SignedQueueLease(this.backend, this.clip, this.ownerCurrent, this.position,
+      this.wasPlaying);
+
+  final SignedQueueBackend backend;
+  final MixClip clip;
+  final bool Function() ownerCurrent;
+  int position;
+  final bool wasPlaying;
+  // While signed output is accepted, its original is independently pinned
+  // already. Retire this reference on Close, without widening READY admission.
+  ResolvedAudioSource? rollbackSource;
+  bool parked = false;
+  bool accepted = false;
+}
+
 class ClipCompletionEvent {
   final String clipId;
   final String trackId;
@@ -99,6 +186,10 @@ class PlaybackEngine implements PlaybackEngineControls {
   final TimelineClock _clock;
   final NativePlaybackBackendFactory? _nativeFactory;
   NativePlaybackBackend? _native;
+  bool _nativeOpening = false;
+  _SignedQueueLease? _signed;
+  bool _legacyPoolNeedsStart = false;
+  bool _signedActivationBusy = false;
   bool _disposed = false;
   final _positionEvents = StreamController<int>.broadcast();
   final _playingEvents = StreamController<bool>.broadcast();
@@ -111,7 +202,9 @@ class PlaybackEngine implements PlaybackEngineControls {
   int get preparedNativeBytes => _native?.preparedBytes ?? 0;
   int get nativeDecoderCount => _native?.decoderCount ?? 0;
   List<MixClip> get activeClips =>
-      _native?.activeClips ?? List.unmodifiable(_pool.activeClips.values);
+      (_signed?.accepted == true ? _signed!.backend.activeClips : null) ??
+      _native?.activeClips ??
+      List.unmodifiable(_pool.activeClips.values);
   int get activeVoiceCount => activeClips.length;
   Set<String> get pitchFallbackClipIds =>
       usesNativeBackend ? const {} : _pool.pitchFallbackClipIds;
@@ -120,8 +213,201 @@ class PlaybackEngine implements PlaybackEngineControls {
   Stream<void> get completedStream => _completionEvents.stream;
   Stream<Object> get playbackErrors => _errors.stream;
 
+  bool get hasSignedQueueLease => _signed != null;
+  bool get acceptsSignedQueueInput =>
+      _signed?.accepted == true && !_signed!.parked && _signed!.ownerCurrent();
+  bool get canStageSignedQueueBackend =>
+      !_disposed &&
+      !_signedActivationBusy &&
+      _signed == null &&
+      _native == null &&
+      !_nativeOpening &&
+      !hasClickOutputCustody &&
+      _model.isStraightListeningQueue &&
+      _clock.rate == 1 &&
+      !_clock.isScrubbing;
+
+  /// Transfer output custody only on the Queue command lane. Preparation does
+  /// not park the ordinary player; opening native output waits for voice drain.
+  Future<bool> activateSignedQueueBackend(
+      SignedQueueBackend backend, MixClip clip,
+      {required bool Function() stillCurrent,
+      required bool Function() ownerCurrent}) async {
+    if (!canStageSignedQueueBackend ||
+        !stillCurrent() ||
+        !clip.isActiveAt(_clock.positionMs) ||
+        backend.clock.isPlaying ||
+        backend.decoderCount != 1 ||
+        backend.preparedBytes <= 0) {
+      return false;
+    }
+    final lease = _signed = _SignedQueueLease(
+        backend, clip, ownerCurrent, _clock.positionMs, _clock.isPlaying);
+    bool current() =>
+        identical(_signed, lease) &&
+        !lease.parked &&
+        ownerCurrent() &&
+        stillCurrent();
+    if (_legacyPoolNeedsStart && !_clock.isPlaying) {
+      await _startLegacyPool();
+      if (!current()) return false;
+      await _pool.syncAt(lease.position, forceSeek: true);
+    }
+    if (!current()) return false;
+    final capture =
+        _pool.captureSingleSourceRead(clip.id, clip.queueItemId, clip.trackId);
+    if (capture == null) return false;
+    _signedActivationBusy = true;
+    try {
+      await _clock.pause();
+      lease.position = _clock.positionMs;
+      await _pool.pauseActive();
+      if (!current() || !clip.isActiveAt(lease.position)) return false;
+      final local =
+          await capture.read((voice) async => voice.currentLocalPositionMs);
+      if (!current() ||
+          local == null ||
+          local < 0 ||
+          local >= clip.selectedDurationMs) {
+        return false;
+      }
+      final global = clip.timelineStartMs + local;
+      lease.position = global;
+      if (lease.wasPlaying && backend.ordinaryRollbackAuthorized != null) {
+        lease.rollbackSource = _pool.retainSignedQueueRollbackSource(clip,
+            remoteUri: backend.ordinaryRollbackRemoteUri);
+        if (lease.rollbackSource == null) return false;
+      }
+      _legacyPoolNeedsStart = true;
+      await _pool.stop();
+      await _pool
+          .syncAt(global); // Also crosses any entered pool reconciliation.
+      if (!current()) return false;
+      final ack = await backend.activate(
+          globalPositionMs: global,
+          canonicalDurationMs: _model.durationMs,
+          playing: lease.wasPlaying,
+          stillCurrent: current);
+      if (!current() || ack == null) return false;
+      if (ack != global ||
+          backend.activeClips.length != 1 ||
+          !identical(backend.activeClips.single, clip) ||
+          backend.clock.durationMs != _model.durationMs ||
+          backend.clock.isPlaying != lease.wasPlaying) {
+        throw StateError('Invalid signed Queue activation');
+      }
+      lease.accepted = true;
+      await _rebind();
+      return current();
+    } finally {
+      _signedActivationBusy = false;
+    }
+  }
+
+  Future<void> _startLegacyPool({bool syncInitialPosition = true}) async {
+    if (!_legacyPoolNeedsStart) return;
+    await _pool.start(syncInitialPosition: syncInitialPosition);
+    _legacyPoolNeedsStart = false;
+  }
+
+  void parkSignedQueueBackend() {
+    final lease = _signed;
+    if (lease == null || lease.parked) return;
+    lease.parked = true;
+    lease.backend.park();
+  }
+
+  bool fenceSignedQueueHandback(SignedQueueHandbackRequest request) {
+    final lease = _signed;
+    if (lease == null ||
+        !acceptsSignedQueueInput ||
+        !identical(lease.backend, request.backend) ||
+        !request.fence()) {
+      return false;
+    }
+    lease.parked = true;
+    return true;
+  }
+
+  Future<SignedQueueHandbackCursor?> closeSignedQueueHandback(
+      SignedQueueHandbackRequest request) async {
+    if (!identical(_signed?.backend, request.backend)) return null;
+    SignedQueueHandbackCursor? receipt;
+    await releaseSignedQueueBackend(close: () async {
+      receipt = await request.close();
+    });
+    return receipt;
+  }
+
+  /// Close error retains the exclusive lease. No caller may resume ordinary
+  /// output on an uncertain drain. This is separate from selecting a cursor.
+  Future<void> releaseSignedQueueBackend(
+      {Future<void> Function()? close}) async {
+    final lease = _signed;
+    if (lease == null) return;
+    final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
+    parkSignedQueueBackend();
+    await (close ?? lease.backend.close)();
+    final observed = lease.backend.clock.positionMs;
+    final position = lease.accepted &&
+            observed >= onAir.timelineStartMs &&
+            observed <= onAir.timelineEndMs
+        ? observed
+        : lease.position;
+    _signed = null;
+    if (lease.rollbackSource case final source?) await source.release();
+    await _rebind();
+    await rebaseSignedQueueHandback(position);
+  }
+
+  /// Settle only the failed Start command. Later cleanup of an uncertain native
+  /// Close does not inherit the original automatic Play intent.
+  Future<void> rollbackSignedQueueActivation({
+    required bool Function() stillCurrent,
+  }) async {
+    final lease = _signed;
+    if (lease == null) return;
+    final source = lease.rollbackSource;
+    lease.rollbackSource = null;
+    try {
+      await releaseSignedQueueBackend();
+      final authorized = lease.backend.ordinaryRollbackAuthorized;
+      bool current() => stillCurrent() && (authorized?.call() ?? true);
+      if (!lease.wasPlaying ||
+          !current() ||
+          isPlaying ||
+          (authorized != null && _legacyPoolNeedsStart && source == null)) {
+        return;
+      }
+      await _playGuarded(
+          stillCurrent: current,
+          rollback: source == null ? null : (clip: lease.clip, source: source));
+    } finally {
+      if (source != null) await source.release();
+    }
+  }
+
+  Future<void> rebaseSignedQueueHandback(int globalMs) async {
+    _requireNoSignedQueueLease();
+    _forgetCompletionsAfter(globalMs);
+    _lastPositionMs = globalMs;
+    _manualPositionJumpPending = false;
+    await _clock.seek(globalMs);
+  }
+
+  final _signedEnds = StreamController<MixClip>.broadcast(sync: true);
+  Stream<MixClip> get signedQueueEnds => _signedEnds.stream;
+  void reportSignedQueueError(Object error) => _errors.add(error);
+
+  void _requireNoSignedQueueLease() {
+    if (_signed != null) {
+      throw StateError('Return the signed Queue lease on the Queue lane first');
+    }
+  }
+
   Future<void> selectPreparedBackend(
       {Map<String, String> expectedSourceHashes = const {}}) async {
+    _requireNoSignedQueueLease();
     if (_native != null) {
       _expectedHashes = {..._expectedHashes, ...expectedSourceHashes};
       return;
@@ -130,17 +416,25 @@ class PlaybackEngine implements PlaybackEngineControls {
       throw UnsupportedError(
           'Native prepared-stem playback is unavailable on this platform.');
     }
-    // Quiesce the original consumer before attaching the only native consumer.
-    await _clock.pause();
-    await _pool.loadMix(TimelineModel());
-    await _pool.stop();
-    final backend = _nativeFactory!();
-    _native = backend;
-    _expectedHashes = Map.of(expectedSourceHashes);
-    await _rebind();
+    if (_nativeOpening) throw StateError('Native prepared output is opening');
+    // This backend opens via FFI, outside the macOS just_audio retirement seal.
+    // Reserve its opening before yielding with _native still null.
+    _nativeOpening = true;
+    try {
+      await _clock.pause();
+      await _pool.loadMix(TimelineModel());
+      await _pool.stop();
+      final backend = _nativeFactory!();
+      _native = backend;
+      _expectedHashes = Map.of(expectedSourceHashes);
+      await _rebind();
+    } finally {
+      _nativeOpening = false;
+    }
   }
 
   Future<void> selectLegacyBackend() async {
+    _requireNoSignedQueueLease();
     final native = _native;
     if (native == null) return;
     final position = native.clock.positionMs;
@@ -214,23 +508,38 @@ class PlaybackEngine implements PlaybackEngineControls {
       StreamController<ClipCompletionEvent>.broadcast();
 
   TimelineModel _model = TimelineModel();
+  int? _parkedContinuationPosition;
   int _lastPositionMs = 0;
   bool _manualPositionJumpPending = false;
   final Set<String> _completedClipIds = {};
 
   VoicePool get pool => _pool;
-  TimelineClock get clock => _native?.clock ?? _clock;
+  TimelineClock get clock => _signed?.accepted == true
+      ? _signed!.backend.clock
+      : _native?.clock ?? _clock;
   TimelineModel get model => _model;
+  bool get isPreparingQueueContinuation => _parkedContinuationPosition != null;
+  Stream<({int fromMs, int toMs})> get ordinaryPlaybackAdvances {
+    final clock = _clock;
+    return clock is DefaultTimelineClock
+        ? clock.playbackAdvances
+        : const Stream.empty();
+  }
+
   ClickAuditionState get clickAuditionState => _clickAuditioner.state;
+  bool get hasClickOutputCustody => _clickAuditioner.hasOutputCustody;
+  Stream<void> get clickOutputCustodyChanges =>
+      _clickAuditioner.outputCustodyChanges;
   Stream<ClickAuditionState> get clickAuditionStateStream =>
       _clickAuditioner.stateStream;
   Stream<ClipCompletionEvent> get clipCompletionStream =>
       _clipCompletionController.stream;
 
   @override
-  int get positionMs => clock.positionMs;
+  int get positionMs => _parkedContinuationPosition ?? clock.positionMs;
   @override
-  int get durationMs => clock.durationMs;
+  int get durationMs =>
+      isPreparingQueueContinuation ? _model.durationMs : clock.durationMs;
   @override
   bool get isPlaying => clock.isPlaying;
   @override
@@ -239,6 +548,7 @@ class PlaybackEngine implements PlaybackEngineControls {
   Stream<bool> get isPlayingStream => _playingEvents.stream;
 
   Future<void> start() async {
+    _requireNoSignedQueueLease();
     if (!usesNativeBackend) await _pool.start();
   }
 
@@ -246,6 +556,7 @@ class PlaybackEngine implements PlaybackEngineControls {
     TimelineModel model, {
     bool preserveActivePlayback = false,
   }) async {
+    _requireNoSignedQueueLease();
     if (_native != null) {
       await _native!.load(model,
           preserveActivePlayback: preserveActivePlayback,
@@ -277,7 +588,69 @@ class PlaybackEngine implements PlaybackEngineControls {
     }
   }
 
+  /// Legacy signed-URL renewal prepares at a parked cursor. Only the exact
+  /// completed pool sync can install the model and publish its Queue owner.
+  Future<bool> prepareSourceRenewal(
+    TimelineModel model,
+    int positionMs, {
+    required String cueId,
+    required bool Function() canPublish,
+    required void Function() publish,
+    bool Function()? canLoad,
+    Set<String>? authoredRenewalCueIds,
+  }) async {
+    _requireNoSignedQueueLease();
+    assert(!usesNativeBackend);
+    if (_legacyPoolNeedsStart) {
+      if (!canPublish()) return false;
+      // Only after certified drain. The parked preparation owns the first
+      // sync: starting at the incumbent cursor would load the old URL first.
+      await _startLegacyPool(syncInitialPosition: false);
+      if (!canPublish()) return false;
+    }
+    var replacement = _clickAuditioner.beginModelReplacement(_model);
+    try {
+      return await _pool.prepareSourceRenewal(model, positionMs,
+          cueId: cueId,
+          canLoad: canLoad,
+          authoredRenewalCueIds: authoredRenewalCueIds, commit: () {
+        if (!canPublish()) return false;
+        _model = model;
+        replacement = _clickAuditioner.beginModelReplacement(model);
+        publish();
+        return true;
+      });
+    } finally {
+      unawaited(_clickAuditioner.completeModelReplacement(replacement));
+    }
+  }
+
+  /// Use the existing parked load/rollback transaction, but keep the trial's
+  /// clock coordinates private until the Queue accepts the prepared model.
+  Future<bool> prepareQueueContinuation(
+    TimelineModel model,
+    int positionMs, {
+    required String cueId,
+    required bool Function() canPublish,
+    required void Function() publish,
+  }) async {
+    if (usesNativeBackend || isPlaying || !canPublish()) return false;
+    _parkedContinuationPosition = this.positionMs;
+    try {
+      return await prepareSourceRenewal(model, positionMs,
+          cueId: cueId, canPublish: canPublish, publish: () {
+        _lastPositionMs = clock.positionMs;
+        _parkedContinuationPosition = null;
+        publish();
+        _positionEvents.add(clock.positionMs);
+      });
+    } finally {
+      _parkedContinuationPosition = null;
+    }
+  }
+
   void replaceMixMetadata(TimelineModel model) {
+    _requireNoSignedQueueLease();
     if (_native != null) {
       throw StateError(
           'Native metadata requires acknowledged replacePreparedMix.');
@@ -294,6 +667,7 @@ class PlaybackEngine implements PlaybackEngineControls {
   }
 
   ClickAuditionLease openClickAudition(ClickAuditionRequest request) {
+    _requireNoSignedQueueLease();
     if (_native != null) {
       throw UnsupportedError(
           'Click audition is unavailable on native prepared playback.');
@@ -305,7 +679,23 @@ class PlaybackEngine implements PlaybackEngineControls {
   Future<void> play() => playGuarded(stillCurrent: () => true);
 
   /// Checks intent immediately before clock and voice dispatch, not afterwards.
-  Future<void> playGuarded({required bool Function() stillCurrent}) async {
+  Future<void> playGuarded({required bool Function() stillCurrent}) =>
+      _playGuarded(stillCurrent: stillCurrent);
+
+  Future<void> playQueueHandbackGuarded(MixClip clip,
+          {required bool Function() stillCurrent,
+          bool alreadyPrepared = false}) =>
+      _playGuarded(
+          stillCurrent: stillCurrent,
+          requiredReadyClip: clip,
+          alreadyPrepared: alreadyPrepared);
+
+  Future<void> _playGuarded(
+      {required bool Function() stillCurrent,
+      MixClip? requiredReadyClip,
+      bool alreadyPrepared = false,
+      ({MixClip clip, ResolvedAudioSource source})? rollback}) async {
+    _requireNoSignedQueueLease();
     if (!stillCurrent()) return;
     if (_native != null) {
       await clock.play();
@@ -318,11 +708,30 @@ class PlaybackEngine implements PlaybackEngineControls {
       throw UnsupportedError(
           'Prepared stem playback requires the native backend.');
     }
+    if (_legacyPoolNeedsStart) {
+      await _startLegacyPool(syncInitialPosition: rollback == null);
+      if (!stillCurrent()) return;
+    }
     _pool.beginCoordinatedResume(stillCurrent: stillCurrent);
     var completed = false;
     try {
-      await _pool.syncAt(_clock.positionMs, forceSeek: true);
-      if (!stillCurrent()) return;
+      if (rollback == null) {
+        if (!alreadyPrepared) {
+          await _pool.syncAt(_clock.positionMs, forceSeek: true);
+        }
+      } else if (!await _pool.prepareSignedQueueRollback(
+          rollback.clip, _clock.positionMs, rollback.source,
+          stillCurrent: stillCurrent)) {
+        return;
+      }
+      final readyClip = rollback?.clip ?? requiredReadyClip;
+      if (!stillCurrent() ||
+          (readyClip != null &&
+              _pool.captureSingleSourceRead(
+                      readyClip.id, readyClip.queueItemId, readyClip.trackId) ==
+                  null)) {
+        return;
+      }
       await _clock.play();
       if (!stillCurrent()) return;
       await _pool.playActiveFromClock();
@@ -342,6 +751,7 @@ class PlaybackEngine implements PlaybackEngineControls {
 
   @override
   Future<void> pause() async {
+    _requireNoSignedQueueLease();
     if (_native != null) {
       await clock.pause();
       return;
@@ -352,16 +762,19 @@ class PlaybackEngine implements PlaybackEngineControls {
   }
 
   void beginScrub() {
+    _requireNoSignedQueueLease();
     clock.beginScrub();
     unawaited(_clickAuditioner.transportChanged(forceSeek: true));
   }
 
   void updateScrub(int globalMs) {
+    _requireNoSignedQueueLease();
     _markManualPositionJump();
     clock.updateScrub(globalMs);
   }
 
   Future<void> endScrub(int globalMs) async {
+    _requireNoSignedQueueLease();
     _markManualPositionJump();
     await clock.endScrub(globalMs);
     unawaited(_clickAuditioner.transportChanged(forceSeek: true));
@@ -369,6 +782,7 @@ class PlaybackEngine implements PlaybackEngineControls {
 
   @override
   Future<void> seek(int globalMs) async {
+    _requireNoSignedQueueLease();
     _markManualPositionJump();
     await clock.seek(globalMs);
     unawaited(_clickAuditioner.transportChanged(forceSeek: true));
@@ -376,6 +790,7 @@ class PlaybackEngine implements PlaybackEngineControls {
 
   Future<void> dispose() async {
     if (_disposed) return;
+    await releaseSignedQueueBackend();
     await _native?.close();
     _disposed = true;
     for (final sub in _subscriptions) {
@@ -391,16 +806,44 @@ class PlaybackEngine implements PlaybackEngineControls {
     await _completionEvents.close();
     await _runtimeEvents.close();
     await _errors.close();
+    await _signedEnds.close();
   }
 
   void _bind() {
+    final signed = _signed;
+    if (signed != null && signed.accepted) {
+      bool current() =>
+          identical(_signed, signed) && !signed.parked && signed.ownerCurrent();
+      _subscriptions
+        ..add(clock.positionMsStream.listen((position) {
+          if (current()) _positionEvents.add(position);
+        }))
+        ..add(clock.isPlayingStream.listen((playing) {
+          if (current()) _playingEvents.add(playing);
+        }))
+        ..add(clock.completedStream.listen((_) {
+          if (current()) _signedEnds.add(signed.clip);
+        }))
+        ..add(signed.backend.errors.listen((error) {
+          if (current()) {
+            parkSignedQueueBackend();
+            _errors.add(error);
+          }
+        }));
+      return;
+    }
+    final boundClock = clock;
     _subscriptions
-      ..add(clock.positionMsStream.listen((position) {
+      ..add(boundClock.positionMsStream.listen((position) {
+        if (_signed?.accepted == true || isPreparingQueueContinuation) return;
         _onPosition(position);
         _positionEvents.add(position);
       }))
-      ..add(clock.isPlayingStream.listen(_playingEvents.add))
-      ..add(clock.completedStream.listen((_) {
+      ..add(boundClock.isPlayingStream.listen((playing) {
+        if (_signed?.accepted != true) _playingEvents.add(playing);
+      }))
+      ..add(boundClock.completedStream.listen((_) {
+        if (_signed?.accepted == true) return;
         _emitNaturalCompletions();
         _completionEvents.add(null);
       }))

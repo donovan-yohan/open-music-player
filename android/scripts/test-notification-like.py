@@ -71,7 +71,8 @@ prelude+='''
  fun startContext(args:Bundle):ListenableFuture<SessionResult> = error("Large context outside Like fixture")
  // Clock transport is outside the Like fixture and must fail closed if entered.
  val CLOCK_SEEK="soundq.clock.seek.v1"
- fun seekClock(args:Bundle):ListenableFuture<SessionResult> = error("Clock outside Like fixture")
+ val PLAY_ALONG_SEEK="soundq.play-along.seek.v1"
+ fun seekClock(args:Bundle,playAlong:Boolean=false):ListenableFuture<SessionResult> = error("Clock outside Like fixture")
  // Listening speed is outside the Like fixture and must fail closed if entered.
  val SONG_SPEED="soundq.song.speed.v1";val RETIRE_PHONE_FILE="soundq.phone.retire.v1"
  fun songSpeed(args:Bundle):ListenableFuture<SessionResult> = error("Selected song speed outside Like fixture")

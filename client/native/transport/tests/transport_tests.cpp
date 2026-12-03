@@ -69,6 +69,203 @@ Snapshot snapshot(Engine& engine) {
     return result;
 }
 #include "natural_end_tests.hpp"
+Command djCommand(Operation op, uint64_t sequence, double value = 0, uint64_t generation = 1,
+                  uint64_t identity = 41) {
+    auto c = command(op, sequence, 0, generation, value);
+    c.expectedIdentity = identity;
+    return c;
+}
+void resident_manual_loop() {
+    Engine engine(48000);
+    const std::array<float, 16> pcm{0, 1, 1, -1, 2, -3, 3, -5, 4, -7, 5, -9, 6, -11, 7, -13};
+    const PcmWindow window{{{{pcm.data(), 0, 6}, {pcm.data() + 12, 6, 2}}}, 2};
+    check(engine.assignPaged(0, 1, 1, {8, 24000, 41, 1.5, true}, window), "signed assign");
+    check(engine.submit(command(Operation::Seek, 2, 0, 1, 4.25)), "seed fractional cursor");
+    check(engine.submit(command(Operation::Play, 3)), "loop play");
+    engine.render(nullptr, 0);
+    // Literal first appended opcode, so the unchanged renderer gives a runtime RED.
+    constexpr auto in = static_cast<Operation>(12);
+    static_assert(in == Operation::LoopIn);
+    check(engine.submit(djCommand(in, 4)), "LoopIn admitted on signed PCM");
+    check(engine.completedStructuralSequence() == 3, "admission is not LoopIn ACK");
+    std::array<float, 12> output{};
+    const auto heapBefore = heap_probe::operations.load();
+    const auto render = [&](uint32_t frames) {
+        heap_probe::callback = true;
+        engine.renderOutput(output.data(), frames, 71);
+        heap_probe::callback = false;
+    };
+    render(4);
+    auto deck = snapshot(engine).decks[0];
+    check(engine.completedStructuralSequence() == 4 && deck.performance.sequence == 4 &&
+          deck.performance.result == PerformanceResult::Applied && deck.performance.loopIn == 4.25 &&
+          deck.performance.loopOut == -1 && deck.sourceFrame == 7.25 && deck.traversalRevision == 2,
+          "LoopIn captures callback cursor without moving it");
+    check(engine.submit(djCommand(Operation::LoopOut, 5)), "LoopOut admitted");
+    check(engine.publishWindowRate(0, 6, 1, window, 2.5), "positive raw pace step during loop");
+    render(6);
+    deck = snapshot(engine).decks[0];
+    const std::array<float, 12> loopPcm{4.25F,-7.5F, 5.5F,-10, 6.75F,-12.5F,
+                                        5,-9, 6.25F,-11.5F, 4.5F,-8};
+    check(output == loopPcm, "every loop stereo sample, including fractional overshoot across decoded end");
+    check(engine.completedStructuralSequence() == 6 && deck.performance.sequence == 5 &&
+          deck.performance.result == PerformanceResult::Applied && deck.performance.loopIn == 4.25 &&
+          deck.performance.loopOut == 7.25 && deck.sourceFrame == 5.75 && deck.traversalRevision == 5 &&
+          deck.playing && !deck.naturalEndCount && !deck.eofCount && !deck.missingPcmFrames,
+          "loop keeps intent and never mints EOF on wrap");
+    check(engine.submit(djCommand(Operation::LoopExit, 7)), "LoopExit admitted");
+    render(4);
+    deck = snapshot(engine).decks[0];
+    check(output[0] == 5.75F && output[1] == -10.5F && output[2] == 7 && output[3] == -13 &&
+          output[4] == 0 && output[5] == 0 && output[6] == 0 && output[7] == 0,
+          "exit continues from current cursor through ordinary EOF");
+    check(engine.completedStructuralSequence() == 7 && deck.performance.sequence == 7 &&
+          deck.performance.result == PerformanceResult::Applied && deck.performance.loopIn == -1 &&
+          deck.performance.loopOut == -1 && deck.sourceFrame == 8 && !deck.playing && deck.eofCount == 1 &&
+          deck.naturalEndCount == 1 && deck.naturalEndTraversalRevision == 5 && deck.naturalEndOutputStreamEpoch == 71,
+          "same traversal completes naturally only after exit");
+    check(heap_probe::operations.load() == heapBefore, "manual loop callbacks are heap-free");
+}
+void resident_hot_cue() {
+    Engine engine(48000);
+    const std::array<float, 16> pcm{0, 1, 1, -1, 2, -3, 3, -5, 4, -7, 5, -9, 6, -11, 7, -13};
+    const PcmWindow window{{{{pcm.data(), 0, 8}}}, 1};
+    check(engine.assignPaged(0, 1, 1, {8, 48000, 41, 1, true}, window), "cue signed assign");
+    constexpr auto cue = static_cast<Operation>(15); // distinguish runtime refusal on pre-cue Engine
+    static_assert(cue == Operation::HotCueJump);
+    check(!engine.submit(djCommand(cue, 2, 2.5, 1, 99)), "cue refuses wrong source identity");
+    check(!engine.submit(djCommand(cue, 2, 8)), "cue refuses exact source end");
+    check(engine.submit(djCommand(cue, 2, 2.5)), "resident paused cue admitted");
+    std::array<float, 4> output{-1,-1,-1,-1};
+    engine.render(output.data(), 2);
+    auto deck = snapshot(engine).decks[0];
+    check(output == std::array<float, 4>{} && !deck.playing && deck.sourceFrame == 2.5 &&
+          deck.traversalRevision == 2 && deck.performance.sequence == 2 &&
+          deck.performance.result == PerformanceResult::Applied && engine.completedStructuralSequence() == 2,
+          "paused cue parks at exact fractional cursor with silence and callback ACK");
+    check(engine.submit(command(Operation::Play, 3)), "play from paused cue");
+    engine.render(output.data(), 1);
+    check(output[0] == 2.5F && output[1] == -4 && snapshot(engine).decks[0].sourceFrame == 3.5,
+          "Play resumes exact cue PCM");
+    check(engine.submit(djCommand(Operation::LoopIn, 4)), "mark before playing cue");
+    engine.render(output.data(), 1);
+    check(engine.submit(djCommand(Operation::LoopOut, 5)), "activate loop before playing cue");
+    engine.render(nullptr, 0);
+    check(snapshot(engine).decks[0].performance.loopOut == 4.5, "playing cue has a live loop to clear");
+    check(engine.submit(djCommand(cue, 6, 4.25)), "resident playing cue admitted");
+    engine.render(output.data(), 2);
+    deck = snapshot(engine).decks[0];
+    check(output == std::array<float, 4>{4.25F,-7.5F,5.25F,-9.5F} && deck.sourceFrame == 6.25 &&
+          deck.playing && deck.traversalRevision == 6 && deck.performance.sequence == 6 &&
+          deck.performance.result == PerformanceResult::Applied && deck.performance.loopIn == -1 &&
+          deck.performance.loopOut == -1 && !deck.eofCount && !deck.naturalEndCount &&
+          engine.completedStructuralSequence() == 6, "playing cue replaces loop with exact PCM without pausing or EOF");
+
+    // Replace a deck after cue playback, while a fresh loop is actively playing.
+    check(engine.submit(djCommand(Operation::LoopIn, 7)), "mark outgoing generation");
+    engine.render(output.data(), 1);
+    check(engine.submit(djCommand(Operation::LoopOut, 8)), "loop outgoing generation");
+    engine.render(nullptr, 0);
+    deck = snapshot(engine).decks[0];
+    check(deck.playing && deck.performance.loopIn == 6.25 && deck.performance.loopOut == 7.25,
+          "retiring loop really exists");
+    check(engine.assignPaged(0, 9, 2, {8, 48000, 41, 1, true}, window), "same identity, new generation");
+    check(!engine.submit(djCommand(cue, 10, 4)), "stale same-identity cue refused behind replacement");
+    check(!engine.submit(djCommand(Operation::LoopExit, 10)), "stale same-identity loop exit refused behind replacement");
+    engine.render(output.data(), 2);
+    deck = snapshot(engine).decks[0];
+    check(output == std::array<float, 4>{} && deck.generation == 2 && deck.identity == 41 &&
+          !deck.playing && deck.sourceFrame == 0 && deck.traversalRevision == 9 &&
+          deck.performance.result == PerformanceResult::None && deck.performance.sequence == 0 &&
+          deck.performance.loopIn == -1 && deck.performance.loopOut == -1,
+          "replacement inherits no loop mark, cue destination or receipt");
+    check(engine.submit(djCommand(cue, 10, 1.25, 2)), "fresh matching generation cue admitted");
+    engine.render(nullptr, 0);
+    check(snapshot(engine).decks[0].sourceFrame == 1.25 && engine.completedStructuralSequence() == 10,
+          "fresh generation cue applies after stale refusals");
+}
+void resident_performance_coverage() {
+    Engine engine(48000);
+    const std::array<float, 16> pcm{0, 1, 1, -1, 2, -3, 3, -5, 4, -7, 5, -9, 6, -11, 7, -13};
+    const PcmWindow noGuard{{{{pcm.data(), 0, 3}}}, 1};
+    const PcmWindow throughGuard{{{{pcm.data(), 0, 3}, {pcm.data() + 6, 3, 1}}}, 2};
+    check(engine.assignPaged(0, 1, 1, {8, 24000, 41, 1, true}, noGuard), "partially resident signed assign");
+    check(engine.submit(command(Operation::Seek, 2, 0, 1, 1.25)), "partial seed");
+    check(engine.submit(command(Operation::Play, 3)), "partial play");
+    check(engine.submit(djCommand(Operation::LoopIn, 4)), "partial mark");
+    std::array<float, 4> pcmOut{};
+    engine.render(pcmOut.data(), 2);
+    check(pcmOut == std::array<float, 4>{1.25F,-1.5F,1.75F,-2.5F}, "source reaches pending out through valid taps");
+    check(engine.submit(djCommand(Operation::LoopOut, 5)), "guardless LoopOut reaches callback");
+    engine.render(pcmOut.data(), 2);
+    auto deck = snapshot(engine).decks[0];
+    check(engine.completedStructuralSequence() == 5 && deck.performance.sequence == 5 &&
+          deck.performance.result == PerformanceResult::Refused && deck.performance.loopIn == 1.25 &&
+          deck.performance.loopOut == -1 && deck.traversalRevision == 2 && deck.sourceFrame == 2.25 &&
+          deck.missingPcmFrames == 2 && deck.playing && pcmOut == std::array<float, 4>{},
+          "missing guard refuses arm, then silence holds exact source time");
+    check(engine.submit(djCommand(Operation::HotCueJump, 6, 6.5)), "nonresident cue reaches callback");
+    engine.render(nullptr, 0);
+    deck = snapshot(engine).decks[0];
+    check(engine.completedStructuralSequence() == 6 && deck.performance.sequence == 6 &&
+          deck.performance.result == PerformanceResult::Refused && deck.performance.loopIn == 1.25 &&
+          deck.sourceFrame == 2.25 && deck.traversalRevision == 2 && deck.playing,
+          "cue refusal leaves both cursor and pending loop alone");
+
+    check(engine.publishWindow(0, 7, 1, throughGuard), "worker supplies guard in same FIFO");
+    check(engine.submit(djCommand(Operation::LoopOut, 8)), "retry loop arm");
+    engine.render(pcmOut.data(), 2);
+    deck = snapshot(engine).decks[0];
+    check(deck.performance.loopOut == 2.25 && deck.sourceFrame == 1.25 && deck.traversalRevision == 8 &&
+          pcmOut == std::array<float, 4>{1.25F,-1.5F,1.75F,-2.5F}, "exact excluded endpoint wraps immediately");
+    const PcmWindow tail{{{{pcm.data() + 6, 3, 1}}}, 1};
+    check(engine.publishWindow(0, 9, 1, tail), "simulate rolling eviction of loop start");
+    engine.render(pcmOut.data(), 2);
+    deck = snapshot(engine).decks[0];
+    check(pcmOut == std::array<float, 4>{} && deck.sourceFrame == 1.25 && deck.missingPcmFrames == 4 &&
+          deck.playing && deck.performance.loopOut == 2.25 && !deck.eofCount && !deck.naturalEndCount,
+          "active loop starves without drift or natural EOF");
+    check(engine.publishWindow(0, 10, 1, throughGuard), "restore evicted loop extent");
+    engine.render(pcmOut.data(), 2);
+    check(pcmOut == std::array<float, 4>{1.25F,-1.5F,1.75F,-2.5F} &&
+          snapshot(engine).decks[0].sourceFrame == 1.25, "restored coverage resumes exact loop bytes");
+    check(engine.publishWindowRate(0, 11, 1, throughGuard, 3.5), "set stride greater than loop length");
+    engine.render(pcmOut.data(), 2);
+    check(pcmOut == std::array<float, 4>{1.25F,-1.5F,2,-3} &&
+          snapshot(engine).decks[0].sourceFrame == 1.75, "one output step can cross more than one bound");
+
+    auto top = command(Operation::BeginScratchHeld, 12);
+    top.gesture = 1;
+    check(engine.submit(top), "existing top Begin takes custody from loop");
+    check(!engine.submit(djCommand(Operation::HotCueJump, 13, 1.25)), "DJ jump cannot interrupt leased scratch");
+    engine.render(nullptr, 0);
+    deck = snapshot(engine).decks[0];
+    check(deck.scratching && deck.gesture == 1 && deck.sourceFrame == 1.75 &&
+          deck.performance.loopIn == -1 && deck.performance.loopOut == -1, "scratch starts at actual cursor with no loop");
+}
+void performance_mode_is_explicit() {
+    Engine engine(48000);
+    const std::array<float, 16> pcm{1, -2, 2, -4, 3, -6, 4, -8, 5, -10, 6, -12, 7, -14, 8, -16};
+    const PcmWindow window{{{{pcm.data(), 0, 8}}}, 1};
+    check(!engine.assignPaged(0, 1, 1, {0, 48000, 41, 1, true}, window), "unsealed signed mode refused");
+    check(engine.assignPaged(0, 1, 1, {8, 48000, 41}, window), "ordinary paged assign remains default");
+    check(!engine.submit(djCommand(Operation::LoopIn, 2)), "ordinary/prepared pages cannot arm loop");
+    check(!engine.submit(djCommand(Operation::HotCueJump, 2, 2)), "ordinary/prepared pages cannot jump cue");
+    check(engine.submit(command(Operation::Play, 2)), "ordinary Play unaffected");
+    std::array<float, 2> out{};
+    engine.render(out.data(), 1);
+    check(out == std::array<float, 2>{1,-2} && snapshot(engine).decks[0].sourceFrame == 1, "ordinary PCM control");
+
+    check(engine.assignPaged(0, 3, 2, {8, 48000, 41, 1, true}, window), "signed raw mode selected explicitly");
+    check(engine.assignPaged(1, 4, 1, {8, 48000, 42}, window), "ordinary independent deck");
+    check(!engine.crossfade(5, 0, 2, 1, 1, 2), "signed raw mode cannot enter EOF-owned queue overlap");
+    check(engine.unassign(1, 5, 1), "remove peer before isolated stem guard");
+    check(!engine.bindPreparedStem(6, {41, 2, 8, 48000}, window), "signed raw mode cannot carry traversal-based stems");
+    check(engine.submit(djCommand(Operation::HotCueJump, 6, 2, 2)), "refused incompatible commands consume no sequence");
+    engine.render(nullptr, 0);
+    const auto deck = snapshot(engine).decks[0];
+    check(deck.performance.result == PerformanceResult::Applied && deck.sourceFrame == 2, "signed source is cue-capable");
+}
 void ordinary_playback() {
     const std::vector<float> pcm{1, -1, 2, -2, 3, -3, 4, -4};
     Engine engine(48000);
@@ -295,6 +492,63 @@ void admission_and_capacity() {
     check(leased.submit(end), "fresh sequence retries terminal after intervening move");
     leased.render(nullptr, 0);
     check(!snapshot(leased).decks[0].scratching, "terminal retry retires lease");
+}
+void resident_atomic_admission() {
+    const std::vector<float> pcm(8192, 0.25F);
+    std::array<float, 256> output{};
+    Engine engine(48000);
+    assign(engine, pcm);
+    check(engine.submit(command(Operation::Seek, 2, 0, 1, 2048)), "seed resident cursor");
+    check(engine.submit(command(Operation::Play, 3)), "seed playing intent");
+    engine.render(output.data(), 1);
+
+    uint64_t sequence = 4;
+    const auto fill = [&](unsigned slots) {
+        for (unsigned i = 0; i < slots; ++i)
+            check(engine.submit(command(Operation::SetGain, sequence++, 0, 1, 1)), "fill FIFO");
+    };
+    const auto before = heap_probe::operations.load();
+    const auto consume = [&](uint32_t frames) {
+        heap_probe::callback = true;
+        engine.render(output.data(), frames);
+        heap_probe::callback = false;
+    };
+    fill(63);
+    auto begin = command(Operation::BeginScratchHeld, sequence++); begin.gesture = 7;
+    check(engine.submit(begin), "held Begin fits exactly one slot");
+    check(!engine.submit(command(Operation::SetGain, sequence, 0, 1, 1)), "FIFO full after held Begin");
+    consume(128);
+    const auto held = snapshot(engine).decks[0];
+    check(held.heldZero && held.lastMoveSequence == begin.sequence && held.gesture == 7,
+          "zero target and lease consumed together");
+    check(engine.completedStructuralSequence() == begin.sequence, "single Begin receipt");
+
+    fill(64);
+    auto pause = command(Operation::PauseRestorePace, sequence, 0, 1, 1); pause.gesture = 7;
+    check(!engine.submit(pause), "full queue refuses atomic Pause");
+    check(engine.move({0, 1, 7, sequence++, 0, -0.5}), "refused Pause leaves sequence and gesture available");
+    consume(128);
+    const auto moving = snapshot(engine).decks[0];
+    check(moving.playing && moving.gesture == 7 && moving.sourceFrame < held.sourceFrame,
+          "same lease still consumes reverse PCM after refusal");
+
+    check(engine.move({0, 1, 7, sequence++, 0, 0.75}), "publish move before Pause");
+    fill(63);
+    pause.sequence = sequence;
+    pause.gesture = 0;
+    check(!engine.submit(pause), "Pause refuses wrong gesture without consuming final slot");
+    pause.gesture = 7;
+    check(engine.submit(pause), "Pause, retire and settle fit one remaining slot");
+    check(!engine.move({0, 1, 7, sequence + 1, 0, -0.5}), "accepted Pause closes move lane");
+    consume(1);
+    const auto paused = snapshot(engine).decks[0];
+    check(!paused.playing && !paused.scratching && !paused.gesture && paused.rate == 1,
+          "Pause retires gesture and settles base at once");
+    check(paused.sourceFrame == moving.sourceFrame && paused.lastMoveSequence == moving.lastMoveSequence &&
+          paused.traversalRevision == begin.sequence && output[0] == 0 && output[1] == 0,
+          "Pause parks at native cursor without consuming pending movement");
+    check(engine.completedStructuralSequence() == pause.sequence, "single Pause receipt");
+    check(heap_probe::operations.load() == before, "held Begin, Move and Pause callbacks are heap-free");
 }
 void bounds_retirement_and_restore() {
     const std::vector<float> pcm{2, -2, 4, -4, 6, -6, 8, -8};
@@ -553,13 +807,18 @@ void coalescing_and_callback_heap() {
 
 int main() {
     try {
-        const std::array<std::pair<const char*, void(*)()>, 11> families{{
+        const std::array<std::pair<const char*, void(*)()>, 16> families{{
             {"natural_completion_receipts", natural_completion_receipts},
             {"ordinary_playback", ordinary_playback},
+            {"resident_manual_loop", resident_manual_loop},
+            {"resident_hot_cue", resident_hot_cue},
+            {"resident_performance_coverage", resident_performance_coverage},
+            {"performance_mode_is_explicit", performance_mode_is_explicit},
             {"endpoint_seek_completion", endpoint_seek_completion},
             {"fractional_pause_seek", fractional_pause_seek},
             {"scratch_lease_and_ramps", scratch_lease_and_ramps},
             {"admission_and_capacity", admission_and_capacity},
+            {"resident_atomic_admission", resident_atomic_admission},
             {"bounds_retirement_and_restore", bounds_retirement_and_restore},
             {"gain_and_partition_invariance", gain_and_partition_invariance},
             {"four_deck_independence", four_deck_independence},

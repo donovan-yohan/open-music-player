@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:audio_service/audio_service.dart' as audio;
+import 'package:http/http.dart' as http;
+import 'package:just_audio/just_audio.dart' show LoopMode;
 import 'package:open_music_player/core/audio/mix_audio_handler.dart';
 import 'package:open_music_player/core/audio/player_presentation.dart';
 import 'package:open_music_player/core/audio/song_row_presentation.dart';
@@ -20,6 +23,7 @@ import 'package:open_music_player/core/audio/queue_continuation.dart';
 import 'package:open_music_player/core/audio/queue_ordering.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
@@ -28,8 +32,13 @@ import 'package:open_music_player/core/audio/playback_queue_projection.dart'
 
 import 'support/fake_voice.dart';
 
+import 'support/radio_request_fixture.dart';
+
+part 'similar_track_radio_continuation_cases.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  _testSimilarTrackRadio();
 
   for (final outcome in [
     'success',
@@ -1044,33 +1053,39 @@ void main() {
 class _Harness {
   _Harness(
       {QueueContinuationSource? continuationSource,
+      SimilarTrackRadioContinuationSource? radioContinuationSource,
+      SignedAudioUrlService? signedAudioUrlService,
       QueuePersistenceStore? persistence,
       Future<String?> Function()? accountIdProvider,
       Completer<void>? signingGate,
+      Future<void> Function(Uri)? beforeVoiceLoad,
       Duration continuationTimeout = const Duration(seconds: 15)}) {
     clock = DefaultTimelineClock(
       now: () => now,
       uiTickInterval: const Duration(hours: 1),
     );
-    engine = _GatedEngine(clock, voices: voices);
+    engine =
+        _GatedEngine(clock, voices: voices, beforeVoiceLoad: beforeVoiceLoad);
     playback = PlaybackState(
       engine,
-      signedAudioUrlService: SignedAudioUrlService.withRequester((body) async {
-        final ids = (body['trackIds'] as List).cast<int>();
-        if (ids.contains(90)) await signingGate?.future;
-        return {
-          'urls': [
-            for (final id in ids)
-              {
-                'trackId': id,
-                'url': 'https://example.com/$id.mp3',
-                'expiresAt': DateTime.utc(2027).toIso8601String(),
-              },
-          ],
-          'unavailable': <Map<String, dynamic>>[],
-        };
-      }),
+      signedAudioUrlService: signedAudioUrlService ??
+          SignedAudioUrlService.withRequester((body) async {
+            final ids = (body['trackIds'] as List).cast<int>();
+            if (ids.contains(90)) await signingGate?.future;
+            return {
+              'urls': [
+                for (final id in ids)
+                  {
+                    'trackId': id,
+                    'url': 'https://example.com/$id.mp3',
+                    'expiresAt': DateTime.utc(2027).toIso8601String(),
+                  },
+              ],
+              'unavailable': <Map<String, dynamic>>[],
+            };
+          }),
       continuationSource: continuationSource,
+      radioContinuationSource: radioContinuationSource,
       persistence: persistence,
       accountIdProvider: accountIdProvider,
       continuationBatchSize: 2,
@@ -1106,11 +1121,13 @@ class _Harness {
 
 // The real engine and controller run; only the async engine boundary is held.
 class _GatedEngine extends PlaybackEngine {
-  _GatedEngine(DefaultTimelineClock clock, {List<_CountingVoice>? voices})
+  _GatedEngine(DefaultTimelineClock clock,
+      {List<_CountingVoice>? voices,
+      Future<void> Function(Uri)? beforeVoiceLoad})
       : super.withClock(
             clock: clock,
             voiceFactory: () {
-              final voice = _CountingVoice();
+              final voice = _CountingVoice(beforeVoiceLoad);
               voices?.add(voice);
               return voice;
             });
@@ -1176,8 +1193,15 @@ class _IntentAuthService extends AuthService {
 }
 
 class _CountingVoice extends FakeVoice {
-  _CountingVoice() : super('counting');
+  _CountingVoice(this.beforeLoad) : super('counting');
+  final Future<void> Function(Uri)? beforeLoad;
   final playedSources = <String>[];
+  @override
+  Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
+    if (beforeLoad != null) await beforeLoad!(source);
+    await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
+  }
+
   @override
   Future<void> play() async {
     playedSources.add(loads.last.toString());

@@ -113,6 +113,9 @@ class Track {
   final String? sourceType;
   final String? storageKey;
   final int? fileSizeBytes;
+  // Only the live authenticated Library parser provides this ephemeral token.
+  // Not persisted, merged into copies, or included in ordinary Queue payloads.
+  final String? librarySourceRevision;
   final String? codec;
   final int? bitrateKbps;
   final int? sampleRateHz;
@@ -169,6 +172,7 @@ class Track {
     this.sourceType,
     this.storageKey,
     this.fileSizeBytes,
+    this.librarySourceRevision,
     this.codec,
     this.bitrateKbps,
     this.sampleRateHz,
@@ -311,6 +315,10 @@ class Track {
       artist: json['artist'] as String?,
       album: json['album'] as String?,
       durationMs: json['duration_ms'] as int?,
+      librarySourceRevision: switch (json['source_revision']) {
+        final String revision => revision,
+        _ => null,
+      },
       version: json['version'] as String?,
       mbRecordingId: json['mb_recording_id'] as String?,
       mbReleaseId: json['mb_release_id'] as String?,

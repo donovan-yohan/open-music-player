@@ -47,6 +47,18 @@ Response:
 
 Signed URLs are bearer credentials. Do not log them, store them long term, or send them to analytics.
 
+### Exact Library selection
+
+For one track, pass the selected Library row's `source_revision` (requested in the Library `fields` list) as `librarySourceRevision`. The request must supply exactly one ID and a 64-character lowercase hexadecimal revision. Only omission selects ordinary playback; an empty, null, wrongly typed, or malformed revision returns `400 INVALID_REQUEST` without falling back.
+
+A successful exact descriptor echoes `librarySourceRevision` and includes `sourceSha256` for the selected rendition. The revision binds the account, membership and rendition incarnations, and the Library catalog duration; that duration is not a verified source extent. A removed membership returns `404 TRACK_NOT_FOUND`; a stale revision returns `409 LIBRARY_SOURCE_CHANGED`. The server checks the same revision in a fresh database snapshot after object stat and again after signing and any optional duration proof. The final snapshot is the issuance decision: no URL is returned if that check fails, and later changes do not revoke a previously issued URL.
+
+### Optional exact source duration
+
+Use `POST /api/v1/playback/urls?includeSourceDuration=1` with either request form to request a duration proof for one distinct track ID. The query option must appear once with value `1`; requests without the opt-in and requests with multiple distinct IDs do not open object bodies on the backend.
+
+An eligible immutable download WAV can return `sourceDurationMs` alongside `sourceRevision`. It is a positive integer, `floor(source frames * 1000 / source sample rate)`, from whole PCM16 mono/stereo frames. The backend checks the full internal storage GET against the recorded size and SHA-256. If eligibility, byte verification, or bounded read completion fails, `sourceDurationMs` is omitted and the ordinary signed URL remains usable. Clients must handle omission; catalog duration is not this proof.
+
 ## Error behavior
 
 - Missing/invalid auth: `401` from auth middleware.

@@ -2,6 +2,8 @@ import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 
+import 'playback_media_item_source.dart';
+
 /// Returns the collection order to pass to `PlaybackState.playQueue`.
 ///
 /// [shuffled] is a one-shot permutation of this launch only. It deliberately
@@ -41,7 +43,8 @@ String itemOrigin(MediaItem item) =>
 /// Returns a copy of [item] tagged with [origin], preserving any existing
 /// extras (signed url, expiry, local path, ...).
 MediaItem markOrigin(MediaItem item, String origin) =>
-    item.copyWith(extras: {...?item.extras, 'itemOrigin': origin});
+    copyPlaybackSourceBinding(
+        item, item.copyWith(extras: {...?item.extras, 'itemOrigin': origin}));
 
 /// The index at which a newly enqueued *manual* item should be inserted so that
 /// manual items play before the context tail: after the current item and any

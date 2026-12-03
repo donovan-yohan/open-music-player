@@ -1,0 +1,4020 @@
+import Darwin
+import Foundation
+import CoreFoundation
+import CoreAudio
+
+// Inventory is advisory; the host still qualifies the exact device and
+// negotiated map before the only authorized initial output open.
+struct SignedQueueHeadphoneCandidate {
+  let uid: String
+  let name: String
+  let nominalRate: Double
+  let supported: Bool
+
+  static func readCoreAudio() -> [Self]? {
+    func property(_ selector: UInt32, _ scope: UInt32 = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+      AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+    func read<T>(_ object: AudioObjectID, _ selector: UInt32, _ initial: T) -> T? {
+      var address = property(selector), value = initial
+      var size = UInt32(MemoryLayout<T>.size)
+      let result = withUnsafeMutableBytes(of: &value) {
+        AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0.baseAddress!)
+      }
+      return result == noErr && size == MemoryLayout<T>.size ? value : nil
+    }
+    func string(_ object: AudioObjectID, _ selector: UInt32) -> String? {
+      guard let result = read(object, selector, Optional<Unmanaged<CFString>>.none), let value = result else { return nil }
+      return value.takeRetainedValue() as String
+    }
+    func outputShape(_ device: AudioObjectID) -> [UInt32]? {
+      var address = property(kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeOutput)
+      let stride = MemoryLayout<AudioBuffer>.stride
+      guard let header = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) else { return nil }
+      var size: UInt32 = 0
+      guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
+        size >= header, size <= header + 2 * stride else { return nil }
+      let storage = UnsafeMutableRawPointer.allocate(byteCount: max(Int(size), MemoryLayout<AudioBufferList>.size),
+        alignment: MemoryLayout<AudioBufferList>.alignment)
+      defer { storage.deallocate() }
+      let expected = size
+      guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, storage) == noErr, size == expected else { return nil }
+      let list = storage.assumingMemoryBound(to: AudioBufferList.self)
+      guard Int(size) == header + Int(list.pointee.mNumberBuffers) * stride else { return nil }
+      return UnsafeMutableAudioBufferListPointer(list).map(\.mNumberChannels)
+    }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var address = property(kAudioHardwarePropertyDevices)
+    var size: UInt32 = 0
+    let stride = UInt32(MemoryLayout<AudioDeviceID>.stride)
+    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
+      size <= 256 * stride, size % stride == 0 else { return nil }
+    if size == 0 { return [] }
+    var devices = [AudioDeviceID](repeating: 0, count: Int(size / stride))
+    let expected = size
+    let status = devices.withUnsafeMutableBytes {
+      AudioObjectGetPropertyData(system, &address, 0, nil, &size, $0.baseAddress!)
+    }
+    guard status == noErr, size == expected else { return nil }
+    var candidates: [Self] = []
+    for device in devices {
+      // Fail closed on incomplete UID inventory, even for ineligible devices:
+      // an unread UID could be a duplicate of an otherwise eligible choice.
+      guard let uid = string(device, kAudioDevicePropertyDeviceUID), !uid.isEmpty else { return nil }
+      let flx4 = read(device, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1 &&
+        read(device, kAudioDevicePropertyTransportType, UInt32(0)) == kAudioDeviceTransportTypeUSB &&
+        string(device, kAudioObjectPropertyModelName) == "DDJ-FLX4"
+      let shape = flx4 ? outputShape(device) : nil
+      let supported = shape == [4] || shape == [2, 2]
+      let rate = supported ? (read(device, kAudioDevicePropertyNominalSampleRate, Float64(0)) ?? 0) : 0
+      let name = supported ? string(device, kAudioObjectPropertyName) ?? "DDJ-FLX4" : ""
+      candidates.append(Self(uid: uid, name: name, nominalRate: rate, supported: supported))
+    }
+    return candidates
+  }
+}
+
+private let transportOK = sq_transport_result(SQ_TRANSPORT_OK)
+private let transportBusy = sq_transport_result(SQ_TRANSPORT_BUSY)
+
+// Match the C header's imported types, including its opaque host and out-pointers.
+// The production loader has no search path or environment override.
+struct SignedQueueNativeAPI {
+  typealias Create = @convention(c) (UInt64, UInt32, UInt32, UnsafeMutablePointer<OpaquePointer?>) -> sq_transport_result
+  typealias Attach = @convention(c) (OpaquePointer, UInt64, UInt64, UInt64, Int32, Double) -> sq_transport_result
+  typealias Poll = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_file_state_v1>) -> sq_transport_result
+  typealias Detach = @convention(c) (OpaquePointer, UInt64, UInt64, UInt64, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+  typealias Output = @convention(c) (OpaquePointer, UInt64) -> sq_transport_result
+  typealias Control = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+  typealias Snapshot = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_snapshot_v1>) -> sq_transport_result
+  typealias Close = @convention(c) (UnsafeMutablePointer<OpaquePointer?>, UInt64) -> sq_transport_result
+
+  typealias TerminalClose = @convention(c) (UnsafeMutablePointer<OpaquePointer?>, UInt64, UInt64, UnsafeMutablePointer<sq_transport_close_outcome_v1>) -> sq_transport_result
+
+  struct TwoSlot {
+    typealias Stage = @convention(c) (OpaquePointer, UInt64, UInt32, UInt64, UInt64, Int32, Double) -> sq_transport_result
+    typealias Assignment = @convention(c) (OpaquePointer, UInt64, UInt32, UInt64, UInt64, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Control = @convention(c) (OpaquePointer, UInt64, UInt32, UnsafePointer<sq_transport_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Poll = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_snapshot_v2>) -> sq_transport_result
+
+    let stage: Stage
+    let commit: Assignment
+    let control: Control
+    let detach: Assignment
+    let poll: Poll
+  }
+
+  struct Mixer {
+    typealias Submit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_mixer_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Read = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_mixer_receipt_v1>) -> sq_transport_result
+
+    let submit: Submit
+    let read: Read
+    let eqSubmit: Submit?
+  }
+
+
+  struct MasterReader {
+    typealias Open = @convention(c) (OpaquePointer, UInt64, UInt64, UnsafeMutablePointer<OpaquePointer?>) -> sq_transport_result
+    typealias Next = @convention(c) (OpaquePointer, UInt64, UInt64, UnsafeMutablePointer<sq_transport_master_contribution_v1>) -> sq_transport_result
+    typealias Release = @convention(c) (UnsafeMutablePointer<OpaquePointer?>, UInt64) -> sq_transport_result
+    let open: Open
+    let next: Next
+    let release: Release
+  }
+
+  struct HeadphoneRoute {
+    typealias Open = @convention(c) (OpaquePointer, UInt64, UnsafePointer<CChar>) -> sq_transport_result
+    typealias Read = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_route_state_v1>) -> sq_transport_result
+
+    let open: Open
+    let read: Read
+  }
+
+  struct ManualLoop {
+    typealias Submit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_loop_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Read = @convention(c) (OpaquePointer, UInt64, UInt32, UnsafeMutablePointer<sq_transport_loop_receipt_v1>) -> sq_transport_result
+
+    let submit: Submit
+    let read: Read
+  }
+
+  struct HotCue {
+    typealias Submit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_hotcue_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Read = @convention(c) (OpaquePointer, UInt64, UInt32, UnsafeMutablePointer<sq_transport_hotcue_receipt_v1>) -> sq_transport_result
+
+    let submit: Submit
+    let read: Read
+  }
+
+  let image: Image
+  let create: Create
+  let attach: Attach
+  let poll: Poll
+  let detach: Detach
+  let openPaused: Output
+  let startOutput: Output
+  let control: Control
+  let snapshot: Snapshot
+  let close: Close
+  let terminalClose: TerminalClose?
+  typealias VacantClose = @convention(c) (UnsafeMutablePointer<OpaquePointer?>, UInt64, UnsafePointer<sq_transport_vacant_a_continue_key_v1>, UnsafeMutablePointer<sq_transport_vacant_a_close_outcome_v1>) -> sq_transport_result
+  var vacantClose: VacantClose? = nil
+  let twoSlot: TwoSlot?
+  let mixer: Mixer?
+  let headphoneRoute: HeadphoneRoute?
+  let manualLoop: ManualLoop?
+  let hotCue: HotCue?
+  typealias PlayPause = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_play_pause_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+  var playPause: PlayPause? = nil
+  typealias PollPlay = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_play_snapshot_v1>) -> sq_transport_result
+  var pollPlay: PollPlay? = nil
+
+  struct Replacement {
+    typealias Stage = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, Int32, Double) -> sq_transport_result
+    typealias Poll = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, UnsafeMutablePointer<sq_transport_replacement_state_v1>) -> sq_transport_result
+    typealias Commit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Cancel = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>) -> sq_transport_result
+    let stage: Stage
+    let poll: Poll
+    let commit: Commit
+    let cancel: Cancel
+  }
+  var replacement: Replacement? = nil
+  struct VacantReplacement {
+    typealias Read = @convention(c) (OpaquePointer, UInt64, UInt64, UnsafeMutablePointer<sq_transport_vacant_peer_v1>) -> sq_transport_result
+    typealias Stage = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, UnsafePointer<sq_transport_vacant_peer_v1>, Int32, Double) -> sq_transport_result
+    typealias Commit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, UnsafePointer<sq_transport_vacant_peer_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    let read: Read
+    let stage: Stage
+    let commit: Commit
+  }
+  var vacantReplacement: VacantReplacement? = nil
+  var masterReader: MasterReader? = nil
+
+  var explicitlyCommitsPrimary: Bool {
+    manualLoop != nil || hotCue != nil || replacement != nil
+  }
+
+  final class Image {
+    let handle: UnsafeMutableRawPointer
+    init(_ handle: UnsafeMutableRawPointer) { self.handle = handle }
+    deinit { dlclose(handle) }
+  }
+
+  static func bundled(in bundle: Bundle = .main) throws -> Self {
+    guard let directory = bundle.privateFrameworksURL else { throw SignedQueueError("unavailable") }
+    return try load(directory.appendingPathComponent("libsoundq_device.dylib", isDirectory: false))
+  }
+
+  // Also used by the offline fixture with the fake-platform build of this ABI.
+  static func load(_ url: URL) throws -> Self {
+    let path = url.resolvingSymlinksInPath().path
+    guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST | RTLD_NODELETE) else {
+      throw SignedQueueError("unavailable")
+    }
+    let image = Image(handle)
+    func symbol<T>(_ name: String, _: T.Type) throws -> T {
+      var info = Dl_info()
+      guard let entry = dlsym(handle, name), dladdr(entry, &info) == 1, let filename = info.dli_fname,
+        URL(fileURLWithPath: String(cString: filename)).resolvingSymlinksInPath().path == path else {
+        throw SignedQueueError("unavailable")
+      }
+      return unsafeBitCast(entry, to: T.self)
+    }
+    // The additive surface is all-or-nothing. Existing v1 playback still loads
+    // without it; B never falls back to unversioned (A) source operations.
+    let twoSlot = try? TwoSlot(
+      stage: symbol("sq_transport_stage_fd_v2", TwoSlot.Stage.self),
+      commit: symbol("sq_transport_commit_v2", TwoSlot.Assignment.self),
+      control: symbol("sq_transport_control_v2", TwoSlot.Control.self),
+      detach: symbol("sq_transport_detach_v2", TwoSlot.Assignment.self),
+      poll: symbol("sq_transport_poll_v2", TwoSlot.Poll.self))
+    let mixer = twoSlot.flatMap { _ in
+      try? Mixer(submit: symbol("sq_transport_mixer_submit_v1", Mixer.Submit.self),
+        read: symbol("sq_transport_mixer_read_v1", Mixer.Read.self),
+        eqSubmit: try? symbol("sq_transport_mixer_submit_v2", Mixer.Submit.self))
+    }
+    let headphoneRoute = mixer.flatMap { _ in
+      try? HeadphoneRoute(open: symbol("sq_transport_open_headphones_v1", HeadphoneRoute.Open.self),
+        read: symbol("sq_transport_route_read_v1", HeadphoneRoute.Read.self))
+    }
+    let manualLoop = twoSlot.flatMap { _ in
+      try? ManualLoop(submit: symbol("sq_transport_loop_submit_v1", ManualLoop.Submit.self),
+        read: symbol("sq_transport_loop_read_v1", ManualLoop.Read.self))
+    }
+    let hotCue = twoSlot.flatMap { _ in
+      try? HotCue(submit: symbol("sq_transport_hotcue_submit_v1", HotCue.Submit.self),
+        read: symbol("sq_transport_hotcue_read_v1", HotCue.Read.self))
+    }
+    var api = try Self(image: image,
+      create: symbol("sq_transport_create", Create.self),
+      attach: symbol("sq_transport_attach_file_fd", Attach.self),
+      poll: symbol("sq_transport_file_poll", Poll.self),
+      detach: symbol("sq_transport_detach_file", Detach.self),
+      openPaused: symbol("sq_transport_open_paused", Output.self),
+      startOutput: symbol("sq_transport_start_output", Output.self),
+      control: symbol("sq_transport_control", Control.self),
+      snapshot: symbol("sq_transport_snapshot", Snapshot.self),
+      close: symbol("sq_transport_close", Close.self),
+      terminalClose: try? symbol("sq_transport_close_v1", TerminalClose.self), twoSlot: twoSlot, mixer: mixer,
+      headphoneRoute: headphoneRoute, manualLoop: manualLoop, hotCue: hotCue)
+    api.playPause = twoSlot.flatMap { _ in
+      try? symbol("sq_transport_play_pause_submit_v1", PlayPause.self)
+    }
+    api.pollPlay = twoSlot.flatMap { _ in
+      try? symbol("sq_transport_poll_play_v1", PollPlay.self)
+    }
+    api.replacement = twoSlot.flatMap { _ in
+      try? Replacement(stage: symbol("sq_transport_replace_stage_fd_v1", Replacement.Stage.self),
+        poll: symbol("sq_transport_replace_poll_v1", Replacement.Poll.self),
+        commit: symbol("sq_transport_replace_commit_v1", Replacement.Commit.self),
+        cancel: symbol("sq_transport_replace_cancel_v1", Replacement.Cancel.self))
+    }
+    api.vacantReplacement = api.replacement.flatMap { _ in
+      try? VacantReplacement(read: symbol("sq_transport_vacant_peer_v1_read", VacantReplacement.Read.self),
+        stage: symbol("sq_transport_replace_stage_fd_v2", VacantReplacement.Stage.self),
+        commit: symbol("sq_transport_replace_commit_v2", VacantReplacement.Commit.self))
+    }
+    api.vacantClose = api.vacantReplacement.flatMap { _ in
+      try? symbol("sq_transport_close_vacant_a_v1", VacantClose.self)
+    }
+    api.masterReader = twoSlot.flatMap { _ in
+      try? MasterReader(open: symbol("sq_transport_master_reader_open_v1", MasterReader.Open.self),
+        next: symbol("sq_transport_master_reader_next_v1", MasterReader.Next.self),
+        release: symbol("sq_transport_master_reader_release_v1", MasterReader.Release.self))
+    }
+    return api
+  }
+}
+
+struct SignedQueueError: Error {
+  let code: String
+  let nativeResult: UInt32?
+  var decoderStatus: Int32?
+  var token: String?
+  fileprivate var refusedBStage: SignedQueueTransport.DeckBSource?
+  fileprivate var prepareSettlement: [String: Any]?
+
+  init(_ code: String, nativeResult: UInt32? = nil, decoderStatus: Int32? = nil) {
+    self.code = code
+    self.nativeResult = nativeResult
+    self.decoderStatus = decoderStatus
+  }
+
+  var details: [String: Any] {
+    var result: [String: Any] = prepareSettlement ?? [:]
+    if let token { result["token"] = token; result["drained"] = false }
+    if let nativeResult { result["nativeResult"] = Int64(nativeResult) }
+    if let decoderStatus { result["decoderStatus"] = Int64(decoderStatus) }
+    if let id = refusedBStage {
+      result["stageNotAdopted"] = true
+      result["sourceId"] = Int64(id.source)
+      result["generation"] = Int64(id.generation)
+    }
+    return result
+  }
+}
+
+// Export only a positive, owner-authenticated observation. The response token
+// identifies the lease on the channel; the random native owner stays here.
+private struct SignedQueueTerminalReceipt {
+  enum OnAir: String { case a = "A", b = "B", aEnded = "AEnded" }
+  struct Slot {
+    let source, generation, traversal, rate: Int64
+    let frame: Double
+    let playing: Bool
+
+    init?(_ slot: sq_transport_terminal_slot_v1, frontier: UInt64) {
+      guard slot.state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT,
+        let source = Int64(exactly: slot.source_id), source > 0,
+        let generation = Int64(exactly: slot.generation), generation > 0,
+        let traversal = Int64(exactly: slot.traversal_revision), traversal > 0,
+        slot.traversal_revision <= frontier, (8000...192000).contains(slot.source_rate_hz),
+        slot.source_frame.isFinite, slot.source_frame >= 0 else { return nil }
+      self.source = source
+      self.generation = generation
+      self.traversal = traversal
+      rate = Int64(slot.source_rate_hz)
+      frame = slot.source_frame
+      playing = slot.intent == SQ_TRANSPORT_TERMINAL_INTENT_PLAYING
+    }
+
+    var wire: [String: Any] {
+      ["sourceId": source, "generation": generation, "traversalRevision": traversal,
+       "sourceRateHz": rate, "sourceFrame": frame, "playing": playing]
+    }
+  }
+
+  let onAir: OnAir
+  let epoch, rendered, frontier: Int64
+  let a: Slot
+  let b: Slot?
+
+  init?(_ receipt: sq_transport_close_outcome_v1, owner: UInt64, epoch: UInt64) {
+    guard receipt.owner == owner, receipt.output_stream_epoch == epoch,
+      let epoch = Int64(exactly: epoch), epoch > 0, receipt.drained == 1,
+      receipt.terminal_state == SQ_TRANSPORT_TERMINAL_OBSERVED,
+      receipt.device_result == SQ_DEVICE_OK.rawValue, receipt.native_error == 0,
+      let rendered = Int64(exactly: receipt.rendered_frames), rendered > 0,
+      receipt.accepted_structural_sequence == receipt.completed_structural_sequence,
+      let frontier = Int64(exactly: receipt.completed_structural_sequence),
+      let a = Slot(receipt.slots.0, frontier: receipt.completed_structural_sequence) else { return nil }
+    let b = Slot(receipt.slots.1, frontier: receipt.completed_structural_sequence)
+    switch Int(receipt.on_air) {
+    case SQ_TRANSPORT_TERMINAL_ON_AIR_A_ONLY where a.playing && b != nil: onAir = .a
+    case SQ_TRANSPORT_TERMINAL_ON_AIR_B_ONLY where b?.playing == true: onAir = .b
+    case SQ_TRANSPORT_TERMINAL_ON_AIR_A_NATURAL_END
+      where receipt.slots.0.intent == SQ_TRANSPORT_TERMINAL_INTENT_ENDED &&
+        (b != nil || receipt.slots.1.state == SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED): onAir = .aEnded
+    default: return nil
+    }
+    self.epoch = epoch
+    self.rendered = rendered
+    self.frontier = frontier
+    self.a = a
+    self.b = b
+  }
+
+  func matches(_ pair: SignedQueueTransport.PrimaryContinuePair) -> Bool {
+    // Genuine vacancy can attest natural EOF, never a typed A/B continue.
+    guard onAir != .aEnded, let b else { return false }
+    return UInt64(epoch) == pair.primary.epoch &&
+      UInt64(a.source) == pair.primary.source.source && UInt64(a.generation) == pair.primary.source.generation &&
+      UInt64(b.source) == pair.peer.source && UInt64(b.generation) == pair.peer.generation &&
+      UInt64(a.traversal) == pair.primaryTraversal && UInt64(b.traversal) == pair.peerTraversal
+  }
+
+  var wire: [String: Any] {
+    var result: [String: Any] = ["schema": 1, "onAir": onAir.rawValue, "outputEpoch": epoch,
+      "renderedFrames": rendered, "structuralSequence": frontier, "slotA": a.wire]
+    if let b { result["slotB"] = b.wire }
+    return result
+  }
+}
+
+// A separate projection: neither v1 pair selection nor natural completion.
+private struct SignedQueueVacantReceipt {
+  let wire: [String: Any]
+
+  init?(_ result: sq_transport_vacant_a_close_outcome_v1, owner: UInt64,
+        key: SignedQueueTransport.PrimaryContinueVacant) {
+    let terminal = result.terminal, certificate = result.vacant_a
+    guard terminal.owner == owner, terminal.drained == 1,
+      terminal.output_stream_epoch == key.primary.epoch,
+      terminal.terminal_state == SQ_TRANSPORT_TERMINAL_OBSERVED,
+      terminal.device_result == SQ_DEVICE_OK.rawValue, terminal.native_error == 0,
+      terminal.on_air == SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER,
+      terminal.slots.1.state == SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED,
+      terminal.accepted_structural_sequence == key.frontier,
+      terminal.completed_structural_sequence == key.frontier,
+      certificate.certified == 1, certificate.peer.output_stream_epoch == key.primary.epoch,
+      certificate.peer.callback_generation == key.vacancy.callback,
+      certificate.peer.accepted_generation == key.vacancy.accepted,
+      certificate.master_gain.isFinite, certificate.master_gain > 0,
+      let rendered = Int64(exactly: terminal.rendered_frames),
+      let first = Int64(exactly: certificate.master_block_first_frame),
+      certificate.master_block_frames > 0, first < rendered,
+      rendered - first == Int64(certificate.master_block_frames),
+      let a = SignedQueueTerminalReceipt.Slot(terminal.slots.0, frontier: key.frontier),
+      a.playing, a.frame > 0, UInt64(a.source) == key.primary.source.source,
+      UInt64(a.generation) == key.primary.source.generation,
+      UInt64(a.traversal) == key.traversal else { return nil }
+    wire = ["schema": 1, "outputEpoch": Int64(key.primary.epoch),
+      "renderedFrames": rendered, "structuralSequence": Int64(key.frontier),
+      "vacancyCallbackGeneration": Int64(key.vacancy.callback),
+      "vacancyAcceptedGeneration": Int64(key.vacancy.accepted),
+      "masterBlockFirstFrame": first, "masterBlockFrames": Int64(certificate.master_block_frames),
+      "masterGain": certificate.master_gain, "slotA": a.wire]
+  }
+}
+
+
+// Mutated only on the native owner lane until verified close releases that
+// claim. Afterwards the wire coordinator owns this mailbox, not the driver.
+private final class SignedQueuePlayedJournal {
+  private struct Key: Hashable {
+    let slot: UInt32
+    let source, generation, sequence: UInt64
+  }
+  private enum Binding {
+    case ticket(String), unbound
+  }
+
+  private static let nativeCapacity = 64
+  private static let liveCapacity = 64
+  private static let admissionCapacity = 256
+  private static let pageSize = 16
+  private let api: SignedQueueNativeAPI.MasterReader?
+  private var reader: OpaquePointer?
+  private var epoch: UInt64?
+  private var status: String
+  private var reason: String?
+  private(set) var opened = false
+  private var finalNativeDrainDone = false
+  private var finished = false
+  private var finishedDeliveredThrough: Int64?
+  private(set) var retireable = false
+  private var tickets: [Key: Binding] = [:]
+  private var receipts: [[String: Any]] = []
+  private var lastPosition: (frame: UInt64, slot: UInt32)?
+  private var serial: Int64 = 0
+  private var acknowledged: Int64 = 0
+  private var delivered: Int64 = 0
+
+  init(_ api: SignedQueueNativeAPI.MasterReader?, unavailable reason: String?) {
+    self.api = api
+    self.reason = reason
+    status = api == nil ? "unavailable" : "pending"
+  }
+
+  func open(_ host: OpaquePointer, owner: UInt64, snapshot: SignedQueueNativeAPI.Snapshot) {
+    guard let api, status == "pending" else { return }
+    var sample = sq_transport_snapshot_v1()
+    guard snapshot(host, owner, &sample) == transportOK, sample.owner == owner,
+      let exactEpoch = Int64(exactly: sample.output_stream_epoch), exactEpoch > 0 else {
+      status = "unavailable"; reason = "epoch_unavailable"
+      return
+    }
+    epoch = sample.output_stream_epoch
+    guard api.open(host, owner, sample.output_stream_epoch, &reader) == transportOK, reader != nil else {
+      status = "unavailable"; reason = "reader_refused"
+      return
+    }
+    opened = true
+    status = "available"
+  }
+
+  func admit(slot: UInt32, source: UInt64, generation: UInt64, sequence: UInt64, ticket: String?) {
+    guard status == "available", tickets.count < Self.admissionCapacity else { return }
+    // Never evict an uncredited incumbent on cutover. A post-capacity key
+    // encountering real PCM will report an unresolved record and an explicit gap.
+    let key = Key(slot: slot, source: source, generation: generation, sequence: sequence)
+    tickets[key] = ticket.map(Binding.ticket) ?? .unbound
+  }
+
+  func drain(owner: UInt64, final: Bool = false) {
+    guard !finalNativeDrainDone, status == "available", let api, let reader, let epoch else { return }
+    let limit = Self.liveCapacity + (final ? Self.nativeCapacity : 0)
+    // At successful close the producer has joined. Reserve an entire native
+    // FIFO beyond the live limit so cleanup never waits for an app ACK.
+    while final || receipts.count < limit {
+      var native = sq_transport_master_contribution_v1()
+      let result = api.next(reader, owner, epoch, &native)
+      if result == SQ_TRANSPORT_EXHAUSTED { gap("native_exhausted"); return }
+      guard result == transportOK else { gap("native_read_failed"); return }
+      if native.source_id == 0 && native.output_stream_epoch == 0 && native.generation == 0 &&
+        native.assignment_sequence == 0 && native.traversal_revision == 0 && native.structural_sequence == 0 &&
+        native.output_frame == 0 && native.slot == 0 && native.reserved == 0 { return }
+      guard receipts.count < limit else { gap("native_capacity_mismatch"); return }
+      guard native.output_stream_epoch == epoch, native.reserved == 0,
+        (native.slot == SQ_TRANSPORT_SLOT_A || native.slot == SQ_TRANSPORT_SLOT_B),
+        let source = Int64(exactly: native.source_id), source > 0,
+        let generation = Int64(exactly: native.generation), generation > 0,
+        let assignment = Int64(exactly: native.assignment_sequence), assignment > 0,
+        let traversal = Int64(exactly: native.traversal_revision), traversal >= assignment,
+        let frontier = Int64(exactly: native.structural_sequence), frontier >= traversal,
+        let frame = Int64(exactly: native.output_frame), serial < Int64.max,
+        lastPosition.map({ native.output_frame > $0.frame ||
+          (native.output_frame == $0.frame && native.slot > $0.slot) }) ?? true else {
+        gap("native_receipt_invalid"); return
+      }
+      let key = Key(slot: native.slot, source: native.source_id, generation: native.generation,
+        sequence: native.assignment_sequence)
+      serial += 1
+      var wire: [String: Any] = ["receiptId": serial, "slot": native.slot == SQ_TRANSPORT_SLOT_A ? "A" : "B",
+        "outputEpoch": Int64(epoch), "sourceId": source, "generation": generation,
+        "assignmentSequence": assignment, "traversalRevision": traversal,
+        "structuralSequence": frontier, "outputFrame": frame]
+      let binding = tickets.removeValue(forKey: key)
+      switch binding {
+      case .ticket(let ticket): wire["binding"] = "bound"; wire["playedTicket"] = ticket
+      case .unbound: wire["binding"] = "unbound"
+      case nil: wire["binding"] = "unresolved"
+      }
+      lastPosition = (native.output_frame, native.slot)
+      receipts.append(wire)
+      // All valid load admissions and destructive reads share one lane. No
+      // pending commit can supply a key after this read. Retain the exact raw
+      // record, but never remap it or trust a suffix past uncertain identity.
+      if binding == nil { gap("assignment_unresolved"); return }
+    }
+  }
+
+  private func gap(_ reason: String) { status = "gap"; self.reason = reason }
+
+  func finish(owner: UInt64) throws {
+    guard !finished else { return }
+    drain(owner: owner, final: true)
+    finalNativeDrainDone = true
+    if reader != nil {
+      guard let api else { throw SignedQueueError("close_failed") }
+      let result = api.release(&reader, owner)
+      guard result == transportOK, reader == nil else {
+        throw SignedQueueError("close_failed", nativeResult: result)
+      }
+    }
+    tickets.removeAll()
+    if status == "pending" { status = "unavailable"; reason = "not_started" }
+    finished = true
+  }
+
+  func read(token: String, expectedEpoch: UInt64?, owner: UInt64?) throws -> [String: Any] {
+    if let epoch, let expectedEpoch, expectedEpoch != epoch { throw SignedQueueError("stale_epoch") }
+    if let owner { drain(owner: owner) }
+    // Keep an outstanding page's end fixed across later audio. A partial ACK
+    // exposes its remaining suffix, not entries the caller has not yet seen.
+    let count = delivered > acknowledged ? Int(delivered - acknowledged) : Self.pageSize
+    let page = Array(receipts.prefix(count))
+    let end = (page.last?["receiptId"] as? Int64) ?? acknowledged
+    delivered = max(delivered, end)
+    if finished { finishedDeliveredThrough = end }
+    var wire: [String: Any] = ["schema": 1, "token": token, "status": status, "finished": finished,
+      "acknowledgedThrough": acknowledged, "deliveredThrough": end, "receipts": page,
+      "hasMore": receipts.count > page.count]
+    if let epoch { wire["outputEpoch"] = Int64(epoch) }
+    if let reason { wire["reason"] = reason }
+    return wire
+  }
+
+  func acknowledge(token: String, expectedEpoch: UInt64?, through: Int64, final: Bool) throws -> [String: Any] {
+    guard expectedEpoch == epoch else { throw SignedQueueError("stale_epoch") }
+    guard through <= delivered, !final || (finishedDeliveredThrough == serial && through == serial) else {
+      throw SignedQueueError("invalid_played_ack")
+    }
+    if through > acknowledged {
+      receipts.removeFirst(Int(through - acknowledged))
+      acknowledged = through
+    }
+    if final { retireable = true }
+    var wire: [String: Any] = ["schema": 1, "token": token, "acknowledgedThrough": acknowledged,
+      "finalAcknowledged": retireable]
+    if let epoch { wire["outputEpoch"] = Int64(epoch) }
+    return wire
+  }
+}
+
+private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
+  private typealias Queue = SignedQueueTransport
+  private static let slotA = UInt32(SQ_TRANSPORT_SLOT_A)
+  private static let slotB = UInt32(SQ_TRANSPORT_SLOT_B)
+
+  private struct PFLAdmission {
+    let key: Queue.PFLKey
+    let sequence: UInt64
+    let enabled: Bool
+  }
+
+  private struct PFLSettlement {
+    let admission: PFLAdmission
+    let frontier: Int64
+    let applied: Bool
+
+    var enabled: Bool { applied && admission.enabled }
+  }
+
+  private enum PendingTraversal {
+    case loopJump(sq_transport_loop_command_v1, UInt64)
+    case hotCue(sq_transport_hotcue_command_v1, UInt64)
+
+    var sequence: UInt64 {
+      switch self { case .loopJump(_, let sequence), .hotCue(_, let sequence): return sequence }
+    }
+  }
+
+  private final class Standby {
+    let source: Queue.DeckBSource
+    let fileLease: AnyObject
+    let playedTicket: String?
+    var extent: Queue.DeckBExtent?
+    var assignment: UInt64?
+    var reachedReady = false
+    var retiring = false
+    var unassign: UInt64?
+    var base: Double
+    var midiAnchor: FLX4DeckBAnchor?
+    var midiVisible = false
+    var midiPlaying = false
+    var firstPlayAcknowledged = false
+    var lastGesture: UInt64 = 0
+    var ordinary: (sequence: UInt64, action: Queue.DeckBControl)?
+    var pendingTraversal: PendingTraversal?
+    var traversalRimReturn: (anchor: FLX4DeckBAnchor, gesture: UInt64, traversal: UInt64)?
+    // Per-B authority, not the host-wide FIFO frontier. Play/Pause and a rim
+    // return can leave both B's mode and traversal looking exactly as before.
+    var peerRevision: UInt64 = 1
+    var peerSequence: UInt64 = 0
+
+    func recordPeerCommand(_ sequence: UInt64) {
+      peerRevision += 1
+      peerSequence = max(peerSequence, sequence)
+    }
+
+    init(_ source: Queue.DeckBSource, _ fileLease: AnyObject, base: Double, playedTicket: String?) {
+      self.source = source
+      self.fileLease = fileLease
+      self.base = base
+      self.playedTicket = playedTicket
+    }
+  }
+
+  private final class PrimaryReplacement {
+    let key: Queue.PrimaryReplacementKey
+    let peerFence: Queue.PrimaryPeerFence?
+    let base: Double
+    let playedTicket: String?
+    var pin: AnyObject?
+    var outgoing: AnyObject?
+    var extent: Queue.DeckBExtent?
+    var sequence: UInt64?
+    var ready: Queue.DeckBCursor?
+    var retiring = false
+    var drained = false
+
+    init(_ key: Queue.PrimaryReplacementKey, _ peerFence: Queue.PrimaryPeerFence?, _ base: Double, _ pin: AnyObject,
+        playedTicket: String?) {
+      self.key = key
+      self.peerFence = peerFence
+      self.base = base
+      self.pin = pin
+      self.playedTicket = playedTicket
+    }
+  }
+
+  let owner = UInt64.random(in: 1...UInt64.max)
+  private(set) var source: UInt64
+  private(set) var generation: UInt64
+  private var primaryPin: AnyObject?
+  private var primaryReplacement: PrimaryReplacement?
+  private var replacingPrimary: Bool { primaryReplacement?.sequence != nil && primaryReplacement?.ready == nil }
+  var primaryKey: SignedQueueTransport.PrimaryKey? {
+    guard let epoch = primaryOutputEpoch, !replacingPrimary else { return nil }
+    return .init(epoch: epoch, source: .init(source: source, generation: generation))
+  }
+  var basicStandbyKey: FLX4MixerStripKey? {
+    guard let b = standby, b.reachedReady, !b.retiring, let epoch = primaryOutputEpoch else { return nil }
+    return .init(outputEpoch: Int64(epoch), source: Int64(b.source.source), generation: Int64(b.source.generation))
+  }
+
+  private var baseRate: Double
+  private let api: SignedQueueNativeAPI
+  private let headphoneOutput: Queue.HeadphoneOutput?
+  let played: SignedQueuePlayedJournal
+  private let initialPlayedTicket: String?
+  private let explicitlyCommitsPrimary: Bool
+  private var host: OpaquePointer?
+  private var hasFile = false
+  private var detaching = false
+  private var starting = false
+  private var primaryAssignment: UInt64?
+  private var primaryOutputEpoch: UInt64?
+  private var primaryPlayAdmitted = false
+  private var closing = false
+  private var standby: Standby?
+  private var lastBSource: Queue.DeckBSource?
+  private enum MixerScope {
+    // Bind the receipt to the submit's keys, not today's primary assignment.
+    case primary(Queue.DeckBSource), standby(Queue.DeckBSource), pair(Queue.DeckBSource, Queue.DeckBSource)
+  }
+  private struct MixerAdmission {
+    let sequence, epoch: UInt64
+    let scope: MixerScope
+  }
+  private enum PendingMixer {
+    case normal(MixerAdmission), phones(PFLAdmission)
+
+    var wireKey: (sequence: UInt64, epoch: UInt64) {
+      switch self {
+      case .normal(let a): return (a.sequence, a.epoch)
+      case .phones(let a): return (a.sequence, a.key.epoch)
+      }
+    }
+  }
+  private var pendingMixer: PendingMixer?
+  private var settledMixer: (admission: MixerAdmission, frontier: Int64, applied: Bool)?
+  private var pflClearedThrough: UInt64 = 0
+  private var settledPFL: [UInt32: PFLSettlement] = [:]
+  private(set) var failure: SignedQueueError?
+  private(set) var extent: (rate: UInt32, frames: UInt64)?
+  private(set) var playing = false
+  private(set) var terminalReceipt: SignedQueueTerminalReceipt?
+  private(set) var vacantReceipt: SignedQueueVacantReceipt?
+
+  var supportsDeckB: Bool { api.twoSlot != nil }
+  var supportsStraightPlay: Bool {
+    supportsDeckB && api.playPause != nil && api.pollPlay != nil && api.replacement != nil
+  }
+  private var straightPrimaryPlay: (key: Queue.PrimaryKey, sequence: UInt64, traversal: UInt64)?
+  // Native jog/pitch can be consumed without going through a Flutter control.
+  // Keep their intent on this driver, never as a new scheduler or a global flag.
+  private(set) var straightPlayVetoed = false
+
+  private func recordManualMotion(_ operation: UInt32) {
+    if operation == SQ_TRANSPORT_TOP_BEGIN || operation == SQ_TRANSPORT_RIM_STEP ||
+      operation == SQ_TRANSPORT_SET_BASE_SPEED { straightPlayVetoed = true }
+  }
+
+  struct Sample {
+    let transport: sq_transport_snapshot_v1
+    let file: sq_transport_file_state_v1
+    var appliedPlaySequence: UInt64 = 0
+    var eof: Bool {
+      transport.natural_end_count != 0 && transport.source_id == transport.natural_end_source_id &&
+        transport.generation == transport.natural_end_generation &&
+        transport.traversal_revision == transport.natural_end_traversal_revision &&
+        transport.output_stream_epoch == transport.natural_end_output_stream_epoch
+    }
+    var ready: Bool {
+      file.phase == SQ_TRANSPORT_FILE_READY && file.flags & UInt32(SQ_TRANSPORT_FILE_NO_DATA) == 0
+    }
+  }
+
+  init(api: SignedQueueNativeAPI, source: UInt64, generation: UInt64, baseRate: Double,
+       headphoneOutput: SignedQueueTransport.HeadphoneOutput?, playedTicket: String?, hasPlayedCapacity: Bool) {
+    self.api = api
+    self.source = source
+    self.generation = generation
+    self.baseRate = baseRate
+    self.headphoneOutput = headphoneOutput
+    initialPlayedTicket = playedTicket
+    let unavailable: String?
+    if playedTicket == nil { unavailable = "not_requested" }
+    else if api.masterReader == nil { unavailable = "symbols_unavailable" }
+    else if !hasPlayedCapacity { unavailable = "mailbox_capacity" }
+    else { unavailable = nil }
+    let reader = unavailable == nil ? api.masterReader : nil
+    played = SignedQueuePlayedJournal(reader, unavailable: unavailable)
+    explicitlyCommitsPrimary = api.explicitlyCommitsPrimary || reader != nil
+  }
+
+  // Before transfer ONLY, on the candidate lane. Keep the identical exclusive
+  // descriptor in the native worker; never reopen by path at activation.
+  func stage(_ path: String) throws {
+    let fd = try Self.openLocalFile(path)
+    var transferred = false
+    defer { if !transferred { Darwin.close(fd) } }
+    try check(api.create(owner, headphoneOutput?.rate ?? 48_000, 4096, &host))
+    guard let host else { throw SignedQueueError("native_refused") }
+    transferred = true  // C consumes every nonnegative FD, including refusal.
+    if explicitlyCommitsPrimary, let v2 = api.twoSlot {
+      // Signed performance commands require explicitly committed v2 files.
+      // Keep the auto-bound v1 path on images with neither complete pair.
+      try check(v2.stage(host, owner, Self.slotA, source, generation, fd, baseRate))
+    } else {
+      try check(api.attach(host, owner, source, generation, fd, baseRate))
+    }
+    hasFile = true
+  }
+
+  private static func openLocalFile(_ path: String) throws -> Int32 {
+    let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw SignedQueueError("file_unavailable") }
+    var info = stat()
+    var fs = statfs()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+      info.st_size > 0, info.st_size <= Int64(SQ_TRANSPORT_FILE_MAX_BYTES),
+      fstatfs(fd, &fs) == 0, fs.f_flags & UInt32(MNT_LOCAL) != 0 else {
+      Darwin.close(fd)
+      throw SignedQueueError("file_unavailable")
+    }
+    return fd
+  }
+
+  func warm() throws -> Bool {
+    guard let host else { throw SignedQueueError("native_refused") }
+    guard let file = try pollFile(host) else { return false }
+    // Before start there cannot be a callback READY. Warm metadata is only a
+    // successful worker receipt, never permission to start/play/jog.
+    guard file.phase == SQ_TRANSPORT_FILE_PRIMED, file.assignment_sequence == 0, file.source_frames > 0,
+      (8_000...192_000).contains(file.source_rate_hz) else { return false }
+    extent = (file.source_rate_hz, file.source_frames)
+    return true
+  }
+
+  func beginOutput() throws {
+    guard let host, extent != nil, !starting, failure == nil else {
+      throw SignedQueueError("native_refused")
+    }
+    starting = true
+    played.open(host, owner: owner, snapshot: api.snapshot)
+    if let selection = headphoneOutput, let route = api.headphoneRoute {
+      // This is the first and only output open. The host verifies the exact UID,
+      // nominal rate and channel topology before allocating AUHAL, then verifies
+      // the negotiated channel map. Never fall back or reconfigure a live lease.
+      let result = selection.uid.withCString { route.open(host, owner, $0) }
+      try check(result, code: result == SQ_TRANSPORT_ROUTE_UNAVAILABLE ? "route_unavailable" : "native_refused")
+      var negotiated = sq_transport_route_state_v1()
+      try check(route.read(host, owner, &negotiated))
+      guard negotiated.layout == SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34,
+        negotiated.output_stream_epoch > 0, negotiated.reserved == 0 else {
+        throw SignedQueueError("route_unavailable")
+      }
+    } else if headphoneOutput == nil {
+      try check(api.openPaused(host, owner))
+    } else {
+      throw SignedQueueError("route_unavailable")
+    }
+    try check(api.startOutput(host, owner))
+  }
+
+  private func pollFile(_ host: OpaquePointer) throws -> sq_transport_file_state_v1? {
+    var file = sq_transport_file_state_v1()
+    let result = api.poll(host, owner, &file)
+    guard result != transportBusy else { return nil }
+    try check(result)
+    try checkPrimary(file)
+    return file
+  }
+
+  private func checkPrimary(_ file: sq_transport_file_state_v1) throws {
+    guard file.source_id == source, file.generation == generation else {
+      throw SignedQueueError("native_identity")
+    }
+    if file.phase == SQ_TRANSPORT_FILE_FAILED {
+      throw SignedQueueError("decode_failed", decoderStatus: file.decoder_status)
+    }
+  }
+
+  // After transfer ONLY, on FLX4's serial lane. Service file work while paused
+  // or waiting for a structural receipt, even if Dart isn't requesting reads.
+  func sample() throws -> Sample? {
+    if let failure { throw failure }
+    // The replacement progression above the ordinary sampler services both
+    // files until the exact new assignment can be published atomically.
+    guard starting, !replacingPrimary, let host, let extent else { return nil }
+    let file: sq_transport_file_state_v1
+    var read = sq_transport_snapshot_v1()
+    var appliedPlaySequence: UInt64 = 0
+    if (standby != nil || explicitlyCommitsPrimary), let twoSlot = api.twoSlot {
+      guard let poll = try pollBothWithPlay(host, twoSlot) else { return nil }
+      let both = poll.snapshot
+      appliedPlaySequence = poll.applied_play_sequences.0
+      file = both.slots.0.file
+      read = both.slots.0.transport
+      if let b = standby { reconcileBTraversal(b, both.slots.1) }
+      try checkPrimary(file)
+    } else {
+      guard let primary = try pollFile(host) else { return nil }
+      file = primary
+      let status = api.snapshot(host, owner, &read)
+      guard status != transportBusy else { return nil }
+      try check(status)
+    }
+    guard read.device_result == SQ_DEVICE_OK.rawValue,
+      read.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0 else {
+      throw SignedQueueError("output_failed", nativeResult: read.device_result)
+    }
+    if explicitlyCommitsPrimary, let v2 = api.twoSlot {
+      guard let assignment = primaryAssignment else {
+        guard file.phase == SQ_TRANSPORT_FILE_PRIMED, file.assignment_sequence == 0 else { return nil }
+        var sequence: UInt64 = 0
+        let result = v2.commit(host, owner, Self.slotA, source, generation, &sequence)
+        if result == transportBusy { return nil }
+        try check(result)
+        guard sequence != 0 else { throw SignedQueueError("native_receipt") }
+        primaryAssignment = sequence
+        played.admit(slot: Self.slotA, source: source, generation: generation, sequence: sequence,
+          ticket: initialPlayedTicket)
+        return nil
+      }
+      guard file.assignment_sequence == assignment else { throw SignedQueueError("native_identity") }
+      // poll_v2 samples the frontier before the snapshot. Do not publish a
+      // traversal from a callback whose ACK is still held.
+      guard read.completed_structural_sequence >= read.traversal_revision else { return nil }
+    }
+    guard file.assignment_sequence != 0,
+      read.completed_structural_sequence >= file.assignment_sequence else { return nil }
+    guard read.owner == owner, read.source_id == source, read.generation == generation,
+      read.accepted_source_id == source, read.accepted_generation == generation,
+      read.output_stream_epoch > 0, read.traversal_revision > 0,
+      file.source_rate_hz == extent.rate, file.source_frames == extent.frames,
+      read.source_frame.isFinite, (0...Double(extent.frames)).contains(read.source_frame) else {
+      throw SignedQueueError("native_identity")
+    }
+    if primaryOutputEpoch == nil { primaryOutputEpoch = read.output_stream_epoch }
+    let sample = Sample(transport: read, file: file, appliedPlaySequence: appliedPlaySequence)
+    if let pending = straightPrimaryPlay, read.completed_structural_sequence >= pending.sequence {
+      straightPrimaryPlay = nil
+      if primaryKey == pending.key, read.output_stream_epoch == pending.key.epoch,
+        sample.appliedPlaySequence == pending.sequence, read.traversal_revision == pending.traversal {
+        playing = read.playing != 0
+      }
+    }
+    if sample.eof && read.top_gesture == 0 { playing = false }
+    return sample
+  }
+
+  // Only the automatic successor uses this exact paused-at-zero envelope.
+  // Never rebase a stale traversal against a fresh observation.
+  func submitStraightPrimary(_ key: SignedQueueTransport.PrimaryKey, traversal: UInt64) throws -> UInt64? {
+    guard primaryKey == key else { throw SignedQueueError("stale_source") }
+    guard supportsStraightPlay, let host, let submit = api.playPause, let v2 = api.twoSlot, explicitlyCommitsPrimary else {
+      throw SignedQueueError("unavailable")
+    }
+    guard straightPrimaryPlay == nil, let both = try pollBoth(host, v2) else { return nil }
+    guard !straightPlayVetoed, isStoppedNaturalEnd(both.slots.1) else { throw SignedQueueError("not_ready") }
+    let sample = Sample(transport: both.slots.0.transport, file: both.slots.0.file)
+    let t = sample.transport
+    guard t.completed_structural_sequence == t.accepted_structural_sequence else { return nil }
+    guard t.traversal_revision == traversal, sample.file.assignment_sequence == traversal else {
+      throw SignedQueueError("stale_traversal")
+    }
+    guard sample.ready, t.source_frame == 0, t.playing == 0, !sample.eof,
+      t.top_gesture == 0, t.rim_gesture == 0,
+      !hasManualPFL(slot: Self.slotA, source: key.source, epoch: key.epoch) else {
+      throw SignedQueueError("not_ready")
+    }
+    var command = sq_transport_play_pause_command_v1(output_stream_epoch: key.epoch,
+      source_id: key.source.source, generation: key.source.generation, traversal_revision: traversal,
+      operation: UInt32(SQ_TRANSPORT_PLAY), slot: Self.slotA)
+    var sequence: UInt64 = 0
+    let result = submit(host, owner, &command, &sequence)
+    if result == transportBusy { return nil }
+    if result == SQ_TRANSPORT_STALE_TRAVERSAL { throw SignedQueueError("stale_traversal") }
+    try check(result)
+    guard sequence > t.completed_structural_sequence else { throw SignedQueueError("native_receipt") }
+    primaryPlayAdmitted = true
+    straightPrimaryPlay = (key, sequence, traversal)
+    return sequence
+  }
+
+  private func isStoppedNaturalEnd(_ slot: sq_transport_slot_state_v2) -> Bool {
+    let t = slot.transport
+    let f = slot.file
+    return t.owner == owner && t.source_id != 0 && f.source_id == t.source_id && f.generation == t.generation &&
+      f.assignment_sequence > 0 && t.completed_structural_sequence >= max(f.assignment_sequence, t.traversal_revision) &&
+      t.source_frame == Double(f.source_frames) && t.playing == 0 && t.top_gesture == 0 && t.rim_gesture == 0 &&
+      Sample(transport: t, file: f).eof
+  }
+
+  private func hasManualPFL(slot: UInt32, source: Queue.DeckBSource, epoch: UInt64) -> Bool {
+    let key = Queue.PFLKey(slot: slot, source: source, epoch: epoch)
+    if case .phones(let pending) = pendingMixer, pending.key == key { return true }
+    return settledPFL[slot]?.admission.key == key
+  }
+
+  enum Submission {
+    case busy, admitted(UInt64), unadmittedPlayRefusal
+  }
+
+  func submit(_ op: Int, frame: Double = 0) throws -> Submission {
+    guard let host, failure == nil else { throw SignedQueueError("native_refused") }
+    var command = sq_transport_command_v1(source_id: source, generation: generation,
+      gesture: 0, event_order: 0, event_time_ns: 0, value: frame, operation: UInt32(op), reserved: 0)
+    var sequence: UInt64 = 0
+    let result = api.control(host, owner, &command, &sequence)
+    if result == transportBusy { return .busy }
+    if op == SQ_TRANSPORT_PLAY, result == SQ_TRANSPORT_BAD_STATE, sequence == 0 {
+      return .unadmittedPlayRefusal
+    }
+    try check(result)
+    guard sequence != 0 else { throw SignedQueueError("native_receipt") }
+    if op == SQ_TRANSPORT_PLAY { primaryPlayAdmitted = true }
+    return .admitted(sequence)
+  }
+
+  func acknowledgePlaying(_ value: Bool) { playing = value }
+
+  func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result {
+    guard let host, failure == nil else { return sq_transport_result(SQ_TRANSPORT_BAD_STATE) }
+    guard !replacingPrimary, command.source_id == source, command.generation == generation else {
+      return sq_transport_result(SQ_TRANSPORT_STALE_SOURCE)
+    }
+    // The v2 file contract requires an explicit first Play before scratch.
+    // Refuse the pre-Play grab without revoking an otherwise healthy A lease.
+    if explicitlyCommitsPrimary, command.operation == SQ_TRANSPORT_TOP_BEGIN, !primaryPlayAdmitted {
+      return transportBusy
+    }
+    var command = command
+    var sequence: UInt64 = 0
+    guard admit() else { return transportBusy }
+    let result = api.control(host, owner, &command, &sequence)
+    if result == SQ_TRANSPORT_OK, sequence != 0 { recordManualMotion(command.operation) }
+    if result == SQ_TRANSPORT_OK, command.operation == SQ_TRANSPORT_SET_BASE_SPEED {
+      baseRate = command.value
+    }
+    if result == SQ_TRANSPORT_BAD_STATE, command.operation == SQ_TRANSPORT_RIM_STEP {
+      var read = sq_transport_snapshot_v1()
+      // EOF can win immediately before a new rim step. Don't invent a rim
+      // lease or close a healthy host; the next file poll will park this rim.
+      if api.snapshot(host, owner, &read) == transportOK, read.playing == 0,
+        read.rim_gesture == 0, read.natural_end_count != 0,
+        read.natural_end_source_id == source, read.natural_end_generation == generation,
+        read.natural_end_traversal_revision == read.traversal_revision,
+        read.natural_end_output_stream_epoch == read.output_stream_epoch {
+        return transportBusy
+      }
+    }
+    return result
+  }
+
+  func readTransport(owner: UInt64, into snapshot: inout sq_transport_snapshot_v1) -> sq_transport_result {
+    guard let host else { return sq_transport_result(SQ_TRANSPORT_BAD_STATE) }
+    if replacingPrimary { return transportBusy }
+    let result = api.snapshot(host, owner, &snapshot)
+    if result == transportOK, explicitlyCommitsPrimary,
+      snapshot.completed_structural_sequence < snapshot.traversal_revision { return transportBusy }
+    return result
+  }
+
+  func revokeJogDriver(failure: sq_transport_result?) {
+    self.failure = SignedQueueError("jog_revoked", nativeResult: failure)
+  }
+
+  func close(terminalObservation: Bool = false, vacant: SignedQueueTransport.PrimaryContinueVacant? = nil) throws -> Bool {
+    closing = true
+    guard let current = host else { return try finishClose() }
+    // Before start, cancel and poll the worker to join without blocking the
+    // staging lane. After start, native close gates/drains HAL independently
+    // of any unresponsive structural ACK or failed device.
+    if !starting && hasFile {
+      if !detaching {
+        var sequence: UInt64 = 0
+        let status = api.detach(current, owner, source, generation, &sequence)
+        if status == transportBusy { return false }
+        try check(status)
+        detaching = true
+      }
+      var file = sq_transport_file_state_v1()
+      let result = api.poll(current, owner, &file)
+      if result == transportBusy { return false }
+      try check(result)
+      guard file.source_id == source, file.generation == generation,
+        file.phase == SQ_TRANSPORT_FILE_DRAINED,
+        file.flags & UInt32(SQ_TRANSPORT_FILE_WORKER_JOINED) != 0 else { return false }
+      hasFile = false
+    }
+    if let vacant, let close = api.vacantClose {
+      var key = vacant.native, outcome = sq_transport_vacant_a_close_outcome_v1()
+      let status = close(&host, owner, &key, &outcome)
+      if status == SQ_TRANSPORT_STALE_EPOCH {
+        try check(api.close(&host, owner), code: "close_failed") // Cleanup only.
+      } else {
+        try check(status, code: "close_failed")
+        guard host == nil else { throw SignedQueueError("close_failed") }
+        vacantReceipt = SignedQueueVacantReceipt(outcome, owner: owner, key: vacant)
+      }
+    } else if terminalObservation, vacant == nil, let close = api.terminalClose, let epoch = primaryOutputEpoch {
+      var outcome = sq_transport_close_outcome_v1()
+      let status = close(&host, owner, epoch, &outcome)
+      if status == SQ_TRANSPORT_STALE_EPOCH {
+        // Same handle/owner, but cannot attest its epoch. Cleanup only.
+        try check(api.close(&host, owner), code: "close_failed")
+      } else {
+        try check(status, code: "close_failed")
+        guard host == nil else { throw SignedQueueError("close_failed") }
+        // Native can still report a current B after a BUSY detach. The
+        // Runner request already revoked that assignment's terminal authority.
+        // Join the drained observation with our exact accepted peer or vacancy
+        // on this same owner lane, before discarding standby custody.
+        let peer = outcome.slots.1
+        let eligiblePeer: Bool
+        if let b = standby {
+          eligiblePeer = !b.retiring && b.reachedReady &&
+            b.assignment.map { $0 <= outcome.completed_structural_sequence } == true &&
+            peer.state == SQ_TRANSPORT_TERMINAL_SLOT_CURRENT &&
+            peer.source_id == b.source.source && peer.generation == b.source.generation
+        } else {
+          eligiblePeer = peer.state == SQ_TRANSPORT_TERMINAL_SLOT_UNASSIGNED
+        }
+        if eligiblePeer {
+          terminalReceipt = SignedQueueTerminalReceipt(outcome, owner: owner, epoch: epoch)
+        }
+      }
+    } else {
+      try check(api.close(&host, owner), code: "close_failed")
+    }
+    guard host == nil else { throw SignedQueueError("close_failed") }
+    return try finishClose()
+  }
+
+  private func finishClose() throws -> Bool {
+    // This can retry a refused reader release after host close; never invoke a
+    // second native host close or publish a new terminal observation for that.
+    try played.finish(owner: owner)
+    standby = nil // Successful native close gated output and joined every worker.
+    primaryReplacement = nil
+    primaryPin = nil
+    playing = false
+    return true
+  }
+
+  private func check(_ result: sq_transport_result, code: String = "native_refused") throws {
+    guard result == transportOK else { throw SignedQueueError(code, nativeResult: result) }
+  }
+
+  var assignment: FLX4TransportControl.Assignment? {
+    extent.map { FLX4TransportControl.Assignment(owner: owner, source: source, generation: generation,
+      sourceRateHz: $0.rate, baseSpeed: baseRate, playback: playing ? .playing : .paused) }
+  }
+
+  func wire(_ sample: Sample, token: String, activating: Bool = false) -> [String: Any] {
+    let t = sample.transport
+    let f = sample.file
+    var wire: [String: Any] = ["token": token, "sourceId": Int64(source), "generation": Int64(generation),
+      "assignmentSequence": Int64(clamping: f.assignment_sequence),
+      "sourceRateHz": Int64(f.source_rate_hz), "sourceFrames": Int64(clamping: f.source_frames),
+      "sourceFrame": t.source_frame, "playing": playing, "rendererPlaying": t.playing != 0,
+      "cueAudition": false,
+      "ready": sample.ready, "outputEpoch": Int64(clamping: t.output_stream_epoch),
+      "traversalRevision": Int64(clamping: t.traversal_revision), "eof": sample.eof,
+      "naturalEndCount": Int64(clamping: t.natural_end_count),
+      "missingPcmFrames": Int64(clamping: f.missing_pcm_frames),
+      "missingPcm": f.flags & UInt32(SQ_TRANSPORT_FILE_NO_DATA) != 0,
+      "renderedFrames": Int64(clamping: t.rendered_frames),
+      "structuralSequence": Int64(clamping: t.completed_structural_sequence)]
+    if sample.appliedPlaySequence != 0 { wire["appliedPlaySequence"] = Int64(exactly: sample.appliedPlaySequence) }
+    if straightPlayVetoed { wire["straightPlayVetoed"] = true }
+    if activating, api.mixer?.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
+    return wire
+  }
+
+  private func pollBoth(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_snapshot_v2? {
+    var read = sq_transport_snapshot_v2()
+    let result = v2.poll(host, owner, &read)
+    if result == transportBusy { return nil }
+    try check(result)
+    return read
+  }
+
+  private func pollBothWithPlay(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_play_snapshot_v1? {
+    var read = sq_transport_play_snapshot_v1()
+    guard let poll = api.pollPlay else {
+      guard let snapshot = try pollBoth(host, v2) else { return nil }
+      read.snapshot = snapshot
+      return read
+    }
+    let result = poll(host, owner, &read)
+    if result == transportBusy { return nil }
+    try check(result)
+    return read
+  }
+
+  // Same native host and FLX4 owner lane as transport and both gesture streams.
+  // Mixer operations do not change accepted playback intent or gesture leases.
+  func mixer(_ request: SignedQueueTransport.MixerRequest, admit: () -> Bool = { true },
+             registerStrips: (Int64, FLX4MixerStripKey, FLX4MixerStripKey?) -> Bool) throws -> [String: Any] {
+    guard let v2 = api.twoSlot, let mixer = api.mixer else { return ["status": "unavailable"] }
+    guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
+    let pending = ["status": "pending"]
+    switch request {
+    case .state(let stripVisit):
+      guard let read = try pollBoth(host, v2) else { return pending }
+      let a = read.slots.0.transport, b = read.slots.1.transport
+      guard a.owner == owner, b.owner == owner, let epoch = Int64(exactly: a.output_stream_epoch), epoch > 0,
+        a.output_stream_epoch == b.output_stream_epoch else { throw SignedQueueError("native_identity") }
+      guard a.device_result == SQ_DEVICE_OK.rawValue,
+        a.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0 else {
+        throw SignedQueueError("output_failed", nativeResult: a.device_result)
+      }
+      guard a.completed_structural_sequence == a.accepted_structural_sequence,
+        a.source_id == source, a.generation == generation,
+        a.source_id == a.accepted_source_id, a.generation == a.accepted_generation,
+        b.source_id == b.accepted_source_id,
+        b.source_id == 0 || (b.generation == b.accepted_generation && standby?.retiring == false) else {
+        return pending
+      }
+      // Vacant B uses the callback's tombstone, not the staged file generation
+      // or the producer's zeroed accepted key.
+      func key(_ t: sq_transport_snapshot_v1) -> [String: Int64] {
+        ["sourceId": Int64(t.source_id), "generation": Int64(t.generation)]
+      }
+      var wire: [String: Any] = ["status": "ready", "outputEpoch": epoch, "slotA": key(a), "slotB": key(b)]
+      if mixer.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
+      if let stripVisit {
+        func strip(_ t: sq_transport_snapshot_v1) -> FLX4MixerStripKey {
+          .init(outputEpoch: epoch, source: Int64(t.source_id), generation: Int64(t.generation))
+        }
+        if registerStrips(stripVisit, strip(a), b.source_id == 0 ? nil : strip(b)) {
+          wire["stripVisit"] = stripVisit
+        }
+      }
+      return wire
+    case .submit(var command):
+      if replacingPrimary && command.slot != Self.slotB { return pending }
+      let submit: SignedQueueNativeAPI.Mixer.Submit
+      if command.operation >= UInt32(SQ_TRANSPORT_MIXER_EQ_LOW) {
+        guard let eqSubmit = mixer.eqSubmit else { return ["status": "unavailable"] }
+        submit = eqSubmit
+      } else { submit = mixer.submit }
+      // Runner retires B even if its native detach hits BUSY.
+      if command.slots.1.source_id != 0, standby?.retiring == true { throw SignedQueueError("retiring") }
+      if let epoch = primaryOutputEpoch, epoch != command.output_stream_epoch {
+        try check(sq_transport_result(SQ_TRANSPORT_STALE_EPOCH), code: "stale_epoch")
+      }
+      let a = Queue.DeckBSource(source: command.slots.0.source_id, generation: command.slots.0.generation)
+      let b = Queue.DeckBSource(source: command.slots.1.source_id, generation: command.slots.1.generation)
+      let scope: MixerScope = command.slot == SQ_TRANSPORT_MIXER_PAIR ? .pair(a, b) :
+        command.slot == Self.slotB ? .standby(b) : .primary(a)
+      let epoch = command.output_stream_epoch
+      let wireSequence = try submitMixer(host, mixer, &command, submit: submit, admit: admit) {
+        .normal(MixerAdmission(sequence: $0, epoch: epoch, scope: scope))
+      }
+      guard let wireSequence else { return pending }
+      return ["status": "submitted", "sequence": wireSequence, "outputEpoch": Int64(epoch)]
+    case .observe(let epoch, let sequence):
+      guard epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      let settled = try settleMixerJournal(host, mixer)
+      if !settled, case .normal(let admission) = pendingMixer, admission.sequence == sequence { return pending }
+      guard let result = settledMixer, result.admission.sequence == sequence,
+        result.admission.epoch == epoch else { return ["status": "superseded"] }
+      guard let current = try mixerScopeCurrent(result.admission.scope, host, v2, epoch: epoch) else { return pending }
+      guard current else { return ["status": "superseded"] }
+      return ["status": result.applied ? "applied" : "refused",
+        "sequence": Int64(sequence), "outputEpoch": Int64(epoch),
+        "structuralSequence": result.frontier]
+    }
+  }
+
+  // nil is an inconclusive native poll, not retirement. Only pair receipts
+  // involve B's vacant tombstone; a B strip requires the exact live READY key.
+  private func mixerScopeCurrent(_ scope: MixerScope, _ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot,
+      epoch: UInt64) throws -> Bool? {
+    switch scope {
+    case .primary(let key):
+      guard !replacingPrimary, source == key.source, generation == key.generation else { return false }
+    case .standby(let key):
+      guard let b = standby, b.source == key, b.reachedReady, !b.retiring else { return false }
+    case .pair(let a, let key):
+      guard !replacingPrimary, source == a.source, generation == a.generation else { return false }
+      if standby?.retiring == true { return false }
+      if key.source != 0 {
+        guard let b = standby, b.source == key, b.reachedReady else { return false }
+      }
+    }
+    guard let read = try pollBoth(host, v2) else { return nil }
+    func matches(_ t: sq_transport_snapshot_v1, _ key: Queue.DeckBSource) -> Bool {
+      t.owner == owner && t.output_stream_epoch == epoch &&
+        t.source_id == key.source && t.generation == key.generation &&
+        t.accepted_source_id == key.source && (key.source == 0 || t.accepted_generation == key.generation)
+    }
+    switch scope {
+    case .primary(let key): return matches(read.slots.0.transport, key)
+    case .standby(let key): return matches(read.slots.1.transport, key)
+    case .pair(let a, let b): return matches(read.slots.0.transport, a) && matches(read.slots.1.transport, b)
+    }
+  }
+
+  // Native has one latest receipt across both families. Snapshot the typed
+  // result before admitting any command capable of superseding it.
+  private func readMixer(_ host: OpaquePointer, _ mixer: SignedQueueNativeAPI.Mixer,
+      sequence: UInt64, epoch: UInt64) throws -> sq_transport_mixer_receipt_v1? {
+    var receipt = sq_transport_mixer_receipt_v1()
+    let result = mixer.read(host, owner, &receipt)
+    if result == transportBusy { return nil }
+    try check(result)
+    guard receipt.completed_structural_sequence >= sequence else { return nil }
+    guard receipt.sequence == sequence, receipt.output_stream_epoch == epoch,
+      receipt.reserved == 0, Int64(exactly: receipt.completed_structural_sequence) != nil,
+      receipt.result == SQ_TRANSPORT_MIXER_APPLIED || receipt.result == SQ_TRANSPORT_MIXER_REFUSED else {
+      throw SignedQueueError("native_receipt")
+    }
+    return receipt
+  }
+
+  private func settleMixerJournal(_ host: OpaquePointer, _ mixer: SignedQueueNativeAPI.Mixer) throws -> Bool {
+    guard let pending = pendingMixer else { return true }
+    let key = pending.wireKey
+    guard let receipt = try readMixer(host, mixer, sequence: key.sequence, epoch: key.epoch) else { return false }
+    let frontier = Int64(receipt.completed_structural_sequence)
+    let applied = receipt.result == SQ_TRANSPORT_MIXER_APPLIED
+    switch pending {
+    case .normal(let admission):
+      settledMixer = (admission, frontier, applied)
+    case .phones(let admission):
+      // A consumer epoch mismatch can clear both selections. REFUSED cannot
+      // prove that either previously applied indication is still current.
+      if !applied {
+        settledPFL.removeAll()
+        pflClearedThrough = admission.sequence
+      }
+      settledPFL[admission.key.slot] = PFLSettlement(admission: admission, frontier: frontier, applied: applied)
+    }
+    pendingMixer = nil
+    return true
+  }
+
+  // The sole producer write for both families: a successful native submit
+  // records one typed obligation before either family can write again.
+  private func submitMixer(_ host: OpaquePointer, _ mixer: SignedQueueNativeAPI.Mixer,
+      _ command: inout sq_transport_mixer_command_v1, submit: SignedQueueNativeAPI.Mixer.Submit? = nil,
+      admit: () -> Bool = { true }, _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
+    guard try settleMixerJournal(host, mixer) else { return nil }
+    guard admit() else { throw SignedQueueError("flx4_expired") }
+    var sequence: UInt64 = 0
+    let result = (submit ?? mixer.submit)(host, owner, &command, &sequence)
+    guard result == transportOK else {
+      guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+      if result == transportBusy { return nil }
+      if result == SQ_TRANSPORT_ROUTE_UNAVAILABLE { throw SignedQueueError("route_unavailable", nativeResult: result) }
+      if result == SQ_TRANSPORT_STALE_SOURCE { throw SignedQueueError("stale_source", nativeResult: result) }
+      if result == SQ_TRANSPORT_STALE_EPOCH { throw SignedQueueError("stale_epoch", nativeResult: result) }
+      throw SignedQueueError("native_refused", nativeResult: result)
+    }
+    guard let wireSequence = Int64(exactly: sequence), wireSequence > 0 else { throw SignedQueueError("native_receipt") }
+    pendingMixer = admission(sequence)
+    return wireSequence
+  }
+
+  // The same owner lane handles the route, assignment, submit and observation.
+  // Only the initial activation can open output; none of these methods can.
+  func pfl(_ request: SignedQueueTransport.PFLRequest, canSubmit: Bool) throws -> [String: Any] {
+    let unavailable = ["status": "unavailable"]
+    let pending = ["status": "pending"]
+    guard headphoneOutput != nil, let route = api.headphoneRoute, let mixer = api.mixer,
+      let v2 = api.twoSlot else { return unavailable }
+    guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
+    var negotiated = sq_transport_route_state_v1()
+    try check(route.read(host, owner, &negotiated))
+    guard negotiated.layout == SQ_TRANSPORT_ROUTE_MASTER_12_PHONES_34, negotiated.reserved == 0,
+      negotiated.output_stream_epoch == primaryOutputEpoch,
+      let epoch = Int64(exactly: negotiated.output_stream_epoch), epoch > 0 else { return unavailable }
+
+    let slot = request.slot
+    if slot == Self.slotA && replacingPrimary { return pending }
+    let b = slot == Self.slotB ? standby : nil
+    if b?.retiring == true { throw SignedQueueError("retiring") }
+    let id = slot == Self.slotA ? Queue.DeckBSource(source: source, generation: generation) : b?.source
+    if let captured = request.key {
+      guard captured.epoch == negotiated.output_stream_epoch else { throw SignedQueueError("stale_epoch") }
+      guard captured.source == id else { throw SignedQueueError("stale_source") }
+    }
+    guard let id else { return ["status": "unassigned"] }
+    guard b?.reachedReady != false, let both = try pollBoth(host, v2) else { return pending }
+    let read = slot == Self.slotA ? both.slots.0 : both.slots.1
+    let t = read.transport, f = read.file
+    guard t.device_result == SQ_DEVICE_OK.rawValue, t.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0,
+      t.output_stream_epoch == negotiated.output_stream_epoch else { return unavailable }
+    guard f.phase != SQ_TRANSPORT_FILE_FAILED, f.phase != SQ_TRANSPORT_FILE_DRAINING else { return unavailable }
+    guard f.assignment_sequence != 0, t.completed_structural_sequence >= f.assignment_sequence else { return pending }
+    guard t.owner == owner, t.source_id == id.source, t.generation == id.generation,
+      t.accepted_source_id == id.source, t.accepted_generation == id.generation,
+      f.source_id == id.source, f.generation == id.generation,
+      (slot == Self.slotA ? primaryAssignment : b?.assignment).map({ $0 == f.assignment_sequence }) != false else {
+      throw SignedQueueError("native_identity")
+    }
+    let key = Queue.PFLKey(slot: slot, source: id, epoch: negotiated.output_stream_epoch)
+    let journalSettled = try settleMixerJournal(host, mixer)
+    let phonesPending: PFLAdmission?
+    if case .phones(let pending) = pendingMixer { phonesPending = pending } else { phonesPending = nil }
+    let last = settledPFL[slot].flatMap { $0.admission.key == key ? $0 : nil }
+    var wire: [String: Any] = ["outputEpoch": epoch, "sourceId": Int64(id.source), "generation": Int64(id.generation)]
+    switch request {
+    case .state:
+      wire["status"] = "ready"
+      wire["enabled"] = last?.enabled ?? false
+      if phonesPending == nil { wire["stateSequence"] = Int64(max(pflClearedThrough, last?.admission.sequence ?? 0)) }
+    case .submit(_, let enabled):
+      guard canSubmit, journalSettled else { return pending }
+      var command = sq_transport_mixer_command_v1()
+      command.output_stream_epoch = key.epoch
+      command.operation = UInt32(SQ_TRANSPORT_MIXER_PFL)
+      command.slot = slot
+      command.value = enabled ? 1 : 0
+      let assignment = sq_transport_mixer_assignment_v1(source_id: id.source, generation: id.generation)
+      if slot == Self.slotA { command.slots.0 = assignment } else { command.slots.1 = assignment }
+      let submitted: Int64?
+      do {
+        submitted = try submitMixer(host, mixer, &command) {
+          .phones(PFLAdmission(key: key, sequence: $0, enabled: enabled))
+        }
+      } catch let error as SignedQueueError where error.nativeResult == UInt32(SQ_TRANSPORT_ROUTE_UNAVAILABLE) {
+        return unavailable
+      }
+      guard let submitted else { return pending }
+      wire["status"] = "submitted"
+      wire["sequence"] = submitted
+    case .observe(_, let sequence):
+      if phonesPending?.key == key, phonesPending?.sequence == sequence { return pending }
+      guard let last, last.admission.sequence == sequence else { return ["status": "superseded"] }
+      wire["status"] = last.applied ? "applied" : "refused"
+      wire["sequence"] = Int64(sequence)
+      wire["structuralSequence"] = last.frontier
+      if last.applied { wire["enabled"] = last.enabled }
+    }
+    return wire
+  }
+
+  // Loop marks are callback evidence, never a projection of a requested frame
+  // or of a host-wide frontier. The native journal has one receipt per slot.
+  func manualLoop(_ request: SignedQueueTransport.LoopRequest, canSubmit: Bool) throws -> [String: Any] {
+    let slot = request.slot
+    let pending = ["status": "pending"]
+    guard let v2 = api.twoSlot, let loop = api.manualLoop else { return ["status": "unavailable"] }
+    if slot == Self.slotA && replacingPrimary { return pending }
+    guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
+    let b = slot == Self.slotB ? standby : nil
+    if b?.retiring == true { throw SignedQueueError("retiring") }
+    let id = slot == Self.slotA ? Queue.DeckBSource(source: source, generation: generation) : b?.source
+    let assignment = slot == Self.slotA ? primaryAssignment : b?.assignment
+    switch request {
+    case .state:
+      return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2)
+    case .submit(var command, let operation):
+      guard id?.source == command.source_id, id?.generation == command.generation else {
+        throw SignedQueueError("stale_source")
+      }
+      guard canSubmit, assignment != nil, b?.reachedReady != false, b?.ordinary == nil,
+        b?.pendingTraversal == nil else { return pending }
+      var sequence: UInt64 = 0
+      let result = loop.submit(host, owner, &command, &sequence)
+      guard result == transportOK else {
+        guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+        if result == transportBusy { return pending }
+        let code: String
+        switch Int(result) {
+        case SQ_TRANSPORT_STALE_SOURCE: code = "stale_source"
+        case SQ_TRANSPORT_STALE_EPOCH: code = "stale_epoch"
+        case SQ_TRANSPORT_STALE_TRAVERSAL: code = "stale_traversal"
+        case SQ_TRANSPORT_BAD_STATE: code = "loop_conflict"
+        case SQ_TRANSPORT_DEVICE_ERROR: code = "output_failed"
+        default: code = "native_refused"
+        }
+        throw SignedQueueError(code, nativeResult: result)
+      }
+      guard sequence > command.traversal_revision, let wireSequence = Int64(exactly: sequence) else {
+        throw SignedQueueError("native_receipt")
+      }
+      b?.recordPeerCommand(sequence)
+      if operation == .out { b?.pendingTraversal = .loopJump(command, sequence) }
+      var wire = loopIdentity(command, operation)
+      wire["status"] = "submitted"
+      wire["sequence"] = wireSequence
+      return wire
+    case .observe(let command, let operation, let sequence):
+      guard id?.source == command.source_id, id?.generation == command.generation else {
+        throw SignedQueueError("stale_source")
+      }
+      guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      var receipt = sq_transport_loop_receipt_v1()
+      let result = loop.read(host, owner, slot, &receipt)
+      if result == transportBusy { return pending }
+      try check(result)
+      guard receipt.sequence == sequence else {
+        // A completed frontier can only prove that an exact receipt is no
+        // longer available, never that this captured command applied.
+        return ["status": receipt.completed_structural_sequence >= sequence ? "superseded" : "pending"]
+      }
+      guard receipt.output_stream_epoch == command.output_stream_epoch else { throw SignedQueueError("stale_epoch") }
+      guard receipt.source_id == command.source_id, receipt.generation == command.generation else {
+        throw SignedQueueError("stale_source")
+      }
+      guard receipt.command_traversal_revision == command.traversal_revision else {
+        throw SignedQueueError("stale_traversal")
+      }
+      guard exactLoopReceipt(receipt, command, sequence),
+        let frontier = Int64(exactly: receipt.completed_structural_sequence) else {
+        throw SignedQueueError("native_receipt")
+      }
+      var wire = loopIdentity(command, operation)
+      wire["status"] = receipt.result == SQ_TRANSPORT_LOOP_APPLIED ? "applied" : "refused"
+      wire["sequence"] = Int64(sequence)
+      wire["structuralSequence"] = frontier
+      wire["traversalRevision"] = Int64(receipt.traversal_revision)
+      wire["loopInFrame"] = receipt.loop_in_frame
+      wire["loopOutFrame"] = receipt.loop_out_frame
+      return wire
+    }
+  }
+
+  private func performanceState(_ slot: UInt32, id: Queue.DeckBSource?, assignment: UInt64?,
+                                b: Standby?, host: OpaquePointer, v2: SignedQueueNativeAPI.TwoSlot) throws -> [String: Any] {
+    let pending = ["status": "pending"]
+    guard let id else { return ["status": "unassigned"] }
+    guard let assignment, b?.reachedReady != false, let both = try pollBoth(host, v2) else { return pending }
+    let read = slot == Self.slotA ? both.slots.0 : both.slots.1
+    let t = read.transport, f = read.file
+    guard t.completed_structural_sequence >= max(assignment, t.traversal_revision) else { return pending }
+    guard t.device_result == SQ_DEVICE_OK.rawValue,
+      t.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0 else {
+      throw SignedQueueError("output_failed", nativeResult: t.device_result)
+    }
+    guard t.owner == owner, t.source_id == id.source, t.generation == id.generation,
+      t.accepted_source_id == id.source, t.accepted_generation == id.generation,
+      f.source_id == id.source, f.generation == id.generation, f.assignment_sequence == assignment,
+      let epoch = Int64(exactly: t.output_stream_epoch), epoch > 0,
+      let traversal = Int64(exactly: t.traversal_revision), traversal > 0 else {
+      throw SignedQueueError("native_identity")
+    }
+    if f.phase == SQ_TRANSPORT_FILE_FAILED {
+      throw SignedQueueError("decode_failed", decoderStatus: f.decoder_status)
+    }
+    return ["status": "ready", "sourceId": Int64(id.source), "generation": Int64(id.generation),
+      "outputEpoch": epoch, "traversalRevision": traversal]
+  }
+
+  // The native slot journal is the receipt owner. Observe matches the full
+  // admitted command, not the live cursor or a shared completed frontier.
+  func hotCue(_ request: SignedQueueTransport.HotCueRequest, canSubmit: Bool) throws -> [String: Any] {
+    let slot = request.slot
+    let pending = ["status": "pending"]
+    guard let v2 = api.twoSlot, let cue = api.hotCue else { return ["status": "unavailable"] }
+    if slot == Self.slotA && replacingPrimary { return pending }
+    guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
+    let b = slot == Self.slotB ? standby : nil
+    if b?.retiring == true { throw SignedQueueError("retiring") }
+    let id = slot == Self.slotA ? Queue.DeckBSource(source: source, generation: generation) : b?.source
+    let assignment = slot == Self.slotA ? primaryAssignment : b?.assignment
+    switch request {
+    case .state:
+      return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2)
+    case .submit(var command):
+      guard id?.source == command.source_id, id?.generation == command.generation else {
+        throw SignedQueueError("stale_source")
+      }
+      guard canSubmit, assignment != nil, b?.reachedReady != false, b?.ordinary == nil,
+        b?.pendingTraversal == nil else { return pending }
+      var sequence: UInt64 = 0
+      let result = cue.submit(host, owner, &command, &sequence)
+      guard result == transportOK else {
+        guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+        if result == transportBusy { return pending }
+        let code: String
+        switch Int(result) {
+        case SQ_TRANSPORT_STALE_SOURCE: code = "stale_source"
+        case SQ_TRANSPORT_STALE_EPOCH: code = "stale_epoch"
+        case SQ_TRANSPORT_STALE_TRAVERSAL: code = "stale_traversal"
+        case SQ_TRANSPORT_BAD_STATE: code = "hotcue_conflict"
+        case SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE: code = "hotcue_target_unavailable"
+        case SQ_TRANSPORT_DEVICE_ERROR: code = "output_failed"
+        default: code = "native_refused"
+        }
+        throw SignedQueueError(code, nativeResult: result)
+      }
+      guard sequence > command.traversal_revision, let wireSequence = Int64(exactly: sequence) else {
+        throw SignedQueueError("native_receipt")
+      }
+      b?.recordPeerCommand(sequence)
+      b?.pendingTraversal = .hotCue(command, sequence)
+      var wire = hotCueIdentity(command)
+      wire["status"] = "submitted"
+      wire["sequence"] = wireSequence
+      return wire
+    case .observe(let command, let sequence):
+      guard id?.source == command.source_id, id?.generation == command.generation else {
+        throw SignedQueueError("stale_source")
+      }
+      guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      var receipt = sq_transport_hotcue_receipt_v1()
+      let result = cue.read(host, owner, slot, &receipt)
+      if result == transportBusy { return pending }
+      try check(result)
+      guard receipt.sequence == sequence else {
+        return ["status": receipt.completed_structural_sequence >= sequence ? "superseded" : "pending"]
+      }
+      guard receipt.command.output_stream_epoch == command.output_stream_epoch else { throw SignedQueueError("stale_epoch") }
+      guard receipt.command.source_id == command.source_id, receipt.command.generation == command.generation else {
+        throw SignedQueueError("stale_source")
+      }
+      guard receipt.command.traversal_revision == command.traversal_revision else { throw SignedQueueError("stale_traversal") }
+      guard exactHotCueReceipt(receipt, command, sequence),
+        let frontier = Int64(exactly: receipt.completed_structural_sequence) else {
+        throw SignedQueueError("native_receipt")
+      }
+      var wire = hotCueIdentity(command)
+      wire["status"] = receipt.result == SQ_TRANSPORT_HOTCUE_APPLIED ? "applied" : "refused"
+      wire["sequence"] = Int64(sequence)
+      wire["structuralSequence"] = frontier
+      wire["traversalRevision"] = Int64(receipt.traversal_revision)
+      return wire
+    }
+  }
+
+  private func hotCueIdentity(_ c: sq_transport_hotcue_command_v1) -> [String: Any] {
+    ["outputEpoch": Int64(c.output_stream_epoch), "sourceId": Int64(c.source_id),
+      "generation": Int64(c.generation), "commandTraversalRevision": Int64(c.traversal_revision), "targetFrame": c.target_frame]
+  }
+
+  private func sameCueCommand(_ k: sq_transport_hotcue_command_v1, _ c: sq_transport_hotcue_command_v1) -> Bool {
+    k.slot == c.slot && k.reserved == c.reserved && k.output_stream_epoch == c.output_stream_epoch &&
+      k.source_id == c.source_id && k.generation == c.generation && k.traversal_revision == c.traversal_revision &&
+      k.target_frame == c.target_frame
+  }
+
+  private func exactHotCueReceipt(_ r: sq_transport_hotcue_receipt_v1, _ c: sq_transport_hotcue_command_v1,
+                                  _ sequence: UInt64) -> Bool {
+    let k = r.command, applied = r.result == SQ_TRANSPORT_HOTCUE_APPLIED
+    return r.sequence == sequence && r.completed_structural_sequence >= sequence &&
+      r.reserved == 0 &&
+      sameCueCommand(k, c) && (applied || r.result == SQ_TRANSPORT_HOTCUE_REFUSED) &&
+      r.traversal_revision == (applied ? sequence : c.traversal_revision)
+  }
+
+  private func loopIdentity(_ c: sq_transport_loop_command_v1, _ op: Queue.LoopOperation) -> [String: Any] {
+    ["outputEpoch": Int64(c.output_stream_epoch), "sourceId": Int64(c.source_id), "generation": Int64(c.generation),
+      "commandTraversalRevision": Int64(c.traversal_revision), "operation": op.rawValue]
+  }
+
+  private func exactLoopReceipt(_ r: sq_transport_loop_receipt_v1, _ c: sq_transport_loop_command_v1,
+                                _ sequence: UInt64) -> Bool {
+    let applied = r.result == SQ_TRANSPORT_LOOP_APPLIED
+    let out = c.operation == SQ_TRANSPORT_LOOP_OUT
+    return r.sequence == sequence && r.completed_structural_sequence >= sequence && r.reserved == 0 &&
+      r.slot == c.slot && r.operation == c.operation && r.output_stream_epoch == c.output_stream_epoch &&
+      r.source_id == c.source_id && r.generation == c.generation &&
+      r.command_traversal_revision == c.traversal_revision && (applied || r.result == SQ_TRANSPORT_LOOP_REFUSED) &&
+      r.traversal_revision == (applied && out ? sequence : c.traversal_revision) &&
+      r.loop_in_frame.isFinite && r.loop_out_frame.isFinite &&
+      (r.loop_in_frame == -1 || r.loop_in_frame >= 0) &&
+      (r.loop_out_frame == -1 || (r.loop_in_frame >= 0 && r.loop_out_frame > r.loop_in_frame)) &&
+      (!applied || (out ? r.loop_out_frame >= 0 : r.loop_out_frame == -1 &&
+        (c.operation == SQ_TRANSPORT_LOOP_IN ? r.loop_in_frame >= 0 : r.loop_in_frame == -1)))
+  }
+
+  private func reconcileBTraversal(_ b: Standby, _ read: sq_transport_slot_state_v2) {
+    guard !b.retiring, let pending = b.pendingTraversal, let host else { return }
+    let t = read.transport, sequence = pending.sequence
+    guard t.completed_structural_sequence >= sequence else { return }
+    let result: sq_transport_result
+    let applied: Bool
+    let epoch: UInt64, oldTraversal: UInt64
+    switch pending {
+    case .loopJump(let c, _):
+      guard let loop = api.manualLoop else { return }
+      var r = sq_transport_loop_receipt_v1()
+      result = loop.read(host, owner, Self.slotB, &r)
+      applied = exactLoopReceipt(r, c, sequence) && r.result == SQ_TRANSPORT_LOOP_APPLIED
+      (epoch, oldTraversal) = (c.output_stream_epoch, c.traversal_revision)
+    case .hotCue(let c, _):
+      guard let cue = api.hotCue else { return }
+      var r = sq_transport_hotcue_receipt_v1()
+      result = cue.read(host, owner, Self.slotB, &r)
+      applied = exactHotCueReceipt(r, c, sequence) && r.result == SQ_TRANSPORT_HOTCUE_APPLIED
+      (epoch, oldTraversal) = (c.output_stream_epoch, c.traversal_revision)
+    }
+    if result == transportBusy { return }
+    b.pendingTraversal = nil
+    guard result == transportOK, applied, t.traversal_revision == sequence,
+      t.owner == owner, t.output_stream_epoch == epoch,
+      t.source_id == b.source.source, t.generation == b.source.generation,
+      t.accepted_source_id == b.source.source, t.accepted_generation == b.source.generation,
+      let status = try? observeB(b, read) else { return }
+    // Performance jumps change traversal but not pace. The old right rim
+    // may return once on its exact still-native gesture; never rebase a Move
+    // or a Top touch that was captured on a predecessor traversal.
+    if t.rim_gesture != 0 {
+      if b.traversalRimReturn?.gesture == t.rim_gesture, b.traversalRimReturn?.traversal == oldTraversal {
+        b.traversalRimReturn?.traversal = sequence
+      } else if let old = b.midiAnchor, old.traversal == oldTraversal {
+        b.traversalRimReturn = (old, t.rim_gesture, sequence)
+      }
+    }
+    observeDeckBInput(b, status)
+  }
+
+  func deckBInput() -> FLX4DeckBInput? {
+    guard let b = standby, let anchor = b.midiAnchor, let extent = b.extent,
+      b.midiVisible, !b.retiring, !closing, failure == nil else { return nil }
+    return FLX4DeckBInput(anchor: anchor, assignment: .init(owner: owner,
+      source: b.source.source, generation: b.source.generation, sourceRateHz: extent.rate,
+      baseSpeed: b.base, playback: b.midiPlaying ? .playing : .paused),
+      topEnabled: b.firstPlayAcknowledged, lastGesture: b.lastGesture)
+  }
+
+  func submitDeckBJog(_ anchor: FLX4DeckBAnchor, command: sq_transport_command_v1, admit: () -> Bool)
+    -> (result: sq_transport_result, sequence: UInt64) {
+    let op = command.operation
+    let terminal = op == SQ_TRANSPORT_TOP_END || op == SQ_TRANSPORT_TOP_CANCEL || op == SQ_TRANSPORT_RIM_RETURN
+    let stale = sq_transport_result(SQ_TRANSPORT_STALE_SOURCE)
+    let badState = sq_transport_result(SQ_TRANSPORT_BAD_STATE)
+    guard let host, let v2 = api.twoSlot, let b = standby, let assignment = b.assignment,
+      !closing, failure == nil, (!b.retiring || (terminal && b.unassign == nil)),
+      anchor.owner == owner,
+      command.source_id == b.source.source, command.generation == b.source.generation else {
+      return (stale, 0)
+    }
+    func owesRimReturn() -> Bool {
+      op == SQ_TRANSPORT_RIM_RETURN && b.traversalRimReturn?.anchor == anchor && b.traversalRimReturn?.gesture == command.gesture
+    }
+    guard b.midiAnchor == anchor || owesRimReturn() else { return (stale, 0) }
+    guard terminal || b.midiVisible else { return (stale, 0) }
+    let read: sq_transport_slot_state_v2
+    do {
+      guard let both = try pollBoth(host, v2) else { return (transportBusy, 0) }
+      read = both.slots.1
+    } catch {
+      b.midiVisible = false
+      return (sq_transport_result(SQ_TRANSPORT_DEVICE_ERROR), 0)
+    }
+    reconcileBTraversal(b, read)
+    let t = read.transport, f = read.file
+    guard t.owner == anchor.owner, t.output_stream_epoch == anchor.outputEpoch,
+      t.device_result == SQ_DEVICE_OK.rawValue,
+      t.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0,
+      t.source_id == anchor.source, t.generation == anchor.generation,
+      t.accepted_source_id == anchor.source, t.accepted_generation == anchor.generation,
+      f.source_id == anchor.source, f.generation == anchor.generation,
+      f.assignment_sequence == assignment else {
+      b.midiVisible = false
+      return (stale, 0)
+    }
+    // A Begin owns its admitted successor traversal immediately, but no Move
+    // or terminal may overtake the callback's post-block structural receipt.
+    guard t.completed_structural_sequence >= max(anchor.traversal, t.traversal_revision) else { return (transportBusy, 0) }
+    guard t.traversal_revision == anchor.traversal ||
+      (owesRimReturn() && t.rim_gesture == command.gesture && t.traversal_revision == b.traversalRimReturn?.traversal) else {
+      // Keep an already published replacement anchor visible for a fresh edge.
+      if b.midiAnchor == anchor { b.midiVisible = false }
+      return (stale, 0)
+    }
+    if !terminal {
+      if f.phase == SQ_TRANSPORT_FILE_FAILED {
+        b.midiVisible = false
+        return (badState, 0)
+      }
+      if op == SQ_TRANSPORT_TOP_BEGIN {
+        guard b.firstPlayAcknowledged else { return (badState, 0) }
+        guard Sample(transport: t, file: f).ready else { return (transportBusy, 0) }
+      }
+      if op == SQ_TRANSPORT_RIM_STEP && t.playing == 0 {
+        b.midiPlaying = false
+        return (transportBusy, 0)
+      }
+    }
+    var argument = command
+    var sequence: UInt64 = 0
+    guard admit() else { return (transportBusy, 0) }
+    let result = v2.control(host, owner, Self.slotB, &argument, &sequence)
+    if result == transportOK, sequence != 0 {
+      b.recordPeerCommand(sequence)
+      recordManualMotion(op)
+      if op == SQ_TRANSPORT_RIM_RETURN { b.traversalRimReturn = nil }
+      if op == SQ_TRANSPORT_TOP_BEGIN { b.midiAnchor?.traversal = sequence }
+      b.lastGesture = max(b.lastGesture, command.gesture)
+      if op == SQ_TRANSPORT_SET_BASE_SPEED { b.base = command.value }
+      return (result, sequence)
+    }
+    if result == SQ_TRANSPORT_BAD_STATE && op == SQ_TRANSPORT_RIM_STEP && t.rim_gesture == 0 {
+      // EOF can win between the exact read and a fresh rim submission.
+      return (transportBusy, 0)
+    }
+    if result != transportBusy { b.midiVisible = false }
+    return (result == transportOK ? badState : result, 0)
+  }
+
+  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt) {
+    guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal else { return }
+    let t = cursor.native
+    let inGesture = t.top_gesture != 0 || t.rim_gesture != 0
+    if let ordinary = b.ordinary {
+      guard cursor.completed >= ordinary.sequence, !inGesture else { return }
+      switch ordinary.action {
+      case .play:
+        guard cursor.playing || Sample(transport: t, file: .init()).eof else { return }
+        b.firstPlayAcknowledged = true
+      case .pause:
+        guard !cursor.playing else { return }
+      case .seekPaused(let frame):
+        guard !cursor.playing, cursor.traversal == ordinary.sequence, cursor.sourceFrame == frame else { return }
+      case .jog: preconditionFailure("not an ordinary command")
+      }
+      b.ordinary = nil
+    }
+    if !b.midiVisible {
+      // Do not adopt a gesture driven through the explicit typed test seam
+      // or republish a retired lease while its terminal is still in flight.
+      guard !inGesture, cursor.ready else { return }
+    }
+    if t.top_gesture == 0 { b.midiPlaying = cursor.playing }
+    b.midiAnchor = FLX4DeckBAnchor(owner: owner, source: b.source.source,
+      generation: b.source.generation, outputEpoch: cursor.outputEpoch, traversal: cursor.traversal)
+    b.midiVisible = true
+  }
+
+  var supportsPrimaryReplacement: Bool { api.replacement != nil }
+  var supportsVacantContinue: Bool { api.vacantClose != nil }
+
+  private func ownsPeer(_ source: Queue.DeckBSource) -> Bool {
+    guard let b = standby else { return false }
+    return b.source == source && !b.retiring && b.reachedReady
+  }
+
+  func primaryVacancy(_ key: SignedQueueTransport.PrimaryKey) throws -> SignedQueueTransport.PrimaryVacancy? {
+    guard primaryKey == key, let api = self.api.vacantReplacement, let host,
+      standby == nil, starting, !closing, failure == nil else { return nil }
+    var proof = sq_transport_vacant_peer_v1()
+    let status = api.read(host, owner, key.epoch, &proof)
+    if status == transportBusy || status == SQ_TRANSPORT_BAD_STATE { return nil }
+    try check(status)
+    guard proof.output_stream_epoch == key.epoch,
+      proof.callback_generation <= proof.accepted_generation,
+      proof.accepted_generation <= UInt64(Int64.max) else { throw SignedQueueError("native_receipt") }
+    return .init(epoch: key.epoch, callback: proof.callback_generation, accepted: proof.accepted_generation)
+  }
+
+  private func ownsPrimaryPeer(_ admission: Queue.PrimaryPeerAdmission) -> Bool {
+    switch admission {
+    case .occupied(let source, _): return ownsPeer(source)
+    case .vacant: return standby == nil && api.vacantReplacement != nil
+    }
+  }
+
+  private func stablePeer(_ key: Queue.PrimaryReplacementKey, _ host: OpaquePointer,
+                          _ v2: SignedQueueNativeAPI.TwoSlot) throws -> Queue.PrimaryPeerFence? {
+    guard case .occupied(let source, _) = key.admission, ownsPeer(source), let b = standby,
+      let both = try pollBoth(host, v2) else { return nil }
+    reconcileBTraversal(b, both.slots.1)
+    let status = try observeB(b, both.slots.1)
+    guard case .cursor(let cursor) = status, cursor.outputEpoch == key.incumbent.epoch else { return nil }
+    return cursor.primaryPeerFence
+  }
+
+  func canClosePair(_ pair: SignedQueueTransport.PrimaryContinuePair) -> Bool {
+    primaryKey == pair.primary && ownsPeer(pair.peer) && pair.primaryTraversal != 0 && pair.peerTraversal != 0
+  }
+
+  func canCloseVacant(_ key: SignedQueueTransport.PrimaryContinueVacant) -> Bool {
+    supportsVacantContinue && standby == nil && starting && !closing && failure == nil && primaryKey == key.primary
+  }
+
+  private func readReplacement(_ r: PrimaryReplacement, _ host: OpaquePointer,
+                               _ api: SignedQueueNativeAPI.Replacement) throws -> sq_transport_replacement_state_v1? {
+    var key = r.key.native, state = sq_transport_replacement_state_v1()
+    let result = api.poll(host, owner, &key, &state)
+    if result == transportBusy { return nil }
+    try check(result)
+    guard state.reserved == 0, state.outgoing_drained <= 1,
+      state.candidate.source_id == r.key.candidate.source, state.candidate.generation == r.key.candidate.generation,
+      state.candidate.assignment_sequence == (r.sequence ?? 0) else { throw SignedQueueError("native_receipt") }
+    return state
+  }
+
+  private func cancelReplacement(_ r: PrimaryReplacement, _ host: OpaquePointer,
+                                 _ api: SignedQueueNativeAPI.Replacement) throws {
+    guard r.sequence == nil, !r.retiring else { return }
+    var key = r.key.native
+    try check(api.cancel(host, owner, &key))
+    r.retiring = true
+  }
+
+  // Called under the same FLX4 turn that fences old A input. No stage, poll or
+  // positive non-admission changes A's current assignment or parks the peer.
+  func replacePrimary(_ key: SignedQueueTransport.PrimaryReplacementKey,
+                      _ request: SignedQueueTransport.PrimaryReplacementRequest,
+                      canCommit: Bool, stillCurrent: () -> Bool)
+    throws -> (SignedQueueTransport.PrimaryReplacementReceipt, FLX4TransportControl.PrimaryCutover?) {
+    guard let api = self.api.replacement, let v2 = self.api.twoSlot else { throw SignedQueueError("unavailable") }
+    guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
+    guard key.incumbent.epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+    if case .stage(let file, let base, let pin, let playedTicket) = request {
+      if let old = primaryReplacement, old.key == key {
+        guard old.playedTicket == playedTicket else { throw SignedQueueError("stale_source") }
+        return (try observeReplacement(old, host, api), nil) // Exact stage replay never reopens a path.
+      }
+      guard primaryKey == key.incumbent, key.candidate.generation > generation, ownsPrimaryPeer(key.admission), stillCurrent() else {
+        throw SignedQueueError("stale_source")
+      }
+      guard primaryReplacement == nil || primaryReplacement?.drained == true else { throw SignedQueueError("occupied") }
+      let path = file.path
+      guard file.isFileURL, [nil, "", "localhost"].contains(file.host), path.hasPrefix("/"),
+        !path.utf8.contains(0), path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES),
+        key.candidate.source > 0, key.candidate.source <= UInt64(Int64.max),
+        key.candidate.generation <= UInt64(Int64.max), (0.25...4).contains(base) else {
+        throw SignedQueueError("invalid_arguments")
+      }
+      let peer: Queue.PrimaryPeerFence?
+      switch key.admission {
+      case .occupied(_, let fence):
+        guard let read = try stablePeer(key, host, v2), fence.map({ $0 == read }) ?? read.playing else {
+          return (.pending, nil)
+        }
+        peer = read
+      case .vacant(let captured):
+        guard let current = try primaryVacancy(key.incumbent) else { return (.pending, nil) }
+        guard current == captured else { throw SignedQueueError("stale_source") }
+        peer = nil
+      }
+      guard stillCurrent() else { return (.pending, nil) }
+      let r = PrimaryReplacement(key, peer, base, pin, playedTicket: playedTicket)
+      var native = key.native
+      let status: sq_transport_result
+      // Both native stages consume the FD on every return.
+      switch key.admission {
+      case .vacant(let vacancy):
+        guard let vacantAPI = self.api.vacantReplacement else { throw SignedQueueError("unavailable") }
+        var proof = vacancy.native
+        status = vacantAPI.stage(host, owner, &native, &proof, try Self.openLocalFile(path), base)
+      case .occupied:
+        status = api.stage(host, owner, &native, try Self.openLocalFile(path), base)
+      }
+      if status == transportBusy { return (.pending, nil) }
+      try check(status)
+      primaryReplacement = r
+      return (.staged, nil)
+    }
+    // Exact cancellation can close an uncertain Stage even if it never
+    // acquired a native descriptor. Do not certify a differently keyed
+    // transaction for the same candidate.
+    if case .cancel = request, primaryKey == key.incumbent,
+      primaryReplacement?.key.candidate != key.candidate { return (.drained, nil) }
+    guard let r = primaryReplacement, r.key == key else { throw SignedQueueError("stale_source") }
+    if case .observe = request { return (try observeReplacement(r, host, api), nil) }
+    // After admission, even a revoked caller can reconcile this exact result;
+    // never dispatch the commit again, cancel the accepted source, or rebase it.
+    if let seq = r.sequence { return (.submitted(seq), nil) }
+    if case .cancel = request {
+      try cancelReplacement(r, host, api)
+      return (try observeReplacement(r, host, api), nil)
+    }
+    guard !r.retiring, primaryKey == key.incumbent, ownsPrimaryPeer(key.admission), stillCurrent() else {
+      try cancelReplacement(r, host, api)
+      return (try observeReplacement(r, host, api), nil)
+    }
+    guard canCommit else { return (.pending, nil) }
+    let observed = try observeReplacement(r, host, api)
+    guard case .primed = observed else { return (observed, nil) }
+    if case .occupied = key.admission, try stablePeer(key, host, v2) != r.peerFence { return (.pending, nil) }
+    guard stillCurrent() else {
+      try cancelReplacement(r, host, api)
+      return (try observeReplacement(r, host, api), nil)
+    }
+    var native = key.native, sequence: UInt64 = 0
+    let status: sq_transport_result
+    switch key.admission {
+    case .vacant(let vacancy):
+      guard let vacantAPI = self.api.vacantReplacement else { throw SignedQueueError("unavailable") }
+      var proof = vacancy.native
+      status = vacantAPI.commit(host, owner, &native, &proof, &sequence)
+      if status == SQ_TRANSPORT_STALE_SOURCE {
+        try cancelReplacement(r, host, api)
+        return (try observeReplacement(r, host, api), nil)
+      }
+    case .occupied:
+      status = api.commit(host, owner, &native, &sequence)
+    }
+    if sequence == 0 && (status == transportBusy || status == SQ_TRANSPORT_BAD_STATE) {
+      // An entered A gesture may still own the incumbent. Do not retire it
+      // or sweep the peer just to make a replacement admissible.
+      return (.pending, nil)
+    }
+    try check(status)
+    guard sequence != 0 else { throw SignedQueueError("native_receipt") }
+    r.sequence = sequence
+    played.admit(slot: Self.slotA, source: r.key.candidate.source, generation: r.key.candidate.generation,
+      sequence: sequence, ticket: r.playedTicket)
+    r.outgoing = primaryPin
+    primaryPin = nil
+    return (.submitted(sequence), .admitted)
+  }
+
+  private func observeReplacement(_ r: PrimaryReplacement, _ host: OpaquePointer,
+                                  _ api: SignedQueueNativeAPI.Replacement) throws -> Queue.PrimaryReplacementReceipt {
+    if let ready = r.ready { return .ready(ready, outgoingDrained: r.drained) }
+    if let sequence = r.sequence { return .committing(sequence) }
+    if r.drained { return .drained }
+    guard let file = try readReplacement(r, host, api)?.candidate else { return .pending }
+    if r.retiring {
+      if file.phase == SQ_TRANSPORT_FILE_DRAINED, file.flags & UInt32(SQ_TRANSPORT_FILE_WORKER_JOINED) != 0 {
+        r.drained = true
+        r.pin = nil
+        return .drained
+      }
+      return .draining
+    }
+    if file.phase == SQ_TRANSPORT_FILE_FAILED { return .failed(file.decoder_status) }
+    if file.phase == SQ_TRANSPORT_FILE_PRIMED {
+      let size = Queue.DeckBExtent(rate: file.source_rate_hz, frames: file.source_frames)
+      guard (8000...192000).contains(size.rate), size.frames > 0, r.extent == nil || r.extent == size else {
+        throw SignedQueueError("native_identity")
+      }
+      r.extent = size
+      return .primed(size)
+    }
+    return .preparing
+  }
+
+  // Timer custody, independent of the initiating reply. An exact admission
+  // always settles even if the caller disappears or loses the reply.
+  func advancePrimaryReplacement() throws -> FLX4TransportControl.PrimaryCutover? {
+    guard let r = primaryReplacement, !r.drained, let host,
+      let api = self.api.replacement, let v2 = self.api.twoSlot else { return nil }
+    guard let sequence = r.sequence else {
+      var invalid = !ownsPrimaryPeer(r.key.admission)
+      switch r.key.admission {
+      case .occupied: invalid = invalid || standby?.peerRevision != r.peerFence?.revision
+      case .vacant(let expected):
+        if !invalid, !r.retiring, let current = try primaryVacancy(r.key.incumbent) {
+          invalid = current != expected
+        }
+      }
+      if invalid { try cancelReplacement(r, host, api) }
+      if r.retiring { _ = try observeReplacement(r, host, api) }
+      return nil
+    }
+    var update: FLX4TransportControl.PrimaryCutover?
+    if r.ready == nil {
+      guard let both = try pollBoth(host, v2) else { return nil }
+      let t = both.slots.0.transport, f = both.slots.0.file
+      if let b = standby { reconcileBTraversal(b, both.slots.1) }
+      guard t.device_result == SQ_DEVICE_OK.rawValue else {
+        throw SignedQueueError("output_failed", nativeResult: t.device_result)
+      }
+      // A callback can replace the renderer before the old file worker
+      // finishes. Keep A/pair ingress fenced until both receipts agree.
+      guard t.completed_structural_sequence >= sequence,
+        try readReplacement(r, host, api)?.outgoing_drained == 1 else { return nil }
+      let sample = Sample(transport: t, file: f)
+      guard let size = r.extent, sample.ready, t.owner == owner,
+        t.output_stream_epoch == r.key.incumbent.epoch,
+        t.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0,
+        t.accepted_structural_sequence >= sequence, t.traversal_revision == sequence,
+        t.source_id == r.key.candidate.source, t.generation == r.key.candidate.generation,
+        t.accepted_source_id == t.source_id, t.accepted_generation == t.generation,
+        f.source_id == t.source_id, f.generation == t.generation, f.assignment_sequence == sequence,
+        f.source_rate_hz == size.rate, f.source_frames == size.frames,
+        t.source_frame == 0, t.playing == 0, t.top_gesture == 0, t.rim_gesture == 0, !sample.eof else {
+        throw SignedQueueError("native_receipt")
+      }
+      source = t.source_id
+      generation = t.generation
+      extent = (size.rate, size.frames)
+      baseRate = r.base
+      primaryAssignment = sequence
+      primaryPlayAdmitted = false
+      playing = false
+      primaryPin = r.pin
+      r.pin = nil
+      r.outgoing = nil
+      r.drained = true
+      settledPFL.removeValue(forKey: Self.slotA)
+      r.ready = .init(source: r.key.candidate, extent: size, ready: true, assignmentSequence: sequence, native: t)
+      update = assignment.map { .ready($0) }
+      return update
+    }
+    if try readReplacement(r, host, api)?.outgoing_drained == 1 {
+      r.drained = true
+      r.outgoing = nil
+    }
+    return nil
+  }
+
+  // Runs on the same FLX4 owner lane as every v1 call after A's claim. No B
+  // request can create/close output, publish A's jog assignment, or auto-Play.
+  func deckB(_ request: SignedQueueTransport.DeckBRequest, fence: () -> Bool, admit: () -> Bool = { true })
+    throws -> SignedQueueTransport.DeckBReceipt {
+    guard let v2 = api.twoSlot else { throw SignedQueueError("unavailable") }
+    guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
+    let slot = Self.slotB
+    if case let .stage(id, localFile, base, lease, playedTicket) = request {
+      let path = localFile.path
+      // Typed ingress shares the wire's identity range, including the generation
+      // retained in the vacancy receipt after this assignment drains.
+      let wireIDs = 1...UInt64(Int64.max)
+      guard wireIDs.contains(id.source), wireIDs.contains(id.generation), (0.25...4).contains(base),
+        localFile.isFileURL, [nil, "", "localhost"].contains(localFile.host),
+        path.hasPrefix("/"), !path.utf8.contains(0), path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES) else {
+        throw SignedQueueError("invalid_arguments")
+      }
+      guard id.generation > (lastBSource?.generation ?? 0) else { throw SignedQueueError("stale_source") }
+      guard standby == nil else { throw SignedQueueError("occupied") }
+      let candidate = Standby(id, lease, base: base, playedTicket: playedTicket)
+      let fd = try Self.openLocalFile(path)
+      // This consumes fd even on BUSY/refusal. Only OK takes file-lease custody.
+      let status = v2.stage(host, owner, slot, id.source, id.generation, fd, base)
+      if status == transportBusy { return .pending }
+      try check(status)
+      standby = candidate
+      lastBSource = id
+      return .staged
+    }
+
+    let id = request.source
+    guard lastBSource == id else { throw SignedQueueError("stale_source") }
+    guard let b = standby else {
+      switch request {
+      case .observe, .detach: return .drained
+      default: throw SignedQueueError("stale_source")
+      }
+    }
+
+    if case .detach = request {
+      // Retire admission immediately, even if the shared FIFO is BUSY or
+      // output has failed. Retry only the exact detach or close the owner.
+      b.midiVisible = false
+      b.retiring = true
+      guard fence() else { return .pending }
+      if let sequence = b.unassign { return .submitted(sequence) }
+      var sequence: UInt64 = 0
+      let status = v2.detach(host, owner, slot, id.source, id.generation, &sequence)
+      if status == transportBusy { return .pending }
+      try check(status)
+      b.unassign = sequence
+      guard (sequence == 0) == (b.assignment == nil) else { throw SignedQueueError("native_receipt") }
+      return .submitted(sequence) // Zero is a pre-assignment cancellation.
+    }
+
+    if b.retiring {
+      guard case .observe = request else { throw SignedQueueError("retiring") }
+    }
+    if case .control = request {
+      b.midiVisible = false
+      guard fence() else { return .pending }
+    }
+    guard let poll = try pollBothWithPlay(host, v2) else { return .pending }
+    let both = poll.snapshot
+    let read = both.slots.1
+    reconcileBTraversal(b, read)
+    let status = try observeB(b, read, appliedPlaySequence: poll.applied_play_sequences.1)
+    var sequence: UInt64 = 0
+    let result: sq_transport_result
+    switch request {
+    case .observe:
+      if case .cursor(let cursor) = status,
+        cursor.completed < cursor.traversal || cursor.traversal < (b.midiAnchor?.traversal ?? 0) {
+        return .pending
+      }
+      observeDeckBInput(b, status)
+      return status
+    case .commit:
+      guard b.assignment == nil else { throw SignedQueueError("already_committed") }
+      guard case .primed = status else { return .pending }
+      result = v2.commit(host, owner, slot, id.source, id.generation, &sequence)
+      if result == transportOK, sequence != 0 {
+        b.assignment = sequence
+        played.admit(slot: slot, source: id.source, generation: id.generation, sequence: sequence,
+          ticket: b.playedTicket)
+      }
+    case .playback(_, let epoch, let traversal, let playing, let onlyAtStart):
+      guard let submit = api.playPause else { throw SignedQueueError("unavailable") }
+      guard case .cursor(let cursor) = status else { throw SignedQueueError("not_ready") }
+      guard cursor.outputEpoch == epoch else { throw SignedQueueError("stale_epoch") }
+      // A snapshot may already show a new traversal before its post-block ACK.
+      // Return non-admission while the lane is busy, never recapture on retry.
+      guard cursor.completed == cursor.native.accepted_structural_sequence else { return .pending }
+      guard cursor.traversal == traversal else { throw SignedQueueError("stale_traversal") }
+      if onlyAtStart {
+        guard supportsStraightPlay else { throw SignedQueueError("unavailable") }
+        guard playing, !straightPlayVetoed, isStoppedNaturalEnd(both.slots.0),
+          cursor.assignmentSequence == traversal, cursor.sourceFrame == 0,
+          !cursor.playing, cursor.primaryPeerFence != nil,
+          !hasManualPFL(slot: slot, source: id, epoch: epoch) else { throw SignedQueueError("not_ready") }
+      }
+      if playing {
+        guard cursor.sourceFrame < Double(cursor.extent.frames) else { throw SignedQueueError("at_end") }
+        guard cursor.ready else { throw SignedQueueError("not_ready") }
+      }
+      guard fence() else { return .pending }
+      var command = sq_transport_play_pause_command_v1(output_stream_epoch: epoch,
+        source_id: id.source, generation: id.generation, traversal_revision: traversal,
+        operation: UInt32(playing ? SQ_TRANSPORT_PLAY : SQ_TRANSPORT_PAUSE), slot: slot)
+      guard admit() else { throw SignedQueueError("flx4_expired") }
+      result = submit(host, owner, &command, &sequence)
+      switch Int(result) {
+      case SQ_TRANSPORT_OK:
+        guard sequence > cursor.completed else { throw SignedQueueError("native_receipt") }
+        b.midiVisible = false
+        b.recordPeerCommand(sequence)
+        b.ordinary = (sequence, playing ? .play : .pause)
+      case SQ_TRANSPORT_STALE_TRAVERSAL: try check(result, code: "stale_traversal")
+      case SQ_TRANSPORT_STALE_EPOCH: try check(result, code: "stale_epoch")
+      case SQ_TRANSPORT_STALE_SOURCE: try check(result, code: "stale_source")
+      case SQ_TRANSPORT_BAD_STATE where playing:
+        // Natural EOF can advance after the poll without changing traversal.
+        // A busy read cannot classify the refusal. Keep the original key
+        // pending without admitting or resubmitting anything in this turn.
+        guard let latest = try pollBoth(host, v2)?.slots.1 else { return .pending }
+        if case .cursor(let end) = try observeB(b, latest), end.outputEpoch == epoch,
+          end.traversal == traversal, end.sourceFrame == Double(end.extent.frames) {
+          throw SignedQueueError("at_end")
+        }
+      default: break
+      }
+    case .control(_, let action):
+      guard case .cursor(let cursor) = status else { throw SignedQueueError("not_ready") }
+      var command = sq_transport_command_v1(source_id: id.source, generation: id.generation,
+        gesture: 0, event_order: 0, event_time_ns: 0, value: 0, operation: 0, reserved: 0)
+      switch action {
+      case .play:
+        guard cursor.ready else { throw SignedQueueError("not_ready") }
+        guard cursor.sourceFrame < Double(cursor.extent.frames) else { throw SignedQueueError("at_end") }
+        command.operation = UInt32(SQ_TRANSPORT_PLAY)
+      case .pause:
+        command.operation = UInt32(SQ_TRANSPORT_PAUSE)
+      case .seekPaused(let frame):
+        guard (0...Double(cursor.extent.frames)).contains(frame) else { throw SignedQueueError("invalid_arguments") }
+        guard !cursor.playing else { throw SignedQueueError("not_paused") }
+        command.operation = UInt32(SQ_TRANSPORT_SEEK_PAUSED)
+        command.value = frame
+      case .jog(let captured):
+        guard captured.source_id == id.source, captured.generation == id.generation else {
+          throw SignedQueueError("stale_source")
+        }
+        guard (UInt32(SQ_TRANSPORT_TOP_BEGIN)...UInt32(SQ_TRANSPORT_SET_BASE_SPEED)).contains(captured.operation) else {
+          throw SignedQueueError("invalid_arguments")
+        }
+        command = captured
+      }
+      result = v2.control(host, owner, slot, &command, &sequence)
+      if result == transportOK, sequence != 0 {
+        b.recordPeerCommand(sequence)
+        switch action {
+        case .jog:
+          b.lastGesture = max(b.lastGesture, command.gesture)
+          if command.operation == SQ_TRANSPORT_SET_BASE_SPEED { b.base = command.value }
+        case .play, .pause, .seekPaused:
+          b.ordinary = (sequence, action)
+        }
+      }
+    case .stage, .detach: preconditionFailure("handled above")
+    }
+    if result == transportBusy { return .pending }
+    try check(result)
+    guard sequence != 0 else { throw SignedQueueError("native_receipt") }
+    return .submitted(sequence)
+  }
+
+  private func observeB(_ b: Standby, _ read: sq_transport_slot_state_v2,
+                        appliedPlaySequence: UInt64 = 0) throws -> Queue.DeckBReceipt {
+    let f = read.file, t = read.transport, id = b.source
+    guard f.source_id == id.source, f.generation == id.generation,
+      t.owner == owner, t.output_stream_epoch > 0 else { throw SignedQueueError("native_identity") }
+    if b.retiring {
+      if let sequence = b.unassign, f.phase == SQ_TRANSPORT_FILE_DRAINED,
+        f.retire_sequence == sequence, f.assignment_sequence == (b.assignment ?? 0),
+        f.flags & UInt32(SQ_TRANSPORT_FILE_WORKER_JOINED) != 0,
+        t.completed_structural_sequence >= sequence, t.source_id == 0, t.accepted_source_id == 0 {
+        standby = nil
+        return .drained
+      }
+      return .draining(b.unassign)
+    }
+    guard t.device_result == SQ_DEVICE_OK.rawValue,
+      t.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0 else {
+      throw SignedQueueError("output_failed", nativeResult: t.device_result)
+    }
+    if f.phase == SQ_TRANSPORT_FILE_FAILED {
+      throw SignedQueueError("decode_failed", decoderStatus: f.decoder_status)
+    }
+    if b.assignment == nil {
+      guard f.phase == SQ_TRANSPORT_FILE_PRIMED else { return .preparing }
+      guard f.assignment_sequence == 0, t.accepted_source_id == 0, t.source_id == 0,
+        f.source_frames > 0, (8_000...192_000).contains(f.source_rate_hz) else {
+        throw SignedQueueError("native_identity")
+      }
+      let extent = Queue.DeckBExtent(rate: f.source_rate_hz, frames: f.source_frames)
+      guard b.extent == nil || b.extent == extent else { throw SignedQueueError("native_identity") }
+      b.extent = extent
+      return .primed(extent)
+    }
+    guard let sequence = b.assignment, sequence != 0, let extent = b.extent,
+      f.assignment_sequence == sequence, t.accepted_structural_sequence >= sequence,
+      t.accepted_source_id == id.source, t.accepted_generation == id.generation,
+      f.source_rate_hz == extent.rate, f.source_frames == extent.frames else {
+      throw SignedQueueError("native_identity")
+    }
+    guard t.completed_structural_sequence >= sequence else { return .committing(sequence) }
+    guard t.source_id == id.source, t.generation == id.generation, t.traversal_revision > 0,
+      (0...Double(extent.frames)).contains(t.source_frame) else { throw SignedQueueError("native_identity") }
+    let ready = Sample(transport: t, file: f).ready
+    if !b.reachedReady {
+      guard ready else { return .committing(sequence) }
+      guard t.traversal_revision == sequence, t.source_frame == 0, t.playing == 0,
+        t.top_gesture == 0, t.rim_gesture == 0 else { throw SignedQueueError("native_receipt") }
+      b.reachedReady = true
+    }
+    let stable = ready && !Sample(transport: t, file: f).eof && t.source_frame < Double(extent.frames) &&
+      t.top_gesture == 0 && t.rim_gesture == 0 && b.ordinary == nil && b.pendingTraversal == nil &&
+      t.completed_structural_sequence >= max(t.traversal_revision, b.peerSequence)
+    let peer: Queue.PrimaryPeerFence? = stable
+      ? .init(revision: b.peerRevision, traversal: t.traversal_revision, playing: t.playing != 0) : nil
+    return .cursor(.init(source: id, extent: extent, ready: ready, assignmentSequence: sequence, native: t,
+      primaryPeerFence: peer, appliedPlaySequence: appliedPlaySequence))
+  }
+}
+
+// Only the registered incumbent native player owner can grant this seal.
+// Consume and release run on Main, serialized with legacy player admission.
+protocol SignedQueueLegacyOutput: AnyObject {
+  func consumeRetiredOutput(token: String, owner: UInt64) -> Bool
+  func releaseRetiredOutput(token: String, owner: UInt64)
+}
+
+// Low-rate wire coordinator; no Flutter dependency or audio callback enters
+// this queue. It owns the candidate, then only the token and command progress.
+// After Main's claim, the pointer and all native reads/mutations are FLX4-only.
+final class SignedQueueTransport {
+  static let channel = "soundq/signed_queue_transport"
+  typealias Reply = (Result<[String: Any], SignedQueueError>) -> Void
+
+  struct DeckBSource: Equatable {
+    let source: UInt64
+    let generation: UInt64
+  }
+  struct DeckBExtent: Equatable {
+    let rate: UInt32
+    let frames: UInt64
+  }
+  struct DeckBCursor {
+    let source: DeckBSource
+    let extent: DeckBExtent
+    let ready: Bool
+    let assignmentSequence: UInt64
+    let native: sq_transport_snapshot_v1
+    var primaryPeerFence: PrimaryPeerFence? = nil
+    var appliedPlaySequence: UInt64 = 0
+    var sourceFrame: Double { native.source_frame }
+    // Renderer motion, not the ordinary Play intent that a top grab restores.
+    var playing: Bool { native.playing != 0 }
+    var traversal: UInt64 { native.traversal_revision }
+    var outputEpoch: UInt64 { native.output_stream_epoch }
+    var completed: UInt64 { native.completed_structural_sequence }
+  }
+  enum DeckBControl {
+    case play, pause, seekPaused(Double)
+    // Exact already-captured B command (tempo/top/rim), not MIDI routing.
+    case jog(sq_transport_command_v1)
+  }
+  enum DeckBRequest {
+    // The supplied lease pins an authorized immutable local file and may not
+    // be explicitly revoked by the submitter while Runner holds it. Lease
+    // destruction on drain must not reenter either owner lane or wait for Main.
+    case stage(DeckBSource, URL, Double, AnyObject, playedTicket: String? = nil)
+    case observe(DeckBSource), commit(DeckBSource), control(DeckBSource, DeckBControl), detach(DeckBSource)
+    case playback(DeckBSource, epoch: UInt64, traversal: UInt64, playing: Bool, onlyAtStart: Bool)
+
+    fileprivate var source: DeckBSource {
+      switch self {
+      case .stage(let id, _, _, _, _), .observe(let id), .commit(let id), .control(let id, _),
+           .detach(let id), .playback(let id, _, _, _, _): return id
+      }
+    }
+  }
+  enum DeckBReceipt {
+    // Pending submits no intent; retry the same request with its original owner.
+    case pending, staged, preparing, primed(DeckBExtent), committing(UInt64)
+    // Submitted is admission only. Cursor evidence is B-specific but its
+    // completion frontier is host-wide. Match Seek traversal + frame; Top Move
+    // uses native.last_move_sequence instead of the structural frontier.
+    case submitted(UInt64), cursor(DeckBCursor), draining(UInt64?), drained
+  }
+
+  // Internal Runner seam only; no Flutter method names or occurrence policy.
+  struct PrimaryKey: Equatable {
+    let epoch: UInt64
+    let source: DeckBSource
+  }
+  struct PrimaryPeerFence: Equatable {
+    let revision, traversal: UInt64
+    let playing: Bool
+  }
+  struct PrimaryVacancy: Equatable {
+    let epoch, callback, accepted: UInt64
+    fileprivate var native: sq_transport_vacant_peer_v1 {
+      .init(output_stream_epoch: epoch, callback_generation: callback, accepted_generation: accepted)
+    }
+  }
+  enum PrimaryPeerAdmission: Equatable {
+    case occupied(DeckBSource, PrimaryPeerFence?) // nil retains the older playing-only consumer.
+    case vacant(PrimaryVacancy)
+  }
+  struct PrimaryReplacementKey: Equatable {
+    let incumbent: PrimaryKey
+    let admission: PrimaryPeerAdmission
+    let candidate: DeckBSource
+
+    init(incumbent: PrimaryKey, admission: PrimaryPeerAdmission, candidate: DeckBSource) {
+      self.incumbent = incumbent
+      self.admission = admission
+      self.candidate = candidate
+    }
+    init(incumbent: PrimaryKey, peer: DeckBSource, candidate: DeckBSource, peerFence: PrimaryPeerFence? = nil) {
+      self.init(incumbent: incumbent, admission: .occupied(peer, peerFence), candidate: candidate)
+    }
+
+    fileprivate var native: sq_transport_replacement_key_v1 {
+      .init(output_stream_epoch: incumbent.epoch, incumbent_source_id: incumbent.source.source,
+        incumbent_generation: incumbent.source.generation, source_id: candidate.source,
+        generation: candidate.generation, slot: UInt32(SQ_TRANSPORT_SLOT_A), reserved: 0)
+    }
+  }
+  enum PrimaryReplacementRequest {
+    // Same immutable-file pin rules as B; never explicitly revoke a retained pin.
+    case stage(URL, Double, AnyObject, playedTicket: String? = nil), observe, commit, cancel
+  }
+  enum PrimaryReplacementReceipt {
+    case pending, staged, preparing, primed(DeckBExtent), failed(Int32), draining, drained
+    case submitted(UInt64), committing(UInt64), ready(DeckBCursor, outgoingDrained: Bool)
+  }
+  enum PrimaryControl {
+    case play, pause, seek(Double, Bool?)
+  }
+  struct PrimaryContinuePair: Equatable {
+    let primary: PrimaryKey
+    let primaryTraversal: UInt64
+    let peer: DeckBSource
+    let peerTraversal: UInt64
+  }
+
+  fileprivate struct PrimaryContinueVacant: Equatable {
+    let primary: PrimaryKey
+    let traversal, frontier: UInt64
+    let vacancy: PrimaryVacancy
+
+    var native: sq_transport_vacant_a_continue_key_v1 {
+      .init(peer: vacancy.native, source_id: primary.source.source, generation: primary.source.generation,
+        traversal_revision: traversal, structural_sequence: frontier)
+    }
+  }
+  private enum ContinueCutoff: Equatable {
+    case pair(PrimaryContinuePair), vacant(PrimaryContinueVacant)
+
+    var vacantKey: PrimaryContinueVacant? {
+      if case .vacant(let key) = self { return key }
+      return nil
+    }
+  }
+
+  fileprivate enum MixerRequest {
+    case state(stripVisit: Int64?), submit(sq_transport_mixer_command_v1), observe(epoch: UInt64, sequence: UInt64)
+  }
+
+  fileprivate struct HeadphoneOutput {
+    let uid: String
+    let rate: UInt32
+  }
+
+  fileprivate struct PFLKey: Equatable {
+    let slot: UInt32
+    let source: DeckBSource
+    let epoch: UInt64
+  }
+
+  fileprivate enum PFLRequest {
+    case state(UInt32), submit(PFLKey, Bool), observe(PFLKey, UInt64)
+
+    var slot: UInt32 {
+      switch self {
+      case .state(let slot): return slot
+      case .submit(let key, _), .observe(let key, _): return key.slot
+      }
+    }
+
+    var key: PFLKey? {
+      switch self {
+      case .state: return nil
+      case .submit(let key, _), .observe(let key, _): return key
+      }
+    }
+  }
+
+  fileprivate enum LoopOperation: String {
+    case `in`, out, exit
+
+    var native: UInt32 {
+      switch self {
+      case .in: return UInt32(SQ_TRANSPORT_LOOP_IN)
+      case .out: return UInt32(SQ_TRANSPORT_LOOP_OUT)
+      case .exit: return UInt32(SQ_TRANSPORT_LOOP_EXIT)
+      }
+    }
+  }
+
+  fileprivate enum LoopRequest {
+    case state(UInt32)
+    case submit(sq_transport_loop_command_v1, LoopOperation)
+    case observe(sq_transport_loop_command_v1, LoopOperation, UInt64)
+
+    var slot: UInt32 {
+      switch self {
+      case .state(let slot): return slot
+      case .submit(let c, _), .observe(let c, _, _): return c.slot
+      }
+    }
+  }
+
+  fileprivate enum HotCueRequest {
+    case state(UInt32)
+    case submit(sq_transport_hotcue_command_v1)
+    case observe(sq_transport_hotcue_command_v1, UInt64)
+
+    var slot: UInt32 {
+      switch self {
+      case .state(let slot): return slot
+      case .submit(let c), .observe(let c, _): return c.slot
+      }
+    }
+  }
+
+  private struct PrepareKey: Equatable {
+    let id: String
+    let source, generation: UInt64
+
+    func settled(_ status: String) -> [String: Any] {
+      ["prepareRequestId": id, "sourceId": Int64(source), "generation": Int64(generation), "status": status]
+    }
+  }
+
+  private enum Request {
+    case pflOutputs
+    case prepare(String, UInt64, UInt64, Double, HeadphoneOutput?, playedTicket: String?, recovery: PrepareKey?)
+    case recoverPrepare(PrepareKey)
+    case activate(Double), snapshot, play, pause, seek(Double, Bool?), park, close(terminalObservation: Bool)
+    case playedRead(UInt64?), playedAck(UInt64?, through: Int64, final: Bool)
+    case deckBAvailability(DeckBSource), deckB(DeckBRequest), unqualifiedDeckBPlayback
+    case mixer(MixerRequest), flx4Input(Int64)
+    case pfl(PFLRequest)
+    case loop(LoopRequest), hotCue(HotCueRequest)
+  }
+  private enum Action {
+    case activate(Double), play, pause, seek(Double, Bool?)
+  }
+  private enum Step {
+    case barrier, open, attach, submitPause, waitPause(UInt64), submitSeek
+    case waitSeek(UInt64), waitSeekData, submitPlay, verifyPlayRefusal(SignedQueueFileDriver.Sample)
+    case waitPlay(UInt64), publish
+  }
+  private final class Operation {
+    let action: Action
+    let reply: Reply
+    let until: DispatchTime
+    var ticket: FLX4TransportControl.Ticket
+    var step = Step.barrier
+    var target: Double?
+    var acceptedFrame: Double?
+    var resume = false
+    var atEnd = false
+    var flx4Intent: UUID?
+    var flx4Expired = false
+
+    init(_ action: Action, _ ticket: FLX4TransportControl.Ticket, _ until: DispatchTime, _ reply: @escaping Reply) {
+      self.action = action
+      self.ticket = ticket
+      self.until = until
+      self.reply = reply
+    }
+  }
+  private enum Teardown {
+    case draining(until: DispatchTime)
+    case retry(notBefore: DispatchTime, delayMs: Int)
+  }
+  private final class Lease {
+    let token = UUID().uuidString
+    let prepareKey: PrepareKey?
+    // Strong custody even if a native failure prevents release.
+    let driver: SignedQueueFileDriver
+    var claim: FLX4TransportControl.Claim?
+    var handoff = false
+    var activationSpent = false
+    var prepared = false
+    var active = false
+    var parked = false
+    var failure: SignedQueueError?
+    var lastSnapshot: [String: Any]?
+    var preparing: (DispatchTime, Reply)?
+    var closing: (DispatchTime, Reply)?
+    var teardown: Teardown?
+    var operation: Operation?
+    var automaticClose = false
+    var terminalObservation = false
+    var replacedPrimary = false
+    var continueCutoff: ContinueCutoff?
+
+    init(_ driver: SignedQueueFileDriver, prepareKey: PrepareKey?) {
+      self.driver = driver
+      self.prepareKey = prepareKey
+    }
+  }
+
+  private let lane = DispatchQueue(label: "soundq.signed-queue.stage", qos: .userInitiated)
+  private let inventoryLane = DispatchQueue(label: "soundq.signed-queue.endpoint-inventory", qos: .userInitiated)
+  private var inventoryInFlight = false
+  private let flx4: FLX4TransportControl
+  private let legacyOutput: SignedQueueLegacyOutput?
+  private let load: () throws -> SignedQueueNativeAPI
+  private let discoverHeadphones: () -> [SignedQueueHeadphoneCandidate]?
+  private let timeout: DispatchTimeInterval
+  private var timer: DispatchSourceTimer?
+  private var lease: Lease?
+  // Replay only the most recent exact close ACK if its reply was lost.
+  private var lastClose: (token: String, cutoff: ContinueCutoff?, wire: [String: Any], prepare: PrepareKey?)?
+  // One positive non-admission receipt; missing history is never non-admission.
+  private var lastRejectedPrepare: PrepareKey?
+  // Journals have their own retention and never confer transport authority.
+  private static let playedMailboxLimit = 8
+  private var closedPlayed: [String: SignedQueuePlayedJournal] = [:]
+  private var lastUnopenedPlayed: (token: String, journal: SignedQueuePlayedJournal)?
+  private var stopped = false
+  // On window destruction only. Keep the lease and its staging lane alive
+  // until native confirms drain, even if the window has dropped its reference.
+  private var teardownCustody: SignedQueueTransport?
+
+  init(control: FLX4TransportControl, legacyOutput: SignedQueueLegacyOutput? = nil,
+       timeout: DispatchTimeInterval = .seconds(5),
+       load: @escaping () throws -> SignedQueueNativeAPI = { try .bundled() },
+       discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = SignedQueueHeadphoneCandidate.readCoreAudio) {
+    flx4 = control
+    self.timeout = timeout
+    self.load = load
+    self.discoverHeadphones = discoverHeadphones
+    self.legacyOutput = legacyOutput
+  }
+
+  #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+  private final class NoHALIncumbent: SignedQueueLegacyOutput {
+    func consumeRetiredOutput(token: String, owner: UInt64) -> Bool { true }
+    func releaseRetiredOutput(token: String, owner: UInt64) {}
+  }
+
+  // Standalone fixtures only: no incumbent output and an explicitly supplied fake image.
+  static func forNoHALTests(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
+                            load: @escaping () throws -> SignedQueueNativeAPI,
+                            discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = { nil }) -> SignedQueueTransport {
+    SignedQueueTransport(control: control, legacyOutput: NoHALIncumbent(), timeout: timeout, load: load,
+      discoverHeadphones: discoverHeadphones)
+  }
+  #endif
+
+  // Calls from a non-owner lane only. The host token remains lifetime
+  // authority; an A command additionally requires an accepted assignment key.
+  func primaryReplacementAvailable(_ token: String) -> Bool {
+    lane.sync { primaryAvailableOnLane(token) }
+  }
+
+  private func primaryAvailableOnLane(_ token: String) -> Bool {
+    guard let lease, lease.token == token, (try? deckBClaim(lease)) != nil else { return false }
+    return lease.driver.supportsPrimaryReplacement
+  }
+
+  func replacePrimary(_ token: String, key: PrimaryReplacementKey, _ request: PrimaryReplacementRequest,
+                      stillCurrent: () -> Bool) throws -> PrimaryReplacementReceipt {
+    try lane.sync { try replacePrimaryOnLane(token, key: key, request, stillCurrent: stillCurrent) }
+  }
+
+  private func replacePrimaryOnLane(_ token: String, key: PrimaryReplacementKey, _ request: PrimaryReplacementRequest,
+                                    stillCurrent: () -> Bool) throws -> PrimaryReplacementReceipt {
+    guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+    let claim = try deckBClaim(lease)
+    guard let receipt = try flx4.withPrimaryCutover(claim: claim, {
+      let (result, update) = try lease.driver.replacePrimary(key, request,
+        canCommit: lease.operation == nil, stillCurrent: stillCurrent)
+      if case .admitted = update {
+        lease.replacedPrimary = true
+        lease.lastSnapshot = nil
+      }
+      return (result, update)
+    }) else { throw ownedError("stale_lease", lease) }
+    return receipt
+  }
+
+  func primarySnapshot(_ token: String, key: PrimaryKey) throws -> [String: Any] {
+    try lane.sync { try primarySnapshotOnLane(token, key: key) }
+  }
+
+  private func primarySnapshotOnLane(_ token: String, key: PrimaryKey) throws -> [String: Any] {
+    guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+    let claim = try deckBClaim(lease)
+    guard flx4.withOwnedDriver(claim: claim, { _ in lease.driver.primaryKey == key }) == true else {
+      throw ownedError("stale_source", lease)
+    }
+    guard let wire = lease.lastSnapshot else { throw ownedError("busy", lease) }
+    guard (wire["outputEpoch"] as? Int64) == Int64(exactly: key.epoch),
+      (wire["sourceId"] as? Int64) == Int64(exactly: key.source.source),
+      (wire["generation"] as? Int64) == Int64(exactly: key.source.generation) else {
+      throw ownedError("stale_source", lease)
+    }
+    return wire
+  }
+
+  func primaryCommand(_ token: String, key: PrimaryKey, _ control: PrimaryControl,
+                      flx4Intent: UUID? = nil, reply: @escaping Reply) {
+    let complete: Reply = { result in DispatchQueue.main.async { reply(result) } }
+    lane.async { [self] in
+      do {
+        guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+        let claim = try deckBClaim(lease)
+        guard flx4.withOwnedDriver(claim: claim, { _ in lease.driver.primaryKey == key }) == true else {
+          throw ownedError("stale_source", lease)
+        }
+        let action: Action
+        switch control {
+        case .play: action = .play
+        case .pause: action = .pause
+        case .seek(let frame, let resume):
+          guard frame.isFinite, frame >= 0 else { throw ownedError("invalid_arguments", lease) }
+          action = .seek(frame, resume)
+        }
+        if let flx4Intent, flx4.withOwnedDriver(claim: claim, { _ in
+          flx4.admitsBasicInput(flx4Intent, slot: .a, a: Self.flx4Key(key.epoch, key.source))
+        }) != true { throw ownedError("flx4_expired", lease) }
+        command(action, lease, complete, flx4Intent: flx4Intent)
+      } catch { complete(.failure(asError(error))) }
+    }
+  }
+
+  func closePrimaryPair(_ token: String, pair: PrimaryContinuePair, reply: @escaping Reply) {
+    closePrimary(token, cutoff: .pair(pair), reply: reply)
+  }
+
+  private func closePrimary(_ token: String, cutoff: ContinueCutoff, reply: @escaping Reply) {
+    let complete: Reply = { result in DispatchQueue.main.async { reply(result) } }
+    lane.async { [self] in
+      do {
+        guard !stopped else { throw SignedQueueError("unavailable") }
+        if let closed = lastClose, closed.token == token, closed.cutoff == cutoff {
+          complete(.success(closed.wire)); return
+        }
+        guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+        let claim = try deckBClaim(lease)
+        guard lease.closing == nil, lease.operation == nil else { throw ownedError("busy", lease) }
+        guard flx4.withOwnedDriver(claim: claim, { _ in
+          switch cutoff {
+          case .pair(let pair): return lease.driver.canClosePair(pair)
+          case .vacant(let key): return lease.driver.canCloseVacant(key)
+          }
+        }) == true else { throw ownedError("stale_source", lease) }
+        lease.continueCutoff = cutoff
+        lease.terminalObservation = true
+        park(lease, flushGestures: false)
+        lease.closing = (.now() + timeout, complete)
+        tick()
+      } catch { complete(.failure(asError(error))) }
+    }
+  }
+
+  // Runner-only entry point: call from a non-owner lane, never a MIDI callback.
+  // Bind every call to the active A lease token and the originally captured B
+  // generation. A's existing timer services both files when B owns a slot.
+  func deckB(_ token: String, _ request: DeckBRequest) throws -> DeckBReceipt {
+    try lane.sync {
+      guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+      return try deckBOnLane(lease, request)
+    }
+  }
+
+  private func deckBClaim(_ lease: Lease) throws -> FLX4TransportControl.Claim {
+    guard !stopped, lease.active, !lease.parked, lease.failure == nil, let claim = lease.claim else {
+      throw ownedError("not_active", lease)
+    }
+    return claim
+  }
+
+  private static func flx4Key(_ epoch: UInt64, _ source: DeckBSource) -> FLX4MixerStripKey {
+    .init(outputEpoch: Int64(epoch), source: Int64(source.source), generation: Int64(source.generation))
+  }
+
+  private func deckBOnLane(_ lease: Lease, _ request: DeckBRequest, flx4Intent: UUID? = nil) throws -> DeckBReceipt {
+    let claim = try deckBClaim(lease)
+    let retiringStrip: Bool
+    if case .detach = request { retiringStrip = true } else { retiringStrip = false }
+    guard let result = flx4.withDeckBDriver(claim: claim, retiringStrip: retiringStrip, { fence in
+      Result {
+        func admit() -> Bool {
+          guard let flx4Intent else { return true }
+          guard case .playback(let source, let epoch, _, _, false) = request else { return false }
+          return self.flx4.admitsBasicInput(flx4Intent, slot: .b, b: Self.flx4Key(epoch, source))
+        }
+        guard admit() else { throw SignedQueueError("flx4_expired") }
+        let result = try lease.driver.deckB(request, fence: fence, admit: admit)
+        if let flx4Intent, case .submitted = result { self.flx4.finishBasicInput(flx4Intent) }
+        return result
+      }
+    }) else {
+      throw ownedError("stale_lease", lease)
+    }
+    return try result.get()
+  }
+
+  private static let primaryMethods: Set<String> = ["primaryAvailability", "primaryVacancy", "primaryStage", "primaryObserve", "primaryAutoPlay",
+    "primaryCommit", "primaryCancel", "primarySnapshot", "primaryPlay", "primaryPause", "primaryContinue", "primaryContinueVacant"]
+
+  // Only assignment-keyed commands cross this adapter. Dart retains the real
+  // cache pin; the descriptor and transaction marker live on the owner lane.
+  private func handlePrimary(_ method: String, _ args: Any?, reply: @escaping Reply) {
+    let complete: Reply = { result in DispatchQueue.main.async { reply(result) } }
+    func invalid() { complete(.failure(SignedQueueError("invalid_arguments"))) }
+    guard let fields = args as? [String: Any], let token = fields["token"] as? String, !token.isEmpty else {
+      invalid(); return
+    }
+    func number(_ key: String) -> NSNumber? {
+      guard let n = fields[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+      return n
+    }
+    func id(_ key: String) -> UInt64? {
+      guard let n = number(key), let value = Int64(n.stringValue), value > 0 else { return nil }
+      return UInt64(value)
+    }
+    if method == "primaryAvailability" {
+      lane.async { [self] in
+        complete(.success(["token": token, "status": primaryAvailableOnLane(token) ? "available" : "unavailable"]))
+      }
+      return
+    }
+    guard let epoch = id("outputEpoch"), let source = id("sourceId"), let generation = id("generation") else {
+      invalid(); return
+    }
+    let primary = PrimaryKey(epoch: epoch, source: .init(source: source, generation: generation))
+    func perform(_ body: @escaping () throws -> [String: Any]) {
+      lane.async { [self] in
+        do { complete(.success(try body())) }
+        catch {
+          var failure = asError(error)
+          failure.token = token
+          complete(.failure(failure))
+        }
+      }
+    }
+    if method == "primaryVacancy" {
+      perform { [self] in
+        var wire: [String: Any] = ["token": token, "outputEpoch": Int64(epoch),
+          "sourceId": Int64(source), "generation": Int64(generation), "status": "unavailable"]
+        guard let lease, lease.token == token, let claim = try? deckBClaim(lease), lease.operation == nil,
+          let result = flx4.withOwnedDriver(claim: claim, { _ in Result { try lease.driver.primaryVacancy(primary) } }),
+          let vacancy = try result.get() else { return wire }
+        wire["status"] = "vacant"
+        wire["vacancyCallbackGeneration"] = Int64(vacancy.callback)
+        wire["vacancyAcceptedGeneration"] = Int64(vacancy.accepted)
+        if lease.driver.supportsVacantContinue { wire["vacantContinue"] = true }
+        return wire
+      }
+      return
+    }
+    if method == "primarySnapshot" {
+      perform { [self] in try primarySnapshotOnLane(token, key: primary) }; return
+    }
+    if method == "primaryAutoPlay" {
+      guard let traversal = id("traversalRevision") else { invalid(); return }
+      perform { [self] in
+        guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+        let claim = try deckBClaim(lease)
+        var wire: [String: Any] = ["token": token, "outputEpoch": Int64(epoch),
+          "sourceId": Int64(source), "generation": Int64(generation),
+          "traversalRevision": Int64(traversal), "status": "pending"]
+        guard lease.operation == nil else { return wire }
+        guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+          Result { try lease.driver.submitStraightPrimary(primary, traversal: traversal) }
+        }) else { throw SignedQueueError("stale_lease") }
+        if let sequence = try result.get() {
+          guard let exact = Int64(exactly: sequence) else { throw SignedQueueError("native_receipt") }
+          wire["status"] = "submitted"
+          wire["sequence"] = exact
+        }
+        return wire
+      }; return
+    }
+    if method == "primaryPlay" || method == "primaryPause" {
+      let intent = (fields["flx4Intent"] as? String).flatMap(UUID.init(uuidString:))
+      guard fields["flx4Intent"] == nil || intent != nil else { invalid(); return }
+      primaryCommand(token, key: primary, method == "primaryPlay" ? .play : .pause,
+        flx4Intent: intent, reply: reply); return
+    }
+    let vacancyFields = ["vacancyCallbackGeneration", "vacancyAcceptedGeneration"]
+    let usesVacancy = vacancyFields.contains { fields[$0] != nil }
+    if method == "primaryContinue" {
+      guard !usesVacancy, let peerSource = id("peerSourceId"), let peerGeneration = id("peerGeneration"),
+        let aTraversal = id("primaryTraversal"), let bTraversal = id("peerTraversal") else { invalid(); return }
+      closePrimaryPair(token, pair: .init(primary: primary, primaryTraversal: aTraversal,
+        peer: .init(source: peerSource, generation: peerGeneration), peerTraversal: bTraversal), reply: reply)
+      return
+    }
+    if method == "primaryContinueVacant" {
+      guard !["peerSourceId", "peerGeneration", "peerTraversal", "peerRevision", "peerPlaying"].contains(where: { fields[$0] != nil }),
+        let traversal = id("primaryTraversal"), let frontier = id("structuralSequence"), traversal <= frontier,
+        let callback = number(vacancyFields[0]).flatMap({ UInt64($0.stringValue) }),
+        let accepted = number(vacancyFields[1]).flatMap({ UInt64($0.stringValue) }),
+        callback <= accepted, accepted <= UInt64(Int64.max) else { invalid(); return }
+      let vacancy = PrimaryVacancy(epoch: epoch, callback: callback, accepted: accepted)
+      closePrimary(token, cutoff: .vacant(.init(primary: primary, traversal: traversal, frontier: frontier,
+        vacancy: vacancy)), reply: reply)
+      return
+    }
+    guard let incumbentSource = id("incumbentSourceId"), let incumbentGeneration = id("incumbentGeneration"),
+      generation > incumbentGeneration else { invalid(); return }
+    let fenceFields = ["peerRevision", "peerTraversal", "peerPlaying"]
+    let admission: PrimaryPeerAdmission
+    if usesVacancy {
+      guard !(fenceFields + ["peerSourceId", "peerGeneration"]).contains(where: { fields[$0] != nil }),
+        let callback = number(vacancyFields[0]).flatMap({ UInt64($0.stringValue) }),
+        let accepted = number(vacancyFields[1]).flatMap({ UInt64($0.stringValue) }),
+        callback <= accepted, accepted <= UInt64(Int64.max) else { invalid(); return }
+      admission = .vacant(.init(epoch: epoch, callback: callback, accepted: accepted))
+    } else {
+      guard let peerSource = id("peerSourceId"), let peerGeneration = id("peerGeneration") else { invalid(); return }
+      let fence: PrimaryPeerFence?
+      if fenceFields.contains(where: { fields[$0] != nil }) {
+        guard let revision = id("peerRevision"), let traversal = id("peerTraversal"),
+          let playback = fields["peerPlaying"] as? NSNumber,
+          CFGetTypeID(playback) == CFBooleanGetTypeID() else { invalid(); return }
+        fence = .init(revision: revision, traversal: traversal, playing: playback.boolValue)
+      } else { fence = nil }
+      admission = .occupied(.init(source: peerSource, generation: peerGeneration), fence)
+    }
+    let key = PrimaryReplacementKey(incumbent: .init(epoch: epoch, source: .init(source: incumbentSource,
+      generation: incumbentGeneration)), admission: admission, candidate: primary.source)
+    let request: PrimaryReplacementRequest
+    switch method {
+    case "primaryStage":
+      guard let authorized = fields["localFileAuthorized"] as? NSNumber,
+        CFGetTypeID(authorized) == CFBooleanGetTypeID(), authorized.boolValue,
+        let path = fields["path"] as? String, path.hasPrefix("/"), !path.utf8.contains(0),
+        path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES),
+        let rate = number("baseRate")?.doubleValue, (0.25...4).contains(rate) else { invalid(); return }
+      guard Self.validOptionalPlayedTicket(fields) else { invalid(); return }
+      request = .stage(URL(fileURLWithPath: path), rate, NSObject(), playedTicket: fields["playedTicket"] as? String)
+    case "primaryObserve": request = .observe
+    case "primaryCancel": request = .cancel
+    case "primaryCommit": request = .commit
+    default: invalid(); return
+    }
+    perform { [self] in
+      let receipt = try replacePrimaryOnLane(token, key: key, request, stillCurrent: { true })
+      var wire: [String: Any] = ["token": token, "outputEpoch": Int64(epoch),
+        "sourceId": Int64(source), "generation": Int64(generation),
+        "incumbentSourceId": Int64(incumbentSource), "incumbentGeneration": Int64(incumbentGeneration)]
+      switch admission {
+      case .occupied(let peer, let fence):
+        wire["peerSourceId"] = Int64(peer.source)
+        wire["peerGeneration"] = Int64(peer.generation)
+        if let fence {
+          wire["peerRevision"] = Int64(fence.revision)
+          wire["peerTraversal"] = Int64(fence.traversal)
+          wire["peerPlaying"] = fence.playing
+        }
+      case .vacant(let proof):
+        wire["vacancyCallbackGeneration"] = Int64(proof.callback)
+        wire["vacancyAcceptedGeneration"] = Int64(proof.accepted)
+      }
+      func extent(_ size: DeckBExtent) {
+        wire["sourceRateHz"] = Int64(size.rate); wire["sourceFrames"] = Int64(clamping: size.frames)
+      }
+      switch receipt {
+      case .pending: wire["status"] = "pending"
+      case .staged: wire["status"] = "staged"
+      case .preparing: wire["status"] = "preparing"
+      case .primed(let size): wire["status"] = "primed"; extent(size)
+      case .failed(let reason): wire["status"] = "failed"; wire["decoderStatus"] = Int64(reason)
+      case .draining: wire["status"] = "draining"
+      case .drained: wire["status"] = "drained"
+      case .submitted(let seq): wire["status"] = "submitted"; wire["sequence"] = Int64(clamping: seq)
+      case .committing(let seq): wire["status"] = "committing"; wire["sequence"] = Int64(clamping: seq)
+      case .ready(let cursor, let outgoingDrained):
+        wire["status"] = "ready"; extent(cursor.extent)
+        wire["sequence"] = Int64(clamping: cursor.traversal)
+        wire["assignmentSequence"] = Int64(clamping: cursor.assignmentSequence)
+        wire["traversalRevision"] = Int64(clamping: cursor.traversal)
+        wire["structuralSequence"] = Int64(clamping: cursor.completed)
+        wire["renderedFrames"] = Int64(clamping: cursor.native.rendered_frames)
+        wire["sourceFrame"] = cursor.sourceFrame
+        wire["playing"] = cursor.playing
+        wire["ready"] = cursor.ready
+        wire["eof"] = false // The typed assignment receipt excludes EOF.
+        wire["outgoingDrained"] = outgoingDrained
+      }
+      return wire
+    }
+  }
+
+  func handle(_ method: String, _ arguments: Any?, reply: @escaping Reply) -> Bool {
+    if method == "flx4RouteAuthority" {
+      guard let fields = arguments as? [String: Any], fields.count == 1,
+        let active = fields["active"] as? NSNumber, CFGetTypeID(active) == CFBooleanGetTypeID() else {
+        reply(.failure(SignedQueueError("invalid_arguments")))
+        return true
+      }
+      flx4.setRoutedInput(active.boolValue) {
+        DispatchQueue.main.async { reply(.success([:])) }
+      }
+      return true
+    }
+    if Self.primaryMethods.contains(method) { handlePrimary(method, arguments, reply: reply); return true }
+    let known = ["prepare", "recoverPrepare", "activate", "snapshot", "play", "pause", "seek", "park", "close", "playedRead", "playedAck",
+      "deckBAvailability", "deckBStage", "deckBObserve", "deckBCommit", "deckBPlay", "deckBPause", "deckBDetach",
+      "mixerState", "mixerSubmit", "mixerObserve", "flx4Input", "loopState", "loopSubmit", "loopObserve",
+      "hotCueState", "hotCueSubmit", "hotCueObserve", "pflState", "pflSubmit", "pflObserve", "pflOutputs"]
+    guard known.contains(method) else { return false }
+    let completion: Reply = { result in DispatchQueue.main.async { reply(result) } }
+    guard let fields = arguments as? [String: Any], let request = Self.request(method, fields) else {
+      completion(.failure(SignedQueueError("invalid_arguments")))
+      return true
+    }
+    let token = fields["token"] as? String
+    let intent = (fields["flx4Intent"] as? String).flatMap(UUID.init(uuidString:))
+    if fields["flx4Intent"] != nil {
+      guard intent != nil, ["deckBPlay", "deckBPause", "mixerSubmit"].contains(method),
+        fields["straightPlay"] == nil else {
+        completion(.failure(SignedQueueError("invalid_arguments"))); return true
+      }
+      if case .unqualifiedDeckBPlayback = request {
+        completion(.failure(SignedQueueError("invalid_arguments"))); return true
+      }
+    }
+    lane.async { [self] in receive(request, token: token, flx4Intent: intent, reply: completion) }
+    return true
+  }
+
+  private static func validOptionalPlayedTicket(_ fields: [String: Any]) -> Bool {
+    guard let value = fields["playedTicket"] else { return true }
+    guard let ticket = value as? String, ticket.utf8.count == 36 else { return false }
+    return UUID(uuidString: ticket) != nil
+  }
+
+  private static func request(_ method: String, _ f: [String: Any]) -> Request? {
+    func number(_ key: String) -> NSNumber? {
+      guard let n = f[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+      return n
+    }
+    func flag(_ key: String) -> Bool? {
+      guard let n = f[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+      return n.boolValue
+    }
+    func id(_ key: String) -> UInt64? {
+      guard let n = number(key), let value = Int64(n.stringValue), value > 0 else { return nil }
+      return UInt64(value)
+    }
+    func prepareKey(_ source: UInt64, _ generation: UInt64) -> PrepareKey? {
+      guard let request = f["prepareRequestId"] as? String, request.utf8.count == 36,
+        UUID(uuidString: request) != nil else { return nil }
+      return PrepareKey(id: request, source: source, generation: generation)
+    }
+    if method == "pflOutputs" { return f.isEmpty ? .pflOutputs : nil }
+    if method == "recoverPrepare" {
+      guard f.count == 3, let source = id("sourceId"), let generation = id("generation"),
+        let key = prepareKey(source, generation) else { return nil }
+      return .recoverPrepare(key)
+    }
+    if method == "prepare" {
+      guard flag("localFileAuthorized") == true, let path = f["path"] as? String,
+        path.hasPrefix("/"), !path.utf8.contains(0), path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES),
+        let source = id("sourceId"), let generation = id("generation"),
+        let base = number("baseRate")?.doubleValue, (0.25...4).contains(base) else { return nil }
+      var output: HeadphoneOutput?
+      if let selected = f["headphoneOutput"] {
+        guard let device = selected as? [String: Any], let uid = device["uid"] as? String,
+          !uid.isEmpty, !uid.utf8.contains(0), uid.utf8.count <= Int(SQ_TRANSPORT_ROUTE_UID_MAX_BYTES),
+          let rate = device["nominalRateHz"] as? NSNumber, CFGetTypeID(rate) != CFBooleanGetTypeID(),
+          let hz = UInt32(rate.stringValue), (8_000...192_000).contains(hz) else { return nil }
+        output = HeadphoneOutput(uid: uid, rate: hz)
+      }
+      let recovery = prepareKey(source, generation)
+      guard validOptionalPlayedTicket(f), f["prepareRequestId"] == nil || recovery != nil else { return nil }
+      return .prepare(path, source, generation, base, output, playedTicket: f["playedTicket"] as? String, recovery: recovery)
+    }
+    guard let token = f["token"] as? String, UUID(uuidString: token) != nil else { return nil }
+    if method == "flx4Input" {
+      guard f.count == 2, let visit = id("visit") else { return nil }
+      return .flx4Input(Int64(visit))
+    }
+    if method == "playedRead" || method == "playedAck" {
+      let epoch = id("outputEpoch")
+      guard f["outputEpoch"] == nil || epoch != nil else { return nil }
+      if method == "playedRead" { return .playedRead(epoch) }
+      guard let value = number("through"), let through = Int64(value.stringValue), through >= 0,
+        let final = flag("final") else { return nil }
+      return .playedAck(epoch, through: through, final: final)
+    }
+    if method.hasPrefix("pfl") {
+      let slot: UInt32
+      switch f["slot"] as? String {
+      case "A": slot = UInt32(SQ_TRANSPORT_SLOT_A)
+      case "B": slot = UInt32(SQ_TRANSPORT_SLOT_B)
+      default: return nil
+      }
+      if method == "pflState" { return .pfl(.state(slot)) }
+      guard let epoch = id("outputEpoch"), let source = id("sourceId"), let generation = id("generation") else { return nil }
+      let key = PFLKey(slot: slot, source: DeckBSource(source: source, generation: generation), epoch: epoch)
+      if method == "pflSubmit", let enabled = flag("enabled"), f["sequence"] == nil {
+        return .pfl(.submit(key, enabled))
+      }
+      if method == "pflObserve", let sequence = id("sequence"), f["enabled"] == nil { return .pfl(.observe(key, sequence)) }
+      return nil
+    }
+    if method.hasPrefix("loop") || method.hasPrefix("hotCue") {
+      let slot: UInt32
+      switch f["slot"] as? String {
+      case "A": slot = UInt32(SQ_TRANSPORT_SLOT_A)
+      case "B": slot = UInt32(SQ_TRANSPORT_SLOT_B)
+      default: return nil
+      }
+      if method == "loopState" { return .loop(.state(slot)) }
+      if method == "hotCueState" { return .hotCue(.state(slot)) }
+      if method.hasPrefix("hotCue") {
+        guard f["operation"] == nil else { return nil }
+        guard let epoch = id("outputEpoch"), let source = id("sourceId"), let generation = id("generation"),
+          let traversal = id("traversalRevision"), let target = number("targetFrame")?.doubleValue,
+          target.isFinite, target >= 0, f["sourceFrame"] == nil, f["value"] == nil else { return nil }
+        let command = sq_transport_hotcue_command_v1(output_stream_epoch: epoch, source_id: source, generation: generation,
+          traversal_revision: traversal, target_frame: target, slot: slot, reserved: 0)
+        if method == "hotCueSubmit", f["sequence"] == nil { return .hotCue(.submit(command)) }
+        if method == "hotCueObserve", let sequence = id("sequence"), sequence > traversal {
+          return .hotCue(.observe(command, sequence))
+        }
+        return nil
+      }
+      guard let epoch = id("outputEpoch"), let source = id("sourceId"), let generation = id("generation"),
+        let traversal = id("traversalRevision"), let name = f["operation"] as? String,
+        let op = LoopOperation(rawValue: name), f["sourceFrame"] == nil, f["value"] == nil else { return nil }
+      let command = sq_transport_loop_command_v1(output_stream_epoch: epoch, source_id: source, generation: generation,
+        traversal_revision: traversal, operation: op.native, slot: slot)
+      guard f["loopInFrame"] == nil, f["loopOutFrame"] == nil else { return nil }
+      if method == "loopSubmit", f["sequence"] == nil { return .loop(.submit(command, op)) }
+      if method == "loopObserve", let sequence = id("sequence"), sequence > traversal {
+        return .loop(.observe(command, op, sequence))
+      }
+      return nil
+    }
+    if method.hasPrefix("mixer") {
+      if method == "mixerState" {
+        if f["stripVisit"] == nil { return .mixer(.state(stripVisit: nil)) }
+        guard let visit = id("stripVisit") else { return nil }
+        return .mixer(.state(stripVisit: Int64(visit)))
+      }
+      guard let epoch = id("outputEpoch") else { return nil }
+      if method == "mixerObserve" {
+        guard let sequence = id("sequence") else { return nil }
+        return .mixer(.observe(epoch: epoch, sequence: sequence))
+      }
+      guard method == "mixerSubmit", let command = mixerCommand(f, epoch, number("value")?.doubleValue) else { return nil }
+      return .mixer(.submit(command))
+    }
+    if method.hasPrefix("deckB") {
+      guard let source = id("sourceId"), let generation = id("generation") else { return nil }
+      let captured = DeckBSource(source: source, generation: generation)
+      switch method {
+      case "deckBAvailability": return .deckBAvailability(captured)
+      case "deckBStage":
+        guard flag("localFileAuthorized") == true, let path = f["path"] as? String,
+          path.hasPrefix("/"), !path.utf8.contains(0), path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES),
+          let base = number("baseRate")?.doubleValue, (0.25...4).contains(base) else { return nil }
+        // Swift owns the native descriptor and this marker. Dart holds the
+        // actual cache pin until an exact drain/close ACK crosses the channel.
+        guard validOptionalPlayedTicket(f) else { return nil }
+        return .deckB(.stage(captured, URL(fileURLWithPath: path, isDirectory: false), base, NSObject(),
+          playedTicket: f["playedTicket"] as? String))
+      case "deckBObserve": return .deckB(.observe(captured))
+      case "deckBCommit": return .deckB(.commit(captured))
+      case "deckBPlay", "deckBPause":
+        if f["outputEpoch"] == nil && f["traversalRevision"] == nil { return .unqualifiedDeckBPlayback }
+        guard (f["slot"] == nil || f["slot"] as? String == "B"),
+          let epoch = id("outputEpoch"), let traversal = id("traversalRevision") else { return nil }
+        let onlyAtStart: Bool
+        if let raw = f["straightPlay"] {
+          guard method == "deckBPlay", let flag = raw as? NSNumber,
+            CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { return nil }
+          onlyAtStart = true
+        } else { onlyAtStart = false }
+        return .deckB(.playback(captured, epoch: epoch, traversal: traversal,
+          playing: method == "deckBPlay", onlyAtStart: onlyAtStart))
+      case "deckBDetach": return .deckB(.detach(captured))
+      default: return nil
+      }
+    }
+    switch method {
+    case "snapshot": return .snapshot
+    case "play": return .play
+    case "pause": return .pause
+    case "park": return .park
+    case "close": return .close(terminalObservation: flag("terminalObservation") == true)
+    case "activate", "seek":
+      guard let frame = number("sourceFrame")?.doubleValue, frame.isFinite, frame >= 0 else { return nil }
+      if method == "activate" { return .activate(frame) }
+      let playing = flag("playing")
+      guard f["playing"] == nil || playing != nil else { return nil }
+      return .seek(frame, playing)
+    default: return nil
+    }
+  }
+
+  // Explicit stereo surface: no PFL, transport gain, or raw ABI opcodes.
+  // The caller sends captured keys; never retarget a delayed intent.
+  private static func mixerCommand(_ f: [String: Any], _ epoch: UInt64, _ value: Double?) -> sq_transport_mixer_command_v1? {
+    func key(_ name: String) -> sq_transport_mixer_assignment_v1? {
+      guard let fields = f[name] as? [String: Any] else { return nil }
+      func field(_ name: String) -> UInt64? {
+        guard let n = fields[name] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+          let i = Int64(n.stringValue), i >= 0 else { return nil }
+        return UInt64(i)
+      }
+      guard let source = field("sourceId"), let generation = field("generation"), source == 0 || generation > 0 else {
+        return nil
+      }
+      return .init(source_id: source, generation: generation)
+    }
+    guard let value, let operation = f["operation"] as? String else { return nil }
+    let eq = operation == "eqLow" || operation == "eqMid" || operation == "eqHigh"
+    guard ((eq ? -6.0 : operation == "filter" ? -1.0 : 0)...(eq ? 6.0 : 1.0)).contains(value) else { return nil }
+    var command = sq_transport_mixer_command_v1()
+    command.output_stream_epoch = epoch
+    command.value = value
+    switch operation {
+    case "filter", "fader", "eqLow", "eqMid", "eqHigh":
+      switch operation {
+      case "filter": command.operation = UInt32(SQ_TRANSPORT_MIXER_FILTER)
+      case "eqLow": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_LOW)
+      case "eqMid": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_MID)
+      case "eqHigh": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_HIGH)
+      default: command.operation = UInt32(SQ_TRANSPORT_MIXER_FADER)
+      }
+      switch f["slot"] as? String {
+      case "A":
+        guard let a = key("slotA"), a.source_id != 0, f["slotB"] == nil else { return nil }
+        command.slot = UInt32(SQ_TRANSPORT_SLOT_A); command.slots.0 = a
+      case "B":
+        guard let b = key("slotB"), b.source_id != 0, f["slotA"] == nil else { return nil }
+        command.slot = UInt32(SQ_TRANSPORT_SLOT_B); command.slots.1 = b
+      default: return nil
+      }
+    case "crossfader", "crossfaderBypass":
+      guard f["slot"] == nil, let a = key("slotA"), let b = key("slotB"), a.source_id != 0 || b.source_id != 0,
+        operation != "crossfaderBypass" || value == 0 else { return nil }
+      command.operation = UInt32(operation == "crossfader" ? SQ_TRANSPORT_MIXER_CROSSFADER : SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS)
+      command.slot = UInt32(SQ_TRANSPORT_MIXER_PAIR); command.slots = (a, b)
+    default: return nil
+    }
+    return command
+  }
+
+  private func receive(_ request: Request, token: String?, flx4Intent: UUID? = nil, reply: @escaping Reply) {
+    guard !stopped else { reply(.failure(SignedQueueError("unavailable"))); return }
+    if case .pflOutputs = request {
+      readHeadphoneInventory(reply)
+      return
+    }
+    if case .recoverPrepare(let key) = request {
+      recoverPrepare(key, reply: reply)
+      return
+    }
+    if case let .prepare(path, source, generation, rate, output, ticket, key) = request {
+      if let key, lease?.prepareKey == key || lastClose?.prepare == key || lastRejectedPrepare == key {
+        // A retry is cleanup-only. Never restage or rewrite this request's proof.
+        reply(.failure(SignedQueueError("duplicate_prepare"))); return
+      }
+      func refuse(_ error: SignedQueueError) {
+        var failure = error
+        if let key {
+          lastRejectedPrepare = key
+          failure.prepareSettlement = key.settled("not_admitted")
+        }
+        reply(.failure(failure))
+      }
+      guard lease == nil else { refuse(SignedQueueError("occupied")); return }
+      do {
+        let api = try load()
+        if output != nil, api.headphoneRoute == nil { throw SignedQueueError("route_unavailable") }
+        if ticket != nil, api.masterReader != nil, closedPlayed.count >= Self.playedMailboxLimit,
+          let evict = closedPlayed.first(where: { $0.value.retireable })?.key {
+          closedPlayed.removeValue(forKey: evict)
+        }
+        let d = SignedQueueFileDriver(api: api, source: source, generation: generation, baseRate: rate,
+          headphoneOutput: output, playedTicket: ticket, hasPlayedCapacity: closedPlayed.count < Self.playedMailboxLimit)
+        let candidate = Lease(d, prepareKey: key)
+        lease = candidate
+        candidate.preparing = (.now() + timeout, reply)
+        startTimer()
+        do { try d.stage(path) } catch { rejectPreparation(candidate, asError(error)) }
+      } catch { refuse(asError(error)) }
+      return
+    }
+    if case .close = request, let closed = lastClose, closed.token == token {
+      // A token-only retry can recover cleanup, not an assignment-scoped
+      // selector that was collected by a different caller.
+      reply(.success(closed.cutoff == nil ? closed.wire : ["token": closed.token, "drained": true])); return
+    }
+    switch request {
+    case .playedRead(let epoch):
+      receivePlayed(token, reply: reply) { try $0.read(token: $1, expectedEpoch: epoch, owner: $2) }; return
+    case .playedAck(let epoch, let through, let final):
+      receivePlayed(token, reply: reply) { journal, token, _ in
+        try journal.acknowledge(token: token, expectedEpoch: epoch, through: through, final: final)
+      }; return
+    default: break
+    }
+    guard let lease, lease.token == token else {
+      reply(.failure(SignedQueueError("stale_lease"))); return
+    }
+    switch request {
+    case .prepare, .recoverPrepare, .pflOutputs, .playedRead, .playedAck: break
+    case .close(let terminalObservation):
+      guard lease.closing == nil else { reply(.failure(ownedError("busy", lease))); return }
+      // A Continue close fences new input, but neither flushes a gesture into
+      // the callback nor detaches B before the incumbent drains.
+      lease.continueCutoff = nil
+      lease.terminalObservation = terminalObservation && !lease.replacedPrimary
+      park(lease, flushGestures: !terminalObservation)
+      lease.closing = (.now() + timeout, reply)
+      tick()
+    case .park:
+      let shouldGate = !lease.parked && lease.claim != nil
+      park(lease)
+      if shouldGate { lease.automaticClose = true }
+      reply(.success(["parked": true]))
+    case .snapshot:
+      if lease.replacedPrimary {
+        reply(.failure(ownedError("assignment_required", lease)))
+      } else if lease.parked || lease.failure != nil {
+        reply(.failure(lease.failure ?? ownedError("parked", lease)))
+      } else if let snapshot = lease.lastSnapshot, lease.active {
+        reply(.success(snapshot))
+      } else {
+        reply(.failure(ownedError("not_active", lease)))
+      }
+    case .activate(let frame):
+      guard lease.prepared, lease.claim == nil, !lease.handoff, !lease.parked,
+        let extent = lease.driver.extent, frame <= Double(extent.frames) else {
+        reply(.failure(ownedError("not_prepared", lease))); return
+      }
+      guard let legacyOutput, !lease.activationSpent else {
+        reply(.failure(ownedError("activation_refused", lease))); return
+      }
+      lease.activationSpent = true
+      lease.handoff = true
+      // No other candidate-lane work may touch the driver from here. Claim on
+      // Main to serialize invalidation of already queued legacy raw batches.
+      let driver = lease.driver
+      let owner = driver.owner
+      DispatchQueue.main.async { [self] in
+        let current = lane.sync { self.lease === lease && !stopped && !lease.parked }
+        let ticket: FLX4TransportControl.Ticket?
+        if current && legacyOutput.consumeRetiredOutput(token: lease.token, owner: owner) {
+          ticket = flx4.claimQuiescedLegacy(driver, owner: owner)
+          if ticket == nil { legacyOutput.releaseRetiredOutput(token: lease.token, owner: owner) }
+        } else {
+          ticket = nil
+        }
+        lane.async { [self] in
+          lease.claim = ticket?.claim
+          lease.handoff = false
+          guard let ticket, !lease.parked else {
+            reply(.failure(ownedError("activation_refused", lease))); return
+          }
+          lease.operation = Operation(.activate(frame), ticket, .now() + timeout, reply)
+        }
+      }
+    case .play: legacyPrimaryCommand(.play, lease, reply)
+    case .pause: legacyPrimaryCommand(.pause, lease, reply)
+    case .seek(let frame, let playing): legacyPrimaryCommand(.seek(frame, playing), lease, reply)
+    case .loop(let request):
+      receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.manualLoop(request, canSubmit: $0) }
+    case .hotCue(let request):
+      receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.hotCue(request, canSubmit: $0) }
+    case .pfl(let request):
+      receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.pfl(request, canSubmit: $0) }
+    case .flx4Input(let visit):
+      var wire: [String: Any] = ["token": lease.token, "status": "idle"]
+      if lease.operation == nil, let claim = try? deckBClaim(lease),
+        let intent = flx4.withOwnedDriver(claim: claim, { _ in
+          self.flx4.pollBasicInput(visit: visit,
+            a: lease.driver.primaryKey.map { Self.flx4Key($0.epoch, $0.source) }, b: lease.driver.basicStandbyKey)
+        }) ?? nil {
+        wire.merge(intent.fields) { _, new in new }
+      }
+      reply(.success(wire))
+    case .mixer(let request):
+      do {
+        let claim = try deckBClaim(lease)
+        // Like Deck B, do not admit controls into an in-flight A operation.
+        if case .submit = request, lease.operation != nil {
+          reply(.success(["token": lease.token, "status": "pending"])); return
+        }
+        guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+          Result {
+            func admit() -> Bool {
+              guard let flx4Intent else { return true }
+              guard case .submit(let command) = request, command.operation == SQ_TRANSPORT_MIXER_CROSSFADER else { return false }
+              let a = command.slots.0, b = command.slots.1
+              let epoch = command.output_stream_epoch
+              return self.flx4.admitsBasicInput(flx4Intent, slot: .pair,
+                a: Self.flx4Key(epoch, .init(source: a.source_id, generation: a.generation)),
+                b: Self.flx4Key(epoch, .init(source: b.source_id, generation: b.generation)), value: command.value)
+            }
+            guard admit() else { throw SignedQueueError("flx4_expired") }
+            let result = try lease.driver.mixer(request, admit: admit) { visit, a, b in
+              self.flx4.registerMixerStrips(visit: visit, a: a, b: b)
+            }
+            if let flx4Intent, result["status"] as? String == "submitted" { self.flx4.finishBasicInput(flx4Intent) }
+            return result
+          }
+        }) else { throw ownedError("stale_lease", lease) }
+        var wire = try result.get()
+        wire["token"] = lease.token
+        reply(.success(wire))
+      } catch {
+        var error = asError(error)
+        error.token = lease.token
+        reply(.failure(error))
+      }
+    case .deckBAvailability(let id):
+      do {
+        _ = try deckBClaim(lease)
+        var wire = deckBIdentity(lease, id)
+        wire["status"] = lease.driver.supportsDeckB ? "available" : "unavailable"
+        reply(.success(wire))
+      } catch { reply(.failure(asError(error))) }
+    case .unqualifiedDeckBPlayback:
+      // These wire requests carry no caller-observed traversal, and v2.control
+      // cannot enforce one at admission. A fresh poll cannot make either true.
+      // Refuse without constructing a native Play/Pause command.
+      do {
+        _ = try deckBClaim(lease)
+        reply(.failure(ownedError("unavailable", lease)))
+      } catch { reply(.failure(asError(error))) }
+    case .deckB(let request):
+      do {
+        _ = try deckBClaim(lease)
+        // An A operation spans multiple ticks. Do not insert B work into
+        // it, except detach: retirement must fence B even on native BUSY.
+        let receipt: DeckBReceipt
+        if case .detach = request { receipt = try deckBOnLane(lease, request) }
+        else if lease.operation != nil { receipt = .pending }
+        else { receipt = try deckBOnLane(lease, request, flx4Intent: flx4Intent) }
+        reply(.success(deckBWire(lease, request.source, receipt)))
+      } catch {
+        var error = asError(error)
+        // The typed stage cannot throw after adopting the descriptor. A
+        // transport/plugin failure does not carry this non-adoption proof.
+        if case .stage = request { error.refusedBStage = request.source }
+        error.token = lease.token
+        reply(.failure(error))
+      }
+    }
+  }
+
+  private func receivePlayed(_ token: String?, reply: Reply,
+                             _ body: (SignedQueuePlayedJournal, String, UInt64?) throws -> [String: Any]) {
+    do {
+      guard let token else { throw SignedQueueError("stale_lease") }
+      if let lease, lease.token == token {
+        guard !lease.handoff else { throw ownedError("busy", lease) }
+        if let claim = lease.claim {
+          guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+            Result { try body(lease.driver.played, token, lease.driver.owner) }
+          }) else { throw ownedError("stale_lease", lease) }
+          reply(.success(try result.get()))
+        } else {
+          reply(.success(try body(lease.driver.played, token, nil)))
+        }
+      } else if let journal = closedPlayed[token] ?? (lastUnopenedPlayed?.token == token ? lastUnopenedPlayed?.journal : nil) {
+        reply(.success(try body(journal, token, nil)))
+      } else {
+        throw SignedQueueError("stale_lease")
+      }
+    } catch {
+      var failure = asError(error)
+      failure.token = token
+      reply(.failure(failure))
+    }
+  }
+
+  private func readHeadphoneInventory(_ reply: @escaping Reply) {
+    // Never queue HAL property I/O behind incumbent refill/command ticks.
+    // This lane owns neither lease nor AudioUnit and admits one bounded read.
+    guard !inventoryInFlight else { reply(.success(["status": "unavailable"])); return }
+    inventoryInFlight = true
+    inventoryLane.async { [self] in
+      let outputs = headphoneInventory()
+      lane.async { [self] in
+        inventoryInFlight = false
+        if !stopped, let outputs { reply(.success(["status": "ready", "outputs": outputs])) }
+        else { reply(.success(["status": "unavailable"])) }
+      }
+    }
+  }
+
+  private func headphoneInventory() -> [[String: Any]]? {
+    guard (try? load().headphoneRoute) != nil,
+      let inventory = discoverHeadphones(), inventory.count <= 256 else { return nil }
+    let counts = Dictionary(grouping: inventory, by: { $0.uid }).mapValues(\.count)
+    let outputs: [[String: Any]] = inventory.compactMap { item in
+      guard item.supported, counts[item.uid] == 1, !item.uid.isEmpty, !item.uid.utf8.contains(0),
+        item.uid.utf8.count <= Int(SQ_TRANSPORT_ROUTE_UID_MAX_BYTES),
+        let hz = Int(exactly: item.nominalRate), (8_000...192_000).contains(hz) else { return nil }
+      return ["uid": item.uid, "name": item.name.isEmpty ? "DDJ-FLX4" : item.name, "nominalRateHz": hz]
+    }
+    return outputs.count <= 16 ? outputs : nil
+  }
+
+  private func receivePerformance(_ lease: Lease, slot: UInt32, reply: Reply,
+                                  _ invoke: (Bool) throws -> [String: Any]) {
+    do {
+      let claim = try deckBClaim(lease)
+      let canSubmit = lease.operation == nil
+      guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+        Result { try invoke(canSubmit) }
+      }) else { throw ownedError("stale_lease", lease) }
+      var wire = try result.get()
+      wire["token"] = lease.token
+      wire["slot"] = slot == SQ_TRANSPORT_SLOT_A ? "A" : "B"
+      reply(.success(wire))
+    } catch {
+      var error = asError(error)
+      error.token = lease.token
+      reply(.failure(error))
+    }
+  }
+
+  private func deckBIdentity(_ lease: Lease, _ id: DeckBSource) -> [String: Any] {
+    ["token": lease.token, "sourceId": Int64(id.source), "generation": Int64(id.generation)]
+  }
+
+  private func deckBWire(_ lease: Lease, _ id: DeckBSource, _ receipt: DeckBReceipt) -> [String: Any] {
+    var wire = deckBIdentity(lease, id)
+    func extent(_ value: DeckBExtent) {
+      wire["sourceRateHz"] = Int64(value.rate)
+      wire["sourceFrames"] = Int64(clamping: value.frames)
+    }
+    func status(_ value: String, _ sequence: UInt64? = nil) {
+      wire["status"] = value
+      if let sequence { wire["sequence"] = Int64(clamping: sequence) }
+    }
+    switch receipt {
+    case .pending: status("pending")
+    case .staged: status("staged")
+    case .preparing: status("preparing")
+    case .primed(let value): status("primed"); extent(value)
+    case .committing(let sequence): status("committing", sequence)
+    case .submitted(let sequence): status("submitted", sequence)
+    case .draining(let sequence): status("draining", sequence)
+    case .drained: status("drained")
+    case .cursor(let cursor):
+      let t = cursor.native
+      status("cursor"); extent(cursor.extent)
+      wire["assignmentSequence"] = Int64(clamping: cursor.assignmentSequence)
+      wire["sourceFrame"] = cursor.sourceFrame
+      wire["ready"] = cursor.ready
+      wire["playing"] = cursor.playing
+      wire["primaryPeerRevision"] = Int64(clamping: cursor.primaryPeerFence?.revision ?? 0)
+      if lease.driver.straightPlayVetoed { wire["straightPlayVetoed"] = true }
+      wire["inGesture"] = t.top_gesture != 0 || t.rim_gesture != 0
+      wire["outputEpoch"] = Int64(clamping: cursor.outputEpoch)
+      wire["traversalRevision"] = Int64(clamping: cursor.traversal)
+      wire["structuralSequence"] = Int64(clamping: cursor.completed)
+      if cursor.appliedPlaySequence != 0 { wire["appliedPlaySequence"] = Int64(exactly: cursor.appliedPlaySequence) }
+      wire["renderedFrames"] = Int64(clamping: t.rendered_frames)
+      wire["naturalEndCount"] = Int64(clamping: t.natural_end_count)
+      wire["eof"] = t.natural_end_count != 0 && t.natural_end_source_id == id.source &&
+        t.natural_end_generation == id.generation && t.natural_end_traversal_revision == cursor.traversal &&
+        t.natural_end_output_stream_epoch == cursor.outputEpoch
+    }
+    return wire
+  }
+
+  private func legacyPrimaryCommand(_ action: Action, _ lease: Lease, _ reply: @escaping Reply) {
+    guard !lease.replacedPrimary else { reply(.failure(ownedError("assignment_required", lease))); return }
+    command(action, lease, reply)
+  }
+
+  private func command(_ action: Action, _ lease: Lease, _ reply: @escaping Reply, flx4Intent: UUID? = nil) {
+    guard lease.active, !lease.parked, let claim = lease.claim else {
+      reply(.failure(lease.failure ?? ownedError("not_active", lease))); return
+    }
+    guard lease.operation == nil else { reply(.failure(ownedError("busy", lease))); return }
+    if case .seek(let frame, _) = action,
+      let total = lease.lastSnapshot?["sourceFrames"] as? Int64, frame > Double(total) {
+      reply(.failure(ownedError("invalid_arguments", lease))); return
+    }
+    guard let ticket = flx4.ticket(for: claim) else {
+      reply(.failure(ownedError("stale_lease", lease))); return
+    }
+    lease.operation = Operation(action, ticket, .now() + timeout, reply)
+    lease.operation?.flx4Intent = flx4Intent
+    tick()
+  }
+
+  private func startTimer() {
+    guard timer == nil else { return }
+    let tick = DispatchSource.makeTimerSource(queue: lane)
+    tick.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(2))
+    tick.setEventHandler { [weak self] in self?.tick() }
+    timer = tick
+    tick.resume()
+  }
+
+  private func tick() {
+    guard let lease, !lease.handoff else { return }
+    if let closing = lease.closing {
+      close(lease, deadline: closing.0, reply: closing.1)
+      return
+    }
+    if stopped {
+      if let teardown = lease.teardown { advanceTeardown(lease, teardown) }
+      return
+    }
+    if lease.automaticClose {
+      lease.automaticClose = false
+      if let claim = lease.claim {
+        _ = flx4.closeOwnedDriver(claim, releasing: false) { _ in
+          if let sample = try? lease.driver.sample() {
+            lease.lastSnapshot = lease.driver.wire(sample, token: lease.token)
+          }
+          do { return try lease.driver.close() } catch {
+            var failure = self.asError(error)
+            failure.token = lease.token
+            lease.failure = failure
+            return false
+          }
+        }
+      }
+      return
+    }
+    if let preparing = lease.preparing {
+      do {
+        if DispatchTime.now() >= preparing.0 { throw SignedQueueError("prepare_timeout") }
+        if try lease.driver.warm(), let extent = lease.driver.extent {
+          lease.prepared = true
+          lease.preparing = nil
+          var wire: [String: Any] = ["token": lease.token, "sourceId": Int64(lease.driver.source),
+            "generation": Int64(lease.driver.generation), "sourceRateHz": Int64(extent.rate),
+            "sourceFrames": Int64(clamping: extent.frames)]
+          if let key = lease.prepareKey { wire["prepareRequestId"] = key.id }
+          preparing.1(.success(wire))
+        }
+      } catch { rejectPreparation(lease, asError(error)) }
+      return
+    }
+    guard let claim = lease.claim, !lease.parked else { return }
+    if let operation = lease.operation {
+      do { try advance(lease, operation) } catch { fault(lease, asError(error)) }
+    } else if lease.active {
+      do {
+        _ = try flx4.withPrimaryCutover(claim: claim) { ((), try lease.driver.advancePrimaryReplacement()) }
+      } catch { fault(lease, asError(error)); return }
+      let result = flx4.withOwnedDriver(claim: claim) { _ in
+        Result { () -> (snapshot: [String: Any], ended: Bool)? in
+          lease.driver.played.drain(owner: lease.driver.owner)
+          let wasPlaying = lease.driver.playing
+          guard let sample = try lease.driver.sample() else { return nil }
+          // A passive sample can enter playing only from its exact automatic
+          // Play receipt. Publish on this claim's turn, not via the ordinary
+          // command barrier that retires captured FLX4 input.
+          if !wasPlaying, lease.driver.playing, let accepted = lease.driver.assignment {
+            flx4.acknowledgeAutomaticPrimaryPlay(accepted)
+          }
+          return (lease.driver.wire(sample, token: lease.token), wasPlaying && !lease.driver.playing)
+        }
+      }
+      do {
+        if let observed = try result?.get() {
+          lease.lastSnapshot = observed.snapshot
+          if observed.ended { flx4.endedOwnedPlayback(claim) }
+        }
+      } catch { fault(lease, asError(error)) }
+    }
+  }
+
+  private func advance(_ lease: Lease, _ op: Operation) throws {
+    guard DispatchTime.now() < op.until else {
+      if case .verifyPlayRefusal = op.step {
+        throw SignedQueueError("native_refused", nativeResult: UInt32(SQ_TRANSPORT_BAD_STATE))
+      }
+      throw SignedQueueError("receipt_timeout")
+    }
+    if case .barrier = op.step {
+      switch flx4.reconfigure(op.ticket, { _ in .parked }) {
+      case .draining(let next): op.ticket = next; return
+      case .updated(let next?): op.ticket = next
+      default: throw SignedQueueError("stale_command")
+      }
+      switch op.action {
+      case .activate(let frame): op.target = frame; op.step = .open
+      case .seek(let frame, _): op.target = frame; op.step = .submitPause
+      case .play: op.step = .submitPlay
+      case .pause: op.step = .submitPause
+      }
+    }
+    let d = lease.driver
+    let claim = op.ticket.claim
+    guard let result = flx4.withOwnedDriver(claim: claim, ticket: op.ticket, { _ in
+      Result { try self.advanceOnOwner(op, d, token: lease.token) }
+    }) else { throw SignedQueueError("stale_command") }
+    guard var wire = try result.get() else { return }
+    // Atomically publish the accepted ordinary intent to the same jog lane.
+    let transition = flx4.reconfigure(op.ticket) { _ in
+      guard let assignment = d.assignment else { return .parked }
+      return .accepted(assignment)
+    }
+    guard case .updated(.some) = transition else { throw SignedQueueError("stale_command") }
+    if let frame = op.acceptedFrame { wire["acceptedSourceFrame"] = frame }
+    if case .activate = op.action, d.supportsStraightPlay { wire["straightPlayWithReceipt"] = true }
+    lease.active = true
+    lease.lastSnapshot = wire
+    if case .activate = op.action { wire["flx4BasicInput"] = true }
+    lease.operation = nil
+    if op.flx4Expired { op.reply(.failure(ownedError("flx4_expired", lease))) }
+    else if op.atEnd { op.reply(.failure(ownedError("at_end", lease))) }
+    else { op.reply(.success(wire)) }
+  }
+
+  private func advanceOnOwner(_ op: Operation, _ d: SignedQueueFileDriver, token: String) throws -> [String: Any]? {
+    if case .open = op.step {
+      try d.beginOutput()
+      op.step = .attach
+      return nil
+    }
+    d.played.drain(owner: d.owner)
+    guard let sample = try d.sample() else { return nil }
+    let t = sample.transport
+    let completed = t.completed_structural_sequence
+    func admitPhysical() -> Bool {
+      guard let id = op.flx4Intent else { return true }
+      if let key = d.primaryKey, flx4.admitsBasicInput(id, slot: .a, a: Self.flx4Key(key.epoch, key.source)) {
+        return true
+      }
+      op.flx4Expired = true
+      op.step = .publish
+      return false
+    }
+    func finishPhysical() {
+      if let id = op.flx4Intent { flx4.finishBasicInput(id) }
+    }
+    switch op.step {
+    case .barrier, .open: return nil
+    case .attach:
+      guard sample.ready, t.playing == 0 else { return nil }
+      op.step = .submitSeek
+    case .submitPause:
+      if case .seek(_, let playing) = op.action { op.resume = playing ?? d.playing }
+      if admitPhysical(), case .admitted(let seq) = try d.submit(SQ_TRANSPORT_PAUSE) {
+        finishPhysical(); op.step = .waitPause(seq)
+      }
+    case .waitPause(let seq):
+      guard completed >= seq, t.playing == 0, t.top_gesture == 0, t.rim_gesture == 0 else { return nil }
+      d.acknowledgePlaying(false)
+      op.step = op.target == nil ? .publish : .submitSeek
+    case .submitSeek:
+      guard let target = op.target else { throw SignedQueueError("native_receipt") }
+      if case .admitted(let seq) = try d.submit(SQ_TRANSPORT_SEEK_PAUSED, frame: target) { op.step = .waitSeek(seq) }
+    case .waitSeek(let seq):
+      guard completed >= seq, t.traversal_revision == seq, t.source_frame == op.target,
+        t.playing == 0 else { return nil }
+      // The file poll in sample() can precede the callback that advanced the
+      // read below. Poll again on a later turn with the cursor now stationary.
+      op.acceptedFrame = t.source_frame
+      op.step = .waitSeekData
+    case .waitSeekData:
+      guard sample.ready, t.source_frame == op.acceptedFrame, t.playing == 0 else { return nil }
+      op.step = op.resume && t.source_frame < Double(sample.file.source_frames) ? .submitPlay : .publish
+    case .submitPlay:
+      guard admitPhysical() else { return d.wire(sample, token: token) }
+      guard sample.ready else { return nil }
+      if t.source_frame == Double(sample.file.source_frames) {
+        // Reject replay without losing the otherwise usable paused lease.
+        d.acknowledgePlaying(false)
+        op.atEnd = true
+        op.step = .publish
+      } else {
+        switch try d.submit(SQ_TRANSPORT_PLAY) {
+        case .busy: return nil
+        case .admitted(let seq): finishPhysical(); op.step = .waitPlay(seq)
+        case .unadmittedPlayRefusal: op.step = .verifyPlayRefusal(sample)
+        }
+      }
+    case .verifyPlayRefusal(let before):
+      // The callback may have reached EOF between our READY sample and native
+      // Play's own read. Wait for a fresh sample, never re-submit this Play.
+      let prior = before.transport
+      guard t.owner == prior.owner, t.source_id == prior.source_id, t.generation == prior.generation,
+        t.output_stream_epoch == prior.output_stream_epoch, t.traversal_revision == prior.traversal_revision,
+        sample.file.assignment_sequence == before.file.assignment_sequence, completed >= t.traversal_revision,
+        t.rendered_frames > prior.rendered_frames, t.natural_end_count > prior.natural_end_count, sample.eof,
+        t.source_frame == Double(sample.file.source_frames), t.playing == 0, t.top_gesture == 0, t.rim_gesture == 0 else {
+        throw SignedQueueError("native_refused", nativeResult: UInt32(SQ_TRANSPORT_BAD_STATE))
+      }
+      d.acknowledgePlaying(false)
+      op.atEnd = true
+      op.step = .publish
+    case .waitPlay(let seq):
+      guard completed >= seq, t.playing != 0 || sample.eof else { return nil }
+      d.acknowledgePlaying(!sample.eof)
+      op.step = .publish
+    case .publish: break
+    }
+    if case .publish = op.step {
+      if case .activate = op.action { return d.wire(sample, token: token, activating: true) }
+      return d.wire(sample, token: token)
+    }
+    return nil
+  }
+
+  private func park(_ lease: Lease, flushGestures: Bool = true) {
+    guard !lease.parked else { return }
+    lease.parked = true
+    if let claim = lease.claim { flx4.parkOwnedDriver(claim, flushGestures: flushGestures) }
+    if let operation = lease.operation {
+      lease.operation = nil
+      operation.reply(.failure(ownedError("parked", lease)))
+    }
+    if let pending = lease.preparing {
+      lease.preparing = nil
+      pending.1(.failure(ownedError("parked", lease)))
+    }
+  }
+
+  private func fault(_ lease: Lease, _ error: SignedQueueError) {
+    var error = error
+    error.token = lease.token
+    lease.failure = error
+    let pending = lease.operation
+    lease.operation = nil
+    park(lease)
+    lease.automaticClose = true  // Gate output, but do not return to legacy on a fault.
+    pending?.reply(.failure(error))
+  }
+
+  private func rejectPreparation(_ lease: Lease, _ error: SignedQueueError) {
+    guard let pending = lease.preparing else { return }
+    lease.preparing = nil
+    lease.parked = true
+    lease.closing = (.now() + timeout, { result in
+      if case .failure(let failure) = result { pending.1(.failure(failure)) }
+      else {
+        var drained = error
+        drained.prepareSettlement = lease.prepareKey?.settled("drained")
+        pending.1(.failure(drained))
+      }
+    })
+  }
+
+  private func recoverPrepare(_ key: PrepareKey, reply: @escaping Reply) {
+    if lastClose?.prepare == key { reply(.success(key.settled("drained"))); return }
+    if lastRejectedPrepare == key { reply(.success(key.settled("not_admitted"))); return }
+    guard let lease, lease.prepareKey == key, !lease.activationSpent,
+      lease.preparing == nil, lease.closing == nil else {
+      reply(.success(["status": "unknown"])); return
+    }
+    // Match and reserve Close in the same owner-lane turn. No token is exposed
+    // to the recovery caller and no output may open once Close parks the lease.
+    receive(.close(terminalObservation: false), token: lease.token) { result in
+      switch result {
+      case .success: reply(.success(key.settled("drained")))
+      case .failure(var failure):
+        failure.token = nil
+        reply(.failure(failure))
+      }
+    }
+  }
+
+  private func drain(_ lease: Lease, forReply: Bool) throws -> Bool {
+    func closeDriver() throws -> Bool {
+      try lease.driver.close(terminalObservation: forReply && lease.terminalObservation,
+        vacant: forReply ? lease.continueCutoff?.vacantKey : nil)
+    }
+    guard let claim = lease.claim else { return try closeDriver() }
+    var result: Result<Bool, Error>?
+    // Shutdown keeps FLX4 fenced until shutdown() drops the drained driver;
+    // only a live close can return ownership to legacy input.
+    let drained = flx4.closeOwnedDriver(claim, releasing: !stopped) { _ in
+      if forReply, !lease.terminalObservation, let sample = try? lease.driver.sample() {
+        lease.lastSnapshot = lease.driver.wire(sample, token: lease.token)
+      }
+      let next = Result { try closeDriver() }
+      result = next
+      return (try? next.get()) == true
+    }
+    guard let result else { throw SignedQueueError("close_failed") }
+    return try result.get() && drained
+  }
+
+  private func close(_ lease: Lease, deadline: DispatchTime, reply: @escaping Reply) {
+    do {
+      if DispatchTime.now() >= deadline { throw SignedQueueError("close_timeout") }
+      guard try drain(lease, forReply: true) else { return }
+      var wire: [String: Any] = ["token": lease.token, "drained": true]
+      if !lease.replacedPrimary, lease.continueCutoff == nil, let snapshot = lease.lastSnapshot {
+        wire["snapshot"] = snapshot
+      }
+      if lease.terminalObservation, lease.failure == nil {
+        switch lease.continueCutoff {
+        case .vacant: if let receipt = lease.driver.vacantReceipt { wire["vacantTerminal"] = receipt.wire }
+        case .pair(let pair):
+          if let terminal = lease.driver.terminalReceipt, terminal.matches(pair) { wire["terminal"] = terminal.wire }
+        case nil:
+          if !lease.replacedPrimary, let terminal = lease.driver.terminalReceipt { wire["terminal"] = terminal.wire }
+        }
+      }
+      if !stopped {
+        lastClose = (lease.token, lease.continueCutoff, wire, lease.prepareKey)
+        let journal = lease.driver.played
+        if journal.opened { closedPlayed[lease.token] = journal }
+        else { lastUnopenedPlayed = (lease.token, journal) }
+      }
+      lease.closing = nil
+      retireDrainedLease()
+      reply(.success(wire))
+      finishShutdownIfPossible()
+    } catch {
+      lease.closing = nil
+      var failure = asError(error)
+      failure.token = lease.token
+      lease.failure = failure
+      reply(.failure(failure))
+      // The reserved reply settled once. No observation or reply authority
+      // carries over into shutdown's cleanup-only retry.
+      if stopped { scheduleTeardownRetry(lease, delayMs: 128) }
+    }
+  }
+
+  private func retireDrainedLease() {
+    if let lease, lease.claim != nil, let legacyOutput {
+      let token = lease.token
+      let owner = lease.driver.owner
+      // Same Main FIFO as the Close reply. Failed or automatic output-only
+      // drain never relinquishes the incumbent admission seal.
+      DispatchQueue.main.async { legacyOutput.releaseRetiredOutput(token: token, owner: owner) }
+    }
+    lease = nil
+    timer?.cancel()
+    timer = nil
+  }
+
+  private func scheduleTeardownRetry(_ lease: Lease, delayMs: Int) {
+    let notBefore = DispatchTime.now() + .milliseconds(delayMs)
+    lease.teardown = .retry(notBefore: notBefore, delayMs: delayMs)
+    // Replace the fast receipt timer with one shot. A still-held worker or
+    // failing endpoint gets only one drain turn per backoff interval.
+    timer?.schedule(deadline: notBefore, leeway: .milliseconds(8))
+  }
+
+  private func advanceTeardown(_ lease: Lease, _ teardown: Teardown) {
+    let nextDelay: Int
+    switch teardown {
+    case .draining(let until):
+      nextDelay = 128
+      guard DispatchTime.now() < until else { scheduleTeardownRetry(lease, delayMs: nextDelay); return }
+    case .retry(let notBefore, let delayMs):
+      guard DispatchTime.now() >= notBefore else {
+        timer?.schedule(deadline: notBefore, leeway: .milliseconds(8))
+        return
+      }
+      nextDelay = min(delayMs * 2, 1_000)
+    }
+    do {
+      if try drain(lease, forReply: false) {
+        retireDrainedLease()
+        finishShutdownIfPossible()
+        return
+      }
+      if case .draining = teardown { return } // Still within the original close deadline.
+    } catch {
+      // A failed native drain still owns the host, callback and file pins.
+    }
+    scheduleTeardownRetry(lease, delayMs: nextDelay)
+  }
+
+  func shutdown() {
+    lane.async { [self] in
+      guard !stopped else { return }
+      stopped = true
+      lastClose = nil
+      guard let lease else { finishShutdownIfPossible(); return }
+      teardownCustody = self
+      park(lease)
+      // A close already admitted keeps its original deadline and one reply.
+      if lease.closing == nil { lease.teardown = .draining(until: .now() + timeout) }
+    }
+  }
+
+  private func finishShutdownIfPossible() {
+    if stopped && lease == nil {
+      flx4.shutdown()
+      teardownCustody = nil
+    }
+  }
+
+  private func asError(_ error: Error) -> SignedQueueError {
+    error as? SignedQueueError ?? SignedQueueError("native_refused")
+  }
+
+  private func ownedError(_ code: String, _ lease: Lease) -> SignedQueueError {
+    var error = SignedQueueError(code)
+    error.token = lease.token
+    return error
+  }
+}

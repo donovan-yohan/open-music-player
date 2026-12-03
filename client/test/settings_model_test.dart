@@ -47,10 +47,8 @@ void main() {
   });
 
   test('an unknown end-of-queue mode degrades to off, not to a guess', () {
-    // A snapshot written by a build that ships phase 2's radio mode must not
-    // make this build drive some other continuation the listener never chose.
     expect(
-      SettingsModel.fromJson(const {'endOfQueueMode': 'similarRadio'})
+      SettingsModel.fromJson(const {'endOfQueueMode': 'futureMode'})
           .endOfQueueMode,
       EndOfQueueMode.off,
     );

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <string>
 #include <thread>
 using namespace soundq::nativeengine;
 using namespace soundq::transport;
@@ -24,6 +25,11 @@ std::string deck(const std::string& s,int index) {
     auto at=s.find("\"decks\":[")+9;
     for(int i=0;i<index;++i)at=s.find('}',at)+2;
     return s.substr(at,s.find('}',at)-at+1);
+}
+uint64_t field(const std::string& json, const std::string& name) {
+    const auto key = '"' + name + "\":";
+    const auto at = json.find(key); assert(at != std::string::npos);
+    return std::stoull(json.substr(at + key.size()));
 }
 template<class Test>void wait(Test test) {
     const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(8);
@@ -53,11 +59,30 @@ void exactCore() {
     // Cancel keeping incoming. Other is stopped; gain is unity on same cursor.
     assert(e.crossfade(10,1,2,0,1,0));e.render(pcm.data(),1);
     assert(std::abs(pcm[1]-b[65])<1e-7);assert(e.completedStructuralSequence()>=10);
+    assert(e.submit({Operation::Pause,1,11,2}));
+    assert(e.submit({Operation::Seek,1,12,2,0,{},9.5}));
+    assert(e.submit({Operation::SetRate,1,13,2,0,{},1.5}));
+    e.render(pcm.data(),1);
+    assert(e.snapshot(held));
+    assert(held.decks[1].traversalRevision==13 && held.decks[1].appliedSeekSequence==12);
+    assert(!held.decks[1].playing && held.decks[1].sourceFrame==9.5);
 }
 int main() {
     exactCore();Registry registry;auto output=std::make_unique<Controlled>();auto* out=output.get();const auto h=registry.open(std::move(output));assert(h);
     assert(registry.load(h,0,"/fake/outgoing",11,1,6000));
     wait([&]{out->render(1);return deck(registry.state(h),0).find("\"ready\":true")!=std::string::npos;});
+    const auto loaded = deck(registry.state(h),0);
+    const auto initial = field(loaded,"initialSeekSequence");
+    assert(initial > 0 && field(loaded,"appliedSeekSequence") == initial && field(loaded,"positionMs") == 6000);
+    assert(registry.seek(h,0,2,6200) == 0); // wrong generation
+    const auto seek = registry.seek(h,0,1,6200);
+    assert(seek > initial);
+    const auto beforeSeek = deck(registry.state(h),0); // no callback since admission
+    assert(field(beforeSeek,"appliedSeekSequence") == initial && field(beforeSeek,"positionMs") == 6000);
+    wait([&]{out->render(1);return deck(registry.state(h),0).find("\"ready\":true")!=std::string::npos;});
+    const auto applied = deck(registry.state(h),0);
+    assert(field(applied,"appliedSeekSequence") == seek && field(applied,"initialSeekSequence") == initial);
+    assert(field(applied,"positionMs") == 6200 && applied.find("\"playing\":false") != std::string::npos);
     assert(registry.control(h,1,0,0,0));auto audible=out->render();assert(audible[0]==.125f);
     // Actual second WorkerDeck decoder read held across its own retirement.
     testReadEntered=false;testHoldRead=true;
@@ -78,5 +103,5 @@ int main() {
     assert(deck(registry.state(h),0).find("\"identity\":11")!=std::string::npos);
     wait([&]{out->render(1);return deck(registry.state(h),0).find("\"identity\":0")!=std::string::npos;});
     assert(testDecoders==1);assert(registry.close(h));assert(testDecoders==0);
-    std::cout<<"PASS ordinary pair every-sample gains, missing-page atomic hold, pause/resume, stale generation, exact EOF, held second-decoder read/join and source unassign retirement\n";
+    std::cout<<"PASS ordinary pair gains, hold, pause/resume, exact EOF, decoder drain and exact initial/explicit native Seek sequences\n";
 }

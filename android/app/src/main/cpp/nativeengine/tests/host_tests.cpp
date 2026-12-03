@@ -322,10 +322,25 @@ int main(int argc, char** argv) {
         assert(registry.control(handle, 1, 0, 0, 0));
         json = until(registry, handle, *out, "\"eofCount\":1"); // endpoint admission, not a natural end
         assert(deck(json).find("\"naturalEndCount\":0") != std::string::npos);
+        const auto firstEndpoint = field(deck(json), "appliedSeekSequence");
+        assert(firstEndpoint > 0 && field(deck(json), "endpointEofSeekSequence") == firstEndpoint);
+        // A subsequent exact Seek while stopped keeps the count, but must not
+        // transfer its provenance to the replacement sequence without a render.
+        const auto nextEndpoint = registry.seek(handle, 0, 2, 10000);
+        assert(nextEndpoint > firstEndpoint);
+        out->block(); json = registry.state(handle);
+        assert(field(deck(json), "appliedSeekSequence") == nextEndpoint);
+        assert(field(deck(json), "endpointEofSeekSequence") == firstEndpoint);
+        assert(field(deck(json), "eofCount") == 1);
+        assert(registry.control(handle, 1, 0, 0, 0));
+        json = until(registry, handle, *out, "\"eofCount\":2");
+        assert(field(deck(json), "endpointEofSeekSequence") == nextEndpoint);
+        assert(field(deck(json), "naturalEndCount") == 0);
         assert(terminal(json) == ended);
         assert(registry.control(handle, 3, 0, 9000, 0)); out->block();
         assert(registry.control(handle, 1, 0, 0, 0));
         json = until(registry, handle, *out, "\"naturalEndCount\":1");
+        assert(field(deck(json), "endpointEofSeekSequence") == 0);
         assert(terminal(json).find("\"generation\":2,\"identity\":22,") != std::string::npos);
         assert(registry.close(handle)); return 0;
     }

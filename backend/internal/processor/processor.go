@@ -33,11 +33,15 @@ import (
 
 var identityDesignationPattern = regexp.MustCompile(`(?i)(?:[\(\[]\s*(?:(?:[^\(\)\[\]]+?)\s+)?(?:remix|edit|mix|bootleg|flip|rework|mashup|vip|cover)\s*[\)\]]|.*\s[-–—]\s*(?:(?:[[:alnum:]][[:alnum:] ._'&-]*?)\s+)?(?:remix|edit|mix|bootleg|flip|rework|mashup|vip|cover)\s*$)`)
 
-// ObjectStorage is the small MinIO surface the processor needs. storage.Client
-// satisfies this interface; tests can use a fake without a real MinIO server.
+// ObjectStorage reads the exact object named by the canonical source.
 type ObjectStorage interface {
-	PutObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error
 	GetObject(ctx context.Context, key string) (io.ReadCloser, *storage.ObjectInfo, error)
+}
+
+type downloadStorage interface {
+	ObjectStorage
+	PutDownloadObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error
+	DeleteDownloadObject(ctx context.Context, key string) error
 }
 
 // metadataMatcher keeps matching testable at the processor boundary while the
@@ -65,6 +69,7 @@ const (
 	analysisShutdownRecoveryTimeout = 2 * time.Second
 	audioQualityProbeTimeout        = 45 * time.Second
 	audioQualityRepairTimeout       = 45 * time.Second
+	discardDownloadTimeout          = 5 * time.Second
 )
 
 type analysisTask struct {
@@ -98,7 +103,7 @@ type Processor struct {
 	requireAnalyzerIdentity bool
 	expectedAnalyzer        string
 	expectedAnalyzerVersion string
-	storage                 ObjectStorage
+	storage                 downloadStorage
 }
 
 // ProcessorConfig holds configuration for the processor
@@ -114,7 +119,7 @@ type ProcessorConfig struct {
 	AnalyzerClient          analyzer.Client
 	AnalysisConcurrency     int
 	RequireAnalyzerIdentity bool
-	Storage                 ObjectStorage
+	Storage                 downloadStorage
 }
 
 // New creates a new Processor instance
@@ -187,6 +192,15 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	if err != nil {
 		return fmt.Errorf("track creation failed: %w", err)
 	}
+	if !isNew && track.StorageKey.String != metadata.StorageKey {
+		// A distinct key is exclusively owned by this attempt and was not
+		// adopted. Never delete on Put/Create errors: an ACK can be lost.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardDownloadTimeout)
+		if err := p.storage.DeleteDownloadObject(cleanupCtx, metadata.StorageKey); err != nil {
+			log.Printf("Warning: unable to discard duplicate audio for job %s: %v", job.ID, err)
+		}
+		cancel()
+	}
 	if !isNew && !hasCompleteAudioQuality(track) {
 		// A duplicate download resolves to the existing track and therefore must
 		// probe that track's referenced object, not the newly downloaded bytes.
@@ -198,13 +212,6 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 				return fmt.Errorf("reload existing track after audio quality backfill: %w", err)
 			}
 		}
-	}
-	if isNew {
-		// Only a newly created track points at the bytes we just uploaded. A
-		// duplicate download resolves to an existing track that still references
-		// its original object, so recording this hash there would claim its
-		// audio had been replaced and invalidate correct stem artifacts.
-		p.recordSourceFileHash(ctx, track.ID, metadata.SourceFileHash)
 	}
 	job.TrackID = &track.ID
 	p.recordTrackSource(ctx, job, track.ID)
@@ -255,12 +262,13 @@ type TrackMetadata struct {
 	// SourceFileHash is "sha256:<hex>" over the exact bytes uploaded to
 	// StorageKey. It is the content identity derived artifacts (track_stems) key
 	// off, so it must only ever describe bytes actually reachable at StorageKey.
-	SourceFileHash  string
-	FileSizeBytes   int64
-	AudioQuality    AudioQuality
-	PreselectedMBID string
-	Raw             map[string]interface{}
-	Cleanup         deterministicCleanup
+	SourceFileHash   string
+	FileSizeBytes    int64
+	AudioQuality     AudioQuality
+	PreselectedMBID  string
+	Raw              map[string]interface{}
+	Cleanup          deterministicCleanup
+	publicLyricProof *providerLyricProof // set only from the successful yt-dlp info file
 }
 
 func (p *Processor) downloadAndStore(ctx context.Context, job *download.DownloadJob) (*TrackMetadata, error) {
@@ -300,10 +308,6 @@ func (p *Processor) downloadAndStore(ctx context.Context, job *download.Download
 	}
 	defer os.Remove(tmpPath)
 
-	info, err := os.Stat(tmpPath)
-	if err != nil {
-		return nil, fmt.Errorf("stat downloaded audio: %w", err)
-	}
 	file, err := os.Open(tmpPath)
 	if err != nil {
 		return nil, fmt.Errorf("open downloaded audio: %w", err)
@@ -320,38 +324,32 @@ func (p *Processor) downloadAndStore(ctx context.Context, job *download.Download
 	if err != nil {
 		return nil, fmt.Errorf("probe downloaded audio: %w", err)
 	}
-	key := storageKey(job, tmpPath)
-	// Hash the local file rather than teeing the upload reader. A TeeReader is
-	// not an io.Seeker, which would cost the S3 client its ability to rewind and
-	// retry a failed part; a second sequential pass over a file that was just
-	// downloaded is far cheaper than losing upload retries. This is still the
-	// only moment the backend can be certain which bytes went to this key.
-	sourceFileHash, hashErr := hashFileSHA256(file)
-	if hashErr != nil {
-		// Advisory, like recordSourceFileHash below: the bytes are on disk and
-		// about to upload fine. An unknown hash only disables staleness
-		// detection until the first separation backfills it, which is a far
-		// smaller loss than failing a download that would have succeeded.
-		log.Printf("Warning: failed to hash downloaded audio for job %s: %v", job.ID, hashErr)
-		sourceFileHash = ""
+	// A job (including its retry count) can be replayed after SQL success.
+	// Never address an upload by job ID. Capture the digest of the same
+	// local spool before the one create-only Put and before publishing it.
+	key := storage.NewDownloadSourceKey(filepath.Ext(tmpPath))
+	sourceFileHash, size, err := hashFileSHA256(file)
+	if err != nil {
+		return nil, fmt.Errorf("hash downloaded audio: %w", err)
 	}
-	if err := p.storage.PutObject(ctx, key, file, info.Size(), quality.ContentType); err != nil {
+	if err := p.storage.PutDownloadObject(ctx, key, file, size, quality.ContentType); err != nil {
 		return nil, fmt.Errorf("upload audio to object storage: %w", err)
 	}
 	metadata.StorageKey = key
 	metadata.SourceFileHash = sourceFileHash
-	metadata.FileSizeBytes = info.Size()
+	metadata.FileSizeBytes = size
 	metadata.AudioQuality = quality
 	return metadata, nil
 }
 
 // AudioQuality contains immutable facts reported by ffprobe for one stored artifact.
 type AudioQuality struct {
-	Codec        string `json:"codec"`
-	BitrateKbps  int    `json:"bitrateKbps"`
-	SampleRateHz int    `json:"sampleRateHz"`
-	Channels     int    `json:"channels"`
-	ContentType  string `json:"contentType"`
+	Codec            string `json:"codec"`
+	BitrateKbps      int    `json:"bitrateKbps"`
+	SampleRateHz     int    `json:"sampleRateHz"`
+	Channels         int    `json:"channels"`
+	ContentType      string `json:"contentType"`
+	streamDurationMS int    // independent ffprobe evidence for newly stored lyrics, not a catalog field
 }
 
 type ffprobeOutput struct {
@@ -360,6 +358,7 @@ type ffprobeOutput struct {
 		BitRate    string `json:"bit_rate"`
 		SampleRate string `json:"sample_rate"`
 		Channels   int    `json:"channels"`
+		Duration   string `json:"duration"`
 	} `json:"streams"`
 	Format struct {
 		BitRate    string `json:"bit_rate"`
@@ -374,7 +373,7 @@ func probeAudioFile(ctx context.Context, path, fallbackContentType string) (Audi
 	cmd := exec.CommandContext(probeCtx, "ffprobe",
 		"-v", "error",
 		"-select_streams", "a:0",
-		"-show_entries", "stream=codec_name,bit_rate,sample_rate,channels:format=bit_rate,format_name",
+		"-show_entries", "stream=codec_name,bit_rate,sample_rate,channels,duration:format=bit_rate,format_name",
 		"-of", "json",
 		path,
 	)
@@ -407,6 +406,9 @@ func probeAudioFile(ctx context.Context, path, fallbackContentType string) (Audi
 		SampleRateHz: sampleRate,
 		Channels:     stream.Channels,
 		ContentType:  audioContentType(stream.CodecName, probed.Format.FormatName, fallbackContentType),
+	}
+	if seconds, err := strconv.ParseFloat(stream.Duration, 64); err == nil && seconds >= 1 && seconds <= 3600 {
+		quality.streamDurationMS = int(seconds*1000 + 0.5)
 	}
 	if quality.Codec == "" || quality.BitrateKbps <= 0 || quality.SampleRateHz <= 0 || quality.Channels <= 0 {
 		return AudioQuality{}, fmt.Errorf("ffprobe returned incomplete audio stream facts")
@@ -444,7 +446,7 @@ func audioContentType(codec, formatName, fallback string) string {
 
 func (p *Processor) obtainAudioFile(ctx context.Context, job *download.DownloadJob, metadata *TrackMetadata) (string, string, error) {
 	if strings.HasPrefix(job.URL, "fixture://") || job.SourceType == "fixture" {
-		return writeFixtureWAV(job.ID)
+		return writeFixtureWAV()
 	}
 	if strings.HasPrefix(job.URL, "file://") {
 		path := strings.TrimPrefix(job.URL, "file://")
@@ -456,13 +458,19 @@ func (p *Processor) obtainAudioFile(ctx context.Context, job *download.DownloadJ
 	return runYTDLP(ctx, job.URL, metadata)
 }
 
-func writeFixtureWAV(jobID string) (string, string, error) {
-	path := filepath.Join(os.TempDir(), "omp-fixture-"+jobID+".wav")
-	file, err := os.Create(path)
+func writeFixtureWAV() (path, contentType string, err error) {
+	file, err := os.CreateTemp("", "omp-fixture-*.wav")
 	if err != nil {
 		return "", "", err
 	}
-	defer file.Close()
+	defer func() {
+		if closeErr := file.Close(); err == nil && closeErr != nil {
+			path, contentType, err = "", "", closeErr
+		}
+		if err != nil {
+			_ = os.Remove(file.Name())
+		}
+	}()
 
 	const sampleRate = 8000
 	const seconds = 1
@@ -508,7 +516,7 @@ func writeFixtureWAV(jobID string) (string, string, error) {
 			return "", "", err
 		}
 	}
-	return path, "audio/wav", nil
+	return file.Name(), "audio/wav", nil
 }
 
 func copyToBoundedTemp(source string, maxBytes int64) (string, string, error) {
@@ -673,6 +681,7 @@ func populateMetadataFromInfo(path string, metadata *TrackMetadata) {
 		return
 	}
 	metadata.Raw = raw
+	metadata.publicLyricProof = capturePublicLyricProof(metadata.SourceURL, metadata.SourceType, raw)
 	metadata.Title = firstNonEmpty(stringValue(raw, "title"), metadata.Title)
 	metadata.Artist = firstNonEmpty(stringValue(raw, "artist"), stringValue(raw, "uploader"), metadata.Artist)
 	metadata.Uploader = firstNonEmpty(stringValue(raw, "uploader"), metadata.Uploader)
@@ -769,55 +778,25 @@ func metadataProvenance(metadata *TrackMetadata, cleanup deterministicCleanup) j
 	return encoded
 }
 
-func storageKey(job *download.DownloadJob, path string) string {
-	ext := strings.TrimPrefix(filepath.Ext(path), ".")
-	if ext == "" {
-		ext = "bin"
-	}
-	sourceType := firstNonEmpty(job.SourceType, "unknown")
-	return fmt.Sprintf("tracks/%s/%s.%s", sanitizeKeyPart(sourceType), job.ID, ext)
-}
-
-func sanitizeKeyPart(value string) string {
-	value = strings.ToLower(value)
-	value = strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '-'
-	}, value)
-	return strings.Trim(value, "-")
-}
-
-// hashFileSHA256 returns "sha256:<hex>" over a file's bytes and rewinds it, so
-// the caller can hand the same handle to a reader that expects to start at zero.
+// hashFileSHA256 measures a bounded spool and rewinds the same handle for Put.
 // The prefix matches what the stems worker reports for the object it downloads,
 // which is what makes the two hashes comparable.
-func hashFileSHA256(file *os.File) (string, error) {
+func hashFileSHA256(file *os.File) (string, int64, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
-		return "", err
+	size, err := io.Copy(digest, io.LimitReader(file, maxYTDLPOutputBytes+1))
+	if err != nil {
+		return "", 0, err
+	}
+	if size <= 0 || size > maxYTDLPOutputBytes {
+		return "", 0, fmt.Errorf("downloaded audio size is out of bounds")
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return "sha256:" + hex.EncodeToString(digest.Sum(nil)), nil
-}
-
-// recordSourceFileHash stores the content identity of a track's stored audio.
-// It is advisory: a download that cannot record its hash still succeeds, and the
-// hash is backfilled on first separation. Failing a download over it would trade
-// a working library for a staleness optimization.
-func (p *Processor) recordSourceFileHash(ctx context.Context, trackID int64, sourceFileHash string) {
-	if p.trackRepo == nil || strings.TrimSpace(sourceFileHash) == "" {
-		return
-	}
-	if _, _, err := p.trackRepo.ReconcileSourceFileHash(ctx, trackID, sourceFileHash); err != nil {
-		log.Printf("Warning: failed to record source file hash for track %d: %v", trackID, err)
-	}
+	return "sha256:" + hex.EncodeToString(digest.Sum(nil)), size, nil
 }
 
 // createTrack creates or retrieves the track record
@@ -833,7 +812,7 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 	}
 	opts := []db.TrackOption{
 		db.WithSource(metadata.SourceURL, metadata.SourceType),
-		db.WithStorage(metadata.StorageKey, metadata.FileSizeBytes),
+		db.WithDownloadStorage(metadata.StorageKey, metadata.SourceFileHash, metadata.FileSizeBytes),
 		db.WithAudioQuality(
 			metadata.AudioQuality.Codec,
 			metadata.AudioQuality.BitrateKbps,
@@ -844,6 +823,9 @@ func (p *Processor) createTrack(ctx context.Context, job *download.DownloadJob, 
 		db.WithMetadata(provenance),
 		db.WithMetadataEnrichment(status, confidence, provenance, ""),
 		db.WithVersion(metadata.Version),
+	}
+	if evidence, ok := metadata.committedLyricEvidence(); ok {
+		opts = append(opts, db.WithPublicYouTubeLyricSource(evidence))
 	}
 
 	if metadata.PreselectedMBID != "" {

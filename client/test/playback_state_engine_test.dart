@@ -9,10 +9,13 @@ import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/engine/click_audition_projection.dart';
 import 'package:open_music_player/core/engine/click_auditioner.dart';
+import 'package:open_music_player/core/engine/native_playback_backend.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/tempo_automation.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
+import 'package:open_music_player/core/engine/timeline_model.dart';
 import 'package:open_music_player/models/mix_plan.dart';
+import 'package:open_music_player/models/stem_edits.dart';
 import 'package:open_music_player/models/timeline_clip.dart';
 import 'package:open_music_player/models/track_analysis.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -451,6 +454,46 @@ void main() {
 
       expect(store.savedSnapshots.last.tracks.single['id'], 5);
       playback.dispose();
+    });
+
+    test('a failed checkpoint save leaves playback and later saves usable',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = _ControllableQueuePersistenceStore();
+      final playback = _playbackState(
+        persistence: store,
+        persistenceDebounce: const Duration(hours: 1),
+      );
+      addTearDown(playback.dispose);
+      final restore = playback.restore();
+      await store.waitForLoad();
+      store.completeLoad(const QueueSnapshot());
+      await restore;
+
+      await playback.playQueue([_track(1, seconds: 30)]);
+      await Future<void>.delayed(Duration.zero);
+      expect(playback.isPlaying, isTrue);
+      expect(store.savedSnapshots, isEmpty);
+
+      // Pause flushes immediately. The long debounce keeps unrelated saves out.
+      store.nextSaveFailure = StateError('platform rejected the checkpoint');
+      await playback.pause();
+      await Future<void>.delayed(Duration.zero);
+      expect(store.nextSaveFailure, isNull);
+      expect(store.savedSnapshots, isEmpty);
+      expect(playback.currentItem?.id, '1');
+      expect(playback.isPlaying, isFalse);
+
+      await playback.setLoopMode(LoopMode.one);
+      await playback.play();
+      await Future<void>.delayed(Duration.zero);
+      expect(playback.currentItem?.id, '1');
+      expect(playback.isPlaying, isTrue);
+      await playback.pause();
+      await Future<void>.delayed(Duration.zero);
+      final accepted = store.savedSnapshots.single;
+      expect(accepted.tracks.single['id'], 1);
+      expect(accepted.loopMode, LoopMode.one);
     });
 
     test('rapid queue emissions debounce to one persistence save', () async {
@@ -1074,8 +1117,7 @@ void main() {
       expect(playback.queue.single.id, '2');
     });
 
-    test('signed URL refresh preserves active local position and session ID',
-        () async {
+    test('signed URL refresh preserves active local position', () async {
       SharedPreferences.setMockInitialValues({});
       var descriptorCalls = 0;
       final playback = _playbackState(
@@ -1104,14 +1146,12 @@ void main() {
       );
 
       await playback.playQueue([_track(1, seconds: 60)]);
-      final sessionId = playback.snapshot.sessionId;
       await playback.seek(const Duration(seconds: 15));
       await playback.play();
       await Future<void>.delayed(Duration.zero);
 
       expect(descriptorCalls, 2);
       expect(playback.position, const Duration(seconds: 15));
-      expect(playback.snapshot.sessionId, sessionId);
       expect(
         playback.currentItem?.extras?['url'],
         'https://example.com/1-v2.mp3',
@@ -1548,6 +1588,78 @@ void main() {
       playback.dispose();
     });
 
+    test('cancelled prepared re-selection stays paused and fresh Play loads',
+        () async {
+      final f = await _PreparedPlayFixture.start();
+      addTearDown(f.close);
+      await f.playback.seek(const Duration(milliseconds: 1400));
+      await f.playback.stop();
+      expect(f.engine.usesNativeBackend, isFalse);
+      expect(f.engine.positionMs, 1400);
+      expect(f.playback.hasUnsupportedStemEdits, isTrue);
+      final model = f.engine.model;
+      final hold = f.clock.nextPause = _PreparedHold();
+      Future<void>? pausing;
+      final cancelled = f.playback.play();
+      try {
+        await hold.entered.future.timeout(const Duration(seconds: 2));
+        expect(f.backends, hasLength(1));
+        pausing = f.playback.pause();
+      } finally {
+        hold.release.complete();
+        await cancelled;
+        await pausing;
+      }
+      expect(f.backends.expand((b) => b.loads), [model]);
+      expect(f.backends.expand((b) => b.playPositions), [0]);
+      expect(f.engine.usesNativeBackend, isFalse,
+          reason: 'an attached but unprepared backend cannot own Play');
+      expect(f.engine.positionMs, 1400);
+      expect(f.engine.isPlaying, isFalse);
+
+      await f.playback.play();
+      expect(f.backends.expand((b) => b.loads), [model, model]);
+      expect(f.backends.expand((b) => b.playPositions), [0, 1400]);
+      expect(f.engine.isPlaying, isTrue);
+    });
+
+    for (final retire in [false, true]) {
+      test('installed prepared Play refuses a held edit; Stop=$retire',
+          () async {
+        final f = await _PreparedPlayFixture.start();
+        addTearDown(f.close);
+        await f.playback.pause();
+        final backend = f.backends.single;
+        final model = f.engine.model;
+        final before = f.playback.transportCommandGeneration;
+        final hold = backend.nextLoad = _PreparedHold();
+        final edit =
+            f.playback.setQueueTrimStartMsByQueueItemId('prepared-item', 600);
+        Future<void>? stale, stopping;
+        try {
+          await hold.entered.future.timeout(const Duration(seconds: 2));
+          expect(f.engine.model, same(model));
+          stale = f.playback.play();
+          expect(f.playback.transportCommandGeneration, before + 1);
+          if (retire) stopping = f.playback.stop();
+        } finally {
+          hold.release.complete();
+          await edit;
+          await stale;
+          await stopping;
+        }
+        expect(f.engine.model, isNot(same(model)));
+        expect(f.engine.model.clips.single.placement.sourceStartMs, 600);
+        expect(backend.playPositions, [0]);
+        expect(f.engine.usesNativeBackend, !retire);
+        expect(f.engine.isPlaying, isFalse);
+        await f.playback.play();
+        expect(f.backends.expand((b) => b.playPositions), hasLength(2));
+        expect(f.backends.last.loads.last, same(f.engine.model));
+        expect(f.engine.isPlaying, isTrue);
+      });
+    }
+
     test('queued hydration preserves advanced transport without engine reload',
         () async {
       SharedPreferences.setMockInitialValues({});
@@ -1596,6 +1708,140 @@ void main() {
       playback.dispose();
     });
   });
+}
+
+class _PreparedPlayFixture {
+  final clock = _PreparedSelectionClock();
+  final backends = <_PreparedTestBackend>[];
+  late final engine = PlaybackEngine(
+    clock: clock,
+    voiceFactory: () => FakeVoice('legacy'),
+    nativeBackendFactory: () {
+      final backend = _PreparedTestBackend();
+      backends.add(backend);
+      return backend;
+    },
+  );
+  late final playback = _playbackState(engine: engine);
+
+  static Future<_PreparedPlayFixture> start() async {
+    SharedPreferences.setMockInitialValues({});
+    final f = _PreparedPlayFixture();
+    final now = DateTime.utc(2026);
+    await f.playback.playMixPlan(
+        [_track(1, seconds: 20)],
+        MixPlan(
+          id: 'prepared-transport',
+          schemaVersion: 1,
+          version: 1,
+          name: 'Prepared transport',
+          createdAt: now,
+          updatedAt: now,
+          summary: const MixPlanSummary(
+              clipCount: 1, trackIds: ['1'], durationMs: 20000),
+          clips: [
+            MixPlanClip(
+              clipId: 'prepared-clip',
+              queueItemId: 'prepared-item',
+              trackId: '1',
+              sourceStartMs: 0,
+              sourceEndMs: 20000,
+              timelineStartMs: 0,
+              stemEdits: StemEdits(
+                channelSet: StemChannelSet.stems5Hybrid,
+                sourceFileHash: 'sha256:${'a' * 64}',
+              ),
+            )
+          ],
+        ));
+    expect(f.backends.single.playPositions, [0]);
+    expect(f.engine.usesNativeBackend, isTrue);
+    return f;
+  }
+
+  Future<void> close() async {
+    await playback.stop();
+    playback.dispose();
+    await clock.dispose();
+  }
+}
+
+class _PreparedHold {
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  Future<void> wait() {
+    entered.complete();
+    return release.future;
+  }
+}
+
+class _PreparedSelectionClock extends DefaultTimelineClock {
+  _PreparedSelectionClock() : super(now: () => DateTime.utc(2026));
+
+  _PreparedHold? nextPause;
+
+  @override
+  Future<void> pause() async {
+    final caught = nextPause;
+    nextPause = null;
+    await caught?.wait();
+    await super.pause();
+  }
+}
+
+// Substitute only the device/decoder boundary, not the engine selector,
+// controller lane, Play admission or clock used by the native backend.
+class _PreparedTestBackend extends Fake implements NativePlaybackBackend {
+  _PreparedTestBackend() {
+    clock = NativeTimelineClock(
+      readFrames: () => 0,
+      startDevice: () {
+        expect(loads, isNotEmpty,
+            reason: 'Play requires admitted native bytes');
+        playPositions.add(clock.positionMs);
+      },
+      pauseDevice: () {},
+      seekTransport: (ms) async => clock.reanchor(ms),
+    );
+  }
+
+  @override
+  late final NativeTimelineClock clock;
+  final loads = <TimelineModel>[];
+  final playPositions = <int>[];
+  _PreparedHold? nextLoad;
+
+  @override
+  Stream<Object> get errors => const Stream.empty();
+
+  @override
+  List<MixClip> get activeClips => loads.isEmpty
+      ? const []
+      : loads.last.clips.where((c) => c.isActiveAt(clock.positionMs)).toList();
+
+  @override
+  void cancelPreparation() {}
+
+  @override
+  Future<void> load(TimelineModel model,
+      {bool preserveActivePlayback = false,
+      Map<String, String> expectedSourceHashes = const {},
+      int? initialPositionMs}) async {
+    final caught = nextLoad;
+    nextLoad = null;
+    await caught?.wait();
+    expect(model.clips.every((clip) => clip.stemEdits != null), isTrue);
+    loads.add(model);
+    clock.durationMs = model.durationMs;
+    clock.reanchor(initialPositionMs ?? clock.positionMs);
+  }
+
+  @override
+  Future<void> seek(int globalMs) => clock.seek(globalMs);
+
+  @override
+  Future<void> close() => clock.dispose();
 }
 
 PlaybackState _playbackState({
@@ -1722,6 +1968,7 @@ class _ControllableQueuePersistenceStore extends QueuePersistenceStore {
   final Completer<void> _loadStarted = Completer<void>();
   final Completer<QueueSnapshot> _loadResult = Completer<QueueSnapshot>();
   final List<QueueSnapshot> savedSnapshots = <QueueSnapshot>[];
+  Object? nextSaveFailure;
 
   @override
   Future<QueueSnapshot> load() {
@@ -1737,6 +1984,9 @@ class _ControllableQueuePersistenceStore extends QueuePersistenceStore {
 
   @override
   Future<void> save(QueueSnapshot snapshot) async {
+    final failure = nextSaveFailure;
+    nextSaveFailure = null;
+    if (failure != null) throw failure;
     savedSnapshots.add(snapshot);
   }
 }

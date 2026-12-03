@@ -240,6 +240,7 @@ for marker, value in [('GRANT', grant), ('SERVICE', service), ('FIELDS', fields)
 emit('PlayerFailureOwnerSeamTest.kt', probe)
 if a.standalone:
     emit('Projection.kt', 'package com.soundq.android.playback\nimport com.soundq.android.failureownerprobe.Player\n' + declarations)
+    emit('SelectedPlayAlongSource.kt', (b / 'playback/SelectedPlayAlongSource.kt').read_text())
 root_sync = block('product/PlayerFailureToasts.kt', '    fun sync()')
 emit('FailureRoot.kt', '''package com.soundq.android.product
 import com.soundq.android.data.*
@@ -273,7 +274,7 @@ import kotlinx.serialization.Serializable
 ''')
 emit('NativeBoundary.kt', '''package com.soundq.android.failureownerprobe
 import com.soundq.android.playback.*
-internal class NativeCallbackPlayer:Facade() {fun listeningSpeed():ListeningSpeedState?=error("Native speed outside fixture");val tempoPreviewState:TempoPreviewState? get()=error("Outside fixture");val performanceDecks:Map<String,PerformanceDeck> get()=error("Outside fixture");fun canPerform(i:ArrangementIdentity):Boolean=error("Outside fixture")}
+internal class NativeCallbackPlayer:Facade() {fun selectedPlayAlongSource():SelectedPlayAlongSource?=error("Encoded playback outside fixture");fun listeningSpeed():ListeningSpeedState?=error("Native speed outside fixture");val tempoPreviewState:TempoPreviewState? get()=error("Outside fixture");val performanceDecks:Map<String,PerformanceDeck> get()=error("Outside fixture");fun canPerform(i:ArrangementIdentity):Boolean=error("Outside fixture")}
 ''')
 if a.standalone:
     emit('DataBoundary.kt', 'package com.soundq.android.data\nclass LibraryCollection\n')

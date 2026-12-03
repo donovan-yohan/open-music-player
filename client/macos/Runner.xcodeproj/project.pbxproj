@@ -27,6 +27,10 @@
 		33CC10F32044A3C60003C045 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F22044A3C60003C045 /* Assets.xcassets */; };
 		33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F42044A3C60003C045 /* MainMenu.xib */; };
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
+		A6F400000000000000000001 /* FLX4TransportControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000002 /* FLX4TransportControl.swift */; };
+		A6F400000000000000000004 /* SignedQueueTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000005 /* SignedQueueTransport.swift */; };
+		A6F400000000000000000006 /* FLX4MIDIInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000007 /* FLX4MIDIInput.swift */; };
+		A6F400000000000000000044 /* QueueMP3Preparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F400000000000000000045 /* QueueMP3Preparation.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		967A9627D9C8681FEA3F46A9 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F430A768367C3C9A48E75AFE /* Pods_RunnerTests.framework */; };
 		D9F707BE459C6BB2A477C9F3 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B5B145A86CA3F85924018783 /* Pods_Runner.framework */; };
@@ -74,6 +78,11 @@
 		33CC10F52044A3C60003C045 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.xib; name = Base; path = Base.lproj/MainMenu.xib; sourceTree = "<group>"; };
 		33CC10F72044A3C60003C045 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = Runner/Info.plist; sourceTree = "<group>"; };
 		33CC11122044BFA00003C045 /* MainFlutterWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainFlutterWindow.swift; sourceTree = "<group>"; };
+		A6F400000000000000000002 /* FLX4TransportControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FLX4TransportControl.swift; sourceTree = "<group>"; };
+		A6F400000000000000000003 /* FLX4TransportABI.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FLX4TransportABI.h; sourceTree = "<group>"; };
+		A6F400000000000000000005 /* SignedQueueTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignedQueueTransport.swift; sourceTree = "<group>"; };
+		A6F400000000000000000007 /* FLX4MIDIInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FLX4MIDIInput.swift; sourceTree = "<group>"; };
+		A6F400000000000000000045 /* QueueMP3Preparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueMP3Preparation.swift; sourceTree = "<group>"; };
 		33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Debug.xcconfig"; sourceTree = "<group>"; };
 		33CEB47422A05771004F2AC0 /* Flutter-Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Release.xcconfig"; sourceTree = "<group>"; };
 		33CEB47722A0578A004F2AC0 /* Flutter-Generated.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = "Flutter-Generated.xcconfig"; path = "ephemeral/Flutter-Generated.xcconfig"; sourceTree = "<group>"; };
@@ -181,6 +190,11 @@
 			children = (
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
+				A6F400000000000000000002 /* FLX4TransportControl.swift */,
+				A6F400000000000000000003 /* FLX4TransportABI.h */,
+				A6F400000000000000000005 /* SignedQueueTransport.swift */,
+				A6F400000000000000000007 /* FLX4MIDIInput.swift */,
+				A6F400000000000000000045 /* QueueMP3Preparation.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
 				33CC11242044D66E0003C045 /* Resources */,
@@ -468,6 +482,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
+				A6F400000000000000000001 /* FLX4TransportControl.swift in Sources */,
+				A6F400000000000000000004 /* SignedQueueTransport.swift in Sources */,
+				A6F400000000000000000006 /* FLX4MIDIInput.swift in Sources */,
+				A6F400000000000000000044 /* QueueMP3Preparation.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);
@@ -610,6 +628,8 @@
 					"@executable_path/../Frameworks",
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				HEADER_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../native/mix_renderer/include");
+				SWIFT_OBJC_BRIDGING_HEADER = Runner/FLX4TransportABI.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Profile;
@@ -742,6 +762,8 @@
 					"@executable_path/../Frameworks",
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				HEADER_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../native/mix_renderer/include");
+				SWIFT_OBJC_BRIDGING_HEADER = Runner/FLX4TransportABI.h;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
 			};
@@ -762,6 +784,8 @@
 					"@executable_path/../Frameworks",
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				HEADER_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../native/mix_renderer/include");
+				SWIFT_OBJC_BRIDGING_HEADER = Runner/FLX4TransportABI.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;

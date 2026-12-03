@@ -226,11 +226,11 @@ struct Host final : Callbacks {
     uint64_t next() noexcept {
         return sequence == std::numeric_limits<uint64_t>::max() ? 0 : ++sequence;
     }
-    bool command(Operation op, uint32_t deck, double value = 0, uint64_t gesture = 0) noexcept {
+    uint64_t command(Operation op, uint32_t deck, double value = 0, uint64_t gesture = 0) noexcept {
         Command c{};
         c.operation = op; c.deck = deck; c.sequence = next();
         c.generation = workers[deck]->generation(); c.value = value; c.gesture = gesture;
-        return c.sequence != 0 && engine->submit(c);
+        return c.sequence != 0 && engine->submit(c) ? c.sequence : 0;
     }
     bool capture(Snapshot& snap) noexcept {
         for (unsigned i = 0; i < 4; ++i) if (engine->snapshot(snap)) return true;
@@ -645,6 +645,18 @@ struct Host final : Callbacks {
         if(!schedule || scheduleRetiring || error.load()!=0)return false;
         pump();return engine->sync(next(),schedule->revision,request);
     }
+    uint64_t seek(int deck, uint64_t generation, double value) {
+        if (deck < 0 || deck >= 4 || !generation || !std::isfinite(value) || value < 0 ||
+            schedule || scheduleRetiring || error.load(std::memory_order_acquire) != 0) return 0;
+        auto& w = workers[deck]; auto& intent = intents[deck];
+        if (!w || !intent.identity || intent.generation != generation || w->generation() != generation ||
+            intent.unloading || !w->stats().ready || !w->sourceRate()) return 0;
+        const auto frame = std::min(static_cast<long double>(w->sourceFrames()?w->sourceFrames():(uint64_t{1}<<52)),
+            static_cast<long double>(value) * w->sourceRate() / 1000.0L);
+        const auto sequence = command(Operation::Seek, static_cast<uint32_t>(deck), static_cast<double>(frame));
+        if (sequence) { intent.handoffPause = 0; w->fenceSeek(); }
+        return sequence;
+    }
     bool control(int operation, int deck, double value, uint64_t eventNanos) {
         if (deck < 0 || deck >= 4 || !std::isfinite(value)) return false;
         if(schedule || scheduleRetiring)return false;
@@ -695,14 +707,7 @@ struct Host final : Callbacks {
         }
         if (!w->stats().ready) return false;
         switch (operation) {
-        case 3: {
-            if (value < 0 || w->sourceRate() == 0) return false;
-            const auto frame = std::min(static_cast<long double>(w->sourceFrames()?w->sourceFrames():(uint64_t{1}<<52)),
-                static_cast<long double>(value) * w->sourceRate() / 1000.0L);
-            const bool accepted=command(Operation::Seek, static_cast<uint32_t>(deck), static_cast<double>(frame));
-            if(accepted)w->fenceSeek();
-            return accepted;
-        }
+        case 3: return seek(deck, intent.generation, value) != 0;
         case 4: {
             if (intent.gesture != 0) return false;
             const auto gesture = next();
@@ -815,6 +820,9 @@ struct Host final : Callbacks {
                 << ",\"preparing\":" << (stats.preparing || intent.unloading ? "true" : "false")
                 << ",\"eofCount\":" << (matching ? d.eofCount : 0)
                 << ",\"traversalRevision\":" << (completionSource ? d.traversalRevision : 0)
+                << ",\"appliedSeekSequence\":" << (completionSource && d.appliedSeekSequence <= structural ? d.appliedSeekSequence : 0)
+                << ",\"endpointEofSeekSequence\":" << (completionSource ? d.endpointEofSeekSequence : 0)
+                << ",\"initialSeekSequence\":" << (ready ? w->initialSeekSequence() : 0)
                 << ",\"firstNonSilentRenderNanos\":" << (completionSource ? d.firstNonSilentRenderNanos : 0)
                 << ",\"naturalEndCount\":" << (completionSource ? d.naturalEndCount : 0)
                 << ",\"naturalEndGeneration\":" << (completionSource ? d.naturalEndGeneration : 0)
@@ -906,6 +914,10 @@ OutputRecovery Registry::recoverOutput(uint64_t h) {
 bool Registry::control(uint64_t h, int op, int d, double v, uint64_t t) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->valid(h) && impl_->host->control(op, d, v, t);
+}
+uint64_t Registry::seek(uint64_t h, int deck, uint64_t generation, double positionMs) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->valid(h) ? impl_->host->seek(deck, generation, positionMs) : 0;
 }
 bool Registry::crossfade(uint64_t h,int out,uint64_t og,int in,uint64_t ig,uint64_t ms) {
     std::lock_guard<std::mutex> lock(impl_->mutex);

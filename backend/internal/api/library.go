@@ -187,6 +187,13 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 
 		// Always include ID
 		track["id"] = t.ID
+		// Exact media selection is opt-in. This exposes neither a URL nor a
+		// storage key; /playback/urls re-admits the same owned snapshot.
+		if fields.fields["source_revision"] {
+			if revision := t.ExactPlaybackRevision(userCtx.UserID); revision != "" {
+				track["source_revision"] = revision
+			}
+		}
 
 		if fields.Include("title") {
 			track["title"] = t.Title

@@ -31,6 +31,10 @@ struct PagedSource {
     // Initial ordinary listening speed, applied with the first window and no
     // ramp. The producer must supply pages already prepared for this speed.
     double speed = 1;
+    // Opt-in for raw, unshifted, finite source-coordinate PCM on signed DJ
+    // decks. Replacements/rate changes must retain that same coordinate map.
+    // Not compatible with queue crossfades or prepared stem bindings.
+    bool signedPerformance = false;
 };
 // Ordinary listening speed bounds accepted by the engine envelope. Products may
 // admit a narrower range; the engine never interprets speed as BPM/tempo law.
@@ -45,6 +49,8 @@ struct PcmWindow {
     std::array<PcmPage, 4> pages{};
     uint32_t count = 0;
 };
+
+enum class WindowResult { Refused, Applied };
 
 // Internal qualification only: one aligned stereo window on ordinary deck 0,
 // on the same 48 kHz rate-one source clock. The caller has already authorized
@@ -64,9 +70,34 @@ struct StemReceipt {
     int refillError = 0; // Host worker qualification, not callback state
 };
 
+enum class PerformanceResult : uint64_t { None, Applied, Refused };
+struct PerformanceReceipt {
+    // Latest callback DJ command outcome for this assignment. After the
+    // post-block structural receipt, match deck generation/identity and sequence.
+    uint64_t sequence = 0;
+    PerformanceResult result = PerformanceResult::None;
+    // Current marks, independent of latest outcome; cleared by Seek etc.
+    // Source frames; -1 means unset. Both set means the half-open loop is active.
+    double loopIn = -1, loopOut = -1;
+};
+
+// The two signed output slots. A vacant slot's key is {0, last generation};
+// before its first assignment the generation is also zero.
+enum class MixerDeck : uint32_t { A = 0, B = 1 };
+namespace mixer { enum class EqBand : std::uint32_t; }
+struct MixerAssignment { uint64_t identity = 0, generation = 0; };
+struct MixerPair { MixerAssignment a, b; };
+enum class MixerResult : uint64_t { None, Applied, Refused };
+struct MixerReceipt {
+    uint64_t sequence = 0, outputStreamEpoch = 0;
+    MixerResult result = MixerResult::None;
+};
+
 struct DeckSnapshot {
     uint64_t generation = 0;
     uint64_t identity = 0;
+    // Most recent successful Play applied to this assignment and traversal.
+    uint64_t appliedPlaySequence = 0;
     double sourceFrame = 0;
     double rate = 0;
     bool playing = false;
@@ -87,7 +118,7 @@ struct DeckSnapshot {
     double boundaryGain = 1;
     // Ordinary (not schedule/scratch) decoded-EOF consumption only. The deck
     // index plus generation/identity bind the receipt to the caller's occurrence.
-    // Assign/Seek/SetRate/BeginScratch use their structural sequence as revision.
+    // Assign/Seek/SetRate, either scratch Begin, LoopOut and HotCueJump can change revision.
     // Compare captured revision to CURRENT traversal before acting on a receipt;
     // count is cumulative within an assignment, not authority for a later seek.
     uint64_t traversalRevision = 0;
@@ -95,9 +126,15 @@ struct DeckSnapshot {
     uint64_t naturalEndTraversalRevision = 0;
     // Output stream of the crossing, not of the latest block or observer.
     uint64_t naturalEndOutputStreamEpoch = 0;
+    // Latest exact Seek on this assignment, independent of rate/other traversal changes.
+    uint64_t appliedSeekSequence = 0;
+    // Exact Seek that produced the last generic EOF by landing at the extent,
+    // not by consuming PCM. Retained with eofCount; never relabeled by Seek.
+    uint64_t endpointEofSeekSequence = 0;
     // Start of the first output block with a non-silent ordinary deck
     // contribution after assignment. Zero until observed; not hardware presentation.
     uint64_t firstNonSilentRenderNanos = 0;
+    PerformanceReceipt performance{};
 };
 struct LiveSync {
     uint64_t incoming = 0, reference = 0;
@@ -155,6 +192,65 @@ public:
     std::vector<uint32_t> banks;
 };
 struct LatencySample { uint64_t eventNanos = 0, appliedNanos = 0, sequence = 0; };
+enum class MasterRoute : uint64_t { Unavailable, AOnly, BOnly };
+struct MasterSlotKey {
+    uint64_t identity = 0, generation = 0, traversalRevision = 0;
+    bool operator==(const MasterSlotKey& other) const noexcept {
+        return identity == other.identity && generation == other.generation &&
+            traversalRevision == other.traversalRevision;
+    }
+};
+// Same-consumer Played facts for one pull, independent of either Continue
+// certificate. A nonzero offset names the first real master summand per slot.
+struct PlayedChunk {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, firstFrame = 0, endFrame = 0;
+    struct Slot {
+        MasterSlotKey key{};
+        uint64_t assignmentSequence = 0;
+        uint32_t offsetPlusOne = 0;
+    } slots[2]{};
+};
+// Discrete-only evidence. Quiet pulls may extend a returned crossing, but
+// never create one. The slot and frontier keys fence every copied extent.
+enum class NaturalAPhase { Unavailable, Prefix, Crossing, Silence };
+struct NaturalASpan {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, firstFrame = 0, endFrame = 0;
+    std::array<MasterSlotKey, 2> slots{};
+    bool follows(const NaturalASpan& prefix) const noexcept {
+        return outputStreamEpoch && outputStreamEpoch == prefix.outputStreamEpoch &&
+            structuralSequence == prefix.structuralSequence && firstFrame == prefix.endFrame &&
+            firstFrame < endFrame && slots == prefix.slots;
+    }
+};
+struct NaturalAEnd {
+    NaturalASpan span{};
+    uint64_t crossingFrame = 0, eofCount = 0; // crossing is exclusive on the output clock
+};
+// Independent of paired selection, tagged EOF and Played. Only a copied,
+// unbroken single-pull device return may promote this proposal.
+struct VacantAMasterChunk {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, firstFrame = 0, endFrame = 0;
+    MasterSlotKey a{};
+    uint64_t bGeneration = 0;
+    double gain = 0;
+};
+// Evidence about one rendered chunk, not about copying or returning output.
+// Passed directly to the serialized output consumer, never via the snapshot.
+struct MasterChunk {
+    uint64_t outputStreamEpoch = 0, structuralSequence = 0, endFrame = 0;
+    MasterRoute route = MasterRoute::Unavailable;
+    std::array<MasterSlotKey, 2> slots{};
+
+    NaturalAPhase naturalPhase = NaturalAPhase::Unavailable;
+    NaturalAEnd natural{};
+    VacantAMasterChunk vacantA{};
+
+    bool continues(const MasterChunk& prefix, uint32_t frames) const noexcept {
+        return route != MasterRoute::Unavailable && route == prefix.route &&
+            outputStreamEpoch == prefix.outputStreamEpoch && structuralSequence == prefix.structuralSequence &&
+            endFrame > prefix.endFrame && endFrame - prefix.endFrame == frames && slots == prefix.slots;
+    }
+};
 struct Snapshot {
     uint64_t scheduleRevision = 0, globalFrame = 0, durationFrames = 0;
     bool schedulePlaying = false, scheduleEnded = false, scheduleBuffering = false;
@@ -168,11 +264,24 @@ struct Snapshot {
     std::array<LatencySample, 64> latency{};
     uint64_t latencyCount = 0, movesCoalesced = 0, syncReschedules = 0;
     StemReceipt stem{};
+    MixerReceipt mixer{}; // Latest callback outcome; pair has one receipt.
 };
 
 enum class Operation : uint32_t {
     Assign, Play, Pause, Seek, SetRate, SetGain,
-    BeginScratch, EndScratch, CancelScratch
+    BeginScratch, EndScratch, CancelScratch,
+    // Resident pitch-coupled host variants. Begin starts from exact zero when
+    // paused or ramps to zero when playing; stale moves decay to zero. Pause
+    // retires the matching gesture (zero if none) and settles pace from value.
+    // Standalone resident return smooths to value without replacing any PCM.
+    BeginScratchHeld, PauseRestorePace, ReturnResidentPace,
+    // Signed performance only. In and Out capture the consumed cursor; Out
+    // jumps to In if the complete loop and its ordinary interpolation taps
+    // are resident. Exit continues from the current cursor. HotCueJump uses
+    // value (fractional source frames), requires both destination taps, clears
+    // the loop, and preserves play/pause intent. These do not stage or pin PCM.
+    // Seek/scratch Begin/nonpositive SetRate clear both loop marks.
+    LoopIn, LoopOut, LoopExit, HotCueJump
 };
 struct Command {
     Operation operation = Operation::Pause;
@@ -182,6 +291,9 @@ struct Command {
     uint64_t gesture = 0;
     Source source{};
     double value = 0;
+    // File-lease End/Cancel opt-in: settle saved pace if held release parks at EOF.
+    bool settleHeldPaceAtEnd = false;
+    uint64_t expectedIdentity = 0; // required for LoopIn/Out/Exit/HotCueJump
 };
 struct ScratchMove {
     uint32_t deck = 0;
@@ -233,8 +345,23 @@ public:
     bool assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
                      const PagedSource& source, const PcmWindow& window) noexcept;
     // Replace residency only, preserving cursor/rate/gain/gesture and logical EOF.
+    // A signed-loop producer must retain its full interval and interpolation
+    // coverage until exit; missing taps stall at the first unreadable position.
     bool publishWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window) noexcept;
+    // Exact-extent replacement conditional on the current tap pair and on
+    // preserving its FIFO predecessor's rendered coverage after this block's moves.
+    // A later unconditional window or source change keeps its FIFO position;
+    // earlier attempts it replaces before rendering settle on their dequeue pair.
+    // A true return only queues the attempt. Retain both windows through this
+    // sequence's post-block structural receipt. Keep each result writable until
+    // the post-block structural receipt of its last queued writer, and do not
+    // read it before that fence. The callback writes once per attempt in FIFO
+    // order. Use distinct result objects to read per-attempt decisions; shared
+    // storage exposes only the last queued writer's decision. Applied describes
+    // an attempt, not necessarily final residency.
+    bool publishCoveringWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                               const PcmWindow& window, WindowResult& result) noexcept;
     // Ordinary listening speed handoff: replace residency AND set the deck rate
     // in the same consumed block, without a smoothing ramp. Source cursor,
     // traversal revision, logical extent and EOF/natural-end evidence are
@@ -248,6 +375,28 @@ public:
     // Keeps generation tombstone, clears source/play/gesture. A newer assignment
     // must use a larger generation. Pending old decoder replies stay inadmissible.
     bool unassign(uint32_t deck, uint64_t sequence, uint64_t generation) noexcept;
+    // Producer-side preparation on this Engine's output sample rate. Commands
+    // need a nonzero captured stream epoch, exact assignment keys and a fresh
+    // sequence in the shared FIFO. Admission is not application: match mixer
+    // receipt sequence/epoch/result after completedStructuralSequence().
+    // Filter is [-1,1] (LP/dry/HP), fader and crossfader are [0,1]. Only
+    // assigned members receive a pair update; at least one must be assigned.
+    // A replacement starts dry/unity; the retained peer is unchanged. Reissue
+    // the current physical crossfader position for a new pair if desired.
+    // Independent of signedPerformance (loops/cues), not for authored schedules.
+    bool setMixerFilter(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                        MixerAssignment assignment, double position) noexcept;
+    bool setMixerEq(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                    MixerAssignment assignment, mixer::EqBand band, double db) noexcept;
+    bool setMixerFader(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                       MixerAssignment assignment, double gain) noexcept;
+    bool setMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair,
+                            double position) noexcept;
+    bool bypassMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair) noexcept;
+    // Headphone PFL, not a transport CUE/jump. Same FIFO and mixer receipt;
+    // assignment replacement, unassign, schedule install or epoch change clears it.
+    bool setMixerCue(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                     MixerAssignment assignment, bool enabled) noexcept;
     // Binding token is the bind sequence. Serialize bind/control and observe
     // snapshot.stem.sequence AND completedStructuralSequence() before reusing
     // storage. Keep the immutable window alive through Refused bind, Retired,
@@ -271,13 +420,26 @@ public:
     // No heap operations, mutex, IO, decoder, JNI or caller callbacks here.
     void render(float* stereoOutput, uint32_t frames) noexcept;
     // Host output callback with its admitted stream epoch. Offline renders and
-    // control drains leave the stream coordinate unspecified (zero).
+    // control drains leave the stream coordinate unspecified (zero). A change
+    // of epoch retires mixer state; epoch zero is dry and refuses mixer updates.
     void renderOutput(float* stereoOutput, uint32_t frames, uint64_t outputStreamEpoch) noexcept;
+    // Optional same-consumer evidence, sealed after this chunk's ordinary ACK.
+    void renderOutput(float* stereoOutput, uint32_t frames, uint64_t outputStreamEpoch,
+                      MasterChunk* chunk) noexcept;
+    // Two non-overlapping interleaved stereo destinations, each 2 * frames.
+    // Cue gets the unity sum of selected resident post-EQ/filter taps, without
+    // another render clock or transport/DJ attenuation. Null discards the bus.
+    void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
+                             uint64_t outputStreamEpoch, MasterChunk* chunk = nullptr) noexcept;
+    void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
+                             uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played) noexcept;
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
-    void renderBlock(float* stereoOutput, uint32_t frames, uint64_t callbackNanos,
-                     uint64_t outputStreamEpoch) noexcept;
+    bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
+                       const PcmWindow& window, WindowResult* result) noexcept;
+    void renderBlock(float* stereoOutput, float* stereoCue, uint32_t frames, uint64_t callbackNanos,
+                     uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played = nullptr) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
                             uint64_t traversal) noexcept;
     struct Impl;

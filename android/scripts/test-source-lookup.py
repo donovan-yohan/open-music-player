@@ -195,7 +195,7 @@ import com.soundq.android.AppGraph
 import com.soundq.android.playback.MediaGrant
 import java.util.concurrent.ConcurrentHashMap
 internal open class GrantedNativeCallbackSource(private val graph:AppGraph,private val grants:ConcurrentHashMap<String,MediaGrant>) {
- fun prepareBounded(item:MediaItem,max:Long,current:()->Boolean):java.io.File=error("server out of scope")
+ fun acquireServer(item:MediaItem,max:Long,current:()->Boolean):NativePlaybackSource.OwnedTemporary=error("server out of scope")
  companion object {const val MAX_BYTES=128L*1024*1024}
 '''+block('playback/nativeengine/NativeCallbackSource.kt','    override fun acquire(').replace('override fun','open fun',1)+'\n}')
 # Full ordinary player method, with output/journal declarations only.
@@ -225,6 +225,7 @@ internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  val source=GrantedNativeCallbackSource(graph,grants);val owner=Hardware();private val journal=Journal()
+ var ordinaryPlayAlongRevision:String?=null
  fun loadSpeed(item:MediaItem)=1.0
  fun selected()=items.firstOrNull();fun validate(rows:List<MediaItem>){check(rows.all {grants[it.localConfiguration.uri.toString()]?.current(graph)==true})}
  fun dispatchIntent(generation:Long=epoch,recoverOutput:Boolean=false){}

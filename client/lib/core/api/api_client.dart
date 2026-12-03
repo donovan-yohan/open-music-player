@@ -21,8 +21,18 @@ class ApiClient {
   static const _scopeKey = 'capturedAuthSession';
   static const _wireSettledKey = 'authWireSettled';
   static final _scopeZoneKey = Object();
+  static final _failedRefreshRetirements = Expando<AuthSessionScope>();
+
+  /// Read-only feedback custody for this particular failed request. A 401
+  /// arriving after another request already retired the scope has no receipt.
+  static AuthSessionScope? failedRefreshRetirementFor(DioException error) =>
+      _failedRefreshRetirements[error];
 
   AuthSessionScope captureAuthSession() => _storage.captureSession();
+
+  /// The scope this request would normally inherit, including an outer owner.
+  AuthSessionScope captureRequestAuthSession() =>
+      Zone.current[_scopeZoneKey] as AuthSessionScope? ?? captureAuthSession();
   Listenable get authSessionChanges => _storage.sessionChanges;
   bool acceptsAuthSession(AuthSessionScope scope) => _storage.accepts(scope);
 
@@ -32,22 +42,34 @@ class ApiClient {
     return runZoned(action, zoneValues: {_scopeZoneKey: scope});
   }
 
-  /// Keeps follow-up requests on the same account as the first request.
-  Future<T> inCapturedAuthSession<T>(Future<T> Function() action) {
-    final scope = Zone.current[_scopeZoneKey] as AuthSessionScope? ??
-        captureAuthSession();
-    return inAuthSession(scope, action);
-  }
+  static const _dispatchGuardKey = 'authSessionDispatchGuard';
 
   Future<Response<T>> sessionRequest<T>(AuthSessionScope scope, String path,
-      {required String method, Object? data, CancelToken? cancelToken}) async {
+      {required String method,
+      Object? data,
+      Map<String, dynamic>? queryParameters,
+      CancelToken? cancelToken,
+      ResponseType? responseType,
+      bool? followRedirects,
+      bool Function()? stillCurrent,
+      bool retryAuthentication = true}) async {
     final wire = _WireLifetime();
-    final extra = <String, dynamic>{_scopeKey: scope, _wireSettledKey: wire};
+    final extra = <String, dynamic>{
+      _scopeKey: scope,
+      _wireSettledKey: wire,
+      if (stillCurrent != null) _dispatchGuardKey: stillCurrent,
+      if (!retryAuthentication) _authRetryExtraKey: true,
+    };
     try {
       return await _dio.request<T>(path,
           data: data,
+          queryParameters: queryParameters,
           cancelToken: cancelToken,
-          options: Options(method: method, extra: extra));
+          options: Options(
+              method: method,
+              responseType: responseType,
+              followRedirects: followRedirects,
+              extra: extra));
     } finally {
       // Dio may complete cancellation before its adapter actually settles.
       // The shared mutable extra is copied by Dio; use a stable barrier holder.
@@ -132,6 +154,9 @@ class ApiClient {
     final scope = requestOptions.extra[_scopeKey] as AuthSessionScope?;
     if (shouldRefresh && scope != null && _storage.accepts(scope)) {
       final refreshed = await _refreshFor(scope);
+      if (!refreshed && scope.wasRetiredByFailedRefresh) {
+        _failedRefreshRetirements[error] = scope;
+      }
       if (refreshed && _storage.accepts(scope)) {
         try {
           requestOptions.extra[_authRetryExtraKey] = true;
@@ -703,8 +728,11 @@ class _SessionGuardAdapter implements HttpClientAdapter {
         : options.extra[ApiClient._scopeKey] as AuthSessionScope?;
     final intent =
         options.extra[ApiClient._logoutIntentKey] as AuthSessionScope?;
+    final guard =
+        options.extra[ApiClient._dispatchGuardKey] as bool Function()?;
     if ((scope != null && !storage.accepts(scope)) ||
-        (intent != null && !storage.ownsIntent(intent))) {
+        (intent != null && !storage.ownsIntent(intent)) ||
+        (guard != null && !guard())) {
       throw DioException(
           requestOptions: options,
           type: DioExceptionType.cancel,

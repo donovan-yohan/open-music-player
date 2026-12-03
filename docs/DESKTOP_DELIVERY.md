@@ -91,3 +91,9 @@ unavailable and plays its time range as silence without moving the other clips.
 After changing placement or trims, pause and play again to audition the changed
 arrangement; structural edits are not applied to the playing audio. **Save**
 writes a new revision, and **Saved mixes** reopens it.
+
+Runtime gate (separate from the default Flutter tests): on the exact receiving
+revision, run `flutter test integration_test/desktop_timeline_playback_test.dart -d macos`
+from `client/`. The probe waits for four real AVPlayer-backed voices to advance
+concurrently, then seeks near the handoff and observes the sequential fifth
+advance. It measures player clocks, not speaker output or mixed PCM.

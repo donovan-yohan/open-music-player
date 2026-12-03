@@ -166,6 +166,146 @@ def digests(directory):
             for name in ("machine.jsonl", "lcov.info")}
 
 
+def summarize_failure(log, client, expected, returncode):
+    """Project failure-only identities; never use this as success evidence."""
+    paths = {key: path for path in expected if re.fullmatch(r"[A-Za-z0-9_/ .-]{1,240}", path)
+             for key in (path, str(client / path))}
+    started = incomplete = unmatched = False
+    reporter = "not-started"
+    suites, tests, failures, finished = {}, {}, {}, set()
+    line_limit, identity_limit, output_limit = 64 * 1024, 32768, 12
+
+    def number(value, minimum=0):
+        return type(value) is int and minimum <= value < 2**31
+
+    with log.open("rb") as stream:
+        while line := stream.readline(line_limit + 1):
+            if len(line) > line_limit or not line.endswith(b"\n"):
+                incomplete = True
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(line_limit + 1)
+                continue
+            if not line.lstrip().startswith(b"{"):
+                continue
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError):
+                incomplete = True
+                continue
+            kind = event.get("type")
+            if not started:
+                started = kind == "start" and event.get("protocolVersion") == "0.1.1"
+                if started:
+                    reporter = "incomplete"
+                continue
+            if kind == "done":
+                if "success" in event:
+                    success = event["success"]
+                    if success is True or success is False or success is None:
+                        reporter = "passed" if success is True else "failed" if success is False else "interrupted"
+                        break
+                incomplete = True
+            elif kind == "suite":
+                suite = event.get("suite")
+                if not isinstance(suite, dict) or not number(suite.get("id")):
+                    incomplete = True
+                    continue
+                suite_id, raw_path = suite["id"], suite.get("path")
+                if suite_id not in suites and len(suites) >= identity_limit:
+                    incomplete = True
+                    continue
+                suites[suite_id] = (paths.get(raw_path) if suite_id not in suites and
+                                    suite.get("platform") == "vm" and isinstance(raw_path, str) else None)
+            elif kind == "testStart":
+                test = event.get("test")
+                if not isinstance(test, dict) or not number(test.get("id")):
+                    incomplete = True
+                    continue
+                test_id, suite_id = test["id"], test.get("suiteID")
+                if test_id not in tests and len(tests) >= identity_limit:
+                    incomplete = True
+                    continue
+                path = suites.get(suite_id) if number(suite_id) else None
+                if test_id in tests or path is None or not isinstance(test.get("name"), str):
+                    tests[test_id] = None
+                    continue
+                source = client / path
+                source_url = source.as_uri()
+                source_line = next((test[line_key] for line_key, url_key in
+                                    (("root_line", "root_url"), ("line", "url"))
+                                    if test.get(url_key) == source_url and number(test.get(line_key), 1)), None)
+                loading = test.get("groupIDs") == [] and test["name"] in (f"loading {source}", f"loading {path}")
+                tests[test_id] = (suite_id, source_line, loading)
+            elif kind in ("error", "testDone"):
+                test_id = event.get("testID")
+                if not number(test_id):
+                    incomplete = True
+                    continue
+                if kind == "error" and type(event.get("isFailure")) is bool:
+                    status = "failure" if event["isFailure"] else "error"
+                elif (kind == "testDone" and event.get("result") in ("success", "error", "failure") and
+                      type(event.get("hidden")) is bool and type(event.get("skipped")) is bool):
+                    if test_id in finished:
+                        incomplete = True
+                        continue
+                    if test_id in tests:
+                        finished.add(test_id)
+                    status = event["result"] if not (event["hidden"] or event["skipped"]) else "success"
+                else:
+                    incomplete = True
+                    continue
+                if status == "success":
+                    continue
+                if tests.get(test_id) is None:
+                    unmatched = True
+                    continue
+                observed, terminal = failures.get(test_id, (None, None))
+                if kind == "error":
+                    observed = "error" if observed == "error" else status
+                else:
+                    terminal = status
+                failures[test_id] = (observed, terminal)
+
+    # Even a completed failing run can report cancelled peers as testDone:error
+    # without an ErrorEvent. Do not give them identities as confirmed errors.
+    rows = []
+    unconfirmed = omitted = False
+    for test_id, (observed, terminal) in failures.items():
+        if reporter == "passed":
+            incomplete = True  # Contradictory machine evidence.
+            break
+        identity = tests[test_id]
+        if identity is None:
+            unmatched = True
+            continue
+        suite_id, source_line, loading = identity
+        path = suites.get(suite_id)
+        if path is None:
+            unmatched = True
+            continue
+        if terminal == "error" and observed is None:
+            unconfirmed = True
+        status = observed or ("failure" if terminal == "failure" else None)
+        if status:
+            if len(rows) == output_limit:
+                omitted = True
+                continue
+            location = f"client/{path}" + (f":{source_line}" if source_line is not None else "")
+            rows.append(f"  {'suite-load ' if loading else ''}{status}: {location} (test ID {test_id})")
+
+    summary = [f"Flutter failure evidence: reporter={reporter}" + ("; process=signalled" if returncode < 0 else "")]
+    summary.extend(rows or ["  No matched failure events."])
+    if omitted:
+        summary.append("  Additional matched failures omitted.")
+    if unconfirmed:
+        summary.append("  Some error results had no matching error event (unconfirmed).")
+    if unmatched:
+        summary.append("  Some failure events did not match a selected suite and test.")
+    if incomplete or tests.keys() - finished:
+        summary.append("  Some machine evidence was incomplete or invalid.")
+    return "\n".join(summary)
+
+
 def run_shard(client, index, output, sha, run_id):
     expected = plan(client)[index]
     output = output.resolve()
@@ -174,10 +314,20 @@ def run_shard(client, index, output, sha, run_id):
     print(f"Flutter VM shard {index}: {len(expected)} files", flush=True)
     start = time.monotonic()
     with log.open("wb") as stream:
-        result = subprocess.run(["flutter", "test", "--machine", "--no-pub", "--concurrency=2", "--coverage",
-                                 f"--coverage-path={output / 'lcov.info'}", *expected], cwd=client, stdout=stream)
+        try:
+            # Only the machine reporter is eligible for failure evidence;
+            # Flutter's unstructured stderr can contain arbitrary payloads.
+            result = subprocess.run(["flutter", "test", "--machine", "--no-pub", "--concurrency=2", "--coverage",
+                                     f"--coverage-path={output / 'lcov.info'}", *expected], cwd=client, stdout=stream,
+                                    stderr=subprocess.DEVNULL)
+        except OSError:
+            raise ValueError(f"Flutter VM shard {index} could not start Flutter") from None
     if result.returncode:
-        print(log.read_text(encoding="utf-8", errors="replace")[-16000:], file=sys.stderr)
+        try:
+            summary = summarize_failure(log, client, expected, result.returncode)
+        except OSError:
+            summary = "Flutter failure evidence: reporter=unavailable"
+        print(summary, file=sys.stderr)
         raise ValueError(f"Flutter VM shard {index} exited {result.returncode}")
     cases = read_machine(log, client, expected)
     read_lcov(output / "lcov.info")

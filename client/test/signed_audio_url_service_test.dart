@@ -8,6 +8,108 @@ import 'connect_auth_scope_test.dart' show MemoryTokens, Wire, client, reply;
 
 void main() {
   group('SignedAudioUrlService', () {
+    test('uses only a literal lowercase 64-hex optional source revision', () {
+      final revision = List.filled(64, 'a').join();
+      final json = <String, dynamic>{
+        'trackId': 42,
+        'url': 'https://objects.example/object',
+        'expiresAt': '2037-01-01T00:00:00Z',
+      };
+      expect(SignedAudioDescriptor.fromJson(json).sourceRevision, isNull);
+      for (final value in [
+        null,
+        42,
+        {},
+        '',
+        ' $revision',
+        '$revision\n',
+        revision.toUpperCase(),
+        '42',
+        revision
+      ]) {
+        final descriptor = SignedAudioDescriptor.fromJson({
+          ...json,
+          'sourceRevision': value,
+        });
+        expect(descriptor.sourceRevision, value == revision ? revision : null);
+        expect(descriptor.sourceBinding, isNull);
+        expect(descriptor.url, json['url']);
+      }
+    });
+    test('authored batching stops when the caller retires between batches',
+        () async {
+      var current = true;
+      final batches = <List<int>>[];
+      final service = SignedAudioUrlService.withRequester((body) async {
+        final ids = List<int>.of(body['trackIds'] as List<int>);
+        batches.add(ids);
+        current = false;
+        return {
+          'urls': [
+            for (final id in ids)
+              {
+                'trackId': id,
+                'url': 'https://objects.example/$id.mp3',
+                'expiresAt': DateTime.now()
+                    .add(const Duration(minutes: 5))
+                    .toIso8601String(),
+              }
+          ]
+        };
+      });
+      await expectLater(
+          service.availableDescriptors(List.generate(51, (i) => i + 1),
+              stillCurrent: () => current),
+          throwsA(isA<SignedAudioUrlException>().having(
+              (error) => error.code, 'code', 'PLAYBACK_URL_REQUEST_RETIRED')));
+      expect(batches, [List.generate(50, (i) => i + 1)]);
+    });
+
+    test('authored silence requires one explicit expected row', () async {
+      final available = {
+        'trackId': 1,
+        'url': 'https://objects.example/1.mp3',
+        'expiresAt':
+            DateTime.now().add(const Duration(minutes: 5)).toIso8601String(),
+      };
+      const missing = {'trackId': 2, 'code': 'artifact_missing'};
+      Future<Map<int, SignedAudioDescriptor>> resolve(
+              List<Object> unavailable) =>
+          SignedAudioUrlService.withRequester((_) async => {
+                'urls': [available],
+                'unavailable': unavailable,
+              }).availableDescriptors([1, 2]);
+      expect((await resolve([missing])).keys, [1]);
+      for (final rows in <List<Object>>[
+        [],
+        [
+          {'trackId': 2}
+        ],
+        [
+          {'trackId': 2, 'code': 'forbidden'}
+        ],
+        [missing, missing],
+        [
+          missing,
+          {'trackId': 99, 'code': 'artifact_missing'}
+        ],
+        [
+          missing,
+          {'trackId': 1, 'code': 'artifact_missing'}
+        ],
+      ]) {
+        await expectLater(
+            resolve(rows), throwsA(isA<SignedAudioUrlException>()));
+      }
+      final storage = SecureStorage(tokenStorage: MemoryTokens());
+      final wire = Wire((_) async => reply({'code': 'not_found'}, 404));
+      final signer = SignedAudioUrlService(client(storage, wire));
+      await expectLater(
+          signer.availableDescriptors([1]),
+          throwsA(isA<SignedAudioUrlException>()
+              .having((e) => e.statusCode, 'status', 404)));
+    });
+
     test('remaining descriptor batches cannot cross an account change',
         () async {
       final storage = SecureStorage(tokenStorage: MemoryTokens());
@@ -53,6 +155,7 @@ void main() {
     test(
       'requests signed playback descriptors with normalized track IDs',
       () async {
+        final revision = List.filled(64, 'a').join();
         Map<String, dynamic>? capturedBody;
         final service = SignedAudioUrlService.withRequester((body) async {
           capturedBody = body;
@@ -73,6 +176,7 @@ void main() {
                 'channels': 2,
                 'etag': 'etag-42',
                 'storageKeyVersion': 'v7',
+                'sourceRevision': revision,
               },
             ],
           };
@@ -94,6 +198,8 @@ void main() {
         expect(descriptor.channels, 2);
         expect(descriptor.etag, 'etag-42');
         expect(descriptor.storageKeyVersion, 'v7');
+        expect(descriptor.sourceRevision, revision);
+        expect(descriptor.sourceBinding, isNull);
       },
     );
 
