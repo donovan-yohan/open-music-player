@@ -161,7 +161,7 @@ class Owner(val calls:Calls) {
 }
 class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  // The route probe keeps its selected decoder; no replacement load is pending.
- val pending:Job?=null;val ordinaryRetirementDrained=true
+ val pending:Job?=null;val ordinaryRetirementDrained=true;val ordinaryRetirementRefused=false
  var released=false;var epoch=3L;var transportRevision=4L;var selectedLoaded=true;var arrangement:NativeCallbackArrangement?=null
  var desiredSeek:Long?=null;var submittedSeek:Long?=100;var acknowledgedSeekPosition:Long?=null
  var submittedSeekSequence=0L

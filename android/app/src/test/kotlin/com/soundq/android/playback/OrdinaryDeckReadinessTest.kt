@@ -168,6 +168,42 @@ class OrdinaryDeckReadinessTest {
         assertEquals(listOf(target.item, normal), (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
     }
 
+    @Test fun playBeforePrepareKeepsIntentWhileReplacedOriginalDrains() = Fixture().use { f ->
+        val old = f.borrowed(1)
+        val replacement = f.item(2)
+        f.player.setMediaItems(listOf(old.item))
+        f.player.prepare()
+        f.drain("paused original is ready before replacement") {
+            f.player.preparationSettled && f.player.playbackState == Player.STATE_READY
+        }
+        assertFalse(f.player.playWhenReady)
+        val reader = checkNotNull(old.reader)
+        val first = f.hw.loads.single()
+        f.player.setMediaItems(listOf(replacement))
+        try {
+            f.drain("old original's descriptor close is entered") { reader.closing.count == 0L }
+            assertFalse(f.graphOriginalDrained(old))
+            f.player.play()
+            assertTrue("Play intent is accepted before Prepare while the drain is pending", f.player.playWhenReady)
+            f.player.prepare()
+            f.advance(500)
+            assertEquals(Player.STATE_BUFFERING, f.player.playbackState)
+            assertFalse(f.player.isPlaying)
+            assertEquals(listOf(first), f.hw.loads)
+            assertTrue(f.hw.renderer.played.isEmpty())
+        } finally { reader.release.countDown() }
+        f.drain("replacement plays only after the old descriptor closes") {
+            f.player.preparationSettled && f.player.isPlaying
+        }
+        assertEquals(0L, reader.closed.count)
+        assertTrue(f.graphOriginalDrained(old))
+        assertTrue(old.file.isFile)
+        val active = f.hw.loads.last()
+        f.assertPlaying(replacement, active)
+        assertEquals(listOf(old.item.mediaId, replacement.mediaId), f.hw.loads.map { it.occurrence })
+        assertEquals(listOf(0), f.hw.renderer.played)
+    }
+
     @Test fun deletingPreloadedBorrowedNumericOriginalDrainsSpareAndPreservesPlayingPeer() = Fixture().use { f ->
         val target = f.borrowed(2)
         val normal = f.item(1)
@@ -309,6 +345,8 @@ class OrdinaryDeckReadinessTest {
         }
 
         fun retired(load: Hardware.Load) = hw.renderer.identity(load.deck) == 0L && !load.file.exists()
+
+        fun graphOriginalDrained(target: Borrowed) = graph.phoneAudio.originalDescriptorsDrained(target.row.canonicalId)
 
         fun assertPlaying(item: MediaItem, load: Hardware.Load) {
             assertEquals(item, player.currentMediaItem)

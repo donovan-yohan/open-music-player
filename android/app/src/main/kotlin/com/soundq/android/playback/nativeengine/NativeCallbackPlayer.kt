@@ -1090,6 +1090,7 @@ internal class NativeCallbackPlayer(
     }
     private var ordinaryRetirement: OrdinaryRetirement? = null
     private val ordinaryRetirementDrained get() = ordinaryRetirement.let { it == null || it.receipt?.fullyDrained == true }
+    private val ordinaryRetirementRefused get() = ordinaryRetirement?.receipt?.fullyDrained == false
     private val preparing = AtomicInteger()
     // Intentionally not a child of service jobs. Cancellation may revoke IO, never native close.
     private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2273,9 +2274,10 @@ internal class NativeCallbackPlayer(
 
     private fun applySetPlayWhenReady(playWhenReady: Boolean, replay: NaturalCommands?): ListenableFuture<*> {
         if (!playWhenReady && preview != null) { finishDiscoveryPreview(); return done() }
-        // A Play arriving after a refused Prepare cannot re-arm transport. A
-        // pending Prepare can still receive intent; its drain check gates load.
-        if (playWhenReady && !selectedLoaded && pending == null && !ordinaryRetirementDrained) return done()
+        // Set → Play → Prepare can record intent while the old deck is still
+        // draining. Prepare still needs the receipt before any native load.
+        // Only a settled refusal blocks Play when no Prepare owns the intent.
+        if (playWhenReady && !selectedLoaded && pending == null && ordinaryRetirementRefused) return done()
         cancelNaturalSuccessor()
         if (preview == null) {
             previewPreparation?.input?.cancel()
