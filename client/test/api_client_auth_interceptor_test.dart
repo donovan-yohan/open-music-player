@@ -188,6 +188,49 @@ void main() {
     ]);
   });
 
+  test('failed refresh receipt belongs to the rejected epoch and expires',
+      () async {
+    final tokens = _MemoryTokenStorage(
+      accessToken: 'expired-access-token',
+      refreshToken: 'revoked-refresh-token',
+    );
+    final storage = SecureStorage(tokenStorage: tokens);
+    final adapter = _DioAdapter((options) {
+      if (options.uri.path.endsWith('/library')) {
+        return const _JsonReply({'message': 'expired access token'}, 401);
+      }
+      if (options.uri.path.endsWith('/auth/refresh')) {
+        expect(options.data, {'refreshToken': 'revoked-refresh-token'});
+        return const _JsonReply({'message': 'refresh refused'}, 401);
+      }
+      fail('unexpected request to ${options.uri.path}');
+    });
+    final api = _apiClient(storage: tokens, adapter: adapter);
+    final original = api.captureAuthSession();
+    expect(original.wasRetiredByFailedRefresh, isFalse);
+    await expectLater(
+      api.get('/library'),
+      throwsA(isA<DioException>().having((error) => error.response?.statusCode,
+          'status from original request', 401)),
+    );
+    expect(adapter.requests.map((path) => path.split('/').last),
+        ['library', 'refresh']);
+    expect(original.isCurrent, isFalse);
+    expect(original.wasRetiredByFailedRefresh, isTrue);
+    expect(api.captureAuthSession().wasRetiredByFailedRefresh, isFalse);
+    expect(await storage.accessTokenFor(original), isNull);
+    final newer = storage.beginAuthIntent();
+    expect(original.wasRetiredByFailedRefresh, isFalse);
+    expect(
+        await storage.saveTokensForIntent(newer,
+            accessToken: 'expired-access-token',
+            refreshToken: 'revoked-refresh-token'),
+        isTrue);
+    expect(original.wasRetiredByFailedRefresh, isFalse);
+    expect(newer.wasRetiredByFailedRefresh, isFalse);
+    expect(newer.isCurrent, isTrue);
+  });
+
   test('coalesces concurrent non-auth 401 refresh attempts', () async {
     final storage = _MemoryTokenStorage(
       accessToken: 'expired-access-token',

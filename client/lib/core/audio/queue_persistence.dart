@@ -267,6 +267,9 @@ Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
     if (item.artist != null) 'artist': item.artist,
     if (item.album != null) 'album': item.album,
     'duration': item.duration?.inSeconds ?? 0,
+    if (item.extras?['playlistDurationMs'] case final int ms
+        when ms > 0 && item.duration?.inMilliseconds == ms)
+      'playlistDurationMs': ms,
     if (artwork.url != null) 'artwork_url': artwork.url,
     'artwork_kind': artwork.kind.wireValue,
     // The queue-item origin is persisted so a restored queue keeps telling the

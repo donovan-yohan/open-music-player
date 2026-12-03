@@ -18,6 +18,7 @@ class TrackTile extends StatelessWidget {
   final VoidCallback? onMorePressed;
   final Widget? leading;
   final Widget? trailing;
+  final bool fullRowArtwork;
 
   /// An extra row action (a like heart, say) rendered alongside the default
   /// duration/more affordances. Unlike [trailing] it augments them instead of
@@ -41,6 +42,7 @@ class TrackTile extends StatelessWidget {
     this.onMorePressed,
     this.leading,
     this.trailing,
+    this.fullRowArtwork = false,
     this.action,
     this.showDragHandle = false,
     this.analysis,
@@ -89,6 +91,7 @@ class TrackTile extends StatelessWidget {
     return LayoutBuilder(
         builder: (context, constraints) => SongListItem(
               onTap: onTap,
+              fullRowArtwork: fullRowArtwork,
               leading: leading ?? _buildCoverArt(context),
               title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: subtitle.isEmpty
@@ -112,16 +115,18 @@ class TrackTile extends StatelessWidget {
             ? TrackArtworkKind.none
             : TrackArtworkKind.coverArt);
     final artwork = TrackArtwork(
-      width: desktop ? 40 : 48,
-      height: desktop ? 40 : 48,
-      borderRadius: desktop ? BorderRadius.zero : BorderRadius.circular(4),
+      width: fullRowArtwork ? null : (desktop ? 40 : 48),
+      height: fullRowArtwork ? null : (desktop ? 40 : 48),
+      borderRadius: desktop || fullRowArtwork
+          ? BorderRadius.zero
+          : BorderRadius.circular(4),
       url: coverArtUrl,
       kind: resolvedKind,
       cacheKey: '${resolvedKind.wireValue}:${coverArtUrl ?? "none"}',
     );
     // TrackArtwork's shared no-image placeholder retains mobile rounding.
     // A square Ink backing fills those corners without changing that renderer.
-    return desktop
+    return desktop && !fullRowArtwork
         ? Ink(
             decoration: BoxDecoration(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest),

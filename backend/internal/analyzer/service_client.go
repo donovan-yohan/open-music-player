@@ -16,26 +16,33 @@ import (
 const (
 	defaultServiceTimeout    = 90 * time.Second
 	maxAnalyzerResponseBytes = 8 << 20
+
+	// These govern optional proof only, not the ordinary HTTP timeout.
+	SourceTimingDeadlineHeader  = "X-OpenMusicPlayer-Source-Timing-Deadline-Ms"
+	SourceTimingBudgetHeader    = "X-OpenMusicPlayer-Source-Timing-Budget-Ms"
+	SourceTimingResponseReserve = 2 * time.Second
 )
 
 // ServiceConfig controls the optional out-of-process analyzer integration.
 // A nil service client means analysis is disabled; callers must not enqueue
 // pending rows unless a client exists.
 type ServiceConfig struct {
-	Enabled   bool
-	BaseURL   string
-	AuthToken string
-	Timeout   time.Duration
-	Client    *http.Client
+	Enabled           bool
+	BaseURL           string
+	AuthToken         string
+	Timeout           time.Duration
+	Client            *http.Client
+	SourceTimingProof bool
 }
 
 // ServiceClient calls an external analyzer service that implements the #90
 // analysis contract over HTTP.
 type ServiceClient struct {
-	endpoint       string
-	healthEndpoint string
-	authToken      string
-	client         *http.Client
+	endpoint          string
+	healthEndpoint    string
+	authToken         string
+	client            *http.Client
+	sourceTimingProof bool
 }
 
 // Info is the versioned identity advertised by the analyzer health endpoint.
@@ -83,10 +90,11 @@ func NewServiceClient(config ServiceConfig) (*ServiceClient, error) {
 		client = &copy
 	}
 	return &ServiceClient{
-		endpoint:       endpoint,
-		healthEndpoint: healthEndpoint,
-		authToken:      strings.TrimSpace(config.AuthToken),
-		client:         client,
+		endpoint:          endpoint,
+		healthEndpoint:    healthEndpoint,
+		authToken:         strings.TrimSpace(config.AuthToken),
+		client:            client,
+		sourceTimingProof: config.SourceTimingProof,
 	}, nil
 }
 
@@ -189,6 +197,21 @@ func (c *ServiceClient) Analyze(ctx context.Context, req Request) (*Result, erro
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("X-OpenMusicPlayer-Analysis-Schema", fmt.Sprint(SchemaVersion))
+	if c.sourceTimingProof {
+		now := time.Now()
+		deadline, _ := ctx.Deadline()
+		if timeout := c.client.Timeout; timeout > 0 {
+			if clientDeadline := now.Add(timeout); deadline.IsZero() || clientDeadline.Before(deadline) {
+				deadline = clientDeadline
+			}
+		}
+		cutoff := deadline.Add(-SourceTimingResponseReserve)
+		if budgetMS := cutoff.Sub(now).Milliseconds(); budgetMS > 0 {
+			httpReq.Header.Set(SourceTimingBudgetHeader, fmt.Sprint(budgetMS))
+			// Older opt-in workers only understand the absolute cutoff.
+			httpReq.Header.Set(SourceTimingDeadlineHeader, fmt.Sprint(cutoff.UnixMilli()))
+		}
+	}
 	if c.authToken != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.authToken)
 	}

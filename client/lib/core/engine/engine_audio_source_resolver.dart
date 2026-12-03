@@ -9,21 +9,44 @@ class ResolvedAudioSource {
   final Uri uri;
   final bool isLocal;
   final SignedAudioDescriptor? descriptor;
-  final Future<void> Function()? _onRelease;
+  final _LocalSourceLease? _lease;
   Future<void>? _released;
 
   ResolvedAudioSource.local(this.uri, {Future<void> Function()? onRelease})
       : isLocal = true,
         descriptor = null,
-        _onRelease = onRelease;
+        _lease = onRelease == null ? null : _LocalSourceLease(onRelease);
+
+  ResolvedAudioSource._borrowed(this.uri, this._lease)
+      : isLocal = true,
+        descriptor = null;
 
   ResolvedAudioSource.remote(this.uri, this.descriptor)
       : isLocal = false,
-        _onRelease = null;
+        _lease = null;
+
+  /// Retain the already-held local lease, not a new cache lookup. Every
+  /// consumer holds its own reference through its native unload.
+  ResolvedAudioSource? retainLocalLease() {
+    final lease = _lease;
+    if (_released != null || lease == null) return null;
+    lease.references++;
+    return ResolvedAudioSource._borrowed(uri, lease);
+  }
 
   /// Exactly one transport owner holds this source through native unload.
   Future<void> release() =>
-      _released ??= _onRelease?.call() ?? Future<void>.value();
+      _released ??= _lease?.release() ?? Future<void>.value();
+}
+
+final class _LocalSourceLease {
+  _LocalSourceLease(this._onRelease);
+  final Future<void> Function() _onRelease;
+  int references = 1;
+
+  Future<void> release() async {
+    if (--references == 0) await _onRelease();
+  }
 }
 
 abstract class TrackAudioDescriptorProvider {

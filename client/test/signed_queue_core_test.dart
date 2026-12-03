@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' show max;
 import 'dart:ui' as ui;
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
@@ -16,6 +17,7 @@ import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import 'package:open_music_player/app/router.dart';
+import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
@@ -52,6 +54,8 @@ import 'package:open_music_player/core/commands/command_widgets.dart';
 import 'package:open_music_player/models/queue_state.dart';
 import 'package:open_music_player/models/track_analysis.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
+import 'package:open_music_player/shared/widgets/song_list_item.dart';
+import 'package:open_music_player/shared/widgets/track_artwork.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -68,9 +72,14 @@ import 'support/signed_queue_pair_runner_replies.dart';
 import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
+part 'signed_queue_flx4_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
+part 'signed_queue_cached_mp3_cases.dart';
+part 'signed_queue_cold_mp3_cases.dart';
+part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
+part 'signed_queue_dj_artwork_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
 part 'signed_queue_library_route_cases.dart';
@@ -110,6 +119,8 @@ void main() {
   });
 
   _routeCases(binding);
+  _djArtworkCases(binding);
+  _transientStartCases(binding);
   _libraryRouteCases(binding);
   _libraryContactCases(binding);
   _manualReplaceRouteCases(binding);
@@ -117,9 +128,12 @@ void main() {
   _waveformRouteCases(binding);
   if (!_enabled) return;
   _retirementContactCases(binding);
+  _flx4RouteCase(binding);
   _rotatedContinueCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);
+  _cachedMp3Cases(binding);
+  _coldMp3Cases(binding);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {
@@ -408,16 +422,36 @@ final class _Paths implements LocalAudioArtifactResolver {
 typedef _Played = ({Uri source, int? at});
 
 final class _Voice extends FakeVoice {
-  _Voice(this.plays) : super('queue-fixture');
+  _Voice(this.plays, [this.beforeLoad, this.beforeVolume])
+      : super('queue-fixture');
   final List<_Played> plays;
+  final Future<void> Function(Uri, int)? beforeLoad;
+  final Future<void> Function()? beforeVolume;
+  final unloaded = <Uri>[];
   late Uri source;
   @override
+  Future<void> setVolume(double linearGain) async {
+    await beforeVolume?.call();
+    await super.setVolume(linearGain);
+  }
+
+  @override
   Future<void> load(Uri uri, {int initialLocalPositionMs = 0}) async {
+    if (beforeLoad case final observe?) {
+      await observe(uri, initialLocalPositionMs);
+    }
     if (uri.isScheme('file') && !File.fromUri(uri).existsSync()) {
       throw StateError('Missing assigned bytes');
     }
     source = uri;
     await super.load(uri, initialLocalPositionMs: initialLocalPositionMs);
+  }
+
+  @override
+  Future<void> release() async {
+    final wasLoaded = isLoaded;
+    await super.release();
+    if (wasLoaded) unloaded.add(source);
   }
 
   @override
@@ -471,7 +505,12 @@ final class _Fixture {
       SecureStorage? playedAuth,
       bool startPlaying = true,
       RadioRequestFixture? radio,
+      SignedAudioUrlService? signedUrls,
       AudioArtifactDownloader? downloader,
+      Future<void> Function(Uri, int)? beforeLoad,
+      Future<void> Function()? beforeVolume,
+      Set<int> restoreFromRemote = const {},
+      bool pinOrdinaryCache = false,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
     addTearDown(() => root.delete(recursive: true));
@@ -497,6 +536,9 @@ final class _Fixture {
                 : (_, __, {cancelToken, onProgress}) async => throw StateError(
                     'No cache download in the Radio journey')));
     final paths = _Paths(old.path, old.path);
+    for (final id in restoreFromRemote) {
+      paths.overrides[id] = null;
+    }
     final plays = <_Played>[], voices = <_Voice>[];
     final clock = DefaultTimelineClock(
         now: now ?? () => DateTime.utc(2026),
@@ -504,9 +546,10 @@ final class _Fixture {
     final pool = _FixtureVoicePool(
         clock: clock,
         resolver: DirectEngineAudioSourceResolver(
-            acquireLocal: radio == null ? null : cache.acquirePath),
+            acquireLocal:
+                radio != null || pinOrdinaryCache ? cache.acquirePath : null),
         voiceFactory: () {
-          final voice = _Voice(plays);
+          final voice = _Voice(plays, beforeLoad, beforeVolume);
           voices.add(voice);
           return voice;
         });
@@ -522,10 +565,11 @@ final class _Fixture {
             : SimilarTrackRadioContinuationSource(radio.api),
         continuationBatchSize:
             radio == null ? defaultQueueContinuationBatchSize : 2,
-        signedAudioUrlService: radio == null
-            ? SignedAudioUrlService.withRequester(
-                (_) async => throw StateError('No remote requests'))
-            : SignedAudioUrlService(radio.api));
+        signedAudioUrlService: signedUrls ??
+            (radio == null
+                ? SignedAudioUrlService.withRequester(
+                    (_) async => throw StateError('No remote requests'))
+                : SignedAudioUrlService(radio.api)));
     final f = _Fixture(state, cache, store, paths, wire, old, replacement,
         voices, plays, pool, clock);
     addTearDown(() async {
@@ -681,6 +725,7 @@ final class _Wire {
 
   Future<Object?> handle(MethodCall call) async {
     final args = Map<String, dynamic>.from(call.arguments as Map);
+    if (call.method == 'flx4RouteAuthority') return null;
     if (call.method == 'mixerState') {
       final a = data[observe >= 3 ? 'stereo:13' : 'stereo:1']['reply'] as Map;
       expectSync(args, {'token': a['token']});

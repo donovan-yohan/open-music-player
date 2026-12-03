@@ -249,13 +249,12 @@ class QueueTimelineController {
     }
     return _enqueueCommand(() async {
       _nativeCandidatePending = true;
-      final wasPlaying = _engine.isPlaying;
       var accepted = false;
       Object? failure;
       StackTrace? failureStack;
       try {
         accepted = await _engine.activateSignedQueueBackend(backend, clip,
-            stillCurrent: current,
+            stillCurrent: () => current() && backend.sourceAdmissionCurrent,
             ownerCurrent: () =>
                 !_disposed &&
                 ownerCurrent() &&
@@ -268,10 +267,7 @@ class QueueTimelineController {
       try {
         if (!accepted) {
           if (_engine.hasSignedQueueLease) {
-            await _engine.releaseSignedQueueBackend();
-            if (wasPlaying && current() && !_engine.isPlaying) {
-              await _engine.playGuarded(stillCurrent: current);
-            }
+            await _engine.rollbackSignedQueueActivation(stillCurrent: current);
           } else {
             backend.park();
             await backend.close();
@@ -307,7 +303,11 @@ class QueueTimelineController {
   /// The only native-to-Queue selection/resume path. A late positive drain
   /// retires custody but cannot carry a superseded Play or occurrence.
   Future<bool> continueFromSignedQueue(SignedQueueHandbackRequest request,
-      {required bool Function() stillCurrent}) async {
+      {required bool Function() stillCurrent,
+      required bool Function(PlaybackCue) requiresRemoteRead,
+      required Future<({MediaItem item, bool Function() mayRead})?> Function(
+              PlaybackCue)
+          resolveRemoteRead}) async {
     final model = _engine.model;
     final session = _session;
     final generation = _sessionGeneration;
@@ -359,6 +359,46 @@ class QueueTimelineController {
         }
         final global = target.timelineMsForSourcePosition(sourceMs);
         if (!identical(model.dominantClipAt(global), target)) return false;
+        if (requiresRemoteRead(cue)) {
+          // Native drain picked exactly this occurrence. Reopen only its
+          // authorized rendition, not the prior cursor's or the other deck's.
+          final source = await resolveRemoteRead(cue);
+          if (source == null || !current() || !source.mayRead()) return false;
+          bool canLoad() => current() && source.mayRead();
+          final items = List<MediaItem>.of(_queue)
+            ..[cue.queueIndex] = source.item;
+          final installed = await _setQueue(items,
+              session: session,
+              initialIndex: cue.queueIndex,
+              initialPosition: Duration(milliseconds: sourceMs),
+              renewalCanPublish: canLoad,
+              renewalCanLoad: canLoad,
+              update: _QueueUpdate.signedUrlRenewal);
+          if (!installed) return false;
+          parked = global;
+          final installedModel = _engine.model;
+          final installedGeneration = _sessionGeneration;
+          final selected = _currentClip();
+          bool resumeCurrent() =>
+              !_disposed &&
+              revision == _signedCommandRevision &&
+              installedGeneration == _sessionGeneration &&
+              identical(installedModel, _engine.model) &&
+              identical(_queue[cue.queueIndex], source.item) &&
+              identical(selected, _currentClip()) &&
+              source.mayRead();
+          if (selected == null ||
+              selected.queueItemId != cue.queueItemId ||
+              _engine.positionMs != global ||
+              !resumeCurrent()) {
+            return false;
+          }
+          await _engine.playQueueHandbackGuarded(selected,
+              stillCurrent: resumeCurrent, alreadyPrepared: true);
+          if (!resumeCurrent() || !_engine.isPlaying) return false;
+          _positionEofTraversal(global);
+          return committed = true;
+        }
         await _engine.rebaseSignedQueueHandback(global);
         if (!current()) return false;
         await _engine.playQueueHandbackGuarded(target, stillCurrent: current);
@@ -697,6 +737,7 @@ class QueueTimelineController {
     MixSession? session,
     int? replacedSourceIndex,
     bool Function()? renewalCanPublish,
+    bool Function()? renewalCanLoad,
     _QueueUpdate update = _QueueUpdate.replacement,
   }) async {
     final previousTimeline = _cueTimeline;
@@ -890,6 +931,7 @@ class QueueTimelineController {
           targetMs,
           cueId: cue.cueId,
           canPublish: () => !_disposed && renewalCanPublish(),
+          canLoad: renewalCanLoad,
           publish: () {
             installQueue(retainsOrdinarySource: false);
             _currentIndex = requestedInitialIndex;

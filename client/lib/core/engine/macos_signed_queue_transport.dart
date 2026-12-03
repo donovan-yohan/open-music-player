@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../audio/library_deck_source.dart';
 import '../audio/playback_media_item_source.dart';
+import '../audio/signed_audio_url_service.dart' show hasIssuedColdQueueMp3Grant;
 import '../cache/playback_cache_manager.dart';
 import 'native_playback_backend.dart';
 import 'playback_engine.dart';
@@ -34,6 +35,22 @@ bool get macosSignedQueuePlayedEnabled =>
     const bool.fromEnvironment('SOUNDQ_SIGNED_QUEUE_PLAYED',
         defaultValue: true);
 
+/// The physical request did not write the renderer. A fresh gesture may retry.
+final class SignedQueueFLX4Unadmitted implements Exception {
+  const SignedQueueFLX4Unadmitted();
+}
+
+// The submission guard is not receipt authority. An already-admitted write
+// still owes its observation even when the physical input scope retires.
+typedef SignedQueueFLX4Command = ({String id, bool Function() canSubmit});
+
+typedef SignedQueueFLX4Intent = ({
+  String id,
+  DesktopDjSlot? slot, // null = pair
+  double? value,
+  bool Function() isCurrent,
+});
+
 String _newSignedQueueId() {
   final random = Random.secure();
   final bytes = List.generate(16, (_) => random.nextInt(256));
@@ -59,6 +76,14 @@ enum SignedQueueToneControl {
 
 enum SignedQueueMixerOutcome { applied, refused, uncertain }
 
+typedef _AcquiredQueueSource = ({
+  PlaybackCacheLease pin,
+  SignedQueueExtent extent,
+  bool Function()? admissionCurrent,
+  bool Function()? ordinaryRollbackAuthorized,
+  Uri? ordinaryRollbackRemoteUri,
+});
+
 /// One signed Runner output with independently pinned Queue occurrences.
 /// The app still owns ordinary Queue selection and transport.
 final class MacosSignedQueueTransport {
@@ -66,6 +91,21 @@ final class MacosSignedQueueTransport {
 
   final PlaybackCacheManager _cache;
   static const _channel = MethodChannel('soundq/signed_queue_transport');
+  static const _mp3Preparation = MethodChannel('soundq/queue_mp3_preparation');
+
+  // Do not queue this behind output RPCs or await the previous edge: the
+  // window's native MIDI inbox must see a close even during a false/true turn.
+  static Future<void> setFLX4RouteAuthority(bool active) async {
+    try {
+      await _channel
+          .invokeMethod<void>('flx4RouteAuthority', {'active': active});
+    } on MissingPluginException {
+      // No matching Runner (e.g. an engine-only fixture).
+    } on PlatformException catch (error) {
+      debugPrint('Could not publish FLX4 route authority: ${error.code}');
+    }
+  }
+
   static const _maxFileBytes = 256 * 1024 * 1024;
   static const _pollInterval = Duration(milliseconds: 75);
   _SignedQueue? _lease;
@@ -75,7 +115,17 @@ final class MacosSignedQueueTransport {
 
   bool get hasCustody => _preparing || _lease != null;
 
-  Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> _acquire(
+  // Capture at deck demand, before any command lane or native availability
+  // wait. A cache clear cannot turn an already-started load into a fresh read.
+  bool Function()? captureColdQueueAdmission(MediaItem item) {
+    final descriptor = coldQueueMp3GrantFor(item);
+    if (descriptor == null) return null;
+    final epochCurrent = _cache.captureQueueSourceEpoch();
+    return () =>
+        epochCurrent() && identical(coldQueueMp3GrantFor(item), descriptor);
+  }
+
+  Future<_AcquiredQueueSource?> _acquire(
       MixClip clip, MediaItem item, bool Function() current) async {
     final path = localArtifactPath(item);
     final track = int.tryParse(clip.trackId);
@@ -87,29 +137,75 @@ final class MacosSignedQueueTransport {
         clip.queueItemId == null ||
         clip.placement.sourceStartMs != 0 ||
         clip.selectedDurationMs != clip.timelineDurationMs ||
-        clip.placement.sourceEndMs != clip.placement.sourceDurationMs ||
-        path == null ||
-        !path.startsWith('/') ||
+        clip.placement.sourceEndMs != clip.placement.sourceDurationMs) {
+      return null;
+    }
+    final grant = cachedQueueMp3GrantFor(item);
+    final cold = path == null ? coldQueueMp3GrantFor(item) : null;
+    if (path == null) {
+      if (cold == null ||
+          Uri.parse(cold.url).toString() != clip.audioSourceRef) {
+        return null;
+      }
+    } else if (!path.startsWith('/') ||
         path.contains('\u0000') ||
         Uri.file(path, windows: false).toString() != clip.audioSourceRef) {
       return null;
     }
-    // Exact path + track under the existing cache commit lane. No remote URL,
-    // explicit download path, or same-track replacement row grants a pin.
-    final pin = await _cache.acquirePath(path, trackId: track);
+    final descriptor = grant?.descriptor ?? cold;
+    Future<int?> derive(String input, String output, int limit) =>
+        _mp3Preparation.invokeMethod<int>('prepare', {
+          'input': input,
+          'output': output,
+          'encodedBytes': descriptor!.sizeBytes,
+          'etag': descriptor.etag,
+          'maxWaveBytes': limit,
+          'durationMs': clip.placement.sourceDurationMs,
+        });
+    final derived = cold != null
+        ? await _cache.prepareColdQueueMp3(
+            cold,
+            () => current() && identical(coldQueueMp3GrantFor(item), cold),
+            derive)
+        : grant != null
+            ? await _cache.prepareCachedQueueMp3(
+                path!,
+                grant.descriptor,
+                () =>
+                    current() && identical(cachedQueueMp3GrantFor(item), grant),
+                derive)
+            : null;
+    // No failed MP3 preparation falls back to the legacy WAV parser.
+    final pin = descriptor == null && path != null
+        ? await _cache.acquirePath(path, trackId: track)
+        : derived?.pin;
     if (pin == null) return null;
+    final admissible = derived?.current ?? current;
     var accepted = false;
     try {
-      if (!current() || pin.sizeBytes > _maxFileBytes) return null;
+      if (!admissible() || pin.sizeBytes > _maxFileBytes) return null;
       final extent = await readSignedQueueWaveExtent(pin);
-      if (!current() ||
+      if (!admissible() ||
           extent == null ||
           extent.frames * 1000 ~/ extent.rateHz !=
-              clip.placement.sourceDurationMs) {
+              clip.placement.sourceDurationMs ||
+          (derived != null &&
+              extent.frames * 1000 !=
+                  extent.rateHz * clip.placement.sourceDurationMs)) {
         return null;
       }
       accepted = true;
-      return (pin: pin, extent: extent);
+      return (
+        pin: pin,
+        extent: extent,
+        admissionCurrent: derived?.current,
+        ordinaryRollbackAuthorized: cold != null
+            ? () => hasIssuedColdQueueMp3Grant(cold)
+            : grant == null
+                ? null
+                : () => grant.authorizationCurrent,
+        ordinaryRollbackRemoteUri: cold == null ? null : Uri.parse(cold.url),
+      );
     } finally {
       if (!accepted) await pin.release();
     }
@@ -124,8 +220,15 @@ final class MacosSignedQueueTransport {
     try {
       final source = await _acquire(clip, selected, stillCurrent);
       if (source == null) return null;
-      final candidate = _lease = _SignedQueue(clip, source.pin, source.extent,
-          int.parse(clip.trackId), ++_generation);
+      final candidate = _lease = _SignedQueue(
+          clip,
+          source.pin,
+          source.extent,
+          int.parse(clip.trackId),
+          ++_generation,
+          source.admissionCurrent,
+          source.ordinaryRollbackAuthorized,
+          source.ordinaryRollbackRemoteUri);
       if (straight != null) {
         candidate._straight = _StraightQueueRun(this, candidate, straight);
       }
@@ -150,9 +253,12 @@ final class MacosSignedQueueTransport {
       candidate.onDrained = () {
         if (identical(_lease, candidate)) _lease = null;
       };
+      if (!candidate.sourceAdmissionCurrent) {
+        await candidate.close();
+        return null;
+      }
       try {
         await candidate.prime();
-        return candidate;
       } catch (error, stack) {
         // An entered Prepare can keep a token on a failed drain. An unknown
         // tokenless reply cannot open output (Activate requires the token),
@@ -163,6 +269,11 @@ final class MacosSignedQueueTransport {
         if (error is MissingPluginException) return null;
         Error.throwWithStackTrace(error, stack);
       }
+      if (!candidate.sourceAdmissionCurrent) {
+        await candidate.close();
+        return null;
+      }
+      return candidate;
     } finally {
       _preparing = false;
     }
@@ -192,6 +303,7 @@ final class MacosSignedQueueTransport {
         !selectionCurrent()) {
       return null;
     }
+    final coldCurrent = captureColdQueueAdmission(selected);
     final work = owner._work = MacosSignedQueueDeckA._(
         owner,
         key,
@@ -199,7 +311,8 @@ final class MacosSignedQueueTransport {
         ++_generation,
         ownerCurrent,
         selectionCurrent,
-        (current) => _acquire(clip, selected, current),
+        (current) => _acquire(
+            clip, selected, () => current() && (coldCurrent?.call() ?? true)),
         clip: clip);
     return await work._load(played, playingPeer: playingPeer) ? work : null;
   }
@@ -286,8 +399,16 @@ final class MacosSignedQueueTransport {
       return null;
     }
     final outgoing = host == null ? lease._peer : host._outgoing;
-    return _loadPeer(lease, incumbent, outgoing, track, ownerCurrent,
-        selectionCurrent, (current) => _acquire(clip, item, current),
+    final coldCurrent = captureColdQueueAdmission(item);
+    return _loadPeer(
+        lease,
+        incumbent,
+        outgoing,
+        track,
+        ownerCurrent,
+        selectionCurrent,
+        (current) => _acquire(
+            clip, item, () => current() && (coldCurrent?.call() ?? true)),
         queueClip: clip,
         played: played,
         capturedPick: host != null,
@@ -340,7 +461,7 @@ final class MacosSignedQueueTransport {
       source.sizeBytes > 0 &&
       source.sizeBytes <= _maxFileBytes;
 
-  Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> _acquireLibrary(
+  Future<_AcquiredQueueSource?> _acquireLibrary(
       LibraryDeckSource source, bool Function() current) async {
     final cancel = CancelToken();
     final deadline = Timer(const Duration(seconds: 20), cancel.cancel);
@@ -362,7 +483,13 @@ final class MacosSignedQueueTransport {
           return null;
         }
         accepted = true;
-        return (pin: pin, extent: extent);
+        return (
+          pin: pin,
+          extent: extent,
+          admissionCurrent: null,
+          ordinaryRollbackAuthorized: null,
+          ordinaryRollbackRemoteUri: null,
+        );
       } finally {
         if (!accepted) await pin.release();
       }
@@ -380,9 +507,7 @@ final class MacosSignedQueueTransport {
       int track,
       bool Function() ownerCurrent,
       bool Function() selectionCurrent,
-      Future<({PlaybackCacheLease pin, SignedQueueExtent extent})?> Function(
-              bool Function())
-          acquire,
+      Future<_AcquiredQueueSource?> Function(bool Function()) acquire,
       {required bool capturedPick,
       MixClip? queueClip,
       SignedQueuePlayedLoad? played,
@@ -410,9 +535,13 @@ final class MacosSignedQueueTransport {
       if (!current() || available['status'] != 'available') return null;
       final candidate = await acquire(current);
       if (candidate == null) return null;
+      bool admissionCurrent() =>
+          current() && (candidate.admissionCurrent?.call() ?? true);
       var transferred = false;
       try {
-        if (!current() || !identical(lease._peer, outgoing)) return null;
+        if (!admissionCurrent() || !identical(lease._peer, outgoing)) {
+          return null;
+        }
         // Once retirement is entered, finish only that exact old B's drain.
         // A selection lost during the join must not stage a successor.
         if (outgoing != null &&
@@ -421,20 +550,22 @@ final class MacosSignedQueueTransport {
                 requireUnassign: capturedPick)) {
           return null;
         }
-        if (!current()) return null;
+        if (!admissionCurrent()) return null;
         lease._peer = peer;
         transferred = true;
         final a = lease._primary?._sample ?? lease._accepted!;
         final floor =
             a.sequence > lease._pairFrontier ? a.sequence : lease._pairFrontier;
         final loaded = await peer._load(
-            candidate.pin, candidate.extent, current, floor, played,
+            candidate.pin, candidate.extent, admissionCurrent, floor, played,
             onStagePending: onStagePending);
-        if (loaded && current()) return peer;
+        if (loaded && admissionCurrent()) return peer;
         // Retire the captured candidate even when B was vacant at admission.
         // The stale selection cannot adopt it or prove its file is no longer
         // borrowed. Only the exact detach and worker join can release its pin.
-        if (capturedPick && !current() && identical(lease._peer, peer)) {
+        if ((capturedPick || candidate.admissionCurrent != null) &&
+            !admissionCurrent() &&
+            identical(lease._peer, peer)) {
           await peer._detach(() => !lease.parked, requireUnassign: true);
         }
         return null;
@@ -448,8 +579,9 @@ final class MacosSignedQueueTransport {
     }
   }
 
-  Future<bool> setPrimaryPlaying(MacosSignedQueueDeckA? primary, bool playing,
-      bool Function() current) async {
+  Future<bool> setPrimaryPlaying(
+      MacosSignedQueueDeckA? primary, bool playing, bool Function() current,
+      {SignedQueueFLX4Command? flx4Intent}) async {
     final lease = _lease;
     final key = lease?._primaryKey;
     if (lease == null ||
@@ -462,7 +594,7 @@ final class MacosSignedQueueTransport {
     }
     if (primary != null) {
       return primary._control(playing ? 'Play' : 'Pause',
-          playing: playing, stillCurrent: current);
+          playing: playing, stillCurrent: current, flx4Intent: flx4Intent);
     }
     if (lease._legacyPrimaryUncertain ||
         lease._commandPending ||
@@ -470,8 +602,11 @@ final class MacosSignedQueueTransport {
       return false;
     }
     try {
-      final accepted = await lease._runControl(
-          playing ? 'primaryPlay' : 'primaryPause', key.wire, (reply, sample) {
+      final accepted =
+          await lease._runControl(playing ? 'primaryPlay' : 'primaryPause', {
+        ...key.wire,
+        if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
+      }, (reply, sample) {
         final old = lease._accepted!;
         if (sample.sequence <= old.sequence ||
             sample.traversal != old.traversal ||
@@ -484,18 +619,87 @@ final class MacosSignedQueueTransport {
       }, stillCurrent: () => current() && lease._primaryKey == key);
       if (!accepted) lease._legacyPrimaryUncertain = true;
       return accepted;
+    } on PlatformException catch (error) {
+      if (flx4Intent != null && lease._expiredFLX4(error)) {
+        throw const SignedQueueFLX4Unadmitted();
+      }
+      lease._legacyPrimaryUncertain = true;
+      return false;
     } catch (_) {
       lease._legacyPrimaryUncertain = true;
       return false;
     }
   }
 
-  Future<bool> setCrossfader(
-          MacosSignedQueueDeckA? primary,
-          MacosSignedQueueDeckB peer,
-          double value,
-          bool Function() current) async =>
-      await _lease?._setPairCrossfader(primary, peer, value, current) ?? false;
+  bool get supportsFLX4 => _lease?._supportsFLX4 == true;
+
+  Future<SignedQueueFLX4Intent?> pollFLX4(int visit,
+      MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer) async {
+    final lease = _lease;
+    if (lease == null || !lease._supportsFLX4 || !lease._pairIdle) return null;
+    final a = identical(primary, lease._primary) ? lease._primaryKey : null;
+    final b = identical(peer, lease._peer) && peer?.isCurrent == true
+        ? peer!._key
+        : null;
+    if (a == null && b == null) return null;
+    try {
+      final reply = await lease._command('flx4Input', {'visit': visit});
+      if (reply['token'] != lease._token ||
+          reply['status'] != 'intent' ||
+          reply['intent'] is! String ||
+          reply['outputEpoch'] is! int) {
+        return null;
+      }
+      final epoch = reply['outputEpoch'];
+      bool currentA() =>
+          a != null &&
+          epoch == a.epoch &&
+          a.matchesAssignment(reply['slotA']) &&
+          lease._primaryKey == a &&
+          identical(primary, lease._primary);
+      bool currentB() =>
+          b != null &&
+          epoch == b.epoch &&
+          b.matchesAssignment(reply['slotB']) &&
+          peer!.isCurrent &&
+          identical(peer, lease._peer);
+      final slot = switch (reply['slot']) {
+        'A' => DesktopDjSlot.a,
+        'B' => DesktopDjSlot.b,
+        'pair' => null,
+        _ => throw _SignedQueue._badReceipt(),
+      };
+      final value = reply['value'];
+      if (slot == null &&
+          (value is! double || !value.isFinite || value < 0 || value > 1)) {
+        return null;
+      }
+      bool current() =>
+          identical(lease, _lease) &&
+          !lease.parked &&
+          (slot == DesktopDjSlot.a
+              ? currentA()
+              : slot == DesktopDjSlot.b
+                  ? currentB()
+                  : currentA() && currentB());
+      if (!current()) return null;
+      return (
+        id: reply['intent'] as String,
+        slot: slot,
+        value: slot == null ? value as double : null,
+        isCurrent: current
+      );
+    } catch (_) {
+      return null; // Optional ingress; never disturb the incumbent transport.
+    }
+  }
+
+  Future<bool> setCrossfader(MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB peer, double value, bool Function() current,
+          {SignedQueueFLX4Command? flx4Intent}) async =>
+      await _lease?._setPairCrossfader(primary, peer, value, current,
+          flx4Intent: flx4Intent) ??
+      false;
 
   bool hasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
       _lease?._hasTone(slot, control) == true;
@@ -602,7 +806,14 @@ extension on _Vacancy {
 
 class _SignedQueue implements SignedQueueBackend {
   _SignedQueue(
-      this.clip, this.original, this.extent, this.sourceId, this.generation) {
+      this.clip,
+      this.original,
+      this.extent,
+      this.sourceId,
+      this.generation,
+      this._sourceAdmission,
+      this.ordinaryRollbackAuthorized,
+      this.ordinaryRollbackRemoteUri) {
     clock = _SignedQueueClock(clip, _clockCommand, seek, _beginObserving);
     _pins.add(original);
   }
@@ -610,6 +821,13 @@ class _SignedQueue implements SignedQueueBackend {
   final PlaybackCacheLease original;
   final SignedQueueExtent extent;
   final int sourceId, generation;
+  final bool Function()? _sourceAdmission;
+  @override
+  bool get sourceAdmissionCurrent => _sourceAdmission?.call() ?? true;
+  @override
+  final bool Function()? ordinaryRollbackAuthorized;
+  @override
+  final Uri? ordinaryRollbackRemoteUri;
   final _errors = StreamController<Object>.broadcast();
   final _pins = <PlaybackCacheLease>{};
   final pollInterval = MacosSignedQueueTransport._pollInterval;
@@ -778,6 +996,13 @@ class _SignedQueue implements SignedQueueBackend {
   int? _assignment, _eqEpoch;
   final _toneAssignments = <DesktopDjSlot, ({_PrimaryKey key, bool eq})>{};
 
+  bool _supportsFLX4 = false;
+
+  bool _expiredFLX4(PlatformException error) =>
+      error.code == 'flx4_expired' &&
+      error.details is Map &&
+      (error.details as Map)['token'] == _token;
+
   static bool _supportsEq(Map<Object?, Object?> reply) =>
       reply['mixerEqVersion'] is int && reply['mixerEqVersion'] == 1;
 
@@ -812,6 +1037,7 @@ class _SignedQueue implements SignedQueueBackend {
       if (!active) return null;
       _assignment = assignment;
       _eqEpoch = _supportsEq(reply) ? paused.epoch : null;
+      _supportsFLX4 = reply['flx4BasicInput'] == true;
       _accepted = paused;
       clock.durationMs = canonicalDurationMs;
       clock.anchor(globalPositionMs, frame);

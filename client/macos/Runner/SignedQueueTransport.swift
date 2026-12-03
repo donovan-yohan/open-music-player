@@ -691,6 +691,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     guard let epoch = primaryOutputEpoch, !replacingPrimary else { return nil }
     return .init(epoch: epoch, source: .init(source: source, generation: generation))
   }
+  var basicStandbyKey: FLX4MixerStripKey? {
+    guard let b = standby, b.reachedReady, !b.retiring, let epoch = primaryOutputEpoch else { return nil }
+    return .init(outputEpoch: Int64(epoch), source: Int64(b.source.source), generation: Int64(b.source.generation))
+  }
+
   private var baseRate: Double
   private let api: SignedQueueNativeAPI
   private let headphoneOutput: Queue.HeadphoneOutput?
@@ -1010,7 +1015,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   func acknowledgePlaying(_ value: Bool) { playing = value }
 
-  func submitJog(owner: UInt64, command: sq_transport_command_v1) -> sq_transport_result {
+  func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result {
     guard let host, failure == nil else { return sq_transport_result(SQ_TRANSPORT_BAD_STATE) }
     guard !replacingPrimary, command.source_id == source, command.generation == generation else {
       return sq_transport_result(SQ_TRANSPORT_STALE_SOURCE)
@@ -1022,6 +1027,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     }
     var command = command
     var sequence: UInt64 = 0
+    guard admit() else { return transportBusy }
     let result = api.control(host, owner, &command, &sequence)
     if result == SQ_TRANSPORT_OK, sequence != 0 { recordManualMotion(command.operation) }
     if result == SQ_TRANSPORT_OK, command.operation == SQ_TRANSPORT_SET_BASE_SPEED {
@@ -1186,7 +1192,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   // Same native host and FLX4 owner lane as transport and both gesture streams.
   // Mixer operations do not change accepted playback intent or gesture leases.
-  func mixer(_ request: SignedQueueTransport.MixerRequest,
+  func mixer(_ request: SignedQueueTransport.MixerRequest, admit: () -> Bool = { true },
              registerStrips: (Int64, FLX4MixerStripKey, FLX4MixerStripKey?) -> Bool) throws -> [String: Any] {
     guard let v2 = api.twoSlot, let mixer = api.mixer else { return ["status": "unavailable"] }
     guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
@@ -1241,7 +1247,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       let scope: MixerScope = command.slot == SQ_TRANSPORT_MIXER_PAIR ? .pair(a, b) :
         command.slot == Self.slotB ? .standby(b) : .primary(a)
       let epoch = command.output_stream_epoch
-      let wireSequence = try submitMixer(host, mixer, &command, submit: submit) {
+      let wireSequence = try submitMixer(host, mixer, &command, submit: submit, admit: admit) {
         .normal(MixerAdmission(sequence: $0, epoch: epoch, scope: scope))
       }
       guard let wireSequence else { return pending }
@@ -1332,8 +1338,9 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   // records one typed obligation before either family can write again.
   private func submitMixer(_ host: OpaquePointer, _ mixer: SignedQueueNativeAPI.Mixer,
       _ command: inout sq_transport_mixer_command_v1, submit: SignedQueueNativeAPI.Mixer.Submit? = nil,
-      _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
+      admit: () -> Bool = { true }, _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
     guard try settleMixerJournal(host, mixer) else { return nil }
+    guard admit() else { throw SignedQueueError("flx4_expired") }
     var sequence: UInt64 = 0
     let result = (submit ?? mixer.submit)(host, owner, &command, &sequence)
     guard result == transportOK else {
@@ -2083,7 +2090,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   // Runs on the same FLX4 owner lane as every v1 call after A's claim. No B
   // request can create/close output, publish A's jog assignment, or auto-Play.
-  func deckB(_ request: SignedQueueTransport.DeckBRequest, fence: () -> Bool)
+  func deckB(_ request: SignedQueueTransport.DeckBRequest, fence: () -> Bool, admit: () -> Bool = { true })
     throws -> SignedQueueTransport.DeckBReceipt {
     guard let v2 = api.twoSlot else { throw SignedQueueError("unavailable") }
     guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
@@ -2190,6 +2197,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       var command = sq_transport_play_pause_command_v1(output_stream_epoch: epoch,
         source_id: id.source, generation: id.generation, traversal_revision: traversal,
         operation: UInt32(playing ? SQ_TRANSPORT_PLAY : SQ_TRANSPORT_PAUSE), slot: slot)
+      guard admit() else { throw SignedQueueError("flx4_expired") }
       result = submit(host, owner, &command, &sequence)
       switch Int(result) {
       case SQ_TRANSPORT_OK:
@@ -2543,7 +2551,7 @@ final class SignedQueueTransport {
     case activate(Double), snapshot, play, pause, seek(Double, Bool?), park, close(terminalObservation: Bool)
     case playedRead(UInt64?), playedAck(UInt64?, through: Int64, final: Bool)
     case deckBAvailability(DeckBSource), deckB(DeckBRequest), unqualifiedDeckBPlayback
-    case mixer(MixerRequest)
+    case mixer(MixerRequest), flx4Input(Int64)
     case pfl(PFLRequest)
     case loop(LoopRequest), hotCue(HotCueRequest)
   }
@@ -2565,6 +2573,8 @@ final class SignedQueueTransport {
     var acceptedFrame: Double?
     var resume = false
     var atEnd = false
+    var flx4Intent: UUID?
+    var flx4Expired = false
 
     init(_ action: Action, _ ticket: FLX4TransportControl.Ticket, _ until: DispatchTime, _ reply: @escaping Reply) {
       self.action = action
@@ -2705,7 +2715,8 @@ final class SignedQueueTransport {
     return wire
   }
 
-  func primaryCommand(_ token: String, key: PrimaryKey, _ control: PrimaryControl, reply: @escaping Reply) {
+  func primaryCommand(_ token: String, key: PrimaryKey, _ control: PrimaryControl,
+                      flx4Intent: UUID? = nil, reply: @escaping Reply) {
     let complete: Reply = { result in DispatchQueue.main.async { reply(result) } }
     lane.async { [self] in
       do {
@@ -2722,7 +2733,10 @@ final class SignedQueueTransport {
           guard frame.isFinite, frame >= 0 else { throw ownedError("invalid_arguments", lease) }
           action = .seek(frame, resume)
         }
-        command(action, lease, complete)
+        if let flx4Intent, flx4.withOwnedDriver(claim: claim, { _ in
+          flx4.admitsBasicInput(flx4Intent, slot: .a, a: Self.flx4Key(key.epoch, key.source))
+        }) != true { throw ownedError("flx4_expired", lease) }
+        command(action, lease, complete, flx4Intent: flx4Intent)
       } catch { complete(.failure(asError(error))) }
     }
   }
@@ -2774,12 +2788,26 @@ final class SignedQueueTransport {
     return claim
   }
 
-  private func deckBOnLane(_ lease: Lease, _ request: DeckBRequest) throws -> DeckBReceipt {
+  private static func flx4Key(_ epoch: UInt64, _ source: DeckBSource) -> FLX4MixerStripKey {
+    .init(outputEpoch: Int64(epoch), source: Int64(source.source), generation: Int64(source.generation))
+  }
+
+  private func deckBOnLane(_ lease: Lease, _ request: DeckBRequest, flx4Intent: UUID? = nil) throws -> DeckBReceipt {
     let claim = try deckBClaim(lease)
     let retiringStrip: Bool
     if case .detach = request { retiringStrip = true } else { retiringStrip = false }
     guard let result = flx4.withDeckBDriver(claim: claim, retiringStrip: retiringStrip, { fence in
-      Result { try lease.driver.deckB(request, fence: fence) }
+      Result {
+        func admit() -> Bool {
+          guard let flx4Intent else { return true }
+          guard case .playback(let source, let epoch, _, _, false) = request else { return false }
+          return self.flx4.admitsBasicInput(flx4Intent, slot: .b, b: Self.flx4Key(epoch, source))
+        }
+        guard admit() else { throw SignedQueueError("flx4_expired") }
+        let result = try lease.driver.deckB(request, fence: fence, admit: admit)
+        if let flx4Intent, case .submitted = result { self.flx4.finishBasicInput(flx4Intent) }
+        return result
+      }
     }) else {
       throw ownedError("stale_lease", lease)
     }
@@ -2864,7 +2892,10 @@ final class SignedQueueTransport {
       }; return
     }
     if method == "primaryPlay" || method == "primaryPause" {
-      primaryCommand(token, key: primary, method == "primaryPlay" ? .play : .pause, reply: reply); return
+      let intent = (fields["flx4Intent"] as? String).flatMap(UUID.init(uuidString:))
+      guard fields["flx4Intent"] == nil || intent != nil else { invalid(); return }
+      primaryCommand(token, key: primary, method == "primaryPlay" ? .play : .pause,
+        flx4Intent: intent, reply: reply); return
     }
     let vacancyFields = ["vacancyCallbackGeneration", "vacancyAcceptedGeneration"]
     let usesVacancy = vacancyFields.contains { fields[$0] != nil }
@@ -2973,10 +3004,21 @@ final class SignedQueueTransport {
   }
 
   func handle(_ method: String, _ arguments: Any?, reply: @escaping Reply) -> Bool {
+    if method == "flx4RouteAuthority" {
+      guard let fields = arguments as? [String: Any], fields.count == 1,
+        let active = fields["active"] as? NSNumber, CFGetTypeID(active) == CFBooleanGetTypeID() else {
+        reply(.failure(SignedQueueError("invalid_arguments")))
+        return true
+      }
+      flx4.setRoutedInput(active.boolValue) {
+        DispatchQueue.main.async { reply(.success([:])) }
+      }
+      return true
+    }
     if Self.primaryMethods.contains(method) { handlePrimary(method, arguments, reply: reply); return true }
     let known = ["prepare", "recoverPrepare", "activate", "snapshot", "play", "pause", "seek", "park", "close", "playedRead", "playedAck",
       "deckBAvailability", "deckBStage", "deckBObserve", "deckBCommit", "deckBPlay", "deckBPause", "deckBDetach",
-      "mixerState", "mixerSubmit", "mixerObserve", "loopState", "loopSubmit", "loopObserve",
+      "mixerState", "mixerSubmit", "mixerObserve", "flx4Input", "loopState", "loopSubmit", "loopObserve",
       "hotCueState", "hotCueSubmit", "hotCueObserve", "pflState", "pflSubmit", "pflObserve", "pflOutputs"]
     guard known.contains(method) else { return false }
     let completion: Reply = { result in DispatchQueue.main.async { reply(result) } }
@@ -2985,7 +3027,17 @@ final class SignedQueueTransport {
       return true
     }
     let token = fields["token"] as? String
-    lane.async { [self] in receive(request, token: token, reply: completion) }
+    let intent = (fields["flx4Intent"] as? String).flatMap(UUID.init(uuidString:))
+    if fields["flx4Intent"] != nil {
+      guard intent != nil, ["deckBPlay", "deckBPause", "mixerSubmit"].contains(method),
+        fields["straightPlay"] == nil else {
+        completion(.failure(SignedQueueError("invalid_arguments"))); return true
+      }
+      if case .unqualifiedDeckBPlayback = request {
+        completion(.failure(SignedQueueError("invalid_arguments"))); return true
+      }
+    }
+    lane.async { [self] in receive(request, token: token, flx4Intent: intent, reply: completion) }
     return true
   }
 
@@ -3037,6 +3089,10 @@ final class SignedQueueTransport {
       return .prepare(path, source, generation, base, output, playedTicket: f["playedTicket"] as? String, recovery: recovery)
     }
     guard let token = f["token"] as? String, UUID(uuidString: token) != nil else { return nil }
+    if method == "flx4Input" {
+      guard f.count == 2, let visit = id("visit") else { return nil }
+      return .flx4Input(Int64(visit))
+    }
     if method == "playedRead" || method == "playedAck" {
       let epoch = id("outputEpoch")
       guard f["outputEpoch"] == nil || epoch != nil else { return nil }
@@ -3206,7 +3262,7 @@ final class SignedQueueTransport {
     return command
   }
 
-  private func receive(_ request: Request, token: String?, reply: @escaping Reply) {
+  private func receive(_ request: Request, token: String?, flx4Intent: UUID? = nil, reply: @escaping Reply) {
     guard !stopped else { reply(.failure(SignedQueueError("unavailable"))); return }
     if case .pflOutputs = request {
       readHeadphoneInventory(reply)
@@ -3331,6 +3387,16 @@ final class SignedQueueTransport {
       receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.hotCue(request, canSubmit: $0) }
     case .pfl(let request):
       receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.pfl(request, canSubmit: $0) }
+    case .flx4Input(let visit):
+      var wire: [String: Any] = ["token": lease.token, "status": "idle"]
+      if lease.operation == nil, let claim = try? deckBClaim(lease),
+        let intent = flx4.withOwnedDriver(claim: claim, { _ in
+          self.flx4.pollBasicInput(visit: visit,
+            a: lease.driver.primaryKey.map { Self.flx4Key($0.epoch, $0.source) }, b: lease.driver.basicStandbyKey)
+        }) ?? nil {
+        wire.merge(intent.fields) { _, new in new }
+      }
+      reply(.success(wire))
     case .mixer(let request):
       do {
         let claim = try deckBClaim(lease)
@@ -3340,9 +3406,21 @@ final class SignedQueueTransport {
         }
         guard let result = flx4.withOwnedDriver(claim: claim, { _ in
           Result {
-            try lease.driver.mixer(request) { visit, a, b in
+            func admit() -> Bool {
+              guard let flx4Intent else { return true }
+              guard case .submit(let command) = request, command.operation == SQ_TRANSPORT_MIXER_CROSSFADER else { return false }
+              let a = command.slots.0, b = command.slots.1
+              let epoch = command.output_stream_epoch
+              return self.flx4.admitsBasicInput(flx4Intent, slot: .pair,
+                a: Self.flx4Key(epoch, .init(source: a.source_id, generation: a.generation)),
+                b: Self.flx4Key(epoch, .init(source: b.source_id, generation: b.generation)), value: command.value)
+            }
+            guard admit() else { throw SignedQueueError("flx4_expired") }
+            let result = try lease.driver.mixer(request, admit: admit) { visit, a, b in
               self.flx4.registerMixerStrips(visit: visit, a: a, b: b)
             }
+            if let flx4Intent, result["status"] as? String == "submitted" { self.flx4.finishBasicInput(flx4Intent) }
+            return result
           }
         }) else { throw ownedError("stale_lease", lease) }
         var wire = try result.get()
@@ -3376,7 +3454,7 @@ final class SignedQueueTransport {
         let receipt: DeckBReceipt
         if case .detach = request { receipt = try deckBOnLane(lease, request) }
         else if lease.operation != nil { receipt = .pending }
-        else { receipt = try deckBOnLane(lease, request) }
+        else { receipt = try deckBOnLane(lease, request, flx4Intent: flx4Intent) }
         reply(.success(deckBWire(lease, request.source, receipt)))
       } catch {
         var error = asError(error)
@@ -3513,7 +3591,7 @@ final class SignedQueueTransport {
     command(action, lease, reply)
   }
 
-  private func command(_ action: Action, _ lease: Lease, _ reply: @escaping Reply) {
+  private func command(_ action: Action, _ lease: Lease, _ reply: @escaping Reply, flx4Intent: UUID? = nil) {
     guard lease.active, !lease.parked, let claim = lease.claim else {
       reply(.failure(lease.failure ?? ownedError("not_active", lease))); return
     }
@@ -3526,6 +3604,7 @@ final class SignedQueueTransport {
       reply(.failure(ownedError("stale_lease", lease))); return
     }
     lease.operation = Operation(action, ticket, .now() + timeout, reply)
+    lease.operation?.flx4Intent = flx4Intent
     tick()
   }
 
@@ -3646,8 +3725,10 @@ final class SignedQueueTransport {
     if case .activate = op.action, d.supportsStraightPlay { wire["straightPlayWithReceipt"] = true }
     lease.active = true
     lease.lastSnapshot = wire
+    if case .activate = op.action { wire["flx4BasicInput"] = true }
     lease.operation = nil
-    if op.atEnd { op.reply(.failure(ownedError("at_end", lease))) }
+    if op.flx4Expired { op.reply(.failure(ownedError("flx4_expired", lease))) }
+    else if op.atEnd { op.reply(.failure(ownedError("at_end", lease))) }
     else { op.reply(.success(wire)) }
   }
 
@@ -3661,6 +3742,18 @@ final class SignedQueueTransport {
     guard let sample = try d.sample() else { return nil }
     let t = sample.transport
     let completed = t.completed_structural_sequence
+    func admitPhysical() -> Bool {
+      guard let id = op.flx4Intent else { return true }
+      if let key = d.primaryKey, flx4.admitsBasicInput(id, slot: .a, a: Self.flx4Key(key.epoch, key.source)) {
+        return true
+      }
+      op.flx4Expired = true
+      op.step = .publish
+      return false
+    }
+    func finishPhysical() {
+      if let id = op.flx4Intent { flx4.finishBasicInput(id) }
+    }
     switch op.step {
     case .barrier, .open: return nil
     case .attach:
@@ -3668,7 +3761,9 @@ final class SignedQueueTransport {
       op.step = .submitSeek
     case .submitPause:
       if case .seek(_, let playing) = op.action { op.resume = playing ?? d.playing }
-      if case .admitted(let seq) = try d.submit(SQ_TRANSPORT_PAUSE) { op.step = .waitPause(seq) }
+      if admitPhysical(), case .admitted(let seq) = try d.submit(SQ_TRANSPORT_PAUSE) {
+        finishPhysical(); op.step = .waitPause(seq)
+      }
     case .waitPause(let seq):
       guard completed >= seq, t.playing == 0, t.top_gesture == 0, t.rim_gesture == 0 else { return nil }
       d.acknowledgePlaying(false)
@@ -3687,6 +3782,7 @@ final class SignedQueueTransport {
       guard sample.ready, t.source_frame == op.acceptedFrame, t.playing == 0 else { return nil }
       op.step = op.resume && t.source_frame < Double(sample.file.source_frames) ? .submitPlay : .publish
     case .submitPlay:
+      guard admitPhysical() else { return d.wire(sample, token: token) }
       guard sample.ready else { return nil }
       if t.source_frame == Double(sample.file.source_frames) {
         // Reject replay without losing the otherwise usable paused lease.
@@ -3696,7 +3792,7 @@ final class SignedQueueTransport {
       } else {
         switch try d.submit(SQ_TRANSPORT_PLAY) {
         case .busy: return nil
-        case .admitted(let seq): op.step = .waitPlay(seq)
+        case .admitted(let seq): finishPhysical(); op.step = .waitPlay(seq)
         case .unadmittedPlayRefusal: op.step = .verifyPlayRefusal(sample)
         }
       }

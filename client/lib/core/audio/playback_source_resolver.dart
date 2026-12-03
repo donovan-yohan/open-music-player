@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, TargetPlatform;
 
 import '../cache/playback_cache_manager.dart';
 import '../../shared/models/track.dart'
     show resolveTrackArtworkDescriptor, trackArtworkKindFromPayload;
+import 'audio_file_extension.dart';
 import 'audio_source_resolution_policy.dart';
 import 'local_audio_artifact_resolver.dart';
 import 'playback_media_item_source.dart';
@@ -99,6 +102,7 @@ class PlaybackSourceResolver {
     // queue does not serialize a store read + file stat per track.
     final cachePaths = <int, String>{};
     final cache = _cacheManager;
+    final captureCacheCurrent = cache?.captureQueueSourceEpoch();
     if (cache != null) {
       final resolved = await Future.wait(
         remoteIds.map((id) async {
@@ -131,14 +135,20 @@ class PlaybackSourceResolver {
         cachePath: (_) => cachePaths[id],
       );
       if (resolution.isLocal) {
-        items.add(
-          buildLocalMediaItem(
-            track,
-            id,
-            resolution.localPath!,
-            likedAccountId: likedAccountId,
-          ),
+        final item = buildLocalMediaItem(
+          track,
+          id,
+          resolution.localPath!,
+          likedAccountId: likedAccountId,
+          playlistMp3: resolution.tier == AudioSourceResolutionTier.cache &&
+              audioFileExtension(resolution.remoteSource!) == 'mp3',
         );
+        if (resolution.tier == AudioSourceResolutionTier.cache &&
+            captureCacheCurrent != null) {
+          bindCachedQueueMp3(
+              item, resolution.remoteSource!, captureCacheCurrent);
+        }
+        items.add(item);
       } else {
         items.add(
           buildRemoteMediaItem(
@@ -210,8 +220,9 @@ class PlaybackSourceResolver {
     Map<String, dynamic> track,
     int trackId,
     Map<String, dynamic> extras,
-    String? likedAccountId,
-  ) {
+    String? likedAccountId, {
+    bool playlistMp3 = false,
+  }) {
     final bitrateKbps = track['bitrateKbps'] ?? track['bitrate_kbps'];
     final sampleRateHz = track['sampleRateHz'] ?? track['sample_rate_hz'];
     final contentType = track['contentType'] ?? track['content_type'];
@@ -230,8 +241,21 @@ class PlaybackSourceResolver {
     final analysisOverrides = compactAnalysisOverrides(
       track['analysisOverrides'] ?? track['analysis_overrides'],
     );
+    final seconds = track['duration'] as int? ?? 0;
+    final milliseconds = track['playlistDurationMs'];
+    // Queue DJ's catalog geometry is not an extent proof. Keep the existing
+    // seconds geometry for unrelated sources and clients.
+    final playlistDuration = playlistMp3 &&
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.macOS &&
+            milliseconds is int &&
+            milliseconds > 0 &&
+            milliseconds ~/ 1000 == seconds
+        ? milliseconds
+        : null;
     final playbackExtras = {
       ...extras,
+      if (playlistDuration != null) 'playlistDurationMs': playlistDuration,
       if (track['analysisStatus'] != null)
         'analysisStatus': track['analysisStatus'],
       if (track['analysis_status'] != null)
@@ -269,7 +293,9 @@ class PlaybackSourceResolver {
       title: track['title'] as String? ?? 'Unknown',
       artist: track['artist'] as String? ?? 'Unknown Artist',
       album: track['album'] as String? ?? 'Unknown Album',
-      duration: Duration(seconds: track['duration'] as int? ?? 0),
+      duration: playlistDuration == null
+          ? Duration(seconds: seconds)
+          : Duration(milliseconds: playlistDuration),
       artUri: artworkUri,
       extras: playbackExtras,
     );
@@ -297,10 +323,12 @@ class PlaybackSourceResolver {
     int trackId,
     String localPath, {
     String? likedAccountId,
+    bool playlistMp3 = false,
   }) {
     // No `url`/`expiresAt`: a local artifact never expires and must not be
     // refreshed against a signed URL. `localPath` is the local-source marker.
-    return _mediaItem(track, trackId, {'localPath': localPath}, likedAccountId);
+    return _mediaItem(track, trackId, {'localPath': localPath}, likedAccountId,
+        playlistMp3: playlistMp3);
   }
 
   static MediaItem buildRemoteMediaItem(
@@ -329,7 +357,8 @@ class PlaybackSourceResolver {
               if (descriptor.storageKeyVersion != null)
                 'storageKeyVersion': descriptor.storageKeyVersion,
             },
-            likedAccountId),
+            likedAccountId,
+            playlistMp3: audioFileExtension(descriptor) == 'mp3'),
         descriptor);
   }
 }

@@ -280,6 +280,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                                         .surfaceContainerHighest
                                     : Colors.transparent,
                                 child: TrackTile(
+                                  fullRowArtwork: true,
                                   title: row.title,
                                   artist: row.artist,
                                   album: row.album,
