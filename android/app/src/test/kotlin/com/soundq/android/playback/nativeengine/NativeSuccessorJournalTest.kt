@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import androidx.media3.common.MediaItem
@@ -16,6 +17,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.soundq.android.playback.CLOCK_SEEK
 import com.soundq.android.playback.ClockSeek
+import com.soundq.android.playback.HeldAccountCollector
 import com.soundq.android.playback.PlaybackProjection
 import com.soundq.android.playback.PlayerClockMode
 import com.soundq.android.playback.projectPlayerClock
@@ -261,6 +263,7 @@ class NativeSuccessorJournalTest {
         for (pastDeadline in listOf(false, true)) Fixture(authoredSuccessor = false).use { f ->
             f.armNatural()
             val incoming = checkNotNull(f.hardware.assignment(1))
+            val outgoing = checkNotNull(f.hardware.assignment(0))
             lateinit var operation: ListenableFuture<*>
             f.whileRotationSaving {
                 assertTrue(f.hardware.crossNatural(buffered = true))
@@ -280,6 +283,18 @@ class NativeSuccessorJournalTest {
                 assertFalse(f.hardware.bufferedOutput(1))
                 assertTrue(f.accepted.isEmpty())
                 if (pastDeadline) {
+                    f.hardware.heldUnloadDeck = 1
+                    try {
+                        f.drain("receipt deadline detached B and entered its exact unassign") { f.hardware.unassignPending() == 1 }
+                        assertEquals(incoming, f.hardware.assignment(1))
+                        assertEquals(outgoing, f.hardware.assignment(0))
+                        assertTrue(f.readers.take(2).none { it.closed })
+                        // Deliver a fresh periodic sample while only B's drain and
+                        // the same-account save are still held, before A can retire.
+                        assertEquals(outgoing, f.captureOwnerPoll().decks[0].identity)
+                        shadowOf(Looper.getMainLooper()).idle()
+                        assertFalse("Stop still owes B's exact drain", operation.isDone)
+                    } finally { f.hardware.heldUnloadDeck = -1 }
                     f.drain("the same Stop completed ordinary teardown without a publishable receipt") {
                         operation.isDone && f.retirementSettled()
                     }
@@ -411,6 +426,45 @@ class NativeSuccessorJournalTest {
                 assertEquals(listOf(0, 0), f.hardware.plays)
                 assertFalse(f.readers[2].closed)
             }
+        }
+    }
+
+    @Test fun accountVersionAloneSupersedesStopWhileDetachedBDrains() {
+        val accountCollector = HeldAccountCollector()
+        Fixture(authoredSuccessor = false, accountObserverDispatcher = accountCollector).use { f ->
+            f.armNatural()
+            val outgoing = checkNotNull(f.hardware.assignment(0))
+            val incoming = checkNotNull(f.hardware.assignment(1))
+            f.hardware.publishNaturalReceipt = false
+            assertTrue(f.hardware.crossNatural(buffered = true))
+            f.hardware.heldUnloadDeck = 1
+            try {
+                ServiceTransportPlayer(f.player) { true }.stop()
+                val stop = f.pendingOperations().single()
+                f.drain("Stop acknowledged its exact cut Pause") { f.hardware.acknowledgedHandoffPause() == (1 to incoming) }
+                assertNotNull(f.grants.remove(f.uris[1]))
+                f.drain("B detached and awaits exact unassign") { f.hardware.unassignPending() == 1 }
+                assertFalse(stop.isDone)
+                f.holdNativePoll().use {
+                    val epoch = field(f.player, "epoch")
+                    val version = f.accountVersion()
+                    f.retireAccount() // Same account ID, new version; both retirement observers are held.
+                    assertNotEquals(version, f.accountVersion())
+                    f.hardware.heldUnloadDeck = -1
+                    f.drain("old Stop settled after exact B drain") { stop.isDone }
+                    assertTrue(stop.isCancelled)
+                    assertEquals(epoch, field(f.player, "epoch"))
+                    assertEquals(outgoing, f.hardware.assignment(0))
+                    assertFalse(f.readers[0].closed)
+                    assertNull(f.hardware.assignment(1)); assertTrue(f.readers[1].closed)
+                    assertTrue(f.accepted.isEmpty()); assertEquals(listOf(0), f.hardware.plays)
+                }
+            } finally {
+                f.hardware.heldUnloadDeck = -1
+                assertTrue(accountCollector.release() > 0)
+            }
+            f.drain("real account retirement drained A") { f.readers[0].closed && f.retirementSettled() }
+            assertNull(f.hardware.assignment(0)); assertTrue(f.queue().isEmpty())
         }
     }
 
@@ -2149,7 +2203,8 @@ class NativeSuccessorJournalTest {
         @Synchronized override fun close(handle: Long): Boolean { closeCalls.incrementAndGet(); decks.fill(null); return true }
     }
 
-    private class Fixture(authoredSuccessor: Boolean = true, encoded: Boolean = false, includePlayNextRow: Boolean = false) : AutoCloseable {
+    private class Fixture(authoredSuccessor: Boolean = true, encoded: Boolean = false, includePlayNextRow: Boolean = false,
+        accountObserverDispatcher: MainCoroutineDispatcher = Dispatchers.Main) : AutoCloseable {
         @Volatile private var refuseSave = false
         @Volatile private var gateSave: (() -> Unit)? = null
         private val root = Files.createTempDirectory("native-successor-journal-").toFile()
@@ -2218,7 +2273,7 @@ class NativeSuccessorJournalTest {
                     val reader = Reader(current).also { readers += it }
                     return NativePlaybackSource.BorrowedOriginal(reader, 0, DURATION, admissions[i].row.canonicalId, current)
                 }
-            })
+            }, accountObserverDispatcher = accountObserverDispatcher)
             journal = field(player, "journal") as NativeListeningJournal
             ownerThread = field(field(player, "owner"), "thread") as HandlerThread
             player.setMediaItems(if (authoredSuccessor) items else items.take(1))
@@ -2414,6 +2469,7 @@ class NativeSuccessorJournalTest {
             } finally { release.countDown(); gateSave=null; worker.shutdownNow() }
         }
         fun accountCurrent(grant: MediaGrant) = graph.session.remoteCurrent(grant.scope)
+        fun accountVersion() = graph.session.version()
 
         fun retireAccount() {
             graph.session.revoke()
@@ -2465,6 +2521,15 @@ class NativeSuccessorJournalTest {
         fun captureOwnerPoll(): NativeCallbackSnapshot {
             shadowOf(ownerThread.looper).idleFor(Duration.ofMillis(50))
             return NativeCallbackSnapshot.parse(player.nativeDiagnostics())
+        }
+        fun holdNativePoll(): AutoCloseable {
+            val owner = field(player, "owner")
+            val handler = field(owner, "handler") as Handler
+            val poll = field(owner, "poll") as Runnable
+            assertTrue(handler.hasCallbacks(poll))
+            handler.removeCallbacks(poll)
+            shadowOf(Looper.getMainLooper()).idle() // Deliver any already-posted poll under the old account.
+            return AutoCloseable { handler.post(poll) }
         }
         fun runMainThrough(stage: String, predicate: () -> Boolean) {
             val main = shadowOf(Looper.getMainLooper())

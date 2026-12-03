@@ -2717,12 +2717,21 @@ internal class NativeCallbackPlayer(
         val deck = snapshot.decks.getOrNull(ordinaryDeck) ?: return
         if (!selectedLoaded || deck.identity != ordinaryIdentity || deck.generation != ordinaryIdentity) return
         val scope = queueScope
-        val current = if (preview == null && previewPreparation != null && scope != null && activeGrant?.device == null) {
+        val detachedStop = naturalCommands?.takeIf { it.unprojectedDrain != null }
+        val current = if (preview == null && scope != null && activeGrant?.device == null &&
+            (previewPreparation != null || detachedStop != null)) {
             // Credential publication cannot split these samples: an ordinary grant
             // refused during Saving is not evidence of retirement after the save.
             synchronized(graph.session) {
                 val assigned = assignmentCurrent()
-                if (!assigned && graph.session.discoveryReadState(scope) is DiscoveryReadState.Saving) return
+                if (!assigned) {
+                    if (previewPreparation != null && graph.session.discoveryReadState(scope) is DiscoveryReadState.Saving) return
+                    // B is already detached, but this Stop still owns A's retirement
+                    // behind B's exact drain. A withheld bearer must not advance its epoch.
+                    if (detachedStop != null && ownsNaturalCommands(detachedStop) && detachedStop.pendingStops.any { !it.isDone } &&
+                        activeGrant?.let { grants[activeUri] === it } == true &&
+                        graph.session.radioRealmReadiness(scope) == RemoteReadiness.Saving) return
+                }
                 assigned
             }
         } else assignmentCurrent()
