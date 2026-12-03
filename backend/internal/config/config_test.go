@@ -321,12 +321,15 @@ func TestLoadSourceQualityLLMDefaultsInvalidTimeout(t *testing.T) {
 }
 
 func TestLoadAnalyzerDisabledByDefault(t *testing.T) {
-	for _, key := range []string{"ANALYZER_ENABLED", "ANALYZER_BASE_URL", "ANALYZER_AUTH_TOKEN", "ANALYZER_TIMEOUT_MS", "ANALYZER_CONCURRENCY"} {
+	for _, key := range []string{"ANALYZER_ENABLED", "ANALYZER_BASE_URL", "ANALYZER_AUTH_TOKEN", "ANALYZER_TIMEOUT_MS", "ANALYZER_CONCURRENCY", "ANALYZER_SOURCE_TIMING_PROOF"} {
 		withUnsetEnv(t, key)
 	}
 	cfg := Load()
 	if cfg.AnalyzerEnabled {
 		t.Fatal("AnalyzerEnabled = true with no config, want disabled")
+	}
+	if cfg.AnalyzerSourceTimingProof {
+		t.Fatal("source timing proof must be opt-in")
 	}
 	if cfg.AnalyzerTimeout != 90*time.Second {
 		t.Fatalf("AnalyzerTimeout = %s, want default 90s", cfg.AnalyzerTimeout)
@@ -342,8 +345,12 @@ func TestLoadAnalyzerEnabledWhenBaseURLConfigured(t *testing.T) {
 	t.Setenv("ANALYZER_AUTH_TOKEN", "secret-token")
 	t.Setenv("ANALYZER_TIMEOUT_MS", "2500")
 	t.Setenv("ANALYZER_CONCURRENCY", "3")
+	t.Setenv("ANALYZER_SOURCE_TIMING_PROOF", "true")
 
 	cfg := Load()
+	if !cfg.AnalyzerSourceTimingProof {
+		t.Fatal("explicit source timing proof opt-in was ignored")
+	}
 	if !cfg.AnalyzerEnabled {
 		t.Fatal("AnalyzerEnabled = false with base URL, want enabled")
 	}

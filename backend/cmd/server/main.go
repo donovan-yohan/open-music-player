@@ -825,11 +825,12 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	})
 	matcherHandlers := matcher.NewHandler(matcherService, trackRepo)
 	serviceAnalyzerClient, err := analyzer.NewServiceClient(analyzer.ServiceConfig{
-		Enabled:   cfg.AnalyzerEnabled,
-		BaseURL:   cfg.AnalyzerBaseURL,
-		AuthToken: cfg.AnalyzerAuthToken,
-		Timeout:   cfg.AnalyzerTimeout,
-		Client:    fixtureAnalyzerHTTP,
+		Enabled:           cfg.AnalyzerEnabled,
+		BaseURL:           cfg.AnalyzerBaseURL,
+		AuthToken:         cfg.AnalyzerAuthToken,
+		Timeout:           cfg.AnalyzerTimeout,
+		SourceTimingProof: cfg.AnalyzerSourceTimingProof,
+		Client:            fixtureAnalyzerHTTP,
 	})
 	if err != nil {
 		log.Error(ctx, "Failed to initialize analyzer client", map[string]interface{}{
