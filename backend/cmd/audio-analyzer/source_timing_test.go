@@ -108,7 +108,9 @@ func generatedGaplessMP3(t *testing.T, rate, frames int) []byte {
 		binary.LittleEndian.PutUint16(pcm[4*i+2:], uint16(left/3))
 	}
 	out := filepath.Join(t.TempDir(), "encoder-output.mp3")
-	cmd := exec.Command("ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-i", "pipe:0", "-codec:a", "libmp3lame", "-q:a", "5", out)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-i", "pipe:0", "-codec:a", "libmp3lame", "-q:a", "5", out)
 	cmd.Stdin = io.MultiReader(bytes.NewReader(wav), bytes.NewReader(pcm))
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("encode gapless MP3: %v: %s", err, output)

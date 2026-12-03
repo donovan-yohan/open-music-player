@@ -215,6 +215,7 @@ func (s *analyzerServer) routes() http.Handler {
 }
 
 func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
+	received := time.Now()
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
@@ -245,8 +246,9 @@ func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), analyzeRequestTimeout)
 	defer cancel()
+	cutoff := sourceTimingCutoff(ctx, received, r.Header.Values(analyzer.SourceTimingBudgetHeader), r.Header.Get(analyzer.SourceTimingDeadlineHeader))
 	select {
 	case s.mirSlots <- struct{}{}:
 		defer func() { <-s.mirSlots }()
@@ -273,7 +275,6 @@ func (s *analyzerServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	if s.analyzeMIR != nil {
 		mir, err = s.analyzeMIR(ctx, s.mirHelper, s.beatModel, source.path, analysis.sampleCount, len(samples), s.spectral)
 	} else {
-		cutoff := sourceTimingCutoff(ctx, r.Header.Get(analyzer.SourceTimingDeadlineHeader))
 		mir, err = runMIRAnalysis(ctx, s.mirHelper, s.beatModel, source, analysis.sampleCount, len(samples), s.spectral, cutoff)
 	}
 	if err != nil {

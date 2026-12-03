@@ -19,6 +19,7 @@ const (
 
 	// These govern optional proof only, not the ordinary HTTP timeout.
 	SourceTimingDeadlineHeader  = "X-OpenMusicPlayer-Source-Timing-Deadline-Ms"
+	SourceTimingBudgetHeader    = "X-OpenMusicPlayer-Source-Timing-Budget-Ms"
 	SourceTimingResponseReserve = 2 * time.Second
 )
 
@@ -204,7 +205,10 @@ func (c *ServiceClient) Analyze(ctx context.Context, req Request) (*Result, erro
 				deadline = clientDeadline
 			}
 		}
-		if cutoff := deadline.Add(-SourceTimingResponseReserve); cutoff.After(now) {
+		cutoff := deadline.Add(-SourceTimingResponseReserve)
+		if budgetMS := cutoff.Sub(now).Milliseconds(); budgetMS > 0 {
+			httpReq.Header.Set(SourceTimingBudgetHeader, fmt.Sprint(budgetMS))
+			// Older opt-in workers only understand the absolute cutoff.
 			httpReq.Header.Set(SourceTimingDeadlineHeader, fmt.Sprint(cutoff.UnixMilli()))
 		}
 	}

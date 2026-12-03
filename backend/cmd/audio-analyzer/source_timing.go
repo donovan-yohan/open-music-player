@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -22,6 +21,7 @@ const (
 	maxNativeProofPCMBytes = 512 << 20
 	maxEncodedProofBytes   = 512 << 20
 	sourceTimingBudget     = 3 * time.Second
+	analyzeRequestTimeout  = 2 * time.Minute
 )
 
 // Both decoders open this one completed, private download. Its identity is
@@ -60,19 +60,48 @@ type sourceTimingReceipt struct {
 
 // The caller's cutoff authorizes optional work only. Ordinary analysis keeps its
 // existing service context even for a missing, stale or shorter caller cutoff.
-func sourceTimingCutoff(ctx context.Context, wire string) time.Time {
-	ms, err := strconv.ParseInt(wire, 10, 64)
-	if err != nil || ms <= 0 || ctx.Err() != nil {
+func sourceTimingCutoff(ctx context.Context, received time.Time, relative []string, absolute string) time.Time {
+	if ctx.Err() != nil {
 		return time.Time{}
 	}
-	now := time.Now()
-	cutoff := now.Add(time.UnixMilli(ms).Sub(now))
+	var remaining time.Duration
+	if relative != nil {
+		// Only an absent budget permits the legacy fallback.
+		if len(relative) != 1 {
+			return time.Time{}
+		}
+		ms, err := strconv.ParseInt(relative[0], 10, 64)
+		if err != nil || ms <= 0 {
+			return time.Time{}
+		}
+		// Prefer the clock-independent budget; an absolute timestamp cannot
+		// safely break ties between unsynchronized clocks. Anchor at ingress,
+		// not at MIR completion. The caller's reserve must cover transit to
+		// this point and response/cleanup afterwards; HTTP provides no way
+		// to recover arbitrary one-way delay from these headers.
+		if ms > analyzeRequestTimeout.Milliseconds() {
+			ms = analyzeRequestTimeout.Milliseconds()
+		}
+		remaining = time.Duration(ms) * time.Millisecond
+	} else {
+		ms, err := strconv.ParseInt(absolute, 10, 64)
+		if err != nil || ms <= 0 {
+			return time.Time{}
+		}
+		// Compatibility only: a wall deadline can shorten, but cannot
+		// expand, this conservative receipt-origin window for old callers.
+		remaining = time.UnixMilli(ms).Sub(received)
+		if remaining > sourceTimingBudget {
+			remaining = sourceTimingBudget
+		}
+	}
+	cutoff := received.Add(remaining)
 	if deadline, ok := ctx.Deadline(); ok {
 		if local := deadline.Add(-analyzer.SourceTimingResponseReserve); local.Before(cutoff) {
 			cutoff = local
 		}
 	}
-	if !cutoff.After(now) {
+	if !cutoff.After(received) {
 		return time.Time{}
 	}
 	return cutoff
@@ -104,23 +133,31 @@ func runMIRTimingOffer(ctx context.Context, cmd *exec.Cmd, source downloadedAnal
 			_ = cmd.Wait()
 		}
 	}()
-	scan := bufio.NewScanner(stdout)
-	scan.Buffer(nil, maxMIRResponseBytes+1)
-	if !scan.Scan() {
-		if scan.Err() != nil {
-			return mirAnalysis{}, fmt.Errorf("read MIR response: %w", scan.Err())
-		}
+	// Decode a whole JSON value without waiting for a newline or EOF: an
+	// offering helper is waiting for our decision before sending more data.
+	ordinary := &io.LimitedReader{R: stdout, N: maxMIRResponseBytes + 1}
+	decoder := json.NewDecoder(ordinary)
+	var result mirAnalysis
+	decodeErr := decoder.Decode(&result)
+	if decoder.InputOffset() > maxMIRResponseBytes || (decodeErr != nil && ordinary.N == 0) {
+		return mirAnalysis{}, fmt.Errorf("MIR response exceeds %d byte limit", maxMIRResponseBytes)
+	}
+	if decodeErr == io.EOF {
+		_ = stdin.Close()
 		if err := cmd.Wait(); err != nil {
 			return mirAnalysis{}, fmt.Errorf("MIR analysis failed: %v: %s", err, stderr.String())
 		}
 		return mirAnalysis{}, fmt.Errorf("MIR response was empty")
 	}
-	result, err := parseMIRResponse(scan.Bytes())
-	if err != nil {
-		return mirAnalysis{}, err
+	if decodeErr != nil {
+		return mirAnalysis{}, fmt.Errorf("parse MIR response: %w", decodeErr)
 	}
 	if !result.SourcePCMOffer {
 		// A pre-offer helper emits exactly one JSON result and exits normally.
+		_ = stdin.Close()
+		if !mirJSONEnded(decoder, ordinary) {
+			return mirAnalysis{}, fmt.Errorf("invalid trailing data or byte limit exceeded in MIR response")
+		}
 		if err := cmd.Wait(); err != nil {
 			return mirAnalysis{}, fmt.Errorf("MIR analysis failed: %v: %s", err, stderr.String())
 		}
@@ -145,12 +182,22 @@ func runMIRTimingOffer(ctx context.Context, cmd *exec.Cmd, source downloadedAnal
 		return result, nil
 	}
 	_ = stdin.Close()
+	// Count a separate bounded message, preserving any bytes the first
+	// decoder read past the ordinary object (normally just its newline).
+	proof := &io.LimitedReader{R: io.MultiReader(decoder.Buffered(), stdout), N: maxMIRResponseBytes + 1}
+	proofDecoder := json.NewDecoder(proof)
 	var fingerprint sourceTimingFingerprint
-	if !scan.Scan() || json.Unmarshal(scan.Bytes(), &fingerprint) != nil || cmd.Wait() != nil || proofCtx.Err() != nil {
+	if proofDecoder.Decode(&fingerprint) != nil || !mirJSONEnded(proofDecoder, proof) || cmd.Wait() != nil || proofCtx.Err() != nil {
 		return result, nil
 	}
 	result.sourceTiming = source.proveTiming(proofCtx, fingerprint)
 	return result, nil
+}
+
+func mirJSONEnded(decoder *json.Decoder, limit *io.LimitedReader) bool {
+	var extra json.RawMessage
+	// EOF at the synthetic limit is not proof that the helper finished.
+	return decoder.Decode(&extra) == io.EOF && limit.N > 0
 }
 
 func (s downloadedAnalysisSource) canProveTiming() bool {

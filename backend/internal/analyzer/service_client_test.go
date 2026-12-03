@@ -40,6 +40,9 @@ func TestSourceTimingRequestWithOlderWorkerContract(t *testing.T) {
 				if got := r.Header.Get(SourceTimingDeadlineHeader); (got != "") != tc.wantHeader {
 					t.Errorf("optional deadline header = %q, expect presence %v", got, tc.wantHeader)
 				}
+				if got := r.Header.Get(SourceTimingBudgetHeader); (got != "") != tc.wantHeader {
+					t.Errorf("optional budget header = %q, expect presence %v", got, tc.wantHeader)
+				}
 				// The old worker ignores unknown headers and emits no timing proof.
 				// Ensure the client has not changed the ordinary JSON request at all.
 				var body struct {

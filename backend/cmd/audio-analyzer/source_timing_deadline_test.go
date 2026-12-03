@@ -107,16 +107,92 @@ func TestSourceTimingTimeoutStillReturnsOrdinaryHTTPResult(t *testing.T) {
 	}
 }
 
-func TestSourceTimingDeadlineCompatibilityHTTP(t *testing.T) {
+func TestSourceTimingAcrossWorkerClockSkewHTTP(t *testing.T) {
+	const callerTimeout = 3400 * time.Millisecond
 	for _, tc := range []struct {
-		name   string
-		header func() string
+		name                                       string
+		clockBehind, dispatchHold, ordinaryRelease time.Duration
+		wantHash                                   bool
 	}{
-		{"old-client", func() string { return "" }},
-		{"zero", func() string { return "0" }},
-		{"stale", func() string { return fmt.Sprint(time.Now().Add(-time.Second).UnixMilli()) }},
-		{"malformed", func() string { return "bad" }},
-		{"old-helper", func() string { return fmt.Sprint(time.Now().Add(15 * time.Second).UnixMilli()) }},
+		{"worker-behind-late-ordinary", 2500 * time.Millisecond, 0, 2500 * time.Millisecond, false},
+		{"worker-behind-held-hash", 2500 * time.Millisecond, 200 * time.Millisecond, 1100 * time.Millisecond, true},
+		{"worker-ahead-held-hash", -2500 * time.Millisecond, 200 * time.Millisecond, 1100 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			helper, markers := timingDeadlineHelper(t, "slow-hash", true)
+			route := timingDeadlineServer(helper)
+			dispatched := make(chan time.Time, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Subtracting a worker clock that is behind by d is equivalent to
+				// adding d to the absolute wire date. The relative value stays intact.
+				ms, err := strconv.ParseInt(r.Header.Get(analyzer.SourceTimingDeadlineHeader), 10, 64)
+				if err != nil {
+					t.Errorf("missing compatibility deadline: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				r.Header.Set(analyzer.SourceTimingDeadlineHeader, strconv.FormatInt(ms+tc.clockBehind.Milliseconds(), 10))
+				time.Sleep(tc.dispatchHold)
+				dispatched <- time.Now()
+				route.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			client, err := analyzer.NewServiceClient(analyzer.ServiceConfig{
+				Enabled: true, BaseURL: server.URL, Timeout: callerTimeout, SourceTimingProof: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := time.Now()
+			release := started.Add(tc.ordinaryRelease)
+			t.Setenv("TEST_MIR_RELEASE_NS", strconv.FormatInt(release.UnixNano(), 10))
+			result, err := client.Analyze(t.Context(), analyzer.Request{TrackID: 42, StorageKey: "opaque/object"})
+			finished := time.Now()
+			receipt := <-dispatched
+			cutoff := receipt.Add(callerTimeout - analyzer.SourceTimingResponseReserve)
+			observed, readErr := os.ReadFile(markers)
+			t.Logf("ordinary release >= %v; dispatch %v; receipt cutoff %v; result %v; stages %q", release.Sub(started), receipt.Sub(started), cutoff.Sub(started), finished.Sub(started), observed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertOrdinaryTimingResult(t, result)
+			wantStages := "offer\nordinary\n"
+			earliest := release
+			if tc.wantHash {
+				wantStages += "hash\n"
+				earliest = cutoff.Add(-10 * time.Millisecond) // wire millisecond flooring and request setup
+			}
+			if readErr != nil || string(observed) != wantStages {
+				t.Fatalf("expected stages %q, got %q (%v)", wantStages, observed, readErr)
+			}
+			if finished.Before(earliest) || finished.After(earliest.Add(650*time.Millisecond)) || !finished.Before(started.Add(callerTimeout)) {
+				t.Fatalf("ordinary reply outside measured window: %v, earliest %v", finished.Sub(started), earliest.Sub(started))
+			}
+		})
+	}
+}
+
+func TestSourceTimingDeadlineCompatibilityHTTP(t *testing.T) {
+	future := func() string { return fmt.Sprint(time.Now().Add(15 * time.Second).UnixMilli()) }
+	past := func() string { return fmt.Sprint(time.Now().Add(-time.Second).UnixMilli()) }
+	const ordinary = "ordinary\n"
+	const proof = "offer\nordinary\nhash\nnative\n"
+	for _, tc := range []struct {
+		name       string
+		absolute   func() string
+		budget     []string
+		wantStages string
+	}{
+		{"old-client", nil, nil, ordinary},
+		{"zero", func() string { return "0" }, nil, ordinary},
+		{"stale", past, nil, ordinary},
+		{"malformed", func() string { return "bad" }, nil, ordinary},
+		{"old-helper", future, nil, ordinary},
+		{"absolute-only", future, nil, proof},
+		{"present-empty-budget", future, []string{""}, ordinary},
+		{"malformed-budget", future, []string{"bad"}, ordinary},
+		{"duplicate-budget", future, []string{"3000", ""}, ordinary},
+		{"valid-budget-with-stale-absolute", past, []string{"3000"}, proof},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// An inherited old capability must not opt even a legacy helper in.
@@ -128,8 +204,11 @@ func TestSourceTimingDeadlineCompatibilityHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cutoff := tc.header(); cutoff != "" {
-				req.Header.Set(analyzer.SourceTimingDeadlineHeader, cutoff)
+			if tc.absolute != nil {
+				req.Header.Set(analyzer.SourceTimingDeadlineHeader, tc.absolute())
+			}
+			for _, value := range tc.budget {
+				req.Header.Add(analyzer.SourceTimingBudgetHeader, value)
 			}
 			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 			if err != nil {
@@ -148,8 +227,52 @@ func TestSourceTimingDeadlineCompatibilityHTTP(t *testing.T) {
 			}
 			assertOrdinaryTimingResult(t, &analyzer.Result{SummaryJSON: response.Summary, ProvenanceJSON: response.Provenance})
 			observed, err := os.ReadFile(markers)
-			if err != nil || string(observed) != "ordinary\n" {
-				t.Fatalf("unexpected proof stage: %q (%v)", observed, err)
+			if err != nil || string(observed) != tc.wantStages {
+				t.Fatalf("expected stages %q, got %q (%v)", tc.wantStages, observed, err)
+			}
+		})
+	}
+}
+
+func TestSourceTimingHelperJSONFramingHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name, stages, wantError string
+	}{
+		{"legacy-pretty", "ordinary\n", ""},
+		{"legacy-compact", "ordinary\n", ""},
+		{"legacy-trailing", "ordinary\n", "MIR response"},
+		{"ordinary-truncated", "offer\nordinary\n", "unexpected EOF"},
+		{"ordinary-oversized", "offer\nordinary\n", "byte limit"},
+		{"offer-pretty", "offer\nordinary\nhash\nnative\n", ""},
+		{"proof-truncated", "offer\nordinary\nhash\n", ""},
+		{"proof-malformed", "offer\nordinary\nhash\n", ""},
+		{"proof-oversized", "offer\nordinary\nhash\n", ""},
+		{"proof-trailing", "offer\nordinary\nhash\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			helper, markers := timingDeadlineHelper(t, tc.name, false)
+			server := httptest.NewServer(timingDeadlineServer(helper))
+			t.Cleanup(server.Close)
+			client, err := analyzer.NewServiceClient(analyzer.ServiceConfig{
+				Enabled: true, BaseURL: server.URL, Timeout: 6 * time.Second, SourceTimingProof: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.Analyze(t.Context(), analyzer.Request{TrackID: 42, StorageKey: "opaque/object"})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected ordinary response error containing %q, got %v", tc.wantError, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertOrdinaryTimingResult(t, result)
+			}
+			observed, err := os.ReadFile(markers)
+			if err != nil || string(observed) != tc.stages {
+				t.Fatalf("expected helper stages %q, got %q (%v)", tc.stages, observed, err)
 			}
 		})
 	}
@@ -216,23 +339,39 @@ frames = int(sys.argv[sys.argv.index('--waveform-frames') + 1])
 result = dict(spectral_bands={k: [0.2] * frames for k in ('low', 'mid', 'high')},
     spectral_normalization=1, spectral_provenance='librosa-mel-bands-v2', spectral_channel_set='bands3-v1')
 fingerprint = dict(rate_hz=48000, channels=1, frames=997, sha256='0'*64)
-if mode == 'near':
-    time.sleep(max(0, (int(os.environ['TEST_MIR_RELEASE_NS']) - time.time_ns()) / 1e9))
+if release := os.environ.get('TEST_MIR_RELEASE_NS'):
+    time.sleep(max(0, (int(release) - time.time_ns()) / 1e9))
 if os.environ.get('OMP_MIR_SOURCE_TIMING') == '1':
     result['source_pcm'] = fingerprint
-if os.environ.get('OMP_MIR_SOURCE_TIMING_OFFER') == '1' and mode != 'old-helper':
+if os.environ.get('OMP_MIR_SOURCE_TIMING_OFFER') == '1' and mode != 'old-helper' and not mode.startswith('legacy-'):
     result['source_pcm_offer'] = True
     record('offer')
 record('ordinary')
-print(json.dumps(result), flush=True)
+if mode == 'ordinary-truncated':
+    print(json.dumps(result)[:-1], flush=True)
+    sys.exit(0)
+if mode == 'ordinary-oversized':
+    result['padding'] = 'x' * (2 << 20)
+print(json.dumps(result, indent=2 if mode in ('legacy-pretty', 'offer-pretty') else None), flush=True)
+if mode == 'legacy-trailing':
+    print('not JSON', flush=True)
 if result.get('source_pcm_offer') and sys.stdin.buffer.read(1) == b'1':
     record('hash')
     if mode == 'slow-hash':
         time.sleep(5)
     with open(sys.argv[-1], 'rb') as f:
         encoded = f.read()
-    print(json.dumps(dict(pcm=fingerprint, encoded_sha256=hashlib.sha256(encoded).hexdigest(),
-        encoded_bytes=len(encoded))), flush=True)
+    proof = dict(pcm=fingerprint, encoded_sha256=hashlib.sha256(encoded).hexdigest(), encoded_bytes=len(encoded))
+    if mode == 'proof-oversized':
+        proof['padding'] = 'x' * (2 << 20)
+    if mode == 'proof-truncated':
+        sys.stdout.write(json.dumps(proof)[:-1])
+    elif mode == 'proof-malformed':
+        print('{"pcm": false}', flush=True)
+    else:
+        print(json.dumps(proof, indent=2 if mode == 'offer-pretty' else None), flush=True)
+    if mode == 'proof-trailing':
+        print('not JSON', flush=True)
 `), 0600); err != nil {
 		t.Fatal(err)
 	}

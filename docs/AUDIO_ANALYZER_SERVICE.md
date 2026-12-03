@@ -56,16 +56,24 @@ ordered PCM sequence. Equal media durations or equal frame counts do not suffice
 Otherwise ordinary analysis remains available with no receipt. An upgraded
 result writer replaces or removes the prior receipt on a successful result.
 
-The backend opts in with the private `X-OpenMusicPlayer-Source-Timing-Deadline-Ms`
-request header. It sends a UTC Unix-millisecond cutoff two seconds before the
-earlier of its HTTP client timeout and its context deadline. The analyzer also
-reserves two seconds before its own deadline. Keep the callers' and analyzer's
-clocks synchronized; this is a cross-host cutoff, not a change to the ordinary
-request timeout. Missing, expired, or invalid cutoffs never authorize proof.
-Once ordinary MIR is ready, the analyzer allows at most three seconds total
-(and never past the earlier cutoff) for both hashes and the independent FFmpeg
-comparison. If optional work fails or times out, the ordinary result still
-returns. Older clients and workers can exchange ordinary results without proof.
+The backend opts in with the private `X-OpenMusicPlayer-Source-Timing-Budget-Ms`
+request header. It sends the remaining milliseconds to the earlier of its HTTP
+client timeout and context deadline, minus two seconds. The analyzer starts this
+budget on its monotonic clock at request receipt and also reserves two seconds
+before its own deadline. The caller's two-second reserve must cover time from
+budget calculation to receipt plus proof cleanup and response delivery; this
+protocol cannot guarantee delivery under arbitrary transit delays. The ordinary
+analysis itself must also finish in time for the caller to receive it.
+
+The backend still sends `X-OpenMusicPlayer-Source-Timing-Deadline-Ms` for older
+opt-in workers, whose absolute cutoff still depends on clock synchronization.
+An upgraded analyzer only uses that wall-clock cutoff if the budget header is
+absent, and clamps legacy authorization to three seconds from request receipt.
+Invalid or expired authorization does not start proof. Once ordinary MIR is
+ready, both hashes and the independent FFmpeg comparison share at most three
+seconds of budget and are canceled at the analyzer's optional cutoff if it
+comes first. If proof fails or times out, the analyzer returns the ordinary
+result. Older clients and workers can exchange ordinary results without proof.
 
 Roll out the backend result-writer change first, with the flag off, and drain
 all old writers before enabling it. Old writers merge provenance and can leave
