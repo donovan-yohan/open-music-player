@@ -124,7 +124,7 @@ func TestSourceTimingDeadlineCompatibilityHTTP(t *testing.T) {
 			helper, markers := timingDeadlineHelper(t, tc.name, false)
 			server := httptest.NewServer(timingDeadlineServer(helper))
 			t.Cleanup(server.Close)
-			req, err := http.NewRequest(http.MethodPost, server.URL+"/analyze", strings.NewReader(`{"storage_key":"opaque/object"}`))
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/analyze", strings.NewReader(`{"storage_key":"opaque/object"}`))
 			if err != nil {
 				t.Fatal(err)
 			}

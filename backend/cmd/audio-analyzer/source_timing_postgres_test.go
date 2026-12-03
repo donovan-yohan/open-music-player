@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/openmusicplayer/backend/internal/analyzer"
 	analysisdb "github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/processor"
