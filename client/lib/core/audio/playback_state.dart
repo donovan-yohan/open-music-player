@@ -9,7 +9,7 @@ import '../cache/playback_cache_manager.dart';
 import '../engine/click_audition_projection.dart';
 import '../engine/click_auditioner.dart';
 import '../engine/engine_audio_source_resolver.dart'
-    show isAuthoredObjectRejection;
+    show isAuthoredObjectRejection, requireMatchingAuthoredRendition;
 import '../engine/macos_signed_queue_transport.dart';
 import '../engine/playback_engine.dart';
 import '../engine/voice.dart' show JustAudioVoice;
@@ -125,8 +125,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   List<StreamSubscription> _subscriptions = [];
 
   bool _isPlaying = false;
-  bool _shuffleEnabled = false;
-  LoopMode _loopMode = LoopMode.off;
   String? _playbackError;
   bool _isResolvingSignedUrl = false;
   PlaybackContext? _playbackContext;
@@ -209,6 +207,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// running. Held here — not in the sheet — because the queue it describes is
   /// this object's state.
   _MixPreviewSnapshot? _mixPreview;
+  bool _resumeListeningAfterPreview = false;
 
   /// Guards against a second continuation starting while one is still fetching
   /// or appending. The controller emits at most one exhaustion per completion,
@@ -230,7 +229,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   List<MediaItem> get queue => _queueController.queue;
   int? get currentIndex => _queueController.currentIndex;
   bool get shuffleEnabled => _shuffleEnabled;
-  LoopMode get loopMode => _loopMode;
+  LoopMode get loopMode => _queueController.loopMode;
+  bool get _shuffleEnabled => _queueController.shuffleEnabled;
   bool get canSkipNext => _queueController.canSkipNext;
   bool get canSkipPrevious => _queueController.canSkipPrevious;
   bool get hasPreviousInPlayOrder => _queueController.hasPreviousInPlayOrder;
@@ -1091,12 +1091,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     });
   }
 
-  /// Live global mix timeline state for the waveform surface. This is the raw
-  /// engine clock/model contract, not the source-relative player position.
+  /// Global timeline clock and model, excluding a staged checkpoint trial.
   Stream<int> get timelinePositionMsStream =>
-      _queueController.engine.positionMsStream;
-  int get timelinePositionMs => _queueController.engine.positionMs;
-  TimelineModel get timelineModel => _queueController.engine.model;
+      _queueController.timelinePositionMsStream;
+  int get timelinePositionMs => _queueController.timelinePositionMs;
+  TimelineModel get timelineModel => _queueController.timelineModel;
   int? sourcePositionMsForQueueItemId(String queueItemId) {
     final clip = uniqueMixClipForQueueItemId(timelineModel, queueItemId);
     if (clip == null || !clip.isActiveAt(timelinePositionMs)) return null;
@@ -1179,11 +1178,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   bool get supportsNativePreparedPlayback =>
       _queueController.engine.supportsNativePreparedPlayback;
   bool get usesNativePreparedPlayback =>
-      _queueController.engine.usesNativeBackend;
+      _queueController.usesNativePreparedPlayback;
 
   /// Accepted live targets only, never a second playhead or persisted document.
   Map<String, Map<String, double>> get liveStemOverrides =>
-      _queueController.engine.liveStemOverrides;
+      _queueController.liveStemOverrides;
 
   /// Restores authored source-time replay after the owning native block ACK.
   Future<void> clearStemOverrides(String queueItemId) =>
@@ -1346,19 +1345,31 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _persistQueue(isStartupSeed: isStartupSeed);
         notifyListeners();
       }),
-      _queueController.shuffleEnabledStream.listen((enabled) {
+      _queueController.shuffleEnabledStream.listen((_) {
         final isStartupSeed = !_receivedInitialShuffleEmission;
         _receivedInitialShuffleEmission = true;
-        _shuffleEnabled = enabled;
         _persistQueue(isStartupSeed: isStartupSeed);
         notifyListeners();
       }),
-      _queueController.loopModeStream.listen((mode) {
+      _queueController.loopModeStream.listen((_) {
         final isStartupSeed = !_receivedInitialLoopModeEmission;
         _receivedInitialLoopModeEmission = true;
-        _loopMode = mode;
         _persistQueue(isStartupSeed: isStartupSeed);
         notifyListeners();
+      }),
+      _queueController.snapshotStream
+          .map((snapshot) => snapshot.playing || snapshot.cues.isEmpty
+              ? null
+              : (snapshot.cues, snapshot.globalPosition))
+          .distinct()
+          .listen((cursor) {
+        // A paused ruler move can leave the same occurrence selected and
+        // change only global time (including within a silent gap).
+        if (cursor != null &&
+            _persistenceReady &&
+            !_queueController.session.continuationAllowed) {
+          _persistQueue();
+        }
       }),
       _queueController.queueExhaustedStream.listen((event) {
         unawaited(_handleQueueExhausted(event));
@@ -1746,29 +1757,45 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final generation = ++_playRequestGeneration;
     await accountRetirement;
     if (!_isCurrentPlayRequest(generation)) return;
-    _mixPreview ??= _MixPreviewSnapshot(
-      queue: List<MediaItem>.from(_queueController.queue),
-      session: _queueController.session,
-      currentIndex: _queueController.currentIndex,
-      position: _queueController.snapshot.localPosition,
-      playing: _queueController.snapshot.playing,
-      context: _playbackContext,
-    );
+    final account = _accountGeneration;
+    if (!_isCurrentAccount(account)) return;
+    if (_mixPreview == null) {
+      final borrowed = await _queueController.captureQueueForMixPreview(
+        legacySignerScope: _signedAudioUrlService.captureRequestScope(),
+      );
+      if (!_isCurrentPlayRequest(generation) || !_isCurrentAccount(account)) {
+        return;
+      }
+      _mixPreview = _MixPreviewSnapshot(borrowed, _playbackContext, account);
+      _resumeListeningAfterPreview = borrowed.wasPlaying;
+    }
 
     await _queueController.pause();
     if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    final items = await _sourceResolver.resolveQueue(
-      tracks,
-      startIndex: seamIndex,
-      keepUnavailableClips: true,
-      stillCurrent: () => _isCurrentPlayRequest(generation),
-    );
+    final List<MediaItem> items;
+    try {
+      items = await _sourceResolver.resolveQueue(
+        tracks,
+        startIndex: seamIndex,
+        keepUnavailableClips: true,
+        stillCurrent: () => _isCurrentPlayRequest(generation),
+      );
+    } on SignedAudioUrlException {
+      // A retired preview owns neither the resolved sources nor their errors.
+      if (!_isCurrentPlayRequest(generation)) return;
+      rethrow;
+    }
     if (_disposed || !_isCurrentPlayRequest(generation)) return;
     final session = MixSession.fromMixPlan(plan: plan, queue: items);
+    // Drain an already-scheduled listening write before handing the Queue
+    // to the preview. A later timer must not sample the borrowed Queue.
+    if (_persistenceTimer != null) _flushPersistence();
     await _queueController.setQueue(
       items,
       initialIndex: seamIndex,
       session: session,
+      isMixPreview: true,
+      guard: () => _isCurrentPlayRequest(generation),
     );
     if (_disposed || !_isCurrentPlayRequest(generation)) return;
     _playbackContext = context;
@@ -1794,35 +1821,52 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// item, same position, and playing only if it was playing before. A no-op
   /// when no preview is running, so callers can always call it on teardown.
   Future<void> endMixSeamPreview() async {
-    _cancelContinuation();
     final snapshot = _mixPreview;
-    if (snapshot == null) return;
-    _mixPreview = null;
-    _transportCommandGeneration++;
-    final generation = ++_playRequestGeneration;
-
-    await _queueController.pause();
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    _playbackContext = snapshot.context;
-    if (snapshot.queue.isEmpty) {
-      await _queueController.setQueue(const []);
-      if (_disposed || !_isCurrentPlayRequest(generation)) return;
-      notifyListeners();
+    if (snapshot == null ||
+        !_isCurrentAccount(snapshot.accountGeneration) ||
+        !snapshot.queue.signedSourcesCurrent) {
       return;
     }
-    await _queueController.setQueue(
+    final transport = ++_transportCommandGeneration;
+    final generation = ++_playRequestGeneration;
+    bool ownsIntent() =>
+        _isCurrentAccount(snapshot.accountGeneration) &&
+        _isCurrentPlayRequest(generation) &&
+        transport == _transportCommandGeneration;
+    bool current() =>
+        ownsIntent() &&
+        identical(_mixPreview, snapshot) &&
+        snapshot.queue.signedSourcesCurrent;
+
+    _cancelContinuation();
+    if (!current()) return;
+    await _queueController.pause(guard: current);
+    if (!current()) return;
+    int? incarnation;
+    TimelineModel? model;
+    bool installedCurrent() =>
+        ownsIntent() &&
+        incarnation == _queueController.queueIncarnation &&
+        identical(model, _queueController.engine.model);
+    final accepted = await _queueController.returnQueueFromMixPreview(
       snapshot.queue,
-      initialIndex: snapshot.currentIndex ?? 0,
-      session: snapshot.session,
+      guard: current,
+      installedCurrent: installedCurrent,
+      onInstall: () {
+        // Retargets before commit keep the original loan. After commit, the
+        // restored Queue owns both its context and the next preview capture.
+        _playbackContext = snapshot.context;
+        _mixPreview = null;
+        incarnation = _queueController.queueIncarnation;
+        model = _queueController.engine.model;
+      },
     );
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    await _queueController.seek(snapshot.position);
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    if (snapshot.playing) {
-      await _queueController.play();
+    if (!accepted || !installedCurrent()) return;
+    if (_resumeListeningAfterPreview) {
+      await _queueController.play(
+          guard: () => installedCurrent() && _resumeListeningAfterPreview);
     }
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    notifyListeners();
+    if (installedCurrent()) notifyListeners();
   }
 
   /// True while a seam preview has borrowed the listening queue.
@@ -2277,6 +2321,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final captured = _queueController.captureAuthoredSourceTarget(arrangement);
     if (captured == null || !guard()) return null;
     final scope = _signedAudioUrlService.captureRequestScope();
+    AuthSessionScope? itemScope(MediaItem item) =>
+        authoredPlaybackScopeForItem(item) ??
+        signedSourceBindingForItem(item)?.authScope;
+
     final refresh = <int, int>{};
     for (final entry in captured.demand.entries) {
       final item = entry.value.item;
@@ -2299,10 +2347,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         !_queueController.session.continuationAllowed &&
         generation == _queueController.queueSourceGeneration &&
         snapshot.sessionId == arrangement.sessionId &&
-        captured.demand.values.every((entry) =>
-            authoredPlaybackScopeForItem(entry.item)?.isCurrent ??
-            signedSourceBindingForItem(entry.item)?.authScope.isCurrent ??
-            true);
+        captured.demand.values
+            .every((entry) => itemScope(entry.item)?.isCurrent ?? true);
     final generation = _queueController.queueSourceGeneration;
     bool current() => canPlay(generation) && captured.isCurrent();
     if (!current()) return null;
@@ -2310,12 +2356,20 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return rejectedCueId == null ? () => canPlay(generation) : null;
     }
 
+    final incumbentClips = {
+      for (final clip in _queueController.engine.model.clips) clip.id: clip,
+    };
+    AuthSessionScope? admitted;
+    for (final index in refresh.keys) {
+      admitted = itemScope(captured.demand[index]!.item);
+      if (admitted != null) break;
+    }
     final Map<int, SignedAudioDescriptor> descriptors;
     try {
-      descriptors = await _signedAudioUrlService.requireAuthoredDescriptors(
+      descriptors = await _signedAudioUrlService.availableDescriptors(
           refresh.values,
           stillCurrent: current,
-          scope: scope);
+          scope: admitted ?? scope);
     } catch (_) {
       if (!current()) return null;
       rethrow;
@@ -2324,20 +2378,44 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final changes = <int, ({MediaItem item, bool differentRendition})>{};
     for (final entry in refresh.entries) {
       final descriptor = descriptors[entry.value];
-      if (descriptor == null) continue;
-      final item = captured.demand[entry.key]!.item;
-      final replacement = _withRenewedDescriptor(item, descriptor);
-      bindAuthoredPlaybackScope(
-          replacement.item, authoredPlaybackScopeForItem(item) ?? scope);
+      final demand = captured.demand[entry.key]!;
+      final item = demand.item;
+      final ({MediaItem item, bool differentRendition}) replacement;
+      if (descriptor == null) {
+        // Only a validated explicit missing-audio row can omit a descriptor.
+        // Keep the occurrence but do not retain the retired signing grant.
+        final extras = Map<String, dynamic>.of(item.extras ?? const {})
+          ..remove('url')
+          ..remove('expiresAt')
+          ..['audioUnavailable'] = true;
+        replacement =
+            (item: item.copyWith(extras: extras), differentRendition: false);
+        copyPlaybackAnalysisOrigin(item, replacement.item);
+      } else {
+        final incumbent = incumbentClips[demand.cueId];
+        if (incumbent == null) return null;
+        requireMatchingAuthoredRendition(incumbent, descriptor);
+        replacement = _withRenewedDescriptor(item, descriptor);
+      }
+      bindAuthoredPlaybackScope(replacement.item, itemScope(item) ?? scope);
       changes[entry.key] = replacement;
     }
-    bool canInstall() =>
-        current() &&
-        descriptors.values.every((descriptor) =>
-            descriptor.sourceBinding?.authScope.isCurrent ?? true);
+    if (arrangement.cues.every((cue) =>
+        (changes[cue.queueIndex]?.item ?? cue.mediaItem)
+            .extras?['audioUnavailable'] ==
+        true)) {
+      throw const SignedAudioUrlException(
+          code: 'AUDIO_UNAVAILABLE',
+          message: 'None of the arrangement clips have available audio.');
+    }
+    bool grantsAreCurrent() => descriptors.values.every(
+        (descriptor) => descriptor.sourceBinding?.authScope.isCurrent ?? true);
+    bool canInstall() => current() && grantsAreCurrent();
     final installed =
         await _queueController.renewAuthoredSources(changes, guard: canInstall);
-    return installed == null ? null : () => canPlay(installed);
+    return installed == null
+        ? null
+        : () => canPlay(installed) && grantsAreCurrent();
   }
 
   /// Capture the exact ordinary selection before URL I/O; only a successful
@@ -2371,37 +2449,47 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
 
     bool current() => ownsSelection(sourceGeneration);
+    bool canPlayCurrent() =>
+        current() &&
+        (index == null ||
+            playbackSourceAuthorityForItem(queue[index])?.call() != false);
     if (!current()) return null;
-    if (sourceAlreadyRenewed || item == null || index == null) return current;
+    if (sourceAlreadyRenewed || item == null || index == null) {
+      return canPlayCurrent;
+    }
     // A local-backed item plays from an on-device file and never expires, so it
     // must never trigger a signed-URL refresh (which would hit the network and,
     // when offline, mask the real failure).
-    if (localArtifactPath(item) != null) return current;
+    if (localArtifactPath(item) != null) return canPlayCurrent;
     final trackId = int.tryParse(item.id);
-    if (trackId == null || trackId <= 0) return current;
+    if (trackId == null || trackId <= 0) return canPlayCurrent;
     if (!forceRefresh) {
       final expiresAt = item.extras?['expiresAt'];
       final parsed = expiresAt is String ? DateTime.tryParse(expiresAt) : null;
       if (parsed == null ||
           !SignedAudioDescriptor(trackId: trackId, url: '', expiresAt: parsed)
               .shouldRefreshSoon()) {
-        return current;
+        return canPlayCurrent;
       }
     }
 
     final SignedAudioDescriptor descriptor;
     try {
       descriptor = await _signedAudioUrlService.requireDescriptor(trackId);
-    } on SignedAudioUrlException {
-      if (!current()) return null;
+    } on SignedAudioUrlException catch (error) {
+      if (!current() || error.code == 'PLAYBACK_URL_REQUEST_RETIRED') {
+        return null;
+      }
       rethrow;
     }
     // A joined Play or newer Pause retires transport, not acknowledged bytes.
-    // An unbound renewal still needs the incumbent's admitted auth lifetime.
+    // Keep the existing rendition fence. A legacy incumbent may be replaced
+    // by a genuinely fresh issue, but only the new issuer can admit its URL.
     bool canPublish() =>
         _isCurrentAccount(account) &&
         (admittedScope?.isCurrent ?? true) &&
-        (descriptor.sourceBinding?.authScope.isCurrent ?? true);
+        (descriptor.sourceBinding?.authScope.isCurrent ?? true) &&
+        (descriptor.issuer?.isCurrent() ?? true);
     bool canInstall() => current() && canPublish();
     if (!canInstall()) return null;
     final installed = await _queueController.renewQueueItemSource(
@@ -2410,7 +2498,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       guard: canInstall,
       canPublish: canPublish,
     );
-    return installed == null ? null : () => ownsSelection(installed);
+    return installed == null
+        ? null
+        : () => canPublish() && ownsSelection(installed);
   }
 
   ({MediaItem item, bool differentRendition}) _withRenewedDescriptor(
@@ -2631,6 +2721,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   @override
   Future<void> pause() async {
+    _resumeListeningAfterPreview = false;
     _cancelContinuation();
     _transportCommandGeneration++;
     _cancelPendingPlayRequests();
@@ -2752,33 +2843,38 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final store = _persistence;
     if (store == null) return;
     final accountGeneration = _accountGeneration;
+    final playGeneration = _playRequestGeneration;
+    final transportGeneration = _transportCommandGeneration;
+    bool current() =>
+        _isCurrentAccount(accountGeneration) &&
+        _isCurrentPlayRequest(playGeneration) &&
+        transportGeneration == _transportCommandGeneration &&
+        !_persistenceDirty;
 
     try {
       await accountRetirement;
-      if (!_isCurrentAccount(accountGeneration)) return;
+      if (!current()) return;
       final snapshot = await store.load();
-      if (!_isCurrentAccount(accountGeneration)) return;
-      if (snapshot.isEmpty) return;
+      if (!current() || snapshot.isEmpty) return;
+      final authored = snapshot.session?.continuationAllowed == false;
+      final scope =
+          authored ? _signedAudioUrlService.captureRequestScope() : null;
+      bool restoreCurrent() => current() && (scope?.isCurrent ?? true);
       final prepared =
           snapshot.session?.clips.any((clip) => clip.stemEdits != null) == true;
       final resolved = prepared
           ? await _preparedMediaItems(snapshot.tracks)
           : await _sourceResolver.resolveQueue(snapshot.tracks,
               startIndex: snapshot.currentIndex,
-              keepUnavailableClips:
-                  snapshot.session?.continuationAllowed == false,
-              stillCurrent: snapshot.session?.continuationAllowed == false
-                  ? () =>
-                      _isCurrentAccount(accountGeneration) && !_persistenceDirty
-                  : null);
+              keepUnavailableClips: authored,
+              stillCurrent: restoreCurrent);
+      if (!restoreCurrent() || resolved.length != snapshot.tracks.length) {
+        return;
+      }
       final items = [
         for (var index = 0; index < resolved.length; index++)
           _withPersistedOrigin(resolved[index], snapshot.tracks[index]),
       ];
-      if (items.isEmpty || !_isCurrentAccount(accountGeneration)) return;
-      // A queue change made while loading/resolving is newer than the durable
-      // startup snapshot. Leave it authoritative and replay it in [finally].
-      if (_persistenceDirty) return;
       final index = snapshot.currentIndex.clamp(0, items.length - 1);
       var restoredSession = snapshot.session;
       if (!kIsWeb &&
@@ -2804,30 +2900,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           restoredSession = downgraded;
         }
       }
-      if (restoredSession?.clips.any((clip) => clip.stemEdits != null) ==
-          true) {
-        await _queueController.engine.selectPreparedBackend();
-      }
-      if (!_isCurrentAccount(accountGeneration)) return;
-      await _queueController.setQueue(
+      await _queueController.restoreQueue(
         items,
-        initialIndex: index,
+        checkpoint: snapshot,
         session: restoredSession,
+        guard: restoreCurrent,
       );
-      if (!_isCurrentAccount(accountGeneration)) return;
-      // Playback modes are restored against the rebuilt queue: shuffle has to
-      // run after setQueue so the fresh permutation covers the restored items
-      // (setQueue always resets the play order to linear).
-      await setLoopMode(snapshot.loopMode);
-      if (snapshot.shuffleEnabled) {
-        await setShuffleEnabled(true);
-      }
-      if (snapshot.positionMs > 0) {
-        await _queueController.seek(
-          Duration(milliseconds: snapshot.positionMs),
-        );
-      }
-      // Deliberately stay paused: restore never auto-plays.
     } catch (error) {
       // A failed restore leaves the player empty; the queue is re-resolved on
       // the next explicit play. Never turn this into a user-facing error.
@@ -2840,11 +2918,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       // that deliberately clears stale storage.
       if (accountGeneration == _accountGeneration) _persistenceReady = true;
       if (accountGeneration == _accountGeneration && _persistenceDirty) {
-        _persistenceDirty = false;
         _persistQueue();
       }
     }
   }
+
+  /// Drives the ordinary, nonempty install lane in mounted Queue fixtures
+  /// without bypassing startup restore admission or publishing a clear first.
+  @visibleForTesting
+  Future<bool> installResolvedQueueForTesting(
+          List<MediaItem> items, MixSession session) =>
+      _queueController.setQueue(items, session: session);
 
   /// Restamps the persisted queue-item origin onto a re-resolved item.
   ///
@@ -2863,15 +2947,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   void _persistQueue({bool isStartupSeed = false}) {
     final store = _persistence;
     if (store == null || _accountPersistenceSuppressed) return;
-    // The throwaway preview queue must never win the persistence race: if the
-    // process dies mid-preview, the next launch should restore the listening
-    // queue, not a seam preview. endMixSeamPreview restores and re-persists.
-    if (_mixPreview != null) return;
+    if (_queueController.isMixPreviewQueue) return;
     if (!_persistenceReady) {
       if (!isStartupSeed) _persistenceDirty = true;
       return;
     }
 
+    // A deferred startup write can now run against an admitted listening Queue.
+    _persistenceDirty = false;
     _persistenceTimer?.cancel();
     _persistenceTimer = Timer(_persistenceDebounce, _flushPersistence);
   }
@@ -2883,16 +2966,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (store == null || !_persistenceReady || _accountPersistenceSuppressed) {
       return;
     }
+    if (_queueController.isMixPreviewQueue) return;
     final currentQueue = queue;
+    final accepted = _queueController.snapshot;
+    final session = _queueController.session;
     final snapshot = currentQueue.isEmpty
         ? const QueueSnapshot()
         : QueueSnapshot(
             tracks: currentQueue.map(mediaItemToPlaybackJson).toList(),
-            currentIndex: currentIndex ?? 0,
-            positionMs: position.inMilliseconds,
-            shuffleEnabled: _shuffleEnabled,
-            loopMode: _loopMode,
-            session: _queueController.session,
+            currentIndex: accepted.currentQueueIndex ?? 0,
+            positionMs: accepted.localPosition.inMilliseconds,
+            globalPositionMs: session.continuationAllowed
+                ? null
+                : accepted.globalPosition.inMilliseconds,
+            shuffleEnabled: shuffleEnabled,
+            shuffleTraversal: _queueController.checkpointShuffleTraversal,
+            loopMode: loopMode,
+            session: session,
           );
     unawaited(store.save(snapshot).catchError((Object _) {
       if (kDebugMode) debugPrint('Queue checkpoint save failed');
@@ -3031,19 +3121,9 @@ class DjPlaybackSignal {
 /// The listening queue captured before a seam preview takes over playback.
 @immutable
 class _MixPreviewSnapshot {
-  const _MixPreviewSnapshot({
-    required this.queue,
-    required this.session,
-    required this.currentIndex,
-    required this.position,
-    required this.playing,
-    required this.context,
-  });
+  const _MixPreviewSnapshot(this.queue, this.context, this.accountGeneration);
 
-  final List<MediaItem> queue;
-  final MixSession session;
-  final int? currentIndex;
-  final Duration position;
-  final bool playing;
+  final BorrowedMixPreviewQueue queue;
   final PlaybackContext? context;
+  final int accountGeneration;
 }

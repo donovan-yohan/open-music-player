@@ -42,6 +42,7 @@ class _ControlVoice extends FakeVoice {
   _NativeGate? gainGate;
   _NativeGate? playGate;
   _NativeGate? tuningGate;
+  _NativeGate? resyncGate;
   final gates = <_NativeGate>[];
   int playCalls = 0;
   int gainCalls = 0;
@@ -100,6 +101,8 @@ class _ControlVoice extends FakeVoice {
         playGate = gate;
       case 'tuning':
         tuningGate = gate;
+      case 'resync':
+        resyncGate = gate;
     }
     return gate;
   }
@@ -108,8 +111,18 @@ class _ControlVoice extends FakeVoice {
   int? driftMs(int expectedLocalPositionMs) => reportedDrift;
 
   @override
-  Future<void> resync(int expectedLocalPositionMs) =>
-      seekLocal(expectedLocalPositionMs);
+  Future<void> resync(int expectedLocalPositionMs) async {
+    final gate = resyncGate;
+    final fails = failOperation == 'resync';
+    resyncGate = null;
+    try {
+      if (gate != null) await gate.wait();
+      if (fails) Error.throwWithStackTrace(nativeError, nativeStack);
+      await seekLocal(expectedLocalPositionMs);
+    } finally {
+      gate?.settled.complete();
+    }
+  }
 
   @override
   bool get isReady => readyOverride ?? super.isReady;
@@ -597,7 +610,58 @@ void main() {
     await scenario.future;
   });
 
-  test('drift resync seek failure revokes reads and retains async error',
+  for (final replace in [false, true]) {
+    test(
+        'old resync failure cannot revoke the ${replace ? 'reused Voice owner' : 'new seek on the same owner'}',
+        () async {
+      final reported = Completer<AsyncError>();
+      final scenario = Completer<void>();
+      runZonedGuarded(() {
+        () async {
+          final r = _Rig(
+              maxVoices: 1, driftInterval: const Duration(milliseconds: 1));
+          await r.start();
+          await r.clock.play();
+          await r.pool.syncAt(0);
+          final voice = r.voice;
+          final old = r.capture()!;
+          final resync = voice.hold('resync');
+          voice.failOperation = 'resync';
+          voice.reportedDrift = 1000;
+          await resync.entered.future.timeout(const Duration(seconds: 2));
+          voice.reportedDrift = null;
+          voice.failOperation = null;
+          if (replace) {
+            await r.pool.stop();
+            await r.pool.start();
+          }
+          await r.pool.syncAt(0, forceSeek: true);
+          expect(r.voice, same(voice));
+          expect(voice.loads, hasLength(replace ? 2 : 1));
+          expect(r.pool.hasStartedCue('a'), isTrue);
+          final fresh = r.capture()!;
+          final plays = voice.playCalls;
+          await _refused(old);
+          resync.open();
+          final error =
+              await reported.future.timeout(const Duration(seconds: 2));
+          expect(error.error, same(voice.nativeError));
+          expect(error.stackTrace.toString(), voice.nativeStack.toString());
+          expect(await fresh.read((_) async => 91), 91);
+          expect(r.pool.hasStartedCue('a'), isTrue);
+          expect(r.clock.isBufferingHeld, isFalse);
+          expect(voice.playCalls, plays);
+        }()
+            .then<void>((_) => scenario.complete(),
+                onError: scenario.completeError);
+      }, (error, stack) {
+        if (!reported.isCompleted) reported.complete(AsyncError(error, stack));
+      });
+      await scenario.future;
+    });
+  }
+
+  test('held drift resync failure revokes reads and cannot claim start',
       () async {
     final reported = Completer<void>();
     final scenario = Completer<void>();
@@ -611,8 +675,17 @@ void main() {
         await r.clock.play();
         await r.pool.syncAt(0);
         final old = r.capture()!;
+        expect(r.pool.hasStartedCue('a'), isTrue);
+        final plays = r.voice.playCalls;
+        final resync = r.voice.hold('resync');
         r.voice.failOperation = 'seek';
         r.voice.reportedDrift = 1000;
+        await resync.entered.future.timeout(const Duration(seconds: 2));
+        r.voice.stream.add(const VoiceEvent(VoiceEventKind.ready));
+        await Future<void>.delayed(Duration.zero);
+        expect(r.pool.hasStartedCue('a'), isFalse);
+        expect(r.clock.isBufferingHeld, isTrue);
+        resync.open();
         await reported.future;
         expect(observed, same(r.voice.nativeError));
         expect(observedStack.toString(), r.voice.nativeStack.toString());
@@ -620,6 +693,9 @@ void main() {
         r.voice.failOperation = null;
         await r.readyAndSync();
         expect(r.capture(), isNull);
+        expect(r.pool.hasStartedCue('a'), isFalse);
+        expect(r.clock.isBufferingHeld, isTrue);
+        expect(r.voice.playCalls, plays);
         expect(r.voice.loads, hasLength(1));
         expect(r.voice.releaseCalls, 0);
         expect(r.resolver.releases, 0);

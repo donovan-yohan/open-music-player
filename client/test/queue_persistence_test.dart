@@ -279,6 +279,77 @@ void main() {
       }
     });
 
+    test(
+        '#595 shuffle traversal round-trips only for the same positioned occurrences',
+        () {
+      final tracks = [_track(1), _track(2), _track(1)];
+      final session = MixSession.fromQueue(
+        sessionId: 'scoped_shuffle',
+        queue: [
+          for (final track in tracks)
+            MediaItem(
+                id: '${track['id']}',
+                title: '${track['title']}',
+                duration: Duration(seconds: track['duration'] as int)),
+        ],
+      );
+      final order = [
+        for (final i in [2, 0, 1]) session.clips[i].queueItemId
+      ];
+      final wire = {
+        ...QueueSnapshot(
+                tracks: tracks,
+                accountId: 'owner',
+                currentIndex: 2,
+                shuffleEnabled: true,
+                session: session)
+            .toJson(),
+        'shuffleTraversal': order,
+      };
+      final restored = QueueSnapshot.decode(jsonEncode(wire));
+      expect(restored.toJson()['shuffleTraversal'], order);
+      expect(
+          restored.withAccountId('owner').toJson()['shuffleTraversal'], order);
+      expect(restored.scopedTo('owner').toJson()['shuffleTraversal'], order);
+      expect(restored.scopedTo(null).toJson()['shuffleTraversal'], order);
+      expect(restored.currentIndex, 2);
+      for (final malformed in [
+        null,
+        'not a list',
+        [0, 2, 1],
+        [order[0], order[0], order[2]],
+        ['foreign-occurrence', order[1], order[2]],
+        order.take(2).toList(),
+        [...order, 'overflow'],
+      ]) {
+        final value = QueueSnapshot.decode(
+            jsonEncode({...wire, 'shuffleTraversal': malformed}));
+        expect(value.toJson(), containsPair('shuffleEnabled', true));
+        expect(value.toJson(), isNot(contains('shuffleTraversal')));
+        expect(value.session!.toJson(), session.toJson());
+      }
+      for (final override in <Map<String, dynamic>>[
+        {
+          'tracks': [tracks[1], tracks[0], tracks[2]]
+        },
+        {
+          'tracks': [...tracks, null]
+        },
+        {'session': null},
+        {'shuffleEnabled': false},
+        {
+          'session': {
+            ...session.toJson(),
+            'clips': [for (final clip in session.clips) clip.toJson(), null]
+          }
+        },
+      ]) {
+        final value = QueueSnapshot.decode(jsonEncode({...wire, ...override}));
+        expect(value.isEmpty, isFalse);
+        expect(value.toJson(), isNot(contains('shuffleTraversal')));
+      }
+    });
+
     test('shuffle-off snapshots round-trip as linear playback', () {
       final snapshot = QueueSnapshot(
         tracks: [_track(1), _track(2)],

@@ -1,5 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:just_audio/just_audio.dart' show PlayerException;
+
 import '../audio/local_audio_artifact_resolver.dart';
 import '../audio/signed_audio_url_service.dart';
 import '../cache/playback_cache_manager.dart';
@@ -87,11 +90,44 @@ abstract class EngineAudioSourceResolver {
 // denial is not evidence that a previously issued object link was rejected.
 bool isAuthoredObjectRejection(Object error) {
   if (error is SignedAudioUrlException) return false;
-  final message = error.toString().toLowerCase();
-  return RegExp(r'\b403\b').hasMatch(message) ||
-      message.contains('forbidden') ||
-      message.contains('accessdenied') ||
-      message.contains('access denied');
+  // just_audio load converts native failures to PlayerException; seek can
+  // surface a PlatformException directly. Their codes are platform decoder
+  // codes, not HTTP status. When present, use explicit HTTP text instead.
+  final message = switch (error) {
+    PlayerException(:final message) => message,
+    PlatformException(:final message) => message,
+    StateError(:final message) => message,
+    _ => error.toString(),
+  };
+  return message != null && _objectHttp403.hasMatch(message.trim());
+}
+
+// The vendored Dart HTTP reader emits 'HTTP Status Error: <status>'. Native
+// backends may surface HTTP error text, but generic source errors aren't proof.
+final _objectHttp403 = RegExp(
+    r'^(?:Exception: )?(?:Object )?HTTP(?:/\d+(?:\.\d+)?| (?:Status(?: Error)?|Error|Response Code))?[: ]+403(?:[: ]+Forbidden)?$',
+    caseSensitive: false);
+
+/// Use the same admitted object identity for passive and explicit renewal.
+Uri requireMatchingAuthoredRendition(
+    MixClip clip, SignedAudioDescriptor renewed) {
+  final original = Uri.parse(clip.audioSourceRef);
+  final uri = Uri.parse(renewed.url);
+  final revision = clip.signedSource?.sourceRevision;
+  final object = clip.authoredObjectIdentity;
+  if (original.origin != uri.origin ||
+      original.path != uri.path ||
+      original.queryParameters['versionId'] !=
+          uri.queryParameters['versionId'] ||
+      (revision != null && revision != renewed.sourceRevision) ||
+      (object?.etag != null && object?.etag != renewed.etag) ||
+      (object?.size != null && object?.size != renewed.sizeBytes) ||
+      (object?.version != null &&
+          object?.version != renewed.storageKeyVersion)) {
+    throw StateError(
+        'Authored source no longer matches the admitted rendition.');
+  }
+  return uri;
 }
 
 class DirectEngineAudioSourceResolver implements EngineAudioSourceResolver {
@@ -175,22 +211,8 @@ class DirectEngineAudioSourceResolver implements EngineAudioSourceResolver {
         stillCurrent: current, scope: admitted ?? scope);
     if (!current()) return null;
     final renewed = descriptors[trackId]!;
-    final uri = Uri.parse(renewed.url);
-    final revision = clip.signedSource?.sourceRevision;
-    final object = clip.authoredObjectIdentity;
-    if (original.origin != uri.origin ||
-        original.path != uri.path ||
-        original.queryParameters['versionId'] !=
-            uri.queryParameters['versionId'] ||
-        (revision != null && revision != renewed.sourceRevision) ||
-        (object?.etag != null && object?.etag != renewed.etag) ||
-        (object?.size != null && object?.size != renewed.sizeBytes) ||
-        (object?.version != null &&
-            object?.version != renewed.storageKeyVersion)) {
-      throw StateError(
-          'Authored source no longer matches the admitted rendition.');
-    }
-    return ResolvedAudioSource.remote(uri, renewed);
+    return ResolvedAudioSource.remote(
+        requireMatchingAuthoredRendition(clip, renewed), renewed);
   }
 
   @override

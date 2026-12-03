@@ -8,6 +8,7 @@ import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/engine/engine_audio_source_resolver.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
+import 'package:open_music_player/core/engine/timeline_model.dart';
 import 'package:open_music_player/core/engine/voice.dart';
 import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/models/mix_plan.dart';
@@ -92,7 +93,7 @@ class _RejectingSeekVoice extends FakeVoice {
   @override
   Future<void> seekLocal(int localPositionMs) async {
     if (reject() && loads.last.path == '/2.mp3' && loads.last.query.isEmpty) {
-      throw StateError('403 from noncurrent overlapping clip');
+      throw Exception('HTTP Status Error: 403');
     }
     await super.seekLocal(localPositionMs);
   }
@@ -112,6 +113,9 @@ class _ObservedVoice extends FakeVoice {
     this.onSeek,
     this.beforeUnload,
     this.onUnload,
+    this.beforeSeek,
+    this.beforePlay,
+    this.onPlayed,
     this.log,
   ) : super('voice');
 
@@ -119,8 +123,27 @@ class _ObservedVoice extends FakeVoice {
   final void Function(Uri)? onSeek;
   final Future<void> Function(Uri)? beforeUnload;
   final void Function(Uri)? onUnload;
+  final Future<void> Function(Uri, int)? beforeSeek;
+  final Future<void> Function(Uri)? beforePlay;
+  final void Function(_ObservedVoice, Uri)? onPlayed;
   final List<(String, Uri)> log;
   Uri? source;
+  int eventListeners = 0;
+  double gain = 0;
+
+  @override
+  Stream<VoiceEvent> get events => Stream.multi((subscriber) {
+        eventListeners++;
+        final relay = super.events.listen(subscriber.addSync,
+            onError: subscriber.addErrorSync, onDone: subscriber.closeSync);
+        subscriber.onCancel = () {
+          eventListeners--;
+          return relay.cancel();
+        };
+      }, isBroadcast: true);
+
+  @override
+  Future<void> setVolume(double value) async => gain = value;
 
   @override
   Future<void> load(Uri uri, {int initialLocalPositionMs = 0}) async {
@@ -133,13 +156,17 @@ class _ObservedVoice extends FakeVoice {
   @override
   Future<void> seekLocal(int localPositionMs) async {
     onSeek?.call(source!);
+    await beforeSeek?.call(source!, localPositionMs);
     await super.seekLocal(localPositionMs);
   }
 
   @override
   Future<void> play() async {
-    log.add(('Play', source!));
+    final uri = source!;
+    log.add(('Play', uri));
+    await beforePlay?.call(uri);
     await super.play();
+    onPlayed?.call(this, uri);
   }
 
   @override
@@ -156,6 +183,38 @@ class _ObservedVoice extends FakeVoice {
   }
 }
 
+// A receipt at the source-release boundary; the original remote source has
+// no local cache lease. Local-lease drain has separate VoicePool controls.
+class _ObservedRemoteSource extends ResolvedAudioSource {
+  _ObservedRemoteSource(Uri uri, this.onRelease) : super.remote(uri, null);
+  final void Function(Uri) onRelease;
+
+  @override
+  Future<void> release() async {
+    onRelease(uri);
+    await super.release();
+  }
+}
+
+class _ObservedAuthoredResolver extends DirectEngineAudioSourceResolver {
+  const _ObservedAuthoredResolver({
+    required super.signedAudioUrlService,
+    required super.now,
+    required this.onRelease,
+  });
+  final void Function(Uri) onRelease;
+
+  @override
+  Future<ResolvedAudioSource> resolveForDemand(MixClip clip,
+      {required bool Function() stillCurrent}) async {
+    final source =
+        await super.resolveForDemand(clip, stillCurrent: stillCurrent);
+    return !source.isLocal && source.descriptor == null
+        ? _ObservedRemoteSource(source.uri, onRelease)
+        : source;
+  }
+}
+
 class _AuthoredFixture {
   _AuthoredFixture(
     Future<Map<String, dynamic>> Function(List<int>) request, {
@@ -164,7 +223,13 @@ class _AuthoredFixture {
     void Function(Uri)? onSeek,
     Future<void> Function(Uri)? beforeUnload,
     void Function(Uri)? onUnload,
+    Future<void> Function(Uri, int)? beforeSeek,
+    Future<void> Function(Uri)? beforePlay,
+    void Function(_ObservedVoice, Uri)? onPlayed,
+    void Function(Uri)? onSourceRelease,
     Duration? prepareTimeout,
+    int maxVoices = TimelineModel.maxConcurrentVoices,
+    int warmSpareVoices = 1,
     bool deferCleanup = true,
   }) {
     SharedPreferences.setMockInitialValues({});
@@ -177,12 +242,20 @@ class _AuthoredFixture {
       now: () => transportNow,
       uiTickInterval: const Duration(hours: 1),
     );
-    final resolver = DirectEngineAudioSourceResolver(
-      signedAudioUrlService: signer,
-      now: () => clientNow,
-    );
-    FakeVoice makeVoice() =>
-        _ObservedVoice(onLoad, onSeek, beforeUnload, onUnload, log);
+    final resolver = onSourceRelease == null
+        ? DirectEngineAudioSourceResolver(
+            signedAudioUrlService: signer, now: () => clientNow)
+        : _ObservedAuthoredResolver(
+            signedAudioUrlService: signer,
+            now: () => clientNow,
+            onRelease: onSourceRelease);
+    FakeVoice makeVoice() {
+      final voice = _ObservedVoice(onLoad, onSeek, beforeUnload, onUnload,
+          beforeSeek, beforePlay, onPlayed, log);
+      voices.add(voice);
+      return voice;
+    }
+
     engine = prepareTimeout == null
         ? PlaybackEngine.withClock(
             clock: clock,
@@ -196,6 +269,8 @@ class _AuthoredFixture {
               voiceFactory: makeVoice,
               resolver: resolver,
               prepareTimeout: prepareTimeout,
+              maxVoices: maxVoices,
+              warmSpareVoices: warmSpareVoices,
             ),
           );
     playback = PlaybackState(
@@ -223,6 +298,7 @@ class _AuthoredFixture {
   late final PlaybackState playback;
   late final SignedAudioUrlService signer;
   final requests = <List<int>>[];
+  final voices = <_ObservedVoice>[];
   final log = <(String, Uri)>[];
 
   List<String> commands(String filename) => [
@@ -272,7 +348,398 @@ Future<void> _captureDetachedObject403(
   return result.future;
 }
 
+Future<void> _eventTurn() => Future<void>.delayed(Duration.zero);
+
 void main() {
+  test('first rejected B Load retires before its exact unload ACK', () async {
+    final held = Completer<void>();
+    final unloaded = Completer<void>();
+    final initial = Uri.parse('https://example.test/2.mp3');
+    final releasedSources = <Uri>[];
+    var reject = true;
+    final f = _AuthoredFixture(
+      (ids) async => descriptors(ids),
+      prepareTimeout: const Duration(milliseconds: 20),
+      maxVoices: 1,
+      deferCleanup: false,
+      onSourceRelease: releasedSources.add,
+      onLoad: (uri) async {
+        if (uri == initial && reject) {
+          reject = false;
+          throw StateError('Object HTTP 403');
+        }
+      },
+      beforeUnload: (uri) async {
+        if (uri == initial) await held.future;
+      },
+      onUnload: (uri) {
+        if (uri == initial && !unloaded.isCompleted) unloaded.complete();
+      },
+    );
+    try {
+      final p = f.playback;
+      await p.playMixPlan([track(1), track(2), track(3)], plan(3));
+      final pool = f.engine.pool;
+      final canonical = pool.model;
+      final statuses = <Map<String, VoiceEventKind>>[];
+      final refused = Completer<void>();
+      final statusSub = pool.voiceStatusStream.listen((status) {
+        statuses.add(status);
+        if (status['clip-2'] == VoiceEventKind.error && !refused.isCompleted) {
+          refused.complete();
+        }
+      });
+      addTearDown(statusSub.cancel);
+      f.transportNow = f.transportNow.add(const Duration(seconds: 10));
+      f.clock.tickForTest();
+      await _eventTurn();
+      final b = f.voices.singleWhere((voice) => voice.source == initial);
+      expect(f.commands('2.mp3'), ['Load', 'Unload']);
+      expect(pool.activeVoices['clip-2'], same(b));
+      expect(unloaded.isCompleted, isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(f.clock.isBufferingHeld, isTrue);
+      expect(pool.activeVoices['clip-2'], same(b));
+      await refused.future
+          .timeout(const Duration(seconds: 16), onTimeout: () {});
+      expect(pool.activeVoices['clip-2'], isNull,
+          reason: 'refusal must settle before the first native unload ACK');
+      expect(statuses.last['clip-2'], VoiceEventKind.error);
+      expect(f.clock.isBufferingHeld, isFalse);
+      f.clock.tickForTest();
+      await _eventTurn();
+      expect(f.commands('2.mp3'), ['Load', 'Unload']);
+      f.transportNow = f.transportNow.add(const Duration(seconds: 10));
+      f.clock.tickForTest();
+      await _eventTurn();
+      expect(f.commands('3.mp3'), ['Load', 'Play']);
+      expect(pool.activeVoices['clip-3'], isNot(same(b)));
+      expect(b.source, initial);
+      expect(releasedSources, isNot(contains(initial)));
+      expect(unloaded.isCompleted, isFalse);
+      expect(f.requests.single, unorderedEquals([1, 2, 3]));
+      held.complete();
+      await _eventTurn();
+      expect(unloaded.isCompleted, isTrue);
+      expect(releasedSources.where((uri) => uri == initial), [initial]);
+      expect(f.commands('2.mp3'), ['Load', 'Unload']);
+      expect(b.source, isNull);
+      expect(pool.model, same(canonical));
+      await p.seekSessionTimeline(p.snapshot, 10500);
+      await _eventTurn();
+      expect(pool.activeVoices['clip-2'], same(b));
+      expect(f.commands('2.mp3'), ['Load', 'Unload', 'Load', 'Play']);
+    } finally {
+      if (!held.isCompleted) held.complete();
+      await f.close();
+    }
+  });
+
+  for (final retire in [false, true]) {
+    test(
+        'held signer has bounded readiness observation (${retire ? 'retire' : 'timeout and join'})',
+        () async {
+      final held = Completer<void>();
+      final refreshed = Uri.parse('https://example.test/2.mp3?issue=2');
+      final played = <_ObservedVoice>[];
+      var calls = 0;
+      final f = _AuthoredFixture(
+        (ids) async {
+          final result = descriptors(ids);
+          if (++calls == 2) {
+            await held.future;
+            result['urls'].single['url'] = refreshed.toString();
+          }
+          return result;
+        },
+        localA: true,
+        prepareTimeout: const Duration(milliseconds: 20),
+        deferCleanup: false,
+        onLoad: (uri) async {
+          if (uri.path == '/2.mp3' && !uri.hasQuery) {
+            throw StateError('Object HTTP 403');
+          }
+        },
+        onPlayed: (voice, uri) {
+          if (uri == refreshed) played.add(voice);
+        },
+      );
+      try {
+        final p = f.playback;
+        await p.playMixPlan([track(1), track(2)], plan(2, starts: [0, 3000]));
+        final pool = f.engine.pool;
+        final a = pool.activeVoices['clip-1'];
+        f.transportNow = f.transportNow.add(const Duration(seconds: 4));
+        f.clock.tickForTest();
+        await _eventTurn();
+        expect(calls, 2);
+        final b = pool.activeVoices['clip-2']! as _ObservedVoice;
+        expect(f.commands('2.mp3'), ['Load', 'Unload']);
+        expect(b.eventListeners, 1);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        for (var i = 0; i < 8; i++) {
+          final generation = pool.generation;
+          f.transportNow = f.transportNow.add(const Duration(milliseconds: 50));
+          f.clock.tickForTest();
+          await _eventTurn();
+          expect(pool.generation, greaterThan(generation));
+          expect(pool.activeVoices['clip-2'], same(b));
+          expect(b.eventListeners, inInclusiveRange(1, 2));
+        }
+        expect(calls, 2);
+        expect(a?.isPlaying, isTrue);
+        if (retire) {
+          await p.seekSessionTimeline(p.snapshot, 1000);
+          await _eventTurn();
+          expect(pool.activeVoices['clip-2'], isNull);
+          expect(b.eventListeners, 1,
+              reason: 'retirement cancels readiness now');
+          held.complete();
+          await _eventTurn();
+          expect(played, isEmpty);
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 1050));
+          expect(b.eventListeners, 1, reason: 'timeout cancels the listener');
+          f.clock.tickForTest();
+          await _eventTurn();
+          expect(b.eventListeners, inInclusiveRange(1, 2));
+          held.complete();
+          await _eventTurn();
+          expect(played, [same(b)]);
+          expect(b.eventListeners, 1);
+          f.clock.tickForTest();
+          await _eventTurn();
+          expect(played, [same(b)]);
+        }
+      } finally {
+        if (!held.isCompleted) held.complete();
+        await f.close();
+      }
+    });
+  }
+
+  for (final rejectSeek in [false, true]) {
+    test(
+        'authored late join awaits the B-only Seek (${rejectSeek ? 'rejects' : 'ACKs'})',
+        () async {
+      final background = <Object>[];
+      await _captureDetachedObject403(background, () async {
+        final signer = Completer<void>();
+        final seek = Completer<void>();
+        final seekEntered = Completer<int>();
+        final refreshed = Uri.parse('https://example.test/2.mp3?issue=2');
+        var calls = 0;
+        final f = _AuthoredFixture(
+          (ids) async {
+            final descriptorsForCall = descriptors(ids);
+            if (++calls == 2) {
+              await signer.future;
+              descriptorsForCall['urls'].single['url'] = refreshed.toString();
+            }
+            return descriptorsForCall;
+          },
+          localA: true,
+          deferCleanup: false,
+          prepareTimeout: const Duration(milliseconds: 20),
+          onLoad: (uri) async {
+            if (uri.path == '/2.mp3' && !uri.hasQuery) {
+              throw StateError('Object HTTP 403');
+            }
+          },
+          beforeSeek: (uri, target) async {
+            if (uri != refreshed) return;
+            seekEntered.complete(target);
+            await seek.future;
+            if (rejectSeek) throw StateError('Object HTTP 403');
+          },
+        );
+        final pool = f.engine.pool;
+        final statuses = <Map<String, VoiceEventKind>>[];
+        final sub = pool.voiceStatusStream.listen(statuses.add);
+        try {
+          await f.playback
+              .playMixPlan([track(1), track(2)], plan(2, starts: [0, 3000]));
+          final a = pool.activeVoices['clip-1']! as _ObservedVoice;
+          f.transportNow = f.transportNow.add(const Duration(seconds: 4));
+          f.clock.tickForTest();
+          await _eventTurn();
+          final b = pool.activeVoices['clip-2']! as _ObservedVoice;
+          expect(calls, 2);
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          f.transportNow =
+              f.transportNow.add(const Duration(milliseconds: 250));
+          signer.complete();
+          expect(await seekEntered.future.timeout(const Duration(seconds: 2)),
+              1250,
+              reason: 'seek uses the live timeline-to-source cursor');
+          expect(b.eventListeners, 1,
+              reason: 'readiness observer is gone while join owns the seek');
+          for (var i = 0; i < 3; i++) {
+            f.clock.tickForTest();
+            await _eventTurn();
+            expect(f.commands('2.mp3'), ['Load', 'Unload', 'Load']);
+            expect(b.gain, 0);
+            expect(a.isPlaying && a.gain > 0, isTrue);
+          }
+          seek.complete();
+          await _eventTurn();
+          expect(pool.activeVoices['clip-2'], same(b));
+          expect(b.isPlaying, !rejectSeek);
+          expect(statuses.last['clip-2'],
+              rejectSeek ? VoiceEventKind.error : VoiceEventKind.ready);
+          f.clock.tickForTest();
+          await _eventTurn();
+          expect(f.commands('2.mp3'),
+              ['Load', 'Unload', 'Load', if (!rejectSeek) 'Play']);
+          expect(a.isPlaying && a.gain > 0, isTrue);
+          expect(background, isEmpty);
+        } finally {
+          if (!signer.isCompleted) signer.complete();
+          if (!seek.isCompleted) seek.complete();
+          await sub.cancel();
+          await f.close();
+        }
+      });
+    });
+  }
+
+  for (final stale in [false, true]) {
+    test(
+        'authored ruler handles a B-only seek rejection (${stale ? 'superseded' : 'current'})',
+        () async {
+      final entered = Completer<void>();
+      final held = Completer<void>();
+      final seeks = <int>[];
+      final error = StateError('Object HTTP 403');
+      var reject = false;
+      final f = _AuthoredFixture(
+        (ids) async => descriptors(ids),
+        localA: true,
+        deferCleanup: false,
+        beforeSeek: (uri, target) async {
+          if (uri.path != '/2.mp3' || !reject) return;
+          seeks.add(target);
+          entered.complete();
+          await held.future;
+          // No processing event: only this native seek rejects.
+          throw error;
+        },
+      );
+      try {
+        final p = f.playback;
+        await p.playMixPlan([track(1), track(2)], plan(2, overlap: true));
+        final pool = f.engine.pool;
+        final a = pool.activeVoices['clip-1']! as _ObservedVoice;
+        final b = pool.activeVoices['clip-2']! as _ObservedVoice;
+        final statuses = <Map<String, VoiceEventKind>>[];
+        final sub = pool.voiceStatusStream.listen(statuses.add);
+        try {
+          expect(a.isPlaying && b.isPlaying, isTrue);
+          reject = true;
+          await p.seekSessionTimeline(p.snapshot, 4000);
+          await _eventTurn();
+          expect(entered.isCompleted, isTrue);
+          expect(seeks, [4000]);
+          expect([a.isPlaying, b.isPlaying], [false, false]);
+          expect([a.gain, b.gain], [0, 0]);
+          if (stale) {
+            await p.seekSessionTimeline(p.snapshot, 5000);
+            reject = false;
+          }
+          held.complete();
+          await _eventTurn();
+          expect(a.isPlaying, isTrue,
+              reason: 'healthy A must be restored by the current ruler seek');
+          expect(a.gain, greaterThan(0));
+          expect(
+              statuses.any((s) => s['clip-2'] == VoiceEventKind.error), !stale);
+          expect(b.isPlaying, stale);
+          expect(f.commands('2.mp3').where((e) => e == 'Play'),
+              stale ? ['Play', 'Play'] : ['Play']);
+          if (stale) {
+            expect(b.seeks.last, 5000);
+          } else {
+            f.clock.tickForTest();
+            await _eventTurn();
+            expect(b.isPlaying, isFalse);
+            expect(b.gain, 0);
+          }
+          expect(f.requests.single, [2]);
+        } finally {
+          await sub.cancel();
+        }
+      } finally {
+        if (!held.isCompleted) held.complete();
+        await f.close();
+      }
+    });
+  }
+
+  test('explicit Play retries loaded B only after fresh Seek ACK', () async {
+    final entered = Completer<void>();
+    final held = Completer<void>();
+    var rejectPlay = true;
+    var holdSeek = false;
+    final acknowledged = <int>[];
+    final f = _AuthoredFixture(
+      (ids) async => descriptors(ids),
+      localA: true,
+      deferCleanup: false,
+      beforePlay: (uri) async {
+        if (uri.path == '/2.mp3' && rejectPlay) {
+          rejectPlay = false;
+          throw StateError('Play rejected without a processing event');
+        }
+      },
+      beforeSeek: (uri, target) async {
+        if (uri.path == '/2.mp3' && holdSeek && !entered.isCompleted) {
+          entered.complete();
+          await held.future;
+          acknowledged.add(target);
+        }
+      },
+    );
+    final statuses = <Map<String, VoiceEventKind>>[];
+    final sub = f.engine.pool.voiceStatusStream.listen(statuses.add);
+    try {
+      final p = f.playback;
+      await p.playMixPlan([track(1), track(2)], plan(2, overlap: true));
+      await _eventTurn();
+      final b = f.engine.pool.activeVoices['clip-2']!;
+      expect(b.isLoaded && b.isReady, isTrue);
+      expect(b.isPlaying, isFalse);
+      expect(statuses.last['clip-2'], VoiceEventKind.error);
+      for (var i = 0; i < 3; i++) {
+        f.transportNow = f.transportNow.add(const Duration(milliseconds: 50));
+        f.clock.tickForTest();
+        await _eventTurn();
+        expect(f.commands('2.mp3'), ['Load', 'Play']);
+      }
+      await p.pause();
+      holdSeek = true;
+      final retry = p.play();
+      await _eventTurn();
+      expect(entered.isCompleted, isTrue);
+      expect(acknowledged, isEmpty);
+      expect(statuses.last['clip-2'], VoiceEventKind.error);
+      expect(f.commands('2.mp3'), ['Load', 'Play']);
+      held.complete();
+      await retry;
+      await _eventTurn();
+      expect(acknowledged, [150]);
+      expect(f.engine.pool.activeVoices['clip-2'], same(b));
+      expect(statuses.last['clip-2'], VoiceEventKind.ready);
+      expect(b.isPlaying, isTrue);
+      f.clock.tickForTest();
+      await _eventTurn();
+      expect(f.commands('2.mp3'), ['Load', 'Play', 'Play']);
+    } finally {
+      if (!held.isCompleted) held.complete();
+      await sub.cancel();
+      await f.close();
+    }
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
   test('late preview resume must not start the restored paused queue',
       () async {
@@ -591,7 +1058,7 @@ void main() {
     test('selected B renewal ${failCandidate ? 'refusal' : 'commit'} keeps A',
         () async {
       var rejectOldSeek = false;
-      final rejectedCandidate = StateError('403 for the renewed B');
+      final rejectedCandidate = Exception('HTTP Status Error: 403');
       final candidate = Uri.parse('https://example.test/2.mp3?new=1');
       final unloadedCandidate = Completer<void>();
       var issued = 0;
@@ -607,7 +1074,7 @@ void main() {
           localA: true,
           onSeek: (uri) {
             if (rejectOldSeek && uri.path == '/2.mp3' && !uri.hasQuery) {
-              throw StateError('403 seeking B');
+              throw Exception('HTTP Status Error: 403');
             }
           },
           onLoad: (uri) async {
@@ -735,6 +1202,7 @@ void main() {
         final held = Completer<void>();
         final entered = Completer<void>();
         final unloaded = Completer<void>();
+        final firstBPlay = Completer<_ObservedVoice>();
         final refreshed = Uri.parse('https://example.test/2.mp3?issue=2');
         var issued = 0;
         final f = _AuthoredFixture(
@@ -757,7 +1225,12 @@ void main() {
           onLoad: (uri) async {
             if (uri.path == '/2.mp3' &&
                 (!uri.hasQuery || refuse && uri == refreshed)) {
-              throw StateError('403 for authored B');
+              throw Exception('HTTP Status Error: 403');
+            }
+          },
+          onPlayed: (voice, uri) {
+            if (uri == refreshed && !firstBPlay.isCompleted) {
+              firstBPlay.complete(voice);
             }
           },
           beforeUnload: (uri) async {
@@ -845,9 +1318,17 @@ void main() {
             final ready = pool.voiceStatusStream.firstWhere(
               (status) => status['clip-2'] == VoiceEventKind.ready,
             );
+            // Let prior late-join grace expire so the following real clock
+            // publication is necessary. A test-only sync cannot stand in.
+            await Future<void>.delayed(const Duration(milliseconds: 1050));
             held.complete();
             await ready.timeout(const Duration(seconds: 2));
-            await f.tickAndSettle(100);
+            expect(firstBPlay.isCompleted, isFalse);
+            f.transportNow =
+                f.transportNow.add(const Duration(milliseconds: 100));
+            f.clock.tickForTest();
+            expect(await firstBPlay.future.timeout(const Duration(seconds: 2)),
+                same(b));
             expect(f.requests.skip(1), [
               [2],
             ]);

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:audio_service/audio_service.dart' show MediaItem;
@@ -71,6 +72,386 @@ void main() {
       expect(playback.defaultCrossfadeMs, 3000);
       playback.dispose();
     });
+
+    test('#595 queued ruler seek survives a natural cue crossover', () async {
+      SharedPreferences.setMockInitialValues({});
+      var now = DateTime.utc(2026);
+      final clock = _GateableTimelineClock(now: () => now);
+      final playback = _playbackState(
+        engine:
+            PlaybackEngine(clock: clock, voiceFactory: () => FakeVoice('v')),
+      );
+      addTearDown(() async {
+        playback.dispose();
+        await clock.dispose();
+      });
+      await playback.playMixPlan(
+        [_track(1, seconds: 10), _track(2, seconds: 10)],
+        _checkpointPlan([0, 10000]),
+      );
+      final arrangement = playback.snapshot;
+      expect(arrangement.currentQueueIndex, 0);
+      expect(arrangement.playing, isTrue);
+      clock.delayNextSeek();
+      final first = playback.seekSessionTimeline(arrangement, 1100);
+      await clock.waitForDelayedSeek().timeout(const Duration(seconds: 2));
+      final pending = playback.seekSessionTimeline(arrangement, 3471);
+      final crossed = playback.snapshotStream.firstWhere(
+        (snapshot) => snapshot.currentQueueIndex == 1,
+      );
+      try {
+        now = now.add(const Duration(milliseconds: 11234));
+        clock.tickForTest();
+        final natural = await crossed.timeout(const Duration(seconds: 2));
+        expect(natural.globalPosition.inMilliseconds, 11234);
+        expect(natural.cues, same(arrangement.cues));
+        expect(natural.playing, isTrue);
+        expect(clock.seekCalls.last, 1100);
+      } finally {
+        clock.releaseDelayedSeek();
+        await Future.wait([first, pending]);
+      }
+      expect(clock.seekCalls.last, 3471);
+      expect(playback.timelinePositionMs, 3471);
+    });
+
+    for (final change in [
+      'newer ruler',
+      'selection',
+      'geometry',
+      'replacement'
+    ]) {
+      test('#595 queued ruler refuses $change on the same command lane',
+          () async {
+        SharedPreferences.setMockInitialValues({});
+        final clock = _GateableTimelineClock();
+        final playback = _playbackState(
+          engine:
+              PlaybackEngine(clock: clock, voiceFactory: () => FakeVoice('v')),
+        );
+        addTearDown(() async {
+          playback.dispose();
+          await clock.dispose();
+        });
+        await playback.playMixPlan(
+          [_track(1, seconds: 10), _track(2, seconds: 10)],
+          _checkpointPlan([0, 10000]),
+        );
+        final arrangement = playback.snapshot;
+        clock.delayNextSeek();
+        final first = playback.seekSessionTimeline(arrangement, 1100);
+        final queued = <Future<void>>[first];
+        try {
+          await clock.waitForDelayedSeek().timeout(const Duration(seconds: 2));
+          // Selection/geometry are already ahead of the ruler at admission;
+          // the newer ruler is submitted later and instead retires its intent.
+          if (change == 'selection') queued.add(playback.skipToIndex(0));
+          if (change == 'geometry') {
+            queued.add(playback.setQueueTimelineStartMs(1, 20000,
+                snapToDownbeat: false));
+          }
+          queued.add(playback.seekSessionTimeline(arrangement, 3471));
+          if (change == 'newer ruler') {
+            queued.add(playback.seekSessionTimeline(arrangement, 6002));
+          }
+          if (change == 'replacement') {
+            queued.add(playback.playQueue([_track(3, seconds: 10)]));
+          }
+        } finally {
+          clock.releaseDelayedSeek();
+          await Future.wait(queued);
+        }
+        expect(clock.seekCalls, isNot(contains(3471)));
+        if (change == 'newer ruler') expect(playback.timelinePositionMs, 6002);
+        if (change == 'selection') expect(playback.timelinePositionMs, 0);
+        if (change == 'replacement') expect(playback.currentItem?.id, '3');
+        if (change == 'geometry') {
+          expect(playback.timelineClipForQueueIndex(1)?.timelineStartMs, 20000);
+        }
+      });
+    }
+
+    test('#595 reopens the exact authored gap from saved bytes, paused',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = QueuePersistenceStore();
+      final active = _playbackState(persistence: store);
+      int? selected;
+      try {
+        await active.restore();
+        await active.playMixPlan(
+          [_track(1, seconds: 10), _track(2, seconds: 10)],
+          _checkpointPlan([0, 20000]),
+        );
+        await active.pause();
+        final arrived = active.snapshotStream.firstWhere(
+          (s) => s.globalPosition.inMilliseconds == 15000,
+        );
+        await active.seekSessionTimeline(active.snapshot, 15000);
+        selected = (await arrived.timeout(const Duration(seconds: 2)))
+            .currentQueueIndex;
+        expect(active.timelineModel.overlapDepthAt(15000), 0);
+        expect(active.timelinePositionMs, 15000);
+      } finally {
+        active.dispose(); // Flush the ordinary debounced save on close.
+      }
+      await store.load(); // Drain acknowledgement of the real preference write.
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(QueuePersistenceStore.storageKey);
+      expect(raw, isNotNull);
+      SharedPreferences.setMockInitialValues(
+          {QueuePersistenceStore.storageKey: raw!});
+
+      final clock = _GateableTimelineClock();
+      final reopened = _playbackState(
+        engine:
+            PlaybackEngine(clock: clock, voiceFactory: () => FakeVoice('v')),
+      );
+      addTearDown(() async {
+        reopened.dispose();
+        await clock.dispose();
+      });
+      final published = <PlaybackSnapshot>[];
+      final samples = <int>[];
+      final snapshots = reopened.snapshotStream.listen(published.add);
+      final positions = reopened.timelinePositionMsStream.listen(samples.add);
+      addTearDown(snapshots.cancel);
+      addTearDown(positions.cancel);
+      clock.delayNextSeek();
+      final restore = reopened.restore();
+      try {
+        await clock.waitForDelayedSeek().timeout(const Duration(seconds: 2));
+        expect(reopened.queue, isEmpty);
+        expect(reopened.timelineModel.clips, isEmpty);
+        expect(samples, everyElement(0));
+      } finally {
+        clock.releaseDelayedSeek();
+        await restore;
+      }
+      expect(reopened.timelinePositionMs, 15000);
+      expect(reopened.timelineModel.overlapDepthAt(15000), 0);
+      expect(reopened.isPlaying, isFalse);
+      expect(clock.playCalls, 0);
+      expect(published.where((s) => s.cues.isNotEmpty), isNotEmpty);
+      expect(
+          published
+              .where((s) => s.cues.isNotEmpty)
+              .map((s) => (
+                    s.globalPosition.inMilliseconds,
+                    s.currentQueueIndex,
+                    s.playing
+                  ))
+              .toSet(),
+          {(15000, selected, false)});
+      expect(samples.where((ms) => ms != 0), isNotEmpty);
+      expect(samples.where((ms) => ms != 0), everyElement(15000));
+    });
+
+    test(
+        '#595 authored shuffle reopens saved nonchronological geometry and Next',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = QueuePersistenceStore();
+      final active = _playbackState(persistence: store);
+      addTearDown(active.dispose);
+      await active.restore();
+      await active.playMixPlan(
+        [
+          _track(1, seconds: 10),
+          _track(2, seconds: 10),
+          _track(1, seconds: 10)
+        ],
+        _checkpointPlan([0, 10000, 20000], trackIds: ['1', '2', '1']),
+      );
+      await active.pause();
+      await active.setShuffleEnabled(true);
+      expect(_timelinePlayOrder(active), [0, 2, 1]);
+      // The exact accepted Next must not be recreated from the Free layout.
+      await active.setQueueTimelineStartMs(1, 30000, snapToDownbeat: false);
+      await active.setQueueTimelineStartMs(2, 45000, snapToDownbeat: false);
+      await Future<void>.delayed(Duration.zero);
+      final accepted = active.snapshot.cues;
+      final geometry = {
+        for (final cue in accepted) cue.queueItemId: cue.placement
+      };
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(QueuePersistenceStore.storageKey);
+      expect(raw, isNotNull);
+      await active.skipToNext();
+      expect(active.snapshot.currentCueId, 'checkpoint-clip-2');
+      SharedPreferences.setMockInitialValues(
+          {QueuePersistenceStore.storageKey: raw!});
+
+      final reopened = _playbackState();
+      addTearDown(reopened.dispose);
+      await reopened.restore();
+      expect(reopened.shuffleEnabled, isTrue);
+      expect(reopened.isPlaying, isFalse);
+      expect(reopened.snapshot.cues.map((c) => c.queueItemId),
+          accepted.map((c) => c.queueItemId));
+      expect({
+        for (final cue in reopened.snapshot.cues) cue.queueItemId: cue.placement
+      }, geometry);
+      await reopened.skipToNext();
+      expect(reopened.snapshot.currentCueId, 'checkpoint-clip-2');
+    });
+
+    for (final (replace, refuseClose) in [
+      (false, false),
+      (true, false),
+      (true, true)
+    ]) {
+      test(
+          '#595 held prepared checkpoint publishes only after ACK (replace=$replace, refuseClose=$refuseClose)',
+          () async {
+        final plan = _checkpointPlan([0], trackIds: ['1'], prepared: true);
+        final session = MixSession.fromMixPlan(plan: plan, queue: const [
+          MediaItem(id: '1', title: 'A', duration: Duration(seconds: 10)),
+        ]);
+        SharedPreferences.setMockInitialValues({
+          QueuePersistenceStore.storageKey: QueueSnapshot(
+            tracks: [_track(1, seconds: 10)],
+            positionMs: 780,
+            session: session,
+          ).encode(),
+        });
+        final clock = _GateableTimelineClock();
+        final held = _PreparedHold();
+        final native = _PreparedTestBackend()
+          ..nextLoad = held
+          ..closeRefusals = refuseClose ? 1 : 0;
+        final playback = _playbackState(
+            engine: PlaybackEngine(
+          clock: clock,
+          voiceFactory: () => FakeVoice('legacy'),
+          nativeBackendFactory: () => native,
+        ));
+        addTearDown(() async {
+          playback.dispose();
+          await clock.dispose();
+        });
+        final projected = <PlaybackSnapshot>[];
+        final sub = playback.snapshotStream.listen(projected.add);
+        addTearDown(sub.cancel);
+        final samples = <int>[];
+        final positionSub =
+            playback.timelinePositionMsStream.listen(samples.add);
+        addTearDown(positionSub.cancel);
+        final restore = playback.restore();
+        Future<void>? replacement;
+        try {
+          await held.entered.future.timeout(const Duration(seconds: 2));
+          expect(playback.queue, isEmpty);
+          expect(playback.usesNativePreparedPlayback, isFalse);
+          expect(native.playPositions, isEmpty);
+          if (replace) {
+            replacement = playback.playQueue([_track(2, seconds: 10)]);
+          }
+        } finally {
+          held.release.complete();
+          await restore;
+          await replacement;
+        }
+        expect(native.loads, hasLength(1));
+        expect(native.closeCalls, replace ? (refuseClose ? 2 : 1) : 0);
+        expect(samples, isNot(contains(2222)));
+        expect(native.playPositions, isEmpty);
+        final nonempty = projected.where((s) => s.cues.isNotEmpty);
+        expect(nonempty, isNotEmpty);
+        if (replace) {
+          expect(nonempty.map((s) => s.currentMediaItem?.id).toSet(), {'2'});
+          expect(playback.currentItem?.id, '2');
+          expect(playback.usesNativePreparedPlayback, isFalse);
+        } else {
+          expect(
+              nonempty
+                  .map((s) => (
+                        s.currentMediaItem?.id,
+                        s.globalPosition.inMilliseconds,
+                        s.playing
+                      ))
+                  .toSet(),
+              {('1', 780, false)});
+          expect(playback.usesNativePreparedPlayback, isTrue);
+          expect(clock.playCalls, 0);
+        }
+      });
+    }
+
+    test('#595 older authored snapshot preserves selected trim within overlap',
+        () async {
+      const items = [
+        MediaItem(id: '1', title: 'A', duration: Duration(seconds: 10)),
+        MediaItem(id: '2', title: 'B', duration: Duration(seconds: 10)),
+      ];
+      final session = MixSession.fromMixPlan(
+          plan: _checkpointPlan([0, 4000], secondSourceStart: 2000),
+          queue: items);
+      final old = QueueSnapshot(
+        tracks: [_track(1, seconds: 10), _track(2, seconds: 10)],
+        currentIndex: 1,
+        positionMs: 711,
+        session: session,
+      );
+      final oldWire = old.toJson();
+      expect(oldWire, isNot(contains('globalPositionMs')));
+      expect(oldWire, isNot(contains('shuffleTraversal')));
+      oldWire['session'] = {...session.toJson(), 'schemaVersion': 1};
+      SharedPreferences.setMockInitialValues({
+        QueuePersistenceStore.storageKey: jsonEncode(oldWire),
+      });
+      final clock = _GateableTimelineClock();
+      final playback = _playbackState(
+        engine:
+            PlaybackEngine(clock: clock, voiceFactory: () => FakeVoice('v')),
+      );
+      addTearDown(() async {
+        playback.dispose();
+        await clock.dispose();
+      });
+      await playback.restore();
+      expect(
+          playback.timelineModel.dominantClipAt(4711)?.id, 'checkpoint-clip-0');
+      expect(playback.snapshot.currentCueId, 'checkpoint-clip-1');
+      expect(playback.position.inMilliseconds, 711);
+      expect(playback.timelinePositionMs, 4711);
+      expect(playback.isPlaying, isFalse);
+      expect(clock.playCalls, 0);
+      final duplicate = playback.timelinePositionMsStream.first;
+      clock.durationMs = clock.durationMs; // A passive identical paused sample.
+      await duplicate.timeout(const Duration(seconds: 2));
+      expect(playback.snapshot.currentCueId, 'checkpoint-clip-1');
+    });
+
+    for (final badGlobal in [22000, 1000000000, 15000.5, -1]) {
+      test('#595 rejects invalid checkpoint global coordinate $badGlobal',
+          () async {
+        final session = MixSession.fromMixPlan(
+            plan: _checkpointPlan([0, 20000]),
+            queue: const [
+              MediaItem(id: '1', title: 'A', duration: Duration(seconds: 10)),
+              MediaItem(id: '2', title: 'B', duration: Duration(seconds: 10)),
+            ]);
+        final old = QueueSnapshot(
+          tracks: [_track(1, seconds: 10), _track(2, seconds: 10)],
+          positionMs: 10000,
+          session: session,
+        );
+        SharedPreferences.setMockInitialValues({
+          QueuePersistenceStore.storageKey: jsonEncode({
+            ...old.toJson(),
+            'globalPositionMs': badGlobal,
+          }),
+        });
+        final playback = _playbackState();
+        addTearDown(playback.dispose);
+        await playback.restore();
+        expect(playback.timelinePositionMs, 10000);
+        expect(playback.currentIndex, 0);
+        expect(playback.position.inMilliseconds, 10000);
+        expect(playback.isPlaying, isFalse);
+      });
+    }
 
     test('restore rebuilds queue paused at saved index and position', () async {
       SharedPreferences.setMockInitialValues({
@@ -1710,6 +2091,44 @@ void main() {
   });
 }
 
+MixPlan _checkpointPlan(List<int> starts,
+    {List<String> trackIds = const ['1', '2'],
+    int secondSourceStart = 0,
+    bool prepared = false}) {
+  final now = DateTime.utc(2026);
+  return MixPlan(
+    id: 'checkpoint-595',
+    schemaVersion: 1,
+    version: 1,
+    name: 'Authored checkpoint fixture',
+    createdAt: now,
+    updatedAt: now,
+    summary: MixPlanSummary(
+        clipCount: starts.length,
+        trackIds: trackIds,
+        durationMs:
+            starts.last + 10000 - (starts.length == 2 ? secondSourceStart : 0)),
+    clips: [
+      for (final (index, start) in starts.indexed)
+        MixPlanClip(
+          clipId: 'checkpoint-clip-$index',
+          queueItemId: 'checkpoint-item-$index',
+          trackId: trackIds[index],
+          sourceStartMs: index == 1 ? secondSourceStart : 0,
+          sourceEndMs: 10000,
+          timelineStartMs: start,
+          gainDb: index == 1 ? -12 : 0,
+          stemEdits: prepared
+              ? StemEdits(
+                  channelSet: StemChannelSet.stems5Hybrid,
+                  sourceFileHash: 'sha256:${'a' * 64}',
+                )
+              : null,
+        ),
+    ],
+  );
+}
+
 class _PreparedPlayFixture {
   final clock = _PreparedSelectionClock();
   final backends = <_PreparedTestBackend>[];
@@ -1811,6 +2230,8 @@ class _PreparedTestBackend extends Fake implements NativePlaybackBackend {
   final loads = <TimelineModel>[];
   final playPositions = <int>[];
   _PreparedHold? nextLoad;
+  int closeRefusals = 0;
+  int closeCalls = 0;
 
   @override
   Stream<Object> get errors => const Stream.empty();
@@ -1841,7 +2262,16 @@ class _PreparedTestBackend extends Fake implements NativePlaybackBackend {
   Future<void> seek(int globalMs) => clock.seek(globalMs);
 
   @override
-  Future<void> close() => clock.dispose();
+  Future<void> close() async {
+    closeCalls++;
+    if (closeRefusals > 0) {
+      closeRefusals--;
+      clock.reanchor(
+          2222); // Late trial position while native still owns output.
+      throw StateError('test checkpoint close refused');
+    }
+    await clock.dispose();
+  }
 }
 
 PlaybackState _playbackState({
@@ -1869,7 +2299,10 @@ PlaybackState _playbackState({
                 {
                   'trackId': id,
                   'url': 'https://example.com/$id.mp3',
-                  'expiresAt': DateTime.utc(2027, 1, 1).toIso8601String(),
+                  'expiresAt': DateTime.now()
+                      .toUtc()
+                      .add(const Duration(days: 1))
+                      .toIso8601String(),
                 },
             ],
             'unavailable': <Map<String, dynamic>>[],
@@ -1908,8 +2341,9 @@ class _DelayedSignedRequester {
           {
             'trackId': id,
             'url': 'https://example.com/$id.mp3',
-            'expiresAt':
-                (expiresAt ?? DateTime.utc(2027, 1, 1)).toIso8601String(),
+            'expiresAt': (expiresAt ??
+                    DateTime.now().toUtc().add(const Duration(days: 1)))
+                .toIso8601String(),
           },
       ],
       'unavailable': <Map<String, dynamic>>[],
@@ -1925,15 +2359,16 @@ class _SignedRequest {
 }
 
 class _GateableTimelineClock extends DefaultTimelineClock {
-  _GateableTimelineClock()
+  _GateableTimelineClock({DateTime Function()? now})
       : super(
-          now: () => DateTime.utc(2026),
+          now: now ?? (() => DateTime.utc(2026)),
           uiTickInterval: const Duration(hours: 1),
         );
 
   Completer<void>? _seekStarted;
   Completer<void>? _seekRelease;
   int playCalls = 0;
+  final seekCalls = <int>[];
 
   void delayNextSeek() {
     _seekStarted = Completer<void>();
@@ -1952,6 +2387,7 @@ class _GateableTimelineClock extends DefaultTimelineClock {
 
   @override
   Future<void> seek(int globalMs) async {
+    seekCalls.add(globalMs);
     final started = _seekStarted;
     final release = _seekRelease;
     if (started != null && release != null) {

@@ -6,6 +6,43 @@ import 'signed_audio_url_service.dart';
 
 // Never put authority in serializable/public extras or restore it from storage.
 final _remoteBindings = Expando<SignedAudioSourceBinding>();
+final _remoteUrlIssuers = Expando<SignedAudioUrlIssuer>();
+final _borrowedSourceAuthorities = Expando<bool Function()>();
+
+bool _matchesRemoteUrlIssuer(MediaItem item, SignedAudioUrlIssuer issuer) =>
+    item.id == issuer.trackId.toString() &&
+    item.extras?['url'] == issuer.url &&
+    localArtifactPath(item) == null &&
+    item.extras?['preparedAudio'] != true &&
+    item.extras?['audioUnavailable'] != true;
+
+/// Issuance provenance is retained even after its permission is revoked.
+SignedAudioUrlIssuer? issuedRemoteUrlForItem(MediaItem item) {
+  final issuer = _remoteUrlIssuers[item];
+  return issuer != null && _matchesRemoteUrlIssuer(item, issuer)
+      ? issuer
+      : null;
+}
+
+/// Legacy direct playback has no rendition receipt to fence the issued URL.
+/// Keep the existing stronger rendition admission and borrowed-source guards.
+bool Function()? playbackSourceAuthorityForItem(MediaItem item) =>
+    borrowedSourceAuthorityForItem(item) ??
+    (signedSourceBindingForItem(item) == null
+        ? issuedRemoteUrlForItem(item)?.isCurrent
+        : null);
+
+bool Function()? borrowedSourceAuthorityForItem(MediaItem item) =>
+    _borrowedSourceAuthorities[item];
+
+/// Bind the preview loan to its returned row without changing the incumbent.
+MediaItem copyWithBorrowedSourceAuthority(
+    MediaItem item, bool Function() authority) {
+  final borrowed = copyPlaybackSourceBinding(item, item.copyWith());
+  _borrowedSourceAuthorities[borrowed] = authority;
+  return borrowed;
+}
+
 final _authoredScopes = Expando<AuthSessionScope>();
 
 AuthSessionScope? authoredPlaybackScopeForItem(MediaItem item) =>
@@ -66,11 +103,15 @@ void bindCachedQueueMp3(MediaItem item, SignedAudioDescriptor descriptor,
   if (grant._matches(item)) _cachedMp3Grants[item] = grant;
 }
 
-CachedQueueMp3Grant? cachedQueueMp3GrantFor(MediaItem item) {
+/// Provenance survives retirement. Use the live getter for admission.
+CachedQueueMp3Grant? issuedCachedQueueMp3Source(MediaItem item) {
   final grant = _cachedMp3Grants[item];
-  return grant != null && grant._matches(item) && grant.isCurrent
-      ? grant
-      : null;
+  return grant != null && grant._matches(item) ? grant : null;
+}
+
+CachedQueueMp3Grant? cachedQueueMp3GrantFor(MediaItem item) {
+  final grant = issuedCachedQueueMp3Source(item);
+  return grant != null && grant.isCurrent ? grant : null;
 }
 
 SignedAudioSourceBinding? signedSourceBindingForItem(MediaItem item) {
@@ -90,6 +131,10 @@ SignedAudioSourceBinding? signedSourceBindingForItem(MediaItem item) {
 MediaItem bindRemotePlaybackItem(
     MediaItem item, SignedAudioDescriptor descriptor) {
   _remoteBindings[item] = descriptor.sourceBinding;
+  final issuer = descriptor.issuer;
+  _remoteUrlIssuers[item] =
+      issuer != null && _matchesRemoteUrlIssuer(item, issuer) ? issuer : null;
+  _borrowedSourceAuthorities[item] = null;
   _coldMp3Grants[item] = _matchesColdQueueMp3(item, descriptor) &&
           hasIssuedColdQueueMp3Grant(descriptor)
       ? descriptor
@@ -101,6 +146,16 @@ MediaItem bindRemotePlaybackItem(
 /// a URL refresh. The receiver still checks the exact admitted URI and owner.
 MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
   _remoteBindings[to] = signedSourceBindingForItem(from);
+  final issuer = issuedRemoteUrlForItem(from);
+  _remoteUrlIssuers[to] =
+      issuer != null && _matchesRemoteUrlIssuer(to, issuer) ? issuer : null;
+  _borrowedSourceAuthorities[to] = from.id == to.id &&
+          from.extras?['url'] == to.extras?['url'] &&
+          localArtifactPath(from) == localArtifactPath(to) &&
+          from.extras?['preparedAudio'] == to.extras?['preparedAudio'] &&
+          from.extras?['audioUnavailable'] == to.extras?['audioUnavailable']
+      ? borrowedSourceAuthorityForItem(from)
+      : null;
   if (from.id == to.id &&
       from.extras?['url'] == to.extras?['url'] &&
       localArtifactPath(from) == localArtifactPath(to)) {
@@ -109,7 +164,7 @@ MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
   final cold = issuedColdQueueMp3Source(from);
   _coldMp3Grants[to] =
       cold != null && _matchesColdQueueMp3(to, cold) ? cold : null;
-  final grant = cachedQueueMp3GrantFor(from);
+  final grant = issuedCachedQueueMp3Source(from);
   _cachedMp3Grants[to] = grant != null && grant._matches(to) ? grant : null;
   copyPlaybackAnalysisOrigin(from, to);
   return to;

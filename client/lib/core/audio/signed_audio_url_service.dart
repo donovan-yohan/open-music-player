@@ -32,6 +32,20 @@ final class SignedAudioSourceBinding {
   final AuthSessionScope authScope;
 }
 
+/// The exact remote URL issued for a requested track. This grants no byte,
+/// cache, rendition, or native-route authority.
+final class SignedAudioUrlIssuer {
+  SignedAudioUrlIssuer._(this.trackId, this.url, this._scope);
+
+  final int trackId;
+  final String url;
+  final AuthSessionScope _scope;
+  // Carry a stable callback identity across projections of this exact issue.
+  late final bool Function() isCurrent = _isCurrent;
+  bool _isCurrent() => _scope.isCurrent;
+}
+
+final _urlIssuers = Expando<SignedAudioUrlIssuer>();
 final _sourceBindings = Expando<SignedAudioSourceBinding>();
 final _cachedMp3Issuers = Expando<AuthSessionScope>();
 final _singlePartETag = RegExp(r'^[0-9a-f]{32}$');
@@ -71,6 +85,7 @@ class SignedAudioDescriptor {
   final String? sourceRevision, librarySourceRevision, sourceSha256;
   final int? sourceDurationMs;
   SignedAudioSourceBinding? get sourceBinding => _sourceBindings[this];
+  SignedAudioUrlIssuer? get issuer => _urlIssuers[this];
 
   const SignedAudioDescriptor({
     required this.trackId,
@@ -288,9 +303,15 @@ class SignedAudioUrlService {
       final api = _api;
       final scope = api?.captureRequestAuthSession();
       final data = await _request(body, scope, stillCurrent);
+      if (scope != null && !api!.acceptsAuthSession(scope)) {
+        throw const SignedAudioUrlException(
+          code: 'PLAYBACK_URL_REQUEST_RETIRED',
+          message: 'Playback URL request is no longer current.',
+        );
+      }
       final response = SignedAudioUrlResponse.fromJson(data,
           requireExplicitUnavailableCode: authored);
-      if (scope != null && api!.acceptsAuthSession(scope)) {
+      if (scope != null) {
         for (final descriptor in response.urls) {
           final revision = descriptor.sourceRevision;
           final uri = Uri.tryParse(descriptor.url);
@@ -301,7 +322,11 @@ class SignedAudioUrlService {
               (uri.scheme == 'https' || uri.scheme == 'http') &&
               uri.host.isNotEmpty &&
               uri.userInfo.isEmpty &&
-              !uri.hasFragment &&
+              !uri.hasFragment) {
+            _urlIssuers[descriptor] = SignedAudioUrlIssuer._(
+                descriptor.trackId, descriptor.url, scope);
+          }
+          if (descriptor.issuer != null &&
               tag != null &&
               tag.length == 32 &&
               _singlePartETag.hasMatch(tag) &&
@@ -474,6 +499,19 @@ class SignedAudioUrlService {
           }
         }
         descriptors.addAll(available);
+      }
+      // An earlier batch may expire while a later request is on the wire.
+      // Sample once for the complete requested set; partial rows have no URL.
+      final now = DateTime.now().toUtc();
+      for (final id in ids) {
+        if (descriptors[id]?.isExpired(now: now) == true) {
+          throw SignedAudioUrlException(
+            code: 'PLAYBACK_URL_EXPIRED',
+            message:
+                'Received an expired playback URL for track $id. Try again to refresh it.',
+            trackId: id,
+          );
+        }
       }
       return descriptors;
     }

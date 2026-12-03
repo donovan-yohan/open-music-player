@@ -17,6 +17,9 @@ class MixClip {
   final String audioSourceRef;
   // Adjacent provenance only; not part of transport placement/equality.
   final SignedAudioSourceBinding? signedSource;
+  // Process-only issuer of this exact borrowed source, not transport intent.
+  final bool Function()? borrowedSourceAuthority;
+  bool get borrowedSourceCurrent => borrowedSourceAuthority?.call() != false;
   final AuthSessionScope? authoredAuthScope;
   final bool authoredArrangement;
   final DateTime? audioSourceExpiresAt;
@@ -36,6 +39,7 @@ class MixClip {
     this.envelope = const GainEnvelope.flat(),
     String? audioSourceRef,
     this.signedSource,
+    this.borrowedSourceAuthority,
     this.authoredAuthScope,
     this.authoredArrangement = false,
     this.audioSourceExpiresAt,
@@ -152,6 +156,7 @@ class MixClip {
         envelope: envelope,
         audioSourceRef: audioSourceRef,
         signedSource: signedSource,
+        borrowedSourceAuthority: borrowedSourceAuthority,
         authoredAuthScope: authoredAuthScope,
         authoredArrangement: authoredArrangement,
         audioSourceExpiresAt: audioSourceExpiresAt,
@@ -171,6 +176,7 @@ class MixClip {
         envelope: nextEnvelope,
         audioSourceRef: audioSourceRef,
         signedSource: signedSource,
+        borrowedSourceAuthority: borrowedSourceAuthority,
         authoredAuthScope: authoredAuthScope,
         authoredArrangement: authoredArrangement,
         audioSourceExpiresAt: audioSourceExpiresAt,

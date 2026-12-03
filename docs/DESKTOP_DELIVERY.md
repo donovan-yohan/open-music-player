@@ -88,6 +88,8 @@ dropping a clip; clips can still follow one another across the timeline.
 Choose **Play mix** to audition the draft and click its time ruler to seek.
 If a clip's stored audio is missing when the mix loads, the editor marks it
 unavailable and plays its time range as silence without moving the other clips.
+If no clip has stored audio, playback does not start. The editor shows
+“Could not play mix” and does not open a silent playback session.
 After changing placement or trims, pause and play again to audition the changed
 arrangement; structural edits are not applied to the playing audio. **Save**
 writes a new revision, and **Saved mixes** reopens it.

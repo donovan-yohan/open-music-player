@@ -1526,6 +1526,7 @@ class PlaybackCue {
         envelope: envelope,
         audioSourceRef: audioUri.toString(),
         signedSource: signedSourceBindingForItem(mediaItem),
+        borrowedSourceAuthority: playbackSourceAuthorityForItem(mediaItem),
         authoredArrangement: authored,
         authoredAuthScope:
             authored ? authoredPlaybackScopeForItem(mediaItem) : null,

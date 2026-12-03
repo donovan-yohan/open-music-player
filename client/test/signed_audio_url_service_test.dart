@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:audio_service/audio_service.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 
@@ -8,6 +10,120 @@ import 'connect_auth_scope_test.dart' show MemoryTokens, Wire, client, reply;
 
 void main() {
   group('SignedAudioUrlService', () {
+    test('legacy URL issuer survives metadata copies but not source changes',
+        () async {
+      const url = 'https://objects.example/42.mp3?proof=fixture';
+      final row = {
+        'trackId': 42,
+        'url': url,
+        'expiresAt':
+            DateTime.now().add(const Duration(minutes: 5)).toIso8601String(),
+      };
+      final response = {
+        'urls': [
+          row,
+          {...row, 'trackId': 43}
+        ],
+      };
+      final storage = SecureStorage(tokenStorage: MemoryTokens());
+      final wire = Wire((_) => reply(response));
+      final api = client(storage, wire);
+      final service = SignedAudioUrlService(api);
+      final scope = api.captureRequestAuthSession();
+      final result = await api.inAuthSession(
+          scope, () => service.requestDescriptors([42]));
+      final legacy = result.byTrackId[42]!;
+      expect(result.byTrackId[43]?.issuer, isNull);
+      expect(SignedAudioDescriptor.fromJson(row).issuer, isNull);
+      final fixture =
+          SignedAudioUrlService.withRequester((_) async => response);
+      expect((await fixture.requireDescriptor(42)).issuer, isNull);
+      final issuer = legacy.issuer!;
+      expect(issuer.isCurrent(), isTrue);
+      expect(legacy.sourceBinding, isNull);
+      expect(hasIssuedColdQueueMp3Grant(legacy), isFalse);
+      expect(hasIssuedCachedMp3Grant(legacy), isFalse);
+      MediaItem fromUrl(String value, {String trackId = '42'}) =>
+          MediaItem(id: trackId, title: 'issued', extras: {'url': value});
+      final item = bindRemotePlaybackItem(fromUrl(url), legacy);
+      expect(item.extras, {'url': url});
+      final metadata =
+          copyPlaybackSourceBinding(item, item.copyWith(title: 'new title'));
+      expect(issuedRemoteUrlForItem(metadata), same(issuer));
+      for (final differentSource in [
+        fromUrl('$url&other=1'),
+        fromUrl(url, trackId: '43'),
+        item.copyWith(extras: {'url': url, 'localPath': '/fixture/local.mp3'}),
+        item.copyWith(extras: {'url': url, 'preparedAudio': true}),
+      ]) {
+        expect(
+            issuedRemoteUrlForItem(
+                copyPlaybackSourceBinding(item, differentSource)),
+            isNull);
+      }
+      await storage.saveTokens(
+          accessToken: 'new-owner', refreshToken: 'new-refresh');
+      expect(scope.isCurrent, isFalse);
+      expect(playbackSourceAuthorityForItem(metadata)?.call(), isFalse);
+      final fresh = await service.requireDescriptor(42);
+      final replacement = bindRemotePlaybackItem(fromUrl(url), fresh);
+      expect(issuedRemoteUrlForItem(replacement), same(fresh.issuer));
+      expect(issuedRemoteUrlForItem(replacement), isNot(same(issuer)));
+      expect(playbackSourceAuthorityForItem(replacement)?.call(), isTrue);
+      expect(playbackSourceAuthorityForItem(metadata)?.call(), isFalse);
+      expect(wire.requests.map((request) => request.headers['Authorization']),
+          ['Bearer old', 'Bearer new-owner']);
+    });
+
+    test('legacy issuer uses the same auth lifetime after actual 401 retry',
+        () async {
+      final storage = SecureStorage(tokenStorage: MemoryTokens());
+      final entered = Completer<void>();
+      final allow = Completer<void>();
+      final signedHeaders = <Object?>[];
+      final wire = Wire((request) async {
+        if (request.uri.path.endsWith('/auth/refresh')) {
+          return reply(
+              {'accessToken': 'rotated', 'refreshToken': 'rotated-refresh'});
+        }
+        signedHeaders.add(request.headers['Authorization']);
+        if (signedHeaders.length == 1) return reply({}, 401);
+        entered.complete();
+        await allow.future;
+        return reply({
+          'urls': [
+            {
+              'trackId': 42,
+              'url': 'https://objects.example/42.mp3',
+              'expiresAt': DateTime.now()
+                  .add(const Duration(minutes: 5))
+                  .toIso8601String(),
+            }
+          ]
+        });
+      });
+      final api = client(storage, wire);
+      final scope = api.captureRequestAuthSession();
+      final service = SignedAudioUrlService(api);
+      final pending = service.requireDescriptor(42);
+      addTearDown(() {
+        if (!allow.isCompleted) allow.complete();
+      });
+      try {
+        await entered.future.timeout(const Duration(seconds: 3));
+        expect(scope.isCurrent, isTrue);
+        expect(signedHeaders, ['Bearer old', 'Bearer rotated']);
+        expect(wire.requests, hasLength(3));
+      } finally {
+        allow.complete();
+      }
+      final descriptor = await pending;
+      expect(descriptor.issuer?.isCurrent(), isTrue);
+      storage.beginAuthIntent();
+      expect(scope.isCurrent, isFalse);
+      expect(descriptor.issuer?.isCurrent(), isFalse);
+    });
+
     test('uses only a literal lowercase 64-hex optional source revision', () {
       final revision = List.filled(64, 'a').join();
       final json = <String, dynamic>{
@@ -64,6 +180,69 @@ void main() {
               (error) => error.code, 'code', 'PLAYBACK_URL_REQUEST_RETIRED')));
       expect(batches, [List.generate(50, (i) => i + 1)]);
     });
+
+    for (final partial in [false, true]) {
+      test('rechecks first-batch expiry before returning (partial=$partial)',
+          () async {
+        final ids = List.generate(51, (i) => i + 1);
+        final requests = <List<int>>[];
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        late final DateTime firstExpiry;
+        final service = SignedAudioUrlService.withRequester((body) async {
+          final batch = List<int>.of(body['trackIds'] as List<int>);
+          requests.add(batch);
+          final first = batch.first == 1;
+          if (first) {
+            firstExpiry = DateTime.now().add(const Duration(seconds: 1));
+          } else {
+            entered.complete();
+            await release.future;
+          }
+          return {
+            'urls': [
+              for (final id in batch)
+                if (!partial || id != 51)
+                  {
+                    'trackId': id,
+                    'url': 'https://objects.example/$id.mp3',
+                    'expiresAt': (first
+                            ? firstExpiry
+                            : DateTime.now().add(const Duration(minutes: 5)))
+                        .toIso8601String(),
+                  },
+            ],
+            'unavailable': [
+              if (partial && !first)
+                {'trackId': 51, 'code': 'artifact_missing'},
+            ],
+          };
+        });
+        final pending = partial
+            ? service.availableDescriptors(ids)
+            : service.requireDescriptors(ids);
+        final result =
+            pending.then<Object>((value) => value, onError: (Object e) => e);
+        try {
+          await entered.future.timeout(const Duration(seconds: 3));
+          expect(DateTime.now().isBefore(firstExpiry), isTrue);
+          while (DateTime.now().isBefore(firstExpiry)) {
+            await Future<void>.delayed(firstExpiry.difference(DateTime.now()));
+          }
+        } finally {
+          release.complete();
+        }
+        expect(
+            await result,
+            isA<SignedAudioUrlException>()
+                .having((e) => e.code, 'code', 'PLAYBACK_URL_EXPIRED')
+                .having((e) => e.trackId, 'track ID', 1));
+        expect(requests, [
+          ids.take(50).toList(),
+          [51]
+        ]);
+      });
+    }
 
     test('authored silence requires one explicit expected row', () async {
       final available = {

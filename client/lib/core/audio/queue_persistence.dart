@@ -52,10 +52,16 @@ class QueueSnapshot {
   final int currentIndex;
   final int positionMs;
 
-  /// Whether the listener had shuffle enabled. Only the flag is persisted, not
-  /// the permutation: a restore re-derives a fresh play order via
-  /// [shufflePermutation] so the upcoming order is non-linear again.
+  /// Exact authored cursor, including positions in silence between clips.
+  /// Older snapshots only carry the selected occurrence's trim-relative time.
+  final int? globalPositionMs;
+
   final bool shuffleEnabled;
+
+  /// Accepted traversal in occurrence IDs, independent of clip placement.
+  /// Null is a legacy checkpoint (or an unusable traversal), not a claim
+  /// about which occurrence was next.
+  final List<String>? shuffleTraversal;
 
   /// The repeat mode in effect for the persisted queue.
   final LoopMode loopMode;
@@ -66,7 +72,9 @@ class QueueSnapshot {
     this.tracks = const [],
     this.currentIndex = 0,
     this.positionMs = 0,
+    this.globalPositionMs,
     this.shuffleEnabled = false,
+    this.shuffleTraversal,
     this.loopMode = LoopMode.off,
     this.session,
     this.accountId,
@@ -78,7 +86,10 @@ class QueueSnapshot {
         'tracks': tracks,
         'currentIndex': currentIndex,
         'positionMs': positionMs,
+        if (globalPositionMs != null) 'globalPositionMs': globalPositionMs,
         'shuffleEnabled': shuffleEnabled,
+        if (shuffleEnabled && shuffleTraversal != null)
+          'shuffleTraversal': shuffleTraversal,
         'loopMode': loopModeWireValue(loopMode),
         if (session != null) 'session': session!.toJson(),
         if (accountId != null) 'accountId': accountId,
@@ -108,11 +119,45 @@ class QueueSnapshot {
       session = MixSession.fromJson(Map<String, dynamic>.from(rawSession));
     }
 
+    final rawGlobal = json['globalPositionMs'];
+    final shuffleEnabled = json['shuffleEnabled'] == true;
+    final rawTraversal = json['shuffleTraversal'];
+    final rawClips = rawSession is Map ? rawSession['clips'] : null;
+    final hasGlobal = session?.continuationAllowed == false &&
+        rawIndex == currentIndex &&
+        rawGlobal is int &&
+        rawGlobal >= 0;
+    final hasTraversal = shuffleEnabled &&
+        rawTraversal is List &&
+        rawTraversal.length == tracks.length;
+    final slots = (hasGlobal || hasTraversal) &&
+            rawTracks is List &&
+            rawTracks.length == tracks.length &&
+            rawClips is List &&
+            rawClips.length == tracks.length
+        ? _checkpointOccurrenceSlots(session, [
+            for (final track in tracks)
+              switch (track['id']) {
+                final int id => '$id',
+                final String id => id,
+                _ => null,
+              },
+          ])
+        : null;
+    final globalPositionMs = hasGlobal && slots != null ? rawGlobal : null;
+    final order = hasTraversal && slots != null
+        ? _checkpointTraversalOrder(rawTraversal, slots)
+        : null;
     return QueueSnapshot(
       tracks: tracks,
       currentIndex: currentIndex,
       positionMs: positionMs,
-      shuffleEnabled: json['shuffleEnabled'] == true,
+      globalPositionMs: globalPositionMs,
+      shuffleEnabled: shuffleEnabled,
+      shuffleTraversal: order == null
+          ? null
+          : List.unmodifiable(
+              [for (final index in order) session!.clips[index].queueItemId]),
       loopMode: loopModeFromWireValue(json['loopMode']),
       session: session,
       accountId: json['accountId'] as String?,
@@ -134,7 +179,9 @@ class QueueSnapshot {
       ],
       currentIndex: currentIndex,
       positionMs: positionMs,
+      globalPositionMs: globalPositionMs,
       shuffleEnabled: shuffleEnabled,
+      shuffleTraversal: shuffleTraversal,
       loopMode: loopMode,
       session: session,
       accountId: currentAccountId,
@@ -145,7 +192,9 @@ class QueueSnapshot {
         tracks: tracks,
         currentIndex: currentIndex,
         positionMs: positionMs,
+        globalPositionMs: globalPositionMs,
         shuffleEnabled: shuffleEnabled,
+        shuffleTraversal: shuffleTraversal,
         loopMode: loopMode,
         session: session,
         accountId: value,
@@ -168,6 +217,51 @@ class QueueSnapshot {
     }
     return const QueueSnapshot();
   }
+}
+
+/// Maps a checkpoint traversal back to exactly one slot per occurrence.
+/// The order is bounded by the positioned queue, not the wire list length.
+/// Validate the same positional pairing before a session can be normalized
+/// against resolved media items (which would overwrite its track IDs).
+List<int>? checkpointShuffleOrder(
+    Object? traversal, MixSession? session, List<String?> trackIds) {
+  if (traversal is! List || traversal.length != trackIds.length) return null;
+  final slots = _checkpointOccurrenceSlots(session, trackIds);
+  return slots == null ? null : _checkpointTraversalOrder(traversal, slots);
+}
+
+Map<String, int>? _checkpointOccurrenceSlots(
+    MixSession? session, List<String?> trackIds) {
+  if (session == null ||
+      trackIds.isEmpty ||
+      session.clips.length != trackIds.length) {
+    return null;
+  }
+  final byOccurrence = <String, int>{};
+  final clipIds = <String>{};
+  for (final (index, clip) in session.clips.indexed) {
+    if (clip.trackId != trackIds[index] ||
+        clip.queueItemId.isEmpty ||
+        byOccurrence.containsKey(clip.queueItemId) ||
+        !clipIds.add(clip.clipId)) {
+      return null;
+    }
+    byOccurrence[clip.queueItemId] = index;
+  }
+  return byOccurrence;
+}
+
+List<int>? _checkpointTraversalOrder(
+    List<dynamic> traversal, Map<String, int> slots) {
+  final order = <int>[];
+  final seen = <int>{};
+  for (final occurrence in traversal) {
+    if (occurrence is! String) return null;
+    final index = slots[occurrence];
+    if (index == null || !seen.add(index)) return null;
+    order.add(index);
+  }
+  return order;
 }
 
 /// Stable storage token for [mode]. Kept independent of `LoopMode.index` so a
