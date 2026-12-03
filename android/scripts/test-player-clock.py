@@ -18,7 +18,8 @@ def block(text,marker):
 s=(k/'playback/SoundQLibraryService.kt').read_text()
 c=(k/'playback/ControllerProjection.kt').read_text()
 n=(k/'playback/nativeengine/NativeCallbackPlayer.kt').read_text()
-service='\n'.join(block(s,m) for m in ['    private fun clockProjection(', '    private fun seekClock(']).replace('com.soundq.android.playback.nativeengine.NativeCallbackPlayer','ServicePlayer')
+append_types='\n'.join(line for line in s.splitlines() if line.startswith(('    private data class ClockAppendRequest(', '    private data class ClockAppendEdge(')))
+service=append_types+'\n'+'\n'.join(block(s,m) for m in ['    private fun clockProjection(', '    private fun seekClock(']).replace('com.soundq.android.playback.nativeengine.NativeCallbackPlayer','ServicePlayer')
 controller='\n'.join(block(c,m) for m in ['    fun seekClock(', '    fun seekPlayAlongClock(', '    private fun submitClockSeek(', '    fun toggle('])
 native=n[n.index('    private class ClockSeekReceipt'):n.index('    private fun seekNative(')]
 source='''package com.soundq.android.clockprobe
@@ -29,6 +30,7 @@ import kotlinx.serialization.json.Json
 import org.junit.Test
 import org.junit.Assert.*
 import java.util.concurrent.Executor
+import java.util.UUID
 private class Bundle {val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};fun getString(k:String)=strings[k];fun containsKey(k:String)=strings.containsKey(k);fun putBoolean(k:String,v:Boolean){strings[k]=v.toString()};fun getBoolean(k:String)=strings[k]=="true";companion object {val EMPTY=Bundle()}}
 private class SessionCommand(val action:String,val extras:Bundle)
 private class SessionResult(val resultCode:Int,val extras:Bundle=Bundle.EMPTY) {companion object {const val RESULT_SUCCESS=0}}
@@ -39,7 +41,8 @@ private class Cancel {var count=0;fun command(){count++};fun retire(){count++};f
  fun captureRetirement():()->Unit {val revision=count;return {if(count==revision)retire()}}}
 private class FadePreference(var ready:Boolean=true,var error:Boolean=false,var seconds:Int=0)
 private class FadePreferences {class State {val value=FadePreference()};val state=State()}
-private class Graph {val session=Session();val timeline=Cancel();val contextStarts=Cancel();val crossfadePreferences=FadePreferences()}
+private class JamAdmission {var incarnation:String?=null}
+private class Graph {val jamAdmission=JamAdmission();val session=Session();val timeline=Cancel();val contextStarts=Cancel();val crossfadePreferences=FadePreferences()}
 private class Item(val mediaId:String) {val localConfiguration=Local();class Local {val uri=Uri()};class Uri {val scheme="soundq"}}
 private class ServicePlayer {
  val rows=mutableListOf(Item("a1"),Item("b"),Item("a2"));var index=1;var currentPosition=5000L;val duration=20000L
@@ -58,7 +61,8 @@ private class ServicePlayer {
 }
 private class Service {
  val graph=Graph();var player:Any=ServicePlayer();var account:Scope?=graph.session.scope
- val clockAppendEdge:Pair<String,Any>?=null
+ private val clockAppendEdge:ClockAppendEdge?=null
+ private var clockAppendRequest:ClockAppendRequest?=null
  val serviceIncarnation="service";var sourceQueueIncarnation="queue";var clockRevision=8L;var selectionEpoch=0L
  var acceptedArrangement:Any?=null;var pendingArrangement:Any?=null
  val continuation=Cancel();val interruptions=Cancel();val transport=Cancel()
@@ -81,9 +85,9 @@ private class ControllerPort {
  fun play(){transportCalls+="play";playWhenReady=true}
  fun prepare(){transportCalls+="prepare"}
  fun seekTo(position:Long){transportCalls+="seek:$position"}
- var available=true;var sent=0;var request:ClockSeek?=null;val reply=SettableFuture.create<SessionResult>()
+ var available=true;var sent=0;var request:ClockSeek?=null;var appendRequest:String?=null;val reply=SettableFuture.create<SessionResult>()
  fun isSessionCommandAvailable(c:SessionCommand)=available
- fun sendCustomCommand(c:SessionCommand,b:Bundle):ListenableFuture<SessionResult> {sent++;request=Json.decodeFromString(b.getString("clockSeek")!!);return reply}
+ fun sendCustomCommand(c:SessionCommand,b:Bundle):ListenableFuture<SessionResult> {sent++;request=Json.decodeFromString(b.getString("clockSeek")!!);appendRequest=b.getString(CLOCK_APPEND_REQUEST);return reply}
 }
 private class Connection {var live=true;fun accepts(c:ControllerPort)=live}
 private class State(var value:PlaybackProjection)
@@ -214,14 +218,49 @@ class PlayerClockCommandTest {
  }
  @Test fun ordinaryControllerDeliversAReceiptAcrossSelectionWithinTheSameQueue() {
   val captured=Service().projection()!!;val c=Controller(captured);val port=c.controller!!;var result:Boolean?=null
-  c.seekClock(captured,PlayerClockMode.Song,19500,{true}){result=it}
+  c.seekClock(captured,PlayerClockMode.Queue,32500,{true}){result=it}
   assertEquals(1,port.sent);assertNull(result)
-  c.state.value=captured.copy(selectionIncarnation=captured.selectionIncarnation+1,selectedOccurrence="a2",clockAuthority=null)
+  c.state.value=captured.copy(selectionIncarnation=captured.selectionIncarnation+2,clockOccurrenceRevision=1,selectedOccurrence="a2",clockAuthority=null)
   port.reply.set(SessionResult(0));assertEquals(true,result)
+ }
+ @Test fun controllerCanCarryOnlyTheExactRequestEdgeOnTheCurrentQueue() {
+  val cases=listOf<Pair<Boolean,(ClockSeekAppend)->ClockSeekAppend?>>(
+   true to {it}, false to {it.copy(request=UUID.randomUUID().toString())},
+   false to {it.copy(before="not-the-request-queue")}, false to {it.copy(after="already-replaced")},
+   false to {it.copy(beforeSession="not-the-request-session")}, false to {it.copy(afterSession="unrelated-session")}, false to {null})
+  for((expected,edge) in cases) {
+   val captured=Service().projection()!!;val c=Controller(captured);val port=c.controller!!;var result:Boolean?=null
+   c.seekClock(captured,PlayerClockMode.Song,8000,{true}){result=it}
+   val id=checkNotNull(port.appendRequest);assertNull(result)
+   val current=captured.copy(sourceQueueIncarnation="appended",selectionIncarnation=captured.selectionIncarnation+1,
+       sessionIdentity="after-session",clockScopeRevision=1,
+       clockSeekAppend=edge(ClockSeekAppend(id,captured.sourceQueueIncarnation,"appended",captured.sessionIdentity,"after-session")))
+   c.state.value=current
+   port.reply.set(SessionResult(0));assertEquals(expected,result)
+  }
+ }
+ @Test fun controllerAndPresentationUseIndependentEdgesForCoalescedDestination() {
+  for((occurrenceRevision,scopeRevision,expected) in listOf(Triple(1L,1L,true),Triple(3L,1L,false),Triple(1L,2L,false))) {
+   val captured=Service().projection()!!;val c=Controller(captured);val port=c.controller!!;var result:Boolean?=null
+   c.seekClock(captured,PlayerClockMode.Queue,32500,{true}){result=it}
+   c.state.value=captured.copy(sourceQueueIncarnation="appended",selectionIncarnation=3,selectedOccurrence="a2",
+       sessionIdentity="after-session",clockOccurrenceRevision=occurrenceRevision,clockScopeRevision=scopeRevision,
+       clockSeekAppend=ClockSeekAppend(checkNotNull(port.appendRequest),captured.sourceQueueIncarnation,"appended",captured.sessionIdentity,"after-session"))
+   port.reply.set(SessionResult(0));assertEquals(expected,result)
+  }
+ }
+ @Test fun controllerCanSettleWhenReplyPrecedesAppendProjection() {
+  val captured=Service().projection()!!;val c=Controller(captured);val port=c.controller!!;var result:Boolean?=null
+  c.seekClock(captured,PlayerClockMode.Song,8000,{true}){result=it}
+  port.reply.set(SessionResult(0));assertEquals(true,result)
+  c.state.value=captured.copy(sourceQueueIncarnation="appended",sessionIdentity="after-session",clockScopeRevision=1,
+      clockSeekAppend=ClockSeekAppend(checkNotNull(port.appendRequest),captured.sourceQueueIncarnation,"appended",captured.sessionIdentity,"after-session"))
+  assertEquals(true,result)
  }
  @Test fun controllerRefusesStaleSelectionAuthorityOrModeLifetimeBeforeSending() {
   val p=Service().projection()!!
-  for(change in listOf<(Controller)->Unit>({it.state.value=p.copy(selectionIncarnation=1)},{it.state.value=p.copy(clockAuthority=null)},{it.connection.live=false},{it.closed=true},{it.controller!!.available=false})) {
+  for(change in listOf<(Controller)->Unit>({it.state.value=p.copy(selectionIncarnation=1)},{it.state.value=p.copy(clockAuthority=null)},
+    {it.state.value=p.copy(sourceQueueIncarnation="not-the-captured-queue")},{it.connection.live=false},{it.closed=true},{it.controller!!.available=false})) {
    val c=Controller(p);change(c);var result:Boolean?=null;c.seekClock(p,PlayerClockMode.Queue,32500,{true}){result=it};assertEquals(false,result);assertEquals(0,c.controller!!.sent)
   }
   val c=Controller(p);c.seekClock(p,PlayerClockMode.Queue,32500,{false}){assertFalse(it)};assertEquals(0,c.controller!!.sent)

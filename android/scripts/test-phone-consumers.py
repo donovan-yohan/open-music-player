@@ -100,6 +100,8 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  private class Preview(val scope:AccountScope,val file:NativePlaybackSource.OwnedTemporary,var handedToOwner:Boolean=false)
  private val preview:Preview?=null
  private fun finishDiscoveryPreview(message:String):Unit=error("Discovery preview outside the ordinary Phone fixture")
+ // This source-acquisition fixture has no prior native retirement debt.
+ val ordinaryRetirementDrained=true
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var seekRevision=0L;var submittedSeek:Long?=null;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  var submittedSeekSequence=0L

@@ -12,10 +12,16 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
+import com.soundq.android.playback.CLOCK_APPEND_REQUEST
 import com.soundq.android.playback.CLOCK_SEEK
+import com.soundq.android.playback.ControllerProjection
+import com.soundq.android.playback.ClockDestination
 import com.soundq.android.playback.ClockSeek
 import com.soundq.android.playback.HeldAccountCollector
 import com.soundq.android.playback.PlaybackProjection
@@ -128,6 +134,89 @@ class NativeSuccessorJournalTest {
             f.drain("promoted B and clock command completed") { f.accepted.size == 1 && task.isCompleted }
             assertTrue("the actual Media3 promotion invalidated the caller's queue incarnation before seek replay; queue=$queue loads=${f.hardware.loads}", runBlocking { task.await() })
         } finally { task.cancel() }
+    }
+
+    private fun holdRegisteredQueueClock(f: Fixture, direct: Boolean = false): HeldQueueClock {
+        val (a, b, rawX) = f.items
+        val x = rawX.buildUpon().setMediaMetadata(rawX.mediaMetadata.buildUpon()
+            .setExtras(Bundle(rawX.mediaMetadata.extras!!).apply { putLong("durationMs", DURATION) }).build()).build()
+        f.player.setMediaItems(listOf(x, a), 1, 0)
+        f.armNatural()
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural())
+        val port = f.installProjectionClockService()
+        val projection = port.projection
+        f.drain("registered MediaController sees exact [X, A] clock") {
+            projectPlayerClock(projection.state.value, PlayerClockMode.Queue).destination(1500L) == ClockDestination(x.mediaId, 1500L)
+        }
+        val before = projection.state.value
+        assertEquals(a.mediaId, before.selectedOccurrence)
+        val staleWire = ClockSeek(checkNotNull(before.clockAuthority), PlayerClockMode.Queue, 1500L, ClockDestination(x.mediaId, 1500L))
+        val request = UUID.randomUUID().toString()
+        val results = mutableListOf<Boolean>()
+        f.hardware.holdInitialSeekAck = true
+        val wireReply = if (direct) port.sendWire(staleWire, request) else null
+        if (!direct) projection.seekClock(before, PlayerClockMode.Queue, 1500L, { true }, request) { results += it }
+        f.drain("real service admitted Queue request before hidden publication") { port.selectionEpoch() == 1L }
+        f.hardware.publishNaturalReceipt = true
+        f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK") {
+            projection.state.value.let { it.sourceQueueIncarnation != before.sourceQueueIncarnation && it.selectedOccurrence == x.mediaId && it.queue.size == 3 } &&
+                f.hardware.loads.size == 3 && f.player.playbackState == Player.STATE_READY
+        }
+        val after = projection.state.value
+        val append = checkNotNull(after.clockSeekAppend)
+        assertEquals(request, append.request)
+        assertEquals(before.sourceQueueIncarnation to after.sourceQueueIncarnation, append.before to append.after)
+        assertEquals(before.sessionIdentity to after.sessionIdentity, append.beforeSession to append.afterSession)
+        assertNotEquals(before.sessionIdentity, after.sessionIdentity)
+        assertEquals(listOf(x.mediaId, a.mediaId, b.mediaId), after.queue.map { it.occurrenceId })
+        assertEquals(listOf(a.mediaId, b.mediaId, x.mediaId), f.acquired)
+        assertTrue("real native cursor receipt is still owed", results.isEmpty() && wireReply?.isDone != true)
+        return HeldQueueClock(port, after, staleWire, results, wireReply)
+    }
+
+    private class HeldQueueClock(val port: Fixture.ProjectionClockPort,
+        val after: PlaybackProjection, val staleWire: ClockSeek, val results: List<Boolean>, val wireReply: ListenableFuture<SessionResult>?)
+
+    @Test fun registeredQueueClockAcknowledgesDifferentTargetAcrossHiddenAppend() = Fixture(authoredSuccessor = false).use { f ->
+        val held = holdRegisteredQueueClock(f)
+        f.hardware.holdInitialSeekAck = false
+        f.drain("exact seek reply returned through MediaController") { held.results.isNotEmpty() }
+        assertEquals(listOf(true), held.results)
+        assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(1500L, f.player.currentPosition)
+
+        val oldWire = held.port.sendWire(held.staleWire)
+        f.drain("old authority refused by registered service, not just controller dispatch") { oldWire.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, oldWire.get().resultCode)
+        assertEquals(1L, held.port.selectionEpoch())
+        assertEquals(3, f.hardware.loads.size)
+    }
+
+    @Test fun registeredQueueClockRejectsUnrelatedQueueOrJamRotationWhileAwaitingNativeAck() {
+        for (jamOnly in listOf(false, true)) Fixture(authoredSuccessor = false).use { f ->
+            val held = holdRegisteredQueueClock(f, direct = true)
+            val projection = held.port.projection
+            val after = held.after
+            if (jamOnly) {
+                f.rotateJamForClock()
+                held.port.publishExtras()
+            } else {
+                val b = f.player.getMediaItemAt(2)
+                f.player.replaceMediaItem(2, b.buildUpon().setMediaId("unrelated-occurrence").build())
+            }
+            f.drain("unrelated rotation delivered to the registered controller") {
+                projection.state.value.let { it.sessionIdentity != after.sessionIdentity &&
+                    (jamOnly || it.sourceQueueIncarnation != after.sourceQueueIncarnation) }
+            }
+            assertEquals(after.selectedOccurrence, projection.state.value.selectedOccurrence)
+            if (jamOnly) assertEquals(after.sourceQueueIncarnation, projection.state.value.sourceQueueIncarnation)
+            val reply = checkNotNull(held.wireReply)
+            f.hardware.holdInitialSeekAck = false
+            f.drain("rotated request settled as refused by the service itself") { reply.isDone }
+            assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
+            assertNull(projection.state.value.clockSeekAppend)
+        }
     }
 
     @Test fun reviewedPauseThenAcceptedPlayTargetsThePromotedAssignment() = Fixture(authoredSuccessor = false).use { f ->
@@ -669,6 +758,105 @@ class NativeSuccessorJournalTest {
             }
     }
 
+    @Test fun previousKeepsItsAdmittedOccurrenceAcrossHiddenAppend() = previousAcrossHiddenAppend { it.seekToPrevious() }
+    @Test fun previousMediaItemKeepsItsAdmittedOccurrenceAcrossHiddenAppend() = previousAcrossHiddenAppend { it.seekToPreviousMediaItem() }
+
+    private fun previousAcrossHiddenAppend(previous: (Player) -> Unit) = Fixture(authoredSuccessor = false).use { f ->
+        val (a, b, x) = f.items
+        f.player.setMediaItems(listOf(x, a), 1, 0)
+        f.armNatural()
+        assertEquals(x, f.player.getMediaItemAt(f.player.previousMediaItemIndex))
+        assertEquals(0L, f.player.currentPosition)
+        val incoming = checkNotNull(f.hardware.assignment(1))
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural(buffered = true))
+        previous(f.player)
+        val operation = f.pendingOperations().single()
+        assertFalse(operation.isDone)
+        assertTrue(f.accepted.isEmpty())
+        f.hardware.publishNaturalReceipt = true
+        f.drain("admitted Previous and the replacement owner settled") { operation.isDone && f.retirementSettled() }
+        operation.get(1, TimeUnit.SECONDS)
+        assertEquals(listOf(b.mediaId), f.accepted.map { it.incoming.mediaId })
+        assertEquals("Previous captured X from visible [X, A], not A from promoted B", x, f.player.currentMediaItem)
+        assertEquals(listOf(a.mediaId, b.mediaId, x.mediaId), f.acquired)
+        assertEquals(0L, f.player.currentPosition)
+        assertTrue(f.hardware.seeks.isEmpty())
+        assertFalse(f.hardware.bufferedOutput(1))
+        assertNotEquals(incoming, f.hardware.assignment(0))
+    }
+
+    @Test fun previousMediaItemPreservesNoTargetWhileFreshPreviousUsesPromotedB() {
+        for (fresh in listOf<(Player) -> Unit>({ it.seekToPrevious() }, { it.seekToPreviousMediaItem() }))
+            Fixture(authoredSuccessor = false).use { f ->
+                val (a, b) = f.items
+                f.armNatural()
+                assertFalse(f.player.hasPreviousMediaItem())
+                f.hardware.publishNaturalReceipt = false
+                assertTrue(f.hardware.crossNatural(buffered = true))
+                f.hardware.advance(1, 750L)
+                f.player.seekToPreviousMediaItem()
+                val operation = f.pendingOperations().single()
+                assertFalse(operation.isDone)
+                f.hardware.publishNaturalReceipt = true
+                f.drain("admitted INDEX_UNSET and outgoing drain settled") { operation.isDone && f.retirementSettled() }
+                operation.get(1, TimeUnit.SECONDS)
+                assertEquals(b.mediaId, f.player.currentMediaItem?.mediaId)
+                assertEquals(750L, f.player.currentPosition)
+                assertEquals(listOf(a.mediaId, b.mediaId), f.acquired)
+                assertTrue(f.hardware.seeks.isEmpty())
+                assertTrue(f.hardware.bufferedOutput(1))
+
+                fresh(f.player)
+                f.drain("a fresh Previous from published B and its owner settled") { f.retirementSettled() }
+                assertEquals(a, f.player.currentMediaItem)
+                assertEquals(listOf(a.mediaId, b.mediaId, a.mediaId), f.acquired)
+            }
+    }
+
+    @Test fun previousPastTheMedia3ThresholdRestartsTheAdmittedOccurrence() = Fixture(authoredSuccessor = false).use { f ->
+        val (a, b, x) = f.items
+        f.player.setMediaItems(listOf(x, a), 1, 0)
+        f.armNatural()
+        val afterThreshold = f.player.maxSeekToPreviousPosition + 1
+        f.hardware.advance(0, afterThreshold)
+        f.drain("Media3 sees A above its Previous restart threshold") { f.player.currentPosition == afterThreshold }
+        assertTrue(f.player.hasPreviousMediaItem())
+        f.borrowedResume = a.mediaId to 12_000L // acquisition can still carry a saved cursor
+        f.hardware.publishNaturalReceipt = false
+        assertTrue(f.hardware.crossNatural(buffered = true))
+        f.player.seekToPrevious()
+        val operation = f.pendingOperations().single()
+        assertFalse(operation.isDone)
+        f.hardware.publishNaturalReceipt = true
+        f.drain("admitted restart and the replacement owner settled") { operation.isDone && f.retirementSettled() }
+        operation.get(1, TimeUnit.SECONDS)
+        assertEquals(a, f.player.currentMediaItem)
+        assertEquals(listOf(a.mediaId, b.mediaId, a.mediaId), f.acquired)
+        assertEquals("An explicit restart must not restore the saved cursor", 0L, f.player.currentPosition)
+    }
+
+    @Test fun bothPreviousEntryPointsRefuseAStaleAccountOwner() {
+        for (previous in listOf<(Player) -> Unit>({ it.seekToPrevious() }, { it.seekToPreviousMediaItem() }))
+            Fixture(authoredSuccessor = false).use { f ->
+                val (a, b, x) = f.items
+                f.player.setMediaItems(listOf(x, a), 1, 0)
+                f.armNatural()
+                f.hardware.publishNaturalReceipt = false
+                assertTrue(f.hardware.crossNatural(buffered = true))
+                previous(f.player)
+                val operation = f.pendingOperations().single()
+                assertFalse(operation.isDone)
+                f.retireAccount()
+                f.hardware.publishNaturalReceipt = true
+                f.drain("old account command and reader retired") { operation.isDone && f.readers[1].closed && f.player.mediaItemCount == 0 }
+                assertTrue(operation.isCancelled)
+                assertTrue(f.accepted.isEmpty())
+                assertEquals(listOf(a.mediaId, b.mediaId), f.acquired)
+                assertTrue(f.hardware.seeks.isEmpty())
+            }
+    }
+
     @Test fun savedQueuedSpeedKeepsCommittedCutAndSettlesOnThePausedIncomingAssignment() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
         val save = f.installSongSpeed()
         val assignment = f.armQueuedManual()
@@ -1085,6 +1273,192 @@ class NativeSuccessorJournalTest {
         assertEquals(listOf(f.items[0].mediaId, f.items[1].mediaId, f.items[2].mediaId), f.acquired)
         assertEquals(listOf(0, 1, 0), f.hardware.loads.map { it.first })
         assertEquals(listOf(0, 0), f.hardware.plays)
+    }
+
+    @Test fun refusedPromotedRetirementBlocksReplacementUntilAnExplicitDrain() = Fixture(authoredSuccessor = false).use { f ->
+        f.armNatural()
+        f.installServiceGrantPruning(bindRetirement = true)
+        val (a, b, replacement) = f.items
+        val grantB = f.grants.getValue(f.uris[1])
+        val incoming = checkNotNull(f.hardware.assignment(1))
+        val recoveries = f.hardware.recoveries.get()
+        f.hardware.publishNaturalReceipt = false
+        f.hardware.refuseCutPause = true
+        f.hardware.refuseOrdinaryPauseDeck = 1
+        f.hardware.refuseUnloadDeck = 1
+        assertTrue(f.hardware.crossNatural(buffered = true))
+        f.player.setMediaItems(listOf(replacement))
+        f.player.prepare()
+        f.player.play()
+        val operations = f.pendingOperations()
+        assertEquals(3, operations.size)
+        assertTrue(operations.none { it.isDone })
+        f.hardware.publishNaturalReceipt = true
+        f.drain("one promoted-B unassign refusal and the replacement owner settled") {
+            f.hardware.refusedUnloads == listOf(1) && operations.all { it.isDone } && f.retirementSettled()
+        }
+        assertEquals(listOf(b.mediaId), f.accepted.map { it.incoming.mediaId })
+        assertTrue("B is still rendering buffered audio", f.hardware.bufferedOutput(1))
+        assertEquals("replacement must not acquire with audible B", listOf(a.mediaId, b.mediaId), f.acquired)
+        assertEquals(listOf(1 to incoming), f.hardware.cutPauses)
+        assertNull(f.hardware.acknowledgedHandoffPause())
+        assertTrue(f.readers[0].closed)
+        assertSame(grantB, f.grants[f.uris[1]])
+        assertFalse(f.readers[1].closed)
+        assertEquals(incoming, f.hardware.assignment(1))
+        assertEquals(listOf(0, 1), f.hardware.loads.map { it.first })
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(recoveries, f.hardware.recoveries.get())
+        assertFalse(f.player.playWhenReady)
+        assertNotNull(f.player.playerError)
+
+        // A new selection epoch is not a drain receipt, even when slot 0 is vacant.
+        f.player.setMediaItems(listOf(replacement))
+        f.player.prepare()
+        f.player.play()
+        f.drain("new selection retried exact retirement but still refused") {
+            f.hardware.refusedUnloads == listOf(1, 1) && f.retirementSettled()
+        }
+        assertEquals(listOf(a.mediaId, b.mediaId), f.acquired)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertTrue(f.hardware.bufferedOutput(1))
+        assertSame(grantB, f.grants[f.uris[1]])
+
+        // Pause still refuses. A positive exact drain (including reader destruction)
+        // is the independent recovery path; a Stop request alone is not that receipt.
+        f.hardware.heldUnloadDeck = 1
+        f.hardware.refuseUnloadDeck = -1
+        try {
+            f.player.stop()
+            f.drain("fresh Stop reached exact B unassign, before its receipt") { f.hardware.unassignPending() == 1 }
+            assertEquals(incoming, f.hardware.assignment(1))
+            assertTrue(f.hardware.bufferedOutput(1))
+            assertFalse(f.readers[1].closed)
+            assertSame(grantB, f.grants[f.uris[1]])
+        } finally { f.hardware.heldUnloadDeck = -1 }
+        f.drain("exact B drain acknowledged and backing closed") { f.readers[1].closed && f.retirementSettled() }
+        assertNull(f.hardware.assignment(1))
+        assertFalse(f.grants.containsKey(f.uris[1]))
+        assertEquals(listOf(0), f.hardware.plays)
+        f.player.prepare()
+        f.player.play()
+        f.drain("fresh replacement became audible after confirmed drain") {
+            f.player.isPlaying && f.hardware.bufferedOutput(0) && f.hardware.plays.size == 2
+        }
+        assertEquals(replacement, f.player.currentMediaItem)
+        assertEquals(listOf(a.mediaId, b.mediaId, replacement.mediaId), f.acquired)
+        assertFalse(f.hardware.bufferedOutput(1))
+    }
+
+    private enum class SupersedeWaitingPrepare { Set, Stop, Account }
+
+    @Test fun sameAccountSetCannotOvertakePromotedDrainThroughCancelledPrepare() =
+        supersedePrepareWaitingForPromotedDrain(SupersedeWaitingPrepare.Set)
+
+    @Test fun sameAccountStopCannotOvertakePromotedDrainThroughCancelledPrepare() =
+        supersedePrepareWaitingForPromotedDrain(SupersedeWaitingPrepare.Stop)
+
+    @Test fun accountRetirementCancelsPrepareWithoutOvertakingPromotedDrain() =
+        supersedePrepareWaitingForPromotedDrain(SupersedeWaitingPrepare.Account)
+
+    private fun supersedePrepareWaitingForPromotedDrain(command: SupersedeWaitingPrepare) = Fixture(authoredSuccessor = false).use { f ->
+        val sameAccount = command != SupersedeWaitingPrepare.Account
+        f.armNatural()
+        f.installServiceGrantPruning(bindRetirement = true)
+        val (a, b, replacement) = f.items
+        val grantB = f.grants.getValue(f.uris[1])
+        val account = f.accountVersion()
+        val incoming = checkNotNull(f.hardware.assignment(1))
+        val recoveries = f.hardware.recoveries.get()
+        f.hardware.publishNaturalReceipt = false
+        f.hardware.refuseCutPause = true
+        f.hardware.refuseOrdinaryPauseDeck = 1
+        val destructorEntered = CountDownLatch(1)
+        val allowDestructor = CountDownLatch(1)
+        f.readers[1].beforeClose = {
+            destructorEntered.countDown()
+            check(allowDestructor.await(4, TimeUnit.SECONDS))
+        }
+        try {
+            f.hardware.heldUnloadDeck = 1
+            assertTrue(f.hardware.crossNatural(buffered = true))
+            f.player.setMediaItems(listOf(replacement))
+            f.player.prepare()
+            val operations = f.pendingOperations()
+            f.hardware.publishNaturalReceipt = true
+            f.drain("first retirement owns B's held unassign; replacement Prepare is waiting") {
+                f.hardware.unassignPending() == 1 && operations.all { it.isDone }
+            }
+            val waiter = checkNotNull(field(f.player, "pending") as Job?)
+            assertTrue(waiter.isActive)
+            assertEquals(listOf(1 to incoming), f.hardware.cutPauses)
+            assertEquals(1, f.hardware.cutUnassignAttempts.get())
+
+            when (command) {
+                SupersedeWaitingPrepare.Set -> f.player.setMediaItems(listOf(replacement), 0, 1_000)
+                SupersedeWaitingPrepare.Stop -> f.player.stop()
+                SupersedeWaitingPrepare.Account -> {
+                    f.retireAccount()
+                    f.drain("account observer removed the retired queue") { f.player.mediaItemCount == 0 }
+                }
+            }
+            assertTrue("the public command superseded the waiting Prepare", waiter.isCancelled)
+            if (sameAccount) {
+                assertEquals(account, f.accountVersion())
+                if (command == SupersedeWaitingPrepare.Stop) assertEquals(Player.STATE_IDLE, f.player.playbackState)
+                f.player.prepare()
+                f.player.play()
+                assertNotSame(waiter, checkNotNull(field(f.player, "pending") as Job?))
+            } else assertTrue(account != f.accountVersion())
+            f.hardware.countPublishedReceiptPolls = true
+            val polls = f.hardware.polls.get()
+            f.drain("cancelled waiter settled while the real drain still owns B") {
+                waiter.isCompleted && f.hardware.polls.get() >= polls + 10
+            }
+            assertEquals("no second native unassign while B's first unassign is awaiting ACK", 1,
+                f.hardware.cutUnassignAttempts.get())
+            assertEquals("no second exact Pause while B's first unassign is awaiting ACK", listOf(1 to incoming), f.hardware.cutPauses)
+            assertEquals(incoming, f.hardware.assignment(1))
+            assertTrue(f.hardware.bufferedOutput(1))
+            assertFalse(f.readers[1].closed)
+            assertSame(grantB.takeIf { sameAccount }, f.grants[f.uris[1]])
+            assertEquals(listOf(a.mediaId, b.mediaId), f.acquired)
+            assertEquals(recoveries, f.hardware.recoveries.get())
+            assertEquals(listOf(0), f.hardware.plays)
+
+            f.hardware.heldUnloadDeck = -1
+            f.drain("native ACK arrived; reader destruction still owns the slot") { destructorEntered.count == 0L }
+            assertNull(f.hardware.assignment(1))
+            assertFalse(f.readers[1].closed)
+            assertSame(grantB.takeIf { sameAccount }, f.grants[f.uris[1]])
+            assertTrue(f.retiredGrants.none { it.first == f.uris[1] })
+            assertEquals(listOf(a.mediaId, b.mediaId), f.acquired)
+            assertEquals(recoveries, f.hardware.recoveries.get())
+            assertEquals(listOf(0), f.hardware.plays)
+        } finally {
+            f.hardware.heldUnloadDeck = -1
+            allowDestructor.countDown()
+        }
+
+        f.drain("exact B receipt and backing settlement") { f.player.preparationSettled && f.retirementSettled() }
+        assertEquals(1, f.hardware.cutUnassignAttempts.get())
+        assertEquals(listOf(1 to incoming), f.hardware.cutPauses)
+        assertTrue(f.readers[1].closed)
+        assertEquals(if (sameAccount) 1 else 0, f.retiredGrants.count { it.first == f.uris[1] && it.second === grantB })
+        assertFalse(f.grants.containsKey(f.uris[1]))
+        assertFalse(f.hardware.bufferedOutput(1))
+        if (!sameAccount) {
+            assertEquals(0, f.player.mediaItemCount)
+            assertEquals(recoveries, f.hardware.recoveries.get())
+            assertEquals(listOf(0), f.hardware.plays)
+            assertEquals(listOf(a.mediaId, b.mediaId), f.acquired)
+        } else {
+            f.drain("the still-authorized successor plays after backing settlement") { f.player.isPlaying }
+            assertEquals(recoveries + 1, f.hardware.recoveries.get())
+            assertEquals(listOf(0, 0), f.hardware.plays)
+            assertEquals(replacement, f.player.currentMediaItem)
+            assertEquals(listOf(a.mediaId, b.mediaId, replacement.mediaId), f.acquired)
+        }
     }
 
     @Test fun accountOrPlayerRetirementRefusesHeldFaultReceiptAndDeferredCommands() {
@@ -2000,6 +2374,7 @@ class NativeSuccessorJournalTest {
         @Volatile var rejectCutUnassign = 0
         @Volatile var holdCutPause = false
         @Volatile var refuseCutPause = false
+        @Volatile var refuseOrdinaryPauseDeck = -1
         val closeCalls = AtomicInteger()
         val cutUnassignRefusals = AtomicInteger()
         val cutUnassignAttempts = AtomicInteger()
@@ -2059,7 +2434,10 @@ class NativeSuccessorJournalTest {
         @Synchronized override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
             when (operation) {
                 1 -> { decks[deck]!!.playing = true; plays += deck }
-                2 -> { pauses += deck; decks[deck]?.playing = false }
+                2 -> {
+                    if (deck == refuseOrdinaryPauseDeck) return false
+                    pauses += deck; decks[deck]?.playing = false
+                }
                 3 -> checkNotNull(decks[deck]).apply { position = value.toLong(); traversal++; seeks += deck to position }
                 8 -> {
                     unloadEntered = deck
@@ -2232,6 +2610,7 @@ class NativeSuccessorJournalTest {
         }
         val readers = CopyOnWriteArrayList<Reader>()
         val acquired = CopyOnWriteArrayList<String>()
+        @Volatile var borrowedResume: Pair<String, Long>? = null
         val encodedFiles = List(uris.size) { CopyOnWriteArrayList<File>() }
         val completed = mutableListOf<String>()
         val retiredGrants = mutableListOf<Pair<String, MediaGrant>>()
@@ -2271,7 +2650,7 @@ class NativeSuccessorJournalTest {
                     })
                     checkNotNull(grants[uris[i]]).phoneAdmission = admissions[i]
                     val reader = Reader(current).also { readers += it }
-                    return NativePlaybackSource.BorrowedOriginal(reader, 0, DURATION, admissions[i].row.canonicalId, current)
+                    return NativePlaybackSource.BorrowedOriginal(reader, borrowedResume?.takeIf { it.first == item.mediaId }?.second ?: 0L, DURATION, admissions[i].row.canonicalId, current)
                 }
             }, accountObserverDispatcher = accountObserverDispatcher)
             journal = field(player, "journal") as NativeListeningJournal
@@ -2337,6 +2716,41 @@ class NativeSuccessorJournalTest {
                 jobs.async { while (!reply.isDone) delay(10); reply.get().resultCode == SessionResult.RESULT_SUCCESS }
             }
         }
+        fun installProjectionClockService(): ProjectionClockPort {
+            val app = RuntimeEnvironment.getApplication() as Application
+            val service = org.robolectric.Robolectric.buildService(SoundQLibraryService::class.java).get()
+            val type = SoundQLibraryService::class.java
+            val transport = ServiceTransportPlayer(player) { true }
+            val continuation = ServiceLibraryContinuation(player, transport, graph, jobs) { _, _ -> error("unexpected continuation") }
+            val interrupts = SystemAudioInterruption(app, player, { true }, {})
+            val callback = type.declaredClasses.single { it.simpleName == "Callback" }.getDeclaredConstructor(type)
+                .apply { isAccessible = true }.newInstance(service) as MediaLibraryService.MediaLibrarySession.Callback
+            val session = MediaLibraryService.MediaLibrarySession.Builder(service, transport, callback).build()
+            mapOf("graph" to graph, "account" to graph.session.capture(), "player" to player, "transport" to transport,
+                "grants" to grants, "continuation" to continuation, "interruptions" to interrupts, "jobs" to jobs,
+                "session" to session, "restoring" to true).forEach { (name, value) -> type.getDeclaredField(name).apply { isAccessible = true }.set(service, value) }
+            type.getDeclaredMethod("bindPlaybackListener").apply { isAccessible = true }.invoke(service)
+            graph.jamAdmission.attachOwner(field(service, "serviceIncarnation") as String)
+            graph.jamAdmission.bindAccount(graph.session.capture())
+            type.getDeclaredMethod("publishSessionExtras").apply { isAccessible = true }.invoke(service)
+            val projection = ControllerProjection(app, session.token)
+            closeClock = { projection.close(); interrupts.close(); session.release() }
+            return ProjectionClockPort(projection, service)
+        }
+        fun rotateJamForClock() { graph.jamAdmission.replaceOwner() }
+        class ProjectionClockPort(val projection: ControllerProjection, private val service: SoundQLibraryService) {
+            fun selectionEpoch() = field(service, "selectionEpoch") as Long
+            fun sendWire(request: ClockSeek, appendId: String? = null): ListenableFuture<SessionResult> =
+                (field(projection, "controller") as MediaController).sendCustomCommand(SessionCommand(CLOCK_SEEK, Bundle.EMPTY),
+                    Bundle().apply {
+                        putString("clockSeek", Json.encodeToString(request))
+                        appendId?.let { putString(CLOCK_APPEND_REQUEST, it) }
+                    })
+            fun publishExtras() {
+                SoundQLibraryService::class.java.getDeclaredMethod("publishSessionExtras").apply { isAccessible = true }.invoke(service)
+            }
+        }
+
         private lateinit var speedService: SoundQLibraryService
         private val speedFile = File(root, "listening-speed.json")
         private fun manualSpeedTarget() = PlaybackRef.Server(graph.endpoint.identity, "fixture", 3)

@@ -227,6 +227,8 @@ internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<
  private class ClockSeek(val target:Long,var loadedAtTarget:Boolean=false)
  private fun pendingClockSeek():ClockSeek?=null
  private fun advanceSelectionEpoch(next:Long,replay:NaturalCommands?){check(replay==null);epoch=next}
+ // This source-acquisition fixture has no prior native retirement debt.
+ val ordinaryRetirementDrained=true
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  val source=GrantedNativeCallbackSource(graph,grants);val owner=Hardware();private val journal=Journal()

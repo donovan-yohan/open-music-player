@@ -150,7 +150,7 @@ internal class NativeCallbackPlayer(
         fun nativeCurrent() = graph.session.previewOwnerCurrent(scope) && !released && !input.canceled
         try {
             tail?.join() // a previous accepted preview may still be retiring its old deck
-            if (!valid()) return false
+            if (!valid() || !ordinaryRetirementDrained) return false
             if (!owner.recoverOutput(::nativeCurrent) || !valid()) return false
             borrowed = true
             if (!withContext(NonCancellable) { owner.loadPreview(deck, input, generation, ::nativeCurrent) }) return false
@@ -784,6 +784,9 @@ internal class NativeCallbackPlayer(
         if (c.natural?.destination == NaturalDestination.HiddenRecommendation) grants.remove(c.uri, c.grant)
     }
 
+    private fun NativeCallbackDeck.acknowledgesHandoffPause(assignment: Long): Boolean =
+        identity == assignment && generation == assignment && error == 0 && handoffPaused && !playing
+
     // Operation 11 names B's generation. FIFO admission is not quiet;
     // handoffPaused is the native post-block structural acknowledgement.
     private suspend fun pauseNaturalDeck(c: Successor): Boolean = owner.pauseForHandoff(c.deck, c.identity) && withTimeoutOrNull(2_000) {
@@ -793,7 +796,7 @@ internal class NativeCallbackPlayer(
             if (state.error != 0) break
             val deck = state.decks.getOrNull(c.deck) ?: break
             if (deck.identity != c.identity || deck.generation != c.identity) break
-            acknowledged = deck.error == 0 && deck.handoffPaused && !deck.playing
+            acknowledged = deck.acknowledgesHandoffPause(c.identity)
             if (!acknowledged) delay(10)
         }
         acknowledged
@@ -1079,6 +1082,14 @@ internal class NativeCallbackPlayer(
     @Volatile private var transportRevision = 0L
     private var pending: Job? = null
     private var tail: Job? = null
+    // The operation tail can be a cancellable acquisition waiting for the real
+    // retirement. Slot-wide cleanup has its own lifetime, not the waiter's.
+    private var selectionRetirementTail: Job? = null
+    private class OrdinaryRetirement(val assignment: Long) {
+        var receipt: NativeCallbackOwner.UnloadReceipt? = null
+    }
+    private var ordinaryRetirement: OrdinaryRetirement? = null
+    private val ordinaryRetirementDrained get() = ordinaryRetirement.let { it == null || it.receipt?.fullyDrained == true }
     private val preparing = AtomicInteger()
     // Intentionally not a child of service jobs. Cancellation may revoke IO, never native close.
     private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -1816,7 +1827,7 @@ internal class NativeCallbackPlayer(
         var candidate: NativeCallbackArrangement? = null
         // Settle the prior ordinary acquisition before reserving aggregate bytes.
         tail?.join()
-        check(valid())
+        check(valid() && ordinaryRetirementDrained)
         // Apply may beat the periodic route-error observation. Retire the old
         // play intent before reopening, so preparing a new draft cannot replay
         // the previously accepted graph on its next healthy READY snapshot.
@@ -1867,6 +1878,7 @@ internal class NativeCallbackPlayer(
             try {
                 predecessor?.join()
                 check(!released && epoch == generation && assignmentCurrent())
+                if (!ordinaryRetirementDrained) { fail("Previous audio source could not be released"); return@launch }
                 transferred = true
                 check(withContext(NonCancellable) { owner.installSchedule(candidate) { !released && epoch == generation && assignmentCurrent() } })
                 check(epoch == generation && assignmentCurrent())
@@ -1926,6 +1938,7 @@ internal class NativeCallbackPlayer(
         if (!natural && !forPreview && !keepPending) previewPreparation?.input?.cancel()
         if (!keepPark) restoredPark = null
         val needsHandoffPause = forPreview && selectedLoaded
+        val retiringArrangement = arrangement
         previewStartFence = null
         preview?.input?.cancel()
         retireSpeedRequest(); observedSpeed = null; reconcileNaturalSpeedOn = null
@@ -1958,12 +1971,29 @@ internal class NativeCallbackPlayer(
         pausePosition = null; acknowledgedPausePosition = null
         val retirement = epoch
         val retiringPreview = preview
+        val retiringNatural = radioRetirement?.takeIf { it.incomingDraining && retiringPreview == null }?.candidate
         val retiringDeck=ordinaryDeck;val retiringIdentity=ordinaryIdentity
         val predecessor = tail
+        val precedingRetirement = selectionRetirementTail
         val startFence = if (forPreview) CompletableDeferred<Boolean>().also { previewStartFence = it } else null
-        tail = lifetime.launch {
-            predecessor?.join()
+        // While Prepare is only waiting, the native assignment has not changed.
+        // Share its unresolved or successful attempt; only a later retirement
+        // admitted after an actual refusal may retry the same assignment.
+        val inherited = ordinaryRetirement?.takeIf {
+            !forPreview && retiringPreview == null && retiringArrangement == null &&
+                it.assignment == retiringIdentity && it.receipt?.fullyDrained != false
+        }
+        val attempt = if (retiringPreview == null && inherited == null)
+            OrdinaryRetirement(retiringIdentity).also { ordinaryRetirement = it } else null
+        val cleanup = lifetime.launch(start = CoroutineStart.LAZY) {
+            precedingRetirement?.join()
+            if (predecessor !== precedingRetirement) predecessor?.join()
             if (unprojectedCutCloseAfter != null) { startFence?.complete(false); return@launch }
+            if (inherited != null) {
+                if (inherited.receipt?.fullyDrained != true && !released && epoch == retirement)
+                    fail("Audio source could not be released")
+                return@launch
+            }
             var pauseAccepted = !needsHandoffPause
             if (needsHandoffPause && owner.pauseForHandoff(retiringDeck, retiringIdentity)) {
                 val cursor = withTimeoutOrNull(2_000) {
@@ -1989,11 +2019,17 @@ internal class NativeCallbackPlayer(
                     }
                 }
             } else if (!forPreview) {
-                owner.controlDeck(retiringDeck,2) {true}
+                if (retiringNatural == null) owner.controlDeck(retiringDeck,2) {true}
+                else {
+                    // A Stop/Pause may already have obtained this exact post-block ACK.
+                    val state = owner.snapshot { true }
+                    if (state?.error != 0 || state.decks.getOrNull(retiringNatural.deck)
+                            ?.acknowledgesHandoffPause(retiringNatural.identity) != true) pauseNaturalDeck(retiringNatural)
+                }
             }
             if (forPreview || retiringPreview != null) journal.retire() else {
                 var final = owner.snapshot { true }
-                withTimeoutOrNull(2_000) {
+                if (retiringNatural == null) withTimeoutOrNull(2_000) {
                     while (final?.decks?.getOrNull(retiringDeck)?.let { it.identity == retiringIdentity && it.playing } == true) {
                         delay(10); final = owner.snapshot { true }
                     }
@@ -2006,6 +2042,7 @@ internal class NativeCallbackPlayer(
                     retiringSuccessors = 0
                     settleNaturalGrantPair(radioRetirement)
                 } else receipt.releasedOrdinaryDecks.forEach { settleNaturalGrantSlot(radioRetirement, it) }
+                checkNotNull(attempt).receipt = receipt
                 receipt.fullyDrained
             }
             // Outage/refusal restores paused at the explicitly degraded entry
@@ -2013,6 +2050,9 @@ internal class NativeCallbackPlayer(
             startFence?.complete(pauseAccepted && drained)
             if (!drained && !released && epoch == retirement) fail("Audio source could not be released")
         }
+        selectionRetirementTail = cleanup
+        tail = cleanup
+        cleanup.start()
     }
 
     private fun clearQueue(replay: NaturalCommands? = null) {
@@ -2029,7 +2069,7 @@ internal class NativeCallbackPlayer(
         return admitNaturalCommand(NaturalCommand.Prepare) { applyPrepare(it) }
     }
 
-    private fun applyPrepare(replay: NaturalCommands?): ListenableFuture<*> {
+    private fun applyPrepare(replay: NaturalCommands?, allowSavedResume: Boolean = true): ListenableFuture<*> {
         if (released || items.isEmpty() || pending != null) return done()
         if (selectedLoaded) { dispatchIntent(recoverOutput = true); return done() }
         if (arrangement != null || preview != null) return done()
@@ -2042,7 +2082,7 @@ internal class NativeCallbackPlayer(
         queueScope = if(grant.device==null)grant.scope else null
         advanceSelectionEpoch(maxOf(epoch, sourceSequence) + 2, replay)
         val generation = epoch
-        ordinaryDeck = 0; ordinaryIdentity = generation; sourceSequence = generation
+        sourceSequence = generation
         val predecessor = tail
         val seekAtPreparation=explicitSeek
         val fromPark = restoredPark
@@ -2057,6 +2097,13 @@ internal class NativeCallbackPlayer(
             try {
                 predecessor?.join()
                 check(current())
+                if (!ordinaryRetirementDrained) {
+                    fail("Previous audio source could not be released. Stop playback, then retry.")
+                    return@launch
+                }
+                // A cancellable waiter is not a new physical assignment. Stamp
+                // it only after the predecessor's exact drain can no longer be bypassed.
+                ordinaryDeck = 0; ordinaryIdentity = generation
                 check(owner.recoverOutput(::current)) { "Audio output could not be reopened" }
                 check(current())
                 outputUnavailable = false; error = null
@@ -2065,7 +2112,7 @@ internal class NativeCallbackPlayer(
                 ensureActive()
                 check(current())
                 val original=file as? NativePlaybackSource.BorrowedOriginal
-                val allowResume = fromPark == null && position == 0L && explicitSeek == seekAtPreparation && pendingClockSeek() == null
+                val allowResume = allowSavedResume && fromPark == null && position == 0L && explicitSeek == seekAtPreparation && pendingClockSeek() == null
                 val initialPosition = if(allowResume && original!=null)journal.initialResume(original,grant,ordinaryDeck) else position
                 if(initialPosition!=position){position=initialPosition;acknowledgedSeekPosition=initialPosition}
                 transferred = true
@@ -2226,6 +2273,9 @@ internal class NativeCallbackPlayer(
 
     private fun applySetPlayWhenReady(playWhenReady: Boolean, replay: NaturalCommands?): ListenableFuture<*> {
         if (!playWhenReady && preview != null) { finishDiscoveryPreview(); return done() }
+        // A Play arriving after a refused Prepare cannot re-arm transport. A
+        // pending Prepare can still receive intent; its drain check gates load.
+        if (playWhenReady && !selectedLoaded && pending == null && !ordinaryRetirementDrained) return done()
         cancelNaturalSuccessor()
         if (preview == null) {
             previewPreparation?.input?.cancel()
@@ -2410,15 +2460,17 @@ internal class NativeCallbackPlayer(
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
-        if (seekCommand != Player.COMMAND_SEEK_TO_NEXT && seekCommand != Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        val next = seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
+        val previous = seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
+        if (!next && !previous)
             return admitNaturalCommand(NaturalCommand.Seek) { applySeek(mediaItemIndex, positionMs, seekCommand, it) }
-        // Media3 already resolved Next against its admission timeline. Preserve
-        // the occurrence (or INDEX_UNSET), not a numeric slot or fresh traversal.
+        // Media3 resolves traversal (including Previous's restart threshold) at
+        // admission. Keep that occurrence or INDEX_UNSET across publication.
         val occurrence = mediaItemIndex.takeIf { it in 0 until mediaItemCount }?.let { getMediaItemAt(it).mediaId }
         return admitNaturalCommand(NaturalCommand.Seek) { replay ->
             val target = if (occurrence == null) C.INDEX_UNSET else items.indexOfFirst { it.mediaId == occurrence }
             val committed = retainedSuccessor
-            if (target == index && replay != null && committed != null && committed.natural === replay.preparation &&
+            if (next && target == index && replay != null && committed != null && committed.natural === replay.preparation &&
                 committed.deck == ordinaryDeck && committed.identity == ordinaryIdentity) done()
             else applySeek(target, positionMs, seekCommand, replay)
         }
@@ -2432,10 +2484,10 @@ internal class NativeCallbackPlayer(
         restoredPark = null
         previewQueueTransient = false
         explicitSeek++;journal.fenceSeek(ordinaryDeck)
-        val traversal = activeOrder()
         val next = when (seekCommand) {
-            Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> mediaItemIndex.takeUnless { it == C.INDEX_UNSET } ?: return done()
-            Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> NativeCallbackTraversal.previous(traversal, index, repeat)
+            Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+            Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ->
+                mediaItemIndex.takeUnless { it == C.INDEX_UNSET } ?: return done()
             else -> if (mediaItemIndex == C.INDEX_UNSET) index else mediaItemIndex
         }
         require(next in items.indices)
@@ -2458,7 +2510,10 @@ internal class NativeCallbackPlayer(
             val prepare = selectedLoaded || pending != null || playback != Player.STATE_IDLE
             retireSelection(replay = replay)
             index = next; position = target; playback = Player.STATE_IDLE; error = null
-            if (prepare) applyPrepare(replay)
+            // Media3 passes an explicit zero for a Previous restart, and
+            // TIME_UNSET for previous-item navigation. A deferred restart may
+            // need to reload the old occurrence, but must not restore its bookmark.
+            if (prepare) applyPrepare(replay, allowSavedResume = seekCommand != Player.COMMAND_SEEK_TO_PREVIOUS || positionMs != 0L)
         }
         return done()
     }

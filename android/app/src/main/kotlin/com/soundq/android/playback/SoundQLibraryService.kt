@@ -33,7 +33,10 @@ class SoundQLibraryService : MediaLibraryService() {
     private var clockRevision=0L
     private val serviceIncarnation=UUID.randomUUID().toString()
     private var sourceQueueIncarnation=UUID.randomUUID().toString()
-    private var clockAppendEdge: Pair<String, Any>? = null
+    private data class ClockAppendEdge(val before:String,val after:String,val ticket:Any,val beforeSession:String,val afterSession:String)
+    private var clockAppendEdge:ClockAppendEdge?=null
+    private data class ClockAppendRequest(val id:String,val queue:String,val session:String,val ticket:Any)
+    private var clockAppendRequest:ClockAppendRequest?=null
     private var acceptedArrangement:AcceptedArrangement?=null
     private var tempoCaller: Pair<MediaSession.ControllerInfo, TempoPreviewLease>? = null
     private val pendingTempoBegins = mutableMapOf<MediaSession.ControllerInfo, java.util.concurrent.atomic.AtomicBoolean>()
@@ -195,15 +198,21 @@ class SoundQLibraryService : MediaLibraryService() {
                 // grants or queue incarnation. The shuffle callback handles mode intent.
                 if((player as? ServiceQueuePlayer)?.changingTraversal==true)return
                 continuation.timelineChanged()
+                val priorQueue=sourceQueueIncarnation
+                val priorSession=graph.jamAdmission.incarnation ?: "redacted"
+                var appendTicket:Any?=null
                 if(reason==Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
                     val accepted=acceptedArrangement
                     if(accepted==null || accepted.identity.install!=player.currentMediaItem?.mediaId) {
-                        val prior=sourceQueueIncarnation
                         retireArrangement()
-                        if(accepted==null) (player as? NativeCallbackPlayer)?.takeClockAppendPublication()?.let { clockAppendEdge=prior to it }
+                        if(accepted==null)appendTicket=(player as? NativeCallbackPlayer)?.takeClockAppendPublication()
                     }
                 }
-                graph.jamAdmission.replaceOwner();publishSessionExtras();refreshLikeButton()
+                val nextQueue=sourceQueueIncarnation
+                val nextSession=graph.jamAdmission.replaceOwner()
+                if(sourceQueueIncarnation==nextQueue&&graph.jamAdmission.incarnation==nextSession)
+                    appendTicket?.let {clockAppendEdge=ClockAppendEdge(priorQueue,nextQueue,it,priorSession,nextSession)}
+                publishSessionExtras();refreshLikeButton()
                 prunePlaybackGrants()
                 scheduleSave()
             }
@@ -780,10 +789,18 @@ class SoundQLibraryService : MediaLibraryService() {
         // Publish and validate the same bounded authority, including Song seeks
         // when a future complete-context payload cannot fit in session extras.
         val authority=if(Json.encodeToString(full).length<=96*1024)full else full.copy(spans=null)
+        // Scope the proven native publication to this admitted request, not just
+        // another seek with the same destination or a queue with similar rows.
+        val jam=graph.jamAdmission.incarnation ?: "redacted"
+        val append=clockAppendRequest?.let {request->
+            clockAppendEdge?.takeIf {it.before==request.queue&&it.after==sourceQueueIncarnation&&it.ticket===request.ticket&&
+                it.beforeSession==request.session&&it.afterSession==jam}
+                ?.let {ClockSeekAppend(request.id,it.before,it.after,it.beforeSession,it.afterSession)}
+        }
         return PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence=selected,
             positionMs=player.currentPosition,durationMs=player.duration,accountEpoch=scope.epoch,
             source=PlaybackSource.Queue,
-            arrangementService=serviceIncarnation,sourceQueueIncarnation=sourceQueueIncarnation,clockAuthority=authority)
+            arrangementService=serviceIncarnation,sourceQueueIncarnation=sourceQueueIncarnation,sessionIdentity=jam,clockAuthority=authority,clockSeekAppend=append)
     }
     private fun seekClock(args:Bundle,playAlong:Boolean=false):ListenableFuture<SessionResult> {
         fun refused()=Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
@@ -811,7 +828,15 @@ class SoundQLibraryService : MediaLibraryService() {
         val accepted=acceptedArrangement
         val queue=sourceQueueIncarnation
         val append=if(playAlong)null else native.captureClockAppend()
-        fun queueCurrent()=sourceQueueIncarnation==queue || (append!=null && clockAppendEdge?.let { it.first==queue && it.second===append }==true)
+        val requestId=if(append==null)null else args.getString(CLOCK_APPEND_REQUEST)?.takeIf {id->
+            id.length==36&&runCatching {UUID.fromString(id).toString()==id}.getOrDefault(false)
+        }
+        fun queueCurrent():Boolean {
+            val jam=graph.jamAdmission.incarnation ?: "redacted"
+            if(sourceQueueIncarnation==queue)return jam==p.sessionIdentity
+            return append!=null&&clockAppendEdge?.let {it.before==queue&&it.after==sourceQueueIncarnation&&it.ticket===append&&
+                it.beforeSession==p.sessionIdentity&&it.afterSession==jam}==true
+        }
         val capturedEpoch=if(playAlong)selectionEpoch else ++selectionEpoch
         val retireContext=if(playAlong)graph.contextStarts.captureRetirement() else graph.contextStarts::retire
         fun retireForSeek() {
@@ -828,7 +853,10 @@ class SoundQLibraryService : MediaLibraryService() {
                 admitted=true
                 // FIFO admission can supersede only the captured selection and context read.
                 if(current(capturedEpoch)){++selectionEpoch;retireForSeek()}
-            } else currentClock()&&native.seekClock(index,target.positionMs){current(capturedEpoch)}&&current(capturedEpoch)
+            } else if(currentClock()) {
+                clockAppendRequest=if(requestId!=null&&append!=null)ClockAppendRequest(requestId,queue,p.sessionIdentity,append) else null
+                native.seekClock(index,target.positionMs){current(capturedEpoch)}&&current(capturedEpoch)
+            } else false
             publishSessionExtras()
             when {
                 ok -> SessionResult(SessionResult.RESULT_SUCCESS)
@@ -850,9 +878,12 @@ class SoundQLibraryService : MediaLibraryService() {
         return SelectedDevicePlaybackOwner(item.mediaId,ref,grant.version)
     }
     private fun publishSessionExtras(){session?.setSessionExtras(Bundle().apply {
-        clockProjection()?.clockAuthority?.let {authority->
-            val raw=Json.encodeToString(authority)
-            putString("playbackClock",if(raw.length<=96*1024)raw else Json.encodeToString(authority.copy(spans=null)))
+        clockProjection()?.let {clock->
+            clock.clockAuthority?.let {authority->
+                val raw=Json.encodeToString(authority)
+                putString("playbackClock",if(raw.length<=96*1024)raw else Json.encodeToString(authority.copy(spans=null)))
+            }
+            clock.clockSeekAppend?.let {putString(CLOCK_APPEND_PUBLICATION,Json.encodeToString(it))}
         }
         putBoolean("canUndo",undo!=null);putString("incarnation",graph.jamAdmission.incarnation);putLong("accountEpoch",account?.takeIf {graph.session.current(it)}?.epoch ?: -1)
         selectedDeviceOwner()?.let {putString("selectedDeviceOwner",Json.encodeToString(it))}

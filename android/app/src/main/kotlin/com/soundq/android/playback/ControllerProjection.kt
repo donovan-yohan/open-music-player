@@ -19,6 +19,13 @@ import java.util.concurrent.Executor
 @kotlinx.serialization.Serializable data class QueueOccurrence(val occurrenceId:String,val trackId:Long,val title:String,val artist:String,val manual:Boolean,val durationMs:Long=0,val origin:QueueOrigin=if(manual)QueueOrigin.Manual else QueueOrigin.Context,val ref:PlaybackRef?=null,
     val radioReason:String?=null)
 enum class PlaybackSource {Queue,Arrangement,SavedMix,DiscoveryPreview}
+internal const val CLOCK_APPEND_REQUEST="clockAppendRequest"
+internal const val CLOCK_APPEND_PUBLICATION="clockAppendPublication"
+@kotlinx.serialization.Serializable
+data class ClockSeekAppend(val request:String,val before:String,val after:String,val beforeSession:String,val afterSession:String) {
+    internal fun matches(id:String?,from:String,fromSession:String,to:PlaybackProjection)=
+        request==id&&before==from&&beforeSession==fromSession&&after==to.sourceQueueIncarnation&&afterSession==to.sessionIdentity&&before!=after&&beforeSession!=afterSession
+}
 data class PlaybackProjection(val connection:Connection=Connection.Connecting,val title:String?=null,val isPlaying:Boolean=false,val canPlay:Boolean=false,
     val artist:String="",val queue:List<QueueOccurrence> = emptyList(),val selectedOccurrence:String?=null,val positionMs:Long=0,val durationMs:Long=0,
     val canNext:Boolean=false,val canPrevious:Boolean=false,val shuffle:Boolean=false,val repeat:Int=Player.REPEAT_MODE_OFF,val error:String?=null,val preparing:Boolean=false,val canUndo:Boolean=false,val queueRevision:Long=0,val localOnly:Boolean=false,val sessionIdentity:String="redacted",internal val accountEpoch:Long=-1,val source:PlaybackSource=PlaybackSource.Queue,val arrangement:AcceptedArrangement?=null,val arrangementService:String="",val sourceQueueIncarnation:String="",val selectionIncarnation:Long=0,
@@ -30,7 +37,8 @@ data class PlaybackProjection(val connection:Connection=Connection.Connecting,va
     val failureRevision:Long=0,
     /** Selected phone grant version/source, independent of accountEpoch's guest sentinel. */
     val selectedDeviceOwner:SelectedDevicePlaybackOwner?=null,
-    val playAlongSource:SelectedPlayAlongSource?=null) {
+    val playAlongSource:SelectedPlayAlongSource?=null,internal val clockSeekAppend:ClockSeekAppend?=null,
+    internal val clockOccurrenceRevision:Long=0,internal val clockScopeRevision:Long=0) {
     enum class Connection {Connecting,Connected,Disconnected,Unavailable}
 }
 /** Disposable immutable projection and standard controller-command adapter; no playlist ownership. */
@@ -47,6 +55,9 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     private var selectionIncarnation=0L
     private var observedSelection:List<Any?>?=null
     private var observedSelectionMediaId:String?=null
+    private var observedSelectionOccurrenceRevision=0L
+    private var observedSelectionScopeRevision=0L
+    private var observedSelectionClockScope:List<Any?>?=null
     /** Synchronous publication prevents StateFlow conflation from reviving A-B-A captures. */
     private fun retireSelection() {retireScratch(observedSelection=true);selectionIncarnation++;mutable.value=mutable.value.copy(selectionIncarnation=selectionIncarnation,playAlongSource=null)}
 
@@ -68,7 +79,9 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             failureEvents.audio(error?.errorCode,error?.message)
         }
         override fun onMediaItemTransition(mediaItem:MediaItem?,reason:Int) {
-            if(observedSelectionMediaId!=mediaItem?.mediaId){observedSelectionMediaId=mediaItem?.mediaId;retireSelection()}
+            if(observedSelectionMediaId!=mediaItem?.mediaId){
+                observedSelectionOccurrenceRevision++;observedSelectionMediaId=mediaItem?.mediaId;retireSelection()
+            }
         }
         override fun onTimelineChanged(timeline:Timeline,reason:Int){queueRevision++}
         override fun onEvents(player:Player,events:Player.Events){publish()}
@@ -109,7 +122,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             }).buildAsync()
         val next=ControllerConnection(future,Executor {handler.post(it)},{it.isConnected},
             {c -> controller=c;c.addListener(listener);handler.post(tick);retries=0;projectedRevision=-1},
-            {c -> contextIntent++;retireSelection();observedSelection=null;observedSelectionMediaId=null;failureEvents.audio(null,null);c.removeListener(listener);controller=null;handler.removeCallbacks(tick)},
+            {c -> contextIntent++;retireSelection();observedSelection=null;observedSelectionMediaId=null;observedSelectionClockScope=null;observedSelectionScopeRevision++;failureEvents.audio(null,null);c.removeListener(listener);controller=null;handler.removeCallbacks(tick)},
             {MediaController.releaseFuture(future)},
             {status -> if(status==PlaybackProjection.Connection.Connected)publish() else {
                 mutable.value=PlaybackProjection(status)
@@ -273,35 +286,38 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     fun pause(){contextIntent++;retireScratch();controller?.pause()}
     fun seek(position:Long){contextIntent++;retireScratch();controller?.let {it.seekTo(position.coerceIn(0,it.duration.coerceAtLeast(0)))}}
     private var clockRequest=0L
-    fun seekClock(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,valid:()->Boolean,done:(Boolean)->Unit) {
-        submitClockSeek(captured,mode,positionMs,null,valid,done)
+    fun seekClock(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,valid:()->Boolean,
+        appendRequest:String=java.util.UUID.randomUUID().toString(),done:(Boolean)->Unit) {
+        submitClockSeek(captured,mode,positionMs,null,valid,appendRequest,done)
     }
     fun seekPlayAlongClock(owner:PlayAlongOwner,captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,valid:()->Boolean,done:(Boolean)->Unit) {
         if(mode!=PlayerClockMode.Song||!owner.matches(captured))return done(false)
-        submitClockSeek(captured,mode,positionMs,owner.source,{valid()&&owner.matches(state.value)},done)
+        submitClockSeek(captured,mode,positionMs,owner.source,{valid()&&owner.matches(state.value)},null,done)
     }
-    private fun submitClockSeek(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,playAlongSource:SelectedPlayAlongSource?,valid:()->Boolean,done:(Boolean)->Unit) {
+    private fun submitClockSeek(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,playAlongSource:SelectedPlayAlongSource?,valid:()->Boolean,appendRequest:String?,done:(Boolean)->Unit) {
         val c=controller ?: return done(false)
         val authority=captured.clockAuthority ?: return done(false)
         val selected=captured.selectionIncarnation
         val command=SessionCommand(if(playAlongSource==null)CLOCK_SEEK else PLAY_ALONG_SEEK,Bundle.EMPTY)
         if(closed||!connection.accepts(c)||!valid()||state.value.clockAuthority!=authority||state.value.selectionIncarnation!=selected||
+            state.value.sourceQueueIncarnation!=captured.sourceQueueIncarnation||
             !c.isSessionCommandAvailable(command))return done(false)
         val destination=projectPlayerClock(captured,mode).destination(positionMs) ?: return done(false)
+        val custody=ClockSeekCustody(captured,destination,appendRequest)
         val intent=contextIntent
         val scratch=scratchRequest
         val request=if(playAlongSource==null){retireScratch();++clockRequest}else clockRequest
         val future=c.sendCustomCommand(command,Bundle().apply {
             putString("clockSeek",Json.encodeToString(ClockSeek(authority,mode,positionMs,destination)))
             playAlongSource?.let {putString(PLAY_ALONG_SOURCE,Json.encodeToString(it))}
+            appendRequest?.let {putString(CLOCK_APPEND_REQUEST,it)}
         })
         future.addListener({
             publish()
             val current=state.value
             val result=runCatching {future.get()}.getOrNull()
             val acknowledged=result?.resultCode==SessionResult.RESULT_SUCCESS
-            val sameOwner=!closed&&connection.accepts(c)&&current.accountEpoch==captured.accountEpoch&&
-                current.arrangementService==captured.arrangementService&&current.sourceQueueIncarnation==captured.sourceQueueIncarnation
+            val sameOwner=!closed&&connection.accepts(c)&&custody.accepts(current)
             if(playAlongSource!=null&&(acknowledged||result?.extras?.getBoolean(PLAY_ALONG_SEEK_ADMITTED)==true)&&
                 sameOwner&&current.selectionIncarnation==selected) {
                 // Receipt of an older cue cannot revoke a subsequently captured context or gesture.
@@ -610,8 +626,18 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
                 source==PlaybackSource.Queue&&c.currentMediaItem?.mediaMetadata?.extras?.getBoolean("localOnly")==true&&
                     it.occurrence==c.currentMediaItem?.mediaId&&queue.singleOrNull {row->row.occurrenceId==it.occurrence}?.ref==it.ref
             }
-        val selection=listOf(c.sessionExtras.getString("incarnation"),c.sessionExtras.getLong("accountEpoch",-1),c.sessionExtras.getString("sourceQueueIncarnation"),source,c.currentMediaItem?.mediaId,c.currentMediaItem?.mediaMetadata?.extras?.getBoolean("localOnly")==true,deviceOwner)
-        if(observedSelection!=selection){contextError=null;observedSelection=selection;observedSelectionMediaId=c.currentMediaItem?.mediaId;retireSelection()}
+        val selected=c.currentMediaItem?.mediaId
+        val localOnly=c.currentMediaItem?.mediaMetadata?.extras?.getBoolean("localOnly")==true
+        val clockScope=listOf(c.sessionExtras.getString("incarnation"),c.sessionExtras.getLong("accountEpoch",-1),
+            c.sessionExtras.getString("sourceQueueIncarnation"),source,localOnly,c.sessionExtras.getString("arrangementService"))
+        val previous=mutable.value
+        if(observedSelectionClockScope!=clockScope){observedSelectionClockScope=clockScope;observedSelectionScopeRevision++}
+        if(previous.selectedOccurrence==selected&&previous.selectedDeviceOwner!=deviceOwner)observedSelectionScopeRevision++
+        // Extras/publication can see the new item before its transition callback. Count
+        // it once either way; keep the legacy synchronous draft/startup fence intact.
+        if(observedSelectionMediaId!=selected){observedSelectionOccurrenceRevision++;observedSelectionMediaId=selected}
+        val selection=listOf(c.sessionExtras.getString("incarnation"),c.sessionExtras.getLong("accountEpoch",-1),c.sessionExtras.getString("sourceQueueIncarnation"),source,selected,localOnly,deviceOwner)
+        if(observedSelection!=selection){contextError=null;observedSelection=selection;retireSelection()}
         val playAlong=c.sessionExtras.getString(PLAY_ALONG_SOURCE)?.takeIf {it.length<=1024}
             ?.let {runCatching {Json.decodeFromString<SelectedPlayAlongSource>(it)}.getOrNull()}
             ?.takeIf {source==PlaybackSource.Queue && it.accountEpoch==c.sessionExtras.getLong("accountEpoch",-1) &&
@@ -634,7 +660,10 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             listeningSpeed=c.sessionExtras.getString(LISTENING_SPEED_STATE)?.takeIf {it.length<=4096&&c.isSessionCommandAvailable(SessionCommand(SET_LISTENING_SPEED,Bundle.EMPTY))}
                 ?.let {runCatching {Json.decodeFromString<ListeningSpeedState>(it)}.getOrNull()}?.takeIf {it.occurrence==c.currentMediaItem?.mediaId},
             canPerformArrangement=accepted!=null&&c.sessionExtras.getBoolean("canPerformArrangement")&&c.isSessionCommandAvailable(SessionCommand(PerformanceCommands.BEGIN,Bundle.EMPTY)),
-            failureRevision=failureEvents.revision,selectedDeviceOwner=deviceOwner,playAlongSource=playAlong)
+            failureRevision=failureEvents.revision,selectedDeviceOwner=deviceOwner,playAlongSource=playAlong,
+            clockSeekAppend=c.sessionExtras.getString(CLOCK_APPEND_PUBLICATION)?.takeIf {it.length<=512}
+                ?.let {runCatching {Json.decodeFromString<ClockSeekAppend>(it)}.getOrNull()},
+            clockOccurrenceRevision=observedSelectionOccurrenceRevision,clockScopeRevision=observedSelectionScopeRevision)
         completedUnlinks.forEach {(admission,observed)->admission.completeUnlink(observed)}
     }
     override fun close(){if(closed)return;cancelTempo(tempoLease);retireScratch();closed=true;handler.removeCallbacks(reconnect);handler.removeCallbacks(tick);connection.close();controller=null;retireSyncAdmissions();projectedQueue=emptyList()}
