@@ -332,6 +332,8 @@ func (r *AnalysisRepository) StoreResult(ctx context.Context, trackID int64, res
 			provenance.AnalyzerVersion,
 		)
 	}
+	// The receipt qualifies only this result's timing, not the track. Never
+	// inherit it if the new producer didn't supply one. Other provenance merges.
 	query := `
 		INSERT INTO track_analysis (
 			track_id, schema_version, status, summary_json, artifacts_json, provenance_json,
@@ -344,7 +346,7 @@ func (r *AnalysisRepository) StoreResult(ctx context.Context, trackID int64, res
 			status = EXCLUDED.status,
 			summary_json = EXCLUDED.summary_json,
 			artifacts_json = EXCLUDED.artifacts_json,
-			provenance_json = COALESCE(track_analysis.provenance_json, '{}'::jsonb) || EXCLUDED.provenance_json,
+			provenance_json = (COALESCE(track_analysis.provenance_json, '{}'::jsonb) - 'source_timing_receipt') || EXCLUDED.provenance_json,
 			error = NULL,
 			started_at = COALESCE(track_analysis.started_at, EXCLUDED.started_at),
 			completed_at = EXCLUDED.completed_at,
