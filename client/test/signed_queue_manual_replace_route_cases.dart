@@ -20,8 +20,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       addTearDown(tester.view.reset);
       await loadFlightFonts(tester);
       final lateWave = mode == 'late waveform and cursor';
-      if (lateWave)
+      if (lateWave) {
         binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      }
       var refuse = false, refused = 0, cleaningUp = false;
       final library = mode == 'Library'
           ? _ExactLibraryRoute(hold: false, fault: null)
@@ -52,8 +53,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
                 };
               }
               if (call.method.startsWith('djDeck')) {
-                if (args['slot'] == 'A')
+                if (args['slot'] == 'A') {
                   return {...args, 'status': 'unavailable'};
+                }
                 final captured = wire._peerCursor!;
                 for (final key in [
                   'token',
@@ -462,7 +464,8 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
           expect(paint().peaks.key.generation, 7);
           expect(paint().peaks.low(0), -0.25);
           final acceptedInk = paint().ink;
-          expect(acceptedInk.at(0), seratoWaveformColorForChannels({'high': 1}));
+          expect(
+              acceptedInk.at(0), seratoWaveformColorForChannels({'high': 1}));
           expect(paint().centerFrame, 0);
           oldFrame.release.complete();
           oldWave.release.complete();

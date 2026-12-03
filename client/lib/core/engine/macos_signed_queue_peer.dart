@@ -588,7 +588,7 @@ extension _OccupiedQueue on _SignedQueue {
       late Map<Object?, Object?> admission;
       // A renderer-held physical command can occupy the journal. Retry only
       // proven non-admission and never retarget across a changed owner.
-      for (var i = 0; ; i++) {
+      for (var i = 0;; i++) {
         if (!current() ||
             canSubmit?.call() == false ||
             flx4Intent?.canSubmit() == false) {
@@ -638,9 +638,7 @@ extension _OccupiedQueue on _SignedQueue {
         possiblyAdmitted = false;
         final applied = current() && reply['status'] == 'applied';
         if (applied && slot == null) _crossfaderSequence = sequence;
-        return applied
-            ? SignedQueueMixerOutcome.applied
-            : missed();
+        return applied ? SignedQueueMixerOutcome.applied : missed();
       }
       return missed();
     } on PlatformException catch (error) {

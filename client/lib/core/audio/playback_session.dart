@@ -234,6 +234,7 @@ class MixSession {
   final Set<String> _explicitPlacementClipIds;
 
   bool get isEmpty => clips.isEmpty;
+  bool get hasExplicitPlacements => _explicitPlacementClipIds.isNotEmpty;
   bool get hasProvisionalQueueGeometry =>
       clips.any((clip) => clip.hasProvisionalGeometry);
   bool get hasPendingLegacyDefaultCrossfadeAdoption =>
@@ -756,12 +757,13 @@ class MixSession {
     int index,
     TimelineClip placement, {
     bool markExplicit = true,
-    bool inheritProvisionalStart = false,
+    // Null preserves prior provenance (for example, a trim-only edit).
+    bool? provisionalTimelineStart,
   }) {
     if (index < 0 || index >= clips.length) return this;
     final nextClips = List<MixSessionClip>.from(clips)
       ..[index] = clips[index].withPlacement(placement,
-          provisionalTimelineStart: inheritProvisionalStart ? true : null);
+          provisionalTimelineStart: provisionalTimelineStart);
     return MixSession(
       sessionId: sessionId,
       continuationAllowed: continuationAllowed,

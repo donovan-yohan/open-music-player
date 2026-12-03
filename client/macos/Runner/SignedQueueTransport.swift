@@ -2956,9 +2956,12 @@ final class SignedQueueTransport {
     case window(sq_transport_hotcue_command_v1, UInt64, HotCueWindowAction)
     case observe(sq_transport_hotcue_command_v1, UInt64)
 
-    var needsWindowInput: Bool {
-      if case .window(_, _, let action) = self { return action != .cancel }
-      return false
+    var requiresRoutedInput: Bool {
+      switch self {
+      case .submit: return true
+      case .window(_, _, let action): return action != .cancel
+      case .state, .observe: return false
+      }
     }
 
     var slot: UInt32 {
@@ -3490,10 +3493,10 @@ final class SignedQueueTransport {
         completion(.failure(SignedQueueError("invalid_arguments"))); return true
       }
     }
-    // A queued desktop prepare has no physical pad offer to fence it. Stamp
+    // A queued desktop recall has no physical pad offer to fence it. Stamp
     // the input lifetime before staging, never from a reopened route.
     let cueInput: UUID?
-    if case .hotCue(let cue) = request, cue.needsWindowInput { cueInput = flx4.hotCueInputEpoch }
+    if case .hotCue(let cue) = request, cue.requiresRoutedInput { cueInput = flx4.hotCueInputEpoch }
     else { cueInput = nil }
     lane.async { [self] in
       receive(request, token: token, flx4Intent: intent, cueInput: cueInput, reply: completion)
@@ -3949,13 +3952,13 @@ final class SignedQueueTransport {
     case .hotCue(let request):
       receivePerformance(lease, slot: request.slot, reply: reply) { canSubmit in
         let currentInput = self.flx4.hotCueInputEpoch
-        if request.needsWindowInput, cueInput == nil || cueInput != currentInput {
+        if request.requiresRoutedInput, cueInput == nil || cueInput != currentInput {
           throw SignedQueueError("flx4_expired")
         }
-        let input = request.needsWindowInput ? cueInput : currentInput
+        let input = request.requiresRoutedInput ? cueInput : currentInput
         let result = try lease.driver.hotCue(request, canSubmit: canSubmit, input: input,
           physical: flx4Intent) { command, prepared in
-            if request.needsWindowInput, input != self.flx4.hotCueInputEpoch { return false }
+            if request.requiresRoutedInput, input != self.flx4.hotCueInputEpoch { return false }
             guard let flx4Intent else { return true }
             let a = request.slot == UInt32(SQ_TRANSPORT_SLOT_A)
             let key = Self.flx4Key(command.output_stream_epoch,

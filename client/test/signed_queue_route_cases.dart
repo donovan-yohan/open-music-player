@@ -1382,13 +1382,14 @@ Future<bool> _routeShortcut(WidgetTester tester, LogicalKeyboardKey modifier,
 Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
     {AuthState? auth,
     ApiClient? api,
+    ApiClient? queueApi,
     ThemeData? theme,
     ValueListenable<DesktopDjBeatGrids>? beatGrids,
     String location = '/queue'}) async {
   final session = auth ?? _RouteAuth();
   final router = createRouter(session)..go(location);
   final commands = CommandRegistry(playbackState: state);
-  final queue = QueueProvider(_RouteQueueApi());
+  final queue = QueueProvider(queueApi ?? _RouteQueueApi());
   final downloads = _RouteDownloads();
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();

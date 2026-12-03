@@ -122,8 +122,6 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   List<StreamSubscription> _subscriptions = [];
 
   bool _isPlaying = false;
-  bool _shuffleEnabled = false;
-  LoopMode _loopMode = LoopMode.off;
   String? _playbackError;
   bool _isResolvingSignedUrl = false;
   PlaybackContext? _playbackContext;
@@ -226,8 +224,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   MediaItem? get currentItem => _queueController.snapshot.currentMediaItem;
   List<MediaItem> get queue => _queueController.queue;
   int? get currentIndex => _queueController.currentIndex;
-  bool get shuffleEnabled => _shuffleEnabled;
-  LoopMode get loopMode => _loopMode;
+  bool get shuffleEnabled => _queueController.shuffleEnabled;
+  LoopMode get loopMode => _queueController.loopMode;
   bool get canSkipNext => _queueController.canSkipNext;
   bool get canSkipPrevious => _queueController.canSkipPrevious;
   bool get hasPreviousInPlayOrder => _queueController.hasPreviousInPlayOrder;
@@ -1139,9 +1137,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// Live global mix timeline state for the waveform surface. This is the raw
   /// engine clock/model contract, not the source-relative player position.
   Stream<int> get timelinePositionMsStream =>
-      _queueController.engine.positionMsStream;
-  int get timelinePositionMs => _queueController.engine.positionMs;
-  TimelineModel get timelineModel => _queueController.engine.model;
+      _queueController.timelinePositionMsStream;
+  int get timelinePositionMs => _queueController.timelinePositionMs;
+  TimelineModel get timelineModel => _queueController.timelineModel;
   int? sourcePositionMsForQueueItemId(String queueItemId) {
     final clip = uniqueMixClipForQueueItemId(timelineModel, queueItemId);
     if (clip == null || !clip.isActiveAt(timelinePositionMs)) return null;
@@ -1224,11 +1222,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   bool get supportsNativePreparedPlayback =>
       _queueController.engine.supportsNativePreparedPlayback;
   bool get usesNativePreparedPlayback =>
-      _queueController.engine.usesNativeBackend;
+      _queueController.usesNativePreparedPlayback;
 
   /// Accepted live targets only, never a second playhead or persisted document.
   Map<String, Map<String, double>> get liveStemOverrides =>
-      _queueController.engine.liveStemOverrides;
+      _queueController.liveStemOverrides;
 
   /// Restores authored source-time replay after the owning native block ACK.
   Future<void> clearStemOverrides(String queueItemId) =>
@@ -1374,17 +1372,15 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _persistQueue(isStartupSeed: isStartupSeed);
         notifyListeners();
       }),
-      _queueController.shuffleEnabledStream.listen((enabled) {
+      _queueController.shuffleEnabledStream.listen((_) {
         final isStartupSeed = !_receivedInitialShuffleEmission;
         _receivedInitialShuffleEmission = true;
-        _shuffleEnabled = enabled;
         _persistQueue(isStartupSeed: isStartupSeed);
         notifyListeners();
       }),
-      _queueController.loopModeStream.listen((mode) {
+      _queueController.loopModeStream.listen((_) {
         final isStartupSeed = !_receivedInitialLoopModeEmission;
         _receivedInitialLoopModeEmission = true;
-        _loopMode = mode;
         _persistQueue(isStartupSeed: isStartupSeed);
         notifyListeners();
       }),
@@ -2650,27 +2646,32 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     final store = _persistence;
     if (store == null) return;
     final accountGeneration = _accountGeneration;
+    final playGeneration = _playRequestGeneration;
+    final transportGeneration = _transportCommandGeneration;
+    bool current() =>
+        _isCurrentAccount(accountGeneration) &&
+        _isCurrentPlayRequest(playGeneration) &&
+        transportGeneration == _transportCommandGeneration &&
+        !_persistenceDirty;
 
     try {
       await accountRetirement;
-      if (!_isCurrentAccount(accountGeneration)) return;
+      if (!current()) return;
       final snapshot = await store.load();
-      if (!_isCurrentAccount(accountGeneration)) return;
+      if (!current()) return;
       if (snapshot.isEmpty) return;
       final prepared =
           snapshot.session?.clips.any((clip) => clip.stemEdits != null) == true;
       final resolved = prepared
           ? await _preparedMediaItems(snapshot.tracks)
           : await _sourceResolver.resolveQueue(snapshot.tracks,
-              startIndex: snapshot.currentIndex);
+              startIndex: snapshot.currentIndex, stillCurrent: current);
+      if (!current() || resolved.length != snapshot.tracks.length) return;
       final items = [
         for (var index = 0; index < resolved.length; index++)
           _withPersistedOrigin(resolved[index], snapshot.tracks[index]),
       ];
-      if (items.isEmpty || !_isCurrentAccount(accountGeneration)) return;
-      // A queue change made while loading/resolving is newer than the durable
-      // startup snapshot. Leave it authoritative and replay it in [finally].
-      if (_persistenceDirty) return;
+      if (items.isEmpty) return;
       final index = snapshot.currentIndex.clamp(0, items.length - 1);
       var restoredSession = snapshot.session;
       if (!kIsWeb &&
@@ -2696,30 +2697,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           restoredSession = downgraded;
         }
       }
-      if (restoredSession?.clips.any((clip) => clip.stemEdits != null) ==
-          true) {
-        await _queueController.engine.selectPreparedBackend();
-      }
-      if (!_isCurrentAccount(accountGeneration)) return;
-      await _queueController.setQueue(
+      await _queueController.restoreQueue(
         items,
-        initialIndex: index,
+        checkpoint: snapshot,
         session: restoredSession,
+        guard: current,
       );
-      if (!_isCurrentAccount(accountGeneration)) return;
-      // Playback modes are restored against the rebuilt queue: shuffle has to
-      // run after setQueue so the fresh permutation covers the restored items
-      // (setQueue always resets the play order to linear).
-      await setLoopMode(snapshot.loopMode);
-      if (snapshot.shuffleEnabled) {
-        await setShuffleEnabled(true);
-      }
-      if (snapshot.positionMs > 0) {
-        await _queueController.seek(
-          Duration(milliseconds: snapshot.positionMs),
-        );
-      }
-      // Deliberately stay paused: restore never auto-plays.
     } catch (error) {
       // A failed restore leaves the player empty; the queue is re-resolved on
       // the next explicit play. Never turn this into a user-facing error.
@@ -2737,6 +2720,13 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       }
     }
   }
+
+  /// Drives the ordinary, nonempty install lane in mounted Queue fixtures
+  /// without bypassing startup restore admission or publishing a clear first.
+  @visibleForTesting
+  Future<bool> installResolvedQueueForTesting(
+          List<MediaItem> items, MixSession session) =>
+      _queueController.setQueue(items, session: session);
 
   /// Restamps the persisted queue-item origin onto a re-resolved item.
   ///
@@ -2783,8 +2773,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             tracks: currentQueue.map(mediaItemToPlaybackJson).toList(),
             currentIndex: currentIndex ?? 0,
             positionMs: position.inMilliseconds,
-            shuffleEnabled: _shuffleEnabled,
-            loopMode: _loopMode,
+            shuffleEnabled: shuffleEnabled,
+            shuffleTraversal: _queueController.checkpointShuffleTraversal,
+            loopMode: loopMode,
             session: _queueController.session,
           );
     unawaited(store.save(snapshot).catchError((Object _) {
@@ -2824,11 +2815,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     return _queueController.cycleLoopMode();
   }
 
-  /// Idempotent absolute forms of [toggleShuffle] / [cycleLoopMode]. Restore
-  /// and OS media-session commands both carry a target mode rather than a
-  /// "next" intent, so they must not flip an already-correct mode.
+  /// Idempotent absolute forms of [toggleShuffle] / [cycleLoopMode] for OS
+  /// media-session commands that carry a target mode rather than a next intent.
   Future<void> setShuffleEnabled(bool enabled) {
-    if (enabled != _shuffleEnabled) _cancelContinuation();
+    if (enabled != shuffleEnabled) _cancelContinuation();
     return _queueController.setShuffleMode(enabled);
   }
 

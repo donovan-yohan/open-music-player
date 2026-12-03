@@ -112,7 +112,8 @@ void _beatRouteCases(TestWidgetsFlutterBinding binding) {
         }
         // The boundary metrics also count parent-only recomposition. The
         // retained picture is replaced only when the child actually paints.
-        return ((boundary.debugLayer! as OffsetLayer).firstChild! as PictureLayer)
+        return ((boundary.debugLayer! as OffsetLayer).firstChild!
+                as PictureLayer)
             .picture!;
       }
 

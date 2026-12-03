@@ -350,7 +350,9 @@ bool _acceptedConfidence(Object? value, double floor) =>
   }
   final ordinal = phase['index'];
   final markers = downbeats['positions_ms'];
-  if (markers is! List || markers.length < 2 || markers.length > _maximumMarkers) {
+  if (markers is! List ||
+      markers.length < 2 ||
+      markers.length > _maximumMarkers) {
     return null;
   }
   // Current MIR exports unknown global meter and phase, but its reliable
@@ -366,13 +368,19 @@ bool _acceptedConfidence(Object? value, double floor) =>
           meter['beats_per_bar'] != 4 ||
           meter['beat_unit'] is! int ||
           meter['beat_unit'] != 4 ||
-          !_acceptedConfidence(meter['confidence'], reliableDownbeatConfidenceFloor) ||
-          ordinal is! int || ordinal < 0 || ordinal >= 4 ||
-          !_acceptedConfidence(phase['confidence'], reliableDownbeatConfidenceFloor))) {
+          !_acceptedConfidence(
+              meter['confidence'], reliableDownbeatConfidenceFloor) ||
+          ordinal is! int ||
+          ordinal < 0 ||
+          ordinal >= 4 ||
+          !_acceptedConfidence(
+              phase['confidence'], reliableDownbeatConfidenceFloor))) {
     return null;
   }
   final first = beats.indexOf(markers.first);
-  if (markers.first is! int || first < 0 || (!observed && first % 4 != ordinal)) {
+  if (markers.first is! int ||
+      first < 0 ||
+      (!observed && first % 4 != ordinal)) {
     return null;
   }
   for (var i = 1; i < markers.length; i++) {

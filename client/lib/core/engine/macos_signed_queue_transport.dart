@@ -62,9 +62,8 @@ String _newSignedQueueId() {
   final bytes = List.generate(16, (_) => random.nextInt(256));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  final hex = bytes
-      .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-      .join();
+  final hex =
+      bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
   return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
       '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
@@ -226,13 +225,14 @@ final class MacosSignedQueueTransport {
             derive,
           )
         : grant != null
-        ? await _cache.prepareCachedQueueMp3(
-            path!,
-            grant.descriptor,
-            () => current() && identical(cachedQueueMp3GrantFor(item), grant),
-            derive,
-          )
-        : null;
+            ? await _cache.prepareCachedQueueMp3(
+                path!,
+                grant.descriptor,
+                () =>
+                    current() && identical(cachedQueueMp3GrantFor(item), grant),
+                derive,
+              )
+            : null;
     // No failed MP3 preparation falls back to the legacy WAV parser.
     final pin = descriptor == null && path != null
         ? await _cache.acquirePath(path, trackId: track)
@@ -264,8 +264,8 @@ final class MacosSignedQueueTransport {
         ordinaryRollbackAuthorized: cold != null
             ? () => hasIssuedColdQueueMp3Grant(cold)
             : grant == null
-            ? null
-            : () => grant.authorizationCurrent,
+                ? null
+                : () => grant.authorizationCurrent,
         ordinaryRollbackRemoteUri: cold == null ? null : Uri.parse(cold.url),
       );
     } finally {
@@ -309,11 +309,14 @@ final class MacosSignedQueueTransport {
           played != null &&
           _playedJournals.length < _PlayedJournal.mailboxCapacity) {
         final journal = _PlayedJournal(played.account, _playedJournals.remove);
-        final ticket = journal.reserve(played, (
-          slot: 'A',
-          source: candidate.sourceId,
-          generation: candidate.generation,
-        ), null);
+        final ticket = journal.reserve(
+            played,
+            (
+              slot: 'A',
+              source: candidate.sourceId,
+              generation: candidate.generation,
+            ),
+            null);
         if (ticket != null) {
           _playedJournals.add(journal);
           candidate._played = journal;
@@ -458,14 +461,15 @@ final class MacosSignedQueueTransport {
     required bool Function() selectionCurrent,
     SignedQueueTrackPickHost? host,
     SignedQueuePlayedLoad? played,
-  }) => _loadQueuePeer(
-    clip,
-    item,
-    ownerCurrent: ownerCurrent,
-    selectionCurrent: selectionCurrent,
-    host: host,
-    played: played,
-  );
+  }) =>
+      _loadQueuePeer(
+        clip,
+        item,
+        ownerCurrent: ownerCurrent,
+        selectionCurrent: selectionCurrent,
+        host: host,
+        played: played,
+      );
 
   Future<MacosSignedQueueDeckB?> _loadQueuePeer(
     MixClip clip,
@@ -624,8 +628,7 @@ final class MacosSignedQueueTransport {
   }) async {
     var retired = false;
     bool current() {
-      retired |=
-          lease._primaryKey != incumbent ||
+      retired |= lease._primaryKey != incumbent ||
           !ownerCurrent() ||
           !selectionCurrent();
       return !retired;
@@ -637,11 +640,15 @@ final class MacosSignedQueueTransport {
       return null;
     }
     try {
-      final peer = MacosSignedQueueDeckB._(lease, queueClip, (
-        epoch: incumbent.epoch,
-        sourceId: track,
-        generation: ++_generation,
-      ), ownerCurrent);
+      final peer = MacosSignedQueueDeckB._(
+          lease,
+          queueClip,
+          (
+            epoch: incumbent.epoch,
+            sourceId: track,
+            generation: ++_generation,
+          ),
+          ownerCurrent);
       final available = await peer._call('Availability');
       if (!current() || available['status'] != 'available') return null;
       final candidate = await acquire(current);
@@ -666,9 +673,8 @@ final class MacosSignedQueueTransport {
         lease._peer = peer;
         transferred = true;
         final a = lease._primary?._sample ?? lease._accepted!;
-        final floor = a.sequence > lease._pairFrontier
-            ? a.sequence
-            : lease._pairFrontier;
+        final floor =
+            a.sequence > lease._pairFrontier ? a.sequence : lease._pairFrontier;
         final loaded = await peer._load(
           candidate.pin,
           candidate.extent,
@@ -833,7 +839,8 @@ final class MacosSignedQueueTransport {
         'visit': visit,
         if (nativeCrossfader) 'nativeCrossfader': true,
       });
-      if (reply['token'] != lease._token || !identical(lease, _lease)) return null;
+      if (reply['token'] != lease._token || !identical(lease, _lease))
+        return null;
       final physical = reply['crossfader'];
       if (nativeCrossfader &&
           onCrossfader != null &&
@@ -887,7 +894,8 @@ final class MacosSignedQueueTransport {
         'pair' => null,
         _ => throw _SignedQueue._badReceipt(),
       };
-      if (nativeCrossfader && slot == null) return null; // Readback is never an offer.
+      if (nativeCrossfader && slot == null)
+        return null; // Readback is never an offer.
       final value = reply['value'];
       final index = reply['pad'], clear = reply['clear'];
       final hasPad = reply.containsKey('pad') || reply.containsKey('clear');
@@ -917,15 +925,15 @@ final class MacosSignedQueueTransport {
           !lease.parked &&
           (slot == DesktopDjSlot.a
               ? currentA() &&
-                    (!hasPad ||
-                        aTraversal != null &&
-                            lease._hotCueSample(a!)?.traversal == aTraversal)
+                  (!hasPad ||
+                      aTraversal != null &&
+                          lease._hotCueSample(a!)?.traversal == aTraversal)
               : slot == DesktopDjSlot.b
-              ? currentB() &&
-                    (!hasPad ||
-                        bTraversal != null &&
-                            peer!._sample?.traversal == bTraversal)
-              : currentA() && currentB());
+                  ? currentB() &&
+                      (!hasPad ||
+                          bTraversal != null &&
+                              peer!._sample?.traversal == bTraversal)
+                  : currentA() && currentB());
       if (!current()) return null;
       return (
         id: reply['intent'] as String,
@@ -948,8 +956,10 @@ final class MacosSignedQueueTransport {
     final lease = _lease;
     final a = lease?._primaryKey;
     if (lease == null || a == null) return null;
-    bool current() => identical(lease, _lease) &&
-        !lease.parked && lease._ownsPair(a, primary, peer);
+    bool current() =>
+        identical(lease, _lease) &&
+        !lease.parked &&
+        lease._ownsPair(a, primary, peer);
     return current() ? current : null;
   }
 
@@ -979,7 +989,8 @@ final class MacosSignedQueueTransport {
     MacosSignedQueueDeckA? primary,
     MacosSignedQueueDeckB? peer,
     bool Function() current,
-  ) async => await _lease?._discoverTone(slot, primary, peer, current);
+  ) async =>
+      await _lease?._discoverTone(slot, primary, peer, current);
 
   Future<SignedQueueMixerOutcome> setTone(
     DesktopDjSlot slot,
@@ -1006,7 +1017,8 @@ final class MacosSignedQueueTransport {
     MacosSignedQueueDeckA? primary,
     MacosSignedQueueDeckB peer,
     bool Function() current,
-  ) async => await _lease?._capturePairReturn(primary, peer, current);
+  ) async =>
+      await _lease?._capturePairReturn(primary, peer, current);
 
   Future<SignedQueueHandbackRequest?> captureVacantTerminalReturn(
     MacosSignedQueueDeckA? primary,
@@ -1069,10 +1081,10 @@ typedef _PrimaryKey = ({int epoch, int sourceId, int generation});
 
 extension on _PrimaryKey {
   Map<String, Object> get wire => {
-    'outputEpoch': epoch,
-    'sourceId': sourceId,
-    'generation': generation,
-  };
+        'outputEpoch': epoch,
+        'sourceId': sourceId,
+        'generation': generation,
+      };
 }
 
 typedef _Vacancy = ({
@@ -1084,9 +1096,9 @@ typedef _Vacancy = ({
 
 extension on _Vacancy {
   Map<String, Object> get wire => {
-    'vacancyCallbackGeneration': callback,
-    'vacancyAcceptedGeneration': accepted,
-  };
+        'vacancyCallbackGeneration': callback,
+        'vacancyAcceptedGeneration': accepted,
+      };
 }
 
 class _SignedQueue implements SignedQueueBackend {
@@ -1244,8 +1256,7 @@ class _SignedQueue implements SignedQueueBackend {
       if (error.details case final Map<Object?, Object?> details) {
         // Legacy Runner's specific direct refusals never retain a token in
         // this empty shape. A generic map/error is not non-admission.
-        final legacyRefusal =
-            details.isEmpty &&
+        final legacyRefusal = details.isEmpty &&
             const {
               'unavailable',
               'occupied',
@@ -1349,7 +1360,8 @@ class _SignedQueue implements SignedQueueBackend {
       _eqEpoch = _supportsEq(reply) ? paused.epoch : null;
       _supportsFLX4 = reply['flx4BasicInput'] == true;
       final nativeCrossfader = reply['flx4NativeCrossfaderVersion'];
-      _supportsNativeCrossfader = nativeCrossfader is int && nativeCrossfader == 1;
+      _supportsNativeCrossfader =
+          nativeCrossfader is int && nativeCrossfader == 1;
       _supportsHotCue =
           reply['hotCueVersion'] is int && reply['hotCueVersion'] == 1;
       _supportsDjFrames = reply['djDeckFrameVersion'] == 1;
@@ -1477,25 +1489,25 @@ class _SignedQueue implements SignedQueueBackend {
   Future<bool> setTransportPlaying(
     bool playing, {
     required bool Function() stillCurrent,
-  }) => _runControl(playing ? 'play' : 'pause', const {}, (_, sample) {
-    final previous = _accepted!;
-    final ended =
-        playing &&
-        sample.eof &&
-        sample.endCount > previous.endCount &&
-        !sample.playing &&
-        !sample.rendererPlaying;
-    // Runner waits for the submitted structural sequence on this token.
-    // Reject a previous snapshot even if it already shows the same intent.
-    // Unrelated native work can also advance the shared frontier.
-    if (sample.sequence <= previous.sequence ||
-        (!ended &&
-            (sample.playing != playing ||
-                sample.rendererPlaying != playing ||
-                (playing && sample.eof)))) {
-      throw _badReceipt();
-    }
-  }, stillCurrent: stillCurrent);
+  }) =>
+      _runControl(playing ? 'play' : 'pause', const {}, (_, sample) {
+        final previous = _accepted!;
+        final ended = playing &&
+            sample.eof &&
+            sample.endCount > previous.endCount &&
+            !sample.playing &&
+            !sample.rendererPlaying;
+        // Runner waits for the submitted structural sequence on this token.
+        // Reject a previous snapshot even if it already shows the same intent.
+        // Unrelated native work can also advance the shared frontier.
+        if (sample.sequence <= previous.sequence ||
+            (!ended &&
+                (sample.playing != playing ||
+                    sample.rendererPlaying != playing ||
+                    (playing && sample.eof)))) {
+          throw _badReceipt();
+        }
+      }, stillCurrent: stillCurrent);
 
   Future<bool> _runControl(
     String method,
@@ -1806,7 +1818,8 @@ class _SignedQueue implements SignedQueueBackend {
   Future<Map<Object?, Object?>> _command(
     String method, [
     Map<String, Object> args = const {},
-  ]) => _call(method, {'token': _token!, ...args});
+  ]) =>
+      _call(method, {'token': _token!, ...args});
 
   static String? _tokenFrom(Map<Object?, Object?> reply) =>
       switch (reply['token']) {
@@ -1910,7 +1923,8 @@ class _SignedQueue implements SignedQueueBackend {
     String channel,
     double gain, {
     int rampMs = 8,
-  }) async => throw UnsupportedError('Signed queue has no stem mixer');
+  }) async =>
+      throw UnsupportedError('Signed queue has no stem mixer');
   @override
   Future<void> clearStemOverrides(String queueItemId) async =>
       throw UnsupportedError('Signed queue has no stem mixer');

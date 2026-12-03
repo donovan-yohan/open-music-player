@@ -57,7 +57,8 @@ final class CachedQueueMp3Grant {
 
   Future<PlaybackCacheLease?> acquireLocal() async {
     if (!localReadCurrent) return null;
-    final lease = await _row.acquire();
+    final lease =
+        await _row.acquire(stillAuthorized: () => authorizationCurrent);
     if (localReadCurrent) return lease;
     await lease?.release();
     return null;

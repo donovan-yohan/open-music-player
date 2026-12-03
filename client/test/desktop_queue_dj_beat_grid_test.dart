@@ -109,7 +109,8 @@ void main() {
       DesktopDjBeatNotches(grid, 15000, .625, const ui.Color(0xffffffff))
           .paint(ui.Canvas(recorder), size);
       final picture = recorder.endRecording();
-      final image = await picture.toImage(size.width.toInt(), size.height.toInt());
+      final image =
+          await picture.toImage(size.width.toInt(), size.height.toInt());
       try {
         final pixels = (await image.toByteData())!;
         int widthAt(int beat, int y) {

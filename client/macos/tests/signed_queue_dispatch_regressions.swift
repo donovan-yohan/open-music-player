@@ -352,6 +352,7 @@ private struct ManualPickPCM {
     traceMix = wakeMix
     let basic = mode == "flx4-basic" || legacyLaw || hotCue || wakeMix
     let keyed = mode.hasPrefix("keyed-")
+    let desktopCue = ["cue-play", "cue-pause", "keyed-eof", "keyed-eof-busy"].contains(mode)
     let liveDeckFailure = mode == "live-deck-failure"
     traceLiveDeck = liveDeckFailure
     let eqCase = mode.hasPrefix("dry-eq")
@@ -390,7 +391,7 @@ private struct ManualPickPCM {
     let image = bundleURL.appendingPathComponent("Contents/Frameworks/libsoundq_device.dylib").resolvingSymlinksInPath()
     var loads = 0
     var midiTime: MIDITimeStamp = 1
-    let flx4 = midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure
+    let flx4 = midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure || desktopCue
       ? FLX4TransportControl(automatic: false, inputWake: wakeJog || wakeMix || audit.hasPrefix("cue-"), clock: { locked { midiTime } }, nanos: { $0 })
       : FLX4TransportControl()
     let load = {
@@ -502,6 +503,14 @@ private struct ManualPickPCM {
     let active = try activation.get()
     let epoch = number(active, "outputEpoch")
     need(!flx4.mayPublish(batch) && calls(0) == 1 && calls(1) == 1, "explicit fake claim/open/start")
+    if desktopCue {
+      // Retire the pre-claim witness binding and admit the actual desktop
+      // route after signed activation; the recall must not depend on MIDI.
+      flx4.setBinding(nil)
+      flx4.setForeground(true)
+      _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
+      need(flx4.hotCueInputEpoch != nil, "desktop cue route acknowledged without MIDI binding")
+    }
 
     let bID = Driver.DeckBSource(source: refill ? 27 : 31, generation: refill ? 6 : 7)
     func wire(_ id: Driver.DeckBSource) -> Wire {
@@ -1070,6 +1079,10 @@ private struct ManualPickPCM {
             func speed(_ key: Wire, _ rate: Double) -> Wire { key.merging(["speed": rate]) { _, new in new } }
             let beforeCut = try live()
             let (aBeforeCut, bBeforeCut) = try cursors()
+            let aWindow = locked { pair!.slots.0.file }
+            let aResidentTarget = Double(aWindow.window_first_frame + 64)
+            need(aResidentTarget + 32 < Double(aWindow.window_end_frame), "resident desktop cue has measured A coverage")
+            let residentCue = try key("A", aKey, aResidentTarget)
             let aTarget = 1.125 // Dyadic: the up/down ramps sum to whole source frames.
             need(try status(dispatch("djDeckTempo", speed(aTempo, aTarget)).get()) == "submitted", "admit A while B decode is held")
             let admitted = try live().transport
@@ -1089,17 +1102,25 @@ private struct ManualPickPCM {
             // keep its ingress epoch, not poison the successor's ticket floor.
             let stalePrepare = queue("hotCuePrepare", cue.merging(["preparation": ticket + 100]) { _, new in new })
             let staleTempo = queue("djDeckTempo", speed(bTempo, 0.86))
+            let staleSubmit = queue("hotCueSubmit", residentCue)
             let writes = locked { controls.count }
+            let cueWrites = locked { cueSubmits.count }
             try route(false)
             let closedCommit = queue("hotCueCommit", oldArgs)
+            let closedSubmit = queue("hotCueSubmit", residentCue)
             try route(true)
-            need(staleCommit() == nil && stalePrepare() == nil && staleTempo() == nil && enteredRead() == 2,
+            need(staleCommit() == nil && stalePrepare() == nil && staleTempo() == nil &&
+              staleSubmit() == nil && closedSubmit() == nil && enteredRead() == 2,
               "close/reopen ACKs overtake staged work, the unfinished tempo callback and the entered decode")
             finishSigned()
             release.signal()
             wait("stale cue and tempo replies settle") {
-              staleCommit() != nil && stalePrepare() != nil && staleTempo() != nil && closedCommit() != nil
+              staleCommit() != nil && stalePrepare() != nil && staleTempo() != nil && closedCommit() != nil &&
+              staleSubmit() != nil && closedSubmit() != nil
             }
+            print("DESKTOP RESIDENT CUE stale=\(show(staleSubmit()!)) closed=\(show(closedSubmit()!)) native submits=\(locked { cueSubmits.count } - cueWrites)")
+            need(error(staleSubmit()!)?.code == "flx4_expired" && error(closedSubmit()!)?.code == "flx4_expired" &&
+              locked { cueSubmits.count } == cueWrites, "retired resident desktop cue cannot reach the signed callback")
             print("CUE/TEMPO STALE prepare=\(show(stalePrepare()!)) commit=\(show(staleCommit()!)) closed=\(show(closedCommit()!)) tempo=\(show(staleTempo()!))")
             need(error(staleCommit()!)?.code == "flx4_expired" && error(stalePrepare()!)?.code == "flx4_expired" &&
               error(closedCommit()!)?.code == "flx4_expired" && error(staleTempo()!)?.code == "stale_route",
@@ -1218,6 +1239,25 @@ private struct ManualPickPCM {
             else { try playB(input("B"), bID, sequence, true) }
           }
           try stereo(1, 1, true, true)
+          if cancel {
+            let old = try cursors()
+            let aWindow = locked { pair!.slots.0.file }
+            let target = Double(aWindow.window_first_frame + 64)
+            need(target + 32 < Double(aWindow.window_end_frame), "fresh desktop cue has measured A coverage")
+            let cue = try key("A", aKey, target)
+            let reply = try dispatch("hotCueSubmit", cue).get()
+            let seq = number(reply, "sequence")
+            let observe = cue.merging(["sequence": seq]) { x, _ in x }
+            let pending = try dispatch("hotCueObserve", observe).get()
+            need(status(reply) == "submitted" && seq > number(cue, "traversalRevision") &&
+              status(pending) == "pending", "fresh desktop submit still admits")
+            tick(32)
+            try renderJump("A", target, from: old, aPlays: true, bPlays: true)
+            let applied = try dispatch("hotCueObserve", observe).get()
+            need(status(applied) == "applied" && number(applied, "sequence") == seq &&
+              number(applied, "traversalRevision") == seq, "fresh desktop submit receives its own post-block ACK")
+            print("FRESH DESKTOP CUE sequence=\(seq) received post-block ACK with exact stereo samples")
+          }
           print("STAGED HOTCUE \(ack) initial=\(staged.file.window_first_frame) applied=\(applied.file.window_first_frame) samples=\(checked)")
           try finish()
           print("PASS \(mode)")

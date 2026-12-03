@@ -4,6 +4,9 @@ const _mp3Channel = MethodChannel('soundq/queue_mp3_preparation');
 
 enum _Mp3Case {
   good,
+  ordinaryRecencyFailure,
+  ordinaryRecencyAuthRetired,
+  ordinaryRecencyCorruptRetry,
   timingReceipt,
   timingIrregularDownbeats,
   timingExplicitNonFour,
@@ -29,6 +32,7 @@ enum _Mp3Case {
   measuredContinueExpiredUrl,
   measuredContinueAuthRetired,
   measuredCheckpointIndependent,
+  measuredCheckpointDependentMove,
   measuredCheckpointDependentInsertion,
   measuredWrongFrames,
   fractionalWrongPrepare,
@@ -49,6 +53,36 @@ enum _Mp3Case {
   activateAuthRetired,
   activateUncertainClose,
   rollbackLoadPaused,
+}
+
+final class _Mp3RecencyFaultStore extends FakePlaybackCacheStore {
+  final failedTouchEntered = Completer<void>();
+  final releaseFailedTouch = Completer<void>();
+  bool armed = false;
+  int selectedTouches = 0;
+  bool rejectDelete = false;
+  int rejectedDeletes = 0;
+
+  @override
+  Future<void> deleteEntry(int trackId) async {
+    if (rejectDelete && trackId == 19) {
+      rejectedDeletes++;
+      throw StateError('fixture: cache row deletion failed');
+    }
+    await super.deleteEntry(trackId);
+  }
+
+  @override
+  Future<void> touchEntry(int trackId, DateTime accessedAt) async {
+    // First touch is descriptor-linked lookup. The selected Voice then asks
+    // for its own pin on the already observed row, without a second signer.
+    if (armed && trackId == 19 && ++selectedTouches == 2) {
+      failedTouchEntered.complete();
+      await releaseFailedTouch.future;
+      throw StateError('fixture: cache recency update failed');
+    }
+    await super.touchEntry(trackId, accessedAt);
+  }
 }
 
 void _cachedMp3Cases(TestWidgetsFlutterBinding binding) {
@@ -83,6 +117,13 @@ void _cachedMp3Cases(TestWidgetsFlutterBinding binding) {
 
 void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
     String Function() pathToDecoder) {
+  final recencyAuthRetired = mode == _Mp3Case.ordinaryRecencyAuthRetired;
+  final corruptRetry = mode == _Mp3Case.ordinaryRecencyCorruptRetry;
+  final recencyFault = recencyAuthRetired ||
+          corruptRetry ||
+          mode == _Mp3Case.ordinaryRecencyFailure
+      ? _Mp3RecencyFaultStore()
+      : null;
   final timingRoute = switch (mode) {
     _Mp3Case.timingReceipt ||
     _Mp3Case.timingIrregularDownbeats ||
@@ -123,8 +164,9 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
   final expireUrlBeforeClose = mode == _Mp3Case.measuredContinueExpiredUrl;
   final retireAuthDuringClose = mode == _Mp3Case.measuredContinueAuthRetired;
   final independentCheckpoint = mode == _Mp3Case.measuredCheckpointIndependent;
+  final independentMove = mode == _Mp3Case.measuredCheckpointDependentMove;
   final dependentCheckpoint =
-      mode == _Mp3Case.measuredCheckpointDependentInsertion;
+      independentMove || mode == _Mp3Case.measuredCheckpointDependentInsertion;
   final checkpointEdits = independentCheckpoint || dependentCheckpoint;
   final measuredHandback = mode == _Mp3Case.measuredContinue ||
       mode == _Mp3Case.measuredContinueCacheCleared ||
@@ -174,16 +216,20 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
   testWidgets(
       timingRoute
           ? 'decoded Queue DJ analysis ${mode.name}'
-          : mode == _Mp3Case.good
-              ? 'prewarmed imported MP3 playlist enters DJ at its cursor and plays B'
-              : mode == _Mp3Case.measuredExtent
-                  ? 'prewarmed MP3 with a catalog mismatch enters DJ at its advancing cursor and plays B'
-                  : mode == _Mp3Case.fractionalExtent
-                      ? 'prewarmed fractional MP3 enters DJ at its advancing cursor and plays B'
-                      : mode == _Mp3Case.durationTooShort ||
-                              mode == _Mp3Case.durationTooLong
-                          ? 'prewarmed imported MP3 playlist admits ${mode.name}'
-                          : 'prewarmed imported MP3 playlist refuses ${mode.name}',
+          : recencyFault != null
+              ? 'prewarmed MP3 playlist ${mode.name}'
+              : independentMove
+                  ? 'cached Queue checkpoint saves an independent snap-off move'
+                  : mode == _Mp3Case.good
+                      ? 'prewarmed imported MP3 playlist enters DJ at its cursor and plays B'
+                      : mode == _Mp3Case.measuredExtent
+                          ? 'prewarmed MP3 with a catalog mismatch enters DJ at its advancing cursor and plays B'
+                          : mode == _Mp3Case.fractionalExtent
+                              ? 'prewarmed fractional MP3 enters DJ at its advancing cursor and plays B'
+                              : mode == _Mp3Case.durationTooShort ||
+                                      mode == _Mp3Case.durationTooLong
+                                  ? 'prewarmed imported MP3 playlist admits ${mode.name}'
+                                  : 'prewarmed imported MP3 playlist refuses ${mode.name}',
       (tester) async {
     final previousHttp = HttpOverrides.current;
     final playlist = _ColdMp3PlaylistHttp(aDuration);
@@ -237,9 +283,9 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           'beat-this-final0-v1.1.0-audio2frames-postprocessor-dynamic-meter-posterior-v3';
       final explicitBar = (replaceTiming || leaveTiming) && id == 27;
       final observedBar = observedTiming && id == 27;
-      final explicitNonFour = mode == _Mp3Case.timingExplicitNonFour && id == 27;
-      final markers = List.generate(
-          observedBar ? 19 : 18,
+      final explicitNonFour =
+          mode == _Mp3Case.timingExplicitNonFour && id == 27;
+      final markers = List.generate(observedBar ? 19 : 18,
           (i) => (id == 19 || (explicitBar && !oldB) ? 0 : 101) + i * 105);
       // 375 ms is the fourth measured beat of the successor, the third of
       // retired read, even with the same key. Current MIR uses null meter/phase
@@ -328,6 +374,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           final ids =
               (jsonDecode(request.body)['trackIds'] as List).cast<int>();
           signed.add(ids);
+          final retry = corruptRetry && signed.length == 3;
           final expiry = DateTime.now().toUtc().add(expiresDuringActivate
               ? const Duration(seconds: 12)
               : expireUrlBeforeClose
@@ -340,10 +387,14 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                   for (final id in ids)
                     {
                       'trackId': id,
-                      'url': 'https://objects.invalid/$id.mp3?sig=fixture',
+                      'url':
+                          'https://objects.invalid/$id.mp3?sig=${retry && id == 19 ? 'retry' : 'fixture'}',
                       'expiresAt': expiry.toIso8601String(),
                       'contentType': 'audio/mpeg',
                       'etag': switch (mode) {
+                        _Mp3Case.ordinaryRecencyCorruptRetry
+                            when retry && id == 19 =>
+                          'fresh-remote-version',
                         _Mp3Case.opaqueTag when id == 19 => 'opaque-version',
                         _Mp3Case.multipartTag when id == 19 =>
                           '${md5.convert(bytes[id]!)}-2',
@@ -358,6 +409,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       ));
       final f = await _Fixture.create(binding,
           startPlaying: false,
+          cacheStore: recencyFault,
           pinOrdinaryCache: true,
           maxCacheBytes: evictBeforeLoad || replaceBeforeLoad
               ? cap
@@ -370,7 +422,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           },
           signedUrls: service,
           now: () => now,
-          beforeLoad: !heldActivate && !measuredHandback
+          beforeLoad: !heldActivate && !measuredHandback && recencyFault == null
               ? null
               : (uri, at) async {
                   if (heldActivate &&
@@ -379,8 +431,9 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                     loadEntered.complete();
                     await releaseLoad.future;
                   }
-                  final file = File.fromUri(uri);
-                  final readable = file.existsSync() &&
+                  final file = uri.isScheme('file') ? File.fromUri(uri) : null;
+                  final readable = file != null &&
+                      file.existsSync() &&
                       listEquals(file.readAsBytesSync(), bytes[19]);
                   ordinaryOpens.add((uri: uri, at: at, readable: readable));
                 },
@@ -648,8 +701,28 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
     if (observeTimingRoute) {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     }
+    final timelineApi = independentMove
+        ? ApiClient(
+            storage: storage,
+            dio: mockQueueDio((request) async {
+              expectSync(request.method, 'GET');
+              expectSync(request.headers['authorization'], 'Bearer fixture-a');
+              if (request.url.path == '/api/v1/queue') {
+                return http.Response('{"items":[]}', 200);
+              }
+              expectSync(request.url.path,
+                  matches(r'^/api/v1/tracks/(19|27|33)/analysis$'));
+              return http.Response('{"status":"pending"}', 200);
+            }),
+          )
+        : null;
+    if (timelineApi != null) {
+      expect(timelineApi.captureRequestAuthSession().isCurrent, isTrue);
+    }
     await _mountQueue(tester, state,
-        api: observeTimingRoute ? api : null, location: '/playlists/7');
+        api: observeTimingRoute ? api : null,
+        queueApi: timelineApi,
+        location: '/playlists/7');
     Future<void> tap(Finder target) =>
         tester.runAsync(() => tester.tap(target));
     Future<void> until(bool Function() done, String phase) async {
@@ -662,8 +735,88 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
 
     try {
       final play = find.widgetWithText(FilledButton, 'Play');
-      await until(() => play.evaluate().isNotEmpty, 'Mount saved playlist');
-      await tap(play);
+      await until(() => play.hitTestable().evaluate().isNotEmpty,
+          'Mount saved playlist');
+      if (recencyFault != null) recencyFault.armed = true;
+      final firstPlay =
+          corruptRetry ? await _submitMountedPlaylistPlay(tester) : null;
+      if (firstPlay == null) await tap(play);
+      if (recencyFault != null) {
+        await until(() => recencyFault.failedTouchEntered.isCompleted,
+            'Fail recency only after the issued cached MP3 row was selected');
+        final row = f.store.entries[19]!;
+        expect(row.localPath, originals[19]!.path);
+        final selected = state.queue.singleWhere((item) => item.id == '19');
+        final grant = issuedCachedQueueMp3Source(selected)!;
+        expect(grant.path, row.localPath);
+        expect(grant.isCurrent, isTrue);
+        expect(ordinaryOpens, isEmpty);
+        expect(state.isResolvingSignedUrl, isTrue);
+        final corrupt = [...bytes[19]!]..[0] ^= 0xff;
+        if (recencyAuthRetired || corruptRetry) {
+          await tester.runAsync(() => originals[19]!.writeAsBytes(corrupt));
+        }
+        if (recencyAuthRetired) {
+          await tester.runAsync(() => storage.saveTokens(
+              accessToken: 'fixture-a', refreshToken: 'fixture-r'));
+          expect(grant.authorizationCurrent, isFalse);
+        }
+        if (corruptRetry) recencyFault.rejectDelete = true;
+        recencyFault.releaseFailedTouch.complete();
+        await until(firstPlay?.completed ?? () => !state.isResolvingSignedUrl,
+            'Settle playlist Play');
+        expect(state.isResolvingSignedUrl, isFalse);
+        expect(recencyFault.selectedTouches, 2);
+        expect(f.store.entries[19], same(row),
+            reason: 'the backing row survives the injected store failure');
+        expect(signed, [
+          [19, 27], // Fixture prewarm.
+          [19, 27], // Mounted playlist Play; no refresh or rendition switch.
+        ]);
+        expect(reads, [19, 27], reason: 'no replacement transfer');
+        final uri = originals[19]!.uri;
+        if (corruptRetry) {
+          expect(
+              firstPlay!.outcome(),
+              isA<StateError>().having((e) => e.message, 'message',
+                  'The selected Queue cache row is no longer available'));
+          expect(recencyFault.rejectedDeletes, 1);
+          expect(ordinaryOpens, isEmpty,
+              reason: 'the first Play refused the bad bytes');
+          expect(f.plays, isEmpty);
+          expect(state.isPlaying, isFalse);
+          expect(originals[19]!.readAsBytesSync(), corrupt);
+          // The second deliberate Play gets fresh descriptors and healthy
+          // touches, but the failed delete has left those same bad bytes.
+          recencyFault.armed = false;
+          await until(() => play.hitTestable().evaluate().isNotEmpty,
+              'Remount Ordinary Play after refusal');
+          expect(await _runMountedPlaylistPlay(tester), isNull);
+          expect(signed.length, 3);
+          expect(state.isResolvingSignedUrl, isFalse);
+          final remote = Uri.parse('https://objects.invalid/19.mp3?sig=retry');
+          expect(ordinaryOpens, [(uri: remote, at: 0, readable: false)],
+              reason: 'the same bad local pathname must not reach Voice.load');
+          expect(f.plays, [(source: remote, at: 0)]);
+          expect(signed.last, [19, 27]);
+          expect(reads, [19, 27]);
+          expect(recencyFault.rejectedDeletes, 1);
+          expect(f.store.entries[19], same(row));
+          expect(originals[19]!.readAsBytesSync(), corrupt);
+          expect(grant.localReadCurrent, isFalse);
+        } else if (recencyAuthRetired) {
+          expect(originals[19]!.readAsBytesSync(), corrupt,
+              reason: 'retired issuer cannot invalidate the cache row');
+          expect(ordinaryOpens, isEmpty);
+          expect(f.plays, isEmpty);
+          expect(state.isPlaying, isFalse);
+        } else {
+          expect(ordinaryOpens, [(uri: uri, at: 0, readable: true)]);
+          expect(f.plays, [(source: uri, at: 0)]);
+          expect(state.isPlaying, isTrue);
+        }
+        return;
+      }
       await until(() => state.isPlaying, 'Play prewarmed A');
       final [a, b, ...siblings] = state.snapshot.cues;
       expect(siblings, hasLength(replaceTiming ? 1 : 0));
@@ -1175,6 +1328,135 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
               () => state.removeFromQueueByQueueItemId(a.queueItemId));
           expect(start(b.queueItemId), 5500);
           await checkRetainedCheckpoint();
+          if (independentMove) {
+            await tester.runAsync(() =>
+                state.setQueueTrimEndMsByQueueItemId(b.queueItemId, 1800));
+            expect(state.snapshot.cues.last.sourceEnd.inMilliseconds, 1800);
+            await checkRetainedCheckpoint();
+            // Vacant Continue has already returned the mounted Queue to List.
+            final timelineView = find.byTooltip('Timeline view').hitTestable();
+            await until(() => timelineView.evaluate().length == 1,
+                'Mount Queue List view controls after vacant Continue');
+            expect(_rk('queue_dj_return_list'), findsNothing);
+            await tap(timelineView);
+            final editor = find.byType(StackedWaveformTimeline);
+            final options = _rk('timeline_options_fab').hitTestable();
+            await until(
+                () =>
+                    editor.evaluate().length == 1 &&
+                    options.evaluate().length == 1,
+                'Mount Queue Timeline options');
+            await tap(options);
+            final free = _rk('timeline_snap_free');
+            final hitFree = free.hitTestable();
+            await until(
+                () => hitFree.evaluate().length == 1, 'Mount Free snap option');
+            await tap(hitFree);
+            await until(
+                () =>
+                    tester.widget<ChoiceChip>(free).selected &&
+                    tester
+                            .widget<StackedWaveformTimeline>(editor)
+                            .transitionSnapMode
+                            .name ==
+                        'free',
+                'Publish Free in both the mounted control and Queue session');
+            Navigator.of(tester.element(free)).pop();
+            await until(
+                () => free.evaluate().isEmpty, 'Dismiss Timeline options');
+            // Short clips share native handles and the default zoom cannot
+            // express an exact 900ms drag reliably. Submit the exact editor
+            // event through the real mounted QueueScreen callback.
+            Future<void> editStart(int ms) {
+              final timeline = tester.widget<StackedWaveformTimeline>(editor);
+              final track = [
+                timeline.previousTrack,
+                timeline.currentTrack,
+                ...timeline.upcomingTracks
+              ]
+                  .whereType<QueueTrack>()
+                  .singleWhere((track) => track.queueItemId == b.queueItemId);
+              final action = timeline.onTimelineStartChanged!;
+              return Future<void>.sync(() => action(track, ms));
+            }
+
+            await tester.runAsync(() => editStart(5500));
+            expect(start(b.queueItemId), 5500);
+            await checkRetainedCheckpoint();
+
+            final loadAck = f.pool.loadAck = _Hold('loadMix', null);
+            final seekAck = _Hold('seek', null);
+            late Future<void> moving;
+            await tester.runAsync(() async {
+              moving = editStart(4600);
+            });
+            try {
+              await until(() => loadAck.entered.isCompleted,
+                  'Hold independent placement model ACK');
+              await checkRetainedCheckpoint();
+              f.clock.seekAck = seekAck;
+              loadAck.release.complete();
+              await until(() => seekAck.entered.isCompleted,
+                  'Hold independent placement seek ACK');
+              await checkRetainedCheckpoint();
+            } finally {
+              if (!loadAck.release.isCompleted) loadAck.release.complete();
+              seekAck.release.complete();
+              await tester.runAsync(() => moving);
+            }
+
+            expect(start(b.queueItemId), 4600);
+            await until(
+                () =>
+                    prefs!.getString(QueuePersistenceStore.storageKey) !=
+                    safeCheckpoint,
+                'Save the acknowledged independent placement');
+            final fresh = (await tester.runAsync(() async {
+              await prefs!.reload();
+              final raw = prefs!.getString(QueuePersistenceStore.storageKey)!;
+              expect(raw, isNot(safeCheckpoint));
+              final saved = QueueSnapshot.decode(raw);
+              expect((await checkpoints!.load()).toJson(), saved.toJson());
+              expect(saved.shuffleEnabled, isTrue);
+              expect(saved.session!.transitionSnapMode.name, 'free');
+              expect(saved.toJson()['shuffleTraversal'],
+                  [independent, b.queueItemId]);
+              expect((saved.currentIndex, saved.positionMs), (0, 0));
+              expect(saved.session!.toJson()['explicitPlacementClipIds'],
+                  contains(b.cueId));
+              expect(
+                  saved.session!.clips.map(
+                      (c) => (c.queueItemId, c.timelineStartMs, c.sourceEndMs)),
+                  [(independent, 0, 2000), (b.queueItemId, 4600, 1800)]);
+              SharedPreferences.setMockInitialValues(
+                  {QueuePersistenceStore.storageKey: raw});
+              return _Fixture.create(binding,
+                  startPlaying: false,
+                  persistence: QueuePersistenceStore(
+                      prefs: SharedPreferences.getInstance()));
+            }))!;
+            expect(fresh.state.snapshot.cues.map((c) => c.queueItemId),
+                [independent, b.queueItemId]);
+            final restored = fresh.state.snapshot.cues.last;
+            expect(restored.cueId, b.cueId);
+            expect(restored.timelineStart.inMilliseconds, 4600);
+            expect(restored.sourceEnd.inMilliseconds, 1800);
+            expect(fresh.state.shuffleEnabled, isTrue);
+            expect(fresh.state.transitionSnapMode.name, 'free');
+            expect(
+                fresh.state.snapshot.currentCueId,
+                state.snapshot.cues
+                    .singleWhere((c) => c.queueItemId == independent)
+                    .cueId);
+            expect(
+                state.snapshot.currentCueId, fresh.state.snapshot.currentCueId);
+            expect(state.position, Duration.zero);
+            expect(fresh.state.position, Duration.zero);
+            expect(fresh.state.nextQueueIndexInPlayOrder(0), 1);
+            expect(fresh.state.isPlaying, isFalse);
+            expect(fresh.plays, isEmpty);
+            return;
+          }
           await tester.runAsync(() async {
             await state.skipToIndex(1);
             await state
@@ -1489,7 +1771,8 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             }
           } else {
             expect(phaseB(), 'Unavailable',
-                reason: 'irregular or non-four meter cannot start a 4/16 count');
+                reason:
+                    'irregular or non-four meter cannot start a 4/16 count');
           }
         } else {
           firstB.complete();
@@ -1526,6 +1809,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       expect(originals.values.every((file) => file.existsSync()), isTrue);
     } finally {
       cleanup = true;
+      if (recencyFault != null &&
+          !recencyFault.releaseFailedTouch.isCompleted) {
+        recencyFault.releaseFailedTouch.complete();
+      }
       if (!firstB.isCompleted) firstB.complete();
       if (!secondB.isCompleted) secondB.complete();
       if (!releasePrepare.isCompleted) releasePrepare.complete();

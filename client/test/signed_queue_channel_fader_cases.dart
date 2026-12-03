@@ -172,8 +172,9 @@ void _channelFaderCases(TestWidgetsFlutterBinding binding) {
                   if (args.containsKey('flx4Intent')) 'flx4Intent': 'live-B',
                   'value': value,
                 });
-                if (args['flx4Intent'] case final String id)
+                if (args['flx4Intent'] case final String id) {
                   physicalWrites.add(id);
+                }
                 writes.add((slot ?? 'pair', value));
                 return {
                   'token': token,
@@ -229,8 +230,9 @@ void _channelFaderCases(TestWidgetsFlutterBinding binding) {
           .dy;
       List<Rect> geometry() =>
           ['A', 'B'].map((s) => tester.getRect(fader(s))).toList();
-      if (withFLX4)
+      if (withFLX4) {
         binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      }
       _ConsoleWork? work;
       try {
         await _mountQueue(tester, fixture.f.state);

@@ -82,10 +82,12 @@ final class QueueMp3CacheRow {
 
   final String path;
   final bool Function() _current;
-  final Future<PlaybackCacheLease?> Function() _acquire;
+  final Future<PlaybackCacheLease?> Function(bool Function()? stillAuthorized)
+      _acquire;
 
   bool get isCurrent => _current();
-  Future<PlaybackCacheLease?> acquire() => _acquire();
+  Future<PlaybackCacheLease?> acquire({bool Function()? stillAuthorized}) =>
+      _acquire(stillAuthorized);
 }
 
 /// Snapshot of clear completion. Pinned files are retired, not deleted, until
@@ -127,7 +129,7 @@ class PlaybackCacheManager {
   /// ordering is the only guard.
   final LocalAudioArtifactResolver? _explicitDownloads;
 
-  /// Hard upper bound on total cached bytes. Eviction runs after each warm.
+  /// Hard upper bound on total committed cache bytes.
   final int maxBytes;
 
   final DateTime Function() _clock;
@@ -296,7 +298,11 @@ class PlaybackCacheManager {
 
   // One identity per live row observed by Queue resolution, not a tombstone
   // per historical path. Invalidation permanently retires existing captures.
-  final _queueMp3Rows = <String, Object>{};
+  final _queueMp3Rows =
+      <String, ({PlaybackCacheEntry row, Object generation})>{};
+  // A failed metadata deletion must not let a later healthy touch grant the
+  // same bad row. Match the persisted identity, not just its track or path.
+  final _knownCorruptRows = <int, PlaybackCacheEntry>{};
 
   Future<QueueMp3CacheRow?> lookupQueueMp3(
           int trackId, SignedAudioDescriptor descriptor) =>
@@ -306,44 +312,159 @@ class PlaybackCacheManager {
         if (path == null || !epochCurrent()) return null;
         try {
           final row = await _store.getEntry(trackId);
-          if (row == null || row.localPath != path || !epochCurrent()) {
+          if (row == null ||
+              row.localPath != path ||
+              _isKnownCorrupt(row) ||
+              !epochCurrent() ||
+              !_queueMp3RowCurrent(path)) {
             return null;
           }
-          final identity = _queueMp3Rows.putIfAbsent(path, Object.new);
+          final prior = _queueMp3Rows[path];
+          final generation =
+              prior != null && _rowIdentity(prior.row) == _rowIdentity(row)
+                  ? prior.generation
+                  : Object();
+          _queueMp3Rows[path] = (row: row, generation: generation);
           bool current() =>
               epochCurrent() &&
-              identical(_queueMp3Rows[path], identity) &&
+              identical(_queueMp3Rows[path]?.generation, generation) &&
               _queueMp3RowCurrent(path);
+          void retire() {
+            if (current()) _queueMp3Rows.remove(path);
+          }
+
           return QueueMp3CacheRow._(
-              path, current, () => _acquireObservedQueueRow(row, current));
+              path,
+              current,
+              (stillAuthorized) => _acquireObservedQueueRow(
+                  row,
+                  descriptor,
+                  () => current() && (stillAuthorized?.call() ?? true),
+                  retire));
         } catch (_) {
           return null;
         }
       });
 
   Future<PlaybackCacheLease?> _acquireObservedQueueRow(
-          PlaybackCacheEntry observed, bool Function() current) =>
+          PlaybackCacheEntry observed,
+          SignedAudioDescriptor descriptor,
+          bool Function() current,
+          void Function() retire) =>
       _commit(() async {
+        Future<PlaybackCacheEntry?> sameRow() async {
+          final row = await _store.getEntry(observed.trackId);
+          if (!current()) return null;
+          if (row == null || _rowIdentity(row) != _rowIdentity(observed)) {
+            // Retire the capture only, not a same-path successor's metadata
+            // or any bytes no longer attached to the observed row.
+            retire();
+            return null;
+          }
+          return row;
+        }
+
         if (!current()) return null;
         try {
-          final row = await _store.getEntry(observed.trackId);
+          final row = await sameRow();
           // Keep ordinary lookup policy for sparse legacy metadata. Unlike
           // native qualification, this proves the *same observed row*, not
           // that sparse metadata is strong enough to certify decoded extent.
-          if (row == null ||
-              _rowIdentity(row) != _rowIdentity(observed) ||
-              await FileSystemEntity.type(row.localPath, followLinks: false) !=
-                  FileSystemEntityType.file ||
-              await File(row.localPath).length() != row.fileSizeBytes ||
-              !current()) {
+          if (row == null || !await _hasQueueMp3File(row) || !current()) {
             return null;
           }
-          await _store.touchEntry(row.trackId, _clock().toUtc());
+          try {
+            await _store.touchEntry(row.trackId, _clock().toUtc());
+          } catch (_) {
+            // Recency is advisory, but a failed write is not proof that only
+            // recency changed. Re-read the row and verify the descriptor's
+            // bytes inside the same eviction/replacement critical section.
+            if (!current()) return null;
+            final retained = await sameRow();
+            if (retained == null) return null;
+            final check =
+                await _checkQueueMp3Bytes(retained, descriptor, current);
+            if (check == null || !current()) return null;
+            // Revalidate the persisted identity after byte I/O, even for a
+            // mismatch. Clear/issuer retirement can run during the read.
+            final verified = await sameRow();
+            if (verified == null || !current()) return null;
+            final file = File(verified.localPath);
+            // This final cheap stat is synchronous so no other continuation
+            // can run between the persisted-row read and invalidation.
+            if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+                    FileSystemEntityType.file ||
+                !_sameQueueMp3File(check.stat, file.statSync())) return null;
+            if (!check.matches) {
+              _knownCorruptRows[verified.trackId] = verified;
+              await _invalidate(verified);
+              return null;
+            }
+          }
           return current() ? _pin(row) : null;
         } catch (_) {
           return null;
         }
       });
+
+  Future<bool> _hasQueueMp3File(PlaybackCacheEntry row) async =>
+      row.fileSizeBytes > 0 &&
+      await FileSystemEntity.type(row.localPath, followLinks: false) ==
+          FileSystemEntityType.file &&
+      await File(row.localPath).length() == row.fileSizeBytes;
+
+  // Null is unproven, not corruption (including partial reads, missing
+  // checksum, or authority retired during I/O). Only a complete mismatch
+  // on the same stored bytes may evict.
+  Future<({bool matches, FileStat stat})?> _checkQueueMp3Bytes(
+      PlaybackCacheEntry row,
+      SignedAudioDescriptor descriptor,
+      bool Function() current) async {
+    final size = row.fileSizeBytes;
+    final sourceSha256 = descriptor.sourceSha256;
+    final etag = descriptor.etag;
+    if (size != descriptor.sizeBytes ||
+        size > maxBytes ||
+        (sourceSha256 == null && (etag == null || !_md5Tag.hasMatch(etag))) ||
+        !await _hasQueueMp3File(row) ||
+        !current()) {
+      return null;
+    }
+    final file = File(row.localPath);
+    final before = await file.stat();
+    if (before.type != FileSystemEntityType.file ||
+        before.size != size ||
+        !current()) {
+      return null;
+    }
+    var received = 0;
+    final input = file.openRead(0, size).map((bytes) {
+      received += bytes.length;
+      return bytes;
+    });
+    final matches = sourceSha256 != null
+        ? 'sha256:${await sha256.bind(input).first}' == sourceSha256
+        : (await md5.bind(input).first).toString() == etag;
+    if (received != size || !current() || !await _hasQueueMp3File(row)) {
+      return null;
+    }
+    final after = await file.stat();
+    if (!current() || !_sameQueueMp3File(before, after)) return null;
+    return (matches: matches, stat: after);
+  }
+
+  static bool _sameQueueMp3File(FileStat before, FileStat after) =>
+      after.type == before.type &&
+      after.size == before.size &&
+      after.modified == before.modified &&
+      after.changed == before.changed;
+
+  static final _md5Tag = RegExp(r'^[a-f0-9]{32}$');
+
+  bool _isKnownCorrupt(PlaybackCacheEntry row) {
+    final known = _knownCorruptRows[row.trackId];
+    return known != null && _rowIdentity(known) == _rowIdentity(row);
+  }
 
   static (int, String, int, String?, String?, int?, String?) _rowIdentity(
           PlaybackCacheEntry row) =>
@@ -449,6 +570,7 @@ class PlaybackCacheManager {
               row == null ||
               path != null && row.localPath != path ||
               !_queueMp3RowCurrent(row.localPath) ||
+              _isKnownCorrupt(row) ||
               row.fileSizeBytes != descriptor.sizeBytes ||
               row.etag != descriptor.etag ||
               row.isStaleAgainstDescriptor(
@@ -570,6 +692,7 @@ class PlaybackCacheManager {
               : [if (await _store.getEntry(trackId) case final row?) row];
           for (final entry in entries) {
             if (entry.localPath != path) continue;
+            if (_isKnownCorrupt(entry)) return null;
             final file = File(path);
             if (!await file.exists()) return null;
             final size = await file.length();
@@ -645,6 +768,10 @@ class PlaybackCacheManager {
       final entry = await _store.getEntry(trackId);
       if (entry == null) return null;
 
+      // A failed owner deletion doesn't make the exact quarantined row
+      // discoverable or give a speculative get/warm permission to retry it.
+      // Check quarantine before the descriptor can classify it as stale.
+      if (_isKnownCorrupt(entry)) return null;
       if (entry.isStaleAgainstDescriptor(
         etag: descriptor.etag,
         storageKeyVersion: descriptor.storageKeyVersion,
@@ -724,8 +851,8 @@ class PlaybackCacheManager {
   /// Populates the cache for [trackId] from [descriptor] for a future play.
   /// Best-effort and deduplicated: concurrent calls share one transfer, an
   /// already-valid entry is skipped, and a track with a valid explicit download
-  /// is never cached (it already wins playback). Enforces the size cap after a
-  /// successful warm. Never throws.
+  /// is never cached (it already wins playback). Makes room before installing
+  /// newly warmed bytes. Never throws.
   ///
   /// [protect] is the set of track ids currently in use (served from cache this
   /// resolve) that cap enforcement must not evict — so speculatively warming
@@ -767,8 +894,9 @@ class PlaybackCacheManager {
     CancelToken token,
   ) async {
     String? partPath;
+    bool current() => epoch == _epoch && !token.isCancelled;
     try {
-      if (epoch != _epoch || token.isCancelled) return;
+      if (!current()) return;
       // Explicit download wins: never duplicate user-owned bytes into the cache.
       if (await _explicitDownloads?.localAudioPath(trackId) != null) return;
       // Already cached and still valid? `get` revalidates and, if stale, evicts
@@ -788,7 +916,7 @@ class PlaybackCacheManager {
       // where `get` could mistake it for a complete artifact.
       await deleteFileQuietly(partPath);
       await _downloader(descriptor.url, partPath, cancelToken: token);
-      if (epoch != _epoch || token.isCancelled) {
+      if (!current()) {
         await deleteFileQuietly(partPath);
         return;
       }
@@ -813,53 +941,43 @@ class PlaybackCacheManager {
         return;
       }
 
-      // A retired/leased version must never be overwritten by replacement.
-      // Keep the historical initial filename when safe for existing consumers.
-      final finalPath =
-          _pins.containsKey(localPath) || _retired.containsKey(localPath)
-              ? p.join(dir, '$trackId-${_nextFileId++}.$extension')
-              : localPath;
-
-      final entry = PlaybackCacheEntry(
-        trackId: trackId,
-        localPath: finalPath,
-        fileSizeBytes: actualSize,
-        etag: descriptor.etag,
-        storageKeyVersion: descriptor.storageKeyVersion,
-        expectedSizeBytes: descriptor.sizeBytes,
-        urlIdentity: audioObjectIdentity(descriptor.url),
-        lastAccessedAt: _clock().toUtc(),
-      );
-
-      // Commit + cap enforcement run as one serialized critical section so
-      // concurrent warms can't read each other's half-applied totals and
-      // over-evict. The just-warmed entry is MRU, so it survives unless it
-      // genuinely cannot fit alongside the in-use [protect] set.
+      // Capacity and pathname ownership must be decided in the same commit
+      // lane as eviction and publication, not from pre-transfer observations.
       await _commit(() async {
-        if (epoch != _epoch || token.isCancelled) {
+        if (!current()) {
           await deleteFileQuietly(partPath!);
           return;
         }
-        // Reject admission rather than evicting active/incoming bytes or
-        // silently exceeding the cap. Retired leased versions count too.
         final entries = await _store.getAllEntries();
-        var fixedBytes =
-            _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes);
-        for (final e in entries) {
-          if (_pins.containsKey(e.localPath) ||
-              _incoming.containsKey(e.trackId) ||
-              protect.contains(e.trackId)) {
-            fixedBytes += e.fileSizeBytes;
-          }
-        }
-        if (fixedBytes + actualSize > maxBytes) {
+        if (entries.any((entry) => entry.trackId == trackId) ||
+            !await _makeRoomForWarm(entries, actualSize, protect, current) ||
+            !current()) {
           await deleteFileQuietly(partPath!);
           return;
         }
-        await deleteFileQuietly(finalPath);
+        // A row owns its persisted path, even if it is not the canonical
+        // filename for that track. Never overwrite a retained row or lease.
+        bool ownsPath(String path) =>
+            _pins.containsKey(path) ||
+            _retired.containsKey(path) ||
+            entries.any((entry) => entry.localPath == path);
+        var finalPath = localPath;
+        while (ownsPath(finalPath)) {
+          finalPath = p.join(dir, '$trackId-${_nextFileId++}.$extension');
+        }
+        final entry = PlaybackCacheEntry(
+          trackId: trackId,
+          localPath: finalPath,
+          fileSizeBytes: actualSize,
+          etag: descriptor.etag,
+          storageKeyVersion: descriptor.storageKeyVersion,
+          expectedSizeBytes: descriptor.sizeBytes,
+          urlIdentity: audioObjectIdentity(descriptor.url),
+          lastAccessedAt: _clock().toUtc(),
+        );
         await partFile.rename(finalPath);
         await _store.upsertEntry(entry);
-        await _enforceCap(protect: protect);
+        _knownCorruptRows.remove(trackId); // These bytes are freshly installed.
       });
     } catch (error) {
       if (partPath != null) {
@@ -872,28 +990,41 @@ class PlaybackCacheManager {
     }
   }
 
-  /// Evicts least-recently-used cache entries until total bytes are within
-  /// [maxBytes]. Track ids in [protect] (in-use this resolve) are never evicted.
-  /// Only ever touches cache-owned rows/files; explicit downloads live in a
-  /// different store/directory and are structurally unreachable here.
-  Future<void> _enforceCap({Set<int> protect = const {}}) async {
-    var total = await _store.totalSizeBytes() +
-        _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes);
-    if (total <= maxBytes) return;
+  bool _isFixedForWarm(PlaybackCacheEntry entry, Set<int> protect) =>
+      _isKnownCorrupt(entry) ||
+      _pins.containsKey(entry.localPath) ||
+      _incoming.containsKey(entry.trackId) ||
+      protect.contains(entry.trackId);
 
-    final entries = await _store.getAllEntries()
-      ..sort((a, b) => a.lastAccessedAt.compareTo(b.lastAccessedAt));
-
+  /// Called in the commit lane. Quarantined rows still own bytes, but only
+  /// explicit Clear may retry their failed deletion. Do not purge healthy
+  /// rows if the incoming bytes cannot fit even after all eligible evictions.
+  Future<bool> _makeRoomForWarm(List<PlaybackCacheEntry> entries, int bytes,
+      Set<int> protect, bool Function() current) async {
+    var fixed = _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes);
+    var total = fixed;
     for (final entry in entries) {
-      if (total <= maxBytes) break;
-      if (protect.contains(entry.trackId) ||
-          _pins.containsKey(entry.localPath) ||
-          _incoming.containsKey(entry.trackId)) {
-        continue;
-      }
-      await _invalidate(entry);
-      if (!_retired.containsKey(entry.localPath)) total -= entry.fileSizeBytes;
+      total += entry.fileSizeBytes;
+      if (_isFixedForWarm(entry, protect)) fixed += entry.fileSizeBytes;
     }
+    if (fixed + bytes > maxBytes || !current()) return false;
+    if (total + bytes <= maxBytes) return true;
+
+    entries.sort((a, b) => a.lastAccessedAt.compareTo(b.lastAccessedAt));
+    for (final entry in entries) {
+      if (_isFixedForWarm(entry, protect)) continue;
+      final row = await _store.getEntry(entry.trackId);
+      if (!current() ||
+          row == null ||
+          _rowIdentity(row) != _rowIdentity(entry)) {
+        return false;
+      }
+      if (_isFixedForWarm(row, protect)) continue;
+      await _invalidate(row);
+      if (!_retired.containsKey(entry.localPath)) total -= entry.fileSizeBytes;
+      if (total + bytes <= maxBytes) return true;
+    }
+    return false;
   }
 
   /// Retires current rows, fences/cancels pending warms, and sweeps unpinned
@@ -955,6 +1086,7 @@ class PlaybackCacheManager {
     _invalidating.add(entry.localPath);
     try {
       await _store.deleteEntry(entry.trackId);
+      if (_isKnownCorrupt(entry)) _knownCorruptRows.remove(entry.trackId);
       _retired[entry.localPath] = entry;
       if (!_pins.containsKey(entry.localPath)) await _deleteRetired(entry);
     } finally {

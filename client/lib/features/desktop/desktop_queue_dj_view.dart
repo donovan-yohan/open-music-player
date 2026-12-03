@@ -383,17 +383,16 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           )
         : null;
     final current = currentCueFor(snapshot);
-    final tracks =
-        snapshot.cues
-            .where(
-              (cue) =>
-                  _query.isEmpty ||
-                  '${cue.mediaItem.title} ${cue.mediaItem.artist ?? ''}'
-                      .toLowerCase()
-                      .contains(_query),
-            )
-            .toList()
-          ..sort((a, b) => a.queueIndex.compareTo(b.queueIndex));
+    final tracks = snapshot.cues
+        .where(
+          (cue) =>
+              _query.isEmpty ||
+              '${cue.mediaItem.title} ${cue.mediaItem.artist ?? ''}'
+                  .toLowerCase()
+                  .contains(_query),
+        )
+        .toList()
+      ..sort((a, b) => a.queueIndex.compareTo(b.queueIndex));
     // The canonical snapshot's cues are in play order, including shuffle.
     // Keep that order for Upcoming, separately from physical Queue rows.
     final currentInPlayOrder = snapshot.cues.indexWhere(
@@ -407,8 +406,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
         final short = MediaQuery.sizeOf(context).height < 800;
         final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
         final consoleWidth = math.max(900.0, constraints.maxWidth);
-        final consoleHeight =
-            math.max(575.0, constraints.maxHeight) +
+        final consoleHeight = math.max(575.0, constraints.maxHeight) +
             math.max(0.0, (scale - 1) * 244);
         final deckHeight =
             (short ? 291.0 : 310.0) + math.max(0.0, (scale - 1) * 180);
@@ -674,8 +672,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                               ),
                             ),
                           Expanded(
-                            child:
-                                libraryBrowser ??
+                            child: libraryBrowser ??
                                 (tracks.isEmpty
                                     ? const Center(
                                         child: Text('No matching Queue tracks'),
@@ -694,8 +691,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                                             leading: TrackArtwork(
                                               url: cue.mediaItem.artUri
                                                   ?.toString(),
-                                              kind:
-                                                  trackArtworkKindFromPayload(
+                                              kind: trackArtworkKindFromPayload(
                                                     cue.mediaItem.extras,
                                                   ) ??
                                                   TrackArtworkKind.none,
@@ -724,8 +720,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                                                   side: 'A',
                                                   replacing: visit.hasDeckA,
                                                   cue: cue,
-                                                  assigned:
-                                                      a?.queueItemId ==
+                                                  assigned: a?.queueItemId ==
                                                       cue.queueItemId,
                                                   load: visit.queueLoadAction(
                                                     cue,
@@ -739,8 +734,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                                                   side: 'B',
                                                   cue: cue,
                                                   replacing: visit.hasDeckB,
-                                                  assigned:
-                                                      b?.queueItemId ==
+                                                  assigned: b?.queueItemId ==
                                                       cue.queueItemId,
                                                   load: visit.queueLoadAction(
                                                     cue,
@@ -770,8 +764,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
         );
         return Material(
           color: theme.scaffoldBackgroundColor,
-          child:
-              consoleWidth > constraints.maxWidth ||
+          child: consoleWidth > constraints.maxWidth ||
                   consoleHeight > constraints.maxHeight
               ? SingleChildScrollView(
                   primary: false,
@@ -864,22 +857,22 @@ class _QueuePanel extends StatelessWidget {
                     },
                   )
                 : upcoming == null || upcoming.isEmpty
-                ? Center(
-                    child: Text(
-                      upcoming == null
-                          ? 'Upcoming unavailable'
-                          : 'No upcoming tracks',
-                    ),
-                  )
-                : ListView.builder(
-                    key: const PageStorageKey('queue_dj_upcoming'),
-                    primary: false,
-                    itemCount: upcoming.length,
-                    itemBuilder: (context, index) => _QueuePanelRow(
-                      cue: upcoming[index],
-                      upcomingNumber: index + 1,
-                    ),
-                  ),
+                    ? Center(
+                        child: Text(
+                          upcoming == null
+                              ? 'Upcoming unavailable'
+                              : 'No upcoming tracks',
+                        ),
+                      )
+                    : ListView.builder(
+                        key: const PageStorageKey('queue_dj_upcoming'),
+                        primary: false,
+                        itemCount: upcoming.length,
+                        itemBuilder: (context, index) => _QueuePanelRow(
+                          cue: upcoming[index],
+                          upcomingNumber: index + 1,
+                        ),
+                      ),
           ),
         ],
       ),
@@ -1052,8 +1045,8 @@ class _SourceLane extends StatelessWidget {
                             uncertain
                                 ? 'Assignment unavailable'
                                 : loaded
-                                ? 'Waveform unavailable'
-                                : 'No track loaded',
+                                    ? 'Waveform unavailable'
+                                    : 'No track loaded',
                             style: theme.textTheme.bodySmall?.copyWith(
                               color: theme.colorScheme.onSurfaceVariant,
                             ),
@@ -1158,11 +1151,12 @@ class _DeckPanel extends StatelessWidget {
                             (uncertain ? 'Deck unavailable' : 'Empty deck'),
                         theme.textTheme.titleMedium,
                       ),
-                      if (library case (
-                        title: _,
-                        artist: final String artist,
-                        pausedAtStart: _,
-                      ))
+                      if (library
+                          case (
+                            title: _,
+                            artist: final String artist,
+                            pausedAtStart: _,
+                          ))
                         _label(artist, theme.textTheme.bodySmall)
                       else if (cue == null && library == null)
                         _label(
@@ -1588,16 +1582,15 @@ class _HotCueBankState extends State<_HotCueBank> {
     ).any((i) => cues?.hasCue(i) == true);
     if (!anyMarked || _clearScope?.call() == false) _clearScope = null;
     final clear = _clearScope != null;
-    final canClear =
-        anyMarked &&
+    final canClear = anyMarked &&
         List.generate(count, (i) => i + 1).any(
           (i) =>
               cues?.action(i, clear: true, inputCurrent: inputCurrent) != null,
         );
     void setClear(bool enabled) => setState(() {
-      ++_modeRevision;
-      _clearScope = enabled ? viewCurrent : null;
-    });
+          ++_modeRevision;
+          _clearScope = enabled ? viewCurrent : null;
+        });
     final style = OutlinedButton.styleFrom(
       padding: EdgeInsets.zero,
       minimumSize: Size.zero,
@@ -1608,11 +1601,7 @@ class _HotCueBankState extends State<_HotCueBank> {
     Widget pad(int number) {
       final marked = cues?.hasCue(number) == true;
       final label =
-          '${clear
-              ? 'Clear'
-              : marked
-              ? 'Recall'
-              : 'Set'} Hot Cue $number for Deck $side';
+          '${clear ? 'Clear' : marked ? 'Recall' : 'Set'} Hot Cue $number for Deck $side';
       final action = cues?.action(
         number,
         clear: clear,
@@ -1793,17 +1782,17 @@ class _Rule extends StatelessWidget {
 Text _label(String text, [TextStyle? style]) =>
     Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
 Text? _artist(PlaybackCue cue) => switch (cue.mediaItem.artist) {
-  final artist? when artist.isNotEmpty => _label(artist),
-  _ => null,
-};
+      final artist? when artist.isNotEmpty => _label(artist),
+      _ => null,
+    };
 Widget _time(BuildContext context, PlaybackCue cue) {
   final seconds = cue.sourceDuration.inSeconds;
   String pad(int value) => value.toString().padLeft(2, '0');
   final clock = seconds <= 0
       ? '—'
       : seconds < 3600
-      ? '${seconds ~/ 60}:${pad(seconds % 60)}'
-      : '${pad(seconds ~/ 3600)}:${pad(seconds ~/ 60 % 60)}:${pad(seconds % 60)}';
+          ? '${seconds ~/ 60}:${pad(seconds % 60)}'
+          : '${pad(seconds ~/ 3600)}:${pad(seconds ~/ 60 % 60)}:${pad(seconds % 60)}';
   return Text(
     clock,
     style: Theme.of(

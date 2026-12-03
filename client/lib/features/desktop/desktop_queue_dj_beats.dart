@@ -59,7 +59,9 @@ final class DesktopDjBeatGrid {
     } else if (meter != (beatsPerBar: 4, beatUnit: 4)) {
       bar = null;
     }
-    if (bar == null || cycle == null || (cycle - bar) % 4 != 0 ||
+    if (bar == null ||
+        cycle == null ||
+        (cycle - bar) % 4 != 0 ||
         (observedEnd != null && (cycle != bar || observedEnd - bar < 16))) {
       cycle = null;
     }
@@ -113,7 +115,8 @@ final class DesktopDjBeatGrid {
     if (origin == null) return limit;
     final observedEnd = _observedEnd;
     final bar = _bar;
-    final start = observedEnd != null && bar != null && first < bar ? bar : first;
+    final start =
+        observedEnd != null && bar != null && first < bar ? bar : first;
     final mark = start + (origin - start) % stride;
     return observedEnd != null && mark > observedEnd ? limit : mark;
   }
@@ -121,7 +124,8 @@ final class DesktopDjBeatGrid {
 
 final class DesktopDjBeatNotches extends CustomPainter {
   DesktopDjBeatNotches(this.grid, this.centerFrame, this.seconds, this.ink,
-      {this.liveCursor}) : super(repaint: liveCursor?.samples);
+      {this.liveCursor})
+      : super(repaint: liveCursor?.samples);
 
   final DesktopDjBeatGrid grid;
   final double centerFrame, seconds;
