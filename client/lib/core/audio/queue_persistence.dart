@@ -11,6 +11,7 @@ import '../../shared/models/track.dart'
         resolveTrackArtworkDescriptor,
         trackArtworkKindFromPayload;
 import '../../models/track_analysis.dart';
+import 'playback_media_item_source.dart';
 import 'playback_session.dart';
 
 export '../auth/auth_tokens.dart' show accountIdFromAccessToken;
@@ -249,6 +250,15 @@ bool _sameOrder(List<int> a, List<int> b) {
   return true;
 }
 
+const _playlistDownloadDurationKey = 'playlistDownloadDurationMs';
+
+/// A checkpoint hint is re-admitted only if fresh lookup selects a download.
+Duration? savedPlaylistDownloadDuration(Map<String, dynamic> track) {
+  final ms = track[_playlistDownloadDurationKey];
+  if (ms is! int || ms <= 0 || ms ~/ 1000 != track['duration']) return null;
+  return Duration(milliseconds: ms);
+}
+
 /// Converts a queued [MediaItem] back into the track playback-json shape so the
 /// queue can be persisted and later re-resolved by the source resolver. Only
 /// stable, re-resolvable fields are kept — never the signed `url`/`expiresAt`.
@@ -267,6 +277,8 @@ Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
     if (item.artist != null) 'artist': item.artist,
     if (item.album != null) 'album': item.album,
     'duration': item.duration?.inSeconds ?? 0,
+    if (playlistDownloadDurationForItem(item) case final Duration duration)
+      _playlistDownloadDurationKey: duration.inMilliseconds,
     if (item.extras?['playlistDurationMs'] case final int ms
         when ms > 0 && item.duration?.inMilliseconds == ms)
       'playlistDurationMs': ms,

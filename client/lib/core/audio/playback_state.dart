@@ -2600,10 +2600,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       if (snapshot.isEmpty) return;
       final prepared =
           snapshot.session?.clips.any((clip) => clip.stemEdits != null) == true;
+      final savedDownloadDurations = <int, Duration>{
+        for (final (i, track) in snapshot.tracks.indexed)
+          if (savedPlaylistDownloadDuration(track) case final Duration duration)
+            i: duration,
+      };
       final resolved = prepared
           ? await _preparedMediaItems(snapshot.tracks)
           : await _sourceResolver.resolveQueue(snapshot.tracks,
-              startIndex: snapshot.currentIndex);
+              startIndex: snapshot.currentIndex,
+              savedPlaylistDownloadDurations: savedDownloadDurations);
       final items = [
         for (var index = 0; index < resolved.length; index++)
           _withPersistedOrigin(resolved[index], snapshot.tracks[index]),
@@ -2614,17 +2620,21 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       if (_persistenceDirty) return;
       final index = snapshot.currentIndex.clamp(0, items.length - 1);
       var restoredSession = snapshot.session;
-      if (!kIsWeb &&
-          defaultTargetPlatform == TargetPlatform.macOS &&
-          restoredSession != null) {
+      if (restoredSession != null) {
         final lostPlaylistDurations = <int, int>{
-          for (final (i, track) in snapshot.tracks.indexed)
-            if (track['playlistDurationMs'] case final int ms
-                when ms > 0 &&
-                    ms % 1000 != 0 &&
-                    ms ~/ 1000 == track['duration'] &&
-                    items[i].extras?['playlistDurationMs'] != ms)
-              i: ms,
+          if (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS)
+            for (final (i, track) in snapshot.tracks.indexed)
+              if (track['playlistDurationMs'] case final int ms
+                  when ms > 0 &&
+                      ms % 1000 != 0 &&
+                      ms ~/ 1000 == track['duration'] &&
+                      items[i].extras?['playlistDurationMs'] != ms)
+                i: ms,
+          for (final entry in savedDownloadDurations.entries)
+            if (playlistDownloadDurationForItem(items[entry.key]) !=
+                    entry.value &&
+                items[entry.key].duration != entry.value)
+              entry.key: entry.value.inMilliseconds,
         };
         if (lostPlaylistDurations.isNotEmpty) {
           if (snapshot.shuffleEnabled) return;
