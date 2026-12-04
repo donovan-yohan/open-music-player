@@ -286,11 +286,9 @@ void main() {
   test(
       'late old gain failure cannot terminalize owner installed before gain drain',
       () async {
-    final reported = Completer<void>();
+    final reported = <Object>[];
     final scenario = Completer<void>();
     late _ControlVoice voice;
-    Object? observed;
-    StackTrace? observedStack;
     runZonedGuarded(() {
       () async {
         final r =
@@ -316,11 +314,15 @@ void main() {
         expect(r.pool.activeVoices['a'], same(voice));
         expect(voice.loads, hasLength(1),
             reason: 'replacement is installed but native load must drain gain');
+        final statuses = <Map<String, VoiceEventKind>>[];
+        final sub = r.pool.voiceStatusStream.listen(statuses.add);
+        addTearDown(sub.cancel);
         gate.open();
-        await reported.future;
+        await gate.settled.future;
         await restarting;
-        expect(observed, same(voice.nativeError));
-        expect(observedStack.toString(), voice.nativeStack.toString());
+        expect(reported, isEmpty);
+        expect(
+            statuses.map((s) => s['a']), isNot(contains(VoiceEventKind.error)));
         expect(voice.loads, hasLength(2));
         expect(r.resolver.releases, 1);
         await _refused(old);
@@ -333,11 +335,7 @@ void main() {
       }()
           .then<void>((_) => scenario.complete(),
               onError: scenario.completeError);
-    }, (error, stack) {
-      observed = error;
-      observedStack = stack;
-      if (!reported.isCompleted) reported.complete();
-    });
+    }, (error, stack) => reported.add(error));
     await scenario.future;
   });
 
@@ -613,9 +611,14 @@ void main() {
     await scenario.future;
   });
 
-  for (final replace in [false, true]) {
+  for (final (replace, operation) in [
+    (false, 'resync'),
+    (true, 'resync'),
+    (false, 'gain'),
+  ]) {
     test(
-        'old resync failure cannot revoke the ${replace ? 'reused Voice owner' : 'new seek on the same owner'}',
+        'old ${operation == 'resync' ? 'resync' : 'hard resync gain'} failure cannot revoke the '
+        '${replace ? 'reused Voice owner' : 'new seek on the same owner'}',
         () async {
       final reported = <Object>[];
       final scenario = Completer<void>();
@@ -628,8 +631,8 @@ void main() {
           await r.pool.syncAt(0);
           final voice = r.voice;
           final old = r.capture()!;
-          final resync = voice.hold('resync');
-          voice.failOperation = 'resync';
+          final resync = voice.hold(operation);
+          voice.failOperation = operation;
           voice.reportedDrift = 1000;
           await resync.entered.future.timeout(const Duration(seconds: 2));
           voice.reportedDrift = null;
@@ -645,12 +648,18 @@ void main() {
           final fresh = r.capture()!;
           final plays = voice.playCalls;
           await _refused(old);
+          final status = <Map<String, VoiceEventKind>>[];
+          final sub = r.pool.voiceStatusStream.listen(status.add);
+          addTearDown(sub.cancel);
           resync.open();
           await resync.settled.future.timeout(const Duration(seconds: 2));
           await Future<void>.delayed(Duration.zero);
+          expect(
+              status.map((s) => s['a']), isNot(contains(VoiceEventKind.error)));
           expect(await fresh.read((_) async => 91), 91);
           expect(r.pool.hasStartedCue('a'), isTrue);
           expect(r.clock.isBufferingHeld, isFalse);
+          expect(voice.gain, greaterThan(0));
           expect(voice.playCalls, plays);
           expect(reported, isEmpty);
         }()
@@ -663,9 +672,14 @@ void main() {
     });
   }
 
-  for (final overlap in [false, true]) {
+  for (final (overlap, operation) in [
+    (false, 'resync'),
+    (true, 'resync'),
+    (false, 'gain'),
+    (true, 'gain'),
+  ]) {
     test(
-        'current hard resync rejection settles only the exact '
+        'current hard resync${operation == 'gain' ? ' gain' : ''} rejection settles only the exact '
         '${overlap ? 'overlap' : 'solo'} owner', () async {
       final reported = <Object>[];
       final scenario = Completer<void>();
@@ -689,8 +703,8 @@ void main() {
           expect(r.pool.hasStartedCue('a'), isTrue);
           expect(r.pool.hasStartedCue('b'), overlap);
           final plays = (voice.playCalls, peer?.playCalls);
-          final resync = voice.hold('resync');
-          voice.failOperation = 'resync';
+          final resync = voice.hold(operation);
+          voice.failOperation = operation;
           voice.reportedDrift = 1000;
           await resync.entered.future.timeout(const Duration(seconds: 2));
           voice.reportedDrift = null;
@@ -732,6 +746,48 @@ void main() {
         reported.add(error);
       });
       await scenario.future;
+    });
+  }
+
+  for (final operation in ['resync', 'gain']) {
+    test('preserving install retains solo hard resync through $operation ACK',
+        () async {
+      final r = _Rig(driftInterval: const Duration(milliseconds: 1));
+      await r.start();
+      await r.clock.play();
+      await r.pool.syncAt(0);
+      final voice = r.voice;
+      final plays = voice.playCalls;
+      final read = r.capture()!;
+      expect(r.pool.hasStartedCue('a'), isTrue);
+      final gate = voice.hold(operation);
+      voice.reportedDrift = 1000;
+      await gate.entered.future.timeout(const Duration(seconds: 2));
+      voice.reportedDrift = null;
+      expect(voice.gain, 0);
+      expect(r.pool.hasStartedCue('a'), isFalse);
+
+      final replacement = TimelineModel(clips: [_clip()]);
+      expect(replacement.clips.single, isNot(same(r.pool.model.clips.single)));
+      await r.pool.loadMix(replacement, preserveActivePlayback: true);
+      expect(r.pool.model, same(replacement));
+      expect(r.voice, same(voice));
+      expect(r.clock.isBufferingHeld, isTrue);
+      expect(voice.gain, 0);
+
+      gate.open();
+      await gate.settled.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(Duration.zero);
+      expect(r.pool.hasStartedCue('a'), isTrue);
+      expect(r.clock.isBufferingHeld, isFalse);
+      expect(voice.gain, greaterThan(0));
+      expect(voice.playCalls, plays);
+      expect(voice.loads, hasLength(1));
+      expect(voice.releaseCalls, 0);
+      expect(await read.read((observed) async => observed), same(voice));
+      final cursor = r.clock.positionMs;
+      r.now = r.now.add(const Duration(milliseconds: 300));
+      expect(r.clock.positionMs, cursor + 300);
     });
   }
 }

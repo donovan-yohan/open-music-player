@@ -3576,12 +3576,18 @@ class QueueTimelineController {
   }
 
   ProcessingState get _presentedProcessingState {
+    final cueId = _currentCue()?.cueId;
     if (_processingState != ProcessingState.ready ||
         !_engine.isPlaying ||
-        _engine.hasStartedCue(_currentCue()?.cueId)) {
+        _engine.hasStartedCue(cueId)) {
       return _processingState;
     }
     final clock = _engine.clock;
+    if (!clock.isBufferingHeld &&
+        !clock.isScrubbing &&
+        _engine.isCueStartRefused(cueId)) {
+      return ProcessingState.ready;
+    }
     final positionMs = _engine.positionMs;
     // The selected row can outlive its audible interval. Inside an authored
     // gap the clock is the transport, and no Voice is expected to start.
@@ -3637,6 +3643,7 @@ class QueueTimelineController {
         playing: _engine.isPlaying,
         processingState: presentation,
         activeVoiceCount: _engine.activeVoiceCount,
+        currentCueStartRefused: _engine.isCueStartRefused(cue?.cueId),
         playbackSpeed: _playbackSpeedForGlobal(globalMs),
         pitchPreservationFallback: _engine.hasPitchFallback,
         pitchFallbackClipIds: _engine.pitchFallbackClipIds,

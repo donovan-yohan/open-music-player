@@ -1901,6 +1901,7 @@ class PlaybackSnapshot {
     required this.playing,
     required this.processingState,
     required this.activeVoiceCount,
+    this.currentCueStartRefused = false,
     this.continuationDisposition = ContinuationDisposition.none,
     this.playbackSpeed = 1,
     this.pitchPreservationFallback = false,
@@ -1937,6 +1938,9 @@ class PlaybackSnapshot {
   final bool playing;
   final ProcessingState processingState;
   final int activeVoiceCount;
+
+  /// Transport can be Ready on a peer while the selected cue cannot start.
+  final bool currentCueStartRefused;
   final double playbackSpeed;
   final bool pitchPreservationFallback;
   final Set<String> pitchFallbackClipIds;

@@ -4,6 +4,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, kIsWeb, TargetPlatform;
 
+import '../../models/playback_payload.dart' show playlistQueueDurationHint;
 import '../cache/playback_cache_manager.dart';
 import '../../shared/models/track.dart'
     show resolveTrackArtworkDescriptor, trackArtworkKindFromPayload;
@@ -55,11 +56,14 @@ class PlaybackSourceResolver {
 
   /// Resolves [tracks] (in order) into playable media items. Signed descriptors
   /// are requested only for tracks lacking a valid local artifact.
+  /// Only startup restore supplies [savedPlaylistDownloadDurations]. Raw
+  /// playback payloads cannot opt in with a serialized checkpoint key.
   Future<List<MediaItem>> resolveQueue(
     List<Map<String, dynamic>> tracks, {
     int startIndex = 0,
     bool Function()? stillCurrent,
     bool keepUnavailableClips = false,
+    Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async {
     final authoredScope = keepUnavailableClips
         ? _signedAudioUrlService.captureRequestScope()
@@ -169,7 +173,14 @@ class PlaybackSourceResolver {
           bindCachedQueueMp3(
               item, resolution.remoteSource!, captureCacheCurrent);
         }
-        items.add(item);
+        // Fresh dispatches opt in by map identity; restore uses the admitted
+        // checkpoint marker. Neither survives a different source tier.
+        final hint = resolution.tier == AudioSourceResolutionTier.download
+            ? playlistQueueDurationHint(track) ??
+                savedPlaylistDownloadDurations[i]
+            : null;
+        items.add(
+            hint == null ? item : withPlaylistDownloadDuration(item, hint));
       } else {
         items.add(
           buildRemoteMediaItem(

@@ -211,6 +211,11 @@ class PlaybackEngine implements PlaybackEngineControls {
       _signed?.accepted == true ||
       _native != null ||
       _pool.hasStartedCue(clipId);
+
+  bool isCueStartRefused(String? clipId) =>
+      _signed?.accepted != true &&
+      _native == null &&
+      _pool.isCueStartRefused(clipId);
   Set<String> get pitchFallbackClipIds =>
       usesNativeBackend ? const {} : _pool.pitchFallbackClipIds;
   bool get hasPitchFallback => pitchFallbackClipIds.isNotEmpty;

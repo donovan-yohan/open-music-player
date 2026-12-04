@@ -1,0 +1,507 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:open_music_player/core/engine/playback_engine.dart';
+import 'package:open_music_player/core/engine/timeline_clock.dart';
+import 'package:open_music_player/core/engine/timeline_model.dart';
+import 'package:open_music_player/core/engine/voice.dart';
+import 'package:open_music_player/core/engine/voice_pool.dart';
+import 'package:open_music_player/models/timeline_clip.dart';
+
+const _limit = Duration(seconds: 3);
+const _root = MethodChannel('com.ryanheise.just_audio.methods');
+const _session = MethodChannel('com.ryanheise.audio_session');
+const _codec = StandardMethodCodec();
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('entered Play and Ready cannot release hold; raw advancement can',
+      () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    final lifetime = await endpoint.plays.next();
+    final beforeStart = await endpoint.samples.next();
+    expect(rig.mainVoice.isPlaying, isTrue); // Intent only.
+    await endpoint.emit(3, 125000); // Untagged Ready/position is not a receipt.
+    beforeStart.complete(null);
+    final first = await endpoint.samples.next();
+    rig.advance(300);
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    expect(rig.clock.positionMs, 0);
+    first.complete(500000);
+    final unchanged = await endpoint.samples.next();
+    unchanged.complete(500000);
+    final advancing = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    final released = rig.released;
+    advancing.complete(525000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(lifetime.isCompleted, isFalse);
+    rig.advance(80);
+    expect(rig.clock.positionMs, 80);
+    expect(endpoint.playCount, 1);
+
+    final finished = rig.mainVoice.events.firstWhere(
+      (event) => event.kind == VoiceEventKind.completed,
+    );
+    await endpoint.emit(4, 60000000);
+    lifetime.complete();
+    await finished.timeout(_limit);
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isFalse);
+  });
+
+  test('clock read errors back off and break the sample pair', () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    final lifetime = await endpoint.plays.next();
+    (await endpoint.samples.next()).complete(500000);
+    var read = await endpoint.samples.next();
+    for (final minimumMs in [70, 150, 310]) {
+      final elapsed = Stopwatch()..start();
+      read.completeError(PlatformException(code: 'error'));
+      read = await endpoint.samples.next();
+      expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(minimumMs));
+      expect(rig.clock.isBufferingHeld, isTrue);
+    }
+    read.complete(600000);
+    final advancing = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    final released = rig.released;
+    advancing.complete(625000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(lifetime.isCompleted, isFalse);
+    expect(endpoint.playCount, 1);
+  });
+
+  for (final retirement in ['Pause', 'Seek', 'replacement']) {
+    test('a late clock read error cannot retry after $retirement', () async {
+      final rig = _Rig();
+      addTearDown(rig.dispose);
+      final endpoint = await rig.load();
+      await rig.engine.play();
+      await endpoint.plays.next();
+      final read = await endpoint.samples.next();
+      Future<void>? seek;
+      Completer<void>? seekAck;
+      switch (retirement) {
+        case 'Pause':
+          await rig.engine.pause();
+        case 'Seek':
+          endpoint.holdSeek = true;
+          seek = rig.engine.seek(4000);
+          seekAck = await endpoint.seeks.next();
+        case 'replacement':
+          final replacement = await rig.load(replacement: true);
+          expect(replacement, isNot(same(endpoint)));
+      }
+      expect(endpoint.sampleCount, 1);
+      read.completeError(PlatformException(code: 'error'));
+      // Keep the new seek or playback probe pending past the first retry.
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(endpoint.sampleCount, 1);
+      expect(rig.started, isFalse);
+      seekAck?.complete();
+      await seek?.timeout(_limit);
+    });
+  }
+
+  test('Pause retires held advancement; newer Play needs its own samples',
+      () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    await endpoint.plays.next();
+    (await endpoint.samples.next()).complete(500000);
+    final oldAdvance = await endpoint.samples.next();
+    await rig.engine.pause();
+    await endpoint.emit(3, 900000);
+    expect(rig.started, isFalse);
+    await rig.engine.play();
+    final newLifetime = await endpoint.plays.next();
+    final freshBaseline = await endpoint.samples.next();
+    oldAdvance.complete(900000);
+    freshBaseline.complete(500000);
+    final freshAdvance = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    final released = rig.released;
+    freshAdvance.complete(520000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(newLifetime.isCompleted, isFalse);
+    expect(endpoint.playCount, 2);
+  });
+
+  test('Seek retires held advancement before ACK; pending Play is not proof',
+      () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    await endpoint.plays.next();
+    (await endpoint.samples.next()).complete(500000);
+    final oldAdvance = await endpoint.samples.next();
+    endpoint.holdSeek = true;
+    final seek = rig.engine.seek(4000);
+    final seekAck = await endpoint.seeks.next();
+    oldAdvance.complete(600000);
+    await endpoint.emit(3, 4000000);
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    expect(endpoint.playCount, 1);
+    seekAck.complete();
+    await seek.timeout(_limit);
+    final lifetime = await endpoint.plays.next();
+    (await endpoint.samples.next()).complete(4000000);
+    final moved = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    expect(rig.clock.positionMs, 4000);
+    final released = rig.released;
+    moved.complete(4025000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(lifetime.isCompleted, isFalse);
+  });
+
+  test('a healthy peer releases the clock without marking a pending deck',
+      () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final pending = await rig.load(overlap: true);
+    final peer = await rig.endpoint.next();
+    await rig.engine.play();
+    await pending.plays.next();
+    final peerLifetime = await peer.plays.next();
+    final heldRead = await pending.samples.next();
+    (await peer.samples.next()).complete(125000);
+    final peerAdvance = await peer.samples.next();
+    final released = rig.released;
+    peerAdvance.complete(150000);
+    await released;
+    expect(rig.engine.hasStartedCue('peer'), isTrue);
+    expect(rig.started, isFalse);
+    expect(peerLifetime.isCompleted, isFalse);
+    // Urgent disposal does not join either observation or Play lifetime.
+    await rig.engine.dispose().timeout(_limit);
+    heldRead.complete(800000);
+    expect(rig.started, isFalse);
+  });
+
+  test('old platform sample cannot start a removed and re-included cue',
+      () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final first = await rig.load();
+    await rig.engine.play();
+    await first.plays.next();
+    (await first.samples.next()).complete(100000);
+    final oldAdvance = await first.samples.next();
+    await rig.engine.pause();
+    await rig.engine.loadMix(TimelineModel());
+    final replacement = await rig.load(replacement: true);
+    expect(replacement, isNot(same(first)));
+
+    await rig.engine.play();
+    final lifetime = await replacement.plays.next();
+    (await replacement.samples.next()).complete(100000);
+    final newAdvance = await replacement.samples.next();
+    oldAdvance.complete(200000);
+    await replacement.emit(3, 200000);
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    final released = rig.released;
+    newAdvance.complete(125000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(lifetime.isCompleted, isFalse);
+  });
+
+  test('edit away and back cannot reuse an outstanding start sample', () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    final lifetime = await endpoint.plays.next();
+    (await endpoint.samples.next()).complete(100000);
+    final oldAdvance = await endpoint.samples.next();
+    final original = rig.engine.pool.model;
+    final voice = rig.mainVoice;
+    final remove =
+        rig.engine.loadMix(TimelineModel(), preserveActivePlayback: true);
+    final reinclude =
+        rig.engine.loadMix(original, preserveActivePlayback: true);
+    await Future.wait([remove, reinclude]).timeout(_limit);
+    expect(rig.mainVoice, same(voice));
+    final baseline = await endpoint.samples.next();
+    oldAdvance.complete(200000);
+    baseline.complete(100000);
+    final freshAdvance = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    final released = rig.released;
+    freshAdvance.complete(125000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(endpoint.playCount, 1);
+    expect(endpoint.loadCount, 1);
+    expect(lifetime.isCompleted, isFalse);
+  });
+
+  test('preserving resize retains hard resync but not its old start proof',
+      () async {
+    final rig = _Rig(driftInterval: const Duration(milliseconds: 10));
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    final clip = rig.engine.pool.model.clips.single;
+    TimelineModel model(int tailEndMs) => TimelineModel(clips: [
+          clip,
+          MixClip(
+            placement: TimelineClip.clamped(
+              id: 'tail',
+              trackId: 'tail',
+              sourceDurationMs: 60000,
+              sourceStartMs: 0,
+              sourceEndMs: tailEndMs,
+              timelineStartMs: 120000,
+            ),
+          ),
+        ]);
+    await rig.engine.loadMix(model(60000), preserveActivePlayback: true);
+    await rig.engine.play();
+    final lifetime = await endpoint.plays.next();
+    (await endpoint.samples.next()).complete(10000);
+    final started = rig.released;
+    (await endpoint.samples.next()).complete(35000);
+    await started;
+    final voice = rig.mainVoice;
+    endpoint.holdSeek = true;
+    await endpoint.emit(3, 5000000); // Trigger real drift correction.
+    final seekAck = await endpoint.seeks.next();
+    expect(rig.started, isFalse);
+    await rig.engine.loadMix(model(30000), preserveActivePlayback: true);
+    expect(rig.engine.pool.model.durationMs, 150000);
+    expect(rig.mainVoice, same(voice));
+    expect(endpoint.sampleCount, 2);
+    seekAck.complete();
+    final baseline = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    baseline.complete(0);
+    final progress = await endpoint.samples.next();
+    expect(rig.clock.isBufferingHeld, isTrue);
+    final resumed = rig.released;
+    progress.complete(25000);
+    await resumed;
+    expect(rig.started, isTrue);
+    expect(endpoint.playCount, 1);
+    expect(endpoint.loadCount, 1);
+    expect(lifetime.isCompleted, isFalse);
+  });
+}
+
+class _Rig {
+  _Rig({Duration driftInterval = const Duration(hours: 1)}) {
+    clock = DefaultTimelineClock(
+      now: () => now,
+      uiTickInterval: const Duration(hours: 1),
+    );
+    engine = PlaybackEngine(
+      clock: clock,
+      voicePool: VoicePool(
+        clock: clock,
+        driftCheckInterval: driftInterval,
+        voiceFactory: () {
+          final voice = JustAudioVoice(
+            debugId: 'voice-${voices.length}',
+            player: AudioPlayer(
+              handleAudioSessionActivation: false,
+              handleInterruptions: false,
+              androidApplyAudioAttributes: false,
+            ),
+          );
+          voices.add(voice);
+          return voice;
+        },
+      ),
+    );
+    messenger.setMockMethodCallHandler(_session, (_) async => null);
+    messenger.setMockMethodCallHandler(_root, (call) async {
+      if (call.method == 'init') {
+        final id = (call.arguments as Map)['id'] as String;
+        final player = _Endpoint(messenger, id);
+        all.add(player);
+        endpoint.add(player);
+      }
+      return <String, Object?>{};
+    });
+  }
+
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final voices = <JustAudioVoice>[];
+  final all = <_Endpoint>[];
+  final endpoint = _Mailbox<_Endpoint>();
+  DateTime now = DateTime.utc(2026);
+  late final DefaultTimelineClock clock;
+  late final PlaybackEngine engine;
+  bool get started => engine.hasStartedCue('main');
+  Voice get mainVoice => engine.pool.activeVoices['main']!;
+  Future<void> get released =>
+      clock.isBufferingHeldStream.firstWhere((held) => !held).timeout(_limit);
+  void advance(int ms) => now = now.add(Duration(milliseconds: ms));
+
+  Future<_Endpoint> load(
+      {bool overlap = false, bool replacement = false}) async {
+    if (all.isEmpty) await engine.start();
+    MixClip clip(String id, String rendition) => MixClip(
+          audioSourceRef: 'https://fixture.invalid/$rendition.wav',
+          queueItemId: rendition,
+          placement: TimelineClip.clamped(
+              id: id,
+              trackId: rendition,
+              sourceDurationMs: 60000,
+              sourceStartMs: 0,
+              sourceEndMs: 60000,
+              timelineStartMs: 0),
+        );
+    await engine
+        .loadMix(TimelineModel(clips: [
+          clip('main', replacement ? 'replacement' : 'main'),
+          if (overlap) clip('peer', 'peer'),
+        ]))
+        .timeout(_limit);
+    return endpoint.next();
+  }
+
+  Future<void> dispose() async {
+    for (final player in all) {
+      player.unblock();
+    }
+    await engine.dispose().timeout(_limit);
+    await clock.dispose();
+    messenger.setMockMethodCallHandler(_root, null);
+    messenger.setMockMethodCallHandler(_session, null);
+    for (final player in all) {
+      player.dispose();
+    }
+  }
+}
+
+class _Endpoint {
+  _Endpoint(this.messenger, String id)
+      : methods = MethodChannel('com.ryanheise.just_audio.methods.$id'),
+        events = MethodChannel('com.ryanheise.just_audio.events.$id'),
+        data = MethodChannel('com.ryanheise.just_audio.data.$id') {
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(data, (_) async => null);
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      switch (call.method) {
+        case 'load':
+          loadCount++;
+          await emit(3, 0);
+          return <String, Object?>{'duration': 60000000};
+        case 'play':
+          playCount++;
+          final play = Completer<void>();
+          activePlay = play;
+          plays.add(play);
+          await play.future;
+        case 'pause':
+          if (activePlay?.isCompleted == false) activePlay!.complete();
+        case 'seek':
+          final position = (call.arguments as Map)['position'] as int;
+          if (holdSeek) {
+            holdSeek = false;
+            final ack = pendingSeek = Completer<void>();
+            seeks.add(ack);
+            await ack.future;
+          }
+          await emit(3, position);
+        case 'soundqPlaybackClock':
+          sampleCount++;
+          final reading = Completer<int?>();
+          if (closing) return null;
+          expect(activePlay?.isCompleted, isFalse,
+              reason: 'Clock read must follow Play dispatch on this player');
+          pendingReads.add(reading);
+          samples.add(reading);
+          return reading.future
+              .whenComplete(() => pendingReads.remove(reading));
+      }
+      return <String, Object?>{};
+    });
+  }
+
+  final TestDefaultBinaryMessenger messenger;
+  final MethodChannel methods, events, data;
+  final plays = _Mailbox<Completer<void>>();
+  final seeks = _Mailbox<Completer<void>>();
+  final samples = _Mailbox<Completer<int?>>();
+  final pendingReads = <Completer<int?>>{};
+  Completer<void>? activePlay, pendingSeek;
+  int playCount = 0;
+  int loadCount = 0;
+  int sampleCount = 0;
+  bool holdSeek = false;
+  bool closing = false;
+
+  Future<void> emit(int state, int position) => messenger.handlePlatformMessage(
+      events.name,
+      _codec.encodeSuccessEnvelope(<String, Object?>{
+        'processingState': state,
+        'updatePosition': position,
+        'updateTime': DateTime.now().millisecondsSinceEpoch,
+        'bufferedPosition': 60000000,
+        'duration': 60000000,
+        'currentIndex': 0,
+      }),
+      (_) {});
+
+  void unblock() {
+    closing = true;
+    if (activePlay?.isCompleted == false) activePlay!.complete();
+    if (pendingSeek?.isCompleted == false) pendingSeek!.complete();
+    for (final read in pendingReads.toList()) {
+      if (!read.isCompleted) read.complete(null);
+    }
+  }
+
+  void dispose() {
+    for (final channel in [methods, events, data]) {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+  }
+}
+
+class _Mailbox<T> {
+  final _values = <T>[];
+  Completer<T>? _reader;
+  void add(T value) {
+    final reader = _reader;
+    _reader = null;
+    if (reader == null) {
+      _values.add(value);
+    } else {
+      reader.complete(value);
+    }
+  }
+
+  Future<T> next() {
+    if (_values.isNotEmpty) return Future.value(_values.removeAt(0));
+    assert(_reader == null);
+    final reader = _reader = Completer<T>();
+    return reader.future.timeout(_limit);
+  }
+}

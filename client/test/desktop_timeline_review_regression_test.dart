@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart' show ProcessingState;
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/core/audio/song_row_presentation.dart';
 import 'package:open_music_player/core/engine/engine_audio_source_resolver.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
@@ -1534,7 +1536,9 @@ void main() {
             isTrue,
           );
           objectNow = objectExpiry.add(const Duration(seconds: 1));
-          f.transportNow = f.transportNow.add(const Duration(seconds: 4));
+          // Go beyond the crossover so B is the selected, unstarted row
+          // while A still has active demand and keeps playing.
+          f.transportNow = f.transportNow.add(const Duration(seconds: 8));
           final terminal = f.engine.pool.voiceStatusStream.firstWhere(
             (status) =>
                 status['clip-2'] == VoiceEventKind.error ||
@@ -1570,6 +1574,19 @@ void main() {
           expect(f.engine.pool.activeVoices['clip-1']?.isPlaying, isTrue);
           expect(p.snapshot.playing, isTrue);
           expect(p.queue[1], same(canonicalB));
+          expect(p.snapshot.currentCueId, 'clip-2',
+              reason: 'clock=${f.clock.positionMs}, '
+                  'projected=${p.snapshot.globalPosition}, '
+                  'dominant=${f.engine.model.dominantClipAt(f.clock.positionMs)?.id}, '
+                  'index=${p.snapshot.currentQueueIndex}');
+          expect(p.snapshot.processingState, ProcessingState.ready,
+              reason: 'an exhausted renewal is not a pending cue start');
+          expect(
+              songRowPresentationFor(p.snapshot, trackId: '2'),
+              failed
+                  ? SongRowPresentation.selected
+                  : SongRowPresentation.playing,
+              reason: 'peer playback does not start the refused selected cue');
         } finally {
           client.close(force: true);
           try {

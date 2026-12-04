@@ -1,5 +1,10 @@
 part of 'signed_queue_core_test.dart';
 
+// These playlist rows resolve as downloads. Their catalog timing must match
+// _Fixture.create's whole-second WAVs and the adapted Runner replies.
+const _straightHarborWavMs = 2000;
+const _straightEchoWavMs = 6000;
+
 void _straightPlayCases(TestWidgetsFlutterBinding binding) {
   test(
       'straight play preloads the exact duplicate in B and starts it on tagged A EOF',
@@ -756,9 +761,9 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
           empty: false,
           name: 'Straight ferry',
           tracks: const {
-            19: (title: 'Harbor', durationMs: 2527),
-            27: (title: 'Echo', durationMs: 6092),
-            32: (title: 'After B4', durationMs: 6092),
+            19: (title: 'Harbor', durationMs: _straightHarborWavMs),
+            27: (title: 'Echo', durationMs: _straightEchoWavMs),
+            32: (title: 'After B4', durationMs: _straightEchoWavMs),
           });
       playlist.ids.insertAll(2, [27, 27]);
       if (handback) {
@@ -805,6 +810,10 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
             tester, () => state.isPlaying && state.snapshot.cues.length == 5);
         expect(state.playbackContext?.id, '7');
         expect(state.playbackContext?.kind, PlaybackContextKind.playlist);
+        expect(
+          state.snapshot.cues.map((cue) => cue.sourceDuration.inMilliseconds),
+          [_straightHarborWavMs, ...List.filled(4, _straightEchoWavMs)],
+        );
         await tester.runAsync(f.seedRecordedGeneration);
         await tester.runAsync(() => tester.tap(find.byTooltip('Open queue')));
         await _routeUntil(

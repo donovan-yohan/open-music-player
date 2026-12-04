@@ -814,6 +814,12 @@ class _DriftVoice extends FakeVoice {
 
 class _AvPlayerVoice extends _DriftVoice implements JustAudioVoice {
   @override
+  bool? get observedPlaybackStart => null;
+
+  @override
+  void resetPlaybackStartObservation({bool resample = false}) {}
+
+  @override
   Future<Map<String, dynamic>> soundqNativeReadback(
           {required String capability}) =>
       throw UnsupportedError('Fixture only captures commands');

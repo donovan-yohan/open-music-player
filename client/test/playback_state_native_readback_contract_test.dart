@@ -15,6 +15,12 @@ import 'support/fake_voice.dart';
 const _extracted = bool.fromEnvironment('SOUNDQ_EXTRACTED_READBACK');
 
 class _ReadVoice extends FakeVoice implements JustAudioVoice {
+  @override
+  bool? get observedPlaybackStart => null;
+
+  @override
+  void resetPlaybackStartObservation({bool resample = false}) {}
+
   _ReadVoice() : super('not-a-native-player-id');
   final entered = Completer<void>();
   final sample = Completer<Map<String, dynamic>>();

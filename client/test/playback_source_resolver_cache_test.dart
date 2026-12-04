@@ -1,11 +1,14 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_source_resolver.dart';
+import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/cache/playback_cache_manager.dart';
+import 'package:open_music_player/models/playback_payload.dart';
 
 import 'support/fake_playback_cache_store.dart';
 
@@ -61,6 +64,7 @@ void main() {
     String etag = 'etag-1',
     String storageKeyVersion = 'v1',
     List<List<int>>? requested,
+    String? contentType,
   }) {
     return SignedAudioUrlService.withRequester((body) async {
       final ids = (body['trackIds'] as List).cast<int>();
@@ -78,6 +82,7 @@ void main() {
               if (sizeBytes != null) 'sizeBytes': sizeBytes,
               'etag': etag,
               'storageKeyVersion': storageKeyVersion,
+              if (contentType != null) 'contentType': contentType,
             },
         ],
       };
@@ -109,13 +114,15 @@ void main() {
     );
   }
 
-  SignedAudioDescriptor matchingDescriptor(int id) => SignedAudioDescriptor(
+  SignedAudioDescriptor matchingDescriptor(int id, {String? contentType}) =>
+      SignedAudioDescriptor(
         trackId: id,
         url: 'https://objects.example/track-$id?sig=warm&exp=0',
         expiresAt: DateTime.utc(2030),
         sizeBytes: 100,
         etag: 'etag-1',
         storageKeyVersion: 'v1',
+        contentType: contentType,
       );
 
   test('serves a cache hit as a local item when descriptor metadata matches',
@@ -124,17 +131,51 @@ void main() {
     await mgr.warm(2, matchingDescriptor(2));
     final cachePath = store.entries[2]!.localPath;
 
+    final requested = <List<int>>[];
     final resolver = PlaybackSourceResolver(
-      signedAudioUrlService: signedService(),
+      signedAudioUrlService: signedService(requested: requested),
       cacheManager: mgr,
     );
 
-    final items = await resolver.resolveQueue([trackMap(2)]);
+    final items = await resolver.resolveQueue([
+      withPlaylistQueueDurationHint(trackMap(2), 102731),
+    ]);
 
     // Played from the on-device cache file, not the signed URL.
+    expect(requested, [
+      [2]
+    ]);
+    expect(items.single.duration, const Duration(seconds: 102));
     expect(items.single.extras?['localPath'], cachePath);
     expect(items.single.extras?.containsKey('url'), isFalse);
     expect(store.entries.containsKey(2), isTrue);
+  });
+
+  test('macOS signed and cached MP3 timing stays separate from download timing',
+      () async {
+    final oldPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = oldPlatform);
+    const contentType = 'audio/mpeg';
+    final signed = signedService(contentType: contentType);
+    final track = withPlaylistQueueDurationHint(
+        {...trackMap(2), 'playlistDurationMs': 102250}, 102731);
+    final remote = await PlaybackSourceResolver(signedAudioUrlService: signed)
+        .resolveTrack(track);
+    final mgr = manager();
+    await mgr.warm(2, matchingDescriptor(2, contentType: contentType));
+    final cached = await PlaybackSourceResolver(
+      signedAudioUrlService: signed,
+      cacheManager: mgr,
+    ).resolveTrack(track);
+    expect(remote.extras?['url'], isNotNull);
+    expect(cached.extras?['localPath'], store.entries[2]!.localPath);
+    for (final item in [remote, cached]) {
+      expect(item.duration?.inMilliseconds, 102250);
+      final saved = mediaItemToPlaybackJson(item);
+      expect(saved['playlistDurationMs'], 102250);
+      expect(saved, isNot(contains('playlistDownloadDurationMs')));
+    }
   });
 
   test('prefetch prioritizes the selected queue position and following tracks',

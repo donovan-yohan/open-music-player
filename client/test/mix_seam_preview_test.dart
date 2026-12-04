@@ -359,6 +359,145 @@ void main() {
     });
   }
 
+  for (final newer in [
+    'none',
+    'initially paused',
+    'Pause',
+    'Stop',
+    'seek',
+    'replacement',
+    'Play',
+    'Close during insertion',
+    'Pause after Close during insertion',
+  ]) {
+    test('pending preview pause after bulk enqueue: $newer', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final clock = _TakeoverClock();
+      final store = _CountingCheckpoint();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final requests = <List<int>>[];
+      final a = Uri.file('/fixture/offline/7.wav');
+      final playback = _playbackState(
+        clock: clock,
+        store: store,
+        localResolver: _ListeningArtifacts(),
+        voiceFactory: () => _RecordingPreviewVoice(loads, plays),
+        beforeResolve: (ids) async {
+          requests.add(List.of(ids));
+          if (ids.contains(3)) {
+            entered.complete();
+            await release.future;
+          }
+        },
+      );
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 120)]);
+      await playback.seek(const Duration(seconds: 17));
+      expect(playback.isPlaying, isTrue);
+      expect(plays, isNotEmpty);
+      expect(plays.last, a);
+      if (newer == 'initially paused') await playback.pause();
+      final beforePreview = clock.calls;
+      final pending = _pendingTakeoverPreview(playback);
+      Future<void>? close;
+      Future<void>? pause;
+      Future<int>? insertion;
+      try {
+        await entered.future.timeout(_deadline);
+        expect(requests, [
+          [3, 4]
+        ]);
+        expect(playback.isPreviewingMixSeam, isTrue);
+        expect(playback.isPlaying, isFalse);
+        expect(clock.calls,
+            (beforePreview.$1 + 1, beforePreview.$2, beforePreview.$3));
+        final closeWhileInserting = newer.endsWith('during insertion');
+        if (closeWhileInserting) clock.holdSeek = true;
+        insertion = playback.enqueueAll([_track(9, seconds: 120)]);
+        if (closeWhileInserting) {
+          expect(await clock.seekDispatched.future.timeout(_deadline), 17000);
+          close = playback.endMixSeamPreview();
+          if (newer.startsWith('Pause')) pause = playback.pause();
+          clock.releaseSeek.complete();
+        }
+        expect(await insertion.timeout(_deadline), 1);
+        await pause?.timeout(_deadline);
+        expect(playback.queue.map((row) => row.id), ['7', '9']);
+        switch (newer) {
+          case 'Pause':
+            await playback.pause();
+          case 'Stop':
+            await playback.stop();
+          case 'seek':
+            await playback.seek(const Duration(seconds: 21));
+          case 'replacement':
+            await playback.playQueue([_track(8, seconds: 120)]);
+            expect(playback.currentItem?.id, '8');
+          case 'Play':
+            await playback.play();
+        }
+        await Future<void>.delayed(Duration.zero);
+        final before = playback.snapshot;
+        final rows = List.of(playback.queue);
+        final bytes = await _readCheckpointBytes();
+        final writes = store.writes;
+        final calls = clock.calls;
+        final played = plays.length;
+        final loaded = loads.length;
+        expect(QueueSnapshot.decode(bytes).tracks.map((row) => '${row['id']}'),
+            rows.map((row) => row.id));
+        final userStartedPlayback = newer == 'Play' || newer == 'replacement';
+        if (!closeWhileInserting) {
+          expect(before.playing, userStartedPlayback);
+          expect(playback.isPreviewingMixSeam, isFalse);
+        }
+        await (close ?? playback.endMixSeamPreview()).timeout(_deadline);
+        expect(release.isCompleted, isFalse);
+        release.complete();
+        await pending.timeout(_deadline);
+        await playback.endMixSeamPreview().timeout(_deadline);
+        await Future<void>.delayed(Duration.zero);
+        final resumes = newer == 'none' || newer == 'Close during insertion';
+        expect(playback.queue, orderedEquals(rows));
+        expect(playback.currentItem, same(before.currentMediaItem));
+        expect(playback.snapshot.currentCueId, before.currentCueId);
+        expect(playback.snapshot.cues.map((cue) => cue.queueItemId),
+            before.cues.map((cue) => cue.queueItemId));
+        expect(playback.snapshot.sessionId, before.sessionId);
+        expect(playback.snapshot.globalPosition, before.globalPosition);
+        expect(playback.snapshot.localPosition, before.localPosition);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(
+          playback.isPlaying,
+          resumes || userStartedPlayback,
+          reason: 'Close must release only the preview-caused pause',
+        );
+        if (!closeWhileInserting) {
+          expect(
+              clock.calls, (calls.$1, calls.$2 + (resumes ? 1 : 0), calls.$3));
+          expect(plays.skip(played), resumes ? [a] : isEmpty);
+          expect(store.writes, writes);
+        }
+        expect(loads.skip(loaded), isEmpty);
+        expect(loads.any((uri) => uri.host == 'example.com'), isFalse);
+        expect(await _readCheckpointBytes(), bytes);
+        expect(requests, [
+          [3, 4]
+        ]);
+      } finally {
+        if (!clock.releaseSeek.isCompleted) clock.releaseSeek.complete();
+        if (!release.isCompleted) release.complete();
+        await insertion?.timeout(_deadline);
+        await pause?.timeout(_deadline);
+        await close?.timeout(_deadline);
+        await pending.timeout(_deadline);
+      }
+    });
+  }
+
   for (final action in ['Add to queue', 'Play next', 'Jam append']) {
     test('ordinary enqueue ownership: populated $action', () async {
       final entered = Completer<void>();
@@ -380,6 +519,8 @@ void main() {
           [_track(7, seconds: 120), _track(8, seconds: 120)],
           context: context);
       await playback.seek(const Duration(seconds: 17));
+      // Queue edits alone must not start intentionally paused playback.
+      await playback.pause();
       final pending = _pendingTakeoverPreview(playback);
       try {
         await entered.future.timeout(_deadline);
@@ -3442,6 +3583,12 @@ Future<void> _pendingTakeoverPreview(PlaybackState playback) =>
             kind: PlaybackContextKind.playlist,
             id: 'obsolete-preview',
             label: 'Obsolete Preview'));
+
+class _ListeningArtifacts implements LocalAudioArtifactResolver {
+  @override
+  Future<String?> localAudioPath(int id) async =>
+      id >= 7 ? '/fixture/offline/$id.wav' : null;
+}
 
 class _TakeoverResolver extends _OfflinePreviewTracks {
   _TakeoverResolver(this.entered, this.release) : super(exceptTrack: 7);
