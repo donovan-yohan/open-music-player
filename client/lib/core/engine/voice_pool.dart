@@ -504,7 +504,7 @@ class VoicePool {
         final voice = _voiceFactory();
         _attachVoice(voice);
         _allVoices.add(voice);
-        _idleVoices.add(voice);
+        _markVoiceIdle(voice);
       }
     }
     _subscriptions
@@ -1332,6 +1332,12 @@ class VoicePool {
     waiter?.complete();
   }
 
+  void _markVoiceIdle(Voice voice) {
+    if (_idleVoices.contains(voice)) return;
+    _idleVoices.add(voice);
+    _wakeLeavingSync();
+  }
+
   Future<void> _releaseLeaving(Set<String> activeIds,
       {bool Function()? stillCurrent, int requiredSlots = 0}) async {
     for (final entry in _activeVoices.entries.toList()) {
@@ -1522,7 +1528,7 @@ class VoicePool {
       await owner?.source?.release();
       if (identical(_sourceOwners[voice], owner)) _sourceOwners.remove(voice);
     });
-    if (!_idleVoices.contains(voice)) _idleVoices.add(voice);
+    _markVoiceIdle(voice);
     _publishStatus();
   }
 
@@ -1545,6 +1551,7 @@ class VoicePool {
     unawaited(_discardClip(clipId, voice, preservePeerReads: preservePeerReads)
         .whenComplete(() {
       _detachedRenewalDrains--;
+      // A failed drain changes the pending count without returning a voice.
       _wakeLeavingSync();
     }));
   }
@@ -1605,7 +1612,7 @@ class VoicePool {
         await _dropLowestGainActive(globalMs, excludingClipIds: {clip.id});
     if (fallback == null) return null;
     if (!ownsSchedule()) {
-      _idleVoices.add(fallback);
+      _markVoiceIdle(fallback);
       return null;
     }
     result = await _prepareWithVoice(clip, globalMs, generation, fallback,

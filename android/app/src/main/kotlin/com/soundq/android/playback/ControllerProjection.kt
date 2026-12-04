@@ -22,7 +22,8 @@ enum class PlaybackSource {Queue,Arrangement,SavedMix,DiscoveryPreview}
 internal const val CLOCK_APPEND_REQUEST="clockAppendRequest"
 internal const val CLOCK_APPEND_PUBLICATION="clockAppendPublication"
 @kotlinx.serialization.Serializable
-data class ClockSeekAppend(val request:String,val before:String,val after:String,val beforeSession:String,val afterSession:String) {
+data class ClockSeekAppend(val request:String,val before:String,val after:String,val beforeSession:String,val afterSession:String,
+    val promotedOccurrence:String?=null) {
     internal fun matches(id:String?,from:String,fromSession:String,to:PlaybackProjection)=
         request==id&&before==from&&beforeSession==fromSession&&after==to.sourceQueueIncarnation&&afterSession==to.sessionIdentity&&before!=after&&beforeSession!=afterSession
 }
@@ -38,7 +39,7 @@ data class PlaybackProjection(val connection:Connection=Connection.Connecting,va
     /** Selected phone grant version/source, independent of accountEpoch's guest sentinel. */
     val selectedDeviceOwner:SelectedDevicePlaybackOwner?=null,
     val playAlongSource:SelectedPlayAlongSource?=null,internal val clockSeekAppend:ClockSeekAppend?=null,
-    internal val clockOccurrenceRevision:Long=0,internal val clockScopeRevision:Long=0) {
+    internal val clockOccurrenceRevision:Long=0,internal val clockScopeRevision:Long=0,internal val clockPreviousOccurrence:String?=null) {
     enum class Connection {Connecting,Connected,Disconnected,Unavailable}
 }
 /** Disposable immutable projection and standard controller-command adapter; no playlist ownership. */
@@ -56,6 +57,14 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     private var observedSelection:List<Any?>?=null
     private var observedSelectionMediaId:String?=null
     private var observedSelectionOccurrenceRevision=0L
+    private var observedSelectionPreviousMediaId:String?=null
+    private fun observeClockOccurrence(mediaId:String?):Boolean {
+        if(observedSelectionMediaId==mediaId)return false
+        observedSelectionPreviousMediaId=observedSelectionMediaId
+        observedSelectionMediaId=mediaId
+        observedSelectionOccurrenceRevision++
+        return true
+    }
     private var observedSelectionScopeRevision=0L
     private var observedSelectionClockScope:List<Any?>?=null
     /** Synchronous publication prevents StateFlow conflation from reviving A-B-A captures. */
@@ -79,9 +88,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             failureEvents.audio(error?.errorCode,error?.message)
         }
         override fun onMediaItemTransition(mediaItem:MediaItem?,reason:Int) {
-            if(observedSelectionMediaId!=mediaItem?.mediaId){
-                observedSelectionOccurrenceRevision++;observedSelectionMediaId=mediaItem?.mediaId;retireSelection()
-            }
+            if(observeClockOccurrence(mediaItem?.mediaId))retireSelection()
         }
         override fun onTimelineChanged(timeline:Timeline,reason:Int){queueRevision++}
         override fun onEvents(player:Player,events:Player.Events){publish()}
@@ -122,7 +129,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             }).buildAsync()
         val next=ControllerConnection(future,Executor {handler.post(it)},{it.isConnected},
             {c -> controller=c;c.addListener(listener);handler.post(tick);retries=0;projectedRevision=-1},
-            {c -> contextIntent++;retireSelection();observedSelection=null;observedSelectionMediaId=null;observedSelectionClockScope=null;observedSelectionScopeRevision++;failureEvents.audio(null,null);c.removeListener(listener);controller=null;handler.removeCallbacks(tick)},
+            {c -> contextIntent++;retireSelection();observedSelection=null;observedSelectionMediaId=null;observedSelectionPreviousMediaId=null;observedSelectionClockScope=null;observedSelectionScopeRevision++;failureEvents.audio(null,null);c.removeListener(listener);controller=null;handler.removeCallbacks(tick)},
             {MediaController.releaseFuture(future)},
             {status -> if(status==PlaybackProjection.Connection.Connected)publish() else {
                 mutable.value=PlaybackProjection(status)
@@ -635,7 +642,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         if(previous.selectedOccurrence==selected&&previous.selectedDeviceOwner!=deviceOwner)observedSelectionScopeRevision++
         // Extras/publication can see the new item before its transition callback. Count
         // it once either way; keep the legacy synchronous draft/startup fence intact.
-        if(observedSelectionMediaId!=selected){observedSelectionOccurrenceRevision++;observedSelectionMediaId=selected}
+        observeClockOccurrence(selected)
         val selection=listOf(c.sessionExtras.getString("incarnation"),c.sessionExtras.getLong("accountEpoch",-1),c.sessionExtras.getString("sourceQueueIncarnation"),source,selected,localOnly,deviceOwner)
         if(observedSelection!=selection){contextError=null;observedSelection=selection;retireSelection()}
         val playAlong=c.sessionExtras.getString(PLAY_ALONG_SOURCE)?.takeIf {it.length<=1024}
@@ -663,7 +670,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             failureRevision=failureEvents.revision,selectedDeviceOwner=deviceOwner,playAlongSource=playAlong,
             clockSeekAppend=c.sessionExtras.getString(CLOCK_APPEND_PUBLICATION)?.takeIf {it.length<=512}
                 ?.let {runCatching {Json.decodeFromString<ClockSeekAppend>(it)}.getOrNull()},
-            clockOccurrenceRevision=observedSelectionOccurrenceRevision,clockScopeRevision=observedSelectionScopeRevision)
+            clockOccurrenceRevision=observedSelectionOccurrenceRevision,clockScopeRevision=observedSelectionScopeRevision,
+            clockPreviousOccurrence=observedSelectionPreviousMediaId)
         completedUnlinks.forEach {(admission,observed)->admission.completeUnlink(observed)}
     }
     override fun close(){if(closed)return;cancelTempo(tempoLease);retireScratch();closed=true;handler.removeCallbacks(reconnect);handler.removeCallbacks(tick);connection.close();controller=null;retireSyncAdmissions();projectedQueue=emptyList()}

@@ -16,7 +16,7 @@ detach=detach[detach.index('->')+2:detach.rindex('}')]
 publish=block('    private fun publish(')
 fields='\n'.join(line for line in s.splitlines() if line.startswith(('    private var ','    private val ')) and any(x in line for x in ['selectionIncarnation','observedSelection','performancePublication','syncAdmissions=','failureEvents=']))
 sync_admission=block('    private class SyncAdmission(') if '    private class SyncAdmission(' in s else ''
-helper=block('    private fun retireSelection(') if '    private fun retireSelection(' in s else ''
+helper='\n'.join(block(marker) for marker in ('    private fun retireSelection(', '    private fun observeClockOccurrence(') if marker in s)
 text='''package com.soundq.android.playerdetailssource
 import com.soundq.android.playback.*
 import com.soundq.android.playback.PerformanceCommands as ProductionPerformanceCommands

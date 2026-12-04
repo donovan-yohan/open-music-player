@@ -136,7 +136,7 @@ class NativeSuccessorJournalTest {
         } finally { task.cancel() }
     }
 
-    private fun holdRegisteredQueueClock(f: Fixture, direct: Boolean = false): HeldQueueClock {
+    private fun holdRegisteredQueueClock(f: Fixture, direct: Boolean = false, observePromotionFirst: Boolean = false): HeldQueueClock {
         val (a, b, rawX) = f.items
         val x = rawX.buildUpon().setMediaMetadata(rawX.mediaMetadata.buildUpon()
             .setExtras(Bundle(rawX.mediaMetadata.extras!!).apply { putLong("durationMs", DURATION) }).build()).build()
@@ -154,11 +154,22 @@ class NativeSuccessorJournalTest {
         val staleWire = ClockSeek(checkNotNull(before.clockAuthority), PlayerClockMode.Queue, 1500L, ClockDestination(x.mediaId, 1500L))
         val request = UUID.randomUUID().toString()
         val results = mutableListOf<Boolean>()
+        val poll = if (observePromotionFirst) f.holdNativePoll() else null
+        val readsBeforeSeek = f.hardware.polls.get()
         f.hardware.holdInitialSeekAck = true
         val wireReply = if (direct) port.sendWire(staleWire, request) else null
         if (!direct) projection.seekClock(before, PlayerClockMode.Queue, 1500L, { true }, request) { results += it }
-        f.drain("real service admitted Queue request before hidden publication") { port.selectionEpoch() == 1L }
-        f.hardware.publishNaturalReceipt = true
+        try {
+            f.drain("real service admitted Queue request before hidden publication") {
+                port.selectionEpoch() == 1L && (!observePromotionFirst || f.hardware.polls.get() > readsBeforeSeek)
+            }
+            f.hardware.publishNaturalReceipt = true
+        } finally { poll?.close() }
+        if (observePromotionFirst) {
+            f.deliverCurrentNativeAndMainTurns()
+            assertEquals("registered controller separately saw the committed B promotion", b.mediaId, projection.state.value.selectedOccurrence)
+            assertEquals(request, projection.state.value.clockSeekAppend?.request)
+        }
         f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK") {
             projection.state.value.let { it.sourceQueueIncarnation != before.sourceQueueIncarnation && it.selectedOccurrence == x.mediaId && it.queue.size == 3 } &&
                 f.hardware.loads.size == 3 && f.player.playbackState == Player.STATE_READY
@@ -191,6 +202,15 @@ class NativeSuccessorJournalTest {
         assertEquals(SessionError.ERROR_INVALID_STATE, oldWire.get().resultCode)
         assertEquals(1L, held.port.selectionEpoch())
         assertEquals(3, f.hardware.loads.size)
+    }
+
+    @Test fun registeredQueueClockAcknowledgesDifferentTargetAfterObservedPromotion() = Fixture(authoredSuccessor = false).use { f ->
+        val held = holdRegisteredQueueClock(f, observePromotionFirst = true)
+        f.hardware.holdInitialSeekAck = false
+        f.drain("exact seek reply returned through MediaController") { held.results.isNotEmpty() }
+        assertEquals(listOf(true), held.results)
+        assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(1500L, f.player.currentPosition)
     }
 
     @Test fun registeredQueueClockRejectsUnrelatedQueueOrJamRotationWhileAwaitingNativeAck() {
@@ -2944,6 +2964,10 @@ class NativeSuccessorJournalTest {
             handler.removeCallbacks(poll)
             shadowOf(Looper.getMainLooper()).idle() // Deliver any already-posted poll under the old account.
             return AutoCloseable { handler.post(poll) }
+        }
+        fun deliverCurrentNativeAndMainTurns() {
+            shadowOf(ownerThread.looper).idle()
+            shadowOf(Looper.getMainLooper()).idle()
         }
         fun runMainThrough(stage: String, predicate: () -> Boolean) {
             val main = shadowOf(Looper.getMainLooper())

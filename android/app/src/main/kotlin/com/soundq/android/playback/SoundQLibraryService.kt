@@ -33,7 +33,7 @@ class SoundQLibraryService : MediaLibraryService() {
     private var clockRevision=0L
     private val serviceIncarnation=UUID.randomUUID().toString()
     private var sourceQueueIncarnation=UUID.randomUUID().toString()
-    private data class ClockAppendEdge(val before:String,val after:String,val ticket:Any,val beforeSession:String,val afterSession:String)
+    private data class ClockAppendEdge(val before:String,val after:String,val ticket:Any,val beforeSession:String,val afterSession:String,val promotedOccurrence:String)
     private var clockAppendEdge:ClockAppendEdge?=null
     private data class ClockAppendRequest(val id:String,val queue:String,val session:String,val ticket:Any)
     private var clockAppendRequest:ClockAppendRequest?=null
@@ -200,18 +200,21 @@ class SoundQLibraryService : MediaLibraryService() {
                 continuation.timelineChanged()
                 val priorQueue=sourceQueueIncarnation
                 val priorSession=graph.jamAdmission.incarnation ?: "redacted"
-                var appendTicket:Any?=null
+                var append:Pair<Any,String>?=null
                 if(reason==Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
                     val accepted=acceptedArrangement
                     if(accepted==null || accepted.identity.install!=player.currentMediaItem?.mediaId) {
                         retireArrangement()
-                        if(accepted==null)appendTicket=(player as? NativeCallbackPlayer)?.takeClockAppendPublication()
+                        // The native ticket proves this exact list with the promoted row appended at the tail.
+                        if(accepted==null)append=(player as? NativeCallbackPlayer)?.takeClockAppendPublication()?.let { ticket ->
+                            ticket to player.getMediaItemAt(player.mediaItemCount-1).mediaId
+                        }
                     }
                 }
                 val nextQueue=sourceQueueIncarnation
                 val nextSession=graph.jamAdmission.replaceOwner()
                 if(sourceQueueIncarnation==nextQueue&&graph.jamAdmission.incarnation==nextSession)
-                    appendTicket?.let {clockAppendEdge=ClockAppendEdge(priorQueue,nextQueue,it,priorSession,nextSession)}
+                    append?.let {(ticket,promoted)->clockAppendEdge=ClockAppendEdge(priorQueue,nextQueue,ticket,priorSession,nextSession,promoted)}
                 publishSessionExtras();refreshLikeButton()
                 prunePlaybackGrants()
                 scheduleSave()
@@ -795,7 +798,7 @@ class SoundQLibraryService : MediaLibraryService() {
         val append=clockAppendRequest?.let {request->
             clockAppendEdge?.takeIf {it.before==request.queue&&it.after==sourceQueueIncarnation&&it.ticket===request.ticket&&
                 it.beforeSession==request.session&&it.afterSession==jam}
-                ?.let {ClockSeekAppend(request.id,it.before,it.after,it.beforeSession,it.afterSession)}
+                ?.let {ClockSeekAppend(request.id,it.before,it.after,it.beforeSession,it.afterSession,it.promotedOccurrence)}
         }
         return PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence=selected,
             positionMs=player.currentPosition,durationMs=player.duration,accountEpoch=scope.epoch,

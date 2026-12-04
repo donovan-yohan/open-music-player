@@ -65,7 +65,7 @@ class PlayerClockConsumerTest {
         }
         fun append(id:String=checkNotNull(request),render:Boolean=true) {
             state.value=state.value.copy(sourceQueueIncarnation="appended",selectionIncarnation=state.value.selectionIncarnation+1,clockScopeRevision=state.value.clockScopeRevision+1,
-                sessionIdentity="after-session",clockSeekAppend=ClockSeekAppend(id,"queue","appended","redacted","after-session"),
+                sessionIdentity="after-session",clockSeekAppend=ClockSeekAppend(id,"queue","appended","redacted","after-session","hidden-successor"),
                 clockAuthority=authority.copy(owner=authority.owner.copy(queue="appended",revision=3),
                     spans=authority.spans.orEmpty()+ClockSpan("hidden-successor",10000)))
             if(render) render()
@@ -117,6 +117,25 @@ class PlayerClockConsumerTest {
         h.start();h.append();assertTrue(h.valid!!())
         h.expected(selection=13);assertTrue(h.valid!!());assertTrue(h.r.texts.contains("Seeking"))
         h.completion!!(true);h.render();assertTrue(h.r.enabled);assertFalse(h.r.texts.contains("Seeking"))
+    }
+    @Test fun exactPromotionBeforeDifferentDestinationKeepsTheSeekOwned() {
+        for(observePromotion in listOf(false,true)) Harness().use {h->
+            h.start();h.append(render=false)
+            h.state.value=h.state.value.copy(selectedOccurrence="hidden-successor",clockOccurrenceRevision=1,
+                clockPreviousOccurrence="b",clockAuthority=h.state.value.clockAuthority!!.let {it.copy(owner=it.owner.copy(selected="hidden-successor"))})
+            if(observePromotion){h.render();assertTrue(h.valid!!());assertTrue(h.r.texts.contains("Seeking"));assertFalse(h.r.enabled)}
+            h.state.value=h.state.value.copy(clockPreviousOccurrence="hidden-successor")
+            h.expected(selection=13,occurrenceRevision=2)
+            assertTrue(h.valid!!());assertTrue(h.r.texts.contains("Seeking"))
+            h.completion!!(true);h.render()
+            assertFalse(h.r.texts.contains("Seeking"));assertTrue(h.r.enabled)
+        }
+    }
+    @Test fun anotherInterveningOccurrenceCannotBorrowThePromotedStep()=Harness().use {h->
+        h.start();h.append(render=false)
+        h.state.value=h.state.value.copy(clockPreviousOccurrence="a1")
+        h.expected(selection=13,occurrenceRevision=2)
+        assertFalse(h.valid!!());assertFalse(h.r.texts.contains("Seeking"))
     }
     @Test fun sameDestinationAbaCannotBorrowTheExactAppendEvenIfCoalesced() {
         for(observeDestination in listOf(false,true)) Harness().use {h->
