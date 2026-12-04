@@ -187,11 +187,10 @@ class _ObservedVoice extends FakeVoice {
 // no local cache lease. Local-lease drain has separate VoicePool controls.
 class _ObservedRemoteSource extends ResolvedAudioSource {
   _ObservedRemoteSource(Uri uri, this.onRelease) : super.remote(uri, null);
-  final void Function(Uri) onRelease;
-
+  final FutureOr<void> Function(Uri) onRelease;
   @override
   Future<void> release() async {
-    onRelease(uri);
+    await onRelease(uri);
     await super.release();
   }
 }
@@ -202,7 +201,7 @@ class _ObservedAuthoredResolver extends DirectEngineAudioSourceResolver {
     required super.now,
     required this.onRelease,
   });
-  final void Function(Uri) onRelease;
+  final FutureOr<void> Function(Uri) onRelease;
 
   @override
   Future<ResolvedAudioSource> resolveForDemand(MixClip clip,
@@ -226,7 +225,7 @@ class _AuthoredFixture {
     Future<void> Function(Uri, int)? beforeSeek,
     Future<void> Function(Uri)? beforePlay,
     void Function(_ObservedVoice, Uri)? onPlayed,
-    void Function(Uri)? onSourceRelease,
+    FutureOr<void> Function(Uri)? onSourceRelease,
     Duration? prepareTimeout,
     int maxVoices = TimelineModel.maxConcurrentVoices,
     int warmSpareVoices = 1,
@@ -351,6 +350,125 @@ Future<void> _captureDetachedObject403(
 Future<void> _eventTurn() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  for (final expires in [false, true]) {
+    testWidgets(
+        'ruler admits after exact unload and source release '
+        '(${expires ? 'deadline' : 'ACK within budget'})', (tester) async {
+      final target = Uri.parse('https://example.test/2.mp3');
+      final unload = Completer<void>();
+      final sourceRelease = Completer<void>();
+      var rejected = false;
+      var releaseEntered = false;
+      var releaseReturned = false;
+      var unloadReturned = false;
+      final f = _AuthoredFixture(
+        (ids) async => descriptors(ids),
+        prepareTimeout: const Duration(milliseconds: 20),
+        maxVoices: 1,
+        warmSpareVoices: 0,
+        deferCleanup: false,
+        onLoad: (uri) async {
+          if (uri != target || rejected) return;
+          rejected = true;
+          throw StateError('Object HTTP 403');
+        },
+        beforeUnload: (uri) async {
+          if (uri == target) await unload.future;
+        },
+        onUnload: (uri) {
+          if (uri == target) unloadReturned = true;
+        },
+        onSourceRelease: (uri) async {
+          if (uri != target) return;
+          releaseEntered = true;
+          await sourceRelease.future;
+          releaseReturned = true;
+        },
+      );
+      Future<void> drain(Future<void> action) async {
+        var done = false;
+        AsyncError? error;
+        unawaited(action.then<void>((_) => done = true,
+            onError: (Object failure, StackTrace stack) {
+          error = AsyncError(failure, stack);
+          done = true;
+        }));
+        for (var i = 0; !done && i < 20; i++) {
+          await tester.pump();
+          if (!done) await tester.runAsync(_eventTurn);
+        }
+        expect(done, isTrue);
+        if (error case final failure?) {
+          Error.throwWithStackTrace(failure.error, failure.stackTrace);
+        }
+      }
+
+      try {
+        final p = f.playback;
+        final pool = f.engine.pool;
+        await drain(p.playMixPlan([track(1), track(2)], plan(2)));
+        f.transportNow = f.transportNow.add(const Duration(seconds: 10));
+        f.clock.tickForTest();
+        await tester.pump();
+        expect(f.commands('2.mp3'), ['Load', 'Unload']);
+        final voice = pool.activeVoices['clip-2'];
+        expect(voice, same(f.voices.single));
+        await tester.pump(const Duration(milliseconds: 30));
+        await drain(p.pause());
+        expect(f.clock.isPlaying, isFalse);
+        await drain(p.seekSessionTimeline(p.snapshot, 10500));
+        await tester.pump();
+        expect(pool.activeVoices, isEmpty, reason: 'ruler detached the trial');
+
+        var resumed = false;
+        if (expires) {
+          final resume = p.play().then<void>((_) => resumed = true);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 14));
+          expect(resumed, isFalse);
+          await tester.pump(const Duration(seconds: 1));
+          final settledBeforeAck = resumed;
+          expect(f.commands('2.mp3'), ['Load', 'Unload']);
+          expect(unloadReturned || releaseEntered, isFalse);
+          unload.complete();
+          await tester.pump();
+          expect(unloadReturned && releaseEntered, isTrue);
+          expect(releaseReturned, isFalse);
+          expect(pool.activeVoices, isEmpty);
+          sourceRelease.complete();
+          await tester.pump();
+          expect(settledBeforeAck, isTrue,
+              reason: 'queued Play cannot await the quarantined unload');
+          await drain(resume);
+          await drain(p.pause());
+        } else {
+          await tester.pump(const Duration(seconds: 1));
+          unload.complete();
+          await tester.pump();
+          expect(unloadReturned && releaseEntered, isTrue);
+          expect(pool.activeVoices, isEmpty);
+          expect(f.commands('2.mp3'), ['Load', 'Unload']);
+          sourceRelease.complete();
+          await tester.pump();
+          expect(pool.activeVoices['clip-2'], same(voice),
+              reason: 'the current ruler can reuse the exact slot in budget');
+        }
+        expect(releaseReturned, isTrue);
+        await drain(p.play());
+        await tester.pump();
+        expect(pool.activeVoices['clip-2'], same(voice));
+        expect(f.commands('2.mp3'), ['Load', 'Unload', 'Load', 'Play']);
+        expect((voice! as _ObservedVoice).seeks.last, 500);
+      } finally {
+        if (!unload.isCompleted) unload.complete();
+        if (!sourceRelease.isCompleted) sourceRelease.complete();
+        await tester.pump();
+        await drain(f.close());
+        await tester.idle();
+      }
+    });
+  }
+
   test('first rejected B Load retires before its exact unload ACK', () async {
     final held = Completer<void>();
     final unloaded = Completer<void>();

@@ -8,6 +8,8 @@ import 'package:open_music_player/core/storage/secure_storage.dart';
 
 import 'connect_auth_scope_test.dart' show MemoryTokens, Wire, client, reply;
 
+enum _BatchExpiry { none, beforeFirst, duringSecond }
+
 void main() {
   group('SignedAudioUrlService', () {
     test('legacy URL issuer survives metadata copies but not source changes',
@@ -181,67 +183,148 @@ void main() {
       expect(batches, [List.generate(50, (i) => i + 1)]);
     });
 
-    for (final partial in [false, true]) {
-      test('rechecks first-batch expiry before returning (partial=$partial)',
+    for (final authored in [false, true]) {
+      test('batch URL admission is request-scoped (authored=$authored)',
           () async {
         final ids = List.generate(51, (i) => i + 1);
-        final requests = <List<int>>[];
-        final entered = Completer<void>();
-        final release = Completer<void>();
-        late final DateTime firstExpiry;
-        final service = SignedAudioUrlService.withRequester((body) async {
-          final batch = List<int>.of(body['trackIds'] as List<int>);
-          requests.add(batch);
-          final first = batch.first == 1;
-          if (first) {
-            firstExpiry = DateTime.now().add(const Duration(seconds: 1));
-          } else {
-            entered.complete();
-            await release.future;
-          }
-          return {
+        final batches = <List<int>>[];
+        final storage = SecureStorage(tokenStorage: MemoryTokens());
+        final expiresAt = DateTime.now()
+            .toUtc()
+            .add(const Duration(minutes: 5))
+            .toIso8601String();
+        final etag = List.filled(32, 'a').join();
+        final wire = Wire((request) {
+          expect(request.uri.path, endsWith('/playback/urls'));
+          final batch = (request.data as Map)['trackIds'] as List<int>;
+          batches.add(batch);
+          return reply({
             'urls': [
               for (final id in batch)
-                if (!partial || id != 51)
-                  {
-                    'trackId': id,
-                    'url': 'https://objects.example/$id.mp3',
-                    'expiresAt': (first
-                            ? firstExpiry
-                            : DateTime.now().add(const Duration(minutes: 5)))
-                        .toIso8601String(),
-                  },
+                {
+                  'trackId': id,
+                  'url': 'https://objects.example/$id.mp3',
+                  'expiresAt': expiresAt,
+                  'contentType': 'audio/mpeg',
+                  'sizeBytes': 1234,
+                  'etag': etag,
+                },
+              if (batch.length == 1 && batch.single == 51) ...[
+                {
+                  'trackId': 1,
+                  'url': 'https://objects.example/replacement.mp3',
+                  'expiresAt': expiresAt,
+                },
+                {
+                  'trackId': 99,
+                  'url': 'https://objects.example/unrequested.mp3',
+                  'expiresAt': expiresAt,
+                },
+              ],
             ],
-            'unavailable': [
-              if (partial && !first)
-                {'trackId': 51, 'code': 'artifact_missing'},
-            ],
-          };
+          });
         });
-        final pending = partial
-            ? service.availableDescriptors(ids)
-            : service.requireDescriptors(ids);
-        final result =
-            pending.then<Object>((value) => value, onError: (Object e) => e);
-        try {
-          await entered.future.timeout(const Duration(seconds: 3));
-          expect(DateTime.now().isBefore(firstExpiry), isTrue);
-          while (DateTime.now().isBefore(firstExpiry)) {
-            await Future<void>.delayed(firstExpiry.difference(DateTime.now()));
-          }
-        } finally {
-          release.complete();
+        final api = client(storage, wire);
+        final scope = api.captureRequestAuthSession();
+        final service = SignedAudioUrlService(api);
+
+        if (authored) {
+          await expectLater(
+              service.requireAuthoredDescriptors(ids,
+                  scope: scope, stillCurrent: () => true),
+              throwsA(isA<SignedAudioUrlException>().having(
+                  (error) => error.code, 'code', 'INVALID_PLAYBACK_URL_ROWS')));
+        } else {
+          final result = await api.inAuthSession(
+              scope, () => service.requireDescriptors(ids));
+          final first = result[1]!;
+          const originalUrl = 'https://objects.example/1.mp3';
+          expect((first.url, first.issuer?.url), (originalUrl, originalUrl));
+          expect(result.keys, ids);
+          expect(first.issuer?.trackId, 1);
+          expect(first.issuer?.isCurrent(), isTrue);
+          expect(hasIssuedColdQueueMp3Grant(first), isTrue);
+          expect(result[51]?.issuer?.trackId, 51);
+          expect(result[51]?.issuer?.isCurrent(), isTrue);
+          storage.beginAuthIntent();
+          expect(scope.isCurrent, isFalse);
+          expect(first.issuer?.isCurrent(), isFalse);
+          expect(result[51]?.issuer?.isCurrent(), isFalse);
         }
-        expect(
-            await result,
-            isA<SignedAudioUrlException>()
-                .having((e) => e.code, 'code', 'PLAYBACK_URL_EXPIRED')
-                .having((e) => e.trackId, 'track ID', 1));
-        expect(requests, [
+        expect(batches, [
           ids.take(50).toList(),
           [51]
         ]);
+        expect(wire.requests.map((request) => request.headers['Authorization']),
+            ['Bearer old', 'Bearer old']);
       });
+    }
+
+    for (final partial in [false, true]) {
+      for (final expiry in _BatchExpiry.values) {
+        test('checks batch expiry (${expiry.name}, partial=$partial)',
+            () async {
+          final ids = List.generate(51, (i) => i + 1);
+          final requests = <List<int>>[];
+          final requestedAt = <DateTime>[];
+          final initialTime = DateTime.utc(2030, 1, 1);
+          final firstExpiry = initialTime.add(const Duration(seconds: 1));
+          final secondExpiry = initialTime.add(const Duration(minutes: 5));
+          var now =
+              expiry == _BatchExpiry.beforeFirst ? firstExpiry : initialTime;
+          final service = SignedAudioUrlService.withRequester((body) async {
+            final batch = List<int>.of(body['trackIds'] as List<int>);
+            requests.add(batch);
+            requestedAt.add(now);
+            final first = batch.first == 1;
+            if (!first && expiry == _BatchExpiry.duringSecond) {
+              // First batch was accepted before time advanced; the second
+              // response arrives exactly at the first batch's expiry.
+              now = firstExpiry;
+            }
+            return {
+              'urls': [
+                for (final id in batch)
+                  if (!partial || id != 51)
+                    {
+                      'trackId': id,
+                      'url': 'https://objects.example/$id.mp3',
+                      'expiresAt': (first ? firstExpiry : secondExpiry)
+                          .toIso8601String(),
+                    },
+              ],
+              'unavailable': [
+                if (partial && !first)
+                  {'trackId': 51, 'code': 'artifact_missing'},
+              ],
+            };
+          }, batchNow: () => now);
+          final pending = partial
+              ? service.availableDescriptors(ids)
+              : service.requireDescriptors(ids);
+          if (expiry == _BatchExpiry.none) {
+            final result = await pending;
+            expect(result.keys, partial ? ids.take(50) : ids);
+            expect(result[1]?.expiresAt, firstExpiry);
+            expect(result[51]?.expiresAt, partial ? null : secondExpiry);
+          } else {
+            await expectLater(
+                pending,
+                throwsA(isA<SignedAudioUrlException>()
+                    .having((e) => e.code, 'code', 'PLAYBACK_URL_EXPIRED')
+                    .having((e) => e.trackId, 'track ID', 1)));
+          }
+          expect(requests, [
+            ids.take(50).toList(),
+            if (expiry != _BatchExpiry.beforeFirst) [51],
+          ]);
+          expect(
+              requestedAt,
+              expiry == _BatchExpiry.beforeFirst
+                  ? [firstExpiry]
+                  : [initialTime, initialTime]);
+        });
+      }
     }
 
     test('authored silence requires one explicit expected row', () async {

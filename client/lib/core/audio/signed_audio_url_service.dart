@@ -263,19 +263,24 @@ class SignedAudioUrlException implements Exception {
 class SignedAudioUrlService {
   final ApiClient? _api;
   final PlaybackUrlRequester? _requester;
+  final DateTime Function()? _batchNow;
   final int defaultTtlSeconds;
 
   const SignedAudioUrlService(
     ApiClient api, {
     this.defaultTtlSeconds = defaultSignedAudioTtlSeconds,
   })  : _api = api,
-        _requester = null;
+        _requester = null,
+        _batchNow = null;
 
+  /// [batchNow] controls only the expiry checks in the batch collector.
   const SignedAudioUrlService.withRequester(
     PlaybackUrlRequester requester, {
     this.defaultTtlSeconds = defaultSignedAudioTtlSeconds,
+    DateTime Function()? batchNow,
   })  : _api = null,
-        _requester = requester;
+        _requester = requester,
+        _batchNow = batchNow;
 
   /// Captures the auth owner across both attempts of an ordinary startup.
   AuthSessionScope? captureRequestScope() => _api?.captureRequestAuthSession();
@@ -483,10 +488,12 @@ class SignedAudioUrlService {
           throw SignedAudioUrlException(
               code: row.code, message: row.message, trackId: row.trackId);
         }
+        // A response row cannot replace a grant accepted for another batch.
         for (final id in batch) {
           final descriptor = available[id];
           if (descriptor == null && missing.contains(id)) continue;
-          if (descriptor == null || descriptor.isExpired()) {
+          if (descriptor == null ||
+              descriptor.isExpired(now: _batchNow?.call())) {
             throw SignedAudioUrlException(
               code: descriptor == null
                   ? 'PLAYBACK_URL_MISSING'
@@ -497,12 +504,12 @@ class SignedAudioUrlService {
               trackId: id,
             );
           }
+          descriptors[id] = descriptor;
         }
-        descriptors.addAll(available);
       }
       // An earlier batch may expire while a later request is on the wire.
       // Sample once for the complete requested set; partial rows have no URL.
-      final now = DateTime.now().toUtc();
+      final now = (_batchNow?.call() ?? DateTime.now()).toUtc();
       for (final id in ids) {
         if (descriptors[id]?.isExpired(now: now) == true) {
           throw SignedAudioUrlException(

@@ -247,6 +247,94 @@ void main() {
       }
     });
 
+    test('4792423863 authored gap resumes and advances without buffering',
+        () async {
+      final voices = <FakeVoice>[];
+      final harness = _Harness(voiceFactory: () {
+        final voice = FakeVoice('v${voices.length}');
+        voices.add(voice);
+        return voice;
+      });
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('A', seconds: 10), _item('B', seconds: 10)];
+      await controller.setQueue(items,
+          session: _sessionWithStarts(items, [0, 20000], saved: true));
+      await controller.seekSessionTimeline(controller.snapshot, 15000,
+          stillCurrent: () => true);
+      expect(controller.snapshot.playing, isFalse);
+      expect(controller.snapshot.globalPosition.inMilliseconds, 15000);
+      final loadsAtResume = voices.expand((voice) => voice.loads).length;
+      await controller.play(guard: () => true);
+      expect(harness.engine.isPlaying, isTrue);
+
+      for (final positionMs in [16000, 17000]) {
+        harness.advance(const Duration(seconds: 1));
+        await _waitUntil(() =>
+            controller.snapshot.globalPosition.inMilliseconds == positionMs);
+        expect(harness.clock.isBufferingHeld, isFalse);
+        expect(harness.engine.model.activeClipsAt(positionMs), isEmpty);
+        expect(harness.engine.activeVoiceCount, 0);
+        expect(voices.expand((voice) => voice.loads), hasLength(loadsAtResume));
+        expect(controller.snapshot.playing, isTrue);
+        expect(controller.snapshot.processingState, ProcessingState.ready);
+        final player = await controller.playerStateStream.first;
+        expect(player.playing, isTrue);
+        expect(player.processingState, ProcessingState.ready);
+      }
+
+      harness.advance(const Duration(milliseconds: 3500));
+      final incoming = controller.snapshot.cues.last.cueId;
+      await _waitUntil(() => harness.engine.hasStartedCue(incoming));
+      expect(controller.snapshot.globalPosition.inMilliseconds, 20500);
+      expect(controller.snapshot.currentCueId, incoming);
+      expect(controller.snapshot.processingState, ProcessingState.ready);
+      expect(
+          voices.expand((voice) => voice.loads), hasLength(loadsAtResume + 1));
+    });
+
+    test('4792423863 demanded overlap still buffers before its Play ACK',
+        () async {
+      final outgoingVoice = FakeVoice('outgoing');
+      final incomingVoice = _DelayedStartVoice('incoming');
+      var voiceCreations = 0;
+      final harness = _Harness(
+          voiceFactory: () => switch (voiceCreations++) {
+                0 => outgoingVoice,
+                1 => incomingVoice,
+                final i => FakeVoice('v$i'),
+              });
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('A', seconds: 10), _item('B', seconds: 10)];
+      await controller.setQueue(items,
+          session: _sessionWithStarts(items, [0, 8000], saved: true));
+      final outgoing = controller.snapshot.cues.first.cueId;
+      final incoming = controller.snapshot.cues.last.cueId;
+      await controller.play(guard: () => true);
+      expect(harness.engine.hasStartedCue(outgoing), isTrue);
+      try {
+        harness.advance(const Duration(milliseconds: 9500));
+        await incomingVoice.playStarted.future
+            .timeout(const Duration(seconds: 1));
+        expect(harness.engine.model.activeClipsAt(9500).map((clip) => clip.id),
+            unorderedEquals([outgoing, incoming]));
+        expect(controller.snapshot.currentCueId, incoming);
+        expect(harness.engine.hasStartedCue(outgoing), isTrue);
+        expect(harness.engine.hasStartedCue(incoming), isFalse);
+        expect(controller.snapshot.playing, isTrue);
+        expect(controller.snapshot.processingState, ProcessingState.buffering);
+        expect((await controller.playerStateStream.first).processingState,
+            ProcessingState.buffering);
+      } finally {
+        incomingVoice.acknowledgePlay();
+      }
+      await _waitUntil(() => harness.engine.hasStartedCue(incoming));
+      expect(controller.snapshot.processingState, ProcessingState.ready);
+      expect((await controller.playerStateStream.first).processingState,
+          ProcessingState.ready);
+    });
+
     test('last queue row finishing early does not complete the arrangement',
         () async {
       final harness = _Harness();
@@ -2439,6 +2527,22 @@ class _BlockingPlayVoice extends FakeVoice {
   Future<void> release() async {
     await pause();
     await super.release();
+  }
+}
+
+class _DelayedStartVoice extends FakeVoice {
+  _DelayedStartVoice(super.debugId);
+
+  final playStarted = Completer<void>();
+  final _canStart = Completer<void>();
+
+  void acknowledgePlay() => _canStart.complete();
+
+  @override
+  Future<void> play() async {
+    if (!playStarted.isCompleted) playStarted.complete();
+    await _canStart.future;
+    await super.play();
   }
 }
 

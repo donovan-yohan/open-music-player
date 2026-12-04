@@ -21,6 +21,41 @@ const _checkInterval = Duration(seconds: 2);
 const _restoreInterval = Duration(milliseconds: 400);
 
 void main() {
+  testWidgets('hard resync targets the live offset after a held mute ACK',
+      (tester) async {
+    final f = _Fixture(tester,
+        clock: _HeldSeekDeliveryClock(tester.binding.clock.now));
+    final mute = _ResyncGate();
+    try {
+      await f.run(f.playback.playQueue([_track(1)]));
+      final voice = f.activeVoice;
+      final cue = f.engine.pool.activeVoices.keys.single;
+      final plays = voice.playCalls;
+      voice.nextMute = mute;
+      voice.offsetMs = 650;
+      await tester.pump(_checkInterval);
+      expect(mute.entered, isTrue);
+      expect(mute.returned, isFalse);
+      expect(voice.resyncs, isEmpty);
+      final detectedPosition = f.clock.positionMs;
+      await tester.pump(const Duration(milliseconds: 700));
+      final livePosition = f.clock.positionMs;
+      expect(livePosition, detectedPosition + 700);
+      mute.open();
+      await tester.pump();
+      expect(mute.returned, isTrue);
+      expect(voice.resyncs, [livePosition]);
+      expect(f.engine.pool.hasStartedCue(cue), isTrue);
+      expect(voice.playCalls, plays);
+      expect(voice.loads, hasLength(1));
+      await tester.pump(_checkInterval);
+      expect(voice.resyncs, [livePosition], reason: 'cooldown still applies');
+    } finally {
+      mute.open();
+      await f.dispose();
+    }
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+
   for (final readyBeforeAck in [true, false]) {
     testWidgets(
         'solo hard resync preserves the started row and moving clock '
@@ -703,6 +738,7 @@ class _DriftVoice extends FakeVoice {
   final _processing = StreamController<VoiceEvent>.broadcast();
   _ResyncGate? resyncGate;
   _ResyncGate? nextPositiveGain;
+  _ResyncGate? nextMute;
   Completer<void>? playGate;
   int playCalls = 0;
   bool _buffering = false;
@@ -738,9 +774,12 @@ class _DriftVoice extends FakeVoice {
   @override
   Future<void> setVolume(double gain) async {
     gains.add(gain);
-    if (gain <= 0) return;
-    final gate = nextPositiveGain;
-    nextPositiveGain = null;
+    final gate = gain > 0 ? nextPositiveGain : nextMute;
+    if (gain > 0) {
+      nextPositiveGain = null;
+    } else {
+      nextMute = null;
+    }
     if (gate == null) return;
     gate.entered = true;
     await gate.release.future;

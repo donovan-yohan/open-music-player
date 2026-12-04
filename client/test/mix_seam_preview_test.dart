@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart' show LoopMode;
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/audio/playback_session.dart'
+    show PlaybackSnapshot;
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/queue_timeline_controller.dart';
@@ -16,6 +19,7 @@ import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/timeline_model.dart';
 import 'package:open_music_player/core/engine/voice.dart';
+import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/models/mix_plan.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -31,6 +35,958 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final fromPosition in [false, true]) {
+    test(
+        'Close cancels a fresh capture on ordinary row 9 (position callback: '
+        '$fromPosition)', () async {
+      final (storage, signer, wire) = _authenticatedSigner();
+      final oldEntered = Completer<void>();
+      final releaseOld = Completer<void>();
+      final freshEntered = Completer<void>();
+      final releaseFresh = Completer<void>();
+      final clock = _TakeoverClock();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final playback = _playbackState(
+        clock: clock,
+        signer: signer,
+        localResolver: _PositionCloseResolver(
+            oldEntered, releaseOld, freshEntered, releaseFresh),
+        voiceFactory: () => _RecordingPreviewVoice(loads, plays),
+      );
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 120)]);
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      await _startHandbackPreview(playback);
+      storage.beginAuthIntent();
+      expect(issuer.isCurrent(), isFalse);
+      await playback.endMixSeamPreview().timeout(_deadline);
+      expect(playback.queue, isEmpty);
+      expect(playback.isPreviewingMixSeam, isFalse);
+      await storage.saveTokens(
+          accessToken: 'fixture-owner', refreshToken: 'fixture-refresh');
+
+      Future<void> retarget() => playback.previewMixSeam(
+            [_track(5, seconds: 200), _track(6, seconds: 200)],
+            _plan(overlapMs: 10000, trackIds: ['5', '6']),
+            seamIndex: 0,
+          );
+      final old = _pendingTakeoverPreview(playback);
+      final dispatched = Completer<void>();
+      Future<void>? fresh, close, later;
+      StreamSubscription<Duration>? positions;
+      var armed = false;
+      late final PlaybackSnapshot ordinary;
+      late final (int, int, int) ordinaryCalls;
+      late final List<Uri> ordinaryLoads, ordinaryPlays;
+      late final int intent, signCount;
+      void startThenClose() {
+        if (dispatched.isCompleted || playback.currentItem?.id != '9') return;
+        ordinary = playback.snapshot;
+        ordinaryCalls = clock.calls;
+        ordinaryLoads = List.of(loads);
+        ordinaryPlays = List.of(plays);
+        signCount = wire.requests.length;
+        fresh = retarget();
+        intent = playback.transportCommandGeneration;
+        close = playback.endMixSeamPreview();
+        dispatched.complete();
+      }
+
+      try {
+        await oldEntered.future.timeout(_deadline);
+        expect(playback.isPreviewingMixSeam, isTrue);
+        clock.holdSeek = true;
+        final inserted = playback.enqueueAll([_track(9, seconds: 120)]);
+        expect(await clock.seekDispatched.future.timeout(_deadline), 0);
+        if (fromPosition) {
+          positions = playback.positionStream.listen((_) {
+            if (armed) startThenClose();
+          });
+        }
+        // Drain the position seed before the real insertion seek publishes.
+        await Future<void>.delayed(Duration.zero);
+        expect(dispatched.isCompleted, isFalse);
+        armed = true;
+        clock.releaseSeek.complete();
+        expect(await inserted.timeout(_deadline), 1);
+        if (!fromPosition) {
+          await Future<void>.delayed(Duration.zero);
+          startThenClose();
+        }
+        await dispatched.future.timeout(_deadline);
+        await close!.timeout(_deadline);
+        await Future.any([freshEntered.future, fresh!]).timeout(_deadline);
+        expect(releaseOld.isCompleted, isFalse);
+        releaseFresh.complete();
+        await fresh!.timeout(_deadline);
+
+        expect(playback.queue.map((item) => item.id), ['9'],
+            reason: 'Close must cancel the fresh capture before it can '
+                'replace the accepted ordinary row');
+        expect(freshEntered.isCompleted, isFalse);
+        expect(playback.currentItem, same(ordinary.currentMediaItem));
+        expect(playback.snapshot.currentCueId, ordinary.currentCueId);
+        expect(playback.snapshot.localPosition, ordinary.localPosition);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(playback.isPlaying, isFalse);
+        expect(playback.transportCommandGeneration, intent);
+        expect(clock.calls, ordinaryCalls);
+        expect(loads, ordinaryLoads);
+        expect(plays, ordinaryPlays);
+        expect(wire.requests, hasLength(signCount));
+        // Let the zero-debounce checkpoint timer submit the insertion save.
+        await Future<void>.delayed(Duration.zero);
+        final bytes = await _readCheckpointBytes();
+        expect(QueueSnapshot.decode(bytes).tracks.single['id'].toString(), '9');
+
+        // Only a new, deliberate Retarget may now play the seam. The obsolete
+        // resolver is still held when the new preview takes ownership.
+        later = retarget();
+        await later.timeout(_deadline);
+        expect(playback.queue.map((item) => item.id), ['5', '6']);
+        expect(playback.isPlaying, isTrue);
+        expect(playback.isPreviewingMixSeam, isTrue);
+        expect(plays.skip(ordinaryPlays.length),
+            [Uri.file('/fixture/offline/5.wav')]);
+        final laterCalls = clock.calls;
+        final laterLoads = List<Uri>.of(loads);
+        final laterPlays = List<Uri>.of(plays);
+        releaseOld.complete();
+        await old.timeout(_deadline);
+        expect(playback.queue.map((item) => item.id), ['5', '6']);
+        expect(playback.isPlaying, isTrue);
+        expect(playback.isPreviewingMixSeam, isTrue);
+        expect(clock.calls, laterCalls);
+        expect(loads, laterLoads);
+        expect(plays, laterPlays);
+        expect(wire.requests, hasLength(signCount));
+        expect(await _readCheckpointBytes(), bytes);
+
+        await playback.endMixSeamPreview().timeout(_deadline);
+        expect(playback.queue.map((item) => item.id), ['9']);
+        expect(playback.isPlaying, isFalse);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(await _readCheckpointBytes(), bytes);
+      } finally {
+        await positions?.cancel();
+        if (!clock.releaseSeek.isCompleted) clock.releaseSeek.complete();
+        if (!releaseOld.isCompleted) releaseOld.complete();
+        if (!releaseFresh.isCompleted) releaseFresh.complete();
+        await old.timeout(_deadline);
+        await fresh?.timeout(_deadline);
+        await later?.timeout(_deadline);
+      }
+    });
+  }
+
+  test('Close still returns the installed preview during a fresh Retarget',
+      () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final playback =
+        _playbackState(localResolver: _TakeoverResolver(entered, release));
+    addTearDown(playback.dispose);
+    await playback.restore();
+    await playback.playQueue([_track(9, seconds: 120)]);
+    await playback.seek(const Duration(seconds: 17));
+    await _startHandbackPreview(playback);
+    final bytes = await _readCheckpointBytes();
+    expect(playback.queue.map((item) => item.id), ['1', '2']);
+    expect(playback.isPlaying, isTrue);
+    final retarget = _pendingTakeoverPreview(playback);
+    final close = playback.endMixSeamPreview();
+    try {
+      await close.timeout(_deadline);
+      expect(playback.queue.map((item) => item.id), ['9']);
+      expect(playback.snapshot.localPosition, const Duration(seconds: 17));
+      expect(playback.isPlaying, isTrue);
+      expect(playback.isPreviewingMixSeam, isFalse);
+      expect(await _readCheckpointBytes(), bytes);
+      await retarget.timeout(_deadline);
+      expect(entered.isCompleted, isFalse);
+    } finally {
+      release.complete();
+      await retarget.timeout(_deadline);
+    }
+  });
+
+  for (final order in [
+    'before capture',
+    'before Close',
+    'before resolution',
+    'before queued Close admission'
+  ]) {
+    test('ordinary enqueue ownership: $order', () async {
+      final (storage, signer, wire) = _authenticatedSigner();
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final clock = _TakeoverClock();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final playback = _playbackState(
+          clock: clock,
+          signer: signer,
+          localResolver: _TakeoverResolver(entered, release),
+          voiceFactory: () => _RecordingPreviewVoice(loads, plays));
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 120)]);
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      await _startHandbackPreview(playback);
+      storage.beginAuthIntent();
+      expect(issuer.isCurrent(), isFalse);
+      await playback.endMixSeamPreview().timeout(_deadline);
+      expect(playback.queue, isEmpty);
+      expect(playback.isPreviewingMixSeam, isFalse);
+      await storage.saveTokens(
+          accessToken: 'fixture-owner', refreshToken: 'fixture-refresh');
+      Future<void> insert() async {
+        expect(await playback.enqueueAll([_track(9, seconds: 120)]), 1);
+      }
+
+      if (order == 'before capture') await insert();
+      final pending = _pendingTakeoverPreview(playback);
+      final insertAtSeek = Completer<void>();
+      final releaseInsert = Completer<void>();
+      final laneHeld = Completer<void>();
+      final releaseLane = Completer<void>();
+      Future<void>? insertion, barrier, closing;
+      var closeSettled = false;
+      try {
+        await entered.future.timeout(_deadline);
+        expect(playback.isPreviewingMixSeam, isTrue);
+        expect(playback.queue.map((x) => x.id),
+            order == 'before capture' ? ['9'] : isEmpty);
+        if (order == 'before queued Close admission') {
+          clock.beforeSeek = (ms) async {
+            expect(ms, 0);
+            insertAtSeek.complete();
+            await releaseInsert.future;
+          };
+          insertion = insert();
+          await insertAtSeek.future.timeout(_deadline);
+          clock.beforeSeek = (ms) async {
+            expect(ms, 0);
+            laneHeld.complete();
+            await releaseLane.future;
+          };
+          barrier = playback.seek(Duration.zero);
+          expect(playback.isPreviewingMixSeam, isTrue);
+          closing = playback.endMixSeamPreview().then<void>((_) {
+            closeSettled = true;
+          });
+          releaseInsert.complete();
+          await insertion.timeout(_deadline);
+          await laneHeld.future.timeout(_deadline);
+          expect(closeSettled, isFalse);
+        } else if (order != 'before capture') {
+          await insert();
+        }
+        await Future<void>.delayed(Duration.zero);
+        final before = playback.snapshot;
+        final rows = playback.queue.toList();
+        expect(rows.map((x) => x.id), ['9']);
+        expect(before.currentMediaItem, same(rows.single));
+        expect(before.currentQueueIndex, 0);
+        expect(before.localPosition, Duration.zero);
+        expect(before.playing, isFalse);
+        expect(playback.playbackContext, isNull);
+        final bytes = await _readCheckpointBytes();
+        final saved = QueueSnapshot.decode(bytes);
+        expect(saved.tracks.single['id'].toString(), '9');
+        expect(saved.session!.clips.single.queueItemId,
+            before.cues.single.queueItemId);
+        final calls = clock.calls;
+        final voiceLoads = List<Uri>.of(loads);
+        final voicePlays = List<Uri>.of(plays);
+        final signerCalls = wire.requests.length;
+        if (order == 'before resolution') {
+          release.complete();
+          await pending.timeout(_deadline);
+          print(
+              'takeover $order after resolve: rows=${playback.queue.map((x) => x.id).toList()} playing=${playback.isPlaying} loads=${loads.skip(voiceLoads.length).toList()}');
+          expect(playback.queue, orderedEquals(rows),
+              reason:
+                  'resolution alone must not adopt the obsolete preview sources');
+          expect(playback.isPreviewingMixSeam, isFalse);
+        }
+        if (closing == null) {
+          await playback.endMixSeamPreview().timeout(_deadline);
+        } else {
+          releaseLane.complete();
+          await barrier!.timeout(_deadline);
+          await closing.timeout(_deadline);
+        }
+        if (!release.isCompleted) release.complete();
+        await pending.timeout(_deadline);
+        final after = await _readCheckpointBytes();
+        print(
+            'takeover $order after Close: rows=${playback.queue.map((x) => x.id).toList()} durableEqual=${after == bytes} transport=${clock.calls} baseline=$calls');
+        expect(playback.queue, orderedEquals(rows),
+            reason: 'Close must not erase an accepted ordinary occurrence');
+        expect(playback.snapshot.currentCueId, before.currentCueId);
+        expect(playback.snapshot.cues.single.queueItemId,
+            before.cues.single.queueItemId);
+        expect(playback.snapshot.sessionId, before.sessionId);
+        expect(playback.snapshot.localPosition, before.localPosition);
+        expect(playback.snapshot.globalPosition, before.globalPosition);
+        expect(playback.currentIndex, 0);
+        expect(
+            localArtifactPath(playback.currentItem!), '/fixture/offline/9.wav');
+        expect(playback.playbackContext, isNull);
+        expect(playback.isPlaying, isFalse);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(after, bytes);
+        expect(wire.requests, hasLength(signerCalls));
+        if (order != 'before capture') {
+          expect(playback.currentItem, same(rows.single));
+          expect(clock.calls, calls);
+          expect(loads, voiceLoads);
+          expect(plays, voicePlays);
+        }
+      } finally {
+        if (!releaseInsert.isCompleted) releaseInsert.complete();
+        if (!releaseLane.isCompleted) releaseLane.complete();
+        if (!release.isCompleted) release.complete();
+        await insertion?.timeout(_deadline);
+        await barrier?.timeout(_deadline);
+        await closing?.timeout(_deadline);
+        await pending.timeout(_deadline);
+      }
+    });
+  }
+
+  for (final action in ['Add to queue', 'Play next', 'Jam append']) {
+    test('ordinary enqueue ownership: populated $action', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final clock = _TakeoverClock();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final playback = _playbackState(
+          clock: clock,
+          localResolver: _TakeoverResolver(entered, release),
+          voiceFactory: () => _RecordingPreviewVoice(loads, plays));
+      addTearDown(playback.dispose);
+      await playback.restore();
+      const context = PlaybackContext(
+          kind: PlaybackContextKind.playlist,
+          id: 'ordinary',
+          label: 'Ordinary');
+      await playback.playQueue(
+          [_track(7, seconds: 120), _track(8, seconds: 120)],
+          context: context);
+      await playback.seek(const Duration(seconds: 17));
+      final pending = _pendingTakeoverPreview(playback);
+      try {
+        await entered.future.timeout(_deadline);
+        String? jamReceipt;
+        switch (action) {
+          case 'Play next':
+            await playback.playNext(_track(9, seconds: 120));
+          case 'Add to queue':
+            await playback.enqueue(_track(9, seconds: 120));
+          case 'Jam append':
+            jamReceipt = await playback.admitJamRequest(
+                jamId: 'fixture-jam',
+                requestId: 'fixture-request',
+                track: _track(9, seconds: 120),
+                expectedSessionId: playback.snapshot.sessionId,
+                stillCurrent: () => true);
+            expect(jamReceipt, isNotEmpty);
+        }
+        await Future<void>.delayed(Duration.zero);
+        final before = playback.snapshot;
+        final rows = playback.queue.toList();
+        final bytes = await _readCheckpointBytes();
+        final saved = QueueSnapshot.decode(bytes);
+        final expectedRows =
+            action == 'Jam append' ? ['7', '8', '9'] : ['7', '9', '8'];
+        expect(rows.map((x) => x.id), expectedRows);
+        expect(saved.tracks.map((x) => x['id'].toString()), expectedRows);
+        if (jamReceipt != null) {
+          expect(before.cues.last.queueItemId, jamReceipt);
+        }
+        expect(saved.session!.clips.map((x) => x.queueItemId),
+            before.cues.map((x) => x.queueItemId));
+        expect(before.localPosition.inSeconds, 17);
+        final calls = clock.calls;
+        final voiceLoads = List<Uri>.of(loads);
+        final voicePlays = List<Uri>.of(plays);
+        await playback.endMixSeamPreview().timeout(_deadline);
+        release.complete();
+        await pending.timeout(_deadline);
+        print(
+            'takeover populated $action rows=${playback.queue.map((x) => x.id).toList()} transport=${clock.calls} baseline=$calls');
+        expect(playback.queue, orderedEquals(rows));
+        expect(playback.currentItem, same(rows.first));
+        expect(playback.snapshot.cues.map((x) => x.queueItemId),
+            before.cues.map((x) => x.queueItemId));
+        expect(playback.snapshot.currentCueId, before.currentCueId);
+        expect(playback.snapshot.currentQueueIndex, 0);
+        expect(playback.snapshot.globalPosition, before.globalPosition);
+        expect(playback.snapshot.localPosition, before.localPosition);
+        expect(playback.playbackContext, same(context));
+        expect(playback.isPlaying, isFalse);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(clock.calls, calls);
+        expect(loads, voiceLoads);
+        expect(plays, voicePlays);
+        expect(await _readCheckpointBytes(), bytes);
+      } finally {
+        if (!release.isCompleted) release.complete();
+        await pending.timeout(_deadline);
+      }
+    });
+  }
+
+  test(
+      'ordinary enqueue ownership: no-op and refused insertion preserve handback',
+      () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final clock = _TakeoverClock();
+    final playback = _playbackState(
+        clock: clock, localResolver: _TakeoverResolver(entered, release));
+    addTearDown(playback.dispose);
+    await playback.restore();
+    await playback.playQueue([_track(7, seconds: 120)]);
+    await playback.seek(const Duration(seconds: 17));
+    final original = playback.snapshot;
+    final pending = _pendingTakeoverPreview(playback);
+    final jamResolved = Completer<void>();
+    final laneHeld = Completer<void>();
+    final releaseLane = Completer<void>();
+    Future<void>? held, refusal;
+    try {
+      await entered.future.timeout(_deadline);
+      expect(await playback.enqueueAll([]), 0);
+      expect(await playback.enqueueAll([_track(7, seconds: 120)]), 0);
+      clock.beforeSeek = (_) {
+        laneHeld.complete();
+        return releaseLane.future;
+      };
+      // The barrier does not move the parked incumbent's cursor.
+      held = playback.seek(const Duration(seconds: 17));
+      await laneHeld.future.timeout(_deadline);
+      var checks = 0;
+      var eligible = true;
+      refusal = expectLater(
+          playback.admitJamRequest(
+              jamId: 'fixture-jam',
+              requestId: 'fixture-request',
+              track: _track(9, seconds: 120),
+              expectedSessionId: original.sessionId,
+              stillCurrent: () {
+                if (++checks == 2) jamResolved.complete();
+                return eligible;
+              }),
+          throwsA(isA<StateError>().having((error) => error.message, 'message',
+              'Jam admission is no longer current')));
+      await jamResolved.future.timeout(_deadline);
+      eligible = false;
+      releaseLane.complete();
+      await held.timeout(_deadline);
+      await refusal.timeout(_deadline);
+      expect(checks, 3,
+          reason:
+              'refusal must occur on the controller lane after source resolution');
+      expect(playback.queue.map((x) => x.id), ['7']);
+      expect(playback.isPreviewingMixSeam, isTrue);
+      final bytes = await _readCheckpointBytes();
+      final playCount = clock.playCalls;
+      await playback.endMixSeamPreview().timeout(_deadline);
+      expect(playback.isPreviewingMixSeam, isFalse);
+      expect(playback.isPlaying, isTrue);
+      expect(clock.playCalls, playCount + 1);
+      expect(playback.snapshot.currentCueId, original.currentCueId);
+      expect(playback.snapshot.localPosition.inSeconds, 17);
+      expect(await _readCheckpointBytes(), bytes);
+    } finally {
+      if (!releaseLane.isCompleted) releaseLane.complete();
+      release.complete();
+      await held?.timeout(_deadline);
+      await refusal?.timeout(_deadline);
+      await pending.timeout(_deadline);
+    }
+  });
+
+  test('ordinary enqueue ownership: source renewal is not an insertion',
+      () async {
+    final clock = _TakeoverClock();
+    final controller = QueueTimelineController(PlaybackEngine.withClock(
+        clock: clock, voiceFactory: () => FakeVoice('renewal')));
+    addTearDown(controller.dispose);
+    const row = MediaItem(
+        id: '7',
+        title: 'Track 7',
+        duration: Duration(minutes: 2),
+        extras: {'url': 'https://example.com/7.mp3'});
+    await controller.setQueue([row]);
+    await controller.seek(const Duration(seconds: 17));
+    final loan = await controller.captureQueueForMixPreview();
+    final source = controller.queueSourceGeneration;
+    final incarnation = controller.queueIncarnation;
+    final before = controller.snapshot;
+    final renewed =
+        row.copyWith(extras: {'url': 'https://example.com/7-renewed.mp3'});
+    expect(
+        await controller.renewQueueItemSource(
+            0, (live) => (item: renewed, differentRendition: false),
+            guard: () => true, canPublish: () => true),
+        greaterThan(source));
+    expect(controller.queueIncarnation, incarnation);
+    expect(controller.snapshot.currentMediaItem, same(renewed));
+    expect(controller.snapshot.currentCueId, before.currentCueId);
+    expect(controller.snapshot.localPosition, before.localPosition);
+    expect(controller.ownsMixPreviewIncumbent(loan, installedIncarnation: null),
+        isTrue);
+  });
+
+  test(
+      'ordinary enqueue ownership: an installed preview splice stays transient across Retarget',
+      () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final clock = _TakeoverClock();
+    final playback = _playbackState(
+        clock: clock, localResolver: _TakeoverResolver(entered, release));
+    addTearDown(playback.dispose);
+    await playback.restore();
+    const context = PlaybackContext(
+        kind: PlaybackContextKind.playlist, id: 'ordinary', label: 'Ordinary');
+    await playback.playQueue([_track(7, seconds: 120)], context: context);
+    await playback.seek(const Duration(seconds: 17));
+    await playback.pause();
+    final bytes = await _readCheckpointBytes();
+    await _startHandbackPreview(playback);
+    final retarget = _pendingTakeoverPreview(playback);
+    try {
+      await entered.future.timeout(_deadline);
+      expect(await playback.enqueueAll([_track(9, seconds: 120)]), 1);
+      expect(playback.queue.map((x) => x.id), ['1', '9', '2']);
+      expect(playback.isPreviewingMixSeam, isTrue);
+      expect(await _readCheckpointBytes(), bytes);
+      release.complete();
+      await retarget.timeout(_deadline);
+      expect(playback.queue.map((x) => x.id), ['3', '4']);
+      expect(playback.isPlaying, isTrue);
+      expect(await _readCheckpointBytes(), bytes);
+      await playback.endMixSeamPreview().timeout(_deadline);
+      expect(playback.queue.map((x) => x.id), ['7']);
+      expect(playback.snapshot.localPosition.inSeconds, 17);
+      expect(playback.playbackContext, same(context));
+      expect(playback.isPlaying, isFalse);
+      expect(await _readCheckpointBytes(), bytes);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      await retarget.timeout(_deadline);
+    }
+  });
+
+  for (final newerPause in [false, true]) {
+    test(
+        'independent close after installed clear: Pause during unload=$newerPause',
+        () async {
+      final clock = _PauseGateClock();
+      final (storage, signer, wire) = _authenticatedSigner();
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final unloads = <Uri>[];
+      final preview = Uri.file('/fixture/offline/1.wav');
+      bool watchUnload = false;
+      final playback = _playbackState(
+        clock: clock,
+        signer: signer,
+        localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+        voiceFactory: () =>
+            _IndependentHeldUnloadVoice(loads, plays, (uri) async {
+          if (!watchUnload || uri != preview) return;
+          unloads.add(uri);
+          if (!entered.isCompleted) entered.complete();
+          await release.future;
+        }),
+      );
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 220)]);
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      await playback.previewMixSeam(
+        [_track(1, seconds: 200), _track(2, seconds: 200)],
+        _plan(overlapMs: 10000),
+        seamIndex: 0,
+        context: const PlaybackContext(
+            kind: PlaybackContextKind.playlist,
+            id: 'preview',
+            label: 'Preview'),
+      );
+      expect(plays.last, preview);
+      expect(clock.isPlaying, isTrue);
+      expect(issuer.isCurrent(), isTrue);
+      storage.beginAuthIntent();
+      expect(issuer.isCurrent(), isFalse);
+      final before = await _readCheckpointBytes();
+      final requestCount = wire.requests.length;
+      loads.clear();
+      plays.clear();
+      watchUnload = true;
+      final closing = playback.endMixSeamPreview();
+      Future<void>? pause;
+      try {
+        await entered.future.timeout(_deadline);
+        expect(clock.isPlaying, isFalse);
+        expect(unloads, [preview]);
+        expect(playback.queue, isEmpty);
+        if (newerPause) pause = playback.pause();
+      } finally {
+        release.complete();
+        await closing.timeout(_deadline);
+        await pause?.timeout(_deadline);
+      }
+      expect(playback.queue, isEmpty);
+      expect(playback.snapshot.cues, isEmpty);
+      expect(clock.isPlaying, isFalse);
+      expect(unloads, [preview]);
+      expect(loads, isEmpty);
+      expect(plays, isEmpty);
+      expect(wire.requests, hasLength(requestCount));
+      expect(await _readCheckpointBytes(), before);
+      expect(playback.isPreviewingMixSeam, isFalse,
+          reason:
+              'a committed empty Queue has no installed preview, even if Pause arrived during unload');
+      expect(playback.playbackContext, isNull);
+    });
+  }
+
+  for (final retire in [false, true]) {
+    test('independent newer ordinary incumbent: old issuer retired=$retire',
+        () async {
+      final clock = _PauseGateClock();
+      final (storage, signer, _) = _authenticatedSigner();
+      final store = QueuePersistenceStore();
+      final playback = _playbackState(
+          clock: clock,
+          signer: signer,
+          store: store,
+          localResolver: _OfflinePreviewTracks(exceptTrack: 7));
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 120)]);
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      await _startHandbackPreview(playback);
+      await playback.pause();
+      await store.save(QueueSnapshot(tracks: [_track(9, seconds: 120)]));
+      // Deliberately exercise startup restore as a live replacement. The
+      // ordinary playQueue caller has its own replacement test below.
+      await playback.restore();
+      await playback.play();
+      expect(playback.isPreviewingMixSeam, isTrue); // Old loan still retained.
+      expect(playback.isPlaying, isTrue);
+      expect(playback.currentItem?.id, '9');
+      if (retire) storage.beginAuthIntent();
+      expect(issuer.isCurrent(), !retire);
+      final snapshot = playback.snapshot;
+      final pauses = clock.pauseCalls;
+      final plays = clock.playCalls;
+      await playback.endMixSeamPreview().timeout(_deadline);
+      expect(playback.snapshot.sessionId, snapshot.sessionId);
+      expect(playback.currentItem?.id, '9');
+      expect(clock.pauseCalls, pauses,
+          reason:
+              'handback permission cannot authorize Pause on a different incumbent');
+      expect(clock.playCalls, plays);
+      expect(playback.isPlaying, isTrue);
+    });
+  }
+
+  for (final tearDownPreview in [false, true]) {
+    test(
+        'independent final ordinary removal persists after preview=$tearDownPreview',
+        () async {
+      final clock = _PauseGateClock();
+      final (storage, signer, _) = _authenticatedSigner();
+      final playback = _playbackState(
+          clock: clock,
+          signer: signer,
+          localResolver: _OfflinePreviewTracks(exceptTrack: 7));
+      addTearDown(playback.dispose);
+      await playback.restore();
+      if (tearDownPreview) {
+        await playback.playQueue([_track(7, seconds: 120)]);
+        await _startHandbackPreview(playback);
+        storage.beginAuthIntent();
+        await playback.endMixSeamPreview().timeout(_deadline);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(playback.queue, isEmpty);
+        expect(
+            QueueSnapshot.decode(await _readCheckpointBytes())
+                .tracks
+                .single['id']
+                .toString(),
+            '7');
+        await storage.saveTokens(
+            accessToken: 'fixture-owner', refreshToken: 'fixture-refresh');
+      }
+      expect(await playback.enqueueAll([_track(9, seconds: 120)]), 1);
+      await playback.play();
+      await playback.pause();
+      expect(
+          QueueSnapshot.decode(await _readCheckpointBytes())
+              .tracks
+              .single['id']
+              .toString(),
+          '9');
+      await playback.removeFromQueue(0);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(playback.queue, isEmpty);
+      expect(playback.snapshot.cues, isEmpty);
+      final accepted = await QueuePersistenceStore().load();
+      final pref = (await SharedPreferences.getInstance())
+          .getString(QueuePersistenceStore.storageKey);
+      final reopened = _playbackState(
+          clock: _PauseGateClock(),
+          signer: signer,
+          localResolver: _OfflinePreviewTracks(exceptTrack: 7));
+      addTearDown(reopened.dispose);
+      await reopened.restore();
+      expect(accepted.isEmpty, isTrue,
+          reason: 'last ordinary row removed, not a preview teardown');
+      expect(pref, isNull);
+      expect(reopened.queue, isEmpty);
+    });
+  }
+
+  for (final retireLoan in [false, true]) {
+    test(
+        'independent close pending preview resolver: issuer retired=$retireLoan',
+        () async {
+      final clock = _PauseGateClock();
+      final (storage, signer, wire) = _authenticatedSigner();
+      final resolveEntered = Completer<void>();
+      final releaseResolve = Completer<void>();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final playback = _playbackState(
+        clock: clock,
+        signer: signer,
+        localResolver:
+            _IndependentHeldPreviewResolver(resolveEntered, releaseResolve),
+        voiceFactory: () => _RecordingPreviewVoice(loads, plays),
+      );
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 120)]);
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      Object? previewError;
+      final previewWork = playback.previewMixSeam(
+          [_track(1, seconds: 200), _track(2, seconds: 200)],
+          _plan(overlapMs: 10000),
+          seamIndex: 0).then<void>((_) {}, onError: (Object e, StackTrace _) {
+        previewError = e;
+      });
+      int? pausesBeforeClose;
+      int? playsBeforeClose;
+      try {
+        await resolveEntered.future.timeout(_deadline);
+        expect(playback.currentItem?.id, '7');
+        expect(playback.isPreviewingMixSeam, isTrue);
+        expect(clock.isPlaying, isFalse);
+        if (retireLoan) storage.beginAuthIntent();
+        expect(issuer.isCurrent(), !retireLoan);
+        pausesBeforeClose = clock.pauseCalls;
+        playsBeforeClose = clock.playCalls;
+        await playback.endMixSeamPreview().timeout(_deadline);
+      } finally {
+        releaseResolve.complete();
+        await previewWork.timeout(_deadline);
+      }
+      final previewLoads =
+          loads.where((u) => u.path.startsWith('/fixture/offline/')).length;
+      final previewPlays =
+          plays.where((u) => u.path.startsWith('/fixture/offline/')).length;
+      expect(previewError, isNull,
+          reason:
+              'dismissed pending preview request must not reach plan installation');
+      expect(previewLoads, 0);
+      expect(previewPlays, 0);
+      expect(playback.isPreviewingMixSeam, isFalse);
+      expect(wire.requests, hasLength(1));
+      expect(playback.isResolvingSignedUrl, isFalse);
+      if (retireLoan) {
+        expect(clock.pauseCalls, pausesBeforeClose);
+        expect(playback.currentItem?.id, '7');
+        expect(playback.isPlaying, isFalse);
+        expect(clock.playCalls, playsBeforeClose);
+      } else {
+        expect(playback.currentItem?.id, '7');
+        expect(playback.isPlaying, isTrue);
+      }
+    });
+  }
+  test('installed preview Close cannot pause the ordinary playQueue winner',
+      () async {
+    final clock = _PauseGateClock();
+    final (_, signer, _) = _authenticatedSigner();
+    final playback = _playbackState(
+      clock: clock,
+      signer: signer,
+      localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+    );
+    addTearDown(playback.dispose);
+    await playback.restore();
+    await playback.playQueue([_track(7, seconds: 120)]);
+    final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+    await _startHandbackPreview(playback);
+    final previewSession = playback.snapshot.sessionId;
+    const context = PlaybackContext(
+        kind: PlaybackContextKind.playlist, id: 'winner', label: 'Winner');
+    await playback.playQueue([_track(9, seconds: 120)], context: context);
+    final winner = playback.snapshot;
+    expect(winner.sessionId, isNot(previewSession));
+    expect(issuer.isCurrent(), isTrue);
+    expect(playback.isPlaying, isTrue);
+    final pauses = clock.pauseCalls;
+    final plays = clock.playCalls;
+    await playback.endMixSeamPreview().timeout(_deadline);
+    expect(playback.snapshot.sessionId, winner.sessionId);
+    expect(playback.currentItem?.id, '9');
+    expect(playback.playbackContext, same(context));
+    expect(playback.isPreviewingMixSeam, isFalse);
+    expect(playback.isPlaying, isTrue);
+    expect(clock.pauseCalls, pauses);
+    expect(clock.playCalls, plays);
+  });
+
+  test('Close before loan capture never pauses the playing incumbent',
+      () async {
+    final clock = _PauseGateClock();
+    final playback = _playbackState(clock: clock);
+    addTearDown(playback.dispose);
+    await playback.playQueue([_track(7, seconds: 120)]);
+    expect(clock.isPlaying, isTrue);
+    final incumbent = playback.snapshot;
+    final pauses = clock.pauseCalls;
+    final plays = clock.playCalls;
+    final preview = playback.previewMixSeam(
+      [_track(1, seconds: 200), _track(2, seconds: 200)],
+      _plan(overlapMs: 10000),
+      seamIndex: 0,
+    );
+    expect(playback.isPreviewingMixSeam, isFalse);
+    await playback.endMixSeamPreview().timeout(_deadline);
+    await preview.timeout(_deadline);
+    expect(playback.snapshot.sessionId, incumbent.sessionId);
+    expect(playback.currentItem?.id, '7');
+    expect(playback.isPreviewingMixSeam, isFalse);
+    expect(clock.isPlaying, isTrue);
+    expect(clock.pauseCalls, pauses);
+    expect(clock.playCalls, plays);
+  });
+
+  test('first installed preview publication already owns reentrant Close',
+      () async {
+    final clock = _PauseGateClock();
+    final (storage, signer, wire) = _authenticatedSigner();
+    final playback = _playbackState(
+      clock: clock,
+      signer: signer,
+      localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+    );
+    addTearDown(playback.dispose);
+    await playback.restore();
+    await playback.playQueue([_track(7, seconds: 120)]);
+    final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+    await playback.pause();
+    final checkpoint = await _readCheckpointBytes();
+    expect(checkpoint, isNotNull);
+    await playback.play();
+    final plays = clock.playCalls;
+    const context = PlaybackContext(
+        kind: PlaybackContextKind.playlist, id: 'preview', label: 'Preview');
+    final close = Completer<void>();
+    PlaybackContext? observedContext;
+    final sub = playback.snapshotStream.listen((sample) {
+      if (sample.currentMediaItem?.id != '1' || close.isCompleted) return;
+      observedContext = playback.playbackContext;
+      storage.beginAuthIntent();
+      close.complete(playback.endMixSeamPreview());
+    });
+    addTearDown(sub.cancel);
+    await playback.previewMixSeam(
+      [_track(1, seconds: 200), _track(2, seconds: 200)],
+      _plan(overlapMs: 10000),
+      seamIndex: 0,
+      context: context,
+    ).timeout(_deadline);
+    await close.future.timeout(_deadline);
+    expect(observedContext, same(context));
+    expect(issuer.isCurrent(), isFalse);
+    expect(playback.isPreviewingMixSeam, isFalse);
+    expect(playback.playbackContext, isNull);
+    expect(playback.queue, isEmpty);
+    expect(clock.playCalls, plays);
+    expect(wire.requests, hasLength(1));
+    expect(await _readCheckpointBytes(), checkpoint);
+  });
+
+  test('a new preview during a committed clear borrows the empty Queue',
+      () async {
+    final (storage, signer, wire) = _authenticatedSigner();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final preview = Uri.file('/fixture/offline/1.wav');
+    var watchUnload = false;
+    final playback = _playbackState(
+      signer: signer,
+      localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+      voiceFactory: () => _IndependentHeldUnloadVoice([], [], (uri) async {
+        if (!watchUnload || uri != preview || entered.isCompleted) return;
+        entered.complete();
+        await release.future;
+      }),
+    );
+    addTearDown(playback.dispose);
+    await playback.restore();
+    await playback.playQueue([_track(7, seconds: 120)]);
+    await _startHandbackPreview(playback);
+    final checkpoint = await _readCheckpointBytes();
+    storage.beginAuthIntent();
+    watchUnload = true;
+    final closing = playback.endMixSeamPreview();
+    Future<void>? next;
+    bool? hadLoanDuringRelease;
+    try {
+      await entered.future.timeout(_deadline);
+      expect(playback.queue, isEmpty);
+      hadLoanDuringRelease = playback.isPreviewingMixSeam;
+      await storage.saveTokens(
+          accessToken: 'fixture-owner', refreshToken: 'fixture-refresh');
+      next = playback.previewMixSeam(
+        [_track(3, seconds: 200), _track(4, seconds: 200)],
+        _plan(overlapMs: 10000, trackIds: ['3', '4']),
+        seamIndex: 0,
+      );
+    } finally {
+      release.complete();
+      await closing.timeout(_deadline);
+      await next?.timeout(_deadline);
+    }
+    expect(hadLoanDuringRelease, isFalse);
+    expect(playback.queue.map((item) => item.id), ['3', '4']);
+    expect(playback.isPlaying, isTrue);
+    await playback.endMixSeamPreview().timeout(_deadline);
+    expect(playback.queue, isEmpty);
+    expect(playback.isPlaying, isFalse);
+    expect(playback.isPreviewingMixSeam, isFalse);
+    expect(wire.requests, hasLength(1));
+    expect(await _readCheckpointBytes(), checkpoint);
+  });
 
   test('preview seeks the lead-in before the seam and plays the plan',
       () async {
@@ -251,8 +1207,12 @@ void main() {
     raw.remove('globalPositionMs');
     final bytes = jsonEncode(raw);
     expect(QueueSnapshot.decode(bytes).shuffleTraversal, isNull);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(QueuePersistenceStore.storageKey, bytes);
+    final checkpoints = QueuePersistenceStore();
+    await checkpoints.save(QueueSnapshot.decode(bytes));
+    // Verify the checkpoint that the new PlaybackState will actually load.
+    final accepted = await QueuePersistenceStore().load();
+    expect(accepted.shuffleTraversal, isNull);
+    expect(accepted.globalPositionMs, isNull);
 
     final clock = _PauseGateClock();
     final listening = _playbackState(clock: clock);
@@ -370,6 +1330,7 @@ void main() {
       final closing = playback.endMixSeamPreview();
       try {
         expect(await clock.seekDispatched.future.timeout(_deadline), 33000);
+        expect(clock.isPlaying, isFalse);
         expect(clock.positionMs, 184000);
         await storage.saveTokens(
             accessToken: 'fresh', refreshToken: 'fresh-refresh');
@@ -388,13 +1349,13 @@ void main() {
       expect(loads.skip(loadsBefore).map((uri) => uri.path),
           isNot(contains('/7.mp3')));
       expect(voicePlays, hasLength(voicePlaysBefore));
-      expect(playback.isPreviewingMixSeam, isTrue);
-      expect(playback.queue.map((item) => item.id), ['1', '2']);
-      expect(playback.timelinePositionMs, 184000);
+      expect(playback.isPreviewingMixSeam, isFalse);
+      expect(playback.queue, isEmpty);
+      expect(playback.isPlaying, isFalse);
 
-      // Even a fresh credential cannot adopt this loan's old sources.
+      // Dismissing again cannot adopt this loan's old sources.
       await playback.endMixSeamPreview();
-      expect(playback.isPreviewingMixSeam, isTrue);
+      expect(playback.isPreviewingMixSeam, isFalse);
       expect(clock.playCalls, plays);
       await storage.saveTokens(
           accessToken: 'new-queue', refreshToken: 'new-refresh');
@@ -409,26 +1370,308 @@ void main() {
     });
   }
 
-  test('already retired handback leaves the active preview untouched',
+  for (final duringPause in [false, true]) {
+    test(
+        'ends an owned preview when only the return issuer retires '
+        '(during Pause ACK=$duringPause)', () async {
+      final clock = _PauseGateClock();
+      final store = _CountingCheckpoint();
+      final (storage, signer, wire) = _authenticatedSigner();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final releases = <Uri>[];
+      final voices = <_RecordingPreviewVoice>[];
+      final playback = _playbackState(
+        clock: clock,
+        store: store,
+        signer: signer,
+        localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+        voiceFactory: () {
+          final voice = _RecordingPreviewVoice(loads, plays)
+            ..onRelease = releases.add;
+          voices.add(voice);
+          return voice;
+        },
+      );
+      addTearDown(() async {
+        playback.dispose();
+        await clock.dispose();
+      });
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 220)]);
+      await playback.seek(const Duration(seconds: 33));
+      final listening = playback.snapshot;
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      expect(issuer.isCurrent(), isTrue);
+      await playback.previewMixSeam(
+        [_track(1, seconds: 200), _track(2, seconds: 200)],
+        _plan(overlapMs: 10000),
+        seamIndex: 0,
+        context: const PlaybackContext(
+          kind: PlaybackContextKind.playlist,
+          label: 'Preview',
+          id: 'preview',
+        ),
+      );
+      final preview = Uri.file('/fixture/offline/1.wav');
+      expect(playback.isPreviewingMixSeam, isTrue);
+      expect(playback.isPlaying, isTrue);
+      expect(clock.isPlaying, isTrue);
+      expect(voices.any((voice) => voice.isPlaying), isTrue);
+      expect(plays.last, preview);
+      expect(playback.queue.map(localArtifactPath),
+          ['/fixture/offline/1.wav', '/fixture/offline/2.wav']);
+      expect(playback.queue.map(playbackSourceAuthorityForItem),
+          everyElement(isNull));
+      expect(playback.playbackContext?.id, 'preview');
+      final checkpoint = await _readCheckpointBytes();
+      expect(
+          QueueSnapshot.decode(checkpoint).tracks.single['id'].toString(), '7');
+      final writes = store.writes;
+      final requests = wire.requests.length;
+      final playCalls = clock.playCalls;
+      final pauseCalls = clock.pauseCalls;
+      loads.clear();
+      plays.clear();
+      releases.clear();
+      final restored = <String>[];
+      final subscription = playback.snapshotStream.listen((sample) {
+        if (sample.sessionId == listening.sessionId) {
+          restored.add(sample.sessionId);
+        }
+      });
+      addTearDown(subscription.cancel);
+
+      if (duringPause) {
+        clock.holdPauseAck = true;
+      } else {
+        storage.beginAuthIntent();
+        expect(issuer.isCurrent(), isFalse);
+        expect(clock.isPlaying, isTrue);
+        expect(voices.any((voice) => voice.isPlaying), isTrue);
+      }
+      final closing = playback.endMixSeamPreview();
+      try {
+        if (duringPause) {
+          await clock.pauseDispatched.future.timeout(_deadline);
+          expect(clock.isPlaying, isFalse);
+          expect(playback.currentItem?.id, '1');
+          expect(restored, isEmpty);
+          storage.beginAuthIntent();
+          expect(issuer.isCurrent(), isFalse);
+        }
+      } finally {
+        if (duringPause) clock.releasePause.complete();
+        await closing.timeout(_deadline);
+      }
+      expect(clock.isPlaying, isFalse,
+          reason: 'dismissal must stop the preview');
+      expect(playback.isPreviewingMixSeam, isFalse,
+          reason: 'dismissal must retire the loan');
+      expect(playback.isPlaying, isFalse);
+      expect(voices.any((voice) => voice.isPlaying), isFalse);
+      expect(releases.where((uri) => uri == preview), [preview]);
+      expect(playback.queue, isEmpty);
+      expect(playback.snapshot.cues, isEmpty);
+      expect(playback.currentItem, isNull);
+      expect(playback.playbackContext, isNull);
+      expect(restored, isEmpty);
+      expect(loads, isEmpty);
+      expect(plays, isEmpty);
+      expect(clock.playCalls, playCalls);
+      expect(wire.requests, hasLength(requests));
+      expect(store.writes, writes);
+      expect(await _readCheckpointBytes(), checkpoint);
+
+      final settledPauseCalls = clock.pauseCalls;
+      expect(settledPauseCalls, greaterThan(pauseCalls));
+      await playback.endMixSeamPreview();
+      expect(clock.pauseCalls, settledPauseCalls);
+
+      // The synthetic empty queue is not durable, but an ordinary bulk add
+      // to it must establish a new durable listening queue without Play Queue.
+      await storage.saveTokens(
+          accessToken: 'next-owner', refreshToken: 'next-refresh');
+      expect(await playback.enqueueAll([_track(9, seconds: 120)]), 1);
+      await playback.play();
+      expect(playback.isPlaying, isTrue);
+      await playback.pause();
+      final next = QueueSnapshot.decode(await _readCheckpointBytes());
+      expect(next.tracks.single['id'].toString(), '9');
+    });
+  }
+
+  test('retired loan cannot pause a newer incumbent outside the preview',
       () async {
     final clock = _PauseGateClock();
     final (storage, signer, _) = _authenticatedSigner();
-    final playback = _playbackState(clock: clock, signer: signer);
+    final store = QueuePersistenceStore();
+    final playback = _playbackState(
+      clock: clock,
+      signer: signer,
+      store: store,
+      localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+    );
     addTearDown(playback.dispose);
+    await playback.restore();
     await playback.playQueue([_track(7, seconds: 120)]);
     await _startHandbackPreview(playback);
+    await playback.pause();
+    await store.save(QueueSnapshot(tracks: [_track(9, seconds: 120)]));
+    await playback.restore();
+    await playback.play();
+    // Restore can replace the incumbent without taking the preview marker
+    // through the ordinary playQueue replacement path.
+    expect(playback.isPreviewingMixSeam, isTrue);
+    expect(playback.isPlaying, isTrue);
+    expect(playback.currentItem?.id, '9');
     await storage.saveTokens(
         accessToken: 'fresh', refreshToken: 'fresh-refresh');
+    final incumbent = playback.snapshot;
     final plays = clock.playCalls;
+    final pauses = clock.pauseCalls;
     await playback.endMixSeamPreview();
     expect(playback.isPreviewingMixSeam, isTrue);
     expect(playback.isPlaying, isTrue);
-    expect(playback.queue.map((item) => item.id), ['1', '2']);
+    expect(playback.snapshot.sessionId, incumbent.sessionId);
+    expect(playback.queue.map((item) => item.id), ['9']);
     expect(clock.playCalls, plays);
-    await playback.retireAccount();
-    expect(playback.isPreviewingMixSeam, isFalse);
-    expect(playback.queue, isEmpty);
+    expect(clock.pauseCalls, pauses);
   });
+
+  test('a newer seek revokes a retired close before Pause admission', () async {
+    final clock = _PauseGateClock();
+    final (storage, signer, _) = _authenticatedSigner();
+    final releases = <Uri>[];
+    final playback = _playbackState(
+      clock: clock,
+      signer: signer,
+      localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+      voiceFactory: () => _RecordingPreviewVoice([])..onRelease = releases.add,
+    );
+    addTearDown(playback.dispose);
+    await playback.playQueue([_track(7, seconds: 220)]);
+    final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+    await _startHandbackPreview(playback);
+    final incumbent = playback.snapshot;
+    final pauses = clock.pauseCalls;
+    releases.clear();
+    clock.holdSeek = true;
+    final held = playback.seek(const Duration(seconds: 183));
+    Future<void>? closing;
+    Future<void>? newer;
+    try {
+      expect(await clock.seekDispatched.future.timeout(_deadline), 183000);
+      expect(clock.isPlaying, isTrue);
+      storage.beginAuthIntent();
+      expect(issuer.isCurrent(), isFalse);
+      closing = playback.endMixSeamPreview();
+      newer = playback.seek(const Duration(seconds: 182));
+    } finally {
+      clock.releaseSeek.complete();
+      await held.timeout(_deadline);
+      await closing?.timeout(_deadline);
+      await newer?.timeout(_deadline);
+    }
+    expect(clock.pauseCalls, pauses);
+    expect(releases, isEmpty);
+    expect(playback.isPlaying, isTrue);
+    expect(playback.isPreviewingMixSeam, isTrue);
+    expect(playback.snapshot.sessionId, incumbent.sessionId);
+    expect(playback.position.inSeconds, 182);
+  });
+
+  for (final action in ['seek', 'retarget', 'replacement', 'account']) {
+    test('a newer $action owns playback after the retired close pauses',
+        () async {
+      final clock = _PauseGateClock();
+      final store = _CountingCheckpoint();
+      final (storage, signer, _) = _authenticatedSigner();
+      final loads = <Uri>[];
+      final plays = <Uri>[];
+      final playback = _playbackState(
+        clock: clock,
+        store: store,
+        signer: signer,
+        localResolver: _OfflinePreviewTracks(exceptTrack: 7),
+        voiceFactory: () => _RecordingPreviewVoice(loads, plays),
+      );
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([_track(7, seconds: 220)]);
+      final issuer = issuedRemoteUrlForItem(playback.currentItem!)!;
+      await _startHandbackPreview(playback);
+      final checkpoint = await _readCheckpointBytes();
+      final writes = store.writes;
+      final pauses = clock.pauseCalls;
+      final oldPlayCalls = clock.playCalls;
+      final samples = <String?>[];
+      final sub = playback.snapshotStream.listen((sample) {
+        samples.add(sample.currentMediaItem?.id);
+      });
+      addTearDown(sub.cancel);
+      loads.clear();
+      plays.clear();
+      clock.holdPauseAck = true;
+      final closing = playback.endMixSeamPreview();
+      Future<void>? newer;
+      try {
+        await clock.pauseDispatched.future.timeout(_deadline);
+        expect(clock.isPlaying, isFalse);
+        expect(playback.currentItem?.id, '1');
+        await storage.saveTokens(
+            accessToken: 'replacement', refreshToken: 'replacement-refresh');
+        expect(issuer.isCurrent(), isFalse);
+        newer = switch (action) {
+          'seek' => playback.seek(const Duration(seconds: 180)),
+          'retarget' => playback.previewMixSeam(
+              [_track(3, seconds: 200), _track(4, seconds: 200)],
+              _plan(overlapMs: 10000, trackIds: ['3', '4']),
+              seamIndex: 0,
+            ),
+          'replacement' => playback.playQueue([_track(9, seconds: 120)]),
+          _ => playback.retireAccount(),
+        };
+      } finally {
+        clock.releasePause.complete();
+        await closing.timeout(_deadline);
+        await newer?.timeout(_deadline);
+      }
+      expect(samples, isNot(contains('7')));
+      expect(loads.map((uri) => uri.path), isNot(contains('/7.mp3')));
+      expect(plays.map((uri) => uri.path), isNot(contains('/7.mp3')));
+      switch (action) {
+        case 'seek':
+          expect(samples, isNot(contains(null)));
+          expect(playback.isPreviewingMixSeam, isTrue);
+          expect(playback.currentItem?.id, '1');
+          expect(playback.position.inSeconds, 180);
+          expect(clock.pauseCalls, pauses + 1);
+          expect(clock.playCalls, oldPlayCalls);
+        case 'retarget':
+          expect(samples, isNot(contains(null)));
+          expect(playback.isPreviewingMixSeam, isTrue);
+          expect(playback.queue.map((item) => item.id), ['3', '4']);
+          expect(playback.isPlaying, isTrue);
+          expect(clock.pauseCalls, pauses + 2);
+          expect(clock.playCalls, oldPlayCalls + 1);
+        case 'replacement':
+          expect(playback.isPreviewingMixSeam, isFalse);
+          expect(playback.currentItem?.id, '9');
+          expect(playback.isPlaying, isTrue);
+          expect(clock.pauseCalls, pauses + 3);
+          expect(clock.playCalls, oldPlayCalls + 1);
+        case 'account':
+          expect(playback.isPreviewingMixSeam, isFalse);
+          expect(playback.queue, isEmpty);
+          expect(playback.isPlaying, isFalse);
+          expect(clock.pauseCalls, pauses + 3);
+          expect(clock.playCalls, oldPlayCalls);
+          expect(store.writes, writes);
+          expect(await _readCheckpointBytes(), checkpoint);
+      }
+    });
+  }
 
   test('offline loan hands back without signing after credential retirement',
       () async {
@@ -691,7 +1934,9 @@ void main() {
         expect(loads, [Uri.file(path)]);
         expect(plays, [Uri.file(path)]);
       } else {
-        expect(playback.isPreviewingMixSeam, isTrue);
+        expect(playback.isPreviewingMixSeam, isFalse);
+        expect(playback.queue, isEmpty);
+        expect(playback.isPlaying, isFalse);
         expect(clock.playCalls, clockPlays);
         expect(loads, isEmpty);
         expect(plays, isEmpty);
@@ -1243,6 +2488,104 @@ void main() {
     expect(engine.pool.activeClips.values.single.trackId, '9');
   });
 
+  test('retired borrowed clip cannot release the offline peer first-start hold',
+      () async {
+    var now = DateTime.utc(2026);
+    final clock = _PauseGateClock(now: () => now);
+    final (storage, signer, wire) = _authenticatedSigner(legacy: true);
+    final loads = <Uri>[];
+    final plays = <Uri>[];
+    final offline = Uri.file('/fixture/offline/9.wav');
+    final entered = Completer<void>();
+    final loadAck = Completer<void>();
+    _TimeoutBufferingPreviewVoice? pending;
+    var holdOffline = false;
+    final pool = VoicePool(
+      clock: clock,
+      prepareTimeout: const Duration(milliseconds: 20),
+      voiceFactory: () {
+        final voice = _TimeoutBufferingPreviewVoice(loads, plays);
+        voice.onLoad = (uri) async {
+          if (uri != offline || !holdOffline) return;
+          pending = voice;
+          voice.awaitingProcessingReady = true;
+          if (!entered.isCompleted) entered.complete();
+          await loadAck.future;
+        };
+        return voice;
+      },
+    );
+    final engine = PlaybackEngine(clock: clock, voicePool: pool);
+    final playback = PlaybackState(engine,
+        signedAudioUrlService: signer,
+        localResolver: _OfflinePreviewTracks(onlyTrack: 9));
+    final retired = Completer<void>();
+    StreamSubscription<PlaybackSnapshot>? sub;
+    try {
+      await playback.applyAudioDefaults(
+          const AudioPlaybackDefaults(defaultCrossfadeMs: 10000));
+      await playback
+          .playQueue([_track(7, seconds: 60), _track(9, seconds: 60)]);
+      await playback.seek(const Duration(seconds: 52));
+      await _startHandbackPreview(playback);
+      loads.clear();
+      plays.clear();
+      final requests = wire.requests.length;
+      holdOffline = true;
+      sub = playback.snapshotStream.listen((sample) {
+        if (sample.currentMediaItem?.id == '7' && !retired.isCompleted) {
+          storage.beginAuthIntent();
+          retired.complete();
+        }
+      });
+      final returning = playback.endMixSeamPreview();
+      await retired.future.timeout(_deadline,
+          onTimeout: () => throw StateError('no issuer retirement'));
+      await entered.future.timeout(_deadline,
+          onTimeout: () => throw StateError('no offline Load entry'));
+      expect(pending!.isLoaded, isFalse);
+      loadAck.complete();
+      await returning.timeout(_deadline,
+          onTimeout: () => throw StateError('no handback settlement'));
+      final clip = pool.activeClips.values.single;
+      expect(clip.trackId, '9');
+      expect(pool.activeVoices[clip.id], same(pending));
+      expect(pending!.isLoaded, isTrue);
+      expect(pending!.isReady, isFalse);
+      expect(loads, [offline]);
+      expect(plays, isEmpty);
+      expect(clock.isPlaying, isTrue);
+      final held = clock.isBufferingHeld;
+      now = now.add(const Duration(milliseconds: 300));
+      final heldPosition = clock.positionMs;
+
+      final released = held
+          ? clock.isBufferingHeldStream.firstWhere((held) => !held)
+          : Future<bool>.value(false);
+      pending!.lateReady();
+      await pool.voiceStatusStream
+          .firstWhere((_) => pool.hasStartedCue(clip.id))
+          .timeout(_deadline,
+              onTimeout: () =>
+                  throw StateError('no offline Play: $loads $plays'));
+      expect(plays, [offline]);
+      expect(wire.requests, hasLength(requests));
+      await released.timeout(_deadline);
+      expect(clock.isBufferingHeld, isFalse);
+      final startedPosition = clock.positionMs;
+      now = now.add(const Duration(milliseconds: 300));
+      expect(clock.positionMs, startedPosition + 300);
+      expect(held, isTrue, reason: 'offline start still owned the hold');
+      expect(heldPosition, 52000);
+    } finally {
+      if (!loadAck.isCompleted) loadAck.complete();
+      await sub?.cancel();
+      playback.dispose();
+      await engine.dispose();
+      await clock.dispose();
+    }
+  });
+
   test('coincident preview cursor never Loads a superseded handback target',
       () async {
     final clock = _PauseGateClock();
@@ -1745,13 +3088,17 @@ class _DisposalVoice extends FakeVoice {
 }
 
 class _PauseGateClock extends DefaultTimelineClock {
-  _PauseGateClock({Duration holdTimeout = const Duration(seconds: 15)})
-      : super(
+  _PauseGateClock({
+    Duration holdTimeout = const Duration(seconds: 15),
+    DateTime Function()? now,
+  }) : super(
             bufferingHoldTimeout: holdTimeout,
-            now: () => DateTime.utc(2026),
+            now: now ?? (() => DateTime.utc(2026)),
             uiTickInterval: const Duration(hours: 1));
 
   bool holdPause = false;
+  bool holdPauseAck = false;
+  int pauseCalls = 0;
   int playCalls = 0;
   final pauseDispatched = Completer<void>();
   final releasePause = Completer<void>();
@@ -1778,12 +3125,18 @@ class _PauseGateClock extends DefaultTimelineClock {
 
   @override
   Future<void> pause() async {
+    pauseCalls++;
     if (holdPause) {
       holdPause = false;
       pauseDispatched.complete();
       await releasePause.future;
     }
     await super.pause();
+    if (holdPauseAck) {
+      holdPauseAck = false;
+      pauseDispatched.complete();
+      await releasePause.future;
+    }
   }
 }
 
@@ -1855,14 +3208,16 @@ class _PreviewCache extends Fake implements PlaybackCacheManager {
 }
 
 class _OfflinePreviewTracks implements LocalAudioArtifactResolver {
-  _OfflinePreviewTracks({this.extension = 'wav', this.onlyTrack});
+  _OfflinePreviewTracks(
+      {this.extension = 'wav', this.onlyTrack, this.exceptTrack});
 
   final String extension;
   final int? onlyTrack;
+  final int? exceptTrack;
 
   @override
   Future<String?> localAudioPath(int id) async =>
-      onlyTrack == null || id == onlyTrack
+      id != exceptTrack && (onlyTrack == null || id == onlyTrack)
           ? '/fixture/offline/$id.$extension'
           : null;
 }
@@ -2019,12 +3374,24 @@ class _RepeatedTimeoutClock extends _PauseGateClock {
 
 class _TimeoutBufferingPreviewVoice extends _RecordingPreviewVoice {
   _TimeoutBufferingPreviewVoice(super.recorded, super.played) {
-    _feed = super.events.listen(_events.add);
+    _feed = super.events.listen((event) {
+      if (event.kind != VoiceEventKind.ready || !awaitingProcessingReady) {
+        _events.add(event);
+      }
+    });
   }
   final _events = StreamController<VoiceEvent>.broadcast();
   late final StreamSubscription<VoiceEvent> _feed;
+  bool awaitingProcessingReady = false;
 
-  void lateReady() => _events.add(const VoiceEvent(VoiceEventKind.ready));
+  @override
+  bool get isReady => super.isReady && !awaitingProcessingReady;
+
+  void lateReady() {
+    awaitingProcessingReady = false;
+    _events.add(const VoiceEvent(VoiceEventKind.ready));
+  }
+
   @override
   Stream<VoiceEvent> get events => _events.stream;
   @override
@@ -2038,5 +3405,83 @@ class _TimeoutBufferingPreviewVoice extends _RecordingPreviewVoice {
     await _feed.cancel();
     await _events.close();
     await super.dispose();
+  }
+}
+
+class _IndependentHeldUnloadVoice extends _RecordingPreviewVoice {
+  _IndependentHeldUnloadVoice(super.recorded, super.played, this.beforeRelease);
+  final Future<void> Function(Uri) beforeRelease;
+  @override
+  Future<void> release() async {
+    final uri = _loaded;
+    if (uri != null) await beforeRelease(uri);
+    await super.release();
+  }
+}
+
+class _IndependentHeldPreviewResolver extends _OfflinePreviewTracks {
+  _IndependentHeldPreviewResolver(this.entered, this.release)
+      : super(exceptTrack: 7);
+  final Completer<void> entered;
+  final Completer<void> release;
+  @override
+  Future<String?> localAudioPath(int id) async {
+    if (id != 7 && !release.isCompleted) {
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+    }
+    return super.localAudioPath(id);
+  }
+}
+
+Future<void> _pendingTakeoverPreview(PlaybackState playback) =>
+    playback.previewMixSeam([_track(3, seconds: 200), _track(4, seconds: 200)],
+        _plan(overlapMs: 10000, trackIds: ['3', '4']),
+        seamIndex: 0,
+        context: const PlaybackContext(
+            kind: PlaybackContextKind.playlist,
+            id: 'obsolete-preview',
+            label: 'Obsolete Preview'));
+
+class _TakeoverResolver extends _OfflinePreviewTracks {
+  _TakeoverResolver(this.entered, this.release) : super(exceptTrack: 7);
+  final Completer<void> entered, release;
+  @override
+  Future<String?> localAudioPath(int id) async {
+    if (id == 3 && !release.isCompleted) {
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+    }
+    return super.localAudioPath(id);
+  }
+}
+
+class _PositionCloseResolver extends _TakeoverResolver {
+  _PositionCloseResolver(
+      super.entered, super.release, this.freshEntered, this.releaseFresh);
+  final Completer<void> freshEntered, releaseFresh;
+
+  @override
+  Future<String?> localAudioPath(int id) async {
+    if (id == 5 && !releaseFresh.isCompleted) {
+      if (!freshEntered.isCompleted) freshEntered.complete();
+      await releaseFresh.future;
+    }
+    return super.localAudioPath(id);
+  }
+}
+
+class _TakeoverClock extends _PauseGateClock {
+  Future<void> Function(int)? beforeSeek;
+  int seekCalls = 0;
+  (int, int, int) get calls => (pauseCalls, playCalls, seekCalls);
+
+  @override
+  Future<void> seek(int globalMs) async {
+    seekCalls++;
+    final hook = beforeSeek;
+    beforeSeek = null;
+    await hook?.call(globalMs);
+    await super.seek(globalMs);
   }
 }

@@ -206,8 +206,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// The listening queue a seam preview borrowed, or null when no preview is
   /// running. Held here — not in the sheet — because the queue it describes is
   /// this object's state.
-  _MixPreviewSnapshot? _mixPreview;
-  bool _resumeListeningAfterPreview = false;
+  _MixPreviewLoan? _mixPreview;
+  int? _mixPreviewCaptureRequest;
 
   /// Guards against a second continuation starting while one is still fetching
   /// or appending. The controller emits at most one exhaustion per completion,
@@ -1334,6 +1334,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           }
         }),
       _queueController.queueStream.listen((q) {
+        final loan = _mixPreview;
+        if (loan != null &&
+            loan.installedIncarnation == null &&
+            loan.queue.hasNewOrdinaryInsertion) {
+          // The Queue lane already fenced transport and source adoption.
+          // Retire the pending marker without touching the insertion winner.
+          _mixPreview = null;
+        }
         final isStartupSeed = !_receivedInitialQueueEmission;
         _receivedInitialQueueEmission = true;
         _persistQueue(isStartupSeed: isStartupSeed);
@@ -1755,50 +1763,69 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     _cancelContinuation();
     _transportCommandGeneration++;
     final generation = ++_playRequestGeneration;
-    await accountRetirement;
-    if (!_isCurrentPlayRequest(generation)) return;
+    _mixPreviewCaptureRequest = generation;
     final account = _accountGeneration;
-    if (!_isCurrentAccount(account)) return;
-    if (_mixPreview == null) {
-      final borrowed = await _queueController.captureQueueForMixPreview(
-        legacySignerScope: _signedAudioUrlService.captureRequestScope(),
-      );
-      if (!_isCurrentPlayRequest(generation) || !_isCurrentAccount(account)) {
-        return;
+    bool current() =>
+        _isCurrentPlayRequest(generation) && _isCurrentAccount(account);
+    final _MixPreviewLoan loan;
+    try {
+      await accountRetirement;
+      if (!current()) return;
+      final retained = _mixPreview;
+      if (retained != null && retained.ownsIncumbent(_queueController)) {
+        loan = retained;
+      } else {
+        final borrowed = await _queueController.captureQueueForMixPreview(
+          legacySignerScope: _signedAudioUrlService.captureRequestScope(),
+        );
+        if (!current() || borrowed.hasNewOrdinaryInsertion) return;
+        loan = _MixPreviewLoan(borrowed, _playbackContext, account);
+        _mixPreview = loan;
       }
-      _mixPreview = _MixPreviewSnapshot(borrowed, _playbackContext, account);
-      _resumeListeningAfterPreview = borrowed.wasPlaying;
+    } finally {
+      if (_mixPreviewCaptureRequest == generation) {
+        _mixPreviewCaptureRequest = null;
+      }
     }
 
-    await _queueController.pause();
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
+    bool ownsLoan() =>
+        current() &&
+        identical(_mixPreview, loan) &&
+        loan.ownsIncumbent(_queueController);
+    await _queueController.pause(guard: ownsLoan);
+    if (!ownsLoan()) return;
     final List<MediaItem> items;
     try {
       items = await _sourceResolver.resolveQueue(
         tracks,
         startIndex: seamIndex,
         keepUnavailableClips: true,
-        stillCurrent: () => _isCurrentPlayRequest(generation),
+        stillCurrent: ownsLoan,
       );
     } on SignedAudioUrlException {
       // A retired preview owns neither the resolved sources nor their errors.
-      if (!_isCurrentPlayRequest(generation)) return;
+      if (!ownsLoan()) return;
       rethrow;
     }
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
+    if (!ownsLoan()) return;
     final session = MixSession.fromMixPlan(plan: plan, queue: items);
     // Drain an already-scheduled listening write before handing the Queue
     // to the preview. A later timer must not sample the borrowed Queue.
     if (_persistenceTimer != null) _flushPersistence();
-    await _queueController.setQueue(
+    await _queueController.installMixPreviewQueue(
       items,
       initialIndex: seamIndex,
       session: session,
-      isMixPreview: true,
-      guard: () => _isCurrentPlayRequest(generation),
+      guard: ownsLoan,
+      onInstall: (incarnation) {
+        // An accepted install owns its context and receipt before any
+        // listener can submit Close or Retarget from the new Queue.
+        if (!identical(_mixPreview, loan)) return;
+        loan.installedIncarnation = incarnation;
+        _playbackContext = context;
+      },
     );
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    _playbackContext = context;
+    if (!ownsLoan()) return;
     // The seam is the end of the outgoing clip. Start [leadIn] before the
     // point where the overlap begins so the run-in is audible too.
     final outgoing = plan.clips[seamIndex];
@@ -1810,38 +1837,79 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       0,
       outgoing.selectedDurationMs - overlapMs - leadIn.inMilliseconds,
     );
-    await _queueController.seek(Duration(milliseconds: startMs));
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
-    await _queueController.play();
-    if (_disposed || !_isCurrentPlayRequest(generation)) return;
+    await _queueController.seek(Duration(milliseconds: startMs),
+        guard: ownsLoan);
+    if (!ownsLoan()) return;
+    await _queueController.play(guard: ownsLoan);
+    if (!ownsLoan()) return;
     notifyListeners();
   }
 
   /// Restores the listening queue a seam preview borrowed: same queue, same
-  /// item, same position, and playing only if it was playing before. A no-op
-  /// when no preview is running, so callers can always call it on teardown.
+  /// item, same position, and playing only if it was playing before. If the
+  /// loan's sources retired, dismiss only the preview that still owns playback.
   Future<void> endMixSeamPreview() async {
-    final snapshot = _mixPreview;
-    if (snapshot == null ||
-        !_isCurrentAccount(snapshot.accountGeneration) ||
-        !snapshot.queue.signedSourcesCurrent) {
+    final loan = _mixPreview;
+    if (loan == null ||
+        !_isCurrentAccount(loan.accountGeneration) ||
+        !loan.ownsIncumbent(_queueController)) {
+      // A new capture can be pending while a superseded loan is still
+      // visible. Cancel that request without touching the ordinary transport.
+      if (_mixPreviewCaptureRequest == _playRequestGeneration) {
+        _playRequestGeneration++;
+      }
       return;
     }
+    final installed = loan.installedIncarnation;
     final transport = ++_transportCommandGeneration;
     final generation = ++_playRequestGeneration;
     bool ownsIntent() =>
-        _isCurrentAccount(snapshot.accountGeneration) &&
+        _isCurrentAccount(loan.accountGeneration) &&
         _isCurrentPlayRequest(generation) &&
         transport == _transportCommandGeneration;
-    bool current() =>
+    bool ownsIncumbent() =>
         ownsIntent() &&
-        identical(_mixPreview, snapshot) &&
-        snapshot.queue.signedSourcesCurrent;
+        identical(_mixPreview, loan) &&
+        _queueController.ownsMixPreviewIncumbent(loan.queue,
+            installedIncarnation: installed);
+    bool ownsPreview() =>
+        installed != null &&
+        ownsIncumbent() &&
+        !_queueController.engine.hasSignedQueueLease &&
+        !signedQueueTransportInUse;
+    bool canReturn() =>
+        (installed == null ? ownsIncumbent() : ownsPreview()) &&
+        loan.queue.signedSourcesCurrent;
+    bool canDiscard() => ownsPreview() && !loan.queue.signedSourcesCurrent;
+    Future<void> discardPreview() async {
+      if (installed == null && ownsIncumbent()) {
+        // Closing pending resolution does not own the incumbent transport.
+        _mixPreview = null;
+        notifyListeners();
+        return;
+      }
+      if (!canDiscard()) return;
+      // The empty result is also transient: never overwrite the durable
+      // listening checkpoint with either the preview or its teardown.
+      await _queueController.installMixPreviewQueue(const [], guard: canDiscard,
+          onInstall: (_) {
+        // Bookkeeping belongs to the accepted clear, not the intent waiting
+        // for unload. Pause/Seek can win transport without reviving the loan.
+        if (!identical(_mixPreview, loan)) return;
+        _mixPreview = null;
+        _playbackContext = null;
+      });
+    }
 
     _cancelContinuation();
-    if (!current()) return;
-    await _queueController.pause(guard: current);
-    if (!current()) return;
+    if (installed != null) {
+      if (!ownsPreview()) return;
+      await _queueController.pause(guard: ownsPreview);
+    }
+    if (!canReturn()) {
+      await discardPreview();
+      return;
+    }
     int? incarnation;
     TimelineModel? model;
     bool installedCurrent() =>
@@ -1849,22 +1917,27 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         incarnation == _queueController.queueIncarnation &&
         identical(model, _queueController.engine.model);
     final accepted = await _queueController.returnQueueFromMixPreview(
-      snapshot.queue,
-      guard: current,
+      loan.queue,
+      installedIncarnation: installed,
+      guard: canReturn,
       installedCurrent: installedCurrent,
       onInstall: () {
         // Retargets before commit keep the original loan. After commit, the
         // restored Queue owns both its context and the next preview capture.
-        _playbackContext = snapshot.context;
+        _playbackContext = loan.context;
         _mixPreview = null;
         incarnation = _queueController.queueIncarnation;
         model = _queueController.engine.model;
       },
     );
-    if (!accepted || !installedCurrent()) return;
-    if (_resumeListeningAfterPreview) {
+    if (!accepted) {
+      await discardPreview();
+      return;
+    }
+    if (!installedCurrent()) return;
+    if (loan.resumeListening) {
       await _queueController.play(
-          guard: () => installedCurrent() && _resumeListeningAfterPreview);
+          guard: () => installedCurrent() && loan.resumeListening);
     }
     if (installedCurrent()) notifyListeners();
   }
@@ -2721,7 +2794,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   @override
   Future<void> pause() async {
-    _resumeListeningAfterPreview = false;
+    _mixPreview?.resumeListening = false;
     _cancelContinuation();
     _transportCommandGeneration++;
     _cancelPendingPlayRequests();
@@ -3119,11 +3192,17 @@ class DjPlaybackSignal {
 }
 
 /// The listening queue captured before a seam preview takes over playback.
-@immutable
-class _MixPreviewSnapshot {
-  const _MixPreviewSnapshot(this.queue, this.context, this.accountGeneration);
+class _MixPreviewLoan {
+  _MixPreviewLoan(this.queue, this.context, this.accountGeneration)
+      : resumeListening = queue.wasPlaying;
 
   final BorrowedMixPreviewQueue queue;
   final PlaybackContext? context;
   final int accountGeneration;
+  int? installedIncarnation;
+  bool resumeListening;
+
+  bool ownsIncumbent(QueueTimelineController controller) =>
+      controller.ownsMixPreviewIncumbent(queue,
+          installedIncarnation: installedIncarnation);
 }
