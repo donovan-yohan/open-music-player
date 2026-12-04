@@ -5,6 +5,10 @@ enum _ColdMp3 {
   measuredBoth,
   measuredPeerWrongRate,
   measuredTail,
+  measuredRenewSparse,
+  measuredRenewComplete,
+  measuredRenewOtherRendition,
+  measuredRenewNoRevision,
   measuredEof,
   measuredShortContinue,
   measuredPastEof,
@@ -94,7 +98,15 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
   testWidgets(mode.name, (tester) async {
     final measuredBoth =
         mode == _ColdMp3.measuredBoth || mode == _ColdMp3.measuredPeerWrongRate;
-    final measuredTail = mode == _ColdMp3.measuredTail;
+    final renewedMeasured = switch (mode) {
+      _ColdMp3.measuredRenewSparse ||
+      _ColdMp3.measuredRenewComplete ||
+      _ColdMp3.measuredRenewOtherRendition ||
+      _ColdMp3.measuredRenewNoRevision =>
+        true,
+      _ => false,
+    };
+    final measuredTail = mode == _ColdMp3.measuredTail || renewedMeasured;
     final measuredEof = mode == _ColdMp3.measuredEof;
     final measuredShort = mode == _ColdMp3.measuredShortContinue ||
         mode == _ColdMp3.measuredPastEof;
@@ -173,10 +185,16 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           .readAsBytesSync(),
     };
     Uri uri(int id, {bool renewed = false}) => Uri.parse(id == 19
-        ? 'http://127.0.0.1:17001/fixture/19.mp3?sig=${renewed ? 'fresh' : 'fixture'}'
+        ? '${renewedMeasured ? 'https://objects.invalid' : 'http://127.0.0.1:17001'}/fixture/19.mp3?sig=${renewed ? 'fresh' : 'fixture'}'
         : 'https://objects.invalid/27.mp3?sig=fixture');
     final gates = {for (final id in bytes.keys) id: Completer<void>()};
     final signed = <List<int>>[], downloads = <int>[];
+    final revision = sha256
+        .convert(utf8.encode('fixture/19.mp3:${sha256.convert(bytes[19]!)}'))
+        .toString();
+    final renewalEntered = Completer<void>();
+    final releaseRenewal = Completer<void>();
+    var renewMeasuredNow = false;
     final savesCheckpoint = catalogIndexed || restores || measuredHandback;
     if (savesCheckpoint) SharedPreferences.setMockInitialValues({});
     SharedPreferences? prefs;
@@ -213,7 +231,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     Map<String, Object> response(Map<String, Object?> payload) {
       final ids = (payload['trackIds'] as List).cast<int>();
       signed.add(ids);
-      final renewing = admittedExpiry && signed.length > 1;
+      final renewing = admittedExpiry && signed.length > 1 || renewMeasuredNow;
+      final sparse = renewMeasuredNow && mode != _ColdMp3.measuredRenewComplete;
       if (rollbackExpired || admittedExpiry && !renewing) {
         expiry = DateTime.now().toUtc().add(const Duration(seconds: 5));
       }
@@ -225,11 +244,22 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               'url': uri(id, renewed: renewing).toString(),
               'expiresAt': (!renewing && expiry != null
                       ? expiry!
-                      : DateTime.now().toUtc().add(const Duration(minutes: 5)))
+                      : DateTime.now().toUtc().add(renewedMeasured && !renewing
+                          ? const Duration(seconds: 45)
+                          : const Duration(minutes: 5)))
                   .toIso8601String(),
               'contentType': 'audio/mpeg',
-              'etag': md5.convert(bytes[id]!).toString(),
-              'sizeBytes': bytes[id]!.length,
+              if (!sparse) 'etag': md5.convert(bytes[id]!).toString(),
+              if (!renewMeasuredNow || mode != _ColdMp3.measuredRenewNoRevision)
+                'sizeBytes': bytes[id]!.length,
+              if (renewedMeasured &&
+                  id == 19 &&
+                  !(renewMeasuredNow &&
+                      mode == _ColdMp3.measuredRenewNoRevision))
+                'sourceRevision': renewMeasuredNow &&
+                        mode == _ColdMp3.measuredRenewOtherRendition
+                    ? 'e' * 64
+                    : revision,
             }
         ]
       };
@@ -249,8 +279,17 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               storage: storage,
               dio: mockQueueDio((request) async {
                 expectSync(request.url.path, '/api/v1/playback/urls');
+                expectSync(request.method, 'POST');
                 expectSync(
                     request.headers['authorization'], 'Bearer fixture-a');
+                if (renewMeasuredNow) {
+                  expectSync(jsonDecode(request.body), {
+                    'trackIds': [19],
+                    'ttlSeconds': 300,
+                  });
+                  renewalEntered.complete();
+                  await releaseRenewal.future;
+                }
                 return http.Response(
                     jsonEncode(response(
                         jsonDecode(request.body) as Map<String, Object?>)),
@@ -425,7 +464,12 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
                   _ColdMp3.fractionalContinue ||
                   _ColdMp3.measuredShortContinue =>
                     96000.5,
-                  _ColdMp3.measuredTail => 145200.0,
+                  _ColdMp3.measuredTail ||
+                  _ColdMp3.measuredRenewSparse ||
+                  _ColdMp3.measuredRenewComplete ||
+                  _ColdMp3.measuredRenewOtherRendition ||
+                  _ColdMp3.measuredRenewNoRevision =>
+                    145200.0,
                   _ColdMp3.fractionalContinueAtEof => 96001.0,
                   _ => 19200.0,
                 },
@@ -454,6 +498,10 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
                   .abs()).reduce((a, b) => a + b);
           final active = (id == 19) != fractionalPeer ? 0 : 1;
           expectSync(energy(active), greaterThan(4 * energy(1 - active)));
+          if (renewedMeasured && id == 19) {
+            expectSync(wave.getInt16(44 + 4 * 145200, Endian.little).abs(),
+                greaterThan(0));
+          }
           args['path'] = id == 19 ? 'old.wav' : 'b.wav';
         }
         final reply = await wire
@@ -756,7 +804,12 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           expect(state.snapshot.currentCueId, a.cueId);
           expect(state.position.inMilliseconds, cursorMs);
           break;
-        case _ColdMp3.measuredTail || _ColdMp3.measuredShortContinue:
+        case _ColdMp3.measuredTail ||
+              _ColdMp3.measuredShortContinue ||
+              _ColdMp3.measuredRenewSparse ||
+              _ColdMp3.measuredRenewComplete ||
+              _ColdMp3.measuredRenewOtherRendition ||
+              _ColdMp3.measuredRenewNoRevision:
           expect(deckA, findsOneWidget);
           final button = _rk('queue_dj_continue');
           expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
@@ -793,6 +846,74 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           await tester.runAsync(() => prefs!.reload());
           expect(prefs!.getString(QueuePersistenceStore.storageKey),
               originalCheckpoint);
+          if (renewedMeasured) {
+            final measuredItem = state.currentItem!;
+            expect(measuredQueueRendition(measuredItem)?.source.sourceRevision,
+                revision);
+            expect(signedSourceBindingForItem(measuredItem)?.sourceRevision,
+                revision);
+            expect(localArtifactPath(measuredItem), isNull);
+            final previousLoads = List.of(loads);
+            final previousPlays = List.of(f.plays);
+            final previousRequests = List.of(signed);
+            await tester.runAsync(state.pause);
+            expect(state.isPlaying, isFalse);
+            renewMeasuredNow = true;
+            Object? playError;
+            late Future<void> attempt;
+            await tester.runAsync(() async {
+              attempt =
+                  state.play().then<void>((_) {}, onError: (Object error) {
+                playError = error;
+              });
+            });
+            try {
+              await until(() => renewalEntered.isCompleted,
+                  'Hold ordinary Play signer for measured A');
+              expect(f.plays, previousPlays);
+              expect(state.currentItem, same(measuredItem));
+            } finally {
+              releaseRenewal.complete();
+              await tester.runAsync(() => attempt);
+              renewMeasuredNow = false;
+            }
+            expect(signed, [
+              ...previousRequests,
+              [19]
+            ]);
+            expect(state.snapshot.currentCueId, a.cueId);
+            expect(state.snapshot.cues[0].sourceEnd.inMilliseconds, endMs);
+            expect(state.snapshot.cues[1].timelineStart.inMilliseconds, endMs);
+            expect(state.position.inMilliseconds, resume);
+            if (mode == _ColdMp3.measuredRenewOtherRendition ||
+                mode == _ColdMp3.measuredRenewNoRevision) {
+              expect(state.currentItem, same(measuredItem));
+              expect(loads, previousLoads);
+              expect(f.plays, previousPlays);
+              expect(state.isPlaying, isFalse);
+              if (mode == _ColdMp3.measuredRenewNoRevision) {
+                expect(
+                    playError,
+                    isA<SignedAudioUrlException>().having((error) => error.code,
+                        'code', 'PLAYBACK_RENDITION_UNVERIFIED'));
+                expect(state.playbackError, isNotEmpty);
+              }
+            } else {
+              expect(playError, isNull);
+              final fresh = (source: uri(19, renewed: true), at: resume);
+              expect(f.plays, [...previousPlays, fresh]);
+              expect(loads, [...previousLoads, fresh]);
+              expect(state.isPlaying, isTrue);
+              expect(issuedColdQueueMp3Source(state.currentItem!) != null,
+                  mode == _ColdMp3.measuredRenewComplete);
+              expect(
+                  measuredQueueRendition(state.currentItem!)
+                      ?.source
+                      .sourceRevision,
+                  revision);
+            }
+            break;
+          }
           gates[27]!.complete();
           await tester.runAsync(state.skipToNext);
           expect(state.snapshot.currentCueId, b.cueId);
@@ -1030,7 +1151,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           expect(state.signedQueueTransportInUse, isFalse);
       }
       expect(signed, [
-        [19, 27]
+        [19, 27],
+        if (renewedMeasured) [19],
       ]);
     } finally {
       for (final gate in gates.values) {

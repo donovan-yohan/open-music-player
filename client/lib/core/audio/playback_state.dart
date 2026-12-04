@@ -2730,17 +2730,31 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         (descriptor.issuer?.isCurrent() ?? true);
     bool canInstall() => current() && canPublish();
     if (!canInstall()) return null;
-    final installed = await _queueController.renewQueueItemSource(
-      index,
-      (live) => _withRenewedDescriptor(live, descriptor),
-      guard: canInstall,
-      canPublish: canPublish,
-    );
-    if (installed == null) return null;
+    final int? installed;
+    try {
+      installed = await _queueController.renewQueueItemSource(
+        index,
+        (live) => _withRenewedDescriptor(live, descriptor),
+        guard: canInstall,
+        canPublish: canPublish,
+        descriptor: descriptor,
+      );
+    } on SignedAudioUrlException catch (error) {
+      if (error.code == 'PLAYBACK_RENDITION_UNVERIFIED') {
+        if (!canInstall()) return null;
+        _playbackError = error.message;
+        notifyListeners();
+      }
+      rethrow;
+    }
+    final generation = installed;
+    if (generation == null) return null;
     final renewedSession = _queueController.session;
     final renewedModel = _queueController.engine.model;
     return () =>
-        canPublish() && ownsSelection(installed, renewedSession, renewedModel);
+        canPublish() &&
+        !descriptor.isExpired() &&
+        ownsSelection(generation, renewedSession, renewedModel);
   }
 
   ({MediaItem item, bool differentRendition}) _withRenewedDescriptor(

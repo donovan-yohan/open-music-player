@@ -16,7 +16,11 @@ import '../../models/timeline_clip.dart';
 import '../../models/stem_edits.dart';
 import '../storage/secure_storage.dart' show AuthSessionScope;
 import 'playback_media_item_source.dart';
-import 'signed_audio_url_service.dart' show isCachedMp3IssuingSessionCurrent;
+import 'signed_audio_url_service.dart'
+    show
+        SignedAudioDescriptor,
+        SignedAudioUrlException,
+        isCachedMp3IssuingSessionCurrent;
 import 'playback_session.dart';
 import 'queue_persistence.dart';
 
@@ -978,7 +982,11 @@ class QueueTimelineController {
         session: session,
         cacheReplacementAdmission: cached.isEmpty ? null : admit,
       ),
-      admission: guard == null ? null : (isCurrent: admit, refused: false),
+      // Cached replacements are conditional even without a caller guard.
+      // Check the row on the lane before it can park or drain signed playback.
+      admission: guard == null && cached.isEmpty
+          ? null
+          : (isCurrent: admit, refused: false),
     );
   }
 
@@ -1095,19 +1103,41 @@ class QueueTimelineController {
     ({MediaItem item, bool differentRendition}) Function(MediaItem) renew, {
     required bool Function() guard,
     required bool Function() canPublish,
+    SignedAudioDescriptor? descriptor,
   }) =>
       _enqueueCommand<int?>(() async {
         final previous = _queue[index];
         final replacement = renew(previous);
         final measuredSource = measuredQueueRendition(previous);
+        // Legacy URLs also need their exact issuer at Load/ACK.
+        var canLoad = playbackSourceAuthorityForItem(replacement.item);
+        var publishCurrent = canPublish;
         if (measuredSource != null) {
           final fresh = coldQueueMp3GrantFor(replacement.item);
-          if (fresh == null ||
-              !sameQueueMp3Rendition(measuredSource.source, fresh)) {
-            return null; // Never retag a temporary extent on a different source.
+          if (fresh != null) {
+            if (!sameQueueMp3Rendition(measuredSource.source, fresh)) {
+              return null; // Never retag an extent on different bytes.
+            }
+          } else {
+            final ordinary = descriptor;
+            if (ordinary == null ||
+                !matchesSparseMeasuredQueueMp3Renewal(
+                    replacement.item, measuredSource.source, ordinary)) {
+              throw SignedAudioUrlException(
+                code: 'PLAYBACK_RENDITION_UNVERIFIED',
+                message:
+                    'Could not verify that the renewed link is for the same audio.',
+                trackId: int.tryParse(previous.id),
+              );
+            }
+            bool current() => canPublish() && !ordinary.isExpired();
+            canLoad = current;
+            publishCurrent = current;
           }
-          bindMeasuredQueueRendition(replacement.item,
-              (source: fresh, catalogDuration: measuredSource.catalogDuration));
+          bindMeasuredQueueRendition(replacement.item, (
+            source: fresh ?? measuredSource.source,
+            catalogDuration: measuredSource.catalogDuration,
+          ));
         }
         final items = List<MediaItem>.of(_queue)..[index] = replacement.item;
         final settlement = Completer<int?>();
@@ -1123,10 +1153,8 @@ class QueueTimelineController {
               preserveTimelineEdits: true,
               replacedSourceIndex:
                   replacement.differentRendition ? index : null,
-              // Direct legacy URLs lack the existing rendition fence at
-              // publication. Use their exact issuer also at Load/ACK.
-              renewalCanLoad: playbackSourceAuthorityForItem(replacement.item),
-              renewalCanPublish: canPublish,
+              renewalCanLoad: canLoad,
+              renewalCanPublish: publishCurrent,
               update: _QueueUpdate.signedUrlRenewal);
           if (!accepted) return null;
           final installed = _queueSourceGeneration;

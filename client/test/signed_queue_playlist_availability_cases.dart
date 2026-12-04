@@ -344,6 +344,61 @@ void _playlistAvailabilityCases(TestWidgetsFlutterBinding binding) {
     expect(f.audio.plays, isEmpty);
   });
 
+  for (final pause in [true, false]) {
+    _availabilityTest(
+        'later playlist batch after artifact_missing ${pause ? 'cannot refresh after Pause' : 'can refresh and replay while current'}',
+        (tester) async {
+      final ids = List.generate(51, (i) => i + 19);
+      final batches = [
+        ids.take(50).toList(),
+        [ids.last]
+      ];
+      final entered = Completer<void>(), release = Completer<void>();
+      var tailCalls = 0;
+      final f = await _mountAvailabilityPlaylist(tester, binding,
+          ids: ids,
+          missingArtifact: {ids.first},
+          rotateTokens: !pause, reply: (batch) async {
+        if (batch.length != 1 || tailCalls++ != 0) return null;
+        entered.complete();
+        await release.future;
+        return http.Response('{"code":"UNAUTHORIZED"}', 401);
+      });
+      final scope = f.storage.captureSession();
+      final started = await _submitMountedPlaylistPlay(tester);
+      try {
+        await _routeUntil(
+            tester, () => entered.isCompleted || started.completed());
+        expect(entered.isCompleted, isTrue);
+        expect(f.requests, batches);
+        expect(f.refreshRequests(), 0);
+        expect(f.audio.plays, isEmpty);
+        if (pause) await tester.runAsync(f.audio.state.pause);
+      } finally {
+        release.complete();
+        await _routeUntil(tester, started.completed);
+      }
+      expect(f.refreshRequests(), pause ? 0 : 1,
+          reason: 'only a current Play may admit refresh');
+      expect(scope.isCurrent, isTrue);
+      expect(await tester.runAsync(f.storage.getAccessToken),
+          pause ? 'fixture-a' : 'rotated-a');
+      expect(await tester.runAsync(f.storage.getRefreshToken),
+          pause ? 'fixture-r' : 'rotated-r');
+      expect(f.requests, [
+        ...batches,
+        if (!pause) [ids.last]
+      ]);
+      expect(started.outcome(), isNull);
+      expect(f.audio.state.playbackError, isNull);
+      expect(f.audio.state.snapshot.cues.map((cue) => cue.trackId),
+          pause ? isEmpty : ids.skip(1).map((id) => '$id'));
+      expect(f.audio.plays,
+          [if (!pause) (source: _availabilityUri(ids[1]), at: 0)]);
+      expect(f.http.requests.map((call) => call.method), ['GET']);
+    });
+  }
+
   _availabilityTest(
       'a later playlist batch after fallback cannot refresh after Pause',
       (tester) async {
@@ -585,6 +640,7 @@ Future<
   Set<int> missingArtifact = const {},
   Future<http.Response?> Function(List<int>)? reply,
   Future<void> Function()? onRefresh,
+  bool rotateTokens = false,
 }) async {
   final previousHttp = HttpOverrides.current;
   final playlistHttp =
@@ -618,11 +674,19 @@ Future<
           refreshRequests++;
           expectSync(jsonDecode(request.body), {'refreshToken': 'fixture-r'});
           await onRefresh?.call();
+          if (rotateTokens) {
+            return http.Response(
+                '{"accessToken":"rotated-a","refreshToken":"rotated-r"}', 200);
+          }
           return http.Response(
               jsonEncode({'code': 'INVALID_REFRESH_TOKEN'}), 401);
         }
         expectSync(request.url.path, '/api/v1/playback/urls');
-        expectSync(request.headers['authorization'], 'Bearer fixture-a');
+        expectSync(
+            request.headers['authorization'],
+            rotateTokens && refreshRequests > 0
+                ? 'Bearer rotated-a'
+                : 'Bearer fixture-a');
         final batch =
             (jsonDecode(request.body)['trackIds'] as List).cast<int>();
         expectSync(batch.every(ids.contains), isTrue);

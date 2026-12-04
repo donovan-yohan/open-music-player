@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' show max;
 import 'dart:ui' as ui;
 
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart' show CancelToken, InterceptorsWrapper;
@@ -28,6 +29,7 @@ import 'package:open_music_player/core/audio/queue_continuation.dart'
     show defaultQueueContinuationBatchSize;
 import 'package:open_music_player/core/audio/queue_ordering.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
+import 'package:open_music_player/core/audio/queue_timeline_controller.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/cache/playback_cache_entry.dart';
@@ -152,6 +154,7 @@ void main() {
   _playlistJourneyCase(binding);
   _cachedMp3Cases(binding);
   _coldMp3Cases(binding);
+  _cachedReplacementLaneCases(binding);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {
@@ -488,9 +491,11 @@ final class _FixtureVoicePool extends VoicePool {
   void Function(int, Future<void>)? observePositioning;
 
   @override
-  Future<void> syncAt(int globalMs, {bool forceSeek = false}) {
-    final settled = super.syncAt(globalMs, forceSeek: forceSeek);
-    if (forceSeek) observePositioning?.call(globalMs, settled);
+  Future<void> syncAt(int globalMs,
+      {bool forceSeek = false, bool clockDriven = false}) {
+    final settled =
+        super.syncAt(globalMs, forceSeek: forceSeek, clockDriven: clockDriven);
+    if (forceSeek && clockDriven) observePositioning?.call(globalMs, settled);
     return settled;
   }
 
@@ -521,6 +526,151 @@ final class _FixtureClock extends DefaultTimelineClock {
       hold.entered.complete();
       await hold.release.future;
     }
+  }
+}
+
+void _cachedReplacementLaneCases(TestWidgetsFlutterBinding binding) {
+  for (final signed in [false, true]) {
+    test(
+        'queued cached replacement rechecks before ${signed ? 'signed Activate' : 'legacy seek'} settles',
+        () async {
+      final f = await _Fixture.create(binding, startPlaying: false);
+      final clock = _FixtureClock(now: () => DateTime.utc(2026));
+      final loads = <_Played>[], plays = <_Played>[];
+      final engine = PlaybackEngine.withClock(
+          clock: clock,
+          voiceFactory: () => _Voice(plays,
+              (source, at) async => loads.add((source: source, at: at)), null));
+      final controller = QueueTimelineController(engine);
+      addTearDown(() async {
+        await controller.dispose();
+        await clock.dispose();
+      });
+      final incumbent = MediaItem(
+          id: '19',
+          title: 'Signed WAV incumbent',
+          duration: const Duration(seconds: 2),
+          extras: {'localPath': f.old.path});
+      await controller.setDefaultCrossfadeMs(0);
+      expect(await controller.setQueue([incumbent]), isTrue);
+      await controller.play();
+      expect(plays, [(source: f.old.uri, at: 0)]);
+
+      // Isolate candidate eviction from the incumbent's own cache and lease.
+      final bytes = File('test/fixtures/queue-cache-b.mp3').readAsBytesSync();
+      final cacheDir = await f.old.parent.createTemp('replacement-');
+      final store = FakePlaybackCacheStore();
+      final cache = PlaybackCacheManager(
+          store: store,
+          cacheDirectoryProvider: () async => cacheDir.path,
+          downloader: (_, path, {cancelToken, onProgress}) async =>
+              File(path).writeAsBytes(bytes));
+      final storage = SecureStorage(tokenStorage: MemoryTokens());
+      await storage.saveTokens(accessToken: 'cache-fixture', refreshToken: 'r');
+      final signer = SignedAudioUrlService(ApiClient(
+          storage: storage,
+          dio: mockQueueDio((request) async {
+            expectSync(request.url.path, '/api/v1/playback/urls');
+            expectSync(
+                request.headers['authorization'], 'Bearer cache-fixture');
+            return http.Response(
+                jsonEncode({
+                  'urls': [
+                    {
+                      'trackId': 27,
+                      'url': 'https://objects.invalid/27.mp3?fixture=1',
+                      'expiresAt': DateTime.now()
+                          .add(const Duration(minutes: 5))
+                          .toIso8601String(),
+                      'contentType': 'audio/mpeg',
+                      'sizeBytes': bytes.length,
+                      'etag': md5.convert(bytes).toString(),
+                    }
+                  ]
+                }),
+                200);
+          })));
+      Future<MediaItem> issueCandidate() async {
+        final descriptor = await signer.requireDescriptor(27);
+        await cache.warm(27, descriptor);
+        final row = (await cache.lookupQueueMp3(27, descriptor))!;
+        final item = MediaItem(
+            id: '27',
+            title: 'Cached candidate',
+            duration: const Duration(seconds: 2),
+            extras: {'localPath': row.path});
+        bindCachedQueueMp3(item, descriptor, row);
+        expect(issuedCachedQueueMp3Source(item)?.localReadCurrent, isTrue);
+        return item;
+      }
+
+      final stale = await issueCandidate();
+      final oldGrant = issuedCachedQueueMp3Source(stale)!;
+      final incumbentQueue = controller.queue;
+      final incumbentModel = engine.model;
+      final transport = MacosSignedQueueTransport(f.cache);
+      Future<bool> activate() => controller.trySelectSignedQueueBackend(
+          prepare: (clip, current) =>
+              transport.prepare(clip, incumbent, current),
+          ownerCurrent: () => true,
+          transportCurrent: () => true);
+      final seek = _Hold('seek', null);
+      Future<bool>? activation;
+      Future<void>? seeking;
+      if (signed) {
+        for (var i = 0; i < 4; i++) {
+          await expectLater(activate(), throwsA(isA<PlatformException>()));
+        }
+        f.wire.calls.clear();
+        f.wire.activation = Completer<void>();
+        activation = activate();
+        await f.wire.activationEntered.future;
+        expect(f.wire.calls, ['prepare', 'activate']);
+        expect(engine.hasSignedQueueLease, isTrue);
+      } else {
+        clock.seekAck = seek;
+        seeking = controller.seek(const Duration(milliseconds: 250));
+        await seek.entered.future;
+      }
+      final replacing =
+          expectLater(controller.setQueue([stale]), throwsStateError);
+      try {
+        await cache.clear();
+        expect(oldGrant.authorizationCurrent, isTrue);
+        expect(oldGrant.localReadCurrent, isFalse);
+      } finally {
+        f.wire.activation?.complete();
+        seek.release.complete();
+      }
+      final signedAccepted = await activation;
+      await seeking;
+      await replacing;
+      expect(
+          f.wire.calls.where((method) => method == 'park' || method == 'close'),
+          isEmpty,
+          reason: 'a retired replacement may not revoke signed custody');
+      if (signed) expect(signedAccepted, isTrue);
+      expect(engine.hasSignedQueueLease, signed);
+      expect(engine.isPlaying, isTrue);
+      expect(controller.queue, same(incumbentQueue));
+      expect(engine.model, same(incumbentModel));
+      expect(controller.timelinePositionMs, signed ? 0 : 250);
+      expect(loads.map((load) => load.source),
+          isNot(contains(Uri.file(oldGrant.path))));
+
+      final fresh = await issueCandidate();
+      expect(oldGrant.localReadCurrent, isFalse);
+      expect(await controller.setQueue([fresh]), isTrue);
+      if (signed) {
+        expect(
+            f.wire.calls
+                .where((method) => method == 'park' || method == 'close'),
+            ['park', 'close']);
+      }
+      await controller.play();
+      expect(controller.currentMediaItem, same(fresh));
+      expect(plays.last, (source: Uri.file(localArtifactPath(fresh)!), at: 0));
+    }, skip: signed && !_enabled);
   }
 }
 

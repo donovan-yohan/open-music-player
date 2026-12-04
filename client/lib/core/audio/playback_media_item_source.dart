@@ -165,6 +165,35 @@ bool sameQueueMp3Rendition(
       audioObjectIdentity(fresh.url) == audioObjectIdentity(prior.url);
 }
 
+/// A sparse issue can keep an existing measurement for ordinary Play when
+/// the authenticated revision still identifies its bytes. This is not a cold
+/// or cache grant; any identity metadata that is supplied must still agree.
+bool matchesSparseMeasuredQueueMp3Renewal(
+    MediaItem item, SignedAudioDescriptor prior, SignedAudioDescriptor fresh) {
+  if (fresh.etag != null && fresh.sizeBytes != null) return false;
+  final revision = prior.sourceBinding?.sourceRevision;
+  final binding = signedSourceBindingForItem(item);
+  final issuer = issuedRemoteUrlForItem(item);
+  return revision != null &&
+      binding != null &&
+      identical(binding, fresh.sourceBinding) &&
+      binding.sourceRevision == revision &&
+      binding.authScope.isCurrent &&
+      issuer != null &&
+      identical(issuer, fresh.issuer) &&
+      issuer.isCurrent() &&
+      !fresh.isExpired() &&
+      fresh.trackId == prior.trackId &&
+      (fresh.etag == null || fresh.etag == prior.etag) &&
+      (fresh.sizeBytes == null || fresh.sizeBytes == prior.sizeBytes) &&
+      (fresh.storageKeyVersion == null ||
+          fresh.storageKeyVersion == prior.storageKeyVersion) &&
+      (fresh.sourceSha256 == null ||
+          prior.sourceSha256 == null ||
+          fresh.sourceSha256 == prior.sourceSha256) &&
+      audioObjectIdentity(fresh.url) == audioObjectIdentity(prior.url);
+}
+
 SignedAudioSourceBinding? signedSourceBindingForItem(MediaItem item) {
   final binding = _remoteBindings[item];
   final url = item.extras?['url'];

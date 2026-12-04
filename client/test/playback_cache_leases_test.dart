@@ -29,6 +29,8 @@ class _RecencyFaultStore extends FakePlaybackCacheStore {
   Future<void> Function(PlaybackCacheEntry)? beforeUpsert;
   Future<void> Function(PlaybackCacheEntry)? afterUpsert;
   Future<bool> Function(int)? allowDelete;
+  Future<void> Function(int)? afterDelete;
+  void Function()? beforeInventory;
   final deleteAttempts = <int>[];
   final installedTracks = <int>[];
 
@@ -50,6 +52,13 @@ class _RecencyFaultStore extends FakePlaybackCacheStore {
     }
     if (await allowDelete?.call(trackId) == false) return;
     await super.deleteEntry(trackId);
+    await afterDelete?.call(trackId);
+  }
+
+  @override
+  Future<List<PlaybackCacheEntry>> getAllEntries() async {
+    beforeInventory?.call();
+    return super.getAllEntries();
   }
 
   @override
@@ -134,6 +143,26 @@ void main() {
   Future<List<String>> cachePaths() async =>
       (await dir.list().map((entity) => entity.path).toList())..sort();
 
+  Future<T> withStoreHook<T>(Future<T> operation, Completer<void> entered,
+      Completer<void> release, String hook,
+      {FutureOr<void> Function()? whileHeld}) async {
+    const deadline = Duration(seconds: 3);
+    try {
+      await Future.any<void>([
+        entered.future,
+        operation.then<void>((_) => fail('Operation completed before $hook')),
+      ]).timeout(deadline,
+          onTimeout: () => fail('Timed out waiting for $hook'));
+      await whileHeld?.call();
+    } finally {
+      release.complete();
+      await operation.timeout(deadline,
+          onTimeout: () =>
+              fail('Operation did not settle after releasing $hook'));
+    }
+    return operation;
+  }
+
   test('prewrite warm failure preserves a healthy hit at the cap', () async {
     final cache = manager(maxBytes: 100);
     await cache.warm(1, audio(1));
@@ -146,9 +175,8 @@ void main() {
       throw StateError('fixture: warm upsert failed before writing');
     };
     final warming = cache.warm(2, audio(2));
-    await entered.future;
-    release.complete();
-    await warming;
+    await withStoreHook(
+        warming, entered, release, 'warm beforeUpsert (at cap)');
 
     expect(store.entries.keys, [1]);
     expect(await cache.get(1, audio(1)), hit.path);
@@ -175,9 +203,7 @@ void main() {
       throw StateError('fixture: warm upsert failed before writing');
     };
     final warming = cache.warm(1, audio(1));
-    await entered.future;
-    release.complete();
-    await warming;
+    await withStoreHook(warming, entered, release, 'warm beforeUpsert');
 
     expect(store.entries, isEmpty);
     expect(await cachePaths(), isEmpty);
@@ -196,10 +222,8 @@ void main() {
       throw StateError('fixture: warm upsert acknowledgement was lost');
     };
     final warming = cache.warm(2, audio(2));
-    await entered.future;
-    expect(store.entries[2], isNotNull);
-    release.complete();
-    await warming;
+    await withStoreHook(warming, entered, release, 'warm afterUpsert',
+        whileHeld: () => expect(store.entries[2], isNotNull));
 
     expect(store.entries.keys, [2]);
     final path = store.entries[2]!.localPath;
@@ -221,15 +245,12 @@ void main() {
       await release.future;
     };
     final warming = cache.warm(2, audio(2));
-    try {
-      await entered.future;
+    await withStoreHook(warming, entered, release, 'warm afterUpsert',
+        whileHeld: () async {
       final candidate =
           (await cachePaths()).singleWhere((path) => path != hit.path);
       await File(candidate).delete();
-    } finally {
-      release.complete();
-    }
-    await warming;
+    });
 
     expect(await cache.get(1, audio(1)), hit.path);
     expect(hit.isCurrent, isTrue);
@@ -288,10 +309,11 @@ void main() {
       };
       final newer = audio(1, version: 'v2');
       final invalidation = cache.get(1, newer);
-      await entered.future;
-      expect(hit.isCurrent, isFalse, reason: 'a deletion is still in flight');
-      release.complete();
-      expect(await invalidation, isNull);
+      expect(
+          await withStoreHook(invalidation, entered, release, 'stale delete',
+              whileHeld: () => expect(hit.isCurrent, isFalse,
+                  reason: 'a deletion is still in flight')),
+          isNull);
       expect(store.entries[1]!.localPath, hit.path);
       expect(hit.isCurrent, isTrue);
       final lease = (await hit.acquire())!;
@@ -319,6 +341,230 @@ void main() {
     expect(hit.isCurrent, isTrue);
     expect(await cachePaths(), [hit.path]);
     expect(await cache.currentSizeBytes(), 100);
+  });
+
+  test('multi-victim warm installs at the cap after a committed delete error',
+      () async {
+    final cache = manager(
+        maxBytes: 200,
+        downloader: (url, path, {cancelToken, onProgress}) async {
+          final id = int.parse(Uri.parse(url).pathSegments.single);
+          await File(path).writeAsBytes(List.filled(id == 3 ? 200 : 100, id));
+        });
+    await cache.warm(1, audio(1));
+    await cache.warm(2, audio(2));
+    final first = (await cache.lookupQueueMp3(1, audio(1)))!;
+    final second = (await cache.lookupQueueMp3(2, audio(2)))!;
+    await store.writeRecency(1, DateTime.utc(2000));
+    await store.writeRecency(2, DateTime.utc(2001));
+    expect(await cache.currentSizeBytes(), 200);
+    expect(await File(first.path).readAsBytes(), List.filled(100, 1));
+    expect(await File(second.path).readAsBytes(), List.filled(100, 2));
+    var committedErrors = 0;
+    store.afterDelete = (id) async {
+      if (id == 1 && !store.entries.containsKey(id)) {
+        committedErrors++;
+        throw StateError('fixture: lost committed eviction acknowledgement');
+      }
+    };
+
+    final incoming = audio(3, size: 200);
+    await cache.warm(3, incoming);
+
+    expect(committedErrors, 1);
+    expect(store.deleteAttempts, [1, 2]);
+    expect(store.entries.keys, [3]);
+    for (final victim in [first, second]) {
+      expect(victim.isCurrent, isFalse);
+      expect(await victim.acquire(), isNull);
+      expect(await File(victim.path).exists(), isFalse);
+    }
+    final path = (await cache.get(3, incoming))!;
+    expect(await File(path).readAsBytes(), List.filled(200, 3));
+    expect(await cachePaths(), [path]);
+    expect(await cache.currentSizeBytes(), 200);
+  });
+
+  // Fail both reads only after delete, not during lookup or reservation.
+  Future<void> loseDeleteReadback(PlaybackCacheManager cache,
+      {bool dropped = false, bool throwAfterCommit = false}) async {
+    var pointReads = 0, inventoryReads = 0;
+    void failReadback() {
+      store.readEntry = (id) async {
+        if (id != 1) return store.entries[id];
+        pointReads++;
+        throw StateError('fixture: deletion point read unavailable');
+      };
+      store.beforeInventory = () {
+        inventoryReads++;
+        throw StateError('fixture: deletion inventory unavailable');
+      };
+    }
+
+    store.allowDelete = (_) async {
+      if (dropped) failReadback();
+      return !dropped;
+    };
+    store.afterDelete = (_) async {
+      failReadback();
+      if (throwAfterCommit) {
+        throw StateError('fixture: lost committed deletion acknowledgement');
+      }
+    };
+    expect(await cache.get(1, audio(1, version: 'v2')), isNull);
+    expect(store.deleteAttempts, [1]);
+    expect(pointReads, 1);
+    expect(inventoryReads, 1);
+    expect(store.entries.containsKey(1), dropped);
+    store.allowDelete = null;
+    store.afterDelete = null;
+  }
+
+  void restoreDeleteReadback() {
+    store.readEntry = null;
+    store.beforeInventory = null;
+  }
+
+  for (final throwAfterCommit in [false, true]) {
+    test(
+        '${throwAfterCommit ? 'postcommit delete error' : 'acknowledged delete'} '
+        'with unreadable outcome keeps pinned bytes charged through Clear',
+        () async {
+      final cache = manager(maxBytes: 100);
+      final descriptor = audio(1);
+      await cache.warm(1, descriptor);
+      final observed = (await cache.lookupQueueMp3(1, descriptor))!;
+      final first = (await observed.acquire())!;
+      final last = (await observed.acquire())!;
+      try {
+        await loseDeleteReadback(cache, throwAfterCommit: throwAfterCommit);
+        restoreDeleteReadback();
+        if (throwAfterCommit) {
+          await cache.warm(2, audio(2));
+          expect(store.entries, isEmpty);
+        }
+        final cleared = await cache.clear();
+        expect(cleared.deferredFiles, 1);
+        expect(cleared.deferredBytes, 100);
+        expect(cleared.isComplete, isFalse);
+        expect(cleared.failedFiles, 0);
+        expect(await cache.currentSizeBytes(), 100);
+        expect(observed.isCurrent, isFalse);
+        await first.release();
+        expect(await File(last.localPath).readAsBytes(), List.filled(100, 1));
+        expect(await cache.currentSizeBytes(), 100);
+        await last.release();
+        expect(await cachePaths(), isEmpty);
+        expect(await cache.currentSizeBytes(), 0);
+        expect((await cache.clear()).isComplete, isTrue);
+      } finally {
+        restoreDeleteReadback();
+        await first.release();
+        await last.release();
+      }
+    });
+  }
+
+  for (final recoverBeforeRelease in [true, false]) {
+    test(
+        recoverBeforeRelease
+            ? 'final release reconciles an unreadable deletion without a prior read'
+            : 'later inventory reclaims a deletion still unreadable on release',
+        () async {
+      final cache = manager();
+      final descriptor = audio(1);
+      await cache.warm(1, descriptor);
+      final lease = (await cache.acquire(1, descriptor))!;
+      await loseDeleteReadback(cache, throwAfterCommit: true);
+      if (recoverBeforeRelease) restoreDeleteReadback();
+      await lease.release();
+      if (!recoverBeforeRelease) {
+        expect(await File(lease.localPath).exists(), isTrue);
+        restoreDeleteReadback();
+        expect(await cache.currentSizeBytes(), 0);
+      }
+      expect(await cachePaths(), isEmpty);
+    });
+  }
+
+  test('unreadable dropped deletion reopens only the exact surviving hit',
+      () async {
+    final cache = manager(maxBytes: 100);
+    final descriptor = audio(1);
+    await cache.warm(1, descriptor);
+    final observed = (await cache.lookupQueueMp3(1, descriptor))!;
+    final owner = (await observed.acquire())!;
+    await loseDeleteReadback(cache, dropped: true);
+    expect(observed.isCurrent, isFalse);
+    restoreDeleteReadback();
+    store.beforeInventory = () => fail('recovery should use the point read');
+    expect(await cache.get(1, descriptor), observed.path);
+    expect(observed.isCurrent, isTrue);
+    restoreDeleteReadback();
+    await owner.release();
+    expect(await cache.currentSizeBytes(), 100);
+    expect(await File(observed.path).readAsBytes(), List.filled(100, 1));
+    expect(store.deleteAttempts, [1]);
+  });
+
+  test('unreadable deletion cannot reclaim a same-path successor', () async {
+    final cache = manager(maxBytes: 100);
+    final descriptor = audio(1);
+    await cache.warm(1, descriptor);
+    final observed = (await cache.lookupQueueMp3(1, descriptor))!;
+    final owner = (await observed.acquire())!;
+    final previous = store.entries[1]!;
+    await loseDeleteReadback(cache, throwAfterCommit: true);
+    final newer = audio(1, version: 'v2');
+    await store.upsertEntry(PlaybackCacheEntry(
+      trackId: 1,
+      localPath: previous.localPath,
+      fileSizeBytes: 100,
+      etag: newer.etag,
+      storageKeyVersion: newer.storageKeyVersion,
+      expectedSizeBytes: previous.expectedSizeBytes,
+      urlIdentity: previous.urlIdentity,
+      lastAccessedAt: previous.lastAccessedAt,
+    ));
+    restoreDeleteReadback();
+    expect(await cache.currentSizeBytes(), 100);
+    expect(observed.isCurrent, isFalse);
+    await owner.release();
+    expect(await cache.get(1, newer), observed.path);
+    expect(await File(observed.path).readAsBytes(), List.filled(100, 1));
+    expect(store.deleteAttempts, [1]);
+  });
+
+  test('different-path successor does not absorb a deleted row’s pinned bytes',
+      () async {
+    final cache = manager(maxBytes: 200);
+    final descriptor = audio(1);
+    await cache.warm(1, descriptor);
+    final owner = (await cache.acquire(1, descriptor))!;
+    final previous = store.entries[1]!;
+    await loseDeleteReadback(cache);
+    final newer = audio(1, version: 'v2');
+    final successor = await File('${dir.path}/successor.audio')
+        .writeAsBytes(List.filled(100, 2));
+    await store.upsertEntry(PlaybackCacheEntry(
+      trackId: 1,
+      localPath: successor.path,
+      fileSizeBytes: 100,
+      etag: newer.etag,
+      storageKeyVersion: newer.storageKeyVersion,
+      expectedSizeBytes: previous.expectedSizeBytes,
+      urlIdentity: previous.urlIdentity,
+      lastAccessedAt: previous.lastAccessedAt,
+    ));
+    restoreDeleteReadback();
+    expect(await cache.get(1, newer), successor.path);
+    expect(await cache.currentSizeBytes(), 200);
+    expect(await File(owner.localPath).readAsBytes(), List.filled(100, 1));
+    await owner.release();
+    expect(await cachePaths(), [successor.path]);
+    expect(await successor.readAsBytes(), List.filled(100, 2));
+    expect(await cache.currentSizeBytes(), 100);
+    expect(store.deleteAttempts, [1]);
   });
 
   test('unsettled provisional metadata hides the row and preserves the cap',
@@ -568,14 +814,11 @@ void main() {
         };
       };
       final acquiring = observed.acquire();
-      try {
-        await entered.future.timeout(const Duration(seconds: 3));
+      await withStoreHook(acquiring, entered, release, 'corruption readback',
+          whileHeld: () async {
         await File(observed.path).writeAsBytes(issuedBytes);
         await store.upsertEntry(successor);
-      } finally {
-        release.complete();
-        await acquiring;
-      }
+      });
       expect(await acquiring, isNull);
       expect(observed.isCurrent, isFalse);
       expect(store.entries[1], same(successor));
@@ -589,10 +832,13 @@ void main() {
         return release.future;
       };
       final acquiring = observed.acquire();
-      await entered.future;
-      final clearing = cache.clear();
-      release.complete();
-      expect(await acquiring, isNull);
+      late Future<PlaybackCacheClearResult> clearing;
+      expect(
+          await withStoreHook(acquiring, entered, release, 'recency write',
+              whileHeld: () {
+            clearing = cache.clear();
+          }),
+          isNull);
       expect((await clearing).isComplete, isTrue);
       expect(observed.isCurrent, isFalse);
       expect(await File(observed.path).exists(), isFalse);

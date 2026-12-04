@@ -516,16 +516,13 @@ class VoicePool {
           return;
         }
         if (!_suppressClockSync) {
-          unawaited(
-              _isAuthored ? _enqueueSyncAt(ms, clockDriven: true) : syncAt(ms));
+          unawaited(syncAt(ms, clockDriven: true));
         }
       }))
       ..add(_clock.scrubCommittedStream.listen((ms) {
         _driftSeekRevision++;
         if (!_sourceRenewalPending && !_seekingPausedRestore) {
-          unawaited(_isAuthored
-              ? _enqueueSyncAt(ms, forceSeek: true, clockDriven: true)
-              : syncAt(ms, forceSeek: true));
+          unawaited(syncAt(ms, forceSeek: true, clockDriven: true));
         }
       }))
       ..add(_clock.isPlayingStream.listen((playing) {
@@ -875,11 +872,15 @@ class VoicePool {
         .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
   }
 
-  Future<void> syncAt(int globalMs, {bool forceSeek = false}) {
+  Future<void> syncAt(int globalMs,
+      {bool forceSeek = false, bool clockDriven = false}) {
     // Capture at enqueue: a later resume cannot lend authority to this sync.
+    final ownsResume =
+        _coordinatedResumeInProgress && !(clockDriven && _isAuthored);
     return _enqueueSyncAt(globalMs,
         forceSeek: forceSeek,
-        stillCurrent: _coordinatedResumeInProgress ? _resumeIntent : null);
+        stillCurrent: ownsResume ? _resumeIntent : null,
+        clockDriven: clockDriven);
   }
 
   /// One parked Load of an already-owned source after a failed DJ activation.
@@ -1094,7 +1095,7 @@ class VoicePool {
 
       if (!selective) {
         await _releaseLeaving(activeIds,
-            generation: generation,
+            stillCurrent: isCurrent,
             requiredSlots: active
                 .where((clip) => !_activeVoices.containsKey(clip.id))
                 .length);
@@ -1128,10 +1129,19 @@ class VoicePool {
           continue;
         }
         final terminal = _terminalClips[clip.id];
-        if (clip.authoredArrangement &&
-            !forceSeek &&
-            terminal != null &&
-            _sameAuthoredDemand(terminal, clip)) continue;
+        if (!forceSeek && terminal != null) {
+          if (clip.authoredArrangement && _sameAuthoredDemand(terminal, clip)) {
+            continue;
+          }
+          // A new cache grant (even for identical path bytes) is new demand.
+          final cached = clip.cachedQueueMp3Source;
+          if (clockDriven &&
+              !clip.authoredArrangement &&
+              cached?.localReadCurrent == false &&
+              identical(terminal.cachedQueueMp3Source, cached)) {
+            continue;
+          }
+        }
         final requiresAck = requiresRenewedVoice(clip.id);
         prepareTasks.add((
           _prepareNewVoice(clip, globalMs, generation,
@@ -1296,28 +1306,33 @@ class VoicePool {
   }
 
   Future<void> _releaseLeaving(Set<String> activeIds,
-      {int? generation, int requiredSlots = 0}) async {
-    final parkedDrains = <Future<void>>[];
+      {bool Function()? stillCurrent, int requiredSlots = 0}) async {
+    final parkedDrains = <Future<void>>{};
     for (final entry in _activeVoices.entries.toList()) {
-      if (generation != null && generation != _generation) return;
+      if (stillCurrent?.call() == false) return;
       if (activeIds.contains(entry.key)) continue;
       final owner = _sourceOwners[entry.value];
-      if (generation != null &&
+      if (stillCurrent != null &&
           owner?.preparingAuthoredSource == null &&
           _activeSourceIdentities[entry.key] == null) {
         // Detach now; the exact native tail and source lease stay quarantined.
-        parkedDrains.add(_discardClip(entry.key, entry.value));
+        late final Future<void> drain;
+        drain = _discardClip(entry.key, entry.value).whenComplete(() {
+          parkedDrains.remove(drain);
+        });
+        parkedDrains.add(drain);
       } else if (owner?.preparingAuthoredSource?.call() == false) {
         unawaited(_discardClip(entry.key, entry.value));
       } else {
         await _releaseClip(entry.key, entry.value);
       }
     }
-    for (final drain in parkedDrains) {
-      if (_idleVoices.length >= requiredSlots || generation != _generation) {
-        break;
-      }
-      await drain;
+    while (_idleVoices.length < requiredSlots &&
+        parkedDrains.isNotEmpty &&
+        stillCurrent?.call() != false) {
+      // A settled drain may be a rejected unload and yield no slot. Only the
+      // idle list, updated after unload and lease release, permits reuse.
+      await Future.any(parkedDrains);
     }
   }
 
@@ -1769,8 +1784,12 @@ class VoicePool {
         if (clockDriven) return const _PrepareResult();
         Error.throwWithStackTrace(error, stack);
       }
+      final retiredOrdinaryCache = !clip.authoredArrangement &&
+          !enteredLoad &&
+          rollback == null &&
+          clip.cachedQueueMp3Source?.localReadCurrent == false;
       if (clockDriven &&
-          clip.authoredArrangement &&
+          (clip.authoredArrangement || retiredOrdinaryCache) &&
           renewal == null &&
           error is! VoiceCapacityException) {
         try {
@@ -2018,9 +2037,9 @@ class VoicePool {
               _voiceStatus[clip.id] != VoiceEventKind.ready)) {
         return;
       }
-      final currentMs = _clock.positionMs;
       await _setVoiceVolume(voice, 0, revokeReadOnFailure: !authored);
       if (!ownsControls()) return;
+      final currentMs = _clock.positionMs;
       final sought = await _seekBeforePlayback(
           clip, voice, currentMs, generation, seekRevision,
           handleAuthoredFailure: true, lateJoinCurrent: current);

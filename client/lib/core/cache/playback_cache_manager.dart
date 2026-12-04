@@ -205,7 +205,7 @@ class PlaybackCacheManager {
     try {
       final cached = await _commit(() async {
         if (!current()) return null;
-        final row = await _store.getEntry(descriptor.trackId);
+        final row = await _readCacheRow(descriptor.trackId);
         if (row == null ||
             _isUninstalledWarm(row) ||
             row.fileSizeBytes != size ||
@@ -294,6 +294,9 @@ class PlaybackCacheManager {
   // leased versions live here until release; process death also ends all leases.
   final Map<String, PlaybackCacheEntry> _retired = {};
   final _invalidating = <String>{};
+  // A delete whose row and inventory readbacks both failed still owns its
+  // exact path. Do not treat it as either a hit or free capacity until readback.
+  final _unresolvedDeletes = <String, PlaybackCacheEntry>{};
   String? _queueWavePath;
   int _nextFileId = DateTime.now().microsecondsSinceEpoch;
 
@@ -314,8 +317,10 @@ class PlaybackCacheManager {
   }
 
   Future<int> _committedRowBytes() async {
-    if (_uninstalledWarm == null) return _store.totalSizeBytes();
-    return (await _store.getAllEntries()).fold<int>(0,
+    if (_uninstalledWarm == null && _unresolvedDeletes.isEmpty) {
+      return _store.totalSizeBytes();
+    }
+    return (await _readCacheRows()).fold<int>(0,
         (sum, row) => sum + (_isUninstalledWarm(row) ? 0 : row.fileSizeBytes));
   }
 
@@ -571,7 +576,9 @@ class PlaybackCacheManager {
   }
 
   bool _queueMp3RowCurrent(String path) =>
-      !_retired.containsKey(path) && !_invalidating.contains(path);
+      !_retired.containsKey(path) &&
+      !_invalidating.contains(path) &&
+      !_unresolvedDeletes.containsKey(path);
 
   Future<PlaybackCacheLease?> _pinQueueMp3Row(
     SignedAudioDescriptor descriptor,
@@ -580,7 +587,7 @@ class PlaybackCacheManager {
   }) =>
       _commit(() async {
         try {
-          final row = await _store.getEntry(descriptor.trackId);
+          final row = await _readCacheRow(descriptor.trackId);
           if (!current() ||
               row == null ||
               _isUninstalledWarm(row) ||
@@ -704,8 +711,8 @@ class PlaybackCacheManager {
       _commit(() async {
         try {
           final entries = trackId == null
-              ? await _store.getAllEntries()
-              : [if (await _store.getEntry(trackId) case final row?) row];
+              ? await _readCacheRows()
+              : [if (await _readCacheRow(trackId) case final row?) row];
           for (final entry in entries) {
             if (entry.localPath != path) continue;
             if (_isKnownCorrupt(entry) || _isUninstalledWarm(entry)) {
@@ -743,7 +750,15 @@ class PlaybackCacheManager {
               } else {
                 _pins.remove(path);
                 final retired = _retired[path];
-                if (retired != null) await _deleteRetired(retired);
+                if (retired != null) {
+                  await _deleteRetired(retired);
+                } else if (_unresolvedDeletes.containsKey(path)) {
+                  try {
+                    await _readCacheRows();
+                  } catch (_) {
+                    // Keep custody for the next successful inventory read.
+                  }
+                }
               }
             }));
   }
@@ -783,7 +798,7 @@ class PlaybackCacheManager {
   Future<String?> _get(int trackId, SignedAudioDescriptor descriptor) async {
     try {
       if (trackId != descriptor.trackId) return null;
-      final entry = await _store.getEntry(trackId);
+      final entry = await _readCacheRow(trackId);
       if (entry == null) return null;
 
       // A failed owner deletion doesn't make the exact quarantined row
@@ -924,7 +939,7 @@ class PlaybackCacheManager {
       // Re-downloading those same bytes cannot fix that; keep ownership intact.
       if (await _commit(() async =>
           !await _discardUninstalledWarm() ||
-          await _store.getEntry(trackId) != null)) {
+          await _readCacheRow(trackId) != null)) {
         return;
       }
 
@@ -965,7 +980,7 @@ class PlaybackCacheManager {
 
       await _commit(() async {
         if (!current() || !await _discardUninstalledWarm()) return;
-        final entries = await _store.getAllEntries();
+        final entries = await _readCacheRows();
         final retainedBytes =
             _retired.values.fold<int>(0, (sum, row) => sum + row.fileSizeBytes);
         final fixedBytes = entries.fold<int>(
@@ -1128,7 +1143,7 @@ class PlaybackCacheManager {
       await _discardUninstalledWarm();
       final retainedPaths = <String>{};
       var failedFiles = 0;
-      for (final entry in await _store.getAllEntries()) {
+      for (final entry in await _readCacheRows()) {
         if (_isUninstalledWarm(entry) || !await _invalidate(entry)) {
           retainedPaths.add(entry.localPath);
           failedFiles++;
@@ -1181,6 +1196,51 @@ class PlaybackCacheManager {
     }
   }
 
+  // Manager reads run in the commit lane. A point read can confirm which row
+  // owns the same path; an inventory is needed before reclaiming a path no
+  // longer named by that track, so a different owner is never unlinked.
+  Future<PlaybackCacheEntry?> _readCacheRow(int trackId) async {
+    final row = await _store.getEntry(trackId);
+    if (_unresolvedDeletes.isEmpty) return row;
+    final pending = _unresolvedDeletes.values
+        .where((entry) => entry.trackId == trackId)
+        .firstOrNull;
+    if (pending == null) return row;
+    if (row?.localPath == pending.localPath) {
+      await _settleDelete(pending, row);
+      return row;
+    }
+    return (await _readCacheRows())
+        .where((entry) => entry.trackId == trackId)
+        .firstOrNull;
+  }
+
+  Future<List<PlaybackCacheEntry>> _readCacheRows() async {
+    final rows = await _store.getAllEntries();
+    if (_unresolvedDeletes.isNotEmpty) {
+      final owners = {for (final row in rows) row.localPath: row};
+      for (final entry in _unresolvedDeletes.values.toList()) {
+        await _settleDelete(entry, owners[entry.localPath]);
+      }
+    }
+    return rows;
+  }
+
+  Future<void> _settleDelete(
+      PlaybackCacheEntry entry, PlaybackCacheEntry? pathOwner) async {
+    _unresolvedDeletes.remove(entry.localPath);
+    if (pathOwner != null && _rowIdentity(pathOwner) == _rowIdentity(entry)) {
+      return; // The exact row survived; leave its capture and accounting intact.
+    }
+    _retireQueueCapture(entry);
+    if (_isKnownCorrupt(entry)) _knownCorruptRows.remove(entry.trackId);
+    if (pathOwner == null) {
+      final path = entry.localPath;
+      _retired[path] = entry;
+      if (!_pins.containsKey(path)) await _deleteRetired(entry);
+    }
+  }
+
   Future<bool> _invalidate(PlaybackCacheEntry entry) async {
     final path = entry.localPath;
     if (_isKnownCorrupt(entry)) _retireQueueCapture(entry);
@@ -1200,14 +1260,12 @@ class PlaybackCacheManager {
               .where((row) => row.trackId == entry.trackId)
               .firstOrNull;
         } catch (_) {
+          _unresolvedDeletes[path] = entry;
           return false;
         }
       }
       if (retained != null) return false;
-      _retireQueueCapture(entry);
-      if (_isKnownCorrupt(entry)) _knownCorruptRows.remove(entry.trackId);
-      _retired[path] = entry;
-      if (!_pins.containsKey(path)) await _deleteRetired(entry);
+      await _settleDelete(entry, null);
       return true;
     } finally {
       _invalidating.remove(path);

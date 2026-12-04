@@ -42,33 +42,64 @@ void main() {
       ]);
     });
 
-    test('playlist batches share one serialized subdivision request cap',
+    test(
+        'playlist batches share 98 logical subdivisions, excluding auth replay',
         () async {
       final ids = List.generate(52, (i) => i + 1);
-      final requests = <List<int>>[];
+      final root = ids.take(50).toList();
+      final signerPosts = <List<int>>[];
       var splitsEntered = 0;
-      const invalid = SignedAudioUrlException(
-          code: 'INVALID_REQUEST',
-          message: 'too many track IDs',
-          statusCode: 400);
-      final service = SignedAudioUrlService.withRequester((body) async {
-        final batch = (body['trackIds'] as List).cast<int>();
-        requests.add(batch);
-        final countAtDispatch = requests.length;
+      final storage = SecureStorage(tokenStorage: MemoryTokens());
+      final wire = Wire((request) async {
+        expect(request.method, 'POST');
+        if (request.path == '/auth/refresh') {
+          expect(request.data, {'refreshToken': 'old-refresh'});
+          return reply(
+              {'accessToken': 'rotated', 'refreshToken': 'rotated-refresh'});
+        }
+        expect(request.path, '/playback/urls');
+        final batch = (request.data['trackIds'] as List).cast<int>();
+        signerPosts.add(batch);
+        final countAtDispatch = signerPosts.length;
         await Future<void>.value();
-        expect(requests, hasLength(countAtDispatch));
-        throw batch.length > 50 ? invalid : unavailable;
+        expect(signerPosts, hasLength(countAtDispatch));
+        if (countAtDispatch == 2) return reply({'code': 'UNAUTHORIZED'}, 401);
+        expect(request.headers['Authorization'],
+            countAtDispatch <= 2 ? 'Bearer old' : 'Bearer rotated');
+        return reply({'code': 'TRACK_NOT_FOUND'}, 404);
       });
+      final service = SignedAudioUrlService(client(storage, wire));
       await expectLater(
           service.resolvePlaylistDescriptors(ids,
               stillCurrent: () => true, onSplitEntered: () => splitsEntered++),
           throwsA(limit));
+
+      Iterable<List<int>> children(List<int> batch) sync* {
+        if (batch.length <= 1) return;
+        final mid = batch.length ~/ 2;
+        for (final child in [batch.sublist(0, mid), batch.sublist(mid)]) {
+          yield child;
+          yield* children(child);
+        }
+      }
+
+      final subdivisions = children(root).toList();
       expect(splitsEntered, 1);
-      expect(requests.first, ids.take(50).toList());
-      expect(requests, hasLength(100)); // Two roots, 98 subdivisions.
-      expect(requests.last, [51, 52]);
-      expect(requests.take(99).expand((batch) => batch).toSet(),
-          ids.take(50).toSet());
+      expect(subdivisions, hasLength(98));
+      expect(signerPosts, [
+        root,
+        subdivisions.first,
+        ...subdivisions,
+        [51, 52]
+      ]);
+      expect(
+          signerPosts, hasLength(101)); // Two roots, 98 children, one replay.
+      expect(wire.requests.map((request) => request.path), [
+        '/playback/urls',
+        '/playback/urls',
+        '/auth/refresh',
+        ...List.filled(99, '/playback/urls'),
+      ]);
     });
 
     testWidgets('later playlist splits use the first fallback deadline',

@@ -621,7 +621,7 @@ class SignedAudioUrlService {
             stillCurrent: requestCurrent,
             cancelToken: cancel,
             requestScope: scope,
-            guardAuthRefresh: cancel != null);
+            guardAuthRefresh: true);
       } on SignedAudioUrlException catch (error) {
         if ((!current() && error.code == 'PLAYBACK_URL_REQUEST_RETIRED') ||
             isOpaqueRefusal(error)) {
@@ -652,10 +652,10 @@ class SignedAudioUrlService {
     final refused = await collect();
     if (refused != null && current()) {
       onSplitEntered?.call();
-      // The original batch requests are not subdivision attempts. Allow at
-      // most one full 50-ID split tree's worth of children across the Play.
+      // Cap logical subdivisions at one full 50-ID tree's worth of children
+      // across the Play. Initial batches and ApiClient's 401 resends are separate.
       // Start the deadline here and keep it running through the later batches.
-      var remainingRequests = 2 * (_maxPlaybackUrlBatch - 1);
+      var remainingSubdivisions = 2 * (_maxPlaybackUrlBatch - 1);
       final token = cancel = CancelToken();
       splitClock = Stopwatch()..start();
 
@@ -663,10 +663,10 @@ class SignedAudioUrlService {
         final mid = batch.length ~/ 2;
         for (final child in [batch.sublist(0, mid), batch.sublist(mid)]) {
           if (!current()) return;
-          if (!requestCurrent() || remainingRequests == 0) {
+          if (!requestCurrent() || remainingSubdivisions == 0) {
             throw const PlaylistPlaybackUnavailable._checkLimit();
           }
-          remainingRequests--;
+          remainingSubdivisions--;
           final reply = await requestBatch(child);
           if (!requestCurrent()) return;
           if (reply != null) {
