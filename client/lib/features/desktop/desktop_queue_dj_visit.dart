@@ -253,7 +253,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   void _enqueueMixer(
       _StripControl? target, Object intent, Future<void> Function() action) {
-    _pendingMixer.remove(target);
+    // Replace the value in place: fresh samples must not move a waiting
+    // target behind a peer that's already had a turn.
     _pendingMixer[target] = (intent, action);
     ++_mixerRevision;
     if (_runningMixer) return;

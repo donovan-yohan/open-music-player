@@ -430,6 +430,13 @@ class VoicePool {
       identical(a.signedSource, b.signedSource) &&
       identical(a.authoredAuthScope, b.authoredAuthScope);
 
+  bool _sameOrdinaryLateJoinControls(MixClip a, MixClip b) =>
+      !a.authoredArrangement &&
+      _sameResyncMapping(a, b) &&
+      a.envelope == b.envelope &&
+      identical(a.cachedQueueMp3Source, b.cachedQueueMp3Source) &&
+      a.audioSourceExpiresAt == b.audioSourceExpiresAt;
+
   // Intent-time revocation precedes queued sync and native awaits, including
   // edit-away/edit-back and transient cardinality changes.
   void _revokeChangedReadMapping(TimelineModel model, int globalMs,
@@ -574,9 +581,22 @@ class VoicePool {
     if (preserveActivePlayback) {
       for (final clip in retained.values) {
         final active = _activeClips[clip.id];
-        final resync = _sourceOwners[_activeVoices[clip.id]]?.hardResync;
-        if (active != null &&
-            resync != null &&
+        if (active == null) continue;
+        final voice = _activeVoices[clip.id];
+        final owner = _sourceOwners[voice];
+        final join = owner?.lateJoin;
+        if (voice != null &&
+            join != null &&
+            join.modelRevision == _modelRevision &&
+            !join.cancelled &&
+            _loadAcknowledged(clip.id, voice) &&
+            _sameOrdinaryLateJoinControls(active, clip)) {
+          // A metadata rebind may race Ready while the soft sync is waiting
+          // on a peer. Keep the exact join responsible for seeking and Play.
+          join.modelRevision = _modelRevision + 1;
+        }
+        final resync = owner?.hardResync;
+        if (resync != null &&
             resync.modelRevision == _modelRevision &&
             _sameResyncMapping(active, clip)) {
           // Preserve only the exact retained assignment's settlement. An
@@ -1954,28 +1974,26 @@ class VoicePool {
   ) async {
     final owner = _sourceOwners[voice];
     if (owner == null) return;
-    final modelRevision = _modelRevision;
-    bool ownsDemand() {
+    bool ownsDemand(int modelRevision) {
       final active = _activeClips[clip.id];
       return _started &&
           identical(_activeVoices[clip.id], voice) &&
           identical(_sourceOwners[voice], owner) &&
           modelRevision == _modelRevision &&
+          active != null &&
           (clip.authoredArrangement
-              ? active != null &&
-                  _sameAuthoredDemand(clip, active) &&
+              ? _sameAuthoredDemand(clip, active) &&
                   _authoredDemandCurrent(clip, seekRevision)
-              : identical(active, clip));
+              : _sameOrdinaryLateJoinControls(clip, active));
     }
 
-    if (!ownsDemand()) return;
+    if (!ownsDemand(_modelRevision)) return;
     final resumeIntent = _resumeIntent;
     final pending = owner.lateJoin;
-    if (pending != null && !pending.cancelled && pending.isCurrent()) return;
+    if (pending?.isCurrent() == true) return;
     pending?.cancel();
-    final join = owner.lateJoin = _LateJoin(ownsDemand);
-    bool current() =>
-        identical(owner.lateJoin, join) && !join.cancelled && ownsDemand();
+    final join = owner.lateJoin = _LateJoin(_modelRevision, ownsDemand);
+    bool current() => identical(owner.lateJoin, join) && join.isCurrent();
     bool loadAcknowledged() => _loadAcknowledged(clip.id, voice);
     final authored = clip.authoredArrangement;
     var traversal = owner.traversal;
@@ -2005,7 +2023,7 @@ class VoicePool {
       if (!ownsControls()) return;
       final sought = await _seekBeforePlayback(
           clip, voice, currentMs, generation, seekRevision,
-          handleAuthoredFailure: true, stillCurrent: current);
+          handleAuthoredFailure: true, lateJoinCurrent: current);
       if (!sought || !current()) return;
       traversal = owner.traversal;
       if (!authored) playIfAllowed();
@@ -2037,12 +2055,15 @@ class VoicePool {
   Future<bool> _seekBeforePlayback(MixClip clip, Voice voice, int globalMs,
       int generation, int? seekRevision,
       {bool handleAuthoredFailure = false,
-      bool Function()? stillCurrent}) async {
+      bool Function()? lateJoinCurrent}) async {
     final owner = _sourceOwners[voice];
     final modelRevision = _modelRevision;
+    // A late join checks its own model revision, which an exact preserving
+    // ordinary install can transfer. Other seeks own this fixed revision.
     bool current() =>
-        (stillCurrent?.call() ?? _isCurrentVoice(clip.id, voice, generation)) &&
-        modelRevision == _modelRevision &&
+        (lateJoinCurrent?.call() ??
+            (modelRevision == _modelRevision &&
+                _isCurrentVoice(clip.id, voice, generation))) &&
         owner?.sourceAuthorityCurrent == true &&
         identical(_sourceOwners[voice], owner) &&
         _authoredDemandCurrent(clip, seekRevision);
@@ -2910,9 +2931,11 @@ class _HardResync {
 /// One readiness observation and at most one join per assignment. Readiness
 /// settlement ends the subscription even while native join controls are pending.
 class _LateJoin {
-  _LateJoin(this.isCurrent);
+  _LateJoin(this.modelRevision, this._ownsDemand);
 
-  final bool Function() isCurrent;
+  int modelRevision;
+  final bool Function(int modelRevision) _ownsDemand;
+  bool isCurrent() => !cancelled && _ownsDemand(modelRevision);
   final _readiness = Completer<bool>();
   StreamSubscription<VoiceEvent>? _subscription;
   Timer? _timeout;

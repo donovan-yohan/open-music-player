@@ -21,6 +21,7 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
     final status = <String, String>{};
     final frameReads = <String>[];
     Completer<void>? tempoAck;
+    String Function(double)? tempoStatus;
     final writes = <(String, double)>[];
     final peaksRead = <String>[];
     final fixture = (await tester.runAsync(() =>
@@ -47,9 +48,13 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
             expectSync({for (final id in ids) id: fields[id]},
                 {for (final id in ids) id: admitted[id]});
             if (call.method == 'djDeckTempo') {
-              writes.add((side, fields.remove('speed') as double));
+              final requested = fields.remove('speed') as double;
+              writes.add((side, requested));
               await tempoAck?.future;
-              return {...fields, 'status': 'submitted'};
+              return {
+                ...fields,
+                'status': tempoStatus?.call(requested) ?? 'submitted'
+              };
             }
             if (call.method == 'djDeckPeaks') {
               peaksRead.add(side);
@@ -416,6 +421,53 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
           commands);
       expect(peaksRead, ['A', 'B']);
       await _routeCapture(tester, 'waveform-fixed-center-tempo');
+
+      // Replace the old target during its last 16 ms backoff, not while its
+      // reply is in flight. The first pending reply for the new value must
+      // still leave it a retry and must not erase its preview.
+      final beforeRetry = writes.length;
+      final tempoRect = tester.getRect(sliderA);
+      var newerAttempts = 0;
+      tempoStatus = (value) =>
+          value == .84 || ++newerAttempts == 1 ? 'pending' : 'submitted';
+      final change = await tester.startGesture(tempoRect.center);
+      await change.moveTo(tempoRect.topCenter - const Offset(0, 2));
+      await tester.pump();
+      for (var i = 1; i < 32; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(writes.skip(beforeRetry), List.filled(32, ('A', .84)));
+      await change.moveTo(tempoRect.center);
+      await change.up();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(newerAttempts, 1);
+      final newer = writes.last;
+      expect(newer.$1, 'A');
+      expect(newer.$2, closeTo(1, .01));
+      expect(tester.widget<Slider>(sliderA).value, newer.$2);
+      expect(bpm('A'), '139.2');
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(writes.skip(beforeRetry + 32), [newer, newer]);
+      speed['A'] = newer.$2;
+      await tick();
+      expect(bpm('A'), (120 * newer.$2).toStringAsFixed(1));
+
+      // Without replacement, the same pending target still exhausts the
+      // original budget and drops its preview without changing accepted BPM.
+      final beforeExhaustion = writes.length;
+      tempoStatus = (_) => 'pending';
+      final unchanged = await tester.startGesture(tempoRect.center);
+      await unchanged.moveTo(tempoRect.topCenter - const Offset(0, 2));
+      await unchanged.up();
+      await tester.pump();
+      for (var i = 0; i < 34; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(writes.skip(beforeExhaustion), List.filled(33, ('A', .84)));
+      expect(tester.widget<Slider>(sliderA).value, newer.$2);
+      expect(bpm('A'), (120 * newer.$2).toStringAsFixed(1));
+      tempoStatus = null;
+
       final beforePointer =
           (fixture.wire.calls.length, writes.length, jog('A').phase);
       await tester.dragFrom(tester.getCenter(jogInk('A')), const Offset(25, 0));
@@ -443,13 +495,19 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(sliderA, findsOneWidget);
     } finally {
       tempoAck?.complete();
-      if (state.signedQueueTransportInUse) {
-        await tester.runAsync(() => state
-            .returnToLegacyQueueBackend()
-            .timeout(const Duration(seconds: 5)));
+      try {
+        if (state.signedQueueTransportInUse) {
+          await tester.runAsync(() => state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 5)));
+        }
+      } finally {
+        try {
+          await tester.pumpWidget(const SizedBox.shrink());
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
       }
-      await tester.pumpWidget(const SizedBox.shrink());
-      debugDefaultTargetPlatformOverride = null;
     }
   }, skip: !_enabled);
 }

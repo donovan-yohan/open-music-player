@@ -988,6 +988,121 @@ void main() {
     expect(b.volumeLog.first, 0);
   });
 
+  for (final (readyDuringRebind, whileSeeking, label) in [
+    (true, null, 'starts with Ready during metadata rebind'),
+    (false, null, 'starts with Ready after metadata rebind'),
+    (false, 'metadata', 'keeps its held Seek through another metadata rebind'),
+    (false, 'source', 'cannot play a retired URI after a source rebind'),
+  ]) {
+    test('ordinary late join $label', () async {
+      final loadEntered = Completer<void>();
+      final loadAck = Completer<void>();
+      final a = _clip('a', 0, fadeOutMs: 6000);
+      final b = _clip('b', 5000);
+      await pool.loadMix(TimelineModel(clips: [a, b]));
+      await _play(clock, pool);
+      await Future<void>.delayed(Duration.zero);
+      final peer = pool.activeVoices['a'] as FakeVoice;
+      for (final voice in voices.where((voice) => voice != peer)) {
+        voice.onLoad = (voice) async {
+          if (voice.loadedSources.last != Uri.parse(b.audioSourceRef)) {
+            voice.emitReadiness(true);
+            return;
+          }
+          voice.emitReadiness(false);
+          loadEntered.complete();
+          await loadAck.future;
+        };
+      }
+      final gainAck = Completer<void>();
+      final seekAck = Completer<void>();
+      Future<void>? rebind;
+      Future<void>? successor;
+      try {
+        now = now.add(const Duration(milliseconds: 6000));
+        clock.tickForTest();
+        await loadEntered.future.timeout(const Duration(seconds: 1));
+        // Drain the initial clock sync behind its preparation timeout. B's
+        // actual Load return is still held.
+        await pool.syncAt(clock.positionMs);
+        final joining = pool.activeVoices['b'] as FakeVoice;
+        expect(joining.isLoaded, isTrue);
+        expect(joining.isReady, isFalse);
+        expect(joining.playCount, 0);
+        loadAck.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(joining.isReady, isFalse);
+
+        final rebound = _clip('b', 5000, nativeBpm: 123);
+        expect(rebound.placement, b.placement);
+        // Make rebind issue a real gain correction on A. Change only A's
+        // sampled gain, not the clock or either clip's accepted geometry.
+        final gainSamples = peer.volumeLog.length;
+        pool.scheduleActiveVoiceLevelsForTest(6250);
+        await _waitUntil(() => peer.volumeLog.length > gainSamples);
+        final gainEntered = peer.blockNextSetVolume(gainAck);
+        rebind = pool.loadMix(TimelineModel(clips: [a, rebound]),
+            preserveActivePlayback: true);
+        await gainEntered.timeout(const Duration(seconds: 1));
+        expect(pool.model.clips.last, same(rebound));
+        expect(pool.activeClips['b'], same(rebound));
+        expect(pool.activeVoices['b'], same(joining));
+        if (readyDuringRebind) {
+          joining.emitReadiness(true);
+          await Future<void>.delayed(Duration.zero);
+        }
+        gainAck.complete();
+        await rebind;
+        final seekEntered =
+            whileSeeking == null ? null : joining.blockNextSeek(seekAck);
+        if (!readyDuringRebind) joining.emitReadiness(true);
+        if (seekEntered != null) {
+          await seekEntered.timeout(const Duration(seconds: 1));
+          expect(joining.playCount, 0);
+          final replace = whileSeeking == 'source';
+          final next = _clip('b', 5000,
+              nativeBpm: 124,
+              audioSourceRef: replace ? 'https://example.com/fresh.mp3' : null);
+          successor = pool.loadMix(TimelineModel(clips: [a, next]),
+              preserveActivePlayback: true);
+          if (replace) {
+            await _waitUntil(() => !pool.activeVoices.containsKey('b'));
+            expect(joining.playCount, 0);
+            seekAck.complete();
+            await successor;
+            final fresh = pool.activeVoices['b']! as FakeVoice;
+            expect(fresh, isNot(same(joining)));
+            expect(fresh.loadedSources, [Uri.parse(next.audioSourceRef)]);
+            expect(fresh.currentLocalPositionMs, 1000);
+            expect(fresh.playCount, 1);
+            expect(joining.playCount, 0);
+            expect(peer.playCount, 1);
+            return;
+          }
+          await successor;
+          expect(pool.activeClips['b'], same(next));
+          expect(pool.activeVoices['b'], same(joining));
+          expect(joining.playCount, 0);
+          seekAck.complete();
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(peer.playCount, 1);
+        expect(joining.loadedSources, [Uri.parse(b.audioSourceRef)]);
+        expect(joining.playCount, 1,
+            reason: 'Ready must complete the late join without another sync');
+        expect(joining.seekLog, [1000]);
+        expect(joining.currentLocalPositionMs, 1000);
+        expect(joining.volumeLog.last, 1);
+      } finally {
+        if (!loadAck.isCompleted) loadAck.complete();
+        if (!gainAck.isCompleted) gainAck.complete();
+        if (!seekAck.isCompleted) seekAck.complete();
+        await rebind;
+        await successor;
+      }
+    });
+  }
+
   test('stale generation load completion cannot mutate newer assignment',
       () async {
     resolver.delayByClip['b'] = const Duration(milliseconds: 80);
@@ -1448,6 +1563,7 @@ class FakeVoice implements Voice {
   Object? nextSetVolumeError;
   Object? nextSeekError;
   Future<void>? nextPlayGate;
+  Future<void> Function(FakeVoice)? onLoad;
 
   Future<void> blockNextSetVolume(Completer<void> gate) {
     _setVolumeGate = gate;
@@ -1496,7 +1612,13 @@ class FakeVoice implements Voice {
     _positionMs = initialLocalPositionMs;
     _loaded = true;
     _ready = true;
-    _events.add(const VoiceEvent(VoiceEventKind.ready));
+    final load = onLoad;
+    if (load == null) {
+      _events.add(const VoiceEvent(VoiceEventKind.ready));
+    } else {
+      onLoad = null;
+      await load(this);
+    }
   }
 
   @override

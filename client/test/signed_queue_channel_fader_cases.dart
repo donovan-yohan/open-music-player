@@ -126,6 +126,13 @@ void _channelFaderCases(TestWidgetsFlutterBinding binding) {
       final physicalWrites = <String>[];
       final first = _Hold('mixerObserve', 'applied');
       final confirmed = _Hold('mixerObserve', 'applied');
+      final laterAcks = <_Hold>[];
+      _Hold holdNextAck() {
+        final hold = _Hold('mixerObserve', 'applied');
+        laterAcks.add(hold);
+        return hold;
+      }
+
       final fixture = (await tester.runAsync(() =>
           _PairFixture.create(binding, 'b', activate: false,
               wrap: (wire, call) async {
@@ -191,7 +198,9 @@ void _channelFaderCases(TestWidgetsFlutterBinding binding) {
                 final hold = switch (++observed) {
                   1 => first,
                   2 => confirmed,
-                  _ => null
+                  _ => laterAcks
+                      .where((hold) => !hold.entered.isCompleted)
+                      .firstOrNull,
                 };
                 if (hold != null) {
                   hold.entered.complete();
@@ -358,10 +367,80 @@ void _channelFaderCases(TestWidgetsFlutterBinding binding) {
           expect(physicalWrites, ['live-B']);
           expect(value('A'), '50%');
         }
+
+        final beforeTrailing = writes.length;
+        if (withFLX4) {
+          // Three independent relative events without a rebuild between the
+          // last two must step from the newest live intent, not the last ACK.
+          Focus.of(
+                  tester.element(find
+                      .descendant(
+                          of: fader('B'), matching: find.byType(Listener))
+                      .last),
+                  createDependency: false)
+              .requestFocus();
+          await _routeFrames(tester);
+          await tester
+              .runAsync(() => tester.sendKeyEvent(LogicalKeyboardKey.end));
+          await _routeUntil(tester, () => value('B') == '100%');
+          final start = writes.length;
+          final firstStep = holdNextAck(), trailingStep = holdNextAck();
+          await tester.runAsync(
+              () => tester.sendKeyEvent(LogicalKeyboardKey.arrowDown));
+          await _routeUntil(tester, () => firstStep.entered.isCompleted);
+          expect(writes.skip(start), [('B', .95)]);
+          final node = tester.getSemantics(fader('B'));
+          await tester.runAsync(() async {
+            await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+            node.owner!.performAction(node.id, ui.SemanticsAction.decrease);
+          });
+          expect(writes.skip(start), [('B', .95)]);
+          expect(value('B'), '100%');
+          firstStep.release.complete();
+          await _routeUntil(tester, () => trailingStep.entered.isCompleted);
+          expect(writes.skip(start).map((write) => write.$1), ['B', 'B']);
+          expect(writes.last.$2, closeTo(.85, 1e-9));
+          expect(value('B'), '95%');
+          trailingStep.release.complete();
+          await _routeUntil(tester, () => value('B') == '85%');
+          expect(value('A'), '50%');
+        } else {
+          // Keep both pointer contacts alive while A owes an ACK. B is
+          // waiting first; a new sample from each control must not move B
+          // behind A. Hold B's ACK as A continues to change.
+          final aAck = holdNextAck(), bAck = holdNextAck();
+          final a =
+              (await tester.runAsync(() => tester.startGesture(at('A', 1))))!;
+          await _routeUntil(tester, () => aAck.entered.isCompleted);
+          final b =
+              (await tester.runAsync(() => tester.startGesture(at('B', 0))))!;
+          await tester.runAsync(() async {
+            await a.moveTo(at('A', 0));
+            await b.moveTo(at('B', .5));
+          });
+          expect(writes.skip(beforeTrailing), [('A', 1.0)]);
+          expect(value('A'), '50%');
+          expect(value('B'), '95%');
+          aAck.release.complete();
+          await _routeUntil(tester, () => bAck.entered.isCompleted);
+          expect(writes.skip(beforeTrailing), [('A', 1.0), ('B', .5)]);
+          expect(value('A'), '100%');
+          expect(value('B'), '95%');
+          await tester.runAsync(() async {
+            await a.moveTo(at('A', .5));
+            await a.up();
+            await b.up();
+          });
+          bAck.release.complete();
+          await _routeUntil(
+              tester, () => value('A') == '50%' && value('B') == '50%');
+          expect(
+              writes.skip(beforeTrailing), [('A', 1.0), ('B', .5), ('A', .5)]);
+        }
         expect(tester.takeException(), isNull);
       } finally {
         work?.close();
-        for (final hold in [first, confirmed]) {
+        for (final hold in [first, confirmed, ...laterAcks]) {
           if (!hold.release.isCompleted) hold.release.complete();
         }
         fixture.wire.releaseRouteHold();

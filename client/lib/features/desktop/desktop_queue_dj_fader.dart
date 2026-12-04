@@ -76,9 +76,15 @@ class _ChannelFaderState extends State<_ChannelFader> {
     final shown = preview ?? applied;
     final colors = Theme.of(context).colorScheme;
     final label = 'Deck $side channel volume';
-    double step(int direction) =>
-        ((applied ?? 1) + direction * SignedQueueToneControl.fader.step)
+    double step(int direction, double? base) =>
+        ((base ?? 1) + direction * SignedQueueToneControl.fader.step)
             .clamp(0.0, 1.0);
+    // Resolve each relative action when it runs, even if the previous action
+    // has not rebuilt this control or received its exact mixer receipt.
+    double stepFromIntent(int direction) => step(
+        direction,
+        visit.submittedStripPreview(slot, SignedQueueToneControl.fader) ??
+            visit.appliedFader(slot));
     String readback(double? value) =>
         value == null ? 'Unavailable' : '${(100 * value).round()}%';
     return Center(
@@ -91,10 +97,10 @@ class _ChannelFaderState extends State<_ChannelFader> {
           slider: true,
           enabled: enabled,
           value: readback(applied),
-          onIncrease: enabled ? () => offer.submit(step(1)) : null,
-          onDecrease: enabled ? () => offer.submit(step(-1)) : null,
-          increasedValue: enabled ? readback(step(1)) : null,
-          decreasedValue: enabled ? readback(step(-1)) : null,
+          onIncrease: enabled ? () => offer.submit(stepFromIntent(1)) : null,
+          onDecrease: enabled ? () => offer.submit(stepFromIntent(-1)) : null,
+          increasedValue: enabled ? readback(step(1, applied)) : null,
+          decreasedValue: enabled ? readback(step(-1, applied)) : null,
           child: Tooltip(
             excludeFromSemantics: true,
             message: '$label • ${readback(applied)}',
@@ -110,8 +116,8 @@ class _ChannelFaderState extends State<_ChannelFader> {
                 }
                 if (offer == null) return KeyEventResult.ignored;
                 final value = switch (event.logicalKey) {
-                  LogicalKeyboardKey.arrowUp => step(1),
-                  LogicalKeyboardKey.arrowDown => step(-1),
+                  LogicalKeyboardKey.arrowUp => stepFromIntent(1),
+                  LogicalKeyboardKey.arrowDown => stepFromIntent(-1),
                   LogicalKeyboardKey.home => 0.0,
                   LogicalKeyboardKey.end => 1.0,
                   _ => null,

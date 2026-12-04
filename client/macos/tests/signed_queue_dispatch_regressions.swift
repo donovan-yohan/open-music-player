@@ -334,7 +334,8 @@ private struct ManualPickPCM {
                  "keyed-flx4-cadence-60",
                  "flx4-hotcue-evicted-a-paused", "flx4-hotcue-evicted-a-playing",
                  "flx4-hotcue-evicted-b-paused", "flx4-hotcue-evicted-b-playing",
-                 "flx4-hotcue-evicted-b-eof", "flx4-hotcue-evicted-b-cancel", "flx4-hotcue-evicted-b-jog"]
+                 "flx4-hotcue-evicted-b-eof", "flx4-hotcue-evicted-b-cancel", "flx4-hotcue-evicted-b-jog",
+                 "hotcue-lease-renewal", "keyed-flx4-jog-frame"]
     need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
     let mode = a[1]
     let audit: String
@@ -352,7 +353,8 @@ private struct ManualPickPCM {
     traceMix = wakeMix
     let basic = mode == "flx4-basic" || legacyLaw || hotCue || wakeMix
     let keyed = mode.hasPrefix("keyed-")
-    let desktopCue = ["cue-play", "cue-pause", "keyed-eof", "keyed-eof-busy"].contains(mode)
+    let renewCue = mode == "hotcue-lease-renewal"
+    let desktopCue = renewCue || ["cue-play", "cue-pause", "keyed-eof", "keyed-eof-busy"].contains(mode)
     let liveDeckFailure = mode == "live-deck-failure"
     traceLiveDeck = liveDeckFailure
     let eqCase = mode.hasPrefix("dry-eq")
@@ -373,14 +375,15 @@ private struct ManualPickPCM {
     let refill = refillA || refillB
     let midiA = mode == "keyed-straight-midi-a" || mode == "keyed-straight-midi-a-foreign"
     let wakeJog = mode == "keyed-flx4-jog-wake"
-    let jog = mode == "keyed-flx4-jog" || wakeJog || (keyed && !audit.isEmpty)
+    let jogFrame = mode == "keyed-flx4-jog-frame"
+    let jog = mode == "keyed-flx4-jog" || jogFrame || wakeJog || (keyed && !audit.isEmpty)
     traceJog = jog || wakeMix || !audit.isEmpty || liveDeckFailure
     let flx4Authority = mode == "keyed-flx4-authority"
     let desktopTempoRoute = mode == "keyed-desktop-tempo-route"
     let foreignA = mode == "keyed-straight-midi-a-foreign"
     let peerFrames = jog ? 32_768 : refillB ? 144_000 : 96
-    if keyed || eqCase || basic || liveDeckFailure {
-      try makeWAV(aURL, frames: evictedCue ? 240_000 : eqCase || basic || jog ? 32_768 : 4096, peer: false, oscillator: basic)
+    if keyed || eqCase || basic || liveDeckFailure || renewCue {
+      try makeWAV(aURL, frames: evictedCue || renewCue ? 240_000 : eqCase || basic || jog ? 32_768 : 4096, peer: false, oscillator: basic)
     }
     if mode != "activation-refused" && !manualPick {
       try makeWAV(bURL, frames: evictedCue ? 144_000 : eqCase ? 32_768 : keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7,
@@ -471,7 +474,7 @@ private struct ManualPickPCM {
     }
     let batch = flx4.capture(UnsafePointer(list), binding: binding, openedAt: 1)!
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
-    var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase || basic || liveDeckFailure ? aURL.path : a[3],
+    var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase || basic || liveDeckFailure || renewCue ? aURL.path : a[3],
       "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
     if wakeMix { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
     let prepareRequestId = "9C55B61C-3A84-4902-99FD-4EAA0A000618"
@@ -510,6 +513,102 @@ private struct ManualPickPCM {
       flx4.setForeground(true)
       _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
       need(flx4.hotCueInputEpoch != nil, "desktop cue route acknowledged without MIDI binding")
+    }
+
+    if renewCue {
+      func rolled(_ lease: Wire, _ active: Wire) throws -> Wire {
+        need(active["hotCueWindowVersion"] as? Int == 1, "actual staged cue ABI")
+        _ = try dispatch("play", lease, pump: true).get()
+        let slot = lease.merging(["slot": "A"]) { x, _ in x }
+        for _ in 0..<800 {
+          _ = try dispatch("hotCueState", slot).get()
+          if locked({ (pair?.slots.0.file.window_first_frame ?? 0) > 0 }) { break }
+          tick(256)
+        }
+        _ = try dispatch("pause", lease, pump: true).get()
+        let ready = try dispatch("hotCueState", slot).get()
+        let prior = locked { pair!.slots.0 }
+        need(status(ready) == "ready" && prior.file.window_first_frame > 0 && prior.file.missing_pcm_frames == 0,
+          "first page unavailable from an otherwise healthy deck")
+        return ready.merging(["targetFrame": 0.25]) { x, _ in x }.filter { $0.key != "status" }
+      }
+      func ticket(_ key: Wire, _ number: Int64) -> Wire {
+        key.merging(["preparation": number]) { x, _ in x }
+      }
+      func prepare(_ args: Wire) throws {
+        try wait("private decode settles") {
+          let reply = dispatch("hotCuePrepare", args)
+          print("PREPARE \(number(args, "preparation")) \(show(reply))")
+          let current = try reply.get()
+          need(current["sequence"] == nil && (status(current) == "pending" ||
+            (status(current) == "prepared" && number(current, "preparation") == number(args, "preparation"))),
+            "exact stage without structural admission")
+          return status(current) == "prepared"
+        }
+      }
+      let oldKey = try rolled(leased, active)
+      let oldOne = ticket(oldKey, 1)
+      try prepare(oldOne)
+      let abandoned = locked { cueWindows.count }
+      // Model a Cancel lost before dispatch. The next legal Prepare must
+      // retire the incumbent private bank itself, even while still paused.
+      let old = ticket(oldKey, 41)
+      try prepare(old)
+      need(locked { cueWindows[abandoned].0 == SQ_TRANSPORT_HOTCUE_CANCEL && cueWindows[abandoned].1 == 1 &&
+        cueWindows[abandoned].2 == SQ_TRANSPORT_OK }, "next higher Prepare retires an abandoned stage")
+      let closed = try dispatch("close", leased).get()
+      need(closed["drained"] as? Bool == true && closed["token"] as? String == token && calls(3) == 1,
+        "first driver drained before second Prepare on same coordinator")
+      let newToken = try dispatch("prepare", input).get()["token"] as! String
+      let newLease: Wire = ["token": newToken]
+      let reopened = try dispatch("activate", ["token": newToken, "sourceFrame": 0.0], pump: true).get()
+      need(newToken != token && loads == 2 && calls(0) == 1 && calls(1) == 1, "new lease really opened")
+      _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
+      let fresh = try rolled(newLease, reopened)
+      let one = ticket(fresh, 1)
+      try prepare(one)
+      let afterOne = locked { cueWindows.count }
+      let foreignCancel = dispatch("hotCueCancel", oldOne)
+      need(error(foreignCancel)?.code == "stale_lease" && locked { cueWindows.count } == afterOne,
+        "old lease cannot spend successor's private stage")
+      let cancel = try dispatch("hotCueCancel", one).get()
+      need(status(cancel) == "cancelled" && cancel["token"] as? String == newToken && cancel["slot"] as? String == "A" &&
+        locked { cueWindows.last!.0 == SQ_TRANSPORT_HOTCUE_CANCEL && cueWindows.last!.1 == 1 && cueWindows.last!.2 == SQ_TRANSPORT_OK },
+        "own ticket cancellation acknowledges the real native cancel")
+      let two = ticket(fresh, 2)
+      try prepare(two)
+      let afterTwo = locked { cueWindows.count }
+      let stale = try dispatch("hotCueCancel", one).get()
+      need(status(stale) == "cancelled" && locked { cueWindows.count } == afterTwo,
+        "an earlier exact cancellation ACK in the live lease does not spend ticket 2")
+      need(error(dispatch("hotCuePrepare", one))?.code == "hotcue_conflict" && locked { cueWindows.count } == afterTwo,
+        "decreasing ticket is still rejected within the new lease")
+      let submit = try dispatch("hotCueCommit", two).get()
+      let seq = number(submit, "sequence")
+      let observe = fresh.merging(["sequence": seq]) { x, _ in x }
+      need(try status(submit) == "submitted" && status(dispatch("hotCueObserve", observe).get()) == "pending",
+        "fresh monotonic Commit is not an early receipt")
+      tick(32)
+      let receipt = try dispatch("hotCueObserve", observe).get()
+      need(status(receipt) == "applied" && number(receipt, "sequence") == seq &&
+        number(receipt, "commandTraversalRevision") == number(fresh, "traversalRevision") &&
+        receipt["targetFrame"] as? Double == 0.25 && number(receipt, "structuralSequence") == seq,
+        "exact renewed post-block cue receipt")
+      _ = try dispatch("play", newLease, pump: true).get()
+      let pcm = try ManualPickPCM(aURL)
+      let cursor = try dispatch("snapshot", newLease).get()["sourceFrame"] as! Double
+      tick(32)
+      for frame in 0..<32 { for channel in 0..<2 {
+        need(sample(UInt32(2 * frame + channel)).bitPattern == pcm.sample(cursor + Double(frame), channel).bitPattern,
+          "fresh playing cursor returns the recalled stereo PCM")
+      } }
+      let final = try dispatch("close", newLease).get()
+      need(final["drained"] as? Bool == true && final["token"] as? String == newToken && calls(3) == 1 && reset() == 0,
+        "successor output also drained")
+      runner!.shutdown(); runner = nil
+      wait("coordinator deallocated") { weakRunner == nil }
+      print("PASS \(mode): first=1,41 fresh=1,2 foreign-cancel=\(show(foreignCancel)) prior-cancel=\(stale) receipt=\(receipt) stereoSamples=64")
+      return
     }
 
     let bID = Driver.DeckBSource(source: refill ? 27 : 31, generation: refill ? 6 : 7)
@@ -1495,10 +1594,12 @@ private struct ManualPickPCM {
       try idle("held B repeat after replacement must not play successor")
       send([[0x91, 0x0b, 0], [0x91, 0x0b, 127]])
       try playB(input("B"), b8, replacement, true)
-      send([[0xb1, 0x13, 32], [0xb6, 0x1f, 0]])
+      send([[0xb1, 0x13, 32], [0xb6, 0x1f, 63]])
       try mix(input("pair"))
       try mix(input("B"))
-      try stereo(64.0 / 127, 0, true, true)
+      let centerA = legacyLaw ? cos(Double.pi / 4) : 1
+      let centerB = legacyLaw ? sin(Double.pi / 4) : 1
+      try stereo(centerA * 64 / 127, centerB * 32 / 127, true, true)
       try finish()
       print("PASS \(mode) (\(checked) bit-exact stereo samples; exact deck/mixer ACKs; one drained output)")
       return
@@ -1906,6 +2007,14 @@ private struct ManualPickPCM {
         flx4.service()
         let acceptedBegin = locked { jogCalls.last! }
         need(acceptedBegin.command.operation == SQ_TRANSPORT_TOP_BEGIN && acceptedBegin.result == SQ_TRANSPORT_OK, "one real B Begin is admitted")
+        if jogFrame {
+          let frameKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { x, _ in x }
+          let frame = try dispatch("djDeckFrame", frameKey).get()
+          let predecessor = locked { pair!.slots.1.transport }
+          print("DESKTOP B pre-ACK: status=\(status(frame)) traversal=\(predecessor.traversal_revision) completed=\(predecessor.completed_structural_sequence) Begin=\(acceptedBegin.sequence)")
+          need(predecessor.traversal_revision == bs.traversal_revision && predecessor.completed_structural_sequence < acceptedBegin.sequence,
+            "desktop poll really sees the predecessor after B Begin admission")
+        }
         need(holdSigned(128, 3) == 0, "real Begin callback held before structural completion")
         flx4.service()
         let pending = try dispatch("deckBObserve", bWire).get()

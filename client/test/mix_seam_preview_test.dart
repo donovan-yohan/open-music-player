@@ -2411,6 +2411,11 @@ void main() {
     'live signed cache',
     'retired signed cache',
     'retired cache copy',
+    'unselected copy of a cleared cache row',
+    'cache copy retired while selection settles',
+    'cache copy retired during controller start',
+    'live cache copy superseded by selection',
+    'live cache copy after selection settles',
     'offline'
   ]) {
     test('handback preserves provenance for $source at the same local path',
@@ -2419,8 +2424,18 @@ void main() {
       addTearDown(() => root.delete(recursive: true));
       final path = '${root.path}/7.mp3';
       final offline = source == 'offline';
-      final copied = source == 'retired cache copy';
-      final alreadyRetired = source == 'retired signed cache' || copied;
+      final staleCopy = source == 'retired cache copy';
+      final rowCleared = source == 'unselected copy of a cleared cache row';
+      final retireWhileQueued =
+          source == 'cache copy retired while selection settles';
+      final retireDuringStart =
+          source == 'cache copy retired during controller start';
+      final selectionWins = source == 'live cache copy superseded by selection';
+      final liveWhileQueued =
+          source == 'live cache copy after selection settles';
+      final selectionRace =
+          retireWhileQueued || liveWhileQueued || selectionWins;
+      final alreadyRetired = source == 'retired signed cache' || staleCopy;
       final (storage, signer, wire) = _authenticatedSigner(cached: true);
       final store = FakePlaybackCacheStore();
       await File(path).writeAsBytes(List.filled(512, 1));
@@ -2465,22 +2480,211 @@ void main() {
         expect(grant!.authorizationCurrent, isFalse);
         expect(cachedQueueMp3GrantFor(item), isNull);
       }
-      if (copied) {
+      if (retireDuringStart) {
         final copy =
             copyPlaybackSourceBinding(item, item.copyWith(title: 'Copy'));
         final copyClock = _PauseGateClock();
-        final queue = QueueTimelineController(PlaybackEngine.withClock(
-            clock: copyClock, voiceFactory: () => FakeVoice('cache copy')));
+        final copyLoads = <Uri>[];
+        var started = false;
+        final engine = PlaybackEngine.withClock(
+            clock: copyClock,
+            voiceFactory: () {
+              if (!started) {
+                started = true;
+                storage.beginAuthIntent();
+              }
+              return _RecordingPreviewVoice(copyLoads);
+            });
+        final queue = QueueTimelineController(engine);
         addTearDown(() async {
           await queue.dispose();
           await copyClock.dispose();
         });
         expect(issuedCachedQueueMp3Source(copy), same(grant));
+        expect(grant!.localReadCurrent, isTrue);
         await expectLater(queue.setQueue([copy]), throwsStateError);
-        final borrowedCopy = await queue.captureQueueForMixPreview();
-        expect(borrowedCopy.signedSourcesCurrent, isFalse,
-            reason:
-                'metadata copy must retain retired cache issuer provenance');
+        expect(started, isTrue);
+        expect(grant.localReadCurrent, isFalse);
+        expect(queue.queue, isEmpty,
+            reason: 'start can retire authority before the Queue commits');
+        expect(queue.queueIncarnation, 0);
+        expect(engine.model.clips, isEmpty);
+        expect(queue.timelinePositionMs, 0);
+        expect(copyClock.playCalls, 0);
+        expect(copyLoads, isEmpty);
+        return;
+      }
+      if (staleCopy || rowCleared || selectionRace) {
+        final copy =
+            copyPlaybackSourceBinding(item, item.copyWith(title: 'Copy'));
+        final copyClock = _PauseGateClock();
+        final copyLoads = <Uri>[];
+        final copyPlays = <Uri>[];
+        const secondUrl = 'https://example.com/82.mp3';
+        final secondPlayed = Completer<void>();
+        final engine = PlaybackEngine.withClock(
+            clock: copyClock,
+            voiceFactory: () => _RecordingPreviewVoice(copyLoads, copyPlays)
+              ..onPlay = (uri) {
+                if (uri == Uri.parse(secondUrl) && !secondPlayed.isCompleted) {
+                  secondPlayed.complete();
+                }
+              });
+        final queue = QueueTimelineController(engine);
+        addTearDown(() async {
+          await queue.dispose();
+          await copyClock.dispose();
+        });
+        const first = MediaItem(
+            id: '81',
+            title: 'First',
+            duration: Duration(seconds: 90),
+            extras: {'url': 'https://example.com/81.mp3'});
+        const second = MediaItem(
+            id: '82',
+            title: 'Second',
+            duration: Duration(seconds: 90),
+            extras: {'url': secondUrl});
+        await queue.setDefaultCrossfadeMs(0);
+        expect(await queue.setQueue([first, second]), isTrue);
+        await queue.play();
+        await queue.seek(const Duration(seconds: 17));
+        // An ordinary Seek acknowledges its clock before the passive Voice
+        // synchronization settles. Freeze the actually playing incumbent.
+        await Future<void>.delayed(Duration.zero);
+
+        final before = queue.queue;
+        final session = queue.session;
+        final model = engine.model;
+        final firstVoice = engine.pool.activeVoices[model.clips.first.id];
+        expect(firstVoice?.isPlaying, isTrue);
+        final beforeLoads = List.of(copyLoads);
+        final beforePlays = List.of(copyPlays);
+        final beforeIncarnation = queue.queueIncarnation;
+        final beforeSource = queue.queueSourceGeneration;
+        final beforePlay = copyClock.playCalls;
+        final beforePause = copyClock.pauseCalls;
+        final publishedRows = <List<MediaItem>>[];
+        final retirements = <int>[];
+        final rowsSub = queue.queueStream.listen(publishedRows.add);
+        final retirementsSub = queue.queueRetirements.listen(retirements.add);
+        addTearDown(rowsSub.cancel);
+        addTearDown(retirementsSub.cancel);
+        expect(issuedCachedQueueMp3Source(copy), same(grant));
+        expect(grant!.localReadCurrent, !staleCopy);
+        if (rowCleared) {
+          expect((await cache.clear()).deferredFiles, 1);
+          expect(await File(path).exists(), isTrue,
+              reason: 'the original voice still holds the old bytes');
+          expect(grant.authorizationCurrent, isTrue);
+          expect(grant.localReadCurrent, isFalse);
+        }
+
+        const target = Duration(milliseconds: 12345);
+        final selectedAtRequest = queue.snapshot.currentCueId;
+        Future<bool> replace() =>
+            queue.setQueue(rowCleared ? [first, copy] : [copy],
+                initialPosition: target,
+                guard: selectionRace
+                    ? () =>
+                        !selectionWins ||
+                        queue.snapshot.currentCueId == selectedAtRequest
+                    : null);
+        final expectedGlobal =
+            selectionRace ? session.clipAt(1)!.timelineStartMs : 17000;
+        if (selectionRace) {
+          copyClock.holdSeek = true;
+          final selecting = queue.skipToIndex(1);
+          try {
+            expect(await copyClock.seekDispatched.future.timeout(_deadline),
+                expectedGlobal);
+            final replacing = replace();
+            final result = expectLater(
+                replacing,
+                retireWhileQueued
+                    ? throwsStateError
+                    : completion(!selectionWins));
+            if (retireWhileQueued) {
+              await storage.saveTokens(
+                  accessToken: 'fresh', refreshToken: 'fresh-r');
+              expect(grant.localReadCurrent, isFalse);
+            }
+            copyClock.releaseSeek.complete();
+            await selecting.timeout(_deadline);
+            await result.timeout(_deadline);
+          } finally {
+            if (!copyClock.releaseSeek.isCompleted) {
+              copyClock.releaseSeek.complete();
+            }
+            await selecting.timeout(_deadline);
+          }
+        } else {
+          await expectLater(replace(), throwsStateError);
+        }
+
+        if (!liveWhileQueued) {
+          final expectedIndex = selectionRace ? 1 : 0;
+          final expectedItem = before[expectedIndex];
+          final expectedUri = Uri.parse(expectedItem.extras!['url'] as String);
+          expect(queue.queue, same(before),
+              reason: 'a rejected source must not replace the Queue');
+          expect(queue.session, same(session));
+          expect(queue.queueIncarnation, beforeIncarnation);
+          expect(queue.queueSourceGeneration, beforeSource);
+          expect(queue.currentIndex, expectedIndex);
+          expect(queue.snapshot.currentMediaItem, same(expectedItem));
+          expect(queue.snapshot.currentCueId, model.clips[expectedIndex].id);
+          expect(queue.snapshot.localPosition,
+              Duration(seconds: selectionRace ? 0 : 17));
+          expect(queue.timelinePositionMs, expectedGlobal);
+          expect(engine.model, same(model));
+          expect(engine.isPlaying, isTrue);
+          if (selectionRace) await secondPlayed.future.timeout(_deadline);
+          final selectedVoice =
+              engine.pool.activeVoices[model.clips[expectedIndex].id];
+          expect(selectedVoice?.isPlaying, isTrue);
+          if (!selectionRace) {
+            expect(selectedVoice, same(firstVoice));
+            expect(copyLoads, beforeLoads);
+            expect(copyPlays, beforePlays);
+          }
+          expect(copyPlays.last, expectedUri);
+          expect(copyClock.playCalls, beforePlay);
+          expect(copyClock.pauseCalls, beforePause);
+          expect(copyLoads, isNot(contains(Uri.file(path))));
+          expect(publishedRows, isNotEmpty);
+          expect(publishedRows, everyElement(same(before)));
+          expect(retirements, isEmpty);
+
+          if (rowCleared) return;
+          var retry = copy;
+          if (!selectionWins) {
+            await playback.playQueue([_track(7, seconds: 220)]);
+            retry = playback.currentItem!;
+            final freshGrant = issuedCachedQueueMp3Source(retry);
+            expect(freshGrant, isNot(same(grant)));
+            expect(freshGrant?.localReadCurrent, isTrue);
+            expect(freshGrant?.path, path);
+            expect(grant.localReadCurrent, isFalse);
+            expect(wire.requests.last.headers['Authorization'], 'Bearer fresh');
+          }
+          expect(
+              await queue.setQueue([retry], initialPosition: target), isTrue);
+          expect(queue.queue.single, same(retry));
+          expect(queue.snapshot.currentMediaItem, same(retry));
+        } else {
+          expect(queue.queue.single, same(copy));
+          expect(queue.snapshot.currentMediaItem, same(copy));
+        }
+        expect(queue.queueIncarnation, beforeIncarnation + 1);
+        expect(queue.snapshot.localPosition, target);
+        expect(engine.model.clips.single.cachedQueueMp3Source,
+            same(issuedCachedQueueMp3Source(queue.queue.single)));
+        expect(copyLoads.last, Uri.file(path));
+        expect(copyPlays.last, Uri.file(path));
+        expect(
+            engine.pool.activeVoices[engine.model.clips.single.id]?.isPlaying,
+            isTrue);
         return;
       }
       await _startHandbackPreview(playback);
@@ -3864,13 +4068,16 @@ class _RecordingPreviewVoice extends FakeVoice {
   final List<Uri>? played;
   Uri? _loaded;
   Future<void> Function(Uri)? onLoad;
+  void Function(Uri)? onPlay;
   void Function(Uri)? onSeek;
   void Function(Uri)? onRelease;
 
   @override
   Future<void> play() {
     played?.add(_loaded!);
-    return super.play();
+    final result = super.play();
+    onPlay?.call(_loaded!);
+    return result;
   }
 
   @override

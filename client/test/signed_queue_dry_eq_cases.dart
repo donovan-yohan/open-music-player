@@ -278,6 +278,7 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
           // A different dial on the same strip retains its own pending edit.
           await mouse('A', 'High', -14);
           await mouse('A', 'Mid', -14);
+          // An overwrite keeps High's first waiting position ahead of Mid.
           await mouse('A', 'High');
           await _routeFrames(tester);
           expect(writes, hasLength(1));
@@ -285,6 +286,10 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
           expect(face(high).preview, isTrue);
           held.release.complete();
           await _routeUntil(tester, () => nextReceipt.entered.isCompleted);
+          expect(writes.map((w) => (w['slot'], w['operation'], w['value'])), [
+            ('A', 'eqHigh', 6.0),
+            ('A', 'eqHigh', 0.0),
+          ]);
           expect(value('A', 'High'), '+6.0 dB');
           expect(face(high).position, .5,
               reason: 'older ACK must not erase the newer preview');
@@ -298,8 +303,8 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
                   value('A', 'Mid') == '-6.0 dB');
           expect(writes.map((w) => (w['slot'], w['operation'], w['value'])), [
             ('A', 'eqHigh', 6.0),
-            ('A', 'eqMid', -6.0),
             ('A', 'eqHigh', 0.0),
+            ('A', 'eqMid', -6.0),
           ]);
           expect(observations, 3);
           return;

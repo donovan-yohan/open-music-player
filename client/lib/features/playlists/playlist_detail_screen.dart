@@ -195,16 +195,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     super.dispose();
   }
 
-  Future<void> _createTimeline() async {
-    final playlist = _playlist;
-    final tracks = playlist?.tracks;
-    if (_creatingTimeline ||
-        playlist == null ||
-        tracks == null ||
-        tracks.isEmpty) {
-      return;
-    }
-    final router = GoRouter.of(context);
+  bool Function() _captureVisiblePlaylistRoute() {
     final playlistId = widget.playlistId;
     // A shell's leaf can still be current in its own Navigator while the
     // root covers the shell. Capture the actual routes, not GoRouter's
@@ -215,11 +206,24 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       final navigator = route.navigator;
       route = navigator == null ? null : ModalRoute.of(navigator.context);
     }
-    bool stillAtOrigin() =>
+    return () =>
         mounted &&
         widget.playlistId == playlistId &&
         origin.isNotEmpty &&
         origin.every((route) => route.isCurrent);
+  }
+
+  Future<void> _createTimeline() async {
+    final playlist = _playlist;
+    final tracks = playlist?.tracks;
+    if (_creatingTimeline ||
+        playlist == null ||
+        tracks == null ||
+        tracks.isEmpty) {
+      return;
+    }
+    final router = GoRouter.of(context);
+    final stillAtOrigin = _captureVisiblePlaylistRoute();
     final messenger = ScaffoldMessenger.of(context);
     final clips = <MixPlanClip>[];
     var cursorMs = 0;
@@ -1071,6 +1075,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
   Future<void> _playOrdinaryQueue(PlaybackState playback, List<Track> tracks,
       {int startIndex = 0}) async {
+    if (!mounted) return;
+    final stillAtOrigin = _captureVisiblePlaylistRoute();
     try {
       await playback.playQueue(
         tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
@@ -1079,7 +1085,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       );
     } on PlaylistPlaybackUnavailable catch (error) {
       if (!mounted ||
-          ModalRoute.isCurrentOf(context) != true ||
+          !stillAtOrigin() ||
           playback.playbackError != error.message) {
         return;
       }

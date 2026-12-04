@@ -201,10 +201,14 @@ class QueueTimelineController {
   }
 
   void cancelContinuation() {
+    _retireContinuation();
+    if (!_disposed) _publishSnapshot(_engine.positionMs);
+  }
+
+  void _retireContinuation() {
     _exhaustion = null;
     _continuationRevision++;
     _continuationDisposition = ContinuationDisposition.none;
-    if (!_disposed) _publishSnapshot(_engine.positionMs);
   }
 
   List<MediaItem> _queue = const [];
@@ -940,18 +944,42 @@ class QueueTimelineController {
     MixSession? session,
     bool Function()? guard,
   }) async {
-    return _enqueueCommand(() async {
-      await _setQueue(
-        items,
+    final candidate = List<MediaItem>.unmodifiable(items);
+    final cached = [
+      for (final item in candidate)
+        if (issuedCachedQueueMp3Source(item) case final grant?) grant,
+    ];
+    void requireCurrentCacheSources() {
+      // Use the issued identity, not the active-grant lookup: that would
+      // hide a retired row and let it appear to be an ordinary local path.
+      // A live local grant does not depend on the remote URL's expiry.
+      if (cached.any((grant) => !grant.localReadCurrent)) {
+        throw StateError('The selected Queue cache row is no longer available');
+      }
+    }
+
+    bool admit() {
+      if (guard?.call() == false) return false;
+      requireCurrentCacheSources();
+      return true;
+    }
+
+    // An unconditional command can park signed transport at dispatch. An
+    // already retired candidate must not claim even that early side effect.
+    if (guard == null && !_disposed) requireCurrentCacheSources();
+    return _enqueueCommand(
+      () => _setQueue(
+        candidate,
         initialIndex: initialIndex,
         initialPosition: initialPosition,
         preserveCurrentTransport: preserveCurrentTransport,
         preserveTimelineEdits: preserveTimelineEdits,
         reflowDefaultTransitionsFromIndex: reflowDefaultTransitionsFromIndex,
         session: session,
-      );
-      return true;
-    }, admission: guard == null ? null : (isCurrent: guard, refused: false));
+        cacheReplacementAdmission: cached.isEmpty ? null : admit,
+      ),
+      admission: guard == null ? null : (isCurrent: admit, refused: false),
+    );
   }
 
   /// Stage a paused checkpoint on the existing Queue command lane. The
@@ -1162,6 +1190,7 @@ class QueueTimelineController {
     bool preserveTimelineEdits = false,
     int? reflowDefaultTransitionsFromIndex,
     int? analysisReflowFromOrderIndex,
+    bool Function()? cacheReplacementAdmission,
     MixSession? session,
     bool isMixPreview = false,
     void Function(int incarnation)? onPreviewInstall,
@@ -1550,6 +1579,13 @@ class QueueTimelineController {
         }
       }
     }
+    if (cacheReplacementAdmission != null) {
+      await start();
+      // The command lane and startup can both yield. Refuse before changing
+      // the incumbent or its renderer; the legacy commit cannot await again
+      // between this check and installation. Demand still owns its own lease.
+      if (!cacheReplacementAdmission()) return false;
+    }
     if (nativeLoaded) {
       // Admit/ACK complete native candidate before publishing canonical state.
       if (wasPlaying) {
@@ -1561,7 +1597,7 @@ class QueueTimelineController {
       _admittedPreparedClock = _engine.clock;
     }
     cancelContinuation();
-    await start();
+    if (cacheReplacementAdmission == null) await start();
     if (authoredAdmission?.call() == false) return false;
     final transportUnchanged = previousCurrentIndex == requestedInitialIndex &&
         previousLocalPositionMs == requestedLocalPositionMs;
@@ -2050,6 +2086,9 @@ class QueueTimelineController {
     _playOrder = nextPlayOrder;
     if (!_isMixPreviewQueue) _ordinaryEditRevision++;
     if (_queue.isEmpty) {
+      // The outgoing EOF no longer owns either a continuation or a
+      // placement floor for the next ordinary Queue.
+      _retireContinuation();
       _cueTimeline = CueTimeline.empty;
       _processingState = ProcessingState.idle;
       await _engine.pause();

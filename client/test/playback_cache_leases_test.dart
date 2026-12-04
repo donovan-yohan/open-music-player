@@ -26,13 +26,18 @@ class _RecencyFaultStore extends FakePlaybackCacheStore {
   bool rejectDelete = false;
   bool rejectNextDelete = false;
   int rejectedDeletes = 0;
+  Future<void> Function(PlaybackCacheEntry)? beforeUpsert;
+  Future<void> Function(PlaybackCacheEntry)? afterUpsert;
+  Future<bool> Function(int)? allowDelete;
   final deleteAttempts = <int>[];
   final installedTracks = <int>[];
 
   @override
   Future<void> upsertEntry(PlaybackCacheEntry entry) async {
+    await beforeUpsert?.call(entry);
     installedTracks.add(entry.trackId);
     await super.upsertEntry(entry);
+    await afterUpsert?.call(entry);
   }
 
   @override
@@ -43,6 +48,7 @@ class _RecencyFaultStore extends FakePlaybackCacheStore {
       rejectedDeletes++;
       throw StateError('fixture: cache row deletion failed');
     }
+    if (await allowDelete?.call(trackId) == false) return;
     await super.deleteEntry(trackId);
   }
 
@@ -123,6 +129,233 @@ void main() {
     final newLease = (await newRow.acquire())!;
     expect(await File(newLease.localPath).readAsBytes(), List.filled(100, 2));
     await newLease.release();
+  });
+
+  Future<List<String>> cachePaths() async =>
+      (await dir.list().map((entity) => entity.path).toList())..sort();
+
+  test('prewrite warm failure preserves a healthy hit at the cap', () async {
+    final cache = manager(maxBytes: 100);
+    await cache.warm(1, audio(1));
+    final hit = (await cache.lookupQueueMp3(1, audio(1)))!;
+    final entered = Completer<void>(), release = Completer<void>();
+    store.beforeUpsert = (entry) async {
+      if (entry.trackId != 2) return;
+      entered.complete();
+      await release.future;
+      throw StateError('fixture: warm upsert failed before writing');
+    };
+    final warming = cache.warm(2, audio(2));
+    await entered.future;
+    release.complete();
+    await warming;
+
+    expect(store.entries.keys, [1]);
+    expect(await cache.get(1, audio(1)), hit.path);
+    final lease = (await hit.acquire())!;
+    expect(await File(lease.localPath).readAsBytes(), List.filled(100, 1));
+    await lease.release();
+    expect(await cachePaths(), [hit.path]);
+    expect(await cache.currentSizeBytes(), 100);
+
+    store.beforeUpsert = null;
+    await cache.warm(2, audio(2));
+    expect(hit.isCurrent, isFalse);
+    expect(await cachePaths(), [store.entries[2]!.localPath]);
+    expect(await cache.currentSizeBytes(), 100);
+  });
+
+  test('prewrite warm failure leaves no installed file without a row',
+      () async {
+    final cache = manager();
+    final entered = Completer<void>(), release = Completer<void>();
+    store.beforeUpsert = (_) async {
+      entered.complete();
+      await release.future;
+      throw StateError('fixture: warm upsert failed before writing');
+    };
+    final warming = cache.warm(1, audio(1));
+    await entered.future;
+    release.complete();
+    await warming;
+
+    expect(store.entries, isEmpty);
+    expect(await cachePaths(), isEmpty);
+    expect(await cache.currentSizeBytes(), 0);
+  });
+
+  test('warm committed before an upsert error keeps its matching file',
+      () async {
+    final cache = manager(maxBytes: 100);
+    await cache.warm(1, audio(1));
+    final entered = Completer<void>(), release = Completer<void>();
+    store.afterUpsert = (entry) async {
+      if (entry.trackId != 2) return;
+      entered.complete();
+      await release.future;
+      throw StateError('fixture: warm upsert acknowledgement was lost');
+    };
+    final warming = cache.warm(2, audio(2));
+    await entered.future;
+    expect(store.entries[2], isNotNull);
+    release.complete();
+    await warming;
+
+    expect(store.entries.keys, [2]);
+    final path = store.entries[2]!.localPath;
+    expect(await cache.get(2, audio(2)), path);
+    expect(await File(path).readAsBytes(), List.filled(100, 2));
+    expect(await cachePaths(), [path]);
+    expect(await cache.currentSizeBytes(), 100);
+  });
+
+  test('lost staged bytes after warm upsert do not evict the healthy hit',
+      () async {
+    final cache = manager(maxBytes: 100);
+    await cache.warm(1, audio(1));
+    final hit = (await cache.lookupQueueMp3(1, audio(1)))!;
+    final entered = Completer<void>(), release = Completer<void>();
+    store.afterUpsert = (entry) async {
+      if (entry.trackId != 2) return;
+      entered.complete();
+      await release.future;
+    };
+    final warming = cache.warm(2, audio(2));
+    try {
+      await entered.future;
+      final candidate =
+          (await cachePaths()).singleWhere((path) => path != hit.path);
+      await File(candidate).delete();
+    } finally {
+      release.complete();
+    }
+    await warming;
+
+    expect(await cache.get(1, audio(1)), hit.path);
+    expect(hit.isCurrent, isTrue);
+    expect(store.entries.keys, [1]);
+    expect(await cachePaths(), [hit.path]);
+    expect(await cache.currentSizeBytes(), 100);
+  });
+
+  test('unreadable warm outcome does not sacrifice a healthy hit', () async {
+    final cache = manager(maxBytes: 100);
+    await cache.warm(1, audio(1));
+    final hit = (await cache.lookupQueueMp3(1, audio(1)))!;
+    var unavailableReads = 0;
+    store.afterUpsert = (entry) async {
+      if (entry.trackId != 2) return;
+      store.readEntry = (id) async {
+        if (id != 2) return store.entries[id];
+        unavailableReads++;
+        throw StateError('fixture: warm row readback unavailable');
+      };
+      throw StateError('fixture: warm upsert acknowledgement was lost');
+    };
+    await cache.warm(2, audio(2));
+    expect(await cache.get(1, audio(1)), hit.path);
+    expect(unavailableReads, greaterThan(0));
+    final lease = (await hit.acquire())!;
+    expect(await File(lease.localPath).readAsBytes(), List.filled(100, 1));
+    await lease.release();
+    // The uncertain candidate may be held privately or cleaned up, but cannot
+    // claim a playable row or an unaccounted installed pathname.
+    expect(await cache.lookupQueueMp3(2, audio(2)), isNull);
+    store.readEntry = null;
+    store.afterUpsert = null;
+    expect(await cache.get(1, audio(1)), hit.path);
+    expect(await cache.currentSizeBytes(), lessThanOrEqualTo(100));
+    expect((await cachePaths()).where((path) => !path.endsWith('.part')),
+        [hit.path]);
+    await cache.warm(2, audio(2));
+    expect(await cache.get(2, audio(2)), isNotNull);
+    expect(await cache.currentSizeBytes(), 100);
+  });
+
+  for (final dropped in [false, true]) {
+    test('healthy capture survives ${dropped ? 'dropped' : 'failed'} deletion',
+        () async {
+      final cache = manager(maxBytes: 100);
+      await cache.warm(1, audio(1));
+      final hit = (await cache.lookupQueueMp3(1, audio(1)))!;
+      final entered = Completer<void>(), release = Completer<void>();
+      store.allowDelete = (id) async {
+        expect(id, 1);
+        entered.complete();
+        await release.future;
+        if (dropped) return false;
+        throw StateError('fixture: stale-row deletion failed before writing');
+      };
+      final newer = audio(1, version: 'v2');
+      final invalidation = cache.get(1, newer);
+      await entered.future;
+      expect(hit.isCurrent, isFalse, reason: 'a deletion is still in flight');
+      release.complete();
+      expect(await invalidation, isNull);
+      expect(store.entries[1]!.localPath, hit.path);
+      expect(hit.isCurrent, isTrue);
+      final lease = (await hit.acquire())!;
+      expect(await File(lease.localPath).readAsBytes(), List.filled(100, 1));
+      await lease.release();
+
+      store.allowDelete = null;
+      expect(await cache.get(1, newer), isNull);
+      expect(hit.isCurrent, isFalse);
+      expect(await hit.acquire(), isNull);
+      expect(await File(hit.path).exists(), isFalse);
+    });
+  }
+
+  test('dropped eviction deletion does not free capacity for a warm', () async {
+    final cache = manager(maxBytes: 100);
+    await cache.warm(1, audio(1));
+    final hit = (await cache.lookupQueueMp3(1, audio(1)))!;
+    store.allowDelete = (id) async => id != 1;
+    await cache.warm(2, audio(2));
+
+    expect(store.deleteAttempts, contains(1));
+    expect(store.entries.keys, [1]);
+    expect(await cache.get(1, audio(1)), hit.path);
+    expect(hit.isCurrent, isTrue);
+    expect(await cachePaths(), [hit.path]);
+    expect(await cache.currentSizeBytes(), 100);
+  });
+
+  test('unsettled provisional metadata hides the row and preserves the cap',
+      () async {
+    final cache = manager(maxBytes: 100);
+    await cache.warm(1, audio(1));
+    final hit = (await cache.lookupQueueMp3(1, audio(1)))!;
+    store.allowDelete = (id) async => id != 2;
+    store.afterUpsert = (entry) async {
+      if (entry.trackId != 2) return;
+      store.readEntry = (id) async {
+        if (id == 2) throw StateError('fixture: row readback unavailable');
+        return store.entries[id];
+      };
+      throw StateError('fixture: provisional upsert acknowledgement was lost');
+    };
+    await cache.warm(2, audio(2));
+    store.readEntry = null;
+    store.afterUpsert = null;
+    expect(await cache.get(1, audio(1)), hit.path);
+    final provisional = store.entries[2]!;
+    expect(await cachePaths(), [hit.path]);
+    expect(await cache.get(2, audio(2)), isNull);
+    expect(await cache.acquirePath(provisional.localPath, trackId: 2), isNull);
+    expect(await cache.currentSizeBytes(), 100);
+
+    final beforeBlockedWarm = calls;
+    await cache.warm(3, audio(3));
+    expect(calls, beforeBlockedWarm);
+    expect(store.entries.keys, [1, 2]);
+    expect(hit.isCurrent, isTrue);
+
+    store.allowDelete = null;
+    await cache.warm(3, audio(3));
+    expect(store.entries.keys, [3]);
+    expect(await cachePaths(), [store.entries[3]!.localPath]);
+    expect(await cache.currentSizeBytes(), 100);
   });
 
   test('Queue row custody does not require sparse legacy rows to certify DJ',

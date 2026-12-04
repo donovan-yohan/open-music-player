@@ -2197,7 +2197,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt) {
-    guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal else { return }
+    // TOP_BEGIN reserves the next input traversal on admission. A passive
+    // desktop read can still see the predecessor until that block completes.
+    guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal,
+      cursor.traversal >= (b.midiAnchor?.traversal ?? 0) else { return }
     let t = cursor.native
     let inGesture = t.top_gesture != 0 || t.rim_gesture != 0
     if let ordinary = b.ordinary {

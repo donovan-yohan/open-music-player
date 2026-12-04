@@ -323,6 +323,13 @@ void _hotCueRouteCase(TestWidgetsFlutterBinding binding) {
         frames['A'] = 399.25;
         frames['B'] = 719.75;
         await _routeUntil(tester, () => cursorReads.length == 2);
+        final clearB = _rk('queue_dj_hot_cue_clear_B');
+        String clearLabel() =>
+            (tester.widget<TextButton>(clearB).child as Text).data!;
+        expect(clearLabel(), 'Clear…');
+        await tester.tap(clearB);
+        await tester.pump();
+        expect(clearLabel(), 'Cancel clear');
         await tester.tap(pad('A'));
         press('B', false);
         await _routeUntil(
@@ -340,6 +347,14 @@ void _hotCueRouteCase(TestWidgetsFlutterBinding binding) {
               ('A', 19, 5, 103.25, 2, null),
               ('B', 27, 6, 203.5, 4, 'B-down')
             ]));
+        expect(enabled('B'), false);
+        expect(clearLabel(), 'Cancel clear');
+        expect(tester.widget<TextButton>(clearB).onPressed, isNotNull);
+        await tester.tap(clearB);
+        await tester.pump();
+        expect(clearLabel(), 'Clear…');
+        expect(enabled('B'), false, reason: 'cancel only changes the view');
+        expect(submissions, hasLength(2));
         traversals['A'] = sequences['A']!;
         exactReceipts.add('B');
         await _routeFrames(tester);

@@ -636,8 +636,17 @@ extension _OccupiedQueue on _SignedQueue {
         _pairFrontier =
             _SignedQueue._int(reply, 'structuralSequence', min: sequence);
         possiblyAdmitted = false;
-        final applied = current() && reply['status'] == 'applied';
-        if (applied && slot == null) _crossfaderSequence = sequence;
+        final acknowledged = reply['status'] == 'applied';
+        // A retired view cannot publish the result, but the active pair
+        // still needs its exact acknowledged sequence at the close cutoff.
+        if (acknowledged &&
+            slot == null &&
+            a != null &&
+            peer != null &&
+            _ownsPair(a, primary, peer)) {
+          _crossfaderSequence = sequence;
+        }
+        final applied = acknowledged && current();
         return applied ? SignedQueueMixerOutcome.applied : missed();
       }
       return missed();

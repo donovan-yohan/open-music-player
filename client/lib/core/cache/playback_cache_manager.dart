@@ -207,6 +207,7 @@ class PlaybackCacheManager {
         if (!current()) return null;
         final row = await _store.getEntry(descriptor.trackId);
         if (row == null ||
+            _isUninstalledWarm(row) ||
             row.fileSizeBytes != size ||
             row.isStaleAgainstDescriptor(
                 etag: descriptor.etag,
@@ -258,7 +259,7 @@ class PlaybackCacheManager {
       });
       if (!await verified(staged)) return null;
       return await _commit(() async {
-        final bytes = await _store.totalSizeBytes() +
+        final bytes = await _committedRowBytes() +
             _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes);
         // Do not evict an ordinary playback row to make this lease fit.
         if (!current() || bytes + size > maxBytes) return null;
@@ -303,6 +304,20 @@ class PlaybackCacheManager {
   // A failed metadata deletion must not let a later healthy touch grant the
   // same bad row. Match the persisted identity, not just its track or path.
   final _knownCorruptRows = <int, PlaybackCacheEntry>{};
+  // A metadata reservation is not a hit. If cleanup cannot settle, this
+  // single slot fences that exact row and prevents further warm publications.
+  PlaybackCacheEntry? _uninstalledWarm;
+
+  bool _isUninstalledWarm(PlaybackCacheEntry row) {
+    final reserved = _uninstalledWarm;
+    return reserved != null && _rowIdentity(row) == _rowIdentity(reserved);
+  }
+
+  Future<int> _committedRowBytes() async {
+    if (_uninstalledWarm == null) return _store.totalSizeBytes();
+    return (await _store.getAllEntries()).fold<int>(0,
+        (sum, row) => sum + (_isUninstalledWarm(row) ? 0 : row.fileSizeBytes));
+  }
 
   Future<QueueMp3CacheRow?> lookupQueueMp3(
           int trackId, SignedAudioDescriptor descriptor) =>
@@ -568,6 +583,7 @@ class PlaybackCacheManager {
           final row = await _store.getEntry(descriptor.trackId);
           if (!current() ||
               row == null ||
+              _isUninstalledWarm(row) ||
               path != null && row.localPath != path ||
               !_queueMp3RowCurrent(row.localPath) ||
               _isKnownCorrupt(row) ||
@@ -623,7 +639,7 @@ class PlaybackCacheManager {
         if (await FileSystemEntity.type(output, followLinks: false) !=
                 FileSystemEntityType.file ||
             await File(output).length() != bytes ||
-            await _store.totalSizeBytes() +
+            await _committedRowBytes() +
                     _retired.values
                         .fold<int>(0, (sum, e) => sum + e.fileSizeBytes) +
                     bytes >
@@ -692,7 +708,9 @@ class PlaybackCacheManager {
               : [if (await _store.getEntry(trackId) case final row?) row];
           for (final entry in entries) {
             if (entry.localPath != path) continue;
-            if (_isKnownCorrupt(entry)) return null;
+            if (_isKnownCorrupt(entry) || _isUninstalledWarm(entry)) {
+              return null;
+            }
             final file = File(path);
             if (!await file.exists()) return null;
             final size = await file.length();
@@ -771,7 +789,7 @@ class PlaybackCacheManager {
       // A failed owner deletion doesn't make the exact quarantined row
       // discoverable or give a speculative get/warm permission to retry it.
       // Check quarantine before the descriptor can classify it as stale.
-      if (_isKnownCorrupt(entry)) return null;
+      if (_isKnownCorrupt(entry) || _isUninstalledWarm(entry)) return null;
       if (entry.isStaleAgainstDescriptor(
         etag: descriptor.etag,
         storageKeyVersion: descriptor.storageKeyVersion,
@@ -904,7 +922,11 @@ class PlaybackCacheManager {
       if (await get(trackId, descriptor) != null) return;
       // A retained row could not be migrated safely (for example it is pinned).
       // Re-downloading those same bytes cannot fix that; keep ownership intact.
-      if (await _commit(() => _store.getEntry(trackId)) != null) return;
+      if (await _commit(() async =>
+          !await _discardUninstalledWarm() ||
+          await _store.getEntry(trackId) != null)) {
+        return;
+      }
 
       final dir = await _cacheDirectoryProvider();
       await Directory(dir).create(recursive: true);
@@ -941,18 +963,18 @@ class PlaybackCacheManager {
         return;
       }
 
-      // Capacity and pathname ownership must be decided in the same commit
-      // lane as eviction and publication, not from pre-transfer observations.
       await _commit(() async {
-        if (!current()) {
-          await deleteFileQuietly(partPath!);
-          return;
-        }
+        if (!current() || !await _discardUninstalledWarm()) return;
         final entries = await _store.getAllEntries();
+        final retainedBytes =
+            _retired.values.fold<int>(0, (sum, row) => sum + row.fileSizeBytes);
+        final fixedBytes = entries.fold<int>(
+            retainedBytes,
+            (sum, row) =>
+                sum + (_isFixedForWarm(row, protect) ? row.fileSizeBytes : 0));
         if (entries.any((entry) => entry.trackId == trackId) ||
-            !await _makeRoomForWarm(entries, actualSize, protect, current) ||
+            fixedBytes + actualSize > maxBytes ||
             !current()) {
-          await deleteFileQuietly(partPath!);
           return;
         }
         // A row owns its persisted path, even if it is not the canonical
@@ -962,7 +984,9 @@ class PlaybackCacheManager {
             _retired.containsKey(path) ||
             entries.any((entry) => entry.localPath == path);
         var finalPath = localPath;
-        while (ownsPath(finalPath)) {
+        while (ownsPath(finalPath) ||
+            await FileSystemEntity.type(finalPath, followLinks: false) !=
+                FileSystemEntityType.notFound) {
           finalPath = p.join(dir, '$trackId-${_nextFileId++}.$extension');
         }
         final entry = PlaybackCacheEntry(
@@ -975,18 +999,80 @@ class PlaybackCacheManager {
           urlIdentity: audioObjectIdentity(descriptor.url),
           lastAccessedAt: _clock().toUtc(),
         );
-        await partFile.rename(finalPath);
-        await _store.upsertEntry(entry);
-        _knownCorruptRows.remove(trackId); // These bytes are freshly installed.
+        if (!current()) return;
+
+        // Publish metadata provisionally, while the bytes are still a part.
+        // The entire reservation is in the commit lane: no cache consumer
+        // can see the row as a hit until it has both a file and capacity.
+        _uninstalledWarm = entry;
+        try {
+          bool canInstall() =>
+              current() &&
+              FileSystemEntity.typeSync(partFile.path, followLinks: false) ==
+                  FileSystemEntityType.file &&
+              partFile.lengthSync() == actualSize &&
+              FileSystemEntity.typeSync(finalPath, followLinks: false) ==
+                  FileSystemEntityType.notFound;
+          if (!await _writeWarmRow(entry) ||
+              !canInstall() ||
+              !await _makeRoomForWarm(
+                  entries, actualSize, protect, canInstall) ||
+              !canInstall()) {
+            return;
+          }
+          partFile.renameSync(finalPath);
+          _uninstalledWarm = null;
+          _knownCorruptRows
+              .remove(trackId); // These bytes are freshly installed.
+        } finally {
+          await _discardUninstalledWarm();
+        }
       });
     } catch (error) {
-      if (partPath != null) {
-        await deleteFileQuietly(partPath);
-      }
       // Cache warming must never break playback.
       if (kDebugMode) {
         debugPrint('Playback cache warm failed for track $trackId: $error');
       }
+    } finally {
+      if (partPath != null) await deleteFileQuietly(partPath);
+    }
+  }
+
+  Future<bool> _writeWarmRow(PlaybackCacheEntry entry) async {
+    try {
+      await _store.upsertEntry(entry);
+    } catch (_) {
+      // Losing an acknowledgement is not proof the row was never written.
+    }
+    try {
+      final row = await _store.getEntry(entry.trackId);
+      return row != null && _rowIdentity(row) == _rowIdentity(entry);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _discardUninstalledWarm() async {
+    final entry = _uninstalledWarm;
+    if (entry == null) return true;
+    Future<bool> reservationExists() async => (await _store.getAllEntries())
+        .any((row) => _rowIdentity(row) == _rowIdentity(entry));
+    try {
+      // Failed point readback cannot authorize eviction. Use an inventory
+      // read only to clean up our exact reservation, never a successor or
+      // a file that appeared independently at the uninstalled destination.
+      if (await reservationExists()) {
+        try {
+          await _store.deleteEntry(entry.trackId);
+        } catch (_) {
+          // The deletion might have committed before throwing.
+        }
+        if (await reservationExists()) return false;
+      }
+      _uninstalledWarm = null;
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -1000,27 +1086,27 @@ class PlaybackCacheManager {
   /// explicit Clear may retry their failed deletion. Do not purge healthy
   /// rows if the incoming bytes cannot fit even after all eligible evictions.
   Future<bool> _makeRoomForWarm(List<PlaybackCacheEntry> entries, int bytes,
-      Set<int> protect, bool Function() current) async {
+      Set<int> protect, bool Function() canInstall) async {
     var fixed = _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes);
     var total = fixed;
     for (final entry in entries) {
       total += entry.fileSizeBytes;
       if (_isFixedForWarm(entry, protect)) fixed += entry.fileSizeBytes;
     }
-    if (fixed + bytes > maxBytes || !current()) return false;
+    if (fixed + bytes > maxBytes || !canInstall()) return false;
     if (total + bytes <= maxBytes) return true;
 
     entries.sort((a, b) => a.lastAccessedAt.compareTo(b.lastAccessedAt));
     for (final entry in entries) {
       if (_isFixedForWarm(entry, protect)) continue;
       final row = await _store.getEntry(entry.trackId);
-      if (!current() ||
+      if (!canInstall() ||
           row == null ||
           _rowIdentity(row) != _rowIdentity(entry)) {
         return false;
       }
       if (_isFixedForWarm(row, protect)) continue;
-      await _invalidate(row);
+      if (!await _invalidate(row)) return false;
       if (!_retired.containsKey(entry.localPath)) total -= entry.fileSizeBytes;
       if (total + bytes <= maxBytes) return true;
     }
@@ -1039,13 +1125,19 @@ class PlaybackCacheManager {
       token.cancel('cache cleared');
     }
     return _commit(() async {
+      await _discardUninstalledWarm();
+      final retainedPaths = <String>{};
+      var failedFiles = 0;
       for (final entry in await _store.getAllEntries()) {
-        await _invalidate(entry);
+        if (_isUninstalledWarm(entry) || !await _invalidate(entry)) {
+          retainedPaths.add(entry.localPath);
+          failedFiles++;
+        }
       }
       for (final entry in _retired.values.toList()) {
         if (!_pins.containsKey(entry.localPath)) await _deleteRetired(entry);
       }
-      var failedFiles =
+      failedFiles +=
           _retired.keys.where((path) => !_pins.containsKey(path)).length;
       try {
         final directory = Directory(await _cacheDirectoryProvider());
@@ -1054,7 +1146,8 @@ class PlaybackCacheManager {
             if (entity is File &&
                 entity.path != _queueWavePath &&
                 !_pins.containsKey(entity.path) &&
-                !_retired.containsKey(entity.path)) {
+                !_retired.containsKey(entity.path) &&
+                !retainedPaths.contains(entity.path)) {
               try {
                 await entity.delete();
               } catch (_) {
@@ -1078,19 +1171,46 @@ class PlaybackCacheManager {
   }
 
   Future<int> currentSizeBytes() => _commit(() async =>
-      await _store.totalSizeBytes() +
+      await _committedRowBytes() +
       _retired.values.fold<int>(0, (sum, e) => sum + e.fileSizeBytes));
 
-  Future<void> _invalidate(PlaybackCacheEntry entry) async {
-    _queueMp3Rows.remove(entry.localPath);
-    _invalidating.add(entry.localPath);
+  void _retireQueueCapture(PlaybackCacheEntry entry) {
+    final observed = _queueMp3Rows[entry.localPath];
+    if (observed != null && _rowIdentity(observed.row) == _rowIdentity(entry)) {
+      _queueMp3Rows.remove(entry.localPath);
+    }
+  }
+
+  Future<bool> _invalidate(PlaybackCacheEntry entry) async {
+    final path = entry.localPath;
+    if (_isKnownCorrupt(entry)) _retireQueueCapture(entry);
+    _invalidating.add(path);
     try {
-      await _store.deleteEntry(entry.trackId);
+      try {
+        await _store.deleteEntry(entry.trackId);
+      } catch (_) {
+        // Readback distinguishes a failed deletion from a lost ack.
+      }
+      PlaybackCacheEntry? retained;
+      try {
+        retained = await _store.getEntry(entry.trackId);
+      } catch (_) {
+        try {
+          retained = (await _store.getAllEntries())
+              .where((row) => row.trackId == entry.trackId)
+              .firstOrNull;
+        } catch (_) {
+          return false;
+        }
+      }
+      if (retained != null) return false;
+      _retireQueueCapture(entry);
       if (_isKnownCorrupt(entry)) _knownCorruptRows.remove(entry.trackId);
-      _retired[entry.localPath] = entry;
-      if (!_pins.containsKey(entry.localPath)) await _deleteRetired(entry);
+      _retired[path] = entry;
+      if (!_pins.containsKey(path)) await _deleteRetired(entry);
+      return true;
     } finally {
-      _invalidating.remove(entry.localPath);
+      _invalidating.remove(path);
     }
   }
 

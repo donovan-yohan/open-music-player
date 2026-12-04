@@ -1661,7 +1661,7 @@ class _HotCueBankState extends State<_HotCueBank> {
                     visualDensity: VisualDensity.compact,
                     textStyle: theme.textTheme.labelSmall,
                   ),
-                  onPressed: canClear
+                  onPressed: clear || canClear
                       ? () {
                           if (inputCurrent()) setClear(!clear);
                         }

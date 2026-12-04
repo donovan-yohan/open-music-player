@@ -207,6 +207,51 @@ void _playlistAvailabilityCases(TestWidgetsFlutterBinding binding) {
     expect(f.http.requests.map((call) => call.method), ['GET']);
   });
 
+  _availabilityTest('a root delete dialog suppresses held playlist feedback',
+      (tester) async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final f = await _mountAvailabilityPlaylist(tester, binding,
+        ids: [19, 27], missingArtifact: {19, 27}, reply: (_) async {
+      entered.complete();
+      await release.future;
+      return null;
+    });
+    final action = await _submitMountedPlaylistPlay(tester);
+    try {
+      await _routeUntil(tester, () => entered.isCompleted);
+      expect(action.completed(), isFalse);
+      final playContext = tester.element(_playlistPlayButton);
+      final leaf = ModalRoute.of(playContext)!;
+      final enclosing = ModalRoute.of(leaf.navigator!.context)!;
+      expect((leaf.isCurrent, enclosing.isCurrent), (true, true));
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await _routeFrames(tester);
+      await tester.tap(find.text('Delete'));
+      await _routeFrames(tester);
+      expect(find.text('Delete playlist?'), findsOneWidget);
+      expect((leaf.isCurrent, enclosing.isCurrent), (true, false));
+      release.complete();
+      await _routeUntil(tester, action.completed);
+      expect(action.outcome(), isNull);
+      expect(f.requests, [
+        [19, 27]
+      ]);
+      expect(f.audio.plays, isEmpty);
+      const message =
+          'No tracks in this playlist can play. Check your Library.';
+      expect(f.audio.state.playbackError, message);
+      expect(find.text(message, skipOffstage: false), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await _routeFrames(tester);
+      expect(find.text(message), findsNothing);
+      expect(f.http.requests.map((call) => call.method), ['GET']);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      await _routeUntil(tester, action.completed);
+    }
+  });
+
   _availabilityTest('an unavailable last row does not wrap to earlier tracks',
       (tester) async {
     final f = await _mountAvailabilityPlaylist(tester, binding,

@@ -51,29 +51,32 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
   Future<void> _send(
       Future<DesktopDjTempoResult> Function(double) submit) async {
     _sending = true;
-    var retries = 0;
     try {
       while (mounted && _unsent != null) {
         final speed = _unsent!;
         _unsent = null;
-        final result = await submit(speed);
-        if (!mounted) return;
-        if (result == DesktopDjTempoResult.pending &&
-            _unsent == null &&
-            retries++ < 32) {
-          _unsent = speed;
+        var result = await submit(speed);
+        // Only the current target spends this retry budget. A pointer edit
+        // can replace it while either the reply or the backoff is pending.
+        for (var retries = 0;
+            mounted &&
+                _unsent == null &&
+                result == DesktopDjTempoResult.pending &&
+                retries < 32;
+            retries++) {
           await Future<void>.delayed(const Duration(milliseconds: 16));
-        } else if (_unsent == null) {
-          if (result == DesktopDjTempoResult.submitted &&
-              widget.frame?.baseRate != speed) {
-            _expiry = Timer(const Duration(milliseconds: 600), () {
-              if (mounted) setState(() => _requested = null);
-            });
-          } else {
-            setState(() => _requested = null);
-          }
+          if (!mounted || _unsent != null) break;
+          result = await submit(speed);
+        }
+        if (!mounted) return;
+        if (_unsent != null) continue;
+        if (result == DesktopDjTempoResult.submitted &&
+            widget.frame?.baseRate != speed) {
+          _expiry = Timer(const Duration(milliseconds: 600), () {
+            if (mounted) setState(() => _requested = null);
+          });
         } else {
-          retries = 0; // A fresh pointer target supersedes the pending retry.
+          setState(() => _requested = null);
         }
       }
     } finally {
