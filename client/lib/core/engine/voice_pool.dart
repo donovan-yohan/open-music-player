@@ -118,7 +118,7 @@ class VoicePool {
   final int _warmSpareVoices;
   final Duration _prepareTimeout;
   // Ordinary preparation's soft late-join budget is not a failure deadline
-  // for a cold signed load. Bound just the selected renewal's Load ACK.
+  // for a cold signed load. Selected renewal shares this longer ACK budget.
   static const _renewalLoadTimeout = Duration(seconds: 15);
   final Duration _lookAhead;
   final Duration _driftCheckInterval;
@@ -173,6 +173,7 @@ class VoicePool {
   int? _pendingLevelUpdateMs;
   Future<void> _syncChain = Future<void>.value();
   int _parkedLeavingDrains = 0;
+  int _detachedRenewalDrains = 0;
   Completer<void>? _leavingChanged;
   Future<void>? _stopFuture;
   Future<void>? _disposeFuture;
@@ -667,14 +668,13 @@ class VoicePool {
             final acknowledgedTrial = trialModelRevision != null &&
                 _sourceOwners[entry.value]?.parkedRenewalLoadRevision ==
                     trialModelRevision;
-            final drain = _discardClip(entry.key, entry.value);
             if (preparedForPublication || acknowledgedTrial) {
               // Authorization can retire after native Load ACK but before
               // publication preparation succeeds. The exact parked trial's
               // native tail owns its unload and lease, not the Queue lane.
-              unawaited(drain);
+              _discardDetachedRenewal(entry.key, entry.value);
             } else {
-              await drain;
+              await _discardClip(entry.key, entry.value);
             }
           }
           if (ownsModel() && _clock.positionMs != incumbentMs) {
@@ -1539,19 +1539,50 @@ class VoicePool {
     }
   }
 
+  void _discardDetachedRenewal(String clipId, Voice voice,
+      {bool preservePeerReads = false}) {
+    _detachedRenewalDrains++;
+    unawaited(_discardClip(clipId, voice, preservePeerReads: preservePeerReads)
+        .whenComplete(() {
+      _detachedRenewalDrains--;
+      _wakeLeavingSync();
+    }));
+  }
+
   Future<_PreparedVoice?> _prepareNewVoice(
       MixClip clip, int globalMs, int generation,
       {bool Function()? stillCurrent,
       _RenewalLoadWindow? renewal,
       int? seekRevision,
       bool clockDriven = false}) async {
+    final modelRevision = _modelRevision;
     bool ownsSchedule() =>
         _started &&
         generation == _generation &&
         clip.borrowedSourceCurrent &&
         stillCurrent?.call() != false;
-    if (!ownsSchedule() || !_authoredDemandCurrent(clip, seekRevision)) {
+    bool canPrepare() =>
+        ownsSchedule() &&
+        modelRevision == _modelRevision &&
+        _authoredDemandCurrent(clip, seekRevision) &&
+        renewal?.canLoad?.call() != false;
+    if (!canPrepare()) {
       return null;
+    }
+    if (renewal != null) {
+      // A detached trial frees neither capacity nor its bytes until native
+      // unload AND lease release settle. Only selected renewal demand waits;
+      // a spare is usable immediately, and a failed drain is not capacity.
+      while (_idleVoices.isEmpty && _detachedRenewalDrains != 0) {
+        if (!await renewal
+            .acknowledges((_leavingChanged ??= Completer<void>()).future)) {
+          if (!canPrepare()) return null;
+          throw TimeoutException('No voice became available for source renewal',
+              _renewalLoadTimeout);
+        }
+        if (!canPrepare()) return null;
+      }
+      if (renewal.expired) return null;
     }
     final voice = _acquireIdleVoice();
     if (voice == null) return null;
@@ -1649,8 +1680,8 @@ class VoicePool {
         if (owner.parkedRenewalLoadRevision != null) {
           // The decoder acknowledged Load, but this source may no longer be
           // admitted. Detach without publishing or waiting for native reclaim.
-          unawaited(
-              _discardClip(clip.id, voice, preservePeerReads: preservePeers));
+          _discardDetachedRenewal(clip.id, voice,
+              preservePeerReads: preservePeers);
         } else {
           await _releaseClip(clip.id, voice, preservePeerReads: preservePeers);
         }
@@ -2122,7 +2153,7 @@ class VoicePool {
           if (tuningMs == null) return;
           if (!alignedAt(tuningMs)) continue;
           await _applyPlaybackTuning(voice, clip, tuningMs,
-              revokeReadOnFailure: false);
+              revokeReadOnFailure: false, controlsCurrent: ownsControls);
           final playMs = livePosition();
           if (playMs == null) return;
           if (!alignedAt(playMs)) continue;
@@ -2148,7 +2179,7 @@ class VoicePool {
       traversal = owner.traversal;
       if (!ownsControls()) return;
       await _applyPlaybackTuning(voice, clip, currentMs,
-          revokeReadOnFailure: false);
+          revokeReadOnFailure: false, controlsCurrent: ownsControls);
       if (!ownsControls()) return;
       await _setVoiceVolume(voice, clip.gainAt(currentMs),
           revokeReadOnFailure: false);
@@ -2905,6 +2936,7 @@ class VoicePool {
     MixClip clip,
     int globalMs, {
     bool revokeReadOnFailure = true,
+    bool Function()? controlsCurrent,
   }) {
     return _applySpeedAndPitch(
       voice,
@@ -2912,6 +2944,7 @@ class VoicePool {
       clip.rateAutomation.pitchMode,
       clipId: clip.id,
       revokeReadOnFailure: revokeReadOnFailure,
+      controlsCurrent: controlsCurrent,
     );
   }
 
@@ -2920,7 +2953,10 @@ class VoicePool {
   }
 
   Future<void> _applySpeedAndPitch(Voice voice, double rate, String pitchMode,
-      {String? clipId, bool revokeReadOnFailure = true}) async {
+      {String? clipId,
+      bool revokeReadOnFailure = true,
+      bool Function()? controlsCurrent}) async {
+    if (controlsCurrent?.call() == false) return;
     final safeRate = rate.clamp(0.5, 2.0).toDouble();
     final pitchFactor = pitchFactorForRate(
       rate: safeRate,
@@ -2933,20 +2969,27 @@ class VoicePool {
         (previous.pitchFactor - pitchFactor).abs() >= _tuningPitchEpsilon;
 
     final appliedSpeed = speedChanged ? safeRate : previous.speed;
-    bool? pitchSupported = previous?.pitchSupported;
+    final bool pitchSupported;
     final appliedPitchFactor =
         pitchChanged ? pitchFactor : previous.pitchFactor;
     final owner = _sourceOwners[voice];
     if (safeRate != 1 || pitchFactor != 1) owner?.playAlongLifetime = null;
+    if (controlsCurrent != null && (speedChanged || pitchChanged)) {
+      // A late join may be superseded while a submitted control's reply is
+      // held. Its successor cannot skip retuning against the pre-command cache.
+      _voiceTuning.remove(voice);
+    }
     try {
       if (speedChanged) await voice.setSpeed(safeRate);
-      if (pitchChanged || pitchSupported == null) {
-        pitchSupported = await voice.setPitch(pitchFactor);
-      }
+      if (controlsCurrent?.call() == false) return;
+      pitchSupported = pitchChanged
+          ? await voice.setPitch(pitchFactor)
+          : previous.pitchSupported;
     } catch (_) {
       if (revokeReadOnFailure) owner?.revokeRead(terminal: true);
       rethrow;
     }
+    if (controlsCurrent?.call() == false) return;
     _voiceTuning[voice] = _PlaybackTuningState(
       speed: appliedSpeed,
       pitchFactor: appliedPitchFactor,

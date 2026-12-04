@@ -126,7 +126,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   bool _isPlaying = false;
   ({String message, _OrdinaryResumeRefusal? resume})? _playbackFailure;
-  String? get _playbackError => _playbackFailure?.message;
+  _OrdinaryResumeRefusal? get _currentResumeRefusal {
+    final refusal = _playbackFailure?.resume;
+    return refusal?.selection == _queueController.publishedSelection
+        ? refusal
+        : null;
+  }
+
+  String? get _playbackError => _playbackFailure?.resume == null
+      ? _playbackFailure?.message
+      : _currentResumeRefusal?.error.message;
   set _playbackError(String? message) {
     _playbackFailure =
         message == null ? null : (message: message, resume: null);
@@ -265,12 +274,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       message: error.message,
       resume: (
         error: error,
-        queueIncarnation: _queueController.queueIncarnation,
-        cueId: snapshot.currentCueId,
+        selection: _queueController.publishedSelection,
       ),
     );
     _ordinaryResumeRefusals[error] =
-        () => current() && identical(_playbackFailure?.resume?.error, error);
+        () => current() && identical(_currentResumeRefusal?.error, error);
     notifyListeners();
   }
 
@@ -2502,12 +2510,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _editedMixPreviewLoan = null;
     }
     final selected = snapshot;
-    final shownRefusal = _playbackFailure?.resume;
-    final priorRefusal =
-        shownRefusal?.queueIncarnation == _queueController.queueIncarnation &&
-                shownRefusal?.cueId == selected.currentCueId
-            ? shownRefusal
-            : null;
+    final priorRefusal = _currentResumeRefusal;
     final nativeSelected = _queueController.engine.usesNativeBackend;
     final preparedTarget = _queueController.capturePreparedPlayTarget();
     final renewing = _queueController.capturePlayDuringSourceRenewal(selected);
@@ -2580,9 +2583,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           _refuseExpiredOrdinaryResume(attempt.trackId, attempt.current);
         }
       } else if (priorRefusal != null &&
-          priorRefusal.queueIncarnation == _queueController.queueIncarnation &&
-          priorRefusal.cueId == snapshot.currentCueId &&
-          identical(_playbackFailure?.resume?.error, priorRefusal.error)) {
+          identical(_currentResumeRefusal?.error, priorRefusal.error)) {
         _playbackError = null;
         notifyListeners();
       }
@@ -3496,8 +3497,7 @@ typedef _OrdinaryPlayTarget = ({
 
 typedef _OrdinaryResumeRefusal = ({
   SignedAudioUrlException error,
-  int queueIncarnation,
-  String? cueId,
+  ({int incarnation, int cueRevision}) selection,
 });
 
 typedef _MixPreviewPause = ({

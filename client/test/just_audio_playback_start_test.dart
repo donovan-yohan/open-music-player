@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
+import 'package:open_music_player/core/engine/tempo_automation.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/timeline_model.dart';
 import 'package:open_music_player/core/engine/voice.dart';
@@ -17,6 +18,183 @@ const _codec = StandardMethodCodec();
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final boundary in ['speed', 'pitch', 'neutral', 'current']) {
+    test('late-join tuning receipt: $boundary', () async {
+      final rig = _Rig(prepareTimeout: const Duration(milliseconds: 30));
+      final loadEntered = Completer<void>();
+      final loadReply = Completer<void>();
+      final tuningEntered = Completer<void>();
+      final tuningReply = Completer<void>();
+      final returned = Completer<void>();
+      final fallback = <Set<String>>[];
+      final statuses = <Map<String, VoiceEventKind>>[];
+      final pool = rig.engine.pool;
+      final fallbackSub = pool.pitchFallbackClipIdsStream.listen(fallback.add);
+      final statusSub = pool.voiceStatusStream.listen(statuses.add);
+      final neutral = boundary == 'neutral';
+      final current = boundary == 'current';
+      final heldMethod = boundary == 'pitch' ? 'setPitch' : 'setSpeed';
+      MixClip clip(String id, {int at = 0, PlaybackRateAutomation? rate}) =>
+          MixClip(
+            audioSourceRef: 'https://fixture.invalid/$id.wav',
+            rateAutomation: rate ?? const PlaybackRateAutomation(),
+            placement: TimelineClip.clamped(
+                id: id,
+                trackId: id,
+                sourceDurationMs: 60000,
+                sourceStartMs: 0,
+                sourceEndMs: 60000,
+                timelineStartMs: at),
+          );
+      final peer = clip('main');
+      final join = clip('join',
+          at: 5000,
+          rate: PlaybackRateAutomation(
+              pitchMode: neutral ? pitchModePreserve : pitchModeFollowTempo,
+              segments: neutral
+                  ? const [
+                      PlaybackRateSegment(
+                          startMs: 6000,
+                          endMs: 7900,
+                          startRate: 1.2,
+                          endRate: 1)
+                    ]
+                  : const [
+                      PlaybackRateSegment(
+                          startMs: 5000,
+                          endMs: 9000,
+                          startRate: 1,
+                          endRate: 1.4)
+                    ]));
+      final oldRate = join.playbackRateAt(6000);
+      final freshRate = join.playbackRateAt(7900);
+      try {
+        await rig.engine.start();
+        await rig.engine.loadMix(TimelineModel(clips: [peer, join]));
+        final main = await rig.endpoint.next();
+        await rig.engine.play();
+        await main.plays.next();
+        (await main.samples.next()).complete(0);
+        final started = rig.released;
+        (await main.samples.next()).complete(25000);
+        await started;
+
+        rig.onNextEndpoint = (endpoint) {
+          endpoint.beforeLoadReply = () async {
+            loadEntered.complete();
+            await loadReply.future;
+          };
+          endpoint.onTune = (method, value) async {
+            if (method == heldMethod &&
+                value == oldRate &&
+                !tuningEntered.isCompleted) {
+              tuningEntered.complete();
+              await tuningReply.future;
+              endpoint.tuningWire.add(('returned $method', value));
+              returned.complete();
+            }
+            if (neutral && method == 'setPitch') {
+              throw MissingPluginException('Darwin has no setPitch');
+            }
+          };
+        };
+        rig.advance(6000);
+        rig.clock.tickForTest();
+        final b = await rig.endpoint.next();
+        await loadEntered.future.timeout(_limit);
+        await pool.syncAt(6000).timeout(_limit);
+        b.tuningWire.clear();
+        final voice = pool.activeVoices['join']!;
+        Future<void> confirmStart(int offset) async {
+          final observed = voice.events
+              .firstWhere((event) => event.kind == VoiceEventKind.started)
+              .timeout(_limit);
+          (await b.samples.next()).complete(offset);
+          (await b.samples.next()).complete(offset + 25000);
+          await observed;
+          expect(pool.hasStartedCue('join'), isTrue);
+        }
+
+        loadReply.complete();
+        await tuningEntered.future.timeout(_limit);
+        final oldCalls = <(String, num)>[
+          ('seek', join.sourcePositionAt(6000) * 1000),
+          ('setSpeed', oldRate),
+          if (heldMethod == 'setPitch') ('setPitch', oldRate),
+        ];
+        expect(b.tuningWire, oldCalls);
+        expect(b.playCount, 0);
+
+        if (current) {
+          tuningReply.complete();
+          await b.plays.next();
+          await confirmStart(join.sourcePositionAt(6000) * 1000);
+          expect(b.tuningWire, [
+            ...oldCalls,
+            ('returned setSpeed', oldRate),
+            ('setPitch', oldRate),
+            ('play', join.sourcePositionAt(6000) * 1000)
+          ]);
+          expect(b.playCount, 1);
+          return;
+        }
+
+        rig.advance(1900);
+        rig.clock.tickForTest();
+        await pool.syncAt(7900).timeout(_limit);
+        expect(rig.clock.positionMs, 7900);
+        expect(b.playCount, 0);
+        await rig.engine.play().timeout(_limit);
+        await b.plays.next();
+        expect(tuningReply.isCompleted, isFalse);
+        expect(pool.activeVoices['join'], same(voice));
+        expect(b.loadCount, 1);
+        final submitted = b.tuningWire.skip(oldCalls.length).toList();
+        final freshOffset = join.sourcePositionAt(7900) * 1000;
+        await confirmStart(freshOffset);
+        // Explicit Play's real driver seek/retune/start all overtake the old
+        // reply. A neutral target must still be sent if old speed was issued.
+        final freshSpeed = submitted.where((e) => e.$1 == 'setSpeed').toList();
+        expect(submitted.last, ('play', freshOffset));
+        if (!neutral) {
+          expect(freshSpeed, [('setSpeed', freshRate)]);
+          expect(
+              submitted,
+              containsAllInOrder([
+                ('seek', freshOffset),
+                ('setSpeed', freshRate),
+                ('setPitch', freshRate),
+                ('play', freshOffset),
+              ]));
+        }
+        final beforeReturn = b.tuningWire.length;
+        tuningReply.complete();
+        await returned.future.timeout(_limit);
+        await Future<void>.delayed(Duration.zero);
+        expect(b.tuningWire.skip(beforeReturn),
+            [('returned $heldMethod', oldRate)],
+            reason: 'old successful reply must not submit another control');
+        expect(pool.pitchFallbackClipIds, isNot(contains('join')));
+        expect(fallback, everyElement(isNot(contains('join'))));
+        expect(statuses.map((status) => status['join']),
+            isNot(contains(VoiceEventKind.error)));
+        expect(freshSpeed, [('setSpeed', freshRate)],
+            reason: 'an issued old rate is not the acknowledged neutral cache');
+        final settledCalls = b.tuningWire.length;
+        await pool.syncAt(7900).timeout(_limit);
+        expect(b.tuningWire.skip(settledCalls), isEmpty,
+            reason: 'old reply must not replace the successor tuning cache');
+        expect(b.playCount, 1);
+      } finally {
+        if (!loadReply.isCompleted) loadReply.complete();
+        if (!tuningReply.isCompleted) tuningReply.complete();
+        await fallbackSub.cancel();
+        await statusSub.cancel();
+        await rig.dispose();
+      }
+    });
+  }
 
   test('entered Play and Ready cannot release hold; raw advancement can',
       () async {
@@ -373,7 +551,10 @@ void main() {
 }
 
 class _Rig {
-  _Rig({Duration driftInterval = const Duration(hours: 1), int? maxVoices}) {
+  _Rig(
+      {Duration driftInterval = const Duration(hours: 1),
+      int? maxVoices,
+      Duration prepareTimeout = const Duration(milliseconds: 900)}) {
     clock = DefaultTimelineClock(
       now: () => now,
       uiTickInterval: const Duration(hours: 1),
@@ -384,6 +565,7 @@ class _Rig {
         clock: clock,
         maxVoices: maxVoices ?? TimelineModel.maxConcurrentVoices,
         warmSpareVoices: maxVoices == 1 ? 0 : 1,
+        prepareTimeout: prepareTimeout,
         driftCheckInterval: driftInterval,
         voiceFactory: () {
           final voice = JustAudioVoice(
@@ -404,6 +586,8 @@ class _Rig {
       if (call.method == 'init') {
         final id = (call.arguments as Map)['id'] as String;
         final player = _Endpoint(messenger, id);
+        onNextEndpoint?.call(player);
+        onNextEndpoint = null;
         all.add(player);
         endpoint.add(player);
       }
@@ -416,6 +600,7 @@ class _Rig {
   final voices = <JustAudioVoice>[];
   final all = <_Endpoint>[];
   final endpoint = _Mailbox<_Endpoint>();
+  void Function(_Endpoint)? onNextEndpoint;
   DateTime now = DateTime.utc(2026);
   late final DefaultTimelineClock clock;
   late final PlaybackEngine engine;
@@ -473,9 +658,11 @@ class _Endpoint {
       switch (call.method) {
         case 'load':
           loadCount++;
+          if (beforeLoadReply case final beforeReply?) await beforeReply();
           await emit(3, 0);
           return <String, Object?>{'duration': 60000000};
         case 'play':
+          tuningWire.add(('play', position));
           playCount++;
           final play = Completer<void>();
           activePlay = play;
@@ -485,13 +672,20 @@ class _Endpoint {
           if (activePlay?.isCompleted == false) activePlay!.complete();
         case 'seek':
           final position = (call.arguments as Map)['position'] as int;
+          tuningWire.add(('seek', position));
           if (holdSeek) {
             holdSeek = false;
             final ack = pendingSeek = Completer<void>();
             seeks.add(ack);
             await ack.future;
           }
+          this.position = position;
           await emit(3, position);
+        case 'setSpeed' || 'setPitch':
+          final key = call.method == 'setSpeed' ? 'speed' : 'pitch';
+          final value = (call.arguments as Map)[key] as double;
+          tuningWire.add((call.method, value));
+          if (onTune case final tune?) await tune(call.method, value);
         case 'soundqPlaybackClock':
           sampleCount++;
           final reading = Completer<int?>();
@@ -513,6 +707,10 @@ class _Endpoint {
   final seeks = _Mailbox<Completer<void>>();
   final samples = _Mailbox<Completer<int?>>();
   final pendingReads = <Completer<int?>>{};
+  final tuningWire = <(String, num)>[];
+  Future<void> Function()? beforeLoadReply;
+  Future<void> Function(String, double)? onTune;
+  int position = 0;
   Completer<void>? activePlay, pendingSeek;
   int playCount = 0;
   int loadCount = 0;

@@ -258,6 +258,7 @@ class QueueTimelineController {
   int? _configuredDefaultCrossfadeMs;
   int? _selectedIndex;
   int _selectionRevision = 0;
+  int _publishedCueRevision = 0;
   int _commandSelectionRevision = 0;
   int? get _currentIndex => _selectedIndex;
   set _currentIndex(int? index) {
@@ -813,6 +814,10 @@ class QueueTimelineController {
   ValueStream<PlaybackSnapshot> get snapshotStream => _snapshotSubject.stream;
   PlaybackSnapshot get snapshot => _snapshotSubject.value;
 
+  /// Identity of the displayed selection, independent of a cue's Queue index.
+  ({int incarnation, int cueRevision}) get publishedSelection =>
+      (incarnation: _queueIncarnation, cueRevision: _publishedCueRevision);
+
   /// Emits the historical repeat-off completion once per clock traversal.
   /// A Seek to the endpoint may also complete the clock; Radio additionally
   /// requires [isCurrentRadioExhaustion] before it can start work.
@@ -1129,6 +1134,7 @@ class QueueTimelineController {
         final previous = _queue[index];
         final cueId = snapshot.currentCueId;
         final incarnation = _queueIncarnation;
+        final selection = publishedSelection;
         final settlement = Completer<QueueSourceRenewalSettlement?>();
         bool ownsSettlement(int generation) =>
             !_disposed &&
@@ -1137,13 +1143,15 @@ class QueueTimelineController {
             _currentIndex == index &&
             snapshot.currentCueId == cueId &&
             canPublish();
+        bool ownsIncumbent(int generation) =>
+            ownsSettlement(generation) &&
+            selection == publishedSelection &&
+            identical(snapshot.currentMediaItem, previous);
         Never refuseExpired() {
           // Rollback can advance the renderer generation without replacing
           // the incumbent. Seal feedback to the exact post-rollback owner.
           final generation = _queueSourceGeneration;
-          bool current() =>
-              ownsSettlement(generation) &&
-              identical(snapshot.currentMediaItem, previous);
+          bool current() => ownsIncumbent(generation);
           final refusal = QueueSourceRenewalRefusal.expired(
               trackId: int.tryParse(previous.id), isCurrent: current);
           settlement.complete((isCurrent: current, refusal: refusal));
@@ -1213,6 +1221,13 @@ class QueueTimelineController {
             refusal: null,
           ));
           return installed;
+        } on TimeoutException {
+          if (descriptor?.isExpired() != true) rethrow;
+          // The native deadline can win without an ACK ever checking expiry.
+          // Settle the expired grant for the still-owned row, not the old
+          // Play intent (a newer Play may have joined this exact renewal).
+          if (!ownsIncumbent(_queueSourceGeneration)) return null;
+          refuseExpired();
         } finally {
           if (!settlement.isCompleted) settlement.complete(null);
           _pendingSourceRenewal = null;
@@ -3927,6 +3942,7 @@ class QueueTimelineController {
     final localPosition = cue == null
         ? Duration.zero
         : Duration(milliseconds: _localForGlobal(globalMs));
+    if (cue?.cueId != snapshot.currentCueId) _publishedCueRevision++;
     _snapshotSubject.add(
       PlaybackSnapshot(
         sessionId: _sessionId,
