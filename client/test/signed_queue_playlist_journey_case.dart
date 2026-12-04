@@ -165,6 +165,11 @@ void _playlistAfterDjJourney(
           reason: 'Saved playlist Play and opening Queue are ordinary');
       expect(_rk('queue_dj_view_switch'), findsOneWidget,
           reason: 'Supported macOS builds expose DJ on the ordinary Queue');
+      final positioned = Completer<({int at, Future<void> settled})>();
+      f.pool.observePositioning = (at, settled) {
+        f.pool.observePositioning = null;
+        positioned.complete((at: at, settled: settled));
+      };
       final start = tester.getCenter(handle);
       final finish = tester.getCenter(closeHandle);
       final drag = await tester.startGesture(start);
@@ -188,8 +193,26 @@ void _playlistAfterDjJourney(
           () => _rk('queue_dj_activate').evaluate().isNotEmpty, 'Open DJ');
       expect(_rk('soundq_desktop_transport'), findsOneWidget);
       expect(wire.calls, isEmpty, reason: 'Browsing DJ does not start output');
-      // Ordinary queue edits can rebuild the incumbent voice. Freeze the
-      // post-edit calls before DJ takes custody, not before those edits.
+      // Cue order can publish before the drag's forced positioning sync has
+      // restored the ordinary Voice. Capture only after that exact pool sync
+      // settles, not after the visible rows or a fixed event drain alone.
+      await until(
+          () => positioned.isCompleted, 'Reorder positioning submitted');
+      final positioning = await positioned.future;
+      expect(positioning.at, 0);
+      var settled = false;
+      (Object, StackTrace)? settlementError;
+      unawaited(positioning.settled.then<void>((_) {
+        settled = true;
+      }, onError: (Object error, StackTrace stack) {
+        settlementError = (error, stack);
+        settled = true;
+      }));
+      await until(() => settled, 'Reorder positioning acknowledged');
+      if (settlementError case (final error, final stack)) {
+        Error.throwWithStackTrace(error, stack);
+      }
+      expect(f.pool.activeVoices[harbor.cueId]?.isPlaying, isTrue);
       final started = List<_Played>.of(f.plays);
       expect(started, everyElement(harborPlay));
       await tap(_rk('queue_dj_activate'));

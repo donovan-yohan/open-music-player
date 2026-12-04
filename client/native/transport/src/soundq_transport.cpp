@@ -115,6 +115,7 @@ struct Envelope {
     uint64_t tempoTag=0; uint32_t changedMask=0;
     std::array<PcmWindow,4> tempoWindows{};
     bool signedPerformance = false;
+    bool hotCuePlaying = false;
     MixerChange mixer{};
     NaturalCut cut{};
     std::array<uint64_t, 4> retiredGenerations{}; // ScheduleInstall
@@ -248,6 +249,7 @@ struct Deck {
     double sampleCursor = 0;
     bool residentNow = false;
     uint64_t moveEvent = 0, moveApplied = 0, moveFrame = 0, moveAge = 0;
+    uint64_t heldMoveEvent = 0, heldMoveRunFrames = 0;
     LiveSync link{};
     uint32_t syncState = 0;
     uint64_t boundary = 0;
@@ -273,10 +275,8 @@ bool mixerMatches(MixerAssignment key, uint64_t identity, uint64_t generation) n
 } // namespace
 
 struct Engine::Impl {
-    explicit Impl(uint32_t rate) : outputRate(rate), heldMoveRunFrames(
-        std::max<uint64_t>(motionRampFrames, uint64_t{rate} * 40 / 1000) - motionRampFrames) { publish(); }
+    explicit Impl(uint32_t rate) : outputRate(rate) { publish(); }
     const uint32_t outputRate;
-    const uint64_t heldMoveRunFrames; // before the 128-frame watchdog ramp to zero
     std::array<Envelope, queueCapacity> queue{};
     alignas(64) std::atomic<uint64_t> head{0};
     alignas(64) std::atomic<uint64_t> tail{0};
@@ -409,6 +409,11 @@ struct Engine::Impl {
     uint64_t lastGestureAppliedFrame = 0;
     uint64_t callbackNanos = 0;
     uint64_t mixerEpoch = 0; // render consumer only
+    // Carry only gain across pulls. Traversal revisions also change on
+    // assignment, so a newly assigned deck cannot inherit attenuation.
+    std::array<uint64_t, 2> masterTraversals{};
+    double overlapGain = 1;
+    uint32_t overlapHold = 0;
     MixerReceipt mixerReceipt{};
     std::array<MixerAssignment, 2> crossfaderPair{};
     uint64_t producerGesture = 0, producerInstance = 0, producerLastGesture = 0, producerEvent = 0;
@@ -755,6 +760,7 @@ struct Engine::Impl {
             d.rateRampPolicy = RateRampPolicy::Varispeed;
             d.heldScratch = c.operation == Operation::BeginScratchHeld;
             if (d.heldScratch) {
+                d.heldMoveEvent = 0;
                 if (d.savedPlaying) d.rate.set(0);
                 else d.rate.jump(0);
             }
@@ -779,7 +785,7 @@ struct Engine::Impl {
         appliedSequence = std::max(appliedSequence, c.sequence);
     }
     void advanceDeckRate(const Deck& d, Ramp& rate, uint64_t frame) const noexcept {
-        if (d.heldScratch && rate.target != 0 && frame - d.moveFrame >= heldMoveRunFrames)
+        if (d.heldScratch && rate.target != 0 && frame - d.moveFrame >= d.heldMoveRunFrames)
             rate.set(0);
         rate.advance();
     }
@@ -1108,7 +1114,27 @@ struct Engine::Impl {
                 (c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace ||
                  c.operation==Operation::Play || c.operation==Operation::Seek)) naturalCut={};
             if (c.operation == Operation::Assign) windowAttempts.supersede(c.deck);
-            apply(c);
+            if (envelope.windowResult) {
+                auto& deck = decks[c.deck];
+                *envelope.windowResult = WindowResult::Refused;
+                if (deck.paged && deck.generation == c.generation &&
+                    deck.source.identity == c.expectedIdentity &&
+                    deck.traversalRevision == envelope.frame && deck.playing == envelope.hotCuePlaying) {
+                    const auto incumbent = deck.window;
+                    deck.window = envelope.window;
+                    apply(c);
+                    if (deck.dj.result == PerformanceResult::Applied) {
+                        windowAttempts.supersede(c.deck);
+                        *envelope.windowResult = WindowResult::Applied;
+                    } else deck.window = incumbent;
+                } else {
+                    if (deck.generation == c.generation && deck.source.identity == c.expectedIdentity) {
+                        deck.dj.sequence = c.sequence;
+                        deck.dj.result = PerformanceResult::Refused;
+                    }
+                    reject();
+                }
+            } else apply(c);
             if(boundaryCurrent() && (c.deck==boundary.out || c.deck==boundary.in)) {
                 if(c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace) {decks[boundary.out].playing=false;decks[boundary.in].playing=false;}
                 if(c.operation==Operation::Play) {
@@ -1399,7 +1425,24 @@ struct Engine::Impl {
             if (!moves[i].load(data) || data[0] != d.generation || data[1] != d.gesture ||
                 data[2] <= d.moveSequence) continue;
             d.rate.set(number(data[4])); d.moveSequence = data[2];
-            if (d.heldScratch) d.moveFrame = renderedFrames;
+            if (d.heldScratch) {
+                // Preserve the ordinary 40-ms stop for the first/untimed
+                // move. A measured slow cadence may need one longer interval
+                // to reach the next adjacent detent without falling silent.
+                // The margin covers modest packet jitter, never an unbounded
+                // coast, and the watchdog still consumes rendered frames only.
+                const auto event = data[3];
+                const auto gap = d.heldMoveEvent && event > d.heldMoveEvent ? event - d.heldMoveEvent : 0;
+                // Match the FLX4 velocity estimator's measured range; past
+                // 58 ms clamp the grace rather than dropping back to 40 ms.
+                // The 70-ms ceiling also matches the host-side hard stop.
+                const auto nanos = gap <= 64'000'000
+                    ? std::clamp<uint64_t>(gap + 12'000'000, 40'000'000, 70'000'000) : 40'000'000;
+                d.heldMoveRunFrames = std::max<uint64_t>(motionRampFrames,
+                    uint64_t{outputRate} * nanos / 1'000'000'000) - motionRampFrames;
+                d.heldMoveEvent = event;
+                d.moveFrame = renderedFrames;
+            }
             if(schedule){d.moveEvent=data[3];d.moveApplied=callbackNanos;d.moveFrame=renderedFrames;d.moveAge=callbackNanos>data[3]?std::min<uint64_t>(outputRate,(callbackNanos-data[3])*outputRate/1000000000):0;receipt(data[3],data[2]);consumedMoves[i].store(data[2]);}
             appliedSequence = std::max(appliedSequence, data[2]);
             if (data[2] > lastGestureSequence) {
@@ -1464,6 +1507,22 @@ bool Engine::submit(const Command& c) noexcept {
             if (!std::isfinite(c.source.samples[sample])) return p.reject();
     }
     return p.enqueue({EnvelopeKind::Command, c, {}}, next);
+}
+
+bool Engine::submitHotCueWithWindow(const Command& c, const PcmWindow& window, WindowResult& result,
+                                    uint64_t traversal, bool playing) noexcept {
+    auto& p = *impl_;
+    if (p.producerSchedule || c.operation != Operation::HotCueJump || c.deck >= 4 ||
+        !traversal || c.sequence <= traversal || c.sequence <= p.admittedSequence || !c.generation ||
+        !std::isfinite(c.value) || c.value < 0 || c.gesture) return p.reject();
+    const auto& next = p.producerDecks[c.deck];
+    if (!next.paged || !next.signedPerformance || next.gesture || c.generation != next.generation ||
+        c.expectedIdentity != next.identity || c.value >= next.frames || !validWindow(window, next.frames))
+        return p.reject();
+    Envelope envelope{EnvelopeKind::Command, c, window, &result};
+    envelope.frame = traversal;
+    envelope.hotCuePlaying = playing;
+    return p.enqueue(envelope, next);
 }
 bool Engine::assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
                          const PagedSource& source, const PcmWindow& window) noexcept {
@@ -1956,6 +2015,8 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         }
         p.mixerEpoch = outputStreamEpoch;
         p.crossfaderPair = {};
+        p.overlapGain = 1;
+        p.overlapHold = 0;
     }
     auto tail = p.tail.load(std::memory_order_relaxed);
     const auto end = p.head.load(std::memory_order_acquire);
@@ -1997,9 +2058,69 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     bool silentEndTail = true;
     uint32_t contributionOffsets[2]{};
     const bool observePlayed = played && output && outputStreamEpoch;
+    const bool signedPair = output && !p.schedule && p.decks[0].signedPerformance && p.decks[1].signedPerformance;
+    const std::array<uint64_t, 2> traversals{p.decks[0].traversalRevision, p.decks[1].traversalRevision};
+    const auto resetOverlap = [&] { p.overlapGain = 1; p.overlapHold = 0; };
+    if (!signedPair || traversals != p.masterTraversals) resetOverlap();
+    p.masterTraversals = traversals;
     const auto toBoundedFloat = [](double sample) noexcept {
         constexpr double limit = std::numeric_limits<float>::max();
         return std::isfinite(sample) ? static_cast<float>(std::clamp(sample, -limit, limit)) : 0.0f;
+    };
+    const auto writeMaster = [&](uint32_t frame, double left, double right, bool eqLeft, bool eqRight,
+                                 const bool* contributes) noexcept {
+        const auto offset = static_cast<std::size_t>(frame) * 2;
+        // Bound only the EQ-affected final sum, not a deck's wide summand:
+        // an opposing peer can bring it back into range before narrowing.
+        output[offset] = eqLeft ? toBoundedFloat(left) : static_cast<float>(left);
+        output[offset + 1] = eqRight ? toBoundedFloat(right) : static_cast<float>(right);
+        if ((contributes[0] || contributes[1]) && std::isfinite(output[offset]) && std::isfinite(output[offset + 1]))
+            for (uint32_t slot = 0; slot < 2; ++slot)
+                if (contributes[slot] && !contributionOffsets[slot]) contributionOffsets[slot] = frame + 1;
+    };
+    // Look ahead only into samples already rendered for this call. Never
+    // retain audio for the next call or advance a deck/tap twice. At a pull
+    // or tile edge an unseen peak can still need immediate gain reduction.
+    struct OverlapFrame {
+        double left, right, ceiling;
+        uint32_t exitFrames;
+        bool scale, eqLeft, eqRight, contributes[2];
+    };
+    std::array<OverlapFrame, 128> overlap;
+    uint32_t overlapCount = 0;
+    const auto attackStep = 1. / std::max(1., p.outputRate * .003);
+    const auto holdFrames = static_cast<uint32_t>(uint64_t{p.outputRate} * 12 / 1000);
+    const auto releaseStep = 1. / std::max(1., p.outputRate * .060);
+    const auto eofSlewFrames = std::max(1., p.outputRate * .003);
+    const auto flushOverlap = [&](uint32_t endFrame) noexcept {
+        double ceiling = 1;
+        for (auto i = overlapCount; i != 0; --i) {
+            auto& f = overlap[i - 1];
+            ceiling = std::min(f.ceiling, ceiling + attackStep);
+            f.ceiling = ceiling;
+        }
+        const auto firstFrame = endFrame - overlapCount;
+        for (uint32_t i = 0; i < overlapCount; ++i) {
+            const auto& f = overlap[i];
+            // Bridge recurring crests instead of following the waveform. The
+            // release continues across render partitions, in sample time.
+            if (f.ceiling < 1 && f.ceiling <= p.overlapGain) {
+                p.overlapGain = f.ceiling;
+                p.overlapHold = holdFrames;
+            } else if (p.overlapHold) {
+                --p.overlapHold;
+            } else {
+                p.overlapGain = std::min(f.ceiling, p.overlapGain + releaseStep);
+            }
+            // A known fade to hard mute or a steady forward EOF is about to
+            // expose an exact dry peer. Relax toward unity on that clock if
+            // the rendered peaks permit it, rather than wait out the hold.
+            if (f.exitFrames && p.overlapGain < f.ceiling)
+                p.overlapGain = std::min(f.ceiling, p.overlapGain + (1 - p.overlapGain) / f.exitFrames);
+            const auto gain = f.scale ? p.overlapGain : 1.;
+            writeMaster(firstFrame + i, f.left * gain, f.right * gain, f.eqLeft, f.eqRight, f.contributes);
+        }
+        overlapCount = 0;
     };
     for (uint32_t frame = 0; frame < frames; ++frame) {
         if (output) p.startNaturalFrame(outputStreamEpoch,p.renderedFrames+frame);
@@ -2007,6 +2128,8 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         double left = 0; double right = 0;
         double cueLeft = 0, cueRight = 0;
         bool eqLeft = false, eqRight = false;
+        unsigned signedTaps = 0, signedSummands = 0;
+        uint32_t exitFrames = 0;
         bool contributes[2]{};
         const bool boundaryReady=p.schedule || p.boundarySample();
         const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
@@ -2069,6 +2192,23 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             }
             left += mainLevel * l;
             right += mainLevel * r;
+            if (signedPair && &d <= &p.decks[1] && mainLevel != 0) {
+                const auto masterLeft = mainLevel * l, masterRight = mainLevel * r;
+                if (std::isfinite(masterLeft) && std::isfinite(masterRight)) {
+                    ++signedTaps;
+                    if (masterLeft != 0 || masterRight != 0) ++signedSummands;
+                    const auto considerExit = [&](uint32_t framesLeft) {
+                        if (framesLeft && (!exitFrames || framesLeft < exitFrames)) exitFrames = framesLeft;
+                    };
+                    if (d.strip) considerExit(d.strip->framesUntilMute());
+                    if (!d.scratching && !d.rate.remaining && d.rate.value > 0 && d.source.frames && d.dj.loopOut < 0) {
+                        const auto step = d.rate.value * d.source.sourceRate / p.outputRate;
+                        const auto distance = static_cast<double>(d.source.frames) - position;
+                        if (distance <= step * eofSlewFrames)
+                            considerExit(static_cast<uint32_t>(std::ceil(distance / step)));
+                    }
+                }
+            }
             // A muted or silent EQ strip must not change another deck's dry
             // headroom. The mask also covers an in-flight EQ ramp.
             if (d.strip && d.strip->eqActive() && mainLevel != 0) {
@@ -2146,14 +2286,19 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             right=std::isfinite(right)?std::clamp(right,-1.,1.):0;
         }
         if (output) {
-            const auto offset = static_cast<std::size_t>(frame) * 2;
-            // Bound only the EQ-affected final sum, not a deck's wide summand:
-            // an opposing peer can bring it back into range before narrowing.
-            output[offset] = eqLeft ? toBoundedFloat(left) : static_cast<float>(left);
-            output[offset + 1] = eqRight ? toBoundedFloat(right) : static_cast<float>(right);
-            if ((contributes[0] || contributes[1]) && std::isfinite(output[offset]) && std::isfinite(output[offset + 1]))
-                for (uint32_t slot = 0; slot < 2; ++slot)
-                    if (contributes[slot]) contributionOffsets[slot] = frame + 1;
+            if (signedTaps == 2 && std::isfinite(left) && std::isfinite(right)) {
+                // Resident digital zero bridges an envelope run (e.g. a sine
+                // zero crossing), but only two actual summands may be scaled.
+                const bool scale = signedSummands == 2;
+                const auto peak = std::max(std::abs(left), std::abs(right));
+                overlap[overlapCount++] = {left, right, scale && peak > 1 ? 1 / peak : 1.,
+                                           exitFrames, scale, eqLeft, eqRight, {contributes[0], contributes[1]}};
+                if (overlapCount == overlap.size()) flushOverlap(frame + 1);
+            } else {
+                if (overlapCount) flushOverlap(frame);
+                if (p.overlapGain != 1) resetOverlap();
+                writeMaster(frame, left, right, eqLeft, eqRight, contributes);
+            }
         }
         if (cue) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
@@ -2161,7 +2306,10 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             cue[offset] = toBoundedFloat(cueLeft);
             cue[offset + 1] = toBoundedFloat(cueRight);
         }
-        if (observeEnd && (startedEnded || (crossing && frame >= crossing))) {
+    }
+    if (overlapCount) flushOverlap(frames);
+    if (observeEnd && (startedEnded || crossing)) {
+        for (uint32_t frame = startedEnded ? 0 : crossing; frame < frames; ++frame) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
             silentEndTail &= output[offset] == 0 && output[offset + 1] == 0 &&
                 cue[offset] == 0 && cue[offset + 1] == 0;

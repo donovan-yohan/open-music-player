@@ -224,9 +224,8 @@ void faderAndCrossfaderMix() {
         b.applyCrossfader(cross, CrossfaderSide::right);
         for (unsigned i = 1; i < frames; ++i) frame();
         const auto pair = frame();
-        // Independent equal-power oracle (square root of half-angle identities).
-        const double c = std::cos(tau * .5 * pos);
-        const double ga = std::sqrt((1 + c) / 2), gb = std::sqrt((1 - c) / 2);
+        const double ga = pos > .5 ? (1 - pos) / .5 : 1;
+        const double gb = pos < .5 ? pos / .5 : 1;
         if (pos == 0) {
             require(sameBits(pair[0].main(), scale(leftDeck, .125)), "left endpoint preserves the left deck");
             expectStereo(pair[1].main(), {}, 0, "left endpoint exactly mutes the right deck");
@@ -234,16 +233,15 @@ void faderAndCrossfaderMix() {
             expectStereo(pair[0].main(), {}, 0, "right endpoint exactly mutes the left deck");
             require(sameBits(pair[1].main(), scale(rightDeck, .375)), "right endpoint preserves the right deck");
         }
-        expectStereo(pair[0].main(), scale(leftDeck, .125 * ga), 1e-14, "left uses its equal-power gain and channel fader");
-        expectStereo(pair[1].main(), scale(rightDeck, .375 * gb), 1e-14, "right uses its equal-power gain and channel fader");
+        expectStereo(pair[0].main(), scale(leftDeck, .125 * ga), 1e-14, "left uses its crossfade gain and channel fader");
+        expectStereo(pair[1].main(), scale(rightDeck, .375 * gb), 1e-14, "right uses its crossfade gain and channel fader");
         Stereo mix;
         pair[0].accumulate(mix.left, mix.right);
         pair[1].accumulate(mix.left, mix.right);
         expectStereo(mix, add(scale(leftDeck, .125 * ga), scale(rightDeck, .375 * gb)),
                      1e-14, "two-deck stereo mix equals independently known contributions");
-        const double actualA = pair[0].main().left / (.125 * leftDeck.left);
-        const double actualB = pair[1].main().right / (.375 * rightDeck.right);
-        require(std::abs(actualA * actualA + actualB * actualB - 1) <= 1e-14, "settled crossfader preserves total power");
+        if (pos <= .5) require(sameBits(pair[0].main(), scale(leftDeck, .125)), "A remains at unity on its half");
+        if (pos >= .5) require(sameBits(pair[1].main(), scale(rightDeck, .375)), "B remains at unity on its half");
         require(sameBits(pair[0].prefader, leftDeck) && sameBits(pair[1].prefader, rightDeck), "crossfader cannot attenuate either cue tap");
     }
     const auto bypass = controls.crossfaderBypass();

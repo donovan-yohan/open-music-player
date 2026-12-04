@@ -4,6 +4,7 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
   if (!_enabled) return;
   for (final mode in [
     'Queue',
+    'late waveform and cursor',
     'Library',
     'availability refusal',
     'unproven unassign',
@@ -18,6 +19,10 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       tester.view.physicalSize = const Size(1280, 740);
       addTearDown(tester.view.reset);
       await loadFlightFonts(tester);
+      final lateWave = mode == 'late waveform and cursor';
+      if (lateWave) {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      }
       var refuse = false, refused = 0, cleaningUp = false;
       final library = mode == 'Library'
           ? _ExactLibraryRoute(hold: false, fault: null)
@@ -28,6 +33,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       final detach = _Hold('deckBObserve', 'drained');
       final ready = _Hold('deckBObserve', 'cursor');
       final stage = _Hold('deckBStage', 'staged');
+      final oldWave = _Hold('djDeckPeaks', 'measured');
+      final oldFrame = _Hold('djDeckFrame', 'sample');
+      final publishedWaves = <int>[];
       var cancelledCandidate = 0, joinedCandidate = 0;
       final eqWrites = <Map<String, dynamic>>[];
       final f = (await tester.runAsync(() => _PairFixture.create(
@@ -35,6 +43,56 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
               activate: false,
               downloader: library?.download, wrap: (wire, call) async {
             final args = Map<String, dynamic>.from(call.arguments as Map);
+            if (lateWave) {
+              if (call.method == 'flx4RouteAuthority') return {};
+              if (call.method == 'activate') {
+                return {
+                  ...await wire.handle(call) as Map,
+                  'djDeckFrameVersion': 1,
+                  'djDeckPeaksVersion': 1
+                };
+              }
+              if (call.method.startsWith('djDeck')) {
+                if (args['slot'] == 'A') {
+                  return {...args, 'status': 'unavailable'};
+                }
+                final captured = wire._peerCursor!;
+                for (final key in [
+                  'token',
+                  'outputEpoch',
+                  'sourceId',
+                  'generation',
+                  'assignmentSequence'
+                ]) {
+                  expectSync(args[key], captured[key]);
+                }
+                final generation = args['generation'] as int;
+                final frameRead = call.method == 'djDeckFrame';
+                final held = frameRead ? oldFrame : oldWave;
+                if (generation == 6 && !held.entered.isCompleted) {
+                  held.entered.complete();
+                  await held.release.future;
+                }
+                if (!frameRead) publishedWaves.add(generation);
+                return {
+                  ...args,
+                  'status': frameRead ? 'sample' : 'measured',
+                  'sourceRateHz': captured['sourceRateHz'],
+                  'sourceFrames': captured['sourceFrames'],
+                  if (frameRead) ...{
+                    'sourceFrame': generation == 6 ? 24000.0 : 0.0,
+                    'baseRate': generation == 6 ? 1.16 : 1.0,
+                    'rate': generation == 6 ? 1.16 : 1.0,
+                    'minSpeed': 0.84,
+                    'maxSpeed': 1.16,
+                  } else ...{
+                    'minMax': generation == 6 ? [-1.0, 1.0] : [-0.25, 0.25],
+                    'lowMidHighF32V1': Float32List.fromList(
+                        generation == 6 ? [1, 0, 0] : [0, 0, 1]),
+                  },
+                };
+              }
+            }
             if (cleaningUp && call.method == 'park') return {'parked': true};
             if (cleaningUp && call.method == 'close') {
               return {'token': args['token'], 'drained': true};
@@ -171,6 +229,12 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         final oldLoad = tester.widget<OutlinedButton>(load).onPressed!;
         await click(_rk('queue_dj_load_B_${first.queueItemId}'));
         await _routeUntil(tester, () => firstAssignment.evaluate().isNotEmpty);
+        if (lateWave) {
+          await _routeUntil(
+              tester,
+              () =>
+                  oldWave.entered.isCompleted && oldFrame.entered.isCompleted);
+        }
         oldLoad();
         await _routeFrames(tester);
         expect(wire.count('deckBAvailability'), 1);
@@ -385,6 +449,37 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         final adopted =
             library == null ? nextAssignment : _rk('queue_dj_library_b_zero');
         await _routeUntil(tester, () => adopted.evaluate().isNotEmpty);
+        if (lateWave) {
+          // Generation changes but the logical track, cache rendition and
+          // measured extent are identical. Only the new assignment may paint.
+          final plot = _rk('queue_dj_source_peaks_B');
+          await _routeUntil(
+              tester,
+              () =>
+                  plot.evaluate().isNotEmpty &&
+                  _rk('queue_dj_tempo_slider_B').evaluate().isNotEmpty);
+          DesktopDjDetailPainter paint() =>
+              tester.widget<CustomPaint>(plot).painter!
+                  as DesktopDjDetailPainter;
+          expect(paint().peaks.key.generation, 7);
+          expect(paint().peaks.low(0), -0.25);
+          final acceptedInk = paint().ink;
+          expect(
+              acceptedInk.at(0), seratoWaveformColorForChannels({'high': 1}));
+          expect(paint().centerFrame, 0);
+          oldFrame.release.complete();
+          oldWave.release.complete();
+          await _routeUntil(tester, () => publishedWaves.length == 2);
+          await _routeFrames(tester);
+          expect(publishedWaves, [7, 6]);
+          expect(paint().ink, same(acceptedInk));
+          expect(paint().peaks.key.generation, 7);
+          expect(paint().peaks.low(0), -0.25);
+          expect(paint().centerFrame, 0);
+          expect(tester.widget<Text>(_rk('queue_dj_live_bpm_B')).data, '—');
+          expect(
+              tester.widget<Slider>(_rk('queue_dj_tempo_slider_B')).value, 1);
+        }
         if (library != null) await tester.tap(queueTab);
         await _routeFrames(tester);
         expect(firstAssignment, findsNothing);
@@ -436,7 +531,7 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         cleaningUp = true;
         await staleEq?.cancel();
         semantics.dispose();
-        for (final hold in [detach, ready, stage]) {
+        for (final hold in [detach, ready, stage, oldWave, oldFrame]) {
           if (!hold.release.isCompleted) hold.release.complete();
         }
         await _routeFrames(tester);

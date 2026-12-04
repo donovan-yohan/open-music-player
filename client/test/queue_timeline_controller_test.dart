@@ -4,8 +4,10 @@ import 'dart:math' as math;
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/queue_timeline_controller.dart';
+import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/tempo_automation.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
@@ -15,6 +17,91 @@ import 'support/fake_voice.dart';
 
 void main() {
   group('QueueTimelineController', () {
+    for (final (removeLast, freshMeasured, label) in [
+      (true, false, 'retires with its Queue'),
+      (false, false, 'still floors its nonempty Queue'),
+      (true, true, 'cannot erase the new Queue’s own measured extent'),
+    ]) {
+      test('provisional EOF $label', () async {
+        final voices = <FakeVoice>[];
+        final h = _Harness(voiceFactory: () {
+          final voice = FakeVoice('receipt-${voices.length}');
+          voices.add(voice);
+          return voice;
+        });
+        addTearDown(h.dispose);
+        final c = h.controller;
+        MediaItem measuredItem(String id, int durationMs) {
+          final item =
+              _item(id).copyWith(duration: Duration(milliseconds: durationMs));
+          bindMeasuredQueueRendition(item, (
+            source: SignedAudioDescriptor(
+              trackId: int.parse(id),
+              url: item.extras!['url'] as String,
+              expiresAt: DateTime.utc(2027),
+              sourceDurationMs: durationMs,
+            ),
+            catalogDuration: const Duration(seconds: 5),
+          ));
+          return item;
+        }
+
+        final measured = measuredItem('41', 5125);
+        await c.setDefaultCrossfadeMs(2000);
+        await c.setQueue([measured]);
+        final oldId = c.session.clips.single.queueItemId;
+        expect(c.session.clips.single.provisionalSourceExtent, isTrue);
+        expect(c.canPersistQueueGeometry, isFalse);
+        final event = c.queueExhaustedStream.first;
+        await c.play();
+        h.advance(const Duration(milliseconds: 5125));
+        final exhausted = await event.timeout(const Duration(seconds: 1));
+        expect(c.timelinePositionMs, 5125);
+        expect(c.isCurrentRadioExhaustion(exhausted), isTrue);
+        c.beginContinuation(exhausted);
+        final release = Completer<void>();
+        final lateContinuation = release.future.then((_) =>
+            c.continueExhaustedQueue(exhausted, [_item('99')],
+                stillCurrent: () => true));
+        try {
+          if (removeLast) await c.removeFromQueue(0);
+          final fresh = freshMeasured ? measuredItem('42', 5375) : _item('42');
+          final freshUri = Uri.parse(fresh.extras!['url'] as String);
+          await c.appendToQueue([fresh]);
+          final clip = c.session.clips.last;
+          expect(clip.queueItemId, isNot(oldId));
+          expect(clip.timelineStartMs, removeLast ? 0 : 5125);
+          expect(clip.timelineEndMs,
+              freshMeasured ? 5375 : (removeLast ? 5000 : 10125));
+          expect(clip.provisionalTimelineStart, !removeLast);
+          expect(clip.provisionalSourceExtent, freshMeasured);
+          expect(c.canPersistQueueGeometry, removeLast && !freshMeasured);
+          expect(c.isCurrentExhaustion(exhausted), !removeLast);
+          if (removeLast) {
+            release.complete();
+            await lateContinuation;
+            expect(c.queue, [same(fresh)]);
+            expect(c.snapshot.currentQueueIndex, 0);
+            expect(c.timelinePositionMs, 0);
+            await c.play();
+            final voice = voices.singleWhere((voice) => voice.isPlaying);
+            expect(voice.loads.last, freshUri);
+            expect(voice.currentLocalPositionMs, 0);
+            final freshEvent = c.queueExhaustedStream.first;
+            h.advance(fresh.duration!);
+            final freshExhausted =
+                await freshEvent.timeout(const Duration(seconds: 1));
+            expect(freshExhausted, isNot(same(exhausted)));
+            expect(c.isCurrentRadioExhaustion(freshExhausted), isTrue);
+            expect(c.canPersistQueueGeometry, !freshMeasured);
+          }
+        } finally {
+          if (!release.isCompleted) release.complete();
+          await lateContinuation;
+        }
+      });
+    }
+
     test(
         'Queue follow-up: a runtime-refined default stays automatic on later analysis',
         () async {

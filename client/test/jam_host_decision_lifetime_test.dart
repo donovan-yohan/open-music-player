@@ -21,12 +21,14 @@ import 'jam_host_controller_test.dart' show Harness;
 import 'jam_host_service_test.dart' show requestId;
 import 'support/fake_voice.dart';
 
+const _savedSession = MixSession(sessionId: 'saved-session', clips: []);
+
 class _SavedQueue extends QueuePersistenceStore {
   _SavedQueue(SharedPreferences prefs) : super(prefs: Future.value(prefs));
   @override
   Future<QueueSnapshot> load() async => const QueueSnapshot(tracks: [
         {'id': 2, 'title': 'Existing', 'duration': 30}
-      ], session: MixSession(sessionId: 'saved-session', clips: []));
+      ], session: _savedSession);
   @override
   Future<void> save(QueueSnapshot snapshot) async {}
 }
@@ -174,7 +176,7 @@ void main() {
 
   for (final boundary in ['host GET', 'owner library']) {
     test(
-        'actual PlaybackState same-ID restore retires outer approval at $boundary',
+        'actual PlaybackState same-ID replacement retires outer approval at $boundary',
         () async {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
@@ -227,19 +229,42 @@ void main() {
       }
       final before = playback.sessionGeneration;
       final session = playback.snapshot.sessionId;
-      final approval = h.controller.approve(requestId);
-      await turns();
-      expect(h.admissionCalls, 0);
-      if (boundary == 'owner library') {
+      final methodsBefore = h.methods.length;
+      var completed = false;
+      final approval =
+          h.controller.approve(requestId).whenComplete(() => completed = true);
+      try {
+        await turns();
+        final heldRead = boundary == 'host GET' ? 'GET /jams/' : 'GET /library';
         expect(
-            h.methods.where((s) => s.startsWith('GET /library')), hasLength(1));
+            h.methods.skip(methodsBefore).where((s) => s.startsWith(heldRead)),
+            hasLength(1));
+        expect(completed, isFalse);
+        expect(h.admissionCalls, 0);
+        expect(session, _savedSession.sessionId);
+
+        // Startup restore is not a live Queue replacement. Preserve the
+        // incumbent and prove approval is still held before replacing it.
+        final incumbent = playback.queue.single;
+        await playback.restore();
+        expect(playback.sessionGeneration, before);
+        expect(playback.queue.single, same(incumbent));
+        expect(completed, isFalse);
+
+        expect(
+            await playback.installResolvedQueueForTesting(
+              [incumbent],
+              _savedSession,
+            ),
+            isTrue);
+        await turns();
+        expect(playback.sessionGeneration, greaterThan(before));
+        expect(playback.snapshot.sessionId, session);
+        expect(playback.queue.single.id, '2');
+        expect(completed, isFalse);
+      } finally {
+        gate.complete();
       }
-      await playback.restore();
-      await turns();
-      expect(playback.sessionGeneration, greaterThan(before));
-      expect(playback.snapshot.sessionId, session);
-      expect(playback.queue.single.id, '2');
-      gate.complete();
       await approval;
       expect(h.admissionCalls, 0);
       expect(playback.queue.map((e) => e.id), ['2']);

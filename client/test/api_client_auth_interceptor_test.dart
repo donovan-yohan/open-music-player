@@ -9,6 +9,75 @@ import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/core/storage/token_storage_backend.dart';
 
 void main() {
+  for (final joinedDirectRefresh in [false, true]) {
+    test(
+        'guarded refresh retired before wire ${joinedDirectRefresh ? 'releases a direct joiner' : 'keeps credentials'}',
+        () async {
+      final tokens = _MemoryTokenStorage(
+          accessToken: 'fixture-a', refreshToken: 'fixture-r');
+      final storage = SecureStorage(tokenStorage: tokens);
+      final scope = storage.captureSession();
+      final entered = Completer<void>(), release = Completer<void>();
+      var current = true;
+      final guardedRefreshesOnWire = <bool>[];
+      const guardedFixture = 'fixtureHeldGuardedRefresh';
+      final adapter = _DioAdapter((options) {
+        if (options.uri.path.endsWith('/playback/urls')) {
+          return const _JsonReply({'code': 'UNAUTHORIZED'}, 401);
+        }
+        expect(options.uri.path, endsWith('/auth/refresh'));
+        guardedRefreshesOnWire.add(options.extra[guardedFixture] == true);
+        expect(options.data, {'refreshToken': 'fixture-r'});
+        return const _JsonReply({
+          'accessToken': 'fresh-a',
+          'refreshToken': 'fresh-r',
+        });
+      });
+      final dio = Dio()..httpClientAdapter = adapter;
+      final api = ApiClient(storage: storage, dio: dio);
+      dio.interceptors
+          .add(InterceptorsWrapper(onRequest: (options, handler) async {
+        if (options.uri.path.endsWith('/auth/refresh') &&
+            !entered.isCompleted) {
+          // The refresh passed the 401 handler and token read, but hasn't hit
+          // the production _SessionGuardAdapter yet.
+          options.extra[guardedFixture] = true;
+          entered.complete();
+          await release.future;
+        }
+        handler.next(options);
+      }));
+      final signer = api.sessionRequest(scope, '/playback/urls',
+          method: 'POST', stillCurrent: () => current, guardAuthRefresh: true);
+      final observed = expectLater(
+          signer,
+          throwsA(isA<DioException>()
+              .having((error) => error.response?.statusCode, 'status', 401)
+              .having(
+                  ApiClient.failedRefreshRetirementFor, 'retirement', isNull)));
+      Future<bool>? direct;
+      try {
+        await entered.future.timeout(const Duration(seconds: 5));
+        expect(adapter.requests, [endsWith('/playback/urls')]);
+        current = false;
+        if (joinedDirectRefresh) direct = api.refreshSession();
+      } finally {
+        release.complete();
+        await observed;
+      }
+      if (direct != null) expect(await direct, isTrue);
+      expect(adapter.requests, [
+        endsWith('/playback/urls'),
+        if (joinedDirectRefresh) endsWith('/auth/refresh')
+      ]);
+      expect(guardedRefreshesOnWire, [if (joinedDirectRefresh) false]);
+      expect(scope.isCurrent, isTrue);
+      expect(tokens.accessToken, joinedDirectRefresh ? 'fresh-a' : 'fixture-a');
+      expect(
+          tokens.refreshToken, joinedDirectRefresh ? 'fresh-r' : 'fixture-r');
+    });
+  }
+
   test('does not refresh or retry auth endpoint 401 responses', () async {
     final storage = _MemoryTokenStorage(
       accessToken: 'expired-access-token',

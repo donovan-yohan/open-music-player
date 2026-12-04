@@ -413,7 +413,7 @@ static void persistent_base_speed(void) {
   refused_base_speed(owner, request, SQ_TRANSPORT_INVALID);
   request.event_order = 0; request.event_time_ns = 1;
   refused_base_speed(owner, request, SQ_TRANSPORT_INVALID);
-  const double invalid[] = {NAN, INFINITY, -INFINITY, 0, nextafter(.92, 0), nextafter(1.08, 2)};
+  const double invalid[] = {NAN, INFINITY, -INFINITY, 0, nextafter(.84, 0), nextafter(1.16, 2)};
   for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
     command(set_base_speed, 0, 0, invalid[i], SQ_TRANSPORT_INVALID);
   ack(change);
@@ -425,7 +425,7 @@ static void persistent_base_speed(void) {
   const uint64_t seek = command(SQ_TRANSPORT_SEEK_PAUSED, 0, 0, cursor, SQ_TRANSPORT_OK);
   callback(7); zeros(7); ack(seek); assert_position(cursor, rendered);
   assert(snap().rate == fast);
-  const double paused_speeds[] = {.92, 1.08, slow};
+  const double paused_speeds[] = {.84, 1.16, slow};
   for (size_t i = 0; i < sizeof(paused_speeds) / sizeof(*paused_speeds); ++i) {
     seq = command(set_base_speed, 0, 0, paused_speeds[i], SQ_TRANSPORT_OK);
     callback(5); zeros(5); ack(seq); assert_position(cursor, rendered);

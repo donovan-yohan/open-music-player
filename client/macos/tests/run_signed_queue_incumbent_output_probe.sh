@@ -59,7 +59,30 @@ with wave.open(sys.argv[2], "wb") as f:
                            for n in range(4096)))
 PY
   /usr/bin/shasum -a 256 "$image" "$wav"
-  schedules+=(one-path)
+  schedules+=(one-path live-decks spectral-decks)
+  python3 - "$work" <<'PY'
+import math
+from pathlib import Path
+import struct
+import sys
+import wave
+
+root = Path(sys.argv[1])
+for side, hz, frames, tones in [("A", 48000, 96000, (90, 690, 5400)),
+                                ("B", 24000, 144000, (5400, 690, 90))]:
+    with wave.open(str(root / f"spectral-{side}.wav"), "wb") as f:
+        f.setparams((2, 2, hz, frames, "NONE", "not compressed"))
+        pcm = bytearray()
+        right_gain = 14000 if side == "B" else 23000
+        for n in range(frames):
+            band = n * 3 // frames
+            phase = math.tau * tones[band] * (n - (band * frames + 2) // 3) / hz
+            # B is exactly anti-phase; a mono sum erases all its spectral data.
+            # A also independently exercises unequal stereo channel levels.
+            s = math.sin(phase)
+            pcm.extend(struct.pack("<hh", round(14000 * s), round(-right_gain * s)))
+        f.writeframes(pcm)
+PY
 fi
 cd "$(dirname "$0")/.."
 plugin=../third_party/just_audio/darwin/just_audio/Sources/just_audio
@@ -78,6 +101,13 @@ done
   Runner/FLX4TransportControl.swift Runner/SignedQueueTransport.swift tests/signed_queue_incumbent_output_probe.swift \
   "${objects[@]}" -o "$work/probe"
 for schedule in "${schedules[@]}"; do
+  input="$wav"
+  if [[ $schedule == spectral-decks ]]; then input="$work/spectral-A.wav"; fi
   /usr/bin/sandbox-exec -p "(version 1) (allow default) (deny network*) (deny file-write*) (allow file-write* (subpath \"$work\") (literal \"/dev/null\"))" \
-    "$work/probe" "$bundle" "$wav" "$schedule"
+    "$work/probe" "$bundle" "$input" "$schedule"
 done
+if $candidate && [[ -n ${SQR_WAVEFORM_WIRE_OUT:-} ]]; then
+  [[ $SQR_WAVEFORM_WIRE_OUT = /* && ! -e $SQR_WAVEFORM_WIRE_OUT ]]
+  mkdir -p "$SQR_WAVEFORM_WIRE_OUT"
+  cp "$work"/spectral-{A.wav,B.wav,wire.json} "$SQR_WAVEFORM_WIRE_OUT/"
+fi

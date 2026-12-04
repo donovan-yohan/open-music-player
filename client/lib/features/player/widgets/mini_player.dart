@@ -12,6 +12,7 @@ import '../../../core/audio/playback_context.dart';
 import '../../../core/audio/playback_state.dart';
 import '../../../core/audio/player_presentation.dart';
 import '../../../core/services/playlist_service.dart';
+import '../../../shared/widgets/playback_resume_feedback.dart';
 import '../../playlists/add_to_playlist.dart';
 import 'playback_context_label.dart';
 import 'radio_waiting.dart';
@@ -194,10 +195,16 @@ class MiniPlayer extends StatelessWidget {
                               : colors.onSurface,
                         ),
                         tooltip: snapshot.presentation.actionLabel,
-                        onPressed:
+                        onPressed: () {
+                          final playback = context.read<PlaybackState>();
+                          unawaited(withPlaybackResumeFeedback(
+                            context,
+                            playback,
                             snapshot.presentation == PlayerPresentation.ended
-                                ? context.read<PlaybackState>().play
-                                : context.read<PlaybackState>().togglePlayPause,
+                                ? playback.play
+                                : playback.togglePlayPause,
+                          ));
+                        },
                         style: isMobilePoster
                             ? IconButton.styleFrom(
                                 backgroundColor: AppTheme.orange,

@@ -11,6 +11,7 @@ final class LibraryDeckSource {
     required this.trackId,
     required this.title,
     required this.artist,
+    this.nativeBpm,
     required this.durationMs,
     required this.sizeBytes,
     required this.libraryRevision,
@@ -23,6 +24,7 @@ final class LibraryDeckSource {
   final int trackId, durationMs, sizeBytes;
   final String title, libraryRevision;
   final String? artist;
+  final double? nativeBpm;
   final ApiClient api;
   final AuthSessionScope scope;
   final bool Function() ownerCurrent, selectionCurrent;

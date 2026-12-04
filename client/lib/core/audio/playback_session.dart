@@ -55,12 +55,11 @@ class MixSession {
     final clips = <MixSessionClip>[];
     for (var i = 0; i < queue.length; i++) {
       final previous = clips.isEmpty ? null : clips.last;
-      final fallbackStartMs = previous?.timelineEndMs ?? 0;
       final clip = MixSessionClip.fromMediaItem(
         sessionId: sessionId,
         ordinal: i,
         item: queue[i],
-        timelineStartMs: fallbackStartMs,
+        timelineStartMs: 0,
         // Only the existing opt-in analyzed snap path requests a runtime lock.
         // Plain queue conversion and missing saved intent remain volume-only.
         tempoPolicy: normalizedDefaultCrossfadeMs > 0 &&
@@ -69,19 +68,8 @@ class MixSession {
             ? TempoPolicy.constantTempoLock
             : TempoPolicy.volumeOnly,
       );
-      clips.add(
-        clip.withPlacement(
-          clip.placement.withTimelineStartMs(
-            _defaultTimelineStartAfter(
-              previous,
-              clip,
-              fallbackStartMs,
-              transitionSnapMode,
-              normalizedDefaultCrossfadeMs,
-            ),
-          ),
-        ),
-      );
+      clips.add(_reflowClipAfter(
+          previous, clip, transitionSnapMode, normalizedDefaultCrossfadeMs));
     }
     return MixSession(
       sessionId: sessionId,
@@ -246,6 +234,9 @@ class MixSession {
   final Set<String> _explicitPlacementClipIds;
 
   bool get isEmpty => clips.isEmpty;
+  bool get hasExplicitPlacements => _explicitPlacementClipIds.isNotEmpty;
+  bool get hasProvisionalQueueGeometry =>
+      clips.any((clip) => clip.hasProvisionalGeometry);
   bool get hasPendingLegacyDefaultCrossfadeAdoption =>
       _adoptLegacyDefaultCrossfade;
 
@@ -370,6 +361,38 @@ class MixSession {
       clips: List.unmodifiable(next),
       nextClipOrdinal: nextClipOrdinal,
       transitionSnapMode: transitionSnapMode,
+    );
+  }
+
+  /// Called only after the compiled model and canonical order prove plain
+  /// full-source placements. The corrected row keeps both occurrence IDs;
+  /// later rows inherit only the change in its length.
+  MixSession withMeasuredPlainExtent(int index, int durationMs) {
+    final clip = clips[index];
+    final delta = durationMs - clip.sourceDurationMs;
+    return MixSession(
+      sessionId: sessionId,
+      schemaVersion: schemaVersion,
+      nextClipOrdinal: nextClipOrdinal,
+      transitionSnapMode: transitionSnapMode,
+      clips: List.unmodifiable([
+        ...clips.take(index),
+        clip.withPlacement(
+            TimelineClip.clamped(
+              id: clip.clipId,
+              trackId: clip.trackId,
+              sourceDurationMs: durationMs,
+              sourceStartMs: 0,
+              sourceEndMs: durationMs,
+              timelineStartMs: clip.timelineStartMs,
+            ),
+            provisionalSourceExtent: true),
+        for (final later in clips.skip(index + 1))
+          later.withPlacement(
+              later.placement
+                  .withTimelineStartMs(later.timelineStartMs + delta),
+              provisionalTimelineStart: true),
+      ]),
     );
   }
 
@@ -545,6 +568,7 @@ class MixSession {
     List<MediaItem> items,
     List<int> playOrder, {
     int minimumStartMs = 0,
+    bool provisionalMinimumStart = false,
   }) {
     if (items.isEmpty) return this;
     final next = List<MixSessionClip>.from(clips);
@@ -566,16 +590,10 @@ class MixSession {
       var clip = next[queueIndex];
       if (insertedIds.contains(clip.clipId)) reflow = true;
       if (reflow && !_explicitPlacementClipIds.contains(clip.clipId)) {
-        final start = _defaultTimelineStartAfter(
-          previous,
-          clip,
-          previous?.timelineEndMs ?? 0,
-          transitionSnapMode,
-          defaultCrossfadeMs,
-        );
-        clip = clip.withPlacement(clip.placement.withTimelineStartMs(
-          math.max(minimumStartMs, start),
-        ));
+        clip = _reflowClipAfter(
+            previous, clip, transitionSnapMode, defaultCrossfadeMs,
+            minimumStartMs: minimumStartMs,
+            provisionalMinimumStart: provisionalMinimumStart);
         next[queueIndex] = clip;
         reflowedIds.add(clip.clipId);
       }
@@ -702,7 +720,6 @@ class MixSession {
 
   MixSession reflowedByOrder(List<int> playOrder) {
     if (clips.isEmpty) return this;
-    var cursorMs = 0;
     final nextClips = List<MixSessionClip>.from(clips);
     final seen = <int>{};
     MixSessionClip? previous;
@@ -712,41 +729,19 @@ class MixSession {
         continue;
       }
       final clip = nextClips[index];
-      final fallbackStartMs = previous?.timelineEndMs ?? cursorMs;
-      nextClips[index] = clip.withPlacement(
-        clip.placement.withTimelineStartMs(
-          _defaultTimelineStartAfter(
-            previous,
-            clip,
-            fallbackStartMs,
-            transitionSnapMode,
-            defaultCrossfadeMs,
-          ),
-        ),
-      );
+      nextClips[index] = _reflowClipAfter(
+          previous, clip, transitionSnapMode, defaultCrossfadeMs);
       seen.add(index);
       previous = nextClips[index];
-      cursorMs = nextClips[index].timelineEndMs;
     }
 
     for (var index = 0; index < nextClips.length; index++) {
       if (seen.contains(index)) continue;
       final clip = nextClips[index];
-      final fallbackStartMs = previous?.timelineEndMs ?? cursorMs;
-      nextClips[index] = clip.withPlacement(
-        clip.placement.withTimelineStartMs(
-          _defaultTimelineStartAfter(
-            previous,
-            clip,
-            fallbackStartMs,
-            transitionSnapMode,
-            defaultCrossfadeMs,
-          ),
-        ),
-      );
+      nextClips[index] = _reflowClipAfter(
+          previous, clip, transitionSnapMode, defaultCrossfadeMs);
       seen.add(index);
       previous = nextClips[index];
-      cursorMs = nextClips[index].timelineEndMs;
     }
 
     return MixSession(
@@ -765,10 +760,13 @@ class MixSession {
     int index,
     TimelineClip placement, {
     bool markExplicit = true,
+    // Null preserves prior provenance (for example, a trim-only edit).
+    bool? provisionalTimelineStart,
   }) {
     if (index < 0 || index >= clips.length) return this;
     final nextClips = List<MixSessionClip>.from(clips)
-      ..[index] = clips[index].withPlacement(placement);
+      ..[index] = clips[index].withPlacement(placement,
+          provisionalTimelineStart: provisionalTimelineStart);
     return MixSession(
       sessionId: sessionId,
       continuationAllowed: continuationAllowed,
@@ -957,6 +955,9 @@ class MixSession {
     };
     if (normalized == defaultCrossfadeMs &&
         _sameClipPlacements(clips, reflowed) &&
+        !clips.indexed.any((entry) =>
+            entry.$2.provisionalTimelineStart !=
+            reflowed[entry.$1].provisionalTimelineStart) &&
         retainedDeferredClipIds.length ==
             _deferredDefaultTransitionClipIds.length) {
       return this;
@@ -1065,6 +1066,8 @@ class MixSessionClip {
     this.analysisRef,
     this.analysisVersion,
     this.stemEdits,
+    this.provisionalSourceExtent = false,
+    this.provisionalTimelineStart = false,
   });
 
   factory MixSessionClip.fromMediaItem({
@@ -1077,6 +1080,7 @@ class MixSessionClip {
     final durationMs = item.duration?.inMilliseconds ?? 0;
     return MixSessionClip(
       tempoPolicy: tempoPolicy,
+      provisionalSourceExtent: measuredQueueRendition(item) != null,
       clipId: '${sessionId}_clip_$ordinal',
       queueItemId: '${sessionId}_item_$ordinal',
       trackId: item.id,
@@ -1169,6 +1173,13 @@ class MixSessionClip {
   /// Saved source-ms metadata, not evidence of audible stem replay.
   final StemEdits? stemEdits;
 
+  // Process-only provenance. Neither may be inferred from numeric placement
+  // equality, shuffle state, a same-track sibling or an authored trim.
+  final bool provisionalSourceExtent;
+  final bool provisionalTimelineStart;
+  bool get hasProvisionalGeometry =>
+      provisionalSourceExtent || provisionalTimelineStart;
+
   int get selectedDurationMs => sourceEndMs - sourceStartMs;
   int get timelineEndMs => timelineStartMs + selectedDurationMs;
 
@@ -1223,10 +1234,18 @@ class MixSessionClip {
       analysisVersion: _analysisVersionForMediaItem(item) ??
           (retainPreviousAnalysis ? analysisVersion : null),
       stemEdits: stemEdits,
+      provisionalSourceExtent:
+          provisionalSourceExtent || measuredQueueRendition(item) != null,
+      provisionalTimelineStart: provisionalTimelineStart,
     );
   }
 
-  MixSessionClip withPlacement(TimelineClip placement) => MixSessionClip(
+  MixSessionClip withPlacement(
+    TimelineClip placement, {
+    bool? provisionalSourceExtent,
+    bool? provisionalTimelineStart,
+  }) =>
+      MixSessionClip(
         clipId: clipId,
         queueItemId: queueItemId,
         trackId: placement.trackId,
@@ -1234,6 +1253,10 @@ class MixSessionClip {
         sourceStartMs: placement.sourceStartMs,
         sourceEndMs: placement.sourceEndMs,
         timelineStartMs: placement.timelineStartMs,
+        provisionalSourceExtent:
+            provisionalSourceExtent ?? this.provisionalSourceExtent,
+        provisionalTimelineStart:
+            provisionalTimelineStart ?? this.provisionalTimelineStart,
         gainDb: gainDb,
         fadeInMs: fadeInMs,
         fadeOutMs: fadeOutMs,
@@ -1261,6 +1284,8 @@ class MixSessionClip {
         sourceStartMs: sourceStartMs,
         sourceEndMs: sourceEndMs,
         timelineStartMs: timelineStartMs,
+        provisionalSourceExtent: provisionalSourceExtent,
+        provisionalTimelineStart: provisionalTimelineStart,
         gainDb: gainDb,
         fadeInMs: fadeInMs,
         fadeOutMs: fadeOutMs,
@@ -1281,6 +1306,8 @@ class MixSessionClip {
         sourceStartMs: sourceStartMs,
         sourceEndMs: sourceEndMs,
         timelineStartMs: timelineStartMs,
+        provisionalSourceExtent: provisionalSourceExtent,
+        provisionalTimelineStart: provisionalTimelineStart,
         gainDb: gainDb,
         fadeInMs: fadeInMs,
         fadeOutMs: fadeOutMs,
@@ -1527,6 +1554,7 @@ class PlaybackCue {
         audioSourceRef: audioUri.toString(),
         signedSource: signedSourceBindingForItem(mediaItem),
         borrowedSourceAuthority: playbackSourceAuthorityForItem(mediaItem),
+        cachedQueueMp3Source: issuedCachedQueueMp3Source(mediaItem),
         authoredArrangement: authored,
         authoredAuthScope:
             authored ? authoredPlaybackScopeForItem(mediaItem) : null,
@@ -2000,22 +2028,35 @@ List<MixSessionClip> _reflowDefaultTransitions(
     if (retainPlacementAt?.call(index) ?? false) continue;
 
     final previous = index == 0 ? null : next[index - 1];
-    final fallbackStartMs = previous?.timelineEndMs ?? 0;
     onReflowed?.call(index);
-    next[index] = clip.withPlacement(
-      clip.placement.withTimelineStartMs(
-        _defaultTimelineStartAfter(
-          previous,
-          clip,
-          fallbackStartMs,
-          snapMode,
-          defaultCrossfadeMs,
-        ),
-      ),
-    );
+    next[index] =
+        _reflowClipAfter(previous, clip, snapMode, defaultCrossfadeMs);
   }
 
   return next;
+}
+
+MixSessionClip _reflowClipAfter(
+  MixSessionClip? previous,
+  MixSessionClip clip,
+  BeatSnapMode snapMode,
+  int defaultCrossfadeMs, {
+  int minimumStartMs = 0,
+  bool provisionalMinimumStart = false,
+}) {
+  final start = _defaultTimelineStartAfter(previous, clip,
+      previous?.timelineEndMs ?? 0, snapMode, defaultCrossfadeMs);
+  // At a butt joint only the outgoing end contributes. A nonzero overlap
+  // can also read the incoming source extent. An exhausted-cursor floor is
+  // itself a placement input, rather than proof of fresh geometry.
+  final dependentStart = (start >= minimumStartMs &&
+          previous != null &&
+          (previous.hasProvisionalGeometry ||
+              defaultCrossfadeMs > 0 && clip.provisionalSourceExtent)) ||
+      (minimumStartMs >= start && provisionalMinimumStart);
+  return clip.withPlacement(
+      clip.placement.withTimelineStartMs(math.max(start, minimumStartMs)),
+      provisionalTimelineStart: dependentStart);
 }
 
 bool _wasAutoManagedPlacement(

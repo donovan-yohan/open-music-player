@@ -12,6 +12,8 @@ import '../../app/theme.dart';
 import '../../core/audio/playback_context.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/queue_ordering.dart';
+import '../../core/audio/signed_audio_url_service.dart'
+    show PlaylistPlaybackUnavailable;
 import '../../core/models/settings_model.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/services/library_service.dart';
@@ -193,16 +195,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     super.dispose();
   }
 
-  Future<void> _createTimeline() async {
-    final playlist = _playlist;
-    final tracks = playlist?.tracks;
-    if (_creatingTimeline ||
-        playlist == null ||
-        tracks == null ||
-        tracks.isEmpty) {
-      return;
-    }
-    final router = GoRouter.of(context);
+  bool Function() _captureVisiblePlaylistRoute() {
     final playlistId = widget.playlistId;
     // A shell's leaf can still be current in its own Navigator while the
     // root covers the shell. Capture the actual routes, not GoRouter's
@@ -213,11 +206,24 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       final navigator = route.navigator;
       route = navigator == null ? null : ModalRoute.of(navigator.context);
     }
-    bool stillAtOrigin() =>
+    return () =>
         mounted &&
         widget.playlistId == playlistId &&
         origin.isNotEmpty &&
         origin.every((route) => route.isCurrent);
+  }
+
+  Future<void> _createTimeline() async {
+    final playlist = _playlist;
+    final tracks = playlist?.tracks;
+    if (_creatingTimeline ||
+        playlist == null ||
+        tracks == null ||
+        tracks.isEmpty) {
+      return;
+    }
+    final router = GoRouter.of(context);
+    final stillAtOrigin = _captureVisiblePlaylistRoute();
     final messenger = ScaffoldMessenger.of(context);
     final clips = <MixPlanClip>[];
     var cursorMs = 0;
@@ -1027,10 +1033,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         )) {
       return;
     }
-    await playback.playQueue(
-      tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
-      context: _playlistContext(),
-    );
+    await _playOrdinaryQueue(playback, tracks);
   }
 
   PlaybackContext? _playlistContext() {
@@ -1067,11 +1070,28 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         )) {
       return;
     }
-    await playback.playQueue(
-      tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
-      startIndex: index,
-      context: _playlistContext(),
-    );
+    await _playOrdinaryQueue(playback, tracks, startIndex: index);
+  }
+
+  Future<void> _playOrdinaryQueue(PlaybackState playback, List<Track> tracks,
+      {int startIndex = 0}) async {
+    if (!mounted) return;
+    final stillAtOrigin = _captureVisiblePlaylistRoute();
+    try {
+      await playback.playQueue(
+        tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
+        startIndex: startIndex,
+        context: _playlistContext(),
+      );
+    } on PlaylistPlaybackUnavailable catch (error) {
+      if (!mounted ||
+          !stillAtOrigin() ||
+          playback.playbackError != error.message) {
+        return;
+      }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(AppSnackBar(content: Text(error.message)));
+    }
   }
 
   @override

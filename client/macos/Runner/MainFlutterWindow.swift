@@ -32,7 +32,12 @@ class MainFlutterWindow: NSWindow {
       }
       if !signedQueue.handle(call.method, call.arguments, reply: { outcome in
         switch outcome {
-        case .success(let value): result(value)
+        case .success(var value):
+          let field = SignedQueueTransport.waveformBandsField
+          if let bands = value[field] as? Data {
+            value[field] = FlutterStandardTypedData(float32: bands)
+          }
+          result(value)
         case .failure(let error):
           result(FlutterError(code: error.code, message: nil, details: error.details))
         }
@@ -49,8 +54,11 @@ class MainFlutterWindow: NSWindow {
     mp3Channel.setMethodCallHandler { call, result in
       guard call.method == "prepare" else { result(FlutterMethodNotImplemented); return }
       worker.async {
-        let bytes = QueueMP3Preparation.prepare(call.arguments)
-        DispatchQueue.main.async { result(bytes) }
+        let timingSource = (call.arguments as? [String: Any])?["timingSourceV1"] as? Bool == true
+        let prepared: Any? = timingSource
+          ? QueueMP3Preparation.prepareWithTimingSource(call.arguments)
+          : QueueMP3Preparation.prepare(call.arguments)
+        DispatchQueue.main.async { result(prepared) }
       }
     }
     queueMP3Channel = mp3Channel

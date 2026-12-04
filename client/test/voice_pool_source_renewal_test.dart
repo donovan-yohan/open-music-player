@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
+import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/engine/engine_audio_source_resolver.dart';
@@ -804,6 +806,416 @@ void main() {
             'Queued Pause must settle before the entered unload is released');
   });
 
+  for (final afterLoadAck in [false, true]) {
+    final boundary = afterLoadAck ? 'during restoring gain' : 'at Load ACK';
+    testWidgets('renewal authority lost $boundary detaches the exact lease',
+        (tester) async {
+      final trace = <String>[];
+      final leaseAck = Completer<void>();
+      final unloadAck = Completer<void>();
+      final gain = (entered: Completer<void>(), release: Completer<void>());
+      final candidateUri = Uri.file('/candidate.wav');
+      final load = _LoadHold(candidateUri);
+      final resolver = _LeasedResolver(trace)..candidateLeaseAck = leaseAck;
+      final f = _Rig(resolver: resolver, warmSpareVoices: 0, trace: trace)
+        ..hold = load;
+      final incumbent = _mix('incumbent');
+      final candidate = _mix('candidate');
+      final successor = _mix('successor');
+      var current = true;
+      var publications = 0;
+      try {
+        await _command(tester, f.engine.start(), 'start engine');
+        await _command(tester, f.engine.loadMix(incumbent), 'load incumbent');
+        final attempt = f.engine.prepareSourceRenewal(candidate, 1000,
+            cueId: 'selected',
+            canLoad: () => current,
+            canPublish: () => current,
+            publish: () => publications++);
+        final renewal = _Outcome(attempt);
+        await tester.idle();
+        expect(load.entered.isCompleted, isTrue);
+        final voice = await load.entered.future;
+        voice.unloadGate = unloadAck;
+        expect(voice.isLoaded, isFalse);
+        if (afterLoadAck) {
+          voice.positiveGainHold = gain;
+          load.finish();
+          await tester.idle();
+          expect(gain.entered.isCompleted, isTrue,
+              reason: 'the acknowledged trial reached restoring gain');
+          expect(voice.isLoaded, isTrue);
+        }
+        current = false;
+        if (afterLoadAck) gain.release.complete();
+        load.finish();
+        await tester.idle();
+        expect(voice.loads, [Uri.file('/incumbent.wav'), candidateUri]);
+        expect(voice.lastUnloadedSource, candidateUri);
+        expect(f.pool.activeVoices, isEmpty);
+        expect(f.plays, isEmpty);
+        expect(trace, [
+          'unload:incumbent.wav',
+          'lease:incumbent',
+          'unload:candidate.wav'
+        ]);
+        expect(renewal.done, isTrue,
+            reason: 'the revoked renewal cannot wait for its entered unload');
+        expect(renewal.error, isNull);
+        expect(await attempt, isFalse);
+        expect(f.pool.model, same(incumbent));
+        expect(f.engine.model, same(incumbent));
+        expect(f.clock.positionMs, 0);
+        expect(publications, 0);
+        expect(f.pool.captureSingleSourceRead('selected', 'queue-42', '42'),
+            isNull);
+
+        await _command(
+            tester, f.engine.loadMix(successor), 'sync during unload');
+        expect(f.pool.activeVoiceCount, 0);
+        unloadAck.complete();
+        await tester.idle();
+        expect(trace.last, 'lease:candidate');
+        await _command(
+            tester, f.engine.loadMix(successor), 'sync during lease release');
+        expect(f.pool.activeVoiceCount, 0);
+        expect(voice.loads, [Uri.file('/incumbent.wav'), candidateUri]);
+        leaseAck.complete();
+        await tester.idle();
+        await _command(
+            tester, f.engine.loadMix(successor), 'sync after both receipts');
+        expect(f.pool.activeVoices.values.single, same(voice));
+        expect(voice.loads, [
+          Uri.file('/incumbent.wav'),
+          candidateUri,
+          Uri.file('/successor.wav')
+        ]);
+        expect(trace.where((event) => event == 'unload:candidate.wav'),
+            hasLength(1));
+        expect(
+            trace.where((event) => event == 'lease:candidate'), hasLength(1));
+      } finally {
+        load.finish();
+        for (final gate in [gain.release, unloadAck, leaseAck]) {
+          if (!gate.isCompleted) gate.complete();
+        }
+        await tester.idle();
+        await _command(tester, f.close(), 'close rig');
+      }
+    });
+  }
+
+  for (final outcomeName in [
+    'uses both ACKs',
+    'shares its load deadline',
+    'expires while the lease is held',
+  ]) {
+    testWidgets('saturated renewal retry $outcomeName', (tester) async {
+      final trace = <String>[];
+      final leaseAck = Completer<void>();
+      final f = _Rig(
+          resolver: _LeasedResolver(trace)..candidateLeaseAck = leaseAck,
+          maxVoices: TimelineModel.maxConcurrentVoices,
+          trace: trace);
+      final incumbent = _overlappingQueueMix('incumbent');
+      final retryMix = _overlappingQueueMix('retry');
+      final selected = incumbent.clips.last.id;
+      final firstPeer = incumbent.clips.first.id;
+      final unloads = <_Voice, Completer<void>>{};
+      final retryLoad = _LoadHold(Uri.file('/retry.wav'));
+      var published = 0;
+      try {
+        await _command(tester, f.engine.start(), 'start engine');
+        await _command(tester, f.engine.loadMix(incumbent), 'load four voices');
+        expect(f.voices, hasLength(5),
+            reason: 'four active plus shipping spare');
+        expect(f.pool.activeVoiceCount, 4);
+        expect(
+            incumbent.clips.every((clip) => !clip.authoredArrangement), isTrue);
+        late _Voice trial;
+        late _Voice spareForRetry;
+        var trialLoadedAtPublication = false;
+        final refusal = f.engine.prepareSourceRenewal(
+            _overlappingQueueMix('candidate'), 0,
+            cueId: selected,
+            canPublish: () {
+              trial = f.pool.activeVoices[selected]! as _Voice;
+              spareForRetry = f.voices
+                  .singleWhere((v) => !f.pool.activeVoices.values.contains(v));
+              trialLoadedAtPublication = trial.isLoaded;
+              for (final voice in f.pool.activeVoices.values.cast<_Voice>()) {
+                voice.unloadGate = unloads[voice] = Completer<void>();
+              }
+              return false;
+            },
+            publish: () => published++);
+        await _command(
+            tester, refusal, 'refusal while all trial unloads are held');
+        expect(await refusal, isFalse);
+        expect(trialLoadedAtPublication, isTrue);
+        expect(f.pool.activeVoices, isEmpty);
+        expect(unloads, hasLength(4));
+        expect(trial.lastUnloadedSource, Uri.file('/candidate.wav'));
+        expect(unloads.keys.where((v) => v.lastUnloadedSource != null),
+            hasLength(4));
+        expect(trace, isNot(contains('lease:candidate')));
+
+        f.hold = retryLoad;
+        final retry = f.engine.prepareSourceRenewal(retryMix, 0,
+            cueId: selected,
+            canPublish: () => true,
+            publish: () => published++);
+        final outcome = _Outcome(retry);
+        await tester.idle();
+        expect(spareForRetry.loads.last, Uri.file('/peer-0.wav'),
+            reason: 'unrelated demand can use the idle voice during retry');
+        expect(retryLoad.entered.isCompleted, isFalse);
+        expect(outcome.done, isFalse,
+            reason:
+                'selected retry needs capacity, not an immediate missing-Load error (${outcome.error})');
+        expect(f.pool.activeVoices[firstPeer], same(spareForRetry));
+        expect(published, 0);
+        expect(f.plays, isEmpty);
+
+        unloads[trial]!.complete();
+        await tester.idle();
+        expect(trace.last, 'lease:candidate');
+        expect(trial.isLoaded, isFalse);
+        expect(retryLoad.entered.isCompleted, isFalse);
+        expect(outcome.done, isFalse);
+        await tester.pump(const Duration(seconds: 14));
+        final leaseStillHeld = outcomeName == 'expires while the lease is held';
+        if (!leaseStillHeld) {
+          leaseAck.complete();
+          await tester.idle();
+          expect(retryLoad.entered.isCompleted, isTrue);
+          expect(await retryLoad.entered.future, same(trial));
+          expect(
+              unloads.entries
+                  .where((e) => e.key != trial && !e.value.isCompleted),
+              hasLength(3));
+          expect(outcome.done, isFalse,
+              reason: 'retry needs its actual Load ACK');
+        }
+        if (outcomeName == 'uses both ACKs') {
+          retryLoad.finish();
+          await _command(tester, retry, 'in-budget retry');
+          expect(await retry, isTrue);
+          expect(published, 1);
+          expect(f.engine.model, same(retryMix));
+          expect(f.pool.activeVoices[selected], same(trial));
+          expect(trial.loads.last, retryLoad.uri);
+          expect(f.plays, isEmpty, reason: 'the accepted renewal is parked');
+          for (final gate in unloads.values.where((g) => !g.isCompleted)) {
+            gate.complete();
+          }
+          await tester.idle();
+          await _command(
+              tester, f.engine.play(), 'explicit Play after renewal');
+          expect(f.pool.activeVoices[selected], same(trial));
+          expect(f.plays.where((uri) => uri == retryLoad.uri), hasLength(1));
+        } else {
+          await tester.pump(const Duration(milliseconds: 1100));
+          expect(outcome.done, isTrue);
+          expect(outcome.error, isA<TimeoutException>());
+          expect(published, 0);
+          expect(f.engine.model, same(incumbent));
+          if (leaseStillHeld) leaseAck.complete();
+          retryLoad.finish();
+          await tester.idle();
+          expect(retryLoad.entered.isCompleted, !leaseStillHeld,
+              reason: 'a late capacity ACK cannot admit an expired retry');
+          expect(published, 0, reason: 'late Load cannot publish');
+          expect(f.pool.activeVoices, isEmpty);
+          expect(f.plays, isEmpty);
+        }
+        expect(trace.where((e) => e == 'unload:candidate.wav'), hasLength(1));
+        expect(trace.where((e) => e == 'lease:candidate'), hasLength(1));
+      } finally {
+        retryLoad.finish();
+        if (!leaseAck.isCompleted) leaseAck.complete();
+        for (final gate in unloads.values) {
+          if (!gate.isCompleted) gate.complete();
+        }
+        await tester.idle();
+        await _command(tester, f.close(), 'close saturated pool');
+      }
+    });
+  }
+
+  for (final result in _OrdinaryIdleReturn.values) {
+    testWidgets(
+        'saturated renewal waits for ordinary idle return: ${result.name}',
+        (tester) async {
+      final trace = <String>[];
+      final unloadAck = Completer<void>();
+      final leaseAck = Completer<void>();
+      final resolver = _LeasedResolver(trace, releaseOrdinary: () async {
+        await leaseAck.future;
+        trace.add('lease-ack:ordinary');
+      });
+      final f = _Rig(
+          resolver: resolver,
+          maxVoices: TimelineModel.maxConcurrentVoices,
+          trace: trace);
+      final incumbent = _overlappingQueueMix('incumbent');
+      final selected = incumbent.clips.last.id;
+      final firstPeer = incumbent.clips.first.id;
+      var ordinaryCurrent = true;
+      final retryMix = _overlappingQueueMix('retry',
+          firstPeerAuthority: () => ordinaryCurrent);
+      final detached = <_Voice, Completer<void>>{};
+      final ordinaryLoad = _LoadHold(Uri.file('/ordinary.wav'));
+      final retryLoad = _LoadHold(Uri.file('/retry.wav'));
+      var published = 0;
+      try {
+        await _command(tester, f.engine.start(), 'start engine');
+        await _command(tester, f.engine.loadMix(incumbent), 'load four voices');
+        expect(f.voices, hasLength(TimelineModel.maxConcurrentVoices + 1));
+        expect(f.pool.activeVoices, hasLength(4));
+        expect(
+            retryMix.clips.every((clip) => !clip.authoredArrangement), isTrue);
+        expect(retryMix.clips.first.borrowedSourceCurrent, isTrue);
+        late _Voice spare;
+        final refusal = f.engine.prepareSourceRenewal(
+            _overlappingQueueMix('candidate'), 0,
+            cueId: selected,
+            canPublish: () {
+              spare = f.voices
+                  .singleWhere((v) => !f.pool.activeVoices.values.contains(v));
+              for (final voice in f.pool.activeVoices.values.cast<_Voice>()) {
+                voice.unloadGate = detached[voice] = Completer<void>();
+              }
+              return false;
+            },
+            publish: () => published++);
+        await _command(tester, refusal, 'refusal detaches all four trials');
+        expect(await refusal, isFalse);
+        expect(f.pool.activeVoices, isEmpty);
+        expect(detached, hasLength(4));
+        expect(
+            detached.keys.map((v) => v.lastUnloadedSource),
+            unorderedEquals([
+              for (final name in ['peer-0', 'peer-1', 'peer-2', 'candidate'])
+                Uri.file('/$name.wav'),
+            ]));
+        final detachedReleases = {
+          for (final voice in detached.keys) voice: voice.successfulReleases,
+        };
+
+        f.hold = ordinaryLoad;
+        final retry = f.engine.prepareSourceRenewal(retryMix, 0,
+            cueId: selected,
+            canPublish: () => true,
+            publish: () => published++);
+        final outcome = _Outcome(retry);
+        await tester.idle();
+        expect(ordinaryLoad.entered.isCompleted, isTrue);
+        expect(await ordinaryLoad.entered.future, same(spare));
+        expect(f.pool.activeVoices[firstPeer], same(spare));
+        expect(f.loads, isNot(contains(retryLoad.uri)));
+        expect(outcome.done, isFalse);
+
+        // Revoke only the unselected ordinary assignment, with Load entered.
+        final releasesBefore = spare.successfulReleases;
+        f.hold = retryLoad;
+        spare.unloadGate = unloadAck;
+        ordinaryCurrent = false;
+        expect(retryMix.clips.first.borrowedSourceCurrent, isFalse);
+        ordinaryLoad.finish();
+        await tester.idle();
+        expect(f.pool.activeVoices[firstPeer], isNull);
+        expect(spare.lastUnloadedSource, ordinaryLoad.uri);
+        expect(spare.isLoaded, isTrue, reason: 'ordinary unload still held');
+        expect(trace, isNot(contains('lease:ordinary')));
+        expect(retryLoad.entered.isCompleted, isFalse);
+        expect(outcome.done, isFalse);
+
+        if (result == _OrdinaryIdleReturn.unloadRejected) {
+          unloadAck.completeError(StateError('ordinary unload refused'));
+        } else {
+          unloadAck.complete();
+        }
+        await tester.idle();
+        final unloadSucceeded = result != _OrdinaryIdleReturn.unloadRejected;
+        expect(spare.successfulReleases,
+            releasesBefore + (unloadSucceeded ? 1 : 0));
+        expect(trace.where((e) => e == 'lease:ordinary'),
+            hasLength(unloadSucceeded ? 1 : 0));
+        expect(trace, isNot(contains('lease-ack:ordinary')));
+        expect(retryLoad.entered.isCompleted, isFalse,
+            reason: 'unload alone does not return the slot');
+        await tester.pump(const Duration(seconds: 14));
+        expect(retryLoad.entered.isCompleted, isFalse);
+        expect(outcome.done, isFalse);
+
+        final leaseInBudget = result == _OrdinaryIdleReturn.admitted ||
+            result == _OrdinaryIdleReturn.originalDeadline;
+        if (leaseInBudget) {
+          leaseAck.complete();
+          await tester.idle();
+          expect(trace.where((e) => e == 'lease-ack:ordinary'), hasLength(1));
+          expect(detached.values.every((gate) => !gate.isCompleted), isTrue);
+          expect({for (final v in detached.keys) v: v.successfulReleases},
+              detachedReleases);
+          final enteredOnIdleReturn = retryLoad.entered.isCompleted;
+          // On a missed wake, retain the actual deadline outcome in the RED.
+          if (!enteredOnIdleReturn) {
+            await tester.pump(const Duration(milliseconds: 1100));
+          }
+          expect(enteredOnIdleReturn, isTrue,
+              reason: 'ordinary lease ACK must wake selected Load without any '
+                  'detached drain completing (retry error: ${outcome.error})');
+          expect(await retryLoad.entered.future, same(spare));
+          expect(outcome.done, isFalse, reason: 'selected Load ACK is held');
+        }
+
+        if (result == _OrdinaryIdleReturn.admitted) {
+          retryLoad.finish();
+          await _command(tester, retry, 'admit on the returned spare');
+          expect(await retry, isTrue);
+          expect(f.engine.model, same(retryMix));
+          expect(f.pool.activeVoices[selected], same(spare));
+          expect(published, 1);
+        } else {
+          await tester.pump(const Duration(milliseconds: 1100));
+          expect(outcome.done, isTrue);
+          expect(
+              outcome.error,
+              isA<TimeoutException>().having(
+                  (e) => e.message,
+                  'message',
+                  leaseInBudget
+                      ? 'Renewed source did not acknowledge load'
+                      : 'No voice became available for source renewal'));
+          if (!leaseAck.isCompleted) leaseAck.complete();
+          retryLoad.finish();
+          await tester.idle();
+          expect(f.engine.model, same(incumbent));
+          expect(f.pool.activeVoices[selected], isNull);
+          expect(published, 0);
+        }
+        expect(f.loads.where((uri) => uri == retryLoad.uri),
+            hasLength(leaseInBudget ? 1 : 0));
+        expect(trace.where((e) => e == 'lease-ack:ordinary'),
+            hasLength(unloadSucceeded ? 1 : 0));
+        expect(trace.where((e) => e == 'unload:ordinary.wav'), hasLength(1));
+        expect(f.plays, isEmpty);
+        expect(detached.values.every((gate) => !gate.isCompleted), isTrue);
+        expect({for (final v in detached.keys) v: v.successfulReleases},
+            detachedReleases);
+      } finally {
+        ordinaryLoad.finish();
+        retryLoad.finish();
+        for (final gate in [unloadAck, leaseAck, ...detached.values]) {
+          if (!gate.isCompleted) gate.complete();
+        }
+        await tester.idle();
+        await _command(tester, f.close(), 'close saturated pool');
+      }
+    });
+  }
+
   for (final unloadFails in [false, true]) {
     testWidgets(
         'post-ACK publication error keeps the exact lease until '
@@ -1023,6 +1435,7 @@ class _Voice extends FakeVoice {
   Uri? enteredSource;
   Uri? lastUnloadedSource;
   Completer<void>? unloadGate;
+  ({Completer<void> entered, Completer<void> release})? positiveGainHold;
 
   String get _name => enteredSource!.pathSegments.last;
 
@@ -1080,6 +1493,11 @@ class _Voice extends FakeVoice {
   bool _failedGain = false;
   @override
   Future<void> setVolume(double gain) async {
+    if (positiveGainHold case final hold? when gain > 0) {
+      positiveGainHold = null;
+      hold.entered.complete();
+      await hold.release.future;
+    }
     if (failCandidateGain &&
         enteredSource != null &&
         _name == 'candidate.wav') {
@@ -1111,6 +1529,7 @@ class _Rig {
   _Rig(
       {required EngineAudioSourceResolver resolver,
       int warmSpareVoices = 1,
+      int maxVoices = 1,
       this.trace}) {
     pool = VoicePool(
         clock: clock,
@@ -1121,7 +1540,7 @@ class _Rig {
           return voice;
         },
         resolver: resolver,
-        maxVoices: 1,
+        maxVoices: maxVoices,
         warmSpareVoices: warmSpareVoices);
     engine = PlaybackEngine(clock: clock, voicePool: pool);
   }
@@ -1217,18 +1636,56 @@ class _QueueFixture {
   }
 }
 
+enum _OrdinaryIdleReturn { admitted, originalDeadline, expired, unloadRejected }
+
 class _LeasedResolver implements EngineAudioSourceResolver {
-  _LeasedResolver(this.trace);
+  _LeasedResolver(this.trace, {this.releaseOrdinary});
   final List<String> trace;
+  final Future<void> Function()? releaseOrdinary;
+  Completer<void>? candidateLeaseAck;
 
   @override
   Future<ResolvedAudioSource> resolve(MixClip clip) async =>
       ResolvedAudioSource.local(Uri.file('/${clip.audioSourceRef}.wav'),
-          onRelease: () async => trace.add('lease:${clip.audioSourceRef}'));
+          onRelease: () async {
+        trace.add('lease:${clip.audioSourceRef}');
+        if (clip.audioSourceRef == 'candidate') await candidateLeaseAck?.future;
+        if (clip.audioSourceRef == 'ordinary') await releaseOrdinary?.call();
+      });
 
   @override
   Future<void> warm(String audioSourceRef,
       {required Set<String> protect}) async {}
+}
+
+TimelineModel _overlappingQueueMix(String source,
+    {bool Function()? firstPeerAuthority}) {
+  final sources = [
+    firstPeerAuthority == null ? 'peer-0' : 'ordinary',
+    'peer-1',
+    'peer-2',
+    source,
+  ];
+  final queue = [
+    for (var i = 0; i < sources.length; i++)
+      MediaItem(
+          id: '${40 + i}',
+          title: 'Track $i',
+          duration: const Duration(seconds: 24),
+          extras: {'url': sources[i]}),
+  ];
+  if (firstPeerAuthority != null) {
+    queue[0] = copyWithBorrowedSourceAuthority(queue[0], firstPeerAuthority);
+  }
+  var session = MixSession.fromQueue(sessionId: 'saturated', queue: queue);
+  for (var i = 1; i < queue.length; i++) {
+    final placement = session.clipAt(i)!.placement.withTimelineStartMs(0);
+    session = session.withPlacementAt(i, placement);
+  }
+  return CueTimeline.fromSession(
+      session: session,
+      queue: queue,
+      playOrder: const [0, 1, 2, 3]).toTimelineModel();
 }
 
 TimelineModel _mix(String source) => TimelineModel(clips: [

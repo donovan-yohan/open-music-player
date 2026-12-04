@@ -125,7 +125,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   List<StreamSubscription> _subscriptions = [];
 
   bool _isPlaying = false;
-  String? _playbackError;
+  ({String message, _OrdinaryResumeRefusal? resume})? _playbackFailure;
+  _OrdinaryResumeRefusal? get _currentResumeRefusal {
+    final refusal = _playbackFailure?.resume;
+    return refusal?.selection == _queueController.publishedSelection
+        ? refusal
+        : null;
+  }
+
+  String? get _playbackError => _playbackFailure?.resume == null
+      ? _playbackFailure?.message
+      : _currentResumeRefusal?.error.message;
+  set _playbackError(String? message) {
+    _playbackFailure =
+        message == null ? null : (message: message, resume: null);
+  }
+
+  final _ordinaryResumeRefusals = Expando<bool Function()>();
   bool _isResolvingSignedUrl = false;
   PlaybackContext? _playbackContext;
 
@@ -246,6 +262,36 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   bool get hasTrack => currentItem != null;
   String? get playbackError => _playbackError;
+
+  /// Only the exact refusal from the guarded ordinary renewal owns feedback.
+  /// Its original exception still reaches callers that await transport.
+  bool Function()? ordinaryResumeRefusalGuard(SignedAudioUrlException error) =>
+      _ordinaryResumeRefusals[error];
+
+  void _publishOrdinaryResumeRefusal(
+      SignedAudioUrlException error, bool Function() current) {
+    _playbackFailure = (
+      message: error.message,
+      resume: (
+        error: error,
+        selection: _queueController.publishedSelection,
+      ),
+    );
+    _ordinaryResumeRefusals[error] =
+        () => current() && identical(_currentResumeRefusal?.error, error);
+    notifyListeners();
+  }
+
+  Never _refuseExpiredOrdinaryResume(int? trackId, bool Function() current) {
+    final error = SignedAudioUrlException(
+      code: 'PLAYBACK_URL_EXPIRED',
+      message: 'The playback link expired. Try again to refresh it.',
+      trackId: trackId,
+    );
+    _publishOrdinaryResumeRefusal(error, current);
+    throw error;
+  }
+
   bool get isResolvingSignedUrl => _isResolvingSignedUrl;
 
   /// Projects [DjPlaybackSignal] from a snapshot the caller already holds.
@@ -393,7 +439,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   DesktopDjSourceSnapshot? signedQueueWaveformSource(
     DesktopDjSlot slot,
-    PlaybackCue cue, {
+    PlaybackCue? cue, {
     required MacosSignedQueueDeckA? primary,
     required MacosSignedQueueDeckB? peer,
   }) =>
@@ -401,11 +447,28 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           ? null
           : _signedQueueTransport?.acceptedWaveformSource(
               slot,
-              occurrenceId: cue.cueId,
-              queueItemId: cue.queueItemId,
+              occurrenceId: cue?.cueId,
+              queueItemId: cue?.queueItemId,
               primary: primary,
               peer: peer,
             );
+
+  Future<DesktopDjDeckRead?> readDesktopDjDeck(
+          DesktopDjSourceSnapshot source) async =>
+      await _signedQueueTransport?.readDesktopDjDeck(source);
+
+  bool get supportsDesktopDjPeaks =>
+      _signedQueueTransport?.supportsDesktopDjPeaks == true;
+
+  Future<({DesktopDjPcmPeaks? peaks, bool pending})> readDesktopDjPeaks(
+          DesktopDjSourceSnapshot source) async =>
+      await _signedQueueTransport?.readDesktopDjPeaks(source) ??
+      (peaks: null, pending: false);
+
+  Future<DesktopDjTempoResult> setDesktopDjTempo(
+          DesktopDjSourceKey key, double speed) async =>
+      await _signedQueueTransport?.setDesktopDjTempo(key, speed) ??
+      DesktopDjTempoResult.refused;
 
   /// In-memory input to an account-owned DJ setlist, not listening history.
   /// A replacement Queue does not retire the authenticated account's credits.
@@ -573,6 +636,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             ? null
             : _capturePlayedLoad(cue, authScope, account, loadCurrent);
         return transport.prepare(clip, cue.mediaItem, loadCurrent,
+            measureFullSource: _queueController.allowsMeasuredQueueExtent,
             played: played,
             straight: straightPlay
                 ? (
@@ -730,8 +794,19 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _signedQueueTransport?.supportsFLX4 == true;
 
   Future<SignedQueueFLX4Intent?> pollSignedQueueFLX4(int visit,
-          MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer) async =>
-      await _signedQueueTransport?.pollFLX4(visit, primary, peer);
+          MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB? peer,
+          {bool Function(double)? onCrossfader}) async =>
+      await _signedQueueTransport?.pollFLX4(visit, primary, peer,
+          onCrossfader: onCrossfader);
+
+  MacosSignedQueueHotCues? captureSignedQueueHotCues(
+          DesktopDjSlot slot,
+          MacosSignedQueueDeckA? primary,
+          MacosSignedQueueDeckB? peer,
+          bool Function() stillCurrent,
+          bool Function() acceptsInput) =>
+      _signedQueueTransport?.captureHotCues(
+          slot, primary, peer, stillCurrent, acceptsInput);
 
   Future<bool> setSignedQueuePrimaryPlaying(
       MacosSignedQueueDeckA? primary, bool playing,
@@ -754,20 +829,39 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         flx4Intent: flx4Intent);
   }
 
+  bool Function()? captureSignedQueuePairMixerOwner(
+          MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer) =>
+      _signedQueueTransport?.capturePairMixerOwner(primary, peer);
+
   Future<bool> setSignedQueueCrossfader(
       MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer, double value,
       {required bool Function() routeCurrent,
       SignedQueueFLX4Command? flx4Intent}) async {
+    final outcome = await setSignedQueuePairMix(primary, peer, value,
+        routeCurrent: routeCurrent, flx4Intent: flx4Intent);
+    if (flx4Intent != null && outcome == SignedQueueMixerOutcome.refused) {
+      throw const SignedQueueFLX4Unadmitted();
+    }
+    return outcome == SignedQueueMixerOutcome.applied;
+  }
+
+  Future<SignedQueueMixerOutcome> setSignedQueuePairMix(
+      MacosSignedQueueDeckA? primary, MacosSignedQueueDeckB peer, double value,
+      {required bool Function() routeCurrent,
+      bool Function()? canSubmit,
+      SignedQueueFLX4Command? flx4Intent}) async {
     vetoSignedStraightPlay();
     final transport = _signedQueueTransport;
-    if (transport == null || !signedQueueDeckHostReady) return false;
+    if (transport == null || !signedQueueDeckHostReady) {
+      return SignedQueueMixerOutcome.refused;
+    }
     final a = _captureSignedQueueMixerDeck(
         transport, primary, peer, DesktopDjSlot.a, routeCurrent);
     final b = _captureSignedQueueMixerDeck(
         transport, primary, peer, DesktopDjSlot.b, routeCurrent);
-    if (a == null || b == null) return false;
+    if (a == null || b == null) return SignedQueueMixerOutcome.refused;
     return transport.setCrossfader(primary, peer, value, () => a() && b(),
-        flx4Intent: flx4Intent);
+        canSubmit: canSubmit, flx4Intent: flx4Intent);
   }
 
   bool signedQueueHasTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
@@ -791,13 +885,16 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       double value,
       MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer,
-      {required bool Function() routeCurrent}) async {
+      {required bool Function() routeCurrent,
+      bool Function()? canSubmit,
+      SignedQueueFLX4Command? flx4Intent}) async {
     final transport = _signedQueueTransport;
     if (transport == null) return SignedQueueMixerOutcome.refused;
     final owner = _captureSignedQueueMixerDeck(
         transport, primary, peer, slot, routeCurrent);
     if (owner == null) return SignedQueueMixerOutcome.refused;
-    return transport.setTone(slot, control, value, primary, peer, owner);
+    return transport.setTone(slot, control, value, primary, peer, owner,
+        canSubmit: canSubmit, flx4Intent: flx4Intent);
   }
 
   bool Function()? _captureSignedQueueMixerDeck(
@@ -910,6 +1007,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         if (issuedColdQueueMp3Source(cue.mediaItem) case final descriptor?)
           cue.queueItemId: descriptor,
     };
+    final cachedSources = {
+      for (final cue in [target, if (companion != null) companion])
+        if (issuedCachedQueueMp3Source(cue.mediaItem) case final grant?)
+          cue.queueItemId: grant,
+    };
     // The capture lives through the source install; its old item identity
     // intentionally does not. Only the exact install transfers this intent.
     int? claimed;
@@ -936,6 +1038,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         },
       ),
           stillCurrent: current,
+          cachedSources: cachedSources,
+          cachedIntentCurrent: intentCurrent,
           requiresRemoteRead: (cue) => coldSources.containsKey(cue.queueItemId),
           resolveRemoteRead: (cue) async {
             final source = coldSources[cue.queueItemId];
@@ -956,19 +1060,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             }
             bool mayRead() =>
                 intentCurrent() && hasIssuedColdQueueMp3Grant(fresh);
-            final priorRevision = source.sourceBinding?.sourceRevision;
             if (!current() ||
                 !mayRead() ||
-                fresh.trackId != source.trackId ||
-                fresh.sizeBytes != source.sizeBytes ||
-                fresh.etag != source.etag ||
-                fresh.storageKeyVersion != source.storageKeyVersion ||
-                (source.sourceSha256 != null &&
-                    fresh.sourceSha256 != source.sourceSha256) ||
-                (priorRevision != null &&
-                    fresh.sourceBinding?.sourceRevision != priorRevision) ||
-                audioObjectIdentity(fresh.url) !=
-                    audioObjectIdentity(source.url)) {
+                !sameQueueMp3Rendition(source, fresh)) {
               return null;
             }
             final item = identical(fresh, source)
@@ -1606,8 +1700,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
     await _resolveSignedUrls(() async {
       var resolvingSources = true;
+      var enteredPlaylistSplit = false;
       bool canRetry(Object error) {
-        if (!current()) return false;
+        // Once this Play has started a split, startup recovery must not open
+        // a second budget, regardless of where the original error surfaced.
+        if (!current() || enteredPlaylistSplit) return false;
         if (resolvingSources && error is SignedAudioUrlException) {
           // Only the blocking signer may replay this explicit refusal. It
           // spends the same one retry as existing expired-link recovery.
@@ -1619,16 +1716,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
       await _startWithRecovery(() async {
         if (!current()) return;
-        final resolved = await _sourceResolver.resolveQueue(
-          tracks,
-          startIndex: startIndex,
-          stillCurrent: guard,
-        );
+        final List<MediaItem> resolved;
+        final int startAt;
+        if (recoverSigner) {
+          final playlist = await _sourceResolver.resolveOrdinaryPlaylist(tracks,
+              startIndex: startIndex,
+              stillCurrent: current,
+              onSplitEntered: () => enteredPlaylistSplit = true);
+          resolved = playlist.items;
+          startAt = playlist.startIndex;
+        } else {
+          resolved = await _sourceResolver.resolveQueue(tracks,
+              startIndex: startIndex, stillCurrent: guard);
+          startAt =
+              resolved.isEmpty ? 0 : startIndex.clamp(0, resolved.length - 1);
+        }
         resolvingSources = false;
         if (!current()) return;
-        final startAt = resolved.isEmpty
-            ? 0
-            : startIndex.clamp(0, resolved.length - 1).toInt();
         final items = withCarriedOverManualItems(
           resolved,
           carriedOver,
@@ -2373,6 +2477,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   }
 
   String _userFacingPlaybackError(SignedAudioUrlException error) {
+    if (error is PlaylistPlaybackUnavailable) return error.message;
     final code = error.code.toLowerCase();
     switch (code) {
       case 'audio_unavailable':
@@ -2405,6 +2510,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _editedMixPreviewLoan = null;
     }
     final selected = snapshot;
+    final priorRefusal = _currentResumeRefusal;
     final nativeSelected = _queueController.engine.usesNativeBackend;
     final preparedTarget = _queueController.capturePreparedPlayTarget();
     final renewing = _queueController.capturePlayDuringSourceRenewal(selected);
@@ -2440,19 +2546,48 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final settled = renewing == null ? null : await renewing;
-    if (renewing != null && (settled == null || !settled())) return;
-    final target = await _playTarget(
-      () => stillOrdinary() && (settled?.call() ?? true),
+    bool ownsSettlement() => stillOrdinary() && (settled?.isCurrent() ?? true);
+    if (renewing != null && (settled == null || !ownsSettlement())) return;
+    final refusal = settled?.refusal;
+    if (refusal != null) {
+      _publishOrdinaryResumeRefusal(refusal, ownsSettlement);
+      throw refusal;
+    }
+
+    var target = await _playTarget(
+      ownsSettlement,
       sourceAlreadyRenewed: settled != null,
     );
-    if (target == null || !target()) return;
-    try {
-      await _queueController.play(guard: target);
-    } catch (error) {
-      if (!_isRecoverableObjectUrlFailure(error)) rethrow;
-      if (!target()) return;
-      final renewed = await _playTarget(stillOrdinary, forceRefresh: true);
-      if (renewed != null) await _queueController.play(guard: renewed);
+    var canRecover = true;
+    while (target != null) {
+      final attempt = target;
+      bool expired() => attempt.expiresAt?.isAfter(DateTime.now()) == false;
+      bool canPlay() => attempt.current() && !expired();
+      if (canPlay()) {
+        try {
+          await _queueController.play(guard: canPlay);
+        } catch (error) {
+          if (!canRecover || !_isRecoverableObjectUrlFailure(error)) rethrow;
+          if (canPlay()) {
+            canRecover = false;
+            target = await _playTarget(stillOrdinary, forceRefresh: true);
+            continue;
+          }
+        }
+      }
+      // Expiry is not a superseded intent. Report it only for the still-owned
+      // selection, without allowing it to start or spin through renewal.
+      if (!attempt.current()) return;
+      if (!_queueController.engine.isPlaying) {
+        if (expired()) {
+          _refuseExpiredOrdinaryResume(attempt.trackId, attempt.current);
+        }
+      } else if (priorRefusal != null &&
+          identical(_currentResumeRefusal?.error, priorRefusal.error)) {
+        _playbackError = null;
+        notifyListeners();
+      }
+      return;
     }
   }
 
@@ -2583,23 +2718,40 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   /// Capture the exact ordinary selection before URL I/O; only a successful
   /// guarded replacement can transfer Play authority to a renewed item.
-  Future<bool Function()?> _playTarget(bool Function() stillOrdinary,
+  Future<_OrdinaryPlayTarget?> _playTarget(bool Function() stillOrdinary,
       {bool forceRefresh = false, bool sourceAlreadyRenewed = false}) async {
     final selected = snapshot;
     final item = selected.currentMediaItem;
     final index = selected.currentQueueIndex;
+    final trackId = item == null ? null : int.tryParse(item.id);
     final account = _accountGeneration;
     final sourceGeneration = _queueController.queueSourceGeneration;
+    final arrangement = !_queueController.session.continuationAllowed;
+    final sessionGeneration = _queueController.sessionGeneration;
+    final session = _queueController.session;
+    final model = _queueController.engine.model;
     final admittedScope =
         item == null ? null : signedSourceBindingForItem(item)?.authScope;
-    bool ownsSelection(int generation) {
+    bool ownsSelection(
+        int generation, MixSession targetSession, TimelineModel targetModel) {
       final live = snapshot;
       // A renewed descriptor may be legacy/unbound; it cannot clear the
       // authentication fence already captured by the Play request.
       if (!stillOrdinary() ||
           !(admittedScope?.isCurrent ?? true) ||
-          generation != _queueController.queueSourceGeneration ||
-          live.currentCueId != selected.currentCueId ||
+          generation != _queueController.queueSourceGeneration) {
+        return false;
+      }
+      if (arrangement) {
+        // Passive dominance may promote the louder overlap peer without
+        // changing the accepted arrangement or this explicit Play intent.
+        if (sessionGeneration != _queueController.sessionGeneration ||
+            !identical(targetSession, _queueController.session) ||
+            !identical(targetModel, _queueController.engine.model) ||
+            live.sessionId != selected.sessionId) {
+          return false;
+        }
+      } else if (live.currentCueId != selected.currentCueId ||
           live.currentQueueIndex != index) {
         return false;
       }
@@ -2607,33 +2759,37 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       final liveQueue = queue;
       if (index < 0 || index >= liveQueue.length) return false;
       final liveItem = liveQueue[index];
-      return identical(live.currentMediaItem, liveItem) &&
+      return (arrangement || identical(live.currentMediaItem, liveItem)) &&
           (signedSourceBindingForItem(liveItem)?.authScope.isCurrent ?? true);
     }
 
-    bool current() => ownsSelection(sourceGeneration);
+    bool current() => ownsSelection(sourceGeneration, session, model);
     bool canPlayCurrent() =>
         current() &&
         (index == null ||
             playbackSourceAuthorityForItem(queue[index])?.call() != false);
+    _OrdinaryPlayTarget currentTarget([DateTime? expiresAt]) =>
+        (current: canPlayCurrent, expiresAt: expiresAt, trackId: trackId);
     if (!current()) return null;
-    if (sourceAlreadyRenewed || item == null || index == null) {
-      return canPlayCurrent;
-    }
     // A local-backed item plays from an on-device file and never expires, so it
     // must never trigger a signed-URL refresh (which would hit the network and,
     // when offline, mask the real failure).
-    if (localArtifactPath(item) != null) return canPlayCurrent;
-    final trackId = int.tryParse(item.id);
-    if (trackId == null || trackId <= 0) return canPlayCurrent;
-    if (!forceRefresh) {
-      final expiresAt = item.extras?['expiresAt'];
-      final parsed = expiresAt is String ? DateTime.tryParse(expiresAt) : null;
-      if (parsed == null ||
-          !SignedAudioDescriptor(trackId: trackId, url: '', expiresAt: parsed)
-              .shouldRefreshSoon()) {
-        return canPlayCurrent;
-      }
+    if (item == null ||
+        index == null ||
+        localArtifactPath(item) != null ||
+        trackId == null ||
+        trackId <= 0) {
+      return currentTarget();
+    }
+    final expiresAt = item.extras?['expiresAt'];
+    final parsed = expiresAt is String ? DateTime.tryParse(expiresAt) : null;
+    if (sourceAlreadyRenewed ||
+        (!forceRefresh &&
+            (parsed == null ||
+                !SignedAudioDescriptor(
+                        trackId: trackId, url: '', expiresAt: parsed)
+                    .shouldRefreshSoon()))) {
+      return currentTarget(parsed);
     }
 
     final SignedAudioDescriptor descriptor;
@@ -2642,6 +2798,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     } on SignedAudioUrlException catch (error) {
       if (!current() || error.code == 'PLAYBACK_URL_REQUEST_RETIRED') {
         return null;
+      }
+      if (error.code == 'PLAYBACK_URL_EXPIRED' && error.trackId == trackId) {
+        _publishOrdinaryResumeRefusal(error, current);
       }
       rethrow;
     }
@@ -2655,15 +2814,38 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         (descriptor.issuer?.isCurrent() ?? true);
     bool canInstall() => current() && canPublish();
     if (!canInstall()) return null;
-    final installed = await _queueController.renewQueueItemSource(
-      index,
-      (live) => _withRenewedDescriptor(live, descriptor),
-      guard: canInstall,
-      canPublish: canPublish,
+    final int? installed;
+    try {
+      installed = await _queueController.renewQueueItemSource(
+        index,
+        (live) => _withRenewedDescriptor(live, descriptor),
+        guard: canInstall,
+        canPublish: canPublish,
+        descriptor: descriptor,
+      );
+    } on QueueSourceRenewalRefusal catch (error) {
+      bool ownsRefusal() => stillOrdinary() && error.isCurrent();
+      if (!ownsRefusal()) return null;
+      _publishOrdinaryResumeRefusal(error, ownsRefusal);
+      rethrow;
+    } on SignedAudioUrlException catch (error) {
+      if (error.code == 'PLAYBACK_RENDITION_UNVERIFIED') {
+        if (!canInstall()) return null;
+        _publishOrdinaryResumeRefusal(error, canInstall);
+      }
+      rethrow;
+    }
+    final generation = installed;
+    if (generation == null) return null;
+    final renewedSession = _queueController.session;
+    final renewedModel = _queueController.engine.model;
+    return (
+      current: () =>
+          canPublish() &&
+          ownsSelection(generation, renewedSession, renewedModel),
+      expiresAt: descriptor.expiresAt,
+      trackId: trackId,
     );
-    return installed == null
-        ? null
-        : () => canPublish() && ownsSelection(installed);
   }
 
   ({MediaItem item, bool differentRendition}) _withRenewedDescriptor(
@@ -3054,6 +3236,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       }
 
       final items = List.generate(resolved.length, restoreRow);
+      if (items.isEmpty) return;
       final index = snapshot.currentIndex.clamp(0, items.length - 1);
       var restoredSession = snapshot.session;
       if (restoredSession != null) {
@@ -3151,7 +3334,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (store == null || !_persistenceReady || _accountPersistenceSuppressed) {
       return;
     }
-    if (_queueController.isMixPreviewQueue) return;
+    if (_queueController.isMixPreviewQueue ||
+        !_queueController.canPersistQueueGeometry) {
+      return;
+    }
     final currentQueue = queue;
     final accepted = _queueController.snapshot;
     final session = _queueController.session;
@@ -3302,6 +3488,17 @@ class DjPlaybackSignal {
   String toString() => 'DjPlaybackSignal(current: $currentCueId, '
       'next: $nextCueId, queue: $queueItemCount)';
 }
+
+typedef _OrdinaryPlayTarget = ({
+  bool Function() current,
+  DateTime? expiresAt,
+  int? trackId,
+});
+
+typedef _OrdinaryResumeRefusal = ({
+  SignedAudioUrlException error,
+  ({int incarnation, int cueRevision}) selection,
+});
 
 typedef _MixPreviewPause = ({
   int incarnation,

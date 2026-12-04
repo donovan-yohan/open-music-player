@@ -1,6 +1,47 @@
 part of 'signed_queue_core_test.dart';
 
 void _pairCases(TestWidgetsFlutterBinding binding) {
+  test('retired mixer caller keeps the exact pair ACK for a fresh Continue',
+      () async {
+    int? acknowledged, cutoff;
+    final p = await _PairFixture.create(binding, 'b', wrap: (wire, call) async {
+      if (call.method == 'primaryContinue') {
+        final args = Map<String, Object?>.from(call.arguments as Map);
+        cutoff = args.remove('crossfaderSequence') as int?;
+        // The older, exact Runner tape predates this optional receipt fence.
+        return wire.handle(MethodCall(call.method, args));
+      }
+      final reply = await wire.handle(call);
+      if (call.method == 'activate') {
+        return {...(reply as Map), 'flx4NativeCrossfaderVersion': 1};
+      }
+      if (call.method == 'mixerObserve' &&
+          (reply as Map)['status'] == 'applied') {
+        acknowledged = reply['sequence'] as int;
+      }
+      return reply;
+    });
+    final peer = await p.load();
+    await p.duplex(peer);
+    final held = p.wire.hold('mixerObserve', status: 'applied');
+    var oldCaller = true;
+    final oldWrite = p.f.state
+        .setSignedQueueCrossfader(null, peer, 1, routeCurrent: () => oldCaller);
+    try {
+      await held.waitUntilEntered();
+      oldCaller = false; // Retire just the issuing view, not the native pair.
+    } finally {
+      held.release.complete();
+    }
+    expect(await oldWrite, false, reason: 'the old caller cannot publish');
+    expect(acknowledged, isPositive);
+    expect(await p.continueWith(peer), true);
+    expect(cutoff, acknowledged,
+        reason: 'the still-current native pair owns the consumed ACK');
+    expect(p.wire.count('mixerSubmit'), 1);
+    expect(p.wire.count('primaryContinue'), 1);
+  });
+
   test('Deck B Play and Pause retry pending with the original wire key',
       () async {
     final p = await _PairFixture.create(binding, 'rate');
@@ -336,12 +377,14 @@ final class _PairFixture {
       TestWidgetsFlutterBinding binding, String mode,
       {QueuePersistenceStore? persistence,
       bool activate = true,
+      bool withDjBpm = false,
       SecureStorage? playedAuth,
       AudioArtifactDownloader? downloader,
       Future<Object?> Function(_PairWire wire, MethodCall call)? wrap}) async {
     final f = await _Fixture.create(binding,
         persistence: persistence,
         playedAuth: playedAuth,
+        djSourceBpm: withDjBpm ? 120 : null,
         downloader: downloader);
     final peer =
         mode == 'rate' ? f.replacement : File('${f.old.parent.path}/b.wav');
@@ -355,6 +398,12 @@ final class _PairFixture {
       'title': 'Clicked',
       if (playedAuth != null) 'artist': 'Mira Vale',
       'duration': mode == 'rate' ? 6 : 2,
+      if (withDjBpm) ...{
+        'analysis_status': 'complete',
+        'analysis_summary': {
+          'bpm': {'value': 100.0}
+        },
+      },
     };
     await f.state.enqueue(clicked);
     await f.state.enqueue({...clicked, 'title': 'Sibling'});

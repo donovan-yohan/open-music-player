@@ -51,7 +51,7 @@ constexpr uint32_t rate = 48000, block = 240, ramp = 480, extent = 16000;
 constexpr uint32_t long_extent = 6 * SQ_TRANSPORT_FILE_PAGE_FRAMES;
 constexpr uint64_t owner = 351;
 constexpr std::array<uint64_t, 2> ids{702, 403};
-constexpr double center = 0.7071067811865475244;
+constexpr double center = 1.;
 using Snapshot = sq_transport_snapshot_v2;
 using Command = sq_transport_mixer_command_v1;
 using Receipt = sq_transport_mixer_receipt_v1;
@@ -62,11 +62,18 @@ int sample16(uint32_t slot, uint32_t frame, unsigned ch) {
   if (slot == a) return ch == 0 ? 8000 * wave[frame % 4] : 4096;
   return ch == 0 ? -6144 : 6000 * wave[(frame + 1) % 4];
 }
+constexpr uint32_t headroom_period = rate / 500;
+constexpr double tau = 6.28318530717958647692;
+int headroom_tone(uint32_t frame, unsigned ch) {
+  const auto phase = tau * (frame % headroom_period) / headroom_period;
+  return static_cast<int>(std::lround((ch == 0 ? 22528 : -10240) * std::sin(phase)));
+}
 void little(FILE *file, uint32_t bits, unsigned bytes) {
   for (unsigned n = 0; n < bytes; ++n) assert(fputc((bits >> (8 * n)) & 255, file) != EOF);
 }
 void wav(const std::string &path, uint32_t slot, uint32_t hz, bool silent = false,
-    uint32_t length = extent, uint32_t leading_silence = 0, bool oppose_a = false) {
+    uint32_t length = extent, uint32_t leading_silence = 0, bool oppose_a = false,
+    const std::array<int, 2> *fixed = nullptr, bool bright_overlap = false) {
   auto *file = fopen(path.c_str(), "wb"); assert(file);
   assert(fwrite("RIFF", 1, 4, file) == 4); little(file, 36 + 4 * length, 4);
   assert(fwrite("WAVEfmt ", 1, 8, file) == 8); little(file, 16, 4);
@@ -75,7 +82,8 @@ void wav(const std::string &path, uint32_t slot, uint32_t hz, bool silent = fals
   assert(fwrite("data", 1, 4, file) == 4); little(file, 4 * length, 4);
   for (uint32_t frame = 0; frame < length; ++frame)
     for (unsigned ch = 0; ch < 2; ++ch) {
-      const int sample = oppose_a ? -sample16(a, frame, ch) : sample16(slot, frame, ch);
+      const int sample = bright_overlap ? headroom_tone(frame + (slot == b), ch) :
+        fixed ? (*fixed)[ch] : oppose_a ? -sample16(a, frame, ch) : sample16(slot, frame, ch);
       little(file, silent || frame < leading_silence ? 0 : static_cast<uint16_t>(sample), 2);
     }
   assert(fclose(file) == 0);
@@ -399,6 +407,103 @@ void crossfader(const std::array<std::string, 2> &paths) {
   ramp_pair(f, 0, 1, 1, 1); f.render(23); f.outcome(dry); f.check_clocks();
   assert(sq_ffi_test_calls(0) == 1 && sq_ffi_test_calls(1) == 1);
   std::puts("crossfade: exact endpoints/center/bypass, both stereo ramp directions, three callback barriers");
+}
+
+void headroom(const std::array<std::string, 2> &paths) {
+  Fixture f(paths, rate, {1, 1}, true);
+  f.start(); f.stage(a); f.ready(a); f.stage(b); f.ready(b);
+  f.submit(f.pair(.5)); f.advance_ramp();
+  f.submit(f.strip(pfl, a, 1)); f.advance_ramp();
+  f.submit(f.strip(pfl, b, 1)); f.advance_ramp();
+  f.submit(f.strip(fader, b, 0)); f.advance_ramp();
+  for (const auto slot : {a, b}) {
+    f.control(slot, SQ_TRANSPORT_PLAY); f.playing[slot] = true;
+    f.callback(1); f.samples(1, [](auto, auto, auto, auto, auto) {});
+  }
+  double last_gain = 1;
+  double last_left = .875;
+  bool shared_attenuation_below_full_scale = false;
+  const auto heard = [&](uint32_t n, const auto &gainB, int direction) {
+    f.samples(n, [&](uint32_t i, unsigned ch, double, double, float actual) {
+      const double bLevel = gainB(i);
+      const double sum[] = {.875 + .625 * bLevel, -.25 + .625 * bLevel};
+      if (ch == 0) {
+        const double gain = actual / sum[0];
+        assert(gain >= 2. / 3. - 1e-7 && gain <= 1. + 1e-7 && std::abs(actual) <= 1);
+        if (direction > 0) assert(gain <= last_gain + 2e-7);
+        if (direction < 0) {
+          assert(gain >= last_gain - 2e-7);
+          // The known hard-mute endpoint cannot expose a ducked peer one
+          // sample before the fader reaches zero.
+          assert(std::abs(actual - last_left) < .003);
+        }
+        if (bLevel == 0) Fixture::exact(actual, .875);
+        if (actual < .999 && gain < .999) shared_attenuation_below_full_scale = true;
+        last_gain = gain;
+        last_left = actual;
+      } else {
+        assert(std::abs(actual - sum[1] * last_gain) < 6e-8);
+        if (bLevel == 0) Fixture::exact(actual, -.25);
+      }
+      Fixture::exact(sq_ffi_test_raw_sample(4 * i + ch + 2), ch == 0 ? 1.5 : .375);
+    });
+  };
+  f.callback(17); heard(17, [](auto) { return 0.; }, 0); // exact solo/reference
+  const auto before = f.last;
+  const auto level = f.submit(f.strip(fader, b, 1));
+  assert(sq_ffi_test_hold_signed(block, 3) == 0);
+  assert(f.poll().slots[b].transport.completed_structural_sequence == before);
+  sq_ffi_test_finish_block();
+  heard(block, [](auto i) { return (i + 1.) / ramp; }, 1);
+  f.outcome(level); // consumed only by the completed block, not the gain destination
+  f.callback(block); heard(block, [](auto i) { return (block + i + 1.) / ramp; }, 1);
+  f.callback(17); heard(17, [](auto) { return 1.; }, 0);
+  Fixture::exact(static_cast<float>(last_left), 1.);
+  const auto mute = f.submit(f.strip(fader, b, 0));
+  f.callback(block); heard(block, [](auto i) { return 1. - (i + 1.) / ramp; }, -1);
+  f.outcome(mute);
+  f.callback(block); heard(block, [](auto i) { return 1. - (block + i + 1.) / ramp; }, -1);
+  f.callback(17); heard(17, [](auto) { return 0.; }, 0);
+  assert(shared_attenuation_below_full_scale);
+  f.check_clocks();
+  std::puts("peak protection: 480 stereo frames each ramp direction, no dry-endpoint step, exact discrete phones");
+}
+
+void headroom_spectrum(const std::array<std::string, 2> &paths) {
+  for (const auto slot : {a, b}) wav(paths[slot], slot, rate, false, extent, 0, false, nullptr, true);
+  Fixture f(paths, rate, {1, 1}, true);
+  f.start(); f.stage(a); f.ready(a); f.stage(b); f.ready(b);
+  f.submit(f.strip(pfl, a, 1)); f.advance_ramp();
+  f.submit(f.strip(pfl, b, 1)); f.advance_ramp();
+  const auto middle = f.submit(f.pair(.5)); f.advance_ramp(); f.outcome(middle);
+  for (const auto slot : {a, b}) {
+    f.control(slot, SQ_TRANSPORT_PLAY); f.playing[slot] = true;
+    f.callback(1); f.samples(1, [](auto, auto, auto, auto, auto) {});
+  }
+  std::vector<double> settled;
+  constexpr uint32_t count = 20 * headroom_period;
+  for (uint32_t step = 0; step < 2 * count; step += block) {
+    f.callback(block);
+    f.samples(block, [&](uint32_t i, unsigned ch, double, double, float actual) {
+      const auto raw = (headroom_tone(step + i + 2, ch) * 2) / 32768.;
+      Fixture::exact(sq_ffi_test_raw_sample(4 * i + ch + 2), raw);
+      assert(std::abs(actual) <= 1);
+      if (step >= count && ch == 0) settled.push_back(actual);
+    });
+  }
+  assert(settled.size() == count);
+  double total = 0, real = 0, imag = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto phase = tau * (i % headroom_period) / headroom_period;
+    total += settled[i] * settled[i];
+    real += settled[i] * std::cos(phase);
+    imag += settled[i] * std::sin(phase);
+  }
+  const auto signal = 2 * (real * real + imag * imag) / count;
+  const auto residual = std::sqrt(std::max(0., total / signal - 1));
+  printf("returned PCM16 WAV 500 Hz pair residual %.7f%%, exact discrete phones\n", residual * 100);
+  assert(signal > count / 4. && residual < .01);
+  f.check_clocks();
 }
 
 void strips(const std::array<std::string, 2> &paths) {
@@ -792,17 +897,17 @@ int vacant_continue(const std::array<std::string, 2> &paths, const std::string &
   double gain = 1;
   if (replace || retained || occupied) {
     f.stage(b); f.ready(b); vacancy(SQ_TRANSPORT_BAD_STATE);
-    const auto old_pair = f.pair(.5);
+    const auto old_pair = f.pair(.625);
     const auto mix = f.submit(old_pair);
     f.advance_ramp(); f.outcome(mix);
-    f.render(13, center, 0); // Exact PCM from the actual acknowledged pair, B paused.
-    gain = center;
+    gain = .75; // Deliberately attenuated A with B paused, not center unity.
+    f.render(13, gain, 0);
     if (!occupied) {
       uint64_t seq = UINT64_MAX;
       const auto result = sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &seq);
       f.admit(result, SQ_TRANSPORT_OK, seq);
       vacancy(SQ_TRANSPORT_BUSY);
-      f.render(7, center, 0); f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
+      f.render(7, gain, 0); f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
       const auto retired = f.poll().slots[b];
       peer = vacancy();
       assert(!retired.transport.source_id && (retired.file.flags & SQ_TRANSPORT_FILE_WORKER_JOINED));
@@ -1838,8 +1943,8 @@ bool played_both(const std::array<std::string, 2> &paths, bool tie, bool cancels
   f.stage(b); const auto load_b = f.ready(b);
   const auto seek = f.control(b, SQ_TRANSPORT_SEEK_PAUSED, tie ? 1 : 4);
   f.render(1); f.cursors[b] = tie ? 1 : 4;
-  // Unity in the cancellation case gives exact binary zero even with a
-  // fused multiply-add; the other two cases exercise the equal-power center.
+  // The two positive contributions exercise the crossfader's unity center.
+  // The cancellation control leaves the mix at its original unity setting.
   if (!cancels) { f.submit(f.pair(.5)); f.advance_ramp(); }
   const double gain = cancels ? 1 : center;
   f.silent_a = f.silent_b = true;
@@ -2172,9 +2277,12 @@ int main(int argc, char **argv) {
   const std::array<std::string, 2> paths{dir + "/a.wav", dir + "/b.wav"};
   const auto length = test == "close_master_window" || test == "played_missing" ? long_extent : extent;
   const auto lead = test == "played_both" || test == "played_order" || test == "played_cancel" ? 32u : 0u;
-  wav(paths[a], a, rate, test == "played_refusals", length, lead);
+  constexpr std::array<int, 2> loud_a{28672, -8192}, loud_b{20480, 20480};
+  wav(paths[a], a, rate, test == "played_refusals", length, lead, false,
+      test == "headroom" ? &loud_a : nullptr);
   wav(paths[b], b, (test == "neutral" || test == "close_race") ? rate / 2 : rate,
-      test == "close_master_silence", length, lead, test == "played_cancel");
+      test == "close_master_silence", length, lead, test == "played_cancel",
+      test == "headroom" ? &loud_b : nullptr);
   bool passed = true;
   int vacant_status = 0;
   if (vacant_mode == "played") {
@@ -2185,6 +2293,7 @@ int main(int argc, char **argv) {
     }
   } else if (vacant) vacant_status = vacant_continue(paths, vacant_mode, argv[1], compare_predecessor);
   else if (test == "crossfader") crossfader(paths);
+  else if (test == "headroom") { headroom(paths); headroom_spectrum(paths); }
   else if (test == "strips") strips(paths);
   else if (test == "custody") custody(paths);
   else if (test == "neutral") neutral(paths);

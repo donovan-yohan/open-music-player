@@ -118,9 +118,12 @@ engine, but neither the bridge nor that engine is built into the Android
    drops a slice for the producer. A playing grab ramps to zero in 128 output
    frames; a paused grab holds the exact parked cursor until moved. No Move
    can overwrite initial zero before the Begin receipt. Subsequent moves may
-   coalesce. With no fresh Move, the deck ramps to zero within 40 ms of
-   processed output from the last consumed Move (including the 128-frame ramp).
-   This is not a wall-clock/input-age deadline and does not end the lease.
+   coalesce. With no fresh Move, the held deck ramps to zero in 40 ms of
+   processed output from the last consumed Move, including the 128-frame ramp.
+   Two successive measured Move timestamps can extend that budget, up to 70 ms,
+   to bridge adjacent low-speed controller detents. The first or untimed Move
+   retains the 40-ms default. This is not a wall-clock/input-age deadline and
+   does not end the lease.
    Release restores the prior intent at the current native cursor. A previously
    paused grab parks immediately at the saved pace. A playing grab ramps back
    to the saved pace; for resident PCM that ramp also runs while parked at the
@@ -132,6 +135,9 @@ engine, but neither the bridge nor that engine is built into the Android
    immutable window through `publishWindowRate` for immediate, pitch-coupled
    pace. Return ramps to base over 128 output frames at ordinary gain without
    republishing PCM. Neither command changes traversal or synthesizes EOF.
+   On a paused FLX4 deck, wheel-side CC21 instead uses a bounded relative
+   `SEEK_PAUSED` from the current acknowledged cursor. It stays silent, has no
+   gesture, and publishes the ordinary seek traversal after callback completion.
    Top and rim do not overlap; the owner must fence delayed zero/return on
    session, assignment, and gesture lifetime. `PAUSE` is one queue entry that
    stops motion, retires either gesture and settles base pace before the next
@@ -139,8 +145,9 @@ engine, but neither the bridge nor that engine is built into the Android
    bytes until the callback completion receipt. The HAL stays open during a
    transport Pause to publish that receipt.
    `SET_BASE_SPEED` is a separate, gesture-free structural operation for the
-   active assignment. The FLX4 tempo fader maps to `0.92`–`1.08`, with exact
-   unity at the center. While playing it ramps over 128 output frames; while
+   active assignment. The FLX4 tempo fader and Queue DJ's desktop tempo fader
+   use a fixed ±16% range (`0.84`–`1.16`). FLX4 uses complete deck-local 14-bit
+   CC pairs with exact unity at `0x2000`. While playing it ramps over 128 output frames; while
    paused it applies without advancing the cursor. It changes the base used
    by future top/rim gestures and Pause, without seeking, minting a traversal
    or changing the output epoch. The tempo change is pitch-coupled, not keylock.

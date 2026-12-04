@@ -24,6 +24,7 @@ import '../playlists/add_to_playlist.dart';
 import '../library/local_browse_navigation.dart';
 import '../library/track_metadata_edit_sheet.dart';
 import '../../shared/formatters/source_quality_formatter.dart';
+import '../../shared/widgets/playback_resume_feedback.dart';
 import 'widgets/song_info_sheet.dart';
 import '../dj/dj_entry_hint.dart';
 
@@ -181,7 +182,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     queueModeAvailable: queueModeAvailable,
                                   ),
                                   const SizedBox(height: 24),
-                                  _buildControls(playback),
+                                  _buildControls(context, playback),
                                   const SizedBox(height: 16),
                                   _buildSecondaryControls(context, playback),
                                   const SizedBox(height: 12),
@@ -557,7 +558,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  Widget _buildControls(PlaybackState playback) {
+  Widget _buildControls(BuildContext context, PlaybackState playback) {
     final presentation = PlayerPresentation.fromSnapshot(playback.snapshot);
     return PlaybackControls(
       actionLabel: presentation.actionLabel,
@@ -566,9 +567,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       loopMode: playback.loopMode,
       onShuffle: playback.toggleShuffle,
       onPrevious: playback.previous,
-      onPlayPause: presentation == PlayerPresentation.ended
-          ? playback.play
-          : playback.togglePlayPause,
+      onPlayPause: () => withPlaybackResumeFeedback(
+        context,
+        playback,
+        presentation == PlayerPresentation.ended
+            ? playback.play
+            : playback.togglePlayPause,
+      ),
       onNext: playback.skipToNext,
       onLoop: playback.cycleLoopMode,
     );

@@ -1,5 +1,6 @@
 import 'package:audio_service/audio_service.dart';
 
+import '../cache/playback_cache_manager.dart';
 import '../storage/secure_storage.dart';
 import 'playback_analysis_origin.dart';
 import 'signed_audio_url_service.dart';
@@ -55,6 +56,19 @@ void bindAuthoredPlaybackScope(MediaItem item, AuthSessionScope? scope) {
 final _cachedMp3Grants = Expando<CachedQueueMp3Grant>();
 final _coldMp3Grants = Expando<SignedAudioDescriptor>();
 
+// Evidence custody only; this never issues a URL or cache read grant.
+typedef MeasuredQueueRendition = ({
+  SignedAudioDescriptor source,
+  Duration catalogDuration
+});
+final _measuredQueueRenditions = Expando<MeasuredQueueRendition>();
+MeasuredQueueRendition? measuredQueueRendition(MediaItem item) =>
+    _measuredQueueRenditions[item];
+void bindMeasuredQueueRendition(
+    MediaItem item, MeasuredQueueRendition measured) {
+  _measuredQueueRenditions[item] = measured;
+}
+
 // Catalog timing admitted on the explicit-download tier, not a source grant
 // or decoder measurement. Keep it separate from signed/cache MP3 timing.
 final _playlistDownloadDurations = Expando<Duration>();
@@ -90,15 +104,26 @@ SignedAudioDescriptor? coldQueueMp3GrantFor(MediaItem item) {
 }
 
 final class CachedQueueMp3Grant {
-  const CachedQueueMp3Grant._(this.path, this.descriptor, this._cacheCurrent);
+  const CachedQueueMp3Grant._(this._row, this.descriptor);
 
-  final String path;
+  final QueueMp3CacheRow _row;
   final SignedAudioDescriptor descriptor;
-  final bool Function() _cacheCurrent;
+  String get path => _row.path;
 
   // Rollback uses the ordinary voice's retained local lease, not the URL.
   bool get authorizationCurrent => isCachedMp3IssuingSessionCurrent(descriptor);
-  bool get isCurrent => hasIssuedCachedMp3Grant(descriptor) && _cacheCurrent();
+  // An already admitted local file does not consume the remote URL grant.
+  bool get localReadCurrent => authorizationCurrent && _row.isCurrent;
+  bool get isCurrent => hasIssuedCachedMp3Grant(descriptor) && _row.isCurrent;
+
+  Future<PlaybackCacheLease?> acquireLocal() async {
+    if (!localReadCurrent) return null;
+    final lease =
+        await _row.acquire(stillAuthorized: () => authorizationCurrent);
+    if (localReadCurrent) return lease;
+    await lease?.release();
+    return null;
+  }
 
   bool _matches(MediaItem item) =>
       item.id == descriptor.trackId.toString() &&
@@ -106,17 +131,15 @@ final class CachedQueueMp3Grant {
       localArtifactPath(item) == path;
 }
 
-void bindCachedQueueMp3(MediaItem item, SignedAudioDescriptor descriptor,
-    bool Function() cacheCurrent) {
-  final path = localArtifactPath(item);
-  if (path == null || !hasIssuedCachedMp3Grant(descriptor) || !cacheCurrent()) {
-    return;
-  }
-  final grant = CachedQueueMp3Grant._(path, descriptor, cacheCurrent);
+void bindCachedQueueMp3(
+    MediaItem item, SignedAudioDescriptor descriptor, QueueMp3CacheRow row) {
+  // Keep the cache identity even if it retired between lookup and projection:
+  // a refused cache source must never become a generic local-file path.
+  final grant = CachedQueueMp3Grant._(row, descriptor);
   if (grant._matches(item)) _cachedMp3Grants[item] = grant;
 }
 
-/// Provenance survives retirement. Use the live getter for admission.
+/// The issued cache identity is not a grant to open an evicted pathname.
 CachedQueueMp3Grant? issuedCachedQueueMp3Source(MediaItem item) {
   final grant = _cachedMp3Grants[item];
   return grant != null && grant._matches(item) ? grant : null;
@@ -125,6 +148,54 @@ CachedQueueMp3Grant? issuedCachedQueueMp3Source(MediaItem item) {
 CachedQueueMp3Grant? cachedQueueMp3GrantFor(MediaItem item) {
   final grant = issuedCachedQueueMp3Source(item);
   return grant != null && grant.isCurrent ? grant : null;
+}
+
+/// Match two authenticated MP3 descriptors without treating URL renewal or a
+/// catalog duration as a new byte identity.
+bool sameQueueMp3Rendition(
+    SignedAudioDescriptor prior, SignedAudioDescriptor fresh) {
+  final revision = prior.sourceBinding?.sourceRevision;
+  return fresh.trackId == prior.trackId &&
+      fresh.sizeBytes == prior.sizeBytes &&
+      fresh.etag == prior.etag &&
+      fresh.storageKeyVersion == prior.storageKeyVersion &&
+      (prior.sourceSha256 == null ||
+          fresh.sourceSha256 == prior.sourceSha256) &&
+      (revision == null || fresh.sourceBinding?.sourceRevision == revision) &&
+      audioObjectIdentity(fresh.url) == audioObjectIdentity(prior.url);
+}
+
+/// An ordinary-only issue can keep a measurement when its authenticated
+/// revision and object still identify the same bytes. Cold/cache acquisition
+/// limits do not decide rendition identity, nor does this grant those reads.
+bool matchesOrdinaryMeasuredQueueMp3Renewal(
+    MediaItem item, SignedAudioDescriptor prior, SignedAudioDescriptor fresh) {
+  final revision = prior.sourceBinding?.sourceRevision;
+  final binding = signedSourceBindingForItem(item);
+  final issuer = issuedRemoteUrlForItem(item);
+  if (revision == null ||
+      binding == null ||
+      !identical(binding, fresh.sourceBinding) ||
+      binding.sourceRevision != revision ||
+      !binding.authScope.isCurrent ||
+      issuer == null ||
+      !identical(issuer, fresh.issuer) ||
+      !issuer.isCurrent() ||
+      fresh.isExpired()) {
+    return false;
+  }
+  if (fresh.etag != null && fresh.sizeBytes != null) {
+    return sameQueueMp3Rendition(prior, fresh);
+  }
+  return fresh.trackId == prior.trackId &&
+      (fresh.etag == null || fresh.etag == prior.etag) &&
+      (fresh.sizeBytes == null || fresh.sizeBytes == prior.sizeBytes) &&
+      (fresh.storageKeyVersion == null ||
+          fresh.storageKeyVersion == prior.storageKeyVersion) &&
+      (fresh.sourceSha256 == null ||
+          prior.sourceSha256 == null ||
+          fresh.sourceSha256 == prior.sourceSha256) &&
+      audioObjectIdentity(fresh.url) == audioObjectIdentity(prior.url);
 }
 
 SignedAudioSourceBinding? signedSourceBindingForItem(MediaItem item) {
@@ -179,6 +250,7 @@ MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
       cold != null && _matchesColdQueueMp3(to, cold) ? cold : null;
   final grant = issuedCachedQueueMp3Source(from);
   _cachedMp3Grants[to] = grant != null && grant._matches(to) ? grant : null;
+  _measuredQueueRenditions[to] = _measuredQueueRenditions[from];
   final downloadDuration = playlistDownloadDurationForItem(from);
   if (downloadDuration != null &&
       to.duration == downloadDuration &&

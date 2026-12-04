@@ -4,9 +4,10 @@ import 'dart:io';
 import 'dart:math' show max;
 import 'dart:ui' as ui;
 
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:crypto/crypto.dart';
-import 'package:dio/dio.dart' show CancelToken;
+import 'package:dio/dio.dart' show CancelToken, InterceptorsWrapper;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -21,12 +22,14 @@ import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
+import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/queue_continuation.dart'
     show defaultQueueContinuationBatchSize;
 import 'package:open_music_player/core/audio/queue_ordering.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
+import 'package:open_music_player/core/audio/queue_timeline_controller.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/audio/similar_track_radio_continuation.dart';
 import 'package:open_music_player/core/cache/playback_cache_entry.dart';
@@ -44,18 +47,30 @@ import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/features/desktop/desktop_play_along_host.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_beats.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_dial.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_library.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_motion.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_view.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_waveform.dart';
+import 'package:open_music_player/features/player/player_screen.dart';
+import 'package:open_music_player/features/player/widgets/mini_player.dart';
 import 'package:open_music_player/features/settings/settings_screen.dart';
 import 'package:open_music_player/core/commands/app_command.dart';
 import 'package:open_music_player/core/commands/command_registry.dart';
 import 'package:open_music_player/core/commands/command_widgets.dart';
 import 'package:open_music_player/models/queue_state.dart';
+import 'package:open_music_player/models/track.dart' show QueueTrack;
 import 'package:open_music_player/models/track_analysis.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:open_music_player/shared/widgets/song_list_item.dart';
+import 'package:open_music_player/shared/widgets/playback_resume_feedback.dart';
 import 'package:open_music_player/shared/widgets/track_artwork.dart';
+import 'package:open_music_player/shared/widgets/track_tile.dart';
+import 'package:open_music_player/widgets/analysis_correction_sheet.dart';
+import 'package:open_music_player/widgets/stacked_waveform_timeline.dart';
+import 'package:open_music_player/widgets/timeline_waveform_painter.dart'
+    show seratoWaveformColorForChannels;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -73,20 +88,25 @@ import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
 part 'signed_queue_flx4_route_case.dart';
+part 'signed_queue_hot_cue_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
 part 'signed_queue_cold_mp3_cases.dart';
 part 'signed_queue_transient_start_cases.dart';
+part 'signed_queue_playlist_availability_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
 part 'signed_queue_dj_artwork_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
+part 'signed_queue_channel_fader_cases.dart';
 part 'signed_queue_library_route_cases.dart';
 part 'signed_queue_library_contact_cases.dart';
 part 'signed_queue_manual_replace_route_cases.dart';
 part 'signed_queue_manual_occupied_a_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
+part 'desktop_queue_dj_beat_route_cases.dart';
+part 'desktop_queue_dj_live_deck_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 part 'signed_queue_straight_play_cases.dart';
 part 'signed_queue_rotated_continue_cases.dart';
@@ -121,19 +141,24 @@ void main() {
   _routeCases(binding);
   _djArtworkCases(binding);
   _transientStartCases(binding);
+  _playlistAvailabilityCases(binding);
   _libraryRouteCases(binding);
   _libraryContactCases(binding);
   _manualReplaceRouteCases(binding);
   _manualOccupiedACases(binding);
   _waveformRouteCases(binding);
+  _liveWaveAndTempoRouteCase(binding);
+  _beatRouteCases(binding);
   if (!_enabled) return;
   _retirementContactCases(binding);
   _flx4RouteCase(binding);
+  _hotCueRouteCase(binding);
   _rotatedContinueCases(binding);
   _pairCases(binding);
   _playlistJourneyCase(binding);
   _cachedMp3Cases(binding);
   _coldMp3Cases(binding);
+  _cachedReplacementLaneCases(binding);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {
@@ -467,6 +492,32 @@ final class _FixtureVoicePool extends VoicePool {
   _FixtureVoicePool(
       {required super.clock, required super.voiceFactory, super.resolver});
   _Hold? loadAck;
+  void Function(int, Future<void>)? observePositioning;
+  Future<void> Function()? afterRenewalPublished;
+
+  @override
+  Future<bool> prepareSourceRenewal(TimelineModel model, int positionMs,
+      {required String cueId,
+      required bool Function() commit,
+      bool Function()? canLoad,
+      Set<String>? authoredRenewalCueIds}) async {
+    final accepted = await super.prepareSourceRenewal(model, positionMs,
+        cueId: cueId,
+        commit: commit,
+        canLoad: canLoad,
+        authoredRenewalCueIds: authoredRenewalCueIds);
+    if (accepted) await afterRenewalPublished?.call();
+    return accepted;
+  }
+
+  @override
+  Future<void> syncAt(int globalMs,
+      {bool forceSeek = false, bool clockDriven = false}) {
+    final settled =
+        super.syncAt(globalMs, forceSeek: forceSeek, clockDriven: clockDriven);
+    if (forceSeek && clockDriven) observePositioning?.call(globalMs, settled);
+    return settled;
+  }
 
   @override
   Future<void> loadMix(TimelineModel model,
@@ -481,17 +532,219 @@ final class _FixtureVoicePool extends VoicePool {
   }
 }
 
+final class _FixtureClock extends DefaultTimelineClock {
+  _FixtureClock({required super.now})
+      : super(uiTickInterval: const Duration(hours: 1));
+  _Hold? seekAck;
+
+  @override
+  Future<void> seek(int globalMs) async {
+    final hold = seekAck;
+    seekAck = null;
+    await super.seek(globalMs);
+    if (hold != null) {
+      hold.entered.complete();
+      await hold.release.future;
+    }
+  }
+}
+
+void _cachedReplacementLaneCases(TestWidgetsFlutterBinding binding) {
+  for (final signed in [false, true]) {
+    test(
+        'queued cached replacement rechecks before ${signed ? 'signed Activate' : 'legacy seek'} settles',
+        () async {
+      final f = await _Fixture.create(binding, startPlaying: false);
+      final clock = _FixtureClock(now: () => DateTime.utc(2026));
+      final loads = <_Played>[], plays = <_Played>[];
+      final engine = PlaybackEngine.withClock(
+          clock: clock,
+          voiceFactory: () => _Voice(plays,
+              (source, at) async => loads.add((source: source, at: at)), null));
+      final controller = QueueTimelineController(engine);
+      addTearDown(() async {
+        await controller.dispose();
+        await clock.dispose();
+      });
+      final incumbent = MediaItem(
+          id: '19',
+          title: 'Signed WAV incumbent',
+          duration: const Duration(seconds: 2),
+          extras: {'localPath': f.old.path});
+      await controller.setDefaultCrossfadeMs(0);
+      expect(await controller.setQueue([incumbent]), isTrue);
+      await controller.play();
+      expect(plays, [(source: f.old.uri, at: 0)]);
+
+      // Isolate candidate eviction from the incumbent's own cache and lease.
+      final bytes = File('test/fixtures/queue-cache-b.mp3').readAsBytesSync();
+      final cacheDir = await f.old.parent.createTemp('replacement-');
+      final store = FakePlaybackCacheStore();
+      final cache = PlaybackCacheManager(
+          store: store,
+          cacheDirectoryProvider: () async => cacheDir.path,
+          downloader: (_, path, {cancelToken, onProgress}) async =>
+              File(path).writeAsBytes(bytes));
+      final storage = SecureStorage(tokenStorage: MemoryTokens());
+      await storage.saveTokens(accessToken: 'cache-fixture', refreshToken: 'r');
+      final signer = SignedAudioUrlService(ApiClient(
+          storage: storage,
+          dio: mockQueueDio((request) async {
+            expectSync(request.url.path, '/api/v1/playback/urls');
+            expectSync(
+                request.headers['authorization'], 'Bearer cache-fixture');
+            return http.Response(
+                jsonEncode({
+                  'urls': [
+                    {
+                      'trackId': 27,
+                      'url': 'https://objects.invalid/27.mp3?fixture=1',
+                      'expiresAt': DateTime.now()
+                          .add(const Duration(minutes: 5))
+                          .toIso8601String(),
+                      'contentType': 'audio/mpeg',
+                      'sizeBytes': bytes.length,
+                      'etag': md5.convert(bytes).toString(),
+                    }
+                  ]
+                }),
+                200);
+          })));
+      Future<MediaItem> issueCandidate() async {
+        final descriptor = await signer.requireDescriptor(27);
+        await cache.warm(27, descriptor);
+        final row = (await cache.lookupQueueMp3(27, descriptor))!;
+        final item = MediaItem(
+            id: '27',
+            title: 'Cached candidate',
+            duration: const Duration(seconds: 2),
+            extras: {'localPath': row.path});
+        bindCachedQueueMp3(item, descriptor, row);
+        expect(issuedCachedQueueMp3Source(item)?.localReadCurrent, isTrue);
+        return item;
+      }
+
+      final stale = await issueCandidate();
+      final oldGrant = issuedCachedQueueMp3Source(stale)!;
+      final incumbentQueue = controller.queue;
+      final incumbentModel = engine.model;
+      final transport = MacosSignedQueueTransport(f.cache);
+      Future<bool> activate() => controller.trySelectSignedQueueBackend(
+          prepare: (clip, current) =>
+              transport.prepare(clip, incumbent, current),
+          ownerCurrent: () => true,
+          transportCurrent: () => true);
+      final seek = _Hold('seek', null);
+      Future<bool>? activation;
+      Future<void>? seeking;
+      if (signed) {
+        for (var i = 0; i < 4; i++) {
+          await expectLater(activate(), throwsA(isA<PlatformException>()));
+        }
+        f.wire.calls.clear();
+        f.wire.activation = Completer<void>();
+        activation = activate();
+        await f.wire.activationEntered.future;
+        expect(f.wire.calls, ['prepare', 'activate']);
+        expect(engine.hasSignedQueueLease, isTrue);
+      } else {
+        clock.seekAck = seek;
+        seeking = controller.seek(const Duration(milliseconds: 250));
+        await seek.entered.future;
+      }
+      final replacing =
+          expectLater(controller.setQueue([stale]), throwsStateError);
+      try {
+        await cache.clear();
+        expect(oldGrant.authorizationCurrent, isTrue);
+        expect(oldGrant.localReadCurrent, isFalse);
+      } finally {
+        f.wire.activation?.complete();
+        seek.release.complete();
+      }
+      final signedAccepted = await activation;
+      await seeking;
+      await replacing;
+      expect(
+          f.wire.calls.where((method) => method == 'park' || method == 'close'),
+          isEmpty,
+          reason: 'a retired replacement may not revoke signed custody');
+      if (signed) expect(signedAccepted, isTrue);
+      expect(engine.hasSignedQueueLease, signed);
+      expect(engine.isPlaying, isTrue);
+      expect(controller.queue, same(incumbentQueue));
+      expect(engine.model, same(incumbentModel));
+      expect(controller.timelinePositionMs, signed ? 0 : 250);
+      expect(loads.map((load) => load.source),
+          isNot(contains(Uri.file(oldGrant.path))));
+
+      final fresh = await issueCandidate();
+      expect(oldGrant.localReadCurrent, isFalse);
+      expect(await controller.setQueue([fresh]), isTrue);
+      if (signed) {
+        expect(
+            f.wire.calls
+                .where((method) => method == 'park' || method == 'close'),
+            ['park', 'close']);
+      }
+      await controller.play();
+      expect(controller.currentMediaItem, same(fresh));
+      expect(plays.last, (source: Uri.file(localArtifactPath(fresh)!), at: 0));
+    }, skip: signed && !_enabled);
+  }
+}
+
+final class _FixturePlaybackState extends PlaybackState {
+  _FixturePlaybackState(super.engine,
+      {super.cacheManager,
+      super.localResolver,
+      super.persistence,
+      super.signedQueuePlayedAuth,
+      super.accountIdProvider,
+      super.radioContinuationSource,
+      super.continuationBatchSize,
+      required super.signedAudioUrlService});
+
+  void Function(Object?)? settlePlay;
+
+  @override
+  Future<void> play() async {
+    final settle = settlePlay;
+    Object? failure;
+    try {
+      await super.play();
+    } catch (error) {
+      failure = error;
+      rethrow;
+    } finally {
+      settle?.call(failure);
+    }
+  }
+}
+
 final class _Fixture {
-  _Fixture(this.state, this.cache, this.store, this.paths, this.wire, this.old,
-      this.replacement, this.voices, this.plays, this.pool, this.clock);
-  final PlaybackState state;
+  _Fixture(
+      this.state,
+      this.cache,
+      this.store,
+      this.paths,
+      this.wire,
+      this.old,
+      this.replacement,
+      this.voices,
+      this.plays,
+      this.pool,
+      this.clock,
+      this.engine);
+  final _FixturePlaybackState state;
+  final PlaybackEngine engine;
   final PlaybackCacheManager cache;
   final FakePlaybackCacheStore store;
   final _Paths paths;
   final _Wire wire;
   final File old, replacement;
   final _FixtureVoicePool pool;
-  final DefaultTimelineClock clock;
+  final _FixtureClock clock;
   final List<_Voice> voices;
   final List<_Played> plays;
   static const oldTrack = {
@@ -503,6 +756,7 @@ final class _Fixture {
   static Future<_Fixture> create(TestWidgetsFlutterBinding binding,
       {QueuePersistenceStore? persistence,
       SecureStorage? playedAuth,
+      double? djSourceBpm,
       bool startPlaying = true,
       RadioRequestFixture? radio,
       SignedAudioUrlService? signedUrls,
@@ -511,6 +765,8 @@ final class _Fixture {
       Future<void> Function()? beforeVolume,
       Set<int> restoreFromRemote = const {},
       bool pinOrdinaryCache = false,
+      int maxCacheBytes = defaultPlaybackCacheMaxBytes,
+      FakePlaybackCacheStore? cacheStore,
       DateTime Function()? now}) async {
     final root = await Directory.systemTemp.createTemp('signed-queue-core-');
     addTearDown(() => root.delete(recursive: true));
@@ -524,9 +780,10 @@ final class _Fixture {
     final wire = _Wire();
     binding.defaultBinaryMessenger
         .setMockMethodCallHandler(_channel, wire.handle);
-    final store = FakePlaybackCacheStore();
+    final store = cacheStore ?? FakePlaybackCacheStore();
     final cache = PlaybackCacheManager(
         store: store,
+        maxBytes: maxCacheBytes,
         cacheDirectoryProvider: () async => path,
         // Keep Radio on the signed URL path at the Voice boundary: speculative
         // cache warming cannot open network or claim a real audio artifact.
@@ -540,9 +797,7 @@ final class _Fixture {
       paths.overrides[id] = null;
     }
     final plays = <_Played>[], voices = <_Voice>[];
-    final clock = DefaultTimelineClock(
-        now: now ?? () => DateTime.utc(2026),
-        uiTickInterval: const Duration(hours: 1));
+    final clock = _FixtureClock(now: now ?? () => DateTime.utc(2026));
     final pool = _FixtureVoicePool(
         clock: clock,
         resolver: DirectEngineAudioSourceResolver(
@@ -554,7 +809,7 @@ final class _Fixture {
           return voice;
         });
     final engine = PlaybackEngine(clock: clock, voicePool: pool);
-    final state = PlaybackState(engine,
+    final state = _FixturePlaybackState(engine,
         cacheManager: cache,
         localResolver: paths,
         persistence: persistence,
@@ -571,7 +826,7 @@ final class _Fixture {
                     (_) async => throw StateError('No remote requests'))
                 : SignedAudioUrlService(radio.api)));
     final f = _Fixture(state, cache, store, paths, wire, old, replacement,
-        voices, plays, pool, clock);
+        voices, plays, pool, clock, engine);
     addTearDown(() async {
       wire.terminalMode = '';
       await state.retireAccount();
@@ -583,7 +838,16 @@ final class _Fixture {
     await state.restore();
     if (startPlaying) {
       await state.playQueue([
-        if (playedAuth == null) oldTrack else {...oldTrack, 'artist': 'Nacre'},
+        {
+          ...oldTrack,
+          if (playedAuth != null) 'artist': 'Nacre',
+          if (djSourceBpm != null) ...{
+            'analysis_status': 'complete',
+            'analysis_summary': {
+              'bpm': {'value': djSourceBpm}
+            },
+          },
+        },
       ]);
       expect(state.isPlaying, true);
     }

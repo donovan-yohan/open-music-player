@@ -115,7 +115,7 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       target_include_directories(device_mixer_transport PRIVATE include "${MIX_ROOT}/include")
       target_compile_options(device_mixer_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
       target_link_libraries(device_mixer_transport PRIVATE soundq_device_ffi_fake Threads::Threads ${CMAKE_DL_LIBS})
-      foreach(case crossfader strips custody neutral close_race close_custody
+      foreach(case crossfader headroom strips custody neutral close_race close_custody
           stereo_pfl_refused pfl_exact pfl_replacement pfl_refusal pfl_route close_master_pfl
           close_quantum_peer_eof_later close_quantum_peer_eof_late_a close_quantum_peer_eof_same
           close_quantum_peer_eof_earlier close_quantum_peer_eof_pfl close_quantum_peer_eof_peer_master

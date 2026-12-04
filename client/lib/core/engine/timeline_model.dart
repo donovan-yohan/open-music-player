@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import '../../models/mix_plan.dart';
 import '../../models/stem_edits.dart';
 import '../../models/timeline_clip.dart';
+import '../audio/playback_media_item_source.dart';
 import '../storage/secure_storage.dart';
 import '../audio/signed_audio_url_service.dart';
 import 'gain_envelope.dart';
@@ -20,6 +21,7 @@ class MixClip {
   // Process-only issuer of this exact borrowed source, not transport intent.
   final bool Function()? borrowedSourceAuthority;
   bool get borrowedSourceCurrent => borrowedSourceAuthority?.call() != false;
+  final CachedQueueMp3Grant? cachedQueueMp3Source;
   final AuthSessionScope? authoredAuthScope;
   final bool authoredArrangement;
   final DateTime? audioSourceExpiresAt;
@@ -40,6 +42,7 @@ class MixClip {
     String? audioSourceRef,
     this.signedSource,
     this.borrowedSourceAuthority,
+    this.cachedQueueMp3Source,
     this.authoredAuthScope,
     this.authoredArrangement = false,
     this.audioSourceExpiresAt,
@@ -157,6 +160,7 @@ class MixClip {
         audioSourceRef: audioSourceRef,
         signedSource: signedSource,
         borrowedSourceAuthority: borrowedSourceAuthority,
+        cachedQueueMp3Source: cachedQueueMp3Source,
         authoredAuthScope: authoredAuthScope,
         authoredArrangement: authoredArrangement,
         audioSourceExpiresAt: audioSourceExpiresAt,
@@ -177,6 +181,7 @@ class MixClip {
         audioSourceRef: audioSourceRef,
         signedSource: signedSource,
         borrowedSourceAuthority: borrowedSourceAuthority,
+        cachedQueueMp3Source: cachedQueueMp3Source,
         authoredAuthScope: authoredAuthScope,
         authoredArrangement: authoredArrangement,
         audioSourceExpiresAt: audioSourceExpiresAt,

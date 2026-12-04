@@ -2,10 +2,27 @@ part of 'signed_queue_core_test.dart';
 
 enum _ColdMp3 {
   sharedWarm,
+  measuredBoth,
+  measuredPeerWrongRate,
+  measuredTail,
+  measuredRenewSparse,
+  measuredRenewComplete,
+  measuredRenewOtherRendition,
+  measuredRenewNoRevision,
+  measuredEof,
+  measuredShortContinue,
+  measuredPastEof,
+  authoredFullLooking,
   detachedFallback,
   detachedCanceled,
   corrupt,
   fractional,
+  fractionalPeer,
+  fractionalPeerWrongRate,
+  fractionalContinue,
+  fractionalContinueAtEof,
+  fractionalEof,
+  wrongDuration,
   catalogMilliseconds,
   catalogIndexed,
   restoreMp3,
@@ -29,6 +46,39 @@ enum _ColdMp3 {
   peerClear,
   peerAvailabilityClear,
 }
+
+enum _ResumeWitness {
+  mini,
+  full,
+  desktop,
+  space,
+  editor,
+  navigation,
+  account,
+  queue,
+  superseded,
+  pauseAtRefusal,
+  matching,
+  matchingLargeIdentity,
+  matchingComplexIdentity,
+  completeMismatch,
+  expiredReply,
+  expiredBeforeInstall,
+  expiredAfterInstall,
+  joinedFresh,
+  joinedExpiredBeforeInstall,
+  joinedExpiredAfterInstall,
+  joinedExpiredPause,
+  joinedExpiredSelection,
+  joinedExpiredAccount,
+  retry,
+  retryWithNewerError,
+  unrelatedFailure,
+}
+
+const _resumeRefusalCopy = 'Could not resume this track.';
+const _renditionRefusal =
+    'Could not verify that the renewed link is for the same audio.';
 
 final class _ColdMp3PlaylistHttp extends PlaylistFixtureHttp {
   _ColdMp3PlaylistHttp(int aMs)
@@ -73,12 +123,42 @@ void _coldMp3Cases(TestWidgetsFlutterBinding binding) {
     for (final mode in _ColdMp3.values) {
       _coldMp3Case(binding, mode, () => decoder);
     }
+    for (final witness in _ResumeWitness.values) {
+      _coldMp3Case(
+          binding,
+          witness == _ResumeWitness.matching
+              ? _ColdMp3.measuredRenewSparse
+              : _ColdMp3.measuredRenewNoRevision,
+          () => decoder,
+          witness: witness);
+    }
   });
 }
 
-void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
-    String Function() decoder) {
-  testWidgets(mode.name, (tester) async {
+void _coldMp3Case(
+    TestWidgetsFlutterBinding binding, _ColdMp3 mode, String Function() decoder,
+    {_ResumeWitness? witness}) {
+  testWidgets(witness == null ? mode.name : 'mounted Resume ${witness.name}',
+      (tester) async {
+    final measuredBoth =
+        mode == _ColdMp3.measuredBoth || mode == _ColdMp3.measuredPeerWrongRate;
+    final renewedMeasured = switch (mode) {
+      _ColdMp3.measuredRenewSparse ||
+      _ColdMp3.measuredRenewComplete ||
+      _ColdMp3.measuredRenewOtherRendition ||
+      _ColdMp3.measuredRenewNoRevision =>
+        true,
+      _ => false,
+    };
+    final measuredTail = mode == _ColdMp3.measuredTail || renewedMeasured;
+    final measuredEof = mode == _ColdMp3.measuredEof;
+    final measuredShort = mode == _ColdMp3.measuredShortContinue ||
+        mode == _ColdMp3.measuredPastEof;
+    final measuredHandback =
+        measuredTail || mode == _ColdMp3.measuredShortContinue;
+    final authoredFullLooking = mode == _ColdMp3.authoredFullLooking;
+    final heldClose = Completer<void>(), releaseClose = Completer<void>();
+    String? originalCheckpoint;
     final restores = {
       _ColdMp3.restoreMp3,
       _ColdMp3.restoreDownload,
@@ -92,10 +172,38 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
         restores && mode != _ColdMp3.restoreTail;
     final catalogMilliseconds =
         mode == _ColdMp3.catalogMilliseconds || catalogIndexed || restores;
-    final aDuration = catalogMilliseconds ? 2250 : 2000;
-    final aFrames = catalogMilliseconds ? 108000 : 96000;
-    final refusesAtDecoder =
-        mode == _ColdMp3.corrupt || mode == _ColdMp3.fractional;
+    final fractionalPeer = mode == _ColdMp3.fractionalPeer ||
+        mode == _ColdMp3.fractionalPeerWrongRate;
+    final fractionalContinue = mode == _ColdMp3.fractionalContinue ||
+        mode == _ColdMp3.fractionalContinueAtEof ||
+        measuredHandback;
+    final fractionalA = mode == _ColdMp3.fractional ||
+        fractionalContinue ||
+        mode == _ColdMp3.fractionalEof ||
+        mode == _ColdMp3.wrongDuration ||
+        measuredShort;
+    final aDuration = measuredShort
+        ? 3500
+        : catalogMilliseconds
+            ? 2250
+            : mode == _ColdMp3.wrongDuration
+                ? 2001
+                : 2000;
+    final framesByTrack = {
+      19: measuredBoth || measuredTail || measuredEof || authoredFullLooking
+          ? 168001
+          : catalogMilliseconds
+              ? 108000
+              : fractionalA
+                  ? 96001
+                  : 96000,
+      27: measuredBoth
+          ? 24001
+          : fractionalPeer
+              ? 96001
+              : 96000,
+    };
+    final refusesAtDecoder = mode == _ColdMp3.corrupt;
     final previousHttp = HttpOverrides.current;
     HttpOverrides.global = _ColdMp3PlaylistHttp(aDuration);
     addTearDown(() => HttpOverrides.global = previousHttp);
@@ -104,20 +212,55 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     tester.view.physicalSize = const Size(1440, 900);
     addTearDown(tester.view.reset);
     await loadFlightFonts(tester);
-    final input = switch (mode) {
-      _ColdMp3.fractional => 'fractional',
-      _ => catalogMilliseconds ? '2250' : 'a',
-    };
+    final input =
+        measuredBoth || measuredTail || measuredEof || authoredFullLooking
+            ? '3500'
+            : fractionalA || mode == _ColdMp3.wrongDuration
+                ? 'fractional'
+                : fractionalPeer
+                    ? 'b'
+                    : catalogMilliseconds
+                        ? '2250'
+                        : 'a';
     final bytes = {
       19: File('test/fixtures/queue-cache-$input.mp3').readAsBytesSync(),
-      27: File('test/fixtures/queue-cache-b.mp3').readAsBytesSync(),
+      27: File(
+              'test/fixtures/queue-cache-${measuredBoth ? '500' : fractionalPeer ? 'fractional' : 'b'}.mp3')
+          .readAsBytesSync(),
     };
     Uri uri(int id, {bool renewed = false}) => Uri.parse(id == 19
-        ? 'http://127.0.0.1:17001/fixture/19.mp3?sig=${renewed ? 'fresh' : 'fixture'}'
+        ? '${renewedMeasured ? 'https://objects.invalid' : 'http://127.0.0.1:17001'}/fixture/19.mp3?sig=${renewed ? 'fresh' : 'fixture'}'
         : 'https://objects.invalid/27.mp3?sig=fixture');
     final gates = {for (final id in bytes.keys) id: Completer<void>()};
     final signed = <List<int>>[], downloads = <int>[];
-    final savesCheckpoint = catalogIndexed || restores;
+    final revision = sha256
+        .convert(utf8.encode('fixture/19.mp3:${sha256.convert(bytes[19]!)}'))
+        .toString();
+    final renewalEntered = Completer<void>();
+    final releaseRenewal = Completer<void>();
+    var renewalRequestCount = 0;
+    var renewMeasuredNow = false;
+    var seedMeasurement = false;
+    final largeIdentity = witness == _ResumeWitness.matchingLargeIdentity;
+    final complexIdentity = witness == _ResumeWitness.matchingComplexIdentity;
+    final nonColdIdentity = largeIdentity || complexIdentity;
+    final joinsRenewal = const {
+      _ResumeWitness.joinedFresh,
+      _ResumeWitness.joinedExpiredBeforeInstall,
+      _ResumeWitness.joinedExpiredAfterInstall,
+      _ResumeWitness.joinedExpiredPause,
+      _ResumeWitness.joinedExpiredSelection,
+      _ResumeWitness.joinedExpiredAccount,
+    }.contains(witness);
+    final joinedExpiry = joinsRenewal && witness != _ResumeWitness.joinedFresh;
+    final expiredBeforeInstall = witness == _ResumeWitness.expiredBeforeInstall;
+    final renewalLoad =
+        (entered: Completer<void>(), release: Completer<void>());
+    final afterRenewalPublished = (
+      entered: Completer<void>(),
+      release: Completer<void>(),
+    );
+    final savesCheckpoint = catalogIndexed || restores || measuredHandback;
     if (savesCheckpoint) SharedPreferences.setMockInitialValues({});
     SharedPreferences? prefs;
     QueuePersistenceStore? checkpoint;
@@ -135,6 +278,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     final admittedExpiry = mode == _ColdMp3.admittedExpiry;
     final admittedControl =
         admittedExpiry || mode == _ColdMp3.admittedAuthRetired;
+    var eofSnapshot = false, tailSnapshot = false;
     DateTime? expiry;
     Future<void> waitForExpiry() => tester.runAsync(() async {
           final remaining = expiry!.difference(DateTime.now());
@@ -149,26 +293,76 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     var holdSetup = false;
     var now = DateTime.utc(2026);
     final storage = SecureStorage(tokenStorage: MemoryTokens());
+    late final SignedAudioUrlService signer;
     Map<String, Object> response(Map<String, Object?> payload) {
       final ids = (payload['trackIds'] as List).cast<int>();
       signed.add(ids);
-      final renewing = admittedExpiry && signed.length > 1;
+      final renewing = admittedExpiry && signed.length > 1 || renewMeasuredNow;
+      final retrying = renewalRequestCount == 2 &&
+          (witness == _ResumeWitness.retry ||
+              witness == _ResumeWitness.retryWithNewerError);
+      final expiryWitness = joinedExpiry ||
+          expiredBeforeInstall ||
+          witness == _ResumeWitness.expiredReply ||
+          witness == _ResumeWitness.expiredAfterInstall;
+      final sparse = renewMeasuredNow &&
+          !nonColdIdentity &&
+          mode != _ColdMp3.measuredRenewComplete &&
+          witness != _ResumeWitness.completeMismatch &&
+          !expiryWitness;
+      final noRevision = renewMeasuredNow &&
+          mode == _ColdMp3.measuredRenewNoRevision &&
+          !retrying &&
+          !joinsRenewal &&
+          !nonColdIdentity &&
+          witness != _ResumeWitness.completeMismatch &&
+          !expiryWitness;
+      final wrongBytes =
+          renewMeasuredNow && witness == _ResumeWitness.completeMismatch;
+      final useNonColdIdentity = seedMeasurement || renewMeasuredNow;
       if (rollbackExpired || admittedExpiry && !renewing) {
         expiry = DateTime.now().toUtc().add(const Duration(seconds: 5));
       }
+      final renewalExpiry = !renewMeasuredNow
+          ? null
+          : switch (witness) {
+              _ResumeWitness.expiredReply =>
+                DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+              _
+                  when joinedExpiry ||
+                      expiredBeforeInstall ||
+                      witness == _ResumeWitness.expiredAfterInstall =>
+                expiry = DateTime.now().toUtc().add(const Duration(seconds: 3)),
+              _ => null,
+            };
       return {
         'urls': [
           for (final id in ids)
             {
               'trackId': id,
               'url': uri(id, renewed: renewing).toString(),
-              'expiresAt': (!renewing && expiry != null
-                      ? expiry!
-                      : DateTime.now().toUtc().add(const Duration(minutes: 5)))
+              'expiresAt': (renewalExpiry ??
+                      (!renewing && expiry != null
+                          ? expiry!
+                          : DateTime.now().toUtc().add(
+                              renewedMeasured && !renewing
+                                  ? const Duration(seconds: 45)
+                                  : const Duration(minutes: 5))))
                   .toIso8601String(),
               'contentType': 'audio/mpeg',
-              'etag': md5.convert(bytes[id]!).toString(),
-              'sizeBytes': bytes[id]!.length,
+              if (!sparse)
+                'etag': wrongBytes
+                    ? 'e' * 32
+                    : '${md5.convert(bytes[id]!)}${useNonColdIdentity && complexIdentity ? '-2' : ''}',
+              if (!noRevision)
+                'sizeBytes': useNonColdIdentity && largeIdentity
+                    ? 33 * 1024 * 1024
+                    : bytes[id]!.length,
+              if (renewedMeasured && id == 19 && !noRevision)
+                'sourceRevision': renewMeasuredNow &&
+                        mode == _ColdMp3.measuredRenewOtherRendition
+                    ? 'e' * 64
+                    : revision,
             }
         ]
       };
@@ -181,19 +375,34 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       }
       await storage.saveTokens(
           accessToken: 'fixture-a', refreshToken: 'fixture-r');
-      final signer = mode == _ColdMp3.unissued
+      signer = mode == _ColdMp3.unissued
           ? SignedAudioUrlService.withRequester(
               (payload) async => response(payload))
           : SignedAudioUrlService(ApiClient(
               storage: storage,
               dio: mockQueueDio((request) async {
                 expectSync(request.url.path, '/api/v1/playback/urls');
+                expectSync(request.method, 'POST');
                 expectSync(
                     request.headers['authorization'], 'Bearer fixture-a');
-                return http.Response(
-                    jsonEncode(response(
-                        jsonDecode(request.body) as Map<String, Object?>)),
-                    200);
+                if (renewMeasuredNow) {
+                  expectSync(jsonDecode(request.body), {
+                    'trackIds': [19],
+                    'ttlSeconds': 300,
+                  });
+                  renewalRequestCount++;
+                  if (!renewalEntered.isCompleted) renewalEntered.complete();
+                  await releaseRenewal.future;
+                }
+                final unrelatedFailure = renewMeasuredNow &&
+                    witness == _ResumeWitness.unrelatedFailure;
+                final payload =
+                    response(jsonDecode(request.body) as Map<String, Object?>);
+                final reply = http.Response(
+                    jsonEncode(
+                        unrelatedFailure ? {'error': 'unavailable'} : payload),
+                    unrelatedFailure ? 503 : 200);
+                return reply;
               }),
             ));
       final f = await _Fixture.create(binding,
@@ -201,7 +410,15 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           persistence: checkpoint,
           signedUrls: signer,
           now: () => now,
-          beforeLoad: (source, at) async => loads.add((source: source, at: at)),
+          beforeLoad: (source, at) async {
+            loads.add((source: source, at: at));
+            if ((joinsRenewal || expiredBeforeInstall) &&
+                source == uri(19, renewed: true) &&
+                !renewalLoad.entered.isCompleted) {
+              renewalLoad.entered.complete();
+              await renewalLoad.release.future;
+            }
+          },
           beforeVolume: () async {
             if (!holdSetup || setup.isCompleted) return;
             setup.complete();
@@ -240,7 +457,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
     final state = f.state;
     final messenger = binding.defaultBinaryMessenger;
     final wire = _PairWire('b', f.wire, discoverStrips: true);
-    const cursorMs = 375, cursorFrame = 18000.0;
+    final cursorMs = mode == _ColdMp3.measuredPastEof ? 2100 : 375;
+    final cursorFrame = cursorMs * 48.0;
     final activation = wire.rows['1'] as Map;
     activation['request']['sourceFrame'] = cursorFrame;
     activation['reply']['acceptedSourceFrame'] = cursorFrame;
@@ -326,7 +544,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             'rendererPlaying': playing,
           };
         }
-        if (admittedControl && call.method == 'primaryVacancy') {
+        if ((admittedControl || fractionalContinue) &&
+            call.method == 'primaryVacancy') {
           return {
             ...args,
             'status': 'vacant',
@@ -335,7 +554,12 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             'vacantContinue': true,
           };
         }
-        if (admittedControl && call.method == 'primaryContinueVacant') {
+        if ((admittedControl || fractionalContinue) &&
+            call.method == 'primaryContinueVacant') {
+          if (measuredHandback) {
+            heldClose.complete();
+            await releaseClose.future;
+          }
           return {
             'token': args['token'],
             'drained': true,
@@ -353,7 +577,19 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
                 'sourceId': 19,
                 'generation': args['generation'],
                 'sourceRateHz': 48000,
-                'sourceFrame': 19200.0,
+                'sourceFrame': switch (mode) {
+                  _ColdMp3.fractionalContinue ||
+                  _ColdMp3.measuredShortContinue =>
+                    96000.5,
+                  _ColdMp3.measuredTail ||
+                  _ColdMp3.measuredRenewSparse ||
+                  _ColdMp3.measuredRenewComplete ||
+                  _ColdMp3.measuredRenewOtherRendition ||
+                  _ColdMp3.measuredRenewNoRevision =>
+                    145200.0,
+                  _ColdMp3.fractionalContinueAtEof => 96001.0,
+                  _ => 19200.0,
+                },
                 'playing': true,
                 'traversalRevision': args['primaryTraversal'],
               },
@@ -368,7 +604,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           expectSync(args['path'], isNot(encoded[id]!.path));
           expectSync(encoded[id]!.readAsBytesSync(), bytes[id]);
           final wave = ByteData.sublistView(derived[id]!.readAsBytesSync());
-          final frames = id == 19 ? aFrames : 96000;
+          final frames = framesByTrack[id]!;
           expectSync(wave.lengthInBytes, 44 + frames * 4);
           expectSync(wave.getUint32(24, Endian.little), 48000);
           expectSync(wave.getUint32(40, Endian.little), frames * 4);
@@ -377,17 +613,35 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               (i) => wave
                   .getInt16(44 + 4 * (18000 + i) + 2 * ch, Endian.little)
                   .abs()).reduce((a, b) => a + b);
-          final active = id == 19 ? 0 : 1;
+          final active = (id == 19) != fractionalPeer ? 0 : 1;
           expectSync(energy(active), greaterThan(4 * energy(1 - active)));
+          if (renewedMeasured && id == 19) {
+            expectSync(wave.getInt16(44 + 4 * 145200, Endian.little).abs(),
+                greaterThan(0));
+          }
           args['path'] = id == 19 ? 'old.wav' : 'b.wav';
         }
         final reply = await wire
             .handle(MethodCall(call.method, _playlistWireGenerations(args, 4)));
-        if (catalogMilliseconds &&
-            reply is Map &&
-            reply['sourceId'] == 19 &&
-            reply['sourceFrames'] == 96000) {
-          reply['sourceFrames'] = aFrames;
+        if (reply is Map && reply['sourceFrames'] == 96000) {
+          reply['sourceFrames'] = framesByTrack[reply['sourceId']]!;
+          if ((mode == _ColdMp3.fractionalPeerWrongRate ||
+                  mode == _ColdMp3.measuredPeerWrongRate) &&
+              call.method == 'deckBObserve' &&
+              reply['status'] == 'primed') {
+            reply['sourceRateHz'] = 44100;
+          }
+        }
+        if (tailSnapshot && call.method == 'snapshot' && reply is Map) {
+          reply['sourceFrame'] = 145200.0;
+        }
+        if (eofSnapshot && call.method == 'snapshot' && reply is Map) {
+          reply['sourceFrame'] = framesByTrack[19]!.toDouble();
+          reply['playing'] = reply['rendererPlaying'] = false;
+          reply['eof'] = true;
+          reply['naturalEndCount'] = 1;
+          reply['structuralSequence'] =
+              (reply['structuralSequence'] as int) + 1;
         }
         if (heldActivate && call.method == 'activate') {
           activated.complete();
@@ -440,7 +694,16 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       expect(b.audioUri, uri(27));
       expect(a.sourceEnd.inMilliseconds, aDuration);
       expect(b.timelineStart.inMilliseconds, aDuration);
-      if (savesCheckpoint) {
+      if (authoredFullLooking) {
+        await tester.runAsync(() => state.setQueueTrimEndMs(0, aDuration));
+        expect(state.timelineClipForQueueIndex(0)!.sourceEndMs, aDuration);
+        expect(state.timelineClipForQueueIndex(1)!.timelineStartMs, aDuration);
+      }
+      if (measuredHandback) {
+        await until(() => prefs!.containsKey(QueuePersistenceStore.storageKey),
+            'Commit original Queue checkpoint');
+      }
+      if (savesCheckpoint && !measuredHandback) {
         final tail = mode == _ColdMp3.restoreTail;
         final authored = mode == _ColdMp3.restoreAuthored ||
             mode == _ColdMp3.restoreAuthoredLost;
@@ -549,7 +812,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
         return;
       }
       final initialPlay = (source: uri(19), at: 0);
-      expect(f.plays, [initialPlay]);
+      if (!authoredFullLooking) expect(f.plays, [initialPlay]);
+      final playsBeforeStart = List.of(f.plays);
       expect(f.store.entries, isEmpty);
       final voice = f.voices.singleWhere((v) => v.isPlaying);
       await tap(find.byTooltip('Open queue'));
@@ -559,13 +823,23 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       final start = _rk('queue_dj_activate');
       await until(() => start.evaluate().isNotEmpty, 'Open DJ');
       final action = tester.widget<FilledButton>(start).onPressed;
-      if (mode == _ColdMp3.unissued) {
-        expect(action, isNull);
+      if (mode == _ColdMp3.unissued || authoredFullLooking) {
+        if (action != null) {
+          expect(authoredFullLooking, isTrue);
+          await tap(start);
+          await until(
+              () => find
+                  .text('DJ unavailable for this track')
+                  .evaluate()
+                  .isNotEmpty,
+              'Refuse a numerically full-looking authored trim');
+        }
         expect(
             await tester
                 .runAsync(() => state.activateSignedQueueTransport(() => true)),
             isFalse);
         expect(calls, isEmpty);
+        expect(f.plays, playsBeforeStart);
         expect(voice.isPlaying, isTrue);
         return;
       }
@@ -580,7 +854,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       expect(calls, isEmpty);
       expect(encoded, isEmpty);
       await tester.runAsync(() async {
-        now = now.add(const Duration(milliseconds: cursorMs));
+        now = now.add(Duration(milliseconds: cursorMs));
         voice.localPositionMs = cursorMs;
         f.clock.tickForTest();
       });
@@ -638,6 +912,613 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               deckA.evaluate().isNotEmpty || unavailable.evaluate().isNotEmpty,
           'Settle Start');
       switch (mode) {
+        case _ColdMp3.measuredPastEof:
+          expect(unavailable, findsOneWidget);
+          expect(statuses, [0]);
+          expect(calls, ['prepare', 'park', 'close']);
+          expect(f.voices.expand((v) => v.unloaded), isEmpty);
+          expect(f.plays.last, (source: uri(19), at: cursorMs));
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(state.position.inMilliseconds, cursorMs);
+          break;
+        case _ColdMp3.measuredTail ||
+              _ColdMp3.measuredShortContinue ||
+              _ColdMp3.measuredRenewSparse ||
+              _ColdMp3.measuredRenewComplete ||
+              _ColdMp3.measuredRenewOtherRendition ||
+              _ColdMp3.measuredRenewNoRevision:
+          expect(deckA, findsOneWidget);
+          final button = _rk('queue_dj_continue');
+          expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+          await tap(button);
+          await until(() => heldClose.isCompleted, 'Hold exact terminal Close');
+          expect(derived[19]!.existsSync(), isTrue);
+          expect(f.plays, [initialPlay]);
+          expect(
+              state.snapshot.cues[1].timelineStart.inMilliseconds, aDuration);
+          await tester.pump(const Duration(seconds: 1));
+          await tester.runAsync(() => prefs!.reload());
+          originalCheckpoint =
+              prefs!.getString(QueuePersistenceStore.storageKey);
+          expect(originalCheckpoint, isNotNull);
+          releaseClose.complete();
+          await until(() => f.plays.length == 2 && state.isPlaying,
+              'Continue in measured occurrence');
+          final resume = measuredTail ? 3025 : 1999;
+          final endMs = measuredTail ? 3500 : 2000;
+          expect(f.plays, [initialPlay, (source: uri(19), at: resume)]);
+          expect(state.position.inMilliseconds, resume);
+          expect(f.clock.positionMs, resume);
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(state.snapshot.cues.map((cue) => cue.queueItemId),
+              [a.queueItemId, b.queueItemId]);
+          expect(state.snapshot.cues[0].sourceEnd.inMilliseconds, endMs);
+          final playAgain =
+              mediaItemToPlaybackJson(state.snapshot.cues[0].mediaItem);
+          expect(playAgain['duration'], aDuration ~/ 1000);
+          expect(playAgain['playlistDurationMs'], aDuration);
+          expect(state.snapshot.cues[1].timelineStart.inMilliseconds, endMs);
+          expect(derived[19]!.existsSync(), isFalse);
+          await tester.pump(const Duration(seconds: 1));
+          await tester.runAsync(() => prefs!.reload());
+          expect(prefs!.getString(QueuePersistenceStore.storageKey),
+              originalCheckpoint);
+          if (renewedMeasured) {
+            final measuredItem = state.currentItem!;
+            expect(measuredQueueRendition(measuredItem)?.source.sourceRevision,
+                revision);
+            expect(signedSourceBindingForItem(measuredItem)?.sourceRevision,
+                revision);
+            expect(localArtifactPath(measuredItem), isNull);
+            if (nonColdIdentity) {
+              // Production measurement currently requires a cold/cache-sized
+              // grant. Seed only its evidence to exercise the ordinary Resume
+              // boundary with an authenticated non-cold identity.
+              seedMeasurement = true;
+              final source =
+                  (await tester.runAsync(() => signer.requireDescriptor(19)))!;
+              seedMeasurement = false;
+              expect(source.sourceBinding?.sourceRevision, revision);
+              expect(hasIssuedColdQueueMp3Grant(source), isFalse);
+              bindMeasuredQueueRendition(measuredItem, (
+                source: source,
+                catalogDuration:
+                    measuredQueueRendition(measuredItem)!.catalogDuration,
+              ));
+            }
+            final previousLoads = List.of(loads);
+            final previousPlays = List.of(f.plays);
+            final previousRequests = List.of(signed);
+            await tester.runAsync(state.pause);
+            expect(state.isPlaying, isFalse);
+            if (witness != null) {
+              final retry = witness == _ResumeWitness.retry ||
+                  witness == _ResumeWitness.retryWithNewerError;
+              final expiredAfterInstall =
+                  witness == _ResumeWitness.expiredAfterInstall ||
+                      witness == _ResumeWitness.joinedExpiredAfterInstall;
+              final expired = expiredBeforeInstall ||
+                  expiredAfterInstall ||
+                  witness == _ResumeWitness.expiredReply;
+              final mini = nonColdIdentity ||
+                  retry ||
+                  expired ||
+                  joinsRenewal ||
+                  const {
+                    _ResumeWitness.mini,
+                    _ResumeWitness.matching,
+                    _ResumeWitness.completeMismatch,
+                  }.contains(witness);
+              final router =
+                  GoRouter.of(tester.element(_rk('soundq_desktop_transport')));
+              if (mini) {
+                final theme = AppTheme.darkTheme;
+                await tester.pumpWidget(RepaintBoundary(
+                  key: _routeRasterRoot,
+                  child: ChangeNotifierProvider<PlaybackState>.value(
+                    value: state,
+                    child: MaterialApp(
+                        debugShowCheckedModeBanner: false,
+                        theme: theme.copyWith(
+                            textTheme: theme.textTheme
+                                .apply(fontFamily: 'Space Grotesk')),
+                        home:
+                            const Scaffold(bottomNavigationBar: MiniPlayer())),
+                  ),
+                ));
+              } else if (witness == _ResumeWitness.full) {
+                unawaited(router.push('/player'));
+              } else if (witness == _ResumeWitness.editor) {
+                // Mount the same desktop editor and occurrence callback, without
+                // opening the independent click-audition output route.
+                unawaited(showAnalysisCorrectionEditor(
+                  context: tester.element(_rk('soundq_desktop_transport')),
+                  track: QueueTrack(
+                      id: measuredItem.id,
+                      queueItemId: a.queueItemId,
+                      title: measuredItem.title,
+                      duration: 3,
+                      addedAt: DateTime.utc(2026)),
+                  playbackListenable: state,
+                  clickAudition: AnalysisClickAuditionConfiguration(
+                      onPreviewChanged: (_) {}),
+                  isPlaying: () => state.isPlaying,
+                  onPlayPause: () async =>
+                      state.playQueueItemByQueueItemId(a.queueItemId),
+                ));
+              }
+              await _routeFrames(tester);
+              final button = switch (witness) {
+                _ResumeWitness.editor => _rk('analysis_workspace_play_pause'),
+                _ResumeWitness.full => find.descendant(
+                    of: find.byType(PlayerScreen),
+                    matching: find.byTooltip('Resume'),
+                  ),
+                _ when mini => find.descendant(
+                    of: find.byType(MiniPlayer),
+                    matching: find.byTooltip('Resume'),
+                  ),
+                _ => find.descendant(
+                    of: _rk('soundq_desktop_transport'),
+                    matching: find.byTooltip('Resume'),
+                  ),
+              };
+              expect(button, findsOneWidget);
+              await tester.ensureVisible(button);
+              await tester.pump();
+              expect(button.hitTestable(), findsOneWidget);
+              final notice = find.text(_resumeRefusalCopy);
+              final escaped = <Object>[];
+              Object? successorError;
+              Future<void>? successor;
+              final original = Completer<Object?>();
+              state.settlePlay = original.complete;
+              if (expiredAfterInstall) {
+                f.pool.afterRenewalPublished = () async {
+                  afterRenewalPublished.entered.complete();
+                  await afterRenewalPublished.release.future;
+                };
+              }
+              renewMeasuredNow = true;
+              await tester.runAsync(() async {
+                await runZonedGuarded(
+                    () => witness == _ResumeWitness.space
+                        ? tester.sendKeyEvent(LogicalKeyboardKey.space)
+                        : tester.tap(button),
+                    (error, stack) => escaped.add(error));
+              });
+              await until(() => renewalEntered.isCompleted,
+                  'Mounted action enters signer');
+              state.settlePlay = null;
+              expect(original.isCompleted, isFalse);
+              expect(notice, findsNothing);
+              expect(state.currentItem, same(measuredItem));
+              expect(loads, previousLoads);
+              expect(f.plays, previousPlays);
+
+              switch (witness) {
+                case _ResumeWitness.navigation:
+                  router.go('/playlists/7');
+                  await tester.pumpAndSettle();
+                  expect(router.routerDelegate.currentConfiguration.uri.path,
+                      '/playlists/7');
+                  router.go('/queue');
+                  await tester.pumpAndSettle();
+                  expect(router.routerDelegate.currentConfiguration.uri.path,
+                      '/queue');
+                  expect(button, findsOneWidget);
+                case _ResumeWitness.account:
+                  await tester.runAsync(state.retireAccount);
+                  expect(state.queue, isEmpty);
+                case _ResumeWitness.queue:
+                  await tester.runAsync(
+                      () => state.removeFromQueueByQueueItemId(a.queueItemId));
+                  expect(state.currentItem!.id, '27');
+                case _ResumeWitness.superseded:
+                  await tester.runAsync(() async {
+                    successor = state.play().then<void>((_) {},
+                        onError: (Object error) {
+                      successorError = error;
+                    });
+                  });
+                  await until(() => renewalRequestCount == 2,
+                      'Newer Play takes the held selection');
+                default:
+                  break;
+              }
+              final loadsAtRelease = List.of(loads);
+              final playsAtRelease = List.of(f.plays);
+              Future<void>? pauseAtRefusal;
+              void pauseOnRefusal() {
+                if (state.playbackError != null) {
+                  state.removeListener(pauseOnRefusal);
+                  pauseAtRefusal = state.pause();
+                }
+              }
+
+              if (witness == _ResumeWitness.pauseAtRefusal) {
+                state.addListener(pauseOnRefusal);
+                addTearDown(() => state.removeListener(pauseOnRefusal));
+              }
+              releaseRenewal.complete();
+              final fresh = (source: uri(19, renewed: true), at: resume);
+              if (joinsRenewal) {
+                await until(() => renewalLoad.entered.isCompleted,
+                    'The signed replacement reached Load before publication');
+                expect(state.currentItem, same(measuredItem));
+                expect(loads, [...previousLoads, fresh]);
+                expect(f.plays, previousPlays);
+                expect(notice, findsNothing);
+                expect(original.isCompleted, isFalse);
+
+                final joined = Completer<Object?>();
+                state.settlePlay = joined.complete;
+                expect(button.hitTestable(), findsOneWidget);
+                await tester.runAsync(() async {
+                  await runZonedGuarded(() => tester.tap(button),
+                      (error, stack) => escaped.add(error));
+                });
+                expect(joined.isCompleted, isFalse);
+                expect(renewalRequestCount, 1);
+
+                Future<void>? retire;
+                await tester.runAsync(() async {
+                  retire = switch (witness) {
+                    _ResumeWitness.joinedExpiredPause => state.pause(),
+                    _ResumeWitness.joinedExpiredSelection =>
+                      state.skipToIndex(1),
+                    _ResumeWitness.joinedExpiredAccount =>
+                      state.retireAccount(),
+                    _ => null,
+                  };
+                });
+                if (joinedExpiry && !expiredAfterInstall) {
+                  await waitForExpiry();
+                  expect(state.currentItem, same(measuredItem));
+                }
+                renewalLoad.release.complete();
+                if (expiredAfterInstall) {
+                  await until(() => afterRenewalPublished.entered.isCompleted,
+                      'The same renewal installed while both intents waited');
+                  expect(state.currentItem!.extras!['url'],
+                      fresh.source.toString());
+                  expect(f.plays, previousPlays);
+                  await waitForExpiry();
+                  afterRenewalPublished.release.complete();
+                }
+                await until(() => original.isCompleted && joined.isCompleted,
+                    'Both clicked Resume actions settle');
+                final originalError =
+                    await tester.runAsync(() => original.future);
+                final joinedError = await tester.runAsync(() => joined.future);
+                if (retire != null) {
+                  final retired = Completer<void>();
+                  await tester.runAsync(() async {
+                    unawaited(retire!.then((_) => retired.complete()));
+                  });
+                  await until(
+                      () => retired.isCompleted, 'Retiring command settles');
+                }
+                state.settlePlay = null;
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 300));
+                final shouldRefuse = joinedExpiry && retire == null;
+                print(
+                    'JOINED_RESUME ${witness.name} first=$originalError joined=$joinedError '
+                    'visible=${notice.evaluate().isNotEmpty} requests=$renewalRequestCount '
+                    'trialLoads=${loads.skip(previousLoads.length).where((load) => load == fresh).length} '
+                    'plays=${f.plays.length - previousPlays.length}');
+                expect(signed, [
+                  ...previousRequests,
+                  [19]
+                ]);
+                expect(
+                    loads
+                        .skip(previousLoads.length)
+                        .where((load) => load == fresh),
+                    [fresh]);
+                expect(f.plays, [...previousPlays, if (!joinedExpiry) fresh]);
+                expect(f.engine.isPlaying, !joinedExpiry);
+                expect(originalError, isNull);
+                expect(escaped, isEmpty);
+                if (witness == _ResumeWitness.joinedExpiredAccount) {
+                  expect(state.queue, isEmpty);
+                } else if (witness == _ResumeWitness.joinedExpiredSelection) {
+                  expect(state.currentItem!.id, '27');
+                } else if (joinedExpiry && !expiredAfterInstall) {
+                  expect(state.currentItem, same(measuredItem));
+                  expect(state.position.inMilliseconds, resume);
+                } else {
+                  expect(state.currentItem!.extras!['url'],
+                      fresh.source.toString());
+                  expect(state.snapshot.currentCueId, a.cueId);
+                }
+                if (retire == null) {
+                  expect(
+                      state.snapshot.cues[0].sourceEnd.inMilliseconds, endMs);
+                }
+                if (shouldRefuse) {
+                  expect(
+                      joinedError,
+                      isA<SignedAudioUrlException>()
+                          .having((e) => e.code, 'code', 'PLAYBACK_URL_EXPIRED')
+                          .having((e) => e.trackId, 'trackId', 19));
+                  expect(state.playbackError,
+                      (joinedError as SignedAudioUrlException).message);
+                  expect(notice, findsOneWidget);
+                  await _routeCapture(tester, 'resume-${witness.name}');
+                  tester
+                      .state<ScaffoldMessengerState>(
+                          find.byType(ScaffoldMessenger))
+                      .removeCurrentSnackBar();
+                  await tester.pumpAndSettle();
+                  expect(notice, findsNothing,
+                      reason: 'No second queued notice');
+                } else {
+                  expect(joinedError, isNull);
+                  expect(state.playbackError, isNull);
+                  expect(notice, findsNothing);
+                }
+                renewMeasuredNow = false;
+                break;
+              }
+              if (expiredBeforeInstall) {
+                await until(() => renewalLoad.entered.isCompleted,
+                    'Single Resume reached Load without publishing');
+                expect(state.currentItem, same(measuredItem));
+                expect(original.isCompleted, isFalse);
+                await waitForExpiry();
+                renewalLoad.release.complete();
+              }
+              if (expiredAfterInstall) {
+                await until(() => afterRenewalPublished.entered.isCompleted,
+                    'Observe the installed grant before Play settles');
+                expect(state.currentItem, isNot(same(measuredItem)));
+                expect(
+                    state.currentItem!.extras!['url'], fresh.source.toString());
+                expect(loads, [...loadsAtRelease, fresh]);
+                expect(f.plays, playsAtRelease);
+                expect(original.isCompleted, isFalse);
+                await waitForExpiry();
+                afterRenewalPublished.release.complete();
+              }
+              await until(() => original.isCompleted,
+                  'Original mounted Resume settles after the signer release');
+              final originalError =
+                  (await tester.runAsync(() => original.future));
+              if (successor != null) await tester.runAsync(() => successor!);
+              final shouldStart =
+                  nonColdIdentity || witness == _ResumeWitness.matching;
+              final shouldToast = retry ||
+                  expired ||
+                  const {
+                    _ResumeWitness.mini,
+                    _ResumeWitness.full,
+                    _ResumeWitness.desktop,
+                    _ResumeWitness.space,
+                    _ResumeWitness.editor,
+                    _ResumeWitness.completeMismatch,
+                  }.contains(witness);
+              if (shouldToast ||
+                  witness == _ResumeWitness.navigation ||
+                  witness == _ResumeWitness.pauseAtRefusal) {
+                expect(
+                    originalError,
+                    isA<SignedAudioUrlException>()
+                        .having(
+                            (e) => e.code,
+                            'code',
+                            expired
+                                ? 'PLAYBACK_URL_EXPIRED'
+                                : 'PLAYBACK_RENDITION_UNVERIFIED')
+                        .having((e) => e.trackId, 'trackId', 19));
+                if (!expired) {
+                  expect((originalError as SignedAudioUrlException).message,
+                      _renditionRefusal);
+                }
+              }
+              if (witness == _ResumeWitness.pauseAtRefusal) {
+                expect(pauseAtRefusal, isNotNull);
+                await tester.runAsync(() => pauseAtRefusal!);
+              }
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 300));
+              expect(signed, [
+                ...previousRequests,
+                [19],
+                if (successor != null) [19]
+              ]);
+              if (shouldStart) {
+                expect(loads, [...previousLoads, fresh]);
+                expect(f.plays, [...previousPlays, fresh]);
+                expect(f.engine.isPlaying, isTrue);
+                expect(issuedColdQueueMp3Source(state.currentItem!), isNull);
+                expect(
+                    measuredQueueRendition(state.currentItem!)
+                        ?.source
+                        .sourceRevision,
+                    revision);
+              } else {
+                expect(loads, [
+                  ...loadsAtRelease,
+                  if (expiredBeforeInstall || expiredAfterInstall) fresh
+                ]);
+                expect(f.plays, playsAtRelease);
+                expect(state.isPlaying, isFalse);
+                if (!expiredAfterInstall &&
+                    witness != _ResumeWitness.account &&
+                    witness != _ResumeWitness.queue) {
+                  expect(state.currentItem, same(measuredItem));
+                  expect(state.snapshot.currentCueId, a.cueId);
+                  expect(state.position.inMilliseconds, resume);
+                }
+              }
+              if (witness == _ResumeWitness.superseded) {
+                expect(
+                    successorError,
+                    isA<SignedAudioUrlException>().having((error) => error.code,
+                        'code', 'PLAYBACK_RENDITION_UNVERIFIED'));
+              }
+              print(
+                  'RESUME ${witness.name} escaped=${escaped.map((e) => e is SignedAudioUrlException ? e.code : e.runtimeType).toList()} visible=${notice.evaluate().isNotEmpty} loads=${loads.length - loadsAtRelease.length} plays=${f.plays.length - playsAtRelease.length}');
+              if (witness == _ResumeWitness.mini ||
+                  witness == _ResumeWitness.desktop ||
+                  witness == _ResumeWitness.editor ||
+                  witness == _ResumeWitness.completeMismatch ||
+                  expired) {
+                await _routeCapture(tester, 'resume-${witness.name}');
+              }
+              if (witness == _ResumeWitness.unrelatedFailure) {
+                expect(
+                    escaped.single,
+                    isA<SignedAudioUrlException>().having((error) => error.code,
+                        'code', 'PLAYBACK_URL_REQUEST_FAILED'));
+              } else {
+                expect(escaped, isEmpty,
+                    reason: 'Rendered Resume owns its rendition refusal');
+              }
+              expect(notice, shouldToast ? findsOneWidget : findsNothing);
+              if (retry) {
+                expect(state.playbackError, _renditionRefusal);
+                final sameTextNewerError =
+                    witness == _ResumeWitness.retryWithNewerError;
+                if (sameTextNewerError) {
+                  f.pool.afterRenewalPublished = () async {
+                    f.engine.reportSignedQueueError(_renditionRefusal);
+                    // Allow the real engine error subscription to publish its
+                    // identical text before the retry's Play settles.
+                    await Future<void>.microtask(() {});
+                  };
+                }
+                final retrySettled = Completer<Object?>();
+                await tester.runAsync(() async {
+                  unawaited(state.play().then<void>(
+                      (_) => retrySettled.complete(null),
+                      onError: (Object error) => retrySettled.complete(error)));
+                });
+                await until(() => retrySettled.isCompleted,
+                    'Await the successful ordinary Resume retry');
+                expect(
+                    await tester.runAsync(() => retrySettled.future), isNull);
+                expect(f.engine.isPlaying, isTrue);
+                expect(loads, [...previousLoads, fresh]);
+                expect(f.plays, [...previousPlays, fresh]);
+                expect(state.playbackError,
+                    sameTextNewerError ? _renditionRefusal : isNull);
+              }
+              renewMeasuredNow = false;
+              break;
+            }
+            renewMeasuredNow = true;
+            Object? playError;
+            late Future<void> attempt;
+            await tester.runAsync(() async {
+              attempt =
+                  state.play().then<void>((_) {}, onError: (Object error) {
+                playError = error;
+              });
+            });
+            try {
+              await until(() => renewalEntered.isCompleted,
+                  'Hold ordinary Play signer for measured A');
+              expect(f.plays, previousPlays);
+              expect(state.currentItem, same(measuredItem));
+            } finally {
+              releaseRenewal.complete();
+              await tester.runAsync(() => attempt);
+              renewMeasuredNow = false;
+            }
+            expect(signed, [
+              ...previousRequests,
+              [19]
+            ]);
+            expect(state.snapshot.currentCueId, a.cueId);
+            expect(state.snapshot.cues[0].sourceEnd.inMilliseconds, endMs);
+            expect(state.snapshot.cues[1].timelineStart.inMilliseconds, endMs);
+            expect(state.position.inMilliseconds, resume);
+            if (mode == _ColdMp3.measuredRenewOtherRendition ||
+                mode == _ColdMp3.measuredRenewNoRevision) {
+              expect(state.currentItem, same(measuredItem));
+              expect(loads, previousLoads);
+              expect(f.plays, previousPlays);
+              expect(state.isPlaying, isFalse);
+              if (mode == _ColdMp3.measuredRenewNoRevision ||
+                  mode == _ColdMp3.measuredRenewOtherRendition) {
+                expect(
+                    playError,
+                    isA<SignedAudioUrlException>()
+                        .having((error) => error.code, 'code',
+                            'PLAYBACK_RENDITION_UNVERIFIED')
+                        .having((error) => error.trackId, 'trackId', 19)
+                        .having((error) => error.message, 'message',
+                            'Could not verify that the renewed link is for the same audio.'));
+                expect(state.playbackError, isNotEmpty);
+              }
+            } else {
+              expect(playError, isNull);
+              final fresh = (source: uri(19, renewed: true), at: resume);
+              expect(f.plays, [...previousPlays, fresh]);
+              expect(loads, [...previousLoads, fresh]);
+              expect(state.isPlaying, isTrue);
+              expect(issuedColdQueueMp3Source(state.currentItem!) != null,
+                  mode == _ColdMp3.measuredRenewComplete);
+              expect(
+                  measuredQueueRendition(state.currentItem!)
+                      ?.source
+                      .sourceRevision,
+                  revision);
+            }
+            break;
+          }
+          gates[27]!.complete();
+          await tester.runAsync(state.skipToNext);
+          expect(state.snapshot.currentCueId, b.cueId);
+          expect(f.clock.positionMs, endMs);
+          break;
+        case _ColdMp3.fractionalContinue || _ColdMp3.fractionalContinueAtEof:
+          expect(deckA, findsOneWidget);
+          final button = _rk('queue_dj_continue');
+          expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+          await tap(button);
+          await until(
+              () =>
+                  !state.signedQueueTransportInUse &&
+                  (mode == _ColdMp3.fractionalContinueAtEof ||
+                      f.plays.length == 2),
+              'Drain and map exact MP3 terminal cursor');
+          expect(
+              calls.where((m) => m == 'primaryContinueVacant'), hasLength(1));
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(f.plays, [
+            initialPlay,
+            if (mode == _ColdMp3.fractionalContinue)
+              (source: uri(19), at: 1999),
+          ]);
+          if (mode == _ColdMp3.fractionalContinue) {
+            expect(state.position.inMilliseconds, 1999);
+          }
+          break;
+        case _ColdMp3.fractionalEof || _ColdMp3.measuredEof:
+          expect(deckA, findsOneWidget);
+          if (measuredEof) {
+            final observed = calls.where((call) => call == 'snapshot').length;
+            tailSnapshot = true;
+            await until(
+                () =>
+                    calls.where((call) => call == 'snapshot').length > observed,
+                'Pass the catalog endpoint without native EOF');
+            expect(state.snapshot.currentCueId, a.cueId);
+            expect(f.plays, [initialPlay]);
+          }
+          gates[27]!.complete();
+          eofSnapshot = true;
+          await until(
+              () => f.plays.length == 2, 'Verified native EOF advances to B');
+          expect(calls.where((m) => m == 'close'), hasLength(1));
+          expect(state.snapshot.currentCueId, b.cueId);
+          expect(f.plays, [initialPlay, (source: uri(27), at: 0)]);
+          expect(f.clock.positionMs, 2000);
+          break;
         case _ColdMp3.admittedExpiry || _ColdMp3.admittedAuthRetired:
           expect(deckA, findsOneWidget);
           final button = _rk('queue_dj_continue');
@@ -690,7 +1571,13 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           ]);
           return;
         case _ColdMp3.sharedWarm ||
+              _ColdMp3.measuredBoth ||
+              _ColdMp3.measuredPeerWrongRate ||
+              _ColdMp3.wrongDuration ||
               _ColdMp3.detachedFallback ||
+              _ColdMp3.fractional ||
+              _ColdMp3.fractionalPeer ||
+              _ColdMp3.fractionalPeerWrongRate ||
               _ColdMp3.catalogMilliseconds ||
               _ColdMp3.peerClear ||
               _ColdMp3.peerAvailabilityClear:
@@ -738,6 +1625,21 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             break;
           }
           gates[27]!.complete();
+          if (mode == _ColdMp3.fractionalPeerWrongRate ||
+              mode == _ColdMp3.measuredPeerWrongRate) {
+            await until(
+                () => find
+                    .text('Deck B load not confirmed')
+                    .evaluate()
+                    .isNotEmpty,
+                'Reject a wrong primed sample rate before B Commit');
+            expect(wire.count('deckBStage'), 1);
+            expect(wire.count('deckBCommit'), 0);
+            expect(deckB, findsNothing);
+            expect(deckA, findsOneWidget);
+            expect(statuses, [0, 0]);
+            break;
+          }
           await until(() => deckB.evaluate().isNotEmpty,
               'Stage and commit selected cold B');
           expect(wire.count('deckBStage'), 1);
@@ -761,8 +1663,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           ], installed);
           await tester.runAsync(state.returnToLegacyQueueBackend);
           expect(derived.values.any((file) => file.existsSync()), isFalse);
-          expect(encoded[19]!.existsSync(),
-              mode == _ColdMp3.sharedWarm || catalogMilliseconds);
+          expect(encoded[19]!.existsSync(), mode != _ColdMp3.detachedFallback);
           expect(encoded[27]!.existsSync(), isTrue);
         case _ColdMp3.activateClear ||
               _ColdMp3.activateAuthRetired ||
@@ -806,15 +1707,29 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
           expect(state.signedQueueTransportInUse, isFalse);
       }
       expect(signed, [
-        [19, 27]
+        [19, 27],
+        if (nonColdIdentity) [19],
+        if (renewedMeasured) [19],
+        if (const {
+          _ResumeWitness.superseded,
+          _ResumeWitness.retry,
+          _ResumeWitness.retryWithNewerError,
+        }.contains(witness))
+          [19],
       ]);
     } finally {
       for (final gate in gates.values) {
         if (!gate.isCompleted) gate.complete();
       }
       if (!releaseActivation.isCompleted) releaseActivation.complete();
+      if (!releaseClose.isCompleted) releaseClose.complete();
       if (!releaseSetup.isCompleted) releaseSetup.complete();
       if (!releaseAvailability.isCompleted) releaseAvailability.complete();
+      if (!releaseRenewal.isCompleted) releaseRenewal.complete();
+      if (!renewalLoad.release.isCompleted) renewalLoad.release.complete();
+      if (!afterRenewalPublished.release.isCompleted) {
+        afterRenewalPublished.release.complete();
+      }
       abortFixture.complete();
       await tester.runAsync(() async {
         await state.returnToLegacyQueueBackend();

@@ -23,6 +23,7 @@ private final class Driver: FLX4SignedTransportDriver {
     sourceRateHz: 48_000, baseSpeed: 1, playback: .playing)
   var anchor = FLX4DeckBAnchor(owner: 1, source: 12, generation: 22, outputEpoch: 31, traversal: 41)
   var lastBGesture: UInt64 = 0
+  var bSpeed = 1.0
   var commands: [sq_transport_command_v1] = []
   func submitJog(owner: UInt64, command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result {
     guard admit() else { return sq_transport_result(SQ_TRANSPORT_BUSY) }
@@ -34,7 +35,11 @@ private final class Driver: FLX4SignedTransportDriver {
     sq_transport_result(SQ_TRANSPORT_OK)
   }
   func deckBInput() -> FLX4DeckBInput? {
-    .init(anchor: anchor, assignment: Self.b, topEnabled: true, lastGesture: lastBGesture)
+    let b = Self.b
+    return .init(anchor: anchor,
+      assignment: .init(owner: b.owner, source: b.source, generation: b.generation,
+                        sourceRateHz: b.sourceRateHz, baseSpeed: bSpeed, playback: b.playback),
+      topEnabled: true, lastGesture: lastBGesture)
   }
   func submitDeckBJog(_ anchor: FLX4DeckBAnchor, command: sq_transport_command_v1, admit: () -> Bool)
     -> (result: sq_transport_result, sequence: UInt64) {
@@ -43,6 +48,7 @@ private final class Driver: FLX4SignedTransportDriver {
     commands.append(command)
     let sequence = UInt64(100 + commands.count)
     if command.operation == SQ_TRANSPORT_TOP_BEGIN { self.anchor.traversal = sequence }
+    if command.operation == SQ_TRANSPORT_SET_BASE_SPEED { bSpeed = command.value }
     lastBGesture = max(lastBGesture, command.gesture)
     return (sq_transport_result(SQ_TRANSPORT_OK), sequence)
   }
@@ -244,7 +250,8 @@ private func preserveTransportTicket() throws {
 private let down: [UInt8] = [0x90, 0x36, 0x7f]
 private let up: [UInt8] = [0x90, 0x36, 0]
 private let rim: [UInt8] = [0xb0, 0x21, 0x42]
-private let tempo: [UInt8] = [0xb0, 0, 0x7f]
+private let tempo: [UInt8] = [0xb0, 0, 0x7f, 0xb0, 0x20, 0x7f]
+private let tempoBMin: [UInt8] = [0xb1, 0, 0, 0xb1, 0x20, 0]
 private let begin = Int(SQ_TRANSPORT_TOP_BEGIN), move = Int(SQ_TRANSPORT_TOP_MOVE)
 private let end = Int(SQ_TRANSPORT_TOP_END), cancel = Int(SQ_TRANSPORT_TOP_CANCEL)
 private let rimStep = Int(SQ_TRANSPORT_RIM_STEP), rimReturn = Int(SQ_TRANSPORT_RIM_RETURN)
@@ -273,16 +280,16 @@ private func nativeControls() throws {
   try f.expect(expected, "release ends the top hold")
   try f.send([[0xb0, 0x20, 0x7f], [0x90, 0x0b, 0x7f], [0x90, 0x0c, 0x7f], [0xb6, 0x1f, 0x7f]])
   try f.expect(expected, "standalone LSB, Play/Cue and mixer are not native transport input")
-  try f.send([tempo, [0xb1, 0, 0]])
+  try f.send([tempo, tempoBMin])
   expected += [speed, speed]
   try f.expect(expected, "absolute tempos target only the two accepted decks")
-  try require(f.driver.commands[4].value == 1.08 && f.driver.commands[4].source_id == Driver.a.source &&
-    f.driver.commands[5].value == 0.92 && f.driver.commands[5].source_id == Driver.b.source,
+  try require(f.driver.commands[4].value == 1.16 && f.driver.commands[4].source_id == Driver.a.source &&
+    f.driver.commands[5].value == 0.84 && f.driver.commands[5].source_id == Driver.b.source,
     "absolute tempo values or slot identities changed")
   try f.send([rim])
   expected += [rimStep]
   try f.expect(expected, "free rim bends A")
-  try require(f.driver.commands.last!.value > 1.08, "rim did not bend relative to accepted tempo")
+  try require(f.driver.commands.last!.value > 1.16, "rim did not bend relative to accepted tempo")
   for _ in 0..<17 { _ = f.clock.advance() }
   expected += [rimReturn]
   try f.expect(expected, "rim returns without another MIDI packet")
@@ -292,13 +299,24 @@ private func nativeControls() throws {
   try f.send([[0x81, 0x36, 0]])
   try f.expect(expected + [begin, move, end], "B note-off releases top")
   try require(f.driver.commands.suffix(3).allSatisfy { $0.source_id == Driver.b.source }, "B touched A")
+  let split = try Fixture()
+  split.input.start(foreground: true)
+  try split.expect([], "publish both MIDI assignments before first packet")
+  try split.send([tempoBMin])
+  try split.expect([speed], "B min control before split packets")
+  try split.send([[0xb0, 0, 0x40], [0xb1, 0, 0x40]])
+  try split.expect([speed], "an MSB without its LSB is not a tempo target")
+  try split.send([[0xb1, 0x20, 0], [0xb0, 0x20, 1]])
+  try split.expect([speed, speed, speed], "split pairs preserve center and low-bit motion")
+  try require(split.driver.commands[1].value == 1 + (1.16 - 1) / 8191 &&
+    split.driver.commands[2].value == 1, "each deck kept its own complete 14-bit value")
 }
 
 private func foreground() throws {
   let f = try Fixture()
   f.input.start(foreground: false)
   try f.expect([], "initial background bind")
-  try f.send([down, tempo, [0xb1, 0, 0]])
+  try f.send([down, tempo, tempoBMin])
   try f.expect([], "initial background must suppress both decks")
   f.input.start(foreground: true)
   try f.expect([], "activation must not play or restore suppressed input")

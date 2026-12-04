@@ -17,6 +17,7 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
       final supportsEq = mode != 'legacy image';
       final writes = <(Object?, Object?, Object?)>[];
       final held = _Hold('mixerObserve', 'applied');
+      _ConsoleWork? work;
       final p = (await tester.runAsync(() => _PairFixture.create(binding, 'b',
               activate: false, wrap: (wire, call) async {
             final state = wire.rows['23']['reply'] as Map;
@@ -189,10 +190,16 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
         await drag.cancel();
         await _routeFrames(tester);
         expect(writes, isEmpty);
+        if (mode == 'EQ image') work = _ConsoleWork(tester);
         await click('A', -14);
         await _routeUntil(tester, () => held.entered.isCompleted);
         expect(readback('A'), 'Dry');
         expect(writes, [('A', 'filter', -1.0)]);
+        final face = find.descendant(
+            of: dial('A'), matching: find.byType(DesktopQueueDjDial));
+        work?.expectOnly('A filter released, ACK held', 'dial_7');
+        expect(tester.widget<DesktopQueueDjDial>(face).position, 0);
+        expect(tester.widget<DesktopQueueDjDial>(face).preview, isTrue);
         held.release.complete();
         if (mode == 'older exact receipt') {
           await _routeUntil(tester, () => readback('A') == 'Unavailable');
@@ -202,6 +209,9 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
           return;
         }
         await _routeUntil(tester, () => readback('A') == 'Low-pass 100%');
+        work?.expectOnly('A filter exact ACK', 'dial_7');
+        expect(tester.widget<DesktopQueueDjDial>(face).position, 0);
+        expect(tester.widget<DesktopQueueDjDial>(face).preview, isFalse);
         if (mode == 'wrong discovery generation') return;
         final eqA = _rk('queue_dj_eq_A_High');
         await tester.runAsync(() => tester
@@ -254,6 +264,7 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
         expect(closes, 0);
         expect(readback('B'), 'Dry');
       } finally {
+        work?.close();
         if (!held.release.isCompleted) held.release.complete();
         p.wire.releaseRouteHold();
         if (p.f.state.signedQueueTransportInUse) {

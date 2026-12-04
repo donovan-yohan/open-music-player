@@ -13,6 +13,9 @@ import 'native_playback_backend.dart';
 /// A single staged listening occurrence, not a prepared-stem mix. Its clock
 /// uses canonical global milliseconds (including the occurrence's offset).
 abstract class SignedQueueBackend implements NativePlaybackBackend {
+  /// Test both ordinary occurrence bounds and the staged decoder's own EOF.
+  bool canActivateAt(int globalMs);
+
   /// A preparation-only fence; it does not replace accepted output custody.
   bool get sourceAdmissionCurrent;
 
@@ -64,6 +67,9 @@ typedef SignedQueueHandbackCursor = ({
   String queueItemId,
   double sourceFrame,
   int sourceRateHz,
+  int sourceFrames,
+  bool fractionalMp3,
+  int? decodedDurationOverrideMs,
 });
 
 /// An intent against the incumbent backend, captured before input retirement.
@@ -283,6 +289,7 @@ class PlaybackEngine implements PlaybackEngineControls {
       }
       final global = clip.timelineStartMs + local;
       lease.position = global;
+      if (!backend.canActivateAt(global)) return false;
       if (lease.wasPlaying && backend.ordinaryRollbackAuthorized != null) {
         lease.rollbackSource = _pool.retainSignedQueueRollbackSource(clip,
             remoteUri: backend.ordinaryRollbackRemoteUri);
@@ -643,12 +650,13 @@ class PlaybackEngine implements PlaybackEngineControls {
     required String cueId,
     required bool Function() canPublish,
     required void Function() publish,
+    bool Function()? canLoad,
   }) async {
     if (usesNativeBackend || isPlaying || !canPublish()) return false;
     _parkedContinuationPosition = this.positionMs;
     try {
       return await prepareSourceRenewal(model, positionMs,
-          cueId: cueId, canPublish: canPublish, publish: () {
+          cueId: cueId, canPublish: canPublish, canLoad: canLoad, publish: () {
         _lastPositionMs = clock.positionMs;
         _parkedContinuationPosition = null;
         publish();

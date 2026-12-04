@@ -669,6 +669,419 @@ void main() {
       playback.dispose();
     });
 
+    test('legacy authored shuffle keeps layout without inferring traversal',
+        () async {
+      const starts = [2500, 5000, 0];
+      var session = MixSession.fromQueue(
+        sessionId: 'authored_shuffle_restore',
+        queue: [
+          for (var id = 1; id <= 3; id++)
+            MediaItem(
+                id: '$id',
+                title: 'Track $id',
+                duration: const Duration(seconds: 2)),
+        ],
+      );
+      for (final (index, ms) in starts.indexed) {
+        session = session.withPlacementAt(
+            index, session.clips[index].placement.withTimelineStartMs(ms));
+      }
+      final snapshot = QueueSnapshot(
+        tracks: [for (var id = 1; id <= 3; id++) _track(id, seconds: 2)],
+        currentIndex: 0,
+        positionMs: 400,
+        shuffleEnabled: true,
+        session: session,
+      );
+      SharedPreferences.setMockInitialValues({
+        QueuePersistenceStore.storageKey: jsonEncode({
+          ...snapshot.toJson(),
+          'shuffleTraversal': [
+            session.clips[2].queueItemId,
+            session.clips[2].queueItemId,
+            session.clips[1].queueItemId
+          ],
+        }),
+      });
+      final playback = _playbackState();
+      addTearDown(playback.dispose);
+      await playback.restore();
+      expect(playback.queue.map((item) => item.id), ['1', '2', '3']);
+      // The legacy policy generates a fallback around the selected row. It
+      // must not infer [2, 0, 1] from chronology or reflow the saved gaps.
+      expect(playback.snapshot.cues.map((cue) => cue.queueIndex), [0, 2, 1]);
+      expect(
+          playback.snapshot.cues.map((cue) => cue.timelineStart.inMilliseconds),
+          [2500, 0, 5000]);
+      expect(playback.snapshot.currentCueId, session.clips[0].clipId);
+      expect(playback.position.inMilliseconds, 400);
+      expect(playback.timelinePositionMs, 2900);
+      expect(playback.isPlaying, isFalse);
+      expect(playback.shuffleEnabled, isTrue);
+
+      await playback.setShuffleEnabled(false);
+      expect(playback.snapshot.cues.map((cue) => cue.queueIndex), [0, 1, 2]);
+      expect(
+          playback.snapshot.cues.map((cue) => cue.timelineStart.inMilliseconds),
+          [0, 2000, 4000]);
+    });
+
+    test(
+        'checked checkpoint bytes restore nonchronological duplicate traversal',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final active = _playbackState(
+          persistence: QueuePersistenceStore(
+              prefs: Future.value(prefs),
+              accountIdProvider: () async => 'owner'));
+      addTearDown(active.dispose);
+      await active.restore();
+      await active.playQueue([
+        _track(1, seconds: 2), // A (physical 0)
+        _track(2, seconds: 2), // C (physical 1)
+        _track(1, seconds: 2), // B (physical 2, same track as A)
+      ]);
+      await active.pause();
+      await active.setShuffleEnabled(true);
+      final [a, b, c] = active.snapshot.cues;
+      expect([a.queueIndex, b.queueIndex, c.queueIndex], [0, 2, 1]);
+      expect(a.trackId, b.trackId);
+      expect(a.queueItemId, isNot(b.queueItemId));
+      expect(b.timelineStart.inMilliseconds, 2000);
+      await active.setTransitionSnapMode(BeatSnapMode.free);
+      await active.setQueueTimelineStartMsByQueueItemId(b.queueItemId, 6000,
+          snapToDownbeat: true);
+      expect(_timelinePlayOrder(active), [0, 1, 2]);
+      expect(active.nextQueueIndexInPlayOrder(0), b.queueIndex);
+      expect(active.nextQueueIndexInPlayOrder(b.queueIndex), c.queueIndex);
+      await active.skipToNext();
+      expect(active.snapshot.currentCueId, b.cueId);
+      await active.skipToIndex(a.queueIndex);
+      await active.seek(const Duration(milliseconds: 300));
+      await active.setLoopMode(LoopMode.all); // Persist the settled cursor.
+      await Future<void>.delayed(Duration.zero);
+      final expectedOrder = [a.queueItemId, b.queueItemId, c.queueItemId];
+      await prefs.reload();
+      final raw = prefs.getString(QueuePersistenceStore.storageKey)!;
+      final wire = jsonDecode(raw) as Map<String, dynamic>;
+      expect(wire['accountId'], 'owner');
+      expect(wire['shuffleTraversal'], expectedOrder);
+      expect(wire['currentIndex'], 0);
+      expect(wire['positionMs'], 300);
+      SharedPreferences.setMockInitialValues(
+          {QueuePersistenceStore.storageKey: raw});
+      final fresh = _playbackState(
+          persistence:
+              QueuePersistenceStore(accountIdProvider: () async => 'owner'));
+      addTearDown(fresh.dispose);
+      await fresh.restore();
+      expect(fresh.shuffleEnabled, isTrue);
+      expect(fresh.transitionSnapMode, BeatSnapMode.free);
+      expect(fresh.snapshot.currentCueId, a.cueId);
+      expect(fresh.position.inMilliseconds, 300);
+      expect(fresh.snapshot.cues.map((cue) => cue.queueItemId), expectedOrder);
+      expect(fresh.snapshot.cues.map((cue) => cue.timelineStart.inMilliseconds),
+          [0, 6000, 4000]);
+      expect(fresh.nextQueueIndexInPlayOrder(0), b.queueIndex);
+      expect(fresh.isPlaying, isFalse);
+      await fresh.skipToNext();
+      expect(fresh.snapshot.currentCueId, b.cueId);
+      await fresh.skipToNext();
+      expect(fresh.snapshot.currentCueId, c.cueId);
+      expect(fresh.isPlaying, isFalse);
+    });
+
+    for (final prepared in [false, true]) {
+      for (final position in [100, 700]) {
+        test(
+            'restore commits selected trim and traversal paused '
+            '(prepared=$prepared, local=$position)', () async {
+          final session =
+              _overlapCheckpoint(prepared: prepared, position: position);
+          final clock = _GateableTimelineClock();
+          final backend = prepared ? _PreparedTestBackend() : null;
+          final hold = _PreparedHold();
+          backend?.nextLoad = hold;
+          if (!prepared) clock.delayNextSeek();
+          final engine = PlaybackEngine(
+            clock: clock,
+            voiceFactory: () => FakeVoice('restore'),
+            nativeBackendFactory: backend == null ? null : () => backend,
+          );
+          final playback = _playbackState(engine: engine);
+          final published = <PlaybackSnapshot>[];
+          final modes = <(bool, LoopMode)>[];
+          final timelinePositions = <int>[];
+          final timelineSub =
+              playback.timelinePositionMsStream.listen(timelinePositions.add);
+          final sub = playback.snapshotStream.listen((snapshot) {
+            published.add(snapshot);
+            if (snapshot.cues.isNotEmpty) {
+              modes.add((playback.shuffleEnabled, playback.loopMode));
+            }
+          });
+          addTearDown(() async {
+            await sub.cancel();
+            await timelineSub.cancel();
+            await playback.stop();
+            playback.dispose();
+            await clock.dispose();
+          });
+          final restoring = playback.restore();
+          try {
+            await (prepared ? hold.entered.future : clock.waitForDelayedSeek())
+                .timeout(const Duration(seconds: 3));
+            expect(playback.snapshot.cues, isEmpty);
+            expect(playback.timelineModel.clips, isEmpty);
+            expect(
+                published.every((snapshot) => snapshot.cues.isEmpty), isTrue);
+          } finally {
+            if (prepared) {
+              hold.release.complete();
+            } else {
+              clock.releaseDelayedSeek();
+            }
+            await restoring;
+          }
+          await Future<void>.delayed(Duration.zero);
+          final b = session.clips[1];
+          final installed =
+              published.where((snapshot) => snapshot.cues.isNotEmpty);
+          expect(installed, isNotEmpty);
+          expect(modes, everyElement((true, LoopMode.all)));
+          for (final snapshot in installed) {
+            expect(snapshot.currentCueId, b.clipId);
+            expect(snapshot.currentQueueIndex, 1);
+            expect(snapshot.localPosition.inMilliseconds, position);
+            expect(snapshot.globalPosition.inMilliseconds, 1500 + position);
+            expect(snapshot.cues.map((cue) => cue.queueIndex), [0, 2, 1]);
+            expect(snapshot.playing, isFalse);
+          }
+          expect(playback.snapshot.currentCueId, b.clipId);
+          expect(playback.snapshot.currentQueueIndex, 1);
+          expect(playback.position.inMilliseconds, position);
+          expect(playback.timelinePositionMs, 1500 + position);
+          expect(timelinePositions.last, 1500 + position);
+          final restored =
+              playback.snapshot.cues.singleWhere((c) => c.cueId == b.clipId);
+          expect(restored.sourceStart.inMilliseconds, 400);
+          expect(restored.sourceEnd.inMilliseconds, 2400);
+          expect(playback.shuffleEnabled, isTrue);
+          expect(playback.loopMode, LoopMode.all);
+          expect(clock.playCalls, 0);
+          expect(clock.seekPositions, prepared ? isEmpty : [1500 + position]);
+          if (backend != null) {
+            expect(backend.loadPositions, [1500 + position]);
+            expect(backend.seekPositions, isEmpty);
+            expect(backend.playPositions, isEmpty);
+          }
+        });
+      }
+    }
+
+    test('replacement during a held prepared restore never publishes it',
+        () async {
+      final session = _overlapCheckpoint(prepared: true, position: 700);
+      final backend = _PreparedTestBackend();
+      final hold = backend.nextLoad = _PreparedHold();
+      final engine = PlaybackEngine(
+        voiceFactory: () => FakeVoice('replacement'),
+        nativeBackendFactory: () => backend,
+      );
+      final playback = _playbackState(engine: engine);
+      final installed = <String>[];
+      final sub = playback.snapshotStream.listen((snapshot) {
+        if (snapshot.cues.isNotEmpty) installed.add(snapshot.sessionId);
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        await playback.stop();
+        playback.dispose();
+      });
+      final restoring = playback.restore();
+      Future<void>? replacement;
+      try {
+        await hold.entered.future.timeout(const Duration(seconds: 3));
+        replacement = playback.playQueue([_track(99, seconds: 2)]);
+        expect(playback.snapshot.cues, isEmpty);
+      } finally {
+        hold.release.complete();
+        await restoring;
+        await replacement;
+      }
+      expect(installed, isNot(contains(session.sessionId)));
+      expect(playback.snapshot.cues.single.trackId, '99');
+      expect(playback.currentItem!.id, '99');
+      expect(playback.shuffleEnabled, isFalse);
+      expect(playback.loopMode, LoopMode.off);
+      expect(playback.isPlaying, isTrue);
+      expect(backend.playPositions, isEmpty);
+    });
+
+    for (final refusesReplacement in [false, true]) {
+      test(
+          'refused prepared restore stays hidden until retirement '
+          '(replacement refuses=$refusesReplacement)', () async {
+        _overlapCheckpoint(prepared: true, position: 700);
+        final clock = _GateableTimelineClock();
+        final backend = _PreparedTestBackend()
+          ..closeRefusals = refusesReplacement ? 2 : 1;
+        final load = backend.nextLoad = _PreparedHold();
+        final close = backend.nextClose = _PreparedHold();
+        final engine = PlaybackEngine(
+          clock: clock,
+          voiceFactory: () => FakeVoice('replacement'),
+          nativeBackendFactory: () => backend,
+        );
+        final store = QueuePersistenceStore();
+        final playback = _playbackState(engine: engine, persistence: store);
+        final incumbent = playback.timelineModel;
+        final incarnation = playback.sessionGeneration;
+        final saved = (await store.load()).encode();
+        final snapshots = <PlaybackSnapshot>[];
+        final globals = <int>[], resumedGlobals = <int>[], rawGlobals = <int>[];
+        final locals = <Duration>[];
+        final items = <String?>[];
+        final playing = <bool>[];
+        final paused = playback.timelinePositionMsStream
+            .listen(resumedGlobals.add)
+          ..pause();
+        final subscriptions = [
+          paused,
+          playback.snapshotStream.listen(snapshots.add),
+          playback.timelinePositionMsStream.listen(globals.add),
+          engine.positionMsStream.listen(rawGlobals.add),
+          playback.positionStream.listen(locals.add),
+          playback.currentMediaItemStream.listen((item) => items.add(item?.id)),
+          playback.playerStateStream
+              .listen((state) => playing.add(state.playing)),
+        ];
+        addTearDown(() async {
+          for (final subscription in subscriptions) {
+            await subscription.cancel();
+          }
+          await playback.stop();
+          playback.dispose();
+          await clock.dispose();
+        });
+
+        void expectIncumbent() {
+          expect(playback.timelineModel, same(incumbent));
+          expect(playback.timelineModel.clips, isEmpty);
+          expect(playback.timelinePositionMs, 0);
+          expect(playback.position, Duration.zero);
+          expect(playback.sessionGeneration, incarnation);
+          expect(playback.usesNativePreparedPlayback, isFalse);
+          expect(playback.queue, isEmpty);
+          expect(playback.currentIndex, isNull);
+          expect(playback.currentItem, isNull);
+          expect(playback.shuffleEnabled, isFalse);
+          expect(playback.loopMode, LoopMode.off);
+          expect(playback.signedQueuePlayedOccurrences, isEmpty);
+          expect(playback.snapshot.playing, isFalse);
+          expect(globals, everyElement(0));
+          expect(locals, everyElement(Duration.zero));
+          expect(items, everyElement(isNull));
+          expect(playing, everyElement(false));
+          for (final value in [...snapshots, playback.snapshot]) {
+            expect(value.cues, isEmpty);
+            expect(value.globalPosition, Duration.zero);
+            expect(value.globalDuration, Duration.zero);
+            expect(value.currentCueId, isNull);
+            expect(value.activeVoiceCount, 0);
+            expect(value.playing, isFalse);
+          }
+          expect(backend.playPositions, isEmpty);
+          expect(backend.seekPositions, isEmpty);
+          expect(clock.playCalls, 0);
+        }
+
+        final restoring = playback.restore();
+        Future<Object?>? replacing;
+        try {
+          await load.entered.future.timeout(const Duration(seconds: 3));
+          replacing = playback
+              .playQueue([_track(99, seconds: 2)]).then<Object?>((_) => null,
+                  onError: (Object error, StackTrace _) => error);
+          load.release
+              .complete(); // Successful candidate Load, not a load error.
+          await restoring;
+          if (refusesReplacement) {
+            expect(
+                await replacing,
+                isA<StateError>().having((error) => error.message, 'message',
+                    'prepared close refused'));
+          } else {
+            await close.entered.future.timeout(const Duration(seconds: 3));
+          }
+          expect(backend.closeCalls, 2);
+          expect(backend.closed, isFalse);
+          expect(backend.loadPositions, [2200]);
+          expect(engine.clock, same(backend.clock));
+          expect(engine.model, same(backend.loads.single));
+          expect(engine.positionMs, 2200);
+          // Witness a late candidate clock sample with Close refused or held.
+          backend.clock.reanchor(2300);
+          await Future<void>.delayed(Duration.zero);
+          expect(rawGlobals, contains(2300));
+          expectIncumbent();
+          expect((await store.load()).encode(), saved);
+
+          if (!refusesReplacement) {
+            // The switch sets the legacy clock before restoring the admitted
+            // model and cursor. Close alone does not lift the read mask.
+            clock.delayNextSeek();
+            close.release.complete();
+            try {
+              await clock
+                  .waitForDelayedSeek()
+                  .timeout(const Duration(seconds: 3));
+              expect(backend.closed, isTrue);
+              expect(engine.clock, same(clock));
+              expect(engine.model, same(backend.loads.single));
+              expectIncumbent();
+            } finally {
+              clock.releaseDelayedSeek();
+            }
+          }
+        } finally {
+          if (!load.release.isCompleted) load.release.complete();
+          if (!close.release.isCompleted) close.release.complete();
+          await restoring;
+          await replacing;
+        }
+
+        if (refusesReplacement) {
+          // Neither refusal installed a Queue. A fresh deliberate intent can
+          // retire the still-owned backend and start real ordinary playback.
+          await playback.playQueue([_track(100, seconds: 2)]);
+        } else {
+          expect(await replacing, isNull);
+        }
+        paused.resume();
+        await Future<void>.delayed(Duration.zero);
+        final successor = refusesReplacement ? '100' : '99';
+        expect(backend.closed, isTrue);
+        expect(backend.closeCalls, refusesReplacement ? 3 : 2);
+        expect(engine.clock, same(clock));
+        expect(playback.timelineModel.clips.single.trackId, successor);
+        expect(playback.snapshot.currentMediaItem?.id, successor);
+        expect(playback.timelinePositionMs, 0);
+        expect(playback.isPlaying, isTrue);
+        expect(clock.playCalls, 1);
+        expect(backend.playPositions, isEmpty);
+        expect(backend.seekPositions, isEmpty);
+        expect(resumedGlobals, isNotEmpty);
+        expect(resumedGlobals, everyElement(0));
+        expect(globals, everyElement(0));
+        expect(items.whereType<String>().toSet(), {successor});
+        expect(
+            snapshots.expand((value) => value.cues).map((cue) => cue.trackId),
+            everyElement(successor));
+      });
+    }
+
     test('restore protects persisted session from seeded emissions', () async {
       final session = MixSession.fromQueue(
         sessionId: 'session_startup_gate',
@@ -2129,6 +2542,60 @@ MixPlan _checkpointPlan(List<int> starts,
   );
 }
 
+MixSession _overlapCheckpoint({required bool prepared, required int position}) {
+  final tracks = [
+    _track(1, seconds: 2),
+    _track(2, seconds: 3),
+    _track(1, seconds: 2)
+  ];
+  var session = MixSession.fromQueue(
+    sessionId: 'overlap_checkpoint',
+    queue: [
+      for (final track in tracks)
+        MediaItem(
+            id: '${track['id']}',
+            title: '${track['title']}',
+            duration: Duration(seconds: track['duration'] as int)),
+    ],
+  );
+  session = session.withPlacementAt(
+      1,
+      TimelineClip.clamped(
+        id: 'ignored',
+        trackId: '2',
+        sourceDurationMs: 3000,
+        sourceStartMs: 400,
+        sourceEndMs: 2400,
+        timelineStartMs: 1500,
+      ));
+  if (prepared) {
+    for (var i = 0; i < tracks.length; i++) {
+      session = session.withStemEditsAt(
+          i,
+          StemEdits(
+            channelSet: StemChannelSet.stems5Hybrid,
+            sourceFileHash: 'sha256:${'a' * 64}',
+          ));
+    }
+  }
+  SharedPreferences.setMockInitialValues({
+    QueuePersistenceStore.storageKey: jsonEncode({
+      ...QueueSnapshot(
+              tracks: tracks,
+              currentIndex: 1,
+              positionMs: position,
+              shuffleEnabled: true,
+              loopMode: LoopMode.all,
+              session: session)
+          .toJson(),
+      'shuffleTraversal': [
+        for (final i in [0, 2, 1]) session.clips[i].queueItemId
+      ],
+    }),
+  });
+  return session;
+}
+
 class _PreparedPlayFixture {
   final clock = _PreparedSelectionClock();
   final backends = <_PreparedTestBackend>[];
@@ -2221,17 +2688,22 @@ class _PreparedTestBackend extends Fake implements NativePlaybackBackend {
         playPositions.add(clock.positionMs);
       },
       pauseDevice: () {},
-      seekTransport: (ms) async => clock.reanchor(ms),
+      seekTransport: (ms) async {
+        seekPositions.add(ms);
+        clock.reanchor(ms);
+      },
     );
   }
 
   @override
   late final NativeTimelineClock clock;
   final loads = <TimelineModel>[];
+  final loadPositions = <int?>[];
   final playPositions = <int>[];
-  _PreparedHold? nextLoad;
-  int closeRefusals = 0;
-  int closeCalls = 0;
+  final seekPositions = <int>[];
+  _PreparedHold? nextLoad, nextClose;
+  int closeRefusals = 0, closeCalls = 0;
+  bool closed = false;
 
   @override
   Stream<Object> get errors => const Stream.empty();
@@ -2254,6 +2726,7 @@ class _PreparedTestBackend extends Fake implements NativePlaybackBackend {
     await caught?.wait();
     expect(model.clips.every((clip) => clip.stemEdits != null), isTrue);
     loads.add(model);
+    loadPositions.add(initialPositionMs);
     clock.durationMs = model.durationMs;
     clock.reanchor(initialPositionMs ?? clock.positionMs);
   }
@@ -2266,11 +2739,13 @@ class _PreparedTestBackend extends Fake implements NativePlaybackBackend {
     closeCalls++;
     if (closeRefusals > 0) {
       closeRefusals--;
-      clock.reanchor(
-          2222); // Late trial position while native still owns output.
-      throw StateError('test checkpoint close refused');
+      throw StateError('prepared close refused');
     }
+    final caught = nextClose;
+    nextClose = null;
+    await caught?.wait();
     await clock.dispose();
+    closed = true;
   }
 }
 
@@ -2369,6 +2844,7 @@ class _GateableTimelineClock extends DefaultTimelineClock {
   Completer<void>? _seekRelease;
   int playCalls = 0;
   final seekCalls = <int>[];
+  List<int> get seekPositions => seekCalls;
 
   void delayNextSeek() {
     _seekStarted = Completer<void>();

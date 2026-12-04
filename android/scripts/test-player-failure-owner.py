@@ -235,7 +235,8 @@ class PlayerFailureOwnerSeamTest {
 '''
 probe = probe.replace('android.widget.Toast', 'ProbeToast')
 probe = re.sub(r'^(class (?!PlayerFailureOwnerSeamTest)|open class |interface |object )', r'internal \1', probe, flags=re.MULTILINE)
-for marker, value in [('GRANT', grant), ('SERVICE', service), ('FIELDS', fields), ('RETIRE', block(controller_path, '    private fun retireSelection(')), ('LISTENER', block(controller_path, '    private val listener=')), ('PUBLISH', block(controller_path, '    private fun publish('))]:
+helpers = '\n'.join(block(controller_path, marker) for marker in ['    private fun retireSelection(', '    private fun observeClockOccurrence('] if marker in controller)
+for marker, value in [('GRANT', grant), ('SERVICE', service), ('FIELDS', fields), ('RETIRE', helpers), ('LISTENER', block(controller_path, '    private val listener=')), ('PUBLISH', block(controller_path, '    private fun publish('))]:
     probe = probe.replace('\n' + marker + '\n', '\n' + value + '\n')
 emit('PlayerFailureOwnerSeamTest.kt', probe)
 if a.standalone:

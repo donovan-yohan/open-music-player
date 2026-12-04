@@ -28,6 +28,7 @@ import '../core/engine/timeline_model.dart';
 import '../core/models/settings_model.dart';
 import '../core/providers/settings_provider.dart';
 import '../core/services/playlist_service.dart';
+import '../features/desktop/desktop_queue_dj_timing.dart';
 import '../features/desktop/desktop_queue_dj_view.dart';
 import '../features/desktop/desktop_queue_dj_visit.dart';
 import '../features/playlists/add_to_playlist.dart';
@@ -276,15 +277,18 @@ class _QueueScreenState extends State<QueueScreen> {
         widget.showImportJobs ? null : context.watch<DesktopQueueDjVisit?>();
     if (dj?.shown == true) {
       _clearAnalysisHydrationIfBound();
-      return DesktopQueueDjView(
+      return DesktopQueueDjTiming(
           visit: dj!,
-          onRail:
-              MediaQuery.sizeOf(context).width < 1200 ? null : dj.toggleRail,
-          onList: () async {
-            if (await dj.requestLeave(context) && mounted) {
-              setState(() => _viewMode = _QueueViewMode.list);
-            }
-          });
+          child: DesktopQueueDjView(
+              visit: dj,
+              onRail: MediaQuery.sizeOf(context).width < 1200
+                  ? null
+                  : dj.toggleRail,
+              onList: () async {
+                if (await dj.requestLeave(context) && mounted) {
+                  setState(() => _viewMode = _QueueViewMode.list);
+                }
+              }));
     }
     final queue = Scaffold(
       body: SafeArea(

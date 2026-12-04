@@ -64,14 +64,45 @@ class PlaybackSourceResolver {
     bool Function()? stillCurrent,
     bool keepUnavailableClips = false,
     Map<int, Duration> savedPlaylistDownloadDurations = const {},
+  }) async =>
+      (await _resolveQueue(tracks,
+              startIndex: startIndex,
+              stillCurrent: stillCurrent,
+              keepUnavailableClips: keepUnavailableClips,
+              savedPlaylistDownloadDurations: savedPlaylistDownloadDurations))
+          .items;
+
+  /// Ordinary playlist Play may omit unavailable occurrences. Return the
+  /// remapped start together with the queue so the caller cannot use a stale
+  /// index or select the first copy of a repeated track by ID.
+  Future<({List<MediaItem> items, int startIndex})> resolveOrdinaryPlaylist(
+    List<Map<String, dynamic>> tracks, {
+    required int startIndex,
+    required bool Function() stillCurrent,
+    required void Function() onSplitEntered,
+  }) =>
+      _resolveQueue(tracks,
+          startIndex: startIndex,
+          stillCurrent: stillCurrent,
+          onSplitEntered: onSplitEntered);
+
+  Future<({List<MediaItem> items, int startIndex})> _resolveQueue(
+    List<Map<String, dynamic>> tracks, {
+    required int startIndex,
+    required bool Function()? stillCurrent,
+    void Function()? onSplitEntered,
+    bool keepUnavailableClips = false,
+    Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async {
+    final playlist = onSplitEntered != null;
     final authoredScope = keepUnavailableClips
         ? _signedAudioUrlService.captureRequestScope()
         : null;
     bool allowed() =>
         (stillCurrent?.call() ?? true) && (authoredScope?.isCurrent ?? true);
+    const empty = (items: <MediaItem>[], startIndex: 0);
     final likedAccountId = await _accountIdProvider?.call();
-    if (!allowed()) return const [];
+    if (!allowed() || tracks.isEmpty) return empty;
     final trackIds = tracks.map(readTrackId).toList();
 
     // Local-first: resolve on-device artifacts before any network call.
@@ -97,21 +128,40 @@ class PlaybackSourceResolver {
     ];
 
     Map<int, SignedAudioDescriptor> descriptors = const {};
-    if (!allowed()) return const [];
+    if (!allowed()) return empty;
     if (remoteIds.isNotEmpty) {
-      descriptors = keepUnavailableClips
-          ? await _signedAudioUrlService.availableDescriptors(remoteIds,
-              stillCurrent: allowed, scope: authoredScope)
-          : await _signedAudioUrlService.requireDescriptors(remoteIds,
-              stillCurrent: stillCurrent);
-      if (!allowed()) return const [];
+      descriptors = playlist
+          ? await _signedAudioUrlService.resolvePlaylistDescriptors(remoteIds,
+              stillCurrent: allowed, onSplitEntered: onSplitEntered)
+          : keepUnavailableClips
+              ? await _signedAudioUrlService.availableDescriptors(remoteIds,
+                  stillCurrent: allowed, scope: authoredScope)
+              : await _signedAudioUrlService.requireDescriptors(remoteIds,
+                  stillCurrent: stillCurrent);
       if (keepUnavailableClips && descriptors.isEmpty && localPaths.isEmpty) {
         throw const SignedAudioUrlException(
             code: 'AUDIO_UNAVAILABLE',
             message: 'None of the arrangement clips have available audio.');
       }
     }
-    if (!allowed()) return const [];
+    if (!allowed()) return empty;
+
+    final requestedStart = startIndex.clamp(0, tracks.length - 1);
+    final indices = [
+      for (var i = 0; i < tracks.length; i++)
+        if (!playlist ||
+            localPaths.containsKey(trackIds[i]) ||
+            descriptors.containsKey(trackIds[i]))
+          i,
+    ];
+    if (indices.isEmpty) {
+      throw const PlaylistPlaybackUnavailable.noPlayableTracks();
+    }
+    final startAt = indices.indexWhere((i) => i >= requestedStart);
+    if (startAt < 0) {
+      throw const PlaylistPlaybackUnavailable
+          .noPlayableTrackAtOrAfterSelection();
+    }
 
     // Cache layer (only for tracks without an explicit download, which already
     // won above). A hit must still match the fresh descriptor metadata; a
@@ -120,12 +170,17 @@ class PlaybackSourceResolver {
     // queue does not serialize a store read + file stat per track.
     final cachePaths = <int, String>{};
     final cache = _cacheManager;
-    final captureCacheCurrent = cache?.captureQueueSourceEpoch();
+    final mp3Rows = <int, QueueMp3CacheRow>{};
     if (cache != null) {
       final resolved = await Future.wait(
         remoteIds.map((id) async {
           final descriptor = descriptors[id];
           if (descriptor == null) return MapEntry(id, null);
+          if (hasIssuedCachedMp3Grant(descriptor)) {
+            final row = await cache.lookupQueueMp3(id, descriptor);
+            if (row != null) mp3Rows[id] = row;
+            return MapEntry(id, row?.path);
+          }
           return MapEntry(id, await cache.get(id, descriptor));
         }),
       );
@@ -136,7 +191,7 @@ class PlaybackSourceResolver {
     }
 
     final items = <MediaItem>[];
-    for (var i = 0; i < tracks.length; i++) {
+    for (final i in indices) {
       final track = tracks[i];
       final id = trackIds[i];
       if (keepUnavailableClips &&
@@ -168,10 +223,9 @@ class PlaybackSourceResolver {
           playlistMp3: resolution.tier == AudioSourceResolutionTier.cache &&
               audioFileExtension(resolution.remoteSource!) == 'mp3',
         );
-        if (resolution.tier == AudioSourceResolutionTier.cache &&
-            captureCacheCurrent != null) {
-          bindCachedQueueMp3(
-              item, resolution.remoteSource!, captureCacheCurrent);
+        final row = mp3Rows[id];
+        if (resolution.tier == AudioSourceResolutionTier.cache && row != null) {
+          bindCachedQueueMp3(item, resolution.remoteSource!, row);
         }
         // Fresh dispatches opt in by map identity; restore uses the admitted
         // checkpoint marker. Neither survives a different source tier.
@@ -192,22 +246,22 @@ class PlaybackSourceResolver {
       }
     }
 
-    if (!allowed()) return const [];
+    if (!allowed()) return empty;
     if (authoredScope != null) {
       for (final item in items) {
         bindAuthoredPlaybackScope(item, authoredScope);
       }
     }
-    if (cache != null && trackIds.isNotEmpty) {
-      final startAt = startIndex.clamp(0, trackIds.length - 1);
+    if (cache != null) {
+      final originalStart = indices[startAt];
       final prioritizedIds = {
-        ...trackIds.skip(startAt),
-        ...trackIds.take(startAt),
+        ...trackIds.skip(originalStart),
+        ...trackIds.take(originalStart),
       }.where(descriptors.containsKey).toList();
       _scheduleWarm(cache, prioritizedIds, cachePaths, descriptors);
     }
 
-    return items;
+    return (items: items, startIndex: startAt);
   }
 
   /// Fire-and-forget cache warming for remote misses, bounded by

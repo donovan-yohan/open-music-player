@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import '../../core/audio/playback_queue_projection.dart';
 import '../../core/audio/playback_session.dart';
@@ -11,7 +12,12 @@ import '../../shared/models/track.dart'
     show TrackArtworkKind, trackArtworkKindFromPayload;
 import '../../shared/widgets/song_list_item.dart';
 import '../../shared/widgets/track_artwork.dart';
+import 'desktop_queue_dj_beats.dart';
+import 'desktop_queue_dj_control_region.dart';
+import 'desktop_queue_dj_fader.dart';
 import 'desktop_queue_dj_library.dart';
+import 'desktop_queue_dj_motion.dart';
+import 'desktop_queue_dj_tempo.dart';
 import 'desktop_queue_dj_tone.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
@@ -19,11 +25,12 @@ import 'desktop_queue_dj_waveform.dart';
 /// The existing Queue route's DJ presentation. It borrows physical input only
 /// from the already active signed output; mounting creates no MIDI port.
 class DesktopQueueDjView extends StatefulWidget {
-  const DesktopQueueDjView(
-      {super.key,
-      required this.visit,
-      required this.onRail,
-      required this.onList});
+  const DesktopQueueDjView({
+    super.key,
+    required this.visit,
+    required this.onRail,
+    required this.onList,
+  });
   final DesktopQueueDjVisit visit;
   final VoidCallback? onRail;
   final VoidCallback onList;
@@ -40,6 +47,207 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
   bool _flx4Reading = false;
   bool _routeCurrent = true;
   ModalRoute<dynamic>? _route;
+  final _deckCursors = {
+    for (final slot in DesktopDjSlot.values)
+      slot: ValueNotifier<DesktopDjRead<double?>?>(null),
+  };
+  final _deckTempos = {
+    for (final slot in DesktopDjSlot.values)
+      slot: ValueNotifier<DesktopDjRead<DesktopDjTempoControl?>?>(null),
+  };
+  final _deckRates = {
+    for (final slot in DesktopDjSlot.values)
+      slot: ValueNotifier<DesktopDjRead<double?>?>(null),
+  };
+  final _deckJogs = {
+    for (final slot in DesktopDjSlot.values)
+      slot: ValueNotifier<DesktopDjRead<DesktopDjJogMotion?>?>(null),
+  };
+  final _readingDeck = <DesktopDjSlot, DesktopDjReadKey>{};
+  final _deckPeaks = {
+    for (final slot in DesktopDjSlot.values)
+      slot: ValueNotifier<DesktopDjPeakInk?>(null),
+  };
+  final _peakRequest = <DesktopDjSlot, (DesktopDjSourceKey, int)>{};
+  static const _waveWindows = [32.0, 16.0, 8.0, 4.0, 2.0];
+  int _waveZoom = 2;
+
+  Future<void> _readPeaks(
+    DesktopDjSlot slot,
+    DesktopQueueDjVisit visit,
+    bool Function() active,
+  ) async {
+    if (!visit.playback.supportsDesktopDjPeaks) return;
+    final source = visit.waveformSource(slot);
+    if (source == null || _deckPeaks[slot]!.value?.peaks.key == source.key) {
+      return;
+    }
+    final request = (source.key, _flx4Visit);
+    if (_peakRequest[slot] == request) return;
+    _peakRequest[slot] = request;
+    final result = await visit.playback.readDesktopDjPeaks(source);
+    if (_peakRequest[slot] != request ||
+        !active() ||
+        visit.waveformSource(slot)?.key != source.key) {
+      return;
+    }
+    if (result.pending) {
+      _peakRequest.remove(slot);
+    } else {
+      final peaks = result.peaks;
+      _deckPeaks[slot]!.value = peaks == null ? null : DesktopDjPeakInk(peaks);
+    }
+  }
+
+  Widget _sourceLane(
+    DesktopDjSlot slot,
+    double height, {
+    required bool loaded,
+    required bool uncertain,
+  }) {
+    final source = widget.visit.waveformSource(slot);
+    final cursor = _sourceCursor(slot, source);
+    final peaks = _deckPeaks[slot]!;
+    final seconds = _waveWindows[_waveZoom];
+    return Selector<DesktopDjBeatGrids?, DesktopDjBeatGrid?>(
+      selector: (_, grids) {
+        final grid = grids?.forSlot(slot);
+        return grid?.matches(source?.key, source?.extent) == true ? grid : null;
+      },
+      builder: (context, admitted, _) => _SourceLane(
+        slot: slot,
+        height: height,
+        loaded: loaded,
+        uncertain: uncertain,
+        counter: DesktopDjBeatCounter(
+          key: ValueKey('queue_dj_beat_count_${slot.name.toUpperCase()}'),
+          slot: slot,
+          cursor: cursor,
+          grid: admitted,
+        ),
+        plot: (placeholder) => ValueListenableBuilder(
+          valueListenable: peaks,
+          child: placeholder,
+          builder: (context, ink, placeholder) => DesktopDjSourcePlot(
+            slot: slot,
+            source: source,
+            liveCursor: cursor,
+            pcmPeaks: ink,
+            beatGrid: admitted,
+            detailSeconds: seconds,
+            placeholder: placeholder!,
+          ),
+        ),
+      ),
+    );
+  }
+
+  DesktopDjSourceCursor? _sourceCursor(
+    DesktopDjSlot slot,
+    DesktopDjSourceSnapshot? source,
+  ) =>
+      source == null
+          ? null
+          : DesktopDjSourceCursor(source, _flx4Visit, _deckCursors[slot]!);
+
+  Widget _jog(DesktopDjSlot slot) => DesktopDjJogMonitor(
+        side: slot.name.toUpperCase(),
+        cursor: _sourceCursor(slot, widget.visit.waveformSource(slot)),
+        jog: _deckJogs[slot]!,
+      );
+
+  Future<void> _readDeck(
+    DesktopDjSlot slot,
+    DesktopQueueDjVisit visit,
+    bool Function() active,
+  ) async {
+    final source = visit.waveformSource(slot);
+    if (source == null) return;
+    final request = (source.key, _flx4Visit);
+    if (_readingDeck[slot] == request) return;
+    _readingDeck[slot] = request;
+    try {
+      final read = await visit.playback.readDesktopDjDeck(source);
+      if (active() &&
+          _readingDeck[slot] == request &&
+          read != null &&
+          !read.pending &&
+          visit.waveformSource(slot)?.key == source.key) {
+        final frame = read.frame;
+        // Independently distinct render inputs; no whole-deck invalidation.
+        _deckCursors[slot]!.value = (request, frame?.sourceFrame);
+        final tempo = frame?.tempo;
+        _deckTempos[slot]!.value = (
+          request,
+          tempo == null
+              ? null
+              : (
+                  baseRate: tempo.baseRate,
+                  minSpeed: tempo.minSpeed,
+                  maxSpeed: tempo.maxSpeed,
+                ),
+        );
+        _deckRates[slot]!.value = (request, tempo?.rate);
+        _deckJogs[slot]!.value = (request, frame?.jog);
+      }
+    } finally {
+      if (_readingDeck[slot] == request) _readingDeck.remove(slot);
+    }
+  }
+
+  Widget _tempo(DesktopDjSlot slot, double? bpm) {
+    final owner = widget.visit;
+    final epoch = _flx4Visit;
+    final key = owner.waveformSource(slot)?.key;
+    final side = slot.name.toUpperCase();
+    final capture = (key, epoch);
+    final column = Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        ValueListenableBuilder(
+          valueListenable: _deckTempos[slot]!,
+          builder: (context, read, _) {
+            final frame = read?.$1 == capture ? read?.$2 : null;
+            return DesktopDjTempo(
+              key: ValueKey((capture, frame != null)),
+              side: side,
+              frame: frame,
+              submit: (speed) async {
+                final current = _deckTempos[slot]!.value;
+                if (!mounted ||
+                    !identical(owner, widget.visit) ||
+                    epoch != _flx4Visit ||
+                    !_ownsFLX4Route ||
+                    key == null ||
+                    current?.$1 != capture ||
+                    current?.$2 == null ||
+                    owner.waveformSource(slot)?.key != key) {
+                  return DesktopDjTempoResult.refused;
+                }
+                return owner.playback.setDesktopDjTempo(key, speed);
+              },
+            );
+          },
+        ),
+        ValueListenableBuilder(
+          valueListenable: _deckRates[slot]!,
+          builder: (context, read, _) => DesktopDjLiveBpm(
+            side: side,
+            nativeBpm: bpm,
+            rate: read?.$1 == capture ? read?.$2 : null,
+          ),
+        ),
+      ],
+    );
+    // This column already fills its deck height. Tighten that slot so a BPM
+    // text relayout does not propagate into the adjacent jog and controls.
+    return LayoutBuilder(
+      builder: (context, constraints) => SizedBox(
+        height: constraints.maxHeight,
+        child: RepaintBoundary(child: column),
+      ),
+    );
+  }
 
   bool get _ownsFLX4Route =>
       _route?.isCurrent == true &&
@@ -54,9 +262,6 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     widget.visit.attachFLX4View(this);
     WidgetsBinding.instance.addObserver(this);
     _flx4Timer = Timer.periodic(const Duration(milliseconds: 32), (_) async {
-      if (_flx4Reading || !widget.visit.playback.supportsSignedQueueFLX4) {
-        return;
-      }
       final inputVisit = _flx4Visit;
       final owner = widget.visit;
       bool active() =>
@@ -65,6 +270,11 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           inputVisit == _flx4Visit &&
           _ownsFLX4Route;
       if (!active()) return;
+      for (final slot in DesktopDjSlot.values) {
+        unawaited(_readDeck(slot, owner, active));
+        unawaited(_readPeaks(slot, owner, active));
+      }
+      if (_flx4Reading || !owner.playback.supportsSignedQueueFLX4) return;
       _flx4Reading = true;
       try {
         await owner.pollFLX4(inputVisit, active);
@@ -101,6 +311,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _flx4Visit = ++_nextFLX4Visit;
     _publishFLX4Route();
+    setState(() {});
   }
 
   final _queueSearch = TextEditingController();
@@ -130,6 +341,15 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     widget.visit.detachFLX4View(this);
     WidgetsBinding.instance.removeObserver(this);
     _flx4Timer?.cancel();
+    for (final slot in DesktopDjSlot.values) {
+      _deckCursors[slot]!.dispose();
+      _deckTempos[slot]!.dispose();
+      _deckRates[slot]!.dispose();
+      _deckJogs[slot]!.dispose();
+    }
+    for (final peaks in _deckPeaks.values) {
+      peaks.dispose();
+    }
     _queueSearch.dispose();
     super.dispose();
   }
@@ -141,6 +361,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     final snapshot = visit.playback.snapshot;
     final a = visit.a, b = visit.b;
     final libraryA = visit.libraryA, libraryB = visit.libraryB;
+    final hotCueInput = visit.captureHotCueInput(this);
     final browserRevision = _browserRevision;
     bool queueBrowserCurrent() =>
         mounted &&
@@ -158,280 +379,405 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
             loadA: visit.libraryLoadAction(primary: true),
             loadB: visit.libraryLoadAction(primary: false),
             replaceA: visit.hasDeckA,
-            replaceB: visit.hasDeckB)
+            replaceB: visit.hasDeckB,
+          )
         : null;
     final current = currentCueFor(snapshot);
     final tracks = snapshot.cues
-        .where((cue) =>
-            _query.isEmpty ||
-            '${cue.mediaItem.title} ${cue.mediaItem.artist ?? ''}'
-                .toLowerCase()
-                .contains(_query))
+        .where(
+          (cue) =>
+              _query.isEmpty ||
+              '${cue.mediaItem.title} ${cue.mediaItem.artist ?? ''}'
+                  .toLowerCase()
+                  .contains(_query),
+        )
         .toList()
       ..sort((a, b) => a.queueIndex.compareTo(b.queueIndex));
     // The canonical snapshot's cues are in play order, including shuffle.
     // Keep that order for Upcoming, separately from physical Queue rows.
-    final currentInPlayOrder =
-        snapshot.cues.indexWhere((cue) => cue.cueId == current?.cueId);
+    final currentInPlayOrder = snapshot.cues.indexWhere(
+      (cue) => cue.cueId == current?.cueId,
+    );
     final upcoming = currentInPlayOrder < 0
         ? null
         : snapshot.cues.skip(currentInPlayOrder + 1).toList();
-    return LayoutBuilder(builder: (context, constraints) {
-      final short = MediaQuery.sizeOf(context).height < 800;
-      final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-      final consoleWidth = math.max(900.0, constraints.maxWidth);
-      final consoleHeight = math.max(575.0, constraints.maxHeight) +
-          math.max(0.0, (scale - 1) * 244);
-      final deckHeight =
-          (short ? 291.0 : 310.0) + math.max(0.0, (scale - 1) * 180);
-      final console = SizedBox(
-        width: consoleWidth,
-        height: consoleHeight,
-        child:
-            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          _Rule(
-              bottom: true,
-              child: Row(children: [
-                Expanded(
-                    child: Padding(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final short = MediaQuery.sizeOf(context).height < 800;
+        final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+        final consoleWidth = math.max(900.0, constraints.maxWidth);
+        final consoleHeight = math.max(575.0, constraints.maxHeight) +
+            math.max(0.0, (scale - 1) * 244);
+        final deckHeight =
+            (short ? 291.0 : 310.0) + math.max(0.0, (scale - 1) * 180);
+        final console = SizedBox(
+          width: consoleWidth,
+          height: consoleHeight,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _Rule(
+                bottom: true,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         child: _label(
-                            'Playback Queue',
-                            theme.textTheme.titleLarge
-                                ?.copyWith(fontWeight: FontWeight.w700)))),
-                if (widget.onRail != null)
-                  IconButton(
-                      tooltip: 'Toggle DJ sidebar',
-                      onPressed: widget.onRail,
-                      style: IconButton.styleFrom(
+                          'Playback Queue',
+                          theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('queue_dj_wave_zoom_out'),
+                      tooltip: 'Zoom both waveforms out',
+                      onPressed: _waveZoom == 0
+                          ? null
+                          : () => setState(() => --_waveZoom),
+                      icon: const Icon(Icons.zoom_out, size: 18),
+                    ),
+                    Text(
+                      '${_waveWindows[_waveZoom].toInt()} s',
+                      key: const ValueKey('queue_dj_wave_zoom_span'),
+                      style: theme.textTheme.labelSmall,
+                    ),
+                    IconButton(
+                      key: const ValueKey('queue_dj_wave_zoom_in'),
+                      tooltip: 'Zoom both waveforms in',
+                      onPressed: _waveZoom == _waveWindows.length - 1
+                          ? null
+                          : () => setState(() => ++_waveZoom),
+                      icon: const Icon(Icons.zoom_in, size: 18),
+                    ),
+                    if (widget.onRail != null)
+                      IconButton(
+                        tooltip: 'Toggle DJ sidebar',
+                        onPressed: widget.onRail,
+                        style: IconButton.styleFrom(
                           minimumSize: const Size(40, 40),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                      icon: const Icon(Icons.view_sidebar_outlined, size: 18)),
-                TextButton(
-                    key: const ValueKey('queue_dj_return_list'),
-                    style: TextButton.styleFrom(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        icon: const Icon(Icons.view_sidebar_outlined, size: 18),
+                      ),
+                    TextButton(
+                      key: const ValueKey('queue_dj_return_list'),
+                      style: TextButton.styleFrom(
                         minimumSize: const Size(94, 40),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                    onPressed: visit.busy ? null : widget.onList,
-                    child: const Text('List')),
-                const _SelectedCell('DJ', icon: Icons.tune),
-              ])),
-          _SourceLane(
-              slot: DesktopDjSlot.a,
-              height: short ? 46 : 57,
-              loaded: a != null || libraryA != null,
-              uncertain: visit.aUncertain,
-              source: visit.waveformSource(DesktopDjSlot.a)),
-          _SourceLane(
-              slot: DesktopDjSlot.b,
-              height: short ? 46 : 57,
-              loaded: b != null || libraryB != null,
-              uncertain: visit.bUncertain,
-              source: visit.waveformSource(DesktopDjSlot.b)),
-          _Rule(
-              bottom: true,
-              child: SizedBox(
-                height: deckHeight,
-                child: Row(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: visit.structureBusy ? null : widget.onList,
+                      child: const Text('List'),
+                    ),
+                    const _SelectedCell('DJ', icon: Icons.tune),
+                  ],
+                ),
+              ),
+              _consolePaintRegion(_sourceLane(
+                DesktopDjSlot.a,
+                short ? 46 : 57,
+                loaded: a != null || libraryA != null,
+                uncertain: visit.aUncertain,
+              )),
+              _consolePaintRegion(_sourceLane(
+                DesktopDjSlot.b,
+                short ? 46 : 57,
+                loaded: b != null || libraryB != null,
+                uncertain: visit.bUncertain,
+              )),
+              _Rule(
+                bottom: true,
+                child: SizedBox(
+                  height: deckHeight,
+                  child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
-                          child: _DeckPanel(
-                              side: 'A',
-                              cue: a,
-                              library: libraryA,
-                              uncertain: visit.aUncertain,
-                              playing: visit.aPlaying,
-                              toggle: visit.toggleAction(primary: true))),
+                        child: _consolePaintRegion(_DeckPanel(
+                          side: 'A',
+                          cue: a,
+                          jog: _jog(DesktopDjSlot.a),
+                          tempo: _tempo(
+                            DesktopDjSlot.a,
+                            a?.tempo.nativeBpm ??
+                                visit.libraryBpm(DesktopDjSlot.a),
+                          ),
+                          library: libraryA,
+                          uncertain: visit.aUncertain,
+                          playing: visit.aPlaying,
+                          hotCues: visit.hotCuesFor(DesktopDjSlot.a),
+                          hotCueInput: hotCueInput,
+                          toggle: visit.toggleAction(primary: true),
+                        )),
+                      ),
                       SizedBox(
-                          key: const ValueKey('queue_dj_mixer'),
-                          width: 264,
-                          child: _Mixer(visit: visit)),
+                        key: const ValueKey('queue_dj_mixer'),
+                        width: 264,
+                        child: _Mixer(visit: visit),
+                      ),
                       Expanded(
-                          child: _DeckPanel(
-                              side: 'B',
-                              cue: b,
-                              library: libraryB,
-                              uncertain: visit.bUncertain,
-                              playing: visit.bPlaying,
-                              toggle: visit.toggleAction(primary: false))),
-                    ]),
-              )),
-          Expanded(
-              child: Row(
+                        child: _consolePaintRegion(_DeckPanel(
+                          side: 'B',
+                          cue: b,
+                          jog: _jog(DesktopDjSlot.b),
+                          tempo: _tempo(
+                            DesktopDjSlot.b,
+                            b?.tempo.nativeBpm ??
+                                visit.libraryBpm(DesktopDjSlot.b),
+                          ),
+                          library: libraryB,
+                          uncertain: visit.bUncertain,
+                          playing: visit.bPlaying,
+                          hotCues: visit.hotCuesFor(DesktopDjSlot.b),
+                          hotCueInput: hotCueInput,
+                          toggle: visit.toggleAction(primary: false),
+                        )),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: _consolePaintRegion(Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                Expanded(
-                    child: Column(
+                    Expanded(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                      _Rule(
-                          bottom: true,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 4),
-                            child: Row(children: [
-                              Text('Tracks', style: theme.textTheme.titleSmall),
-                              const SizedBox(width: 10),
-                              _QueuePanelTab('Queue',
-                                  selected: !_library,
-                                  onPressed: () => _selectLibrary(false)),
-                              _QueuePanelTab('Library',
-                                  selected: _library,
-                                  onPressed: () => _selectLibrary(true)),
-                              const Spacer(),
-                              if (!_library)
-                                SizedBox(
-                                    width: 275,
-                                    child: TextField(
-                                      key: const ValueKey('queue_dj_search'),
-                                      controller: _queueSearch,
-                                      decoration: const InputDecoration(
+                          _Rule(
+                            bottom: true,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 4,
+                              ),
+                              child: Row(
+                                children: [
+                                  Text(
+                                    'Tracks',
+                                    style: theme.textTheme.titleSmall,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  _QueuePanelTab(
+                                    'Queue',
+                                    selected: !_library,
+                                    onPressed: () => _selectLibrary(false),
+                                  ),
+                                  _QueuePanelTab(
+                                    'Library',
+                                    selected: _library,
+                                    onPressed: () => _selectLibrary(true),
+                                  ),
+                                  const Spacer(),
+                                  if (!_library)
+                                    SizedBox(
+                                      width: 275,
+                                      child: TextField(
+                                        key: const ValueKey('queue_dj_search'),
+                                        controller: _queueSearch,
+                                        decoration: const InputDecoration(
                                           isDense: true,
-                                          contentPadding:
-                                              EdgeInsets.symmetric(vertical: 9),
-                                          prefixIcon:
-                                              Icon(Icons.search, size: 17),
-                                          hintText: 'Search Queue tracks'),
-                                      onChanged: _searchQueue,
-                                    )),
-                            ]),
-                          )),
-                      if (!_library)
-                        _Rule(
-                            bottom: true,
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-                              child: Row(children: [
-                                Expanded(
-                                    child: Text('Track',
-                                        style: theme.textTheme.labelSmall)),
-                                const SizedBox(
-                                    width: 48,
-                                    child: Center(child: Text('BPM'))),
-                                const SizedBox(
-                                    width: 57,
-                                    child: Center(child: Text('Time'))),
-                                const SizedBox(
-                                    width: 86,
-                                    child: Center(child: Text('Load deck'))),
-                              ]),
-                            )),
-                      if (!visit.ownsDock)
-                        _Rule(
-                            bottom: true,
-                            child: Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 12),
-                              child: Row(children: [
-                                Expanded(
-                                    child: Text(
+                                          contentPadding: EdgeInsets.symmetric(
+                                            vertical: 9,
+                                          ),
+                                          prefixIcon: Icon(
+                                            Icons.search,
+                                            size: 17,
+                                          ),
+                                          hintText: 'Search Queue tracks',
+                                        ),
+                                        onChanged: _searchQueue,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (!_library)
+                            _Rule(
+                              bottom: true,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  12,
+                                  4,
+                                  12,
+                                  4,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        'Track',
+                                        style: theme.textTheme.labelSmall,
+                                      ),
+                                    ),
+                                    const SizedBox(
+                                      width: 48,
+                                      child: Center(child: Text('BPM')),
+                                    ),
+                                    const SizedBox(
+                                      width: 57,
+                                      child: Center(child: Text('Time')),
+                                    ),
+                                    const SizedBox(
+                                      width: 86,
+                                      child: Center(child: Text('Load deck')),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          if (!visit.ownsDock)
+                            _Rule(
+                              bottom: true,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
                                         visit.notice ??
                                             'Queue playback stays active while you browse.',
-                                        style: theme.textTheme.bodySmall)),
-                                if (visit.needsLeave)
-                                  OutlinedButton(
-                                      onPressed: visit.busy
-                                          ? null
-                                          : () => visit.requestLeave(context),
-                                      child: const Text('Release DJ output'))
-                                else
-                                  FilledButton(
-                                      key: const ValueKey('queue_dj_activate'),
-                                      onPressed: visit.canActivate
-                                          ? visit.activate
-                                          : null,
-                                      child: Text(visit.busy
-                                          ? 'Starting DJ…'
-                                          : 'Start DJ')),
-                              ]),
-                            )),
-                      Expanded(
-                          child: libraryBrowser ??
-                              (tracks.isEmpty
-                                  ? const Center(
-                                      child: Text('No matching Queue tracks'))
-                                  : ListView.builder(
-                                      key: const PageStorageKey(
-                                          'queue_dj_tracks'),
-                                      primary: false,
-                                      itemCount: tracks.length,
-                                      itemBuilder: (context, index) {
-                                        final cue = tracks[index];
-                                        return SongListItem(
-                                          key: ValueKey(cue.queueItemId),
-                                          fullRowArtwork: true,
-                                          leading: TrackArtwork(
+                                        style: theme.textTheme.bodySmall,
+                                      ),
+                                    ),
+                                    if (visit.needsLeave)
+                                      OutlinedButton(
+                                        onPressed: visit.busy
+                                            ? null
+                                            : () => visit.requestLeave(context),
+                                        child: const Text('Release DJ output'),
+                                      )
+                                    else
+                                      FilledButton(
+                                        key: const ValueKey(
+                                          'queue_dj_activate',
+                                        ),
+                                        onPressed: visit.canActivate
+                                            ? visit.activate
+                                            : null,
+                                        child: Text(
+                                          visit.busy
+                                              ? 'Starting DJ…'
+                                              : 'Start DJ',
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          Expanded(
+                            child: libraryBrowser ??
+                                (tracks.isEmpty
+                                    ? const Center(
+                                        child: Text('No matching Queue tracks'),
+                                      )
+                                    : ListView.builder(
+                                        key: const PageStorageKey(
+                                          'queue_dj_tracks',
+                                        ),
+                                        primary: false,
+                                        itemCount: tracks.length,
+                                        itemBuilder: (context, index) {
+                                          final cue = tracks[index];
+                                          return SongListItem(
+                                            key: ValueKey(cue.queueItemId),
+                                            fullRowArtwork: true,
+                                            leading: TrackArtwork(
                                               url: cue.mediaItem.artUri
                                                   ?.toString(),
                                               kind: trackArtworkKindFromPayload(
-                                                      cue.mediaItem.extras) ??
+                                                    cue.mediaItem.extras,
+                                                  ) ??
                                                   TrackArtworkKind.none,
                                               width: null,
                                               height: null,
-                                              borderRadius: BorderRadius.zero),
-                                          title: _label(cue.mediaItem.title),
-                                          subtitle: _artist(cue),
-                                          trailing: Row(
+                                              borderRadius: BorderRadius.zero,
+                                            ),
+                                            title: _label(cue.mediaItem.title),
+                                            subtitle: _artist(cue),
+                                            trailing: Row(
                                               mainAxisSize: MainAxisSize.min,
                                               children: [
                                                 SizedBox(
-                                                    width: 48,
-                                                    child: Center(
-                                                        child: _bpm(
-                                                            context, cue))),
+                                                  width: 48,
+                                                  child: Center(
+                                                    child: _bpm(context, cue),
+                                                  ),
+                                                ),
                                                 SizedBox(
-                                                    width: 57,
-                                                    child: Center(
-                                                        child: _time(
-                                                            context, cue))),
+                                                  width: 57,
+                                                  child: Center(
+                                                    child: _time(context, cue),
+                                                  ),
+                                                ),
                                                 _LoadCell(
-                                                    side: 'A',
-                                                    replacing: visit.hasDeckA,
-                                                    cue: cue,
-                                                    assigned: a?.queueItemId ==
-                                                        cue.queueItemId,
-                                                    load: visit.queueLoadAction(
-                                                        cue,
-                                                        primary: true,
-                                                        browserCurrent:
-                                                            queueBrowserCurrent)),
+                                                  side: 'A',
+                                                  replacing: visit.hasDeckA,
+                                                  cue: cue,
+                                                  assigned: a?.queueItemId ==
+                                                      cue.queueItemId,
+                                                  load: visit.queueLoadAction(
+                                                    cue,
+                                                    primary: true,
+                                                    browserCurrent:
+                                                        queueBrowserCurrent,
+                                                  ),
+                                                ),
                                                 const SizedBox(width: 6),
                                                 _LoadCell(
-                                                    side: 'B',
-                                                    cue: cue,
-                                                    replacing: visit.hasDeckB,
-                                                    assigned: b?.queueItemId ==
-                                                        cue.queueItemId,
-                                                    load: visit.queueLoadAction(
-                                                        cue,
-                                                        primary: false,
-                                                        browserCurrent:
-                                                            queueBrowserCurrent)),
-                                              ]),
-                                        );
-                                      },
-                                    ))),
-                    ])),
-                SizedBox(
-                  width: short ? 274 : 315,
-                  child: _QueuePanel(visit: visit, upcoming: upcoming),
-                ),
-              ])),
-        ]),
-      );
-      return Material(
+                                                  side: 'B',
+                                                  cue: cue,
+                                                  replacing: visit.hasDeckB,
+                                                  assigned: b?.queueItemId ==
+                                                      cue.queueItemId,
+                                                  load: visit.queueLoadAction(
+                                                    cue,
+                                                    primary: false,
+                                                    browserCurrent:
+                                                        queueBrowserCurrent,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          );
+                                        },
+                                      )),
+                          ),
+                        ],
+                      ),
+                    ),
+                    SizedBox(
+                      width: short ? 274 : 315,
+                      child: _QueuePanel(visit: visit, upcoming: upcoming),
+                    ),
+                  ],
+                )),
+              ),
+            ],
+          ),
+        );
+        return Material(
           color: theme.scaffoldBackgroundColor,
           child: consoleWidth > constraints.maxWidth ||
                   consoleHeight > constraints.maxHeight
               ? SingleChildScrollView(
                   primary: false,
                   child: SingleChildScrollView(
-                      primary: false,
-                      scrollDirection: Axis.horizontal,
-                      child: console))
-              : console);
-    });
+                    primary: false,
+                    scrollDirection: Axis.horizontal,
+                    child: console,
+                  ),
+                )
+              : console,
+        );
+      },
+    );
   }
 }
 
@@ -454,74 +800,92 @@ class _QueuePanel extends StatelessWidget {
     return _Rule(
       key: const ValueKey('queue_dj_panel'),
       left: true,
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        _Rule(
-          bottom: true,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            child: Row(children: [
-              Expanded(child: _label('Queue', theme.textTheme.titleSmall)),
-              if (macosSignedQueuePlayedEnabled) ...[
-                _QueuePanelTab('Upcoming',
-                    selected: !showPlayed,
-                    onPressed: () => visit.selectQueuePanel(played: false)),
-                _QueuePanelTab('Played',
-                    selected: showPlayed,
-                    onPressed: () => visit.selectQueuePanel(played: true)),
-              ] else ...[
-                const _SelectedCell('Upcoming'),
-                const TextButton(onPressed: null, child: Text('Played')),
-              ],
-            ]),
-          ),
-        ),
-        Expanded(
-          child: showPlayed
-              ? ListenableBuilder(
-                  listenable: visit.playedChanges,
-                  builder: (context, _) {
-                    final current = visit.playedRows;
-                    if (current == null || current.cues.isEmpty) {
-                      return const Center(child: Text('No played tracks'));
-                    }
-                    return ListView.builder(
-                      key: ValueKey(('played', current.incarnation)),
-                      primary: false,
-                      itemCount: current.cues.length,
-                      itemBuilder: (context, index) {
-                        final cue = current.cues[index];
-                        return _QueuePanelRow(
-                          key: ValueKey(
-                              ('played', current.incarnation, cue.queueItemId)),
-                          cue: cue,
-                        );
-                      },
-                    );
-                  },
-                )
-              : upcoming == null || upcoming.isEmpty
-                  ? Center(
-                      child: Text(upcoming == null
-                          ? 'Upcoming unavailable'
-                          : 'No upcoming tracks'))
-                  : ListView.builder(
-                      key: const PageStorageKey('queue_dj_upcoming'),
-                      primary: false,
-                      itemCount: upcoming.length,
-                      itemBuilder: (context, index) => _QueuePanelRow(
-                        cue: upcoming[index],
-                        upcomingNumber: index + 1,
-                      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _Rule(
+            bottom: true,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Row(
+                children: [
+                  Expanded(child: _label('Queue', theme.textTheme.titleSmall)),
+                  if (macosSignedQueuePlayedEnabled) ...[
+                    _QueuePanelTab(
+                      'Upcoming',
+                      selected: !showPlayed,
+                      onPressed: () => visit.selectQueuePanel(played: false),
                     ),
-        ),
-      ]),
+                    _QueuePanelTab(
+                      'Played',
+                      selected: showPlayed,
+                      onPressed: () => visit.selectQueuePanel(played: true),
+                    ),
+                  ] else ...[
+                    const _SelectedCell('Upcoming'),
+                    const TextButton(onPressed: null, child: Text('Played')),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: showPlayed
+                ? ListenableBuilder(
+                    listenable: visit.playedChanges,
+                    builder: (context, _) {
+                      final current = visit.playedRows;
+                      if (current == null || current.cues.isEmpty) {
+                        return const Center(child: Text('No played tracks'));
+                      }
+                      return ListView.builder(
+                        key: ValueKey(('played', current.incarnation)),
+                        primary: false,
+                        itemCount: current.cues.length,
+                        itemBuilder: (context, index) {
+                          final cue = current.cues[index];
+                          return _QueuePanelRow(
+                            key: ValueKey((
+                              'played',
+                              current.incarnation,
+                              cue.queueItemId,
+                            )),
+                            cue: cue,
+                          );
+                        },
+                      );
+                    },
+                  )
+                : upcoming == null || upcoming.isEmpty
+                    ? Center(
+                        child: Text(
+                          upcoming == null
+                              ? 'Upcoming unavailable'
+                              : 'No upcoming tracks',
+                        ),
+                      )
+                    : ListView.builder(
+                        key: const PageStorageKey('queue_dj_upcoming'),
+                        primary: false,
+                        itemCount: upcoming.length,
+                        itemBuilder: (context, index) => _QueuePanelRow(
+                          cue: upcoming[index],
+                          upcomingNumber: index + 1,
+                        ),
+                      ),
+          ),
+        ],
+      ),
     );
   }
 }
 
 class _QueuePanelTab extends StatelessWidget {
-  const _QueuePanelTab(this.label,
-      {required this.selected, required this.onPressed});
+  const _QueuePanelTab(
+    this.label, {
+    required this.selected,
+    required this.onPressed,
+  });
   final String label;
   final bool selected;
   final VoidCallback onPressed;
@@ -551,14 +915,17 @@ class _QueuePanelTab extends StatelessWidget {
                 }
                 return selected ? colors.surfaceContainerHigh : colors.surface;
               }),
-              side: WidgetStateProperty.resolveWith((states) => BorderSide(
-                    color: states.contains(WidgetState.focused)
-                        ? colors.secondary
-                        : colors.outlineVariant,
-                  )),
+              side: WidgetStateProperty.resolveWith(
+                (states) => BorderSide(
+                  color: states.contains(WidgetState.focused)
+                      ? colors.secondary
+                      : colors.outlineVariant,
+                ),
+              ),
               minimumSize: const WidgetStatePropertyAll(Size(0, 36)),
               padding: const WidgetStatePropertyAll(
-                  EdgeInsets.symmetric(horizontal: 9, vertical: 6)),
+                EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+              ),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               shape: const WidgetStatePropertyAll(RoundedRectangleBorder()),
               textStyle: WidgetStatePropertyAll(theme.textTheme.labelMedium),
@@ -583,42 +950,54 @@ class _QueuePanelRow extends StatelessWidget {
       bottom: true,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        child: Row(children: [
-          if (upcomingNumber case final number?)
-            SizedBox(
+        child: Row(
+          children: [
+            if (upcomingNumber case final number?)
+              SizedBox(
                 width: 30,
-                child: Text('$number'.padLeft(2, '0'),
-                    style: theme.textTheme.labelSmall)),
-          Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              _label(
-                  cue.mediaItem.title,
-                  upcomingNumber == null
-                      ? theme.textTheme.titleSmall
-                          ?.copyWith(color: theme.colorScheme.onSurface)
-                      : theme.textTheme.titleSmall),
-              if (_artist(cue) case final artist?) artist,
-            ]),
-          ),
-          _time(context, cue),
-        ]),
+                child: Text(
+                  '$number'.padLeft(2, '0'),
+                  style: theme.textTheme.labelSmall,
+                ),
+              ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _label(
+                    cue.mediaItem.title,
+                    upcomingNumber == null
+                        ? theme.textTheme.titleSmall?.copyWith(
+                            color: theme.colorScheme.onSurface,
+                          )
+                        : theme.textTheme.titleSmall,
+                  ),
+                  if (_artist(cue) case final artist?) artist,
+                ],
+              ),
+            ),
+            _time(context, cue),
+          ],
+        ),
       ),
     );
   }
 }
 
 class _SourceLane extends StatelessWidget {
-  const _SourceLane(
-      {required this.slot,
-      required this.height,
-      required this.loaded,
-      required this.uncertain,
-      required this.source});
+  const _SourceLane({
+    required this.slot,
+    required this.height,
+    required this.loaded,
+    required this.uncertain,
+    required this.counter,
+    required this.plot,
+  });
   final DesktopDjSlot slot;
   final double height;
   final bool loaded, uncertain;
-  final DesktopDjSourceSnapshot? source;
+  final Widget counter;
+  final Widget Function(Widget placeholder) plot;
 
   @override
   Widget build(BuildContext context) {
@@ -628,184 +1007,228 @@ class _SourceLane extends StatelessWidget {
       key: ValueKey('queue_dj_lane_$side'),
       bottom: true,
       child: SizedBox(
-          height: height,
-          child: Row(children: [
+        height: height,
+        child: Row(
+          children: [
             SizedBox(
-                width: 40,
-                child: _Rule(
-                    right: true,
-                    child: ColoredBox(
-                        color: theme.colorScheme.surfaceContainerLow,
-                        child: Center(
-                            child: Text(side,
-                                style: theme.textTheme.labelLarge))))),
+              width: 40,
+              child: _Rule(
+                right: true,
+                child: ColoredBox(
+                  color: theme.colorScheme.surfaceContainerLow,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Flexible(
+                        child: Text(side, style: theme.textTheme.labelLarge),
+                      ),
+                      const SizedBox(height: 3),
+                      counter,
+                    ],
+                  ),
+                ),
+              ),
+            ),
             Expanded(
-                child: DesktopDjSourcePlot(
-              slot: slot,
-              source: source,
-              placeholder: Stack(alignment: Alignment.centerLeft, children: [
-                Divider(height: 1, color: theme.colorScheme.outlineVariant),
-                Padding(
-                    padding: const EdgeInsets.only(left: 12),
-                    child: ColoredBox(
+              child: plot(
+                Stack(
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    Divider(height: 1, color: theme.colorScheme.outlineVariant),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 12),
+                      child: ColoredBox(
                         color: theme.scaffoldBackgroundColor,
                         child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                            child: Text(
-                                uncertain
-                                    ? 'Assignment unavailable'
-                                    : loaded
-                                        ? 'Waveform unavailable'
-                                        : 'No track loaded',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                    color:
-                                        theme.colorScheme.onSurfaceVariant))))),
-              ]),
-            )),
-          ])),
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: Text(
+                            uncertain
+                                ? 'Assignment unavailable'
+                                : loaded
+                                    ? 'Waveform unavailable'
+                                    : 'No track loaded',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
 
 class _DeckPanel extends StatelessWidget {
-  const _DeckPanel(
-      {required this.side,
-      required this.cue,
-      this.library,
-      required this.uncertain,
-      required this.playing,
-      required this.toggle});
+  const _DeckPanel({
+    required this.side,
+    required this.cue,
+    this.library,
+    required this.tempo,
+    required this.jog,
+    required this.uncertain,
+    required this.playing,
+    required this.hotCues,
+    required this.hotCueInput,
+    required this.toggle,
+  });
   final String side;
   final PlaybackCue? cue;
   final ({String title, String? artist, bool pausedAtStart})? library;
   final bool uncertain, playing;
   final VoidCallback? toggle;
+  final MacosSignedQueueHotCues? hotCues;
+  final bool Function() hotCueInput;
+  final Widget tempo, jog;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final left = side == 'A';
-    final tempo =
-        Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-      Text('TEMPO', style: theme.textTheme.labelSmall),
-      SizedBox(
-          height: 103, child: VerticalDivider(color: colors.outlineVariant)),
-      const Text('—'),
-    ]);
-    final jog = Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-      Expanded(
-          child: Center(
-              child: AspectRatio(
-                  aspectRatio: 1,
-                  child: DecoratedBox(
-                      decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: colors.surface,
-                          border: Border.all(color: colors.outlineVariant)),
-                      child: Center(
-                          child: Text(side,
-                              style: theme.textTheme.headlineSmall?.copyWith(
-                                  color: colors.onSurfaceVariant))))))),
-      Text('JOG UNAVAILABLE',
-          style: theme.textTheme.labelSmall, textAlign: TextAlign.center),
-    ]);
+
     final controls = Column(
-        mainAxisAlignment: MainAxisAlignment.end,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Loop', style: theme.textTheme.labelSmall),
-          const _DisabledCells(['IN', 'OUT', '4 BEAT', 'EXIT']),
-          Text('Hot cue', style: theme.textTheme.labelSmall),
-          const _DisabledCells(['1', '2', '3', '4']),
-          const _DisabledCells(['5', '6', '7', '8']),
-          Row(children: [
+      mainAxisAlignment: MainAxisAlignment.end,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Loop', style: theme.textTheme.labelSmall),
+        const _DisabledCells(['IN', 'OUT', '4 BEAT', 'EXIT']),
+        DesktopQueueDjControlRegion(
+          child: _HotCueBank(
+            key: ObjectKey(hotCues),
+            side: side,
+            cues: hotCues,
+            inputCurrent: hotCueInput,
+          ),
+        ),
+        Row(
+          children: [
             IconButton.filled(
-                key: ValueKey('queue_dj_play_$side'),
-                tooltip: '${playing ? 'Pause' : 'Play'} Deck $side',
-                onPressed: toggle,
-                isSelected: playing,
-                icon: Icon(playing ? Icons.pause : Icons.play_arrow)),
+              key: ValueKey('queue_dj_play_$side'),
+              tooltip: '${playing ? 'Pause' : 'Play'} Deck $side',
+              onPressed: toggle,
+              isSelected: playing,
+              icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+            ),
             const SizedBox(width: 4),
             const Expanded(child: _DisabledCells(['CUE', 'Mix in'])),
-          ]),
-        ]);
+          ],
+        ),
+      ],
+    );
     return ColoredBox(
-        color: colors.surfaceContainerLow,
-        child: Padding(
-          padding: const EdgeInsets.all(10),
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Row(children: [
-              SizedBox.square(
+      color: colors.surfaceContainerLow,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                SizedBox.square(
                   dimension: 34,
                   child: DecoratedBox(
-                      decoration: BoxDecoration(
-                          border: Border.all(color: colors.outline)),
-                      child: Center(child: Text(side)))),
-              const SizedBox(width: 8),
-              Expanded(
+                    decoration: BoxDecoration(
+                      border: Border.all(color: colors.outline),
+                    ),
+                    child: Center(child: Text(side)),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
                   child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                    _label(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _label(
                         cue?.mediaItem.title ??
                             library?.title ??
                             (uncertain ? 'Deck unavailable' : 'Empty deck'),
-                        theme.textTheme.titleMedium),
-                    if (library
-                        case (
-                          title: _,
-                          artist: final String artist,
-                          pausedAtStart: _
-                        ))
-                      _label(artist, theme.textTheme.bodySmall)
-                    else if (cue == null && library == null)
-                      _label(
+                        theme.textTheme.titleMedium,
+                      ),
+                      if (library
+                          case (
+                            title: _,
+                            artist: final String artist,
+                            pausedAtStart: _,
+                          ))
+                        _label(artist, theme.textTheme.bodySmall)
+                      else if (cue == null && library == null)
+                        _label(
                           uncertain ? 'Load not confirmed' : 'Load from Tracks',
-                          theme.textTheme.bodySmall)
-                    else if ((cue == null ? null : _artist(cue!))
-                        case final artist?)
-                      artist,
-                  ])),
-              if (library?.pausedAtStart == true)
-                Text('0:00.0',
-                    key:
-                        ValueKey('queue_dj_library_${side.toLowerCase()}_zero'),
-                    style: theme.textTheme.titleMedium
-                        ?.copyWith(fontFamily: 'IBM Plex Mono'))
-              else
-                Tooltip(
+                          theme.textTheme.bodySmall,
+                        )
+                      else if ((cue == null ? null : _artist(cue!))
+                          case final artist?)
+                        artist,
+                    ],
+                  ),
+                ),
+                if (library?.pausedAtStart == true)
+                  Text(
+                    '0:00.0',
+                    key: ValueKey(
+                      'queue_dj_library_${side.toLowerCase()}_zero',
+                    ),
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontFamily: 'IBM Plex Mono',
+                    ),
+                  )
+                else
+                  Tooltip(
                     message: 'Live source clock unavailable',
-                    child: Text('—:—',
-                        style: theme.textTheme.titleMedium
-                            ?.copyWith(fontFamily: 'IBM Plex Mono'))),
-            ]),
+                    child: Text(
+                      '—:—',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontFamily: 'IBM Plex Mono',
+                      ),
+                    ),
+                  ),
+              ],
+            ),
             const SizedBox(height: 6),
             SizedBox(
-                height: 25,
-                child: DecoratedBox(
-                    decoration: BoxDecoration(
-                        color: colors.surface,
-                        border: Border.all(color: colors.outlineVariant)),
-                    child: Center(
-                        child:
-                            Divider(height: 1, color: colors.outlineVariant)))),
+              height: 25,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.surface,
+                  border: Border.all(color: colors.outlineVariant),
+                ),
+                child: Center(
+                  child: Divider(height: 1, color: colors.outlineVariant),
+                ),
+              ),
+            ),
             Expanded(
-                child: Row(children: [
-              if (left) SizedBox(width: 50, child: tempo),
-              if (!left) SizedBox(width: 176, child: controls),
-              Expanded(
-                  child: Padding(
+              child: Row(
+                children: [
+                  if (left) SizedBox(width: 50, child: tempo),
+                  if (!left) SizedBox(width: 176, child: controls),
+                  Expanded(
+                    child: Padding(
                       padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
-                      child: jog)),
-              if (left) SizedBox(width: 176, child: controls),
-              if (!left) SizedBox(width: 50, child: tempo),
-            ])),
-          ]),
-        ));
+                      child: jog,
+                    ),
+                  ),
+                  if (left) SizedBox(width: 176, child: controls),
+                  if (!left) SizedBox(width: 50, child: tempo),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
+
+// Keep peer panels on retained layers when one panel's controls relayout.
+Widget _consolePaintRegion(Widget child) => RepaintBoundary(child: child);
 
 class _Mixer extends StatelessWidget {
   const _Mixer({required this.visit});
@@ -814,85 +1237,137 @@ class _Mixer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final ack = visit.appliedMix;
     return _Rule(
-        left: true,
-        right: true,
-        child: Padding(
-          padding: const EdgeInsets.all(10),
-          child: Column(children: [
-            Row(children: [
-              Expanded(
-                  child: Text('Mixer',
-                      style: Theme.of(context).textTheme.titleSmall)),
-              const OutlinedButton(onPressed: null, child: Text('Smart Stems')),
-            ]),
+      left: true,
+      right: true,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Mixer',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: null,
+                  child: const Text('Smart Stems'),
+                ),
+              ],
+            ),
             Expanded(
-                child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                  const Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [Text('A'), Text('Channel'), Text('B')]),
-                  const SizedBox(height: 4),
+              child: Column(
+                children: [
                   DesktopQueueDjEq(visit: visit),
-                  for (final control in [
-                    'Gain',
-                    'Filter',
-                    'Headphones',
-                    'Level'
-                  ])
+                  for (final control in ['Gain', 'Filter', 'Headphones'])
                     if (control == 'Filter')
                       DesktopQueueDjFilterRow(visit: visit)
                     else
                       Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2),
-                          child: Row(children: [
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          children: [
                             Expanded(
-                                child: Icon(Icons.horizontal_rule,
-                                    size: 16, color: colors.outlineVariant)),
-                            Text(control,
-                                style: Theme.of(context).textTheme.bodySmall),
-                            Expanded(
-                              child: Icon(Icons.horizontal_rule,
-                                  key: control == 'Headphones'
-                                      ? const ValueKey(
-                                          'queue_dj_headphone_B_unavailable')
-                                      : null,
-                                  size: 16,
-                                  color: colors.outlineVariant),
+                              child: Icon(
+                                Icons.horizontal_rule,
+                                size: 16,
+                                color: colors.outlineVariant,
+                              ),
                             ),
-                          ])),
-                ])),
-            if (ack != null)
-              Text('Crossfader • ${(ack * 100).round()}% B applied',
-                  key: const ValueKey('queue_dj_mix_ack'),
-                  style: Theme.of(context).textTheme.labelSmall)
-            else
-              Text('Crossfader', style: Theme.of(context).textTheme.labelSmall),
-            Row(children: [
-              IconButton(
-                  key: const ValueKey('queue_dj_mix_A'),
-                  tooltip: 'Set crossfader to A',
-                  onPressed: switch (visit.captureMix()) {
-                    final mix? => () => mix.commit(0),
-                    null => null,
-                  },
-                  icon: const Text('A')),
-              Expanded(child: _CrossfaderTrack(visit: visit)),
-              IconButton(
-                  key: const ValueKey('queue_dj_mix_B'),
-                  tooltip: 'Set crossfader to B',
-                  onPressed: switch (visit.captureMix()) {
-                    final mix? => () => mix.commit(1),
-                    null => null,
-                  },
-                  icon: const Text('B')),
-            ]),
-          ]),
-        ));
+                            Text(
+                              control,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            Expanded(
+                              child: Icon(
+                                Icons.horizontal_rule,
+                                key: control == 'Headphones'
+                                    ? const ValueKey(
+                                        'queue_dj_headphone_B_unavailable',
+                                      )
+                                    : null,
+                                size: 16,
+                                color: colors.outlineVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  Expanded(
+                    child: DesktopQueueDjChannelFaders(visit: visit),
+                  ),
+                ],
+              ),
+            ),
+            RepaintBoundary(
+              child: ListenableBuilder(
+                listenable: visit.pairMixChanges,
+                builder: (context, _) => _Crossfader(visit: visit),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
+
+class _Crossfader extends StatelessWidget {
+  const _Crossfader({required this.visit});
+  final DesktopQueueDjVisit visit;
+
+  @override
+  Widget build(BuildContext context) {
+    final ack = visit.appliedMix;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (ack != null)
+          Text(
+            'Crossfader • ${_crossfaderReadback(ack)}',
+            key: const ValueKey('queue_dj_mix_ack'),
+            style: Theme.of(context).textTheme.labelSmall,
+          )
+        else
+          Text('Crossfader', style: Theme.of(context).textTheme.labelSmall),
+        Row(
+          children: [
+            IconButton(
+              key: const ValueKey('queue_dj_mix_A'),
+              tooltip: 'Set crossfader to A',
+              onPressed: switch (visit.captureMix()) {
+                final mix? => () => mix.commit(0),
+                null => null,
+              },
+              icon: const Text('A'),
+            ),
+            Expanded(child: _CrossfaderTrack(visit: visit)),
+            IconButton(
+              key: const ValueKey('queue_dj_mix_B'),
+              tooltip: 'Set crossfader to B',
+              onPressed: switch (visit.captureMix()) {
+                final mix? => () => mix.commit(1),
+                null => null,
+              },
+              icon: const Text('B'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+String _crossfaderReadback(double position) => position == .5
+    ? 'Center applied'
+    : '${(position * 100).round()}% B applied';
 
 /// A completed contact submits one value. Cancellation, a second contact, or
 /// a command/leave boundary retires the draft without sending a mixer request.
@@ -920,90 +1395,111 @@ class _CrossfaderTrackState extends State<_CrossfaderTrack> {
     final colors = Theme.of(context).colorScheme;
     final ack = visit.appliedMix;
     final draft = _mix?.isCurrent() == true ? _draft : null;
-    final value = draft ?? ack;
+    final preview = draft ?? visit.submittedMixPreview;
+    final value = preview ?? ack;
     return Semantics(
       label: 'Crossfader',
-      value: ack == null
-          ? 'Position unavailable'
-          : '${(ack * 100).round()}% B applied',
-      child: LayoutBuilder(builder: (context, constraints) {
-        const thumbWidth = 10.0;
-        final range = constraints.maxWidth - thumbWidth;
-        double at(PointerEvent event) =>
-            ((event.localPosition.dx - thumbWidth / 2) / range).clamp(0.0, 1.0);
-        return MouseRegion(
-          cursor: visit.canMix ? SystemMouseCursors.click : MouseCursor.defer,
-          child: Listener(
-            key: const ValueKey('queue_dj_mix_track'),
-            behavior: HitTestBehavior.opaque,
-            onPointerDown: (event) {
-              if (!_downPointers.add(event.pointer)) return;
-              if (_downPointers.length > 1) {
-                // Retire the draft but retain every down contact. Only a
-                // press after the whole overlapping group ends can start one.
-                if (_pointer != null) _clearDraft();
-                return;
-              }
-              final mix = visit.captureMix();
-              if (mix == null ||
-                  event.buttons != kPrimaryButton ||
-                  range <= 0) {
-                return;
-              }
-              setState(() {
-                _pointer = event.pointer;
-                _draft = at(event);
-                _mix = mix;
-              });
-            },
-            onPointerMove: (event) {
-              if (event.pointer == _pointer && _mix?.isCurrent() == true) {
-                setState(() => _draft = at(event));
-              }
-            },
-            onPointerCancel: (event) {
-              _downPointers.remove(event.pointer);
-              if (event.pointer == _pointer) _clearDraft();
-            },
-            onPointerUp: (event) {
-              _downPointers.remove(event.pointer);
-              if (event.pointer != _pointer) return;
-              final mix = _mix;
-              _clearDraft();
-              mix?.commit(at(event));
-            },
-            child: SizedBox(
+      value: ack == null ? 'Position unavailable' : _crossfaderReadback(ack),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          const thumbWidth = 10.0;
+          final range = constraints.maxWidth - thumbWidth;
+          double at(PointerEvent event) {
+            final offset = event.localPosition.dx - constraints.maxWidth / 2;
+            return offset.abs() <= 1
+                ? .5
+                : (.5 + offset / range).clamp(0.0, 1.0);
+          }
+
+          return MouseRegion(
+            cursor: visit.canMix ? SystemMouseCursors.click : MouseCursor.defer,
+            child: Listener(
+              key: const ValueKey('queue_dj_mix_track'),
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (event) {
+                if (!_downPointers.add(event.pointer)) return;
+                if (_downPointers.length > 1) {
+                  // Retire the draft but retain every down contact. Only a
+                  // press after the whole overlapping group ends can start one.
+                  if (_pointer != null) _clearDraft();
+                  return;
+                }
+                final mix = visit.captureMix();
+                if (mix == null ||
+                    event.buttons != kPrimaryButton ||
+                    range <= 0) {
+                  return;
+                }
+                setState(() {
+                  _pointer = event.pointer;
+                  _draft = at(event);
+                  _mix = mix;
+                });
+              },
+              onPointerMove: (event) {
+                if (event.pointer == _pointer && _mix?.isCurrent() == true) {
+                  final value = at(event);
+                  if (value != _draft) setState(() => _draft = value);
+                }
+              },
+              onPointerCancel: (event) {
+                _downPointers.remove(event.pointer);
+                if (event.pointer == _pointer) _clearDraft();
+              },
+              onPointerUp: (event) {
+                _downPointers.remove(event.pointer);
+                if (event.pointer != _pointer) return;
+                final mix = _mix;
+                _clearDraft();
+                mix?.commit(at(event));
+              },
+              child: SizedBox(
                 height: 40,
-                child: Stack(alignment: Alignment.center, children: [
-                  SizedBox(
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    SizedBox(
                       width: range,
                       height: 4,
-                      child: ColoredBox(color: colors.outlineVariant)),
-                  if (value != null)
-                    Positioned(
+                      child: ColoredBox(color: colors.outlineVariant),
+                    ),
+                    SizedBox(
+                      width: 1,
+                      height: 10,
+                      child: ColoredBox(color: colors.outline),
+                    ),
+                    if (value != null)
+                      Positioned(
                         left: value * range,
                         child: SizedBox(
-                            width: thumbWidth,
-                            height: 16,
-                            child: ColoredBox(
-                                color: draft == null
-                                    ? colors.onSurface
-                                    : colors.secondary))),
-                ])),
-          ),
-        );
-      }),
+                          width: thumbWidth,
+                          height: 16,
+                          child: ColoredBox(
+                            color: preview == null
+                                ? colors.onSurface
+                                : colors.secondary,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 }
 
 class _LoadCell extends StatelessWidget {
-  const _LoadCell(
-      {required this.side,
-      required this.cue,
-      required this.assigned,
-      this.replacing = false,
-      required this.load});
+  const _LoadCell({
+    required this.side,
+    required this.cue,
+    required this.assigned,
+    this.replacing = false,
+    required this.load,
+  });
   final String side;
   final PlaybackCue cue;
   final bool assigned, replacing;
@@ -1019,18 +1515,167 @@ class _LoadCell extends StatelessWidget {
         key: ValueKey('queue_dj_load_${side}_${cue.queueItemId}'),
         onPressed: load,
         style: OutlinedButton.styleFrom(
-            fixedSize: const Size(40, 40),
-            minimumSize: const Size(40, 40),
-            padding: EdgeInsets.zero,
-            side: assigned
-                ? BorderSide(color: colors.primary)
-                : BorderSide(color: colors.outlineVariant)),
-        child: Text(side,
-            key: assigned
-                ? ValueKey('queue_dj_assignment_${side}_${cue.queueItemId}')
-                : null,
-            style: assigned ? TextStyle(color: colors.primary) : null),
+          fixedSize: const Size(40, 40),
+          minimumSize: const Size(40, 40),
+          padding: EdgeInsets.zero,
+          side: assigned
+              ? BorderSide(color: colors.primary)
+              : BorderSide(color: colors.outlineVariant),
+        ),
+        child: Text(
+          side,
+          key: assigned
+              ? ValueKey('queue_dj_assignment_${side}_${cue.queueItemId}')
+              : null,
+          style: assigned ? TextStyle(color: colors.primary) : null,
+        ),
       ),
+    );
+  }
+}
+
+class _HotCueBank extends StatefulWidget {
+  const _HotCueBank({
+    super.key,
+    required this.side,
+    required this.cues,
+    required this.inputCurrent,
+  });
+
+  final String side;
+  final MacosSignedQueueHotCues? cues;
+  final bool Function() inputCurrent;
+
+  @override
+  State<_HotCueBank> createState() => _HotCueBankState();
+}
+
+class _HotCueBankState extends State<_HotCueBank> {
+  bool Function()? _clearScope;
+  int _modeRevision = 0;
+
+  void _refresh() => setState(() {});
+
+  @override
+  void initState() {
+    super.initState();
+    widget.cues?.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    // ObjectKey(cues) gives the bank a new state on assignment replacement.
+    widget.cues?.removeListener(_refresh);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context), cues = widget.cues, side = widget.side;
+    final viewCurrent = widget.inputCurrent;
+    final mode = _modeRevision;
+    bool inputCurrent() => mounted && viewCurrent() && mode == _modeRevision;
+    const count = MacosSignedQueueHotCues.padCount;
+    final anyMarked = List.generate(
+      count,
+      (i) => i + 1,
+    ).any((i) => cues?.hasCue(i) == true);
+    if (!anyMarked || _clearScope?.call() == false) _clearScope = null;
+    final clear = _clearScope != null;
+    final canClear = anyMarked &&
+        List.generate(count, (i) => i + 1).any(
+          (i) =>
+              cues?.action(i, clear: true, inputCurrent: inputCurrent) != null,
+        );
+    void setClear(bool enabled) => setState(() {
+          ++_modeRevision;
+          _clearScope = enabled ? viewCurrent : null;
+        });
+    final style = OutlinedButton.styleFrom(
+      padding: EdgeInsets.zero,
+      minimumSize: Size.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      shape: const RoundedRectangleBorder(),
+      textStyle: theme.textTheme.labelSmall,
+    );
+    Widget pad(int number) {
+      final marked = cues?.hasCue(number) == true;
+      final label =
+          '${clear ? 'Clear' : marked ? 'Recall' : 'Set'} Hot Cue $number for Deck $side';
+      final action = cues?.action(
+        number,
+        clear: clear,
+        inputCurrent: inputCurrent,
+      );
+      return Expanded(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(0, 1, 3, 1),
+          child: SizedBox(
+            height: 34,
+            child: Tooltip(
+              message: label,
+              child: Semantics(
+                label: label,
+                selected: marked,
+                child: OutlinedButton(
+                  key: ValueKey('queue_dj_hot_cue_${side}_$number'),
+                  style: marked
+                      ? style.copyWith(
+                          backgroundColor: WidgetStatePropertyAll(
+                            theme.colorScheme.primaryContainer,
+                          ),
+                        )
+                      : style,
+                  onPressed: action == null
+                      ? null
+                      : () {
+                          if (!inputCurrent()) return;
+                          action();
+                          if (clear) setClear(false);
+                        },
+                  child: ExcludeSemantics(child: Text('$number')),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('Hot cue', style: theme.textTheme.labelSmall),
+            const Spacer(),
+            if (cues?.available == true)
+              SizedBox(
+                height: 17,
+                child: TextButton(
+                  key: ValueKey('queue_dj_hot_cue_clear_$side'),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
+                    textStyle: theme.textTheme.labelSmall,
+                  ),
+                  onPressed: clear || canClear
+                      ? () {
+                          if (inputCurrent()) setClear(!clear);
+                        }
+                      : null,
+                  child: Text(clear ? 'Cancel clear' : 'Clear…'),
+                ),
+              ),
+          ],
+        ),
+        for (var row = 0; row < 2; ++row)
+          Row(
+            children: [for (var col = 1; col <= 4; ++col) pad(row * 4 + col)],
+          ),
+      ],
     );
   }
 }
@@ -1041,21 +1686,29 @@ class _DisabledCells extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Row(children: [
-      for (final label in labels)
-        Expanded(
+    return Row(
+      children: [
+        for (final label in labels)
+          Expanded(
             child: Container(
-          height: 34,
-          margin: const EdgeInsets.fromLTRB(0, 1, 3, 1),
-          decoration: BoxDecoration(
-              border: Border.all(color: theme.colorScheme.outlineVariant)),
-          child: Center(
-              child: Text(label,
+              height: 34,
+              margin: const EdgeInsets.fromLTRB(0, 1, 3, 1),
+              decoration: BoxDecoration(
+                border: Border.all(color: theme.colorScheme.outlineVariant),
+              ),
+              child: Center(
+                child: Text(
+                  label,
                   textAlign: TextAlign.center,
-                  style: theme.textTheme.labelSmall
-                      ?.copyWith(color: theme.disabledColor))),
-        )),
-    ]);
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.disabledColor,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
   }
 }
 
@@ -1068,46 +1721,59 @@ class _SelectedCell extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Semantics(
-        selected: true,
-        child: ColoredBox(
-          color: colors.primary,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-                horizontal: icon == null ? 10 : 28, vertical: 8),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
+      selected: true,
+      child: ColoredBox(
+        color: colors.primary,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: icon == null ? 10 : 28,
+            vertical: 8,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
               if (icon != null) ...[
                 Icon(icon, size: 16, color: colors.onPrimary),
-                const SizedBox(width: 8)
+                const SizedBox(width: 8),
               ],
-              Text(label,
-                  style: theme.textTheme.labelMedium
-                      ?.copyWith(color: colors.onPrimary)),
-            ]),
+              Text(
+                label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: colors.onPrimary,
+                ),
+              ),
+            ],
           ),
-        ));
+        ),
+      ),
+    );
   }
 }
 
 class _Rule extends StatelessWidget {
-  const _Rule(
-      {super.key,
-      this.left = false,
-      this.right = false,
-      this.bottom = false,
-      required this.child});
+  const _Rule({
+    super.key,
+    this.left = false,
+    this.right = false,
+    this.bottom = false,
+    required this.child,
+  });
   final bool left, right, bottom;
   final Widget child;
   @override
   Widget build(BuildContext context) {
-    final rule =
-        BorderSide(color: Theme.of(context).colorScheme.outlineVariant);
+    final rule = BorderSide(
+      color: Theme.of(context).colorScheme.outlineVariant,
+    );
     return DecoratedBox(
       position: DecorationPosition.foreground,
       decoration: BoxDecoration(
-          border: Border(
-              left: left ? rule : BorderSide.none,
-              right: right ? rule : BorderSide.none,
-              bottom: bottom ? rule : BorderSide.none)),
+        border: Border(
+          left: left ? rule : BorderSide.none,
+          right: right ? rule : BorderSide.none,
+          bottom: bottom ? rule : BorderSide.none,
+        ),
+      ),
       child: child,
     );
   }
@@ -1127,19 +1793,20 @@ Widget _time(BuildContext context, PlaybackCue cue) {
       : seconds < 3600
           ? '${seconds ~/ 60}:${pad(seconds % 60)}'
           : '${pad(seconds ~/ 3600)}:${pad(seconds ~/ 60 % 60)}:${pad(seconds % 60)}';
-  return Text(clock,
-      style: Theme.of(context)
-          .textTheme
-          .labelSmall
-          ?.copyWith(fontFamily: 'IBM Plex Mono'));
+  return Text(
+    clock,
+    style: Theme.of(
+      context,
+    ).textTheme.labelSmall?.copyWith(fontFamily: 'IBM Plex Mono'),
+  );
 }
 
 Widget _bpm(BuildContext context, PlaybackCue cue) {
   final bpm = cue.tempo.nativeBpm;
   return Text(
-      bpm != null && bpm.isFinite && bpm > 0 ? bpm.toStringAsFixed(1) : '—',
-      style: Theme.of(context)
-          .textTheme
-          .labelSmall
-          ?.copyWith(fontFamily: 'IBM Plex Mono'));
+    bpm != null && bpm.isFinite && bpm > 0 ? bpm.toStringAsFixed(1) : '—',
+    style: Theme.of(
+      context,
+    ).textTheme.labelSmall?.copyWith(fontFamily: 'IBM Plex Mono'),
+  );
 }

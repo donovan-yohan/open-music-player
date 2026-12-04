@@ -31,11 +31,20 @@ internal class ClockSeekCustody(origin:PlaybackProjection,private val destinatio
     fun accepts(now:PlaybackProjection):Boolean {
         if(now.connection!=PlaybackProjection.Connection.Connected||now.accountEpoch!=account||
             now.arrangementService!=service||now.source!=source||now.localOnly!=localOnly)return false
-        if(now.sourceQueueIncarnation==queue&&now.sessionIdentity==session) {
+        val promoted=if(now.sourceQueueIncarnation==queue&&now.sessionIdentity==session) {
             if(now.clockScopeRevision!=scopeRevision)return false
-        } else if(now.clockScopeRevision!=scopeRevision+1||now.clockSeekAppend?.matches(appendRequest,queue,session,now)!=true)return false
-        return if(now.selectedOccurrence==occurrence)now.clockOccurrenceRevision==occurrenceRevision
-        else now.selectedOccurrence==destination.occurrence&&now.clockOccurrenceRevision==occurrenceRevision+1
+            null
+        } else {
+            val edge=now.clockSeekAppend ?: return false
+            if(now.clockScopeRevision!=scopeRevision+1||!edge.matches(appendRequest,queue,session,now))return false
+            edge.promotedOccurrence?.takeIf {it!=occurrence&&it!=destination.occurrence&&destination.occurrence!=occurrence}
+        }
+        if(now.selectedOccurrence==occurrence)return now.clockOccurrenceRevision==occurrenceRevision
+        // The request's exact committed promotion may be visible before the seek replay,
+        // or Media3 may conflate it. A second counted transition must come from that row.
+        if(now.selectedOccurrence==destination.occurrence)return now.clockOccurrenceRevision==occurrenceRevision+1||
+            promoted!=null&&now.clockOccurrenceRevision==occurrenceRevision+2&&now.clockPreviousOccurrence==promoted
+        return promoted!=null&&now.selectedOccurrence==promoted&&now.clockOccurrenceRevision==occurrenceRevision+1
     }
 }
 

@@ -7,10 +7,11 @@ final class MacosSignedQueueDeckB {
       this._owner, this._queueClip, this._key, this._ownerCurrent);
 
   final _SignedQueue _owner;
+  final _hotCues = _HotCueAssignment();
   final MixClip? _queueClip;
   final _PrimaryKey _key;
   final bool Function() _ownerCurrent;
-  SignedQueueExtent? _extent;
+  _QueueDeckExtent? _extent;
   PlaybackCacheLease? _pin;
   int? _assignment;
   _PeerSample? _sample;
@@ -57,7 +58,7 @@ final class MacosSignedQueueDeckB {
     return reply;
   }
 
-  Future<bool> _load(PlaybackCacheLease pin, SignedQueueExtent extent,
+  Future<bool> _load(PlaybackCacheLease pin, _QueueDeckExtent extent,
       bool Function() current, int frontier, SignedQueuePlayedLoad? played,
       {VoidCallback? onStagePending}) async {
     _pin = pin;
@@ -148,12 +149,13 @@ final class MacosSignedQueueDeckB {
     }
   }
 
-  // Only the vetoed on-air passive reader may follow a settled jog traversal.
-  // Operation waits and handback still validate against their captured key.
+  // The passive pad observer can follow a new acknowledged traversal. Operation
+  // waits and handback still validate against their captured key.
   _PeerSample _read(Map<Object?, Object?> reply,
       {bool straight = false,
       bool allowUnready = false,
-      bool followTraversal = false}) {
+      bool followTraversal = false,
+      bool passive = false}) {
     _checkExtent(reply);
     final assignment = _assignment!;
     final previous = _sample;
@@ -173,7 +175,9 @@ final class MacosSignedQueueDeckB {
         _SignedQueue._int(reply, 'outputEpoch') != _key.epoch ||
         (!allowUnready && !ready) ||
         _SignedQueue._flag(reply, 'inGesture') ||
-        (!straight && (eof || endCount != 0)) ||
+        (!straight &&
+            !passive &&
+            (eof || endCount != (previous?.endCount ?? 0))) ||
         frame is! double ||
         !frame.isFinite ||
         frame < 0 ||
@@ -182,10 +186,12 @@ final class MacosSignedQueueDeckB {
             : frame >= _extent!.frames) ||
         (previous != null &&
             (traversal < previous.traversal ||
-                (!followTraversal && traversal != previous.traversal) ||
+                (!passive &&
+                    !followTraversal &&
+                    traversal != previous.traversal) ||
                 sequence < previous.sequence ||
                 rendered < previous.rendered ||
-                (!followTraversal && frame < previous.frame) ||
+                (!passive && !followTraversal && frame < previous.frame) ||
                 endCount < previous.endCount))) {
       throw _SignedQueue._badReceipt();
     }
@@ -454,17 +460,6 @@ extension _OccupiedQueue on _SignedQueue {
       !_legacyPrimaryUncertain &&
       primary?._uncertain != true;
 
-  Future<bool> _setPairCrossfader(MacosSignedQueueDeckA? primary,
-      MacosSignedQueueDeckB peer, double value, bool Function() ownerCurrent,
-      {SignedQueueFLX4Command? flx4Intent}) async {
-    final outcome = await _setMixer(primary, peer, value, ownerCurrent,
-        flx4Intent: flx4Intent);
-    if (flx4Intent != null && outcome == SignedQueueMixerOutcome.refused) {
-      throw const SignedQueueFLX4Unadmitted();
-    }
-    return outcome == SignedQueueMixerOutcome.applied;
-  }
-
   _PrimaryKey? _currentToneKey(DesktopDjSlot slot) {
     final key = switch (slot) {
       DesktopDjSlot.a => _legacyPrimaryUncertain || _primary?._uncertain == true
@@ -539,6 +534,7 @@ extension _OccupiedQueue on _SignedQueue {
   Future<SignedQueueMixerOutcome> _setMixer(MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer, double value, bool Function() ownerCurrent,
       {(DesktopDjSlot, SignedQueueToneControl)? tone,
+      bool Function()? canSubmit,
       SignedQueueFLX4Command? flx4Intent}) async {
     final slot = tone?.$1;
     final control = tone?.$2;
@@ -553,6 +549,7 @@ extension _OccupiedQueue on _SignedQueue {
                 _hasTone(slot, control!) &&
                 _ownsStrip(slot, primary, peer, key));
     if (key == null ||
+        canSubmit?.call() == false ||
         !value.isFinite ||
         value < (control?.minimum ?? 0) ||
         value > (control?.maximum ?? 1) ||
@@ -568,6 +565,7 @@ extension _OccupiedQueue on _SignedQueue {
     try {
       final state = await _command('mixerState');
       if (!current() ||
+          canSubmit?.call() == false ||
           flx4Intent?.canSubmit() == false ||
           !_matchesMixerState(state, key.epoch, a, b,
               eq: control?.requiresEq == true)) {
@@ -578,8 +576,7 @@ extension _OccupiedQueue on _SignedQueue {
         if (b != null) peer!._sample!.sequence,
         _pairFrontier,
       ].reduce((a, b) => a > b ? a : b);
-      possiblyAdmitted = true;
-      final admission = await _command('mixerSubmit', {
+      final arguments = <String, Object>{
         'outputEpoch': key.epoch,
         'operation': control?.name ?? 'crossfader',
         if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
@@ -587,8 +584,28 @@ extension _OccupiedQueue on _SignedQueue {
         if (slot != null) 'slot': slot.name.toUpperCase(),
         if (a != null) 'slotA': a.assignmentWire,
         if (b != null) 'slotB': b.assignmentWire,
-      });
-      if (admission['token'] != _token) return missed();
+      };
+      late Map<Object?, Object?> admission;
+      // A renderer-held physical command can occupy the journal. Retry only
+      // proven non-admission and never retarget across a changed owner.
+      for (var i = 0;; i++) {
+        if (!current() ||
+            canSubmit?.call() == false ||
+            flx4Intent?.canSubmit() == false) {
+          return missed();
+        }
+        possiblyAdmitted = true;
+        admission = await _command('mixerSubmit', arguments);
+        if (admission['token'] != _token) return missed();
+        if (!_supportsNativeCrossfader ||
+            admission['status'] != 'pending' ||
+            admission['physicalCrossfaderBusy'] != true ||
+            i == _SignedQueue._pairAttempts - 1) {
+          break;
+        }
+        possiblyAdmitted = false;
+        await Future<void>.delayed(const Duration(milliseconds: 4));
+      }
       if (admission['status'] == 'pending' ||
           admission['status'] == 'unavailable') {
         possiblyAdmitted = false;
@@ -619,9 +636,18 @@ extension _OccupiedQueue on _SignedQueue {
         _pairFrontier =
             _SignedQueue._int(reply, 'structuralSequence', min: sequence);
         possiblyAdmitted = false;
-        return current() && reply['status'] == 'applied'
-            ? SignedQueueMixerOutcome.applied
-            : missed();
+        final acknowledged = reply['status'] == 'applied';
+        // A retired view cannot publish the result, but the active pair
+        // still needs its exact acknowledged sequence at the close cutoff.
+        if (acknowledged &&
+            slot == null &&
+            a != null &&
+            peer != null &&
+            _ownsPair(a, primary, peer)) {
+          _crossfaderSequence = sequence;
+        }
+        final applied = acknowledged && current();
+        return applied ? SignedQueueMixerOutcome.applied : missed();
       }
       return missed();
     } on PlatformException catch (error) {
@@ -688,11 +714,13 @@ extension _OccupiedQueue on _SignedQueue {
       final aClip = primary == null ? clip : primary.clip;
       if (aClip == null) return null;
       final aExtent = primary?._extent ?? extent;
+      final crossfaderSequence = _crossfaderSequence;
       var fenced = false, consumed = false;
       return (
         backend: this,
         fence: () {
           if (!current() ||
+              _crossfaderSequence != crossfaderSequence ||
               _pairBusy ||
               _commandPending ||
               _primary?._busy == true ||
@@ -715,6 +743,8 @@ extension _OccupiedQueue on _SignedQueue {
                 'peerSourceId': peer._key.sourceId,
                 'peerGeneration': peer._key.generation,
                 'peerTraversal': b.traversal,
+                if (_supportsNativeCrossfader && crossfaderSequence > 0)
+                  'crossfaderSequence': crossfaderSequence,
               },
               read: (wire) {
                 cursor = _readPairTerminal(
@@ -735,7 +765,7 @@ extension _OccupiedQueue on _SignedQueue {
       _PrimaryKey key,
       _Sample a,
       MixClip aClip,
-      SignedQueueExtent aExtent,
+      _QueueDeckExtent aExtent,
       MacosSignedQueueDeckB peer,
       MixClip bClip,
       _PeerSample b) {
@@ -754,7 +784,7 @@ extension _OccupiedQueue on _SignedQueue {
           String name,
           _PrimaryKey key,
           MixClip clip,
-          SignedQueueExtent extent,
+          _QueueDeckExtent extent,
           int traversal,
           double observed,
           bool playing,
@@ -780,7 +810,10 @@ extension _OccupiedQueue on _SignedQueue {
           cueId: clip.id,
           queueItemId: clip.queueItemId!,
           sourceFrame: frame,
-          sourceRateHz: extent.rateHz
+          sourceRateHz: extent.rateHz,
+          sourceFrames: extent.frames,
+          fractionalMp3: extent.fractionalMp3,
+          decodedDurationOverrideMs: extent.decodedDurationOverrideMs,
         );
       }
 

@@ -38,7 +38,8 @@ struct Fixture {
     Engine engine{rate};
     uint64_t sequence = 0;
     uint64_t next() { return ++sequence; }
-    explicit Fixture(bool tones = false) : left(extent * 2), right(extent * 2) {
+    explicit Fixture(bool tones = false, bool signedPair = false, uint32_t extentB = extent)
+        : left(extent * 2), right(extent * 2) {
         for (uint32_t i = 0; i < extent; ++i) {
             // Orthogonal speakers identify each deck even during a simultaneous mix.
             const double low = std::sin(2 * pi * 30 * i / rate);
@@ -46,20 +47,19 @@ struct Fixture {
             left[2 * i] = tones ? static_cast<float>((low + high) / 8) : .25f;
             right[2 * i + 1] = tones ? static_cast<float>((low - high) / 8) : -.5f;
         }
-        // Real file-host profile: paged source, no signedPerformance opt-in.
-        assign(0, a);
-        assign(1, b);
+        assign(0, a, signedPair);
+        assign(1, b, signedPair, extentB);
         command(0, a, Operation::Play);
         command(1, b, Operation::Play);
     }
-    PcmWindow window(uint32_t deck) {
+    PcmWindow window(uint32_t deck, uint32_t frames = extent) {
         PcmWindow w;
-        w.pages[0] = {deck == 0 ? left.data() : right.data(), 0, extent};
+        w.pages[0] = {deck == 0 ? left.data() : right.data(), 0, frames};
         w.count = 1;
         return w;
     }
-    void assign(uint32_t deck, MixerAssignment key) {
-        assert(engine.assignPaged(deck, next(), key.generation, {extent, rate, key.identity}, window(deck)));
+    void assign(uint32_t deck, MixerAssignment key, bool signedPair = false, uint32_t frames = extent) {
+        assert(engine.assignPaged(deck, next(), key.generation, {frames, rate, key.identity, 1., signedPair}, window(deck, frames)));
     }
     void command(uint32_t deck, MixerAssignment key, Operation op, double value = 0) {
         Command c;
@@ -155,9 +155,20 @@ void crossfaderEndpointsAndInFlight() {
 
     assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, .5));
     f.render(ramp);
-    const auto center = f.render(1);
-    near(center[0], .25 / std::sqrt(2.));
-    near(center[1], -.5 / std::sqrt(2.));
+    exact(f.render(13), .25f, -.5f);
+    for (const auto& point : std::array<std::array<double, 3>, 6>{{
+        {{.75, .5, 1}}, {{.875, .25, 1}}, {{1, 0, 1}},
+        {{.5, 1, 1}}, {{.25, 1, .5}}, {{.125, 1, .25}},
+    }}) {
+        assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, point[0]));
+        const auto slew = f.render(ramp);
+        for (size_t i = 0; i < slew.size(); i += 2) {
+            if (point[0] > .5) assert(slew[i + 1] == -.5f);
+            if (point[0] < .5) assert(slew[i] == .25f);
+        }
+        exact(f.render(13), float(.25 * point[1]), float(-.5 * point[2]));
+        f.ack(f.sequence);
+    }
     assert(f.engine.bypassMixerCrossfader(f.next(), epoch, pair));
     f.render(ramp);
     exact(f.render(13), .25f, -.5f);
@@ -189,7 +200,159 @@ void crossfaderEndpointsAndInFlight() {
     test::holdStage.store(0, std::memory_order_release);
     receipt.join();
     f.ack(staged);
-    std::puts("atomic_crossfader_endpoints_equal_power_both_fifo_collisions_and_post_block_ack");
+    std::puts("atomic_crossfader_center_unity_and_flanks_both_fifo_collisions_and_post_block_ack");
+}
+
+void signedMasterHeadroom() {
+    Fixture f(false, true);
+    for (std::size_t i = 0; i < f.left.size(); i += 2) {
+        f.left[i] = .875f; f.left[i + 1] = -.25f;
+        f.right[i] = .625f; f.right[i + 1] = .625f;
+    }
+    assert(f.engine.setMixerCue(f.next(), epoch, MixerDeck::A, a, true));
+    assert(f.engine.setMixerCue(f.next(), epoch, MixerDeck::B, b, true));
+    const auto listen = [&](float l, float r) {
+        std::vector<float> master(34), cue(34);
+        f.engine.renderOutputWithCue(master.data(), cue.data(), 17, epoch);
+        exact(master, l, r);
+        exact(cue, 1.5f, .375f); // Independent output bus, not normalized by master.
+    };
+    const auto setPair = [&](double value) {
+        assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, value));
+        f.render(ramp);
+        f.ack(f.sequence);
+    };
+    f.command(0, a, Operation::Pause);
+    f.command(1, b, Operation::Pause);
+    setPair(.0625);
+    f.command(0, a, Operation::Play);
+    f.command(1, b, Operation::Play);
+    listen(.953125f, -.171875f); // Two contributors but no premature attenuation.
+    setPair(.5);
+    listen(1, .25f); // (1.5, .375) / max(|1.5|, |.375|), not per-channel clipping.
+    setPair(.0625);
+    f.render(rate * 72 / 1000); // A formerly overloaded run can recover to exact unity.
+    listen(.953125f, -.171875f);
+    setPair(0);
+    listen(.875f, -.25f);
+    setPair(1);
+    listen(.625f, .625f);
+    setPair(.5);
+    assert(f.engine.setMixerFader(f.next(), epoch, MixerDeck::A, a, 0));
+    f.render(ramp);
+    f.ack(f.sequence);
+    listen(.625f, .625f);
+    assert(f.engine.setMixerFader(f.next(), epoch, MixerDeck::B, b, 0));
+    f.render(ramp);
+    f.ack(f.sequence);
+    listen(0, 0); // Headphones still hear both decks with both channels down.
+}
+
+void signedHeadroomSpectrum() {
+    // A symmetric wave must not be peak-flattened, even with very small
+    // callbacks. Measure settled harmonics, not just a bounded peak.
+    for (const uint32_t block : {1u, 71u, 256u, 513u}) {
+        Fixture wave(false, true);
+        constexpr uint32_t period = rate / 500, warmup = period * 36, count = period * 8;
+        for (uint32_t i = 0; i < extent; ++i) {
+            const auto s = std::sin(2 * pi * (i % period) / period);
+            wave.left[2*i] = wave.right[2*i] = static_cast<float>(.6875 * s);
+            wave.left[2*i+1] = wave.right[2*i+1] = static_cast<float>(-.3125 * s);
+        }
+        assert(wave.engine.setMixerCrossfader(wave.next(), epoch, pair, .5));
+        std::vector<float> settled;
+        for (uint32_t start = 0; start < warmup + count;) {
+            const auto n = std::min(block, warmup + count - start);
+            const auto pcm = wave.render(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                assert(std::abs(pcm[2*i]) <= 1 && std::abs(pcm[2*i+1]) <= 1);
+                if (start + i >= warmup) {
+                    near(pcm[2*i+1], pcm[2*i] * (-5. / 11.));
+                    settled.push_back(pcm[2*i]);
+                }
+            }
+            start += n;
+        }
+        const auto power = [&](uint32_t harmonic) {
+            double real = 0, imag = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto phase = 2 * pi * harmonic * (i % period) / period;
+                real += settled[i] * std::cos(phase);
+                imag += settled[i] * std::sin(phase);
+            }
+            return real*real + imag*imag;
+        };
+        double harmonics = 0;
+        for (uint32_t h = 2; h < period / 2; ++h) harmonics += power(h);
+        const auto thd = std::sqrt(harmonics / power(1));
+        std::fprintf(stderr, "settled signed master 500 Hz block %u: THD %.8f%%\n", block, thd * 100);
+        assert(power(1) > count * count / 8. && thd < .01);
+        wave.ack(wave.sequence);
+    }
+}
+
+void signedHeadroomBoundaries() {
+    // Right-dominant isolated crest: leave it at the same sample index, but
+    // vary what earlier samples can see. Check both buses and release over
+    // many pulls, including a one-deck digital-zero sample under gain hold.
+    for (const uint32_t split : {96u, 127u, 128u, 129u, 256u}) {
+        Fixture f(false, true);
+        for (uint32_t i = 0; i < extent; ++i) {
+            f.left[2*i] = .25f;
+            f.left[2*i+1] = i == 128 ? -.9375f : -.4375f;
+            f.right[2*i] = i == 130 ? 0.f : .125f;
+            f.right[2*i+1] = i == 128 ? -.9375f : i == 130 ? 0.f : -.4375f;
+        }
+        assert(f.engine.setMixerCue(f.next(), epoch, MixerDeck::A, a, true));
+        assert(f.engine.setMixerCue(f.next(), epoch, MixerDeck::B, b, true));
+        assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, .5));
+        constexpr uint32_t count = 4096;
+        std::vector<float> master(2 * count), cue(2 * count);
+        for (uint32_t start = 0; start < count;) {
+            const auto n = std::min(start == 0 ? split : 256u, count - start);
+            f.engine.renderOutputWithCue(master.data()+2*start, cue.data()+2*start, n, epoch);
+            start += n;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto rawL = f.left[2*i] + f.right[2*i];
+            const auto rawR = f.left[2*i+1] + f.right[2*i+1];
+            assert(cue[2*i] == rawL && cue[2*i+1] == rawR);
+            assert(std::abs(master[2*i+1]) <= 1 && std::abs(master[2*i]) <= 1);
+            near(master[2*i], master[2*i+1] * (double(rawL) / rawR));
+        }
+        assert(master[0] == .375f && master[1] == -.875f);
+        assert(master[2*128+1] == -1.f); // same peak frame, no delay line
+        assert(std::abs(master[2*129+1]) < .5f); // do not immediately restore the old gain
+        assert(master[2*130] == .25f && master[2*130+1] == -.4375f); // exact solo within overlap
+        assert(master[2*(count-1)] == .375f && master[2*(count-1)+1] == -.875f);
+        if (split >= 128) assert(master[2*127+1] == -.875f); // pull or tile edge
+        else assert(std::abs(master[2*127+1]) < .5f); // one real ahead frame
+        const auto state = snapshot(f.engine);
+        assert(state.renderedFrames == count && state.decks[0].sourceFrame == count && state.decks[1].sourceFrame == count);
+        f.ack(f.sequence);
+    }
+
+    // Lose a real resident peer at true EOF. A quiet tail permits unity at
+    // the exit, and B's retirement cannot duck the surviving deck.
+    for (const uint32_t split : {511u, 512u, 513u}) {
+        Fixture f(false, true, 512);
+        for (uint32_t i = 0; i < extent; ++i) {
+            f.left[2*i] = .875f; f.left[2*i+1] = -.125f;
+            f.right[2*i] = i < 452 ? .625f : .03125f;
+            f.right[2*i+1] = .0625f;
+        }
+        assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, .5));
+        auto pcm = f.render(split);
+        const auto rest = f.render(576 - split);
+        pcm.insert(pcm.end(), rest.begin(), rest.end());
+        assert(pcm[2*511] == .90625f && pcm[2*511+1] == -.0625f);
+        exact(std::vector<float>(pcm.begin() + 2*512, pcm.end()), .875f, -.125f);
+        const auto state = snapshot(f.engine);
+        assert(state.renderedFrames == 576 && state.decks[0].sourceFrame == 576);
+        assert(state.decks[1].sourceFrame == 512 && state.decks[1].naturalEndCount == 1);
+        f.ack(f.sequence);
+    }
+    std::puts("signed master: right-dominant transient, interior and split edges, released unity and exact dry EOF");
 }
 
 // Independent spectral measurement at the known input bins (integer cycles).
@@ -632,6 +795,9 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     const std::string_view test = argv[1];
     if (test == "faders") neutralAndFaders();
+    else if (test == "signed_headroom") {
+        signedHeadroomSpectrum(); signedMasterHeadroom(); signedHeadroomBoundaries();
+    }
     else if (test == "crossfader") crossfaderEndpointsAndInFlight();
     else if (test == "filters") independentFiltersAndMissingPcm();
     else if (test == "ownership") assignmentAndEpochOwnership();
