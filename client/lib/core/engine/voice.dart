@@ -1,12 +1,13 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 /// Injection seam so VoicePool never constructs real audio in tests.
 typedef VoiceFactory = Voice Function();
 
-enum VoiceEventKind { ready, buffering, stalled, completed, error }
+enum VoiceEventKind { ready, buffering, stalled, completed, error, started }
 
 class VoiceCapacityException implements Exception {
   const VoiceCapacityException(this.message);
@@ -80,8 +81,10 @@ class JustAudioVoice implements Voice {
                 ),
               ),
             ) {
-    _player.playerStateStream.listen(
+    _observesPlaybackClock = _player.enableSoundqPlaybackClock();
+    _stateSubscription = _player.playerStateStream.listen(
       (state) {
+        if (!state.playing && !_player.playing) _retireStartObservation();
         switch (state.processingState) {
           case ProcessingState.idle:
             _isReady = false;
@@ -96,17 +99,92 @@ class JustAudioVoice implements Voice {
             _events.add(const VoiceEvent(VoiceEventKind.ready));
             break;
           case ProcessingState.completed:
+            if (_player.processingState != ProcessingState.completed) break;
+            _retireStartObservation();
             _events.add(const VoiceEvent(VoiceEventKind.completed));
             break;
         }
       },
       onError: (Object error) {
+        _retireStartObservation();
         _events.add(VoiceEvent(VoiceEventKind.error, error: error));
       },
     );
   }
 
   final AudioPlayer _player;
+  late final StreamSubscription<PlayerState> _stateSubscription;
+  late final bool _observesPlaybackClock;
+  Timer? _startPoll;
+  _StartClockReads _startReads = _StartClockReads();
+  int _startEpoch = 0;
+  bool _observedStart = false;
+  Object? _positionCommand;
+
+  /// Null means this is not a bundled MethodChannel producer. In particular,
+  /// the separate web plugin has no equivalent source-clock read.
+  bool? get observedPlaybackStart =>
+      _observesPlaybackClock ? _observedStart : null;
+
+  /// Retire an old arrangement demand without perturbing a surviving renderer.
+  /// Only a settled, still-owned demand may ask to sample it again.
+  void resetPlaybackStartObservation({bool resample = false}) {
+    final epoch = _retireStartObservation();
+    if (resample) _observeStart(epoch);
+  }
+
+  int _retireStartObservation() {
+    _startPoll?.cancel();
+    _startPoll = null;
+    _startReads.onCapacity = null;
+    _observedStart = false;
+    return ++_startEpoch;
+  }
+
+  void _observeStart(int epoch) {
+    if (!_observesPlaybackClock || !_isLoaded || _positionCommand != null) {
+      return;
+    }
+    const pollMs = 40;
+    var retryMs = pollMs;
+    int? previous;
+    bool current() => epoch == _startEpoch && _player.playing;
+
+    Future<void> sample() async {
+      if (!current()) return;
+      if (!_startReads.hasCapacity) {
+        _startReads.onCapacity = () {
+          _startPoll = Timer(Duration(milliseconds: retryMs), sample);
+        };
+        return;
+      }
+      final read = _startReads.track(_player.readSoundqPlaybackClock());
+      int? cursor;
+      try {
+        cursor = await read.timeout(const Duration(seconds: 1));
+        retryMs = pollMs;
+      } on MissingPluginException {
+        // The bundled producer is required; never substitute Play intent.
+        return;
+      } on PlatformException {
+        // A replied error is not progress, but the clock may still be running.
+        retryMs = math.min(retryMs * 2, 640);
+      } on TimeoutException {
+        // Unknown, not progress. The raw reply still owns its slot.
+      }
+      if (!current()) return;
+      final last = previous;
+      if (cursor != null && last != null && cursor > last) {
+        _observedStart = true;
+        _events.add(const VoiceEvent(VoiceEventKind.started));
+        return;
+      }
+      previous = cursor;
+      _startPoll = Timer(Duration(milliseconds: retryMs), sample);
+    }
+
+    unawaited(sample());
+  }
 
   /// Explicit fixture-only observation of this voice's existing native player.
   /// The package method enforces profile/compile/capability/source fences.
@@ -136,6 +214,8 @@ class JustAudioVoice implements Voice {
 
   @override
   Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
+    _retireStartObservation();
+    final command = _positionCommand = Object();
     _isReady = false;
     _events.add(const VoiceEvent(VoiceEventKind.buffering));
     try {
@@ -145,20 +225,40 @@ class JustAudioVoice implements Voice {
           milliseconds: math.max(0, initialLocalPositionMs),
         ),
       );
+      if (!identical(command, _positionCommand)) return;
       _isLoaded = true;
       _isReady = true;
       _events.add(const VoiceEvent(VoiceEventKind.ready));
     } catch (error) {
-      _isLoaded = false;
-      _isReady = false;
-      _events.add(VoiceEvent(VoiceEventKind.error, error: error));
+      if (identical(command, _positionCommand)) {
+        _isLoaded = false;
+        _isReady = false;
+        _events.add(VoiceEvent(VoiceEventKind.error, error: error));
+      }
       rethrow;
+    } finally {
+      if (identical(command, _positionCommand)) {
+        _positionCommand = null;
+        _observeStart(_startEpoch);
+      }
     }
   }
 
   @override
-  Future<void> seekLocal(int localPositionMs) =>
-      _player.seek(Duration(milliseconds: math.max(0, localPositionMs)));
+  Future<void> seekLocal(int localPositionMs) async {
+    _retireStartObservation();
+    final command = _positionCommand = Object();
+    try {
+      await _player.seek(Duration(milliseconds: math.max(0, localPositionMs)));
+    } catch (_) {
+      if (identical(command, _positionCommand)) _positionCommand = null;
+      rethrow;
+    }
+    if (identical(command, _positionCommand)) {
+      _positionCommand = null;
+      _observeStart(_startEpoch);
+    }
+  }
 
   @override
   Future<void> setVolume(double linearGain) =>
@@ -180,20 +280,34 @@ class JustAudioVoice implements Voice {
   }
 
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() {
+    final epoch = _retireStartObservation();
+    final lifetime = _player.play();
+    _observeStart(epoch);
+    return lifetime;
+  }
 
   @override
-  Future<void> pause() => _player.pause();
+  Future<void> pause() {
+    _retireStartObservation();
+    return _player.pause();
+  }
 
   @override
   Future<void> release() async {
+    _retireStartObservation();
+    _positionCommand = null;
     await _player.stop();
+    _startReads = _StartClockReads();
     _isLoaded = false;
     _isReady = false;
   }
 
   @override
   Future<void> dispose() async {
+    _retireStartObservation();
+    _positionCommand = null;
+    await _stateSubscription.cancel();
     await _events.close();
     await _player.dispose();
   }
@@ -217,4 +331,25 @@ class JustAudioVoice implements Voice {
   @override
   Future<void> resync(int expectedLocalPositionMs) =>
       seekLocal(expectedLocalPositionMs);
+}
+
+/// Capacity belongs to the native player, not the Play/Seek observation epoch.
+/// A spare slot permits recovery from one lost reply. If both are lost, wait
+/// for real settlement or Stop; a Dart deadline cannot cancel a channel call.
+class _StartClockReads {
+  int _pending = 0;
+  void Function()? onCapacity;
+  bool get hasCapacity => _pending < 2;
+
+  Future<int?> track(Future<int?> read) async {
+    _pending++;
+    try {
+      return await read;
+    } finally {
+      _pending--;
+      final wake = onCapacity;
+      onCapacity = null;
+      wake?.call();
+    }
+  }
 }

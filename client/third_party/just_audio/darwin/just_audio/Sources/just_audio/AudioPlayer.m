@@ -141,6 +141,21 @@
         NSDictionary *request = (NSDictionary *)call.arguments;
         if ([@"soundqNativeReadback" isEqualToString:call.method]) {
             [self soundqNativeReadback:call.arguments result:result];
+        } else if ([@"soundqPlaybackClock" isEqualToString:call.method]) {
+            // Read the current player timebase, never the synthetic seek or
+            // last published playback-event position.
+            if (@available(macOS 10.12, iOS 10.0, *)) {
+                if (_processingState == psReady && !_loadResult &&
+                    !CMTIME_IS_VALID(_seekPos) && _player.currentItem &&
+                    _player.timeControlStatus == AVPlayerTimeControlStatusPlaying) {
+                    CMTime cursor = _player.currentTime;
+                    if (CMTIME_IS_NUMERIC(cursor) && cursor.value >= 0) {
+                        result(@(CMTimeConvertScale(cursor, 1000000, kCMTimeRoundingMethod_RoundTowardZero).value));
+                        return;
+                    }
+                }
+            }
+            result(nil);
         } else if ([@"load" isEqualToString:call.method]) {
             CMTime initialPosition = request[@"initialPosition"] == (id)[NSNull null] ? kCMTimeInvalid : CMTimeMake([request[@"initialPosition"] longLongValue], 1000000);
             [self load:request[@"audioSource"] initialPosition:initialPosition initialIndex:request[@"initialIndex"] result:result];

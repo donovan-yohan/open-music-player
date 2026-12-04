@@ -47,7 +47,9 @@ SongRowPresentation songRowPresentationFor(
   }
   // A selected identity is useful even while paused/loading. Only a coherent,
   // ready snapshot may claim audible playback; never animate from intent alone.
-  if (snapshot.processingState != ProcessingState.ready || !coherentCue) {
+  if (snapshot.processingState != ProcessingState.ready ||
+      snapshot.currentCueStartRefused ||
+      !coherentCue) {
     return SongRowPresentation.selected;
   }
   if (snapshot.playing && snapshot.activeVoiceCount == 0) {

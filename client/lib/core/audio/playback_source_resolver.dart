@@ -62,9 +62,14 @@ class PlaybackSourceResolver {
     List<Map<String, dynamic>> tracks, {
     int startIndex = 0,
     bool Function()? stillCurrent,
+    bool keepUnavailableClips = false,
     Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async {
-    bool allowed() => stillCurrent?.call() ?? true;
+    final authoredScope = keepUnavailableClips
+        ? _signedAudioUrlService.captureRequestScope()
+        : null;
+    bool allowed() =>
+        (stillCurrent?.call() ?? true) && (authoredScope?.isCurrent ?? true);
     final likedAccountId = await _accountIdProvider?.call();
     if (!allowed()) return const [];
     final trackIds = tracks.map(readTrackId).toList();
@@ -94,8 +99,17 @@ class PlaybackSourceResolver {
     Map<int, SignedAudioDescriptor> descriptors = const {};
     if (!allowed()) return const [];
     if (remoteIds.isNotEmpty) {
-      descriptors = await _signedAudioUrlService.requireDescriptors(remoteIds,
-          stillCurrent: stillCurrent);
+      descriptors = keepUnavailableClips
+          ? await _signedAudioUrlService.availableDescriptors(remoteIds,
+              stillCurrent: allowed, scope: authoredScope)
+          : await _signedAudioUrlService.requireDescriptors(remoteIds,
+              stillCurrent: stillCurrent);
+      if (!allowed()) return const [];
+      if (keepUnavailableClips && descriptors.isEmpty && localPaths.isEmpty) {
+        throw const SignedAudioUrlException(
+            code: 'AUDIO_UNAVAILABLE',
+            message: 'None of the arrangement clips have available audio.');
+      }
     }
     if (!allowed()) return const [];
 
@@ -125,6 +139,13 @@ class PlaybackSourceResolver {
     for (var i = 0; i < tracks.length; i++) {
       final track = tracks[i];
       final id = trackIds[i];
+      if (keepUnavailableClips &&
+          !localPaths.containsKey(id) &&
+          !descriptors.containsKey(id)) {
+        items.add(
+            _mediaItem(track, id, {'audioUnavailable': true}, likedAccountId));
+        continue;
+      }
       final resolution =
           await resolveAudioSourceByPolicy<SignedAudioDescriptor>(
         downloadPath: () => localPaths[id],
@@ -172,6 +193,11 @@ class PlaybackSourceResolver {
     }
 
     if (!allowed()) return const [];
+    if (authoredScope != null) {
+      for (final item in items) {
+        bindAuthoredPlaybackScope(item, authoredScope);
+      }
+    }
     if (cache != null && trackIds.isNotEmpty) {
       final startAt = startIndex.clamp(0, trackIds.length - 1);
       final prioritizedIds = {

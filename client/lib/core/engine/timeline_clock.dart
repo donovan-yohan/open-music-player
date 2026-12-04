@@ -222,6 +222,10 @@ class DefaultTimelineClock implements TimelineClock {
   bool _completedEmitted = false;
   DateTime _anchorTime;
 
+  // A position alone cannot distinguish seek-out/seek-back while I/O yields.
+  int _seekRevision = 0;
+  int get seekRevision => _seekRevision;
+
   @override
   Stream<int> get positionMsStream => _positionController.stream;
 
@@ -297,6 +301,7 @@ class DefaultTimelineClock implements TimelineClock {
 
   @override
   void beginScrub() {
+    _seekRevision++;
     _commitPosition();
     _isScrubbing = true;
   }
@@ -311,6 +316,7 @@ class DefaultTimelineClock implements TimelineClock {
 
   @override
   Future<void> endScrub(int globalMs) async {
+    _seekRevision++;
     updateScrub(globalMs);
     _isScrubbing = false;
     _resetAnchor();

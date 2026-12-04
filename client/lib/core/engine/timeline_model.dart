@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import '../../models/mix_plan.dart';
 import '../../models/stem_edits.dart';
 import '../../models/timeline_clip.dart';
+import '../storage/secure_storage.dart';
 import '../audio/signed_audio_url_service.dart';
 import 'gain_envelope.dart';
 import 'tempo_automation.dart';
@@ -16,6 +17,14 @@ class MixClip {
   final String audioSourceRef;
   // Adjacent provenance only; not part of transport placement/equality.
   final SignedAudioSourceBinding? signedSource;
+  // Process-only issuer of this exact borrowed source, not transport intent.
+  final bool Function()? borrowedSourceAuthority;
+  bool get borrowedSourceCurrent => borrowedSourceAuthority?.call() != false;
+  final AuthSessionScope? authoredAuthScope;
+  final bool authoredArrangement;
+  final DateTime? audioSourceExpiresAt;
+  final ({String? etag, int? size, String? version})? authoredObjectIdentity;
+  final bool audioUnavailable;
   final String? queueItemId;
   final double playbackRate;
   final String pitchMode;
@@ -30,6 +39,12 @@ class MixClip {
     this.envelope = const GainEnvelope.flat(),
     String? audioSourceRef,
     this.signedSource,
+    this.borrowedSourceAuthority,
+    this.authoredAuthScope,
+    this.authoredArrangement = false,
+    this.audioSourceExpiresAt,
+    this.authoredObjectIdentity,
+    this.audioUnavailable = false,
     this.queueItemId,
     double playbackRate = 1,
     this.pitchMode = 'preserve',
@@ -141,6 +156,12 @@ class MixClip {
         envelope: envelope,
         audioSourceRef: audioSourceRef,
         signedSource: signedSource,
+        borrowedSourceAuthority: borrowedSourceAuthority,
+        authoredAuthScope: authoredAuthScope,
+        authoredArrangement: authoredArrangement,
+        audioSourceExpiresAt: audioSourceExpiresAt,
+        authoredObjectIdentity: authoredObjectIdentity,
+        audioUnavailable: audioUnavailable,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,
@@ -155,6 +176,12 @@ class MixClip {
         envelope: nextEnvelope,
         audioSourceRef: audioSourceRef,
         signedSource: signedSource,
+        borrowedSourceAuthority: borrowedSourceAuthority,
+        authoredAuthScope: authoredAuthScope,
+        authoredArrangement: authoredArrangement,
+        audioSourceExpiresAt: audioSourceExpiresAt,
+        authoredObjectIdentity: authoredObjectIdentity,
+        audioUnavailable: audioUnavailable,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,
@@ -170,6 +197,10 @@ class MixClip {
       other.placement == placement &&
       other.envelope == envelope &&
       other.audioSourceRef == audioSourceRef &&
+      other.authoredArrangement == authoredArrangement &&
+      other.audioSourceExpiresAt == audioSourceExpiresAt &&
+      other.authoredObjectIdentity == authoredObjectIdentity &&
+      other.audioUnavailable == audioUnavailable &&
       other.queueItemId == queueItemId &&
       other.playbackRate == playbackRate &&
       other.pitchMode == pitchMode &&
@@ -183,6 +214,10 @@ class MixClip {
         placement,
         envelope,
         audioSourceRef,
+        authoredArrangement,
+        audioSourceExpiresAt,
+        authoredObjectIdentity,
+        audioUnavailable,
         queueItemId,
         playbackRate,
         pitchMode,
@@ -480,11 +515,13 @@ class TimelineModel {
 
   bool get isSingleClip => clips.length == 1;
 
+  /// Unavailable media retains its authored timing but doesn't get a voice.
   List<MixClip> activeClipsAt(int timelineMs) => clips
-      .where((clip) => clip.isActiveAt(timelineMs))
+      .where((clip) => !clip.audioUnavailable && clip.isActiveAt(timelineMs))
       .toList(growable: false);
 
-  int overlapDepthAt(int timelineMs) => activeClipsAt(timelineMs).length;
+  int overlapDepthAt(int timelineMs) =>
+      clips.where((clip) => clip.isActiveAt(timelineMs)).length;
 
   MixClip? dominantClipAt(int timelineMs) {
     final active = activeClipsAt(timelineMs);

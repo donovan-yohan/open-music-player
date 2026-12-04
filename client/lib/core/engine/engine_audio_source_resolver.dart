@@ -1,5 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:just_audio/just_audio.dart' show PlayerException;
+
 import '../audio/local_audio_artifact_resolver.dart';
 import '../audio/signed_audio_url_service.dart';
 import '../cache/playback_cache_manager.dart';
@@ -83,13 +86,67 @@ abstract class EngineAudioSourceResolver {
   Future<void> warm(String audioSourceRef, {required Set<String> protect});
 }
 
+// Only classify an error at an actual decoder Load/Seek boundary. A signer
+// denial is not evidence that a previously issued object link was rejected.
+bool isAuthoredObjectRejection(Object error) {
+  if (error is SignedAudioUrlException) return false;
+  // just_audio load converts native failures to PlayerException; seek can
+  // surface a PlatformException directly. Their codes are platform decoder
+  // codes, not HTTP status. When present, use explicit HTTP text instead.
+  final message = switch (error) {
+    PlayerException(:final message) => message,
+    PlatformException(:final message) => message,
+    StateError(:final message) => message,
+    _ => error.toString(),
+  };
+  return message != null && _objectHttp403.hasMatch(message.trim());
+}
+
+// The vendored Dart HTTP reader emits 'HTTP Status Error: <status>'. Native
+// backends may surface HTTP error text, but generic source errors aren't proof.
+final _objectHttp403 = RegExp(
+    r'^(?:Exception: )?(?:Object )?HTTP(?:/\d+(?:\.\d+)?| (?:Status(?: Error)?|Error|Response Code))?[: ]+403(?:[: ]+Forbidden)?$',
+    caseSensitive: false);
+
+/// Use the same admitted object identity for passive and explicit renewal.
+Uri requireMatchingAuthoredRendition(
+    MixClip clip, SignedAudioDescriptor renewed) {
+  final original = Uri.parse(clip.audioSourceRef);
+  final uri = Uri.parse(renewed.url);
+  final revision = clip.signedSource?.sourceRevision;
+  final object = clip.authoredObjectIdentity;
+  if (original.origin != uri.origin ||
+      original.path != uri.path ||
+      original.queryParameters['versionId'] !=
+          uri.queryParameters['versionId'] ||
+      (revision != null && revision != renewed.sourceRevision) ||
+      (object?.etag != null && object?.etag != renewed.etag) ||
+      (object?.size != null && object?.size != renewed.sizeBytes) ||
+      (object?.version != null &&
+          object?.version != renewed.storageKeyVersion)) {
+    throw StateError(
+        'Authored source no longer matches the admitted rendition.');
+  }
+  return uri;
+}
+
 class DirectEngineAudioSourceResolver implements EngineAudioSourceResolver {
-  const DirectEngineAudioSourceResolver({this.acquireLocal});
+  const DirectEngineAudioSourceResolver({
+    this.acquireLocal,
+    this.signedAudioUrlService,
+    this.now = DateTime.now,
+  });
 
   final Future<PlaybackCacheLease?> Function(String path)? acquireLocal;
+  final SignedAudioUrlService? signedAudioUrlService;
+  final DateTime Function() now;
 
   @override
-  Future<ResolvedAudioSource> resolve(MixClip clip) async {
+  Future<ResolvedAudioSource> resolve(MixClip clip) =>
+      resolveForDemand(clip, stillCurrent: () => true);
+
+  Future<ResolvedAudioSource> resolveForDemand(MixClip clip,
+      {required bool Function() stillCurrent}) async {
     final uri = Uri.tryParse(clip.audioSourceRef);
     if (uri == null || (!uri.hasScheme && uri.path.isEmpty)) {
       throw ArgumentError(
@@ -100,7 +157,62 @@ class DirectEngineAudioSourceResolver implements EngineAudioSourceResolver {
       final lease = await acquireLocal?.call(localUri.toFilePath());
       return ResolvedAudioSource.local(localUri, onRelease: lease?.release);
     }
+    if (clip.authoredArrangement) {
+      final expiry = clip.audioSourceExpiresAt;
+      final admitted = clip.authoredAuthScope ?? clip.signedSource?.authScope;
+      final scope = signedAudioUrlService?.captureRequestScope();
+      bool current() =>
+          (admitted?.isCurrent ?? (scope == null)) &&
+          (scope?.isCurrent ?? true) &&
+          stillCurrent();
+      if (!current()) {
+        throw StateError(
+            'Authored clip source authority is no longer current.');
+      }
+      if (expiry != null && !now().isBefore(expiry)) {
+        final renewed =
+            await refreshAuthoredSource(clip, stillCurrent: current);
+        if (!current()) {
+          throw StateError('Authored source renewal is no longer current.');
+        }
+        if (renewed != null) return renewed;
+      }
+    }
     return ResolvedAudioSource.remote(uri, null);
+  }
+
+  /// Re-sign just this authored object, without publishing a new Queue row or
+  /// going through the ordinary/Library grant path. The same helper serves
+  /// known expiry and actual object rejection (the two clocks can disagree).
+  Future<ResolvedAudioSource?> refreshAuthoredSource(MixClip clip,
+      {required bool Function() stillCurrent}) async {
+    final signer = signedAudioUrlService;
+    final original = Uri.tryParse(clip.audioSourceRef);
+    final trackId = int.tryParse(clip.trackId);
+    if (!clip.authoredArrangement ||
+        clip.audioSourceExpiresAt == null ||
+        signer == null ||
+        original == null ||
+        !(original.isScheme('http') || original.isScheme('https')) ||
+        original.host.isEmpty ||
+        original.userInfo.isNotEmpty ||
+        trackId == null ||
+        trackId <= 0) {
+      return null;
+    }
+    final scope = signer.captureRequestScope();
+    final admitted = clip.authoredAuthScope ?? clip.signedSource?.authScope;
+    bool current() =>
+        stillCurrent() &&
+        (admitted?.isCurrent ?? (scope == null)) &&
+        (scope?.isCurrent ?? true);
+    if (!current()) return null;
+    final descriptors = await signer.requireAuthoredDescriptors([trackId],
+        stillCurrent: current, scope: admitted ?? scope);
+    if (!current()) return null;
+    final renewed = descriptors[trackId]!;
+    return ResolvedAudioSource.remote(
+        requireMatchingAuthoredRendition(clip, renewed), renewed);
   }
 
   @override

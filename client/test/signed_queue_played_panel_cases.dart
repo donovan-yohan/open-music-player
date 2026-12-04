@@ -36,16 +36,9 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
             expect(request.headers['authorization'], 'Bearer $access');
             return http.Response('{"accepted":true}', 200);
           }));
-      final persistence = mode == 'queue replacement'
-          ? await tester.runAsync(() async {
-              SharedPreferences.setMockInitialValues({});
-              final prefs = await SharedPreferences.getInstance();
-              return QueuePersistenceStore(prefs: Future.value(prefs));
-            })
-          : null;
       final fixture = (await tester.runAsync(() => _PairFixture.create(
           binding, 'b',
-          activate: false, playedAuth: storage, persistence: persistence)))!;
+          activate: false, playedAuth: storage)))!;
       final state = fixture.f.state;
       final wire = _PanelWire(fixture.wire);
       var activeWire = wire;
@@ -309,14 +302,6 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
             } finally {
               state.signedQueuePlayedChanges.removeListener(countPlayedChange);
             }
-            final tracks = [
-              {..._Fixture.oldTrack, 'title': 'New A'},
-              {
-                'id': 27,
-                'title': 'New B',
-                'duration_ms': b.selectedDuration.inMilliseconds
-              },
-            ];
             await tester.pumpAndSettle();
             expect(tester.binding.hasScheduledFrame, isFalse);
             var retirementPaints = 0;
@@ -332,9 +317,11 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
                 .map((cue) => (cue.queueItemId, cue.mediaItem.title))
                 .toList();
             var seenStatus = false;
+            final incumbentTitle = state.currentItem!.title;
             final ordinaryTitles = <String?>[];
             StreamSubscription<Object?>? status, ordinary;
-            Future<void>? replacing;
+            Future<bool>? replacing;
+            bool? replacementResult;
             var replacementFinished = false;
             try {
               await tester.runAsync(() async {
@@ -349,20 +336,24 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
                 });
                 ordinary = state.currentMediaItemStream
                     .listen((item) => ordinaryTitles.add(item?.title));
-                // Restore uses the real controller replacement without first
-                // installing the empty Queue used by playMixPlan().
+                // Enter the real setQueue install with resolved local sources,
+                // without clearing the incumbent or invoking startup restore.
                 final successorFile = await fixture.f.old
                     .copy('${fixture.f.old.parent.path}/successor.wav');
-                fixture.f.paths.path = successorFile.path;
                 await fixture.f.store
                     .upsertEntry(fixture.f.entry(successorFile));
-                await persistence!.save(QueueSnapshot(
-                    tracks: tracks,
-                    session: MixSession.fromQueue(
-                        sessionId: priorSessionId,
-                        queue: state.queue.take(2).toList())));
+                final items = [
+                  a.mediaItem.copyWith(title: 'New A', extras: {
+                    ...?a.mediaItem.extras,
+                    'localPath': successorFile.path,
+                  }),
+                  b.mediaItem.copyWith(title: 'New B'),
+                ];
                 replacing = state
-                    .restore()
+                    .installResolvedQueueForTesting(
+                        items,
+                        MixSession.fromQueue(
+                            sessionId: priorSessionId, queue: items))
                     .whenComplete(() => replacementFinished = true);
               });
               for (var attempt = 0;
@@ -377,9 +368,13 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
                   reason:
                       'expected $successorItems on the held renderer status edge; saw ${items()}');
               expect(state.sessionGeneration, greaterThan(priorGeneration));
+              expect(state.snapshot.sessionId, priorSessionId);
               expect(items(), successorItems,
                   reason:
                       'published renderer snapshot reuses both exact occurrence IDs');
+              expect(ordinaryTitles, contains(incumbentTitle));
+              expect(ordinaryTitles, isNot(contains(null)),
+                  reason: 'replacement must not publish an empty Queue first');
               expect(ordinaryTitles, isNot(contains('New A')),
                   reason:
                       'ordinary current-item publication follows queueStream in the same call');
@@ -407,11 +402,14 @@ void _playedPanelCases(TestWidgetsFlutterBinding binding) {
             } finally {
               fixture.f.pool.loadAck = null;
               hold.release.complete();
-              await tester.runAsync(
+              // Re-awaiting the real-zone Future outside runAsync can strand
+              // the next guarded widget pump after the bridge has closed.
+              replacementResult = await tester.runAsync<bool?>(
                   () async => replacing?.timeout(const Duration(seconds: 4)));
               unawaited(status?.cancel());
               unawaited(ordinary?.cancel());
             }
+            expect(replacementResult, isTrue);
             expect(ordinaryTitles, contains('New A'));
           } else {
             var ordinarySessionNotifications = 0;
