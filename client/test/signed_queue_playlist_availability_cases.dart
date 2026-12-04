@@ -1,6 +1,130 @@
 part of 'signed_queue_core_test.dart';
 
 void _playlistAvailabilityCases(TestWidgetsFlutterBinding binding) {
+  for (final size in [50, 51]) {
+    _availabilityTest('healthy mounted playlist signs $size remote tracks',
+        (tester) async {
+      final ids = List.generate(size, (i) => 19 + i);
+      final f = await _mountAvailabilityPlaylist(tester, binding, ids: ids);
+      expect(f.audio.plays, isEmpty);
+      final error = await _runMountedPlaylistPlay(tester);
+      debugPrint('PLAYLIST_BOUNDARY size=$size '
+          'batches=${f.requests.map((batch) => batch.length).toList()} '
+          'plays=${f.audio.plays.length} '
+          'status=${error is SignedAudioUrlException ? error.statusCode : null}');
+      expect(f.requests,
+          [ids.take(50).toList(), if (size > 50) ids.skip(50).toList()]);
+      expect(error, isNull);
+      expect(f.audio.state.snapshot.cues.map((cue) => cue.trackId),
+          ids.map((id) => '$id'));
+      expect(f.audio.plays, [(source: _availabilityUri(ids.first), at: 0)]);
+      expect(f.audio.state.isPlaying, isTrue);
+      expect(f.audio.wire.calls, isEmpty);
+      expect(f.http.requests.map((call) => call.method), ['GET']);
+    });
+  }
+
+  _availabilityTest('mounted playlist splits only the refused signer batch',
+      (tester) async {
+    final ids = List.generate(53, (i) => 19 + i);
+    final f = await _mountAvailabilityPlaylist(tester, binding,
+        ids: ids, refused: {70});
+    final error = await _runMountedPlaylistPlay(tester);
+    expect(f.requests, [
+      ids.take(50).toList(),
+      [69, 70, 71],
+      [69],
+      [70, 71],
+      [70],
+      [71],
+    ]);
+    expect(error, isNull);
+    expect(f.audio.state.snapshot.cues.map((cue) => cue.trackId),
+        ids.where((id) => id != 70).map((id) => '$id'));
+    expect(f.audio.plays, [(source: _availabilityUri(ids.first), at: 0)]);
+    expect(f.http.ids, ids);
+    expect(f.http.requests.map((call) => call.method), ['GET']);
+  });
+
+  _availabilityTest(
+      'later playlist signer response cannot replace an earlier grant',
+      (tester) async {
+    final ids = List.generate(51, (i) => 19 + i);
+    final f = await _mountAvailabilityPlaylist(tester, binding, ids: ids,
+        reply: (batch) async {
+      if (batch.length != 1 || batch.single != ids.last) return null;
+      return http.Response(
+          jsonEncode({
+            'urls': [
+              _availabilityUrlRow(ids.last),
+              {
+                ..._availabilityUrlRow(ids.first),
+                'url': 'https://audio.invalid/extra.wav'
+              },
+            ],
+          }),
+          200);
+    });
+    final error = await _runMountedPlaylistPlay(tester);
+    expect(f.requests, [
+      ids.take(50).toList(),
+      [ids.last]
+    ]);
+    expect(error, isNull);
+    final state = f.audio.state;
+    expect(
+        state.snapshot.cues.map((cue) => cue.trackId), ids.map((id) => '$id'));
+    expect(f.audio.plays, [(source: _availabilityUri(ids.first), at: 0)]);
+    final item = state.currentItem!;
+    final issuer = issuedRemoteUrlForItem(item);
+    expect(issuer?.trackId, ids.first);
+    expect(issuer?.url, _availabilityUri(ids.first).toString());
+    expect(issuer?.isCurrent(), isTrue);
+    expect(signedSourceBindingForItem(item)?.sourceRevision,
+        _availabilityRevision);
+    expect(f.http.requests.map((call) => call.method), ['GET']);
+  });
+
+  for (final splitFirst in [false, true]) {
+    _availabilityTest(
+        'mounted playlist later 503 retries only before fallback (split=$splitFirst)',
+        (tester) async {
+      final ids = List.generate(51, (i) => 19 + i);
+      final first = ids.take(50).toList();
+      var tailCalls = 0;
+      final f = await _mountAvailabilityPlaylist(tester, binding,
+          ids: ids,
+          refused: splitFirst ? {ids.first} : {}, reply: (batch) async {
+        if (batch.length == 1 && batch.single == ids.last && tailCalls++ == 0) {
+          return http.Response('{"code":"SERVICE_UNAVAILABLE"}', 503);
+        }
+        return null;
+      });
+      final error = await _runMountedPlaylistPlay(tester);
+      expect(f.requests.where((batch) => batch.length >= 50),
+          [first, if (!splitFirst) first]);
+      expect(tailCalls, splitFirst ? 1 : 2);
+      if (splitFirst) {
+        expect(
+            error,
+            isA<SignedAudioUrlException>()
+                .having((e) => e.statusCode, 'status', 503)
+                .having((e) => e.code, 'code', 'SERVICE_UNAVAILABLE'));
+        expect(f.audio.state.snapshot.cues, isEmpty);
+        expect(f.audio.plays, isEmpty);
+      } else {
+        expect(error, isNull);
+        expect(f.requests, [
+          first,
+          [ids.last],
+          first,
+          [ids.last]
+        ]);
+        expect(f.audio.plays, [(source: _availabilityUri(ids.first), at: 0)]);
+      }
+      expect(f.http.requests.map((call) => call.method), ['GET']);
+    });
+  }
   _availabilityTest(
       'playlist Play starts the first admitted track after a batch 404',
       (tester) async {
@@ -173,6 +297,47 @@ void _playlistAvailabilityCases(TestWidgetsFlutterBinding binding) {
     expect(started.outcome(), isNull);
     expect(f.audio.state.playbackError, isNull);
     expect(f.audio.plays, isEmpty);
+  });
+
+  _availabilityTest(
+      'a later playlist batch after fallback cannot refresh after Pause',
+      (tester) async {
+    final ids = List.generate(51, (i) => 19 + i);
+    final entered = Completer<void>(), release = Completer<void>();
+    final f = await _mountAvailabilityPlaylist(tester, binding,
+        ids: ids, refused: {ids.first}, reply: (batch) async {
+      if (batch.length != 1 || batch.single != ids.last) return null;
+      entered.complete();
+      await release.future;
+      return http.Response('{"code":"UNAUTHORIZED"}', 401);
+    });
+    final scope = f.storage.captureSession();
+    final started = await _submitMountedPlaylistPlay(tester);
+    final heldRequests = <List<int>>[];
+    try {
+      await _routeUntil(
+          tester, () => entered.isCompleted || started.completed());
+      expect(entered.isCompleted, isTrue);
+      expect(f.requests.first, ids.take(50).toList());
+      expect(f.requests.last, [ids.last]);
+      expect(f.requests, contains(equals([ids.first])));
+      heldRequests.addAll(f.requests);
+      expect(f.audio.plays, isEmpty);
+      expect(f.refreshRequests(), 0);
+      await tester.runAsync(f.audio.state.pause);
+    } finally {
+      release.complete();
+      await _routeUntil(tester, started.completed);
+    }
+    expect(started.outcome(), isNull);
+    expect(f.requests, heldRequests);
+    expect(f.refreshRequests(), 0);
+    expect(scope.isCurrent, isTrue);
+    expect(await tester.runAsync(f.storage.getRefreshToken), 'fixture-r');
+    expect(f.audio.state.snapshot.cues, isEmpty);
+    expect(f.audio.state.playbackError, isNull);
+    expect(f.audio.plays, isEmpty);
+    expect(f.http.requests.map((call) => call.method), ['GET']);
   });
 
   for (final pauseAfterRefreshDispatch in [false, true]) {
@@ -349,6 +514,17 @@ const _availabilityRevision =
 Uri _availabilityUri(int id) =>
     Uri.parse('https://audio.invalid/$id.wav?sig=fixture');
 
+Map<String, Object> _availabilityUrlRow(int id) => {
+      'trackId': id,
+      'url': _availabilityUri(id).toString(),
+      'expiresAt': DateTime.now()
+          .toUtc()
+          .add(const Duration(minutes: 5))
+          .toIso8601String(),
+      'contentType': 'audio/wav',
+      'sourceRevision': _availabilityRevision,
+    };
+
 Future<
     ({
       _Fixture audio,
@@ -406,6 +582,11 @@ Future<
             (jsonDecode(request.body)['trackIds'] as List).cast<int>();
         expectSync(batch.every(ids.contains), isTrue);
         requests.add(batch);
+        if (batch.length > 50) {
+          return http.Response(
+              '{"code":"INVALID_REQUEST","message":"too many track IDs requested"}',
+              400);
+        }
         final override = await reply?.call(batch);
         if (override != null) return override;
         if (batch.any(refused.contains)) {
@@ -415,17 +596,7 @@ Future<
             jsonEncode({
               'urls': [
                 for (final id in batch)
-                  if (!missingArtifact.contains(id))
-                    {
-                      'trackId': id,
-                      'url': _availabilityUri(id).toString(),
-                      'expiresAt': DateTime.now()
-                          .toUtc()
-                          .add(const Duration(minutes: 5))
-                          .toIso8601String(),
-                      'contentType': 'audio/wav',
-                      'sourceRevision': _availabilityRevision,
-                    },
+                  if (!missingArtifact.contains(id)) _availabilityUrlRow(id),
               ],
               'unavailable': [
                 for (final id in batch.where(missingArtifact.contains))

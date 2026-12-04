@@ -606,78 +606,99 @@ class SignedAudioUrlService {
         error.code == 'TRACK_NOT_FOUND' &&
         error.trackId == null;
 
-    if (!current() || ids.isEmpty) return const {};
-    SignedAudioUrlResponse response;
-    try {
-      response = await _requestDescriptors(ids,
-          stillCurrent: current, requestScope: scope);
-    } on SignedAudioUrlException catch (error) {
-      if (!current() && error.code == 'PLAYBACK_URL_REQUEST_RETIRED') {
-        return const {};
+    final admitted = <int, SignedAudioDescriptor>{};
+    CancelToken? cancel;
+    Stopwatch? splitClock;
+    const splitDeadline = Duration(seconds: 10);
+    bool requestCurrent() =>
+        current() &&
+        cancel?.isCancelled != true &&
+        (splitClock?.elapsed ?? Duration.zero) < splitDeadline;
+
+    Future<SignedAudioUrlResponse?> requestBatch(List<int> batch) async {
+      try {
+        return await _requestDescriptors(batch,
+            stillCurrent: requestCurrent,
+            cancelToken: cancel,
+            requestScope: scope,
+            guardAuthRefresh: cancel != null);
+      } on SignedAudioUrlException catch (error) {
+        if ((!current() && error.code == 'PLAYBACK_URL_REQUEST_RETIRED') ||
+            isOpaqueRefusal(error)) {
+          return null;
+        }
+        rethrow;
       }
-      if (!isOpaqueRefusal(error)) rethrow;
-      if (ids.length == 1 || !current()) return const {};
+    }
+
+    var offset = 0;
+    Future<List<int>?> collect(
+        {Future<void> Function(List<int>)? split}) async {
+      while (requestCurrent() && offset < ids.length) {
+        final batch = ids.skip(offset).take(_maxPlaybackUrlBatch).toList();
+        offset += batch.length;
+        final response = await requestBatch(batch);
+        if (!requestCurrent()) break;
+        if (response != null) {
+          admitted.addAll(_admittedPlaylistBatch(batch, response));
+        } else if (batch.length > 1) {
+          if (split == null) return batch;
+          await split(batch);
+        }
+      }
+      return null;
+    }
+
+    final refused = await collect();
+    if (refused != null && current()) {
       onSplitEntered?.call();
+      // The original batch requests are not subdivision attempts. Allow at
+      // most one full 50-ID split tree's worth of children across the Play.
+      // Start the deadline here and keep it running through the later batches.
+      var remainingRequests = 2 * (_maxPlaybackUrlBatch - 1);
+      final token = cancel = CancelToken();
+      splitClock = Stopwatch()..start();
 
-      // A full binary split of the signer's maximum 50 unique IDs can
-      // require 99 requests (including the initial batch). Do not fan out:
-      // only one split request is in flight at a time. This deadline starts
-      // on fallback so ordinary requests and their auth retry are unchanged.
-      const splitDeadline = Duration(seconds: 10);
-      var remainingRequests = 98;
-      final cancel = CancelToken();
-      final clock = Stopwatch()..start();
-      final admitted = <int, SignedAudioDescriptor>{};
-      bool splitCurrent() =>
-          current() && !cancel.isCancelled && clock.elapsed < splitDeadline;
-
-      Future<void> check(List<int> batch) async {
-        if (!current()) return;
-        if (!splitCurrent() || remainingRequests == 0) {
-          throw const PlaylistPlaybackUnavailable._checkLimit();
-        }
-        remainingRequests--;
-        SignedAudioUrlResponse reply;
-        try {
-          reply = await _requestDescriptors(batch,
-              stillCurrent: splitCurrent,
-              cancelToken: cancel,
-              requestScope: scope,
-              guardAuthRefresh: true);
-        } on SignedAudioUrlException catch (error) {
-          if (!current() && error.code == 'PLAYBACK_URL_REQUEST_RETIRED') {
-            return;
+      Future<void> split(List<int> batch) async {
+        final mid = batch.length ~/ 2;
+        for (final child in [batch.sublist(0, mid), batch.sublist(mid)]) {
+          if (!current()) return;
+          if (!requestCurrent() || remainingRequests == 0) {
+            throw const PlaylistPlaybackUnavailable._checkLimit();
           }
-          if (!isOpaqueRefusal(error)) rethrow;
-          if (batch.length > 1) {
-            final mid = batch.length ~/ 2;
-            await check(batch.sublist(0, mid));
-            await check(batch.sublist(mid));
+          remainingRequests--;
+          final reply = await requestBatch(child);
+          if (!requestCurrent()) return;
+          if (reply != null) {
+            admitted.addAll(_admittedPlaylistBatch(child, reply));
+          } else if (child.length > 1) {
+            await split(child);
           }
-          return;
-        }
-        if (splitCurrent()) {
-          admitted.addAll(_admittedPlaylistBatch(batch, reply));
         }
       }
 
-      Future<Map<int, SignedAudioDescriptor>> split() async {
-        final mid = ids.length ~/ 2;
-        await check(ids.sublist(0, mid));
-        await check(ids.sublist(mid));
-        if (!current()) return const {};
-        if (!splitCurrent()) {
+      Future<void> recover() async {
+        await split(refused);
+        await collect(split: split);
+        if (current() && !requestCurrent()) {
           throw const PlaylistPlaybackUnavailable._checkLimit();
         }
-        return admitted;
       }
 
-      return split().timeout(splitDeadline, onTimeout: () {
-        cancel.cancel();
+      await recover().timeout(splitDeadline, onTimeout: () {
+        token.cancel();
         throw const PlaylistPlaybackUnavailable._checkLimit();
       });
     }
-    return current() ? _admittedPlaylistBatch(ids, response) : const {};
+    if (!current()) return const {};
+    // The first accepted batch can expire while a later request is in flight.
+    final now = (_batchNow?.call() ?? DateTime.now()).toUtc();
+    for (final descriptor in admitted.values) {
+      if (descriptor.isExpired(now: now)) {
+        throw _expiredPlaylistDescriptor(descriptor.trackId);
+      }
+    }
+    return admitted;
   }
 
   Map<int, SignedAudioDescriptor> _admittedPlaylistBatch(
@@ -706,18 +727,21 @@ class SignedAudioUrlService {
           trackId: id,
         );
       }
-      if (descriptor.isExpired()) {
-        throw SignedAudioUrlException(
-          code: 'PLAYBACK_URL_EXPIRED',
-          message:
-              'Received an expired playback URL for track $id. Try again to refresh it.',
-          trackId: id,
-        );
+      if (descriptor.isExpired(now: _batchNow?.call())) {
+        throw _expiredPlaylistDescriptor(id);
       }
       admitted[id] = descriptor;
     }
     return admitted;
   }
+
+  SignedAudioUrlException _expiredPlaylistDescriptor(int id) =>
+      SignedAudioUrlException(
+        code: 'PLAYBACK_URL_EXPIRED',
+        message:
+            'Received an expired playback URL for track $id. Try again to refresh it.',
+        trackId: id,
+      );
 
   Future<Map<String, dynamic>> _request(
     Map<String, dynamic> body,

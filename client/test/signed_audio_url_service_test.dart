@@ -42,26 +42,162 @@ void main() {
       ]);
     });
 
-    test(
-        'serial splitting has a hard request cap even with a wrong server limit',
+    test('playlist batches share one serialized subdivision request cap',
         () async {
-      final ids = List.generate(51, (i) => i + 1);
+      final ids = List.generate(52, (i) => i + 1);
       final requests = <List<int>>[];
+      var splitsEntered = 0;
+      const invalid = SignedAudioUrlException(
+          code: 'INVALID_REQUEST',
+          message: 'too many track IDs',
+          statusCode: 400);
       final service = SignedAudioUrlService.withRequester((body) async {
-        requests.add((body['trackIds'] as List).cast<int>());
-        // Never overlap calls, even if the test transport yields before failing.
+        final batch = (body['trackIds'] as List).cast<int>();
+        requests.add(batch);
         final countAtDispatch = requests.length;
         await Future<void>.value();
         expect(requests, hasLength(countAtDispatch));
-        throw unavailable;
+        throw batch.length > 50 ? invalid : unavailable;
       });
       await expectLater(
-          service.resolvePlaylistDescriptors(ids, stillCurrent: () => true),
+          service.resolvePlaylistDescriptors(ids,
+              stillCurrent: () => true, onSplitEntered: () => splitsEntered++),
           throwsA(limit));
-      expect(requests.first, ids);
-      expect(requests, hasLength(99));
-      expect(requests.expand((batch) => batch).every(ids.contains), isTrue);
+      expect(splitsEntered, 1);
+      expect(requests.first, ids.take(50).toList());
+      expect(requests, hasLength(100)); // Two roots, 98 subdivisions.
+      expect(requests.last, [51, 52]);
+      expect(requests.take(99).expand((batch) => batch).toSet(),
+          ids.take(50).toSet());
     });
+
+    testWidgets('later playlist splits use the first fallback deadline',
+        (tester) async {
+      final ids = List.generate(52, (i) => i + 1);
+      final firstRelease = Completer<void>(), laterRelease = Completer<void>();
+      final requests = <List<int>>[];
+      final service = SignedAudioUrlService.withRequester((body) async {
+        final batch = (body['trackIds'] as List).cast<int>();
+        requests.add(batch);
+        if (batch.length > 50) {
+          throw const SignedAudioUrlException(
+              code: 'INVALID_REQUEST',
+              message: 'too many track IDs',
+              statusCode: 400);
+        }
+        if (batch.length == 25) {
+          if (batch.first == 1) await firstRelease.future;
+          return {
+            'urls': [
+              for (final id in batch)
+                {
+                  'trackId': id,
+                  'url': 'https://objects.invalid/$id.mp3',
+                  'expiresAt': DateTime.now()
+                      .toUtc()
+                      .add(const Duration(minutes: 5))
+                      .toIso8601String(),
+                },
+            ],
+          };
+        }
+        if (batch.length == 1 && batch.single == 51) await laterRelease.future;
+        throw unavailable;
+      });
+      var settled = false;
+      Object? failure;
+      unawaited(service
+          .resolvePlaylistDescriptors(ids, stillCurrent: () => true)
+          .then<void>((_) => settled = true, onError: (Object error) {
+        failure = error;
+        settled = true;
+      }));
+      final first = ids.take(50).toList();
+      final left = ids.take(25).toList();
+      final entered = [
+        first,
+        left,
+        first.skip(25).toList(),
+        [51, 52],
+        [51]
+      ];
+      try {
+        await tester.pump();
+        expect(requests, [first, left]);
+        await tester.pump(const Duration(seconds: 6));
+        expect(settled, isFalse);
+        firstRelease.complete();
+        await tester.pump();
+        expect(requests, entered);
+        await tester.pump(const Duration(seconds: 4));
+        expect(settled, isTrue);
+        expect(failure, limit);
+      } finally {
+        if (!firstRelease.isCompleted) firstRelease.complete();
+        laterRelease.complete();
+        await tester.pump();
+      }
+      expect(requests, entered, reason: 'late refusal cannot sign the sibling');
+    });
+
+    for (final split in [false, true]) {
+      test(
+          'withholds prior playlist grant that expires during a held reply (split=$split)',
+          () async {
+        final first = List.generate(split ? 2 : 50, (i) => i + 1);
+        final second = split ? [3, 4] : [51];
+        final ids = [...first, ...second];
+        final requests = <List<int>>[];
+        final entered = Completer<void>(), release = Completer<void>();
+        var now = DateTime.now().toUtc();
+        final firstExpiry = now.add(const Duration(seconds: 2));
+        final secondExpiry = now.add(const Duration(minutes: 5));
+        final service = SignedAudioUrlService.withRequester((body) async {
+          final batch = (body['trackIds'] as List).cast<int>();
+          requests.add(batch);
+          if (split && batch.length == ids.length) throw unavailable;
+          final isSecond = batch.first == second.first;
+          if (isSecond) {
+            entered.complete();
+            await release.future;
+          }
+          return {
+            'urls': [
+              for (final id in batch)
+                {
+                  'trackId': id,
+                  'url': 'https://objects.invalid/$id.mp3',
+                  'expiresAt':
+                      (isSecond ? secondExpiry : firstExpiry).toIso8601String(),
+                },
+            ],
+          };
+        }, batchNow: () => now);
+        Object? failure;
+        var settled = false;
+        final result = service
+            .resolvePlaylistDescriptors(ids, stillCurrent: () => true)
+            .then<void>((_) => settled = true, onError: (Object error) {
+          failure = error;
+          settled = true;
+        });
+        try {
+          await Future.any([entered.future, result]);
+          expect(requests, [if (split) ids, first, second]);
+          expect(entered.isCompleted, isTrue);
+          expect(settled, isFalse);
+          now = firstExpiry;
+        } finally {
+          release.complete();
+          await result;
+        }
+        expect(
+            failure,
+            isA<SignedAudioUrlException>()
+                .having((e) => e.code, 'code', 'PLAYBACK_URL_EXPIRED')
+                .having((e) => e.trackId, 'first expired track', first.first));
+      });
+    }
 
     testWidgets('split deadline fails closed and refuses late subdivisions',
         (tester) async {
@@ -370,9 +506,10 @@ void main() {
       });
     }
 
-    for (final partial in [false, true]) {
+    for (final collector in ['strict', 'authored', 'playlist']) {
+      final partial = collector == 'authored';
       for (final expiry in _BatchExpiry.values) {
-        test('checks batch expiry (${expiry.name}, partial=$partial)',
+        test('checks batch expiry (${expiry.name}, collector=$collector)',
             () async {
           final ids = List.generate(51, (i) => i + 1);
           final requests = <List<int>>[];
@@ -409,9 +546,12 @@ void main() {
               ],
             };
           }, batchNow: () => now);
-          final pending = partial
-              ? service.availableDescriptors(ids)
-              : service.requireDescriptors(ids);
+          final pending = switch (collector) {
+            'authored' => service.availableDescriptors(ids),
+            'playlist' =>
+              service.resolvePlaylistDescriptors(ids, stillCurrent: () => true),
+            _ => service.requireDescriptors(ids),
+          };
           if (expiry == _BatchExpiry.none) {
             final result = await pending;
             expect(result.keys, partial ? ids.take(50) : ids);
