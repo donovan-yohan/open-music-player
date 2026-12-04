@@ -20,7 +20,7 @@ class PlayerClockJourneyTest {
         val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",positionMs=5000,durationMs=20000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
         var completion:((Boolean)->Unit)?=null
         var commands=0
-        compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {FullPlayerClock(state.value) {_,_,_,valid,done->assertTrue(valid());commands++;completion=done}}}}
+        compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {FullPlayerClock(state.value) {_,_,_,valid,_,done->assertTrue(valid());commands++;completion=done}}}}
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
         compose.onNodeWithText("Seeking").assertIsDisplayed()
         compose.runOnIdle {state.value=state.value.copy(clockAuthority=authority.copy(owner=authority.owner.copy(revision=3)))}
@@ -31,6 +31,30 @@ class PlayerClockJourneyTest {
         compose.onNodeWithContentDescription("Current song clock").performClick()
         compose.runOnIdle {assertEquals(1,commands)}
     }
+    @Test fun admittedAppendKeepsTheMountedSliderPendingUntilSuccess() {
+        val authority=PlaybackClockAuthority(ClockOwner("service",1,"queue",2,"b"),listOf(ClockSpan("b",20000)))
+        val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",selectionIncarnation=10,
+            positionMs=5000,durationMs=20000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
+        var request=""
+        var completion:((Boolean)->Unit)?=null
+        compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {
+            FullPlayerClock(state.value) {_,_,_,valid,id,done->assertTrue(valid());request=id;completion=done}
+        }}}
+        compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
+        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        compose.runOnIdle {
+            assertTrue(request.isNotEmpty())
+            state.value=state.value.copy(selectionIncarnation=11,sourceQueueIncarnation="appended",sessionIdentity="after-session",
+                clockSeekAppend=ClockSeekAppend(request,"queue","appended","redacted","after-session"),
+                clockAuthority=authority.copy(owner=authority.owner.copy(queue="appended",revision=3)))
+        }
+        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
+        compose.runOnIdle {completion!!(true)}
+        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
+        compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
+    }
     @Test fun expectedDestinationStaysSeekingUntilFailedReceipt()=destinationReceipt(false)
     @Test fun expectedDestinationStaysSeekingUntilSuccessfulReceipt()=destinationReceipt(true)
     private fun destinationReceipt(ok:Boolean) {
@@ -40,7 +64,7 @@ class PlayerClockJourneyTest {
         var validity:(()->Boolean)?=null
         var requests=0
         compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {
-            FullPlayerClock(state.value) {p,m,pos,valid,done->
+            FullPlayerClock(state.value) {p,m,pos,valid,_,done->
                 assertTrue(valid());assertEquals(ClockDestination("a2",2500),projectPlayerClock(p,m).destination(pos))
                 requests++;completion=done;validity=valid
             }
@@ -66,7 +90,7 @@ class PlayerClockJourneyTest {
         val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",selectionIncarnation=10,positionMs=5000,durationMs=20000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
         var completion:((Boolean)->Unit)?=null
         var validity:(()->Boolean)?=null
-        compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {FullPlayerClock(state.value) {_,_,_,v,d->validity=v;completion=d}}}}
+        compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {FullPlayerClock(state.value) {_,_,_,v,_,d->validity=v;completion=d}}}}
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.8125f)}
         compose.runOnIdle {state.value=state.value.copy(selectedOccurrence="a2",selectionIncarnation=12,durationMs=10000,clockAuthority=authority.copy(owner=authority.owner.copy(selected="a2",revision=3)))}
@@ -82,7 +106,7 @@ class PlayerClockJourneyTest {
         val requests=mutableListOf<ClockDestination>()
         var transport=0
         compose.setContent {SoundQTheme {SoundQFullPlayerContent("B","Artist",false,true,false,5000,20000,"b",{},{transport++},{transport++},{},clockContent={
-            FullPlayerClock(state.value) {p,m,position,valid,done->assertTrue(valid());requests+=checkNotNull(projectPlayerClock(p,m).destination(position));done(true)}
+            FullPlayerClock(state.value) {p,m,position,valid,_,done->assertTrue(valid());requests+=checkNotNull(projectPlayerClock(p,m).destination(position));done(true)}
         })}}
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:05 / 0:20")
         compose.onNodeWithContentDescription("Whole queue clock").performClick().assertIsSelected()

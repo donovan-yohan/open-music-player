@@ -12,9 +12,9 @@ internal object NativeCallbackBridge {
     @JvmStatic external fun loadSpeed(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean
-    // Operation 10 sets an assigned ordinary deck's listening speed (admission only).
     // Explicit paused recovery, independent of diagnostic state JSON.
     @JvmStatic external fun recoverOutput(handle: Long): Int
+    // Operation 10 carries its listening-speed request token in eventNanos (admission only).
     @JvmStatic external fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean
     @JvmStatic external fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long
     // Six longs/clip: globalStart, sourceIn, sourceOut, fadeIn, fadeOut,
@@ -33,6 +33,9 @@ internal object NativeCallbackBridge {
     @JvmStatic external fun releaseTempo(handle: Long, reservation: Long): Boolean
     @JvmStatic external fun close(handle: Long): Boolean
     @JvmStatic external fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean
+    @JvmStatic external fun reserveNaturalHandoff(handle: Long): Long
+    @JvmStatic external fun revokeNaturalHandoff(handle: Long, token: Long): Boolean
+    @JvmStatic external fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long): Boolean
 }
 
 internal enum class NativeOutputRecovery(val ready: Boolean) {
@@ -61,6 +64,9 @@ internal interface NativeCallbackCalls {
     fun releaseTempo(handle: Long, reservation: Long): Boolean = false
     fun close(handle: Long): Boolean
     fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean = false
+    fun reserveNaturalHandoff(handle: Long): Long = 0
+    fun revokeNaturalHandoff(handle: Long, token: Long): Boolean = false
+    fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long): Boolean = false
 }
 
 internal object JniNativeCallbackCalls : NativeCallbackCalls {
@@ -96,4 +102,8 @@ internal object JniNativeCallbackCalls : NativeCallbackCalls {
     override fun close(handle: Long) = NativeCallbackBridge.close(handle)
     override fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long) =
         NativeCallbackBridge.crossfade(handle, outgoing, outgoingGeneration, incoming, incomingGeneration, milliseconds)
+    override fun reserveNaturalHandoff(handle: Long) = NativeCallbackBridge.reserveNaturalHandoff(handle)
+    override fun revokeNaturalHandoff(handle: Long, token: Long) = NativeCallbackBridge.revokeNaturalHandoff(handle, token)
+    override fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long) =
+        NativeCallbackBridge.armNaturalHandoff(handle, token, out, og, ot, incoming, ig, it)
 }

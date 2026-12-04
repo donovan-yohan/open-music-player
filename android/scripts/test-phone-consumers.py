@@ -14,7 +14,7 @@ def block(path,marker):
         depth+=(text[i]=='{')-(text[i]=='}');i+=1
     return text[start:i]
 service='\n'.join(block('playback/SoundQLibraryService.kt',m) for m in ['    private fun resolveDevice(','    private fun grantFor(','    private fun resolve(']).replace('private fun resolve(','fun resolve(')
-prepare=block('playback/nativeengine/NativeCallbackPlayer.kt','    override fun handlePrepare(').replace('override fun','fun',1)
+prepare=block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun applyPrepare(')
 bind='\n'.join(block('playback/nativeengine/NativeCallbackPlayer.kt',marker) for marker in ('    private suspend fun awaitDeckReady(', '    private suspend fun bindJournal('))
 seek=block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun seekNative(')
 repeat=block('playback/nativeengine/NativeCallbackPlayer.kt','else if (successor == index)').replace('else if','if',1)
@@ -100,11 +100,16 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  private class Preview(val scope:AccountScope,val file:NativePlaybackSource.OwnedTemporary,var handedToOwner:Boolean=false)
  private val preview:Preview?=null
  private fun finishDiscoveryPreview(message:String):Unit=error("Discovery preview outside the ordinary Phone fixture")
+ // This source-acquisition fixture has no prior native retirement debt.
+ val ordinaryRetirementDrained=true
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var seekRevision=0L;var submittedSeek:Long?=null;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  var submittedSeekSequence=0L
  class ClockSeek(val target:Long,var loadedAtTarget:Boolean=false)
  fun pendingClockSeek():ClockSeek?=null
+ private class NaturalCommands // No private radio successor in this Phone fixture.
+ private fun advanceSelectionEpoch(next:Long,replay:NaturalCommands?){check(replay==null);epoch=next}
+ fun handlePrepare()=applyPrepare(null)
  var restoredPark:Any?=null // no Discovery transition in the original-device fixture
  var ordinaryPlayAlongRevision:String?=null;var playAlongBoundary=0L
  val source=Source(graph,grants);val owner=Hardware();val journal=NativeListeningJournal(graph,lifetime)
@@ -284,6 +289,20 @@ class PhoneCanonicalConsumersTest {
   }finally{scope.cancel();graph.phoneAudio.store.close();dir.deleteRecursively()}
  }
 
+ @Test fun serviceKeepsPlayNextDistinctFromOrdinaryManualInsertion() {
+  val dir=java.nio.file.Files.createTempDirectory("queue-command-").toFile();val graph=Graph(dir)
+  try {
+   assertTrue(graph.session.accept(graph.session.beginIntent(),SecretTokens("a","b","fixture")))
+   graph.phoneAudio.accepted=graph.session.version();val service=Service(graph);val track=Track(TrackId(7),"fixture")
+   for(next in listOf(false,true)) {
+    val device=request(graph);device.requestMetadata.extras!!.apply {putBoolean("manual",true);putBoolean("playNext",next)}
+    val server=MediaItem.Builder().setMediaId("7").setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {putBoolean("manual",true);putBoolean("playNext",next)}).build()).build()
+    for(item in service.resolve(listOf(server,device),remoteTrack=track)) {
+     assertTrue(item.mediaMetadata.extras!!.getBoolean("manual"));assertEquals(next,item.mediaMetadata.extras!!.getBoolean("playNext"))
+    }
+   }
+  } finally {graph.phoneAudio.store.close();dir.deleteRecursively()}
+ }
  @Test fun signedOutTypedServiceResolutionReachesCanonicalPreparationAndStartWithoutTrackId()=runBlocking {
   val dir=java.nio.file.Files.createTempDirectory("phone-canonical-").toFile();val graph=Graph(dir);val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
   try {
@@ -330,7 +349,9 @@ private class LogicalPlayer:QueuePlayer {
  override fun setMediaItems(rows:List<MediaItem>){setMediaItems(rows,0,0)};override fun setMediaItems(rows:List<MediaItem>,index:Int,position:Long){this.rows=rows;currentMediaItemIndex=index;currentPosition=position};override fun clearMediaItems(){rows=emptyList()}
 }
 private class QueueTransport {var revision=0L;var committed=0;var rejected=0;fun selectionCommitted(){committed++};fun rejectSelection(){rejected++}}
+private class QueueContinuation {var retirements=0;fun accountRetired(){retirements++}}
 private class QueueService(val graph:Graph,val jobs:CoroutineScope) {
+ val continuation=QueueContinuation()
  val parkedQueue:Any?=null
  fun previewQueueTransient()=false
  val grants=ConcurrentHashMap<String,MediaGrant>();val mixGrants=ConcurrentHashMap<String,com.soundq.android.playback.mix.MixGrant>()
@@ -366,6 +387,7 @@ class PhoneQueueServiceTest {
    assertTrue(graph.session.lockLocal());assertTrue(graph.session.completeLocalUnlock(graph.session.localUnlockTicket()!!))
    assertFalse("Phone audio has not accepted the resumed session version yet",service.localAccess())
    service.renewSameSession()
+   assertEquals("A coalesced same-account unlock must retire old continuation state",1,service.continuation.retirements)
    assertTrue("Renewal must still adopt the resumed account",graph.session.current(service.account!!))
    assertEquals(2,service.player.mediaItemCount);assertEquals(42000L,service.player.currentPosition)
    assertTrue(service.grants.getValue("soundq://track/1").current(graph))

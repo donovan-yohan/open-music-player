@@ -11,6 +11,7 @@ class ContinuationOriginTest {
         val document=com.soundq.android.data.timeline.TimelineDocument(0,com.soundq.android.data.timeline.sequentialTimeline(sources))
         val accepted=AcceptedArrangement(ArrangementIdentity("service",1,"queue",0,"install"),document,rows)
         val encoded=kotlinx.serialization.json.Json.encodeToString(AcceptedArrangement.serializer(),accepted)
+        assertFalse(encoded.contains("radioReason")) // Old arrangement sources remain unchanged.
         val restored=kotlinx.serialization.json.Json.decodeFromString(AcceptedArrangement.serializer(),encoded)
         assertEquals(accepted,restored)
         val projection=PlaybackProjection(PlaybackProjection.Connection.Connected,source=PlaybackSource.Arrangement,arrangement=restored)

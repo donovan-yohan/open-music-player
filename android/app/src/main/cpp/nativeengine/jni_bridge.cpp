@@ -92,6 +92,23 @@ Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_crossfade(
     try {return handle>0 && og>0 && ig>0 && ms>=0 && registry().crossfade(handle,out,og,in,ig,ms)?JNI_TRUE:JNI_FALSE;}
     catch(...){return JNI_FALSE;}
 }
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_reserveNaturalHandoff(JNIEnv*,jclass,jlong handle) {
+    try {return handle>0 ? static_cast<jlong>(registry().reserveNaturalHandoff(handle)) : 0;}
+    catch(...){return 0;}
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_revokeNaturalHandoff(JNIEnv*,jclass,jlong handle,jlong token) {
+    try {return handle>0 && token>0 && registry().revokeNaturalHandoff(handle,token)?JNI_TRUE:JNI_FALSE;}
+    catch(...){return JNI_FALSE;}
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_armNaturalHandoff(
+    JNIEnv*,jclass,jlong handle,jlong token,jint out,jlong og,jlong ot,jint in,jlong ig,jlong it) {
+    try {return handle>0 && token>0 && og>0 && ot>0 && ig>0 && it>0 &&
+        registry().armNaturalHandoff(handle,out,og,ot,in,ig,it,token)?JNI_TRUE:JNI_FALSE;}
+    catch(...){return JNI_FALSE;}
+}
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_arrangement(
     JNIEnv*,jclass,jlong handle,jint operation,jlong value) {

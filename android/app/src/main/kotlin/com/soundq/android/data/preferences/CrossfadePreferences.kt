@@ -18,13 +18,23 @@ class CrossfadePreferences(private val file:File) {
     private var revision=0L
     private var accepted:ByteArray?=null
     private var writable=false
+    // The observer may only withdraw a native frame reservation, never call
+    // back into this preference or wait for a Player/renderer turn.
+    @Volatile internal var beforeChange: (() -> Unit)? = null
+    @Volatile internal var changeInProgress = false
+        private set
+
+    private inline fun <T> changing(block: () -> T): T {
+        changeInProgress = true
+        return try { beforeChange?.invoke(); block() } finally { changeInProgress = false }
+    }
     private fun bytes():ByteArray? {
         require(!Files.isSymbolicLink(file.toPath()))
         if(!Files.exists(file.toPath(),NOFOLLOW_LINKS))return null
         require(Files.isRegularFile(file.toPath(),NOFOLLOW_LINKS)&&file.length() in 1..4096)
         return file.readBytes().also {require(it.size in 1..4096)}
     }
-    @Synchronized fun load() {
+    @Synchronized fun load() = changing {
         revision++;writable=false
         try {
             val raw=bytes()
@@ -47,14 +57,16 @@ class CrossfadePreferences(private val file:File) {
     @Synchronized fun capture():CrossfadeCapture?=if(writable)CrossfadeCapture(revision)else null
     @Synchronized fun setSeconds(capture:CrossfadeCapture,seconds:Int,valid:()->Boolean):Boolean {
         if(seconds !in 0..12||!valid()||!writable||capture.revision!=revision)return false
-        revision++
-        return try {
-            val now=bytes();check(if(now==null)accepted==null else accepted?.contentEquals(now)==true)
-            file.parentFile!!.mkdirs()
-            val temp=Files.createTempFile(file.parentFile!!.toPath(),"crossfade-",".new")
-            val raw="""{"version":1,"crossfadeSeconds":$seconds}""".toByteArray()
-            try {FileOutputStream(temp.toFile()).use {it.write(raw);it.fd.sync()};check(valid());Files.move(temp,file.toPath(),ATOMIC_MOVE,REPLACE_EXISTING)}finally {Files.deleteIfExists(temp)}
-            accepted=raw;mutable.value=CrossfadeState(seconds,true,revision=revision);true
-        }catch(_:Exception){writable=false;mutable.value=mutable.value.copy(error=true,revision=revision);false}
+        return changing {
+            revision++
+            try {
+                val now=bytes();check(if(now==null)accepted==null else accepted?.contentEquals(now)==true)
+                val raw="""{"version":1,"crossfadeSeconds":$seconds}""".toByteArray()
+                file.parentFile!!.mkdirs()
+                val temp=Files.createTempFile(file.parentFile!!.toPath(),"crossfade-",".new")
+                try {FileOutputStream(temp.toFile()).use {it.write(raw);it.fd.sync()};check(valid());Files.move(temp,file.toPath(),ATOMIC_MOVE,REPLACE_EXISTING)}finally {Files.deleteIfExists(temp)}
+                accepted=raw;mutable.value=CrossfadeState(seconds,true,revision=revision);true
+            }catch(_:Exception){writable=false;mutable.value=mutable.value.copy(error=true,revision=revision);false}
+        }
     }
 }

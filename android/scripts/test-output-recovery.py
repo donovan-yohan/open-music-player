@@ -61,11 +61,14 @@ elif legacy_claim:
     player_state += '\n' + '\n'.join(line for line in source.splitlines()
                                       if line.startswith(('    private data class OrdinaryPlay(', '    private var submittedOrdinaryPlay:')))
 fail_old = method(source, '    private fun fail(message: String)')
-fail = (method(source, '    private fun failOutput()') if '    private fun failOutput()' in source else
+fail = (method(source, '    private fun failOutput(') if '    private fun failOutput(' in source else
         fail_old.replace('private fun fail(message: String)', 'private fun failOutput(message: String = "Audio output is unavailable")'))
 dispatch = method(source, '    private fun dispatchIntent(')
 recover = owner_state if typed else method(owner, '    suspend fun recoverOutput(') if has_recovery else ''
-entry = method(source, '    override fun handleSetPlayWhenReady(').replace('override fun', 'fun')
+radio_replay = '    private fun applySetPlayWhenReady(' in source
+entry = (method(source, '    private fun applySetPlayWhenReady(') +
+         '\n fun handleSetPlayWhenReady(playWhenReady:Boolean)=applySetPlayWhenReady(playWhenReady,null)' if radio_replay else
+         method(source, '    override fun handleSetPlayWhenReady(').replace('override fun', 'fun'))
 observe = method(source, '    private fun observe(').replace('private fun', 'fun')
 if '    private fun observePlayback(' in source:
     observe += '\n' + method(source, '    private fun observePlayback(')
@@ -81,7 +84,7 @@ assignment = source[
 if has_recovery:
     preparation = method(source, '    internal suspend fun prepareArrangement(')
     prepare_recovery = preparation[preparation.index('        val beforeRecovery ='):preparation.index('        val budget =')]
-    assert 'owner.recoverOutput(::current)' in method(source, '    override fun handlePrepare(')
+    assert 'owner.recoverOutput(::current)' in method(source, '    private fun applyPrepare(' if radio_replay else '    override fun handlePrepare(')
 else:
     prepare_recovery = '        error("not executed in predecessor observer probe")'
 fixture = '''
@@ -93,7 +96,12 @@ val String.mediaId:String get()=this
 // This output-recovery fixture has a server grant and no pending Discover preview/save.
 class Grant(val scope:Int) { val device:Any?=null;fun current(graph:Graph)=graph.session.current(scope) }
 sealed interface DiscoveryReadState { object Saving:DiscoveryReadState }
+enum class RemoteReadiness { Retired, Saving }
+interface RadioFrame
+interface NaturalProjection { val grant:Grant;val reservation:RadioFrame;fun matches(item:String):Boolean }
 class Session {
+ fun radioFrameReadiness(scope:Int,frame:RadioFrame):RemoteReadiness=error("unexpected radio frame")
+ fun radioRealmReadiness(scope:Int):RemoteReadiness=error("unexpected detached radio Stop")
  var scope=1;fun current(s:Int)=s==scope;fun previewOwnerCurrent(s:Int)=current(s)
  fun discoveryReadState(s:Int):DiscoveryReadState=error("unexpected pending preview")
 }
@@ -152,6 +160,8 @@ class Owner(val calls:Calls) {
  suspend fun snapshot(current:()->Boolean):NativeCallbackSnapshot?=if(!closing&&current())calls.snapshot()else null
 }
 class Probe(val owner:Owner,val lifetime:CoroutineScope) {
+ // The route probe keeps its selected decoder; no replacement load is pending.
+ val pending:Job?=null;val ordinaryRetirementDrained=true;val ordinaryRetirementRefused=false
  var released=false;var epoch=3L;var transportRevision=4L;var selectedLoaded=true;var arrangement:NativeCallbackArrangement?=null
  var desiredSeek:Long?=null;var submittedSeek:Long?=100;var acknowledgedSeekPosition:Long?=null
  var submittedSeekSequence=0L
@@ -187,6 +197,23 @@ class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  fun revokePerformance(){performanceRevoked++}
  fun invalidateState(){}
  fun seekNative(t:Long,naturalRepeat:Boolean=false){submittedSeek=t}
+ // This route fixture never admits radio, so it cannot supply a replay permit.
+ // No radio successor is installed: production drainRetiredNaturalCut returns false before reading the snapshot.
+ val pendingNaturalProjection:NaturalProjection?=null
+ fun discardUnprojectedNatural():Unit=error("unexpected radio projection")
+ fun drainRetiredNaturalCut(snapshot:NativeCallbackSnapshot?)=false
+ class NaturalTransport(val startsPlayback:Boolean)
+ class NaturalCommands(val generation:Long,val transport:NaturalTransport?) {
+  val unprojectedDrain:Job? get()=error("unexpected detached radio drain")
+  val pendingStops:Set<java.util.concurrent.Future<*>> get()=error("unexpected pending radio Stops")
+ }
+ fun ownsNaturalCommands(batch:NaturalCommands):Boolean=error("unexpected radio command owner")
+ val naturalCommands:NaturalCommands?=null
+ fun cancelNaturalSuccessor() {}
+ fun revokeNaturalSuccessor()=false
+ fun observeNaturalReceipt(snapshot:NativeCallbackSnapshot?)=false
+ fun applyPrepare(replay:NaturalCommands?){check(replay==null);handlePrepare()}
+ fun applySeek(i:Int,p:Long,c:Int,replay:NaturalCommands?){check(replay==null);handleSeek(i,p,c)}
  fun handleSeek(i:Int,p:Long,c:Int){error("unexpected seek")}
  fun done()=ListenableFuture<Unit>()
  suspend fun prepareRecovery() {

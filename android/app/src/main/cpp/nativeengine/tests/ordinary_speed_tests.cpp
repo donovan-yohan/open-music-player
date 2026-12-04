@@ -17,6 +17,7 @@ using namespace soundq::nativeengine;
 using namespace soundq::transport;
 extern std::atomic<int> testDecoders;
 namespace soundq::nativeengine::test {void workerJoin() noexcept {}}
+namespace soundq::transport::test {extern std::atomic<unsigned> holdStage, reachedStage;}
 #define CHECK(x) do{if(!(x)){std::cerr<<"FAIL line "<<__LINE__<<": "<<#x<<"\n";std::exit(1);}}while(0)
 struct Controlled final:Output {
     Callbacks* cb=nullptr;
@@ -141,6 +142,37 @@ int main() {
     CHECK(!registry.control(h,10,0,2.5,0));CHECK(!registry.control(h,10,0,0.4,0));CHECK(!registry.control(h,10,0,std::nan(""),0));
     CHECK(!registry.control(h,10,1,1.5,0)); // no source on deck 1
     const auto revision=field(deck(registry.state(h),0),"traversalRevision");
+    // Withhold the callback after 1.25x has actually entered the FIFO. A
+    // fresh poll after admitting the reset already looks like 1x but is not an ACK.
+    CHECK(registry.control(h,10,0,1.25,41));
+    wait([&]{registry.state(h);return registry.testSubmittedSpeed(h,0)==1.25;});
+    CHECK(registry.control(h,10,0,1,42));
+    const auto held=deck(registry.state(h),0);
+    CHECK(field(held,"speed")==1 && field(held,"rate")==1);
+    CHECK(field(held,"appliedSpeedRequest")==0);
+    out->render(1);
+    const auto old=deck(registry.state(h),0);
+    CHECK(field(old,"rate")==1.25 && field(old,"appliedSpeedRequest")==0);
+    wait([&]{registry.state(h);return registry.testSubmittedSpeed(h,0)==1;});
+    CHECK(field(deck(registry.state(h),0),"appliedSpeedRequest")==0);
+    soundq::transport::test::reachedStage.store(0);
+    soundq::transport::test::holdStage.store(3); // snapshot visible, post-block frontier still held
+    std::thread callback([&]{out->render(1);});
+    wait([]{return soundq::transport::test::reachedStage.load()==3;});
+    const auto beforeFrontier=deck(registry.state(h),0);
+    soundq::transport::test::holdStage.store(0);
+    callback.join();
+    CHECK(field(beforeFrontier,"speed")==1 && field(beforeFrontier,"rate")==1);
+    CHECK(field(beforeFrontier,"appliedSpeedRequest")==0);
+    const auto reset=deck(registry.state(h),0);
+    CHECK(field(reset,"appliedSpeedRequest")==42 && field(reset,"rate")==1);
+    CHECK(field(reset,"identity")==11 && field(reset,"generation")==1);
+    CHECK(field(reset,"sourceFrame")==field(held,"sourceFrame") && field(reset,"traversalRevision")==revision);
+    CHECK(reset.find("\"playing\":false")!=std::string::npos);
+    // A true no-op needs no new PCM window but still gets its own exact receipt.
+    CHECK(registry.control(h,10,0,1,43));
+    CHECK(field(deck(registry.state(h),0),"appliedSpeedRequest")==43);
+    std::cout<<"PASS ordered speed receipts: equal pre-apply poll refused, held 1.25x consumed, exact paused 1x reset and no-op\n";
     CHECK(registry.control(h,10,0,1.5,0));
     CHECK(field(deck(registry.state(h),0),"speed")==1.5);
     wait([&]{out->render(1);const auto d=deck(registry.state(h),0);return field(d,"rate")==1.5&&d.find("\"ready\":true")!=std::string::npos;});

@@ -33,7 +33,11 @@ internal class ServiceLibraryContinuation(
 
     fun retire() {attempt?.live?.set(false);attempt=null;armed=false}
     /** Admission revokes only silent work; it must not retire explicit resumption/search reads. */
-    fun command() {retire()}
+    var onCommand: () -> Unit = {}
+    var onAccountRetired: () -> Unit = {}
+    var privateGrantUri: () -> String? = { null }
+    var onClose: () -> Unit = {}
+    fun command() {retire();onCommand()}
     fun timelineChanged() {if(!committing){timelineRevision++;retire();armed=player.isPlaying && player.playWhenReady;attempted=null}}
     fun positionChanged(reason:Int) {if(!committing && reason==Player.DISCONTINUITY_REASON_SEEK){retire();attempted=null}}
     fun transition() {
@@ -52,8 +56,8 @@ internal class ServiceLibraryContinuation(
     }
     fun repeatChanged(){retire();armed=player.isPlaying && player.playWhenReady}
     fun shuffleChanged(){retire();armed=player.isPlaying && player.playWhenReady}
-    fun accountRetired(){retire();recent.clear();lastTrack=null;recentAccount=null;attempted=null}
-    fun close(){closed=true;accountRetired()}
+    fun accountRetired(){retire();recent.clear();lastTrack=null;recentAccount=null;attempted=null;onAccountRetired()}
+    fun close(){closed=true;accountRetired();onClose()}
     fun ended(state:Int) {
         // Listener arguments can lag a successor that is already READY. Check the
         // canonical player before allocating a read, not only before append.
@@ -102,5 +106,142 @@ internal class ServiceLibraryContinuation(
             }catch(_:Exception){/* Unrequested work fails silently, without playback error/toast. */}
             finally {read.cancel(true);io.cancel();inFlight--;owner.live.set(false);if(attempt===owner)attempt=null}
         }
+    }
+}
+
+internal data class RadioRequest(val seedTrackIds: List<Long>, val excludeTrackIds: List<Long>, val limit: Int = 5)
+
+/** Uses acknowledged ordinary position samples, never traversal or selection alone, as heard evidence. */
+internal class RadioTailPolicy {
+    private data class Clock(val occurrence: String, val position: Long)
+    private var clock: Clock? = null
+    private val heard = ArrayDeque<Long>()
+
+    fun rebase() { clock = null }
+    fun replaceQueue() { rebase(); heard.clear() }
+
+    fun hear(occurrence: String, track: Long, position: Long, duration: Long): Boolean {
+        if (track <= 0 || duration <= 0 || position !in 0..duration) { rebase(); return false }
+        val previous = clock
+        clock = Clock(occurrence, position)
+        if (previous?.occurrence != occurrence || previous.position >= position) return false
+        heard.remove(track)
+        heard.addFirst(track)
+        if (heard.size > 20) heard.removeLast()
+        return duration - position in 1..25_000L
+    }
+
+    fun request(finalTrack: Long, queued: Set<Long>, withdrawn: Collection<Long> = emptyList()): RadioRequest {
+        val recent = listOf(finalTrack) + heard.filter { it != finalTrack }
+        return RadioRequest(recent.take(8), (recent.asSequence() + withdrawn.asSequence() + queued.asSequence())
+            .filter { it > 0 }.distinct().take(128).toList())
+    }
+}
+
+/** The native owner is the only possible publisher of the resolved item. */
+internal class RadioStandby(val uri: String, val published: () -> Boolean,
+    val revoke: () -> Boolean = { false }, val release: () -> Unit)
+
+/** Main-confined driver. Only the lease predicate crosses to IO/native; it never reads the player. */
+internal class RadioTailDriver<Scope : Any, Owner : Any, Candidate : Any>(
+    private val jobs: CoroutineScope,
+    private val modeRevision: () -> Long?,
+    private val intentRevision: () -> Long,
+    private val accountCurrent: (Scope) -> Boolean,
+    private val capture: () -> Owner?,
+    private val queuedTracks: () -> Set<Long>?,
+    private val read: (Scope, RadioRequest, () -> Boolean) -> List<Candidate>,
+    private val eligibleId: (Candidate) -> Long?,
+    private val stage: (Scope, Owner, Candidate, () -> Boolean) -> RadioStandby?,
+    private val sameAccount: (Scope, Scope) -> Boolean = { a, b -> a === b },
+) {
+    private data class Staged(val track: Long, val standby: RadioStandby)
+    private class Attempt {
+        val live = AtomicBoolean(true)
+        var job: Job? = null
+        var staged: Staged? = null
+    }
+
+    private val policy = RadioTailPolicy()
+    private var attempt: Attempt? = null
+    private var account: Scope? = null
+    private var attemptedMode: Long? = null
+    private val attemptedOccurrences = mutableSetOf<String>()
+    private val withdrawnStandbys = ArrayDeque<Long>()
+    private var promoted = false
+    val privateGrantUri: String? get() = attempt?.staged?.standby?.uri
+
+    fun nativePromotionAccepted() { promoted = true }
+
+    fun retire() {
+        policy.rebase()
+        val old = attempt ?: return
+        attempt = null
+        // Withdraw the renderer token before changing the service intent predicate.
+        val staged = old.staged
+        val kept = staged?.standby?.let { it.revoke() || it.published() } == true
+        old.live.set(false)
+        old.job?.cancel()
+        if (staged != null) {
+            if (kept) promoted = true else {
+                // A retained queue may gain a new tail, but must not re-offer its withdrawn standby.
+                withdrawnStandbys.remove(staged.track)
+                withdrawnStandbys.addFirst(staged.track)
+                if (withdrawnStandbys.size > 20) withdrawnStandbys.removeLast()
+                staged.standby.release()
+            }
+        }
+    }
+
+    fun topologyChanged(retainsQueue: Boolean) {
+        retire()
+        attemptedOccurrences.clear()
+        if (!retainsQueue) {
+            promoted = false
+            withdrawnStandbys.clear()
+            policy.replaceQueue()
+        }
+    }
+
+    fun observe(scope: Scope, occurrence: String, track: Long, position: Long, duration: Long) {
+        if (!accountCurrent(scope)) { retire(); return }
+        if (account?.let { sameAccount(it, scope) } != true) { topologyChanged(false); account = scope }
+        if (!policy.hear(occurrence, track, position, duration) || promoted || attempt != null) return
+        val mode = modeRevision() ?: return
+        if (attemptedMode != mode) { attemptedMode = mode; attemptedOccurrences.clear() }
+        if (occurrence in attemptedOccurrences) return
+        val owner = capture() ?: return
+        val queued = queuedTracks() ?: return
+        if (track !in queued) return
+        val request = policy.request(track, queued, withdrawnStandbys)
+        val denied = queued + request.excludeTrackIds
+        attemptedOccurrences.add(occurrence)
+        val active = Attempt().also { attempt = it }
+        val intent = intentRevision()
+        fun current() = active.live.get() && modeRevision() == mode && intentRevision() == intent && accountCurrent(scope)
+        active.job = jobs.launch(start = CoroutineStart.LAZY) {
+            try {
+                val ranked = withTimeoutOrNull(6_000L) {
+                    runInterruptible(Dispatchers.IO) { if (current()) read(scope, request, ::current) else emptyList() }
+                } ?: return@launch
+                if (!current() || capture() != owner) return@launch
+                val candidate = ranked.firstNotNullOfOrNull { row -> eligibleId(row)?.takeIf { it > 0 && it !in denied }?.let { row to it } }
+                    ?: return@launch
+                // Stage is synchronous on the same looper; the native owner rechecks the exact lease.
+                val standby = stage(scope, owner, candidate.first, ::current)
+                if (attempt === active) active.staged = standby?.let { Staged(candidate.second, it) }
+                else standby?.let { if (!it.revoke() && !it.published()) it.release() }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Optional continuation never changes ordinary EOF into an error or a fallback read.
+            } finally {
+                if (active.staged == null) {
+                    active.live.set(false)
+                    if (attempt === active) attempt = null
+                }
+            }
+        }
+        active.job?.start()
     }
 }
