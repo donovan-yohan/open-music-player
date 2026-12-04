@@ -11,6 +11,7 @@ import '../../core/audio/playback_state.dart';
 import '../../core/audio/player_presentation.dart';
 import '../../core/commands/app_command.dart';
 import '../../core/commands/command_registry.dart';
+import '../../shared/widgets/playback_resume_feedback.dart';
 import '../player/widgets/radio_waiting.dart';
 import 'desktop_motion.dart';
 import 'desktop_queue_dj_visit.dart';
@@ -610,8 +611,11 @@ class _TransportCommand extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final command = context.read<CommandRegistry>()[id];
+    final playback = context.read<PlaybackState>();
     final commandContext = CommandContext(
-      playbackState: context.read<PlaybackState>(),
+      playbackState: playback,
+      observeOrdinaryPlay: (action) =>
+          withPlaybackResumeFeedback(context, playback, action),
     );
     final selected = context.select<PlaybackState, bool>(
       (playback) => switch (id) {

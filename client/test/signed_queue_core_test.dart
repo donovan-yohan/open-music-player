@@ -53,6 +53,8 @@ import 'package:open_music_player/features/desktop/desktop_queue_dj_library.dart
 import 'package:open_music_player/features/desktop/desktop_queue_dj_motion.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_view.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_waveform.dart';
+import 'package:open_music_player/features/player/player_screen.dart';
+import 'package:open_music_player/features/player/widgets/mini_player.dart';
 import 'package:open_music_player/features/settings/settings_screen.dart';
 import 'package:open_music_player/core/commands/app_command.dart';
 import 'package:open_music_player/core/commands/command_registry.dart';
@@ -62,8 +64,10 @@ import 'package:open_music_player/models/track.dart' show QueueTrack;
 import 'package:open_music_player/models/track_analysis.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:open_music_player/shared/widgets/song_list_item.dart';
+import 'package:open_music_player/shared/widgets/playback_resume_feedback.dart';
 import 'package:open_music_player/shared/widgets/track_artwork.dart';
 import 'package:open_music_player/shared/widgets/track_tile.dart';
+import 'package:open_music_player/widgets/analysis_correction_sheet.dart';
 import 'package:open_music_player/widgets/stacked_waveform_timeline.dart';
 import 'package:open_music_player/widgets/timeline_waveform_painter.dart'
     show seratoWaveformColorForChannels;

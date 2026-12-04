@@ -7,9 +7,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/audio/audition_output_route_monitor.dart';
+import '../core/audio/playback_state.dart';
 import '../core/models/settings_model.dart';
 import '../models/track.dart';
 import '../models/track_analysis.dart';
+import '../shared/widgets/playback_resume_feedback.dart';
 import 'analysis_calibration_waveform.dart';
 
 const double analysisCorrectionDesktopBreakpoint = 960;
@@ -104,7 +106,7 @@ Future<TrackAnalysisOverrides?> showAnalysisCorrectionEditor({
   int? currentSourcePositionMs,
   int? Function()? liveSourcePositionMs,
   AnalysisClickAuditionConfiguration? clickAudition,
-  Listenable? playbackListenable,
+  PlaybackState? playbackListenable,
   Listenable? analysisListenable,
   QueueTrack Function()? trackResolver,
   Future<String?> Function(TrackAnalysisOverrides overrides)? onSave,
@@ -119,35 +121,50 @@ Future<TrackAnalysisOverrides?> showAnalysisCorrectionEditor({
       clickAudition: clickAudition,
     );
   }
+  Widget workspace(BuildContext dialogContext) => Dialog(
+        key: const ValueKey('analysis_correction_desktop_dialog'),
+        insetPadding: const EdgeInsets.all(24),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            minWidth: 840,
+            maxWidth: 1240,
+            minHeight: 560,
+            maxHeight: 860,
+          ),
+          child: AnalysisCorrectionSheet(
+            track: track,
+            currentSourcePositionMs: currentSourcePositionMs,
+            liveSourcePositionMs: liveSourcePositionMs,
+            clickAudition: clickAudition,
+            desktopWorkspace: true,
+            playbackListenable: playbackListenable,
+            analysisListenable: analysisListenable,
+            trackResolver: trackResolver,
+            onSave: onSave,
+            onPlayPause: onPlayPause == null || playbackListenable == null
+                ? onPlayPause
+                : () => withPlaybackResumeFeedback(
+                    dialogContext, playbackListenable, onPlayPause),
+            isPlaying: isPlaying,
+          ),
+        ),
+      );
+
   return showDialog<TrackAnalysisOverrides>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => Dialog(
-      key: const ValueKey('analysis_correction_desktop_dialog'),
-      insetPadding: const EdgeInsets.all(24),
-      clipBehavior: Clip.antiAlias,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(
-          minWidth: 840,
-          maxWidth: 1240,
-          minHeight: 560,
-          maxHeight: 860,
-        ),
-        child: AnalysisCorrectionSheet(
-          track: track,
-          currentSourcePositionMs: currentSourcePositionMs,
-          liveSourcePositionMs: liveSourcePositionMs,
-          clickAudition: clickAudition,
-          desktopWorkspace: true,
-          playbackListenable: playbackListenable,
-          analysisListenable: analysisListenable,
-          trackResolver: trackResolver,
-          onSave: onSave,
-          onPlayPause: onPlayPause,
-          isPlaying: isPlaying,
-        ),
-      ),
-    ),
+    // Keep this editor's feedback above its modal barrier and retire it
+    // with the editor, not the Queue underneath.
+    builder: (context) => onPlayPause == null || playbackListenable == null
+        ? workspace(context)
+        : ScaffoldMessenger(
+            child: Scaffold(
+              backgroundColor: Colors.transparent,
+              resizeToAvoidBottomInset: false,
+              body: Builder(builder: workspace),
+            ),
+          ),
   );
 }
 

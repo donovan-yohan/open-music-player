@@ -132,6 +132,7 @@ class CommandContext {
   const CommandContext({
     required this.playbackState,
     this.navigation,
+    this.observeOrdinaryPlay,
     this.likedTracksState,
     this.track,
     this.trackId,
@@ -145,6 +146,8 @@ class CommandContext {
 
   final PlaybackState playbackState;
   final CommandNavigation? navigation;
+  final Future<void> Function(SurfaceCommandDelegate action)?
+      observeOrdinaryPlay;
   final LikedTracksState? likedTracksState;
   final Map<String, dynamic>? track;
   final int? trackId;

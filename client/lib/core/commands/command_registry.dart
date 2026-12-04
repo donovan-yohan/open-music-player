@@ -69,6 +69,13 @@ class CommandRegistry {
     }
   }
 
+  Future<void> _ordinaryPlay(CommandContext context, {required bool toggle}) {
+    final action = toggle
+        ? context.playbackState.togglePlayPause
+        : context.playbackState.play;
+    return context.observeOrdinaryPlay?.call(action) ?? action();
+  }
+
   List<AppCommand> _buildCommands() {
     final primaryModifier = primaryModifierLabel(platform);
     return [
@@ -80,7 +87,7 @@ class CommandRegistry {
         icon: Icons.play_arrow,
         shortcutHint: 'Space',
         availability: _hasTrack('Nothing is queued'),
-        execute: (context) => context.playbackState.togglePlayPause(),
+        execute: (context) => _ordinaryPlay(context, toggle: true),
       ),
       AppCommand(
         id: CommandId.play,
@@ -89,7 +96,7 @@ class CommandRegistry {
         label: 'Play',
         icon: Icons.play_arrow,
         availability: _hasTrack('Nothing is queued'),
-        execute: (context) => context.playbackState.play(),
+        execute: (context) => _ordinaryPlay(context, toggle: false),
       ),
       AppCommand(
         id: CommandId.pause,

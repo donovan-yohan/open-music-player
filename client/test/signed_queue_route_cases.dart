@@ -1423,7 +1423,14 @@ Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
                   registry: commands,
                   contextFor: (_) => CommandContext(
                       playbackState: state,
-                      navigation: _RouteNavigation(router)),
+                      navigation: _RouteNavigation(router),
+                      observeOrdinaryPlay: (action) =>
+                          withPlaybackResumeFeedback(
+                              FocusManager.instance.primaryFocus?.context ??
+                                  context,
+                              state,
+                              action,
+                              router: router)),
                   child: child!),
             )),
       )));

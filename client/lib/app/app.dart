@@ -28,6 +28,7 @@ import 'router.dart';
 import 'theme.dart';
 import 'desktop_theme.dart';
 import '../shared/widgets/app_snack_bar.dart';
+import '../shared/widgets/playback_resume_feedback.dart';
 
 class OpenMusicPlayerApp extends ConsumerStatefulWidget {
   final ApiClient apiClient;
@@ -210,6 +211,12 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
               contextFor: (_) => CommandContext(
                 playbackState: widget.playbackState,
                 navigation: navigation,
+                observeOrdinaryPlay: (action) => withPlaybackResumeFeedback(
+                  FocusManager.instance.primaryFocus?.context ?? context,
+                  widget.playbackState,
+                  action,
+                  router: widget.router,
+                ),
               ),
               child: AppFeedbackTheme(child: child ?? const SizedBox.shrink()),
             ),

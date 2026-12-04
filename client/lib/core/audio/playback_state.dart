@@ -126,6 +126,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   bool _isPlaying = false;
   String? _playbackError;
+  final _ordinaryResumeRefusals = Expando<bool Function()>();
   bool _isResolvingSignedUrl = false;
   PlaybackContext? _playbackContext;
 
@@ -246,6 +247,11 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
   bool get hasTrack => currentItem != null;
   String? get playbackError => _playbackError;
+
+  /// Only the exact refusal from the guarded ordinary renewal owns feedback.
+  /// Its original exception still reaches callers that await transport.
+  bool Function()? ordinaryResumeRefusalGuard(SignedAudioUrlException error) =>
+      _ordinaryResumeRefusals[error];
   bool get isResolvingSignedUrl => _isResolvingSignedUrl;
 
   /// Projects [DjPlaybackSignal] from a snapshot the caller already holds.
@@ -2742,6 +2748,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     } on SignedAudioUrlException catch (error) {
       if (error.code == 'PLAYBACK_RENDITION_UNVERIFIED') {
         if (!canInstall()) return null;
+        _ordinaryResumeRefusals[error] = canInstall;
         _playbackError = error.message;
         notifyListeners();
       }

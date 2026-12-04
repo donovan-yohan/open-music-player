@@ -47,6 +47,23 @@ enum _ColdMp3 {
   peerAvailabilityClear,
 }
 
+enum _ResumeWitness {
+  mini,
+  full,
+  desktop,
+  space,
+  editor,
+  navigation,
+  account,
+  queue,
+  superseded,
+  pauseAtRefusal,
+  matching,
+  unrelatedFailure,
+}
+
+const _resumeRefusalCopy = 'Could not resume this track.';
+
 final class _ColdMp3PlaylistHttp extends PlaylistFixtureHttp {
   _ColdMp3PlaylistHttp(int aMs)
       : super(empty: false, name: 'Imported pair', tracks: {
@@ -90,12 +107,23 @@ void _coldMp3Cases(TestWidgetsFlutterBinding binding) {
     for (final mode in _ColdMp3.values) {
       _coldMp3Case(binding, mode, () => decoder);
     }
+    for (final witness in _ResumeWitness.values) {
+      _coldMp3Case(
+          binding,
+          witness == _ResumeWitness.matching
+              ? _ColdMp3.measuredRenewSparse
+              : _ColdMp3.measuredRenewNoRevision,
+          () => decoder,
+          witness: witness);
+    }
   });
 }
 
-void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
-    String Function() decoder) {
-  testWidgets(mode.name, (tester) async {
+void _coldMp3Case(
+    TestWidgetsFlutterBinding binding, _ColdMp3 mode, String Function() decoder,
+    {_ResumeWitness? witness}) {
+  testWidgets(witness == null ? mode.name : 'mounted Resume ${witness.name}',
+      (tester) async {
     final measuredBoth =
         mode == _ColdMp3.measuredBoth || mode == _ColdMp3.measuredPeerWrongRate;
     final renewedMeasured = switch (mode) {
@@ -194,6 +222,8 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
         .toString();
     final renewalEntered = Completer<void>();
     final releaseRenewal = Completer<void>();
+    final renewalReplied = Completer<void>();
+    var renewalRequestCount = 0;
     var renewMeasuredNow = false;
     final savesCheckpoint = catalogIndexed || restores || measuredHandback;
     if (savesCheckpoint) SharedPreferences.setMockInitialValues({});
@@ -287,13 +317,22 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
                     'trackIds': [19],
                     'ttlSeconds': 300,
                   });
-                  renewalEntered.complete();
+                  renewalRequestCount++;
+                  if (!renewalEntered.isCompleted) renewalEntered.complete();
                   await releaseRenewal.future;
                 }
-                return http.Response(
-                    jsonEncode(response(
-                        jsonDecode(request.body) as Map<String, Object?>)),
-                    200);
+                final unrelatedFailure = renewMeasuredNow &&
+                    witness == _ResumeWitness.unrelatedFailure;
+                final payload =
+                    response(jsonDecode(request.body) as Map<String, Object?>);
+                final reply = http.Response(
+                    jsonEncode(
+                        unrelatedFailure ? {'error': 'unavailable'} : payload),
+                    unrelatedFailure ? 503 : 200);
+                if (renewMeasuredNow && !renewalReplied.isCompleted) {
+                  renewalReplied.complete();
+                }
+                return reply;
               }),
             ));
       final f = await _Fixture.create(binding,
@@ -858,6 +897,215 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
             final previousRequests = List.of(signed);
             await tester.runAsync(state.pause);
             expect(state.isPlaying, isFalse);
+            if (witness != null) {
+              final mini = witness == _ResumeWitness.mini ||
+                  witness == _ResumeWitness.matching;
+              final router =
+                  GoRouter.of(tester.element(_rk('soundq_desktop_transport')));
+              if (mini) {
+                final theme = AppTheme.darkTheme;
+                await tester.pumpWidget(RepaintBoundary(
+                  key: _routeRasterRoot,
+                  child: ChangeNotifierProvider<PlaybackState>.value(
+                    value: state,
+                    child: MaterialApp(
+                        debugShowCheckedModeBanner: false,
+                        theme: theme.copyWith(
+                            textTheme: theme.textTheme
+                                .apply(fontFamily: 'Space Grotesk')),
+                        home:
+                            const Scaffold(bottomNavigationBar: MiniPlayer())),
+                  ),
+                ));
+              } else if (witness == _ResumeWitness.full) {
+                unawaited(router.push('/player'));
+              } else if (witness == _ResumeWitness.editor) {
+                // Mount the same desktop editor and occurrence callback, without
+                // opening the independent click-audition output route.
+                unawaited(showAnalysisCorrectionEditor(
+                  context: tester.element(_rk('soundq_desktop_transport')),
+                  track: QueueTrack(
+                      id: measuredItem.id,
+                      queueItemId: a.queueItemId,
+                      title: measuredItem.title,
+                      duration: 3,
+                      addedAt: DateTime.utc(2026)),
+                  playbackListenable: state,
+                  clickAudition: AnalysisClickAuditionConfiguration(
+                      onPreviewChanged: (_) {}),
+                  isPlaying: () => state.isPlaying,
+                  onPlayPause: () async =>
+                      state.playQueueItemByQueueItemId(a.queueItemId),
+                ));
+              }
+              await _routeFrames(tester);
+              final button = switch (witness) {
+                _ResumeWitness.editor => _rk('analysis_workspace_play_pause'),
+                _ResumeWitness.full => find.descendant(
+                    of: find.byType(PlayerScreen),
+                    matching: find.byTooltip('Resume'),
+                  ),
+                _ when mini => find.descendant(
+                    of: find.byType(MiniPlayer),
+                    matching: find.byTooltip('Resume'),
+                  ),
+                _ => find.descendant(
+                    of: _rk('soundq_desktop_transport'),
+                    matching: find.byTooltip('Resume'),
+                  ),
+              };
+              expect(button, findsOneWidget);
+              await tester.ensureVisible(button);
+              await tester.pump();
+              expect(button.hitTestable(), findsOneWidget);
+              final notice = find.text(_resumeRefusalCopy);
+              final escaped = <Object>[];
+              Object? successorError;
+              Future<void>? successor;
+              renewMeasuredNow = true;
+              await tester.runAsync(() async {
+                await runZonedGuarded(
+                    () => witness == _ResumeWitness.space
+                        ? tester.sendKeyEvent(LogicalKeyboardKey.space)
+                        : tester.tap(button),
+                    (error, stack) => escaped.add(error));
+              });
+              await until(() => renewalEntered.isCompleted,
+                  'Mounted action enters signer');
+              expect(notice, findsNothing);
+              expect(state.currentItem, same(measuredItem));
+              expect(loads, previousLoads);
+              expect(f.plays, previousPlays);
+
+              switch (witness) {
+                case _ResumeWitness.navigation:
+                  router.go('/playlists/7');
+                  await tester.pumpAndSettle();
+                  expect(router.routerDelegate.currentConfiguration.uri.path,
+                      '/playlists/7');
+                  router.go('/queue');
+                  await tester.pumpAndSettle();
+                  expect(router.routerDelegate.currentConfiguration.uri.path,
+                      '/queue');
+                  expect(button, findsOneWidget);
+                case _ResumeWitness.account:
+                  await tester.runAsync(state.retireAccount);
+                  expect(state.queue, isEmpty);
+                case _ResumeWitness.queue:
+                  await tester.runAsync(
+                      () => state.removeFromQueueByQueueItemId(a.queueItemId));
+                  expect(state.currentItem!.id, '27');
+                case _ResumeWitness.superseded:
+                  await tester.runAsync(() async {
+                    successor = state.play().then<void>((_) {},
+                        onError: (Object error) {
+                      successorError = error;
+                    });
+                  });
+                  await until(() => renewalRequestCount == 2,
+                      'Newer Play takes the held selection');
+                default:
+                  break;
+              }
+              final loadsAtRelease = List.of(loads);
+              final playsAtRelease = List.of(f.plays);
+              Future<void>? pauseAtRefusal;
+              void pauseOnRefusal() {
+                if (state.playbackError != null) {
+                  state.removeListener(pauseOnRefusal);
+                  pauseAtRefusal = state.pause();
+                }
+              }
+
+              if (witness == _ResumeWitness.pauseAtRefusal) {
+                state.addListener(pauseOnRefusal);
+                addTearDown(() => state.removeListener(pauseOnRefusal));
+              }
+              releaseRenewal.complete();
+              await until(() => renewalReplied.isCompleted,
+                  'Release exact signer response');
+              if (successor != null) await tester.runAsync(() => successor!);
+              final shouldStart = witness == _ResumeWitness.matching;
+              final shouldToast = const {
+                _ResumeWitness.mini,
+                _ResumeWitness.full,
+                _ResumeWitness.desktop,
+                _ResumeWitness.space,
+                _ResumeWitness.editor,
+              }.contains(witness);
+              if (shouldStart) {
+                await until(
+                    () =>
+                        f.plays.length == previousPlays.length + 1 &&
+                        state.isPlaying,
+                    'Matching rendition Resumes through the same control');
+              } else if (shouldToast ||
+                  witness == _ResumeWitness.navigation ||
+                  witness == _ResumeWitness.pauseAtRefusal) {
+                await until(() => state.playbackError != null,
+                    'Ordinary rendition refusal settles');
+              }
+              if (witness == _ResumeWitness.pauseAtRefusal) {
+                expect(pauseAtRefusal, isNotNull);
+                await tester.runAsync(() => pauseAtRefusal!);
+              }
+              // The pointer and keyboard callbacks intentionally return void.
+              // Allow the fixture's real response and subsequent queue turn to settle.
+              await tester.runAsync(() =>
+                  Future<void>.delayed(const Duration(milliseconds: 150)));
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 300));
+              renewMeasuredNow = false;
+              expect(signed, [
+                ...previousRequests,
+                [19],
+                if (successor != null) [19]
+              ]);
+              if (shouldStart) {
+                final fresh = (source: uri(19, renewed: true), at: resume);
+                expect(loads, [...previousLoads, fresh]);
+                expect(f.plays, [...previousPlays, fresh]);
+                expect(
+                    measuredQueueRendition(state.currentItem!)
+                        ?.source
+                        .sourceRevision,
+                    revision);
+              } else {
+                expect(loads, loadsAtRelease);
+                expect(f.plays, playsAtRelease);
+                expect(state.isPlaying, isFalse);
+                if (witness != _ResumeWitness.account &&
+                    witness != _ResumeWitness.queue) {
+                  expect(state.currentItem, same(measuredItem));
+                  expect(state.snapshot.currentCueId, a.cueId);
+                  expect(state.position.inMilliseconds, resume);
+                }
+              }
+              if (witness == _ResumeWitness.superseded) {
+                expect(
+                    successorError,
+                    isA<SignedAudioUrlException>().having((error) => error.code,
+                        'code', 'PLAYBACK_RENDITION_UNVERIFIED'));
+              }
+              print(
+                  'RESUME ${witness.name} escaped=${escaped.map((e) => e is SignedAudioUrlException ? e.code : e.runtimeType).toList()} visible=${notice.evaluate().isNotEmpty} loads=${loads.length - loadsAtRelease.length} plays=${f.plays.length - playsAtRelease.length}');
+              if (witness == _ResumeWitness.mini ||
+                  witness == _ResumeWitness.desktop ||
+                  witness == _ResumeWitness.editor) {
+                await _routeCapture(tester, 'resume-${witness.name}');
+              }
+              if (witness == _ResumeWitness.unrelatedFailure) {
+                expect(
+                    escaped.single,
+                    isA<SignedAudioUrlException>().having((error) => error.code,
+                        'code', 'PLAYBACK_URL_REQUEST_FAILED'));
+              } else {
+                expect(escaped, isEmpty,
+                    reason: 'Rendered Resume owns its rendition refusal');
+              }
+              expect(notice, shouldToast ? findsOneWidget : findsNothing);
+              break;
+            }
             renewMeasuredNow = true;
             Object? playError;
             late Future<void> attempt;
@@ -894,8 +1142,12 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
               if (mode == _ColdMp3.measuredRenewNoRevision) {
                 expect(
                     playError,
-                    isA<SignedAudioUrlException>().having((error) => error.code,
-                        'code', 'PLAYBACK_RENDITION_UNVERIFIED'));
+                    isA<SignedAudioUrlException>()
+                        .having((error) => error.code, 'code',
+                            'PLAYBACK_RENDITION_UNVERIFIED')
+                        .having((error) => error.trackId, 'trackId', 19)
+                        .having((error) => error.message, 'message',
+                            'Could not verify that the renewed link is for the same audio.'));
                 expect(state.playbackError, isNotEmpty);
               }
             } else {
@@ -1153,6 +1405,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       expect(signed, [
         [19, 27],
         if (renewedMeasured) [19],
+        if (witness == _ResumeWitness.superseded) [19],
       ]);
     } finally {
       for (final gate in gates.values) {
@@ -1162,6 +1415,7 @@ void _coldMp3Case(TestWidgetsFlutterBinding binding, _ColdMp3 mode,
       if (!releaseClose.isCompleted) releaseClose.complete();
       if (!releaseSetup.isCompleted) releaseSetup.complete();
       if (!releaseAvailability.isCompleted) releaseAvailability.complete();
+      if (!releaseRenewal.isCompleted) releaseRenewal.complete();
       abortFixture.complete();
       await tester.runAsync(() async {
         await state.returnToLegacyQueueBackend();
