@@ -620,7 +620,11 @@ void main() {
         expect(observedStack.toString(), r.voice.nativeStack.toString());
         await _refused(old);
         r.voice.failOperation = null;
-        await r.readyAndSync();
+        // Processing Ready no longer clears an owned late-join refusal.
+        r.voice.stream.add(const VoiceEvent(VoiceEventKind.ready));
+        await Future<void>.delayed(Duration.zero);
+        await r.pool.syncAt(0);
+        expect(r.pool.isCueStartRefused('a'), isTrue);
         expect(r.capture(), isNull);
         expect(r.voice.loads, hasLength(1));
         expect(r.voice.releaseCalls, 0);

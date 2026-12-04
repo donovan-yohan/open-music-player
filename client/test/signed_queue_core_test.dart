@@ -493,6 +493,22 @@ final class _FixtureVoicePool extends VoicePool {
       {required super.clock, required super.voiceFactory, super.resolver});
   _Hold? loadAck;
   void Function(int, Future<void>)? observePositioning;
+  Future<void> Function()? afterRenewalPublished;
+
+  @override
+  Future<bool> prepareSourceRenewal(TimelineModel model, int positionMs,
+      {required String cueId,
+      required bool Function() commit,
+      bool Function()? canLoad,
+      Set<String>? authoredRenewalCueIds}) async {
+    final accepted = await super.prepareSourceRenewal(model, positionMs,
+        cueId: cueId,
+        commit: commit,
+        canLoad: canLoad,
+        authoredRenewalCueIds: authoredRenewalCueIds);
+    if (accepted) await afterRenewalPublished?.call();
+    return accepted;
+  }
 
   @override
   Future<void> syncAt(int globalMs,
@@ -678,10 +694,50 @@ void _cachedReplacementLaneCases(TestWidgetsFlutterBinding binding) {
   }
 }
 
+final class _FixturePlaybackState extends PlaybackState {
+  _FixturePlaybackState(super.engine,
+      {super.cacheManager,
+      super.localResolver,
+      super.persistence,
+      super.signedQueuePlayedAuth,
+      super.accountIdProvider,
+      super.radioContinuationSource,
+      super.continuationBatchSize,
+      required super.signedAudioUrlService});
+
+  void Function(Object?)? settlePlay;
+
+  @override
+  Future<void> play() async {
+    final settle = settlePlay;
+    Object? failure;
+    try {
+      await super.play();
+    } catch (error) {
+      failure = error;
+      rethrow;
+    } finally {
+      settle?.call(failure);
+    }
+  }
+}
+
 final class _Fixture {
-  _Fixture(this.state, this.cache, this.store, this.paths, this.wire, this.old,
-      this.replacement, this.voices, this.plays, this.pool, this.clock);
-  final PlaybackState state;
+  _Fixture(
+      this.state,
+      this.cache,
+      this.store,
+      this.paths,
+      this.wire,
+      this.old,
+      this.replacement,
+      this.voices,
+      this.plays,
+      this.pool,
+      this.clock,
+      this.engine);
+  final _FixturePlaybackState state;
+  final PlaybackEngine engine;
   final PlaybackCacheManager cache;
   final FakePlaybackCacheStore store;
   final _Paths paths;
@@ -753,7 +809,7 @@ final class _Fixture {
           return voice;
         });
     final engine = PlaybackEngine(clock: clock, voicePool: pool);
-    final state = PlaybackState(engine,
+    final state = _FixturePlaybackState(engine,
         cacheManager: cache,
         localResolver: paths,
         persistence: persistence,
@@ -770,7 +826,7 @@ final class _Fixture {
                     (_) async => throw StateError('No remote requests'))
                 : SignedAudioUrlService(radio.api)));
     final f = _Fixture(state, cache, store, paths, wire, old, replacement,
-        voices, plays, pool, clock);
+        voices, plays, pool, clock, engine);
     addTearDown(() async {
       wire.terminalMode = '';
       await state.retireAccount();

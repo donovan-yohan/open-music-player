@@ -165,25 +165,29 @@ bool sameQueueMp3Rendition(
       audioObjectIdentity(fresh.url) == audioObjectIdentity(prior.url);
 }
 
-/// A sparse issue can keep an existing measurement for ordinary Play when
-/// the authenticated revision still identifies its bytes. This is not a cold
-/// or cache grant; any identity metadata that is supplied must still agree.
-bool matchesSparseMeasuredQueueMp3Renewal(
+/// An ordinary-only issue can keep a measurement when its authenticated
+/// revision and object still identify the same bytes. Cold/cache acquisition
+/// limits do not decide rendition identity, nor does this grant those reads.
+bool matchesOrdinaryMeasuredQueueMp3Renewal(
     MediaItem item, SignedAudioDescriptor prior, SignedAudioDescriptor fresh) {
-  if (fresh.etag != null && fresh.sizeBytes != null) return false;
   final revision = prior.sourceBinding?.sourceRevision;
   final binding = signedSourceBindingForItem(item);
   final issuer = issuedRemoteUrlForItem(item);
-  return revision != null &&
-      binding != null &&
-      identical(binding, fresh.sourceBinding) &&
-      binding.sourceRevision == revision &&
-      binding.authScope.isCurrent &&
-      issuer != null &&
-      identical(issuer, fresh.issuer) &&
-      issuer.isCurrent() &&
-      !fresh.isExpired() &&
-      fresh.trackId == prior.trackId &&
+  if (revision == null ||
+      binding == null ||
+      !identical(binding, fresh.sourceBinding) ||
+      binding.sourceRevision != revision ||
+      !binding.authScope.isCurrent ||
+      issuer == null ||
+      !identical(issuer, fresh.issuer) ||
+      !issuer.isCurrent() ||
+      fresh.isExpired()) {
+    return false;
+  }
+  if (fresh.etag != null && fresh.sizeBytes != null) {
+    return sameQueueMp3Rendition(prior, fresh);
+  }
+  return fresh.trackId == prior.trackId &&
       (fresh.etag == null || fresh.etag == prior.etag) &&
       (fresh.sizeBytes == null || fresh.sizeBytes == prior.sizeBytes) &&
       (fresh.storageKeyVersion == null ||

@@ -172,6 +172,8 @@ class VoicePool {
   Future<void>? _levelUpdateDrain;
   int? _pendingLevelUpdateMs;
   Future<void> _syncChain = Future<void>.value();
+  int _parkedLeavingDrains = 0;
+  Completer<void>? _leavingChanged;
   Future<void>? _stopFuture;
   Future<void>? _disposeFuture;
   int _generation = 0;
@@ -602,7 +604,7 @@ class VoicePool {
         }
       }
     }
-    _modelRevision += 1;
+    _advanceModelRevision();
     _model = model;
     _retireTerminalStatuses(model);
     if (!positionStaged) {
@@ -627,6 +629,7 @@ class VoicePool {
     final incumbent = _model;
     final incumbentMs = _clock.positionMs;
     var ownedModelRevision = _modelRevision;
+    int? trialModelRevision;
     bool ownsModel() => _started && ownedModelRevision == _modelRevision;
     var preparedForPublication = false;
     var committed = false;
@@ -637,7 +640,7 @@ class VoicePool {
       await _syncChain;
       if (!ownsModel()) return false;
       _installSyncModel(model);
-      ownedModelRevision = _modelRevision;
+      trialModelRevision = ownedModelRevision = _modelRevision;
       if (_clock.positionMs != positionMs) await _clock.seek(positionMs);
       if (!ownsModel() || canLoad?.call() == false) return false;
       await _enqueueSyncAt(_clock.positionMs,
@@ -661,11 +664,14 @@ class VoicePool {
           ownedModelRevision = _modelRevision;
           for (final entry in _activeVoices.entries.toList()) {
             if (!ownsModel()) break;
+            final acknowledgedTrial = trialModelRevision != null &&
+                _sourceOwners[entry.value]?.parkedRenewalLoadRevision ==
+                    trialModelRevision;
             final drain = _discardClip(entry.key, entry.value);
-            if (preparedForPublication) {
-              // The forced sync parked and acknowledged the trial. Detach now;
-              // only its per-voice native tail needs to await unload, not the
-              // Queue lane. An earlier failure may not have parked a voice.
+            if (preparedForPublication || acknowledgedTrial) {
+              // Authorization can retire after native Load ACK but before
+              // publication preparation succeeds. The exact parked trial's
+              // native tail owns its unload and lease, not the Queue lane.
               unawaited(drain);
             } else {
               await drain;
@@ -786,7 +792,7 @@ class VoicePool {
       if (!ownsPosition() || !ownsSilentAssignments()) return false;
       committed = true;
       _model = model;
-      _modelRevision++;
+      _advanceModelRevision();
       _retireTerminalStatuses(model);
       for (final entry in silentOwners.entries) {
         final (voice, _) = entry.value;
@@ -1110,7 +1116,7 @@ class VoicePool {
           renewalWindow: renewalWindow);
       if (!isCurrent()) return;
 
-      final prepareTasks = <(Future<_PreparedVoice?>, bool)>[];
+      final prepareTasks = <(MixClip, Future<_PreparedVoice?>, bool)>[];
       for (final clip in active) {
         if (!isCurrent()) return;
         final existing = _activeVoices[clip.id];
@@ -1144,6 +1150,7 @@ class VoicePool {
         }
         final requiresAck = requiresRenewedVoice(clip.id);
         prepareTasks.add((
+          clip,
           _prepareNewVoice(clip, globalMs, generation,
               stillCurrent: stillCurrent,
               renewal: requiresAck ? renewalWindow : null,
@@ -1156,12 +1163,20 @@ class VoicePool {
       if (prepareTasks.isNotEmpty) {
         try {
           await Future.wait(prepareTasks.map((entry) {
-            final (prepare, requiresAck) = entry;
+            final (clip, prepare, requiresAck) = entry;
             // Ordinary sync may late-join on timeout. A selected renewal
             // needs its actual load ACK before it can publish.
             return requiresAck
                 ? prepare
-                : prepare.timeout(_prepareTimeout, onTimeout: () => null);
+                : prepare.timeout(_prepareTimeout, onTimeout: () {
+                    if (!clip.authoredArrangement && isCurrent()) {
+                      final voice = _activeVoices[clip.id];
+                      if (voice != null && !voice.isPlaying) {
+                        _sourceOwners[voice]?.needsOrdinaryJoinAlignment = true;
+                      }
+                    }
+                    return null;
+                  });
           }));
         } catch (error, stack) {
           // Force synchronization already paused/muted surviving assignments.
@@ -1232,6 +1247,7 @@ class VoicePool {
   Future<void> _stop() async {
     _generation += 1;
     _started = false;
+    _wakeLeavingSync();
     _coordinatedResumeInProgress = false;
     _transportHold = null;
     _pendingLevelUpdateMs = null;
@@ -1305,9 +1321,19 @@ class VoicePool {
     await _pitchFallbackController.close();
   }
 
+  void _advanceModelRevision() {
+    _modelRevision++;
+    _wakeLeavingSync();
+  }
+
+  void _wakeLeavingSync() {
+    final waiter = _leavingChanged;
+    _leavingChanged = null;
+    waiter?.complete();
+  }
+
   Future<void> _releaseLeaving(Set<String> activeIds,
       {bool Function()? stillCurrent, int requiredSlots = 0}) async {
-    final parkedDrains = <Future<void>>{};
     for (final entry in _activeVoices.entries.toList()) {
       if (stillCurrent?.call() == false) return;
       if (activeIds.contains(entry.key)) continue;
@@ -1316,11 +1342,11 @@ class VoicePool {
           owner?.preparingAuthoredSource == null &&
           _activeSourceIdentities[entry.key] == null) {
         // Detach now; the exact native tail and source lease stay quarantined.
-        late final Future<void> drain;
-        drain = _discardClip(entry.key, entry.value).whenComplete(() {
-          parkedDrains.remove(drain);
-        });
-        parkedDrains.add(drain);
+        _parkedLeavingDrains++;
+        unawaited(_discardClip(entry.key, entry.value).whenComplete(() {
+          _parkedLeavingDrains--;
+          _wakeLeavingSync();
+        }));
       } else if (owner?.preparingAuthoredSource?.call() == false) {
         unawaited(_discardClip(entry.key, entry.value));
       } else {
@@ -1328,11 +1354,12 @@ class VoicePool {
       }
     }
     while (_idleVoices.length < requiredSlots &&
-        parkedDrains.isNotEmpty &&
+        _parkedLeavingDrains != 0 &&
         stillCurrent?.call() != false) {
-      // A settled drain may be a rejected unload and yield no slot. Only the
-      // idle list, updated after unload and lease release, permits reuse.
-      await Future.any(parkedDrains);
+      // Model replacement wakes the lane, not the native drain. Its successor
+      // can use already-idle slots or wait on these same quarantined tails.
+      // A failed drain can wake us without making a voice reusable.
+      await (_leavingChanged ??= Completer<void>()).future;
     }
   }
 
@@ -1619,7 +1646,14 @@ class VoicePool {
     }
     Future<void> retire() async {
       if (identical(_sourceOwners[voice], owner)) {
-        await _releaseClip(clip.id, voice, preservePeerReads: preservePeers);
+        if (owner.parkedRenewalLoadRevision != null) {
+          // The decoder acknowledged Load, but this source may no longer be
+          // admitted. Detach without publishing or waiting for native reclaim.
+          unawaited(
+              _discardClip(clip.id, voice, preservePeerReads: preservePeers));
+        } else {
+          await _releaseClip(clip.id, voice, preservePeerReads: preservePeers);
+        }
       }
     }
 
@@ -1687,6 +1721,11 @@ class VoicePool {
           }
           throw TimeoutException(
               'Renewed source did not acknowledge load', _renewalLoadTimeout);
+        } else if (enteredLoad &&
+            rollback == null &&
+            !clip.authoredArrangement) {
+          // A native receipt grants cleanup custody, never source authority.
+          owner.parkedRenewalLoadRevision = modelRevision;
         }
       }
 
@@ -1887,15 +1926,19 @@ class VoicePool {
     final restored = <String, Voice>{};
     await Future.wait(active.map((clip) async {
       final voice = _activeVoices[clip.id];
-      if (voice == null ||
-          !voice.isReady ||
-          !_loadAcknowledged(clip.id, voice)) {
-        return;
-      }
+      if (voice == null) return;
       if (!isCurrent() ||
           !_isCurrentVoice(clip.id, voice, generation) ||
           !_authoredDemandCurrent(clip, seekRevision)) return;
       final owner = _sourceOwners[voice];
+      if (!voice.isReady || !_loadAcknowledged(clip.id, voice)) {
+        // Ready may arrive while another voice still owns the commit barrier.
+        // Remember that this incoming decoder missed the synchronized start.
+        if (!clip.authoredArrangement && !voice.isPlaying) {
+          owner?.needsOrdinaryJoinAlignment = true;
+        }
+        return;
+      }
       if (owner?.blocksBackgroundControls == true) return;
       if (owner?.lateJoin != null ||
           clip.authoredArrangement &&
@@ -1908,6 +1951,7 @@ class VoicePool {
         if (!isCurrent() ||
             !_isCurrentVoice(clip.id, voice, generation) ||
             owner?.blocksBackgroundControls == true ||
+            owner?.lateJoin != null ||
             !_authoredDemandCurrent(clip, seekRevision)) {
           return;
         }
@@ -1968,7 +2012,12 @@ class VoicePool {
             owner.hardResync?.traversal == owner.traversal) {
           continue;
         }
-        if (!voice.isReady || !_loadAcknowledged(clip.id, voice)) {
+        if (!voice.isReady ||
+            !_loadAcknowledged(clip.id, voice) ||
+            (owner?.needsOrdinaryJoinAlignment == true &&
+                owner?.lateJoin == null &&
+                _clock.isPlaying &&
+                !_coordinatedResumeInProgress)) {
           unawaited(
               _finishLateJoinWhenReady(clip, voice, generation, seekRevision));
         }
@@ -2003,7 +2052,9 @@ class VoicePool {
           (clip.authoredArrangement
               ? _sameAuthoredDemand(clip, active) &&
                   _authoredDemandCurrent(clip, seekRevision)
-              : _sameOrdinaryLateJoinControls(clip, active));
+              : _seekRevision == seekRevision &&
+                  !_clock.isScrubbing &&
+                  _sameOrdinaryLateJoinControls(clip, active));
     }
 
     if (!ownsDemand(_modelRevision)) return;
@@ -2015,6 +2066,7 @@ class VoicePool {
     bool current() => identical(owner.lateJoin, join) && join.isCurrent();
     bool loadAcknowledged() => _loadAcknowledged(clip.id, voice);
     final authored = clip.authoredArrangement;
+    if (!authored && !voice.isPlaying) owner.needsOrdinaryJoinAlignment = true;
     var traversal = owner.traversal;
     bool ownsControls() => current() && owner.traversal == traversal;
     void playIfAllowed() {
@@ -2037,26 +2089,73 @@ class VoicePool {
               _voiceStatus[clip.id] != VoiceEventKind.ready)) {
         return;
       }
-      await _setVoiceVolume(voice, 0, revokeReadOnFailure: !authored);
+      await _setVoiceVolume(voice, 0, revokeReadOnFailure: false);
       if (!ownsControls()) return;
+      if (!authored) {
+        // A paused decoder stays at its acknowledged source offset while a
+        // healthy peer can move the timeline during *any* join control. Use
+        // the engine's no-correction band (150ms of source time by default),
+        // not the much wider threshold for interrupting an incumbent voice.
+        int? livePosition() {
+          if (!ownsControls() || !loadAcknowledged()) return null;
+          final ms = _clock.positionMs;
+          if (clip.isActiveAt(ms)) return ms;
+          if (ms >= clip.timelineEndMs) {
+            unawaited(_discardClip(clip.id, voice, preservePeerReads: true));
+            _updateBufferingHold();
+          }
+          return null;
+        }
+
+        // One catch-up for this assignment, not a standing clock-tick retry.
+        for (var attempt = 0; attempt < 2; attempt++) {
+          final requestedMs = livePosition();
+          if (requestedMs == null) return;
+          final seekTraversal = ++traversal;
+          final sought = await _seekBeforePlayback(
+              clip, voice, requestedMs, generation, seekRevision,
+              lateJoinCurrent: current);
+          if (!sought || !current() || owner.traversal != seekTraversal) return;
+          bool alignedAt(int ms) => _ordinaryJoinAligned(clip, requestedMs, ms);
+
+          final tuningMs = livePosition();
+          if (tuningMs == null) return;
+          if (!alignedAt(tuningMs)) continue;
+          await _applyPlaybackTuning(voice, clip, tuningMs,
+              revokeReadOnFailure: false);
+          final playMs = livePosition();
+          if (playMs == null) return;
+          if (!alignedAt(playMs)) continue;
+          // Ordinary late joins start muted. A slow gain ACK must not delay
+          // Play or give a newer cursor back to this already-started join.
+          if (resumeIntent?.call() == false) return;
+          _requestPlay(clip, voice, seekRevision,
+              alignment: (traversal: seekTraversal, globalMs: requestedMs));
+          if (!ownsControls() || owner.needsOrdinaryJoinAlignment) return;
+          await _setVoiceVolume(voice, clip.gainAt(playMs),
+              revokeReadOnFailure: false);
+          if (ownsControls()) _updateBufferingHold();
+          return;
+        }
+        if (livePosition() != null) _markControlFailure(clip.id, owner);
+        return;
+      }
       final currentMs = _clock.positionMs;
       final sought = await _seekBeforePlayback(
           clip, voice, currentMs, generation, seekRevision,
           handleAuthoredFailure: true, lateJoinCurrent: current);
       if (!sought || !current()) return;
       traversal = owner.traversal;
-      if (!authored) playIfAllowed();
       if (!ownsControls()) return;
       await _applyPlaybackTuning(voice, clip, currentMs,
-          revokeReadOnFailure: !authored);
+          revokeReadOnFailure: false);
       if (!ownsControls()) return;
       await _setVoiceVolume(voice, clip.gainAt(currentMs),
-          revokeReadOnFailure: !authored);
+          revokeReadOnFailure: false);
       if (!ownsControls()) return;
-      if (authored) playIfAllowed();
+      playIfAllowed();
       _updateBufferingHold();
     } catch (_) {
-      if (!authored) rethrow;
       // A detached join has no awaiting caller. Only its still-owned controls
       // may terminalize this cue, never a newer seek on the same assignment.
       if (ownsControls() &&
@@ -2064,6 +2163,9 @@ class VoicePool {
           _voiceStatus[clip.id] != VoiceEventKind.completed &&
           (resumeIntent?.call() ?? true)) {
         _markControlFailure(clip.id, owner);
+        // Preserve the ordinary Voice diagnostic (including its stack) only
+        // while this traversal still owns the failure.
+        if (!authored) rethrow;
       }
     } finally {
       join.cancel();
@@ -2101,7 +2203,7 @@ class VoicePool {
         }
       });
     } catch (error, stack) {
-      if (clip.authoredArrangement &&
+      if ((clip.authoredArrangement || lateJoinCurrent != null) &&
           (!current() || owner.traversal != traversal)) {
         return false;
       }
@@ -2109,7 +2211,9 @@ class VoicePool {
         _markControlFailure(clip.id, owner);
         return false;
       }
-      if (owner.traversal == traversal) owner.revokeRead(terminal: true);
+      if (lateJoinCurrent == null && owner.traversal == traversal) {
+        owner.revokeRead(terminal: true);
+      }
       if (_coordinatedResumeInProgress &&
           clip.authoredArrangement &&
           clip.audioSourceExpiresAt != null &&
@@ -2163,6 +2267,7 @@ class VoicePool {
       final generation = _generation;
       final globalMs = _clock.positionMs;
       final seekRevision = _seekRevision;
+      final modelRevision = _modelRevision;
       final active = _eligibleClips(_model.activeClipsAt(globalMs))
           .toList(growable: false);
       final hold = active.isNotEmpty ? _beginTransportHold() : null;
@@ -2171,9 +2276,13 @@ class VoicePool {
         bool current(MixClip clip, Voice voice, _VoiceSourceOwner owner) =>
             _isCurrentVoice(clip.id, voice, generation) &&
             identical(_sourceOwners[voice], owner) &&
+            (!owner.needsOrdinaryJoinAlignment ||
+                (modelRevision == _modelRevision &&
+                    _seekRevision == seekRevision &&
+                    !_clock.isScrubbing)) &&
             _authoredDemandCurrent(clip, seekRevision) &&
             (_resumeIntent?.call() ?? true);
-        Future<(MixClip, Voice, _VoiceSourceOwner)?> prepare(
+        Future<(MixClip, Voice, _VoiceSourceOwner, int)?> prepare(
             MixClip clip) async {
           final voice = _activeVoices[clip.id];
           final owner = _sourceOwners[voice];
@@ -2187,6 +2296,7 @@ class VoicePool {
           final failed = owner.controlFailure;
           await _setVoiceVolume(voice, 0);
           if (!current(clip, voice, owner)) return null;
+          final seekTraversal = owner.traversal + 1;
           final sought = await _seekBeforePlayback(
               clip, voice, globalMs, generation, seekRevision);
           if (!sought || !current(clip, voice, owner)) return null;
@@ -2208,20 +2318,27 @@ class VoicePool {
             _voiceStatus[clip.id] = VoiceEventKind.ready;
             _publishStatus();
           }
-          return (clip, voice, owner);
+          return (clip, voice, owner, seekTraversal);
         }
 
         final prepared = (await Future.wait(active.map(prepare))).nonNulls;
         if (generation != _generation) return;
 
-        for (final (clip, voice, owner) in prepared) {
+        for (final (clip, voice, owner, seekTraversal) in prepared) {
           if (current(clip, voice, owner) && voice.isReady) {
-            _requestPlay(clip, voice, seekRevision);
+            _requestPlay(clip, voice, seekRevision,
+                alignment: modelRevision == _modelRevision
+                    ? (traversal: seekTraversal, globalMs: globalMs)
+                    : null);
           }
         }
         await Future.wait(prepared.map((entry) async {
-          final (clip, voice, owner) = entry;
-          if (!current(clip, voice, owner) || !voice.isReady) return;
+          final (clip, voice, owner, _) = entry;
+          if (!current(clip, voice, owner) ||
+              !voice.isReady ||
+              owner.needsOrdinaryJoinAlignment) {
+            return;
+          }
           await _setVoiceVolume(voice, clip.gainAt(globalMs));
         }));
         if (generation != _generation) return;
@@ -2252,7 +2369,8 @@ class VoicePool {
     _updateBufferingHold();
   }
 
-  void _requestPlay(MixClip clip, Voice voice, int? seekRevision) {
+  void _requestPlay(MixClip clip, Voice voice, int? seekRevision,
+      {({int traversal, int globalMs})? alignment}) {
     final clipId = clip.id;
     if (!(_resumeIntent?.call() ?? true) ||
         !_clock.isPlaying ||
@@ -2269,8 +2387,10 @@ class VoicePool {
       return;
     }
     if (owner == null ||
+        !identical(_activeVoices[clipId], voice) ||
         !_loadAcknowledged(clipId, voice) ||
         !voice.isReady ||
+        owner.controlFailure != null ||
         _voiceStatus[clipId] == VoiceEventKind.error ||
         _voiceStatus[clipId] == VoiceEventKind.completed) {
       return;
@@ -2278,6 +2398,23 @@ class VoicePool {
     if (owner.acknowledgedTraversal != owner.traversal) return;
     final traversal = owner.traversal;
     if (voice.isPlaying || owner.pendingPlayTraversal == traversal) return;
+    if (owner.needsOrdinaryJoinAlignment) {
+      final ms = _clock.positionMs;
+      final active = _activeClips[clipId];
+      if (alignment == null ||
+          alignment.traversal != traversal ||
+          _seekRevision != seekRevision ||
+          _clock.isScrubbing ||
+          active == null ||
+          !_sameOrdinaryLateJoinControls(clip, active) ||
+          !clip.isActiveAt(ms) ||
+          !_ordinaryJoinAligned(clip, alignment.globalMs, ms)) {
+        return;
+      }
+      // Consume the alignment requirement only when this exact Play is
+      // admitted; a seek ACK by itself is not a late-start receipt.
+      owner.needsOrdinaryJoinAlignment = false;
+    }
     owner.pendingPlayTraversal = traversal;
     owner.startedTraversal = traversal;
     owner.startedSeekRevision = seekRevision;
@@ -2362,15 +2499,16 @@ class VoicePool {
       if (!_isCurrentVoice(entry.key, voice, generation)) return;
       final owner = _sourceOwners[voice];
       if (owner?.blocksBackgroundControls == true) return;
+      if (owner?.lateJoin != null) return;
       if (entry.value.authoredArrangement &&
           (_activeSourceIdentities[entry.key] == null ||
-              _voiceStatus[entry.key] == VoiceEventKind.error ||
-              _sourceOwners[voice]?.lateJoin != null)) {
+              _voiceStatus[entry.key] == VoiceEventKind.error)) {
         return;
       }
       await _applyPlaybackTuning(voice, entry.value, globalMs);
       if (!_isCurrentVoice(entry.key, voice, generation) ||
-          owner?.blocksBackgroundControls == true) {
+          owner?.blocksBackgroundControls == true ||
+          owner?.lateJoin != null) {
         return;
       }
       await _setVoiceVolume(voice, entry.value.gainAt(globalMs));
@@ -2715,6 +2853,10 @@ class VoicePool {
     return math.max(0, clip.sourcePositionAt(globalMs));
   }
 
+  bool _ordinaryJoinAligned(MixClip clip, int seekMs, int liveMs) =>
+      (_localPosition(clip, liveMs) - _localPosition(clip, seekMs)).abs() <=
+      _driftSpeedNudgeThreshold.inMilliseconds;
+
   double _targetSpeedFor(MixClip clip, int globalMs) {
     return (_clock.rate * clip.playbackRateAt(globalMs))
         .clamp(0.5, 2.0)
@@ -2911,7 +3053,11 @@ class _VoiceSourceOwner {
   int playAlongReadinessEpoch = 0;
   ResolvedAudioSource? source;
   Future<void>? rejectedLoadUnload;
+  int? parkedRenewalLoadRevision;
   _LateJoin? lateJoin;
+  // The temporary join task may time out or lose its model without granting
+  // start authority to the assigned decoder's old Ready/Seek state.
+  bool needsOrdinaryJoinAlignment = false;
   Object? controlFailure;
   int? preparingModelRevision;
   int? pendingPlayTraversal;
@@ -2926,10 +3072,11 @@ class _VoiceSourceOwner {
   int? startedSeekRevision;
   bool startObservationRetired = false;
   _HardResync? hardResync;
-  // Background gain/control work cannot unmute a resync or a failed voice.
+  // Background controls cannot unmute an unaligned join, resync or failure.
   bool get blocksBackgroundControls {
     final target = hardResync?.traversal;
-    return controlFailure != null ||
+    return needsOrdinaryJoinAlignment ||
+        controlFailure != null ||
         (target != null &&
             (target == traversal + 1 ||
                 (target == traversal && target != acknowledgedTraversal)));

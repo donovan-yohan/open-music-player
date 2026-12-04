@@ -26,6 +26,25 @@ import 'queue_persistence.dart';
 
 enum _QueueUpdate { replacement, signedUrlRenewal, authoredRenewal, analysis }
 
+/// A renewal that reached the Queue lane but whose grant could not be used.
+/// Its receipt fences observation, not permission to load or start transport.
+final class QueueSourceRenewalRefusal extends SignedAudioUrlException {
+  QueueSourceRenewalRefusal.expired({
+    required super.trackId,
+    required this.isCurrent,
+  }) : super(
+          code: 'PLAYBACK_URL_EXPIRED',
+          message: 'The playback link expired. Try again to refresh it.',
+        );
+
+  final bool Function() isCurrent;
+}
+
+typedef QueueSourceRenewalSettlement = ({
+  bool Function() isCurrent,
+  QueueSourceRenewalRefusal? refusal,
+});
+
 typedef _EofRenewalReplay = ({
   PlaybackCue cue,
   TimelineModel model,
@@ -255,7 +274,7 @@ class QueueTimelineController {
     int index,
     String? cueId,
     MediaItem previous,
-    Future<int?> settled
+    Future<QueueSourceRenewalSettlement?> settled
   })? _pendingSourceRenewal;
   bool _shuffleEnabled = false;
   LoopMode _loopMode = LoopMode.off;
@@ -1019,7 +1038,7 @@ class QueueTimelineController {
 
   /// A Play targeting the published incumbent may wait for this exact
   /// renewal, not acquire whatever source or selection is present later.
-  Future<bool Function()?>? capturePlayDuringSourceRenewal(
+  Future<QueueSourceRenewalSettlement?>? capturePlayDuringSourceRenewal(
       PlaybackSnapshot selected) {
     final renewing = _pendingSourceRenewal;
     if (renewing == null ||
@@ -1032,14 +1051,15 @@ class QueueTimelineController {
     // Observe the existing lane tail at admission, including any selection
     // already queued ahead of this Play. No signed IO is part of this wait.
     return _commandChain.then((_) async {
-      final installed = await renewing.settled;
-      if (installed == null) return null;
-      return () =>
-          !_disposed &&
-          installed == _queueSourceGeneration &&
-          selectionRevision == _selectionRevision &&
-          _currentIndex == renewing.index &&
-          snapshot.currentCueId == renewing.cueId;
+      final settled = await renewing.settled;
+      return settled == null
+          ? null
+          : (
+              isCurrent: () =>
+                  selectionRevision == _selectionRevision &&
+                  settled.isCurrent(),
+              refusal: settled.refusal,
+            );
     });
   }
 
@@ -1107,32 +1127,60 @@ class QueueTimelineController {
   }) =>
       _enqueueCommand<int?>(() async {
         final previous = _queue[index];
+        final cueId = snapshot.currentCueId;
+        final incarnation = _queueIncarnation;
+        final settlement = Completer<QueueSourceRenewalSettlement?>();
+        bool ownsSettlement(int generation) =>
+            !_disposed &&
+            incarnation == _queueIncarnation &&
+            generation == _queueSourceGeneration &&
+            _currentIndex == index &&
+            snapshot.currentCueId == cueId &&
+            canPublish();
+        Never refuseExpired() {
+          // Rollback can advance the renderer generation without replacing
+          // the incumbent. Seal feedback to the exact post-rollback owner.
+          final generation = _queueSourceGeneration;
+          bool current() =>
+              ownsSettlement(generation) &&
+              identical(snapshot.currentMediaItem, previous);
+          final refusal = QueueSourceRenewalRefusal.expired(
+              trackId: int.tryParse(previous.id), isCurrent: current);
+          settlement.complete((isCurrent: current, refusal: refusal));
+          throw refusal;
+        }
+
+        var rejectedByExpiry = false;
+        bool expired() {
+          if (descriptor?.isExpired() != true) return false;
+          rejectedByExpiry = true;
+          return true;
+        }
+
+        if (expired()) refuseExpired();
         final replacement = renew(previous);
         final measuredSource = measuredQueueRendition(previous);
-        // Legacy URLs also need their exact issuer at Load/ACK.
-        var canLoad = playbackSourceAuthorityForItem(replacement.item);
-        var publishCurrent = canPublish;
+        final sourceAuthority =
+            playbackSourceAuthorityForItem(replacement.item);
+        bool publishCurrent() => canPublish() && !expired();
+        // The same fresh URL must still be usable at both Load and ACK.
+        bool canLoad() => publishCurrent() && sourceAuthority?.call() != false;
         if (measuredSource != null) {
           final fresh = coldQueueMp3GrantFor(replacement.item);
-          if (fresh != null) {
-            if (!sameQueueMp3Rendition(measuredSource.source, fresh)) {
-              return null; // Never retag an extent on different bytes.
-            }
-          } else {
-            final ordinary = descriptor;
-            if (ordinary == null ||
-                !matchesSparseMeasuredQueueMp3Renewal(
-                    replacement.item, measuredSource.source, ordinary)) {
-              throw SignedAudioUrlException(
-                code: 'PLAYBACK_RENDITION_UNVERIFIED',
-                message:
-                    'Could not verify that the renewed link is for the same audio.',
-                trackId: int.tryParse(previous.id),
-              );
-            }
-            bool current() => canPublish() && !ordinary.isExpired();
-            canLoad = current;
-            publishCurrent = current;
+          final sameRendition = fresh != null
+              ? sameQueueMp3Rendition(measuredSource.source, fresh)
+              : descriptor != null &&
+                  matchesOrdinaryMeasuredQueueMp3Renewal(
+                      replacement.item, measuredSource.source, descriptor);
+          if (!sameRendition) {
+            if (expired()) refuseExpired();
+            // Never retag an extent on different or unverified bytes.
+            throw SignedAudioUrlException(
+              code: 'PLAYBACK_RENDITION_UNVERIFIED',
+              message:
+                  'Could not verify that the renewed link is for the same audio.',
+              trackId: int.tryParse(previous.id),
+            );
           }
           bindMeasuredQueueRendition(replacement.item, (
             source: fresh ?? measuredSource.source,
@@ -1140,10 +1188,9 @@ class QueueTimelineController {
           ));
         }
         final items = List<MediaItem>.of(_queue)..[index] = replacement.item;
-        final settlement = Completer<int?>();
         _pendingSourceRenewal = (
           index: index,
-          cueId: snapshot.currentCueId,
+          cueId: cueId,
           previous: previous,
           settled: settlement.future,
         );
@@ -1153,12 +1200,18 @@ class QueueTimelineController {
               preserveTimelineEdits: true,
               replacedSourceIndex:
                   replacement.differentRendition ? index : null,
-              renewalCanLoad: canLoad,
+              renewalCanLoad: descriptor == null ? sourceAuthority : canLoad,
               renewalCanPublish: publishCurrent,
               update: _QueueUpdate.signedUrlRenewal);
-          if (!accepted) return null;
+          if (!accepted) {
+            if (rejectedByExpiry) refuseExpired();
+            return null;
+          }
           final installed = _queueSourceGeneration;
-          settlement.complete(installed);
+          settlement.complete((
+            isCurrent: () => ownsSettlement(installed),
+            refusal: null,
+          ));
           return installed;
         } finally {
           if (!settlement.isCompleted) settlement.complete(null);
