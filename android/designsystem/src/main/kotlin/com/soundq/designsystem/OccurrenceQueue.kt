@@ -24,7 +24,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import soundq.design.generated.SoundQComposeTokens as T
 
-@Immutable data class QueueRowVisual(val occurrence:String,val title:String,val subtitle:String,val current:Boolean,val durationMs:Long=0)
+@Immutable data class QueueRowVisual(val occurrence:String,val title:String,val subtitle:String,val current:Boolean,val durationMs:Long=0,val supporting:String?=null)
 
 /** Ephemeral gesture cancellation shared with its modal host; no feature authority. */
 @Stable class QueueGestureState {
@@ -170,7 +170,8 @@ import soundq.design.generated.SoundQComposeTokens as T
                 }.background(mediaRowBackground(row.current))
                 .mediaRowBottomRule()
                 .semantics {customActions=actions},verticalAlignment=Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) {SoundQMediaRow(row.title,row.subtitle,row.current,{if(active==null)onSelect(row.occurrence)},{if(active==null)menu=row.occurrence},artwork={SoundQThumbnailItem(list,row.occurrence) {artwork(row.occurrence)}},metadata=metadata?.let {slot->{slot(row)}})}
+                Box(Modifier.weight(1f)) {SoundQMediaRow(row.title,row.subtitle,row.current,{if(active==null)onSelect(row.occurrence)},{if(active==null)menu=row.occurrence},artwork={SoundQThumbnailItem(list,row.occurrence) {artwork(row.occurrence)}},metadata=metadata?.let {slot->{slot(row)}},
+                    supporting=row.supporting,supportingMaxLines=if(row.supporting==null)1 else Int.MAX_VALUE)}
                 CompositionLocalProvider(LocalViewConfiguration provides configuration) {
                     Box(Modifier.size(SoundQ.sizes.mediaRow)
                         .onGloballyPositioned {coordinates=it}

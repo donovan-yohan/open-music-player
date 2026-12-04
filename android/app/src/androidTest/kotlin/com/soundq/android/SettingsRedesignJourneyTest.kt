@@ -119,6 +119,25 @@ class SettingsRedesignJourneyTest {
         compose.onNode(hasText("Musical key") and hasText("Am, F# major") and isSelectable()).assertIsDisplayed()
         back()
     }
+    @Test fun similarTrackRadioOptsInThroughPlaybackSettingsAndPublishesTheAcceptedChoice() {
+        signedOut();gear()
+        compose.waitUntil(10000){graph.listeningPreferences.capture()!=null}
+        open("End of queue")
+        fun choice(label:String)=compose.onNode(hasText(label) and isSelectable())
+        for(label in listOf("Off","Shuffle library","Similar-track radio"))choice(label).performScrollTo().assertIsDisplayed()
+        choice("Off").performScrollTo().performClick()
+        compose.waitUntil(10000){graph.listeningPreferences.state.value.mode==EndOfQueue.Off}
+        choice("Similar-track radio").performScrollTo().assertIsNotSelected().performClick()
+        compose.waitUntil(10000){graph.listeningPreferences.state.value.mode==EndOfQueue.SimilarTrackRadio}
+        choice("Similar-track radio").assertIsSelected()
+        back();row("End of queue").performScrollTo().assert(hasText("Similar-track radio"))
+        EndOfQueuePreferences(graph.directory.resolve("end-of-queue.v1.json")).also {
+            it.load();assertEquals(EndOfQueue.SimilarTrackRadio,it.state.value.mode)
+        }
+        open("End of queue");choice("Shuffle library").performScrollTo().performClick()
+        compose.waitUntil(10000){graph.listeningPreferences.state.value.mode==EndOfQueue.ShuffleLibrary}
+    }
+
     private fun crossfadeText(seconds:Int)=when(seconds){0->"Off";1->"1 second";else->"$seconds seconds"}
 
     @Test fun everyRelocatedSettingAndActionIsReachable() {

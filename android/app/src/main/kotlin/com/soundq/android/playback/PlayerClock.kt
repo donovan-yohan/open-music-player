@@ -14,6 +14,31 @@ internal const val PLAY_ALONG_SEEK_ADMITTED="cueSeekAdmitted"
 @Serializable data class ClockDestination(val occurrence:String,val positionMs:Long)
 @Serializable data class ClockSeek(val authority:PlaybackClockAuthority,val mode:PlayerClockMode,val positionMs:Long,val destination:ClockDestination)
 
+/** Pending/result custody only. Draft and command admission still require the original
+ * authority and selection. Media3 may conflate an append and a selection change,
+ * but neither is evidence for the other. */
+internal class ClockSeekCustody(origin:PlaybackProjection,private val destination:ClockDestination,private val appendRequest:String?) {
+    private val account=origin.accountEpoch
+    private val service=origin.arrangementService
+    private val source=origin.source
+    private val localOnly=origin.localOnly
+    private val queue=origin.sourceQueueIncarnation
+    private val session=origin.sessionIdentity
+    private val scopeRevision=origin.clockScopeRevision
+    private val occurrence=origin.selectedOccurrence
+    private val occurrenceRevision=origin.clockOccurrenceRevision
+
+    fun accepts(now:PlaybackProjection):Boolean {
+        if(now.connection!=PlaybackProjection.Connection.Connected||now.accountEpoch!=account||
+            now.arrangementService!=service||now.source!=source||now.localOnly!=localOnly)return false
+        if(now.sourceQueueIncarnation==queue&&now.sessionIdentity==session) {
+            if(now.clockScopeRevision!=scopeRevision)return false
+        } else if(now.clockScopeRevision!=scopeRevision+1||now.clockSeekAppend?.matches(appendRequest,queue,session,now)!=true)return false
+        return if(now.selectedOccurrence==occurrence)now.clockOccurrenceRevision==occurrenceRevision
+        else now.selectedOccurrence==destination.occurrence&&now.clockOccurrenceRevision==occurrenceRevision+1
+    }
+}
+
 /** Immutable presentation and inverse map. A null clock is deliberately not zero. */
 class PlayerClock internal constructor(
     val elapsedMs:Long?,val totalMs:Long?,val authority:PlaybackClockAuthority?,

@@ -9,7 +9,7 @@ def block(marker):
  start=t.index(marker);i=t.index('{',start)+1;d=1
  while d:d+=(t[i]=='{')-(t[i]=='}');i+=1
  return t[start:i].replace('override fun','fun').replace('private fun mutate','fun mutate')
-markers=['    private fun validate(','    private fun mutate(','    override fun handleAddMediaItems(','    private fun rebuilt(','    override fun handleRemoveMediaItems(','    override fun handleMoveMediaItems(','    override fun handleReplaceMediaItems(']
+markers=['    private fun validate(','    private fun mutate(','    private fun applyAddMediaItems(','    private fun rebuilt(','    private fun applyRemoveMediaItems(','    private fun applyMoveMediaItems(','    private fun applyReplaceMediaItems(']
 methods='\n'.join(map(block,markers))
 text='''package com.soundq.android.localmediamutationprobe
 import com.soundq.android.playback.nativeengine.NativeCallbackTraversal
@@ -35,7 +35,12 @@ private class Probe {
  fun finishDiscoveryPreview():Unit=error("Discovery preview outside ordinary queue mutation fixture")
  val grants=mutableMapOf<String,Grant>();var items=emptyList<MediaItem>();var index=0;var selectedLoaded=false;var pending:Any?=null;var playback=0;var queueScope:AccountScope?=null;val graph=Graph();var position=0;var error:Any?=null;var order=emptyList<Int>();val durations=mutableMapOf<String,Long>();var shuffle=false;val random=Random(7);var cancelled=0;var retired=0;var prepares=0
  object Player {const val STATE_IDLE=0}
- fun cancelSuccessor(){cancelled++};fun clearQueue(){items=emptyList();order=emptyList();queueScope=null};fun done()=ListenableFuture<Unit>();fun selected()=items.getOrNull(index);fun retireSelection(){retired++};fun handlePrepare(){prepares++}
+ class NaturalCommands // No private radio cut in this queue fixture.
+ fun cancelSuccessor(){cancelled++};fun clearQueue(replay:NaturalCommands?){check(replay==null);items=emptyList();order=emptyList();queueScope=null};fun done()=ListenableFuture<Unit>();fun selected()=items.getOrNull(index);fun retireSelection(replay:NaturalCommands?){check(replay==null);retired++};fun applyPrepare(replay:NaturalCommands?){check(replay==null);prepares++}
+ fun handleAddMediaItems(i:Int,v:List<MediaItem>)=applyAddMediaItems(i,v,null)
+ fun handleRemoveMediaItems(f:Int,t:Int)=applyRemoveMediaItems(f,t,null)
+ fun handleMoveMediaItems(f:Int,t:Int,n:Int)=applyMoveMediaItems(f,t,n,null)
+ fun handleReplaceMediaItems(f:Int,t:Int,v:List<MediaItem>)=applyReplaceMediaItems(f,t,v,null)
 METHODS
  fun row(id:String,device:Boolean=true,account:String="server"):MediaItem {val uri=Uri(if(device)"soundqdevice:$id" else "soundq:$id");val ref=if(device)PlaybackRef.Device(UUID.nameUUIDFromBytes(id.toByteArray()).toString(),"a".repeat(64),64,1)else PlaybackRef.Server("fixture",account,1);grants[uri.toString()]=Grant(ref as? PlaybackRef.Device,account);return MediaItem(id,Config(uri),Metadata(Extras(ref.wire(),if(device)0 else 1,device)))}
  fun install(vararg rows:MediaItem){items=rows.toList();order=items.indices.toList();selectedLoaded=true;queueScope=grants.getValue(items.first().localConfiguration!!.uri.toString()).let{if(it.device==null)it.scope else null}}

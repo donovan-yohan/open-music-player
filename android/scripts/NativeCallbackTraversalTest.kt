@@ -19,5 +19,12 @@ fun main() {
     check(NativeCallbackTraversal.insert(order, 3, 1, 2, true, false, setOf(1), true) == listOf(2, 3, 5, 1, 0, 4))
     check(NativeCallbackTraversal.insert(order, 5, 2, 2, false, true, emptySet(), true) == listOf(2, 4, 1, 0, 3, 5, 6))
     check(NativeCallbackTraversal.insert(order, 3, 1, 2, true, false, emptySet(), false) == (0..5).toList())
-    println("NativeCallbackTraversal: permutation, repeat, previous, manual priority and continuation passed")
+    // Physical A,C,B; shuffled A,B,C with B and C manual. Insert D after B physically.
+    val queued = listOf(0, 2, 1)
+    check(NativeCallbackTraversal.insert(queued, 3, 1, 2, true, false, setOf(1, 2), true) == listOf(0, 2, 1, 3))
+    check(NativeCallbackTraversal.insert(queued, 3, 1, 2, true, false, setOf(1, 2), true,
+        prioritizePlayNext = true) == listOf(0, 2, 3, 1))
+    check(NativeCallbackTraversal.insert(queued, 3, 1, 2, true, true, setOf(1, 2), true,
+        prioritizePlayNext = true) == listOf(0, 2, 1, 3))
+    println("NativeCallbackTraversal: permutation, repeat, previous, manual priority, Play Next and continuation passed")
 }

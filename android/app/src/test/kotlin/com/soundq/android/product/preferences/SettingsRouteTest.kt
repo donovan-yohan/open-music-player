@@ -54,6 +54,8 @@ class SettingsRouteTest {
     @Test fun summariesShowAcceptedStateOrAPlaceholderNeverADefault() {
         assertEquals("Loading…",summary(false,endOfQueueLabel(EndOfQueue.Off)))
         assertEquals("Shuffle library",summary(true,endOfQueueLabel(EndOfQueue.ShuffleLibrary)))
+        assertEquals(listOf("Off","Shuffle library","Similar-track radio"),EndOfQueue.entries.map(::endOfQueueLabel))
+        assertEquals("Similar-track radio",summary(true,endOfQueueLabel(EndOfQueue.SimilarTrackRadio)))
         assertEquals("Play next",swipeQueueLabel(SwipeQueue.PlayNext))
         assertEquals("Add to queue",swipeQueueLabel(SwipeQueue.AddToQueue))
         assertEquals("Camelot",keyNotationLabel(KeyNotation.Camelot))

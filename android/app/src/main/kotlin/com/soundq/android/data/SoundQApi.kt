@@ -120,7 +120,8 @@ class SoundQApi internal constructor(
         val url = (session.endpoint.identity + path).toHttpUrlOrNull() ?: throw SafeFailure(SafeFailure.Reason.Endpoint)
         val discoverBrowse=method=="GET"&&isDiscoverBrowsePath(pathOnly)
         val playAlong=PLAY_ALONG_PATH.matches(pathOnly)
-        val singleExchange=discoverBrowse||playAlong||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
+        val radio=method=="POST"&&path==RadioRecommendationsJson.PATH
+        val singleExchange=discoverBrowse||playAlong||radio||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
         val guard: () -> Boolean = if (dispatchValid is LibraryMutationAdmission) {
             LibraryMutationAdmission { isCanceled -> valid() && dispatchValid.admit(isCanceled) }
         } else {
@@ -191,7 +192,7 @@ class SoundQApi internal constructor(
                     val parsed=if(jsonType && !source.request(limit+1)) {
                         val text=source.readByteArray().decodeToString(throwOnInvalidSequence=true)
                         // Producer schema has a fixed, shallow shape. Bound parser nesting too.
-                        requirePlayAlongDepth(text)
+                        requireBoundedJsonDepth(text)
                         json.parseToJsonElement(text).jsonObject
                     } else if(success) throw SafeFailure(SafeFailure.Reason.InvalidResponse) else buildJsonObject {}
                     if(!valid())throw SafeFailure(SafeFailure.Reason.Retired)
@@ -250,7 +251,14 @@ class SoundQApi internal constructor(
                     else->2_000_000L
                 }
                 if (source.request(responseLimit + 1)) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
-                val text = source.readUtf8()
+                val text = if (radio) {
+                    val jsonType = response.body.contentType()?.let { it.type == "application" && it.subtype == "json" } == true
+                    if (!jsonType || !response.cacheControl.isPrivate || !response.cacheControl.noStore)
+                        throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+                    val bytes = source.readByteArray()
+                    try { bytes.decodeToString(throwOnInvalidSequence = true).also(::requireBoundedJsonDepth) }
+                    catch (_: java.nio.charset.CharacterCodingException) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
+                } else source.readUtf8()
                 val parsed = if (text.isBlank()) buildJsonObject {} else json.parseToJsonElement(text).jsonObject
                 if (!(responseValid?.invoke() ?: valid())) throw SafeFailure(SafeFailure.Reason.Retired)
                 return Reply(response.code, parsed, text)
@@ -258,7 +266,7 @@ class SoundQApi internal constructor(
         } catch (e: java.io.IOException) {
             if (uploadNotEntered()) throw OriginalUploadNotAdmitted()
             if (e is SafeFailure || e is ImportRefreshRead.NotSent) throw e
-            throw SafeFailure(if (method == "GET" || e is java.net.UnknownHostException) SafeFailure.Reason.Network else SafeFailure.Reason.Uncertain)
+            throw SafeFailure(if (method == "GET" || radio || e is java.net.UnknownHostException) SafeFailure.Reason.Network else SafeFailure.Reason.Uncertain)
         } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
         finally {calls?.untrack(cancel)}
     }
@@ -324,6 +332,8 @@ class SoundQApi internal constructor(
         if (privateFeature && result.code !in 200..299) throw com.soundq.android.data.connect.FeatureFailure(result.code)
         if (allowMissing && result.code == 404) throw PlaylistMissing()
         if (result.code !in 200..299) {
+            if (method == "POST" && path == RadioRecommendationsJson.PATH && (result.code == 404 || result.code >= 500))
+                throw SafeFailure(SafeFailure.Reason.ServiceUnavailable)
             if(method=="GET" && path.startsWith("/me/plays/recent?continuation=true&") && result.code==409)
                 throw com.soundq.android.data.home.RecentChanged()
             if(method=="POST" && Regex("^/catalog/recordings/[0-9a-f-]{36}/membership$").matches(path)) {
@@ -990,6 +1000,31 @@ class SoundQApi internal constructor(
         if(reply.code==404)throw PlayAlongRefusal(retiredSource=false)
         throw SafeFailure(if(reply.code in 200..299)SafeFailure.Reason.InvalidResponse else SafeFailure.Reason.ServiceUnavailable)
     }
+    /**
+     * Ranked candidate hints only. Send the final track first, then earlier heard tracks newest first.
+     * Exclusions are a capped request snapshot, not authority over the complete live queue. Playback
+     * must re-check that queue and acquire ordinary source authority before preparing any candidate.
+     * Empty means a valid no-match; unavailable, invalid and retired responses throw [SafeFailure].
+     */
+    fun radioRecommendations(
+        scope: AccountScope,
+        seedTrackIds: List<TrackId>,
+        excludeTrackIds: List<TrackId>,
+        limit: Int = 5,
+        valid: () -> Boolean,
+    ): List<RadioRecommendation> {
+        val seeds = seedTrackIds.toList()
+        val exclusions = excludeTrackIds.toList()
+        val request = RadioRecommendationsJson.request(seeds, exclusions, limit)
+        // This speculative read makes one POST attempt; no credential rotation or replay on failure.
+        val body = authorized(scope, RadioRecommendationsJson.PATH, "POST", request,
+            readOnly = false, valid = valid, expectedStatus = 200)
+        val ranked = RadioRecommendationsJson.parse(body, (seeds + exclusions).toSet(), limit)
+        session.checkRemote(scope)
+        if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
+        return ranked
+    }
+
     fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor {
         val body = authorized(scope,"/playback/urls","POST",buildJsonObject { put("trackIds",buildJsonArray { add(track.value) }); put("ttlSeconds",900) },readOnly=true,valid=valid)
         session.checkScope(scope)
@@ -1010,7 +1045,7 @@ class SoundQApi internal constructor(
     }
     companion object {
         private val PLAY_ALONG_PATH=Regex("^/tracks/[1-9][0-9]*/play-along(?:/chords)?$")
-        private fun requirePlayAlongDepth(text:String) {
+        private fun requireBoundedJsonDepth(text:String) {
             var depth=0;var quoted=false;var escaped=false
             for(c in text) {
                 if(quoted) {

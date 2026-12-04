@@ -10,6 +10,7 @@ import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.*
 import com.soundq.android.*
 import com.soundq.android.data.*
+import com.soundq.android.data.preferences.EndOfQueue
 import com.soundq.android.playback.system.*
 import com.soundq.android.playback.nativeengine.NativeCallbackPlayer
 import com.soundq.android.data.timeline.*
@@ -32,6 +33,10 @@ class SoundQLibraryService : MediaLibraryService() {
     private var clockRevision=0L
     private val serviceIncarnation=UUID.randomUUID().toString()
     private var sourceQueueIncarnation=UUID.randomUUID().toString()
+    private data class ClockAppendEdge(val before:String,val after:String,val ticket:Any,val beforeSession:String,val afterSession:String)
+    private var clockAppendEdge:ClockAppendEdge?=null
+    private data class ClockAppendRequest(val id:String,val queue:String,val session:String,val ticket:Any)
+    private var clockAppendRequest:ClockAppendRequest?=null
     private var acceptedArrangement:AcceptedArrangement?=null
     private var tempoCaller: Pair<MediaSession.ControllerInfo, TempoPreviewLease>? = null
     private val pendingTempoBegins = mutableMapOf<MediaSession.ControllerInfo, java.util.concurrent.atomic.AtomicBoolean>()
@@ -55,7 +60,7 @@ class SoundQLibraryService : MediaLibraryService() {
         if(pending.second==selectionEpoch && arrangementCurrent(accepted))graph.timeline.completeAudition(accepted.identity.install,scope,accepted.document){player.play()}
         graph.timeline.retireAudition(accepted.identity.install)
     }
-    private fun retireArrangement() {tempoCaller=null;retiringLiveQualifications.clear();liveQualifications.clear();pendingArrangement=null;acceptedArrangement=null;arrangementItems=null;sourceQueueIncarnation=UUID.randomUUID().toString()}
+    private fun retireArrangement() {tempoCaller=null;retiringLiveQualifications.clear();liveQualifications.clear();pendingArrangement=null;acceptedArrangement=null;arrangementItems=null;clockAppendEdge=null;sourceQueueIncarnation=UUID.randomUUID().toString()}
     private val mixLoads=java.util.concurrent.atomic.AtomicInteger()
     private lateinit var graph:AppGraph
     private lateinit var artwork:ScopedArtworkLoader
@@ -76,6 +81,7 @@ class SoundQLibraryService : MediaLibraryService() {
     private lateinit var interruptions:SystemAudioInterruption
     private lateinit var recorder:ServicePlayRecorder
     private lateinit var continuation:ServiceLibraryContinuation
+    private var radio: RadioTailDriver<AccountScope, NativeCallbackPlayer.NaturalSuccessorOwner, RadioRecommendation>? = null
     private var playbackWakeLock: android.os.PowerManager.WakeLock? = null
     private val previewHandoff = DiscoveryPreviewHandoff(::startDiscoveryPreview)
     private val parkedQueue get() = (player as? NativeCallbackPlayer)?.parkedQueue
@@ -94,6 +100,7 @@ class SoundQLibraryService : MediaLibraryService() {
         val item = MediaItem.Builder().setMediaId(id).setUri(Uri.parse("soundqpreview://play/" + id.substringAfter(':')))
             .setMimeType("audio/mpeg").setMediaMetadata(MediaMetadata.Builder().setTitle(title.take(512)).setArtist(artist.take(512))
                 .setIsBrowsable(false).setIsPlayable(true).build()).build()
+        radio?.retire()
         val input = graph.api.discoveryPreview(scope, source, current.wireCurrent)
         if (!native.prepareDiscoveryPreview(item, input, scope, ::admitted)) return false
         selectionEpoch++; pendingArrangement=null; graph.timeline.cancelAudition(); interruptions.command()
@@ -175,6 +182,48 @@ class SoundQLibraryService : MediaLibraryService() {
         return result
     }
 
+    private fun bindPlaybackListener() {
+        player.addListener(object:Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                updatePlaybackWakeLock()
+                if(events.containsAny(Player.EVENT_TIMELINE_CHANGED,Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_POSITION_DISCONTINUITY,Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED))publishSessionExtras()
+            }
+            override fun onPlaybackStateChanged(playbackState:Int) {arrangementReady();if(acceptedArrangement==null)continuation.ended(playbackState)}
+            override fun onPlayerError(error:PlaybackException) {pendingArrangement=null}
+            override fun onAvailableCommandsChanged(availableCommands:Player.Commands) {refreshLikeButton()}
+            override fun onTimelineChanged(timeline:Timeline,reason:Int) {
+                clockRevision++
+                // setShuffleOrder synchronously publishes a timeline but changes no rows,
+                // grants or queue incarnation. The shuffle callback handles mode intent.
+                if((player as? ServiceQueuePlayer)?.changingTraversal==true)return
+                continuation.timelineChanged()
+                val priorQueue=sourceQueueIncarnation
+                val priorSession=graph.jamAdmission.incarnation ?: "redacted"
+                var appendTicket:Any?=null
+                if(reason==Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                    val accepted=acceptedArrangement
+                    if(accepted==null || accepted.identity.install!=player.currentMediaItem?.mediaId) {
+                        retireArrangement()
+                        if(accepted==null)appendTicket=(player as? NativeCallbackPlayer)?.takeClockAppendPublication()
+                    }
+                }
+                val nextQueue=sourceQueueIncarnation
+                val nextSession=graph.jamAdmission.replaceOwner()
+                if(sourceQueueIncarnation==nextQueue&&graph.jamAdmission.incarnation==nextSession)
+                    appendTicket?.let {clockAppendEdge=ClockAppendEdge(priorQueue,nextQueue,it,priorSession,nextSession)}
+                publishSessionExtras();refreshLikeButton()
+                prunePlaybackGrants()
+                scheduleSave()
+            }
+            override fun onIsPlayingChanged(isPlaying:Boolean) {continuation.playingChanged(isPlaying);scheduleSave()}
+            override fun onPositionDiscontinuity(oldPosition:Player.PositionInfo,newPosition:Player.PositionInfo,reason:Int) {clockRevision++;continuation.positionChanged(reason);scheduleSave()}
+            override fun onMediaItemTransition(mediaItem:MediaItem?,reason:Int) {clockRevision++;continuation.transition();refreshLikeButton()}
+            override fun onRepeatModeChanged(repeatMode:Int) {continuation.repeatChanged();scheduleSave()}
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled:Boolean) {clockRevision++;continuation.shuffleChanged();scheduleSave()}
+        })
+    }
+
     override fun onCreate() {
         super.onCreate()
         graph=(application as SoundQApplication).graph
@@ -213,38 +262,8 @@ class SoundQLibraryService : MediaLibraryService() {
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.onSpeedChanged={publishSessionExtras()}
         (player as? NativeCallbackPlayer)?.onPlayAlongSourceChanged={publishSessionExtras()}
         publishSessionExtras()
-        player.addListener(object:Player.Listener {
-            override fun onEvents(player: Player, events: Player.Events) {
-                updatePlaybackWakeLock()
-                if(events.containsAny(Player.EVENT_TIMELINE_CHANGED,Player.EVENT_MEDIA_ITEM_TRANSITION,
-                    Player.EVENT_POSITION_DISCONTINUITY,Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED))publishSessionExtras()
-            }
-            override fun onPlaybackStateChanged(playbackState:Int) {arrangementReady();if(acceptedArrangement==null)continuation.ended(playbackState)}
-            override fun onPlayerError(error:PlaybackException) {pendingArrangement=null}
-            override fun onAvailableCommandsChanged(availableCommands:Player.Commands) {refreshLikeButton()}
-            override fun onTimelineChanged(timeline:Timeline,reason:Int) {
-                clockRevision++
-                // setShuffleOrder synchronously publishes a timeline but changes no rows,
-                // grants or queue incarnation. The shuffle callback handles mode intent.
-                if((player as? ServiceQueuePlayer)?.changingTraversal==true)return
-                continuation.timelineChanged()
-                if(reason==Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                    val accepted=acceptedArrangement
-                    if(accepted==null || accepted.identity.install!=player.currentMediaItem?.mediaId)retireArrangement()
-                }
-                graph.jamAdmission.replaceOwner();publishSessionExtras();refreshLikeButton()
-                val retained=(0 until player.mediaItemCount).mapNotNull {player.getMediaItemAt(it).localConfiguration?.uri?.toString()}.toSet()
-                val sourceRetained=arrangementItems.orEmpty().mapNotNull {it.localConfiguration?.uri?.toString()}.toSet()
-                val parked = parkedQueue?.items.orEmpty().mapNotNull {it.localConfiguration?.uri?.toString()}
-                grants.keys.retainAll(retained+sourceRetained+parked);mixGrants.entries.toList().filter {it.key !in retained}.forEach {(uri,grant)->if(mixGrants.remove(uri,grant))grant.close()}
-                scheduleSave()
-            }
-            override fun onIsPlayingChanged(isPlaying:Boolean) {continuation.playingChanged(isPlaying);scheduleSave()}
-            override fun onPositionDiscontinuity(oldPosition:Player.PositionInfo,newPosition:Player.PositionInfo,reason:Int) {clockRevision++;continuation.positionChanged(reason);scheduleSave()}
-            override fun onMediaItemTransition(mediaItem:MediaItem?,reason:Int) {clockRevision++;continuation.transition();refreshLikeButton()}
-            override fun onRepeatModeChanged(repeatMode:Int) {continuation.repeatChanged();scheduleSave()}
-            override fun onShuffleModeEnabledChanged(shuffleModeEnabled:Boolean) {clockRevision++;continuation.shuffleChanged();scheduleSave()}
-        })
+        bindPlaybackListener()
+        (player as? NativeCallbackPlayer)?.let { bindRecommendationTail(it, radioRecommendations()) }
         jobs.launch {graph.phoneAudio.state.collect {phone->
             session?.connectedControllers?.forEach {c->session?.setAvailableCommands(c,sessionCommands(c),commands(account!=null||localAccess(),c))}
             if(phone.ready&&account==null&&localAccess())restoreGuestQueue()
@@ -266,6 +285,8 @@ class SoundQLibraryService : MediaLibraryService() {
                 if(seen!=null && scope!=null && !graph.session.current(scope) && state !is AuthState.LocalLocked && !graph.session.resumesLocal(scope))retireArrangement()
                 val next=graph.session.capture()
                 if(next!=null&&account?.let(graph.session::resumesLocal)==true) {
+                    // Lock and unlock can coalesce before Main observes either epoch.
+                    continuation.accountRetired()
                     player.pause();player.stop()
                     if(player is com.soundq.android.playback.nativeengine.NativeCallbackPlayer && acceptedArrangement!=null) {
                         val originals=arrangementItems.orEmpty()
@@ -302,6 +323,214 @@ class SoundQLibraryService : MediaLibraryService() {
                 }
         }
     }
+    internal fun prunePlaybackGrants(retired: Pair<String, MediaGrant>? = null) {
+        val retained=(0 until player.mediaItemCount).mapNotNull {player.getMediaItemAt(it).localConfiguration?.uri?.toString()}.toSet()
+        val sourceRetained=arrangementItems.orEmpty().mapNotNull {it.localConfiguration?.uri?.toString()}.toSet()
+        val parked = parkedQueue?.items.orEmpty().mapNotNull {it.localConfiguration?.uri?.toString()}
+        val ordinaryRetained = retained + sourceRetained + parked
+        val native = player as? NativeCallbackPlayer
+        fun prune(uri: String, grant: MediaGrant) {
+            if (uri !in ordinaryRetained && native?.retainsNaturalSourceGrant(uri, grant) != true) grants.remove(uri, grant)
+        }
+        if (retired != null) {
+            // A native drain must not sweep unrelated grants already staged by the resolver.
+            prune(retired.first, retired.second)
+        } else {
+            grants.forEach { (uri, grant) -> prune(uri, grant) }
+            mixGrants.entries.toList().filter {it.key !in retained}.forEach {(uri,grant)->if(mixGrants.remove(uri,grant))grant.close()}
+        }
+    }
+
+    private interface RadioRecommendations {
+        // Nonblocking and thread-safe: null unless the accepted preference enables radio.
+        fun modeRevision(): Long?
+        fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation>
+    }
+
+    private data class RadioOccurrence(val id: String, val uri: String)
+    private class RadioGrant(val outgoing: RadioOccurrence, val incoming: RadioOccurrence, val grant: MediaGrant) {
+        var accepted = false
+    }
+    private var radioGrant: RadioGrant? = null
+    private fun radioOccurrence(item: MediaItem?) = item?.localConfiguration?.uri?.toString()?.let { RadioOccurrence(item.mediaId, it) }
+
+    private fun retainedRadioGrant(native: NativeCallbackPlayer): String? {
+        val record = radioGrant ?: return null
+        val uri = record.incoming.uri
+        if (grants[uri] !== record.grant || (record.accepted && (0 until native.mediaItemCount).any { index ->
+                radioOccurrence(native.getMediaItemAt(index)) == record.incoming
+            })) {
+            radioGrant = null
+            return null
+        }
+        return uri
+    }
+
+    private fun radioRecommendations() = object : RadioRecommendations {
+        override fun modeRevision() = graph.listeningPreferences.state.value.let { state ->
+            state.revision.takeIf { !graph.listeningPreferences.modeChangeInProgress && state.ready && !state.error && state.mode == EndOfQueue.SimilarTrackRadio }
+        }
+        override fun fetch(scope: AccountScope, request: RadioRequest, current: () -> Boolean): List<RadioRecommendation> =
+            graph.api.radioRecommendations(scope, request.seedTrackIds.map(::TrackId),
+                request.excludeTrackIds.map(::TrackId), request.limit, current)
+    }
+
+    private fun sameRadioAccount(a: AccountScope, b: AccountScope) = a.epoch == b.epoch && a.accountId == b.accountId
+
+    private fun bindRecommendationTail(native: NativeCallbackPlayer, recommendations: RadioRecommendations) {
+        fun playing() = native.playbackState == Player.STATE_READY && native.playWhenReady && native.isPlaying
+        val driver = RadioTailDriver(
+            jobs = jobs,
+            modeRevision = recommendations::modeRevision,
+            intentRevision = { transport.revision },
+            // A secure save may temporarily lack a bearer without retiring rendered authority.
+            // Capture/resolve and the typed API still require a usable remote scope.
+            accountCurrent = { graph.session.radioRealmReadiness(it) != RemoteReadiness.Retired },
+            capture = {
+                if (!playing() || transport.resolving || acceptedArrangement != null || previewQueueTransient() ||
+                    native.currentPosition !in 0 until native.duration) null
+                else native.captureNaturalSuccessorOwner()
+            },
+            queuedTracks = {
+                if (!QueuePolicy.acceptsAppend(native.mediaItemCount, 1)) null
+                else (0 until native.mediaItemCount).mapNotNullTo(LinkedHashSet()) { index ->
+                    native.getMediaItemAt(index).mediaMetadata.extras?.getLong("trackId")?.takeIf { it > 0 }
+                }
+            },
+            read = recommendations::fetch,
+            eligibleId = { row -> row.track.let { track -> track.id.value.takeIf { track.durationMs > 0 && track.title.isNotBlank() } } },
+            stage = { scope, owner, row, current -> stageRecommendation(native, scope, owner, row, current) },
+            sameAccount = ::sameRadioAccount,
+        )
+        radio = driver
+        continuation.onCommand = driver::retire
+        continuation.onAccountRetired = { driver.topologyChanged(false); radioGrant = null }
+        continuation.privateGrantUri = { retainedRadioGrant(native) }
+        val beforeModeChange = driver::retire
+        graph.listeningPreferences.beforeModeChange = beforeModeChange
+        native.onNaturalGrantRetired = { uri, grant -> prunePlaybackGrants(uri to grant) }
+        native.onNaturalSuccessorAccepted = { result ->
+            radioGrant?.takeIf { graph.session.radioRealmReadiness(it.grant.scope) != RemoteReadiness.Retired &&
+                it.outgoing == radioOccurrence(result.outgoing) && it.incoming == radioOccurrence(result.incoming) }
+                ?.let { record ->
+                    record.accepted = true
+                    driver.nativePromotionAccepted()
+                    retainedRadioGrant(native)
+                }
+        }
+        continuation.onClose = {
+            if (graph.listeningPreferences.beforeModeChange === beforeModeChange) graph.listeningPreferences.beforeModeChange = null
+            native.onNaturalSuccessorAccepted = null
+            native.onNaturalGrantRetired = null
+        }
+        var clock: Job? = null
+        var ordinaryOrder = ordinaryItems().map { it.mediaId }
+        var ordinaryShuffle = native.queueShuffleEnabled
+        fun observeClock() {
+            val scope = account ?: return
+            val item = native.currentMediaItem ?: return
+            val uri = item.localConfiguration?.uri?.takeIf { it.scheme == "soundq" }?.toString() ?: return
+            val grant = grants[uri] ?: return
+            if (grant.device != null || grant.localOnly || grant.originalOnly ||
+                grant.scope.epoch != scope.epoch || grant.scope.accountId != scope.accountId ||
+                acceptedArrangement != null || previewQueueTransient()) return
+            // NativeCallbackPlayer publishes a fixed position from its accepted native deck
+            // observation. Do not extrapolate from elapsed wall time or track metadata.
+            driver.observe(scope, item.mediaId, grant.track.value, native.currentPosition, native.duration)
+        }
+        fun updateClock() {
+            if (!playing()) {
+                clock?.cancel(); clock = null
+                // A passive readiness observation can suspend the clock without withdrawing Play intent.
+                // Explicit transport, topology and account changes still revoke the exact standby.
+                if (!native.playWhenReady || native.playbackState != Player.STATE_BUFFERING) driver.retire()
+            } else if (clock == null) {
+                clock = jobs.launch {
+                    while (isActive && playing()) {
+                        observeClock()
+                        delay(200)
+                    }
+                }
+            }
+        }
+        native.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) { updateClock() }
+            override fun onPlaybackStateChanged(playbackState: Int) { updateClock() }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { updateClock() }
+            override fun onPlayerError(error: PlaybackException) { driver.retire() }
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { driver.retire() }
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) { driver.retire() }
+            override fun onRepeatModeChanged(repeatMode: Int) { driver.retire() }
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                val next = native.queueShuffleEnabled // Preview masks effective shuffle; it does not change traversal.
+                if (next != ordinaryShuffle) { ordinaryShuffle = next; driver.topologyChanged(true) }
+            }
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (reason != Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) return
+                val next = ordinaryItems().map { it.mediaId }
+                if (next == ordinaryOrder) return
+                val old = ordinaryOrder.toHashSet()
+                ordinaryOrder = next
+                driver.topologyChanged(next.any { it in old })
+            }
+        })
+        jobs.launch {
+            var revision = recommendations.modeRevision()
+            graph.listeningPreferences.state.collect {
+                val next = recommendations.modeRevision()
+                if (next != revision) { revision = next; driver.retire() }
+            }
+        }
+        updateClock()
+    }
+
+    private fun stageRecommendation(native: NativeCallbackPlayer, scope: AccountScope,
+        owner: NativeCallbackPlayer.NaturalSuccessorOwner, recommendation: RadioRecommendation, current: () -> Boolean): RadioStandby? {
+        if (!current() || account?.let { sameRadioAccount(it, scope) } != true ||
+            native.captureNaturalSuccessorOwner() != owner) return null
+        if (retainedRadioGrant(native) != null) return null
+        val outgoing = radioOccurrence(native.currentMediaItem) ?: return null
+        if (outgoing.id != owner.occurrence) return null
+        val track = recommendation.track
+        val item = resolve(listOf(MediaItem.Builder().setMediaId(track.id.value.toString()).build()), remoteTrack = track) { rows ->
+            rows.map { row ->
+                val extras = Bundle(row.mediaMetadata.extras).apply { putString("radioReason", recommendation.reason.wire) }
+                // Native stamps Continuation only on acceptance; this remains a private contender.
+                row.buildUpon().setMediaMetadata(row.mediaMetadata.buildUpon().setExtras(extras).build()).build()
+            }
+        }.single()
+        val uri = item.localConfiguration!!.uri.toString()
+        val grant = grants[uri] ?: return null
+        val record = RadioGrant(outgoing, RadioOccurrence(item.mediaId, uri), grant)
+        var staged = false
+        try {
+            if (!current() || grant.device != null || grant.localOnly || grant.originalOnly ||
+                grant.scope.epoch != scope.epoch || grant.scope.accountId != scope.accountId) return null
+            val rows = (0 until native.mediaItemCount).map(native::getMediaItemAt)
+            if (rows.any { it.mediaMetadata.extras?.getLong("trackId") == track.id.value }) return null
+            validateSelection(rows + item, native.currentMediaItemIndex, native.currentPosition)
+            // The URI is unique and never exposed by this service before publication by native.
+            val standby = RadioStandby(uri, published = {
+                (0 until native.mediaItemCount).any { index ->
+                    val row = native.getMediaItemAt(index)
+                    row.mediaId == item.mediaId && row.localConfiguration?.uri?.toString() == uri
+                }
+            }, revoke = {
+                // After stage, only native releases the grant. A false return with an intact
+                // grant can be promotion between timeline invalidation and receipt delivery.
+                native.revokeNaturalSuccessor() || grants[uri] === grant
+            }, release = { retainedRadioGrant(native) })
+            radioGrant = record
+            staged = native.stageNaturalSuccessor(owner, item, current)
+            return standby.takeIf { staged }
+        } finally {
+            if (!staged) {
+                if (radioGrant === record) radioGrant = null
+                grants.remove(uri, grant)
+            }
+        }
+    }
+
     private fun own(controller:MediaSession.ControllerInfo)=controller.uid==applicationInfo.uid
     private lateinit var speeds:ListeningSpeedPreferences
     /** Stable track identity only; occurrence IDs, URIs and grants never key a preference. */
@@ -560,10 +789,18 @@ class SoundQLibraryService : MediaLibraryService() {
         // Publish and validate the same bounded authority, including Song seeks
         // when a future complete-context payload cannot fit in session extras.
         val authority=if(Json.encodeToString(full).length<=96*1024)full else full.copy(spans=null)
+        // Scope the proven native publication to this admitted request, not just
+        // another seek with the same destination or a queue with similar rows.
+        val jam=graph.jamAdmission.incarnation ?: "redacted"
+        val append=clockAppendRequest?.let {request->
+            clockAppendEdge?.takeIf {it.before==request.queue&&it.after==sourceQueueIncarnation&&it.ticket===request.ticket&&
+                it.beforeSession==request.session&&it.afterSession==jam}
+                ?.let {ClockSeekAppend(request.id,it.before,it.after,it.beforeSession,it.afterSession)}
+        }
         return PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence=selected,
             positionMs=player.currentPosition,durationMs=player.duration,accountEpoch=scope.epoch,
             source=PlaybackSource.Queue,
-            arrangementService=serviceIncarnation,sourceQueueIncarnation=sourceQueueIncarnation,clockAuthority=authority)
+            arrangementService=serviceIncarnation,sourceQueueIncarnation=sourceQueueIncarnation,sessionIdentity=jam,clockAuthority=authority,clockSeekAppend=append)
     }
     private fun seekClock(args:Bundle,playAlong:Boolean=false):ListenableFuture<SessionResult> {
         fun refused()=Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
@@ -590,6 +827,16 @@ class SoundQLibraryService : MediaLibraryService() {
         val scope=account ?: return refused()
         val accepted=acceptedArrangement
         val queue=sourceQueueIncarnation
+        val append=if(playAlong)null else native.captureClockAppend()
+        val requestId=if(append==null)null else args.getString(CLOCK_APPEND_REQUEST)?.takeIf {id->
+            id.length==36&&runCatching {UUID.fromString(id).toString()==id}.getOrDefault(false)
+        }
+        fun queueCurrent():Boolean {
+            val jam=graph.jamAdmission.incarnation ?: "redacted"
+            if(sourceQueueIncarnation==queue)return jam==p.sessionIdentity
+            return append!=null&&clockAppendEdge?.let {it.before==queue&&it.after==sourceQueueIncarnation&&it.ticket===append&&
+                it.beforeSession==p.sessionIdentity&&it.afterSession==jam}==true
+        }
         val capturedEpoch=if(playAlong)selectionEpoch else ++selectionEpoch
         val retireContext=if(playAlong)graph.contextStarts.captureRetirement() else graph.contextStarts::retire
         fun retireForSeek() {
@@ -597,7 +844,7 @@ class SoundQLibraryService : MediaLibraryService() {
             pendingArrangement=null;graph.timeline.cancelAudition();continuation.command();interruptions.command();transport.retire()
         }
         if(!playAlong)retireForSeek()
-        fun current(epoch:Long)=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&sourceQueueIncarnation==queue&&acceptedArrangement===accepted&&sourceCurrent()
+        fun current(epoch:Long)=selectionEpoch==epoch&&account===scope&&graph.session.current(scope)&&queueCurrent()&&acceptedArrangement===accepted&&sourceCurrent()
         return future {
             fun currentClock()=current(capturedEpoch)&&clockProjection()?.clockAuthority==request.authority
             var admitted=false
@@ -606,7 +853,10 @@ class SoundQLibraryService : MediaLibraryService() {
                 admitted=true
                 // FIFO admission can supersede only the captured selection and context read.
                 if(current(capturedEpoch)){++selectionEpoch;retireForSeek()}
-            } else currentClock()&&native.seekClock(index,target.positionMs){current(capturedEpoch)}&&current(capturedEpoch)
+            } else if(currentClock()) {
+                clockAppendRequest=if(requestId!=null&&append!=null)ClockAppendRequest(requestId,queue,p.sessionIdentity,append) else null
+                native.seekClock(index,target.positionMs){current(capturedEpoch)}&&current(capturedEpoch)
+            } else false
             publishSessionExtras()
             when {
                 ok -> SessionResult(SessionResult.RESULT_SUCCESS)
@@ -628,9 +878,12 @@ class SoundQLibraryService : MediaLibraryService() {
         return SelectedDevicePlaybackOwner(item.mediaId,ref,grant.version)
     }
     private fun publishSessionExtras(){session?.setSessionExtras(Bundle().apply {
-        clockProjection()?.clockAuthority?.let {authority->
-            val raw=Json.encodeToString(authority)
-            putString("playbackClock",if(raw.length<=96*1024)raw else Json.encodeToString(authority.copy(spans=null)))
+        clockProjection()?.let {clock->
+            clock.clockAuthority?.let {authority->
+                val raw=Json.encodeToString(authority)
+                putString("playbackClock",if(raw.length<=96*1024)raw else Json.encodeToString(authority.copy(spans=null)))
+            }
+            clock.clockSeekAppend?.let {putString(CLOCK_APPEND_PUBLICATION,Json.encodeToString(it))}
         }
         putBoolean("canUndo",undo!=null);putString("incarnation",graph.jamAdmission.incarnation);putLong("accountEpoch",account?.takeIf {graph.session.current(it)}?.epoch ?: -1)
         selectedDeviceOwner()?.let {putString("selectedDeviceOwner",Json.encodeToString(it))}
@@ -712,7 +965,7 @@ class SoundQLibraryService : MediaLibraryService() {
         check(localAccess())
         val occurrence=UUID.randomUUID().toString()
         val uri=Uri.parse("soundqdevice://source/$occurrence")
-        val extras=Bundle().apply {putString("playbackRef",ref.wire());putString("occurrenceId",occurrence);putBoolean("manual",item.requestMetadata.extras?.getBoolean("manual")==true);putBoolean("localOnly",true);putLong("durationMs",row.durationMs ?: 0);putString("origin",if(item.requestMetadata.extras?.getBoolean("manual")==true)"Manual" else "Context")}
+        val extras=Bundle().apply {putString("playbackRef",ref.wire());putString("occurrenceId",occurrence);putBoolean("playNext",item.requestMetadata.extras?.getBoolean("playNext")==true);putBoolean("manual",item.requestMetadata.extras?.getBoolean("manual")==true);putBoolean("localOnly",true);putLong("durationMs",row.durationMs ?: 0);putString("origin",if(item.requestMetadata.extras?.getBoolean("manual")==true)"Manual" else "Context")}
         return MediaItem.Builder().setMediaId(occurrence).setUri(uri).setMediaMetadata(MediaMetadata.Builder().setTitle(row.metadata.displayTitle).setArtist(row.metadata.artist.orEmpty()).setAlbumTitle(row.metadata.album.orEmpty()).setIsPlayable(true).setIsBrowsable(false).setExtras(extras).build()).build()
     }
     /** Same-session renewal can run before phone audio accepts the resumed version. Its device grant is
@@ -722,7 +975,7 @@ class SoundQLibraryService : MediaLibraryService() {
         return if(ref is PlaybackRef.Device) {check(renewal||localAccess());MediaGrant(ref,graph.session.version(),graph.phoneAudio.sourceAuthority(ref))}
         else MediaGrant(requireNotNull(scope),TrackId(item.mediaMetadata.extras!!.getLong("trackId")),item.mediaMetadata.extras!!.getBoolean("localOnly"),item.mediaMetadata.extras!!.getString("originalImportOperation")!=null)
     }
-    private fun resolve(items:List<MediaItem>,startIndex:Int=0,startPositionMs:Long=0,compose:((List<MediaItem>)->List<MediaItem>)?=null):List<MediaItem> {
+    private fun resolve(items:List<MediaItem>,startIndex:Int=0,startPositionMs:Long=0,remoteTrack:Track?=null,compose:((List<MediaItem>)->List<MediaItem>)?=null):List<MediaItem> {
         val scope=graph.session.capture()
         require(scope!=null||localAccess())
         require(items.size<=QueuePolicy.MAX_CONTEXT_TRACKS) // Eager controller requests stay bounded.
@@ -734,11 +987,11 @@ class SoundQLibraryService : MediaLibraryService() {
             val id=TrackId(item.mediaId.toLongOrNull() ?: throw IllegalArgumentException("Track ID required"))
             val originalOperation=item.requestMetadata.extras?.getString("originalImportOperation")
             val originalTrack=originalOperation?.let {graph.originalImports.playbackTrack(scope,id,it) ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}
-            val track=graph.track(id) ?: originalTrack ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+            val track=remoteTrack?.takeIf {it.id==id} ?: graph.track(id) ?: originalTrack ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
             val localOnly=originalOperation!=null || item.requestMetadata.extras?.getBoolean("localOnly")==true || !graph.session.remoteCurrent(scope)
             val occurrence=UUID.randomUUID().toString()
             val uri=Uri.parse("soundq://track/${id.value}/$occurrence")
-            val extra=Bundle().apply {putLong("trackId",id.value);putString("playbackRef",PlaybackRef.Server(graph.endpoint.identity,scope.accountId,id.value).wire());putString("occurrenceId",occurrence);putBoolean("manual",item.requestMetadata.extras?.getBoolean("manual")==true);putBoolean("localOnly",localOnly);putLong("durationMs",track.durationMs);putString("origin",if(item.requestMetadata.extras?.getBoolean("manual")==true)"Manual" else "Context")}
+            val extra=Bundle().apply {putLong("trackId",id.value);putString("playbackRef",PlaybackRef.Server(graph.endpoint.identity,scope.accountId,id.value).wire());putString("occurrenceId",occurrence);putBoolean("playNext",item.requestMetadata.extras?.getBoolean("playNext")==true);putBoolean("manual",item.requestMetadata.extras?.getBoolean("manual")==true);putBoolean("localOnly",localOnly);putLong("durationMs",track.durationMs);putString("origin",if(item.requestMetadata.extras?.getBoolean("manual")==true)"Manual" else "Context")}
             originalOperation?.let {extra.putString("originalImportOperation",it)}
 
             MediaItem.Builder().setMediaId(occurrence).setUri(uri).setMimeType("audio/*")
@@ -952,6 +1205,8 @@ class SoundQLibraryService : MediaLibraryService() {
             if(playerCommand==Player.COMMAND_PREPARE)renewPhoneGrants()
             if(account?.let { !graph.session.current(it) }==true) return SessionError.ERROR_PERMISSION_DENIED
 
+            val supersedesPlayback=playerCommand !in listOf(Player.COMMAND_GET_TIMELINE,Player.COMMAND_GET_CURRENT_MEDIA_ITEM,Player.COMMAND_GET_METADATA)
+            if(supersedesPlayback)continuation.command() // Native token retirement precedes service intent revisions.
             // Retire held PLAY_MIX at request admission, before Media3 queues the seek.
             if(playerCommand in setOf(
                 Player.COMMAND_CHANGE_MEDIA_ITEMS,Player.COMMAND_PLAY_PAUSE,Player.COMMAND_STOP,
@@ -962,7 +1217,7 @@ class SoundQLibraryService : MediaLibraryService() {
             ))selectionEpoch++
             // Admission precedes Media3's controller FIFO. Play and Pause have the same
             // command code; only the actual player call may change pending read intent.
-            if(playerCommand !in listOf(Player.COMMAND_GET_TIMELINE,Player.COMMAND_GET_CURRENT_MEDIA_ITEM,Player.COMMAND_GET_METADATA)) {
+            if(supersedesPlayback) {
                 graph.contextStarts.retire()
                 if(playerCommand in setOf(Player.COMMAND_STOP,Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,Player.COMMAND_SEEK_TO_MEDIA_ITEM,
                     Player.COMMAND_SEEK_TO_DEFAULT_POSITION,Player.COMMAND_SEEK_TO_NEXT,Player.COMMAND_SEEK_TO_PREVIOUS,
@@ -970,7 +1225,6 @@ class SoundQLibraryService : MediaLibraryService() {
                     (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.retirePerformanceTransport()
                 else (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.revokePerformance()
                 pendingArrangement=null;graph.timeline.cancelAudition()
-                continuation.command()
                 interruptions.command()
                 if(playerCommand !in listOf(Player.COMMAND_PLAY_PAUSE,Player.COMMAND_PREPARE))transport.retire()
             }
@@ -1009,6 +1263,7 @@ class SoundQLibraryService : MediaLibraryService() {
                             val prior=grants.keys.toSet()
                             val items=resolve(requests,0,0){next->next.toMutableList().apply {addAll(1,manual)}}
                             staged=grants.keys.filter {it !in prior}.toSet()
+                            radio?.topologyChanged(false)
                             transport.complete(owner,items,0,0)
                         }catch(_:Exception){staged.forEach(grants::remove);transport.fail(owner)}
                     }
@@ -1022,6 +1277,7 @@ class SoundQLibraryService : MediaLibraryService() {
                     require(start in next.indices)
                     next.toMutableList().apply {addAll(start+1,manual)}
                 }
+                radio?.topologyChanged(false)
                 Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(resolved,start,startPositionMs))
             }catch(_:Exception){transport.rejectSelection();Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))}
         }

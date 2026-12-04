@@ -177,6 +177,7 @@ struct WorkerDeck::Impl {
     Batch current{}, pending{};
     uint32_t rate = 0;
     double pendingSpeed = 1, submittedSpeed = 1;
+    uint64_t submittedRateReceipt = 0;
     bool unloading = false;
     uint64_t extent = 0, submittedExtent = 0, pendingReceipt = 0, retirementReceipt = 0, seekReceipt = 0;
     WorkerStats controlStats{};
@@ -346,6 +347,7 @@ struct WorkerDeck::Impl {
         if (seq == 0 || !engine.assignPaged(deck, seq, intended.generation,
                 {extent, rate, intended.identity, pendingSpeed}, window(pending))) return false;
         submittedSpeed = pendingSpeed;
+        submittedRateReceipt = seq;
         submittedExtent = extent;
         pendingReceipt = seq;
         pendingState = Pending::Submitted;
@@ -422,6 +424,7 @@ struct WorkerDeck::Impl {
             if (seq != 0 && (sealing ? engine.publishWindowEnd(deck, seq, intended.generation, window(pending), extent, pendingSpeed) : retimed ? engine.publishWindowRate(deck, seq, intended.generation, window(pending), pendingSpeed)
                                      : engine.publishWindow(deck, seq, intended.generation, window(pending)))) {
                 submittedSpeed = pendingSpeed;
+                if (retimed) submittedRateReceipt = seq;
                 submittedExtent = extent;
                 pendingReceipt = seq;
                 pendingState = Pending::Submitted;
@@ -682,6 +685,12 @@ bool WorkerDeck::setSpeed(double speed) {
 }
 double WorkerDeck::speed() const noexcept { return impl_->intended.speed; }
 double WorkerDeck::appliedSpeed() const noexcept { return impl_->submittedSpeed; }
+bool WorkerDeck::speedSettled(double speed, uint64_t completedStructural) const noexcept {
+    const auto& p = *impl_;
+    // setSpeed fences obsolete unpublished work, but cannot retract a rate
+    // already submitted to the FIFO. Wait for the last rate-bearing window.
+    return p.submittedSpeed == speed && p.submittedRateReceipt != 0 && completedStructural >= p.submittedRateReceipt;
+}
 bool WorkerDeck::retire() {
     auto& p = *impl_;
     uint64_t receipt = p.phase == Impl::Phase::Retiring ? p.retirementReceipt : 0;

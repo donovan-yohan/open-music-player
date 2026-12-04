@@ -16,38 +16,29 @@ import com.soundq.android.playback.*
 import com.soundq.designsystem.*
 
 /** Presentation only. Positions come from accepted playback; no UI timer or optimistic cursor. */
-private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val destination:ClockDestination) {
-    private val scope=listOf(p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.sessionIdentity,p.source,p.localOnly)
-    private val origin=p.selectionIncarnation to p.selectedOccurrence
-    private var selection=origin
-    private var adopted=false
+private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:PlayerClockMode,destination:ClockDestination,appendRequest:String?) {
+    private val custody=ClockSeekCustody(origin,destination,appendRequest)
     private var active=true
     var pending by mutableStateOf(true)
     var failure by mutableStateOf(false)
     fun accepts(p:PlaybackProjection,currentMode:PlayerClockMode):Boolean {
-        if(!active)return false
-        if(currentMode!=mode||p.connection!=PlaybackProjection.Connection.Connected||
-            scope!=listOf(p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.sessionIdentity,p.source,p.localOnly)) {
-            active=false;return false
-        }
-        val next=p.selectionIncarnation to p.selectedOccurrence
-        if(next==selection)return true
-        // Only the captured inverse destination may replace the admitted source once.
-        // Controller onMediaItemTransition + publish can retire that selection twice;
-        // a further transition (including same-ID ABA) is not this request's destination.
-        val delta=p.selectionIncarnation-origin.first
-        if(!adopted&&destination.occurrence!=origin.second&&p.selectedOccurrence==destination.occurrence&&delta in 1L..2L) {
-            selection=next;adopted=true;return true
-        }
-        active=false;return false
+        active=active&&currentMode==mode&&custody.accepts(p)
+        return active
     }
 }
-@Composable internal fun FullPlayerClock(p:PlaybackProjection,seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit) =
-    FullPlayerClock(p,seek,routeCurrent={true},songContent=null)
+@Composable internal fun FullPlayerClock(p:PlaybackProjection,seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit) =
+    PlayerClockContent(p,seek,routeCurrent={true},songContent=null)
 
 @Composable internal fun FullPlayerClock(
     p:PlaybackProjection,
     seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit,
+    routeCurrent:()->Boolean,
+    songContent:(@Composable (Long?, ((Long)->Unit)?)->Unit)?,
+) = PlayerClockContent(p,{captured,mode,position,valid,_,done->seek(captured,mode,position,valid,done)},routeCurrent,songContent)
+
+@Composable private fun PlayerClockContent(
+    p:PlaybackProjection,
+    seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit,
     routeCurrent:()->Boolean,
     songContent:(@Composable (Long?, ((Long)->Unit)?)->Unit)?,
 ) {
@@ -75,10 +66,11 @@ private class ClockSeekReceipt(p:PlaybackProjection,val mode:PlayerClockMode,val
     fun commit(position:Long) {
         if(!enabled||!routeCurrent()||!live.get()||currentIdentity!=identity||receipt?.pending==true)return
         val destination=clock.destination(position) ?: return
-        val admitted=ClockSeekReceipt(p,mode,destination)
+        val request=java.util.UUID.randomUUID().toString()
+        val admitted=ClockSeekReceipt(p,mode,destination,request.takeIf {songContent==null})
         receipt=admitted
         val valid={live.get()&&routeCurrent()&&(songContent==null||currentIdentity==identity)&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
-        seek(p,mode,position,valid) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
+        seek(p,mode,position,valid,request) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
     }
     if(songContent==null)Row(Modifier.selectableGroup().testTag("player-clock-choice"),verticalAlignment=Alignment.CenterVertically) {
         PlayerClockMode.entries.forEach {choice->

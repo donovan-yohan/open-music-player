@@ -11,7 +11,9 @@ data class ListeningPreferences(
 ) {
     init {require(crossfadeSeconds in 0..12)}
 }
-enum class EndOfQueue { Off, ShuffleLibrary }
+enum class EndOfQueue(internal val token: String) {
+    Off("off"), ShuffleLibrary("shuffleLibrary"), SimilarTrackRadio("similarTrackRadio"),
+}
 enum class SwipeQueue { AddToQueue, PlayNext }
 enum class KeyNotation(val wire:String) {
     Camelot("camelot"), Musical("musical");
