@@ -8,6 +8,19 @@ final _remoteBindings = Expando<SignedAudioSourceBinding>();
 final _cachedMp3Grants = Expando<CachedQueueMp3Grant>();
 final _coldMp3Grants = Expando<SignedAudioDescriptor>();
 
+// Catalog timing admitted on the explicit-download tier, not a source grant
+// or decoder measurement. Keep it separate from signed/cache MP3 timing.
+final _playlistDownloadDurations = Expando<Duration>();
+
+MediaItem withPlaylistDownloadDuration(MediaItem item, Duration duration) {
+  final timed = item.copyWith(duration: duration);
+  _playlistDownloadDurations[timed] = duration;
+  return timed;
+}
+
+Duration? playlistDownloadDurationForItem(MediaItem item) =>
+    _playlistDownloadDurations[item];
+
 bool _matchesColdQueueMp3(MediaItem item, SignedAudioDescriptor descriptor) =>
     item.id == descriptor.trackId.toString() &&
     localArtifactPath(item) == null &&
@@ -96,6 +109,14 @@ MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
       cold != null && _matchesColdQueueMp3(to, cold) ? cold : null;
   final grant = cachedQueueMp3GrantFor(from);
   _cachedMp3Grants[to] = grant != null && grant._matches(to) ? grant : null;
+  final downloadDuration = playlistDownloadDurationForItem(from);
+  if (downloadDuration != null &&
+      to.duration == downloadDuration &&
+      to.id == from.id &&
+      localArtifactPath(to) == localArtifactPath(from) &&
+      to.extras?['preparedAudio'] != true) {
+    _playlistDownloadDurations[to] = downloadDuration;
+  }
   copyPlaybackAnalysisOrigin(from, to);
   return to;
 }

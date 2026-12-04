@@ -12,8 +12,8 @@ void _rotatedContinueCases(TestWidgetsFlutterBinding binding) {
         empty: false,
         name: 'Straight ferry',
         tracks: const {
-          19: (title: 'Harbor', durationMs: 2527),
-          27: (title: 'Echo', durationMs: 6092),
+          19: (title: 'Harbor', durationMs: _straightHarborWavMs),
+          27: (title: 'Echo', durationMs: _straightEchoWavMs),
         });
     playlist.ids
       ..clear()
@@ -113,6 +113,10 @@ void _rotatedContinueCases(TestWidgetsFlutterBinding binding) {
       await _routeUntil(
           tester, () => state.isPlaying && state.snapshot.cues.length == 4);
       expect(state.playbackContext?.kind, PlaybackContextKind.playlist);
+      expect(
+        state.snapshot.cues.map((cue) => cue.sourceDuration.inMilliseconds),
+        [_straightHarborWavMs, ...List.filled(3, _straightEchoWavMs)],
+      );
       await tester.runAsync(f.seedRecordedGeneration);
       await tester.runAsync(() => tester.tap(find.byTooltip('Open queue')));
       await _routeUntil(
