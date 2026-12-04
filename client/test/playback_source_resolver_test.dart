@@ -145,6 +145,7 @@ void main() {
           {...track, 'duration_ms': invalid},
         // A copied map is not an ordinary playlist dispatch.
         {...tagged},
+        {...track, 'playlistDownloadDurationMs': 101731},
       ]) {
         final item = await resolver.resolveTrack(payload);
         expect(item.duration, const Duration(seconds: 101));

@@ -2350,13 +2350,29 @@ class DiscoveryPreviewHandoffTest {
             f.drain("first ordinary Play") { f.hw.played.size == 1 && f.player.isPlaying }
             val same = f.hw.identity(0)
             val revision = f.revision
+            val occurrence = checkNotNull(f.player.currentMediaItem).mediaId
+            val traversal = f.hw.traversal(0)
+            // Prepare's deferred Pause can be superseded by explicit Play. Start
+            // the repeat oracle at the first acknowledged Play, not at Prepare.
+            val firstPlay = f.hw.transport.toList()
+            assertEquals(listOf(9, 1), firstPlay.takeLast(2).map { it.operation })
             f.hw.cursor(0, 6000)
             f.hw.eof(0)
             f.drain("natural repeat Seek and fresh Play") { f.hw.played.size >= 2 && f.player.isPlaying }
             f.settled()
             assertEquals(revision, f.revision)
             assertEquals(same, f.hw.identity(0))
-            assertEquals(listOf(9, 7, 2, 9, 1, 3, 1), f.hw.transport.map { it.operation })
+            val repeatCommands = f.hw.transport.drop(firstPlay.size)
+            assertEquals(listOf(3, 1), repeatCommands.map { it.operation })
+            assertTrue((listOf(firstPlay.last()) + repeatCommands).all {
+                it.deck == 0 && it.identity == same && it.generation == same && !it.playingBefore
+            })
+            assertEquals(listOf(6000L, 0L), repeatCommands.map { it.position })
+            assertEquals(traversal + 1, f.hw.traversal(0))
+            assertEquals(occurrence, f.player.currentMediaItem?.mediaId)
+            assertEquals(listOf(occurrence), f.completed)
+            assertEquals(listOf(0, 0), f.hw.played.toList())
+            assertTrue(f.hw.isPlaying(0) && f.player.isPlaying)
             assertEquals(1, f.hw.acceptedLoads.size)
             println("same-revision repeat $revision: ${f.hw.transport}")
         }

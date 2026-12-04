@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -689,7 +692,46 @@ def extract_spectral_bands(
     }
 
 
-def load_beat_this_signal(audio_path: Path) -> np.ndarray:
+def can_offer_source_pcm(signal: np.ndarray, rate: int) -> bool:
+    frames = signal.shape[0]
+    channels = signal.shape[1] if signal.ndim == 2 else 1
+    return (8000 <= rate <= 48000 and 1 <= channels <= 2 and frames > 0
+            and frames * channels * 4 <= 512 << 20)
+
+
+def fingerprint_source_pcm(signal: np.ndarray, rate: int) -> dict[str, object] | None:
+    """Describe the actual native samples before downmixing and resampling."""
+    frames = signal.shape[0]
+    channels = signal.shape[1] if signal.ndim == 2 else 1
+    digest = hashlib.sha256()
+    for offset in range(0, frames, 8192):
+        page = np.asarray(signal[offset : offset + 8192], dtype=">f4", order="C")
+        if not np.isfinite(page).all():
+            return None
+        digest.update(memoryview(page).cast("B"))
+    return {"rate_hz": int(rate), "frames": frames, "channels": channels, "sha256": digest.hexdigest()}
+
+
+def fingerprint_source_timing(audio_path: Path, signal: np.ndarray, rate: int) -> dict[str, object] | None:
+    pcm = fingerprint_source_pcm(signal, rate)
+    if pcm is None:
+        return None
+    digest = hashlib.sha256()
+    encoded_bytes = 0
+    # Hash the same completed private snapshot opened for MIR and FFmpeg.
+    # The Go parent can kill this optional phase without losing ordinary MIR.
+    with audio_path.open("rb") as audio:
+        while chunk := audio.read(64 << 10):
+            encoded_bytes += len(chunk)
+            if encoded_bytes > 512 << 20:
+                return None
+            digest.update(chunk)
+    return {"pcm": pcm, "encoded_sha256": digest.hexdigest(), "encoded_bytes": encoded_bytes}
+
+
+def load_beat_this_signal(
+    audio_path: Path, *, source_buffer: list[tuple[np.ndarray, int]] | None = None
+) -> np.ndarray:
     """Decode and resample exactly as Beat This 1.1.0 does before its STFT."""
     from beat_this.inference import load_audio
 
@@ -697,10 +739,17 @@ def load_beat_this_signal(audio_path: Path) -> np.ndarray:
     signal = np.asanyarray(signal)
     if signal.ndim == 0:
         signal = signal.reshape(1)
-    elif signal.ndim == 2:
-        signal = signal.mean(1)
-    elif signal.ndim != 1:
+    elif signal.ndim not in (1, 2):
         raise ValueError(f"Expected 1D or 2D signal, got shape {signal.shape}")
+    if source_buffer is not None and can_offer_source_pcm(signal, sample_rate):
+        # Keep the same native array without copying it; hash only after MIR
+        # has been flushed and Go grants the remaining optional budget.
+        source_buffer.append((signal, sample_rate))
+    if signal.ndim == 2:
+        signal = signal.mean(1)
+    # One-shot soxr resamples this complete signal; no seek, crop or offset.
+    # The centered STFT and Beat This's frame-index/FPS postprocessor keep
+    # timestamp zero at the start of these decoded samples.
     if sample_rate != BEAT_THIS_SAMPLE_RATE:
         import soxr
 
@@ -723,13 +772,17 @@ def analyze(
     low_weight: float = LOW_BAND_WEIGHT,
     mid_weight: float = MID_BAND_WEIGHT,
     high_weight: float = HIGH_BAND_WEIGHT,
+    source_buffer: list[tuple[np.ndarray, int]] | None = None,
 ) -> dict[str, object]:
     if not audio_path.is_file():
         raise ValueError(f"audio file does not exist: {audio_path}")
     if not model_path.is_file():
         raise ValueError(f"beat model does not exist: {model_path}")
 
-    signal = load_beat_this_signal(audio_path)
+    if source_buffer is not None:
+        signal = load_beat_this_signal(audio_path, source_buffer=source_buffer)
+    else:
+        signal = load_beat_this_signal(audio_path)
     if signal.size < MIN_BEAT_THIS_SAMPLES:
         return empty_mir_result() | extract_spectral_bands(
             signal,
@@ -855,11 +908,14 @@ def main() -> None:
     parser.add_argument("--mid-weight", type=float, default=MID_BAND_WEIGHT)
     parser.add_argument("--high-weight", type=float, default=HIGH_BAND_WEIGHT)
     args = parser.parse_args()
+    source_buffer: list[tuple[np.ndarray, int]] | None = None
     if args.check:
         result = check_runtime(args.model)
     else:
         if args.audio is None:
             parser.error("audio is required unless --check is used")
+        if os.environ.get("OMP_MIR_SOURCE_TIMING_OFFER") == "1":
+            source_buffer = []
         result = analyze(
             args.audio,
             args.model,
@@ -870,8 +926,14 @@ def main() -> None:
             low_weight=args.low_weight,
             mid_weight=args.mid_weight,
             high_weight=args.high_weight,
+            source_buffer=source_buffer,
         )
-    print(json.dumps(result, separators=(",", ":")))
+    if source_buffer:
+        result = {**result, "source_pcm_offer": True}
+    print(json.dumps(result, separators=(",", ":")), flush=True)
+    if args.audio is not None and source_buffer and sys.stdin.buffer.read(1) == b"1":
+        proof = fingerprint_source_timing(args.audio, *source_buffer[0])
+        print(json.dumps(proof, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 #include "device_transport_file.h"
 #include "device_transport_output.h"
 #include "soundq_transport_device.h"
+#include "soundq_deck_mixer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -188,6 +189,12 @@ namespace {
 sq_transport_result check(const sq_transport_device *host, uint64_t owner) {
   if (!host || !owner) return SQ_TRANSPORT_INVALID;
   return host->owner == owner ? SQ_TRANSPORT_OK : SQ_TRANSPORT_WRONG_OWNER;
+}
+
+sq_transport_result check_deck_traversal(const tr::DeckSnapshot &deck, const tr::MasterSlotKey &key) {
+  if (deck.identity != key.identity || deck.generation != key.generation) return SQ_TRANSPORT_STALE_SOURCE;
+  if (deck.traversalRevision != key.traversalRevision) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  return SQ_TRANSPORT_OK;
 }
 
 sq_transport_result attach_file(sq_transport_device *h, uint64_t owner, uint32_t slot,
@@ -893,8 +900,8 @@ sq_transport_result sq_transport_file_poll(sq_transport_device *h, uint64_t owne
   return status;
 }
 
-sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
-                                         sq_transport_snapshot_v2 *out) {
+static sq_transport_result poll_slots(sq_transport_device *h, uint64_t owner,
+                                      sq_transport_snapshot_v2 *out, uint64_t *plays) {
   if (!out) return SQ_TRANSPORT_INVALID;
   *out = {};
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
@@ -915,8 +922,29 @@ sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
     out->slots[slot].transport = common;
     fill_snapshot(h->slots[slot], snapshot.decks[slot], out->slots[slot].transport);
     out->slots[slot].file = h->slots[slot].file_state();
+    if (plays) {
+      const auto &d = h->slots[slot];
+      const auto &deck = snapshot.decks[slot];
+      // Snapshot publication can precede the post-block frontier. Also do
+      // not carry old callback evidence across an accepted replacement.
+      if (deck.appliedPlaySequence <= complete && d.file && !d.file->retiring &&
+          deck.identity == d.source.identity && deck.generation == d.source.generation)
+        plays[slot] = deck.appliedPlaySequence;
+    }
   }
   return status;
+}
+
+sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
+                                         sq_transport_snapshot_v2 *out) {
+  return poll_slots(h, owner, out, nullptr);
+}
+
+sq_transport_result sq_transport_poll_play_v1(sq_transport_device *h, uint64_t owner,
+                                              sq_transport_play_snapshot_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  return poll_slots(h, owner, &out->snapshot, out->applied_play_sequences);
 }
 
 sq_transport_result sq_transport_loop_submit_v1(sq_transport_device *h, uint64_t owner,
@@ -1026,10 +1054,10 @@ sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *h, uint64
   tr::Snapshot snapshot;
   if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
   const auto &deck = snapshot.decks[c->slot];
-  if (c->source_id != deck.identity || c->generation != deck.generation) return SQ_TRANSPORT_STALE_SOURCE;
   // A signed deck's traversal changes only on structural commands. The one
   // outstanding FIFO admission keeps this capture valid through consumption.
-  if (c->traversal_revision != deck.traversalRevision) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  if (const auto status = check_deck_traversal(deck, {c->source_id, c->generation, c->traversal_revision});
+      status != SQ_TRANSPORT_OK) return status;
   if (d.top || deck.scratching || deck.rate <= 0) return SQ_TRANSPORT_BAD_STATE;
   d.settle_window(complete);
   if (c->target_frame < 0 || c->target_frame >= d.source.frames ||
@@ -1070,20 +1098,22 @@ sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *h, uint64_t
   return SQ_TRANSPORT_OK;
 }
 
-sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_t owner,
-    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence, bool allow_eq) {
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
-  if (!c || !c->output_stream_epoch || !std::isfinite(c->value) ||
-      c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_PFL)
+  if (!c || !c->output_stream_epoch || !std::isfinite(c->value)) return SQ_TRANSPORT_INVALID;
+  const bool eq = allow_eq && c->operation >= SQ_TRANSPORT_MIXER_EQ_LOW &&
+      c->operation <= SQ_TRANSPORT_MIXER_EQ_HIGH;
+  if (!eq && (c->operation < SQ_TRANSPORT_MIXER_FILTER || c->operation > SQ_TRANSPORT_MIXER_PFL))
     return SQ_TRANSPORT_INVALID;
   const bool pair = c->operation == SQ_TRANSPORT_MIXER_CROSSFADER ||
       c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
   const bool filter = c->operation == SQ_TRANSPORT_MIXER_FILTER;
   const bool pfl = c->operation == SQ_TRANSPORT_MIXER_PFL;
   if ((pair ? c->slot != SQ_TRANSPORT_MIXER_PAIR : c->slot >= SQ_TRANSPORT_SLOT_COUNT) ||
-      c->value < (filter ? -1 : 0) || c->value > 1 ||
+      c->value < (eq ? -6 : filter ? -1 : 0) || c->value > (eq ? 6 : 1) ||
       (pfl && c->value != 0 && c->value != 1) ||
       (c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS && c->value != 0))
     return SQ_TRANSPORT_INVALID;
@@ -1137,10 +1167,25 @@ sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_
       accepted = engine.bypassMixerCrossfader(next, epoch, {key(0), key(1)}); break;
     case SQ_TRANSPORT_MIXER_PFL:
       accepted = engine.setMixerCue(next, epoch, slot, key(c->slot), c->value == 1); break;
+    case SQ_TRANSPORT_MIXER_EQ_LOW: case SQ_TRANSPORT_MIXER_EQ_MID: case SQ_TRANSPORT_MIXER_EQ_HIGH: {
+      const auto band = c->operation == SQ_TRANSPORT_MIXER_EQ_LOW ? tr::mixer::EqBand::Low :
+        c->operation == SQ_TRANSPORT_MIXER_EQ_MID ? tr::mixer::EqBand::Mid : tr::mixer::EqBand::High;
+      accepted = engine.setMixerEq(next, epoch, slot, key(c->slot), band, c->value); break;
+    }
   }
   if (!accepted) return SQ_TRANSPORT_CORE_REJECTED;
   *sequence = h->structural = ++h->sequence;
   return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  return mixer_submit(h, owner, c, sequence, false);
+}
+
+sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  return mixer_submit(h, owner, c, sequence, true);
 }
 
 sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *h, uint64_t owner,
@@ -1259,8 +1304,8 @@ sq_transport_result sq_transport_start_output(sq_transport_device *h, uint64_t o
   return sq_device_start(h->device) == SQ_DEVICE_OK ? SQ_TRANSPORT_OK : SQ_TRANSPORT_DEVICE_ERROR;
 }
 
-sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t owner, uint32_t slot,
-    const sq_transport_command_v1 *c, uint64_t *sequence) {
+static sq_transport_result control(sq_transport_device *h, uint64_t owner, uint32_t slot,
+    const sq_transport_command_v1 *c, uint64_t *sequence, const sq_transport_play_pause_command_v1 *key = nullptr) {
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
@@ -1268,6 +1313,11 @@ sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t own
       c->operation < SQ_TRANSPORT_PLAY || c->operation > SQ_TRANSPORT_SET_BASE_SPEED) return SQ_TRANSPORT_INVALID;
   auto &d = h->slots[slot];
   const auto op = c->operation;
+  if (key) {
+    if (!key->output_stream_epoch || !key->traversal_revision ||
+        (op != SQ_TRANSPORT_PLAY && op != SQ_TRANSPORT_PAUSE)) return SQ_TRANSPORT_INVALID;
+    if (key->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  }
   const bool gesture_op = op >= SQ_TRANSPORT_TOP_BEGIN && op <= SQ_TRANSPORT_RIM_RETURN;
   if ((gesture_op ? (!c->gesture || !c->event_order) : (c->gesture || c->event_order)) ||
       (op != SQ_TRANSPORT_TOP_MOVE && c->event_time_ns) ||
@@ -1275,6 +1325,7 @@ sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t own
        op != SQ_TRANSPORT_RIM_STEP && op != SQ_TRANSPORT_SET_BASE_SPEED && c->value != 0)) return SQ_TRANSPORT_INVALID;
   if (c->source_id != d.source.identity || c->generation != d.source.generation)
     return SQ_TRANSPORT_STALE_SOURCE;
+  if (key && (!d.file || !d.explicit_commit)) return SQ_TRANSPORT_BAD_STATE;
   if (d.file && (d.file->retiring || (d.file->state.phase == SQ_TRANSPORT_FILE_FAILED &&
                                       op != SQ_TRANSPORT_PAUSE))) return SQ_TRANSPORT_BAD_STATE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
@@ -1300,16 +1351,28 @@ sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t own
       (op == SQ_TRANSPORT_RIM_STEP && (!valid_speed(v) || v < d.source.base_speed * .75 ||
                                       v > d.source.base_speed * 1.25))) return SQ_TRANSPORT_INVALID;
   if (h->pending()) return SQ_TRANSPORT_BUSY;
-  d.retiring_pcm.reset();
-  d.settle_window(h->structural);
+  if (!key) {
+    d.retiring_pcm.reset();
+    d.settle_window(h->structural);
+  }
 
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
   const bool needs_file_taps = d.file && (op == SQ_TRANSPORT_PLAY || op == SQ_TRANSPORT_TOP_BEGIN);
-  if (starts_rim || op == SQ_TRANSPORT_SEEK_PAUSED || needs_file_taps) {
+  if (key || starts_rim || op == SQ_TRANSPORT_SEEK_PAUSED || needs_file_taps) {
     tr::Snapshot snapshot;
     if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
     const auto &deck = snapshot.decks[slot];
-    if (deck.identity != c->source_id || deck.generation != c->generation) return SQ_TRANSPORT_BUSY;
+    if (key) {
+      // The idle post-block frontier above precedes this snapshot. Only this
+      // serialized owner can enqueue a traversal change; callback motion,
+      // scratch moves, loop wraps and EOF do not change the key. An older
+      // captured FIFO head can delay Play/Pause, not retarget it.
+      if (const auto status = check_deck_traversal(deck, {c->source_id, c->generation, key->traversal_revision});
+          status != SQ_TRANSPORT_OK) return status;
+      d.settle_window(h->structural);
+    } else if (deck.identity != c->source_id || deck.generation != c->generation) {
+      return SQ_TRANSPORT_BUSY;
+    }
     if ((starts_rim && !deck.playing) || (op == SQ_TRANSPORT_SEEK_PAUSED && deck.playing))
       return SQ_TRANSPORT_BAD_STATE;
     // READY describes tap coverage, not the existence of forward audio.
@@ -1359,6 +1422,21 @@ sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t own
   if (gesture_op) d.event_order = c->event_order;
   *sequence = op == SQ_TRANSPORT_TOP_MOVE ? h->sequence : h->structural;
   return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t owner, uint32_t slot,
+    const sq_transport_command_v1 *c, uint64_t *sequence) {
+  return control(h, owner, slot, c, sequence);
+}
+
+sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_play_pause_command_v1 *c, uint64_t *sequence) {
+  if (!c) {
+    if (sequence) *sequence = 0;
+    return SQ_TRANSPORT_INVALID;
+  }
+  const sq_transport_command_v1 command{c->source_id, c->generation, 0, 0, 0, 0, c->operation, 0};
+  return control(h, owner, c->slot, &command, sequence, c);
 }
 
 sq_transport_result sq_transport_control(sq_transport_device *h, uint64_t owner,

@@ -246,6 +246,17 @@ SQ_API sq_transport_result sq_transport_detach_v2(sq_transport_device *host, uin
 SQ_API sq_transport_result sq_transport_poll_v2(sq_transport_device *host, uint64_t owner,
     sq_transport_snapshot_v2 *out);
 
+/* Optional extension of the same poll. Index each receipt by its slot in
+ * snapshot, whose callback owner, epoch, source, generation and traversal
+ * are its key. Zero means no matching post-block Play; a refill, Pause or
+ * natural end never writes a Play receipt. v1 and v2 layouts are unchanged. */
+typedef struct sq_transport_play_snapshot_v1 {
+  sq_transport_snapshot_v2 snapshot;
+  uint64_t applied_play_sequences[SQ_TRANSPORT_SLOT_COUNT];
+} sq_transport_play_snapshot_v1;
+SQ_API sq_transport_result sq_transport_poll_play_v1(sq_transport_device *host, uint64_t owner,
+    sq_transport_play_snapshot_v1 *out);
+
 /* One off-renderer candidate per occupied, explicitly committed file slot.
  * Stage consumes the FD under v2 rules, without changing either live deck.
  * Every operation is keyed to the same output, incumbent and candidate. */
@@ -303,6 +314,8 @@ enum {
   SQ_TRANSPORT_MIXER_FILTER = 1, SQ_TRANSPORT_MIXER_FADER = 2,
   SQ_TRANSPORT_MIXER_CROSSFADER = 3, SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS = 4,
   SQ_TRANSPORT_MIXER_PFL = 5,
+  /* Opcode 6 is intentionally unsupported here. */
+  SQ_TRANSPORT_MIXER_EQ_LOW = 7, SQ_TRANSPORT_MIXER_EQ_MID = 8, SQ_TRANSPORT_MIXER_EQ_HIGH = 9,
   SQ_TRANSPORT_MIXER_PAIR = 2,
   SQ_TRANSPORT_STALE_EPOCH = 11,
   SQ_TRANSPORT_ROUTE_UNAVAILABLE = 12
@@ -424,6 +437,11 @@ SQ_API sq_transport_result sq_transport_close_vacant_a_v1(sq_transport_device **
  * to 0. BUSY does not retain intent. No mixer control starts a deck. */
 SQ_API sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Same command and post-block receipt as v1. Additionally admits ±6 dB
+ * EQ_LOW/MID/HIGH on one exact deck. 0 dB is flat. EQ precedes the sweep
+ * filter and all DJ attenuation; PFL uses the same pre-fader tone tap. */
+SQ_API sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
  * zero sequence/epoch; otherwise epoch is the submitted epoch, even on
@@ -537,6 +555,18 @@ SQ_API sq_transport_result sq_transport_hotcue_submit_v1(sq_transport_device *ho
  * Continue poll_v2 for current traversal and worker service. */
 SQ_API sq_transport_result sq_transport_hotcue_read_v1(sq_transport_device *host, uint64_t owner,
     uint32_t slot, sq_transport_hotcue_receipt_v1 *out);
+
+/* Ordinary Play/Pause on an explicitly committed v2 file. Use the exact
+ * poll_v2 key captured with the intent. Only SQ_TRANSPORT_PLAY and
+ * SQ_TRANSPORT_PAUSE are accepted. A BUSY retry must keep the same key.
+ * OK queues on the shared structural lane; failures set sequence to zero.
+ * Observe the post-block frontier and current state via poll_v2. */
+typedef struct sq_transport_play_pause_command_v1 {
+  uint64_t output_stream_epoch, source_id, generation, traversal_revision;
+  uint32_t operation, slot;
+} sq_transport_play_pause_command_v1;
+SQ_API sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_play_pause_command_v1 *command, uint64_t *sequence);
 
 #ifdef __cplusplus
 }

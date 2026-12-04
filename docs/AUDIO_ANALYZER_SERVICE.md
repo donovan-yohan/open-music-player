@@ -14,6 +14,7 @@ The analyzer is disabled unless `ANALYZER_BASE_URL` is set or `ANALYZER_ENABLED=
 | `ANALYZER_BASE_URL` | empty | Service root URL. The backend posts to `/analyze` below this root. Example: `http://localhost:18190`. |
 | `ANALYZER_AUTH_TOKEN` | empty | Optional bearer token sent in the `Authorization` header. |
 | `ANALYZER_TIMEOUT_MS` | `90000` | Per-request timeout. The processor also caps the analysis goroutine at two minutes. |
+| `ANALYZER_SOURCE_TIMING_PROOF` | `false` | Backend opt-in for the optional timing receipt. Enable only after upgrading and draining all older analysis result writers. |
 
 The analyzer container also accepts:
 
@@ -35,6 +36,55 @@ Crossovers and weights are explicit tuning knobs. The shipped
 `600 Hz / 4 kHz` is the documented Mixxx-style crossover alternative. Change
 these only as one analyzer deployment and bump the analyzer provenance when
 the defaults change so stored artifacts are rolled forward.
+
+## Optional exact-source timing receipt
+
+`provenance.source_timing_receipt` may accompany a completed analyzer result:
+
+| Field | Version 1 contract |
+| --- | --- |
+| `version` | `1` |
+| `source_sha256` | `sha256:` followed by 64 lowercase hex digits, from the completed local encoded download. |
+| `encoded_bytes` | Exact byte count of that download. |
+| `source_rate_hz` | Exact native decoded sample rate, not the waveform rate. |
+| `source_frames` | Exact number of retained decoded frames per channel. |
+| `source_time_origin_frame` | `0`: model timestamp zero means the first retained PCM frame, not a container timestamp or encoder input offset. |
+
+The analyzer only issues the receipt when a bounded native-rate FFmpeg decode and
+the actual Beat This input (before downmix/resampling) produce the same complete,
+ordered PCM sequence. Equal media durations or equal frame counts do not suffice.
+Otherwise ordinary analysis remains available with no receipt. An upgraded
+result writer replaces or removes the prior receipt on a successful result.
+
+The backend opts in with the private `X-OpenMusicPlayer-Source-Timing-Budget-Ms`
+request header. It sends the remaining milliseconds to the earlier of its HTTP
+client timeout and context deadline, minus two seconds. The analyzer starts this
+budget on its monotonic clock at request receipt and also reserves two seconds
+before its own deadline. The caller's two-second reserve must cover time from
+budget calculation to receipt plus proof cleanup and response delivery; this
+protocol cannot guarantee delivery under arbitrary transit delays. The ordinary
+analysis itself must also finish in time for the caller to receive it.
+
+The backend still sends `X-OpenMusicPlayer-Source-Timing-Deadline-Ms` for older
+opt-in workers, whose absolute cutoff still depends on clock synchronization.
+An upgraded analyzer only uses that wall-clock cutoff if the budget header is
+absent, and clamps legacy authorization to three seconds from request receipt.
+Invalid or expired authorization does not start proof. Once ordinary MIR is
+ready, both hashes and the independent FFmpeg comparison share at most three
+seconds of budget and are canceled at the analyzer's optional cutoff if it
+comes first. If proof fails or times out, the analyzer returns the ordinary
+result. Older clients and workers can exchange ordinary results without proof.
+
+Roll out the backend result-writer change first, with the flag off, and drain
+all old writers before enabling it. Old writers merge provenance and can leave
+a previous receipt attached to a replacement result; merely disabling requests
+again does not make rolling back those writers safe after receipts exist. Do not
+enable during mixed-writer operation or requeue existing rows to enable it.
+
+This is provenance for the analyzer's own timing, not for overrides or timing
+from another source. A consumer can only use it on a completed analyzed result
+and must independently verify the encoded bytes, decoded extent, and playback
+decoder's zero convention. It does not make a beat detector estimate exact.
 
 ## Service contract
 

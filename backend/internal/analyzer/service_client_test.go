@@ -23,6 +23,56 @@ func TestNewServiceClientDisabledWithoutBaseURL(t *testing.T) {
 	}
 }
 
+func TestSourceTimingRequestWithOlderWorkerContract(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		optIn      bool
+		timeout    time.Duration
+		wantHeader bool
+	}{
+		{"disabled", false, 5 * time.Second, false},
+		{"missing-deadline", true, -1, false},
+		{"no-slack", true, time.Second, false},
+		{"opt-in", true, 5 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get(SourceTimingDeadlineHeader); (got != "") != tc.wantHeader {
+					t.Errorf("optional deadline header = %q, expect presence %v", got, tc.wantHeader)
+				}
+				if got := r.Header.Get(SourceTimingBudgetHeader); (got != "") != tc.wantHeader {
+					t.Errorf("optional budget header = %q, expect presence %v", got, tc.wantHeader)
+				}
+				// The old worker ignores unknown headers and emits no timing proof.
+				// Ensure the client has not changed the ordinary JSON request at all.
+				var body struct {
+					SchemaVersion int    `json:"schema_version"`
+					TrackID       int64  `json:"track_id"`
+					StorageKey    string `json:"storage_key"`
+				}
+				dec := json.NewDecoder(r.Body)
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&body); err != nil || body.SchemaVersion != SchemaVersion || body.TrackID != 42 || body.StorageKey != "test" {
+					t.Errorf("old request contract: %+v (%v)", body, err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write([]byte(`{"schema_version":1,"summary":{"duration_ms":10},"provenance":{"analyzer":"old","analyzer_version":"old-v1"}}`))
+			}))
+			defer server.Close()
+			client, err := NewServiceClient(ServiceConfig{Enabled: true, BaseURL: server.URL,
+				Client: &http.Client{Timeout: tc.timeout}, SourceTimingProof: tc.optIn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.Analyze(context.Background(), Request{TrackID: 42, StorageKey: "test"})
+			if err != nil || string(result.SummaryJSON) != `{"duration_ms":10}` || result.Analyzer != "old" {
+				t.Fatalf("ordinary older-worker response not retained: %+v (%v)", result, err)
+			}
+		})
+	}
+}
+
 func TestServiceClientPostsAnalyzerContractAndParsesResponse(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/synthetic_analysis.json")
 	if err != nil {

@@ -1,0 +1,255 @@
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../core/engine/macos_signed_queue_transport.dart';
+import 'desktop_queue_dj_dial.dart';
+import 'desktop_queue_dj_visit.dart';
+
+class DesktopQueueDjEq extends StatelessWidget {
+  const DesktopQueueDjEq({super.key, required this.visit});
+
+  final DesktopQueueDjVisit visit;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(children: [
+      for (final slot in DesktopDjSlot.values) ...[
+        if (slot == DesktopDjSlot.b) const SizedBox(width: 12),
+        Expanded(
+          child: Row(children: [
+            for (final (control, title) in const [
+              (SignedQueueToneControl.eqHigh, 'High'),
+              (SignedQueueToneControl.eqMid, 'Mid'),
+              (SignedQueueToneControl.eqLow, 'Low'),
+            ])
+              Expanded(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(title, style: Theme.of(context).textTheme.labelSmall),
+                  _ToneDial(
+                      visit: visit, slot: slot, control: control, title: title),
+                ]),
+              ),
+          ]),
+        ),
+      ],
+    ]);
+  }
+}
+
+class DesktopQueueDjFilterRow extends StatelessWidget {
+  const DesktopQueueDjFilterRow({super.key, required this.visit});
+
+  final DesktopQueueDjVisit visit;
+
+  @override
+  Widget build(BuildContext context) => Row(children: [
+        Expanded(child: _dial(DesktopDjSlot.a)),
+        Text('Filter', style: Theme.of(context).textTheme.bodySmall),
+        Expanded(child: _dial(DesktopDjSlot.b)),
+      ]);
+
+  Widget _dial(DesktopDjSlot slot) => _ToneDial(
+      visit: visit,
+      slot: slot,
+      control: SignedQueueToneControl.filter,
+      title: 'Filter');
+}
+
+/// Like the existing crossfader, a pointer contact is preview-only until up.
+/// The visit owns command admission and all acknowledged values.
+class _ToneDial extends StatefulWidget {
+  const _ToneDial(
+      {required this.visit,
+      required this.slot,
+      required this.control,
+      required this.title});
+
+  final DesktopQueueDjVisit visit;
+  final DesktopDjSlot slot;
+  final SignedQueueToneControl control;
+  final String title;
+
+  @override
+  State<_ToneDial> createState() => _ToneDialState();
+}
+
+class _ToneDialState extends State<_ToneDial> {
+  final _downPointers = <int>{};
+  int? _pointer, _epoch;
+  double? _draft;
+  void Function(double)? _contact;
+  bool _focused = false;
+
+  void _cancel() => setState(() {
+        _pointer = _epoch = null;
+        _draft = null;
+        _contact = null;
+      });
+
+  double _at(PointerEvent event, double width) {
+    // Land the end stops just inside the painted face, independent of
+    // subpixel rounding at its left and right edges.
+    const travel = 13.5;
+    final offset = event.localPosition.dx - width / 2;
+    final control = widget.control;
+    return offset.abs() <= 1
+        ? 0
+        : (control.maximum * offset / travel)
+            .clamp(control.minimum, control.maximum);
+  }
+
+  String _readback(double? value) {
+    if (value == null) return 'Unavailable';
+    if (widget.control == SignedQueueToneControl.filter) {
+      if (value == 0) return 'Dry';
+      return '${value < 0 ? 'Low-pass' : 'High-pass'} ${(value.abs() * 100).round()}%';
+    }
+    return value == 0
+        ? '0 dB'
+        : '${value > 0 ? '+' : ''}${value.toStringAsFixed(1)} dB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visit = widget.visit, slot = widget.slot, control = widget.control;
+    final epoch = visit.inputEpoch;
+    final side = slot.name.toUpperCase();
+    final applied = visit.appliedTone(slot, control);
+    final offer = visit.captureTone(slot, control);
+    final enabled = offer != null;
+    final draft = enabled && _epoch == epoch ? _draft : null;
+    final shown = draft ?? applied;
+    final isEq = control.requiresEq;
+    final label = 'Deck $side ${widget.title}${isEq ? ' EQ' : ''}';
+    final colors = Theme.of(context).colorScheme;
+    double step(int direction) => ((applied ?? 0) + direction * control.step)
+        .clamp(control.minimum, control.maximum);
+
+    return Semantics(
+      key: ValueKey(isEq
+          ? 'queue_dj_eq_${side}_${widget.title}'
+          : 'queue_dj_strip_${side}_filter'),
+      container: true,
+      label: label,
+      value: _readback(applied),
+      slider: true,
+      enabled: enabled,
+      onTapHint: enabled ? (isEq ? 'Reset to 0 dB' : 'Reset to Dry') : null,
+      onTap: offer == null ? null : () => offer(0),
+      onIncrease: offer == null ? null : () => offer(step(1)),
+      onDecrease: offer == null ? null : () => offer(step(-1)),
+      increasedValue: enabled ? _readback(step(1)) : null,
+      decreasedValue: enabled ? _readback(step(-1)) : null,
+      child: Tooltip(
+        excludeFromSemantics: true,
+        message: '$label • ${_readback(applied)}',
+        child: Focus(
+          canRequestFocus: applied != null,
+          onFocusChange: (value) => setState(() => _focused = value),
+          onKeyEvent: (_, event) {
+            if (event is! KeyDownEvent) return KeyEventResult.ignored;
+            if (event.logicalKey == LogicalKeyboardKey.escape &&
+                _pointer != null) {
+              _cancel();
+              return KeyEventResult.handled;
+            }
+            if (offer == null) return KeyEventResult.ignored;
+            final value = switch (event.logicalKey) {
+              LogicalKeyboardKey.arrowUp ||
+              LogicalKeyboardKey.arrowRight =>
+                step(1),
+              LogicalKeyboardKey.arrowDown ||
+              LogicalKeyboardKey.arrowLeft =>
+                step(-1),
+              LogicalKeyboardKey.home => control.minimum,
+              LogicalKeyboardKey.end => control.maximum,
+              LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter => 0.0,
+              _ => null,
+            };
+            if (value == null) return KeyEventResult.ignored;
+            _cancel();
+            offer(value);
+            return KeyEventResult.handled;
+          },
+          child: Builder(
+              builder: (context) => LayoutBuilder(builder: (context, bounds) {
+                    return MouseRegion(
+                      cursor: enabled
+                          ? SystemMouseCursors.click
+                          : MouseCursor.defer,
+                      child: Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (event) {
+                          if (!mounted || !_downPointers.add(event.pointer)) {
+                            return;
+                          }
+                          if (_downPointers.length > 1) {
+                            // Cancel only the draft; the entire contact group
+                            // must lift before this dial can claim again.
+                            if (_pointer != null) _cancel();
+                            return;
+                          }
+                          if (!enabled ||
+                              visit.inputEpoch != epoch ||
+                              event.buttons != kPrimaryButton) {
+                            return;
+                          }
+                          Focus.of(context).requestFocus();
+                          setState(() {
+                            _pointer = event.pointer;
+                            _epoch = epoch;
+                            _contact = offer;
+                            _draft = _at(event, bounds.maxWidth);
+                          });
+                        },
+                        onPointerMove: (event) {
+                          if (mounted &&
+                              event.pointer == _pointer &&
+                              _epoch == visit.inputEpoch) {
+                            setState(
+                                () => _draft = _at(event, bounds.maxWidth));
+                          }
+                        },
+                        onPointerCancel: (event) {
+                          if (!mounted) return;
+                          _downPointers.remove(event.pointer);
+                          if (event.pointer == _pointer) _cancel();
+                        },
+                        onPointerUp: (event) {
+                          if (!mounted) return;
+                          _downPointers.remove(event.pointer);
+                          if (event.pointer != _pointer) return;
+                          final contact = _contact;
+                          _cancel();
+                          contact?.call(_at(event, bounds.maxWidth));
+                        },
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            border: _focused && applied != null
+                                ? Border.all(color: colors.primary)
+                                : null,
+                          ),
+                          child: SizedBox(
+                            height: 32,
+                            child: Center(
+                                child: DesktopQueueDjDial(
+                              diameter: 28,
+                              position: shown == null
+                                  ? null
+                                  : (shown - control.minimum) /
+                                      (control.maximum - control.minimum),
+                              enabled: enabled,
+                              neutralTick: true,
+                              preview: draft != null,
+                            )),
+                          ),
+                        ),
+                      ),
+                    );
+                  })),
+        ),
+      ),
+    );
+  }
+}

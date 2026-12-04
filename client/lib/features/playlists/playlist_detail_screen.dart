@@ -494,11 +494,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
-  Map<String, dynamic> _queuePlaybackPayload(Track track) =>
-      withPlaylistQueueDurationHint(track.toPlaybackJson(), track.durationMs);
-
   Future<void> _enqueueTrack(Track track) => _enqueuePayload(
-        _queuePlaybackPayload(track),
+        withPlaylistQueueDurationHint(track.toPlaybackJson(), track.durationMs),
         track.title,
         mode: context.read<PlaybackState>().swipeQueueMode,
       );
@@ -959,7 +956,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       return;
     }
     await playback.playQueue(
-      tracks.map(_queuePlaybackPayload).toList(),
+      tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
       context: _playlistContext(),
     );
   }
@@ -973,6 +970,13 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       id: playlist.id.toString(),
     );
   }
+
+  Map<String, dynamic> _ordinaryPlaylistPlaybackPayload(Track track) =>
+      withPlaylistQueueDurationHint({
+        ...track.toPlaybackJson(),
+        if (track.durationMs case final int ms when ms > 0)
+          'playlistDurationMs': ms,
+      }, track.durationMs);
 
   /// Plays the playlist starting from the tapped track (context = the playlist).
   Future<void> _playFromIndex(int index) async {
@@ -992,7 +996,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       return;
     }
     await playback.playQueue(
-      tracks.map(_queuePlaybackPayload).toList(),
+      tracks.map(_ordinaryPlaylistPlaybackPayload).toList(),
       startIndex: index,
       context: _playlistContext(),
     );

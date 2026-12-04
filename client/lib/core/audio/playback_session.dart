@@ -303,6 +303,76 @@ class MixSession {
     );
   }
 
+  /// A marked extent lost on fresh source resolution is not legacy rounding.
+  /// Only a plain saved layout can shrink and shift its sequential suffix
+  /// without guessing authored geometry or selecting a different occurrence.
+  MixSession? restorePlaylistDurationDowngrade(
+    List<MediaItem> items,
+    Map<int, int> priorDurations, {
+    required int selectedIndex,
+    required int localPositionMs,
+  }) {
+    if (!continuationAllowed ||
+        defaultCrossfadeMs != 0 ||
+        _adoptLegacyDefaultCrossfade ||
+        _explicitPlacementClipIds.isNotEmpty ||
+        _deferredDefaultTransitionClipIds.isNotEmpty ||
+        items.length != clips.length ||
+        selectedIndex < 0 ||
+        selectedIndex >= clips.length) {
+      return null;
+    }
+    if (localPositionMs < 0 ||
+        localPositionMs >= clips[selectedIndex].selectedDurationMs) {
+      return null;
+    }
+    final next = <MixSessionClip>[];
+    final clipIds = <String>{}, occurrenceIds = <String>{};
+    var oldStart = 0, newStart = 0;
+    for (final (index, clip) in clips.indexed) {
+      final priorMs = priorDurations[index];
+      final nextMs = priorMs == null
+          ? clip.sourceDurationMs
+          : items[index].duration?.inMilliseconds ?? 0;
+      if (clip.trackId != items[index].id ||
+          !clipIds.add(clip.clipId) ||
+          !occurrenceIds.add(clip.queueItemId) ||
+          clip.timelineStartMs != oldStart ||
+          clip.sourceStartMs != 0 ||
+          clip.sourceEndMs != clip.sourceDurationMs ||
+          clip.gainDb != 0 ||
+          clip.fadeInMs != null ||
+          clip.fadeOutMs != null ||
+          clip.playbackRate != 1 ||
+          clip.pitchMode != pitchModePreserve ||
+          clip.tempoPolicy != TempoPolicy.volumeOnly ||
+          clip.stemEdits != null ||
+          nextMs <= 0 ||
+          (priorMs != null &&
+              (clip.sourceDurationMs != priorMs || nextMs >= priorMs)) ||
+          (index == selectedIndex && localPositionMs >= nextMs)) {
+        return null;
+      }
+      next.add(clip.withPlacement(TimelineClip.clamped(
+        id: clip.clipId,
+        trackId: clip.trackId,
+        sourceDurationMs: nextMs,
+        sourceStartMs: 0,
+        sourceEndMs: nextMs,
+        timelineStartMs: newStart,
+      )));
+      oldStart = clip.timelineEndMs;
+      newStart += nextMs;
+    }
+    return MixSession(
+      sessionId: sessionId,
+      schemaVersion: schemaVersion,
+      clips: List.unmodifiable(next),
+      nextClipOrdinal: nextClipOrdinal,
+      transitionSnapMode: transitionSnapMode,
+    );
+  }
+
   MixSession normalizedForQueue(List<MediaItem> queue,
       {int? replacedSourceIndex, bool reflowTempoChanges = true}) {
     var cursorMs = 0;

@@ -87,11 +87,12 @@ type Config struct {
 
 	// Optional out-of-process audio analyzer. Disabled unless configured so the
 	// processor never creates unserviceable pending analysis rows by default.
-	AnalyzerEnabled     bool
-	AnalyzerBaseURL     string
-	AnalyzerAuthToken   string
-	AnalyzerTimeout     time.Duration
-	AnalyzerConcurrency int
+	AnalyzerEnabled           bool
+	AnalyzerBaseURL           string
+	AnalyzerAuthToken         string
+	AnalyzerTimeout           time.Duration
+	AnalyzerSourceTimingProof bool
+	AnalyzerConcurrency       int
 
 	// Independent opt-ins: network lyric lookup and a pinned local chord model.
 	PlayAlongLyricsEnabled bool
@@ -272,11 +273,12 @@ func Load() *Config {
 		FirecrawlAPIKey:   strings.TrimSpace(os.Getenv("FIRECRAWL_API_KEY")),
 
 		// Audio analyzer service configuration
-		AnalyzerEnabled:     analyzerEnabled,
-		AnalyzerBaseURL:     analyzerBaseURL,
-		AnalyzerAuthToken:   strings.TrimSpace(os.Getenv("ANALYZER_AUTH_TOKEN")),
-		AnalyzerTimeout:     parseDurationMsEnv("ANALYZER_TIMEOUT_MS", 90*time.Second),
-		AnalyzerConcurrency: parseBoundedIntEnv("ANALYZER_CONCURRENCY", 1, 1, 4),
+		AnalyzerEnabled:           analyzerEnabled,
+		AnalyzerBaseURL:           analyzerBaseURL,
+		AnalyzerAuthToken:         strings.TrimSpace(os.Getenv("ANALYZER_AUTH_TOKEN")),
+		AnalyzerTimeout:           parseDurationMsEnv("ANALYZER_TIMEOUT_MS", 90*time.Second),
+		AnalyzerSourceTimingProof: parseBoolEnv("ANALYZER_SOURCE_TIMING_PROOF", false),
+		AnalyzerConcurrency:       parseBoundedIntEnv("ANALYZER_CONCURRENCY", 1, 1, 4),
 
 		PlayAlongLyricsEnabled: parseBoolEnv("PLAY_ALONG_LYRICS_ENABLED", false),
 		PlayAlongChordVersion:  strings.TrimSpace(os.Getenv("PLAY_ALONG_CHORDS_VERSION")),

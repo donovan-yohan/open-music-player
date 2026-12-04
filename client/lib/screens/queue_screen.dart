@@ -28,6 +28,8 @@ import '../core/engine/timeline_model.dart';
 import '../core/models/settings_model.dart';
 import '../core/providers/settings_provider.dart';
 import '../core/services/playlist_service.dart';
+import '../features/desktop/desktop_queue_dj_view.dart';
+import '../features/desktop/desktop_queue_dj_visit.dart';
 import '../features/playlists/add_to_playlist.dart';
 import '../models/track.dart';
 import '../models/track_analysis.dart';
@@ -270,6 +272,20 @@ class _QueueScreenState extends State<QueueScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final dj =
+        widget.showImportJobs ? null : context.watch<DesktopQueueDjVisit?>();
+    if (dj?.shown == true) {
+      _clearAnalysisHydrationIfBound();
+      return DesktopQueueDjView(
+          visit: dj!,
+          onRail:
+              MediaQuery.sizeOf(context).width < 1200 ? null : dj.toggleRail,
+          onList: () async {
+            if (await dj.requestLeave(context) && mounted) {
+              setState(() => _viewMode = _QueueViewMode.list);
+            }
+          });
+    }
     final queue = Scaffold(
       body: SafeArea(
         bottom: false,
@@ -313,6 +329,11 @@ class _QueueScreenState extends State<QueueScreen> {
     );
     if (MediaQuery.sizeOf(context).width >= 960) return queue;
     return Theme(data: AppTheme.darkTheme, child: queue);
+  }
+
+  void _clearAnalysisHydrationIfBound() {
+    final provider = _hydrationProvider;
+    if (provider != null) _clearAnalysisHydration(provider);
   }
 
   Widget _buildImportQueueBody(BuildContext context, QueueProvider provider) {
@@ -528,6 +549,7 @@ class _QueueScreenState extends State<QueueScreen> {
       },
     );
     if (!usesMobileHeader) {
+      final dj = context.watch<DesktopQueueDjVisit?>();
       final controls = Row(
         children: [
           if (stackedHeader)
@@ -540,6 +562,11 @@ class _QueueScreenState extends State<QueueScreen> {
             )),
             _buildViewSwitch(context),
           ],
+          if (dj?.available == true)
+            TextButton(
+                key: const ValueKey('queue_dj_view_switch'),
+                onPressed: dj!.show,
+                child: const Text('DJ')),
           menu,
         ],
       );

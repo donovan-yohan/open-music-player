@@ -44,6 +44,7 @@ REQUIRED = {
         "TestPlaylistFixtureProtection/root_marker_before_schema", "TestPlaylistMixIntegrationCreatesOrderedMixPlan",
         "TestLibraryPrivateFence", "TestManualSyncPipeline", "TestManualSyncBootRecovery",
         "TestWeeklyAuthenticatedDurableTracer", "TestReleaseRadarRealAccountProjectionToWire",
+        "TestRadioWireOwnedPlayableReadOnlyPostgres",
         CEILING_TEST,
     },
     "internal/auth": {

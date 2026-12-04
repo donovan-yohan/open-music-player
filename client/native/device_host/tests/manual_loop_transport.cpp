@@ -544,13 +544,125 @@ void hotcue(const std::string &dir, unsigned slot) {
   f.play(slot); f.render(31); f.check_clock(); applied(fresh, fresh_seq);
   std::printf("slot %u paused and forward recall, exact stereo/peer, loop custody, rejected stale/nonresident keys, same-ID recovery\n", slot);
 }
+
+void traversal_play_pause(const std::string &dir) {
+  constexpr auto slot = SQ_TRANSPORT_SLOT_B;
+  Fixture f(dir, slot, "traversal-play-pause");
+  auto &d = f.deck[slot];
+  const auto initial = f.poll();
+  const auto peer = initial.slots[f.peer].transport;
+  const auto state = [&](uint64_t accepted, uint64_t completed) {
+    const auto s = f.poll();
+    const auto &a = s.slots[f.peer].transport;
+    const auto &b = s.slots[slot].transport;
+    assert(a.source_id == peer.source_id && a.generation == peer.generation &&
+           a.traversal_revision == peer.traversal_revision && a.output_stream_epoch == peer.output_stream_epoch);
+    assert(b.accepted_structural_sequence == accepted && b.completed_structural_sequence == completed);
+    return b;
+  };
+  const auto capture = [&](const sq_transport_snapshot_v1 &s, uint32_t op) {
+    return sq_transport_play_pause_command_v1{s.output_stream_epoch, s.source_id,
+        s.generation, s.traversal_revision, op, slot};
+  };
+  const auto submit = [&](const sq_transport_play_pause_command_v1 &cmd, sq_transport_result want) {
+    uint64_t sequence = UINT64_MAX;
+    const auto got = sq_transport_play_pause_submit_v1(f.host, owner, &cmd, &sequence);
+    if (got != want) {
+      std::fprintf(stderr, "Deck B traversal %llu op %u: expected %u, got %u\n",
+          static_cast<unsigned long long>(cmd.traversal_revision), cmd.operation, want, got);
+      std::abort();
+    }
+    assert(want == SQ_TRANSPORT_OK ? sequence != 0 : sequence == 0);
+    return sequence;
+  };
+
+  auto frontier = peer.completed_structural_sequence;
+  double target = 23.25;
+  for (auto op : {SQ_TRANSPORT_PLAY, SQ_TRANSPORT_PAUSE}) {
+    const auto old = capture(state(frontier, frontier), op);
+    const sq_transport_hotcue_command_v1 cue{old.output_stream_epoch, old.source_id, old.generation,
+        old.traversal_revision, target, slot, 0};
+    uint64_t jump = 0;
+    assert(sq_transport_hotcue_submit_v1(f.host, owner, &cue, &jump) == SQ_TRANSPORT_OK && jump == frontier + 1);
+    submit(old, SQ_TRANSPORT_BUSY); // pending, not yet captured by the callback
+    assert(state(jump, frontier).traversal_revision == old.traversal_revision);
+
+    assert(sq_ffi_test_hold_signed(7, 3) == 0); // new traversal visible before ACK
+    const auto early = state(jump, frontier);
+    assert(early.traversal_revision == jump && early.playing == d.playing);
+    submit(old, SQ_TRANSPORT_BUSY);
+    submit(capture(early, op), SQ_TRANSPORT_BUSY);
+    state(jump, frontier);
+    sq_ffi_test_finish_block(); d.position = target; f.samples(7);
+    sq_transport_hotcue_receipt_v1 cue_receipt{};
+    assert(sq_transport_hotcue_read_v1(f.host, owner, slot, &cue_receipt) == SQ_TRANSPORT_OK);
+    assert(cue_receipt.result == SQ_TRANSPORT_HOTCUE_APPLIED && cue_receipt.sequence == jump &&
+           cue_receipt.traversal_revision == jump && cue_receipt.completed_structural_sequence == jump);
+
+    submit(old, SQ_TRANSPORT_STALE_TRAVERSAL);
+    f.render(9); f.check_clock(); // stale Play stays silent; stale Pause leaves B audible
+    const auto current = state(jump, jump);
+    assert(current.traversal_revision == jump && current.playing == d.playing);
+    const auto fresh = capture(current, op);
+    auto wrong = fresh;
+    ++wrong.output_stream_epoch; submit(wrong, SQ_TRANSPORT_STALE_EPOCH);
+    wrong = fresh; ++wrong.generation; submit(wrong, SQ_TRANSPORT_STALE_SOURCE);
+    wrong = fresh; ++wrong.source_id; submit(wrong, SQ_TRANSPORT_STALE_SOURCE);
+    wrong = fresh; wrong.traversal_revision = 0; submit(wrong, SQ_TRANSPORT_INVALID);
+    wrong = fresh; wrong.operation = SQ_TRANSPORT_SEEK_PAUSED; submit(wrong, SQ_TRANSPORT_INVALID);
+
+    // Publish into the FIFO after the callback has captured its old head.
+    assert(sq_ffi_test_hold_signed(5, 1) == 0);
+    frontier = submit(fresh, SQ_TRANSPORT_OK);
+    assert(frontier == jump + 1);
+    sq_ffi_test_finish_block(); f.samples(5);
+    assert(state(frontier, jump).playing == d.playing);
+    auto ahead = cue; ahead.traversal_revision = jump;
+    uint64_t not_queued = UINT64_MAX;
+    assert(sq_transport_hotcue_submit_v1(f.host, owner, &ahead, &not_queued) == SQ_TRANSPORT_BUSY && !not_queued);
+    d.playing = op == SQ_TRANSPORT_PLAY;
+    f.render(11); f.check_clock();
+    const auto applied = state(frontier, frontier);
+    assert(applied.traversal_revision == jump && applied.playing == d.playing);
+    target = 419.5;
+  }
+
+  // Callback-only EOF can happen before an admitted Play is consumed. It is
+  // not a new traversal, and the existing consumer must not restart B there.
+  f.seek(long_extent - 1.5);
+  wait_for([&] {
+    const auto b = f.state();
+    if (b.transport.accepted_structural_sequence != b.transport.completed_structural_sequence) f.render(1);
+    return b.file.phase == SQ_TRANSPORT_FILE_READY;
+  });
+  f.play(slot);
+  const auto tail = f.state().transport;
+  assert(tail.playing && tail.source_frame == long_extent - .75 && !tail.natural_end_count);
+  const auto replay = capture(tail, SQ_TRANSPORT_PLAY);
+  assert(sq_ffi_test_hold_signed(1, 1) == 0); // head captured before this Play can be queued
+  const auto next = submit(replay, SQ_TRANSPORT_OK);
+  assert(next == tail.completed_structural_sequence + 1);
+  sq_ffi_test_finish_block(); f.samples(1);
+  const auto ended = state(next, tail.completed_structural_sequence);
+  assert(!ended.playing && ended.natural_end_count == 1 && ended.traversal_revision == replay.traversal_revision &&
+         ended.natural_end_traversal_revision == replay.traversal_revision);
+  f.render(7); f.check_clock(1);
+  assert(!state(next, next).playing);
+  submit(replay, SQ_TRANSPORT_BAD_STATE);
+  state(next, next);
+}
 }
 
 int main(int argc, char **argv) {
-  assert((argc == 3 || (argc == 4 && std::strcmp(argv[3], "hotcue") == 0)) &&
+  assert((argc == 3 || argc == 4) &&
       (std::strcmp(argv[2], "A") == 0 || std::strcmp(argv[2], "B") == 0));
   const unsigned slot = argv[2][0] == 'A' ? 0u : 1u;
-  if (argc == 4) { hotcue(argv[1], slot); return 0; }
+  if (argc == 4) {
+    if (std::strcmp(argv[3], "hotcue") == 0) hotcue(argv[1], slot);
+    else if (slot == SQ_TRANSPORT_SLOT_B && std::strcmp(argv[3], "play_pause") == 0) traversal_play_pause(argv[1]);
+    else return 2;
+    return 0;
+  }
   manual(argv[1], slot);
   advancing_guard_refusal(argv[1], slot);
 }

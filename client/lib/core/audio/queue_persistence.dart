@@ -11,7 +11,10 @@ import '../../shared/models/track.dart'
         resolveTrackArtworkDescriptor,
         trackArtworkKindFromPayload;
 import '../../models/track_analysis.dart';
+import 'playback_media_item_source.dart';
 import 'playback_session.dart';
+
+export '../auth/auth_tokens.dart' show accountIdFromAccessToken;
 
 /// Pure, testable decisions and (de)serialization for resumable playback:
 ///   * [QueueSnapshot] — the persisted listening queue (track playback-json
@@ -247,6 +250,15 @@ bool _sameOrder(List<int> a, List<int> b) {
   return true;
 }
 
+const _playlistDownloadDurationKey = 'playlistDownloadDurationMs';
+
+/// A checkpoint hint is re-admitted only if fresh lookup selects a download.
+Duration? savedPlaylistDownloadDuration(Map<String, dynamic> track) {
+  final ms = track[_playlistDownloadDurationKey];
+  if (ms is! int || ms <= 0 || ms ~/ 1000 != track['duration']) return null;
+  return Duration(milliseconds: ms);
+}
+
 /// Converts a queued [MediaItem] back into the track playback-json shape so the
 /// queue can be persisted and later re-resolved by the source resolver. Only
 /// stable, re-resolvable fields are kept — never the signed `url`/`expiresAt`.
@@ -265,6 +277,11 @@ Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
     if (item.artist != null) 'artist': item.artist,
     if (item.album != null) 'album': item.album,
     'duration': item.duration?.inSeconds ?? 0,
+    if (playlistDownloadDurationForItem(item) case final Duration duration)
+      _playlistDownloadDurationKey: duration.inMilliseconds,
+    if (item.extras?['playlistDurationMs'] case final int ms
+        when ms > 0 && item.duration?.inMilliseconds == ms)
+      'playlistDurationMs': ms,
     if (artwork.url != null) 'artwork_url': artwork.url,
     'artwork_kind': artwork.kind.wireValue,
     // The queue-item origin is persisted so a restored queue keeps telling the
@@ -613,22 +630,4 @@ Map<String, dynamic> _scopePlaybackTrack(
       ..remove('likedAccountId');
   }
   return scoped;
-}
-
-/// Reads the stable backend user id from an OMP access token for local
-/// account-scoping only. Authentication still belongs to the backend.
-String? accountIdFromAccessToken(String? token) {
-  if (token == null) return null;
-  final parts = token.split('.');
-  if (parts.length != 3) return null;
-  try {
-    final payload = jsonDecode(
-      utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
-    );
-    if (payload is! Map) return null;
-    final accountId = payload['user_id'];
-    return accountId is String && accountId.isNotEmpty ? accountId : null;
-  } catch (_) {
-    return null;
-  }
 }

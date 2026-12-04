@@ -795,6 +795,10 @@ class _Playback extends FakePlayback {
   @override
   bool get isResolvingSignedUrl => false;
   @override
+  bool get signedQueueTransportAvailable => false;
+  @override
+  bool get signedQueueTransportInUse => false;
+  @override
   Future<void> applyAudioDefaults(AudioPlaybackDefaults defaults) async {}
   @override
   void setEndOfQueueMode(EndOfQueueMode mode) {}

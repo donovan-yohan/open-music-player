@@ -51,6 +51,20 @@ class TrackArtwork extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (width == null && height == null) {
+      // A full-row artwork slot supplies its square through tight constraints.
+      // Retain sized decoding even though the caller does not set dimensions.
+      return LayoutBuilder(builder: (context, constraints) {
+        return _buildArtwork(
+          constraints.hasTightWidth ? constraints.maxWidth : null,
+          constraints.hasTightHeight ? constraints.maxHeight : null,
+        );
+      });
+    }
+    return _buildArtwork(width, height);
+  }
+
+  Widget _buildArtwork(double? width, double? height) {
     final imageURL = safeTrackArtworkUrl(url);
     final placeholder = _ArtworkPlaceholder(
       width: width,
