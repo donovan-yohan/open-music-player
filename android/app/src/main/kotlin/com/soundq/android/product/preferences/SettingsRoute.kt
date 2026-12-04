@@ -36,7 +36,11 @@ internal fun accountStatus(auth:AuthState):String = when(auth) {
 }
 internal fun crossfadeLabel(seconds:Int):String = when(seconds) {0->"Off";1->"1 second";else->"$seconds seconds"}
 internal val crossfadeChoices:List<Int> = (0..12).toList()
-internal fun endOfQueueLabel(mode:EndOfQueue):String = if(mode==EndOfQueue.Off)"Off" else "Shuffle library"
+internal fun endOfQueueLabel(mode:EndOfQueue):String = when(mode) {
+    EndOfQueue.Off -> "Off"
+    EndOfQueue.ShuffleLibrary -> "Shuffle library"
+    EndOfQueue.SimilarTrackRadio -> "Similar-track radio"
+}
 internal fun swipeQueueLabel(mode:SwipeQueue):String = if(mode==SwipeQueue.PlayNext)"Play next" else "Add to queue"
 internal fun keyNotationLabel(choice:KeyNotation):String = if(choice==KeyNotation.Camelot)"Camelot" else "Musical key"
 internal fun appearanceLabel(choice:Appearance):String = choice.name

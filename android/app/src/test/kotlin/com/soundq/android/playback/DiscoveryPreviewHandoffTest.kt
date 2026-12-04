@@ -2443,9 +2443,10 @@ class OrdinaryAssignmentSample {
     interface Real { @Direct fun assignmentCurrent(): Boolean }
 }
 
-// Held only for the collector regressions. The service and the player's native
-// observation/lifetime run on their usual dispatchers; jobs is only the account collector.
-internal class HeldAccountCollector : CoroutineDispatcher() {
+// Hold the real player account observer only. Service and native observation
+// still use their production dispatchers.
+internal class HeldAccountCollector : MainCoroutineDispatcher() {
+    override val immediate: MainCoroutineDispatcher get() = this
     @Volatile private var initial: ArrayDeque<Runnable>? = ArrayDeque()
     override fun dispatch(context: CoroutineContext, block: Runnable) {
         val queue = initial
@@ -2539,14 +2540,14 @@ class PreviewHandoffApplication : SoundQApplication() {
         }
     }
     override fun createCallbackLibraryPlayer(grants: ConcurrentHashMap<String, MediaGrant>, jobs: CoroutineScope): Player =
-        NativeCallbackPlayer(graph, grants, accountCollector?.let { CoroutineScope(jobs.coroutineContext + it) } ?: jobs, hardware, object : NativeCallbackSource {
+        NativeCallbackPlayer(graph, grants, jobs, hardware, object : NativeCallbackSource {
             override fun prepare(item: MediaItem, current: () -> Boolean): File {
                 check(current()); return File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
             }
             override fun acquire(item: MediaItem, current: () -> Boolean) = NativePlaybackSource.OwnedTemporary(
                 prepare(item, current), if (hardware.playAlongFixture) "a".repeat(64) else null,
             )
-        })
+        }, accountObserverDispatcher = accountCollector ?: Dispatchers.Main)
 }
 
 internal class ProjectionPreviewHardware : NativeCallbackCalls {

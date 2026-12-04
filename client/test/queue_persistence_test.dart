@@ -280,7 +280,7 @@ void main() {
     });
 
     test(
-        'shuffle traversal round-trips only for the same positioned occurrences',
+        '#595 shuffle traversal round-trips only for the same positioned occurrences',
         () {
       final tracks = [_track(1), _track(2), _track(1)];
       final session = MixSession.fromQueue(

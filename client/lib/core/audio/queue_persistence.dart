@@ -11,7 +11,8 @@ import '../../shared/models/track.dart'
         resolveTrackArtworkDescriptor,
         trackArtworkKindFromPayload;
 import '../../models/track_analysis.dart';
-import 'playback_media_item_source.dart' show measuredQueueRendition;
+import 'playback_media_item_source.dart'
+    show measuredQueueRendition, playlistDownloadDurationForItem;
 import 'playback_session.dart';
 
 export '../auth/auth_tokens.dart' show accountIdFromAccessToken;
@@ -53,6 +54,10 @@ class QueueSnapshot {
   final int currentIndex;
   final int positionMs;
 
+  /// Exact authored cursor, including positions in silence between clips.
+  /// Older snapshots only carry the selected occurrence's trim-relative time.
+  final int? globalPositionMs;
+
   final bool shuffleEnabled;
 
   /// Accepted traversal in occurrence IDs, independent of clip placement.
@@ -69,6 +74,7 @@ class QueueSnapshot {
     this.tracks = const [],
     this.currentIndex = 0,
     this.positionMs = 0,
+    this.globalPositionMs,
     this.shuffleEnabled = false,
     this.shuffleTraversal,
     this.loopMode = LoopMode.off,
@@ -82,6 +88,7 @@ class QueueSnapshot {
         'tracks': tracks,
         'currentIndex': currentIndex,
         'positionMs': positionMs,
+        if (globalPositionMs != null) 'globalPositionMs': globalPositionMs,
         'shuffleEnabled': shuffleEnabled,
         if (shuffleEnabled && shuffleTraversal != null)
           'shuffleTraversal': shuffleTraversal,
@@ -114,15 +121,23 @@ class QueueSnapshot {
       session = MixSession.fromJson(Map<String, dynamic>.from(rawSession));
     }
 
+    final rawGlobal = json['globalPositionMs'];
     final shuffleEnabled = json['shuffleEnabled'] == true;
     final rawTraversal = json['shuffleTraversal'];
     final rawClips = rawSession is Map ? rawSession['clips'] : null;
-    final order = shuffleEnabled &&
+    final hasGlobal = session?.continuationAllowed == false &&
+        rawIndex == currentIndex &&
+        rawGlobal is int &&
+        rawGlobal >= 0;
+    final hasTraversal = shuffleEnabled &&
+        rawTraversal is List &&
+        rawTraversal.length == tracks.length;
+    final slots = (hasGlobal || hasTraversal) &&
             rawTracks is List &&
             rawTracks.length == tracks.length &&
             rawClips is List &&
             rawClips.length == tracks.length
-        ? checkpointShuffleOrder(rawTraversal, session, [
+        ? _checkpointOccurrenceSlots(session, [
             for (final track in tracks)
               switch (track['id']) {
                 final int id => '$id',
@@ -131,10 +146,15 @@ class QueueSnapshot {
               },
           ])
         : null;
+    final globalPositionMs = hasGlobal && slots != null ? rawGlobal : null;
+    final order = hasTraversal && slots != null
+        ? _checkpointTraversalOrder(rawTraversal, slots)
+        : null;
     return QueueSnapshot(
       tracks: tracks,
       currentIndex: currentIndex,
       positionMs: positionMs,
+      globalPositionMs: globalPositionMs,
       shuffleEnabled: shuffleEnabled,
       shuffleTraversal: order == null
           ? null
@@ -161,6 +181,7 @@ class QueueSnapshot {
       ],
       currentIndex: currentIndex,
       positionMs: positionMs,
+      globalPositionMs: globalPositionMs,
       shuffleEnabled: shuffleEnabled,
       shuffleTraversal: shuffleTraversal,
       loopMode: loopMode,
@@ -173,6 +194,7 @@ class QueueSnapshot {
         tracks: tracks,
         currentIndex: currentIndex,
         positionMs: positionMs,
+        globalPositionMs: globalPositionMs,
         shuffleEnabled: shuffleEnabled,
         shuffleTraversal: shuffleTraversal,
         loopMode: loopMode,
@@ -205,10 +227,15 @@ class QueueSnapshot {
 /// against resolved media items (which would overwrite its track IDs).
 List<int>? checkpointShuffleOrder(
     Object? traversal, MixSession? session, List<String?> trackIds) {
-  if (traversal is! List ||
-      session == null ||
+  if (traversal is! List || traversal.length != trackIds.length) return null;
+  final slots = _checkpointOccurrenceSlots(session, trackIds);
+  return slots == null ? null : _checkpointTraversalOrder(traversal, slots);
+}
+
+Map<String, int>? _checkpointOccurrenceSlots(
+    MixSession? session, List<String?> trackIds) {
+  if (session == null ||
       trackIds.isEmpty ||
-      traversal.length != trackIds.length ||
       session.clips.length != trackIds.length) {
     return null;
   }
@@ -223,11 +250,17 @@ List<int>? checkpointShuffleOrder(
     }
     byOccurrence[clip.queueItemId] = index;
   }
+  return byOccurrence;
+}
+
+List<int>? _checkpointTraversalOrder(
+    List<dynamic> traversal, Map<String, int> slots) {
   final order = <int>[];
+  final seen = <int>{};
   for (final occurrence in traversal) {
     if (occurrence is! String) return null;
-    final index = byOccurrence.remove(occurrence);
-    if (index == null) return null;
+    final index = slots[occurrence];
+    if (index == null || !seen.add(index)) return null;
     order.add(index);
   }
   return order;
@@ -312,6 +345,15 @@ bool _sameOrder(List<int> a, List<int> b) {
   return true;
 }
 
+const _playlistDownloadDurationKey = 'playlistDownloadDurationMs';
+
+/// A checkpoint hint is re-admitted only if fresh lookup selects a download.
+Duration? savedPlaylistDownloadDuration(Map<String, dynamic> track) {
+  final ms = track[_playlistDownloadDurationKey];
+  if (ms is! int || ms <= 0 || ms ~/ 1000 != track['duration']) return null;
+  return Duration(milliseconds: ms);
+}
+
 /// Converts a queued [MediaItem] back into the track playback-json shape so the
 /// queue can be persisted and later re-resolved by the source resolver. Only
 /// stable, re-resolvable fields are kept — never the signed `url`/`expiresAt`.
@@ -332,6 +374,8 @@ Map<String, dynamic> mediaItemToPlaybackJson(MediaItem item) {
     if (item.artist != null) 'artist': item.artist,
     if (item.album != null) 'album': item.album,
     'duration': catalogDuration?.inSeconds ?? 0,
+    if (playlistDownloadDurationForItem(item) case final Duration duration)
+      _playlistDownloadDurationKey: duration.inMilliseconds,
     if (item.extras?['playlistDurationMs'] case final int ms
         when ms > 0 && catalogDuration?.inMilliseconds == ms)
       'playlistDurationMs': ms,

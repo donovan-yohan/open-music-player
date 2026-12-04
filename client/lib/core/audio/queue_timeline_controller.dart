@@ -14,18 +14,13 @@ import '../engine/timeline_clock.dart';
 import '../engine/timeline_model.dart';
 import '../../models/timeline_clip.dart';
 import '../../models/stem_edits.dart';
+import '../storage/secure_storage.dart' show AuthSessionScope;
 import 'playback_media_item_source.dart';
+import 'signed_audio_url_service.dart' show isCachedMp3IssuingSessionCurrent;
 import 'playback_session.dart';
 import 'queue_persistence.dart';
 
-enum _QueueUpdate { replacement, signedUrlRenewal, analysis }
-
-typedef _QueueRestore = ({
-  bool shuffleEnabled,
-  LoopMode loopMode,
-  List<String>? traversal,
-  bool Function() isCurrent,
-});
+enum _QueueUpdate { replacement, signedUrlRenewal, authoredRenewal, analysis }
 
 typedef _EofRenewalReplay = ({
   PlaybackCue cue,
@@ -54,6 +49,69 @@ final class _SignedNextIntent {
   late bool Function() isCurrent;
   bool canTransfer = false;
   MixClip? positioned;
+}
+
+/// An in-memory Queue loan. Only its owning controller can capture or return
+/// it; unlike a durable checkpoint it always carries the accepted traversal.
+class BorrowedMixPreviewQueue {
+  const BorrowedMixPreviewQueue._({
+    required QueueTimelineController owner,
+    required int incarnation,
+    required int ordinaryEditRevision,
+    required List<MediaItem> queue,
+    required MixSession session,
+    required List<int> playOrder,
+    required PlaybackSnapshot cursor,
+    required bool shuffleEnabled,
+    required LoopMode loopMode,
+    required bool deferredDefaultAdoption,
+    required bool wasPreviewQueue,
+  })  : _owner = owner,
+        _incarnation = incarnation,
+        _ordinaryEditRevision = ordinaryEditRevision,
+        _queue = queue,
+        _session = session,
+        _playOrder = playOrder,
+        _cursor = cursor,
+        _shuffleEnabled = shuffleEnabled,
+        _loopMode = loopMode,
+        _deferredDefaultAdoption = deferredDefaultAdoption,
+        _wasPreviewQueue = wasPreviewQueue;
+
+  final QueueTimelineController _owner;
+  final int _incarnation;
+  final int _ordinaryEditRevision;
+  final List<MediaItem> _queue;
+  final MixSession _session;
+  final List<int> _playOrder;
+  final PlaybackSnapshot _cursor;
+  final bool _shuffleEnabled;
+  final LoopMode _loopMode;
+  final bool _deferredDefaultAdoption;
+  // A stopped preview borrowed again is still not eligible for persistence.
+  final bool _wasPreviewQueue;
+
+  bool get wasPlaying => _cursor.playing;
+  bool get hasNewOrdinaryEdit =>
+      _ordinaryEditRevision != _owner._ordinaryEditRevision;
+  bool get signedSourcesCurrent => _queue
+      .every((item) => playbackSourceAuthorityForItem(item)?.call() != false);
+
+  int _targetFor(TimelineModel model, String cueId, int localMs) {
+    final clip = model.clips.firstWhere((clip) => clip.id == cueId);
+    final placement = clip.placement;
+    final globalMs = _cursor.globalPosition.inMilliseconds;
+    // Plain Queue geometry needs no arrangement-wide override.
+    if (!model.isStraightListeningQueue &&
+        globalMs >= 0 &&
+        globalMs <= model.durationMs &&
+        (clip.isActiveAt(globalMs) || model.overlapDepthAt(globalMs) == 0) &&
+        clip.sourcePositionAt(globalMs) - placement.sourceStartMs == localMs) {
+      return globalMs;
+    }
+    // A legacy listening layout needs only its selected trim-relative cursor.
+    return clip.timelineMsForSourcePosition(placement.sourceStartMs + localMs);
+  }
 }
 
 class QueueTimelineController {
@@ -104,7 +162,6 @@ class QueueTimelineController {
   final StreamController<Object> _queueExhaustedController =
       StreamController<Object>.broadcast();
   final _queueRetirements = StreamController<int>.broadcast(sync: true);
-  final _timelinePositions = StreamController<int>.broadcast();
   _QueueExhaustion? _exhaustion;
   int _continuationRevision = 0;
 
@@ -151,11 +208,20 @@ class QueueTimelineController {
   }
 
   List<MediaItem> _queue = const [];
+  bool _isMixPreviewQueue = false;
+
+  /// Persistence eligibility belongs to the installed Queue, not the preview
+  /// request: Close, Stop or replacement can retire the request before its
+  /// installed Queue has been removed.
+  bool get isMixPreviewQueue => _isMixPreviewQueue;
   List<int> _playOrder = const [];
   MixSession _session = MixSession.empty();
   CueTimeline _cueTimeline = CueTimeline.empty;
   int _sessionGeneration = 0;
   int _queueIncarnation = 0;
+  // In-place ordinary row edits supersede a pending loan without replacing the
+  // Queue. Source renewal and edits inside an installed preview do not.
+  int _ordinaryEditRevision = 0;
   int? _radioSeedIncarnation;
   // Ordered by most recent advancing playback; retain the exact occurrence.
   final Map<String, String> _radioSeedOccurrences = {};
@@ -165,8 +231,14 @@ class QueueTimelineController {
   int? _configuredDefaultCrossfadeMs;
   int? _selectedIndex;
   int _selectionRevision = 0;
+  int _commandSelectionRevision = 0;
   int? get _currentIndex => _selectedIndex;
   set _currentIndex(int? index) {
+    if (index != _selectedIndex) _commandSelectionRevision++;
+    _projectCurrentIndex(index);
+  }
+
+  void _projectCurrentIndex(int? index) {
     if (index != _selectedIndex) _selectionRevision++;
     _selectedIndex = index;
   }
@@ -186,11 +258,12 @@ class QueueTimelineController {
   bool _positionedAtEnd = false;
   bool _started = false;
   bool _suppressPositionSync = false;
+  bool _authoredSourceTrial = false;
   bool _nativeCandidatePending = false;
-  // Also owns a rejected trial until the command lane acknowledges rollback.
+  // Only the checkpoint transaction owns these trial renderer reads. A
+  // rejected trial stays masked until its rollback settles on this lane.
   ({TimelineModel model, int positionMs, bool prepared})? _restoreIncumbent;
-  bool get _positionSyncSuppressed =>
-      _suppressPositionSync || _restoreIncumbent != null;
+  final _timelinePositions = StreamController<int>.broadcast();
   int? _restoredPausedPositionMs;
   TimelineClock? _admittedPreparedClock;
   bool _deferredLegacyDefaultCrossfadeAdoption = false;
@@ -211,6 +284,8 @@ class QueueTimelineController {
   // A surviving suffix can still depend on the measurement even after the
   // measured row is removed. Keep the last safe checkpoint until a fresh
   // layout with no provisional inputs or an empty Queue actually settles.
+  bool get _positionSyncSuppressed =>
+      _suppressPositionSync || _restoreIncumbent != null;
   bool _settledProvisionalQueueGeometry = false;
   bool get canPersistQueueGeometry =>
       !_positionSyncSuppressed &&
@@ -222,8 +297,6 @@ class QueueTimelineController {
   // the owning command can retire the last settled checkpoint veto.
   void _settleCheckpointGeometry() =>
       _settledProvisionalQueueGeometry = _session.hasProvisionalQueueGeometry;
-
-  MixSession captureSessionForPreviewReturn() => _session;
 
   Future<bool> trySelectSignedQueueBackend({
     required PrepareSignedQueueBackend prepare,
@@ -569,19 +642,6 @@ class QueueTimelineController {
 
   PlaybackEngine get engine => _engine;
   MixSession get session => _session;
-  TimelineModel get timelineModel => _restoreIncumbent?.model ?? _engine.model;
-  int get timelinePositionMs =>
-      _restoreIncumbent?.positionMs ?? _engine.positionMs;
-  Stream<int> get timelinePositionMsStream => _timelinePositions.stream;
-  bool get usesNativePreparedPlayback =>
-      _restoreIncumbent?.prepared ?? _engine.usesNativeBackend;
-  Map<String, Map<String, double>> get liveStemOverrides =>
-      _restoreIncumbent == null ? _engine.liveStemOverrides : const {};
-
-  List<String>? get checkpointShuffleTraversal => _shuffleEnabled
-      ? List.unmodifiable(
-          [for (final index in _playOrder) _session.clips[index].queueItemId])
-      : null;
 
   bool get allowsMeasuredQueueExtent =>
       timelineModel.isStraightListeningQueue &&
@@ -677,6 +737,21 @@ class QueueTimelineController {
         generation == _queueSourceGeneration;
   }
 
+  TimelineModel get timelineModel => _restoreIncumbent?.model ?? _engine.model;
+  int get timelinePositionMs =>
+      _restoreIncumbent?.positionMs ?? _engine.positionMs;
+  Stream<int> get timelinePositionMsStream => _timelinePositions.stream;
+  bool get usesNativePreparedPlayback =>
+      _restoreIncumbent?.prepared ?? _engine.usesNativeBackend;
+  Map<String, Map<String, double>> get liveStemOverrides =>
+      _restoreIncumbent == null ? _engine.liveStemOverrides : const {};
+
+  List<String>? get checkpointShuffleTraversal => _shuffleEnabled
+      ? List.unmodifiable([
+          for (final index in _playOrder) _session.clips[index].queueItemId,
+        ])
+      : null;
+
   List<MediaItem> get queue => _queue;
   int? get currentIndex => _currentIndex;
   MediaItem? get currentMediaItem => _currentMediaItemSubject.valueOrNull;
@@ -722,6 +797,134 @@ class QueueTimelineController {
     await _engine.start();
   }
 
+  /// Capture the actually installed Queue, not a reconstruction from the Mix
+  /// geometry or its last durable checkpoint. Traversal and placement can
+  /// differ, even for multiple occurrences of the same track.
+  Future<BorrowedMixPreviewQueue> captureQueueForMixPreview({
+    AuthSessionScope? legacySignerScope,
+  }) =>
+      _commandChain.then((_) => BorrowedMixPreviewQueue._(
+            owner: this,
+            incarnation: _queueIncarnation,
+            ordinaryEditRevision: _ordinaryEditRevision,
+            queue: List.unmodifiable(_queue.map((item) {
+              // A reborrow cannot recapture a legacy URI under a new signer.
+              if (borrowedSourceAuthorityForItem(item) != null) return item;
+              final authorities =
+                  _borrowedSignedAuthority(item, legacySignerScope)
+                      .toList(growable: false);
+              return authorities.isEmpty
+                  ? item
+                  : copyWithBorrowedSourceAuthority(item,
+                      () => authorities.every((isCurrent) => isCurrent()));
+            })),
+            session: _session,
+            playOrder: List.unmodifiable(_playOrder),
+            cursor: snapshot,
+            shuffleEnabled: _shuffleEnabled,
+            loopMode: _loopMode,
+            deferredDefaultAdoption: _deferredLegacyDefaultCrossfadeAdoption,
+            wasPreviewQueue: _isMixPreviewQueue,
+          ));
+
+  static Iterable<bool Function()> _borrowedSignedAuthority(
+      MediaItem item, AuthSessionScope? legacySignerScope) sync* {
+    final cache = issuedCachedQueueMp3Source(item);
+    if (cache != null) {
+      yield () => cache.authorizationCurrent;
+      return;
+    }
+    if (localArtifactPath(item) != null ||
+        item.extras?['preparedAudio'] == true ||
+        item.extras?['audioUnavailable'] == true) {
+      return;
+    }
+    final issuer = issuedRemoteUrlForItem(item);
+    final source = signedSourceBindingForItem(item);
+    final cold = issuedColdQueueMp3Source(item);
+    final authored = authoredPlaybackScopeForItem(item);
+    if (authored != null) yield () => authored.isCurrent;
+    if (issuer != null) {
+      yield issuer.isCurrent;
+    } else if (source != null) {
+      yield () => source.authScope.isCurrent;
+    }
+    if (cold != null) yield () => isCachedMp3IssuingSessionCurrent(cold);
+    // Only an unissued row may use the legacy signer-at-loan fallback. A
+    // retired issued URL must never borrow a different credential later.
+    if (issuer == null &&
+        source == null &&
+        cold == null &&
+        authored == null &&
+        legacySignerScope != null &&
+        item.extras?['url'] is String) {
+      yield () => legacySignerScope.isCurrent;
+    }
+  }
+
+  /// A pending preview loses ownership when the ordinary rows change.
+  /// An installed preview instead proves its replacement receipt.
+  bool ownsMixPreviewIncumbent(BorrowedMixPreviewQueue borrowed,
+          {required int? installedIncarnation}) =>
+      !_disposed &&
+      identical(borrowed._owner, this) &&
+      (installedIncarnation == null
+          ? _queueIncarnation == borrowed._incarnation &&
+              !borrowed.hasNewOrdinaryEdit
+          : _queueIncarnation == installedIncarnation && _isMixPreviewQueue);
+
+  /// Return a borrowed Queue through the same paused candidate installer as a
+  /// checkpoint, but with live ownership instead of startup admission.
+  Future<bool> returnQueueFromMixPreview(
+    BorrowedMixPreviewQueue borrowed, {
+    required int? installedIncarnation,
+    required bool Function() guard,
+    required bool Function() installedCurrent,
+    required void Function() onInstall,
+  }) {
+    bool current() =>
+        ownsMixPreviewIncumbent(borrowed,
+            installedIncarnation: installedIncarnation) &&
+        !_engine.isPlaying &&
+        !_engine.hasSignedQueueLease &&
+        _signedStaging == null &&
+        guard();
+    return _enqueueCommand(
+      () => _setQueue(
+        borrowed._queue,
+        initialIndex: borrowed._cursor.currentQueueIndex ?? 0,
+        initialPosition: borrowed._cursor.localPosition,
+        session: borrowed._session,
+        isMixPreview: borrowed._wasPreviewQueue,
+        handback: (
+          queue: borrowed,
+          isCurrent: current,
+          installedCurrent: installedCurrent,
+          onInstall: onInstall,
+        ),
+      ),
+      admission: (isCurrent: current, refused: false),
+    );
+  }
+
+  /// Install or clear a transient preview and deliver its exact receipt before
+  /// publishing the accepted replacement to listeners.
+  Future<bool> installMixPreviewQueue(
+    List<MediaItem> items, {
+    int initialIndex = 0,
+    MixSession? session,
+    required bool Function() guard,
+    required void Function(int incarnation) onInstall,
+  }) =>
+      _enqueueCommand(
+        () => _setQueue(items,
+            initialIndex: initialIndex,
+            session: session,
+            isMixPreview: true,
+            onPreviewInstall: onInstall),
+        admission: (isCurrent: guard, refused: false),
+      );
+
   /// Replaces the queue.
   ///
   /// When [preserveCurrentTransport] is true, the current index and live local
@@ -751,9 +954,8 @@ class QueueTimelineController {
     }, admission: guard == null ? null : (isCurrent: guard, refused: false));
   }
 
-  /// Install a startup checkpoint, not a sequence of interactive mode/seek
-  /// commands. The resolving owner must still be current on this lane and
-  /// when the paused model/cursor are ready to publish.
+  /// Stage a paused checkpoint on the existing Queue command lane. The
+  /// renderer acknowledgement is not by itself permission to publish.
   Future<bool> restoreQueue(
     List<MediaItem> items, {
     required QueueSnapshot checkpoint,
@@ -761,19 +963,19 @@ class QueueTimelineController {
     required bool Function() guard,
   }) {
     bool current() =>
-        !_disposed && _queue.isEmpty && !_engine.isPlaying && guard();
+        !_disposed &&
+        _queue.isEmpty &&
+        !_engine.isPlaying &&
+        !_engine.hasSignedQueueLease &&
+        _signedStaging == null &&
+        guard();
     return _enqueueCommand(
       () => _setQueue(
         items,
         initialIndex: checkpoint.currentIndex,
         initialPosition: Duration(milliseconds: checkpoint.positionMs),
         session: session,
-        restore: (
-          shuffleEnabled: checkpoint.shuffleEnabled,
-          loopMode: checkpoint.loopMode,
-          traversal: checkpoint.shuffleTraversal,
-          isCurrent: current,
-        ),
+        restore: (checkpoint: checkpoint, isCurrent: current),
       ),
       admission: (isCurrent: current, refused: false),
     );
@@ -804,6 +1006,59 @@ class QueueTimelineController {
           snapshot.currentCueId == renewing.cueId;
     });
   }
+
+  /// Stop and clear the incumbent under the same lane as authored admission.
+  Future<bool> clearForAuthoredArrangement(bool Function() current) =>
+      _enqueueCommand(() async {
+        await _pause();
+        if (!current()) return false;
+        await _engine.selectLegacyBackend();
+        if (!current()) return false;
+        return _setQueue(const []);
+      }, admission: (isCurrent: current, refused: false));
+
+  Future<bool> installAuthoredArrangement(
+    List<MediaItem> items, {
+    required MixSession session,
+    required int initialIndex,
+    required bool Function() current,
+    Map<String, String>? preparedHashes,
+  }) =>
+      _enqueueCommand(() async {
+        final incumbent = _engine.model;
+        final position = _engine.positionMs;
+        var installed = false;
+        try {
+          if (preparedHashes != null) {
+            _nativeCandidatePending = true;
+            await _engine.selectPreparedBackend(
+                expectedSourceHashes: preparedHashes);
+            if (!current()) return false;
+          }
+          installed = await _setQueue(items,
+              initialIndex: initialIndex,
+              session: session,
+              renewalCanLoad: preparedHashes == null ? current : null,
+              renewalCanPublish: preparedHashes == null ? current : null,
+              authoredAdmission: current);
+          return installed;
+        } finally {
+          try {
+            if (!installed &&
+                preparedHashes != null &&
+                _engine.usesNativeBackend) {
+              await _engine.selectLegacyBackend();
+              await _engine.loadMix(incumbent);
+              if (_engine.positionMs != position) await _engine.seek(position);
+            }
+          } finally {
+            if (preparedHashes != null) {
+              _nativeCandidatePending = false;
+              if (!_disposed) _publishQueueState();
+            }
+          }
+        }
+      }, admission: (isCurrent: current, refused: false));
 
   /// Renew just the admitted occurrence using its live metadata. Return the
   /// exact installed source generation from inside the lane, not a later read.
@@ -840,6 +1095,9 @@ class QueueTimelineController {
               preserveTimelineEdits: true,
               replacedSourceIndex:
                   replacement.differentRendition ? index : null,
+              // Direct legacy URLs lack the existing rendition fence at
+              // publication. Use their exact issuer also at Load/ACK.
+              renewalCanLoad: playbackSourceAuthorityForItem(replacement.item),
               renewalCanPublish: canPublish,
               update: _QueueUpdate.signedUrlRenewal);
           if (!accepted) return null;
@@ -905,13 +1163,26 @@ class QueueTimelineController {
     int? reflowDefaultTransitionsFromIndex,
     int? analysisReflowFromOrderIndex,
     MixSession? session,
+    bool isMixPreview = false,
+    void Function(int incarnation)? onPreviewInstall,
     int? replacedSourceIndex,
+    Set<int> replacedSourceIndices = const {},
     bool Function()? renewalCanPublish,
     bool Function()? renewalCanLoad,
     bool measuredHandback = false,
+    bool Function()? authoredAdmission,
+    Set<String>? authoredRenewalCueIds,
     _QueueUpdate update = _QueueUpdate.replacement,
-    _QueueRestore? restore,
+    ({QueueSnapshot checkpoint, bool Function() isCurrent})? restore,
+    ({
+      BorrowedMixPreviewQueue queue,
+      bool Function() isCurrent,
+      bool Function() installedCurrent,
+      void Function() onInstall
+    })? handback,
   }) async {
+    final borrowed = handback?.queue;
+    final checkpoint = restore?.checkpoint;
     final previousTimeline = _cueTimeline;
     final previousModel = _engine.model;
     final wasPlaying = _engine.isPlaying;
@@ -923,21 +1194,25 @@ class QueueTimelineController {
         (preserveCurrentTransport ? previousCurrentIndex ?? 0 : initialIndex)
             .clamp(0, math.max(0, nextQueue.length - 1))
             .toInt();
-    final restoreShuffle = restore?.shuffleEnabled == true;
+    final restoreShuffle = checkpoint?.shuffleEnabled == true;
+    final shuffleReplacement =
+        checkpoint == null ? !isMixPreview && _shuffleEnabled : restoreShuffle;
     final restoredOrder = restoreShuffle
-        ? checkpointShuffleOrder(restore?.traversal, session,
+        ? checkpointShuffleOrder(checkpoint?.shuffleTraversal, session,
             [for (final item in nextQueue) item.id])
         : null;
-    final nextPlayOrder = update == _QueueUpdate.replacement
-        ? restoredOrder ??
-            _playOrderKeepingCurrent(
-              queueLength: nextQueue.length,
-              currentIndex: requestedInitialIndex,
-              shuffleEnabled: restoreShuffle,
-            )
-        : _playOrder;
-    final nextSessionId =
-        session?.sessionId ?? 'session_${_sessionGeneration + 1}';
+    final nextPlayOrder = borrowed?._playOrder ??
+        (update == _QueueUpdate.replacement
+            ? restoredOrder ??
+                _playOrderKeepingCurrent(
+                  queueLength: nextQueue.length,
+                  currentIndex: requestedInitialIndex,
+                  shuffleEnabled: shuffleReplacement,
+                )
+            : _playOrder);
+    final authoredRenewal = update == _QueueUpdate.authoredRenewal;
+    final nextSessionId = session?.sessionId ??
+        (authoredRenewal ? _sessionId : 'session_${_sessionGeneration + 1}');
     final transitionSnapMode =
         session?.transitionSnapMode ?? _session.transitionSnapMode;
     final defaultCrossfadeMs = _configuredDefaultCrossfadeMs ??
@@ -945,21 +1220,40 @@ class QueueTimelineController {
         _session.defaultCrossfadeMs;
     var deferredAdoption = _deferredLegacyDefaultCrossfadeAdoption;
     MixSession nextSession;
-    if (session == null) {
+    if (borrowed != null) {
+      // These exact items and geometry were already admitted together. Do not
+      // reflow authored placement or apply the preview's crossfade defaults.
+      nextSession = borrowed._session;
+      deferredAdoption = borrowed._deferredDefaultAdoption;
+    } else if (session == null) {
       nextSession = preserveTimelineEdits
           ? _session.normalizedForQueue(nextQueue,
               replacedSourceIndex: replacedSourceIndex,
-              reflowTempoChanges: analysisReflowFromOrderIndex == null)
+              replacedSourceIndices: replacedSourceIndices,
+              reflowTempoChanges:
+                  !authoredRenewal && analysisReflowFromOrderIndex == null)
           : MixSession.fromQueue(
               sessionId: nextSessionId,
               queue: nextQueue,
               transitionSnapMode: transitionSnapMode,
               defaultCrossfadeMs: defaultCrossfadeMs,
             );
+      if (update == _QueueUpdate.replacement &&
+          checkpoint == null &&
+          shuffleReplacement &&
+          !preserveTimelineEdits) {
+        nextSession = nextSession.reflowedByOrder(nextPlayOrder);
+      }
       if (!preserveTimelineEdits) deferredAdoption = false;
     } else {
-      final normalizedSession = session.normalizedForQueue(nextQueue);
-      if (wasPlaying &&
+      final restoringAuthored =
+          checkpoint != null && !session.continuationAllowed;
+      final normalizedSession = session.normalizedForQueue(nextQueue,
+          reflowTempoChanges: !restoringAuthored);
+      if (restoringAuthored) {
+        nextSession = normalizedSession;
+        deferredAdoption = false;
+      } else if (wasPlaying &&
           normalizedSession.hasPendingLegacyDefaultCrossfadeAdoption) {
         nextSession =
             normalizedSession.deferLegacyDefaultCrossfadeMs(defaultCrossfadeMs);
@@ -1075,19 +1369,44 @@ class QueueTimelineController {
             ? previousLocalPositionMs
             : initialPosition.inMilliseconds;
     final cue = nextTimeline.cueForQueueIndex(requestedInitialIndex);
+    if (borrowed != null && cue?.cueId != borrowed._cursor.currentCueId) {
+      return false;
+    }
     final int targetMs;
-    if (cue == null) {
+    if (authoredRenewal) {
+      targetMs = previousPositionMs;
+    } else if (cue == null) {
       targetMs = 0;
-    } else if (preserveCurrentTransport || restore != null) {
+    } else if (borrowed != null) {
+      targetMs =
+          borrowed._targetFor(nextModel, cue.cueId, requestedLocalPositionMs);
+    } else if (preserveCurrentTransport || checkpoint != null) {
       final clip = nextModel.clips.firstWhere((clip) => clip.id == cue.cueId);
-      targetMs = clip.timelineMsForSourcePosition(
-          clip.placement.sourceStartMs + requestedLocalPositionMs);
+      final savedGlobal = checkpoint?.globalPositionMs;
+      // A checkpoint's extra coordinate cannot extend the admitted model or
+      // override the selected occurrence's trim-relative cursor. The same
+      // local endpoint can legitimately map to a position inside a real gap.
+      targetMs = !nextSession.continuationAllowed &&
+              session?.clipAt(requestedInitialIndex)?.placement ==
+                  clip.placement &&
+              savedGlobal != null &&
+              savedGlobal >= 0 &&
+              savedGlobal <= nextModel.durationMs &&
+              (clip.isActiveAt(savedGlobal) ||
+                  nextModel.overlapDepthAt(savedGlobal) == 0) &&
+              clip.sourcePositionAt(savedGlobal) -
+                      clip.placement.sourceStartMs ==
+                  requestedLocalPositionMs
+          ? savedGlobal
+          : clip.timelineMsForSourcePosition(
+              clip.placement.sourceStartMs + requestedLocalPositionMs);
     } else {
       targetMs = nextTimeline
           .globalFor(cue, Duration(milliseconds: requestedLocalPositionMs))
           .inMilliseconds;
     }
 
+    final retiredIncarnation = _queueIncarnation;
     void installQueue({
       required bool retainsOrdinarySource,
       _EofRenewalReplay? retainedReplay,
@@ -1097,9 +1416,9 @@ class QueueTimelineController {
         _playAlongQueueLifetime++;
         _queueSourceGeneration++;
       }
-      final retiredIncarnation = _queueIncarnation;
       if (update == _QueueUpdate.replacement) {
         _queueIncarnation++;
+        _isMixPreviewQueue = isMixPreview;
       }
       _sessionGeneration++;
       _queue = nextQueue;
@@ -1108,14 +1427,44 @@ class QueueTimelineController {
       _sessionId = nextSessionId;
       _session = nextSession;
       _deferredLegacyDefaultCrossfadeAdoption = deferredAdoption;
-      if (update == _QueueUpdate.replacement) {
+      if (onPreviewInstall == null &&
+          update == _QueueUpdate.replacement &&
+          restore == null &&
+          handback == null) {
         _queueRetirements.add(retiredIncarnation);
       }
     }
 
+    if (handback != null) {
+      return _preparePausedRestore(
+        nextModel,
+        targetMs,
+        prepared: nextSession.clips.any((clip) => clip.stemEdits != null),
+        isCurrent: handback.isCurrent,
+        installedCurrent: handback.installedCurrent,
+        afterInstall: () => _queueRetirements.add(retiredIncarnation),
+        install: () {
+          cancelContinuation();
+          installQueue(retainsOrdinarySource: false);
+          _currentIndex = cue == null ? null : requestedInitialIndex;
+          _cueTimeline = nextTimeline;
+          _shuffleEnabled = handback.queue._shuffleEnabled;
+          _loopMode = handback.queue._loopMode;
+          _processingState =
+              cue == null ? ProcessingState.idle : ProcessingState.ready;
+          if (_engine.usesNativeBackend) _admittedPreparedClock = _engine.clock;
+          _positionEofTraversal(targetMs);
+          _restoredPausedPositionMs = _engine.positionMs;
+          _settleCheckpointGeometry();
+          _nativeCandidatePending = false;
+          handback.onInstall();
+        },
+      );
+    }
+
     if (restore != null) {
       if (cue == null) return false;
-      return _preparePausedRestore(
+      final accepted = await _preparePausedRestore(
         nextModel,
         targetMs,
         prepared: nextSession.clips.any((clip) => clip.stemEdits != null),
@@ -1125,8 +1474,8 @@ class QueueTimelineController {
           installQueue(retainsOrdinarySource: false);
           _currentIndex = requestedInitialIndex;
           _cueTimeline = nextTimeline;
-          _shuffleEnabled = restore.shuffleEnabled;
-          _loopMode = restore.loopMode;
+          _shuffleEnabled = restore.checkpoint.shuffleEnabled;
+          _loopMode = restore.checkpoint.loopMode;
           _processingState = ProcessingState.ready;
           if (_engine.usesNativeBackend) _admittedPreparedClock = _engine.clock;
           _positionEofTraversal(targetMs);
@@ -1134,38 +1483,53 @@ class QueueTimelineController {
           _settleCheckpointGeometry();
         },
       );
+      if (accepted) _queueRetirements.add(retiredIncarnation);
+      return accepted;
     }
 
     if (!nativeLoaded && renewalCanPublish != null && cue != null) {
       await start();
+      if (authoredAdmission?.call() == false) return false;
       _suppressPositionSync = true;
+      _authoredSourceTrial = !nextSession.continuationAllowed;
       var published = false;
       try {
         cancelContinuation();
-        final prepare = measuredHandback
-            ? _engine.prepareQueueContinuation
-            : _engine.prepareSourceRenewal;
-        return await prepare(
-          nextModel,
-          targetMs,
-          cueId: cue.cueId,
-          canPublish: () => !_disposed && renewalCanPublish(),
-          canLoad: renewalCanLoad,
-          publish: () {
-            installQueue(retainsOrdinarySource: false);
-            _currentIndex = requestedInitialIndex;
-            _cueTimeline = nextTimeline;
-            _processingState = ProcessingState.ready;
-            _settleCheckpointGeometry();
-            published = true;
-            _suppressPositionSync = false;
-            _publishPosition(_engine.positionMs);
-            _publishQueueState();
-          },
-        );
+        bool canPublish() => !_disposed && renewalCanPublish();
+        void publish() {
+          installQueue(retainsOrdinarySource: false);
+          _currentIndex = requestedInitialIndex;
+          _cueTimeline = nextTimeline;
+          _processingState = ProcessingState.ready;
+          _settleCheckpointGeometry();
+          published = true;
+          _authoredSourceTrial = false;
+          _suppressPositionSync = false;
+          _publishPosition(_engine.positionMs);
+          _publishQueueState();
+        }
+
+        return await (measuredHandback
+            ? _engine.prepareQueueContinuation(nextModel, targetMs,
+                cueId: cue.cueId,
+                canPublish: canPublish,
+                canLoad: renewalCanLoad,
+                publish: publish)
+            : _engine.prepareSourceRenewal(nextModel, targetMs,
+                cueId: cue.cueId,
+                authoredRenewalCueIds: authoredRenewalCueIds,
+                canPublish: canPublish,
+                canLoad: renewalCanLoad,
+                publish: publish));
       } finally {
         _suppressPositionSync = false;
-        if (!published && !_disposed) {
+        _authoredSourceTrial = false;
+        if (!published && !_disposed && authoredRenewal) {
+          // The old authored rows, cursor and unaffected voices still own the
+          // transport. The failed candidate has no publication authority.
+          _publishPosition(_engine.positionMs);
+          _publishPlayerState();
+        } else if (!published && !_disposed) {
           // Both a rejected decoder Load and a deadline can leave a real
           // rollback. Keep earned placement only if the pool has restored
           // the incumbent and retired every trial assignment. The original
@@ -1193,10 +1557,12 @@ class QueueTimelineController {
       } else {
         await _engine.loadPreparedMixAt(nextModel, targetMs);
       }
+      if (authoredAdmission?.call() == false) return false;
       _admittedPreparedClock = _engine.clock;
     }
     cancelContinuation();
     await start();
+    if (authoredAdmission?.call() == false) return false;
     final transportUnchanged = previousCurrentIndex == requestedInitialIndex &&
         previousLocalPositionMs == requestedLocalPositionMs;
     final sameRawMapping =
@@ -1224,14 +1590,25 @@ class QueueTimelineController {
     installQueue(
         retainsOrdinarySource: retainsOrdinarySource,
         retainedReplay: retainedReplay);
+    void publishPreviewInstall() {
+      if (onPreviewInstall == null) return;
+      // The incumbent is already committed on the ordinary lane. Bind the
+      // receipt (including an empty clear) before reentrant retirement or
+      // renderer notifications. Native candidates can still roll back.
+      onPreviewInstall(_queueIncarnation);
+      _queueRetirements.add(retiredIncarnation);
+    }
+
     if (_queue.isEmpty) {
       _currentIndex = null;
       _cueTimeline = CueTimeline.empty;
       _processingState = ProcessingState.idle;
+      if (!nativeLoaded) publishPreviewInstall();
       await _engine.pause();
       await _engine.loadMix(nextModel);
       await _engine.seek(0);
       _settleCheckpointGeometry();
+      if (nativeLoaded) publishPreviewInstall();
       _publishQueueState();
       return true;
     }
@@ -1242,6 +1619,7 @@ class QueueTimelineController {
         wasPlaying &&
         _soundingClipMappingsUnchanged(previousModel, nextModel);
     _cueTimeline = nextTimeline;
+    publishPreviewInstall();
     if (nativeLoaded) {
       _publishPosition(_engine.positionMs);
     } else if (metadataOnly) {
@@ -1270,6 +1648,8 @@ class QueueTimelineController {
     required bool prepared,
     required bool Function() isCurrent,
     required void Function() install,
+    bool Function()? installedCurrent,
+    void Function()? afterInstall,
   }) async {
     final alreadyPrepared = _engine.usesNativeBackend;
     _restoreIncumbent = (
@@ -1288,28 +1668,41 @@ class QueueTimelineController {
         if (!isCurrent()) return false;
         await _engine.loadPreparedMixAt(model, targetMs);
       } else {
-        await _engine.loadMix(model);
-        if (!isCurrent()) return false;
-        await _engine.seek(targetMs);
+        await _engine.seekPausedRestore(model, targetMs);
       }
       // Like _loadModel, drain queued position notifications while sync is
       // suppressed. At B's trim start the sounding clip can still be A.
       await Future<void>.delayed(Duration.zero);
       if (!isCurrent()) return false;
-      // Install and publish in this turn: nothing can supersede the owner
-      // between the final admission check and the canonical Queue readback.
+      // Commit the model and Queue in this turn, before retirement or Queue
+      // publication can reenter transport. Lazy demand is a separate effect.
+      if (!prepared && !alreadyPrepared) _engine.installPausedRestoreMix(model);
       install();
       accepted = true;
+      _restoreIncumbent = null;
+      afterInstall?.call();
     } finally {
-      if (accepted || !touchedRenderer) {
-        _restoreIncumbent = null;
-      } else {
-        await _rollbackPausedRestore();
+      if (!accepted) {
+        if (touchedRenderer) {
+          await _rollbackPausedRestore();
+        } else {
+          _restoreIncumbent = null;
+        }
       }
     }
+    _nativeCandidatePending = false;
     _publishPosition(_engine.positionMs);
     _publishQueueState();
     _timelinePositions.add(_engine.positionMs);
+    if (!prepared && !alreadyPrepared) {
+      // A publication listener may retire signed authority synchronously, or
+      // when it consumes the just-posted Queue snapshot. Only the accepted
+      // model/intent can start the lazy target sync after those callbacks.
+      if (installedCurrent != null) await Future<void>.delayed(Duration.zero);
+      if (!_disposed && identical(model, _engine.model)) {
+        _engine.settlePausedRestoreMix(stillCurrent: installedCurrent);
+      }
+    }
     return true;
   }
 
@@ -1406,11 +1799,21 @@ class QueueTimelineController {
     void install(int? index) {
       beforeMutation?.call();
       _queueSourceGeneration++;
+      // Inserting the first ordinary row takes ownership of an empty
+      // preview teardown in place. Removing that row cannot revive it.
+      if (_queue.isEmpty) _isMixPreviewQueue = false;
       _queue = List.unmodifiable(nextQueue);
       _currentIndex = index;
       _playOrder = nextPlayOrder;
       _session = nextSession;
       _processingState = ProcessingState.ready;
+    }
+
+    void publishInsertion() {
+      // Advance only for an accepted splice, not at request or candidate load.
+      // A splice into a nonempty preview still belongs to that preview.
+      if (!_isMixPreviewQueue) _ordinaryEditRevision++;
+      _publishQueueState();
     }
 
     if (stagedContinuation != null) {
@@ -1429,7 +1832,7 @@ class QueueTimelineController {
           _cueTimeline = timeline;
           _positionEofTraversal(_engine.positionMs);
           _publishPosition(_engine.positionMs);
-          _publishQueueState();
+          publishInsertion();
         });
       } finally {
         if (!published && !_disposed) _publishPlayerState();
@@ -1442,7 +1845,7 @@ class QueueTimelineController {
       localPositionMs: localPosition,
       preserveActivePlayback: preserveActivePlayback,
     );
-    _publishQueueState();
+    publishInsertion();
     return true;
   }
 
@@ -1645,6 +2048,7 @@ class QueueTimelineController {
     _session = nextSession;
     _currentIndex = nextCurrentIndex;
     _playOrder = nextPlayOrder;
+    if (!_isMixPreviewQueue) _ordinaryEditRevision++;
     if (_queue.isEmpty) {
       _cueTimeline = CueTimeline.empty;
       _processingState = ProcessingState.idle;
@@ -1717,6 +2121,7 @@ class QueueTimelineController {
     _currentIndex = nextCurrentIndex;
     _playOrder = nextPlayOrder;
     _processingState = ProcessingState.ready;
+    if (!_isMixPreviewQueue) _ordinaryEditRevision++;
     await _loadModel(seekToCurrent: true, localPositionMs: localPosition);
     _publishQueueState();
   }
@@ -2061,6 +2466,72 @@ class QueueTimelineController {
     }, admission: guard == null ? null : (isCurrent: guard, refused: false));
   }
 
+  /// Capture the exact legacy arrangement and its demanded occurrences.
+  /// Signing may wait off-lane; only current results can enter the Queue lane.
+  ({
+    Map<int, ({String cueId, MediaItem item})> demand,
+    bool Function() isCurrent
+  })? captureAuthoredSourceTarget(PlaybackSnapshot arrangement) {
+    final generation = _sessionGeneration;
+    final selection = _selectionRevision;
+    final position = _engine.positionMs;
+    final clock = _engine.clock;
+    final seekRevision =
+        clock is DefaultTimelineClock ? clock.seekRevision : null;
+    final items = _queue;
+    bool current() =>
+        !_disposed &&
+        identical(items, _queue) &&
+        !_session.continuationAllowed &&
+        !_engine.usesNativeBackend &&
+        !_engine.hasSignedQueueLease &&
+        !_engine.isPlaying &&
+        !clock.isScrubbing &&
+        (clock is! DefaultTimelineClock ||
+            clock.seekRevision == seekRevision) &&
+        _engine.positionMs == position &&
+        _sessionGeneration == generation &&
+        _selectionRevision == selection &&
+        _sessionId == arrangement.sessionId &&
+        identical(_cueTimeline.cues, arrangement.cues);
+    if (!current()) return null;
+    final demand = <int, ({String cueId, MediaItem item})>{};
+    for (final clip in _engine.model.activeClipsAt(position)) {
+      final id = clip.queueItemId;
+      final cue = id == null ? null : _cueTimeline.cueForQueueItemId(id);
+      if (cue != null) {
+        demand[cue.queueIndex] = (cueId: clip.id, item: _queue[cue.queueIndex]);
+      }
+    }
+    return (demand: Map.unmodifiable(demand), isCurrent: current);
+  }
+
+  Future<int?> renewAuthoredSources(
+    Map<int, ({MediaItem item, bool differentRendition})> changes, {
+    required bool Function() guard,
+  }) =>
+      _enqueueCommand<int?>(() async {
+        final items = List<MediaItem>.of(_queue);
+        final changedRenditions = <int>{};
+        final cueIds = <String>{};
+        for (final entry in changes.entries) {
+          final cue = _cueTimeline.cueForQueueIndex(entry.key);
+          if (cue == null) return null;
+          cueIds.add(cue.cueId);
+          items[entry.key] = entry.value.item;
+          if (entry.value.differentRendition) changedRenditions.add(entry.key);
+        }
+        final installed = await _setQueue(items,
+            preserveCurrentTransport: true,
+            preserveTimelineEdits: true,
+            replacedSourceIndices: changedRenditions,
+            renewalCanLoad: guard,
+            renewalCanPublish: guard,
+            authoredRenewalCueIds: cueIds,
+            update: _QueueUpdate.authoredRenewal);
+        return installed ? _queueSourceGeneration : null;
+      }, admission: (isCurrent: guard, refused: null));
+
   Future<void> _play({bool Function()? guard}) async {
     if (_queue.isEmpty) return;
     await start();
@@ -2110,8 +2581,9 @@ class QueueTimelineController {
     }
   }
 
-  Future<void> pause() async {
-    await _enqueueCommand(_pause);
+  Future<void> pause({bool Function()? guard}) async {
+    await _enqueueCommand(_pause,
+        admission: guard == null ? null : (isCurrent: guard, refused: null));
   }
 
   Future<void> _pause() async {
@@ -2148,8 +2620,9 @@ class QueueTimelineController {
     _publishQueueState();
   }
 
-  Future<void> seek(Duration position) async {
-    await _enqueueCommand(() => _seek(position));
+  Future<void> seek(Duration position, {bool Function()? guard}) async {
+    await _enqueueCommand(() => _seek(position),
+        admission: guard == null ? null : (isCurrent: guard, refused: null));
   }
 
   /// Recheck inside the command lane, before any continuation or clock mutation.
@@ -2204,6 +2677,39 @@ class QueueTimelineController {
         _positionEofTraversal(globalMs);
         return _engine.endScrub(globalMs);
       });
+
+  Future<void> seekSessionTimeline(PlaybackSnapshot arrangement, int globalMs,
+      {required bool Function() stillCurrent}) async {
+    final generation = _sessionGeneration;
+    final selection = _commandSelectionRevision;
+    final signedSelection = _signedSelectionRevision;
+    final model = _engine.model;
+    final clock = _engine.clock;
+    // Ruler coordinates belong to the arrangement, not the sounding cue.
+    // Selection-bearing work still uses the stricter _selectionRevision.
+    bool current() =>
+        !_disposed &&
+        stillCurrent() &&
+        !_session.continuationAllowed &&
+        _sessionId == arrangement.sessionId &&
+        _sessionGeneration == generation &&
+        selection == _commandSelectionRevision &&
+        signedSelection == _signedSelectionRevision &&
+        !_engine.hasSignedQueueLease &&
+        !clock.isScrubbing &&
+        identical(_engine.model, model) &&
+        identical(_engine.clock, clock) &&
+        identical(_cueTimeline.cues, arrangement.cues);
+    await _enqueueCommand(() async {
+      _positionEofTraversal(globalMs);
+      await _engine.seek(globalMs);
+      if (current() && _processingState == ProcessingState.completed) {
+        _processingState = ProcessingState.ready;
+        _publishPlayerState();
+      }
+      return true;
+    }, admission: (isCurrent: current, refused: false));
+  }
 
   Future<void> updateLocalScrub(Duration position) {
     if (_restoreIncumbent != null || _engine.usesNativeBackend) {
@@ -2367,6 +2873,8 @@ class QueueTimelineController {
 
   Future<void> _skipToIndex(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    // A deliberate re-selection of the same row also claims transport.
+    _commandSelectionRevision++;
     _positionEofTraversal(_clipStartForQueueIndex(index));
     await start();
     _currentIndex = index;
@@ -2467,13 +2975,17 @@ class QueueTimelineController {
       ..add(_engine.isPlayingStream.listen((_) => _publishPlayerState()))
       ..add(
         _engine.clipCompletionStream.listen((event) {
-          if (_positionSyncSuppressed || _disposed) return;
+          if (_suppressPositionSync || _restoreIncumbent != null || _disposed) {
+            return;
+          }
           unawaited(_onClipCompleted(event));
         }),
       )
       ..add(
         _engine.completedStream.listen((_) {
-          if (_positionSyncSuppressed || _disposed) return;
+          if (_suppressPositionSync || _restoreIncumbent != null || _disposed) {
+            return;
+          }
           unawaited(_onCompleted());
         }),
       )
@@ -2540,6 +3052,7 @@ class QueueTimelineController {
       final index = _currentIndex, id = _sessionId;
       final processing = _processingState, shuffle = _shuffleEnabled;
       final provisional = _settledProvisionalQueueGeometry;
+      final previewQueue = _isMixPreviewQueue;
       try {
         if (!signedCommand && _engine.hasSignedQueueLease) {
           _nativeCandidatePending = true;
@@ -2573,6 +3086,7 @@ class QueueTimelineController {
           _sessionId = id;
           _processingState = processing;
           _shuffleEnabled = shuffle;
+          _isMixPreviewQueue = previewQueue;
           _publishQueueState();
         }
         completer.completeError(error, stackTrace);
@@ -2629,6 +3143,8 @@ class QueueTimelineController {
       if (before.placement != after.placement ||
           before.queueItemId != after.queueItemId ||
           before.audioUri != after.audioUri ||
+          !identical(playbackSourceAuthorityForItem(before.mediaItem),
+              playbackSourceAuthorityForItem(after.mediaItem)) ||
           before.playbackRate != after.playbackRate ||
           before.pitchMode != after.pitchMode) {
         return false;
@@ -2813,19 +3329,17 @@ class QueueTimelineController {
 
   void _onGlobalPosition(int globalMs) {
     if (_disposed || _restoreIncumbent != null) return;
-    // Project before fan-out: a paused subscriber cannot buffer trial samples
-    // and read them after the restore mask has been retired.
+    // Filter before fan-out; paused subscribers may buffer these events.
     _timelinePositions.add(globalMs);
     if (_suppressPositionSync || _nativeCandidatePending) return;
     final previousIndex = _currentIndex;
-    // A passive duplicate paused clock event must not replace the saved
-    // occurrence just because its overlap partner sounds louder at this frame.
     final atRestoredCursor =
         !_engine.isPlaying && globalMs == _restoredPausedPositionMs;
     if (!atRestoredCursor) _restoredPausedPositionMs = null;
     if (!atRestoredCursor &&
         !_engine.hasSignedQueueLease &&
-        !_shouldDeferCurrentIndexSync(globalMs)) {
+        (!_session.continuationAllowed ||
+            !_shouldDeferCurrentIndexSync(globalMs))) {
       _syncCurrentIndexFromGlobal(globalMs);
     }
     _publishPosition(globalMs);
@@ -2843,7 +3357,7 @@ class QueueTimelineController {
 
   void _syncCurrentIndexFromGlobal(int globalMs) {
     final index = _queueIndexForGlobal(globalMs);
-    if (index != null) _currentIndex = index;
+    if (index != null) _projectCurrentIndex(index);
   }
 
   int? _queueIndexForGlobal(int globalMs) {
@@ -3240,9 +3754,36 @@ class QueueTimelineController {
     _publishPlayerState();
   }
 
+  ProcessingState get _presentedProcessingState {
+    final cueId = _currentCue()?.cueId;
+    if (_processingState != ProcessingState.ready ||
+        !_engine.isPlaying ||
+        _engine.hasStartedCue(cueId)) {
+      return _processingState;
+    }
+    final clock = _engine.clock;
+    if (!clock.isBufferingHeld &&
+        !clock.isScrubbing &&
+        _engine.isCueStartRefused(cueId)) {
+      return ProcessingState.ready;
+    }
+    final positionMs = _engine.positionMs;
+    // The selected row can outlive its audible interval. Inside an authored
+    // gap the clock is the transport, and no Voice is expected to start.
+    if (!_session.continuationAllowed &&
+        !clock.isBufferingHeld &&
+        !clock.isScrubbing &&
+        positionMs < _engine.durationMs &&
+        _engine.model.activeClipsAt(positionMs).isEmpty) {
+      return ProcessingState.ready;
+    }
+    return ProcessingState.buffering;
+  }
+
   void _publishPlayerState() {
     if (_nativeCandidatePending || _restoreIncumbent != null) return;
-    _playerStateSubject.add(PlayerState(_engine.isPlaying, _processingState));
+    _playerStateSubject
+        .add(PlayerState(_engine.isPlaying, _presentedProcessingState));
     _publishSnapshot(_engine.positionMs);
   }
 
@@ -3252,8 +3793,15 @@ class QueueTimelineController {
     if (_nativeCandidatePending ||
         _restoreIncumbent != null ||
         _engine.isPreparingQueueContinuation ||
+        _authoredSourceTrial ||
         (_pendingSourceRenewal != null && _suppressPositionSync)) {
       return;
+    }
+    final presentation = _presentedProcessingState;
+    final playerState = _playerStateSubject.value;
+    if (playerState.playing != _engine.isPlaying ||
+        playerState.processingState != presentation) {
+      _playerStateSubject.add(PlayerState(_engine.isPlaying, presentation));
     }
     final cue = _currentCue();
     final localPosition = cue == null
@@ -3272,8 +3820,9 @@ class QueueTimelineController {
         globalDuration: Duration(milliseconds: _engine.durationMs),
         continuationDisposition: _continuationDisposition,
         playing: _engine.isPlaying,
-        processingState: _processingState,
+        processingState: presentation,
         activeVoiceCount: _engine.activeVoiceCount,
+        currentCueStartRefused: _engine.isCueStartRefused(cue?.cueId),
         playbackSpeed: _playbackSpeedForGlobal(globalMs),
         pitchPreservationFallback: _engine.hasPitchFallback,
         pitchFallbackClipIds: _engine.pitchFallbackClipIds,
@@ -3337,7 +3886,8 @@ class QueueTimelineController {
     if (_disposed || _queue.isEmpty) return;
     final clip = _clipForCompletion(event);
     if (clip == null || clip.timelineEndMs >= _engine.durationMs) return;
-    if (event.wasSkipped) {
+    if (event.wasSkipped ||
+        (!_session.continuationAllowed && _loopMode != LoopMode.one)) {
       _syncCurrentIndexFromGlobal(_engine.positionMs);
       _publishPosition(_engine.positionMs);
       _publishQueueState(includeQueue: false);

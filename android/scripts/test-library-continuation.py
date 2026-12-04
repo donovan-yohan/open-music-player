@@ -15,9 +15,14 @@ service=(a.service or base/'playback/SoundQLibraryService.kt').read_text()
 callbacks=block(service,'        override fun onPlayerCommandRequest(').replace('override fun','fun',1)
 listener=block(service,'        player.addListener(object:Player.Listener').replace('player.addListener(','',1)
 resolve=block(service,'    private fun resolve(').replace('private fun resolve','fun resolve',1)
+prune=block(service,'    internal fun prunePlaybackGrants(') if '    internal fun prunePlaybackGrants(' in service else ''
+# Keep the private edge and its storage together, including the legacy Pair on --service replay.
+clock_append='\n'.join(line for line in service.splitlines() if line.startswith((
+ '    private data class ClockAppendEdge(', '    private var clockAppendEdge:')))
 # Boundaries are declared independently; no production callback bodies are rewritten.
 prelude='''package com.soundq.android.continuationprobe
 import com.soundq.android.data.*
+import com.soundq.android.data.jam.JamAdmissionPort
 import com.soundq.android.playback.PlaybackRef
 import com.soundq.android.data.preferences.*
 import com.google.common.util.concurrent.*
@@ -57,20 +62,21 @@ private open class Player {
  fun naturalEnd(){isPlaying=false;playbackState=STATE_ENDED;listeners.toList().forEach{it.onIsPlayingChanged(false);it.onPlaybackStateChanged(STATE_ENDED)}}
 }
 private class ServiceQueuePlayer:Player()
+private open class NativeCallbackPlayer:Player() {fun takeClockAppendPublication():Any?=null;open fun retainsNaturalSourceGrant(uri:String, grant:MediaGrant)=false}
 private class ListeningServicePlayer:Player() {fun continueExhaustedQueue(items:List<MediaItem>,accepted:()->Boolean,current:()->Boolean):Deferred<Boolean>?=error("Rolling owner outside sequential fixture")}
 // The retained sequential player facade keeps its eager 500-item capacity.
 private object QueuePolicy {const val MAX_CONTEXT_TRACKS=500;fun acceptsAppend(n:Int,a:Int)=n.toLong()+a<=MAX_CONTEXT_TRACKS}
 private class MediaGrant(val scope:AccountScope,val id:TrackId,val localOnly:Boolean)
-private class Jam {fun replaceOwner(){}}
 private class TimelinePort {fun cancelAudition(){}}
 private class ContextStartsBoundary {fun retire(){}}
 private class OriginalImportBoundary {fun playbackTrack(s:AccountScope,t:TrackId,operation:String):Track=error("Verified originals outside continuation fixture")}
-private class Graph(val session:AccountSession,val api:SoundQApi,val listeningPreferences:EndOfQueuePreferences){val originalImports=OriginalImportBoundary();val endpoint=session.endpoint;val contextStarts=ContextStartsBoundary();var trackRead:(()->Unit)?=null;val jamAdmission=Jam();val timeline=TimelinePort();val known=mutableMapOf<TrackId,Track>();fun rememberTracks(v:List<Track>){v.forEach{known[it.id]=it}};fun track(id:TrackId):Track? {trackRead?.invoke();return known[id]}}
+private class Graph(val session:AccountSession,val api:SoundQApi,val listeningPreferences:EndOfQueuePreferences){val originalImports=OriginalImportBoundary();val endpoint=session.endpoint;val contextStarts=ContextStartsBoundary();var trackRead:(()->Unit)?=null;val jamAdmission=JamAdmissionPort(session);val timeline=TimelinePort();val known=mutableMapOf<TrackId,Track>();fun rememberTracks(v:List<Track>){v.forEach{known[it.id]=it}};fun track(id:TrackId):Track? {trackRead?.invoke();return known[id]}}
 private class Transport {private val counter=AtomicLong();val revision get()=counter.get();var onIntentChanged:()->Unit={};fun retire(){counter.incrementAndGet();onIntentChanged()};fun pause(){retire()}}
 private class ArrangementIdentity(val install:String)
 private class AcceptedArrangement(val identity:ArrangementIdentity)
 private class ExtractedService(val graph:Graph,val jobs:CoroutineScope) {fun renewPhoneGrants(){};fun localAccess()=false;var undoVersion=-1L;fun resolveDevice(item:MediaItem):MediaItem=error("Phone source separately tested");fun grantFor(item:MediaItem,scope:AccountScope?)=MediaGrant(requireNotNull(scope),TrackId(item.mediaMetadata.extras!!.getLong("trackId")),item.mediaMetadata.extras!!.getBoolean("localOnly"));
- var clockRevision=0L
+ var clockRevision=0L;val sourceQueueIncarnation="fixture"
+CLOCK_APPEND_DECLARATIONS
  fun validateSelection(items:List<MediaItem>,index:Int,position:Long){}
  fun updatePlaybackWakeLock(){} // OS power ownership is outside this continuation fixture.
  fun supportsSourceActions()=true
@@ -86,8 +92,9 @@ private class ExtractedService(val graph:Graph,val jobs:CoroutineScope) {fun ren
  val continuation=ServiceLibraryContinuation(player,transport,graph,jobs){tracks,_ -> graph.rememberTracks(tracks);resolve(tracks.map{MediaItem.Builder().setMediaId(it.id.value.toString()).build()})}
  fun bind(){transport.onIntentChanged=continuation::command;player.addListener(LISTENER)}
  RESOLVE
+ PRUNE
 }
-'''.replace('LISTENER',listener).replace('RESOLVE',resolve)
+'''.replace('LISTENER',listener).replace('RESOLVE',resolve).replace('PRUNE',prune).replace('CLOCK_APPEND_DECLARATIONS',clock_append)
 fixture='''
 private class Store:SessionStore {override fun load(endpoint:ApiEndpoint):SecretTokens?=null;override fun save(endpoint:ApiEndpoint,tokens:SecretTokens){};override fun clear(){}}
 private class Harness:AutoCloseable {

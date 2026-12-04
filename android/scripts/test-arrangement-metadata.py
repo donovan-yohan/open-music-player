@@ -44,15 +44,17 @@ fixture = r'''
 package com.soundq.android.playback
 object Player {
  const val STATE_IDLE=1; const val STATE_BUFFERING=2; const val STATE_READY=3
+ const val REPEAT_MODE_OFF=0
  const val PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST=1
  const val PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS=1; const val PLAYBACK_SUPPRESSION_REASON_NONE=0
  const val DISCONTINUITY_REASON_SEEK=1
  const val DISCONTINUITY_REASON_INTERNAL=5
  COMMANDS
- class Commands {class Builder {fun addAll(vararg v:Int)=this;fun build()=Commands()}}
+ class Commands {class Builder {fun addAll(vararg v:Int)=this;fun removeAll(vararg v:Int)=this;fun build()=Commands()}}
 }
 object C {const val TIME_UNSET=-9223372036854775807L;const val USAGE_MEDIA=1;const val AUDIO_CONTENT_TYPE_MUSIC=1}
 fun interface PositionSupplier {fun get():Long}
+data class PlaybackParameters(val speed:Float)
 class AudioAttributes {class Builder {fun setUsage(v:Int)=this;fun setContentType(v:Int)=this;fun build()=AudioAttributes()}}
 data class MediaMetadata(val title:String="",val artist:String="",val playable:Boolean=false,val browsable:Boolean=true) {
  fun buildUpon()=Builder().setTitle(title).setArtist(artist).setIsPlayable(playable).setIsBrowsable(browsable)
@@ -85,6 +87,7 @@ class State(val timeline:Timeline,val currentTracks:Any,val currentMetadata:Medi
   fun setPlaybackSuppressionReason(v:Int)=this;fun setPlaybackState(v:Int)=this;fun setIsLoading(v:Boolean)=this
   fun setPlayerError(v:Any?)=this;fun setRepeatMode(v:Int)=this;fun setShuffleModeEnabled(v:Boolean)=this
   fun setVolume(v:Float)=this;fun setAudioAttributes(v:AudioAttributes)=this;fun setPositionDiscontinuity(r:Int,p:Long)=this
+  fun setPlaybackParameters(v:PlaybackParameters)=this
   fun setCurrentMediaItemIndex(v:Int)=this;fun setContentPositionMs(v:PositionSupplier)=this
   fun setContentBufferedPositionMs(v:PositionSupplier)=this;fun setTotalBufferedDurationMs(v:PositionSupplier)=this
   fun build()=State(timeline,tracks,metadata)
@@ -105,6 +108,22 @@ fun installed(document:TimelineDocument,sources:List<Source>,position:Long):Medi
  return item
 }
 class Probe(val arrangement:NativeCallbackArrangement?,val arrangementSourceItems:List<MediaItem>,val items:List<MediaItem>) {
+ // This probe mounts arrangement/ordinary metadata only; no discovery preview,
+ // ordinary speed customization, or unpublished radio reservation is staged.
+ private class Projection(val grant:Grant,val reservation:Any) {
+  fun matches(item:MediaItem):Boolean=error("Unexpected radio projection")
+ }
+ private class Grant(val scope:Any)
+ private class Graph(val session:Session=Session())
+ private class Session {
+  fun takeRadioFrameProjection(scope:Any,reservation:Any):Boolean=error("Unexpected radio projection")
+  fun unregisterRadioFrame(reservation:Any):Unit=error("Unexpected radio projection")
+ }
+ private class ListeningSpeed(val unavailable:Any?,val accepted:Double)
+ private val preview:Any?=null
+ private var pendingNaturalProjection:Projection?=null
+ private val graph=Graph()
+ private fun listeningSpeed():ListeningSpeed?=null
  var position=0L;var intent=false;var acknowledgedPlaying=false;var playback=Player.STATE_READY
  var error:Any?=null;var repeat=0;var shuffle=false;var volume=1f;var index=0;var acknowledgedSeekPosition:Long?=null
  var acknowledgedPausePosition:Long?=null

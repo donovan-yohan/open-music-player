@@ -28,6 +28,7 @@ class PlayerClockConsumerTest {
         var completion:((Boolean)->Unit)?=null
         var valid:(()->Boolean)?=null
         var commands=0
+        var request:String?=null
         var destination:ClockDestination?=null
         var sourceTime:Long?=null
         var cueSeek:((Long)->Unit)?=null
@@ -35,10 +36,10 @@ class PlayerClockConsumerTest {
         init {
             composition.setContent {CompositionLocalProvider(LocalRecording provides r) {
                 if(mounted.value) {
-                    val seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,(Boolean)->Unit)->Unit={p,m,pos,v,done->
-                        assertTrue(v());commands++;destination=projectPlayerClock(p,m).destination(pos);valid=v;completion=done
+                    val seek:(PlaybackProjection,PlayerClockMode,Long,()->Boolean,String?,(Boolean)->Unit)->Unit={p,m,pos,v,id,done->
+                        assertTrue(v());commands++;destination=projectPlayerClock(p,m).destination(pos);valid=v;request=id;completion=done
                     }
-                    if(songOnly)FullPlayerClock(state.value,seek,routeCurrent={routeCurrent},songContent={time,cue->
+                    if(songOnly)FullPlayerClock(state.value,{p,m,pos,v,done->seek(p,m,pos,v,null,done)},routeCurrent={routeCurrent},songContent={time,cue->
                         SideEffect {sourceTime=time;cueSeek=cue}
                     }) else FullPlayerClock(state.value,seek)
                 }
@@ -57,10 +58,17 @@ class PlayerClockConsumerTest {
             assertEquals(1,commands);assertTrue(valid!!())
             assertTrue("initial Seeking",r.texts.contains("Seeking"));assertFalse(r.enabled)
         }
-        fun expected() {
-            state.value=state.value.copy(selectedOccurrence="a2",selectionIncarnation=12,durationMs=10000,positionMs=2500,
-                clockAuthority=authority.copy(owner=authority.owner.copy(selected="a2",revision=3)))
+        fun expected(selection:Long=12,occurrenceRevision:Long=1) {
+            state.value=state.value.copy(selectedOccurrence="a2",selectionIncarnation=selection,clockOccurrenceRevision=occurrenceRevision,durationMs=10000,positionMs=2500,
+                clockAuthority=state.value.clockAuthority!!.let {it.copy(owner=it.owner.copy(selected="a2",revision=3))})
             render()
+        }
+        fun append(id:String=checkNotNull(request),render:Boolean=true) {
+            state.value=state.value.copy(sourceQueueIncarnation="appended",selectionIncarnation=state.value.selectionIncarnation+1,clockScopeRevision=state.value.clockScopeRevision+1,
+                sessionIdentity="after-session",clockSeekAppend=ClockSeekAppend(id,"queue","appended","redacted","after-session"),
+                clockAuthority=authority.copy(owner=authority.owner.copy(queue="appended",revision=3),
+                    spans=authority.spans.orEmpty()+ClockSpan("hidden-successor",10000)))
+            if(render) render()
         }
         override fun close(){composition.dispose();recomposer.cancel()}
     }
@@ -90,6 +98,76 @@ class PlayerClockConsumerTest {
         h.completion!!(true);h.render()
         assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
     }
+    @Test fun exactAppendAndDifferentDestinationCanArriveInOneProjection()=Harness().use {h->
+        h.start()
+        h.append(render=false)
+        h.expected(selection=13)
+        assertTrue("coalesced exact append and admitted destination dropped Seeking",h.r.texts.contains("Seeking"))
+        assertFalse(h.r.enabled);assertTrue(h.valid!!())
+        h.completion!!(true);h.render()
+        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
+    }
+    @Test fun exactAppendAndDestinationStillOwnedWithResultFirst()=Harness().use {h->
+        h.start();h.completion!!(true)
+        h.append(render=false);h.expected(selection=13)
+        assertTrue(h.valid!!());assertTrue(h.r.enabled)
+        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+    }
+    @Test fun separateAppendThenDestinationAreBothOwned()=Harness().use {h->
+        h.start();h.append();assertTrue(h.valid!!())
+        h.expected(selection=13);assertTrue(h.valid!!());assertTrue(h.r.texts.contains("Seeking"))
+        h.completion!!(true);h.render();assertTrue(h.r.enabled);assertFalse(h.r.texts.contains("Seeking"))
+    }
+    @Test fun sameDestinationAbaCannotBorrowTheExactAppendEvenIfCoalesced() {
+        for(observeDestination in listOf(false,true)) Harness().use {h->
+            h.start();h.append(render=false)
+            if(observeDestination)h.expected(selection=13)
+            // The producer observed the real target, then Y, then the same X again.
+            // Only the final X projection reaches Compose after the two extra transitions.
+            h.state.value=h.state.value.copy(selectedOccurrence="a2",clockOccurrenceRevision=1)
+            h.state.value=h.state.value.copy(selectedOccurrence="a1",clockOccurrenceRevision=2)
+            h.expected(selection=17,occurrenceRevision=3)
+            assertFalse(h.valid!!());assertFalse(h.r.texts.contains("Seeking"))
+            h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+        }
+    }
+    @Test fun sameScopeAbaCannotBeHiddenBehindTheExactAppend()=Harness().use {h->
+        h.start();h.append(render=false)
+        // An intervening scope transition cannot be attributed to the single append.
+        h.state.value=h.state.value.copy(clockScopeRevision=3)
+        h.expected(selection=15);assertFalse(h.valid!!());assertFalse(h.r.texts.contains("Seeking"))
+    }
+    @Test fun exactAppendStaysPendingUntilTheResultAndAllowsFreshSeek()=Harness().use {h->
+        h.start();val first=h.request
+        h.append();assertTrue(h.valid!!());assertTrue(h.r.texts.contains("Seeking"));assertFalse(h.r.enabled)
+        h.completion!!(true);h.render();assertFalse(h.r.texts.contains("Seeking"));assertTrue(h.r.enabled)
+        h.r.change(.8125f);h.render();h.r.finish();h.render()
+        assertEquals(2,h.commands);assertNotEquals(first,h.request);assertTrue(h.r.texts.contains("Seeking"))
+    }
+    @Test fun exactAppendRemainsOwnedWhenResultPrecedesComposition()=Harness().use {h->
+        h.start();h.completion!!(true);h.append()
+        assertTrue(h.valid!!());assertTrue(h.r.enabled);assertFalse(h.r.texts.contains("Seeking"))
+    }
+    @Test fun failureWithoutAcceptedEdgeRemainsOnTheOriginalQueue()=Harness().use {h->
+        h.start();h.completion!!(false);h.render()
+        assertTrue(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
+    }
+    @Test fun unrelatedAppendWithSameOwnerCannotBorrowPendingSeek()=Harness().use {h->
+        h.start();h.append("another-request");assertFalse(h.valid!!())
+        h.completion!!(false);h.render()
+        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+    }
+    @Test fun secondQueueRotationRetiresHeldReceiptDespiteSameOccurrence()=Harness().use {h->
+        h.start();h.append();assertTrue(h.valid!!())
+        h.state.value=h.state.value.copy(sourceQueueIncarnation="same-rows-new-queue",selectionIncarnation=12)
+        h.render();assertFalse(h.valid!!())
+        h.append();h.completion!!(false);h.render() // Even the original proof cannot revive it.
+        assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
+    }
+    @Test fun exactAppendDoesNotExcuseSameIdSelectionAba()=Harness().use {h->
+        h.start();h.state.value=h.state.value.copy(selectionIncarnation=12,clockOccurrenceRevision=2);h.append()
+        assertFalse(h.valid!!());assertFalse(h.r.texts.contains("Seeking"))
+    }
     @Test fun realUnobservedNativeDeadlineShowsFailureAtDestination()=Harness().use {h->
         h.start();h.expected()
         // Wait the unchanged production 8-second receipt deadline, not a synthetic false.
@@ -99,7 +177,7 @@ class PlayerClockConsumerTest {
         h.completion!!(ok);h.render();assertTrue(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
     }
     @Test fun conflatedUnrelatedTransitionsCannotBorrowDestination()=Harness().use {h->
-        h.start();h.state.value=h.state.value.copy(selectedOccurrence="a2",selectionIncarnation=14);h.render()
+        h.start();h.state.value=h.state.value.copy(selectedOccurrence="a2",selectionIncarnation=14,clockOccurrenceRevision=3);h.render()
         assertFalse(h.valid!!());h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
     }
     @Test fun staleDraftFinishCannotDispatchAfterSelectionAba()=Harness().use {h->
@@ -111,26 +189,27 @@ class PlayerClockConsumerTest {
         assertTrue(h.r.texts.contains("Seeking"));h.completion!!(false);h.render();assertTrue(h.r.texts.contains("Seek not confirmed. Try again."))
     }
     @Test fun unrelatedSelectionPermanentlyRetiresRequest()=Harness().use {h->
-        h.start();h.state.value=h.state.value.copy(selectedOccurrence="a1",selectionIncarnation=11);h.render()
+        h.start();h.state.value=h.state.value.copy(selectedOccurrence="a1",selectionIncarnation=11,clockOccurrenceRevision=1);h.render()
         assertFalse(h.valid!!());h.expected();assertFalse(h.valid!!());h.completion!!(false);h.render()
         assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
     }
     @Test fun sameIdAbaCannotBecomeExpectedTransition()=Harness().use {h->
-        h.start();h.state.value=h.state.value.copy(selectionIncarnation=12);h.render()
+        h.start();h.state.value=h.state.value.copy(selectionIncarnation=12,clockOccurrenceRevision=2);h.render()
         assertFalse(h.valid!!());h.expected();assertFalse(h.valid!!())
     }
     @Test fun destinationAbaRetiresAfterExpectedTransition()=Harness().use {h->
-        h.start();h.expected();h.state.value=h.state.value.copy(selectionIncarnation=13);h.render()
+        h.start();h.expected();h.state.value=h.state.value.copy(selectionIncarnation=16,clockOccurrenceRevision=3);h.render()
         assertFalse(h.valid!!());h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
     }
     @Test fun accountReplacementRetires()=retire {it.copy(accountEpoch=2)}
     @Test fun serviceReplacementRetires()=retire {it.copy(arrangementService="other")}
+    @Test fun unrelatedSessionRotationRetires()=retire {it.copy(sessionIdentity="other")}
     @Test fun queueReplacementRetires()=retire {it.copy(sourceQueueIncarnation="other")}
     @Test fun sourceReplacementRetires()=retire {it.copy(source=PlaybackSource.SavedMix)}
     @Test fun disconnectRetires()=retire {it.copy(connection=PlaybackProjection.Connection.Disconnected)}
     private fun retire(change:(PlaybackProjection)->PlaybackProjection)=Harness().use {h->
         h.start();h.state.value=change(h.state.value);h.render();assertFalse(h.valid!!())
-        h.state.value=h.state.value.copy(accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",source=PlaybackSource.Queue,connection=PlaybackProjection.Connection.Connected)
+        h.state.value=h.state.value.copy(accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",sessionIdentity="redacted",source=PlaybackSource.Queue,connection=PlaybackProjection.Connection.Connected)
         h.expected();assertFalse(h.valid!!());h.completion!!(false);h.render();assertFalse(h.r.texts.contains("Seek not confirmed. Try again."))
     }
     @Test fun modeRoundTripBeforeNextFramePermanentlyRetires()=Harness().use {h->

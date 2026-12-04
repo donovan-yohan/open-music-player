@@ -212,6 +212,16 @@ class PlaybackEngine implements PlaybackEngineControls {
       _native?.activeClips ??
       List.unmodifiable(_pool.activeClips.values);
   int get activeVoiceCount => activeClips.length;
+
+  bool hasStartedCue(String? clipId) =>
+      _signed?.accepted == true ||
+      _native != null ||
+      _pool.hasStartedCue(clipId);
+
+  bool isCueStartRefused(String? clipId) =>
+      _signed?.accepted != true &&
+      _native == null &&
+      _pool.isCueStartRefused(clipId);
   Set<String> get pitchFallbackClipIds =>
       usesNativeBackend ? const {} : _pool.pitchFallbackClipIds;
   bool get hasPitchFallback => pitchFallbackClipIds.isNotEmpty;
@@ -604,6 +614,7 @@ class PlaybackEngine implements PlaybackEngineControls {
     required bool Function() canPublish,
     required void Function() publish,
     bool Function()? canLoad,
+    Set<String>? authoredRenewalCueIds,
   }) async {
     _requireNoSignedQueueLease();
     assert(!usesNativeBackend);
@@ -617,7 +628,9 @@ class PlaybackEngine implements PlaybackEngineControls {
     var replacement = _clickAuditioner.beginModelReplacement(_model);
     try {
       return await _pool.prepareSourceRenewal(model, positionMs,
-          cueId: cueId, canLoad: canLoad, commit: () {
+          cueId: cueId,
+          canLoad: canLoad,
+          authoredRenewalCueIds: authoredRenewalCueIds, commit: () {
         if (!canPublish()) return false;
         _model = model;
         replacement = _clickAuditioner.beginModelReplacement(model);
@@ -713,13 +726,13 @@ class PlaybackEngine implements PlaybackEngineControls {
       throw UnsupportedError(
           'Prepared stem playback requires the native backend.');
     }
-    if (_legacyPoolNeedsStart) {
-      await _startLegacyPool(syncInitialPosition: rollback == null);
-      if (!stillCurrent()) return;
-    }
     _pool.beginCoordinatedResume(stillCurrent: stillCurrent);
     var completed = false;
     try {
+      if (_legacyPoolNeedsStart) {
+        await _startLegacyPool(syncInitialPosition: rollback == null);
+        if (!stillCurrent()) return;
+      }
       if (rollback == null) {
         if (!alreadyPrepared) {
           await _pool.syncAt(_clock.positionMs, forceSeek: true);
@@ -737,6 +750,14 @@ class PlaybackEngine implements PlaybackEngineControls {
                   null)) {
         return;
       }
+      // Refuse transport when all actual demand is retired. A healthy peer
+      // or a timeline gap keeps its ordinary Play behavior.
+      final demanded = _model.activeClipsAt(_clock.positionMs);
+      if (demanded.isNotEmpty &&
+          !demanded.any((clip) => clip.borrowedSourceCurrent)) {
+        return;
+      }
+      _pool.holdClockForFirstStart();
       await _clock.play();
       if (!stillCurrent()) return;
       await _pool.playActiveFromClock();
@@ -793,6 +814,49 @@ class PlaybackEngine implements PlaybackEngineControls {
     unawaited(_clickAuditioner.transportChanged(forceSeek: true));
   }
 
+  bool _seekingPausedRestore = false;
+
+  /// Position the startup trial without granting its target voices until the
+  /// independent clock receipt and the restore intent are both current.
+  Future<void> seekPausedRestore(TimelineModel model, int globalMs) async {
+    _requireNoSignedQueueLease();
+    assert(_native == null);
+    _seekingPausedRestore = true;
+    // Park click output across the trial cursor. The accepted install or the
+    // existing rollback will complete a newer model replacement.
+    _clickAuditioner.beginModelReplacement(_model);
+    try {
+      await _pool.seekPausedRestore(globalMs, durationMs: model.durationMs);
+      // This is initial placement, not traversal of the clips before it.
+      _lastPositionMs = _clock.positionMs;
+      _manualPositionJumpPending = false;
+    } finally {
+      _seekingPausedRestore = false;
+    }
+  }
+
+  /// Installs the legacy model at an already acknowledged paused cursor.
+  /// Only the accepted Queue can subsequently ask the pool for target demand.
+  void installPausedRestoreMix(TimelineModel model) {
+    _requireNoSignedQueueLease();
+    assert(_native == null);
+    _model = model;
+    _completedClipIds.clear();
+    _pool.installPausedRestoreMix(model);
+  }
+
+  /// The accepted model owns click reconciliation; its paused decoder work
+  /// additionally requires the captured handback intent and source authority.
+  void settlePausedRestoreMix({bool Function()? stillCurrent}) {
+    _requireNoSignedQueueLease();
+    assert(_native == null);
+    final clickReplacement = _clickAuditioner.beginModelReplacement(_model);
+    if (stillCurrent?.call() != false) {
+      _pool.syncPausedRestoreTarget(stillCurrent: stillCurrent);
+    }
+    unawaited(_clickAuditioner.completeModelReplacement(clickReplacement));
+  }
+
   Future<void> dispose() async {
     if (_disposed) return;
     await releaseSignedQueueBackend();
@@ -840,7 +904,11 @@ class PlaybackEngine implements PlaybackEngineControls {
     final boundClock = clock;
     _subscriptions
       ..add(boundClock.positionMsStream.listen((position) {
-        if (_signed?.accepted == true || isPreparingQueueContinuation) return;
+        if (_signed?.accepted == true ||
+            isPreparingQueueContinuation ||
+            _seekingPausedRestore) {
+          return;
+        }
         _onPosition(position);
         _positionEvents.add(position);
       }))

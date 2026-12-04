@@ -485,6 +485,14 @@ final class _FixtureVoicePool extends VoicePool {
   _FixtureVoicePool(
       {required super.clock, required super.voiceFactory, super.resolver});
   _Hold? loadAck;
+  void Function(int, Future<void>)? observePositioning;
+
+  @override
+  Future<void> syncAt(int globalMs, {bool forceSeek = false}) {
+    final settled = super.syncAt(globalMs, forceSeek: forceSeek);
+    if (forceSeek) observePositioning?.call(globalMs, settled);
+    return settled;
+  }
 
   @override
   Future<void> loadMix(TimelineModel model,

@@ -36,7 +36,8 @@ constexpr uint64_t queueCapacity = 64;
 constexpr std::size_t deckWords = 39;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t mixerAt = stemAt + 9;
-constexpr std::size_t snapshotWords = mixerAt + 3;
+constexpr std::size_t naturalAt = mixerAt + 3;
+constexpr std::size_t snapshotWords = naturalAt + 6;
 constexpr uint32_t stemRate = 48000, stemRampFrames = 480;
 constexpr uint32_t motionRampFrames = 128;
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
@@ -85,7 +86,13 @@ struct Ramp {
         else if (remaining != 0) value += step;
     }
 };
-enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer };
+enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer, NaturalHandoff };
+struct NaturalCut {
+    NaturalHandoffGate* gate = nullptr;
+    uint64_t token = 0, outGeneration = 0, inGeneration = 0, outTraversal = 0, inTraversal = 0;
+    uint64_t crossing = 0, outputEpoch = 0;
+    uint32_t out = 0, in = 0;
+};
 struct CueTarget { bool enabled; };
 using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::EqTarget, mixer::FaderTarget,
                                  mixer::CrossfaderTarget, CueTarget>;
@@ -110,6 +117,7 @@ struct Envelope {
     bool signedPerformance = false;
     bool hotCuePlaying = false;
     MixerChange mixer{};
+    NaturalCut cut{};
     std::array<uint64_t, 4> retiredGenerations{}; // ScheduleInstall
 };
 struct WindowAttempt {
@@ -299,6 +307,33 @@ struct Engine::Impl {
     } stemCorrection;
     StemReceipt stemReceipt{};
     struct Boundary { uint32_t out=0,in=1; uint64_t outGeneration=0,inGeneration=0,length=0,elapsed=0; double start=0; bool begun=false; } boundary;
+    NaturalCut naturalCut{};
+    NaturalHandoffReceipt naturalReceipt{};
+    bool naturalPair(const NaturalCut& c) const noexcept {
+        const auto& a=decks[c.out];const auto& b=decks[c.in];
+        return !schedule && !boundaryCurrent() && a.source.identity && b.source.identity &&
+            a.source.frames && b.source.frames && a.generation==c.outGeneration && b.generation==c.inGeneration &&
+            a.traversalRevision==c.outTraversal && b.traversalRevision==c.inTraversal &&
+            !a.scratching && !b.scratching && !a.signedPerformance && !b.signedPerformance &&
+            !b.playing && b.cursor==0 && b.rate.value>0 && b.rate.target>0 && b.tap(0) && b.tap(std::min(uint64_t{1},b.source.frames-1));
+    }
+    void startNaturalFrame(uint64_t epoch, uint64_t frame) noexcept {
+        if (!naturalCut.crossing) return;
+        const auto c=naturalCut;naturalCut={}; // the next frame is the only chance; never start late
+        const auto& a=decks[c.out];auto& b=decks[c.in];
+        if (epoch!=c.outputEpoch || !naturalPair(c) || a.playing || a.naturalEndCount!=c.crossing) return;
+#ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
+        test::barrier(6); // even an arm in this block's captured FIFO is still revocable
+#endif
+        if (!c.gate->commit(c.token)) return;
+        // Both frame-zero taps and immutable assignment have been established.
+        // FIFO/assignment changes cannot intervene before this frame is written.
+#ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
+        test::barrier(7);
+#endif
+        b.playing=true;
+        naturalReceipt={c.token,c.outGeneration,c.inGeneration,c.crossing,frame};
+    }
     bool boundaryCurrent() const noexcept {
         return boundary.length && decks[boundary.out].generation==boundary.outGeneration &&
             decks[boundary.in].generation==boundary.inGeneration && decks[boundary.out].source.identity && decks[boundary.in].source.identity;
@@ -435,6 +470,10 @@ struct Engine::Impl {
         data[stemAt+7]=stem.end();data[stemAt+8]=stemReceipt.revoked;
         data[mixerAt] = mixerReceipt.sequence; data[mixerAt + 1] = mixerReceipt.outputStreamEpoch;
         data[mixerAt + 2] = static_cast<uint64_t>(mixerReceipt.result);
+        data[naturalAt]=naturalReceipt.token;data[naturalAt+1]=naturalReceipt.outgoingGeneration;
+        data[naturalAt+2]=naturalReceipt.incomingGeneration;data[naturalAt+3]=naturalReceipt.naturalEndCount;
+        data[naturalAt+4]=naturalReceipt.firstOutputFrame;
+        data[naturalAt+5]=naturalCut.crossing ? naturalCut.token : 0;
         publication.store(data);
     }
     bool enqueueMixer(uint64_t sequence, uint64_t epoch, MixerDeck slot,
@@ -978,6 +1017,10 @@ struct Engine::Impl {
             applyStem(envelope);
         } else if (envelope.kind == EnvelopeKind::Mixer) {
             applyMixer(envelope);
+        } else if(envelope.kind==EnvelopeKind::NaturalHandoff) {
+            const auto& cut=envelope.cut;
+            if (cut.gate->live(cut.token) && naturalPair(cut) && decks[cut.out].playing &&
+                decks[cut.out].rate.value>0 && decks[cut.out].cursor<decks[cut.out].source.frames) naturalCut=cut;
         } else if(envelope.kind==EnvelopeKind::Crossfade) {
             const auto out=c.deck,in=envelope.clip;
             if(decks[out].generation==c.generation && decks[in].generation==c.gesture) {
@@ -998,6 +1041,7 @@ struct Engine::Impl {
         } else if (envelope.kind == EnvelopeKind::ScheduleInstall) {
             for (uint32_t deck = 0; deck < decks.size(); ++deck) windowAttempts.supersede(deck);
             boundary={};
+            naturalCut={};
             schedule = envelope.schedule; globalFrame = envelope.frame; schedulePlaying = false; span = 0;
             bindings = {}; decks = {};
             if (!schedule) for (std::size_t i = 0; i < decks.size(); ++i)
@@ -1066,6 +1110,9 @@ struct Engine::Impl {
                 }
             }
         } else if (envelope.kind == EnvelopeKind::Command) {
+            if (naturalCut.gate && (c.deck==naturalCut.out || c.deck==naturalCut.in) && c.generation==decks[c.deck].generation &&
+                (c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace ||
+                 c.operation==Operation::Play || c.operation==Operation::Seek)) naturalCut={};
             if (c.operation == Operation::Assign) windowAttempts.supersede(c.deck);
             if (envelope.windowResult) {
                 auto& deck = decks[c.deck];
@@ -1762,6 +1809,38 @@ bool Engine::crossfade(uint64_t sequence,uint32_t out,uint64_t og,uint32_t in,ui
     e.command.gesture=ig;e.command.sequence=sequence;e.clip=in;e.frame=frames;
     return p.enqueue(e,p.producerDecks[out]);
 }
+uint64_t NaturalHandoffGate::reserve() noexcept {
+    auto old=word_.load(std::memory_order_acquire);
+    constexpr auto limit=UINT64_MAX>>2;
+    if ((old&3)==1 || (old>>2)==limit) return 0;
+    const auto token=(old>>2)+1;
+    return word_.compare_exchange_strong(old,(token<<2)|1) ? token : 0;
+}
+bool NaturalHandoffGate::live(uint64_t token) const noexcept {
+    return token && token<=(UINT64_MAX>>2) && word_.load(std::memory_order_acquire)==((token<<2)|1);
+}
+bool NaturalHandoffGate::revoke(uint64_t token) noexcept {
+    if (!token || token>(UINT64_MAX>>2)) return false;
+    auto expected=(token<<2)|1;
+    return !word_.compare_exchange_strong(expected,token<<2) && expected==((token<<2)|2);
+}
+bool NaturalHandoffGate::commit(uint64_t token) noexcept {
+    if (!token || token>(UINT64_MAX>>2)) return false;
+    auto expected=(token<<2)|1;
+    return word_.compare_exchange_strong(expected,(token<<2)|2);
+}
+void NaturalHandoffGate::retireLive() noexcept { revoke(word_.load(std::memory_order_acquire)>>2); }
+bool Engine::armNaturalHandoff(uint64_t sequence,uint32_t out,uint64_t og,uint64_t ot,
+                               uint32_t in,uint64_t ig,uint64_t it,uint64_t token,NaturalHandoffGate& gate) noexcept {
+    auto& p=*impl_;
+    if (p.producerSchedule || out>=2 || in>=2 || out==in || !og || !ig || !ot || !it || !gate.live(token) ||
+        p.producerDecks[out].generation!=og || p.producerDecks[in].generation!=ig ||
+        p.producerDecks[out].signedPerformance || p.producerDecks[in].signedPerformance ||
+        !p.producerDecks[out].frames || !p.producerDecks[in].frames || !sequence || sequence<=p.admittedSequence) return p.reject();
+    Envelope e;e.kind=EnvelopeKind::NaturalHandoff;e.command.deck=out;e.command.sequence=sequence;
+    e.cut={&gate,token,og,ig,ot,it,0,0,out,in};
+    return p.enqueue(e,p.producerDecks[out]);
+}
 bool Engine::settleTempo(uint64_t tag) noexcept {
     Snapshot snap;if(tag!=impl_->producerTempoTag || !snapshot(snap) || snap.tempoTerminal<tag)return false;
     if(impl_->completedStructural.load(std::memory_order_acquire)<impl_->producerTempoSequence)return false;
@@ -2044,6 +2123,8 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         overlapCount = 0;
     };
     for (uint32_t frame = 0; frame < frames; ++frame) {
+        if (output) p.startNaturalFrame(outputStreamEpoch,p.renderedFrames+frame);
+        else if (p.naturalCut.crossing) p.naturalCut={};
         double left = 0; double right = 0;
         double cueLeft = 0, cueRight = 0;
         bool eqLeft = false, eqRight = false;
@@ -2181,6 +2262,16 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                     d.naturalEndIdentity = d.source.identity;
                     d.naturalEndTraversalRevision = d.traversalRevision;
                     d.naturalEndOutputStreamEpoch = outputStreamEpoch;
+                    if (output && p.naturalCut.gate && &d==&p.decks[p.naturalCut.out] &&
+                        d.generation==p.naturalCut.outGeneration && d.traversalRevision==p.naturalCut.outTraversal) {
+                        // A callback boundary can apply new PCM windows before the
+                        // first incoming frame. Readiness must already hold at EOF;
+                        // the next frame revalidates it but cannot create eligibility.
+                        if (p.naturalPair(p.naturalCut)) {
+                            p.naturalCut.crossing=d.naturalEndCount;
+                            p.naturalCut.outputEpoch=outputStreamEpoch;
+                        } else p.naturalCut={};
+                    }
                     if (aEndEligible && stemDeck && aForward == frame + 1) crossing = frame + 1;
                 }
                 if (!d.atEnd) { ++d.eofCount; d.atEnd = true; d.endpointEofSeekSequence = 0; }
@@ -2325,6 +2416,8 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
     result.stem.windowSequence=data[stemAt+4];result.stem.windowApplied=data[stemAt+5];
     result.stem.windowFirst=data[stemAt+6];result.stem.windowEnd=data[stemAt+7];result.stem.revoked=data[stemAt+8]!=0;
     result.mixer = {data[mixerAt], data[mixerAt + 1], static_cast<MixerResult>(data[mixerAt + 2])};
+    result.naturalHandoff={data[naturalAt],data[naturalAt+1],data[naturalAt+2],data[naturalAt+3],data[naturalAt+4]};
+    result.naturalHandoffPending=data[naturalAt+5];
     destination = result;
     return true;
 }

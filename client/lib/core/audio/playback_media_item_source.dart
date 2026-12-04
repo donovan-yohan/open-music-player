@@ -1,13 +1,61 @@
 import 'package:audio_service/audio_service.dart';
 
 import '../cache/playback_cache_manager.dart';
+import '../storage/secure_storage.dart';
 import 'playback_analysis_origin.dart';
 import 'signed_audio_url_service.dart';
 
 // Never put authority in serializable/public extras or restore it from storage.
 final _remoteBindings = Expando<SignedAudioSourceBinding>();
+final _remoteUrlIssuers = Expando<SignedAudioUrlIssuer>();
+final _borrowedSourceAuthorities = Expando<bool Function()>();
+
+bool _matchesRemoteUrlIssuer(MediaItem item, SignedAudioUrlIssuer issuer) =>
+    item.id == issuer.trackId.toString() &&
+    item.extras?['url'] == issuer.url &&
+    localArtifactPath(item) == null &&
+    item.extras?['preparedAudio'] != true &&
+    item.extras?['audioUnavailable'] != true;
+
+/// Issuance provenance is retained even after its permission is revoked.
+SignedAudioUrlIssuer? issuedRemoteUrlForItem(MediaItem item) {
+  final issuer = _remoteUrlIssuers[item];
+  return issuer != null && _matchesRemoteUrlIssuer(item, issuer)
+      ? issuer
+      : null;
+}
+
+/// Legacy direct playback has no rendition receipt to fence the issued URL.
+/// Keep the existing stronger rendition admission and borrowed-source guards.
+bool Function()? playbackSourceAuthorityForItem(MediaItem item) =>
+    borrowedSourceAuthorityForItem(item) ??
+    (signedSourceBindingForItem(item) == null
+        ? issuedRemoteUrlForItem(item)?.isCurrent
+        : null);
+
+bool Function()? borrowedSourceAuthorityForItem(MediaItem item) =>
+    _borrowedSourceAuthorities[item];
+
+/// Bind the preview loan to its returned row without changing the incumbent.
+MediaItem copyWithBorrowedSourceAuthority(
+    MediaItem item, bool Function() authority) {
+  final borrowed = copyPlaybackSourceBinding(item, item.copyWith());
+  _borrowedSourceAuthorities[borrowed] = authority;
+  return borrowed;
+}
+
+final _authoredScopes = Expando<AuthSessionScope>();
+
+AuthSessionScope? authoredPlaybackScopeForItem(MediaItem item) =>
+    _authoredScopes[item];
+
+void bindAuthoredPlaybackScope(MediaItem item, AuthSessionScope? scope) {
+  _authoredScopes[item] = scope;
+}
+
 final _cachedMp3Grants = Expando<CachedQueueMp3Grant>();
 final _coldMp3Grants = Expando<SignedAudioDescriptor>();
+
 // Evidence custody only; this never issues a URL or cache read grant.
 typedef MeasuredQueueRendition = ({
   SignedAudioDescriptor source,
@@ -20,6 +68,19 @@ void bindMeasuredQueueRendition(
     MediaItem item, MeasuredQueueRendition measured) {
   _measuredQueueRenditions[item] = measured;
 }
+
+// Catalog timing admitted on the explicit-download tier, not a source grant
+// or decoder measurement. Keep it separate from signed/cache MP3 timing.
+final _playlistDownloadDurations = Expando<Duration>();
+
+MediaItem withPlaylistDownloadDuration(MediaItem item, Duration duration) {
+  final timed = item.copyWith(duration: duration);
+  _playlistDownloadDurations[timed] = duration;
+  return timed;
+}
+
+Duration? playlistDownloadDurationForItem(MediaItem item) =>
+    _playlistDownloadDurations[item];
 
 bool _matchesColdQueueMp3(MediaItem item, SignedAudioDescriptor descriptor) =>
     item.id == descriptor.trackId.toString() &&
@@ -121,6 +182,10 @@ SignedAudioSourceBinding? signedSourceBindingForItem(MediaItem item) {
 MediaItem bindRemotePlaybackItem(
     MediaItem item, SignedAudioDescriptor descriptor) {
   _remoteBindings[item] = descriptor.sourceBinding;
+  final issuer = descriptor.issuer;
+  _remoteUrlIssuers[item] =
+      issuer != null && _matchesRemoteUrlIssuer(item, issuer) ? issuer : null;
+  _borrowedSourceAuthorities[item] = null;
   _coldMp3Grants[item] = _matchesColdQueueMp3(item, descriptor) &&
           hasIssuedColdQueueMp3Grant(descriptor)
       ? descriptor
@@ -132,12 +197,35 @@ MediaItem bindRemotePlaybackItem(
 /// a URL refresh. The receiver still checks the exact admitted URI and owner.
 MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
   _remoteBindings[to] = signedSourceBindingForItem(from);
+  final issuer = issuedRemoteUrlForItem(from);
+  _remoteUrlIssuers[to] =
+      issuer != null && _matchesRemoteUrlIssuer(to, issuer) ? issuer : null;
+  _borrowedSourceAuthorities[to] = from.id == to.id &&
+          from.extras?['url'] == to.extras?['url'] &&
+          localArtifactPath(from) == localArtifactPath(to) &&
+          from.extras?['preparedAudio'] == to.extras?['preparedAudio'] &&
+          from.extras?['audioUnavailable'] == to.extras?['audioUnavailable']
+      ? borrowedSourceAuthorityForItem(from)
+      : null;
+  if (from.id == to.id &&
+      from.extras?['url'] == to.extras?['url'] &&
+      localArtifactPath(from) == localArtifactPath(to)) {
+    _authoredScopes[to] = _authoredScopes[from];
+  }
   final cold = issuedColdQueueMp3Source(from);
   _coldMp3Grants[to] =
       cold != null && _matchesColdQueueMp3(to, cold) ? cold : null;
   final grant = issuedCachedQueueMp3Source(from);
   _cachedMp3Grants[to] = grant != null && grant._matches(to) ? grant : null;
   _measuredQueueRenditions[to] = _measuredQueueRenditions[from];
+  final downloadDuration = playlistDownloadDurationForItem(from);
+  if (downloadDuration != null &&
+      to.duration == downloadDuration &&
+      to.id == from.id &&
+      localArtifactPath(to) == localArtifactPath(from) &&
+      to.extras?['preparedAudio'] != true) {
+    _playlistDownloadDurations[to] = downloadDuration;
+  }
   copyPlaybackAnalysisOrigin(from, to);
   return to;
 }
@@ -158,7 +246,7 @@ String? localArtifactPath(MediaItem item) {
 /// on-device bytes whenever one is present (including offline). Falls back to
 /// the signed `url` extra otherwise. Throws when neither is available rather
 /// than silently producing an unplayable source.
-Uri audioSourceUriForItem(MediaItem item) {
+Uri audioSourceUriForItem(MediaItem item, {bool authored = false}) {
   // Explicit native-only identity, not an original stream or local-file claim.
   // PlaybackEngine rejects this scheme on its legacy consumer.
   if (item.extras?['preparedAudio'] == true) {
@@ -169,6 +257,10 @@ Uri audioSourceUriForItem(MediaItem item) {
     return Uri.file(localPath);
   }
   final url = item.extras?['url'];
+  if (authored && item.extras?['audioUnavailable'] == true) {
+    // Authored clip still occupies time, but the engine will not load a voice.
+    return Uri(scheme: 'soundq-unavailable', path: item.id);
+  }
   if (url is! String || url.trim().isEmpty) {
     throw StateError(
       'Missing audio source for media item ${item.id}; '

@@ -55,6 +55,13 @@ class DesktopPlayAlongPanel extends StatefulWidget {
 class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
   final _scroll = ScrollController();
   final _lyricRegion = FocusNode(debugLabel: 'Play Along lyrics');
+  // Cue rows can lose action authority during a transport readiness dip.
+  // Keep the keyboard's non-action fallback mounted while they are absent.
+  final _lyricScope = FocusScopeNode(
+    debugLabel: 'Play Along lyrics keyboard scope',
+    traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+    directionalTraversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+  );
   final _lineKeys = <int, GlobalKey>{};
   final _lineNodes = <int, FocusNode>{};
   _CueProjection _projection = _empty;
@@ -101,6 +108,7 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
     widget.scrub.removeListener(_clockChanged);
     _scroll.dispose();
     _lyricRegion.dispose();
+    _lyricScope.dispose();
     for (final node in _lineNodes.values) {
       node.dispose();
     }
@@ -327,12 +335,7 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
                   ]),
             ),
             Divider(height: 1, color: colors.outlineVariant),
-            if (!hasSource || visit == null || visit.unavailable)
-              Expanded(
-                  child: _status(widget.waiting
-                      ? 'Waiting for the song'
-                      : 'Play Along unavailable'))
-            else ...[
+            if (hasSource && visit != null && !visit.unavailable) ...[
               _chords(visit),
               Divider(height: 1, color: colors.outlineVariant),
               Padding(
@@ -360,8 +363,22 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
                 ),
               ),
               Divider(height: 1, color: colors.outlineVariant),
-              Expanded(child: _lyricBody(visit)),
             ],
+            Expanded(
+              key: const ValueKey('play_along_lyrics_region'),
+              child: FocusScope(
+                node: _lyricScope,
+                onKeyEvent: _scrollKeys,
+                child: Focus(
+                  focusNode: _lyricRegion,
+                  child: !hasSource || visit == null || visit.unavailable
+                      ? _status(widget.waiting
+                          ? 'Waiting for the song'
+                          : 'Play Along unavailable')
+                      : _lyricBody(visit),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -544,55 +561,51 @@ class _DesktopPlayAlongPanelState extends State<DesktopPlayAlongPanel> {
       return _status(null, status);
     }
     final colors = Theme.of(context).colorScheme;
-    return Focus(
-      focusNode: _lyricRegion,
-      onKeyEvent: _scrollKeys,
-      child: LayoutBuilder(
-        builder: (context, bounds) => Listener(
-          onPointerSignal: (event) {
-            if (event is PointerScrollEvent && event.scrollDelta.dy != 0) {
+    return LayoutBuilder(
+      builder: (context, bounds) => Listener(
+        onPointerSignal: (event) {
+          if (event is PointerScrollEvent && event.scrollDelta.dy != 0) {
+            _pauseFollow();
+          }
+        },
+        onPointerDown: (event) {
+          // Thumb drags need not emit UserScrollNotification. The last pixels
+          // are reserved for the scrollbar rather than for lyric cue taps.
+          if (event.localPosition.dx >= bounds.maxWidth - 12 &&
+              _scroll.hasClients &&
+              _scroll.position.maxScrollExtent > 0) {
+            _pauseFollow();
+          }
+        },
+        child: NotificationListener<UserScrollNotification>(
+          onNotification: (notification) {
+            if (notification.direction != ScrollDirection.idle) {
               _pauseFollow();
             }
+            return false;
           },
-          onPointerDown: (event) {
-            // Thumb drags need not emit UserScrollNotification. The last pixels
-            // are reserved for the scrollbar rather than for lyric cue taps.
-            if (event.localPosition.dx >= bounds.maxWidth - 12 &&
-                _scroll.hasClients &&
-                _scroll.position.maxScrollExtent > 0) {
-              _pauseFollow();
-            }
-          },
-          child: NotificationListener<UserScrollNotification>(
-            onNotification: (notification) {
-              if (notification.direction != ScrollDirection.idle) {
-                _pauseFollow();
-              }
-              return false;
-            },
-            child: ScrollConfiguration(
-              behavior:
-                  ScrollConfiguration.of(context).copyWith(scrollbars: false),
-              child: ScrollbarTheme(
-                data: ScrollbarTheme.of(context).copyWith(
-                  thickness: const WidgetStatePropertyAll(5),
-                  thumbColor: WidgetStatePropertyAll(
-                      colors.onSurfaceVariant.withValues(alpha: .68)),
-                ),
-                child: Scrollbar(
+          child: ScrollConfiguration(
+            behavior:
+                ScrollConfiguration.of(context).copyWith(scrollbars: false),
+            child: ScrollbarTheme(
+              data: ScrollbarTheme.of(context).copyWith(
+                thickness: const WidgetStatePropertyAll(5),
+                thumbColor: WidgetStatePropertyAll(
+                    colors.onSurfaceVariant.withValues(alpha: .68)),
+              ),
+              child: Scrollbar(
+                controller: _scroll,
+                thumbVisibility: true,
+                interactive: true,
+                child: SingleChildScrollView(
+                  key: const ValueKey('play_along_lyrics_scroll'),
                   controller: _scroll,
-                  thumbVisibility: true,
-                  interactive: true,
-                  child: SingleChildScrollView(
-                    key: const ValueKey('play_along_lyrics_scroll'),
-                    controller: _scroll,
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < lyrics.lines.length; i++)
-                            _line(read, lyrics.lines[i], i),
-                        ]),
-                  ),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var i = 0; i < lyrics.lines.length; i++)
+                          _line(read, lyrics.lines[i], i),
+                      ]),
                 ),
               ),
             ),

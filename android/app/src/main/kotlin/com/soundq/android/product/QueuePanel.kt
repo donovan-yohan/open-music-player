@@ -93,7 +93,10 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
     var menu by remember {mutableStateOf(false)}
     var clear by remember {mutableStateOf<QueueClearCapture?>(null)}
     var queueMessage by remember {mutableStateOf<String?>(null)}
-    val rows=remember(playback.queue,playback.selectedOccurrence) {playback.queue.map {item -> QueueRowVisual(item.occurrenceId,item.title,item.artist,item.occurrenceId==playback.selectedOccurrence,item.durationMs)}}
+    val rows=remember(playback.queue,playback.selectedOccurrence,mixed) {playback.queue.map {item ->
+        QueueRowVisual(item.occurrenceId,item.title,item.artist,item.occurrenceId==playback.selectedOccurrence,item.durationMs,
+            supporting=if(mixed)null else item.radioCaption())
+    }}
     SoundQWorkspaceSheet("Queue",onDismiss,queueGesture=gesture,actions={
         Box {
             SoundQIconButton(SoundQIcon.More,"Queue actions",{menu=true},outlined=false)
@@ -162,7 +165,8 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
 
 @Composable private fun ArrangementQueueList(model:ProductViewModel,playback:PlaybackProjection,presentation:ChronologicalTimeline,scope:com.soundq.android.data.AccountScope?,valid:()->Boolean,onEdit:(String)->Unit,listState:LazyListState) {
     val accepted=playback.arrangement
-    val rows=arrangementQueueRows(presentation,accepted,playback.positionMs,accepted?.sources ?: playback.queue)
+    val rows=arrangementQueueRows(presentation,accepted,playback.positionMs,accepted?.sources ?: playback.queue,
+        ordinaryQueue=playback.source==com.soundq.android.playback.PlaybackSource.Queue)
     val reduced=SoundQ.motion.reduced
     LazyColumn(Modifier.fillMaxSize().semantics {contentDescription="Arrangement tracks, ${rows.size} songs"},state=listState) {
         items(rows,key={it.occurrence}) {row->
@@ -173,7 +177,8 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
                 SoundQMediaRow(row.title,row.artist,row.current||(accepted==null&&row.occurrence==playback.selectedOccurrence),
                     {if(seekValid())model.controller.seekArrangement(accepted!!.identity,row.seekMs!!) else if(rowValid())onEdit(row.occurrence)},{menu=true},enabled=rowValid(),
                     artwork={SoundQThumbnailItem(listState,row.occurrence) {com.soundq.android.product.artwork.TrackArtwork(model.graph,scope,model.graph.track(com.soundq.android.data.TrackId(row.track)),rowValid,sourceOwner=presentation.base)}},
-                    metadata={LibraryMetadataContent(listOf(LibraryMetadataField("${queueTime(row.startMs)}–${queueTime(row.endMs)}","Arrangement position ${queueTime(row.startMs)} to ${queueTime(row.endMs)}")))})
+                    metadata={LibraryMetadataContent(listOf(LibraryMetadataField("${queueTime(row.startMs)}–${queueTime(row.endMs)}","Arrangement position ${queueTime(row.startMs)} to ${queueTime(row.endMs)}")))},
+                    supporting=row.radioCaption,supportingMaxLines=if(row.radioCaption==null)1 else Int.MAX_VALUE)
                 DropdownMenu(menu,{menu=false}) {
                     DropdownMenuItem(text={Text("Go to track")},onClick={menu=false;if(seekValid())model.controller.seekArrangement(accepted!!.identity,row.seekMs!!)},enabled=seekValid())
                     DropdownMenuItem(text={Text("Edit waveform")},onClick={menu=false;if(rowValid())onEdit(row.occurrence)},enabled=rowValid())

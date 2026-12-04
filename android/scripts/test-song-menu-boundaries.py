@@ -107,10 +107,12 @@ private class Metadata(val extras:Extras)
 private class Item(val mediaId:String,val ref:PlaybackRef) {val mediaMetadata=Metadata(Extras(ref));val localConfiguration=Config(mediaId)}
 private data class Config(val uri:String)
 private typealias MediaItem=Item
-private class Successor(val item:Item,val speed:Double)
+private class Successor(val item:Item,val speed:Double,val natural:Any?=null)
 private class NativeCallbackPlayer {
  var currentMediaItem:Item?=null;val listeningSpeedBounds=0.5 to 2.0;var rate=1.0;var requests=0;var preferenceEvents=0;var cancels=0
  var position=42000L;var playing=true;var successor:Successor?=null;var preference:(Item)->Double={1.0}
+ private val pendingNaturalProjection:Any?=null;private val ordinaryIdentity=1L;private var reconcileNaturalSpeedOn:Long?=null
+ private fun naturalCommitWon(natural:Any):Boolean=error("Radio admission outside this device preference fixture")
  fun listeningSpeed()=currentMediaItem?.let {ListeningSpeedState(it.mediaId,rate,0.5,2.0)}
  fun requestSpeed(id:String,s:Double,done:(Boolean)->Unit) {requests++;check(currentMediaItem?.mediaId==id);rate=s;done(true)}
  fun loadSpeed(i:Item)=preference(i)
@@ -264,10 +266,13 @@ DRAIN
  suspend fun snapshot(current:()->Boolean)=if(current())Snapshot(decks.values.map(::Deck))else null
  data class Snapshot(val decks:List<Deck>)
 }
+private enum class NaturalDestination { HiddenRecommendation, QueuedManual }
 private class RetirementCandidate(val item:Item,val outgoing:Item,val deck:Int=1,val identity:Long=222,val outgoingDeck:Int=0,val outgoingIdentity:Long=111,val armed:Boolean=true,val arming:Boolean=false) {
  // This legacy extracted cohort has no numeric borrowed grants; the real player cohort covers those.
  val bindingFollowsSource=false
  val grant:Grant?=null;val outgoingGrant:Grant?=null
+ data class Natural(val token:Long,val destination:NaturalDestination,val published:Boolean=false)
+ val natural:Natural?=null;val uri=item.mediaId // Private parked playback is covered by the real Player cohort.
 }
 private class RetirementJournal {val retired=mutableListOf<Int>();fun retire(slot:Int,drain:Boolean=false){retired+=slot}}
 private class ParkedQueue(val items:List<Item>)
@@ -280,18 +285,26 @@ private class Retirement(val graph:AppGraph,var items:List<Item>) {
  var pending:Job?=null;var tail:Job?=null;var successorJob:Job?=null;var successorAttempt:String?=null;var successorRevision=0L
  var retiringSuccessors=0
  @Volatile private var retainedSuccessor:RetirementCandidate?=null
+ private class NaturalCommands // No radio command is admitted in file-retirement controls.
+ private class AcceptedNaturalGrants(val candidate:RetirementCandidate)
+ private var acceptedNaturalGrants:AcceptedNaturalGrants?=null
+ private fun settleNaturalGrantSlot(record:AcceptedNaturalGrants?,deck:Int) {
+  check(record==null) { "Radio grant debt on deck $deck is outside this file-retirement fixture" }
+ }
  var ordinaryIdentity=111L;var ordinaryDeck=0;var selectedLoaded=true;var playback=3;var position=42000L;var released=false;var error:Any?=null
  var playAlongOverlap=false;fun publishPlayAlongSource() {} // device/overlap ownership only, no encoded descriptor
  var stopped=0;var pauses=0;var retired=0;var prepares=0;var order=items.indices.toList();var queueScope:Session?=null
  val durations=mutableMapOf<String,Long>();val lifetime=CoroutineScope(SupervisorJob()+Dispatchers.Unconfined);val journal=RetirementJournal();val owner=RetirementHardware()
- val grants=items.associate {it.mediaId to Grant(it.ref as? PlaybackRef.Device,1,graph.phoneAudio.sourceAuthority(it.ref as PlaybackRef.Device),graph.session)}
+ val grants=items.associate {it.mediaId to Grant(it.ref as? PlaybackRef.Device,1,graph.phoneAudio.sourceAuthority(it.ref as PlaybackRef.Device),graph.session)}.toMutableMap()
  val activeGrant:Grant?=null
  fun selected()=items.getOrNull(index)
  fun rebuilt(next:List<Item>,at:Int)=next.indices.toList()
  fun pause(){pauses++};fun stop(){stopped++;selectedLoaded=false;playback=Player.STATE_IDLE}
  fun validate(next:List<Item>){check(next.distinctBy {it.mediaId}.size==next.size)}
- fun clearQueue(){items=emptyList()};fun done()=ListenableFuture(Unit);fun handlePrepare(){prepares++}
- fun retireSelection(){retired++};fun invalidateState(){};fun fail(message:String):Nothing=error(message)
+ fun finishNaturalAdmission(natural:RetirementCandidate.Natural):Unit=error("No native radio handoff in this device retirement fixture")
+ private fun clearQueue(replay:NaturalCommands?){check(replay==null);items=emptyList()};fun done()=ListenableFuture(Unit)
+ private fun applyPrepare(replay:NaturalCommands?){check(replay==null);prepares++}
+ private fun retireSelection(replay:NaturalCommands?=null){check(replay==null);retired++};fun invalidateState(){};fun fail(message:String):Nothing=error(message)
 RETIRE
 CANCEL
 MUTATE

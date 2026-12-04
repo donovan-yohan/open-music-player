@@ -34,6 +34,42 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
     private val mutable = MutableStateFlow<AuthState>(AuthState.Restoring)
     val state: StateFlow<AuthState> = mutable
     private var epoch = 0L
+    /** Only the nonblocking native handle/token CAS. Never a listener or a player operation.
+     * True means this exact token already won frame zero; the holder retains its receipt. */
+    internal fun interface RadioFrameAdmission { fun revokeExact(): Boolean }
+    private var radioFrame: RadioFrameAdmission? = null
+    @Synchronized internal fun registerRadioFrame(scope: AccountScope, frame: RadioFrameAdmission): Boolean {
+        if (radioFrame != null || radioRealmReadiness(scope) != RemoteReadiness.Ready) return false
+        radioFrame = frame
+        return true
+    }
+    @Synchronized internal fun unregisterRadioFrame(frame: RadioFrameAdmission) {
+        if (radioFrame === frame) radioFrame = null
+    }
+    @Synchronized internal fun radioFrameReadiness(scope: AccountScope, frame: RadioFrameAdmission): RemoteReadiness =
+        if (radioFrame === frame) radioRealmReadiness(scope) else RemoteReadiness.Retired
+
+    /** Called at the exact queue read, not at native receipt arrival. A dropped
+     * registration cannot revive on a same-epoch credential-save retry. */
+    @Synchronized internal fun takeRadioFrameProjection(scope: AccountScope, frame: RadioFrameAdmission): Boolean {
+        if (radioFrameReadiness(scope, frame) == RemoteReadiness.Retired || !frame.revokeExact()) return false
+        radioFrame = null
+        return true
+    }
+
+    @Synchronized internal fun radioRealmReadiness(scope: AccountScope): RemoteReadiness =
+        if ((mutable.value as? AuthState.SignedIn)?.accountId == scope.accountId) remoteReadiness(scope)
+        else RemoteReadiness.Retired
+
+    // Under the epoch monitor: CAS before retiring authority. No Main dispatch, snapshots or I/O.
+    private fun withdrawRadioFrame() {
+        radioFrame?.revokeExact()
+        radioFrame = null
+    }
+    private fun advanceEpoch() {
+        withdrawRadioFrame()
+        epoch++
+    }
     private var discoveryReadRevision=0L
     private val revisions = MutableStateFlow(0L)
     /** Capability identity changes even when equal auth states are conflated. */
@@ -80,8 +116,10 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
         } else mutable.value
         // A loaded credential without an entered exchange is not resumable remote authority.
         // Entered rotation still retains its existing adoption/save-on-lock ownership below.
-        if(explicitOnline&&refresh?.first!=epoch&&pending==null){tokens=null;deviceAccount=null}
-        localLocked=true;epoch++;promptSerial++
+        val discardLoaded = explicitOnline && refresh?.first != epoch && pending == null
+        advanceEpoch()
+        if(discardLoaded){tokens=null;deviceAccount=null}
+        localLocked=true;promptSerial++
         mutable.value=AuthState.LocalLocked
         revisions.value=epoch
         return true
@@ -90,17 +128,19 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
     @Synchronized fun cancelLocalUnlock() {promptSerial++}
     @Synchronized fun completeLocalUnlock(ticket:LocalUnlockTicket):Boolean {
         if(!localLocked||refresh!=null||ticket.owner!==this||ticket.epoch!=epoch||ticket.serial!=promptSerial)return false
+        advanceEpoch()
         resumedFromEpoch=lockedFromEpoch;lockedFromEpoch=null
-        localLocked=false;epoch++;promptSerial++;mutable.value=beforeLocalLock
+        localLocked=false;promptSerial++;mutable.value=beforeLocalLock
         revisions.value=epoch
         return true
     }
     @Synchronized fun resumesLocal(scope:AccountScope):Boolean = !localLocked&&resumedFromEpoch!=null&&scope.owner===this&&localResumeStart?.let {scope.epoch in it until epoch}==true&&(deviceAccount?:tokens?.accountId)==scope.accountId
     private var refresh: Pair<Long, CompletableFuture<Boolean>>? = null
     @Synchronized fun beginIntent(): Long {
+        advanceEpoch()
         localLocked=false;promptSerial++;lockedFromEpoch=null;resumedFromEpoch=null
         localResumeStart=null
-        epoch++; tokens = null; deviceAccount = null; deviceAdmission = null; pending = null; mutable.value = AuthState.Pending
+        tokens = null; deviceAccount = null; deviceAdmission = null; pending = null; mutable.value = AuthState.Pending
         revisions.value=epoch
         return epoch
     }
@@ -129,12 +169,13 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
     private fun saveTokens(intent: Long): Boolean = synchronized(storeLock) {
         val accepted = synchronized(this) {
             if (!saveCurrent(intent)) return false
-            if (rejectedStore) { tokens = null; pending = null; mutable.value = AuthState.SignedOut(SafeFailure.Reason.StoreRejected); return false }
+            if (rejectedStore) { withdrawRadioFrame(); tokens = null; pending = null; mutable.value = AuthState.SignedOut(SafeFailure.Reason.StoreRejected); return false }
             pending ?: return false
         }
         try { store.save(endpoint, accepted) } catch (_: Exception) {
             synchronized(this) {
                 if (saveCurrent(intent) && pending === accepted) {
+                    withdrawRadioFrame() // A failed save is not the temporary, same-realm save interval.
                     // Only failure (not entering save) retires admitted Discover reads.
                     // An explicit save retry must not revive them in the same epoch.
                     if(tokens==null&&refresh?.first==intent)discoveryReadRevision++
@@ -145,6 +186,7 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
         }
         synchronized(this) {
             if (!saveCurrent(intent) || pending !== accepted) return false
+            if ((mutable.value as? AuthState.SignedIn)?.accountId != accepted.accountId) withdrawRadioFrame()
             tokens = accepted; pending = null; restoreAllowed = true
             savedAccount=accepted.accountId;savedRecordRead=true
             if(localLocked)beforeLocalLock=AuthState.SignedIn(accepted.accountId) else mutable.value = AuthState.SignedIn(accepted.accountId)
@@ -207,16 +249,20 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
     }
     @Synchronized fun checkScope(scope: AccountScope) { if (!current(scope)) throw SafeFailure(SafeFailure.Reason.Retired) }
     @Synchronized fun failure(intent: Long, reason: SafeFailure.Reason, uncertain: Boolean = false) {
-        if (owns(intent)) mutable.value = AuthState.SignedOut(reason, uncertain)
+        if (owns(intent)) {
+            withdrawRadioFrame()
+            mutable.value = AuthState.SignedOut(reason, uncertain)
+        }
     }
     /** Local revocation has no disk/network work; the captured cleanup cannot retire a replacement. */
     class Retirement internal constructor(internal val intent: Long, internal val access: String?)
     @Synchronized fun revoke(): Retirement {
         val access = tokens?.access
+        advanceEpoch()
         expectedLocalAccount=null
         localLocked=false;promptSerial++;lockedFromEpoch=null;resumedFromEpoch=null
         localResumeStart=null
-        epoch++; tokens = null; deviceAccount = null; deviceAdmission = null; pending = null; restoreAllowed = false
+        tokens = null; deviceAccount = null; deviceAdmission = null; pending = null; restoreAllowed = false
         savedAccount=null;savedRecordRead=true
         mutable.value = AuthState.SignedOut()
         revisions.value=epoch
@@ -415,7 +461,8 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
         } catch (error: Exception) {
             synchronized(this) {
                 if (rotationCurrent(scope)) {
-                    epoch++; tokens = null; pending = null
+                    advanceEpoch()
+                    tokens = null; pending = null
                     localResumeStart=null
                     // Preserve durable bytes on uncertainty; no automatic refresh replay after local unlock.
                     val failed=AuthState.SignedOut(if (error is SafeFailure) error.reason else SafeFailure.Reason.Network, uncertain = true)

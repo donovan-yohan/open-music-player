@@ -397,7 +397,9 @@ class MixSession {
   }
 
   MixSession normalizedForQueue(List<MediaItem> queue,
-      {int? replacedSourceIndex, bool reflowTempoChanges = true}) {
+      {int? replacedSourceIndex,
+      Set<int> replacedSourceIndices = const {},
+      bool reflowTempoChanges = true}) {
     var cursorMs = 0;
     var nextOrdinal = nextClipOrdinal;
     final normalized = <MixSessionClip>[];
@@ -407,7 +409,8 @@ class MixSession {
     for (var i = 0; i < queue.length; i++) {
       final existing = i < clips.length ? clips[i] : null;
       final item = queue[i];
-      final sourceReplaced = i == replacedSourceIndex;
+      final sourceReplaced =
+          i == replacedSourceIndex || replacedSourceIndices.contains(i);
       final clip = existing == null
           ? MixSessionClip.fromMediaItem(
               sessionId: sessionId,
@@ -1523,13 +1526,41 @@ class PlaybackCue {
         timelineStartMs: timelineStart.inMilliseconds,
       );
 
-  MixClip toMixClip({GainEnvelope envelope = const GainEnvelope.flat()}) =>
+  DateTime? get _audioSourceExpiresAt {
+    final raw = mediaItem.extras?['expiresAt'];
+    return raw is String ? DateTime.tryParse(raw) : null;
+  }
+
+  ({String? etag, int? size, String? version}) get _authoredObjectIdentity {
+    final etag = mediaItem.extras?['etag'];
+    final size = mediaItem.extras?['sizeBytes'];
+    final version = mediaItem.extras?['storageKeyVersion'];
+    return (
+      etag: etag is String ? etag : null,
+      size: size is int ? size : null,
+      version: version is String ? version : null,
+    );
+  }
+
+  bool get audioUnavailable => mediaItem.extras?['audioUnavailable'] == true;
+
+  MixClip toMixClip({
+    GainEnvelope envelope = const GainEnvelope.flat(),
+    bool authored = false,
+  }) =>
       MixClip(
         placement: placement,
         envelope: envelope,
         audioSourceRef: audioUri.toString(),
         signedSource: signedSourceBindingForItem(mediaItem),
+        borrowedSourceAuthority: playbackSourceAuthorityForItem(mediaItem),
         cachedQueueMp3Source: issuedCachedQueueMp3Source(mediaItem),
+        authoredArrangement: authored,
+        authoredAuthScope:
+            authored ? authoredPlaybackScopeForItem(mediaItem) : null,
+        audioSourceExpiresAt: authored ? _audioSourceExpiresAt : null,
+        authoredObjectIdentity: authored ? _authoredObjectIdentity : null,
+        audioUnavailable: authored && audioUnavailable,
         queueItemId: queueItemId,
         playbackRate: playbackRate,
         pitchMode: pitchMode,
@@ -1584,8 +1615,14 @@ class PlaybackCue {
 }
 
 class CueTimeline {
-  const CueTimeline._(this.cues, {bool fromUneditedListeningQueue = false})
-      : _fromUneditedListeningQueue = fromUneditedListeningQueue;
+  const CueTimeline._(
+    this.cues, {
+    bool fromUneditedListeningQueue = false,
+    bool authored = false,
+  })  : _fromUneditedListeningQueue = fromUneditedListeningQueue,
+        _authored = authored;
+
+  final bool _authored;
 
   factory CueTimeline({Iterable<PlaybackCue> cues = const []}) =>
       CueTimeline._(List.unmodifiable(cues));
@@ -1643,7 +1680,8 @@ class CueTimeline {
         queueIndex: queueIndex,
         trackId: placement.trackId,
         mediaItem: item,
-        audioUri: audioSourceUriForItem(item),
+        audioUri: audioSourceUriForItem(item,
+            authored: !normalizedSession.continuationAllowed),
         sourceDuration: Duration(milliseconds: placement.sourceDurationMs),
         sourceStart: Duration(milliseconds: placement.sourceStartMs),
         sourceEnd: Duration(milliseconds: placement.sourceEndMs),
@@ -1662,6 +1700,7 @@ class CueTimeline {
     }
     return CueTimeline._(
       List.unmodifiable(cues),
+      authored: !normalizedSession.continuationAllowed,
       // Saved mixes disable continuation. Explicitly placed queue clips also
       // stay synced, even when their compiled timing looks like a plain queue.
       fromUneditedListeningQueue: normalizedSession.continuationAllowed &&
@@ -1684,7 +1723,7 @@ class CueTimeline {
     // retains every cue (including unknown/empty sources) and reuses the engine's
     // duplicate-ID and capacity rules without applying tempo transitions twice.
     final validated = TimelineModel(
-      clips: cues.map((cue) => cue.toMixClip()),
+      clips: cues.map((cue) => cue.toMixClip(authored: _authored)),
       autoTempoTransitions: false,
     );
     final envelopes = _envelopesFor();
@@ -1890,6 +1929,7 @@ class PlaybackSnapshot {
     required this.playing,
     required this.processingState,
     required this.activeVoiceCount,
+    this.currentCueStartRefused = false,
     this.continuationDisposition = ContinuationDisposition.none,
     this.playbackSpeed = 1,
     this.pitchPreservationFallback = false,
@@ -1926,6 +1966,9 @@ class PlaybackSnapshot {
   final bool playing;
   final ProcessingState processingState;
   final int activeVoiceCount;
+
+  /// Transport can be Ready on a peer while the selected cue cannot start.
+  final bool currentCueStartRefused;
   final double playbackSpeed;
   final bool pitchPreservationFallback;
   final Set<String> pitchFallbackClipIds;

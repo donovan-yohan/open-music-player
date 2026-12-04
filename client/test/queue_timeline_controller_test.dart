@@ -184,6 +184,176 @@ void main() {
       expect(harness.controller.snapshot.sessionId, 'session_2');
     });
 
+    test('global seek cannot cross a queued replacement of the same mix ID',
+        () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('first'), _item('second')];
+      final session = _sessionWithStarts(items, [0, 5000], saved: true);
+      await controller.setQueue(items, session: session, initialIndex: 1);
+      await controller.seekSessionTimeline(controller.snapshot, 2000,
+          stillCurrent: () => true);
+      expect(harness.engine.positionMs, 2000);
+      final shown = controller.snapshot;
+      final replacing = controller.setQueue(items, session: session);
+      final seek =
+          controller.seekSessionTimeline(shown, 7500, stillCurrent: () => true);
+      await Future.wait([replacing, seek]);
+      expect(harness.engine.positionMs, 0);
+    });
+
+    test('global seek cannot cross an in-place placement edit', () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('first'), _item('second')];
+      final session = _sessionWithStarts(items, [0, 5000], saved: true);
+      await controller.setQueue(items, session: session);
+      final shown = controller.snapshot;
+      final moving =
+          controller.setTimelineStartMs(1, 6500, snapToDownbeat: false);
+      final seek =
+          controller.seekSessionTimeline(shown, 7500, stillCurrent: () => true);
+      await Future.wait([moving, seek]);
+      expect(controller.snapshot.cues[1].timelineStart.inMilliseconds, 6500);
+      expect(harness.engine.positionMs, 0);
+    });
+
+    test('global seek cannot use a placement still loading in the voices',
+        () async {
+      final barrier = _PauseBarrier();
+      final harness =
+          _Harness(voiceFactory: () => _PauseBarrierVoice('v', barrier));
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('first'), _item('second')];
+      final session = _sessionWithStarts(items, [0, 5000], saved: true);
+      await controller.setQueue(items, session: session);
+      await controller.play();
+      final shown = controller.snapshot;
+      barrier.arm();
+      final moving =
+          controller.setTimelineStartMs(0, 1000, snapToDownbeat: false);
+      try {
+        await barrier.entered.timeout(const Duration(seconds: 2));
+        final seek = controller.seekSessionTimeline(shown, 7500,
+            stillCurrent: () => true);
+        barrier.release();
+        await Future.wait([moving, seek]);
+        expect(harness.engine.positionMs, 1000);
+      } finally {
+        barrier.release();
+      }
+    });
+
+    test('4792423863 authored gap resumes and advances without buffering',
+        () async {
+      final voices = <FakeVoice>[];
+      final harness = _Harness(voiceFactory: () {
+        final voice = FakeVoice('v${voices.length}');
+        voices.add(voice);
+        return voice;
+      });
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('A', seconds: 10), _item('B', seconds: 10)];
+      await controller.setQueue(items,
+          session: _sessionWithStarts(items, [0, 20000], saved: true));
+      await controller.seekSessionTimeline(controller.snapshot, 15000,
+          stillCurrent: () => true);
+      expect(controller.snapshot.playing, isFalse);
+      expect(controller.snapshot.globalPosition.inMilliseconds, 15000);
+      final loadsAtResume = voices.expand((voice) => voice.loads).length;
+      await controller.play(guard: () => true);
+      expect(harness.engine.isPlaying, isTrue);
+
+      for (final positionMs in [16000, 17000]) {
+        harness.advance(const Duration(seconds: 1));
+        await _waitUntil(() =>
+            controller.snapshot.globalPosition.inMilliseconds == positionMs);
+        expect(harness.clock.isBufferingHeld, isFalse);
+        expect(harness.engine.model.activeClipsAt(positionMs), isEmpty);
+        expect(harness.engine.activeVoiceCount, 0);
+        expect(voices.expand((voice) => voice.loads), hasLength(loadsAtResume));
+        expect(controller.snapshot.playing, isTrue);
+        expect(controller.snapshot.processingState, ProcessingState.ready);
+        final player = await controller.playerStateStream.first;
+        expect(player.playing, isTrue);
+        expect(player.processingState, ProcessingState.ready);
+      }
+
+      harness.advance(const Duration(milliseconds: 3500));
+      final incoming = controller.snapshot.cues.last.cueId;
+      await _waitUntil(() => harness.engine.hasStartedCue(incoming));
+      expect(controller.snapshot.globalPosition.inMilliseconds, 20500);
+      expect(controller.snapshot.currentCueId, incoming);
+      expect(controller.snapshot.processingState, ProcessingState.ready);
+      expect(
+          voices.expand((voice) => voice.loads), hasLength(loadsAtResume + 1));
+    });
+
+    test('4792423863 demanded overlap still buffers before its Play ACK',
+        () async {
+      final outgoingVoice = FakeVoice('outgoing');
+      final incomingVoice = _DelayedStartVoice('incoming');
+      var voiceCreations = 0;
+      final harness = _Harness(
+          voiceFactory: () => switch (voiceCreations++) {
+                0 => outgoingVoice,
+                1 => incomingVoice,
+                final i => FakeVoice('v$i'),
+              });
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('A', seconds: 10), _item('B', seconds: 10)];
+      await controller.setQueue(items,
+          session: _sessionWithStarts(items, [0, 8000], saved: true));
+      final outgoing = controller.snapshot.cues.first.cueId;
+      final incoming = controller.snapshot.cues.last.cueId;
+      await controller.play(guard: () => true);
+      expect(harness.engine.hasStartedCue(outgoing), isTrue);
+      try {
+        harness.advance(const Duration(milliseconds: 9500));
+        await incomingVoice.playStarted.future
+            .timeout(const Duration(seconds: 1));
+        expect(harness.engine.model.activeClipsAt(9500).map((clip) => clip.id),
+            unorderedEquals([outgoing, incoming]));
+        expect(controller.snapshot.currentCueId, incoming);
+        expect(harness.engine.hasStartedCue(outgoing), isTrue);
+        expect(harness.engine.hasStartedCue(incoming), isFalse);
+        expect(controller.snapshot.playing, isTrue);
+        expect(controller.snapshot.processingState, ProcessingState.buffering);
+        expect((await controller.playerStateStream.first).processingState,
+            ProcessingState.buffering);
+      } finally {
+        incomingVoice.acknowledgePlay();
+      }
+      await _waitUntil(() => harness.engine.hasStartedCue(incoming));
+      expect(controller.snapshot.processingState, ProcessingState.ready);
+      expect((await controller.playerStateStream.first).processingState,
+          ProcessingState.ready);
+    });
+
+    test('last queue row finishing early does not complete the arrangement',
+        () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      final items = [_item('later'), _item('earlier')];
+      await controller.setQueue(items,
+          initialIndex: 1,
+          session: _sessionWithStarts(items, [5000, 0], saved: true));
+      await controller.play();
+      harness.advance(const Duration(milliseconds: 6000));
+      await Future<void>.delayed(Duration.zero);
+      await controller.pause();
+      expect(controller.snapshot.processingState, ProcessingState.ready);
+      expect(controller.snapshot.currentQueueIndex, 0);
+      await controller.play();
+      expect(harness.engine.positionMs, 6000);
+    });
+
     test('fifth-overlap edit fails explicitly and retains all four instances',
         () async {
       final harness = _Harness();
@@ -609,6 +779,72 @@ void main() {
         await harness.dispose();
       },
     );
+
+    test('ordinary replacement starts the live Shuffle traversal at selection',
+        () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      await controller.setQueue([_item('old')]);
+      await controller.setShuffleMode(true);
+      await controller
+          .setQueue([_item('a'), _item('b'), _item('c')], initialIndex: 2);
+
+      expect(controller.shuffleEnabled, isTrue);
+      expect(controller.currentMediaItem?.id, 'c');
+      final next = controller.nextQueueIndexInPlayOrder(2);
+      expect(next, anyOf(0, 1));
+      expect(controller.timelineModel.clips.first.placement.trackId, 'c');
+      await controller.skipToNext();
+      expect(controller.currentMediaItem?.id, controller.queue[next!].id);
+    });
+
+    test('handback retirement sees the committed cursor, model and traversal',
+        () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      await controller.setQueue([_item('a'), _item('b'), _item('c')],
+          initialIndex: 1, initialPosition: const Duration(seconds: 3));
+      await controller.setShuffleMode(true);
+      final saved = controller.timelinePositionMs;
+      final order = controller.checkpointShuffleTraversal;
+      final loan = await controller.captureQueueForMixPreview();
+      late int preview;
+      await controller.installMixPreviewQueue([_item('preview')],
+          guard: () => true, onInstall: (incarnation) => preview = incarnation);
+      expect(controller.timelinePositionMs, isNot(saved));
+      var installed = false;
+      final seen = <Object?>[];
+      final retired = controller.queueRetirements.listen((incarnation) {
+        if (incarnation != preview) return;
+        seen.addAll([
+          installed,
+          controller.queue.map((item) => item.id).toList(),
+          controller.timelineModel.clips
+              .map((clip) => clip.placement.trackId)
+              .toSet(),
+          controller.timelinePositionMs,
+          controller.checkpointShuffleTraversal,
+        ]);
+      });
+      addTearDown(retired.cancel);
+      expect(
+        await controller.returnQueueFromMixPreview(loan,
+            installedIncarnation: preview,
+            guard: () => true,
+            installedCurrent: () => installed,
+            onInstall: () => installed = true),
+        isTrue,
+      );
+      expect(seen, [
+        true,
+        ['a', 'b', 'c'],
+        {'a', 'b', 'c'},
+        saved,
+        order
+      ]);
+    });
 
     test('shuffle skip capability follows play order, not queue index',
         () async {
@@ -2252,7 +2488,8 @@ Map<String, dynamic> _bpmOnlyAnalysis({required double bpm}) => {
       },
     };
 
-MixSession _sessionWithStarts(List<MediaItem> items, List<int> starts) {
+MixSession _sessionWithStarts(List<MediaItem> items, List<int> starts,
+    {bool saved = false}) {
   var session = MixSession.fromQueue(
       sessionId: 'authored',
       queue: items,
@@ -2261,7 +2498,9 @@ MixSession _sessionWithStarts(List<MediaItem> items, List<int> starts) {
     session = session.withPlacementAt(
         i, session.clips[i].placement.withTimelineStartMs(starts[i]));
   }
-  return session;
+  return saved
+      ? MixSession.fromJson({...session.toJson(), 'continuationAllowed': false})
+      : session;
 }
 
 class _Harness {
@@ -2354,6 +2593,22 @@ class _BlockingPlayVoice extends FakeVoice {
   Future<void> release() async {
     await pause();
     await super.release();
+  }
+}
+
+class _DelayedStartVoice extends FakeVoice {
+  _DelayedStartVoice(super.debugId);
+
+  final playStarted = Completer<void>();
+  final _canStart = Completer<void>();
+
+  void acknowledgePlay() => _canStart.complete();
+
+  @override
+  Future<void> play() async {
+    if (!playStarted.isCompleted) playStarted.complete();
+    await _canStart.future;
+    await super.play();
   }
 }
 

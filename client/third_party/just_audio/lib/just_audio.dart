@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
+import 'package:just_audio_platform_interface/method_channel_just_audio.dart';
 import 'package:meta/meta.dart' show experimental;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -114,6 +115,43 @@ class AudioPlayer {
   StreamSubscription<void>? _errorsResetSubscription;
 
   String? _id;
+
+  bool _soundqObservesPlaybackClock = false;
+  int _soundqPlayIntent = 0;
+  AudioPlayerPlatform? _soundqPlayPlatform;
+
+  /// Only the bundled Android and Darwin producers implement this read.
+  bool enableSoundqPlaybackClock() => _soundqObservesPlaybackClock =
+      (_isDarwin() || _isAndroid() || _isUnitTest()) &&
+          JustAudioPlatform.instance is MethodChannelJustAudio;
+
+  /// Non-interpolated source clock, in microseconds, when the current native
+  /// player reports running. Null includes a Play not yet sent to the platform.
+  Future<int?> readSoundqPlaybackClock() async {
+    final platform = _soundqPlayPlatform;
+    if (platform is! MethodChannelAudioPlayer) return null;
+    final intent = _soundqPlayIntent;
+    final activation = _activationCount;
+    bool current() =>
+        !_disposed &&
+        _active &&
+        identical(platform, _platformValue) &&
+        identical(platform, _soundqPlayPlatform) &&
+        intent == _soundqPlayIntent && activation == _activationCount;
+    if (!current()) return null;
+    // This uses the same per-player FIFO channel as Play and Seek. The play
+    // submission marker is set below without waiting for the lifetime reply.
+    final sample = await MethodChannel(
+      'com.ryanheise.just_audio.methods.${platform.id}',
+    ).invokeMethod<Object?>('soundqPlaybackClock');
+    return current() && sample is int && sample >= 0 ? sample : null;
+  }
+
+  void _soundqRetirePlay() {
+    _soundqPlayIntent++;
+    _soundqPlayPlatform = null;
+  }
+
   /// Opt-in macOS fixture diagnostic of this already-active native player.
   /// Does not activate an idle player or alter transport. Endpoint observations
   /// are not acoustic output or proof of uninterrupted playback.
@@ -1150,6 +1188,8 @@ class AudioPlayer {
   Future<void> play() async {
     if (_disposed) return;
     if (playing) return;
+    _soundqRetirePlay();
+    final soundqIntent = _soundqPlayIntent;
     _playInterrupted = false;
     // Broadcast to clients immediately, but revert to false if we fail to
     // activate the audio session. This allows setAudioSource to be aware of a
@@ -1165,6 +1205,9 @@ class AudioPlayer {
     final audioSession = await AudioSession.instance;
     if (!_handleAudioSessionActivation || await audioSession.setActive(true)) {
       if (!playing) return;
+      if (_soundqObservesPlaybackClock && soundqIntent != _soundqPlayIntent) {
+        return;
+      }
       // TODO: rewrite this to more cleanly handle simultaneous load/play
       // requests which each may result in platform play requests.
       final requireActive = _playlist.children.isNotEmpty;
@@ -1174,7 +1217,7 @@ class AudioPlayer {
           // NOTE: If a load() request happens simultaneously, this may result
           // in two play requests being sent. The platform implementation should
           // ignore the second play request since it is already playing.
-          _sendPlayRequest(await _platform, playCompleter);
+          _sendPlayRequest(await _platform, playCompleter, soundqIntent);
         } else {
           // If the native platform wasn't already active, activating it will
           // implicitly restore the playing state and send a play request.
@@ -1183,7 +1226,10 @@ class AudioPlayer {
         }
       }
     } else {
-      // Revert if we fail to activate the audio session.
+      if (_soundqObservesPlaybackClock && soundqIntent != _soundqPlayIntent) {
+        return;
+      }
+      // Revert if we fail to activate the current audio session.
       _playerEventSubject.add(playerEvent.copyWith(playing: false));
     }
     await playCompleter.future;
@@ -1193,6 +1239,7 @@ class AudioPlayer {
   /// ![playing].
   Future<void> pause() async {
     if (_disposed) return;
+    _soundqRetirePlay();
     if (!playing) return;
     final stopwatch = Stopwatch();
     stopwatch.start();
@@ -1212,13 +1259,28 @@ class AudioPlayer {
     await (await _platform).pause(PauseRequest());
   }
 
-  Future<void> _sendPlayRequest(
-      AudioPlayerPlatform platform, Completer<void>? playCompleter) async {
+  Future<void> _sendPlayRequest(AudioPlayerPlatform platform,
+      Completer<void>? playCompleter, int soundqIntent) async {
     try {
+      if (_soundqObservesPlaybackClock &&
+          (soundqIntent != _soundqPlayIntent ||
+              !identical(_platformValue, platform) ||
+              !_active ||
+              _disposed)) {
+        playCompleter?.complete();
+        return;
+      }
       if (!playing) return; // defensive
-      await platform.play(PlayRequest());
+      final lifetime = platform.play(PlayRequest());
+      if (_soundqObservesPlaybackClock) _soundqPlayPlatform = platform;
+      await lifetime;
       playCompleter?.complete();
     } catch (e, stackTrace) {
+      if (_soundqObservesPlaybackClock &&
+          soundqIntent == _soundqPlayIntent &&
+          identical(_soundqPlayPlatform, platform)) {
+        _soundqPlayPlatform = null;
+      }
       playCompleter?.completeError(e, stackTrace);
     }
   }
@@ -1233,6 +1295,7 @@ class AudioPlayer {
   /// decoders alive so that the app can quickly resume audio playback.
   Future<void> stop() async {
     if (_disposed) return;
+    _soundqRetirePlay();
     final future =
         _setPlatformActive(false)?.catchError((dynamic e) async => null);
 
@@ -1542,6 +1605,7 @@ class AudioPlayer {
       {Completer<void>? playCompleter, bool force = false}) {
     if (_disposed) return null;
     if (!force && (active == _active)) return _loadFuture;
+    _soundqPlayPlatform = null;
     _platformLoading = active;
 
     // Warning! Tricky async code lies ahead.
@@ -1745,6 +1809,7 @@ class AudioPlayer {
         final automaticallyWaitsToMinimizeStalling =
             this.automaticallyWaitsToMinimizeStalling;
         final playing = this.playing;
+        final soundqIntent = _soundqPlayIntent;
         // To avoid a glitch in ExoPlayer, ensure that any requested audio
         // attributes are set before loading the audio source.
         if (_isAndroid() || _isUnitTest()) {
@@ -1811,7 +1876,7 @@ class AudioPlayer {
           if (checkInterruption()) return inactiveResult(platform);
         }
         if (playing) {
-          _sendPlayRequest(platform, playCompleter);
+          _sendPlayRequest(platform, playCompleter, soundqIntent);
         }
       }
 

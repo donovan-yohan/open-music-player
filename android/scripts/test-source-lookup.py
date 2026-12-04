@@ -167,6 +167,7 @@ internal class AppGraph(val directory:java.io.File) {
  val crossfadePreferences=CrossfadePreferencesFixture()
 }
 internal class CrossfadePreferencesFixture {
+ val changeInProgress=false
  data class Choice(val ready:Boolean=true,val error:Boolean=false,val seconds:Int=2,val revision:Long=1)
  val state=kotlinx.coroutines.flow.MutableStateFlow(Choice())
 }
@@ -222,6 +223,12 @@ private class Journal {fun initialResume(s:NativePlaybackSource.BorrowedOriginal
 internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<String,MediaGrant>,val items:List<MediaItem>,val lifetime:CoroutineScope) {
  // Ordinary phone preparation has no parked or preview selection.
  private var preview:Any?=null;private var restoredPark:Any?=null
+ private class NaturalCommands // No private radio cut in the source lookup fixture.
+ private class ClockSeek(val target:Long,var loadedAtTarget:Boolean=false)
+ private fun pendingClockSeek():ClockSeek?=null
+ private fun advanceSelectionEpoch(next:Long,replay:NaturalCommands?){check(replay==null);epoch=next}
+ // This source-acquisition fixture has no prior native retirement debt.
+ val ordinaryRetirementDrained=true
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  val source=GrantedNativeCallbackSource(graph,grants);val owner=Hardware();private val journal=Journal()
@@ -231,8 +238,8 @@ internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<
  fun dispatchIntent(generation:Long=epoch,recoverOutput:Boolean=false){}
  fun retireSelection(){epoch++;selectedLoaded=false};fun fail(m:String){error=m};fun currentScope()=graph.phoneAudio.current(graph.session.version());fun invalidateState(){};private fun done()=ListenableFuture<Any>()
  private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,source:NativePlaybackSource,deck:Int,generation:Long,resume:Boolean,current:()->Boolean){check(current())}
-'''+block('playback/nativeengine/NativeCallbackPlayer.kt','    override fun handlePrepare(').replace('override fun','private fun',1)+'''
- suspend fun prepare(){handlePrepare();tail?.join()}
+'''+block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun applyPrepare(')+'''
+ suspend fun prepare(){applyPrepare(null);tail?.join()}
 }
 ''')
 put('Work.kt','''package com.soundq.android.lookupprobe
@@ -257,7 +264,14 @@ if a.borrowed_originals:
      section(owner,'internal data class NativeNaturalEndReceipt','internal data class NativeCallbackSnapshot')+
      section(owner,'internal data class NativeCallbackSnapshot','    companion object {').rstrip().removesuffix('{').rstrip()+'\n')
  delete_file='data/device/PhoneFileActions.kt'
- templates={'CROSSFADE':section(native,'    private class Successor(', '    private var seekRevision'),
+ # Extract the ordinary pair's complete owners, not the unrelated radio command queue
+ # that now lives between these methods. The no-radio fixture rejects radio-only calls.
+ crossfade=[block(native,'    private class Successor('),
+     section(native,'    @Volatile private var successor:', '    private enum class NaturalCommand('),
+     block(native,'    private fun successorCurrent('), block(native,'    private fun cancelSuccessor('),
+     block(native,'    private fun prepareSuccessor('), block(native,'    private fun startSuccessor('),
+     block(native,'    private fun observeSuccessor(')]
+ templates={'CROSSFADE':'\n'.join(crossfade),
      'RETIRE_FILE':block(native,'    internal suspend fun retirePhoneFile('),
      'DRAIN':section(owner,'    suspend fun sourcesDrained(', '    suspend fun retainedBytes('),
      'DELETE':section(delete_file,'    suspend fun delete(', '\n}'),

@@ -4,6 +4,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, kIsWeb, TargetPlatform;
 
+import '../../models/playback_payload.dart' show playlistQueueDurationHint;
 import '../cache/playback_cache_manager.dart';
 import '../../shared/models/track.dart'
     show resolveTrackArtworkDescriptor, trackArtworkKindFromPayload;
@@ -55,13 +56,20 @@ class PlaybackSourceResolver {
 
   /// Resolves [tracks] (in order) into playable media items. Signed descriptors
   /// are requested only for tracks lacking a valid local artifact.
+  /// Only startup restore supplies [savedPlaylistDownloadDurations]. Raw
+  /// playback payloads cannot opt in with a serialized checkpoint key.
   Future<List<MediaItem>> resolveQueue(
     List<Map<String, dynamic>> tracks, {
     int startIndex = 0,
     bool Function()? stillCurrent,
+    bool keepUnavailableClips = false,
+    Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async =>
       (await _resolveQueue(tracks,
-              startIndex: startIndex, stillCurrent: stillCurrent))
+              startIndex: startIndex,
+              stillCurrent: stillCurrent,
+              keepUnavailableClips: keepUnavailableClips,
+              savedPlaylistDownloadDurations: savedPlaylistDownloadDurations))
           .items;
 
   /// Ordinary playlist Play may omit unavailable occurrences. Return the
@@ -83,9 +91,15 @@ class PlaybackSourceResolver {
     required int startIndex,
     required bool Function()? stillCurrent,
     void Function()? onSplitEntered,
+    bool keepUnavailableClips = false,
+    Map<int, Duration> savedPlaylistDownloadDurations = const {},
   }) async {
     final playlist = onSplitEntered != null;
-    bool allowed() => stillCurrent?.call() ?? true;
+    final authoredScope = keepUnavailableClips
+        ? _signedAudioUrlService.captureRequestScope()
+        : null;
+    bool allowed() =>
+        (stillCurrent?.call() ?? true) && (authoredScope?.isCurrent ?? true);
     const empty = (items: <MediaItem>[], startIndex: 0);
     final likedAccountId = await _accountIdProvider?.call();
     if (!allowed() || tracks.isEmpty) return empty;
@@ -119,8 +133,16 @@ class PlaybackSourceResolver {
       descriptors = playlist
           ? await _signedAudioUrlService.resolvePlaylistDescriptors(remoteIds,
               stillCurrent: allowed, onSplitEntered: onSplitEntered)
-          : await _signedAudioUrlService.requireDescriptors(remoteIds,
-              stillCurrent: stillCurrent);
+          : keepUnavailableClips
+              ? await _signedAudioUrlService.availableDescriptors(remoteIds,
+                  stillCurrent: allowed, scope: authoredScope)
+              : await _signedAudioUrlService.requireDescriptors(remoteIds,
+                  stillCurrent: stillCurrent);
+      if (keepUnavailableClips && descriptors.isEmpty && localPaths.isEmpty) {
+        throw const SignedAudioUrlException(
+            code: 'AUDIO_UNAVAILABLE',
+            message: 'None of the arrangement clips have available audio.');
+      }
     }
     if (!allowed()) return empty;
 
@@ -172,6 +194,13 @@ class PlaybackSourceResolver {
     for (final i in indices) {
       final track = tracks[i];
       final id = trackIds[i];
+      if (keepUnavailableClips &&
+          !localPaths.containsKey(id) &&
+          !descriptors.containsKey(id)) {
+        items.add(
+            _mediaItem(track, id, {'audioUnavailable': true}, likedAccountId));
+        continue;
+      }
       final resolution =
           await resolveAudioSourceByPolicy<SignedAudioDescriptor>(
         downloadPath: () => localPaths[id],
@@ -198,7 +227,14 @@ class PlaybackSourceResolver {
         if (resolution.tier == AudioSourceResolutionTier.cache && row != null) {
           bindCachedQueueMp3(item, resolution.remoteSource!, row);
         }
-        items.add(item);
+        // Fresh dispatches opt in by map identity; restore uses the admitted
+        // checkpoint marker. Neither survives a different source tier.
+        final hint = resolution.tier == AudioSourceResolutionTier.download
+            ? playlistQueueDurationHint(track) ??
+                savedPlaylistDownloadDurations[i]
+            : null;
+        items.add(
+            hint == null ? item : withPlaylistDownloadDuration(item, hint));
       } else {
         items.add(
           buildRemoteMediaItem(
@@ -211,6 +247,11 @@ class PlaybackSourceResolver {
     }
 
     if (!allowed()) return empty;
+    if (authoredScope != null) {
+      for (final item in items) {
+        bindAuthoredPlaybackScope(item, authoredScope);
+      }
+    }
     if (cache != null) {
       final originalStart = indices[startAt];
       final prioritizedIds = {

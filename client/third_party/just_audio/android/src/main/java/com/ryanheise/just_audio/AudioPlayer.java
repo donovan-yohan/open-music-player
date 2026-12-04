@@ -432,6 +432,15 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     @Override
     public void onMethodCall(final MethodCall call, final Result result) {
+        if ("soundqPlaybackClock".equals(call.method)) {
+            // Observe an existing renderer only. Do not initialize one after
+            // disposal, or return the seek-masked event cursor.
+            result.success(player != null && player.getCurrentMediaItem() != null &&
+                    player.isPlaying() && prepareResult == null && seekResult == null &&
+                    processingState == ProcessingState.ready
+                    ? 1000L * player.getCurrentPosition() : null);
+            return;
+        }
         ensurePlayerInitialized();
 
         try {
