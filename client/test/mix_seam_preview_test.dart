@@ -2,13 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:audio_service/audio_service.dart' show MediaItem;
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart' show LoopMode;
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_context.dart';
 import 'package:open_music_player/core/audio/playback_media_item_source.dart';
 import 'package:open_music_player/core/audio/playback_session.dart'
-    show PlaybackSnapshot;
+    show MixSession, PlaybackSnapshot;
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
 import 'package:open_music_player/core/audio/queue_timeline_controller.dart';
@@ -22,6 +23,7 @@ import 'package:open_music_player/core/engine/voice.dart';
 import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/models/mix_plan.dart';
+import 'package:open_music_player/models/timeline_clip.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'connect_auth_scope_test.dart' show MemoryTokens, Wire, client, reply;
@@ -35,6 +37,411 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test('held resolver sends callback failures to its caller', () async {
+    final source = Uri.parse('/fixture/offline/7.wav');
+    final entered = Completer<void>();
+    final result = Completer<Object?>();
+    final uncaught = <Object>[];
+    runZonedGuarded(() {
+      // Direct resolution turns a scheme-less local path into a file URI.
+      final placement = TimelineClip.clamped(
+          id: 'clip',
+          trackId: '7',
+          sourceDurationMs: 2000,
+          sourceStartMs: 0,
+          sourceEndMs: 2000,
+          timelineStartMs: 0);
+      _IssuerHeldResolver(source, entered, Completer<void>())
+          .resolve(
+            MixClip(placement: placement, audioSourceRef: source.toString()),
+          )
+          .then<void>(result.complete,
+              onError: (Object error) => result.complete(error));
+    }, (error, _) => uncaught.add(error));
+    await Future<void>.delayed(Duration.zero);
+    expect(result.isCompleted, isTrue,
+        reason: 'the waiting caller was stranded; uncaught: $uncaught');
+    expect(await result.future, isA<TestFailure>());
+    expect(uncaught, isEmpty);
+    expect(entered.isCompleted, isFalse);
+  });
+
+  for (final edit in [
+    'remove while Close waits',
+    'remove before Close',
+    'reorder'
+  ]) {
+    test('pending preview keeps ordinary edit: $edit', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final clock = _PauseGateClock();
+      final playback = _playbackState(
+          clock: clock, localResolver: _TakeoverResolver(entered, release));
+      addTearDown(playback.dispose);
+      await playback.restore();
+      await playback.playQueue([
+        for (final id in [7, 8, 9]) _track(id, seconds: 120)
+      ]);
+      await playback.seek(const Duration(seconds: 17));
+      final cue = playback.snapshot.currentCueId;
+      final preview = _pendingTakeoverPreview(playback);
+      try {
+        await entered.future.timeout(_deadline);
+        expect(clock.isPlaying, isFalse);
+        final int plays = clock.playCalls;
+        if (edit == 'remove while Close waits') {
+          clock.holdSeek = true;
+          final removal = playback.removeFromQueue(1);
+          try {
+            expect(await clock.seekDispatched.future.timeout(_deadline), 17000);
+            final close = playback.endMixSeamPreview();
+            clock.releaseSeek.complete();
+            await removal.timeout(_deadline);
+            await close.timeout(_deadline);
+          } finally {
+            if (!clock.releaseSeek.isCompleted) clock.releaseSeek.complete();
+            await removal.timeout(_deadline);
+          }
+        } else {
+          if (edit == 'reorder') {
+            await playback.reorderPlaybackQueue(1, 2);
+          } else {
+            await playback.removeFromQueue(1);
+          }
+          await playback.endMixSeamPreview().timeout(_deadline);
+        }
+        expect(playback.queue.map((row) => row.id),
+            edit == 'reorder' ? ['7', '9', '8'] : ['7', '9']);
+        expect(playback.snapshot.currentCueId, cue);
+        expect(playback.snapshot.localPosition.inSeconds, 17);
+        expect(clock.playCalls, plays + 1);
+        expect(clock.isPlaying, isTrue);
+        expect(playback.isPreviewingMixSeam, isFalse);
+      } finally {
+        release.complete();
+        await preview.timeout(_deadline);
+      }
+    });
+  }
+
+  for (final retire in [false, true]) {
+    test('pending preview signer reply (retired=$retire)', () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final (storage, signer, wire) = _authenticatedSigner(
+          rollover: true,
+          beforeFreshReply: () {
+            entered.complete();
+            return release.future;
+          });
+      final loads = <Uri>[];
+      final playback = _playbackState(
+          signer: signer,
+          localResolver: _OfflinePreviewTracks(onlyTrack: 7),
+          voiceFactory: () => _RecordingPreviewVoice(loads));
+      addTearDown(playback.dispose);
+      await playback.playQueue([_track(7, seconds: 120)]);
+      await storage.saveTokens(
+          accessToken: 'rollover-owner', refreshToken: 'rollover-refresh');
+      final scope = storage.captureSession();
+      final pending = _pendingTakeoverPreview(playback)
+          .then<Object?>((_) => null, onError: (Object e) => e);
+      try {
+        await entered.future.timeout(_deadline);
+        expect(wire.requests, hasLength(1));
+        expect(scope.isCurrent, isTrue);
+        expect(playback.queue.single.id, '7');
+        if (retire) storage.beginAuthIntent();
+      } finally {
+        release.complete();
+      }
+      expect(await pending.timeout(_deadline), isNull);
+      expect(playback.queue.map((row) => row.id), retire ? ['7'] : ['3', '4']);
+      expect(loads.any((uri) => uri.host == 'example.com'), !retire);
+      await playback.endMixSeamPreview();
+      expect(playback.queue.single.id, '7');
+      expect(playback.isPlaying, isTrue);
+    });
+  }
+
+  test('pending preview treats retired empty resolution as cancellation',
+      () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final (storage, signer, wire) = _authenticatedSigner();
+    final playback = _playbackState(
+        signer: signer, localResolver: _TakeoverResolver(entered, release));
+    addTearDown(playback.dispose);
+    await playback.playQueue([_track(7, seconds: 120)]);
+    final pending = _pendingTakeoverPreview(playback)
+        .then<Object?>((_) => null, onError: (Object e) => e);
+    try {
+      await entered.future.timeout(_deadline);
+      expect(playback.isPlaying, isFalse);
+      storage.beginAuthIntent();
+    } finally {
+      release.complete();
+    }
+    expect(await pending.timeout(_deadline), isNull);
+    expect(wire.requests, hasLength(1));
+    await playback.endMixSeamPreview();
+    expect(playback.queue.single.id, '7');
+    expect(playback.isPreviewingMixSeam, isFalse);
+    expect(playback.isPlaying, isFalse);
+  });
+
+  for (final partial in [true, false]) {
+    test('current preview reports audio availability (partial=$partial)',
+        () async {
+      final signer = SignedAudioUrlService.withRequester((_) async => {
+            'urls': [
+              if (partial)
+                {
+                  'trackId': 3,
+                  'url': 'https://objects.test/3.wav',
+                  'expiresAt': DateTime.now()
+                      .add(const Duration(hours: 1))
+                      .toIso8601String(),
+                }
+            ],
+            'unavailable': [
+              if (!partial) {'trackId': 3, 'code': 'artifact_missing'},
+              {'trackId': 4, 'code': 'artifact_missing'},
+            ],
+          });
+      final playback = _playbackState(signer: signer);
+      addTearDown(playback.dispose);
+      if (partial) {
+        await _pendingTakeoverPreview(playback);
+        expect(playback.queue.map((row) => row.id), ['3', '4']);
+        expect(playback.snapshot.cues.last.audioUnavailable, isTrue);
+        expect(playback.isPlaying, isTrue);
+      } else {
+        await expectLater(
+            _pendingTakeoverPreview(playback),
+            throwsA(isA<SignedAudioUrlException>()
+                .having((error) => error.code, 'code', 'AUDIO_UNAVAILABLE')));
+        expect(playback.queue, isEmpty);
+      }
+      await playback.endMixSeamPreview();
+      expect(playback.isPreviewingMixSeam, isFalse);
+    });
+  }
+
+  test('pending preview Close does not retire a newer signing Play', () async {
+    final previewEntered = Completer<void>();
+    final releasePreview = Completer<void>();
+    final playEntered = Completer<void>();
+    final releasePlay = Completer<void>();
+    final wire = Wire((request) async {
+      final ids = (request.data as Map)['trackIds'] as List<int>;
+      final renew = ids.singleOrNull == 7 &&
+          !playEntered.isCompleted &&
+          previewEntered.isCompleted;
+      if (renew) {
+        playEntered.complete();
+        await releasePlay.future;
+      }
+      return reply({
+        'urls': [
+          for (final id in ids)
+            {
+              'trackId': id,
+              'url': 'https://example.com/$id.mp3?renewed=$renew',
+              'expiresAt': DateTime.now()
+                  .add(Duration(seconds: renew ? 1200 : 30))
+                  .toIso8601String(),
+              'sourceRevision': List.filled(64, 'a').join(),
+            }
+        ],
+        'unavailable': []
+      });
+    });
+    final clock = _PauseGateClock();
+    final playback = _playbackState(
+        clock: clock,
+        signer: SignedAudioUrlService(
+            client(SecureStorage(tokenStorage: MemoryTokens()), wire)),
+        localResolver: _TakeoverResolver(previewEntered, releasePreview));
+    addTearDown(playback.dispose);
+    await playback.playQueue([_track(7, seconds: 120)]);
+    await playback.pause();
+    final preview = _pendingTakeoverPreview(playback);
+    Future<void>? play;
+    try {
+      await previewEntered.future.timeout(_deadline);
+      expect(clock.isPlaying, isFalse);
+      final plays = clock.playCalls;
+      play = playback.play();
+      await playEntered.future.timeout(_deadline);
+      final intent = playback.transportCommandGeneration;
+      await playback.endMixSeamPreview().timeout(_deadline);
+      expect(clock.playCalls, plays);
+      releasePlay.complete();
+      await play.timeout(_deadline);
+      expect(playback.isPlaying, isTrue);
+      expect(clock.playCalls, plays + 1);
+      expect(playback.transportCommandGeneration, intent);
+      expect(playback.currentItem?.extras?['url'], contains('renewed=true'));
+      expect(playback.isPreviewingMixSeam, isFalse);
+    } finally {
+      if (!releasePlay.isCompleted) releasePlay.complete();
+      releasePreview.complete();
+      await play?.timeout(_deadline);
+      await preview.timeout(_deadline);
+    }
+    expect(playback.queue.single.id, '7');
+  });
+
+  for (final initial in [false, true]) {
+    for (final rejectFresh in [false, true]) {
+      test(
+          'authored start rejects demanded cues (initial=$initial, repeat=$rejectFresh)',
+          () async {
+        final requests = <List<int>>[];
+        final rejected = <(String, String)>[];
+        final storage = SecureStorage(tokenStorage: MemoryTokens());
+        final wire = Wire((request) {
+          final ids = (request.data as Map)['trackIds'] as List<int>;
+          requests.add(List.of(ids));
+          return reply({
+            'urls': [
+              for (final id in ids)
+                {
+                  'trackId': id,
+                  'url':
+                      'https://example.com/$id.mp3?sig=${requests.length == 1 ? 'initial' : 'fresh'}',
+                  'expiresAt': DateTime.now()
+                      .add(const Duration(hours: 1))
+                      .toIso8601String(),
+                  'sourceRevision': List.filled(64, 'a').join(),
+                  'etag': 'same',
+                  'sizeBytes': 512,
+                }
+            ],
+            'unavailable': []
+          });
+        });
+        final plays = <Uri>[];
+        var armed = initial;
+        final clock = _PauseGateClock();
+        final playback = _playbackState(
+            clock: clock,
+            signer: SignedAudioUrlService(client(storage, wire)),
+            voiceFactory: () => _RecordingPreviewVoice([], plays)
+              ..onSeek = (uri) {
+                if (!armed ||
+                    (uri.query == 'sig=fresh' &&
+                        !(rejectFresh && uri.path == '/1.mp3'))) {
+                  return;
+                }
+                rejected.add((uri.path, uri.query));
+                throw StateError('Object HTTP 403');
+              });
+        addTearDown(playback.dispose);
+        final tracks = [_track(1, seconds: 200), _track(2, seconds: 200)];
+        Future<void> start() => playback.playMixPlan(
+            tracks, _plan(overlapMs: initial ? 200000 : 10000));
+        int? position;
+        if (!initial) {
+          await start();
+          await playback.pause();
+          await playback.seekSessionTimeline(playback.snapshot, 195000);
+          position = playback.snapshot.globalPosition.inMilliseconds;
+          expect(position, 195000);
+          armed = true;
+          plays.clear();
+        }
+        final result = await (initial ? start() : playback.play())
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        if (rejectFresh) {
+          expect(result, isA<AuthoredSeekRejection>());
+          expect(requests, [
+            [1, 2],
+            [1]
+          ]);
+          expect(rejected.toSet().toList(),
+              [('/1.mp3', 'sig=initial'), ('/1.mp3', 'sig=fresh')]);
+          expect(clock.isPlaying, isFalse);
+          expect(plays, isEmpty);
+        } else {
+          expect(result, isNull);
+          expect(requests, [
+            [1, 2],
+            [1],
+            [2]
+          ]);
+          expect(rejected.toSet().toList(),
+              [('/1.mp3', 'sig=initial'), ('/2.mp3', 'sig=initial')]);
+          expect(clock.isPlaying, isTrue);
+          expect(
+              plays.map((uri) => (uri.path, uri.query)),
+              unorderedEquals(
+                  [('/1.mp3', 'sig=fresh'), ('/2.mp3', 'sig=fresh')]));
+        }
+        expect(playback.snapshot.globalPosition.inMilliseconds, position ?? 0);
+      });
+    }
+  }
+
+  for (final missing in [false, true]) {
+    test('authored checkpoint catalog extent (explicit missing=$missing)',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final tracks = [
+        _track(1, seconds: 200),
+        {..._track(2, seconds: 200), 'playlistDurationMs': 200500}
+      ];
+      final session =
+          MixSession.fromMixPlan(plan: _plan(overlapMs: 10000), queue: const [
+        MediaItem(id: '1', title: 'Track 1', duration: Duration(seconds: 200)),
+        MediaItem(
+            id: '2',
+            title: 'Track 2',
+            duration: Duration(milliseconds: 200500)),
+      ]);
+      final store = QueuePersistenceStore();
+      await store.save(QueueSnapshot(
+          tracks: tracks,
+          session: session,
+          positionMs: 33000,
+          globalPositionMs: 33000));
+      final bytes = await _readCheckpointBytes();
+      final signer = SignedAudioUrlService.withRequester((_) async => {
+            'urls': [
+              for (final id in (missing ? [1] : [1, 2]))
+                {
+                  'trackId': id,
+                  'url': 'https://objects.test/$id.wav',
+                  'expiresAt': DateTime.now()
+                      .add(const Duration(hours: 1))
+                      .toIso8601String(),
+                }
+            ],
+            'unavailable': [
+              if (missing) {'trackId': 2, 'code': 'AUDIO_UNAVAILABLE'}
+            ],
+          });
+      final clock = _PauseGateClock();
+      final playback =
+          _playbackState(clock: clock, signer: signer, store: store);
+      addTearDown(playback.dispose);
+      await playback.restore();
+      expect(clock.playCalls, 0);
+      expect(await _readCheckpointBytes(), bytes);
+      if (missing) {
+        expect(playback.queue.map((row) => row.id), ['1', '2']);
+        expect(playback.snapshot.currentCueId, 'clip-1');
+        expect(playback.snapshot.globalPosition.inMilliseconds, 33000);
+        expect(playback.snapshot.cues[1].sourceDuration.inMilliseconds, 200500);
+        expect(playback.snapshot.cues[1].audioUnavailable, isTrue);
+      } else {
+        expect(playback.queue, isEmpty);
+      }
+    });
+  }
 
   for (final fromPosition in [false, true]) {
     test(
@@ -2337,7 +2744,7 @@ void main() {
       expect(plays.where((uri) => uri == fresh), isEmpty);
       if (retireDuringRenewal) storage.beginAuthIntent();
       allow.complete();
-      await rollover.timeout(_deadline);
+      final result = await rollover.timeout(_deadline);
       if (retireDuringRenewal) {
         expect(issuer.isCurrent, isFalse);
         final clip = engine.model.clips.single;
@@ -2351,6 +2758,11 @@ void main() {
         expect(unloads.where((uri) => uri == fresh), [fresh]);
         expect(readable, isFalse);
       } else {
+        expect(result, isNull);
+        expect(clock.isPlaying, isTrue);
+        expect(
+            engine.pool.activeVoices[engine.model.clips.single.id]?.isPlaying,
+            isTrue);
         expect(plays.where((uri) => uri == fresh), [fresh]);
         expect(signedSourceBindingForItem(playback.currentItem!), isNull,
             reason: 'the renewal is actually legacy');
@@ -3379,14 +3791,14 @@ class _IssuerHeldResolver extends DirectEngineAudioSourceResolver {
       return resolved;
     }
     final result = Completer<ResolvedAudioSource>();
-    unawaited(resolved.then((value) async {
+    unawaited(resolved.then<void>((value) async {
       expect(value.uri, source);
       entered.complete();
       await allow.future;
       result.complete(value);
       // Resolve and enqueue first; withdraw before the per-voice native tail.
       if (afterResolution case final withdraw?) scheduleMicrotask(withdraw);
-    }, onError: result.completeError));
+    }).catchError(result.completeError));
     return result.future;
   }
 }
@@ -3430,12 +3842,19 @@ class _RecordingPreviewVoice extends FakeVoice {
   final List<Uri>? played;
   Uri? _loaded;
   Future<void> Function(Uri)? onLoad;
+  void Function(Uri)? onSeek;
   void Function(Uri)? onRelease;
 
   @override
   Future<void> play() {
     played?.add(_loaded!);
     return super.play();
+  }
+
+  @override
+  Future<void> seekLocal(int localPositionMs) async {
+    onSeek?.call(_loaded!);
+    await super.seekLocal(localPositionMs);
   }
 
   @override

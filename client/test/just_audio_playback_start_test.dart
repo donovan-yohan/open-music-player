@@ -85,6 +85,60 @@ void main() {
     expect(endpoint.playCount, 1);
   });
 
+  test('a lost clock reply permits recovery without another Play', () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    final lifetime = await endpoint.plays.next();
+    final lost = await endpoint.samples.next();
+    (await endpoint.samples.next()).complete(125000);
+    final advancing = await endpoint.samples.next();
+    expect(lost.isCompleted, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+    final released = rig.released;
+    advancing.complete(150000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(lifetime.isCompleted, isFalse);
+    expect(endpoint.playCount, 1);
+    lost.complete(900000);
+  });
+
+  test('lost clock reads are bounded across Pause and Play on one player',
+      () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    final endpoint = await rig.load();
+    await rig.engine.play();
+    await endpoint.plays.next();
+    final first = await endpoint.samples.next();
+    final second = await endpoint.samples.next();
+    // A timer retry after the second deadline would be a third outstanding call.
+    await Future<void>.delayed(const Duration(milliseconds: 1150));
+    expect(endpoint.sampleCount, 2);
+    await rig.engine.pause().timeout(_limit);
+    await rig.engine.play();
+    final lifetime = await endpoint.plays.next();
+    await Future<void>.delayed(const Duration(milliseconds: 140));
+    expect(endpoint.sampleCount, 2);
+    expect(rig.started, isFalse);
+    expect(rig.clock.isBufferingHeld, isTrue);
+
+    // The timeout's eventual result releases capacity but cannot prove start.
+    first.complete(100000);
+    (await endpoint.samples.next()).complete(500000);
+    final advanced = await endpoint.samples.next();
+    expect(rig.started, isFalse);
+    final released = rig.released;
+    advanced.complete(525000);
+    await released;
+    expect(rig.started, isTrue);
+    expect(lifetime.isCompleted, isFalse);
+    expect(endpoint.playCount, 2);
+    second.completeError(PlatformException(code: 'error'));
+  });
+
   for (final retirement in ['Pause', 'Seek', 'replacement']) {
     test('a late clock read error cannot retry after $retirement', () async {
       final rig = _Rig();
@@ -196,29 +250,36 @@ void main() {
     expect(peerLifetime.isCompleted, isFalse);
     // Urgent disposal does not join either observation or Play lifetime.
     await rig.engine.dispose().timeout(_limit);
-    heldRead.complete(800000);
+    final count = pending.sampleCount;
+    heldRead.completeError(PlatformException(code: 'error'));
+    await Future<void>.delayed(const Duration(milliseconds: 140));
+    expect(pending.sampleCount, count);
     expect(rig.started, isFalse);
   });
 
   test('old platform sample cannot start a removed and re-included cue',
       () async {
-    final rig = _Rig();
+    final rig = _Rig(maxVoices: 1);
     addTearDown(rig.dispose);
     final first = await rig.load();
+    final voice = rig.mainVoice;
     await rig.engine.play();
     await first.plays.next();
     (await first.samples.next()).complete(100000);
     final oldAdvance = await first.samples.next();
+    final oldRetry = await first.samples.next();
     await rig.engine.pause();
     await rig.engine.loadMix(TimelineModel());
     final replacement = await rig.load(replacement: true);
     expect(replacement, isNot(same(first)));
+    expect(rig.mainVoice, same(voice));
 
     await rig.engine.play();
     final lifetime = await replacement.plays.next();
     (await replacement.samples.next()).complete(100000);
     final newAdvance = await replacement.samples.next();
     oldAdvance.complete(200000);
+    oldRetry.completeError(PlatformException(code: 'error'));
     await replacement.emit(3, 200000);
     expect(rig.started, isFalse);
     expect(rig.clock.isBufferingHeld, isTrue);
@@ -312,7 +373,7 @@ void main() {
 }
 
 class _Rig {
-  _Rig({Duration driftInterval = const Duration(hours: 1)}) {
+  _Rig({Duration driftInterval = const Duration(hours: 1), int? maxVoices}) {
     clock = DefaultTimelineClock(
       now: () => now,
       uiTickInterval: const Duration(hours: 1),
@@ -321,6 +382,8 @@ class _Rig {
       clock: clock,
       voicePool: VoicePool(
         clock: clock,
+        maxVoices: maxVoices ?? TimelineModel.maxConcurrentVoices,
+        warmSpareVoices: maxVoices == 1 ? 0 : 1,
         driftCheckInterval: driftInterval,
         voiceFactory: () {
           final voice = JustAudioVoice(

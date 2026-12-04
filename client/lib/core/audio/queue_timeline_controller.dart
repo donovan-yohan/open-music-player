@@ -54,7 +54,7 @@ class BorrowedMixPreviewQueue {
   const BorrowedMixPreviewQueue._({
     required QueueTimelineController owner,
     required int incarnation,
-    required int ordinaryInsertionRevision,
+    required int ordinaryEditRevision,
     required List<MediaItem> queue,
     required MixSession session,
     required List<int> playOrder,
@@ -65,7 +65,7 @@ class BorrowedMixPreviewQueue {
     required bool wasPreviewQueue,
   })  : _owner = owner,
         _incarnation = incarnation,
-        _ordinaryInsertionRevision = ordinaryInsertionRevision,
+        _ordinaryEditRevision = ordinaryEditRevision,
         _queue = queue,
         _session = session,
         _playOrder = playOrder,
@@ -77,7 +77,7 @@ class BorrowedMixPreviewQueue {
 
   final QueueTimelineController _owner;
   final int _incarnation;
-  final int _ordinaryInsertionRevision;
+  final int _ordinaryEditRevision;
   final List<MediaItem> _queue;
   final MixSession _session;
   final List<int> _playOrder;
@@ -89,8 +89,8 @@ class BorrowedMixPreviewQueue {
   final bool _wasPreviewQueue;
 
   bool get wasPlaying => _cursor.playing;
-  bool get hasNewOrdinaryInsertion =>
-      _ordinaryInsertionRevision != _owner._ordinaryInsertionRevision;
+  bool get hasNewOrdinaryEdit =>
+      _ordinaryEditRevision != _owner._ordinaryEditRevision;
   bool get signedSourcesCurrent => _queue
       .every((item) => playbackSourceAuthorityForItem(item)?.call() != false);
 
@@ -216,9 +216,9 @@ class QueueTimelineController {
   CueTimeline _cueTimeline = CueTimeline.empty;
   int _sessionGeneration = 0;
   int _queueIncarnation = 0;
-  // In-place ordinary inserts supersede a pending loan without replacing the
+  // In-place ordinary row edits supersede a pending loan without replacing the
   // Queue. Source renewal and edits inside an installed preview do not.
-  int _ordinaryInsertionRevision = 0;
+  int _ordinaryEditRevision = 0;
   int? _radioSeedIncarnation;
   // Ordered by most recent advancing playback; retain the exact occurrence.
   final Map<String, String> _radioSeedOccurrences = {};
@@ -702,7 +702,7 @@ class QueueTimelineController {
       _commandChain.then((_) => BorrowedMixPreviewQueue._(
             owner: this,
             incarnation: _queueIncarnation,
-            ordinaryInsertionRevision: _ordinaryInsertionRevision,
+            ordinaryEditRevision: _ordinaryEditRevision,
             queue: List.unmodifiable(_queue.map((item) {
               // A reborrow cannot recapture a legacy URI under a new signer.
               if (borrowedSourceAuthorityForItem(item) != null) return item;
@@ -758,15 +758,15 @@ class QueueTimelineController {
     }
   }
 
-  /// A pending preview still has the borrowed incumbent only until an ordinary
-  /// insertion commits. An installed preview proves its replacement receipt.
+  /// A pending preview loses ownership when the ordinary rows change.
+  /// An installed preview instead proves its replacement receipt.
   bool ownsMixPreviewIncumbent(BorrowedMixPreviewQueue borrowed,
           {required int? installedIncarnation}) =>
       !_disposed &&
       identical(borrowed._owner, this) &&
       (installedIncarnation == null
           ? _queueIncarnation == borrowed._incarnation &&
-              !borrowed.hasNewOrdinaryInsertion
+              !borrowed.hasNewOrdinaryEdit
           : _queueIncarnation == installedIncarnation && _isMixPreviewQueue);
 
   /// Return a borrowed Queue through the same paused candidate installer as a
@@ -1079,6 +1079,8 @@ class QueueTimelineController {
             .clamp(0, math.max(0, nextQueue.length - 1))
             .toInt();
     final restoreShuffle = checkpoint?.shuffleEnabled == true;
+    final shuffleReplacement =
+        checkpoint == null ? !isMixPreview && _shuffleEnabled : restoreShuffle;
     final restoredOrder = restoreShuffle
         ? checkpointShuffleOrder(checkpoint?.shuffleTraversal, session,
             [for (final item in nextQueue) item.id])
@@ -1089,7 +1091,7 @@ class QueueTimelineController {
                 _playOrderKeepingCurrent(
                   queueLength: nextQueue.length,
                   currentIndex: requestedInitialIndex,
-                  shuffleEnabled: restoreShuffle,
+                  shuffleEnabled: shuffleReplacement,
                 )
             : _playOrder);
     final authoredRenewal = update == _QueueUpdate.authoredRenewal;
@@ -1120,6 +1122,12 @@ class QueueTimelineController {
               transitionSnapMode: transitionSnapMode,
               defaultCrossfadeMs: defaultCrossfadeMs,
             );
+      if (update == _QueueUpdate.replacement &&
+          checkpoint == null &&
+          shuffleReplacement &&
+          !preserveTimelineEdits) {
+        nextSession = nextSession.reflowedByOrder(nextPlayOrder);
+      }
       if (!preserveTimelineEdits) deferredAdoption = false;
     } else {
       final restoringAuthored =
@@ -1542,12 +1550,15 @@ class QueueTimelineController {
       if (!prepared && !alreadyPrepared) _engine.installPausedRestoreMix(model);
       install();
       accepted = true;
+      _restoreIncumbent = null;
       afterInstall?.call();
     } finally {
-      if (accepted || !touchedRenderer) {
-        _restoreIncumbent = null;
-      } else {
-        await _rollbackPausedRestore();
+      if (!accepted) {
+        if (touchedRenderer) {
+          await _rollbackPausedRestore();
+        } else {
+          _restoreIncumbent = null;
+        }
       }
     }
     _nativeCandidatePending = false;
@@ -1670,7 +1681,7 @@ class QueueTimelineController {
     void publishInsertion() {
       // Advance only for an accepted splice, not at request or candidate load.
       // A splice into a nonempty preview still belongs to that preview.
-      if (!_isMixPreviewQueue) _ordinaryInsertionRevision++;
+      if (!_isMixPreviewQueue) _ordinaryEditRevision++;
       _publishQueueState();
     }
 
@@ -1905,6 +1916,7 @@ class QueueTimelineController {
     _session = nextSession;
     _currentIndex = nextCurrentIndex;
     _playOrder = nextPlayOrder;
+    if (!_isMixPreviewQueue) _ordinaryEditRevision++;
     if (_queue.isEmpty) {
       _cueTimeline = CueTimeline.empty;
       _processingState = ProcessingState.idle;
@@ -1976,6 +1988,7 @@ class QueueTimelineController {
     _currentIndex = nextCurrentIndex;
     _playOrder = nextPlayOrder;
     _processingState = ProcessingState.ready;
+    if (!_isMixPreviewQueue) _ordinaryEditRevision++;
     await _loadModel(seekToCurrent: true, localPositionMs: localPosition);
     _publishQueueState();
   }

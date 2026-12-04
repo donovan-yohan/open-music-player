@@ -202,13 +202,22 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         tracks.isEmpty) {
       return;
     }
-    final route = ModalRoute.of(context);
     final router = GoRouter.of(context);
-    final origin = router.routerDelegate.currentConfiguration;
+    final playlistId = widget.playlistId;
+    // A shell's leaf can still be current in its own Navigator while the
+    // root covers the shell. Capture the actual routes, not GoRouter's
+    // match list, which is replaced even on a round trip back to this page.
+    final origin = <ModalRoute<dynamic>>[];
+    for (var route = ModalRoute.of(context); route != null;) {
+      origin.add(route);
+      final navigator = route.navigator;
+      route = navigator == null ? null : ModalRoute.of(navigator.context);
+    }
     bool stillAtOrigin() =>
         mounted &&
-        route?.isCurrent == true &&
-        identical(router.routerDelegate.currentConfiguration, origin);
+        widget.playlistId == playlistId &&
+        origin.isNotEmpty &&
+        origin.every((route) => route.isCurrent);
     final messenger = ScaffoldMessenger.of(context);
     final clips = <MixPlanClip>[];
     var cursorMs = 0;

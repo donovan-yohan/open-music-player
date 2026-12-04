@@ -1926,6 +1926,16 @@ class VoicePool {
     bool current() =>
         identical(owner.lateJoin, join) && !join.cancelled && ownsDemand();
     bool loadAcknowledged() => _loadAcknowledged(clip.id, voice);
+    final authored = clip.authoredArrangement;
+    var traversal = owner.traversal;
+    bool ownsControls() => current() && owner.traversal == traversal;
+    void playIfAllowed() {
+      if ((!authored || !_coordinatedResumeInProgress) &&
+          (resumeIntent?.call() ?? true)) {
+        _requestPlay(clip, voice, seekRevision);
+      }
+    }
+
     try {
       if (!voice.isReady || !loadAcknowledged()) {
         join.wait(voice, _lateJoinTimeout, loadAcknowledged);
@@ -1933,29 +1943,40 @@ class VoicePool {
       }
       if (!voice.isReady ||
           !loadAcknowledged() ||
-          !current() ||
+          !ownsControls() ||
           (clip.authoredArrangement &&
               (voice.isPlaying ||
                   _voiceStatus[clip.id] != VoiceEventKind.ready))) {
         return;
       }
       final currentMs = _clock.positionMs;
-      await _setVoiceVolume(voice, 0);
-      if (!current()) return;
+      await _setVoiceVolume(voice, 0, revokeReadOnFailure: !authored);
+      if (!ownsControls()) return;
       final sought = await _seekBeforePlayback(
           clip, voice, currentMs, generation, seekRevision,
           handleAuthoredFailure: true, stillCurrent: current);
       if (!sought || !current()) return;
-      if ((!clip.authoredArrangement || !_coordinatedResumeInProgress) &&
-          (resumeIntent?.call() ?? true)) {
-        _requestPlay(clip, voice, seekRevision);
-      }
-      if (!current()) return;
-      await _applyPlaybackTuning(voice, clip, currentMs);
-      if (!current()) return;
-      await _setVoiceVolume(voice, clip.gainAt(currentMs));
-      if (!current()) return;
+      traversal = owner.traversal;
+      if (!authored) playIfAllowed();
+      if (!ownsControls()) return;
+      await _applyPlaybackTuning(voice, clip, currentMs,
+          revokeReadOnFailure: !authored);
+      if (!ownsControls()) return;
+      await _setVoiceVolume(voice, clip.gainAt(currentMs),
+          revokeReadOnFailure: !authored);
+      if (!ownsControls()) return;
+      if (authored) playIfAllowed();
       _updateBufferingHold();
+    } catch (_) {
+      if (!authored) rethrow;
+      // A detached join has no awaiting caller. Only its still-owned controls
+      // may terminalize this cue, never a newer seek on the same assignment.
+      if (ownsControls() &&
+          loadAcknowledged() &&
+          _voiceStatus[clip.id] != VoiceEventKind.completed &&
+          (resumeIntent?.call() ?? true)) {
+        _markControlFailure(clip.id, owner);
+      }
     } finally {
       join.cancel();
       if (identical(owner.lateJoin, join)) owner.lateJoin = null;
@@ -2360,7 +2381,14 @@ class VoicePool {
           ),
         );
         try {
-          await _setVoiceVolume(voice, 0);
+          try {
+            await _setVoiceVolume(voice, 0, revokeReadOnFailure: false);
+          } catch (_) {
+            if (ownsResync(resync.traversal - 1) && currentClip() != null) {
+              _markControlFailure(clip.id, owner);
+            }
+            continue;
+          }
           if (!ownsResync(resync.traversal - 1) ||
               currentClip() == null ||
               !_hasStarted(clip.id, voice)) {
@@ -2646,13 +2674,15 @@ class VoicePool {
   Future<void> _applyPlaybackTuning(
     Voice voice,
     MixClip clip,
-    int globalMs,
-  ) {
+    int globalMs, {
+    bool revokeReadOnFailure = true,
+  }) {
     return _applySpeedAndPitch(
       voice,
       _targetSpeedFor(clip, globalMs),
       clip.rateAutomation.pitchMode,
       clipId: clip.id,
+      revokeReadOnFailure: revokeReadOnFailure,
     );
   }
 
@@ -2661,7 +2691,7 @@ class VoicePool {
   }
 
   Future<void> _applySpeedAndPitch(Voice voice, double rate, String pitchMode,
-      {String? clipId}) async {
+      {String? clipId, bool revokeReadOnFailure = true}) async {
     final safeRate = rate.clamp(0.5, 2.0).toDouble();
     final pitchFactor = pitchFactorForRate(
       rate: safeRate,
@@ -2685,7 +2715,7 @@ class VoicePool {
         pitchSupported = await voice.setPitch(pitchFactor);
       }
     } catch (_) {
-      owner?.revokeRead(terminal: true);
+      if (revokeReadOnFailure) owner?.revokeRead(terminal: true);
       rethrow;
     }
     _voiceTuning[voice] = _PlaybackTuningState(

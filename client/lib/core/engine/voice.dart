@@ -116,6 +116,7 @@ class JustAudioVoice implements Voice {
   late final StreamSubscription<PlayerState> _stateSubscription;
   late final bool _observesPlaybackClock;
   Timer? _startPoll;
+  _StartClockReads _startReads = _StartClockReads();
   int _startEpoch = 0;
   bool _observedStart = false;
   Object? _positionCommand;
@@ -135,6 +136,7 @@ class JustAudioVoice implements Voice {
   int _retireStartObservation() {
     _startPoll?.cancel();
     _startPoll = null;
+    _startReads.onCapacity = null;
     _observedStart = false;
     return ++_startEpoch;
   }
@@ -150,11 +152,16 @@ class JustAudioVoice implements Voice {
 
     Future<void> sample() async {
       if (!current()) return;
+      if (!_startReads.hasCapacity) {
+        _startReads.onCapacity = () {
+          _startPoll = Timer(Duration(milliseconds: retryMs), sample);
+        };
+        return;
+      }
+      final read = _startReads.track(_player.readSoundqPlaybackClock());
       int? cursor;
       try {
-        cursor = await _player.readSoundqPlaybackClock().timeout(
-              const Duration(seconds: 1),
-            );
+        cursor = await read.timeout(const Duration(seconds: 1));
         retryMs = pollMs;
       } on MissingPluginException {
         // The bundled producer is required; never substitute Play intent.
@@ -163,7 +170,7 @@ class JustAudioVoice implements Voice {
         // A replied error is not progress, but the clock may still be running.
         retryMs = math.min(retryMs * 2, 640);
       } on TimeoutException {
-        // Unknown, not progress. Retry only while this observation is current.
+        // Unknown, not progress. The raw reply still owns its slot.
       }
       if (!current()) return;
       final last = previous;
@@ -291,6 +298,7 @@ class JustAudioVoice implements Voice {
     _retireStartObservation();
     _positionCommand = null;
     await _player.stop();
+    _startReads = _StartClockReads();
     _isLoaded = false;
     _isReady = false;
   }
@@ -323,4 +331,25 @@ class JustAudioVoice implements Voice {
   @override
   Future<void> resync(int expectedLocalPositionMs) =>
       seekLocal(expectedLocalPositionMs);
+}
+
+/// Capacity belongs to the native player, not the Play/Seek observation epoch.
+/// A spare slot permits recovery from one lost reply. If both are lost, wait
+/// for real settlement or Stop; a Dart deadline cannot cancel a channel call.
+class _StartClockReads {
+  int _pending = 0;
+  void Function()? onCapacity;
+  bool get hasCapacity => _pending < 2;
+
+  Future<int?> track(Future<int?> read) async {
+    _pending++;
+    try {
+      return await read;
+    } finally {
+      _pending--;
+      final wake = onCapacity;
+      onCapacity = null;
+      wake?.call();
+    }
+  }
 }

@@ -66,10 +66,7 @@ PlaybackState owner(Future<Map<String, dynamic>> Function(List<int>) request,
   final p = PlaybackState(e,
       signedAudioUrlService: SignedAudioUrlService.withRequester(
           (body) => request((body['trackIds'] as List).cast<int>())));
-  addTearDown(() async {
-    p.dispose();
-    await c.dispose();
-  });
+  addTearDown(() => _closePlayback(p, e, c));
   return p;
 }
 
@@ -282,15 +279,7 @@ class _AuthoredFixture {
     if (deferCleanup) addTearDown(close);
   }
 
-  Future<void> close() async {
-    await clock.pause();
-    playback.dispose();
-    try {
-      await engine.dispose();
-    } finally {
-      await clock.dispose();
-    }
-  }
+  Future<void> close() => _closePlayback(playback, engine, clock);
 
   DateTime transportNow = DateTime.utc(2026);
   DateTime clientNow = DateTime.now();
@@ -351,7 +340,45 @@ Future<void> _captureDetachedObject403(
 
 Future<void> _eventTurn() => Future<void>.delayed(Duration.zero);
 
+Future<void> _closePlayback(PlaybackState playback, PlaybackEngine engine,
+    DefaultTimelineClock clock) async {
+  await clock.pause();
+  // PlaybackState starts controller-owned disposal. The engine closes this
+  // stream last, after controller queues, engine subscriptions and voices
+  // have drained. Observe that shutdown instead of initiating a second one.
+  final drained = engine.signedQueueEnds.drain<void>();
+  playback.dispose();
+  try {
+    await drained.timeout(const Duration(seconds: 2));
+  } finally {
+    await clock.dispose();
+  }
+}
+
 void main() {
+  test('authored fixture waits for controller-owned shutdown', () async {
+    final f =
+        _AuthoredFixture((ids) async => descriptors(ids), deferCleanup: false);
+    final pending = f.playback.timelinePositionMsStream.listen((_) {})..pause();
+    final controllerClosing = f.playback.snapshotStream.drain<void>();
+    var completed = false;
+    final closing = f.close().whenComplete(() {
+      completed = true;
+    });
+    try {
+      // The controller has closed the preceding stream and cannot pass the
+      // paused timeline subscription to reach engine teardown yet.
+      await controllerClosing.timeout(const Duration(seconds: 2));
+      await _eventTurn();
+      expect(completed, isFalse,
+          reason: 'controller timeline stream has not drained');
+    } finally {
+      pending.resume();
+      await closing.timeout(const Duration(seconds: 2));
+      await pending.cancel();
+    }
+  });
+
   for (final expires in [false, true]) {
     testWidgets(
         'ruler admits after exact unload and source release '
@@ -968,10 +995,7 @@ void main() {
         signedAudioUrlService: SignedAudioUrlService.withRequester(
             (body) async =>
                 descriptors((body['trackIds'] as List).cast<int>())));
-    addTearDown(() async {
-      p.dispose();
-      await c.dispose();
-    });
+    addTearDown(() => _closePlayback(p, e, c));
     final mix = MixPlan(
         id: 'nonlinear',
         schemaVersion: 1,
@@ -1126,10 +1150,7 @@ void main() {
           now: () => now,
         ));
     final p = PlaybackState(e, signedAudioUrlService: signer);
-    addTearDown(() async {
-      p.dispose();
-      await c.dispose();
-    });
+    addTearDown(() => _closePlayback(p, e, c));
     final mix = MixPlan(
         id: 'long',
         schemaVersion: 1,
@@ -1503,6 +1524,7 @@ void main() {
             await request.response.close();
           });
           var issued = 0;
+          final firstBPlay = Completer<_ObservedVoice>();
           final f = fixture = _AuthoredFixture(
             (ids) async {
               final call = ++issued;
@@ -1517,6 +1539,13 @@ void main() {
             },
             localA: true,
             deferCleanup: false,
+            onPlayed: (voice, uri) {
+              if (uri.path == '/2.mp3' &&
+                  uri.query == 'new=1' &&
+                  !firstBPlay.isCompleted) {
+                firstBPlay.complete(voice);
+              }
+            },
             onLoad: (uri) async {
               if (uri.isScheme('file')) return;
               final response = await (await client.getUrl(uri)).close();
@@ -1544,15 +1573,26 @@ void main() {
                 status['clip-2'] == VoiceEventKind.error ||
                 status['clip-2'] == VoiceEventKind.ready,
           );
+          expect(f.commands('2.mp3').where((c) => c == 'Play'), isEmpty);
           f.clock.tickForTest();
           final status = await terminal.timeout(const Duration(seconds: 2));
-          try {
-            await f.settle();
-            f.clock.tickForTest();
-            await f.settle();
-          } on StateError catch (error) {
-            if (error.message != 'Object HTTP 403') rethrow;
-            backgroundRejections.add(error);
+          // Allow the scheduler's next clock publication to pick up Ready,
+          // without a test-issued VoicePool.syncAt that could start B itself.
+          final nextTick = f.clock.voiceSyncPositionMsStream.first;
+          f.clock.tickForTest();
+          expect(await nextTick.timeout(const Duration(seconds: 2)),
+              f.clock.positionMs);
+          if (failed) {
+            await _eventTurn();
+            expect(firstBPlay.isCompleted, isFalse);
+          } else {
+            final b = await firstBPlay.future.timeout(
+                const Duration(seconds: 2),
+                onTimeout: () => throw StateError(
+                    'Clock did not start the renewed B source'));
+            expect(f.engine.pool.activeVoices['clip-2'], same(b));
+            expect(b.isPlaying, isTrue);
+            await _eventTurn();
           }
           expect(served, [
             ('/2.mp3', 403),

@@ -780,6 +780,72 @@ void main() {
       },
     );
 
+    test('ordinary replacement starts the live Shuffle traversal at selection',
+        () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      await controller.setQueue([_item('old')]);
+      await controller.setShuffleMode(true);
+      await controller
+          .setQueue([_item('a'), _item('b'), _item('c')], initialIndex: 2);
+
+      expect(controller.shuffleEnabled, isTrue);
+      expect(controller.currentMediaItem?.id, 'c');
+      final next = controller.nextQueueIndexInPlayOrder(2);
+      expect(next, anyOf(0, 1));
+      expect(controller.timelineModel.clips.first.placement.trackId, 'c');
+      await controller.skipToNext();
+      expect(controller.currentMediaItem?.id, controller.queue[next!].id);
+    });
+
+    test('handback retirement sees the committed cursor, model and traversal',
+        () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      final controller = harness.controller;
+      await controller.setQueue([_item('a'), _item('b'), _item('c')],
+          initialIndex: 1, initialPosition: const Duration(seconds: 3));
+      await controller.setShuffleMode(true);
+      final saved = controller.timelinePositionMs;
+      final order = controller.checkpointShuffleTraversal;
+      final loan = await controller.captureQueueForMixPreview();
+      late int preview;
+      await controller.installMixPreviewQueue([_item('preview')],
+          guard: () => true, onInstall: (incarnation) => preview = incarnation);
+      expect(controller.timelinePositionMs, isNot(saved));
+      var installed = false;
+      final seen = <Object?>[];
+      final retired = controller.queueRetirements.listen((incarnation) {
+        if (incarnation != preview) return;
+        seen.addAll([
+          installed,
+          controller.queue.map((item) => item.id).toList(),
+          controller.timelineModel.clips
+              .map((clip) => clip.placement.trackId)
+              .toSet(),
+          controller.timelinePositionMs,
+          controller.checkpointShuffleTraversal,
+        ]);
+      });
+      addTearDown(retired.cancel);
+      expect(
+        await controller.returnQueueFromMixPreview(loan,
+            installedIncarnation: preview,
+            guard: () => true,
+            installedCurrent: () => installed,
+            onInstall: () => installed = true),
+        isTrue,
+      );
+      expect(seen, [
+        true,
+        ['a', 'b', 'c'],
+        {'a', 'b', 'c'},
+        saved,
+        order
+      ]);
+    });
+
     test('shuffle skip capability follows play order, not queue index',
         () async {
       final harness = _Harness();

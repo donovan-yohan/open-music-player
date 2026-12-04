@@ -40,9 +40,11 @@ class _ControlVoice extends FakeVoice {
   int releaseCalls = 0;
   int? reportedDrift;
   _NativeGate? gainGate;
+  _NativeGate? muteGate;
   _NativeGate? playGate;
   _NativeGate? tuningGate;
   _NativeGate? resyncGate;
+  _NativeGate? loadGate;
   final gates = <_NativeGate>[];
   int playCalls = 0;
   int gainCalls = 0;
@@ -51,9 +53,13 @@ class _ControlVoice extends FakeVoice {
   @override
   Future<void> setVolume(double gain) async {
     gainCalls++;
-    final gate = gain > 0 ? gainGate : null;
-    if (gate != null) gainGate = null;
-    final fails = gain > 0 && failOperation == 'gain';
+    final gate = gain > 0 ? gainGate : muteGate;
+    if (gain > 0) {
+      gainGate = null;
+    } else {
+      muteGate = null;
+    }
+    final fails = failOperation == (gain > 0 ? 'gain' : 'mute');
     try {
       if (gate != null) await gate.wait();
       if (fails) Error.throwWithStackTrace(nativeError, nativeStack);
@@ -99,12 +105,16 @@ class _ControlVoice extends FakeVoice {
     switch (operation) {
       case 'gain':
         gainGate = gate;
+      case 'mute':
+        muteGate = gate;
       case 'play':
         playGate = gate;
       case 'tuning':
         tuningGate = gate;
       case 'resync':
         resyncGate = gate;
+      case 'load':
+        loadGate = gate;
     }
     return gate;
   }
@@ -139,8 +149,15 @@ class _ControlVoice extends FakeVoice {
 
   @override
   Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
-    await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
-    stream.add(const VoiceEvent(VoiceEventKind.ready));
+    final gate = loadGate;
+    loadGate = null;
+    try {
+      await super.load(source, initialLocalPositionMs: initialLocalPositionMs);
+      stream.add(const VoiceEvent(VoiceEventKind.ready));
+      if (gate != null) await gate.wait();
+    } finally {
+      gate?.settled.complete();
+    }
   }
 
   @override
@@ -187,8 +204,13 @@ class _ControlResolver implements EngineAudioSourceResolver {
       {required Set<String> protect}) async {}
 }
 
-MixClip _clip({String id = 'a', String source = 'source', double rate = 1}) =>
+MixClip _clip(
+        {String id = 'a',
+        String source = 'source',
+        double rate = 1,
+        bool authored = false}) =>
     MixClip(
+      authoredArrangement: authored,
       playbackRate: rate,
       queueItemId: 'queue-$id',
       audioSourceRef: source,
@@ -206,16 +228,19 @@ class _Rig {
   _Rig({
     Duration driftInterval = const Duration(hours: 1),
     int maxVoices = 2,
+    bool holdFirstLoad = false,
   }) {
     pool = VoicePool(
       clock: clock,
       voiceFactory: () {
         final voice = _ControlVoice();
+        if (holdFirstLoad && voices.isEmpty) voice.hold('load');
         voices.add(voice);
         return voice;
       },
       resolver: resolver,
       maxVoices: maxVoices,
+      prepareTimeout: Duration(milliseconds: holdFirstLoad ? 40 : 900),
       warmSpareVoices: 0,
       gainUpdateInterval: const Duration(hours: 1),
       driftCheckInterval: driftInterval,
@@ -611,13 +636,95 @@ void main() {
     await scenario.future;
   });
 
+  for (final (control, reject, supersede) in [
+    ('mute', true, false),
+    ('tuning', true, false),
+    ('gain', true, false),
+    ('gain', false, false),
+    ('gain', true, true),
+  ]) {
+    final disposition = supersede
+        ? 'retires old'
+        : reject
+            ? 'rejects'
+            : 'waits for';
+    test(
+        'authored late join $disposition $control '
+        'after Load ACK without disturbing the peer', () async {
+      final reported = <Object>[];
+      final scenario = Completer<void>();
+      runZonedGuarded(() {
+        () async {
+          final r = _Rig(holdFirstLoad: true);
+          await r.pool.start();
+          await r.pool.loadMix(TimelineModel(clips: [
+            _clip(authored: true, rate: 1.2),
+            _clip(id: 'b', authored: true),
+          ]));
+          final voice = r.voice;
+          final load = voice.gates.single;
+          await load.entered.future.timeout(const Duration(seconds: 2));
+          expect(voice.isReady, isTrue);
+          expect(load.settled.isCompleted, isFalse);
+          await r.clock.play();
+          await r.pool.syncAt(0);
+          final peer = r.pool.activeVoices['b']! as _ControlVoice;
+          expect(r.pool.hasStartedCue('b'), isTrue);
+          expect(voice.playCalls, 0);
+          expect(r.pool.hasStartedCue('a'), isFalse);
+          expect(r.clock.isBufferingHeld, isFalse);
+          final gate = voice.hold(control);
+          if (reject) voice.failOperation = control;
+          load.open();
+          await gate.entered.future.timeout(const Duration(seconds: 2));
+          await r.pool.syncAt(0); // Tick must not bypass the held control.
+          final playsAtControl = voice.playCalls;
+          voice.failOperation = null;
+          if (supersede) {
+            await r.pool.pauseActive();
+            await r.pool.playActiveFromClock();
+            expect(r.voice, same(voice));
+            expect(r.pool.hasStartedCue('a'), isTrue);
+          }
+          gate.open();
+          await gate.settled.future;
+          await Future<void>.delayed(Duration.zero);
+          expect(reported, isEmpty);
+          expect(playsAtControl, 0);
+          final refused = reject && !supersede;
+          expect(r.pool.isCueStartRefused('a'), refused);
+          expect(r.pool.hasStartedCue('a'), !refused);
+          expect(voice.playCalls, refused ? 0 : 1);
+          expect(voice.loads, hasLength(1));
+          expect(peer.playCalls, supersede ? 2 : 1);
+          expect(r.pool.hasStartedCue('b'), isTrue);
+          final at = r.clock.positionMs;
+          r.now = r.now.add(const Duration(milliseconds: 50));
+          expect(r.clock.positionMs, at + 50);
+          if (supersede) {
+            await r.pool.loadMix(
+                TimelineModel(clips: [_clip(authored: true, rate: 1.2)]),
+                preserveActivePlayback: true);
+            expect(r.voice, same(voice));
+            expect(voice.loads, hasLength(1));
+            expect(await r.capture()!.read((_) async => 94), 94);
+          }
+        }()
+            .then<void>((_) => scenario.complete(),
+                onError: scenario.completeError);
+      }, (error, _) => reported.add(error));
+      await scenario.future;
+    });
+  }
+
   for (final (replace, operation) in [
+    (false, 'mute'),
     (false, 'resync'),
     (true, 'resync'),
     (false, 'gain'),
   ]) {
     test(
-        'old ${operation == 'resync' ? 'resync' : 'hard resync gain'} failure cannot revoke the '
+        'old ${operation == 'resync' ? 'resync' : 'hard resync $operation'} failure cannot revoke the '
         '${replace ? 'reused Voice owner' : 'new seek on the same owner'}',
         () async {
       final reported = <Object>[];
@@ -673,13 +780,15 @@ void main() {
   }
 
   for (final (overlap, operation) in [
+    (false, 'mute'),
+    (true, 'mute'),
     (false, 'resync'),
     (true, 'resync'),
     (false, 'gain'),
     (true, 'gain'),
   ]) {
     test(
-        'current hard resync${operation == 'gain' ? ' gain' : ''} rejection settles only the exact '
+        'current hard resync${operation == 'resync' ? '' : ' $operation'} rejection settles only the exact '
         '${overlap ? 'overlap' : 'solo'} owner', () async {
       final reported = <Object>[];
       final scenario = Completer<void>();
@@ -711,8 +820,8 @@ void main() {
           voice.failOperation = null;
           voice.stream.add(const VoiceEvent(VoiceEventKind.ready));
           await Future<void>.delayed(Duration.zero);
-          expect(r.pool.hasStartedCue('a'), isFalse);
-          expect(r.clock.isBufferingHeld, !overlap);
+          expect(r.pool.hasStartedCue('a'), operation == 'mute');
+          expect(r.clock.isBufferingHeld, !overlap && operation != 'mute');
           await r.pool.syncAt(0); // A real peer refresh must not unmute resync.
           final gainWhileHeld = voice.gain;
           resync.open();
@@ -731,14 +840,26 @@ void main() {
           expect(r.capture(), isNull);
           expect(r.pool.hasStartedCue('a'), isFalse);
           expect(r.pool.hasStartedCue('b'), overlap);
-          expect(gainWhileHeld, 0);
-          expect(voice.gain, 0);
+          if (operation != 'mute') {
+            expect(gainWhileHeld, 0);
+            expect(voice.gain, 0);
+          }
           if (peer != null) expect(peer.gain, greaterThan(0));
           expect((voice.playCalls, peer?.playCalls), plays);
           expect(voice.loads, hasLength(1));
           expect(voice.releaseCalls, 0);
           expect(r.resolver.releases, 0);
           expect(reported, isEmpty);
+          if (overlap) {
+            // While B is assigned, any single-source read for A is refused.
+            await r.pool.loadMix(TimelineModel(clips: [_clip()]),
+                preserveActivePlayback: true);
+            expect(r.pool.activeVoices.keys, ['a']);
+            expect(r.voice, same(voice));
+            expect(voice.loads, hasLength(1));
+            expect(voice.releaseCalls, 0);
+            expect(r.capture(), isNull);
+          }
         }()
             .then<void>((_) => scenario.complete(),
                 onError: scenario.completeError);
@@ -748,6 +869,36 @@ void main() {
       await scenario.future;
     });
   }
+
+  test('successful overlap resync admits a fresh read after only peer leaves',
+      () async {
+    final r = _Rig(driftInterval: const Duration(milliseconds: 1));
+    await r.start();
+    await r.pool.loadMix(TimelineModel(clips: [_clip(), _clip(id: 'b')]),
+        preserveActivePlayback: true);
+    await r.clock.play();
+    await r.pool.syncAt(0);
+    final voice = r.voice;
+    final plays = voice.playCalls;
+    final gain = voice.hold('gain');
+    voice.reportedDrift = 1000;
+    await gain.entered.future.timeout(const Duration(seconds: 2));
+    voice.reportedDrift = null;
+    gain.open();
+    await gain.settled.future;
+    await Future<void>.delayed(Duration.zero);
+    expect(r.pool.hasStartedCue('a'), isTrue);
+    expect(r.pool.hasStartedCue('b'), isTrue);
+    expect(r.capture(), isNull);
+    await r.pool
+        .loadMix(TimelineModel(clips: [_clip()]), preserveActivePlayback: true);
+    expect(r.pool.activeVoices.keys, ['a']);
+    expect(r.voice, same(voice));
+    expect(voice.loads, hasLength(1));
+    expect(voice.releaseCalls, 0);
+    expect(voice.playCalls, plays);
+    expect(await r.capture()!.read((_) async => 92), 92);
+  });
 
   for (final operation in ['resync', 'gain']) {
     test('preserving install retains solo hard resync through $operation ACK',
