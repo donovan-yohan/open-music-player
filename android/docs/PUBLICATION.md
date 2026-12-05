@@ -68,9 +68,14 @@ Android lint gates. A Gradle dry run only validates configuration/task selection
 `BUILD SUCCESSFUL` with `SKIPPED` tasks does not mean compilation or tests passed.
 
 Native Clients CI uploads only named debug/test APKs and bounded test/lint
-reports. It does not upload dependency caches or private reports, install apps,
-use saved accounts or modify the protected three-image backend/analyzer/stems
-release path. Full-source integrated compilation, mounted native journeys,
+reports as workflow artifacts. Native Clients and nightly APK share a GitHub
+Actions cache containing only the pinned Compose Robolectric dependencies.
+Only `main` saves a verified tree. Both jobs recheck the full inventory, sizes
+and SHA-512 digests before passing the restored path to Gradle. A cold miss
+still needs Maven Central; a corrupt cache fails closed before tests and needs
+the exact bad entry invalidated. No private reports, install, saved accounts or
+changes to the protected three-image backend/analyzer/stems release path are
+part of this job. Full-source integrated compilation, mounted native journeys,
 real-provider behavior, device/audio acceptance, independent final publication
 review and any authorized release remain separate gates. Known Jam work in
 progress must not be relabeled passing by this tooling-only repair.

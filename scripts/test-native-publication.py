@@ -172,10 +172,40 @@ class NativePublicationTest(unittest.TestCase):
             return [line for line in match[1].splitlines() if not line.lstrip().startswith("#")]
 
         acquire = "Acquire verified Compose Robolectric dependencies"
+        lookup = "Look up Compose Robolectric cache"
+        restore = "Restore Compose Robolectric cache"
+        save = "Save verified Compose Robolectric cache"
         self.assertEqual(step(native, acquire), step(nightly, acquire))
         self.assertEqual(step(native, "Test, assemble and lint the Compose product"),
                          step(nightly, "Check native Android product"))
-        self.assertLess(nightly.index(acquire), nightly.index("Check native Android product"))
+        self.assertEqual(step(native, restore), step(nightly, restore))
+        self.assertEqual(step(native, lookup), step(nightly, lookup))
+        self.assertEqual(step(native, save), step(nightly, save))
+        for workflow, consume in ((native, "Test, assemble and lint the Compose product"),
+                                  (nightly, "Check native Android product")):
+            self.assertLess(workflow.index(lookup), workflow.index(restore))
+            self.assertLess(workflow.index(restore), workflow.index(acquire))
+            self.assertLess(workflow.index(acquire), workflow.index(save))
+            self.assertLess(workflow.index(save), workflow.index(consume))
+        restore_step = "\n".join(step(nightly, restore))
+        lookup_step = "\n".join(step(nightly, lookup))
+        acquire_step = "\n".join(step(nightly, acquire))
+        save_step = "\n".join(step(nightly, save))
+        cache_path = "path: ${{ runner.temp }}/compose-robolectric-cache"
+        self.assertIn(cache_path, restore_step)
+        self.assertIn(cache_path, save_step)
+        self.assertIn(cache_path, lookup_step)
+        self.assertIn("hashFiles('android/ci/compose_robolectric.py')", lookup_step)
+        self.assertIn("lookup-only: true", lookup_step)
+        self.assertNotIn("restore-keys:", lookup_step + restore_step)
+        self.assertIn("if: steps.compose-robolectric-lookup.outputs.cache-hit == 'true'", restore_step)
+        self.assertIn("fail-on-cache-miss: true", restore_step)
+        self.assertIn("COMPOSE_CACHE_KEY: ${{ steps.compose-robolectric-lookup.outputs.cache-primary-key }}", acquire_step)
+        self.assertIn("COMPOSE_CACHE_LOOKUP: ${{ steps.compose-robolectric-lookup.outputs.cache-hit }}", acquire_step)
+        self.assertIn("COMPOSE_CACHE_RESTORED: ${{ steps.compose-robolectric-restore.outputs.cache-hit }}", acquire_step)
+        self.assertIn("github.ref == 'refs/heads/main' && steps.compose-robolectric.outcome == 'success' && steps.compose-robolectric-lookup.outputs.cache-hit == ''", save_step)
+        for text in (restore_step, save_step):
+            self.assertIn("key: ${{ steps.compose-robolectric-lookup.outputs.cache-primary-key }}", text)
         self.assertNotRegex(nightly, r"(?m)^  pull_request(?:_target)?:")
         # The existing PR job validates nightly registration, not nightly publication.
         self.assertRegex(native, r"(?m)^  pull_request:\n    paths:.*'\.github/workflows/nightly-apk\.yml'")
