@@ -205,11 +205,20 @@ def main():
         if not output or any(ch in str(runner_temp) for ch in '\r\n'):
             raise AdmissionError('expected GitHub step output and a single-line runner temp path')
         scratch = runner_temp / 'compose-robolectric-cache'
-        try:
-            scratch.mkdir(mode=0o700)
-            cold = True
-        except FileExistsError:
-            cold = False
+        lookup = os.environ.get('COMPOSE_CACHE_LOOKUP')
+        restored = os.environ.get('COMPOSE_CACHE_RESTORED')
+        if not os.environ.get('COMPOSE_CACHE_KEY') or lookup not in ('', 'true'):
+            raise AdmissionError('expected an exact Actions cache lookup result')
+        cold = lookup == ''
+        if cold:
+            if restored != '':
+                raise AdmissionError('unexpected restore result for cache miss')
+            try:
+                scratch.mkdir(mode=0o700)
+            except FileExistsError:
+                raise AdmissionError('unexpected cache tree after lookup miss') from None
+        elif restored != 'true':
+            raise AdmissionError('restored cache rejected: known entry was not restored')
         published = False
         try:
             if cold:

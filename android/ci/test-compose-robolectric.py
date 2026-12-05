@@ -91,7 +91,8 @@ class StageTest(unittest.TestCase):
         self.check_cache('warm')
 
     def test_restored_stage_never_admits_incomplete_or_unexpected_inputs(self):
-        for case in ('missing', 'corrupt', 'extra', 'linked-directory', 'linked-file'):
+        for case in ('missing-root', 'restore-failed', 'missing', 'corrupt', 'extra',
+                     'linked-directory', 'linked-file', 'unexpected-root'):
             with self.subTest(case=case):
                 self.check_cache(case)
 
@@ -106,7 +107,7 @@ class StageTest(unittest.TestCase):
         output = runner / 'github-output'
         output.touch()
         cache = runner / 'compose-robolectric-cache'
-        if case not in ('cold', 'rate-limited'):
+        if case not in ('cold', 'rate-limited', 'missing-root', 'restore-failed'):
             cache.mkdir(mode=0o700)
             verified = compose.stage(cache, self.write)
             self.requests.clear()
@@ -132,7 +133,10 @@ class StageTest(unittest.TestCase):
             if case == 'rate-limited' and pin is self.pins[-1]:
                 raise compose.AdmissionError('HTTP 429, curl exit 22')
 
-        with patch.dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(output)), \
+        cache_hit = case not in ('cold', 'rate-limited', 'unexpected-root')
+        with patch.dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(output),
+                        COMPOSE_CACHE_KEY='fixture-key', COMPOSE_CACHE_LOOKUP='true' if cache_hit else '',
+                        COMPOSE_CACHE_RESTORED='true' if cache_hit and case != 'restore-failed' else ''), \
                 patch.object(compose, 'download', download), \
                 patch.object(signal, 'signal'), \
                 patch.object(sys, 'stdout', io.StringIO()), \
@@ -151,6 +155,8 @@ class StageTest(unittest.TestCase):
             if case == 'rate-limited':
                 self.assertFalse(cache.exists())
                 self.assertIn('HTTP 429', err.getvalue())
+            elif case == 'unexpected-root':
+                self.assertIn('unexpected cache tree', err.getvalue())
             else:
                 self.assertIn('restored cache', err.getvalue())
 
@@ -200,7 +206,9 @@ raise SystemExit(stage.main())
         output_file.touch()
         p = subprocess.Popen([sys.executable, '-B', '-c', parent_code, child_code, str(report), case],
                              cwd=Path(compose.__file__).parent,
-                             env=dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(output_file)),
+                             env=dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(output_file),
+                                      COMPOSE_CACHE_KEY='fixture-key', COMPOSE_CACHE_LOOKUP='',
+                                      COMPOSE_CACHE_RESTORED=''),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         child_pid = None
         try:
