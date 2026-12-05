@@ -50,6 +50,13 @@ jobs:
           python3 -B scripts/check-native-payload.py
           python3 -B android/ci/test-compose-robolectric.py
           python3 scripts/android-product preflight
+      - name: Restore Compose Robolectric cache
+        id: compose-robolectric-cache
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/compose-robolectric-cache
+          key: soundq-compose-robolectric-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('android/ci/compose_robolectric.py') }}
       - name: Acquire verified Compose Robolectric dependencies
         id: compose-robolectric
         # Only the fresh GitHub-hosted job owns the lifetime of this RUNNER_TEMP stage.
@@ -60,6 +67,12 @@ jobs:
             exit 1
           fi
           exec python3 -B android/ci/compose_robolectric.py
+      - name: Save verified Compose Robolectric cache
+        if: github.ref == 'refs/heads/main' && steps.compose-robolectric.outcome == 'success' && steps.compose-robolectric-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/compose-robolectric-cache
+          key: ${{ steps.compose-robolectric-cache.outputs.cache-primary-key }}
       - name: Test, assemble and lint the Compose product
         if: success() && steps.compose-robolectric.outcome == 'success'
         env:

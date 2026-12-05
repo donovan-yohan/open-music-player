@@ -128,6 +128,48 @@ def validate_inventory():
         destinations.add(pin.target)
 
 
+def verify_file(path, pin, check):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise AdmissionError(f'{path.name}: not a private regular file')
+        if info.st_size != pin.size:
+            raise AdmissionError(f'{path.name}: expected {pin.size} bytes, got {info.st_size}')
+        digest = hashlib.sha512()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                check()
+                digest.update(block)
+    except OSError:
+        raise AdmissionError(f'{path.name}: staged file missing or unreadable') from None
+    if digest.hexdigest() != pin.sha512:
+        raise AdmissionError(f'{path.name}: SHA-512 mismatch')
+    path.chmod(0o400)
+
+
+def restore(cache, check):
+    """Treat the restored archive as untrusted until all pinned inputs match."""
+    validate_inventory()
+    ready = cache / 'verified'
+    expected = {cache: {ready}}
+    for pin in PINS:
+        path = ready / pin.target
+        while path != ready:
+            expected.setdefault(path.parent, set()).add(path)
+            path = path.parent
+    for path, entries in sorted(expected.items(), key=lambda item: len(item[0].parts)):
+        check()
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise AdmissionError('expected an owned directory')
+        if set(path.iterdir()) != entries:
+            raise AdmissionError('inventory mismatch')
+    cache.chmod(0o700)
+    for pin in PINS:
+        verify_file(ready / pin.target, pin, check)
+    return ready
+
+
 def stage(output, fetch, check=lambda: None):
     """Return an all-or-nothing private tree; fetch is injected only by offline tests."""
     canonical_dir(output)
@@ -143,22 +185,7 @@ def stage(output, fetch, check=lambda: None):
             path = pending / pin.target
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fetch(pin, path)
-            try:
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise AdmissionError(f'{path.name}: not a private regular file')
-                if info.st_size != pin.size:
-                    raise AdmissionError(f'{path.name}: expected {pin.size} bytes, got {info.st_size}')
-                digest = hashlib.sha512()
-                with path.open('rb') as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b''):
-                        check()
-                        digest.update(block)
-            except OSError:
-                raise AdmissionError(f'{path.name}: staged file missing or unreadable') from None
-            if digest.hexdigest() != pin.sha512:
-                raise AdmissionError(f'{path.name}: SHA-512 mismatch')
-            path.chmod(0o400)
+            verify_file(path, pin, check)
         check()
         ready = output / 'verified'
         if ready.exists() or ready.is_symlink():
@@ -177,20 +204,34 @@ def main():
         output = os.environ.get('GITHUB_OUTPUT')
         if not output or any(ch in str(runner_temp) for ch in '\r\n'):
             raise AdmissionError('expected GitHub step output and a single-line runner temp path')
-        scratch = Path(tempfile.mkdtemp(prefix='compose-admission-', dir=runner_temp))
+        scratch = runner_temp / 'compose-robolectric-cache'
+        try:
+            scratch.mkdir(mode=0o700)
+            cold = True
+        except FileExistsError:
+            cold = False
         published = False
         try:
-            ready = stage(scratch, lambda pin, path: download(children, pin, path), children.check)
+            if cold:
+                ready = stage(scratch, lambda pin, path: download(children, pin, path), children.check)
+            else:
+                try:
+                    ready = restore(scratch, children.check)
+                except AdmissionError as exc:
+                    raise AdmissionError(f'restored cache rejected: {exc}') from None
+                except OSError:
+                    raise AdmissionError('restored cache rejected: unreadable inventory') from None
             with open(output, 'a', encoding='utf-8') as stream:
                 children.check()
                 stream.write(f'stage={ready}\n')
             published = True
         finally:
-            if not published:
+            if cold and not published:
                 shutil.rmtree(scratch)
         # The successful step hands the complete stage to the hosted job, not to
         # the Gradle launcher. Runner teardown owns removal, even on gate cancellation.
-        print('Compose Robolectric: verified API 28/30/34 runtimes, API 36 compile resources and native distribution', flush=True)
+        source = 'Maven Central' if cold else 'Actions cache'
+        print(f'Compose Robolectric: verified API 28/30/34 runtimes, API 36 compile resources and native distribution from {source}', flush=True)
         return 0
     except Cancelled as exc:
         print('Compose Robolectric: cancelled before publishing the stage', file=sys.stderr)

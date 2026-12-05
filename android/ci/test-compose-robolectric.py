@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline controls for the Compose-only staging contract."""
 import hashlib
+import io
 import os
 from pathlib import Path
 import signal
@@ -85,6 +86,73 @@ class StageTest(unittest.TestCase):
             compose.stage(link, self.write)
         self.assertFalse(self.requests)
         self.assertEqual([], list(owned.iterdir()))
+
+    def test_restored_stage_uses_no_downloads_and_publishes_exact_inputs(self):
+        self.check_cache('warm')
+
+    def test_restored_stage_never_admits_incomplete_or_unexpected_inputs(self):
+        for case in ('missing', 'corrupt', 'extra', 'linked-directory', 'linked-file'):
+            with self.subTest(case=case):
+                self.check_cache(case)
+
+    def test_cold_stage_is_cacheable_only_after_complete_verification(self):
+        self.check_cache('cold')
+        self.check_cache('rate-limited')
+
+    def check_cache(self, case):
+        self.requests.clear()
+        runner = self.output / case
+        runner.mkdir()
+        output = runner / 'github-output'
+        output.touch()
+        cache = runner / 'compose-robolectric-cache'
+        if case not in ('cold', 'rate-limited'):
+            cache.mkdir(mode=0o700)
+            verified = compose.stage(cache, self.write)
+            self.requests.clear()
+            last = verified / self.pins[-1].target
+            if case == 'missing':
+                last.unlink()
+            elif case == 'corrupt':
+                last.chmod(0o600)
+                last.write_bytes(b'X' + self.good[1:])
+            elif case == 'extra':
+                (verified / 'extra.jar').write_bytes(self.good)
+            elif case == 'linked-directory':
+                external = runner / 'external'
+                last.parent.rename(external)
+                last.parent.symlink_to(external)
+            elif case == 'linked-file':
+                external = runner / 'external.jar'
+                last.rename(external)
+                last.symlink_to(external)
+
+        def download(_children, pin, path):
+            self.write(pin, path)
+            if case == 'rate-limited' and pin is self.pins[-1]:
+                raise compose.AdmissionError('HTTP 429, curl exit 22')
+
+        with patch.dict(os.environ, RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(output)), \
+                patch.object(compose, 'download', download), \
+                patch.object(signal, 'signal'), \
+                patch.object(sys, 'stdout', io.StringIO()), \
+                patch.object(sys, 'stderr', io.StringIO()) as err:
+            status = compose.main()
+        self.assertEqual(case in ('cold', 'warm'), status == 0, err.getvalue())
+        self.assertEqual([p.path for p in self.pins] if case in ('cold', 'rate-limited') else [],
+                         self.requests)
+        ready = cache / 'verified'
+        if status == 0:
+            self.assertEqual(f'stage={ready}\n', output.read_text())
+            for pin in self.pins:
+                self.assertEqual(self.good, (ready / pin.target).read_bytes())
+        else:
+            self.assertEqual('', output.read_text())
+            if case == 'rate-limited':
+                self.assertFalse(cache.exists())
+                self.assertIn('HTTP 429', err.getvalue())
+            else:
+                self.assertIn('restored cache', err.getvalue())
 
     def test_signal_during_download_stops_child_without_publishing(self):
         self.check_step('transfer')
