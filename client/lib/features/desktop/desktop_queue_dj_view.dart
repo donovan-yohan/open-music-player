@@ -1220,15 +1220,16 @@ class _DeckPanel extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (hotCues case final bank?)
-          ListenableBuilder(
-              listenable: bank,
-              builder: (_, __) => Semantics(
-                  liveRegion: bank.rangeDidNotFit,
-                  child: Text(
-                      bank.rangeDidNotFit
-                          ? '4 beats won’t fit in the deck buffer.'
-                          : 'Loop',
-                      style: theme.textTheme.labelSmall)))
+          DesktopQueueDjControlRegion(
+              child: ListenableBuilder(
+                  listenable: bank,
+                  builder: (_, __) => Semantics(
+                      liveRegion: bank.rangeDidNotFit,
+                      child: Text(
+                          bank.rangeDidNotFit
+                              ? '4 beats won’t fit in the deck buffer.'
+                              : 'Loop',
+                          style: theme.textTheme.labelSmall))))
         else
           Text('Loop', style: theme.textTheme.labelSmall),
         DesktopQueueDjControlRegion(

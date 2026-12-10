@@ -1231,7 +1231,11 @@ private struct ManualPickPCM {
                    "fresh neutral detent does not drain a turn")
               visit["browserRevision"] = Int64(24)
               let repainted = try poll()
-              need(status(repainted) == "idle" && repainted["browse"] == nil, "old turn cannot move a repainted browser")
+              let capturedTurn = repainted["browse"] as? Wire
+              need(status(repainted) == "idle" && capturedTurn?["action"] as? String == "turn" &&
+                   capturedTurn?["steps"] as? Int == 1 && capturedTurn?["revision"] as? Int64 == 23,
+                   "relative turn retains its capture revision across repaint")
+              need(try poll()["browse"] == nil, "repaint cannot replay the turn")
               let reset = rotary.merging(["value":0.0,"flx4Intent":neutral["intent"]!]) { _,new in new }
               let resetSeq = number(try dispatch("mixerSubmit",reset).get(),"sequence")
               for _ in 0..<6 { tick(191) }

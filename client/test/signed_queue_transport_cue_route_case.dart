@@ -29,11 +29,12 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
     final contacts = <String, String>{};
     final ordinaryPlaying = <String, bool>{};
     final auditions = <String, bool>{};
+    var passiveAReads = 0;
     bool loseRelease = false, releaseNotSubmitted = false;
     bool loseAdmittedRelease = false, observeUnknownRelease = false;
     Map<String, dynamic>? unsubmittedRelease;
     final submissions = <Map<String, dynamic>>[];
-    var serial = audition == null ? 41 : 1000,
+    var serial = 1000,
         closes = 0,
         starts = 0,
         moves = 0,
@@ -72,7 +73,7 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
             return {
               ...Map<String, dynamic>.from(reply),
               'traversalRevision': rev[side],
-              'structuralSequence': audition == null ? 1000 : serial,
+              'structuralSequence': serial,
               'renderedFrames': 2000,
               if (audition != null && side == 'B') 'playing': bPlays,
               if (audition == side &&
@@ -90,6 +91,11 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
                 MethodCall('snapshot', {'token': args['token']})) as Map;
             if (preflight && audition == 'A') freshRead = true;
             return cursor(base, 'A');
+          }
+          if (call.method == 'primaryPause') {
+            final reply = await wire.handle(call) as Map;
+            ++serial;
+            return cursor(reply, 'A');
           }
           if (audition != null) {
             switch (call.method) {
@@ -132,8 +138,6 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
               case 'mixerStartIncoming':
                 starts++;
                 return {'token': args['token'], 'status': 'unavailable'};
-              case 'primaryPause':
-                return cursor(await wire.handle(call) as Map, 'A');
             }
           }
           switch (call.method) {
@@ -255,7 +259,8 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
               'flx4BasicInput': true
             };
           }
-          if (call.method == 'snapshot' || call.method == 'primaryPause') {
+          if (call.method == 'snapshot') {
+            passiveAReads++;
             return cursor(reply as Map, 'A');
           }
           if (call.method == 'deckBObserve' &&
@@ -382,6 +387,9 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
         expect(state.isPlaying, true);
         return;
       }
+      // Pause must advance even after the ordinary poll observed this frontier.
+      final beforePause = passiveAReads;
+      await _routeUntil(tester, () => passiveAReads > beforePause);
       await tester.runAsync(() => tester.tap(_rk('queue_dj_play_A')));
       await _routeUntil(tester, () => !state.isPlaying && can('A'));
       loseRelease = true;
