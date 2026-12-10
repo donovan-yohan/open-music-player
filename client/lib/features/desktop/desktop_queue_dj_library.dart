@@ -74,7 +74,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   int get _crateRows => _crates.length + (_previous ? 1 : 0) + (_next ? 1 : 0);
 
   void _openCrateRow(int index) {
-    if (index < 0 || index >= _crateRows) return;
+    if (index < 0 || index >= _crateKeys.length) return;
     final i = index - (_previous ? 1 : 0);
     if (i >= 0 && i < _crates.length) {
       _openCrate(_crates[i]);
@@ -420,7 +420,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
             _openCrateRow(crateIndex);
           }
         case SignedQueueBrowseAction.turn:
-          final count = _crateList ? _crateRows : rows.length;
+          final count = _crateList ? _crateKeys.length : rows.length;
           if (count == 0) return;
           final next = DesktopDjBrowseInput.movedIndex(
               _crateList
@@ -436,7 +436,9 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted ||
                   revision != _queryRevision ||
-                  _crateIndex != next) {
+                  _crateIndex != next ||
+                  next < 0 ||
+                  next >= _crateKeys.length) {
                 return;
               }
               final box = _crateKeys[next].currentContext?.findRenderObject();

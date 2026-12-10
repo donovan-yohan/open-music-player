@@ -199,7 +199,18 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
             expect(tester.getRect(selectedTile).bottom,
                 lessThanOrEqualTo(viewport.bottom + .01));
             await physical.send(tester, 'turn', steps: 1);
-            await physical.send(tester, 'open');
+            final loading = fixture.secondPage = Completer<void>();
+            try {
+              await physical.send(tester, 'open');
+              await _routeUntil(tester, () => fixture.offsets.length == 2);
+              // A new offer can arrive while only the loading indicator exists.
+              await physical.send(tester, 'turn', steps: 1);
+              await physical.send(tester, 'open');
+              expect(tester.takeException(), isNull);
+              expect(fixture.offsets, [0, 20]);
+            } finally {
+              loading.complete();
+            }
             await page(1, 'Previous playlists');
             await page(21, 'Crate 0');
             expect(fixture.offsets, [0, 20, 0, 20]);
@@ -1165,6 +1176,7 @@ final class _ExactLibraryRoute {
   bool paged = false, membershipUnavailable = false;
   String? legacyPage;
   void Function(Uri, Map<String, Object>)? editResponse;
+  Completer<void>? secondPage;
   final offsets = <int>[];
   final memberReads = <int>[];
   final queries = <String>[];
@@ -1199,6 +1211,7 @@ final class _ExactLibraryRoute {
             final offset =
                 int.parse(request.url.queryParameters['offset'] ?? '0');
             offsets.add(offset);
+            if (offset == 20) await secondPage?.future;
             data = {
               'total': paged ? 21 : 1,
               'offset': offset,
