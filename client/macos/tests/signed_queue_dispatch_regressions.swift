@@ -133,6 +133,20 @@ private func recordPoll(_ out: sq_transport_snapshot_v2, _ host: OpaquePointer?,
 
 private var cueSubmits = [(sq_transport_result, UInt64)]()
 private var cueWindows = [(UInt32, UInt64, sq_transport_result, UInt64)]()
+// Deliver a packet at the actual inbox acquisition, not merely before the RPC.
+// Disarm first: the packet callback itself must enter the very same NSLock.
+private final class PacketOrderLock: NSLock, @unchecked Sendable {
+  private let gate = NSLock()
+  private var next: (() -> Void)?
+  func beforeNextLock(_ body: @escaping () -> Void) {
+    gate.lock(); defer { gate.unlock() }; precondition(next == nil); next = body
+  }
+  override func lock() {
+    gate.lock(); let body = next; next = nil; gate.unlock()
+    body?()
+    super.lock()
+  }
+}
 private var beforePairPoll: (() -> Void)?
 private var beforePrimaryTempoControl: (() -> Void)?
 
@@ -347,7 +361,8 @@ private struct ManualPickPCM {
                  "keyed-straight-refill-b", "keyed-straight-refill-a", "keyed-straight-legacy", "flx4-basic",
                  "four-beat-a", "four-beat-b", "four-beat-old-a", "four-beat-old-b",
                  "flx4-pfl-raw-pending", "flx4-pfl-raw-issued", "flx4-pfl-raw-close-first", "flx4-pfl-raw-retired", "flx4-pfl-raw-explicit",
-                 "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-stop",
+                 "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-future", "flx4-pfl-raw-stop",
+                 "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -421,9 +436,10 @@ private struct ManualPickPCM {
     let bundle = Bundle(url: bundleURL)!
     let image = bundleURL.appendingPathComponent("Contents/Frameworks/libsoundq_device.dylib").resolvingSymlinksInPath()
     var loads = 0
+    let packetLock = PacketOrderLock()
     var midiTime: MIDITimeStamp = 1
     let flx4 = rotaryCase || gainCase || midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure || desktopCue
-      ? FLX4TransportControl(automatic: false, inputWake: wakeJog || wakeMix || audit.hasPrefix("cue-"), clock: { locked { midiTime } }, nanos: { $0 })
+      ? FLX4TransportControl(automatic: false, inputWake: wakeJog || wakeMix || audit.hasPrefix("cue-"), clock: { locked { midiTime } }, nanos: { $0 }, packetLock: packetLock)
       : FLX4TransportControl()
     let load = {
       loads += 1
@@ -1499,7 +1515,31 @@ private struct ManualPickPCM {
             press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = 0.0
             press["contactId"] = UUID().uuidString
             try idle("arm current B")
-            if mode != "flx4-pfl-raw-close-first" { send([[0x91,0x0c,127]]) }
+            var issued: Wire?
+            let deliverBeforeLock = {
+              let returned = DispatchSemaphore(value: 0)
+              DispatchQueue.global().async(execute: DispatchWorkItem {
+                send([[0x91,0x0c,127]]) // advances the monotonic clock before capture
+                returned.signal()
+              })
+              need(returned.wait(timeout: .now()+3) == .success, "packet callback completed before inbox acquisition")
+            }
+            switch mode {
+            case "flx4-pfl-raw-cutoff-clock":
+              locked { beforePairPoll = {
+                need(packetLock.try(), "cutoff native snapshot outside packet lock"); packetLock.unlock()
+                packetLock.beforeNextLock(deliverBeforeLock)
+              } }
+            case "flx4-pfl-raw-poll-clock":
+              packetLock.beforeNextLock(deliverBeforeLock)
+              issued = try input("B")
+            case "flx4-pfl-raw-future":
+              send([[0x91,0x0c,127]], at: locked { midiTime + 1_000_000 })
+              // A future-at-arrival packet must not become a veto as time advances.
+              locked { midiTime += 2_000_000 }
+            case "flx4-pfl-raw-close-first": break
+            default: send([[0x91,0x0c,127]])
+            }
             if mode == "flx4-pfl-raw-explicit" || mode == "flx4-pfl-raw-stop" {
               let malformed = leased.merging(["terminalObservation":1]) { _,new in new }
               need(error(dispatch("close",malformed))?.code == "invalid_arguments" && calls(3)==0,"malformed flag is never explicit cleanup")
@@ -1529,8 +1569,8 @@ private struct ManualPickPCM {
               tick(16); try wait("retired B drained") { try status(dispatch("deckBObserve", bWire).get()) == "drained" }
               _ = try configure(Driver.DeckBSource(source:bID.source, generation:bID.generation + 1), throughWire:true)
               // Do not poll away the obsolete pending offer before cutoff checks it.
-            } else if mode != "flx4-pfl-raw-close-first" {
-              let issued = mode == "flx4-pfl-raw-issued" ? try input("B") : nil
+            } else if mode != "flx4-pfl-raw-close-first" && mode != "flx4-pfl-raw-future" {
+              if mode == "flx4-pfl-raw-issued" { issued = try input("B") }
               let refused = try dispatch("close", automatic).get()
               need(refused["status"] as? String == "deferred" && refused["drained"] as? Bool == false && calls(3)==0, "natural close preserves physical CUE before drain")
               let offer = try issued ?? input("B")
@@ -1565,7 +1605,8 @@ private struct ManualPickPCM {
           } else { closed = try dispatch("close", automatic).get() }
           let terminal = closed["terminal"] as? Wire
           need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0 && crossingFrames>0, "one real drain after EOF")
-          let auditioned = ["flx4-pfl-raw-pending", "flx4-pfl-raw-issued"].contains(mode)
+          let auditioned = ["flx4-pfl-raw-pending", "flx4-pfl-raw-issued",
+                            "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock"].contains(mode)
           need(onMaster && !auditioned && mode != "flx4-pfl-raw-replaced" ? terminal?["onAir"] as? String == "AEnded" : terminal == nil,
                "only a returned master crossing grants natural Next")
           print("PASS \(mode): \(crossingFrames) exact four-channel frames through EOF, selector \(terminal?["onAir"] ?? "unavailable")")

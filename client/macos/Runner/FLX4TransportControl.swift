@@ -325,11 +325,11 @@ final class FLX4TransportControl {
   private static let rightTempoIdleNs: UInt64 = 160_000_000
 
   init(automatic: Bool = true, inputWake: Bool? = nil, clock: @escaping () -> MIDITimeStamp = mach_absolute_time,
-       nanos: @escaping (MIDITimeStamp) -> UInt64 = FLX4TransportControl.hostNanos) {
+       nanos: @escaping (MIDITimeStamp) -> UInt64 = FLX4TransportControl.hostNanos, packetLock: NSLock = NSLock()) {
     self.automatic = automatic
     self.clock = clock
     self.nanos = nanos
-    inbox = Inbox(nanos: nanos)
+    inbox = Inbox(clock: clock, nanos: nanos, lock: packetLock)
     jogWake = (inputWake ?? automatic) ? DispatchSource.makeUserDataOrSource(queue: lane) : nil
     jogWake?.setEventHandler { [weak self] in self?.drain() }
     jogWake?.activate()
@@ -666,13 +666,13 @@ final class FLX4TransportControl {
                       nativeCrossfader: Bool = false, pflInput: Bool = false) -> BasicIntent? {
     dispatchPrecondition(condition: .onQueue(lane))
     guard claim != nil, !driverRevoked, !rightParked else { return nil }
-    return inbox.pollBasicInput(visit: visit, a: a, b: b, now: clock(), nativeCrossfader: nativeCrossfader, pflInput: pflInput)
+    return inbox.pollBasicInput(visit: visit, a: a, b: b, nativeCrossfader: nativeCrossfader, pflInput: pflInput)
   }
 
   func pollBrowse(visit: Int64, revision: Int64) -> [String: Any]? {
     dispatchPrecondition(condition: .onQueue(lane))
     guard claim != nil, !driverRevoked, !rightParked else { return nil }
-    return inbox.pollBrowse(visit: visit, revision: revision, now: clock())
+    return inbox.pollBrowse(visit: visit, revision: revision)
   }
 
   func hasPhysicalCrossfaderVisit(_ visit: Int64) -> Bool {
@@ -682,14 +682,14 @@ final class FLX4TransportControl {
 
   var hasPendingPhysicalCrossfader: Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.physicalCrossfader(now: clock()) != nil
+    return inbox.physicalCrossfader() != nil
   }
 
   func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey? = nil,
                        b: FLX4MixerStripKey? = nil, value: Double? = nil, strip: StripControl? = nil, pfl: Bool = false, hotCue: Bool = false,
                         preparedHotCue: Bool = false, loop: String? = nil, traversal: Int64? = nil) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, strip: strip, pfl: pfl, hotCue: hotCue, loop: loop, traversal: traversal, now: clock(), preparedHotCue: preparedHotCue)
+    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, strip: strip, pfl: pfl, hotCue: hotCue, loop: loop, traversal: traversal, preparedHotCue: preparedHotCue)
   }
 
   func registerLoop(_ slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64, markSequence: Int64, four: String) {
@@ -714,7 +714,7 @@ final class FLX4TransportControl {
   var cutoffRoute: UUID { inbox.cutoffRoute }
   func reserveNaturalCutoff(_ route: UUID, matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.reserveNaturalCutoff(route, now: clock(), matches: matches)
+    return inbox.reserveNaturalCutoff(route, matches: matches)
   }
   var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
 
@@ -852,9 +852,9 @@ final class FLX4TransportControl {
     // Jog (including owed release) gets this turn first. One latest target,
     // no packet queue and no synchronous call from CoreMIDI or the audio thread.
     guard !leftTransaction, !rightParked, !driverRevoked, let driver,
-      let motion = inbox.physicalCrossfader(now: clock()) else { return }
+      let motion = inbox.physicalCrossfader() else { return }
     if driver.submitPhysicalCrossfader(motion, admit: {
-      self.inbox.physicalCrossfader(now: self.clock())?.id == motion.id
+      self.inbox.physicalCrossfader()?.id == motion.id
     }) {
       inbox.finishPhysicalCrossfader(motion.id)
     }
@@ -1160,7 +1160,10 @@ final class FLX4TransportControl {
   }
 
   private final class Inbox {
-    private let lock = NSLock()
+    private let lock: NSLock
+    // Decisions about stored packets sample monotonic time under their lock.
+    // An arrival that completed first must not look like a future packet.
+    private let clock: () -> MIDITimeStamp
     private let nanos: (MIDITimeStamp) -> UInt64
     private var binding: UUID?
     private var requestedBinding: UUID?
@@ -1243,10 +1246,11 @@ final class FLX4TransportControl {
       return submit() // Same packet lock as down/up; no polling or native read under it.
     }
     var cutoffRoute: UUID { lock.lock(); defer { lock.unlock() }; return routeRequest }
-    func reserveNaturalCutoff(_ route: UUID, now: MIDITimeStamp,
+    func reserveNaturalCutoff(_ route: UUID,
                               matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
       lock.lock(); defer { lock.unlock() }
       guard route == routeRequest else { return false }
+      let now = clock()
       func blocks(_ offer: BasicIntent, issued: Bool) -> Bool {
         guard case .transportCue(let contact, let rev) = offer.action, discreteHeld.contains(contact),
           let stamp = offer.a ?? offer.b, matches(contact.slot, stamp.key, rev) else { return false }
@@ -1292,7 +1296,9 @@ final class FLX4TransportControl {
       return !legacy && inputRouted && inputForeground ? hotCueEpoch : nil
     }
 
-    init(nanos: @escaping (MIDITimeStamp) -> UInt64) { self.nanos = nanos }
+    init(clock: @escaping () -> MIDITimeStamp, nanos: @escaping (MIDITimeStamp) -> UInt64, lock: NSLock) {
+      self.clock = clock; self.nanos = nanos; self.lock = lock
+    }
 
     var isRouted: Bool {
       lock.lock()
@@ -1455,10 +1461,11 @@ final class FLX4TransportControl {
     }
 
     func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                        now: MIDITimeStamp, nativeCrossfader: Bool, pflInput: Bool) -> BasicIntent? {
+                        nativeCrossfader: Bool, pflInput: Bool) -> BasicIntent? {
       lock.lock()
       defer { lock.unlock() }
       guard !legacy, inputRouted, visit >= basicVisit, visit > 0 else { return nil }
+      let now = clock()
       if visit != basicVisit {
         basicVisit = visit
         self.nativeCrossfader = false
@@ -1509,11 +1516,11 @@ final class FLX4TransportControl {
       return nativeCrossfader && basicVisit == visit && inputRouted && inputForeground
     }
 
-    func physicalCrossfader(now: MIDITimeStamp) -> FLX4PhysicalCrossfader? {
+    func physicalCrossfader() -> FLX4PhysicalCrossfader? {
       lock.lock()
       defer { lock.unlock() }
       guard nativeCrossfader, let input = basicPending[.crossfader] else { return nil }
-      guard basicCurrent(input, now: now), let a = input.a, let b = input.b,
+      guard basicCurrent(input, now: clock()), let a = input.a, let b = input.b,
         a.visit == basicVisit, b.visit == basicVisit, let value = input.action.value else {
         basicPending.removeValue(forKey: .crossfader)
         return nil
@@ -1529,7 +1536,7 @@ final class FLX4TransportControl {
     }
 
     func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                         value: Double?, strip: StripControl?, pfl: Bool, hotCue: Bool, loop: String?, traversal: Int64?, now: MIDITimeStamp, preparedHotCue: Bool) -> Bool {
+                         value: Double?, strip: StripControl?, pfl: Bool, hotCue: Bool, loop: String?, traversal: Int64?, preparedHotCue: Bool) -> Bool {
       lock.lock()
       defer { lock.unlock() }
       let candidate: BasicIntent?
@@ -1550,7 +1557,7 @@ final class FLX4TransportControl {
       } else if strip != nil { return false }
       let isPfl = offer.action.control == .pflA || offer.action.control == .pflB
       guard pfl == isPfl else { return false }
-      return basicCurrent(offer, now: now, maxAge: hotCue && preparedHotCue ? 2_000_000_000 : 160_000_000)
+      return basicCurrent(offer, now: clock(), maxAge: hotCue && preparedHotCue ? 2_000_000_000 : 160_000_000)
     }
 
     func finishBasicInput(_ id: UUID) {
@@ -1573,11 +1580,12 @@ final class FLX4TransportControl {
       return true
     }
 
-    func pollBrowse(visit: Int64, revision: Int64, now: MIDITimeStamp) -> [String: Any]? {
+    func pollBrowse(visit: Int64, revision: Int64) -> [String: Any]? {
       lock.lock()
       defer { lock.unlock() }
       guard revision > 0, visit == basicVisit, !legacy, inputForeground, inputRouted,
         let a = basicA, a.visit == visit else { browseTarget = nil; browsePending = nil; return nil }
+      let now = clock()
       let target = BrowseTarget(revision: revision, a: a, b: basicB)
       let captured = browseTarget
       defer { browsePending = nil }
