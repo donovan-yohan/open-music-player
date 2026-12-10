@@ -22,6 +22,10 @@ void _qualifiedReturnCases(TestWidgetsFlutterBinding binding) {
     'normal',
     'master',
     'playlist journey',
+    'vacant Continue',
+    'paired Continue',
+    'vacant Continue token clear',
+    'vacant Continue exit',
     'cold MP3',
     'mixed',
     'cancel',
@@ -44,9 +48,14 @@ void _mountedReturnCase(TestWidgetsFlutterBinding binding, String probe,
     Map<String, String> env, String mode) {
   final journey = mode == 'playlist journey';
   final mp3 = mode == 'cold MP3';
+  final continueTest = mode.contains('Continue');
+  final pairedContinue = mode == 'paired Continue';
   final playlist = journey || mp3;
-  final masterOnly =
-      mode == 'master' || mode == 'learned master' || journey || mp3;
+  final masterOnly = mode == 'master' ||
+      mode == 'learned master' ||
+      journey ||
+      mp3 ||
+      continueTest;
   final discoveryOnly = mode == 'reassigned';
   final dryOnly = [
     'refused',
@@ -149,9 +158,9 @@ void _mountedReturnCase(TestWidgetsFlutterBinding binding, String probe,
         f.paths.overrides[id(s)] = file.path;
         await f.store.upsertEntry(f.entry(file, trackId: id(s)));
       }
-      if (!journey)
+      if (!journey) {
         await f.state.playQueue([
-          for (final s in sides)
+          for (final s in continueTest && !pairedContinue ? {'A'} : sides)
             {
               'id': id(s),
               'title': 'private $s',
@@ -166,6 +175,7 @@ void _mountedReturnCase(TestWidgetsFlutterBinding binding, String probe,
               'duration_ms': 3000
             },
         ]);
+      }
       return f;
     }))!;
     late Process child;
@@ -236,17 +246,44 @@ void _mountedReturnCase(TestWidgetsFlutterBinding binding, String probe,
           .setMockMethodCallHandler(_mp3Channel, null));
     }
     Map? returned;
+    Object? activeToken;
+    int? mixerPeer;
+    final commands = <String>[];
+    var deferNextContinue = false;
     binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
         (call) async {
       dynamic result;
+      if (continueTest) commands.add(call.method);
+      if (continueTest && call.method.startsWith('primaryContinue')) {
+        expectSync((call.arguments as Map)['token'], activeToken);
+      }
       try {
-        result = await send(call.method, (call.arguments as Map?) ?? {});
+        if (deferNextContinue && call.method.startsWith('primaryContinue')) {
+          // Controlled Runner reservation reply. No park occurred; the live
+          // no-HAL output still renders the next independently checked block.
+          deferNextContinue = false;
+          result = {
+            'token': activeToken,
+            'drained': false,
+            'status': 'deferred'
+          };
+        } else {
+          result = await send(call.method, (call.arguments as Map?) ?? {});
+        }
       } catch (e) {
         events.add('${call.method}:$e');
         rethrow;
       }
+      if (call.method == 'activate') activeToken = result['token'];
+      if (pairedContinue &&
+          call.method == 'mixerState' &&
+          result['status'] == 'ready') {
+        mixerPeer = result['slotB']?['sourceId'] as int?;
+      }
       if (call.method == 'primaryContinue' ||
-          call.method == 'primaryContinueVacant') returned = result as Map;
+          call.method == 'primaryContinueVacant') {
+        returned = result as Map;
+      }
       events.add('${call.method}:${result['status']}');
       return result;
     });
@@ -309,6 +346,115 @@ void _mountedReturnCase(TestWidgetsFlutterBinding binding, String probe,
         debugPrint(
             'PASS cold MP3 original: 97 exact stereo frames, no stem request, '
             'vacant Continue at ${slot['sourceFrame']}/${slot['sourceRateHz']}');
+        await tester.runAsync(() => send('fixtureExit'));
+        return;
+      }
+      if (continueTest) {
+        if (pairedContinue) {
+          await settle(() =>
+              observed().a?.call() != null && observed().b?.call() != null);
+          final cue = f.state.snapshot.cues[1];
+          await tap(_rk('queue_dj_load_B_${cue.queueItemId}'));
+          await settle(() => _rk('queue_dj_assignment_B_${cue.queueItemId}')
+              .evaluate()
+              .isNotEmpty);
+          await settle(() =>
+              tester.widget<IconButton>(_rk('queue_dj_play_B')).onPressed !=
+              null);
+          await settle(() => mixerPeer == id('B'));
+          final mixA = _rk('queue_dj_mix_A');
+          await settle(() => tester.widget<IconButton>(mixA).onPressed != null);
+          await tap(mixA);
+          await settle(() =>
+              find.text('Crossfader • 0% B applied').evaluate().isNotEmpty);
+        }
+        for (var i = 0; i < 12; i++) {
+          await tester.runAsync(() => send('fixtureStep', {'frames': 1000}));
+        }
+        await settle(
+            () => tester.widget<OutlinedButton>(toggle).onPressed != null);
+        await tester.runAsync(() => peer.withIO(() => tester.tap(toggle)));
+        final bass = _rk('queue_dj_stem_a_bass');
+        await settle(() =>
+            events.contains('stemArm:admitted') &&
+            bass.evaluate().isNotEmpty &&
+            tester
+                .getSemantics(bass)
+                .getSemanticsData()
+                .hasAction(ui.SemanticsAction.increase));
+        await tap(bass);
+        await settle(() => tester.getSemantics(bass).value == '0%');
+        await tester.runAsync(() => send('fixtureStep', {'frames': 480}));
+        Future<void> checkCut() async {
+          expect(
+              (await tester.runAsync(() => send(
+                  'fixtureBassCut', {'paired': pairedContinue})))['frames'],
+              97);
+        }
+
+        await checkCut();
+        final cont = _rk('queue_dj_continue');
+        final verb =
+            pairedContinue ? 'primaryContinue' : 'primaryContinueVacant';
+        final before = f.plays.length, start = commands.length;
+        final a = f.state.snapshot.cues.first;
+        deferNextContinue = true;
+        await settle(() => tester.widget<FilledButton>(cont).onPressed != null);
+        await tap(cont);
+        await settle(() =>
+            returned != null &&
+            find.text('Queue did not resume').evaluate().isNotEmpty);
+        expect(returned,
+            {'token': activeToken, 'drained': false, 'status': 'deferred'});
+        final custody = commands.skip(start).where((m) =>
+            m.startsWith('primaryContinue') ||
+            m == 'stemDisable' ||
+            m == 'park' ||
+            m == 'close');
+        expect(custody, [verb]);
+        expect(f.state.signedQueueDeckHostReady, isTrue);
+        expect(f.plays, hasLength(before));
+        expect(find.text('Original Mix'), findsOneWidget);
+        expect(tester.getSemantics(bass).value, '0%');
+        await checkCut();
+        if (mode.endsWith('token clear') || mode.endsWith('exit')) {
+          if (mode.endsWith('token clear')) {
+            await tester.runAsync(() => secure.clearTokens());
+            await settle(() =>
+                events.contains('stemDisable:disabled') &&
+                bass.evaluate().isEmpty);
+            await tester.runAsync(() => f.state.returnToLegacyQueueBackend());
+          } else {
+            await tap(_rk('queue_dj_return_list'));
+            await settle(() =>
+                find.text('Return paused').evaluate().isNotEmpty &&
+                events.contains('stemDisable:disabled'));
+            expect(custody, [verb, 'stemDisable']);
+            await tap(find.text('Return paused'));
+          }
+          await settle(() => !f.state.signedQueueTransportInUse);
+          expect(custody, [verb, 'stemDisable', 'park', 'close']);
+          expect(f.plays, hasLength(before));
+        } else {
+          await tap(cont);
+          await settle(() =>
+              !f.state.signedQueueTransportInUse &&
+              f.plays.length == before + 1);
+          expect(custody.take(2), [verb, verb]);
+          expect(custody.where((m) => m != 'stemDisable'), [verb, verb]);
+          expect(returned!['drained'], isTrue);
+          final terminal =
+              returned![pairedContinue ? 'terminal' : 'vacantTerminal'];
+          if (pairedContinue) expect(terminal['onAir'], 'A');
+          final slot = terminal['slotA'];
+          expect(slot['sourceId'], id('A'));
+          expect(slot['sourceFrame'], greaterThan(0));
+          expect(f.state.snapshot.currentCueId, a.cueId);
+          expect(f.plays.last, (
+            source: f.old.uri,
+            at: (slot['sourceFrame'] * 1000 / slot['sourceRateHz']).floor()
+          ));
+        }
         await tester.runAsync(() => send('fixtureExit'));
         return;
       }

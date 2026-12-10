@@ -3,11 +3,106 @@ part of 'signed_queue_core_test.dart';
 const _routeRasterRoot = ValueKey('signed_queue_route_raster');
 Finder _rk(String name) => find.byKey(ValueKey(name));
 
+// Observe the same withdrawal entry point used by the shell and by structural
+// actions. The ordinary mounted test needs no decoder, backend or media pack.
+class _WithdrawalSpy extends DesktopQueueDjVisit {
+  _WithdrawalSpy(PlaybackState playback, AuthState auth)
+      : super(playback, () => true, auth, () => () => true);
+
+  int withdrawals = 0;
+  @override
+  void withdrawStems() {
+    withdrawals++;
+    super.withdrawStems();
+  }
+}
+
 void _routeCases(TestWidgetsFlutterBinding binding) {
   if (_enabled && signedQueuePlayedInBuild) {
     _playedPanelCases(binding);
   }
   if (_enabled) {
+    testWidgets('mounted Continue reserves before asking to withdraw stems',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final f = (await tester.runAsync(() async {
+        final f = await _Fixture.create(binding);
+        await f.appendDuplicates();
+        await f.seedRecordedGeneration();
+        return f;
+      }))!;
+      final auth = _RouteAuth(), visit = _WithdrawalSpy(f.state, auth)..show();
+      final target = f.state.snapshot.cues[1];
+      Future<void> tap(String key) async {
+        await tester.runAsync(() => tester.tap(_rk(key)));
+      }
+
+      try {
+        await tester.pumpWidget(ChangeNotifierProvider<PlaybackState>.value(
+            value: f.state,
+            child: MaterialApp(
+                theme: SoundQDesktopTheme.apply(AppTheme.darkTheme),
+                home: Scaffold(
+                    body: ListenableBuilder(
+                        listenable: visit,
+                        builder: (_, __) => Column(children: [
+                              Expanded(
+                                  child: DesktopQueueDjView(
+                                      visit: visit,
+                                      onRail: null,
+                                      onList: () {})),
+                              if (visit.ownsDock) DesktopTransport(dj: visit),
+                            ]))))));
+        await tap('queue_dj_activate');
+        await _routeUntil(tester, () => visit.hasDeckA && !visit.busy);
+        await _routeFrames(tester);
+        await tester.runAsync(f.appendDuplicatesBeforeAdoptionCheck);
+        await tap('queue_dj_load_A_${target.queueItemId}');
+        await _routeUntil(tester,
+            () => visit.a?.queueItemId == target.queueItemId && !visit.busy);
+        bool canTapA() =>
+            tester.widget<IconButton>(_rk('queue_dj_play_A')).onPressed != null;
+        await _routeUntil(tester, canTapA);
+        for (final action in ['Pause', 'Play', 'Pause']) {
+          await tap('queue_dj_play_A');
+          await _routeUntil(
+              tester,
+              () =>
+                  find.byTooltip('$action Deck A').evaluate().isNotEmpty &&
+                  canTapA());
+        }
+        expect(visit.hasDeckB, isFalse);
+        final before = visit.withdrawals;
+        expect(before, greaterThan(0),
+            reason: 'ordinary structural actions withdraw');
+        f.wire.terminalMode = 'deferred';
+        await tap('queue_dj_continue');
+        await _routeUntil(tester,
+            () => find.text('Queue did not resume').evaluate().isNotEmpty);
+        expect(visit.withdrawals, before);
+        expect(f.wire.calls.where((m) => m == 'primaryContinueVacant'),
+            hasLength(1));
+        expect(f.wire.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+        expect(f.plays, [(source: f.old.uri, at: 0)]);
+        f.wire.terminalMode = '';
+        await tap('queue_dj_continue');
+        await _routeUntil(tester, () => f.plays.length == 2 && !visit.busy);
+        expect(f.plays.last, (source: f.replacement.uri, at: 43));
+        expect(visit.hasDeckA, isFalse,
+            reason: 'completed return clears the visit');
+      } finally {
+        if (f.state.signedQueueTransportInUse) {
+          await tester.runAsync(f.state.returnToLegacyQueueBackend);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        visit.dispose();
+        auth.dispose();
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
     _dryEqCases(binding);
     _filterCases(binding);
     _channelFaderCases(binding);

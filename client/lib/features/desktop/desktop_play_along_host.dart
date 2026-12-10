@@ -121,7 +121,7 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
 
   void _bind(PlaybackState? playback, ApiClient? api) {
     if (identical(playback, _playback) && identical(api, _api)) return;
-    if (!identical(api, _api)) _dj?.stemApiWillChange();
+    if (!identical(api, _api)) _dj?.withdrawStems();
     _detach();
     _retire();
     _endVisit();

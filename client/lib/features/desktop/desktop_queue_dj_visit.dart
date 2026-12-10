@@ -441,7 +441,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         if (!await controls.start() && identical(_stems, controls)) {
           _withdrawStems();
         }
-      }, stemWork: true);
+      }, preserveStems: true);
     };
   }
 
@@ -463,7 +463,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         } else {
           _withdrawStems();
         }
-      }, stemWork: true);
+      }, preserveStems: true);
     }
 
     return (
@@ -476,8 +476,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     if (_stemsCurrent?.call() == false) _withdrawStems();
   }
 
-  // The shell can change API instances without publishing on the old scope.
-  void stemApiWillChange() => _withdrawStems();
+  // The shell also requests withdrawal before replacing an API instance.
+  void withdrawStems() => _withdrawStems();
 
   void _withdrawStems() {
     final old = _stems;
@@ -1539,6 +1539,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final visit = _visit;
     final primary = _primary;
     final peer = _peer;
+    // Both Continue routes reserve first. A deferral keeps the active cut;
+    // an accepted native park withdraws it before draining the output.
     _run(() async {
       var resumed = false;
       try {
@@ -1578,7 +1580,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         if (playback.signedQueueDeckHostReady) _returnAttempted = false;
         _notice = 'Queue did not resume';
       }
-    });
+    }, preserveStems: true);
   }
 
   Future<bool> requestLeave(BuildContext context) async {
@@ -1728,13 +1730,13 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   Future<void> _run(Future<void> Function() action,
       {bool activating = false,
-      bool stemWork = false,
+      bool preserveStems = false,
       bool returningPaused = false,
       bool liveMixer = false,
       bool Function(SignedStraightPlaySettlement)?
           settledPlaySatisfiesAction}) {
     assert(!busy);
-    if (!stemWork && !liveMixer) _withdrawStems();
+    if (!preserveStems && !liveMixer) withdrawStems();
     if (!activating) playback.vetoSignedStraightPlay();
     // Capture this turn at input admission; it may finish before the action
     // microtask starts. A later turn cannot satisfy the captured click.

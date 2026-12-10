@@ -169,6 +169,24 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
             derivative = try findWaveSamples(Data(contentsOf: URL(fileURLWithPath:path)))
             try emit(["bytes": bytes]); continue
           }
+          if method == "fixtureBassCut" && masterOnly {
+            let paired = fields["paired"] as! Bool
+            require(keys.count == 2 && (number(keys[1],"sourceId") != 0) == paired, "captured B assignment")
+            let position = try wire("stemPosition", ["token":lease,"attempt":attemptID])
+            require(position["status"] as? String == "current", "live A attempt")
+            let first = (position["frames"] as! [NSNumber])[0].intValue, n = 97
+            tick(UInt32(n)); var changed = [false,false]
+            for i in 0..<2*n {
+              let index = first*2+i
+              let dry = originals[0].withUnsafeBytes { Double(Int16(littleEndian:$0.loadUnaligned(fromByteOffset:2*index,as:Int16.self)))/32768 }
+              let bass = pcm[0][2].withUnsafeBytes { Double($0.loadUnaligned(fromByteOffset:4*index,as:Float.self)) }
+              let actual = sample(UInt32(i))
+              require(actual.bitPattern == Float(dry-bass).bitPattern, "returned A bass cut")
+              changed[i%2] = changed[i%2] || actual != Float(dry)
+            }
+            require(changed.allSatisfy { $0 }, "bass cut differs from original on both channels")
+            try emit(["frames":n]); continue
+          }
           if method == "fixtureStep" { tick(UInt32(number(fields,"frames"))); try emit([:]); continue }
           if method == "fixtureDiscoveryDry" {
             require(discovery, "normal metadata discovery only")
