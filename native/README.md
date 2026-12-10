@@ -15,6 +15,14 @@ the supported client. Server API/auth/schema authority stays in Go.
 - `python3 scripts/native-client all --evidence <new-receipt-directory>` retains
   exact build commands, exit codes and hash-bound logs. It never installs apps.
 
+The Native Android CI contract stages two pinned Robolectric JARs for its JDK 17
+presentation tests: API 34 at runtime and API 35 for compile resources. The job
+verifies both SHA-512s before handing either to Gradle. Only a push to `main`
+can save the native pair to the exact Actions cache. On its first fill, the
+existing Compose cache can supply API 34 only; API 35 still needs Maven Central.
+If neither cache exists, both come from Central. A known but unusable cache or
+a refused transfer stops staging; do not retry through another Maven hostname.
+
 ### macOS supported Library/dock slice (#506)
 
 The AppKit presentation borrows App's existing table, search, slider and transport
