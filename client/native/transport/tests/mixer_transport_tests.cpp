@@ -117,7 +117,55 @@ void waitFor(unsigned stage) {
     }
 }
 
+void entranceEofRace() {
+    Fixture f(false, true, 3);
+    exact(f.render(2), .25f, -.5f);
+    test::reachedStage.store(0); test::holdStage.store(1);
+    std::vector<float> crossing(2);
+    std::thread last([&] { f.engine.renderOutput(crossing.data(), 1, epoch); });
+    waitFor(1); // Both are playing now; B ends before the next FIFO head.
+    assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, 1, true));
+    test::holdStage.store(0, std::memory_order_release); last.join();
+    exact(crossing, .25f, -.5f);
+    exact(f.render(13), .25f, 0);
+    f.ack(f.sequence, MixerResult::Refused);
+    assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, 1)); // manual cut still works
+    f.render(ramp); exact(f.render(11), 0, 0); f.ack(f.sequence);
+}
+void entrancePlayKeys() {
+    for (uint32_t incoming : {0u, 1u}) {
+        Fixture f(false, true);
+        f.command(incoming, incoming ? b : a, Operation::Pause);
+        const auto solo = [&](uint32_t n) { exact(f.render(n), incoming ? .25f : 0.f, incoming ? 0.f : -.5f); };
+        solo(1);
+        const auto before = snapshot(f.engine);
+        std::array<MasterSlotKey, 2> keys{};
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            const auto& deck = before.decks[i];
+            keys[i] = {deck.identity, deck.generation, deck.traversalRevision};
+        }
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            auto stale = keys;
+            ++stale[i].generation;
+            assert(!f.engine.startEntrance(f.next(), epoch, incoming, stale));
+            stale = keys;
+            ++stale[i].traversalRevision; // same file and generation, wrong traversal
+            assert(f.engine.startEntrance(f.next(), epoch, incoming, stale));
+            solo(7);
+            assert(f.engine.completedStructuralSequence() == f.sequence);
+            assert(snapshot(f.engine).decks[incoming].appliedPlaySequence == before.decks[incoming].appliedPlaySequence);
+        }
+        assert(f.engine.startEntrance(f.next(), epoch + 1, incoming, keys));
+        solo(7);
+        assert(f.engine.completedStructuralSequence() == f.sequence);
+        assert(f.engine.startEntrance(f.next(), epoch, incoming, keys));
+        exact(f.render(7), .25f, -.5f);
+        assert(snapshot(f.engine).decks[incoming].appliedPlaySequence == f.sequence);
+    }
+}
 void crossfaderEndpointsAndInFlight() {
+    entrancePlayKeys();
+    entranceEofRace();
     Fixture f;
     exact(f.render(23), .25f, -.5f);
     // Interlock with a real callback after it captured the previous FIFO head.

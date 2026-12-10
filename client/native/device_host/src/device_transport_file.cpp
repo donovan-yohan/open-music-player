@@ -67,7 +67,7 @@ TransportFile::Input::~Input() { if (fd >= 0) close(fd); }
 int TransportFile::Input::take_fd() { const int fd_taken = fd; fd = -1; return fd_taken; }
 
 TransportFile::TransportFile(Input &input, uint64_t id, uint64_t gen, double base)
-    : base_speed(base), pages_(new Page[slot_count]) {
+    : base_speed(base), pages_(new float[2 * SQ_TRANSPORT_FILE_PCM_CAP_FRAMES]) {
   if (input.path) std::memcpy(path_.data(), input.path, std::strlen(input.path) + 1);
   fd_ = input.take_fd();
   state.source_id = id;
@@ -111,6 +111,7 @@ bool TransportFile::harvest(Reply &result) {
   return true;
 }
 void TransportFile::request(const Plan &plan) {
+  loop_cache = {}; // this job may now write previously staged slots
   {
     std::lock_guard<std::mutex> guard(mutex_);
     assert(!stop_ && !exited_ && !has_job_ && !has_reply_);
@@ -135,21 +136,34 @@ TransportFile::Plan TransportFile::around(uint64_t frames, double cursor, bool r
   const uint64_t total = (frames + page_frames - 1) / page_frames;
   const uint64_t center = static_cast<uint64_t>(std::min(cursor, static_cast<double>(frames - 1))) / page_frames;
   const uint64_t behind = reverse ? 2 : 1;
+  const auto count = static_cast<uint32_t>(std::min<uint64_t>(window_pages, total));
+  const auto first = std::min(center > behind ? center - behind : 0, total - count);
+  if (auto plan = reserve(first, count, active)) return *plan;
+  // Only a large loop can occupy more than half the pool. Refill the target
+  // first; after the callback retires that loop, ordinary four-page reads resume.
+  const auto free = slot_count - active.count;
+  assert(free >= 2 && free < count);
+  return *reserve(std::min(center, total - free), free, active);
+}
+std::optional<TransportFile::Plan> TransportFile::reserve(uint64_t first, uint32_t count, const Plan &active) {
   Plan plan;
-  plan.count = static_cast<uint32_t>(std::min<uint64_t>(window_pages, total));
-  plan.first = std::min(center > behind ? center - behind : 0, total - plan.count);
+  if (!count || count > plan.slots.size()) return {};
+  plan.first = first; plan.count = count;
   uint32_t used = 0;
   for (uint32_t i = 0; i < active.count; ++i) used |= 1u << active.slots[i];
-  for (uint32_t i = 0; i < plan.count; ++i) {
-    const uint64_t index = plan.first + i;
+  // Place consecutive source pages consecutively around the fixed pool. A
+  // five/six-page loop is then at most four 48k descriptors even at wrap.
+  const auto overlap = std::max(first, active.first);
+  const auto origin = overlap < std::min(first + count, active.first + active.count)
+      ? (active.slots[overlap - active.first] + slot_count - (overlap - first)) % slot_count
+      : active.count ? (active.slots[active.count - 1] + 1) % slot_count : 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto index = first + i;
+    const auto slot = plan.slots[i] = (origin + i) % slot_count;
     if (index >= active.first && index < active.first + active.count) {
-      plan.slots[i] = active.slots[index - active.first];
+      assert(slot == active.slots[index - active.first]);
     } else {
-      uint32_t slot = 0;
-      while (used & (1u << slot)) ++slot;
-      assert(slot < slot_count);
-      used |= 1u << slot;
-      plan.slots[i] = slot;
+      if (used & (1u << slot)) return {}; // old callback still borrows this page
       plan.fresh |= 1u << i;
     }
   }
@@ -160,9 +174,36 @@ soundq::transport::PcmWindow TransportFile::window(const Plan &plan) const {
   for (uint32_t i = 0; i < plan.count; ++i) {
     const uint64_t first = (plan.first + i) * page_frames;
     const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(page_frames, state.source_frames - first));
-    result.pages[result.count++] = {pages_[plan.slots[i]].stereo, first, count};
+    auto *samples = page(plan.slots[i]);
+    if (plan.count > window_pages && result.count) {
+      auto &last = result.pages[result.count - 1];
+      if (last.samples + 2 * last.frames == samples && last.frames + count <= soundq::transport::maxPcmPageFrames) {
+        last.frames += count; continue;
+      }
+    }
+    if (result.count == result.pages.size()) return {}; // fragmented loop cannot fit the renderer
+    result.pages[result.count++] = {samples, first, count};
   }
   return result;
+}
+
+std::optional<TransportFile::Plan> TransportFile::loop_plan(double in, double out) const {
+  if (!state.source_frames || out > state.source_frames) return {};
+  const auto first = static_cast<uint64_t>(in) / page_frames;
+  const auto last = std::min(static_cast<uint64_t>(std::ceil(out)), state.source_frames - 1) / page_frames;
+  if (last - first >= Plan{}.slots.size()) return {};
+  auto plan = reserve(first, static_cast<uint32_t>(last - first + 1), committed);
+  if (!plan || !window(*plan).count) return {};
+  return plan;
+}
+void TransportFile::harvest_loop() {
+  Reply reply;
+  if (!loop_read || !harvest(reply)) return;
+  if (reply.status == SQ_FILE_OK) {
+    loop_cache = reply.plan; loop_cache_traversal = loop_read;
+    work_pending = false;
+  } else ready = reply; // normal decoder failure/retirement owns this worker
+  loop_read = 0;
 }
 
 void TransportFile::run() {
@@ -208,10 +249,10 @@ void TransportFile::run() {
           result.failure_frame = first;
           if (!unchanged(borrowed_fd, identity)) return SQ_FILE_IO;
           const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(page_frames, result.frames - first));
-          auto &page = pages_[result.plan.slots[i]];
+          auto *samples = page(result.plan.slots[i]);
           uint32_t got = 0;
-          const int status = sq_file_decoder_read_window(raw, static_cast<int64_t>(first), count, page.stereo,
-                                                         sizeof(page.stereo), &got);
+          const int status = sq_file_decoder_read_window(raw, static_cast<int64_t>(first), count, samples,
+                                                         page_frames * 2 * sizeof(float), &got);
           if (status != SQ_FILE_OK) return status;
           if (got != count) return SQ_FILE_DECODE;
           if (!unchanged(borrowed_fd, identity)) return SQ_FILE_IO;

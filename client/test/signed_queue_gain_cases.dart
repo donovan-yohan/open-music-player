@@ -223,6 +223,8 @@ final class _GainDispatch {
   final writes = <Map<String, dynamic>>[];
   final observations = <Map<String, dynamic>>[];
   final held = _Hold('mixerObserve', 'applied');
+  _Hold? rotaryAck;
+  String? acceptedRotaryIntent;
   int sequence;
   final cleanupCalls = <String>[];
   bool loseVersion = false;
@@ -293,7 +295,10 @@ final class _GainDispatch {
           expectSync((key['sourceId'] as int) > 0, true);
           expectSync((key['generation'] as int) > 0, true);
           final op = args['operation'];
-          expectSync(['gain', 'eqHigh', 'filter', 'fader'].contains(op), true);
+          expectSync(
+              ['gain', 'eqHigh', 'eqMid', 'eqLow', 'filter', 'fader']
+                  .contains(op),
+              true);
           expectSync(args, {
             'token': token,
             'outputEpoch': epoch,
@@ -301,7 +306,9 @@ final class _GainDispatch {
             'slot': side,
             'slot$side': key,
             if (mode == _GainMode.physical)
-              'flx4Intent': side == 'A' ? _acceptedTrimA : _acceptedTrimB,
+              'flx4Intent': op == 'gain'
+                  ? (side == 'A' ? _acceptedTrimA : _acceptedTrimB)
+                  : acceptedRotaryIntent!,
             'value': args['value'],
           });
         }
@@ -330,6 +337,10 @@ final class _GainDispatch {
           }
           held.entered.complete();
           await held.release.future;
+        }
+        if (rotaryAck case final hold?) {
+          hold.entered.complete();
+          await hold.release.future;
         }
         return {
           'token': token,
@@ -421,6 +432,55 @@ Future<void> _exercisePlaylistGain(
       }
       expect(mixer.edits, [('A', 'gain', 2.0), ('B', 'gain', 0.5)]);
       expect(value(a), '2.00×');
+      for (final side in ['A', 'B']) {
+        for (final (op, label) in [
+          ('filter', 'Filter'),
+          ('eqHigh', 'High'),
+          ('eqMid', 'Mid'),
+          ('eqLow', 'Low')
+        ]) {
+          final sweep = op == 'filter';
+          final knob = sweep
+              ? _rk('queue_dj_strip_${side}_filter')
+              : _rk('queue_dj_eq_${side}_$label');
+          final target = (side == 'A' ? -1.0 : 1.0) * (sweep ? 1 : 6);
+          final before = mixer.writes.length;
+          final suffix = before.toString().padLeft(12, '0');
+          final accepted = '20000000-0000-4000-8000-$suffix';
+          final rejected = '30000000-0000-4000-8000-$suffix';
+          final next = {
+            'outputEpoch': mixer.epoch,
+            'slot': side,
+            'slot$side': side == 'A' ? mixer.a : mixer.b,
+            'operation': op,
+            'value': target
+          };
+          mixer.offer = {
+            ...next,
+            'intent': rejected,
+            'value': sweep ? -1.01 : -6.01
+          };
+          await _routeUntil(tester, () => mixer.offer == null);
+          expect(mixer.writes.length, before);
+          final hold = _Hold('mixerObserve', 'applied');
+          mixer.rotaryAck = hold;
+          mixer.acceptedRotaryIntent = accepted;
+          mixer.offer = {...next, 'intent': accepted};
+          try {
+            await _routeUntil(tester, () => hold.entered.isCompleted);
+            expect(value(knob), sweep ? 'Dry' : '0 dB');
+          } finally {
+            mixer.rotaryAck = null;
+            mixer.acceptedRotaryIntent = null;
+            hold.release.complete();
+          }
+          final expected = sweep
+              ? (side == 'A' ? 'Low-pass 100%' : 'High-pass 100%')
+              : (side == 'A' ? '-6.0 dB' : '+6.0 dB');
+          await _routeUntil(tester, () => value(knob) == expected);
+          expect(mixer.edits.skip(before), [(side, op, target)]);
+        }
+      }
       return;
     }
     if (mode == _GainMode.relativeSteps) {

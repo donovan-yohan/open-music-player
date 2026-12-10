@@ -1191,6 +1191,20 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
                 tester.widget<IconButton>(_rk('queue_dj_play_A')).onPressed !=
                     null);
       }
+      // A physical CUE down can reach Runner after Dart captured its endpoint.
+      // It is a reservation veto, not permission for Dart to drain this visit.
+      f.wire.terminalMode = 'deferred';
+      await tester.runAsync(() => tester.tap(_rk('queue_dj_continue')));
+      await _routeUntil(tester,
+          () => find.text('Queue did not resume').evaluate().isNotEmpty);
+      expect(f.wire.calls.where((m) => m == 'primaryContinueVacant'),
+          hasLength(1));
+      expect(f.wire.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+      expect(state.signedQueueDeckHostReady, isTrue);
+      expect(state.snapshot.currentCueId, old.cueId);
+      expect(f.plays, [(source: f.old.uri, at: 0)]);
+      // Up clears the native veto; only a fresh click may take the A cursor.
+      f.wire.terminalMode = '';
       await tester.runAsync(() => tester.tap(_rk('queue_dj_continue')));
       await _routeUntil(
           tester, () => _rk('soundq_desktop_transport').evaluate().isNotEmpty);
@@ -1200,7 +1214,7 @@ void _routeCases(TestWidgetsFlutterBinding binding) {
       expect(f.plays,
           [(source: f.old.uri, at: 0), (source: f.replacement.uri, at: 43)]);
       expect(f.wire.calls.where((method) => method == 'primaryContinueVacant'),
-          hasLength(1));
+          hasLength(2));
       expect(
           f.wire.calls.where((method) => method == 'park' || method == 'close'),
           isEmpty);

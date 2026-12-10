@@ -56,6 +56,11 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 	baseCondition := "ul.user_id = $1 AND (t.private_owner_id IS NULL OR t.private_owner_id = $1)"
 	args := []interface{}{userID}
 	argIndex := 2
+	if opts.TrackID > 0 {
+		baseCondition += " AND ul.track_id = $" + itoa(argIndex)
+		args = append(args, opts.TrackID)
+		argIndex++
+	}
 	// Use full-text search for search queries (sanitized; see buildPrefixTSQuery).
 	if opts.Search != "" {
 		tsQuery := buildPrefixTSQuery(opts.Search)
@@ -409,6 +414,7 @@ func (r *LibraryRepository) IsFavorite(ctx context.Context, userID uuid.UUID, tr
 
 // LibraryQueryOptions contains options for querying the user library.
 type LibraryQueryOptions struct {
+	TrackID    int64 // Optional exact row within this user's Library.
 	Limit      int
 	Offset     int
 	SortBy     string // "added_at", "title", "artist", "duration"

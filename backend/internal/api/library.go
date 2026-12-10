@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -99,6 +100,7 @@ func (s *FieldSelector) Include(field string) bool {
 // q (full-text search), mb_verified (bool), liked (true -> only liked tracks),
 // genre (exact match; "Unknown" matches tracks with no genre),
 // artist (exact match, local artist listing), album (exact match, local album listing),
+// track_id (one positive Library track ID; malformed queries fail closed),
 // fields (comma-separated field selection).
 // Available fields: id, title, artist, album, duration_ms, mb_verified, genre, added_at, cover_art_url, artwork_url, artwork_kind, source_url, file_size_bytes, codec, bitrate_kbps, sample_rate_hz, channels, content_type, metadata_status, metadata_confidence, metadata_provenance, mb_recording_id, mb_suggestions, is_liked, has_metadata_override, analysis_status, analysis_summary, analysis_updated_at
 //
@@ -123,11 +125,26 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 		Offset: parseIntParam(r, "offset", 0),
 	}
 
+	// URL.Query silently drops malformed pairs, which could widen an exact read.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeLibraryError(w, http.StatusBadRequest, "INVALID_TRACK_ID", "cannot establish track_id from malformed query")
+		return
+	}
+	if ids, present := query["track_id"]; present {
+		id, err := strconv.ParseInt(ids[0], 10, 64)
+		if len(ids) != 1 || err != nil || id <= 0 {
+			writeLibraryError(w, http.StatusBadRequest, "INVALID_TRACK_ID", "track_id must identify one positive track")
+			return
+		}
+		opts.TrackID = id
+	}
+
 	// Parse field selection
-	fields := NewFieldSelector(r.URL.Query().Get("fields"))
+	fields := NewFieldSelector(query.Get("fields"))
 
 	// Parse sort parameters
-	if sortBy := r.URL.Query().Get("sort"); sortBy != "" {
+	if sortBy := query.Get("sort"); sortBy != "" {
 		switch sortBy {
 		case "added_at", "title", "artist", "duration":
 			opts.SortBy = sortBy
@@ -137,7 +154,7 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if sortOrder := r.URL.Query().Get("order"); sortOrder != "" {
+	if sortOrder := query.Get("order"); sortOrder != "" {
 		switch sortOrder {
 		case "asc", "desc":
 			opts.SortOrder = sortOrder
@@ -148,29 +165,29 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Parse search query
-	if q := r.URL.Query().Get("q"); q != "" {
+	if q := query.Get("q"); q != "" {
 		opts.Search = q
 	}
 
 	// Parse mb_verified filter
-	if mbVerified := r.URL.Query().Get("mb_verified"); mbVerified != "" {
+	if mbVerified := query.Get("mb_verified"); mbVerified != "" {
 		val := mbVerified == "true"
 		opts.MBVerified = &val
 	}
 
 	// Parse liked filter (Liked Songs)
-	if r.URL.Query().Get("liked") == "true" {
+	if query.Get("liked") == "true" {
 		opts.Liked = true
 	}
 
 	// Parse genre / artist / album exact-match filters (local browse pages).
-	if genre := r.URL.Query().Get("genre"); genre != "" {
+	if genre := query.Get("genre"); genre != "" {
 		opts.Genre = genre
 	}
-	if artist := r.URL.Query().Get("artist"); artist != "" {
+	if artist := query.Get("artist"); artist != "" {
 		opts.Artist = artist
 	}
-	if album := r.URL.Query().Get("album"); album != "" {
+	if album := query.Get("album"); album != "" {
 		opts.Album = album
 	}
 

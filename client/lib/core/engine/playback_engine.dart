@@ -10,6 +10,19 @@ import 'voice.dart';
 import 'voice_pool.dart';
 import 'native_playback_backend.dart';
 
+/// Discrete monitoring separates deck EOF from master EOF. A backend can
+/// require an additional certificate from the same drained output lifetime.
+typedef SignedNaturalCutoff = ({
+  Future<bool> Function(void Function() whenRetryable) tryClose,
+  bool splitOutput,
+  bool Function() qualifiesEnd
+});
+
+abstract interface class SignedQueueNaturalCutoff {
+  bool get cueBlocksNaturalCutoff;
+  SignedNaturalCutoff? captureNaturalCutoff(MixClip clip);
+}
+
 /// A single staged listening occurrence, not a prepared-stem mix. Its clock
 /// uses canonical global milliseconds (including the occurrence's offset).
 abstract class SignedQueueBackend implements NativePlaybackBackend {
@@ -72,12 +85,15 @@ typedef SignedQueueHandbackCursor = ({
   int? decodedDurationOverrideMs,
 });
 
+/// A certified drain, with or without a usable terminal observation.
+typedef SignedQueueHandbackDrain = ({SignedQueueHandbackCursor? cursor});
+
 /// An intent against the incumbent backend, captured before input retirement.
 typedef SignedQueueHandbackRequest = ({
   SignedQueueBackend backend,
   bool Function() fence,
-  // Null is a confirmed drain without a usable observation; throw on uncertainty.
-  Future<SignedQueueHandbackCursor?> Function() close,
+  // Null means positive nonadmission. An uncertain reply must throw.
+  Future<SignedQueueHandbackDrain?> Function() close,
 });
 
 /// Resolve and stage the exact supplied occurrence with input/output disabled.
@@ -100,6 +116,7 @@ class _SignedQueueLease {
   // already. Retire this reference on Close, without widening READY admission.
   ResolvedAudioSource? rollbackSource;
   bool parked = false;
+  Completer<void>? handback;
   bool accepted = false;
 }
 
@@ -230,8 +247,23 @@ class PlaybackEngine implements PlaybackEngineControls {
   Stream<Object> get playbackErrors => _errors.stream;
 
   bool get hasSignedQueueLease => _signed != null;
+
+  /// For a visit retired during a conditional return: only its original,
+  /// positively unparked lease may still owe explicit teardown.
+  bool Function() captureUnparkedSignedLease() {
+    final lease = _signed;
+    return () =>
+        lease != null &&
+        identical(_signed, lease) &&
+        !lease.parked &&
+        lease.handback == null;
+  }
+
   bool get acceptsSignedQueueInput =>
-      _signed?.accepted == true && !_signed!.parked && _signed!.ownerCurrent();
+      _signed?.accepted == true &&
+      !_signed!.parked &&
+      _signed!.handback == null &&
+      _signed!.ownerCurrent();
   bool get canStageSignedQueueBackend =>
       !_disposed &&
       !_signedActivationBusy &&
@@ -327,44 +359,98 @@ class PlaybackEngine implements PlaybackEngineControls {
     _legacyPoolNeedsStart = false;
   }
 
+  bool get cueBlocksSignedNaturalCutoff {
+    final backend = _signed?.backend;
+    return backend is SignedQueueNaturalCutoff &&
+        (backend as SignedQueueNaturalCutoff).cueBlocksNaturalCutoff;
+  }
+
+  SignedNaturalCutoff? captureSignedNaturalCutoff(MixClip clip) {
+    final lease = _signed;
+    final backend = lease?.backend;
+    if (lease == null || backend is! SignedQueueNaturalCutoff) return null;
+    final admitted = lease.ownerCurrent();
+    final cutoff =
+        (backend as SignedQueueNaturalCutoff).captureNaturalCutoff(clip);
+    if (cutoff == null) return null;
+    return (
+      tryClose: (whenRetryable) async {
+        if (!identical(lease, _signed) ||
+            lease.parked ||
+            !lease.ownerCurrent()) {
+          return false;
+        }
+        try {
+          if (!await cutoff.tryClose(whenRetryable)) return false;
+        } catch (_) {
+          // No affirmative nonadmission: never resume input or ordinary audio.
+          if (identical(lease, _signed)) parkSignedQueueBackend();
+          rethrow;
+        }
+        if (!identical(lease, _signed)) return false;
+        await _finishSignedRelease(lease, lease.clip);
+        return true;
+      },
+      splitOutput: cutoff.splitOutput,
+      qualifiesEnd: () => admitted && cutoff.qualifiesEnd(),
+    );
+  }
+
   void parkSignedQueueBackend() {
     final lease = _signed;
     if (lease == null || lease.parked) return;
     lease.parked = true;
-    lease.backend.park();
+    // A typed close already at Runner owns the next answer. If it loses,
+    // deliver this explicit Park then; never race it with a second close.
+    if (lease.handback == null) lease.backend.park();
   }
 
-  bool fenceSignedQueueHandback(SignedQueueHandbackRequest request) {
+  Future<SignedQueueHandbackDrain?> closeSignedQueueHandback(
+      SignedQueueHandbackRequest request) async {
     final lease = _signed;
     if (lease == null ||
         !acceptsSignedQueueInput ||
         !identical(lease.backend, request.backend) ||
         !request.fence()) {
-      return false;
+      return null;
     }
-    lease.parked = true;
-    return true;
-  }
-
-  Future<SignedQueueHandbackCursor?> closeSignedQueueHandback(
-      SignedQueueHandbackRequest request) async {
-    if (!identical(_signed?.backend, request.backend)) return null;
-    SignedQueueHandbackCursor? receipt;
-    await releaseSignedQueueBackend(close: () async {
-      receipt = await request.close();
-    });
-    return receipt;
+    final handback = lease.handback = Completer<void>();
+    final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
+    try {
+      final drain = await request.close();
+      if (drain == null) {
+        if (lease.parked) lease.backend.park();
+        return null;
+      }
+      await _finishSignedRelease(lease, onAir);
+      return drain;
+    } catch (_) {
+      lease.parked = true; // Unknown admission is never permission to resume.
+      rethrow;
+    } finally {
+      lease.handback = null;
+      handback.complete();
+    }
   }
 
   /// Close error retains the exclusive lease. No caller may resume ordinary
   /// output on an uncertain drain. This is separate from selecting a cursor.
-  Future<void> releaseSignedQueueBackend(
-      {Future<void> Function()? close}) async {
+  Future<void> releaseSignedQueueBackend() async {
     final lease = _signed;
     if (lease == null) return;
     final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
     parkSignedQueueBackend();
-    await (close ?? lease.backend.close)();
+    if (lease.handback case final pending?) {
+      await pending.future;
+      if (!identical(lease, _signed)) return;
+    }
+    await lease.backend.close();
+    await _finishSignedRelease(lease, onAir);
+  }
+
+  Future<void> _finishSignedRelease(
+      _SignedQueueLease lease, MixClip onAir) async {
+    if (!identical(_signed, lease)) return;
     final observed = lease.backend.clock.positionMs;
     final position = lease.accepted &&
             observed >= onAir.timelineStartMs &&

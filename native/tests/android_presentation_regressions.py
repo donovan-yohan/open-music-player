@@ -31,7 +31,18 @@ OWNER_ENV = 'SOUNDQ_PRESENTATION_INVOCATION'
 WAIT_SECONDS = 300
 
 
-def owned_processes(owner):
+def cleanup_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError('Invocation cleanup deadline exceeded')
+    return remaining
+
+
+def ps_timeout(deadline):
+    return 2 if deadline is None else min(2, cleanup_remaining(deadline))
+
+
+def owned_processes(owner, deadline=None):
     """POSIX ps environment token, not command/path or shared Gradle matching.
 
     macOS and Linux ps expose inherited environments with e. Keep only the
@@ -44,7 +55,7 @@ def owned_processes(owner):
     result = subprocess.run(['ps', 'axeww', '-o',
         'pid=,ppid=,pgid=,lstart=,stat=,command='],
         env=dict(os.environ, SOUNDQ_PRESENTATION_ENUMERATION=canary),
-        capture_output=True, text=True, timeout=2, check=True)
+        capture_output=True, text=True, timeout=ps_timeout(deadline), check=True)
     rows = []
     visible = False
     token = OWNER_ENV + '=' + owner
@@ -69,13 +80,13 @@ def owned_processes(owner):
     return rows
 
 
-def recorded_processes(identities):
+def recorded_processes(identities, deadline=None):
     """Independently check recorded generations without environment visibility.
 
     This is an absence check, never permission to signal an unverified process.
     """
     result = subprocess.run(['ps', 'axww', '-o', 'pid=,lstart=,stat='],
-        capture_output=True, text=True, timeout=2, check=True)
+        capture_output=True, text=True, timeout=ps_timeout(deadline), check=True)
     generations = {}
     for line in result.stdout.splitlines():
         if not line.strip():
@@ -101,46 +112,54 @@ def drain_owned(proc, owner, state):
     No global Gradle stop, cache deletion, or process-group assumption.
     """
     deadline = time.monotonic() + 8
-    soft_deadline = time.monotonic() + 4
+    soft_deadline = deadline - 4
     seen = {(r['pid'], r['started']): r for r in state['identities']}
+    reconciling = False
     while True:
+        cleanup_remaining(deadline)
         proc.poll()  # Reap our launcher, including after external interruption.
-        rows = owned_processes(owner)
+        rows = owned_processes(owner, deadline)
         for row in rows:
             seen[(row['pid'], row['started'])] = row
         state['identities'] = list(seen.values())
         confirmed = {(row['pid'], row['started']) for row in rows}
-        hidden = [row for row in recorded_processes(state['identities'])
+        hidden = [row for row in recorded_processes(state['identities'], deadline)
             if (row['pid'], row['started']) not in confirmed]
+        cleanup_remaining(deadline)
         if hidden:
             state['remaining'] = hidden
             if any(not row['state'].startswith('Z') for row in hidden):
-                raise RuntimeError('Recorded process ownership visibility unavailable')
+                # Environment and structural inventories aren't atomic. Withhold
+                # all signals and release until a fresh pair resolves the gap.
+                if reconciling:
+                    raise RuntimeError('Recorded process ownership visibility unavailable')
+                reconciling = True
+                continue
             # Exited children no longer expose environments while their parent
             # reaps them. Never signal from this structural-only observation.
-            if time.monotonic() >= deadline:
-                raise RuntimeError('Recorded process reaping deadline exceeded')
             if not rows:
-                time.sleep(.05)
+                time.sleep(min(.05, cleanup_remaining(deadline)))
                 continue
+        reconciling = False
         if not rows:
-            proc.wait(timeout=max(.01, deadline - time.monotonic()))
+            proc.wait(timeout=cleanup_remaining(deadline))
+            cleanup_remaining(deadline)
             state['released'] = True
             state['remaining'] = []
             return
         state['remaining'] = rows
-        if time.monotonic() >= deadline:
-            raise RuntimeError('Invocation cleanup deadline exceeded')
         parents = {row['ppid'] for row in rows}
         leaves = [row for row in rows if row['pid'] not in parents]
         for row in leaves or rows:
-            current = owned_processes(owner)
+            current = owned_processes(owner, deadline)
             if any(r['pid'] == row['pid'] and r['started'] == row['started'] for r in current):
+                sig = signal.SIGTERM if time.monotonic() < soft_deadline else signal.SIGKILL
+                cleanup_remaining(deadline)
                 try:
-                    os.kill(row['pid'], signal.SIGTERM if time.monotonic() < soft_deadline else signal.SIGKILL)
+                    os.kill(row['pid'], sig)
                 except ProcessLookupError:
                     pass
-        time.sleep(.05)
+        time.sleep(min(.05, cleanup_remaining(deadline)))
 
 
 def run_invocation(argv, project, env, log, work):

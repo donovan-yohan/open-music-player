@@ -30,6 +30,13 @@ class SongListItem extends StatelessWidget {
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
 
+  static double fullArtworkExtent(BuildContext context) {
+    final desktop = MediaQuery.sizeOf(context).width >= 960;
+    final line = MediaQuery.textScalerOf(context).scale(20);
+    return math.max(
+        desktop ? 56.0 : 72.0, (2 * line + (desktop ? 8 : 16)).ceilToDouble());
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -104,9 +111,7 @@ class SongListItem extends StatelessWidget {
     if (fullRowArtwork) {
       // Keep the standard pitch; allow two scaled single-line labels and their
       // inset to grow the row. One extent sizes both the row and the cover.
-      final line = MediaQuery.textScalerOf(context).scale(20);
-      final extent =
-          math.max(minHeight, (2 * line + 2 * vertical).ceilToDouble());
+      final extent = fullArtworkExtent(context);
       content = SizedBox(
         height: extent,
         child: Row(children: [

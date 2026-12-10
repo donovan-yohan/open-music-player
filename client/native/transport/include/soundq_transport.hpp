@@ -119,7 +119,7 @@ struct DeckSnapshot {
     double boundaryGain = 1;
     // Ordinary (not schedule/scratch) decoded-EOF consumption only. The deck
     // index plus generation/identity bind the receipt to the caller's occurrence.
-    // Assign/Seek/SetRate, either scratch Begin, LoopOut and HotCueJump can change revision.
+    // Assign/Seek/SetRate, scratch Begin, LoopOut/LoopRange and HotCueJump can change revision.
     // Compare captured revision to CURRENT traversal before acting on a receipt;
     // count is cumulative within an assignment, not authority for a later seek.
     uint64_t traversalRevision = 0;
@@ -136,6 +136,7 @@ struct DeckSnapshot {
     // contribution after assignment. Zero until observed; not hardware presentation.
     uint64_t firstNonSilentRenderNanos = 0;
     PerformanceReceipt performance{};
+    double cueReturnFrame = -1; // pending momentary audition; valid even after its EOF
 };
 struct LiveSync {
     uint64_t incoming = 0, reference = 0;
@@ -300,20 +301,23 @@ enum class Operation : uint32_t {
     // are resident. Exit continues from the current cursor. HotCueJump uses
     // value (fractional source frames), requires both destination taps, clears
     // the loop, and preserves play/pause intent. These do not stage or pin PCM.
+    // LoopRange uses explicit resident source bounds and preserves play intent.
     // Seek/scratch Begin/nonpositive SetRate clear both loop marks.
-    LoopIn, LoopOut, LoopExit, HotCueJump
+    LoopIn, LoopOut, LoopExit, HotCueJump, LoopRange, CuePress, CueRelease
 };
 struct Command {
     Operation operation = Operation::Pause;
     uint32_t deck = 0;
     uint64_t sequence = 0;
     uint64_t generation = 0;
-    uint64_t gesture = 0;
+    uint64_t gesture = 0; // CuePress/Release instead use the captured traversal
     Source source{};
     double value = 0;
     // File-lease End/Cancel opt-in: settle saved pace if held release parks at EOF.
     bool settleHeldPaceAtEnd = false;
-    uint64_t expectedIdentity = 0; // required for LoopIn/Out/Exit/HotCueJump
+    uint64_t expectedIdentity = 0; // required for signed performance commands
+    double rangeEnd = 0; // Exclusive source frame for LoopRange.
+    bool expectedCuePlaying = false; // CuePress must not absorb a racing natural EOF
 };
 struct ScratchMove {
     uint32_t deck = 0;
@@ -355,6 +359,9 @@ public:
     // Zero frames cancels the ordinary pair, keeping outgoing at its current cursor.
     bool crossfade(uint64_t sequence, uint32_t outgoing, uint64_t outgoingGeneration,
                    uint32_t incoming, uint64_t incomingGeneration, uint64_t frames) noexcept;
+    // Pre-EOF only: consume Play against the exact paused/playing signed pair.
+    bool startEntrance(uint64_t sequence, uint64_t epoch, uint32_t incoming,
+                       const std::array<MasterSlotKey, 2>& slots) noexcept;
     // Admission is FIFO only. The renderer certifies both assignments, exact
     // traversal and zero-frame taps before consuming the one-shot live token.
     bool armNaturalHandoff(uint64_t sequence, uint32_t outgoing, uint64_t outgoingGeneration, uint64_t outgoingTraversal,
@@ -368,6 +375,12 @@ public:
     // File-host Hot Cue only: commit both borrowed pages and the jump, or neither.
     bool submitHotCueWithWindow(const Command&, const PcmWindow&, WindowResult&,
                                 uint64_t traversal, bool playing) noexcept;
+    // A signed CuePress may borrow a worker window instead of incumbent taps.
+    // Adoption and jump are one callback decision. Retain both windows and
+    // result storage through this sequence's post-block structural receipt.
+    bool submitCueWithWindow(const Command& command, const PcmWindow& window, WindowResult& result) noexcept;
+    // Atomically adopt a staged signed range and its guard, or neither.
+    bool submitLoopWithWindow(const Command&, const PcmWindow&, WindowResult&) noexcept;
     // Same producer/FIFO/sequence namespace as submit. Failure borrows nothing.
     // Pages are sorted, nonoverlapping and inside the exact logical source.
     bool assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
@@ -422,7 +435,7 @@ public:
     bool setMixerFader(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                        MixerAssignment assignment, double gain) noexcept;
     bool setMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair,
-                            double position) noexcept;
+                            double position, bool entrance = false) noexcept;
     bool bypassMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair) noexcept;
     // Headphone PFL, not a transport CUE/jump. Same FIFO and mixer receipt;
     // assignment replacement, unassign, schedule install or epoch change clears it.
@@ -467,6 +480,7 @@ public:
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
+    bool submitCommand(const Command& command, const PcmWindow* window, WindowResult* result) noexcept;
     bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, float* stereoCue, uint32_t frames, uint64_t callbackNanos,

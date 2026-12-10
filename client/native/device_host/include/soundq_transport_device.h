@@ -72,7 +72,7 @@ typedef struct sq_transport_snapshot_v1 {
 } sq_transport_snapshot_v1;
 enum {
   SQ_TRANSPORT_OUTPUT_OPEN = 1u, SQ_TRANSPORT_OUTPUT_STARTED = 2u,
-  SQ_TRANSPORT_TOP_AT_ZERO = 4u
+  SQ_TRANSPORT_TOP_AT_ZERO = 4u, SQ_TRANSPORT_CUE_HELD = 8u
 };
 
 /* Nonzero owner identifies this output lifetime. Sample rate 8000..192000 Hz,
@@ -464,6 +464,10 @@ SQ_API sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *hos
  * Uses the same command layout, FIFO and post-block mixer_read_v1 receipt. */
 SQ_API sq_transport_result sq_transport_mixer_gain_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Automatic entrance only: same exact pair and post-block receipt as a manual
+ * crossfader. Refused by the renderer unless both decks are ordinarily playing. */
+SQ_API sq_transport_result sq_transport_mixer_entrance_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
  * zero sequence/epoch; otherwise epoch is the submitted epoch, even on
@@ -504,6 +508,7 @@ SQ_API sq_transport_result sq_transport_route_read_v1(sq_transport_device *host,
  * Same serialized owner, slots and output; no change to v1/v2 layouts. */
 enum {
   SQ_TRANSPORT_LOOP_IN = 1, SQ_TRANSPORT_LOOP_OUT = 2, SQ_TRANSPORT_LOOP_EXIT = 3,
+  SQ_TRANSPORT_LOOP_RANGE = 4,
   SQ_TRANSPORT_STALE_TRAVERSAL = 13, SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE = 14
 };
 enum { SQ_TRANSPORT_LOOP_NONE = 0, SQ_TRANSPORT_LOOP_APPLIED = 1, SQ_TRANSPORT_LOOP_REFUSED = 2 };
@@ -526,7 +531,7 @@ typedef struct sq_transport_loop_receipt_v1 {
  * refuses loop commands while leased; starting scratch or seeking clears marks.
  * IN/OUT require forward pace. OUT requires an IN on this traversal and the
  * complete range, including interpolation taps, in the acknowledged window
- * (at most four 24,000-frame pages, no allocation or seek for looping). Known
+ * (normally four 24,000-frame pages; no allocation or seek for manual loops). Known
  * nonresident range returns LOOP_RANGE_UNAVAILABLE: place closer marks within
  * the current window. The consuming cursor may advance beyond coverage before
  * application; then read REFUSED and re-mark within coverage. Neither refusal
@@ -535,9 +540,22 @@ typedef struct sq_transport_loop_receipt_v1 {
  * OK only queues the operation; failures set *sequence to zero. */
 SQ_API sq_transport_result sq_transport_loop_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_loop_command_v1 *command, uint64_t *sequence);
+/* Additive atomic [in_frame,out_frame) on the same signed file slot. Command
+ * operation must be RANGE. Coordinates are finite source frames, not output
+ * frames. A missing range and its interpolation guard may be staged by the
+ * assigned decoder in unused slots of its fixed PCM pool. BUSY with sequence
+ * zero never queued a loop: retry only the original still-authorized edge.
+ * A range that cannot fit alongside live pages returns LOOP_RANGE_UNAVAILABLE.
+ * Staging alone never changes marks, cursor or playback. Adoption of staged
+ * PCM and the jump are one callback operation, settled at its post-block ACK.
+ * A manual mark/active loop or held top refuses admission. Consumption jumps
+ * to in_frame without changing Play/Pause. Read through loop_read_v1. */
+SQ_API sq_transport_result sq_transport_loop_range_submit_v1(sq_transport_device *host,
+    uint64_t owner, const sq_transport_loop_command_v1 *command,
+    double in_frame, double out_frame, uint64_t *sequence);
 /* Latest exact post-block loop command for this slot/assignment, not a queue
  * or live cursor. Match sequence, epoch, slot, source, generation, submitted
- * traversal and operation. APPLIED OUT alone establishes a new traversal
+ * traversal and operation. APPLIED OUT or RANGE establishes a new traversal
  * (equal to sequence). Marks are as of that outcome (-1 means unset); a later
  * Seek or Top Begin invalidates them by changing the deck traversal. After
  * acknowledged detach, NONE has only slot/frontier and unset marks. A newer
@@ -597,6 +615,46 @@ typedef struct sq_transport_play_pause_command_v1 {
 } sq_transport_play_pause_command_v1;
 SQ_API sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_play_pause_command_v1 *command, uint64_t *sequence);
+
+/* Automatic pre-EOF Mix In only. Both traversals must still be eligible at
+ * dequeue. OK reserves a structural sequence, not a Play receipt. After the
+ * consuming block poll_play_v1 reports that sequence only if Play applied. */
+typedef struct sq_transport_entrance_slot_v1 { uint64_t source_id, generation, traversal_revision; } sq_transport_entrance_slot_v1;
+typedef struct sq_transport_entrance_play_v1 {
+  uint64_t output_stream_epoch;
+  sq_transport_entrance_slot_v1 slots[SQ_TRANSPORT_SLOT_COUNT];
+  uint32_t incoming, reserved;
+} sq_transport_entrance_play_v1;
+SQ_API sq_transport_result sq_transport_entrance_play_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_entrance_play_v1 *command, uint64_t *sequence);
+
+/* Transport CUE reuses the fixed coordinate receipt shape, not the hot-cue
+ * command or journal. In the CUE functions, command.reserved carries its
+ * operation; v1 accepts only PRESS or RELEASE. PRESS jumps and starts a momentary preview if paused, or
+ * jumps and keeps playing if already in Play. RELEASE requires the exact PRESS
+ * traversal and same target, and returns only a momentary preview (even at EOF
+ * or after the original taps rolled out). Readiness then follows file refill.
+ * Submit OK is admission only. Read returns the exact post-block result;
+ * receipt.reserved is one only for an applied paused-to-audition PRESS. */
+enum { SQ_TRANSPORT_CUE_PRESS = 1, SQ_TRANSPORT_CUE_RELEASE = 2 };
+/* A new jog gesture conflicts with a held transport CUE. No gesture or sequence was admitted. */
+enum { SQ_TRANSPORT_JOG_CUE_CONFLICT = 18 };
+SQ_API sq_transport_result sq_transport_cue_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *command, uint64_t *sequence);
+SQ_API sq_transport_result sq_transport_cue_read_v1(sq_transport_device *host, uint64_t owner,
+    uint32_t slot, sq_transport_hotcue_receipt_v1 *out);
+
+/* v2 PRESS at a nonresident anchor stages a private worker window. STAGING
+ * and STAGED have sequence zero and never arm deferred callback work. Only
+ * COMMIT_STAGED on the same captured key can submit that window and PRESS
+ * together; the v1 read receipt still names PRESS. CANCEL_STAGED revokes the
+ * exact unadmitted request, even during an entered read, with OK/sequence 0.
+ * Poll normally to maintain the incumbent window while staging. A resident
+ * PRESS and RELEASE retain v1 behavior. */
+enum { SQ_TRANSPORT_CUE_COMMIT_STAGED = 3, SQ_TRANSPORT_CUE_CANCEL_STAGED = 4 };
+enum { SQ_TRANSPORT_CUE_STAGING = 16, SQ_TRANSPORT_CUE_STAGED = 17 };
+SQ_API sq_transport_result sq_transport_cue_submit_v2(sq_transport_device *host, uint64_t owner,
+    const sq_transport_hotcue_command_v1 *command, uint64_t *sequence);
 
 #ifdef __cplusplus
 }

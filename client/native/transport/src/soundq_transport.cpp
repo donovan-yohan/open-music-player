@@ -33,7 +33,7 @@ namespace test { void beforeSignedCommandPublish() noexcept; }
 #endif
 namespace {
 constexpr uint64_t queueCapacity = 64;
-constexpr std::size_t deckWords = 39;
+constexpr std::size_t deckWords = 40;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t mixerAt = stemAt + 9;
 constexpr std::size_t naturalAt = mixerAt + 3;
@@ -86,7 +86,7 @@ struct Ramp {
         else if (remaining != 0) value += step;
     }
 };
-enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer, NaturalHandoff };
+enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer, EntrancePlay, NaturalHandoff };
 struct NaturalCut {
     NaturalHandoffGate* gate = nullptr;
     uint64_t token = 0, outGeneration = 0, inGeneration = 0, outTraversal = 0, inTraversal = 0;
@@ -102,6 +102,7 @@ struct MixerChange {
     uint64_t epoch = 0;
     std::array<MixerAssignment, 2> assignments{}; // slot-indexed; pair consumes both
     MixerTarget target{};
+    bool entrance = false;
 };
 struct Envelope {
     EnvelopeKind kind = EnvelopeKind::Command;
@@ -119,6 +120,7 @@ struct Envelope {
     bool hotCuePlaying = false;
     MixerChange mixer{};
     NaturalCut cut{};
+    struct { uint64_t epoch; std::array<MasterSlotKey, 2> slots; } entrance{};
     std::array<uint64_t, 4> retiredGenerations{}; // ScheduleInstall
 };
 struct WindowAttempt {
@@ -246,6 +248,13 @@ struct Deck {
     uint64_t endpointEofSeekSequence = 0;
     uint64_t firstNonSilentRenderNanos = 0;
     bool atEnd = false;
+    double cueReturnFrame = -1;
+    void returnFromCue(uint64_t sequence) noexcept {
+        cursor = cueReturnFrame;
+        cueReturnFrame = -1;
+        playing = atEnd = false;
+        traversalRevision = sequence;
+    }
     bool performance = false;
     double nominal = 0;
     double sampleCursor = 0;
@@ -270,7 +279,7 @@ struct ProducerDeck {
     bool signedPerformance = false;
     uint64_t identity = 0;
 };
-bool isDjCommand(Operation op) noexcept { return op >= Operation::LoopIn && op <= Operation::HotCueJump; }
+bool isDjCommand(Operation op) noexcept { return op >= Operation::LoopIn && op <= Operation::CueRelease; }
 bool mixerMatches(MixerAssignment key, uint64_t identity, uint64_t generation) noexcept {
     return key.identity == identity && key.generation == generation;
 }
@@ -457,6 +466,7 @@ struct Engine::Impl {
             data[at+34]=d.dj.sequence; data[at+35]=static_cast<uint64_t>(d.dj.result);
             data[at+36]=bits(d.dj.loopIn); data[at+37]=bits(d.dj.loopOut);
             data[at+38]=d.appliedPlayTraversal == d.traversalRevision ? d.appliedPlaySequence : 0;
+            data[at+39]=bits(d.cueReturnFrame);
         }
         constexpr auto at=5+4*deckWords;
         data[at] = schedule ? schedule->revision : 0;
@@ -479,7 +489,7 @@ struct Engine::Impl {
         publication.store(data);
     }
     bool enqueueMixer(uint64_t sequence, uint64_t epoch, MixerDeck slot,
-                      MixerPair pair, MixerTarget target) noexcept {
+                      MixerPair pair, MixerTarget target, bool entrance = false) noexcept {
         const auto deck = static_cast<uint32_t>(slot);
         if (producerSchedule || deck >= 2 || !sequence || sequence <= admittedSequence || !epoch)
             return reject();
@@ -494,7 +504,7 @@ struct Engine::Impl {
         Envelope e;
         e.kind = EnvelopeKind::Mixer;
         e.command.deck = deck; e.command.sequence = sequence;
-        e.mixer = {epoch, assignments, target};
+        e.mixer = {epoch, assignments, target, entrance};
         return enqueue(e, producerDecks[deck]);
     }
     void applyMixer(const Envelope& envelope) noexcept {
@@ -513,7 +523,10 @@ struct Engine::Impl {
         };
         if (const auto* cross = std::get_if<mixer::CrossfaderTarget>(&update.target)) {
             // Validate the complete assignment pair before changing either side.
-            if (!matches(0) || !matches(1)) { reject(); return; }
+            if (!matches(0) || !matches(1) || (update.entrance &&
+                (!decks[0].playing || !decks[1].playing || decks[0].cueReturnFrame >= 0 || decks[1].cueReturnFrame >= 0))) {
+                reject(); return;
+            }
             if (update.assignments[0].identity) strip(0).applyCrossfader(*cross, mixer::CrossfaderSide::left);
             if (update.assignments[1].identity) strip(1).applyCrossfader(*cross, mixer::CrossfaderSide::right);
             crossfaderPair = update.assignments;
@@ -540,7 +553,7 @@ struct Engine::Impl {
         std::array<double, 2> gains{};
         for (uint32_t i = 0; i < 2; ++i) {
             const auto& d = decks[i];
-            if (d.scratching || (pairControlled && !mixerMatches(crossfaderPair[i], d.source.identity, d.generation)))
+            if (d.scratching || d.cueReturnFrame >= 0 || (pairControlled && !mixerMatches(crossfaderPair[i], d.source.identity, d.generation)))
                 return MasterRoute::Unavailable;
             // Only discrete natural EOF may accept an already inactive B
             // without a paired strip; paired A/B handback stays unchanged.
@@ -565,7 +578,7 @@ struct Engine::Impl {
         const auto& a = decks[0];
         if (!mixerEpoch || schedule || boundaryCurrent() || decks[2].source.identity || decks[3].source.identity ||
                 decks[1].source.identity || !a.source.identity || !a.signedPerformance || !a.playing ||
-                a.scratching || a.rate.value <= 0 || a.rate.remaining || a.gain.remaining || a.mixerTrim.remaining)
+                a.scratching || a.cueReturnFrame >= 0 || a.rate.value <= 0 || a.rate.remaining || a.gain.remaining || a.mixerTrim.remaining)
             return 0;
         // Only paired handback needs the historical crossfader assignment
         // pair. A retained A keeps its settled attenuation; replacement A's
@@ -674,15 +687,32 @@ struct Engine::Impl {
             } else stemCorrection = {};
         }
     }
-    bool applyDj(const Command& c, Deck& d) noexcept {
+    bool applyDj(const Command& c, Deck& d, const PcmWindow* replacement) noexcept {
         if (schedule || !d.signedPerformance || c.expectedIdentity != d.source.identity || d.scratching) return false;
+        if (c.operation == Operation::CueRelease) {
+            if (d.cueReturnFrame < 0 || c.gesture != d.traversalRevision || c.value != d.cueReturnFrame) return false;
+            d.returnFromCue(c.sequence); // no taps are required while parked
+            return true;
+        }
+        if (d.cueReturnFrame >= 0) return false;
         if (c.operation == Operation::LoopExit) {
             d.clearLoop();
             return true;
         }
         if (d.rate.value <= 0 || d.rate.target <= 0) return false;
-        if (c.operation == Operation::HotCueJump) {
-            if (!d.residentAt(c.value)) return false;
+        if (c.operation == Operation::HotCueJump || c.operation == Operation::CuePress) {
+            const bool cue = c.operation == Operation::CuePress;
+            if ((cue && (c.gesture != d.traversalRevision || c.expectedCuePlaying != d.playing)) ||
+                (replacement ? !d.paged || !coversPair(d, *replacement, static_cast<uint64_t>(c.value))
+                             : !d.residentAt(c.value))) return false;
+            if (replacement) {
+                windowAttempts.supersede(c.deck);
+                d.window = *replacement;
+            }
+            if (cue && !d.playing) {
+                d.cueReturnFrame = c.value;
+                d.playing = true;
+            }
             d.clearLoop();
             d.cursor = c.value;
             d.atEnd = false;
@@ -695,21 +725,30 @@ struct Engine::Impl {
             d.dj.loopOut = -1;
             return true;
         }
-        if (d.dj.loopIn < 0 || d.dj.loopOut >= 0 || d.cursor <= d.dj.loopIn || d.cursor > d.source.frames)
-            return false;
-        // Ordinary source interpolation at each position in [in, out) can
-        // read the guard tap at ceil(out), unless it clamps at true EOF.
-        if (!d.residentThrough(static_cast<uint64_t>(d.dj.loopIn),
-                              std::min(static_cast<uint64_t>(std::ceil(d.cursor)), d.source.frames - 1)))
-            return false;
-        d.dj.loopOut = d.cursor;
-        d.cursor = d.dj.loopIn;
+        const bool explicitRange = c.operation == Operation::LoopRange;
+        const double in = explicitRange ? c.value : d.dj.loopIn;
+        const double out = explicitRange ? c.rangeEnd : d.cursor;
+        // An explicit range may not trample a manual mark (or another loop).
+        if ((explicitRange && d.dj.loopIn >= 0) || d.dj.loopOut >= 0 ||
+            in < 0 || out <= in || out > d.source.frames) return false;
+        // Ordinary interpolation in [in, out) can read the guard tap at
+        // ceil(out), unless it clamps at true EOF.
+        if (!coversRange(replacement ? *replacement : d.window, static_cast<uint64_t>(in),
+                         std::min(static_cast<uint64_t>(std::ceil(out)), d.source.frames - 1))) return false;
+        if (replacement) {
+            windowAttempts.supersede(c.deck);
+            d.window = *replacement;
+        }
+        d.dj.loopIn = in;
+        d.dj.loopOut = out;
+        d.cursor = in;
         d.atEnd = false;
         d.traversalRevision = c.sequence;
         return true;
     }
-    void apply(const Command& c) noexcept {
+    void apply(const Command& c, const PcmWindow* window, WindowResult* adoption) noexcept {
         auto& d = decks[c.deck];
+        if (adoption) *adoption = WindowResult::Refused;
         if (c.operation == Operation::Assign) {
             d = Deck{}; d.source = c.source; d.generation = c.generation;
             d.assignmentSequence = d.traversalRevision = c.sequence;
@@ -717,9 +756,14 @@ struct Engine::Impl {
             refused.fetch_add(1, std::memory_order_relaxed); return;
         } else if (isDjCommand(c.operation)) {
             d.dj.sequence = c.sequence;
-            const auto applied = applyDj(c, d);
+            const auto applied = applyDj(c, d, window);
+            if (adoption && applied) *adoption = WindowResult::Applied;
             d.dj.result = applied ? PerformanceResult::Applied : PerformanceResult::Refused;
             if (!applied) { reject(); return; }
+        } else if (d.cueReturnFrame >= 0 && (c.operation == Operation::Seek || c.operation == Operation::Play ||
+                   c.operation == Operation::SetRate || c.operation == Operation::BeginScratch ||
+                   c.operation == Operation::BeginScratchHeld)) {
+            reject(); return; // Physical release still owns this traversal, even at EOF.
         } else if (c.operation == Operation::Play) {
             d.playing = d.cursor < static_cast<double>(d.source.frames) || d.rate.target < 0 || !d.atEnd;
             if (d.playing) {
@@ -727,8 +771,10 @@ struct Engine::Impl {
                 d.appliedPlayTraversal = d.traversalRevision;
             }
         } else if (c.operation == Operation::Pause) {
+            if (d.cueReturnFrame >= 0) d.returnFromCue(c.sequence);
             d.playing = false;
         } else if (c.operation == Operation::PauseRestorePace) {
+            if (d.cueReturnFrame >= 0) d.returnFromCue(c.sequence);
             d.playing = d.scratching = d.heldScratch = false;
             d.gesture = 0;
             d.rateRampPolicy = RateRampPolicy::Varispeed;
@@ -788,7 +834,8 @@ struct Engine::Impl {
             }
         }
         if (d.strip && (c.operation == Operation::Seek || c.operation == Operation::HotCueJump ||
-                        c.operation == Operation::LoopOut)) d.strip->clearHistory();
+                        c.operation == Operation::CuePress || c.operation == Operation::CueRelease ||
+                        c.operation == Operation::LoopOut || c.operation == Operation::LoopRange)) d.strip->clearHistory();
         appliedSequence = std::max(appliedSequence, c.sequence);
     }
     void advanceDeckRate(const Deck& d, Ramp& rate, uint64_t frame) const noexcept {
@@ -1024,6 +1071,18 @@ struct Engine::Impl {
             applyStem(envelope);
         } else if (envelope.kind == EnvelopeKind::Mixer) {
             applyMixer(envelope);
+        } else if (envelope.kind == EnvelopeKind::EntrancePlay) {
+            bool eligible = !schedule && mixerEpoch == envelope.entrance.epoch;
+            for (uint32_t i = 0; i < 2; ++i) {
+                const auto& d = decks[i];
+                const MasterSlotKey current{d.source.identity, d.generation, d.traversalRevision};
+                eligible = eligible && current == envelope.entrance.slots[i] && d.playing == (i != c.deck) &&
+                    !d.scratching && d.cueReturnFrame < 0 && !d.atEnd && d.residentAt(d.cursor);
+            }
+            if (eligible) {
+                naturalCut = {};
+                apply(c, nullptr, nullptr);
+            } else reject(); // Advance the consumed frontier, never the applied Play receipt.
         } else if(envelope.kind==EnvelopeKind::NaturalHandoff) {
             const auto& cut=envelope.cut;
             if (cut.gate->live(cut.token) && naturalPair(cut) && decks[cut.out].playing &&
@@ -1121,7 +1180,7 @@ struct Engine::Impl {
                 (c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace ||
                  c.operation==Operation::Play || c.operation==Operation::Seek)) naturalCut={};
             if (c.operation == Operation::Assign) windowAttempts.supersede(c.deck);
-            if (envelope.windowResult) {
+            if (envelope.windowResult && c.operation == Operation::HotCueJump) {
                 auto& deck = decks[c.deck];
                 *envelope.windowResult = WindowResult::Refused;
                 if (deck.paged && deck.generation == c.generation &&
@@ -1129,7 +1188,7 @@ struct Engine::Impl {
                     deck.traversalRevision == envelope.frame && deck.playing == envelope.hotCuePlaying) {
                     const auto incumbent = deck.window;
                     deck.window = envelope.window;
-                    apply(c);
+                    apply(c, nullptr, nullptr);
                     if (deck.dj.result == PerformanceResult::Applied) {
                         windowAttempts.supersede(c.deck);
                         *envelope.windowResult = WindowResult::Applied;
@@ -1141,7 +1200,7 @@ struct Engine::Impl {
                     }
                     reject();
                 }
-            } else apply(c);
+            } else apply(c, envelope.windowResult ? &envelope.window : nullptr, envelope.windowResult);
             if(boundaryCurrent() && (c.deck==boundary.out || c.deck==boundary.in)) {
                 if(c.operation==Operation::Pause || c.operation==Operation::PauseRestorePace) {decks[boundary.out].playing=false;decks[boundary.in].playing=false;}
                 if(c.operation==Operation::Play) {
@@ -1466,11 +1525,38 @@ Engine::Engine(uint32_t outputRate) {
 }
 Engine::~Engine() = default;
 
+bool Engine::startEntrance(uint64_t sequence, uint64_t epoch, uint32_t incoming,
+                           const std::array<MasterSlotKey, 2>& slots) noexcept {
+    auto& p = *impl_;
+    if (p.producerSchedule || incoming >= 2 || !epoch || sequence <= p.admittedSequence) return p.reject();
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto& d = p.producerDecks[i];
+        const auto& key = slots[i];
+        if (!d.signedPerformance || d.gesture || key.identity != d.identity || key.generation != d.generation ||
+            !key.traversalRevision || key.traversalRevision >= sequence) return p.reject();
+    }
+    Envelope e;
+    e.kind = EnvelopeKind::EntrancePlay;
+    e.command = {Operation::Play, incoming, sequence, slots[incoming].generation};
+    e.entrance = {epoch, slots};
+    return p.enqueue(e, p.producerDecks[incoming]);
+}
+
 bool Engine::submit(const Command& c) noexcept {
+    return submitCommand(c, nullptr, nullptr);
+}
+bool Engine::submitCueWithWindow(const Command& c, const PcmWindow& window, WindowResult& result) noexcept {
+    return c.operation == Operation::CuePress ? submitCommand(c, &window, &result) : impl_->reject();
+}
+bool Engine::submitLoopWithWindow(const Command& c, const PcmWindow& window, WindowResult& result) noexcept {
+    return c.operation == Operation::LoopRange ? submitCommand(c, &window, &result) : impl_->reject();
+}
+bool Engine::submitCommand(const Command& c, const PcmWindow* window, WindowResult* result) noexcept {
     auto& p = *impl_;
     if (p.producerSchedule || c.deck >= 4 || c.sequence == 0 || c.sequence <= p.admittedSequence || c.generation == 0 ||
-        static_cast<uint32_t>(c.operation) > static_cast<uint32_t>(Operation::HotCueJump) ||
-        !std::isfinite(c.value)) return p.reject();
+        static_cast<uint32_t>(c.operation) > static_cast<uint32_t>(Operation::CueRelease) ||
+        !std::isfinite(c.value) || !std::isfinite(c.rangeEnd) ||
+        (c.operation != Operation::LoopRange && c.rangeEnd != 0)) return p.reject();
     if ((c.operation == Operation::SetRate && (c.value < -8 || c.value > 8)) ||
         (c.operation == Operation::SetGain && (c.value < 0 || c.value > 8)) ||
         ((c.operation == Operation::PauseRestorePace || c.operation == Operation::ReturnResidentPace) &&
@@ -1478,6 +1564,8 @@ bool Engine::submit(const Command& c) noexcept {
     if (c.operation == Operation::Assign &&
         (!c.source.samples || !validExtent(c.source.frames, c.source.sourceRate, c.source.identity))) return p.reject();
     auto next = p.producerDecks[c.deck];
+    if (window && (!next.paged || !next.frames ||
+                   !validWindow(*window, next.frames))) return p.reject();
     if (c.operation == Operation::Assign) {
         if (c.generation <= next.generation) return p.reject();
         next = ProducerDeck{}; next.generation = c.generation; next.frames = c.source.frames;
@@ -1485,10 +1573,15 @@ bool Engine::submit(const Command& c) noexcept {
     } else {
         if (c.generation != next.generation || (next.frames == 0 && !next.paged)) return p.reject();
         if (isDjCommand(c.operation)) {
-            const bool validValue = c.operation == Operation::HotCueJump ?
-                c.value >= 0 && c.value < next.frames : c.value == 0;
-            if (!next.signedPerformance || c.expectedIdentity != next.identity || next.gesture ||
-                c.gesture || !validValue) return p.reject();
+            const bool cue = c.operation == Operation::CuePress || c.operation == Operation::CueRelease;
+            const bool validValue = c.operation == Operation::HotCueJump || cue ?
+                c.value >= 0 && c.value < next.frames : c.operation == Operation::LoopRange ?
+                c.value >= 0 && c.value < c.rangeEnd && c.rangeEnd <= next.frames : c.value == 0;
+            // A queued grab might be refused behind a held CUE. Only the
+            // callback can arbitrate its exact release against actual scratch.
+            if (!next.signedPerformance || c.expectedIdentity != next.identity ||
+                (next.gesture && c.operation != Operation::CueRelease) ||
+                (cue ? !c.gesture || c.gesture >= c.sequence : c.gesture != 0) || !validValue) return p.reject();
         }
         if (c.operation == Operation::Seek && (c.value < 0 || c.value > static_cast<double>(next.frames ? next.frames : (uint64_t{1} << 52))))
             return p.reject();
@@ -1513,7 +1606,10 @@ bool Engine::submit(const Command& c) noexcept {
         for (uint64_t sample = 0; sample < c.source.frames * 2; ++sample)
             if (!std::isfinite(c.source.samples[sample])) return p.reject();
     }
-    return p.enqueue({EnvelopeKind::Command, c, {}}, next);
+    Envelope envelope{EnvelopeKind::Command, c, {}};
+    if (window) envelope.window = *window;
+    envelope.windowResult = result;
+    return p.enqueue(envelope, next);
 }
 
 bool Engine::submitHotCueWithWindow(const Command& c, const PcmWindow& window, WindowResult& result,
@@ -1648,11 +1744,11 @@ bool Engine::setMixerFader(uint64_t sequence, uint64_t epoch, MixerDeck deck,
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
 }
-bool Engine::setMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair, double position) noexcept {
+bool Engine::setMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair, double position, bool entrance) noexcept {
     auto& p = *impl_;
     const auto rate = mixer::ControlRate::fromHz(p.outputRate);
     const auto target = rate ? rate->crossfader(position) : std::nullopt;
-    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target) : p.reject();
+    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target, entrance) : p.reject();
 }
 bool Engine::bypassMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair) noexcept {
     auto& p = *impl_;
@@ -2233,7 +2329,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 eqLeft |= mainLevel * l != 0;
                 eqRight |= mainLevel * r != 0;
             }
-            if (observePlayed && &d <= &p.decks[1]) {
+            if (observePlayed && d.cueReturnFrame < 0 && &d <= &p.decks[1]) {
                 const uint32_t slot = stemDeck ? 0 : 1;
                 if (!contributionOffsets[slot] && mainLevel > 0) {
                     // Classify the summands at mix precision: a wide finite
@@ -2264,7 +2360,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 cueLeft += l;
                 cueRight += r;
             }
-            if (!d.firstNonSilentRenderNanos && output &&
+            if (d.cueReturnFrame < 0 && !d.firstNonSilentRenderNanos && output &&
                 (std::abs(mainLevel * l) > 0.000001 || std::abs(mainLevel * r) > 0.000001))
                 d.firstNonSilentRenderNanos = now;
             d.cursor = p.steppedCursor(d, position, d.rate.value);
@@ -2274,7 +2370,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 // Both resident taps were consumed from before true decoded EOF.
                 // Do not reuse generic EOF: it also marks sought endpoints and
                 // scratch crossings. Capture this source, never overlap dominance.
-                if (!d.atEnd && !d.scratching && d.rate.value > 0) {
+                if (!d.atEnd && !d.scratching && d.cueReturnFrame < 0 && d.rate.value > 0) {
                     ++d.naturalEndCount;
                     d.naturalEndGeneration = d.generation;
                     d.naturalEndIdentity = d.source.identity;
@@ -2425,6 +2521,7 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
         d.performance = {data[at+34], static_cast<PerformanceResult>(data[at+35]),
                          number(data[at+36]), number(data[at+37])};
         d.appliedPlaySequence=data[at+38];
+        d.cueReturnFrame = number(data[at+39]);
         d.missingPcmFrames = data[at + 8]; d.residentPages = static_cast<uint32_t>(data[at + 9]);
         d.nominalSourceFrame=number(data[at+10]);d.lastMoveEventNanos=data[at+11];d.lastMoveAppliedNanos=data[at+12];d.lastMoveSequence=data[at+13];d.heldZero=data[at+14]!=0;
         d.syncReference=data[at+15];d.syncBeats=static_cast<uint32_t>(data[at+16]);d.syncState=static_cast<uint32_t>(data[at+17]);d.syncPhaseErrorFrames=number(data[at+18]);d.demandSourceFrame=number(data[at+19]);d.syncBoundaryFrame=data[at+20];d.processingEpoch=data[at+21];d.effectiveBpm=number(data[at+22]);d.tempoGeneration=data[at+23];

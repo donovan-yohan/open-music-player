@@ -299,6 +299,10 @@ class Track {
   }
 
   factory Track.fromLibraryJson(Map<String, dynamic> json) {
+    final size = json['file_size_bytes'] ??
+        json['fileSizeBytes'] ??
+        json['sizeBytes'] ??
+        json['size'];
     final addedAt =
         DateTime.tryParse(json['added_at'] as String? ?? '') ?? DateTime.now();
     final suggestionsJson = json['mb_suggestions'] as List<dynamic>?;
@@ -316,7 +320,9 @@ class Track {
       album: json['album'] as String?,
       durationMs: json['duration_ms'] as int?,
       librarySourceRevision: switch (json['source_revision']) {
-        final String revision => revision,
+        // General browsing can display a legacy size, but cannot use its
+        // coerced value as an exact byte count for a signed deck load.
+        final String revision when size is int => revision,
         _ => null,
       },
       version: json['version'] as String?,
@@ -327,12 +333,7 @@ class Track {
       sourceUrl: json['source_url'] as String?,
       sourceType: json['source_type'] as String?,
       storageKey: json['storage_key'] as String?,
-      fileSizeBytes: _optionalInt(
-        json['file_size_bytes'] ??
-            json['fileSizeBytes'] ??
-            json['sizeBytes'] ??
-            json['size'],
-      ),
+      fileSizeBytes: _optionalInt(size),
       codec: _optionalString(json['codec']),
       bitrateKbps: _optionalInt(
         json['bitrate_kbps'] ?? json['bitrateKbps'] ?? json['bitRate'],

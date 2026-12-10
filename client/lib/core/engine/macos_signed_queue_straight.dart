@@ -202,7 +202,17 @@ final class _StraightQueueRun {
     _endCount = sample.endCount;
     _spent = true; // A refusal never retries a crossing or selects another row.
     if (target == null) {
-      plan.exhaust(onAir);
+      if (!promoted && b == null && lease._supportsTransportCue) {
+        // The original lone deck has no rotation left. Its existing passive
+        // poll can now reconcile a native CUE deferral at this exact EOF.
+        veto();
+        lease._observeQueueEnd(sample,
+            fresh: true,
+            deferredReady: false,
+            publish: () => plan.exhaust(onAir));
+      } else {
+        plan.exhaust(onAir);
+      }
       return null;
     }
     if (!_armed || preloadFrontier == null) return null;

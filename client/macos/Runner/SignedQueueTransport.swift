@@ -3,6 +3,11 @@ import Foundation
 import CoreFoundation
 import CoreAudio
 
+private extension sq_transport_snapshot_v1 {
+  var cueHeld: Bool { transport_flags & UInt32(SQ_TRANSPORT_CUE_HELD) != 0 }
+  var ordinaryPlaying: Bool { playing != 0 && !cueHeld }
+}
+
 // Inventory is advisory; the host still qualifies the exact device and
 // negotiated map before the only authorized initial output open.
 struct SignedQueueHeadphoneCandidate {
@@ -112,6 +117,7 @@ struct SignedQueueNativeAPI {
     let read: Read
     let eqSubmit: Submit?
     let gainSubmit: Submit?
+    let entranceSubmit: Submit?
   }
 
 
@@ -131,6 +137,8 @@ struct SignedQueueNativeAPI {
     let open: Open
     let read: Read
   }
+
+  typealias LoopRangeSubmit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_loop_command_v1>, Double, Double, UnsafeMutablePointer<UInt64>) -> sq_transport_result
 
   struct ManualLoop {
     typealias Submit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_loop_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
@@ -165,11 +173,17 @@ struct SignedQueueNativeAPI {
   let mixer: Mixer?
   let headphoneRoute: HeadphoneRoute?
   let manualLoop: ManualLoop?
+  var loopRangeSubmit: LoopRangeSubmit? = nil
   let hotCue: HotCue?
+  var transportCue: HotCue? = nil
+  var stagedTransportCue: HotCue.Submit? = nil
+
   typealias HotCueWindow = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_hotcue_command_v1>, UInt64, UInt32, UnsafeMutablePointer<UInt64>) -> sq_transport_result
   var hotCueWindow: HotCueWindow? = nil
   typealias PlayPause = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_play_pause_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
   var playPause: PlayPause? = nil
+  typealias EntrancePlay = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_entrance_play_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+  var entrancePlay: EntrancePlay? = nil
   typealias PollPlay = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_play_snapshot_v1>) -> sq_transport_result
   var pollPlay: PollPlay? = nil
 
@@ -201,7 +215,7 @@ struct SignedQueueNativeAPI {
   var canMeasureWave: Bool { measureWave != nil || measureSpectralWave != nil }
 
   var explicitlyCommitsPrimary: Bool {
-    manualLoop != nil || hotCue != nil || replacement != nil
+    manualLoop != nil || hotCue != nil || replacement != nil || transportCue != nil
   }
 
   final class Image {
@@ -242,7 +256,8 @@ struct SignedQueueNativeAPI {
       try? Mixer(submit: symbol("sq_transport_mixer_submit_v1", Mixer.Submit.self),
         read: symbol("sq_transport_mixer_read_v1", Mixer.Read.self),
         eqSubmit: try? symbol("sq_transport_mixer_submit_v2", Mixer.Submit.self),
-        gainSubmit: try? symbol("sq_transport_mixer_gain_submit_v1", Mixer.Submit.self))
+        gainSubmit: try? symbol("sq_transport_mixer_gain_submit_v1", Mixer.Submit.self),
+        entranceSubmit: try? symbol("sq_transport_mixer_entrance_submit_v1", Mixer.Submit.self))
     }
     let headphoneRoute = mixer.flatMap { _ in
       try? HeadphoneRoute(open: symbol("sq_transport_open_headphones_v1", HeadphoneRoute.Open.self),
@@ -252,9 +267,19 @@ struct SignedQueueNativeAPI {
       try? ManualLoop(submit: symbol("sq_transport_loop_submit_v1", ManualLoop.Submit.self),
         read: symbol("sq_transport_loop_read_v1", ManualLoop.Read.self))
     }
+    let loopRangeSubmit = manualLoop.flatMap { _ in
+      try? symbol("sq_transport_loop_range_submit_v1", LoopRangeSubmit.self)
+    }
     let hotCue = twoSlot.flatMap { _ in
       try? HotCue(submit: symbol("sq_transport_hotcue_submit_v1", HotCue.Submit.self),
         read: symbol("sq_transport_hotcue_read_v1", HotCue.Read.self))
+    }
+    let transportCue = twoSlot.flatMap { _ in
+      try? HotCue(submit: symbol("sq_transport_cue_submit_v1", HotCue.Submit.self),
+        read: symbol("sq_transport_cue_read_v1", HotCue.Read.self))
+    }
+    let stagedTransportCue = transportCue.flatMap { _ in
+      try? symbol("sq_transport_cue_submit_v2", HotCue.Submit.self)
     }
     var api = try Self(image: image,
       create: symbol("sq_transport_create", Create.self),
@@ -267,11 +292,14 @@ struct SignedQueueNativeAPI {
       snapshot: symbol("sq_transport_snapshot", Snapshot.self),
       close: symbol("sq_transport_close", Close.self),
       terminalClose: try? symbol("sq_transport_close_v1", TerminalClose.self), twoSlot: twoSlot, mixer: mixer,
-      headphoneRoute: headphoneRoute, manualLoop: manualLoop, hotCue: hotCue)
+      headphoneRoute: headphoneRoute, manualLoop: manualLoop, loopRangeSubmit: loopRangeSubmit, hotCue: hotCue)
+    api.transportCue = transportCue
+    api.stagedTransportCue = stagedTransportCue
     api.hotCueWindow = hotCue.flatMap { _ in try? symbol("sq_transport_hotcue_window_v1", HotCueWindow.self) }
     api.playPause = twoSlot.flatMap { _ in
       try? symbol("sq_transport_play_pause_submit_v1", PlayPause.self)
     }
+    api.entrancePlay = try? symbol("sq_transport_entrance_play_submit_v1", EntrancePlay.self)
     api.measureWave = try? symbol("sq_transport_measure_waveform_fd_v1", MeasureWave.self)
     api.measureSpectralWave = try? symbol("sq_transport_measure_waveform_fd_v2", MeasureSpectralWave.self)
     api.pollPlay = twoSlot.flatMap { _ in
@@ -681,11 +709,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   private enum PendingTraversal {
-    case loopJump(sq_transport_loop_command_v1, UInt64)
+    case loopJump(sq_transport_loop_command_v1, Queue.LoopRange?, UInt64)
     case hotCue(sq_transport_hotcue_command_v1, UInt64)
 
     var sequence: UInt64 {
-      switch self { case .loopJump(_, let sequence), .hotCue(_, let sequence): return sequence }
+      switch self { case .loopJump(_, _, let sequence), .hotCue(_, let sequence): return sequence }
     }
   }
 
@@ -707,7 +735,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     var midiPlaying = false
     var firstPlayAcknowledged = false
     var lastGesture: UInt64 = 0
-    var ordinary: (sequence: UInt64, action: Queue.DeckBControl)?
+    var ordinary: (sequence: UInt64, action: Queue.DeckBControl, conditional: Bool)?
     var pendingTraversal: PendingTraversal?
     var traversalRimReturn: (anchor: FLX4DeckBAnchor, gesture: UInt64, traversal: UInt64)?
     // Per-B authority, not the host-wide FIFO frontier. Play/Pause and a rim
@@ -773,6 +801,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private var tempoSequence: UInt64 = 0
   private let api: SignedQueueNativeAPI
   var supportsNativeCrossfader: Bool { api.twoSlot != nil && api.mixer != nil }
+  var supportsTransportCue: Bool { api.transportCue != nil }
+  var supportsManualLoop: Bool { api.manualLoop != nil }
   var supportsHotCue: Bool { api.hotCue != nil }
   private let headphoneOutput: Queue.HeadphoneOutput?
   let played: SignedQueuePlayedJournal
@@ -785,6 +815,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private var primaryAssignment: UInt64?
   private var primaryOutputEpoch: UInt64?
   private var primaryPlayAdmitted = false
+  private var stagedCuePresses: [UInt32: (command: sq_transport_hotcue_command_v1, contact: UUID?, desktopInput: UUID?)] = [:]
+  private var cueAdmissions: [UInt32: (sq_transport_hotcue_command_v1, UInt64, UUID?)] = [:]
   private var closing = false
   private var standby: Standby?
   private var lastBSource: Queue.DeckBSource?
@@ -821,7 +853,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private(set) var vacantReceipt: SignedQueueVacantReceipt?
 
   var supportsDeckB: Bool { api.twoSlot != nil }
+  var supportsPflInput: Bool { headphoneOutput != nil && api.headphoneRoute != nil }
   var supportsMixerGain: Bool { api.mixer?.gainSubmit != nil }
+  var supportsEntrance: Bool { supportsStraightPlay && api.entrancePlay != nil && api.mixer?.entranceSubmit != nil }
+
   var supportsStraightPlay: Bool {
     supportsDeckB && api.playPause != nil && api.pollPlay != nil && api.replacement != nil
   }
@@ -1019,6 +1054,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       straightPrimaryPlay = nil
       if primaryKey == pending.key, read.output_stream_epoch == pending.key.epoch,
         sample.appliedPlaySequence == pending.sequence, read.traversal_revision == pending.traversal {
+        primaryPlayAdmitted = true
         playing = read.playing != 0
       }
     }
@@ -1302,7 +1338,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "assignmentSequence": Int64(clamping: f.assignment_sequence),
       "sourceRateHz": Int64(f.source_rate_hz), "sourceFrames": Int64(clamping: f.source_frames),
       "sourceFrame": t.source_frame, "playing": playing, "rendererPlaying": t.playing != 0,
-      "cueAudition": false,
+      "cueAudition": t.cueHeld,
       "ready": sample.ready, "outputEpoch": Int64(clamping: t.output_stream_epoch),
       "traversalRevision": Int64(clamping: t.traversal_revision), "eof": sample.eof,
       "naturalEndCount": Int64(clamping: t.natural_end_count),
@@ -1324,6 +1360,42 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     if result == transportBusy { return nil }
     try check(result)
     return read
+  }
+
+  func hasStagedDesktopCue(_ input: UUID, matches: CutoffMatches) -> Bool {
+    stagedCuePresses.contains { slot, stage in
+      let c = stage.command
+      return stage.desktopInput == input && matches(slot == Self.slotA ? .a : .b,
+        .init(outputEpoch: Int64(c.output_stream_epoch), source: Int64(c.source_id), generation: Int64(c.generation)),
+        Int64(c.traversal_revision))
+    }
+  }
+
+  typealias CutoffMatches = (FLX4TransportControl.BasicSlot, FLX4MixerStripKey, Int64) -> Bool
+  func withCueCutoffScope(until: DispatchTime, expectedSequence: UInt64?, reserve: (UInt64, CutoffMatches) -> FLX4TransportControl.Cutoff) throws -> FLX4TransportControl.Cutoff {
+    // The driver lane may have been occupied since this request was queued.
+    guard DispatchTime.now() < until else { return .ineligible }
+    guard let host else { throw SignedQueueError("not_active") }
+    guard let v2 = api.twoSlot else {
+      // No two-slot transport means no admissible two-slot physical CUE.
+      return expectedSequence == nil ? reserve(0) { _, _, _ in false } : .ineligible
+    }
+    // Native publication is read on the serial file owner, outside the packet lock.
+    guard let both = try pollBoth(host, v2) else { return .busy }
+    let a = both.slots.0.transport, b = both.slots.1.transport
+    if let seq = expectedSequence, a.completed_structural_sequence != seq || a.accepted_structural_sequence != seq {
+      return .ineligible // An intervening command broke the original returned span.
+    }
+    for (slot, t) in [(Self.slotA, a), (Self.slotB, b)] {
+      if t.cueHeld { return .cue(a.completed_structural_sequence) }
+      if let (c, sequence, _) = cueAdmissions[slot], c.source_id == t.source_id,
+        c.generation == t.generation, sequence > t.completed_structural_sequence { return .cue(a.completed_structural_sequence) }
+    }
+    return reserve(a.completed_structural_sequence) { slot, key, rev in
+      let t = slot == .a ? a : b
+      return t.source_id == key.source && t.generation == key.generation &&
+        t.output_stream_epoch == key.outputEpoch && t.traversal_revision == rev
+    }
   }
 
   private func pollBothWithPlay(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_play_snapshot_v1? {
@@ -1440,13 +1512,57 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   // Same native host and FLX4 owner lane as transport and both gesture streams.
-  // Mixer operations do not change accepted playback intent or gesture leases.
+  // Fader and strip writes do not change playback intent or gesture leases.
   func mixer(_ request: SignedQueueTransport.MixerRequest, admit: () -> Bool = { true },
+             withEntrance: (() -> sq_transport_result) -> sq_transport_result?,
              registerStrips: (Int64, FLX4MixerStripKey, FLX4MixerStripKey?) -> Bool) throws -> [String: Any] {
     guard let v2 = api.twoSlot, let mixer = api.mixer else { return ["status": "unavailable"] }
     guard let host, starting, !closing, failure == nil else { throw SignedQueueError("not_active") }
     let pending = ["status": "pending"]
     switch request {
+    case .start(let slot, let epoch, let a, let b, let traversal):
+      let no = ["status": "unavailable"]
+      guard supportsEntrance, let submit = api.entrancePlay, primaryOutputEpoch == epoch,
+        primaryKey?.source == a, let peer = standby, peer.source == b, peer.reachedReady,
+        !peer.retiring, !replacingPrimary, peer.ordinary == nil, straightPrimaryPlay == nil,
+        let read = try pollBoth(host, v2) else { return no }
+      let left = slot == Self.slotA
+      let incoming = left ? read.slots.0 : read.slots.1
+      let outgoing = left ? read.slots.1 : read.slots.0
+      for (state, key) in [(read.slots.0, a), (read.slots.1, b)] {
+        let t = state.transport, sample = Sample(transport: t, file: state.file)
+        guard t.owner == owner, t.output_stream_epoch == epoch,
+          t.source_id == key.source, t.generation == key.generation,
+          t.accepted_source_id == key.source, t.accepted_generation == key.generation,
+          state.file.source_id == key.source, state.file.generation == key.generation,
+          t.completed_structural_sequence == t.accepted_structural_sequence,
+          t.device_result == SQ_DEVICE_OK.rawValue, sample.ready, !sample.eof, !t.cueHeld,
+          t.source_frame < Double(state.file.source_frames), t.top_gesture == 0, t.rim_gesture == 0 else { return no }
+      }
+      guard incoming.transport.traversal_revision == traversal, incoming.transport.playing == 0,
+        outgoing.transport.playing != 0,
+        admit() else { return no }
+      func key(_ t: sq_transport_snapshot_v1) -> sq_transport_entrance_slot_v1 {
+        .init(source_id: t.source_id, generation: t.generation, traversal_revision: t.traversal_revision)
+      }
+      var command = sq_transport_entrance_play_v1(output_stream_epoch: epoch,
+        slots: (key(read.slots.0.transport), key(read.slots.1.transport)), incoming: slot, reserved: 0)
+      var sequence: UInt64 = 0
+      guard let result = withEntrance({ submit(host, owner, &command, &sequence) }) else { return no }
+      guard result == transportOK else {
+        guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+        return no
+      }
+      guard sequence > incoming.transport.completed_structural_sequence else { throw SignedQueueError("native_receipt") }
+      straightPlayVetoed = true
+      if left {
+        straightPrimaryPlay = (.init(epoch: epoch, source: a), sequence, traversal)
+      } else {
+        peer.midiVisible = false
+        peer.recordPeerCommand(sequence)
+        peer.ordinary = (sequence, .play, true)
+      }
+      return ["status": "submitted", "sequence": Int64(sequence), "outputEpoch": Int64(epoch)]
     case .state(let stripVisit):
       guard let read = try pollBoth(host, v2) else { return pending }
       let a = read.slots.0.transport, b = read.slots.1.transport
@@ -1469,6 +1585,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         ["sourceId": Int64(t.source_id), "generation": Int64(t.generation)]
       }
       var wire: [String: Any] = ["status": "ready", "outputEpoch": epoch, "slotA": key(a), "slotB": key(b)]
+      if supportsEntrance { wire["mixInVersion"] = 1 }
       if mixer.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
       if mixer.gainSubmit != nil { wire["mixerGainVersion"] = 1 }
       if let stripVisit {
@@ -1480,11 +1597,25 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         }
       }
       return wire
-    case .submit(var command):
+    case .submit(var command, let previous):
+      if let previous {
+        // A manual cut may have entered on the native lane before Flutter
+        // observed it. Never retry an entrance against that newer receipt.
+        let a = Queue.DeckBSource(source: command.slots.0.source_id, generation: command.slots.0.generation)
+        let b = Queue.DeckBSource(source: command.slots.1.source_id, generation: command.slots.1.generation)
+        guard try settleMixerJournal(host, mixer), let prior = settledCrossfader?.admission,
+          prior.sequence == previous, prior.epoch == command.output_stream_epoch, prior.scope == .pair(a, b),
+          let both = try pollBoth(host, v2),
+          both.slots.0.transport.ordinaryPlaying, both.slots.1.transport.ordinaryPlaying,
+          admit() else { return ["status": "unavailable"] }
+      }
       if replacingPrimary && command.slot != Self.slotB { return pending }
       let submit: SignedQueueNativeAPI.Mixer.Submit
       // The legacy submitters intentionally refuse Gain, even when EQ is available.
-      if command.operation == UInt32(SQ_TRANSPORT_MIXER_GAIN) {
+      if previous != nil {
+        guard supportsEntrance, let entranceSubmit = mixer.entranceSubmit else { return ["status": "unavailable"] }
+        submit = entranceSubmit
+      } else if command.operation == UInt32(SQ_TRANSPORT_MIXER_GAIN) {
         guard let gainSubmit = mixer.gainSubmit else { return ["status": "unavailable"] }
         submit = gainSubmit
       } else if command.operation >= UInt32(SQ_TRANSPORT_MIXER_EQ_LOW) {
@@ -1502,7 +1633,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         command.slot == Self.slotB ? .standby(b) : .primary(a)
       let epoch = command.output_stream_epoch
       let crossfader = command.slot == SQ_TRANSPORT_MIXER_PAIR ? command : nil
-      let wireSequence = try submitMixer(host, mixer, &command, submit: submit, admit: admit) {
+      let wireSequence = try submitMixer(host, mixer, &command, submit: submit, admit: admit, gate: withEntrance) {
         .normal(MixerAdmission(sequence: $0, epoch: epoch, scope: scope, crossfader: crossfader))
       }
       guard let wireSequence else {
@@ -1659,14 +1790,15 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   // records one typed obligation before either family can write again.
   private func submitMixer(_ host: OpaquePointer, _ mixer: SignedQueueNativeAPI.Mixer,
       _ command: inout sq_transport_mixer_command_v1, submit: SignedQueueNativeAPI.Mixer.Submit? = nil,
-      admit: () -> Bool = { true }, physical: Bool = false, _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
+      admit: () -> Bool = { true }, physical: Bool = false,
+      gate: (() -> sq_transport_result) -> sq_transport_result? = { $0() }, _ admission: (UInt64) -> PendingMixer) throws -> Int64? {
       guard try settleMixerJournal(host, mixer) else {
       if !physical { yieldPhysicalToDesktop() }
       return nil
       }
     guard admit() else { throw SignedQueueError("flx4_expired") }
     var sequence: UInt64 = 0
-    let result = (submit ?? mixer.submit)(host, owner, &command, &sequence)
+    guard let result = gate({ (submit ?? mixer.submit)(host, owner, &command, &sequence) }) else { throw SignedQueueError("entrance_unavailable") }
     guard result == transportOK else {
       guard sequence == 0 else { throw SignedQueueError("native_receipt") }
       if result == transportBusy { return nil }
@@ -1689,7 +1821,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   // The same owner lane handles the route, assignment, submit and observation.
   // Only the initial activation can open output; none of these methods can.
-  func pfl(_ request: SignedQueueTransport.PFLRequest, canSubmit: Bool) throws -> [String: Any] {
+  func pfl(_ request: SignedQueueTransport.PFLRequest, canSubmit: Bool, admit: () -> Bool) throws -> [String: Any] {
     let unavailable = ["status": "unavailable"]
     let pending = ["status": "pending"]
     guard headphoneOutput != nil, let route = api.headphoneRoute, let mixer = api.mixer,
@@ -1747,7 +1879,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       if slot == Self.slotA { command.slots.0 = assignment } else { command.slots.1 = assignment }
       let submitted: Int64?
       do {
-        submitted = try submitMixer(host, mixer, &command) {
+        submitted = try submitMixer(host, mixer, &command, admit: admit) {
           .phones(PFLAdmission(key: key, sequence: $0, enabled: enabled))
         }
       } catch let error as SignedQueueError where error.nativeResult == UInt32(SQ_TRANSPORT_ROUTE_UNAVAILABLE) {
@@ -1769,6 +1901,23 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   // Loop marks are callback evidence, never a projection of a requested frame
   // or of a host-wide frontier. The native journal has one receipt per slot.
+  // A bounded admission log on the same serial lane as native submit. A
+  // resolve for an unseen ID tombstones it before reporting non-admission.
+  private struct LoopRequestKey: Equatable {
+    let id, epoch, source, generation, traversal: UInt64
+    let operation: UInt32
+    let start, end: Double?
+    init(_ id: UInt64, _ c: sq_transport_loop_command_v1, _ range: SignedQueueTransport.LoopRange?) {
+      self.id = id; epoch = c.output_stream_epoch; source = c.source_id; generation = c.generation
+      traversal = c.traversal_revision; operation = c.operation; start = range?.start; end = range?.end
+    }
+  }
+  private enum LoopAdmission { case open, uncertain, retired }
+  // A newer refused or never-delivered request cannot erase the last actual admission.
+  private var admittedLoop: [UInt32: (key: LoopRequestKey, sequence: Int64)] = [:]
+  private var loopRequests: [UInt32: (key: LoopRequestKey, admission: LoopAdmission)] = [:]
+  private var lastLoopSubmission: [UInt32: UInt64] = [:]
+
   func manualLoop(_ request: SignedQueueTransport.LoopRequest, canSubmit: Bool) throws -> [String: Any] {
     let slot = request.slot
     let pending = ["status": "pending"]
@@ -1781,43 +1930,101 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let assignment = slot == Self.slotA ? primaryAssignment : b?.assignment
     switch request {
     case .state:
-      return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2)
-    case .submit(var command, let operation):
-      guard id?.source == command.source_id, id?.generation == command.generation else {
-        throw SignedQueueError("stale_source")
+      return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2,
+                                  minimumSequence: lastLoopSubmission[slot] ?? 0, loop: loop)
+    case .resolve(let command, let operation, let range, let request):
+      guard id?.source == command.source_id, id?.generation == command.generation else { throw SignedQueueError("stale_source") }
+      guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      let key = LoopRequestKey(request, command, range)
+      var wire = loopIdentity(command, operation)
+      wire["loopRequest"] = Int64(request)
+      if let admitted = admittedLoop[slot], admitted.key.id == request {
+        guard admitted.key == key else { throw SignedQueueError("loop_request_mismatch") }
+        wire["status"] = "submitted"; wire["sequence"] = admitted.sequence; return wire
+      }
+      if let prior = loopRequests[slot], prior.key.id >= request {
+        guard prior.key.id == request else { wire["status"] = "superseded"; return wire }
+        guard prior.key == key else { throw SignedQueueError("loop_request_mismatch") }
+        switch prior.admission {
+        case .uncertain: return pending
+        case .open, .retired: break
+        }
+      }
+      loopRequests[slot] = (key, .retired)
+      wire["status"] = "not_submitted"
+      return wire
+    case .submit(var command, let operation, let range, let request):
+      guard id?.source == command.source_id, id?.generation == command.generation else { throw SignedQueueError("stale_source") }
+      guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      let key = request.map { LoopRequestKey($0, command, range) }
+      if let key {
+        if let admitted = admittedLoop[slot], admitted.key.id == key.id {
+          guard admitted.key == key else { throw SignedQueueError("loop_request_mismatch") }
+          var wire = loopIdentity(command, operation)
+          wire["status"] = "replayed"; wire["sequence"] = admitted.sequence; return wire
+        }
+        if let prior = loopRequests[slot], prior.key.id >= key.id {
+          guard prior.key == key else { throw SignedQueueError("loop_request_mismatch") }
+          switch prior.admission {
+          case .open: break
+          case .uncertain, .retired: throw SignedQueueError("loop_request_closed")
+          }
+        }
+        loopRequests[slot] = (key, .open)
       }
       guard canSubmit, assignment != nil, b?.reachedReady != false, b?.ordinary == nil,
         b?.pendingTraversal == nil else { return pending }
       var sequence: UInt64 = 0
-      let result = loop.submit(host, owner, &command, &sequence)
+      let result: sq_transport_result
+      if let range {
+        guard let submit = api.loopRangeSubmit else { throw SignedQueueError("beat_loop_unavailable") }
+        result = submit(host, owner, &command, range.start, range.end, &sequence)
+      } else {
+        result = loop.submit(host, owner, &command, &sequence)
+      }
       guard result == transportOK else {
-        guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+        guard sequence == 0 else {
+          if let key { loopRequests[slot] = (key, .uncertain) }
+          throw SignedQueueError("native_receipt")
+        }
         if result == transportBusy { return pending }
+        if let key { loopRequests[slot] = (key, .retired) }
         let code: String
         switch Int(result) {
         case SQ_TRANSPORT_STALE_SOURCE: code = "stale_source"
         case SQ_TRANSPORT_STALE_EPOCH: code = "stale_epoch"
         case SQ_TRANSPORT_STALE_TRAVERSAL: code = "stale_traversal"
         case SQ_TRANSPORT_BAD_STATE: code = "loop_conflict"
+        case SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE where range != nil: code = "loop_range_unavailable"
         case SQ_TRANSPORT_DEVICE_ERROR: code = "output_failed"
         default: code = "native_refused"
         }
         throw SignedQueueError(code, nativeResult: result)
       }
       guard sequence > command.traversal_revision, let wireSequence = Int64(exactly: sequence) else {
+        if let key { loopRequests[slot] = (key, .uncertain) }
         throw SignedQueueError("native_receipt")
       }
+      admittedLoop[slot] = key.map { ($0, wireSequence) }
+      if let key { loopRequests[slot] = (key, .retired) }
       b?.recordPeerCommand(sequence)
-      if operation == .out { b?.pendingTraversal = .loopJump(command, sequence) }
+      lastLoopSubmission[slot] = sequence
+      if operation == .out || operation == .range { b?.pendingTraversal = .loopJump(command, range, sequence) }
       var wire = loopIdentity(command, operation)
       wire["status"] = "submitted"
       wire["sequence"] = wireSequence
       return wire
-    case .observe(let command, let operation, let sequence):
+    case .observe(let command, let operation, let range, let sequence, let request):
       guard id?.source == command.source_id, id?.generation == command.generation else {
         throw SignedQueueError("stale_source")
       }
       guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      if let request {
+        guard let admission = admittedLoop[slot], admission.key.id == request else { return ["status": "superseded"] }
+        guard admission.key == LoopRequestKey(request, command, range), admission.sequence == Int64(sequence) else {
+          throw SignedQueueError("loop_request_mismatch")
+        }
+      }
       var receipt = sq_transport_loop_receipt_v1()
       let result = loop.read(host, owner, slot, &receipt)
       if result == transportBusy { return pending }
@@ -1834,7 +2041,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       guard receipt.command_traversal_revision == command.traversal_revision else {
         throw SignedQueueError("stale_traversal")
       }
-      guard exactLoopReceipt(receipt, command, sequence),
+      guard exactLoopReceipt(receipt, command, range, sequence),
         let frontier = Int64(exactly: receipt.completed_structural_sequence) else {
         throw SignedQueueError("native_receipt")
       }
@@ -1850,13 +2057,15 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   private func performanceState(_ slot: UInt32, id: Queue.DeckBSource?, assignment: UInt64?,
-                                b: Standby?, host: OpaquePointer, v2: SignedQueueNativeAPI.TwoSlot) throws -> [String: Any] {
+                                b: Standby?, host: OpaquePointer, v2: SignedQueueNativeAPI.TwoSlot,
+                                minimumSequence: UInt64 = 0, cueTarget: Double? = nil, loop: SignedQueueNativeAPI.ManualLoop? = nil) throws -> [String: Any] {
     let pending = ["status": "pending"]
     guard let id else { return ["status": "unassigned"] }
     guard let assignment, b?.reachedReady != false, let both = try pollBoth(host, v2) else { return pending }
     let read = slot == Self.slotA ? both.slots.0 : both.slots.1
     let t = read.transport, f = read.file
-    guard t.completed_structural_sequence >= max(assignment, t.traversal_revision) else { return pending }
+    guard t.completed_structural_sequence >= minimumSequence,
+      t.completed_structural_sequence >= max(assignment, t.traversal_revision) else { return pending }
     guard t.device_result == SQ_DEVICE_OK.rawValue,
       t.transport_flags & UInt32(SQ_TRANSPORT_OUTPUT_STARTED) != 0 else {
       throw SignedQueueError("output_failed", nativeResult: t.device_result)
@@ -1871,8 +2080,37 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     if f.phase == SQ_TRANSPORT_FILE_FAILED {
       throw SignedQueueError("decode_failed", decoderStatus: f.decoder_status)
     }
-    return ["status": "ready", "sourceId": Int64(id.source), "generation": Int64(id.generation),
+    var status = "ready"
+    if let target = cueTarget {
+      guard f.source_frames > 0, target < Double(f.source_frames) else { return ["status": "target_unavailable"] }
+      if target < Double(f.window_first_frame) ||
+        min(floor(target) + 1, Double(f.source_frames - 1)) >= Double(f.window_end_frame) {
+        guard api.stagedTransportCue != nil else { return ["status": "target_unavailable"] }
+        status = "stageable" // eligibility, not decoded coverage or callback READY
+      }
+    }
+    var wire: [String: Any] = ["status": status, "sourceId": Int64(id.source), "generation": Int64(id.generation),
       "outputEpoch": epoch, "traversalRevision": traversal]
+    if let loop {
+      // IN, re-mark and EXIT need not advance traversal. Only the post-block
+      // loop journal versions the marks; never rediscover the pre-submit state.
+      guard t.accepted_structural_sequence == t.completed_structural_sequence else { return pending }
+      var r = sq_transport_loop_receipt_v1()
+      let result = loop.read(host, owner, slot, &r)
+      if result == transportBusy { return pending }
+      try check(result)
+      let current = r.output_stream_epoch == t.output_stream_epoch && r.source_id == id.source &&
+        r.generation == id.generation && r.traversal_revision == t.traversal_revision
+      guard r.slot == slot, r.sequence <= r.completed_structural_sequence,
+        let sequence = Int64(exactly: r.sequence) else { throw SignedQueueError("native_receipt") }
+      wire["loopMarkSequence"] = current ? sequence : Int64(0)
+      if api.loopRangeSubmit != nil {
+        wire["beatLoop"] = true
+        // Resolve 4D's operation and mark ticket from the same post-block read.
+        wire["fourBeatIdle"] = !(current && sequence != 0 && r.loop_in_frame >= 0)
+      }
+    }
+    return wire
   }
 
   // The native slot journal is the receipt owner. Observe matches the full
@@ -1905,12 +2143,13 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     _ = window(host, owner, &command, pad.ticket, UInt32(SQ_TRANSPORT_HOTCUE_CANCEL), &sequence)
   }
 
-  func hotCue(_ request: SignedQueueTransport.HotCueRequest, canSubmit: Bool, input: UUID?, physical: UUID?,
+  func hotCue(_ request: SignedQueueTransport.HotCueRequest, canSubmit: Bool, transportCue: Bool = false, input: UUID?, physical: UUID?, contact: UUID? = nil,
+              performPress: ((sq_transport_hotcue_command_v1, () -> sq_transport_result) throws -> sq_transport_result)? = nil,
               admitsPhysical: (sq_transport_hotcue_command_v1, Bool) -> Bool) throws -> [String: Any] {
     let slot = request.slot
     let pending = ["status": "pending"]
-    guard let v2 = api.twoSlot, let cue = api.hotCue else { return ["status": "unavailable"] }
-    cancelPreparedPads(unless: input)
+    guard let v2 = api.twoSlot, let cue = transportCue ? api.transportCue : api.hotCue else { return ["status": "unavailable"] }
+    if !transportCue { cancelPreparedPads(unless: input) }
     if case .window(let c, let ticket, .cancel) = request {
       if let pad = preparedPads[slot], pad.ticket == ticket, sameCueCommand(pad.command, c) { cancelPreparedPad(slot) }
       return ["status": "cancelled"]
@@ -1922,24 +2161,62 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let id = slot == Self.slotA ? Queue.DeckBSource(source: source, generation: generation) : b?.source
     let assignment = slot == Self.slotA ? primaryAssignment : b?.assignment
     switch request {
-    case .state:
-      return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2)
+    case .state(_, let target):
+      return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2, cueTarget: target)
+    case .cancel(let command):
+      guard id?.source == command.source_id, id?.generation == command.generation else { throw SignedQueueError("stale_source") }
+      try cancelCueWindow(host, command, contact: contact)
+      return ["status": "cancelled"]
     case .submit, .window:
       var command: sq_transport_hotcue_command_v1
       let stage: (UInt64, Queue.HotCueWindowAction)?
+      var commitStaged = false
       switch request {
-      case .submit(let c): (command, stage) = (c, nil)
+      case .submit(let c, let commit): (command, stage, commitStaged) = (c, nil, commit)
       case .window(let c, let ticket, let action): (command, stage) = (c, (ticket, action))
       default: preconditionFailure("not a cue request")
       }
       guard id?.source == command.source_id, id?.generation == command.generation else {
         throw SignedQueueError("stale_source")
       }
+      if transportCue, let contact, let prior = cueAdmissions[slot], prior.2 == contact,
+        sameCueCommand(prior.0, command) {
+        var wire = hotCueIdentity(command)
+        wire["status"] = "submitted"; wire["sequence"] = Int64(prior.1)
+        return wire // Historical admission only, never a second native call.
+      }
       guard canSubmit, assignment != nil, b?.reachedReady != false, b?.ordinary == nil,
         b?.pendingTraversal == nil else { return pending }
       var sequence: UInt64 = 0
       let result: sq_transport_result
-      if let (ticket, action) = stage {
+      let cueStage = transportCue && command.reserved == SQ_TRANSPORT_CUE_PRESS ? api.stagedTransportCue : nil
+      if transportCue {
+        if command.reserved == SQ_TRANSPORT_CUE_RELEASE, let prior = cueAdmissions[slot],
+          prior.2 != contact { return ["status": "superseded"] }
+        guard admitsPhysical(command, false) else { throw SignedQueueError("flx4_expired") }
+        var native = command
+        if commitStaged {
+          guard cueStage != nil else { return ["status": "unavailable"] }
+          guard let staged = stagedCuePresses[slot], staged.contact == contact,
+            sameCueCommand(staged.command, command) else { throw SignedQueueError("cue_conflict") }
+          native.reserved = UInt32(SQ_TRANSPORT_CUE_COMMIT_STAGED)
+        }
+        if command.reserved == SQ_TRANSPORT_CUE_PRESS {
+          guard let performPress else { throw SignedQueueError("flx4_expired") }
+          // Another contact cannot adopt an abandoned private decode with the
+          // same target and traversal. The worker retains its bank until exit.
+          var cancelError: Error?
+          result = try performPress(command) {
+            if let staged = self.stagedCuePresses[slot], staged.contact != contact,
+              staged.command.source_id == command.source_id, staged.command.generation == command.generation {
+              do { try self.cancelCueWindow(host, staged.command, contact: staged.contact) }
+              catch { cancelError = error; return sq_transport_result(SQ_TRANSPORT_BAD_STATE) }
+            }
+            return (cueStage ?? cue.submit)(host, owner, &native, &sequence)
+          }
+          if let cancelError { throw cancelError }
+        } else { result = cue.submit(host, owner, &native, &sequence) }
+      } else if let (ticket, action) = stage {
         guard let window = api.hotCueWindow else { return ["status": "unavailable"] }
         guard let input else { throw SignedQueueError("flx4_expired") }
         let previous = preparedPads[slot]
@@ -1977,12 +2254,24 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       guard result == transportOK else {
         guard sequence == 0 else { throw SignedQueueError("native_receipt") }
         if result == transportBusy { return pending }
+        if cueStage != nil && (result == SQ_TRANSPORT_CUE_STAGING || result == SQ_TRANSPORT_CUE_STAGED) {
+          var wire = hotCueIdentity(command)
+          stagedCuePresses[slot] = (command, contact, physical == nil ? input : nil)
+          wire["status"] = result == SQ_TRANSPORT_CUE_STAGED ? "staged" : "staging"
+          return wire
+        }
+        // Commit was checked against this exact contact and command above.
+        // Native refused it definitively; a best-effort Cancel may never arrive.
+        if commitStaged && result == SQ_TRANSPORT_BAD_STATE {
+          do { try cancelCueWindow(host, command, contact: contact) }
+          catch { stagedCuePresses.removeValue(forKey: slot) } // Preserve the definitive Commit refusal below.
+        }
         let code: String
         switch Int(result) {
         case SQ_TRANSPORT_STALE_SOURCE: code = "stale_source"
         case SQ_TRANSPORT_STALE_EPOCH: code = "stale_epoch"
         case SQ_TRANSPORT_STALE_TRAVERSAL: code = "stale_traversal"
-        case SQ_TRANSPORT_BAD_STATE: code = "hotcue_conflict"
+        case SQ_TRANSPORT_BAD_STATE: code = transportCue ? "cue_conflict" : "hotcue_conflict"
         case SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE: code = "hotcue_target_unavailable"
         case SQ_TRANSPORT_DEVICE_ERROR: code = "output_failed"
         default: code = "native_refused"
@@ -1993,16 +2282,40 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         throw SignedQueueError("native_receipt")
       }
       b?.recordPeerCommand(sequence)
+      if transportCue {
+        stagedCuePresses.removeValue(forKey: slot)
+        cueAdmissions[slot] = (command, sequence, contact)
+      }
       b?.pendingTraversal = .hotCue(command, sequence)
       var wire = hotCueIdentity(command)
       wire["status"] = "submitted"
       wire["sequence"] = wireSequence
       return wire
-    case .observe(let command, let sequence):
+    case .observe(let command, let requestedSequence):
       guard id?.source == command.source_id, id?.generation == command.generation else {
         throw SignedQueueError("stale_source")
       }
       guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      let sequence: UInt64
+      if transportCue {
+        // Lost submit replies are recoverable, never grounds to resend. The
+        // serialized lane knows whether this exact edge ever entered the FIFO.
+        guard let (admitted, accepted, capture) = cueAdmissions[slot], capture == contact, sameCueCommand(admitted, command) else {
+          // A lost staging reply cannot arm a deferred Press. Retire its
+          // exact unadmitted worker job before authorizing another contact.
+          if requestedSequence != 0, let newer = cueAdmissions[slot], newer.1 > requestedSequence {
+            return ["status": "superseded"]
+          }
+          if requestedSequence == 0 && command.reserved == SQ_TRANSPORT_CUE_PRESS {
+            try cancelCueWindow(host, command, contact: contact)
+          }
+          return ["status": "not_submitted"]
+        }
+        guard requestedSequence == 0 || requestedSequence == accepted else { return ["status": "not_submitted"] }
+        sequence = accepted
+      } else {
+        sequence = requestedSequence
+      }
       var receipt = sq_transport_hotcue_receipt_v1()
       let result = cue.read(host, owner, slot, &receipt)
       if result == transportBusy { return pending }
@@ -2024,13 +2337,28 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       wire["sequence"] = Int64(sequence)
       wire["structuralSequence"] = frontier
       wire["traversalRevision"] = Int64(receipt.traversal_revision)
+      if transportCue { wire["audition"] = receipt.reserved == 1 }
       return wire
     }
   }
 
+  private func cancelCueWindow(_ host: OpaquePointer, _ command: sq_transport_hotcue_command_v1, contact: UUID?) throws {
+    guard let stage = api.stagedTransportCue, let staged = stagedCuePresses[command.slot],
+      staged.contact == contact, sameCueCommand(staged.command, command) else { return }
+    var native = command, sequence: UInt64 = 0
+    native.reserved = UInt32(SQ_TRANSPORT_CUE_CANCEL_STAGED)
+    let result = stage(host, owner, &native, &sequence)
+    guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+    // A failed or retired file has no admissible staging work.
+    if result != SQ_TRANSPORT_BAD_STATE { try check(result) }
+    stagedCuePresses.removeValue(forKey: command.slot)
+  }
+
   private func hotCueIdentity(_ c: sq_transport_hotcue_command_v1) -> [String: Any] {
-    ["outputEpoch": Int64(c.output_stream_epoch), "sourceId": Int64(c.source_id),
+    var wire: [String: Any] = ["outputEpoch": Int64(c.output_stream_epoch), "sourceId": Int64(c.source_id),
       "generation": Int64(c.generation), "commandTraversalRevision": Int64(c.traversal_revision), "targetFrame": c.target_frame]
+    if c.reserved != 0 { wire["operation"] = c.reserved == SQ_TRANSPORT_CUE_PRESS ? "press" : "release" }
+    return wire
   }
 
   private func sameCueCommand(_ k: sq_transport_hotcue_command_v1, _ c: sq_transport_hotcue_command_v1) -> Bool {
@@ -2043,7 +2371,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
                                   _ sequence: UInt64) -> Bool {
     let k = r.command, applied = r.result == SQ_TRANSPORT_HOTCUE_APPLIED
     return r.sequence == sequence && r.completed_structural_sequence >= sequence &&
-      r.reserved == 0 &&
+      (r.reserved == 0 || (r.reserved == 1 && applied && c.reserved == SQ_TRANSPORT_CUE_PRESS)) &&
       sameCueCommand(k, c) && (applied || r.result == SQ_TRANSPORT_HOTCUE_REFUSED) &&
       r.traversal_revision == (applied ? sequence : c.traversal_revision)
   }
@@ -2054,9 +2382,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   private func exactLoopReceipt(_ r: sq_transport_loop_receipt_v1, _ c: sq_transport_loop_command_v1,
-                                _ sequence: UInt64) -> Bool {
+                                _ range: Queue.LoopRange?, _ sequence: UInt64) -> Bool {
     let applied = r.result == SQ_TRANSPORT_LOOP_APPLIED
-    let out = c.operation == SQ_TRANSPORT_LOOP_OUT
+    let out = c.operation == SQ_TRANSPORT_LOOP_OUT || c.operation == SQ_TRANSPORT_LOOP_RANGE
+    if applied, let range, r.loop_in_frame != range.start || r.loop_out_frame != range.end { return false }
     return r.sequence == sequence && r.completed_structural_sequence >= sequence && r.reserved == 0 &&
       r.slot == c.slot && r.operation == c.operation && r.output_stream_epoch == c.output_stream_epoch &&
       r.source_id == c.source_id && r.generation == c.generation &&
@@ -2077,14 +2406,14 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let applied: Bool
     let epoch: UInt64, oldTraversal: UInt64
     switch pending {
-    case .loopJump(let c, _):
+    case .loopJump(let c, let range, _):
       guard let loop = api.manualLoop else { return }
       var r = sq_transport_loop_receipt_v1()
       result = loop.read(host, owner, Self.slotB, &r)
-      applied = exactLoopReceipt(r, c, sequence) && r.result == SQ_TRANSPORT_LOOP_APPLIED
+      applied = exactLoopReceipt(r, c, range, sequence) && r.result == SQ_TRANSPORT_LOOP_APPLIED
       (epoch, oldTraversal) = (c.output_stream_epoch, c.traversal_revision)
     case .hotCue(let c, _):
-      guard let cue = api.hotCue else { return }
+      guard let cue = c.reserved == 0 ? api.hotCue : api.transportCue else { return }
       var r = sq_transport_hotcue_receipt_v1()
       result = cue.read(host, owner, Self.slotB, &r)
       applied = exactHotCueReceipt(r, c, sequence) && r.result == SQ_TRANSPORT_HOTCUE_APPLIED
@@ -2107,7 +2436,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         b.traversalRimReturn = (old, t.rim_gesture, sequence)
       }
     }
-    observeDeckBInput(b, status)
+    observeDeckBInput(b, status, sampledPlayReceipt: false)
   }
 
   func deckBInput() -> FLX4DeckBInput? {
@@ -2200,11 +2529,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       // EOF can win between the exact read and a fresh rim submission.
       return (transportBusy, 0)
     }
-    if result != transportBusy { b.midiVisible = false }
+    if result != transportBusy && result != SQ_TRANSPORT_JOG_CUE_CONFLICT { b.midiVisible = false }
     return (result == transportOK ? badState : result, 0)
   }
 
-  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt) {
+  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt, sampledPlayReceipt: Bool = true) {
     // TOP_BEGIN reserves the next input traversal on admission. A passive
     // desktop read can still see the predecessor until that block completes.
     guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal,
@@ -2215,8 +2544,13 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       guard cursor.completed >= ordinary.sequence, !inGesture else { return }
       switch ordinary.action {
       case .play:
-        guard cursor.playing || Sample(transport: t, file: .init()).eof else { return }
-        b.firstPlayAcknowledged = true
+        if ordinary.conditional {
+          guard sampledPlayReceipt else { return }
+          if cursor.appliedPlaySequence == ordinary.sequence { b.firstPlayAcknowledged = true }
+        } else {
+          guard cursor.playing || Sample(transport: t, file: .init()).eof else { return }
+          b.firstPlayAcknowledged = true
+        }
       case .pause:
         guard !cursor.playing else { return }
       case .seekPaused(let frame):
@@ -2627,7 +2961,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         guard sequence > cursor.completed else { throw SignedQueueError("native_receipt") }
         b.midiVisible = false
         b.recordPeerCommand(sequence)
-        b.ordinary = (sequence, playing ? .play : .pause)
+        b.ordinary = (sequence, playing ? .play : .pause, false)
       case SQ_TRANSPORT_STALE_TRAVERSAL: try check(result, code: "stale_traversal")
       case SQ_TRANSPORT_STALE_EPOCH: try check(result, code: "stale_epoch")
       case SQ_TRANSPORT_STALE_SOURCE: try check(result, code: "stale_source")
@@ -2679,7 +3013,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
             b.base = command.value
           }
         case .play, .pause, .seekPaused:
-          b.ordinary = (sequence, action)
+          b.ordinary = (sequence, action, false)
         }
       }
     case .stage, .detach: preconditionFailure("handled above")
@@ -2739,7 +3073,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         t.top_gesture == 0, t.rim_gesture == 0 else { throw SignedQueueError("native_receipt") }
       b.reachedReady = true
     }
-    let stable = ready && !Sample(transport: t, file: f).eof && t.source_frame < Double(extent.frames) &&
+    let stable = !t.cueHeld && ready && !Sample(transport: t, file: f).eof && t.source_frame < Double(extent.frames) &&
       t.top_gesture == 0 && t.rim_gesture == 0 && b.ordinary == nil && b.pendingTraversal == nil &&
       t.completed_structural_sequence >= max(t.traversal_revision, b.peerSequence)
     let peer: Queue.PrimaryPeerFence? = stable
@@ -2781,7 +3115,7 @@ final class SignedQueueTransport {
     var appliedPlaySequence: UInt64 = 0
     var sourceFrame: Double { native.source_frame }
     // Renderer motion, not the ordinary Play intent that a top grab restores.
-    var playing: Bool { native.playing != 0 }
+    var playing: Bool { native.ordinaryPlaying }
     var traversal: UInt64 { native.traversal_revision }
     var outputEpoch: UInt64 { native.output_stream_epoch }
     var completed: UInt64 { native.completed_structural_sequence }
@@ -2893,7 +3227,8 @@ final class SignedQueueTransport {
   }
 
   fileprivate enum MixerRequest {
-    case state(stripVisit: Int64?), submit(sq_transport_mixer_command_v1), observe(epoch: UInt64, sequence: UInt64)
+    case start(slot: UInt32, epoch: UInt64, a: DeckBSource, b: DeckBSource, traversal: UInt64)
+    case state(stripVisit: Int64?), submit(sq_transport_mixer_command_v1, previous: UInt64? = nil), observe(epoch: UInt64, sequence: UInt64)
   }
 
   fileprivate struct HeadphoneOutput {
@@ -2926,26 +3261,30 @@ final class SignedQueueTransport {
   }
 
   fileprivate enum LoopOperation: String {
-    case `in`, out, exit
+    case `in`, out, exit, range
 
     var native: UInt32 {
       switch self {
       case .in: return UInt32(SQ_TRANSPORT_LOOP_IN)
       case .out: return UInt32(SQ_TRANSPORT_LOOP_OUT)
       case .exit: return UInt32(SQ_TRANSPORT_LOOP_EXIT)
+      case .range: return UInt32(SQ_TRANSPORT_LOOP_RANGE)
       }
     }
   }
 
+  fileprivate typealias LoopRange = (start: Double, end: Double)
+
   fileprivate enum LoopRequest {
     case state(UInt32)
-    case submit(sq_transport_loop_command_v1, LoopOperation)
-    case observe(sq_transport_loop_command_v1, LoopOperation, UInt64)
+    case submit(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64?)
+    case resolve(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64)
+    case observe(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64, UInt64?)
 
     var slot: UInt32 {
       switch self {
       case .state(let slot): return slot
-      case .submit(let c, _), .observe(let c, _, _): return c.slot
+      case .submit(let c, _, _, _), .resolve(let c, _, _, _), .observe(let c, _, _, _, _): return c.slot
       }
     }
   }
@@ -2962,23 +3301,24 @@ final class SignedQueueTransport {
   }
 
   fileprivate enum HotCueRequest {
-    case state(UInt32)
-    case submit(sq_transport_hotcue_command_v1)
+    case state(UInt32, target: Double? = nil)
+    case submit(sq_transport_hotcue_command_v1, commitStaged: Bool = false)
     case window(sq_transport_hotcue_command_v1, UInt64, HotCueWindowAction)
     case observe(sq_transport_hotcue_command_v1, UInt64)
+    case cancel(sq_transport_hotcue_command_v1)
 
     var requiresRoutedInput: Bool {
       switch self {
       case .submit: return true
       case .window(_, _, let action): return action != .cancel
-      case .state, .observe: return false
+      case .state, .observe, .cancel: return false
       }
     }
 
     var slot: UInt32 {
       switch self {
-      case .state(let slot): return slot
-      case .submit(let c), .observe(let c, _), .window(let c, _, _): return c.slot
+      case .state(let slot, _): return slot
+      case .submit(let c, _), .observe(let c, _), .cancel(let c), .window(let c, _, _): return c.slot
       }
     }
   }
@@ -2996,12 +3336,13 @@ final class SignedQueueTransport {
     case pflOutputs
     case prepare(String, UInt64, UInt64, Double, HeadphoneOutput?, playedTicket: String?, recovery: PrepareKey?)
     case recoverPrepare(PrepareKey)
-    case activate(Double), snapshot, play, pause, seek(Double, Bool?), park, close(terminalObservation: Bool)
+    case activate(Double), snapshot(deferredSequence: UInt64?), play, pause, seek(Double, Bool?), park
+    case close(terminalObservation: Bool, expectedSequence: UInt64? = nil, retry: Bool = false)
     case playedRead(UInt64?), playedAck(UInt64?, through: Int64, final: Bool)
     case deckBAvailability(DeckBSource), deckB(DeckBRequest), unqualifiedDeckBPlayback
-    case mixer(MixerRequest), flx4Input(Int64, nativeCrossfader: Bool)
+    case mixer(MixerRequest), flx4Input(Int64, nativeCrossfader: Bool, pflInput: Bool, browser: Int64?)
     case pfl(PFLRequest)
-    case loop(LoopRequest), hotCue(HotCueRequest)
+    case loop(LoopRequest), hotCue(HotCueRequest), transportCue(HotCueRequest)
   }
   private enum Action {
     case activate(Double), play, pause, seek(Double, Bool?)
@@ -3054,6 +3395,7 @@ final class SignedQueueTransport {
     var operation: Operation?
     var automaticClose = false
     var terminalObservation = false
+    var deferredCutoff: (route: UUID, sequence: UInt64)?
     var replacedPrimary = false
     var continueCutoff: ContinueCutoff?
 
@@ -3062,6 +3404,26 @@ final class SignedQueueTransport {
       self.prepareKey = prepareKey
     }
   }
+
+  // A staged contact can find its taps resident again before Submit reaches
+  // the lane. Fence both Press entry points, not just explicit staged Commit.
+  // Native submit is bounded and never waits for a file read or callback.
+  private struct CuePressKey: Hashable {
+    let token: String
+    let slot: UInt32
+    let contact: UUID?
+    let epoch, source, generation, traversal: UInt64
+    let frame: Double
+
+    init(_ token: String, _ c: sq_transport_hotcue_command_v1, _ contact: UUID?) {
+      self.contact = contact
+      self.token = token
+      (slot, epoch, source, generation, traversal, frame) =
+        (c.slot, c.output_stream_epoch, c.source_id, c.generation, c.traversal_revision, c.target_frame)
+    }
+  }
+  private let cueGate = NSLock()
+  private var cuePresses: [CuePressKey: (ticket: UUID, desktopInput: UUID?)] = [:]
 
   private let lane = DispatchQueue(label: "soundq.signed-queue.stage", qos: .userInitiated)
   private let waveLane = DispatchQueue(label: "soundq.signed-queue.waveform", qos: .utility)
@@ -3196,11 +3558,32 @@ final class SignedQueueTransport {
     }
   }
 
+  // Match a queued desktop Press and a raw physical down against the same
+  // native publication. Preserve the submit lock order: contact, then packet.
+  private func checkCueCutoff(_ lease: Lease, route: UUID, until: DispatchTime = .distantFuture, reserving: Bool,
+                              expectedSequence: UInt64? = nil, cutoff: ContinueCutoff? = nil) throws -> FLX4TransportControl.Cutoff {
+    if case .vacant(let key) = cutoff, try lease.driver.primaryVacancy(key.primary) != key.vacancy { return .ineligible }
+    return try lease.driver.withCueCutoffScope(until: until, expectedSequence: cutoff?.vacantKey?.frontier ?? expectedSequence) { sequence, matches in
+      if case .vacant(let key) = cutoff, !matches(.a, Self.flx4Key(key.primary.epoch, key.primary.source), Int64(key.traversal)) { return .ineligible }
+      if case .pair(let pair) = cutoff, !(matches(.a, Self.flx4Key(pair.primary.epoch, pair.primary.source), Int64(pair.primaryTraversal)) &&
+          matches(.b, Self.flx4Key(pair.primary.epoch, pair.peer), Int64(pair.peerTraversal))) { return .ineligible }
+      cueGate.lock(); defer { cueGate.unlock() }
+      return flx4.checkCueCutoff(route, until: until, reserving: reserving, sequence: sequence, desktopPending: { input in
+        cuePresses.contains { key, capture in
+          guard capture.desktopInput == input, key.token == lease.token else { return false }
+          return matches(key.slot == SQ_TRANSPORT_SLOT_A ? .a : .b,
+            Self.flx4Key(key.epoch, DeckBSource(source: key.source, generation: key.generation)), Int64(key.traversal))
+        } || lease.driver.hasStagedDesktopCue(input, matches: matches)
+      }, matches: matches)
+    }
+  }
+
   func closePrimaryPair(_ token: String, pair: PrimaryContinuePair, reply: @escaping Reply) {
     closePrimary(token, cutoff: .pair(pair), reply: reply)
   }
 
   private func closePrimary(_ token: String, cutoff: ContinueCutoff, reply: @escaping Reply) {
+    let route = flx4.cutoffRoute // Capture before the staging wait, not on a reopened route.
     let complete: Reply = { result in DispatchQueue.main.async { reply(result) } }
     lane.async { [self] in
       do {
@@ -3217,14 +3600,21 @@ final class SignedQueueTransport {
           case .vacant(let key): return lease.driver.canCloseVacant(key)
           }
         }) == true else { throw ownedError("stale_source", lease) }
-        lease.continueCutoff = cutoff
-        var terminalAllowed = true
-        park(lease, flushGestures: false) {
-          if case .pair(let pair) = cutoff {
-            terminalAllowed = lease.driver.agreesWithPhysicalCrossfader(pair,
-              pending: flx4.hasPendingPhysicalCrossfader)
-          }
+        var terminalAllowed = true, failure: Error?
+        let parked = park(lease, flushGestures: false, allowPark: {
+          do {
+            guard case .ready(let pending) = try checkCueCutoff(lease, route: route, reserving: true, cutoff: cutoff) else { return false }
+            if case .pair(let pair) = cutoff {
+              terminalAllowed = lease.driver.agreesWithPhysicalCrossfader(pair, pending: pending)
+            }
+            return true
+          } catch { failure = error; return false }
+        })
+        guard parked else {
+          if let failure { throw failure }
+          complete(.success(["token": token, "drained": false, "status": "deferred"])); return
         }
+        lease.continueCutoff = cutoff
         lease.terminalObservation = terminalAllowed
         lease.closing = (.now() + timeout, complete)
         tick()
@@ -3412,6 +3802,10 @@ final class SignedQueueTransport {
         path.utf8.count <= Int(SQ_TRANSPORT_FILE_MAX_PATH_BYTES),
         let rate = number("baseRate")?.doubleValue, (0.25...4).contains(rate) else { invalid(); return }
       guard Self.validOptionalPlayedTicket(fields) else { invalid(); return }
+      cueGate.lock()
+      cuePresses = cuePresses.filter { $0.key.token != token || $0.key.slot != SQ_TRANSPORT_SLOT_A ||
+        $0.key.source != incumbentSource || $0.key.generation != incumbentGeneration }
+      cueGate.unlock()
       request = .stage(URL(fileURLWithPath: path), rate, NSObject(), playedTicket: fields["playedTicket"] as? String)
     case "primaryObserve": request = .observe
     case "primaryCancel": request = .cancel
@@ -3485,8 +3879,9 @@ final class SignedQueueTransport {
     if Self.primaryMethods.contains(method) { handlePrimary(method, arguments, reply: reply); return true }
     let known = ["prepare", "recoverPrepare", "activate", "snapshot", "play", "pause", "seek", "park", "close", "playedRead", "playedAck",
       "deckBAvailability", "deckBStage", "deckBObserve", "deckBCommit", "deckBPlay", "deckBPause", "deckBDetach",
-      "mixerState", "mixerSubmit", "mixerObserve", "flx4Input", "loopState", "loopSubmit", "loopObserve",
-      "hotCueState", "hotCueSubmit", "hotCueObserve", "hotCuePrepare", "hotCueCommit", "hotCueCancel", "pflState", "pflSubmit", "pflObserve", "pflOutputs"]
+      "mixerState", "mixerSubmit", "mixerEntrance", "mixerStartIncoming", "mixerObserve", "flx4Input", "loopState", "loopSubmit", "loopObserve",
+      "hotCueState", "hotCueSubmit", "hotCueObserve", "hotCuePrepare", "hotCueCommit", "hotCueCancel", "pflState", "pflSubmit", "pflObserve", "pflOutputs",
+      "transportCueState", "transportCueSubmit", "transportCueObserve", "transportCueCommit", "transportCueCancel"]
     guard known.contains(method) else { return false }
     let completion: Reply = { result in DispatchQueue.main.async { reply(result) } }
     guard let fields = arguments as? [String: Any], let request = Self.request(method, fields) else {
@@ -3496,7 +3891,7 @@ final class SignedQueueTransport {
     let token = fields["token"] as? String
     let intent = (fields["flx4Intent"] as? String).flatMap(UUID.init(uuidString:))
     if fields["flx4Intent"] != nil {
-      guard intent != nil, ["deckBPlay", "deckBPause", "mixerSubmit", "hotCueSubmit", "hotCuePrepare", "hotCueCommit"].contains(method),
+      guard intent != nil, ["deckBPlay", "deckBPause", "mixerSubmit", "loopSubmit", "pflSubmit", "hotCueSubmit", "hotCuePrepare", "hotCueCommit", "transportCueSubmit", "transportCueCommit"].contains(method),
         fields["straightPlay"] == nil else {
         completion(.failure(SignedQueueError("invalid_arguments"))); return true
       }
@@ -3504,13 +3899,26 @@ final class SignedQueueTransport {
         completion(.failure(SignedQueueError("invalid_arguments"))); return true
       }
     }
-    // A queued desktop recall has no physical pad offer to fence it. Stamp
-    // the input lifetime before staging, never from a reopened route.
+    // Desktop presses have no physical offer to fence them. Stamp the
+    // input lifetime before staging, never from a reopened route.
     let cueInput: UUID?
-    if case .hotCue(let cue) = request, cue.requiresRoutedInput { cueInput = flx4.hotCueInputEpoch }
+    let mixInRoute = method == "mixerEntrance" || method == "mixerStartIncoming" ? flx4.captureDesktopTempoRoute() : nil
+    if case .close(true, _, _) = request { cueInput = flx4.cutoffRoute }
+    else if case .loop(.submit) = request { cueInput = flx4.hotCueInputEpoch }
+    else if case .pfl(.submit) = request { cueInput = flx4.hotCueInputEpoch }
+    else if case .hotCue(let cue) = request, cue.requiresRoutedInput { cueInput = flx4.hotCueInputEpoch }
+    else if case .transportCue(.submit(let c, _)) = request, c.reserved == SQ_TRANSPORT_CUE_PRESS { cueInput = flx4.hotCueInputEpoch }
     else { cueInput = nil }
+    let contact = (fields["contactId"] as? String).flatMap(UUID.init(uuidString:))
+    if fields["contactId"] != nil {
+      guard case .transportCue = request, contact != nil else {
+        completion(.failure(SignedQueueError("invalid_arguments"))); return true
+      }
+    }
+    let cueClaim = token.flatMap { captureCuePress(request, token: $0, contact: contact, desktopInput: intent == nil ? cueInput : nil) }
     lane.async { [self] in
-      receive(request, token: token, flx4Intent: intent, cueInput: cueInput, reply: completion)
+      defer { if let cueClaim { retireCuePress(cueClaim) } }
+      receive(request, token: token, flx4Intent: intent, cueInput: cueInput, cueClaim: cueClaim, contact: contact, mixInRoute: mixInRoute, reply: completion)
     }
     return true
   }
@@ -3618,6 +4026,33 @@ final class SignedQueueTransport {
     return UUID(uuidString: ticket) != nil
   }
 
+  private func captureCuePress(_ request: Request, token: String, contact: UUID?, desktopInput: UUID?) -> (CuePressKey, UUID)? {
+    cueGate.lock(); defer { cueGate.unlock() }
+    switch request {
+    case .transportCue(.submit(let c, _)) where c.reserved == SQ_TRANSPORT_CUE_PRESS:
+      let key = CuePressKey(token, c, contact), ticket = UUID()
+      cuePresses[key] = (ticket, desktopInput)
+      return (key, ticket)
+    case .transportCue(.cancel(let c)):
+      cuePresses.removeValue(forKey: CuePressKey(token, c, contact))
+    case .park, .close(false, _, _):
+      cuePresses = cuePresses.filter { $0.key.token != token }
+    case .deckB(.detach(let id)):
+      cuePresses = cuePresses.filter {
+        let key = $0.key
+        return key.token != token || key.slot != SQ_TRANSPORT_SLOT_B ||
+          key.source != id.source || key.generation != id.generation
+      }
+    default: break
+    }
+    return nil
+  }
+
+  private func retireCuePress(_ claim: (CuePressKey, UUID)) {
+    cueGate.lock(); defer { cueGate.unlock() }
+    if cuePresses[claim.0]?.ticket == claim.1 { cuePresses.removeValue(forKey: claim.0) }
+  }
+
   private static func request(_ method: String, _ f: [String: Any]) -> Request? {
     func number(_ key: String) -> NSNumber? {
       guard let n = f[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
@@ -3662,9 +4097,12 @@ final class SignedQueueTransport {
     guard let token = f["token"] as? String, UUID(uuidString: token) != nil else { return nil }
     if method == "flx4Input" {
       let native = f["nativeCrossfader"] != nil
-      guard f.count == (native ? 3 : 2), !native || flag("nativeCrossfader") == true,
+      let pfl = f["pflInput"] != nil
+      let browser = id("browserRevision").flatMap { Int64(exactly: $0) }
+      guard f["browserRevision"] == nil || browser != nil,
+        f.count == (native ? 3 : 2) + (browser == nil ? 0 : 1) + (pfl ? 1 : 0), !pfl || flag("pflInput") == true, !native || flag("nativeCrossfader") == true,
         let visit = id("visit") else { return nil }
-      return .flx4Input(Int64(visit), nativeCrossfader: native)
+      return .flx4Input(Int64(visit), nativeCrossfader: native, pflInput: pfl, browser: browser)
     }
     if method == "playedRead" || method == "playedAck" {
       let epoch = id("outputEpoch")
@@ -3690,7 +4128,8 @@ final class SignedQueueTransport {
       if method == "pflObserve", let sequence = id("sequence"), f["enabled"] == nil { return .pfl(.observe(key, sequence)) }
       return nil
     }
-    if method.hasPrefix("loop") || method.hasPrefix("hotCue") {
+    let transportCue = method.hasPrefix("transportCue")
+    if method.hasPrefix("loop") || method.hasPrefix("hotCue") || transportCue {
       let slot: UInt32
       switch f["slot"] as? String {
       case "A": slot = UInt32(SQ_TRANSPORT_SLOT_A)
@@ -3699,13 +4138,34 @@ final class SignedQueueTransport {
       }
       if method == "loopState" { return .loop(.state(slot)) }
       if method == "hotCueState" { return .hotCue(.state(slot)) }
-      if method.hasPrefix("hotCue") {
-        guard f["operation"] == nil else { return nil }
+      if method == "transportCueState" {
+        guard let target = number("targetFrame")?.doubleValue, target.isFinite, target >= 0 else { return nil }
+        return .transportCue(.state(slot, target: target))
+      }
+      if method.hasPrefix("hotCue") || transportCue {
+        let operation: UInt32
+        switch (transportCue, f["operation"] as? String) {
+        case (true, "press"): operation = UInt32(SQ_TRANSPORT_CUE_PRESS)
+        case (true, "release"): operation = UInt32(SQ_TRANSPORT_CUE_RELEASE)
+        case (false, nil) where f["operation"] == nil: operation = 0
+        default: return nil
+        }
         guard let epoch = id("outputEpoch"), let source = id("sourceId"), let generation = id("generation"),
           let traversal = id("traversalRevision"), let target = number("targetFrame")?.doubleValue,
           target.isFinite, target >= 0, f["sourceFrame"] == nil, f["value"] == nil else { return nil }
         let command = sq_transport_hotcue_command_v1(output_stream_epoch: epoch, source_id: source, generation: generation,
-          traversal_revision: traversal, target_frame: target, slot: slot, reserved: 0)
+          traversal_revision: traversal, target_frame: target, slot: slot, reserved: operation)
+        guard !transportCue || f["preparation"] == nil else { return nil }
+        if method == "transportCueSubmit", f["sequence"] == nil { return .transportCue(.submit(command)) }
+        if f["sequence"] == nil && operation == SQ_TRANSPORT_CUE_PRESS {
+          if method == "transportCueCommit" { return .transportCue(.submit(command, commitStaged: true)) }
+          if method == "transportCueCancel" { return .transportCue(.cancel(command)) }
+        }
+        if method == "transportCueObserve" {
+          if f["sequence"] == nil { return .transportCue(.observe(command, 0)) }
+          if let sequence = id("sequence"), sequence > traversal { return .transportCue(.observe(command, sequence)) }
+          return nil
+        }
         if let action = HotCueWindowAction(rawValue: method), let ticket = id("preparation"), f["sequence"] == nil {
           return .hotCue(.window(command, ticket, action))
         }
@@ -3721,10 +4181,21 @@ final class SignedQueueTransport {
         let op = LoopOperation(rawValue: name), f["sourceFrame"] == nil, f["value"] == nil else { return nil }
       let command = sq_transport_loop_command_v1(output_stream_epoch: epoch, source_id: source, generation: generation,
         traversal_revision: traversal, operation: op.native, slot: slot)
-      guard f["loopInFrame"] == nil, f["loopOutFrame"] == nil else { return nil }
-      if method == "loopSubmit", f["sequence"] == nil { return .loop(.submit(command, op)) }
+      let range: LoopRange?
+      if op == .range {
+        guard let start = number("loopInFrame")?.doubleValue, let end = number("loopOutFrame")?.doubleValue,
+          start.isFinite, end.isFinite, start >= 0, end > start else { return nil }
+        range = (start, end)
+      } else {
+        guard f["loopInFrame"] == nil, f["loopOutFrame"] == nil else { return nil }
+        range = nil
+      }
+      let request = id("loopRequest")
+      guard f["loopRequest"] == nil || request != nil else { return nil }
+      if method == "loopSubmit", f["sequence"] == nil { return .loop(.submit(command, op, range, request)) }
+      if method == "loopObserve", f["sequence"] == nil, let request { return .loop(.resolve(command, op, range, request)) }
       if method == "loopObserve", let sequence = id("sequence"), sequence > traversal {
-        return .loop(.observe(command, op, sequence))
+        return .loop(.observe(command, op, range, sequence, request))
       }
       return nil
     }
@@ -3738,6 +4209,28 @@ final class SignedQueueTransport {
       if method == "mixerObserve" {
         guard let sequence = id("sequence") else { return nil }
         return .mixer(.observe(epoch: epoch, sequence: sequence))
+      }
+      if method == "mixerStartIncoming" {
+        func source(_ name: String) -> DeckBSource? {
+          guard let key = f[name] as? [String: Any], key.count == 2 else { return nil }
+          func field(_ keyName: String) -> UInt64? {
+            guard let n = key[keyName] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let v = Int64(n.stringValue), v > 0 else { return nil }
+            return UInt64(v)
+          }
+          guard let s = field("sourceId"), let g = field("generation") else { return nil }
+          return .init(source: s, generation: g)
+        }
+        guard f.count == 6, let side = f["slot"] as? String, side == "A" || side == "B",
+          let a = source("slotA"), let b = source("slotB"), let traversal = id("traversalRevision") else { return nil }
+        return .mixer(.start(slot: UInt32(side == "A" ? SQ_TRANSPORT_SLOT_A : SQ_TRANSPORT_SLOT_B), epoch: epoch,
+          a: a, b: b, traversal: traversal))
+      }
+      if method == "mixerEntrance" {
+        guard f.count == 7, let previous = id("previousCrossfader"),
+          let command = mixerCommand(f, epoch, number("value")?.doubleValue),
+          command.operation == SQ_TRANSPORT_MIXER_CROSSFADER else { return nil }
+        return .mixer(.submit(command, previous: previous))
       }
       guard method == "mixerSubmit", let command = mixerCommand(f, epoch, number("value")?.doubleValue) else { return nil }
       return .mixer(.submit(command))
@@ -3774,12 +4267,21 @@ final class SignedQueueTransport {
       default: return nil
       }
     }
+    let deferred = id("deferredCutoffSequence")
+    if f["deferredCutoffSequence"] != nil && (deferred == nil ||
+        !(method == "snapshot" || method == "close" && flag("terminalObservation") == true)) { return nil }
     switch method {
-    case "snapshot": return .snapshot
+    case "snapshot": return .snapshot(deferredSequence: deferred)
     case "play": return .play
     case "pause": return .pause
     case "park": return .park
-    case "close": return .close(terminalObservation: flag("terminalObservation") == true)
+    case "close":
+      guard f["terminalObservation"] == nil || flag("terminalObservation") != nil else { return nil }
+      let observed = id("observedCutoffSequence")
+      guard f["observedCutoffSequence"] == nil ||
+        (observed != nil && deferred == nil && flag("terminalObservation") == true) else { return nil }
+      return .close(terminalObservation: flag("terminalObservation") == true,
+                    expectedSequence: deferred ?? observed, retry: deferred != nil)
     case "activate", "seek":
       guard let frame = number("sourceFrame")?.doubleValue, frame.isFinite, frame >= 0 else { return nil }
       if method == "activate" { return .activate(frame) }
@@ -3816,16 +4318,8 @@ final class SignedQueueTransport {
     var command = sq_transport_mixer_command_v1()
     command.output_stream_epoch = epoch
     command.value = value
-    switch operation {
-    case "filter", "fader", "gain", "eqLow", "eqMid", "eqHigh":
-      switch operation {
-      case "filter": command.operation = UInt32(SQ_TRANSPORT_MIXER_FILTER)
-      case "gain": command.operation = UInt32(SQ_TRANSPORT_MIXER_GAIN)
-      case "eqLow": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_LOW)
-      case "eqMid": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_MID)
-      case "eqHigh": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_HIGH)
-      default: command.operation = UInt32(SQ_TRANSPORT_MIXER_FADER)
-      }
+    if let strip = FLX4TransportControl.StripControl(rawValue: operation) {
+      command.operation = strip.opcode
       switch f["slot"] as? String {
       case "A":
         guard let a = key("slotA"), a.source_id != 0, f["slotB"] == nil else { return nil }
@@ -3835,17 +4329,17 @@ final class SignedQueueTransport {
         command.slot = UInt32(SQ_TRANSPORT_SLOT_B); command.slots.1 = b
       default: return nil
       }
-    case "crossfader", "crossfaderBypass":
+    } else if operation == "crossfader" || operation == "crossfaderBypass" {
       guard f["slot"] == nil, let a = key("slotA"), let b = key("slotB"), a.source_id != 0 || b.source_id != 0,
         operation != "crossfaderBypass" || value == 0 else { return nil }
       command.operation = UInt32(operation == "crossfader" ? SQ_TRANSPORT_MIXER_CROSSFADER : SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS)
       command.slot = UInt32(SQ_TRANSPORT_MIXER_PAIR); command.slots = (a, b)
-    default: return nil
-    }
+    } else { return nil }
     return command
   }
 
-  private func receive(_ request: Request, token: String?, flx4Intent: UUID?, cueInput: UUID?, reply: @escaping Reply) {
+  private func receive(_ request: Request, token: String?, flx4Intent: UUID?, cueInput: UUID?, cueClaim: (CuePressKey, UUID)?,
+                       contact: UUID? = nil, mixInRoute: FLX4TransportControl.DesktopTempoRoute? = nil, reply: @escaping Reply) {
     guard !stopped else { reply(.failure(SignedQueueError("unavailable"))); return }
     if case .pflOutputs = request {
       readHeadphoneInventory(reply)
@@ -3905,26 +4399,47 @@ final class SignedQueueTransport {
     }
     switch request {
     case .prepare, .recoverPrepare, .pflOutputs, .playedRead, .playedAck: break
-    case .close(let terminalObservation):
+    case .close(let terminalObservation, let expectedSequence, let retry):
       guard lease.closing == nil else { reply(.failure(ownedError("busy", lease))); return }
       // A Continue close fences new input, but neither flushes a gesture into
       // the callback nor detaches B before the incumbent drains.
-      lease.continueCutoff = nil
-      lease.terminalObservation = terminalObservation && !lease.replacedPrimary
-      park(lease, flushGestures: !terminalObservation)
-      lease.closing = (.now() + timeout, reply)
-      tick()
+      if terminalObservation {
+        guard let route = cueInput else { reply(.failure(ownedError("invalid_arguments", lease))); return }
+        guard !lease.driver.supportsPflInput || expectedSequence != nil else {
+          reply(.success(["token": lease.token, "drained": false, "status": "deferred"])); return
+        }
+        if retry {
+          guard let owed = lease.deferredCutoff, owed.route == route, owed.sequence == expectedSequence else {
+            reply(.success(["token": lease.token, "drained": false, "status": "deferred"])); return
+          }
+          lease.deferredCutoff = nil // Consume once. Only another current CUE veto can rearm it.
+        }
+        closeAtNaturalCutoff(lease, route: route, until: .now() + timeout, expectedSequence: expectedSequence, reply: reply)
+      } else {
+        park(lease)
+        startClose(lease, terminal: false, reply: reply)
+      }
     case .park:
       let shouldGate = !lease.parked && lease.claim != nil
       park(lease)
       if shouldGate { lease.automaticClose = true }
       reply(.success(["parked": true]))
-    case .snapshot:
+    case .snapshot(let deferred):
       if lease.replacedPrimary {
         reply(.failure(ownedError("assignment_required", lease)))
       } else if lease.parked || lease.failure != nil {
         reply(.failure(lease.failure ?? ownedError("parked", lease)))
-      } else if let snapshot = lease.lastSnapshot, lease.active {
+      } else if var snapshot = lease.lastSnapshot, lease.active {
+        if let seq = deferred, let owed = lease.deferredCutoff, owed.sequence == seq, owed.route == flx4.cutoffRoute, let claim = lease.claim {
+          // Read-only on the existing poll cadence. Do not consume a CUE,
+          // invalidate input stamps, or close until a separate reservation wins.
+          do {
+            let read = flx4.withOwnedDriver(claim: claim) { _ in
+              Result { try self.checkCueCutoff(lease, route: owed.route, reserving: false, expectedSequence: seq) }
+            }
+            snapshot["deferredCutoffReady"] = try read?.get().readyToPark == true
+          } catch { reply(.failure(asError(error))); return }
+        }
         reply(.success(snapshot))
       } else {
         reply(.failure(ownedError("not_active", lease)))
@@ -3965,7 +4480,34 @@ final class SignedQueueTransport {
     case .pause: legacyPrimaryCommand(.pause, lease, reply)
     case .seek(let frame, let playing): legacyPrimaryCommand(.seek(frame, playing), lease, reply)
     case .loop(let request):
-      receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.manualLoop(request, canSubmit: $0) }
+      receivePerformance(lease, slot: request.slot, reply: reply) { canSubmit in
+        let slot: FLX4TransportControl.BasicSlot = request.slot == UInt32(SQ_TRANSPORT_SLOT_A) ? .a : .b
+        if case .submit(let c, let op, _, _) = request {
+          guard let cueInput, cueInput == self.flx4.hotCueInputEpoch else { throw SignedQueueError("flx4_expired") }
+          if let flx4Intent {
+            let key = Self.flx4Key(c.output_stream_epoch, DeckBSource(source: c.source_id, generation: c.generation))
+            guard self.flx4.admitsBasicInput(flx4Intent, slot: slot, a: slot == .a ? key : nil,
+              b: slot == .b ? key : nil, loop: op.rawValue, traversal: Int64(exactly: c.traversal_revision))
+              else { throw SignedQueueError("flx4_expired") }
+          }
+        }
+        var wire = try lease.driver.manualLoop(request, canSubmit: canSubmit)
+        if wire["status"] as? String == "replayed" {
+          wire["status"] = "submitted" // no new FIFO admission or input retirement
+          return wire
+        }
+        if case .state = request, wire["status"] as? String == "ready",
+          let epoch = wire["outputEpoch"] as? Int64, let source = wire["sourceId"] as? Int64,
+          let generation = wire["generation"] as? Int64, let traversal = wire["traversalRevision"] as? Int64,
+          let sequence = wire["loopMarkSequence"] as? Int64 {
+          self.flx4.registerLoop(slot, key: .init(outputEpoch: epoch, source: source, generation: generation), traversal: traversal, markSequence: sequence,
+            four: wire["fourBeatIdle"] as? Bool == true ? "range" : "exit")
+        } else if case .submit = request, wire["status"] as? String == "submitted" {
+          self.flx4.retireLoop(slot)
+          if let flx4Intent { self.flx4.finishBasicInput(flx4Intent) }
+        }
+        return wire
+      }
     case .hotCue(let request):
       receivePerformance(lease, slot: request.slot, reply: reply) { canSubmit in
         let currentInput = self.flx4.hotCueInputEpoch
@@ -3989,49 +4531,101 @@ final class SignedQueueTransport {
         return result
       }
     case .pfl(let request):
-      receivePerformance(lease, slot: request.slot, reply: reply) { try lease.driver.pfl(request, canSubmit: $0) }
-    case .flx4Input(let visit, let nativeCrossfader):
+      receivePerformance(lease, slot: request.slot, reply: reply) { canSubmit in
+        if case .submit = request {
+          guard let cueInput, cueInput == self.flx4.hotCueInputEpoch else { throw SignedQueueError("flx4_expired") }
+        }
+        let result = try lease.driver.pfl(request, canSubmit: canSubmit) {
+          guard let cueInput, cueInput == self.flx4.hotCueInputEpoch else { return false }
+          guard let flx4Intent else { return true }
+          guard case .submit(let captured, _) = request else { return false }
+          let a = captured.slot == UInt32(SQ_TRANSPORT_SLOT_A)
+          let key = Self.flx4Key(captured.epoch, captured.source)
+          return self.flx4.admitsBasicInput(flx4Intent, slot: a ? .a : .b, a: a ? key : nil, b: a ? nil : key, pfl: true)
+        }
+        if let flx4Intent, result["status"] as? String == "submitted" { self.flx4.finishBasicInput(flx4Intent) }
+        return result
+      }
+    case .flx4Input(let visit, let nativeCrossfader, let pflInput, let browser):
       var wire: [String: Any] = ["token": lease.token, "status": "idle"]
       if lease.operation == nil, let claim = try? deckBClaim(lease) {
         _ = flx4.withOwnedDriver(claim: claim) { _ in
           let native = nativeCrossfader && lease.driver.supportsNativeCrossfader
           if let intent = self.flx4.pollBasicInput(visit: visit,
             a: lease.driver.primaryKey.map { Self.flx4Key($0.epoch, $0.source) }, b: lease.driver.basicStandbyKey,
-            nativeCrossfader: native) {
+            nativeCrossfader: native, pflInput: pflInput && lease.driver.supportsPflInput) {
             wire.merge(intent.fields) { _, new in new }
+          } else if let browser, let event = self.flx4.pollBrowse(visit: visit, revision: browser) {
+            // Dart consumes browse only on idle. Keep its one-use edge for the
+            // next eligible poll, which rechecks the rendered target and age.
+            wire["browse"] = event
           }
+          if lease.driver.supportsTransportCue { wire["cueContacts"] = self.flx4.transportCueContacts }
           if native, let receipt = try? lease.driver.physicalCrossfaderReceipt(visit: visit),
             self.flx4.hasPhysicalCrossfaderVisit(visit) { wire["crossfader"] = receipt }
         }
       }
       reply(.success(wire))
+    case .transportCue(let request):
+      receivePerformance(lease, slot: request.slot, reply: reply) { canSubmit in
+        let slot: FLX4TransportControl.BasicSlot = request.slot == UInt32(SQ_TRANSPORT_SLOT_A) ? .a : .b
+        if cueClaim != nil { self.cueGate.lock() }; defer { if cueClaim != nil { self.cueGate.unlock() } }
+        if let cueClaim, self.cuePresses[cueClaim.0]?.ticket != cueClaim.1 { return ["status": "pending"] }
+        let wire = try lease.driver.hotCue(request, canSubmit: canSubmit, transportCue: true,
+          input: cueInput, physical: flx4Intent, contact: contact, performPress: { c, submit in
+            let key = Self.flx4Key(c.output_stream_epoch, DeckBSource(source: c.source_id, generation: c.generation))
+            guard let result = self.flx4.withCuePress(cueInput, flx4Intent, slot: slot, key: key,
+              traversal: Int64(c.traversal_revision), submit: submit) else { throw SignedQueueError("flx4_expired") }
+            return result
+          }) { c, _ in flx4Intent == nil || c.reserved == SQ_TRANSPORT_CUE_PRESS }
+        if case .state = request, ["ready", "stageable"].contains(wire["status"] as? String ?? ""),
+          let epoch = wire["outputEpoch"] as? Int64, let source = wire["sourceId"] as? Int64,
+          let generation = wire["generation"] as? Int64, let traversal = wire["traversalRevision"] as? Int64 {
+          self.flx4.registerTransportCue(slot, key: .init(outputEpoch: epoch, source: source, generation: generation), traversal: traversal)
+        }
+        return wire
+      }
     case .mixer(let request):
       do {
         let claim = try deckBClaim(lease)
         // Like Deck B, do not admit controls into an in-flight A operation.
-        if case .submit = request, lease.operation != nil {
-          reply(.success(["token": lease.token, "status": "pending"])); return
+        if lease.operation != nil {
+          switch request {
+          case .start, .submit: reply(.success(["token": lease.token, "status": "pending"])); return
+          default: break
+          }
         }
         guard let result = flx4.withOwnedDriver(claim: claim, { _ in
           Result {
             func admit() -> Bool {
+              // Automated requests take their route, CUE and physical fader
+              // decision together in withEntrance, immediately around enqueue.
               guard let flx4Intent else { return true }
-              guard case .submit(let command) = request else { return false }
+              guard case .submit(let command, _) = request else { return false }
               let a = command.slots.0, b = command.slots.1
               let epoch = command.output_stream_epoch
               let slot: FLX4TransportControl.BasicSlot
-              switch command.operation {
-              case UInt32(SQ_TRANSPORT_MIXER_CROSSFADER): slot = .pair
-              case UInt32(SQ_TRANSPORT_MIXER_GAIN), UInt32(SQ_TRANSPORT_MIXER_FADER): slot = command.slot == SQ_TRANSPORT_SLOT_A ? .a : .b
-              default: return false
-              }
+              let strip = FLX4TransportControl.StripControl.allCases.first { $0.opcode == command.operation }
+              if strip != nil {
+                slot = command.slot == SQ_TRANSPORT_SLOT_A ? .a : .b
+              } else if command.operation == SQ_TRANSPORT_MIXER_CROSSFADER {
+                slot = .pair
+              } else { return false }
               return self.flx4.admitsBasicInput(flx4Intent, slot: slot,
                 a: slot == .b ? nil : Self.flx4Key(epoch, .init(source: a.source_id, generation: a.generation)),
                 b: slot == .a ? nil : Self.flx4Key(epoch, .init(source: b.source_id, generation: b.generation)),
-                value: command.value, gain: command.operation == SQ_TRANSPORT_MIXER_GAIN)
+                value: command.value, strip: strip)
             }
-            guard admit() else { throw SignedQueueError("flx4_expired") }
-            let result = try lease.driver.mixer(request, admit: admit) { visit, a, b in
+            if !admit() {
+              if flx4Intent != nil { throw SignedQueueError("flx4_expired") }
+              return ["status": "unavailable"] as [String: Any]
+            }
+            let result = try lease.driver.mixer(request, admit: admit, withEntrance: { native in
+              switch request {
+              case .start, .submit(_, .some): return self.flx4.withEntrance(mixInRoute, submit: native)
+              default: return native()
+              }
+            }) { visit, a, b in
               self.flx4.registerMixerStrips(visit: visit, a: a, b: b)
             }
             if let flx4Intent, result["status"] as? String == "submitted" { self.flx4.finishBasicInput(flx4Intent) }
@@ -4041,6 +4635,8 @@ final class SignedQueueTransport {
         var wire = try result.get()
         wire["token"] = lease.token
         reply(.success(wire))
+      } catch let error as SignedQueueError where error.code == "entrance_unavailable" {
+        reply(.success(["status": "unavailable", "token": lease.token]))
       } catch {
         var error = asError(error)
         error.token = lease.token
@@ -4191,6 +4787,7 @@ final class SignedQueueTransport {
       wire["sourceFrame"] = cursor.sourceFrame
       wire["ready"] = cursor.ready
       wire["playing"] = cursor.playing
+      if t.cueHeld { wire["cueAudition"] = true }
       wire["primaryPeerRevision"] = Int64(clamping: cursor.primaryPeerFence?.revision ?? 0)
       if lease.driver.straightPlayVetoed { wire["straightPlayVetoed"] = true }
       wire["inGesture"] = t.top_gesture != 0 || t.rim_gesture != 0
@@ -4292,7 +4889,7 @@ final class SignedQueueTransport {
           lease.driver.played.drain(owner: lease.driver.owner)
           let wasPlaying = lease.driver.playing
           guard let sample = try lease.driver.sample() else { return nil }
-          // A passive sample can enter playing only from its exact automatic
+          // A passive sample can enter playing only from its exact keyed
           // Play receipt. Publish on this claim's turn, not via the ordinary
           // command barrier that retires captured FLX4 input.
           if !wasPlaying, lease.driver.playing, let accepted = lease.driver.assignment {
@@ -4347,9 +4944,14 @@ final class SignedQueueTransport {
     lease.active = true
     lease.lastSnapshot = wire
     if case .activate = op.action {
+      if d.supportsNativeCrossfader && d.supportsEntrance { wire["mixInVersion"] = 1 }
       if d.supportsMixerGain { wire["mixerGainVersion"] = 1 }
+      if d.supportsPflInput { wire["pflInputVersion"] = 1 }
       wire["flx4BasicInput"] = true
+      wire["flx4BrowseVersion"] = 1
       if d.supportsNativeCrossfader { wire["flx4NativeCrossfaderVersion"] = 1 }
+      if d.supportsTransportCue { wire["transportCueVersion"] = 1 }
+      if d.supportsManualLoop { wire["manualLoopVersion"] = 1 }
       if d.supportsHotCue { wire["hotCueVersion"] = 1 }
       if d.supportsHotCueWindow { wire["hotCueWindowVersion"] = 1 }
     }
@@ -4450,10 +5052,11 @@ final class SignedQueueTransport {
     return nil
   }
 
-  private func park(_ lease: Lease, flushGestures: Bool = true, beforePark: () -> Void = {}) {
-    guard !lease.parked else { return }
+  @discardableResult
+  private func park(_ lease: Lease, flushGestures: Bool = true, allowPark: () -> Bool = { true }) -> Bool {
+    guard !lease.parked else { return true }
+    if let claim = lease.claim, !flx4.parkOwnedDriver(claim, flushGestures: flushGestures, allowPark: allowPark) { return false }
     lease.parked = true
-    if let claim = lease.claim { flx4.parkOwnedDriver(claim, flushGestures: flushGestures, beforePark: beforePark) }
     if let operation = lease.operation {
       lease.operation = nil
       operation.reply(.failure(ownedError("parked", lease)))
@@ -4461,6 +5064,43 @@ final class SignedQueueTransport {
     if let pending = lease.preparing {
       lease.preparing = nil
       pending.1(.failure(ownedError("parked", lease)))
+    }
+    return true
+  }
+
+  private func startClose(_ lease: Lease, terminal: Bool, reply: @escaping Reply) {
+    lease.continueCutoff = nil
+    lease.terminalObservation = terminal
+    lease.closing = (.now() + timeout, reply)
+    tick()
+  }
+
+  private func closeAtNaturalCutoff(_ lease: Lease, route: UUID, until: DispatchTime, expectedSequence: UInt64?, reply: @escaping Reply) {
+    func deferCutoff() {
+      reply(.success(["token": lease.token, "drained": false, "status": "deferred"]))
+    }
+    guard self.lease === lease else { reply(.failure(SignedQueueError("stale_lease"))); return }
+    guard !stopped, DispatchTime.now() < until, lease.closing == nil, !lease.parked, !lease.replacedPrimary,
+      lease.claim != nil, route == flx4.cutoffRoute else { deferCutoff(); return }
+    var decision = FLX4TransportControl.Cutoff.ineligible, failure: Error?
+    let parked = park(lease, flushGestures: false, allowPark: {
+      do { decision = try checkCueCutoff(lease, route: route, until: until, reserving: true, expectedSequence: expectedSequence) }
+      catch { failure = error }
+      return decision.readyToPark
+    })
+    if parked { startClose(lease, terminal: true, reply: reply) }
+    else if let failure { reply(.failure(asError(failure))) }
+    else if decision == .busy, DispatchTime.now() < until {
+      // A busy snapshot is not a CUE veto. Yield both owners and keep the
+      // original lease/route; an explicit close or route retirement may win.
+      lane.asyncAfter(deadline: .now() + .milliseconds(2)) { [self] in
+        closeAtNaturalCutoff(lease, route: route, until: until, expectedSequence: expectedSequence, reply: reply)
+      }
+    } else {
+      if case .cue(let sequence) = decision, DispatchTime.now() < until {
+        lease.deferredCutoff = (route, sequence)
+        reply(.success(["token": lease.token, "drained": false, "status": "deferred", "deferredCutoffSequence": Int64(sequence)]))
+      } else { deferCutoff() }
     }
   }
 
@@ -4498,7 +5138,7 @@ final class SignedQueueTransport {
     }
     // Match and reserve Close in the same owner-lane turn. No token is exposed
     // to the recovery caller and no output may open once Close parks the lease.
-    receive(.close(terminalObservation: false), token: lease.token, flx4Intent: nil, cueInput: nil) { result in
+    receive(.close(terminalObservation: false), token: lease.token, flx4Intent: nil, cueInput: nil, cueClaim: nil) { result in
       switch result {
       case .success: reply(.success(key.settled("drained")))
       case .failure(var failure):

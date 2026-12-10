@@ -87,8 +87,11 @@ import 'support/signed_queue_pair_runner_replies.dart';
 import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
+part 'signed_queue_pfl_cases.dart';
 part 'signed_queue_flx4_route_case.dart';
 part 'signed_queue_hot_cue_route_case.dart';
+part 'signed_queue_manual_loop_route_case.dart';
+part 'signed_queue_transport_cue_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
 part 'signed_queue_cold_mp3_cases.dart';
@@ -110,6 +113,7 @@ part 'desktop_queue_dj_beat_route_cases.dart';
 part 'desktop_queue_dj_live_deck_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 part 'signed_queue_straight_play_cases.dart';
+part 'signed_queue_mix_in_cases.dart';
 part 'signed_queue_rotated_continue_cases.dart';
 
 const _enabled = signedQueueInBuild;
@@ -118,6 +122,7 @@ const _channel = MethodChannel('soundq/signed_queue_transport');
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   _straightPlayCases(binding);
+  _mixInCases(binding);
 
   setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.macOS);
   tearDown(() {
@@ -154,8 +159,11 @@ void main() {
   _retirementContactCases(binding);
   _flx4RouteCase(binding);
   _hotCueRouteCase(binding);
+  _manualLoopRouteCase(binding);
+  _transportCueRouteCase(binding);
   _rotatedContinueCases(binding);
   _pairCases(binding);
+  _pflCases(binding);
   _playlistJourneyCase(binding);
   _cachedMp3Cases(binding);
   _coldMp3Cases(binding);
@@ -258,6 +266,7 @@ void main() {
     ('older certified end', false),
     ('older source cursor', false),
     ('confused block length', false),
+    ('deferred status with a drain', false),
     for (final field in [
       'outputEpoch',
       'structuralSequence',
@@ -302,6 +311,9 @@ void main() {
               terminal['renderedFrames'] = end - 1;
               terminal['masterBlockFrames'] =
                   (terminal['masterBlockFrames'] as int) - 1;
+            case 'deferred status with a drain':
+              reply['status'] =
+                  'deferred'; // A contradictory certificate cannot resume.
             case 'older source cursor':
               slot['sourceFrame'] = 1023.5; // Last observed cursor is 1024.
             case 'confused block length':
@@ -339,12 +351,47 @@ void main() {
     });
   }
 
+  for (final exit in ['Stop', 'Close']) {
+    test('explicit $exit can drain a deferred vacant Continue', () async {
+      final f = await _Fixture.create(binding);
+      await f.activateWithDuplicates();
+      final deck = await f.loadClicked();
+      await f.playDeck(deck);
+      f.wire.terminalMode = 'deferred';
+      final hold = f.wire.close = Completer<void>();
+      final returning =
+          f.state.continueQueueFromDj(deck, routeCurrent: () => true);
+      try {
+        await f.wire.closeEntered.future;
+        expect(await deck.refresh(), false,
+            reason: 'typed reservation owns input');
+      } finally {
+        hold.complete();
+      }
+      expect(await returning, false);
+      expect(await deck.refresh(), true, reason: 'the exact A remains usable');
+      expect(f.wire.calls.where((m) => m == 'park' || m == 'close'), isEmpty);
+      if (exit == 'Stop') {
+        await f.state.stop();
+      } else {
+        await f.state.returnToLegacyQueueBackend();
+      }
+      expect(f.wire.calls.where((m) => m == 'park' || m == 'close'),
+          ['park', 'close']);
+      expect(f.state.signedQueueTransportInUse, false);
+      expect(f.plays, [(source: f.old.uri, at: 0)]);
+    });
+  }
+
   for (final mode in [
     'aba',
     'partial',
     'stale account',
     'replaced Queue',
     'route retired',
+    'deferred malformed',
+    'deferred foreign',
+    'lost reply',
     'refused',
     'failed close'
   ]) {
@@ -392,6 +439,16 @@ void main() {
         expect(f.state.signedQueueTransportInUse, false);
       } else {
         expect(await returning, false);
+      }
+      if (const {
+        'deferred malformed',
+        'deferred foreign',
+        'lost reply',
+        'refused'
+      }.contains(mode)) {
+        expect(f.wire.calls.where((m) => m == 'close'), hasLength(1),
+            reason: 'uncertified cleanup only');
+        expect(f.state.signedQueueTransportInUse, false);
       }
       await successor;
       if (mode == 'replaced Queue') {
@@ -1037,7 +1094,7 @@ final class _Wire {
       case 'primarySnapshot':
         key = 'stereo:24';
       case 'primaryContinueVacant':
-        closeEntered.complete();
+        if (!closeEntered.isCompleted) closeEntered.complete();
         await close?.future;
         key = switch (terminalMode) {
           'aba' => 'aba:33',
@@ -1065,6 +1122,18 @@ final class _Wire {
     if (call.method == 'close') request.remove('terminalObservation');
     expectCapturedPrepareKey(call.method, args);
     expectSync(args, request, reason: 'captured Runner request for $key');
+    if (call.method == 'primaryContinueVacant') {
+      if (terminalMode == 'lost reply') throw PlatformException(code: 'lost');
+      if (terminalMode.startsWith('deferred')) {
+        return {
+          'token':
+              terminalMode == 'deferred foreign' ? 'foreign' : args['token'],
+          'drained': false,
+          'status': 'deferred',
+          if (terminalMode == 'deferred malformed') 'vacantTerminal': {},
+        };
+      }
+    }
     if (call.method == 'activate' && refuseActivation) {
       throw PlatformException(
           code: 'activation_refused', details: {'token': args['token']});
@@ -1083,9 +1152,13 @@ final class _Wire {
     if (record['errorCode'] case final String error) {
       throw PlatformException(code: error);
     }
+    // Even a valid cursor from the wrong (cleanup) verb cannot hand back.
+    final result = call.method == 'close' && terminalMode == 'lost reply'
+        ? data['stereo:30'] as Map<String, dynamic>
+        : record;
     final reply =
-        jsonDecode(jsonEncode(record['reply'])) as Map<String, dynamic>;
-    for (final path in record['replyDoubles'] as List) {
+        jsonDecode(jsonEncode(result['reply'])) as Map<String, dynamic>;
+    for (final path in result['replyDoubles'] as List) {
       var map = reply;
       for (final key in (path as List).take(path.length - 1)) {
         map = map[key] as Map<String, dynamic>;

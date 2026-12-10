@@ -1,10 +1,50 @@
 part of 'signed_queue_core_test.dart';
 
+// The packet-to-wire half uses real MIDIPacketList memory in flx4_midi_input.swift.
+class _BrowseWire {
+  _BrowseWire({this.generation = 5});
+  final int generation;
+  Map<String, Object>? pending;
+  final caps = {'flx4BasicInput': true, 'flx4BrowseVersion': 1};
+  Completer<bool>? gate;
+  int? lastDeliveredRevision;
+  Future<Object> poll(Map<String, dynamic> args) async {
+    final next = pending;
+    pending = null;
+    if (next != null) lastDeliveredRevision = args['browserRevision'] as int?;
+    final deliver = next != null && (gate == null || await gate!.future);
+    return {
+      'token': args['token'],
+      'status': 'idle',
+      if (deliver)
+        'browse': {
+          'visit': args['visit'],
+          'revision': args['browserRevision'],
+          'outputEpoch': 1,
+          'slotA': {'sourceId': 19, 'generation': generation},
+          ...next
+        }
+    };
+  }
+
+  Future<void> send(WidgetTester tester, String action,
+      {int? steps, int? stale}) async {
+    pending = {
+      'action': action,
+      if (steps != null) 'steps': steps,
+      if (stale != null) 'revision': stale
+    };
+    await _routeUntil(tester, () => pending == null);
+    await _routeFrames(tester);
+  }
+}
+
 enum _LibraryFault { staleRevision, descriptorLength, objectHash, objectLength }
 
 void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
   if (!_enabled) return;
   _firstLibraryBRetirementCases(binding);
+  _malformedPickCases(binding);
   for (final (expires, fault, name) in [
     (
       false,
@@ -12,6 +52,11 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
       'search plays B only after exact paused-zero ACK without wire duration',
     ),
     (true, null, 'Load B expires across tab handback'),
+    (false, null, 'saved playlist duplicate loads B'),
+    (true, null, 'saved playlist duplicate expires before bytes'),
+    (false, null, 'saved playlist FLX4 browse and load B'),
+    (false, null, 'saved playlist FLX4 ignored filter singleton wrong ID'),
+    (false, null, 'saved playlist FLX4 ignored filter first page'),
     for (final fault in _LibraryFault.values)
       (false, fault, 'Load B refuses ${fault.name}'),
   ]) {
@@ -29,7 +74,14 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
               activate: false, downloader: fixture.download)
         );
       }))!;
+      final physical = name.contains('FLX4') ? _BrowseWire() : null;
+      if (physical != null) {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      }
       final (fixture, pair) = p;
+      fixture.paged = physical != null;
+      fixture.membershipUnavailable = physical != null;
+      fixture.legacyPage = name.contains('ignored filter') ? name : null;
       final f = pair.f, wire = pair.wire;
       final stage = <String, dynamic>{},
           play = <String, dynamic>{},
@@ -38,9 +90,18 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
       binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
           (call) async {
         final args = Map<String, dynamic>.from(call.arguments as Map);
+        if (physical != null && call.method == 'flx4Input') {
+          return physical.poll(args);
+        }
+        if (physical != null && call.method == 'flx4RouteAuthority') {
+          return null;
+        }
         switch (call.method) {
           case 'activate':
             activation.addAll(args);
+            if (physical != null) {
+              return {...await wire.handle(call) as Map, ...physical.caps};
+            }
           case 'deckBStage':
             stage.addAll(args);
             exactPath = args['path'] as String;
@@ -91,20 +152,136 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
               reason: 'a tab-only round trip does not fence vacant Continue');
         }
         final oldContinue = continueAction()!;
-        await tester.tap(libraryTab);
-        final first = find.text('Recent Library track');
-        await _routeUntil(
-            tester, () => first.hitTestable().evaluate().isNotEmpty);
-        await tester.enterText(_rk('queue_dj_library_search'), 'rendition');
-        final row = find.text('Exact Library rendition');
-        await _routeUntil(
-            tester, () => row.hitTestable().evaluate().isNotEmpty);
-        expect(fixture.queries, ['', if (expires) '', 'rendition']);
-        expect(first, findsNothing);
-        expect(fixture.exactRequests + fixture.objectReads, 0);
-        expect(wire.count('deckBStage') + wire.count('deckBPlay'), 0);
-        await tester.tap(row);
-        await tester.pump();
+        final saved = name.startsWith('saved playlist');
+        if (saved) {
+          if (physical != null) {
+            await physical.send(tester, 'nextTab');
+            await _routeUntil(tester,
+                () => find.text('Recent Library track').evaluate().isNotEmpty);
+            await physical.send(tester, 'nextTab');
+          } else {
+            await tester.tap(find.widgetWithText(TextButton, 'Playlists'));
+          }
+          final crate = find.text('Weekend');
+          if (physical != null) {
+            Future<void> page(int steps, String first) async {
+              await _routeUntil(
+                  tester, () => find.text(first).evaluate().isNotEmpty);
+              await physical.send(tester, 'turn', steps: steps);
+              await physical.send(tester, 'open');
+            }
+
+            await _routeUntil(
+                tester, () => find.text('Crate 0').evaluate().isNotEmpty);
+            final previousTab = physical.lastDeliveredRevision!;
+            await physical.send(tester, 'turn', steps: 1, stale: previousTab);
+            expect(
+                tester
+                    .widget<ListTile>(find.widgetWithText(ListTile, 'Crate 0'))
+                    .selected,
+                false);
+            await physical.send(tester, 'turn', steps: 19);
+            final tallTile = find.widgetWithText(
+                ListTile, 'Crate 18\nExtended\nprogramme\nnotes');
+            Rect viewportOf(Finder tile) => tester.getRect(find
+                .ancestor(of: tile, matching: find.byType(Scrollable))
+                .first);
+            expect(tester.getRect(tallTile).bottom,
+                lessThanOrEqualTo(viewportOf(tallTile).bottom + .01));
+            final beforeHighlight = physical.lastDeliveredRevision!;
+            await physical.send(tester, 'turn',
+                steps: 1, stale: beforeHighlight);
+            final selectedTile = find.widgetWithText(ListTile, 'Crate 19');
+            expect(tester.widget<ListTile>(selectedTile).selected, isTrue);
+            final viewport = tester.getRect(find
+                .ancestor(of: selectedTile, matching: find.byType(Scrollable))
+                .first);
+            expect(tester.getRect(selectedTile).bottom,
+                lessThanOrEqualTo(viewport.bottom + .01));
+            await physical.send(tester, 'turn', steps: 1);
+            final loading = fixture.secondPage = Completer<void>();
+            try {
+              await physical.send(tester, 'open');
+              await _routeUntil(tester, () => fixture.offsets.length == 2);
+              // A new offer can arrive while only the loading indicator exists.
+              await physical.send(tester, 'turn', steps: 1);
+              await physical.send(tester, 'open');
+              expect(tester.takeException(), isNull);
+              expect(fixture.offsets, [0, 20]);
+            } finally {
+              loading.complete();
+            }
+            await page(1, 'Previous playlists');
+            await page(21, 'Crate 0');
+            expect(fixture.offsets, [0, 20, 0, 20]);
+          }
+          await _routeUntil(
+              tester, () => crate.hitTestable().evaluate().isNotEmpty);
+          if (physical != null) {
+            await physical.send(tester, 'turn', steps: 2);
+            await physical.send(tester, 'loadB');
+            expect(fixture.memberReads, isEmpty);
+            await physical.send(tester, 'open');
+          } else {
+            await tester.tap(crate);
+          }
+          final rows = find.text('Exact Library rendition');
+          await _routeUntil(
+              tester, () => rows.hitTestable().evaluate().length == 2);
+          expect(find.widgetWithText(TextButton, 'Renamed weekend'),
+              findsOneWidget);
+          if (physical != null) {
+            await physical.send(tester, 'turn', steps: 1);
+            await _routeUntil(
+                tester,
+                () =>
+                    find.text('Unavailable in Library').evaluate().isNotEmpty);
+            await physical.send(tester, 'loadA');
+            await physical.send(tester, 'loadB');
+            expect(wire.count('primaryStage'), 0);
+            expect(
+                fixture.exactRequests +
+                    fixture.objectReads +
+                    wire.count('deckBStage'),
+                0);
+            fixture.membershipUnavailable = false;
+            // A turn clamped at the first row retries only its failed exact read.
+            await physical.send(tester, 'turn', steps: -1);
+            await _routeUntil(tester,
+                () => _rk('queue_dj_library_load_b').evaluate().isNotEmpty);
+            await physical.send(tester, 'turn', steps: -1);
+            expect(fixture.memberReads, [27, 27]);
+            await physical.send(tester, 'turn', steps: 1);
+          } else {
+            await tester.tap(rows.last);
+          }
+          await _routeUntil(
+              tester,
+              () => _rk('queue_dj_library_load_b')
+                  .hitTestable()
+                  .evaluate()
+                  .isNotEmpty);
+          expect(fixture.memberReads, [
+            if (physical != null) ...[27, 27],
+            27
+          ]);
+          expect(fixture.exactRequests + fixture.objectReads, 0);
+        } else {
+          await tester.tap(libraryTab);
+          final first = find.text('Recent Library track');
+          await _routeUntil(
+              tester, () => first.hitTestable().evaluate().isNotEmpty);
+          await tester.enterText(_rk('queue_dj_library_search'), 'rendition');
+          final row = find.text('Exact Library rendition');
+          await _routeUntil(
+              tester, () => row.hitTestable().evaluate().isNotEmpty);
+          expect(fixture.queries, ['', if (expires) '', 'rendition']);
+          expect(first, findsNothing);
+          expect(fixture.exactRequests + fixture.objectReads, 0);
+          expect(wire.count('deckBStage') + wire.count('deckBPlay'), 0);
+          await tester.tap(row);
+          await tester.pump();
+        }
         final load = _rk('queue_dj_library_load_b').hitTestable();
         expect(load, findsOneWidget);
 
@@ -112,7 +289,13 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
             ? fixture.resolution
             : wire.hold('deckBObserve', status: 'cursor');
         final refused = find.text('Deck B load not confirmed');
-        await tester.runAsync(() => tester.tap(load));
+        if (physical != null) {
+          await physical.send(tester, 'loadB', stale: -1);
+          expect(fixture.exactRequests, 0);
+          await physical.send(tester, 'loadB');
+        } else {
+          await tester.runAsync(() => tester.tap(load));
+        }
         await _routeUntil(tester,
             () => held.entered.isCompleted || refused.evaluate().isNotEmpty);
         expect(fixture.exactRequests, 1);
@@ -197,6 +380,9 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
           await tester.tap(queueTab);
           await _routeFrames(tester);
           expect(find.text('Exact Library rendition'), findsOneWidget);
+          if (saved) {
+            expect(find.text('Renamed weekend · Track 2'), findsOneWidget);
+          }
           expect(_rk('queue_dj_library_b_zero'), findsOneWidget);
           expect(_unavailableLibraryWaveform(DesktopDjSlot.b), findsOneWidget);
           final readyCursor = wire._peerCursor!;
@@ -275,9 +461,14 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
     });
   }
 
-  for (final retire in [false, true]) {
+  for (final (retire, saved, hardware) in [
+    (false, false, false),
+    (true, false, false),
+    (false, true, false),
+    (false, true, true)
+  ]) {
     testWidgets(
-        'desktop /queue Library Load A ${retire ? 'retires held READY across tab ABA' : 'uses captured search rendition and keyed Play'}',
+        'desktop /queue Library ${saved ? 'saved playlist duplicate ' : ''}${hardware ? 'FLX4 ' : ''}Load A ${retire ? 'retires held READY across tab ABA' : 'uses captured search rendition and keyed Play'}',
         (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1440, 900);
@@ -294,12 +485,23 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
         await f.seedRecordedGeneration();
         return (f, library);
       }))!;
+      final physical = hardware ? _BrowseWire() : null;
+      if (hardware) {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      }
       final ready = f.wire.routeLoadAReady = _Hold('primaryObserve', 'ready');
       Map<String, dynamic>? stage, play;
       String? path;
       binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
           (call) async {
         final args = Map<String, dynamic>.from(call.arguments as Map);
+        if (physical != null) {
+          if (call.method == 'flx4Input') return physical.poll(args);
+          if (call.method == 'flx4RouteAuthority') return null;
+          if (call.method == 'activate') {
+            return {...await f.wire.handle(call) as Map, ...physical.caps};
+          }
+        }
         if (call.method == 'primaryStage') {
           stage = Map.of(args);
           path = args['path'] as String;
@@ -338,19 +540,54 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
           await tester.pump();
         }
 
-        await tester.tap(libraryTab);
-        await _routeUntil(tester, () => query.evaluate().isNotEmpty);
-        await selectRendition();
-        expect(load, findsOneWidget);
-        final oldLoad = tester.widget<TextButton>(load).onPressed!;
-        await tester.enterText(query, 'different');
-        await selectRendition();
+        final VoidCallback oldLoad;
+        if (saved) {
+          await tester.tap(find.widgetWithText(TextButton, 'Playlists'));
+          await _routeUntil(tester,
+              () => find.text('Weekend').hitTestable().evaluate().isNotEmpty);
+          await tester.tap(find.text('Weekend'));
+          await _routeUntil(tester, () => row.evaluate().length == 2);
+          await tester.tap(row.first);
+          await _routeUntil(tester, () => load.evaluate().isNotEmpty);
+          oldLoad = tester.widget<TextButton>(load).onPressed!;
+          if (physical != null) {
+            physical.gate = Completer<bool>();
+            physical.pending = {'action': 'loadA'};
+            await _routeUntil(tester, () => physical.pending == null);
+          }
+          await tester.tap(row.last);
+          await _routeUntil(
+              tester,
+              () =>
+                  library.memberReads.length == 2 &&
+                  load.evaluate().isNotEmpty);
+          if (physical != null) {
+            physical.gate!.complete(true);
+            physical.gate = null;
+            await _routeFrames(tester);
+            expect(library.exactRequests, 0,
+                reason:
+                    'held physical press on the first duplicate cannot load the second');
+          }
+        } else {
+          await tester.tap(libraryTab);
+          await _routeUntil(tester, () => query.evaluate().isNotEmpty);
+          await selectRendition();
+          expect(load, findsOneWidget);
+          oldLoad = tester.widget<TextButton>(load).onPressed!;
+          await tester.enterText(query, 'different');
+          await selectRendition();
+        }
         oldLoad();
         await _routeFrames(tester);
         expect(library.exactRequests, 0,
             reason: 'same query text and track ID do not revive an old pick');
 
-        await tester.runAsync(() => tester.tap(load));
+        if (physical != null) {
+          await physical.send(tester, 'loadA');
+        } else {
+          await tester.runAsync(() => tester.tap(load));
+        }
         await _routeUntil(tester, () => ready.entered.isCompleted);
         expect(library.exactRequests, 1);
         expect(library.objectReads, 1);
@@ -384,6 +621,9 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
           await tester.tap(queueTab);
           await _routeFrames(tester);
           expect(find.text('Exact Library rendition'), findsOneWidget);
+          if (saved) {
+            expect(find.text('Renamed weekend · Track 2'), findsOneWidget);
+          }
           expect(zero, findsOneWidget);
           expect(_unavailableLibraryWaveform(DesktopDjSlot.a), findsOneWidget);
           expect(stage, isNot(contains('playedTicket')));
@@ -435,12 +675,137 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
         expect(router.routerDelegate.currentConfiguration.uri.path, '/queue');
         expect(tester.takeException(), isNull);
       } finally {
+        final gate = physical?.gate;
+        // Never dispatch the held Load during exceptional teardown.
+        if (gate != null && !gate.isCompleted) gate.complete(false);
         if (!ready.release.isCompleted) ready.release.complete();
         await _routeFrames(tester);
         if (f.state.signedQueueTransportInUse) {
           await tester.runAsync(() => f.state
               .returnToLegacyQueueBackend()
               .timeout(const Duration(seconds: 4)));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+}
+
+// Walk the actual picker until it either refuses or exposes a Load. If it
+// exposes one, press it: counters distinguish a bad grant from a UI-only bug.
+void _malformedPickCases(TestWidgetsFlutterBinding binding) {
+  for (final (name, endpoint, collection, field, value) in [
+    ('playlist list ID', '/playlists', 'data', 'id', 9.75),
+    ('playlist detail ID', '/playlists/9', null, 'id', 9.75),
+    ('playlist member ID', '/playlists/9', 'tracks', 'id', 27.75),
+    ('string member ID', '/playlists/9', 'tracks', 'id', '27'),
+    ('Library row ID', '/library', 'tracks', 'id', 27.75),
+    ('Library duration', '/library', 'tracks', 'duration_ms', 3000.75),
+    ('Library byte count', '/library', 'tracks', 'file_size_bytes', .75),
+    ('direct Library byte count', '/library', 'tracks', 'file_size_bytes', .75),
+    ('absent total', '/library', null, 'total', null),
+    ('fractional total', '/library', null, 'total', 1.75),
+    ('double total', '/library', null, 'total', 1.0),
+    ('string total', '/library', null, 'total', '1'),
+  ]) {
+    testWidgets('desktop /queue refuses malformed pick: $name', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      final library = _ExactLibraryRoute(hold: false, fault: null);
+      final direct = name == 'direct Library byte count';
+      var changed = 0;
+      library.editResponse = (uri, data) {
+        if (!uri.path.endsWith(endpoint)) return;
+        if (direct && uri.queryParameters['q'] != 'rendition') return;
+        final row =
+            collection == null ? data : (data[collection] as List).last as Map;
+        if (value == null) {
+          row.remove(field);
+        } else {
+          row[field] = field == 'file_size_bytes'
+              ? library.librarySize + (value as double)
+              : value;
+        }
+        changed++;
+      };
+      final pair = (await tester.runAsync(() async {
+        await library.open();
+        return _PairFixture.create(binding, 'stale',
+            activate: false, downloader: library.download);
+      }))!;
+      final wire = pair.wire, state = pair.f.state;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel, (call) {
+        if (call.method == 'deckBStage') {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          call = MethodCall(call.method, {...args, 'path': pair.peerFile.path});
+        }
+        return wire.handle(call);
+      });
+      final retry = find.text('Could not load Library · Retry');
+      final unavailable = find.text('Unavailable in Library');
+      final crate = find.text('Weekend').hitTestable();
+      final rows = find.text('Exact Library rendition').hitTestable();
+      final load = _rk('queue_dj_library_load_b').hitTestable();
+      bool shown(Finder f) => f.evaluate().isNotEmpty;
+      try {
+        await _mountQueue(tester, state,
+            api: library.api, auth: _LibraryRouteAuth());
+        await _routeFrames(tester);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+        await _routeUntil(tester, () => shown(_rk('queue_dj_dock')));
+        if (direct) {
+          await tester.tap(find.widgetWithText(TextButton, 'Library'));
+          await _routeUntil(
+              tester, () => shown(find.text('Recent Library track')));
+          await tester.enterText(_rk('queue_dj_library_search'), 'rendition');
+          await _routeUntil(tester, () => shown(rows));
+          await tester.tap(rows);
+          await tester.pump();
+        } else {
+          await tester.tap(find.widgetWithText(TextButton, 'Playlists'));
+          await _routeUntil(tester, () => shown(crate) || shown(retry));
+        }
+        if (!direct && !shown(retry)) {
+          await tester.tap(crate);
+          await _routeUntil(tester, () => shown(rows) || shown(retry));
+          if (!shown(retry)) {
+            await tester.tap(rows.last);
+            await _routeUntil(tester, () => shown(load) || shown(unavailable));
+          }
+        }
+        expect(changed, 1);
+        if (shown(load)) {
+          await tester.runAsync(() => tester.tap(load));
+          await _routeUntil(
+              tester,
+              () =>
+                  shown(_rk('queue_dj_library_b_zero')) ||
+                  shown(find.text('Deck B load not confirmed')));
+        }
+        expect([
+          library.exactRequests,
+          library.objectReads,
+          wire.count('deckBStage'),
+          wire.count('primaryStage')
+        ], [
+          0,
+          0,
+          0,
+          0
+        ]);
+        if (!direct) {
+          expect(endpoint == '/library' ? unavailable : retry, findsOneWidget);
+        }
+        expect(_rk('queue_dj_library_load_a'), findsNothing);
+        expect(load, findsNothing);
+      } finally {
+        if (state.signedQueueTransportInUse) {
+          await tester.runAsync(() => state.returnToLegacyQueueBackend());
         }
         await tester.pumpWidget(const SizedBox.shrink());
         debugDefaultTargetPlatformOverride = null;
@@ -808,6 +1173,12 @@ final class _ExactLibraryRoute {
   int get librarySize =>
       bytes.length + (fault == _LibraryFault.objectLength ? 1 : 0);
 
+  bool paged = false, membershipUnavailable = false;
+  String? legacyPage;
+  void Function(Uri, Map<String, Object>)? editResponse;
+  Completer<void>? secondPage;
+  final offsets = <int>[];
+  final memberReads = <int>[];
   final queries = <String>[];
   int exactRequests = 0, exactSettled = 0, objectReads = 0;
   final resolution = _Hold('exact Library resolution', null);
@@ -818,9 +1189,9 @@ final class _ExactLibraryRoute {
   final _objectOrigin = Uri.parse('https://audio.invalid');
   Future<void> download(String url, String path,
       {CancelToken? cancelToken, void Function(int, int)? onProgress}) async {
+    ++objectReads;
     expectSync(
         Uri.parse(url), _objectOrigin.resolve('/exact-library-$trackId.wav'));
-    ++objectReads;
     final body =
         fault == _LibraryFault.objectHash ? (bytes.toList()..[44] ^= 1) : bytes;
     await File(path).writeAsBytes(body);
@@ -836,7 +1207,67 @@ final class _ExactLibraryRoute {
         dio: mockQueueDio((request) async {
           expectSync(request.headers['authorization'], 'Bearer fixture-a');
           Map<String, Object> data;
-          if (request.url.path.endsWith('/library')) {
+          if (request.url.path.endsWith('/playlists')) {
+            final offset =
+                int.parse(request.url.queryParameters['offset'] ?? '0');
+            offsets.add(offset);
+            if (offset == 20) await secondPage?.future;
+            data = {
+              'total': paged ? 21 : 1,
+              'offset': offset,
+              'limit': 20,
+              'data': [
+                if (paged && offset == 0)
+                  for (var i = 0; i < 20; i++)
+                    {
+                      'id': 100 + i,
+                      'name': i == 18
+                          ? 'Crate 18\nExtended\nprogramme\nnotes'
+                          : 'Crate $i'
+                    }
+                else
+                  {'id': 9, 'name': 'Weekend'}
+              ]
+            };
+          } else if (request.url.path.endsWith('/playlists/9')) {
+            data = {
+              'id': 9,
+              'name': 'Renamed weekend',
+              'tracks': [
+                for (var i = 0; i < 2; i++)
+                  {'id': trackId, 'title': 'Exact Library rendition'}
+              ]
+            };
+          } else if (request.url.path.endsWith('/library') &&
+              request.url.queryParameters.containsKey('track_id')) {
+            memberReads
+                .add(int.parse(request.url.queryParameters['track_id']!));
+            data = {
+              // An older GET ignores track_id and pages ordinary membership.
+              // Neither a singleton wrong ID nor a broad matching first row is
+              // proof of a filtered result. A fresh exact read must recover.
+              'total': membershipUnavailable
+                  ? (legacyPage == null
+                      ? 0
+                      : legacyPage!.endsWith('first page')
+                          ? 9
+                          : 1)
+                  : 1,
+              'tracks': [
+                if (!membershipUnavailable || legacyPage != null)
+                  {
+                    'id': membershipUnavailable &&
+                            legacyPage!.endsWith('wrong ID')
+                        ? trackId + 1
+                        : trackId,
+                    'title': 'Exact Library rendition',
+                    'duration_ms': 3000,
+                    'file_size_bytes': librarySize,
+                    'source_revision': revision
+                  }
+              ]
+            };
+          } else if (request.url.path.endsWith('/library')) {
             expectSync(request.method, 'GET');
             final params = request.url.queryParameters;
             expectSync(params['offset'], '0');
@@ -869,13 +1300,13 @@ final class _ExactLibraryRoute {
             };
           } else {
             expectSync(request.url.path, endsWith('/playback/urls'));
+            ++exactRequests;
             expectSync(request.url.hasQuery, isFalse);
             expectSync(request.method, 'POST');
             expectSync(jsonDecode(request.body), {
               'trackIds': [trackId],
               'librarySourceRevision': revision,
             });
-            ++exactRequests;
             if (hold) {
               resolution.entered.complete();
               await resolution.release.future;
@@ -906,6 +1337,7 @@ final class _ExactLibraryRoute {
               ]
             };
           }
+          editResponse?.call(request.url, data);
           return http.Response(jsonEncode(data), 200);
         }));
   }

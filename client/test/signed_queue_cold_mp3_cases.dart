@@ -10,6 +10,9 @@ enum _ColdMp3 {
   measuredRenewOtherRendition,
   measuredRenewNoRevision,
   measuredEof,
+  splitFinalReplay,
+  splitCertifiedReplay,
+  splitFinalReplaySeek,
   measuredShortContinue,
   measuredPastEof,
   authoredFullLooking,
@@ -140,6 +143,10 @@ void _coldMp3Case(
     {_ResumeWitness? witness}) {
   testWidgets(witness == null ? mode.name : 'mounted Resume ${witness.name}',
       (tester) async {
+    final certified = mode == _ColdMp3.splitCertifiedReplay;
+    final splitFinal = certified ||
+        mode == _ColdMp3.splitFinalReplay ||
+        mode == _ColdMp3.splitFinalReplaySeek;
     final measuredBoth =
         mode == _ColdMp3.measuredBoth || mode == _ColdMp3.measuredPeerWrongRate;
     final renewedMeasured = switch (mode) {
@@ -279,7 +286,10 @@ void _coldMp3Case(
     final admittedControl =
         admittedExpiry || mode == _ColdMp3.admittedAuthRetired;
     var eofSnapshot = false, tailSnapshot = false;
+    Map? terminalA;
     DateTime? expiry;
+    var splitGrantTime = DateTime.utc(2035);
+    DateTime grantNow() => splitFinal ? splitGrantTime : DateTime.now().toUtc();
     Future<void> waitForExpiry() => tester.runAsync(() async {
           final remaining = expiry!.difference(DateTime.now());
           if (!remaining.isNegative) {
@@ -289,6 +299,7 @@ void _coldMp3Case(
           expectSync(DateTime.now().isAfter(expiry!), isTrue);
         });
     final loads = <_Played>[];
+    var rejectReplayLoad = false;
     final setup = Completer<void>(), releaseSetup = Completer<void>();
     var holdSetup = false;
     var now = DateTime.utc(2026);
@@ -320,8 +331,8 @@ void _coldMp3Case(
       final wrongBytes =
           renewMeasuredNow && witness == _ResumeWitness.completeMismatch;
       final useNonColdIdentity = seedMeasurement || renewMeasuredNow;
-      if (rollbackExpired || admittedExpiry && !renewing) {
-        expiry = DateTime.now().toUtc().add(const Duration(seconds: 5));
+      if (rollbackExpired || (admittedExpiry || splitFinal) && !renewing) {
+        expiry = grantNow().add(const Duration(seconds: 5));
       }
       final renewalExpiry = !renewMeasuredNow
           ? null
@@ -344,10 +355,9 @@ void _coldMp3Case(
               'expiresAt': (renewalExpiry ??
                       (!renewing && expiry != null
                           ? expiry!
-                          : DateTime.now().toUtc().add(
-                              renewedMeasured && !renewing
-                                  ? const Duration(seconds: 45)
-                                  : const Duration(minutes: 5))))
+                          : grantNow().add(renewedMeasured && !renewing
+                              ? const Duration(seconds: 45)
+                              : const Duration(minutes: 5))))
                   .toIso8601String(),
               'contentType': 'audio/mpeg',
               if (!sparse)
@@ -378,33 +388,36 @@ void _coldMp3Case(
       signer = mode == _ColdMp3.unissued
           ? SignedAudioUrlService.withRequester(
               (payload) async => response(payload))
-          : SignedAudioUrlService(ApiClient(
-              storage: storage,
-              dio: mockQueueDio((request) async {
-                expectSync(request.url.path, '/api/v1/playback/urls');
-                expectSync(request.method, 'POST');
-                expectSync(
-                    request.headers['authorization'], 'Bearer fixture-a');
-                if (renewMeasuredNow) {
-                  expectSync(jsonDecode(request.body), {
-                    'trackIds': [19],
-                    'ttlSeconds': 300,
-                  });
-                  renewalRequestCount++;
-                  if (!renewalEntered.isCompleted) renewalEntered.complete();
-                  await releaseRenewal.future;
-                }
-                final unrelatedFailure = renewMeasuredNow &&
-                    witness == _ResumeWitness.unrelatedFailure;
-                final payload =
-                    response(jsonDecode(request.body) as Map<String, Object?>);
-                final reply = http.Response(
-                    jsonEncode(
-                        unrelatedFailure ? {'error': 'unavailable'} : payload),
-                    unrelatedFailure ? 503 : 200);
-                return reply;
-              }),
-            ));
+          : SignedAudioUrlService(
+              ApiClient(
+                storage: storage,
+                dio: mockQueueDio((request) async {
+                  expectSync(request.url.path, '/api/v1/playback/urls');
+                  expectSync(request.method, 'POST');
+                  expectSync(
+                      request.headers['authorization'], 'Bearer fixture-a');
+                  if (renewMeasuredNow) {
+                    expectSync(jsonDecode(request.body), {
+                      'trackIds': [19],
+                      'ttlSeconds': 300,
+                    });
+                    renewalRequestCount++;
+                    if (!renewalEntered.isCompleted) renewalEntered.complete();
+                    await releaseRenewal.future;
+                  }
+                  final unrelatedFailure = renewMeasuredNow &&
+                      witness == _ResumeWitness.unrelatedFailure;
+                  final payload = response(
+                      jsonDecode(request.body) as Map<String, Object?>);
+                  final reply = http.Response(
+                      jsonEncode(unrelatedFailure
+                          ? {'error': 'unavailable'}
+                          : payload),
+                      unrelatedFailure ? 503 : 200);
+                  return reply;
+                }),
+              ),
+              grantNow: grantNow);
       final f = await _Fixture.create(binding,
           startPlaying: false,
           persistence: checkpoint,
@@ -412,6 +425,9 @@ void _coldMp3Case(
           now: () => now,
           beforeLoad: (source, at) async {
             loads.add((source: source, at: at));
+            if (rejectReplayLoad && source == uri(19, renewed: true)) {
+              throw StateError('Rejected replay Load');
+            }
             if ((joinsRenewal || expiredBeforeInstall) &&
                 source == uri(19, renewed: true) &&
                 !renewalLoad.entered.isCompleted) {
@@ -510,8 +526,62 @@ void _coldMp3Case(
       try {
         final args = Map<String, dynamic>.from(call.arguments as Map);
         calls.add(call.method);
+        if (splitFinal && call.method == 'pflOutputs') {
+          return {
+            'status': 'ready',
+            'outputs': [
+              {
+                'uid': 'fixture:flx4',
+                'name': 'DDJ-FLX4',
+                'nominalRateHz': 48000
+              }
+            ]
+          };
+        }
+        if (splitFinal && call.method == 'pflState') {
+          return {
+            'slot': args['slot'],
+            'token': args['token'],
+            'status': 'pending'
+          };
+        }
+        if (splitFinal && call.method == 'prepare') {
+          expectSync(args.remove('headphoneOutput'),
+              {'uid': 'fixture:flx4', 'nominalRateHz': 48000});
+        }
         if (call.method == 'park') return {};
         if (call.method == 'close') {
+          if (splitFinal && eofSnapshot) {
+            expectSync(args['terminalObservation'], true);
+            if (certified) {
+              final a = terminalA!;
+              return {
+                'token': args['token'],
+                'drained': true,
+                'terminal': {
+                  'schema': 1,
+                  'onAir': 'AEnded',
+                  for (final k in [
+                    'outputEpoch',
+                    'structuralSequence',
+                    'renderedFrames'
+                  ])
+                    k: a[k],
+                  'slotA': {
+                    for (final k in [
+                      'sourceId',
+                      'generation',
+                      'traversalRevision',
+                      'sourceRateHz',
+                      'playing',
+                      'sourceFrame'
+                    ])
+                      k: a[k]
+                  },
+                }
+              };
+            }
+          }
           return {'token': args['token'], 'drained': true};
         }
         if (call.method == 'recoverPrepare') {
@@ -640,6 +710,10 @@ void _coldMp3Case(
           reply['playing'] = reply['rendererPlaying'] = false;
           reply['eof'] = true;
           reply['naturalEndCount'] = 1;
+          if (splitFinal) {
+            reply['renderedFrames'] =
+                framesByTrack[19]! + (reply['renderedFrames'] as int);
+          }
           reply['structuralSequence'] =
               (reply['structuralSequence'] as int) + 1;
         }
@@ -652,7 +726,11 @@ void _coldMp3Case(
           availability.complete();
           await releaseAvailability.future;
         }
-        return _playlistWireGenerations(reply, -4);
+        final projected = _playlistWireGenerations(reply, -4);
+        if (certified && eofSnapshot && call.method == 'snapshot') {
+          terminalA = projected as Map;
+        }
+        return projected;
       } catch (error) {
         wireError = error;
         rethrow;
@@ -694,6 +772,13 @@ void _coldMp3Case(
       expect(b.audioUri, uri(27));
       expect(a.sourceEnd.inMilliseconds, aDuration);
       expect(b.timelineStart.inMilliseconds, aDuration);
+      if (splitFinal) {
+        await tester.runAsync(() => state.removeFromQueue(1));
+        expect(state.snapshot.cues.single.queueItemId, a.queueItemId);
+        final choices =
+            (await tester.runAsync(() => state.headphoneChoices(() => true)))!;
+        choices.choose(choices.outputs.single);
+      }
       if (authoredFullLooking) {
         await tester.runAsync(() => state.setQueueTrimEndMs(0, aDuration));
         expect(state.timelineClipForQueueIndex(0)!.sourceEndMs, aDuration);
@@ -851,7 +936,8 @@ void _coldMp3Case(
           'Enter DJ staging while A warm is held');
       expect(voice.isPlaying, isTrue);
       expect(f.plays, [initialPlay]);
-      expect(calls, isEmpty);
+      expect(calls.where((method) => !splitFinal || method != 'pflOutputs'),
+          isEmpty);
       expect(encoded, isEmpty);
       await tester.runAsync(() async {
         now = now.add(Duration(milliseconds: cursorMs));
@@ -1498,6 +1584,78 @@ void _coldMp3Case(
             expect(state.position.inMilliseconds, 1999);
           }
           break;
+        case _ColdMp3.splitCertifiedReplay ||
+              _ColdMp3.splitFinalReplay ||
+              _ColdMp3.splitFinalReplaySeek:
+          expect(deckA, findsOneWidget);
+          eofSnapshot = true;
+          await until(
+              () =>
+                  !state.signedQueueTransportInUse &&
+                  f.clock.positionMs == aDuration,
+              'Drained final split EOF');
+          expect(
+              state.snapshot.continuationDisposition,
+              certified
+                  ? ContinuationDisposition.completed
+                  : isNot(ContinuationDisposition.completed));
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(f.plays, [initialPlay]);
+          final grant = issuedColdQueueMp3Source(state.queue.single)!;
+          expect(hasIssuedColdQueueMp3Grant(grant), isTrue);
+          splitGrantTime = expiry!.add(const Duration(milliseconds: 1));
+          expect(hasIssuedColdQueueMp3Grant(grant), isFalse);
+          renewMeasuredNow = true;
+          rejectReplayLoad = mode == _ColdMp3.splitFinalReplay;
+          Future<Completer<Object?>> pressPlay() async {
+            final result = Completer<Object?>();
+            await tester.runAsync(() async {
+              unawaited(state.play().then<void>((_) => result.complete(null),
+                  onError: (Object e) => result.complete(e)));
+            });
+            return result;
+          }
+          final attempt = await pressPlay();
+          await until(() => renewalEntered.isCompleted, 'Hold replay renewal');
+          expect(f.clock.positionMs, aDuration);
+          expect(f.plays, [initialPlay]);
+          if (mode == _ColdMp3.splitFinalReplaySeek) {
+            await tester
+                .runAsync(() => state.seek(const Duration(milliseconds: 700)));
+          }
+          releaseRenewal.complete();
+          await until(() => attempt.isCompleted, 'Settle replay renewal');
+          final error = await attempt.future;
+          final fresh = uri(19, renewed: true);
+          if (certified) {
+            expect(error, isNull);
+            expect(loads.where((load) => load.source == fresh),
+                [(source: fresh, at: 0)]);
+            expect(f.plays, [initialPlay, (source: fresh, at: 0)]);
+          } else if (rejectReplayLoad) {
+            expect(error, isA<StateError>());
+            expect(loads.where((load) => load.source == fresh),
+                [(source: fresh, at: 0)]);
+            expect(f.plays, [initialPlay]);
+            expect(f.clock.positionMs, aDuration);
+            expect(state.snapshot.cues.single.audioUri, uri(19));
+            rejectReplayLoad = false;
+            final retried = await pressPlay();
+            await until(
+                () => retried.isCompleted, 'Settle fresh explicit replay');
+            expect(await retried.future, isNull);
+            expect(loads.where((load) => load.source == fresh),
+                [(source: fresh, at: 0), (source: fresh, at: 0)]);
+            expect(f.plays, [initialPlay, (source: fresh, at: 0)]);
+          } else {
+            expect(error, isNull);
+            expect(f.clock.positionMs, 700);
+            expect(loads.where((load) => load.source == fresh), isEmpty);
+            expect(f.plays, [initialPlay]);
+          }
+          expect(state.snapshot.currentCueId, a.cueId);
+          expect(calls.where((m) => m == 'close'), hasLength(1));
+          break;
         case _ColdMp3.fractionalEof || _ColdMp3.measuredEof:
           expect(deckA, findsOneWidget);
           if (measuredEof) {
@@ -1709,7 +1867,8 @@ void _coldMp3Case(
       expect(signed, [
         [19, 27],
         if (nonColdIdentity) [19],
-        if (renewedMeasured) [19],
+        if (renewedMeasured || splitFinal) [19],
+        if (mode == _ColdMp3.splitFinalReplay) [19],
         if (const {
           _ResumeWitness.superseded,
           _ResumeWitness.retry,

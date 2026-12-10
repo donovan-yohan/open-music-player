@@ -3,8 +3,13 @@
 // swiftc -D SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS -I ../native/mix_renderer/include \
 //   -import-objc-header Runner/FLX4TransportABI.h Runner/FLX4TransportControl.swift \
 //   Runner/FLX4MIDIInput.swift Runner/SignedQueueTransport.swift tests/signed_queue_dispatch_regressions.swift -o <scratch>/dispatch
-// Run: dispatch <case> <fake bundle> <primable PCM WAV>. For manual-pick-a/b,
-// pass the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE instead of a WAV.
+// Run: dispatch <case> <fake bundle> <primable PCM WAV or fixture directory>.
+// Pass a WAV except for these directory-based modes:
+//   manual-pick-a/b: the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE.
+//   four-beat-*: SOUNDQ_FOUR_BEAT_BRIDGE capture with A.wav, B.wav and requests.json.
+//   flx4-transport-cue, entrance-*, cue-mix-* and cue-cutoff-*: primary.wav and peer.wav.
+// entrance-* modes require both files to be 48 kHz stereo PCM16 (one source
+// frame per output frame); entrance-stage-* and entrance-pad-* need a nonresident B tail.
 // Use a private TMPDIR and a fake-only bundle.
 import CoreMIDI
 import Darwin
@@ -61,6 +66,8 @@ private var file: sq_transport_file_state_v1?
 private var raceOperation: UInt32?
 private var raceRead: sq_transport_snapshot_v1?
 private var pair: sq_transport_snapshot_v2?
+private var lastEntrancePoll: sq_transport_play_snapshot_v1?
+private var auditEntrance = false
 private var mixerHost: (OpaquePointer, UInt64)?
 private var playbackCalls = [(command: sq_transport_play_pause_command_v1, result: sq_transport_result, sequence: UInt64)]()
 private var primaryPlays = [(source: UInt64, generation: UInt64, sequence: UInt64)]()
@@ -130,9 +137,25 @@ private func recordPoll(_ out: sq_transport_snapshot_v2, _ host: OpaquePointer?,
 
 private var cueSubmits = [(sq_transport_result, UInt64)]()
 private var cueWindows = [(UInt32, UInt64, sq_transport_result, UInt64)]()
+// Deliver a packet at the actual inbox acquisition, not merely before the RPC.
+// Disarm first: the packet callback itself must enter the very same NSLock.
+private final class PacketOrderLock: NSLock, @unchecked Sendable {
+  private let gate = NSLock()
+  private var next: (() -> Void)?
+  func beforeNextLock(_ body: @escaping () -> Void) {
+    gate.lock(); defer { gate.unlock() }; precondition(next == nil); next = body
+  }
+  override func lock() {
+    gate.lock(); let body = next; next = nil; gate.unlock()
+    body?()
+    super.lock()
+  }
+}
+private var beforeEntranceEnqueue: (() -> Void)?
 private var beforePairPoll: (() -> Void)?
 private var beforePrimaryTempoControl: (() -> Void)?
 
+private var beforeTerminalDrain: (() -> Void)?
 private var beforeAuditCueSubmit: (() -> Void)?
 private var traceMix = false
 private var mixerCommands = [(sq_transport_mixer_command_v1, UInt64)]()
@@ -176,9 +199,9 @@ private func wrap(_ api: API) -> API {
   }, detach: api.twoSlot!.detach, poll: { h, owner, out in
     // The C snapshot read can be BUSY during callback publication. Inject
     // only that read result, after a witnessed real BAD_STATE submission.
-    if rejectNextPoll() { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     let before = locked { let f = beforePairPoll; beforePairPoll = nil; return f }
     before?()
+    if rejectNextPoll() { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     let result = native.twoSlot!.poll(h, owner, out)
     if result == SQ_TRANSPORT_OK { recordPoll(out.pointee, h, owner) }
     return result
@@ -191,8 +214,17 @@ private func wrap(_ api: API) -> API {
         mixAdmitted.signal()
       }
       return result
-    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit)
+    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit, entranceSubmit: original.entranceSubmit == nil ? nil : { h, owner, cmd, seq in
+      let hook = locked { let f = beforeEntranceEnqueue; beforeEntranceEnqueue = nil; return f }
+      hook?()
+      return native.mixer!.entranceSubmit!(h, owner, cmd, seq)
+    })
   } : api.mixer
+  let terminalClose: API.TerminalClose? = api.terminalClose == nil ? nil : { h, owner, epoch, receipt in
+    let before = locked { let f = beforeTerminalDrain; beforeTerminalDrain = nil; return f }
+    before?()
+    return native.terminalClose!(h, owner, epoch, receipt)
+  }
   var wrapped = API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
     openPaused: api.openPaused, startOutput: api.startOutput, control: { h, owner, command, sequence in
       if command.pointee.operation == SQ_TRANSPORT_SET_BASE_SPEED {
@@ -209,9 +241,13 @@ private func wrap(_ api: API) -> API {
       }
       return result
     }, snapshot: api.snapshot,
-    close: api.close, terminalClose: api.terminalClose, vacantClose: api.vacantClose, twoSlot: v2,
-    mixer: auditMix, headphoneRoute: api.headphoneRoute, manualLoop: api.manualLoop, hotCue: auditCue,
+    close: api.close, terminalClose: terminalClose, vacantClose: api.vacantClose, twoSlot: v2,
+    mixer: auditMix, headphoneRoute: api.headphoneRoute, manualLoop: api.manualLoop, loopRangeSubmit: api.loopRangeSubmit, hotCue: auditCue,
     replacement: api.replacement, vacantReplacement: api.vacantReplacement)
+  wrapped.entrancePlay = api.entrancePlay
+  wrapped.masterReader = api.masterReader
+  wrapped.transportCue = api.transportCue
+  wrapped.stagedTransportCue = api.stagedTransportCue
   if api.hotCueWindow != nil {
     wrapped.hotCueWindow = { host, owner, command, ticket, action, sequence in
       let r = native.hotCueWindow!(host, owner, command, ticket, action, sequence)
@@ -244,6 +280,7 @@ private func wrap(_ api: API) -> API {
       let result = native.pollPlay!(h, owner, out)
       if result == SQ_TRANSPORT_OK {
         recordPoll(out.pointee.snapshot, h, owner)
+        if auditEntrance { locked { lastEntrancePoll = out.pointee } }
         if traceLiveDeck && locked({ wrongFailedAssignment }) {
           need(out.pointee.snapshot.slots.1.file.phase == SQ_TRANSPORT_FILE_FAILED, "rekey only a real failed B read")
           out.pointee.snapshot.slots.1.file.assignment_sequence += 1
@@ -316,6 +353,7 @@ private struct ManualPickPCM {
     }
     let floor = Int(frame)
     let fraction = Float(frame - Double(floor))
+    if fraction == 0 { return code(floor) } // Integer taps include the final PCM frame.
     return code(floor) + fraction * (code(floor+1) - code(floor))
   }
 }
@@ -326,13 +364,23 @@ private struct ManualPickPCM {
     let a = CommandLine.arguments
     let modes = ["activation-refused", "refill-health", "live-deck-failure", "range-source", "range-generation", "cue-play", "cue-pause",
                  "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-eof-busy",
-                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy", "gain", "gain-legacy",
+                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy", "gain", "gain-legacy", "flx4-dry-rotaries",
                  "manual-pick-a", "manual-pick-b",
                  "keyed-straight-rotation", "keyed-straight-stale", "keyed-straight-manual-a", "keyed-straight-native-veto",
                  "keyed-straight-fast-end-b", "keyed-straight-fast-end-a",
                  "keyed-straight-midi-a", "keyed-straight-midi-a-foreign", "keyed-flx4-authority", "keyed-desktop-tempo-route",
                  "keyed-straight-refill-b", "keyed-straight-refill-a", "keyed-straight-legacy", "flx4-basic",
-                 "flx4-basic-legacy-law", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
+                 "four-beat-a", "four-beat-b", "four-beat-old-a", "four-beat-old-b",
+                 "flx4-pfl-raw-pending", "flx4-pfl-raw-issued", "flx4-pfl-raw-close-first", "flx4-pfl-raw-retired", "flx4-pfl-raw-explicit",
+                 "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-future", "flx4-pfl-raw-stop",
+                 "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock", "flx4-pfl-raw-up-before-submit",
+                 "flx4-pfl-raw-first-frontier", "flx4-pfl-raw-deferred-aba", "flx4-pfl-continue-settled", "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
+                 "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
+                 "entrance-stage-eof-b", "entrance-stage-play-first-b", "entrance-pad-eof-b", "entrance-pad-play-first-b",
+                 "cue-cutoff-stereo-eof", "cue-cutoff-vacant", "entrance-pending-continue", "flx4-pfl-delayed-up",
+                 "entrance-eof-a", "entrance-eof-b", "entrance-play-first-a", "entrance-play-first-b",
+                 "entrance-packet-first", "entrance-write-first", "entrance-packet-before-start", "cue-mix-before-paired-play", "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
+                 "cue-cutoff-released-a", "cue-cutoff-released-b",
                  "flx4-cold-b", "flx4-cue-before", "flx4-cue-rebase", "flx4-cue-route",
                  "keyed-flx4-rim-burst", "keyed-flx4-rim-after-up-held", "keyed-flx4-rim-after-up-snapshot",
                  "keyed-flx4-cadence-60",
@@ -340,7 +388,7 @@ private struct ManualPickPCM {
                  "flx4-hotcue-evicted-b-paused", "flx4-hotcue-evicted-b-playing",
                  "flx4-hotcue-evicted-b-eof", "flx4-hotcue-evicted-b-cancel", "flx4-hotcue-evicted-b-jog",
                  "hotcue-lease-renewal", "keyed-flx4-jog-frame"]
-    need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
+    need(a.count == 4 && modes.contains(a[1]), "expected a known case, no-HAL bundle and its WAV or fixture directory")
     let mode = a[1]
     let audit: String
     switch mode {
@@ -354,14 +402,22 @@ private struct ManualPickPCM {
     let hotCue = evictedCue || mode == "flx4-hotcue" || mode == "flx4-cold-b" || audit.hasPrefix("cue-")
     let legacyLaw = mode == "flx4-basic-legacy-law"
     let wakeMix = mode.hasPrefix("flx4-crossfader-")
-    traceMix = wakeMix
-    let basic = mode == "flx4-basic" || legacyLaw || hotCue || wakeMix
+    let fourBeat = mode.hasPrefix("four-beat-")
+    let pflCase = mode.hasPrefix("flx4-pfl")
+    let entrance = mode.hasPrefix("entrance-")
+    auditEntrance = entrance
+    let faderRace = ["entrance-packet-first", "entrance-write-first", "entrance-packet-before-start"].contains(mode)
+    traceMix = wakeMix || faderRace
+    let cueEligibility = entrance || mode.hasPrefix("cue-mix-") || mode.hasPrefix("cue-cutoff-")
+    let transportCue = mode == "flx4-transport-cue" || cueEligibility
+    let basic = fourBeat || pflCase || transportCue || mode == "flx4-manual-loop" || mode == "flx4-basic" || legacyLaw || hotCue || wakeMix
     let keyed = mode.hasPrefix("keyed-")
     let renewCue = mode == "hotcue-lease-renewal"
     let desktopCue = renewCue || ["cue-play", "cue-pause", "keyed-eof", "keyed-eof-busy"].contains(mode)
     let liveDeckFailure = mode == "live-deck-failure"
     traceLiveDeck = liveDeckFailure
-    let eqCase = mode.hasPrefix("dry-eq")
+    let rotaryCase = mode == "flx4-dry-rotaries"
+    let eqCase = mode.hasPrefix("dry-eq") || rotaryCase
     let manualPick = mode.hasPrefix("manual-pick-")
     let fixture = URL(fileURLWithPath: a[3], isDirectory: true)
     let pickSlot = mode == "manual-pick-a" ? "a" : "b"
@@ -374,23 +430,23 @@ private struct ManualPickPCM {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
     ownedScratch = dir
     defer { removeOwnedScratch() }
-    let aURL = dir.appendingPathComponent("primary.wav")
-    let bURL = manualPick ? fixture.appendingPathComponent("a-peer.wav") : dir.appendingPathComponent("peer.wav")
+    let aURL = fourBeat ? fixture.appendingPathComponent("A.wav") : (transportCue ? fixture : dir).appendingPathComponent("primary.wav")
+    let bURL = fourBeat ? fixture.appendingPathComponent("B.wav") : manualPick ? fixture.appendingPathComponent("a-peer.wav") : (transportCue ? fixture : dir).appendingPathComponent("peer.wav")
     let refillA = mode == "keyed-straight-refill-a", refillB = mode == "keyed-straight-refill-b"
     let refill = refillA || refillB
     let midiA = mode == "keyed-straight-midi-a" || mode == "keyed-straight-midi-a-foreign"
     let wakeJog = mode == "keyed-flx4-jog-wake"
     let jogFrame = mode == "keyed-flx4-jog-frame"
     let jog = mode == "keyed-flx4-jog" || jogFrame || wakeJog || (keyed && !audit.isEmpty)
-    traceJog = jog || wakeMix || !audit.isEmpty || liveDeckFailure
+    traceJog = mode == "flx4-transport-cue" || jog || wakeMix || !audit.isEmpty || liveDeckFailure
     let flx4Authority = mode == "keyed-flx4-authority"
     let desktopTempoRoute = mode == "keyed-desktop-tempo-route"
     let foreignA = mode == "keyed-straight-midi-a-foreign"
     let peerFrames = jog ? 32_768 : refillB ? 144_000 : 96
-    if keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue {
+    if !transportCue && !fourBeat && (keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue) {
       try makeWAV(aURL, frames: evictedCue || renewCue ? 240_000 : eqCase || gainCase || basic || jog ? 32_768 : 4096, peer: false, oscillator: basic)
     }
-    if mode != "activation-refused" && !manualPick {
+    if mode != "activation-refused" && !manualPick && !transportCue && !fourBeat {
       try makeWAV(bURL, frames: evictedCue ? 144_000 : eqCase || gainCase ? 32_768 : keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7,
         peer: true, rate: refillB ? 24_000 : 48_000)
     }
@@ -398,9 +454,10 @@ private struct ManualPickPCM {
     let bundle = Bundle(url: bundleURL)!
     let image = bundleURL.appendingPathComponent("Contents/Frameworks/libsoundq_device.dylib").resolvingSymlinksInPath()
     var loads = 0
+    let packetLock = PacketOrderLock()
     var midiTime: MIDITimeStamp = 1
-    let flx4 = gainCase || midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure || desktopCue
-      ? FLX4TransportControl(automatic: false, inputWake: wakeJog || wakeMix || audit.hasPrefix("cue-"), clock: { locked { midiTime } }, nanos: { $0 })
+    let flx4 = rotaryCase || gainCase || midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure || desktopCue
+      ? FLX4TransportControl(automatic: false, inputWake: wakeJog || wakeMix || audit.hasPrefix("cue-"), clock: { locked { midiTime } }, nanos: { $0 }, packetLock: packetLock)
       : FLX4TransportControl()
     let load = {
       loads += 1
@@ -423,7 +480,7 @@ private struct ManualPickPCM {
         finishSigned = hook("sq_ffi_test_finish_block", (@convention(c) () -> Void).self)
       }
       need(reset() == 0, "idle before acquire")
-      if wakeMix || gainCase {
+      if wakeMix || gainCase || pflCase {
         typealias SetupRoute = @convention(c) (UInt32, UInt32, Bool, Bool, Bool, Bool) -> Int32
         need(hook("sq_ffi_test_route", SetupRoute.self)(1, 4, true, true, true, true) == 0, "declare fake discrete endpoint")
         interleaved = hook("sq_ffi_test_interleaved", (@convention(c) (UInt32, UInt32, UInt32) -> Int32).self)
@@ -434,11 +491,15 @@ private struct ManualPickPCM {
       print("IMAGE \(image.path)")
       return wrap(api)
     }
-    let discover: () -> [SignedQueueHeadphoneCandidate]? = { fatalError("no device enumeration") }
+    let discover: () -> [SignedQueueHeadphoneCandidate]? = {
+      guard pflCase else { fatalError("no device enumeration") }
+      return [.init(uid: "fixture:flx4", name: "Fixture DDJ-FLX4", nominalRate: 48_000, supported: true)]
+    }
     var runner: Driver?
     #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
     if mode != "activation-refused" {
-      runner = .forNoHALTests(control: flx4, load: load, discoverHeadphones: discover)
+      runner = .forNoHALTests(control: flx4, timeout: mode.hasSuffix("-expired") && !mode.contains("raw") ? .milliseconds(300) : .seconds(5),
+                              load: load, discoverHeadphones: discover)
     }
     #endif
     if runner == nil { runner = Driver(control: flx4, load: load, discoverHeadphones: discover) }
@@ -482,10 +543,23 @@ private struct ManualPickPCM {
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
     var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue ? aURL.path : a[3],
       "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
-    if wakeMix { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
+    if mode == "cue-cutoff-stereo-eof" {
+      let short = dir.appendingPathComponent("short.wav")
+      try makeWAV(short, frames: 4096, peer: false, oscillator: true)
+      input["path"] = short.path
+    }
+    if wakeMix || pflCase { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
     let prepareRequestId = "9C55B61C-3A84-4902-99FD-4EAA0A000618"
     if eqCase { input["prepareRequestId"] = prepareRequestId }
     if gainCase { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
+    let aPflTicket = UUID().uuidString, bPflTicket = UUID().uuidString
+    if pflCase {
+      input["playedTicket"] = aPflTicket
+      let inventory = try dispatch("pflOutputs", [:]).get()
+      let rows = inventory["outputs"] as? [Wire]
+      need(status(inventory) == "ready" && rows?.count == 1 && rows?.first?["uid"] as? String == "fixture:flx4" && loads == 1 && calls(0) == 0 && calls(1) == 0,
+        "advisory ABI inspection does not create an output")
+    }
     let prepared = try dispatch("prepare", input).get()
     if eqCase {
       need(prepared["prepareRequestId"] as? String == prepareRequestId &&
@@ -498,7 +572,7 @@ private struct ManualPickPCM {
       need(prepared["mixerGainVersion"] == nil, "Prepare is not Gain discovery")
       need(error(dispatch("mixerState", leased)) != nil, "no mixer discovery before activation")
     }
-    need(loads == 1 && calls(0) == 0 && calls(1) == 0 && flx4.mayPublish(batch), "prepare did not claim or start")
+    need(loads == (pflCase ? 2 : 1) && calls(0) == 0 && calls(1) == 0 && flx4.mayPublish(batch), "prepare did not claim or start")
     let activate = leased.merging(["sourceFrame": 0.0]) { x, _ in x }
     let activation = dispatch("activate", activate, pump: true)
     if mode == "activation-refused" {
@@ -517,13 +591,13 @@ private struct ManualPickPCM {
     let active = try activation.get()
     let epoch = number(active, "outputEpoch")
     need(!flx4.mayPublish(batch) && calls(0) == 1 && calls(1) == 1, "explicit fake claim/open/start")
-    if desktopCue {
+    if desktopCue || gainCase {
       // Retire the pre-claim witness binding and admit the actual desktop
-      // route after signed activation; the recall must not depend on MIDI.
+      // route after signed activation; pointer writes must not depend on MIDI.
       flx4.setBinding(nil)
       flx4.setForeground(true)
       _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
-      need(flx4.hotCueInputEpoch != nil, "desktop cue route acknowledged without MIDI binding")
+      need(flx4.hotCueInputEpoch != nil, "desktop input route acknowledged without MIDI binding")
     }
 
     if renewCue {
@@ -635,7 +709,9 @@ private struct ManualPickPCM {
     }
     func configure(_ id: Driver.DeckBSource, throughWire: Bool, path: URL? = nil) throws -> Int64 {
       if throughWire {
-        let staged = try wireStage(wire(id), path: path).get()
+        var fields = wire(id)
+        if pflCase { fields["playedTicket"] = bPflTicket }
+        let staged = try wireStage(fields, path: path).get()
         need(status(staged) == "staged", "wire stage accepted")
         try wait("wire prime") { try status(dispatch("deckBObserve", wire(id)).get()) == "primed" }
         let commit = try dispatch("deckBCommit", wire(id)).get()
@@ -708,7 +784,7 @@ private struct ManualPickPCM {
       try route(true)
       let visitId: Int64 = wakeMix ? 2 : 1
       var visit = leased.merging(["visit": visitId]) { x, _ in x }
-      if wakeMix, active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
+      if wakeMix || faderRace || mode == "entrance-pending-continue", active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
       func poll() throws -> Wire { try dispatch("flx4Input", visit).get() }
       let aKey: [String: Int64] = ["sourceId": 19, "generation": 5]
       let aWire = leased.merging(aKey) { x, _ in x }.merging(["outputEpoch": epoch]) { x, _ in x }
@@ -777,6 +853,7 @@ private struct ManualPickPCM {
         for _ in 0..<2 { tick(256) } // Settle gain separately from the ACK.
       }
       let aPCM = try ManualPickPCM(aURL), bPCM = try ManualPickPCM(bURL)
+      if entrance { need(aPCM.rate == 48_000 && bPCM.rate == 48_000, "entrance fixtures require 48 kHz stereo PCM16") }
       var checked = 0
       func stereo(_ aGain: Double, _ bGain: Double, _ aPlays: Bool, _ bPlays: Bool) throws {
         func cursors() throws -> (Double, Double) {
@@ -796,7 +873,1373 @@ private struct ManualPickPCM {
         } }
       }
 
+      if pflCase {
+        need(active["pflInputVersion"] as? Int == 1, "split activation negotiated channel cue input")
+        visit["pflInput"] = true
+      }
       try idle("arm exact paused A")
+      if transportCue {
+        let legacy = mode == "cue-mix-legacy" || mode == "cue-mix-before-paired-play"
+        need(mode == "cue-mix-legacy" ? active["transportCueVersion"] == nil : active["transportCueVersion"] as? Int == 1, "cue capability")
+        if mode == "cue-cutoff-stereo-eof" {
+          need(active["pflInputVersion"] == nil, "ordinary stereo output")
+          _ = try dispatch("play", leased, pump: true).get()
+          let extent = number(active, "sourceFrames")
+          while true {
+            _ = try dispatch("mixerState", leased).get()
+            let remaining = extent - locked { Int64(pair!.slots.0.transport.source_frame) }
+            need(remaining > 0, "A still rolling")
+            if remaining <= 32 {
+              let anchor = try dispatch("transportCueState", ["token": token, "slot": "A", "targetFrame": 0.0]).get()
+              need(status(anchor) == "ready", "A has a stamped CUE target")
+              try idle("publish A input before the last callback")
+              send([[0x90,0x0c,127]])
+              tick(UInt32(remaining + 1)); break
+            }
+            tick(UInt32(min(256, remaining - 16)))
+          }
+          var eof: Wire = [:]
+          try wait("passive stereo EOF before next physical input poll") {
+            eof = try dispatch("snapshot", leased).get()
+            return eof["eof"] as? Bool == true
+          }
+          need(number(eof,"naturalEndCount") == 1 && eof["cueAudition"] as? Bool == false, "ordinary tagged crossing")
+          let frontier = number(eof,"structuralSequence")
+          let first: Wire = ["token": token, "terminalObservation": true, "observedCutoffSequence": frontier]
+          let probe: Wire = ["token": token, "deferredCutoffSequence": frontier]
+          let retry = probe.merging(["terminalObservation": true]) { _, x in x }
+          func refused(_ args: Wire) throws {
+            let result = try dispatch("close",args).get()
+            need(result.count == 4 && status(result) == "deferred" && result["token"] as? String == token &&
+              result["drained"] as? Bool == false && number(result,"deferredCutoffSequence") == frontier && calls(3) == 0,
+              "raw Down retains the original stereo frontier without drain")
+          }
+          try refused(first)
+          need(try dispatch("snapshot",probe).get()["deferredCutoffReady"] as? Bool == false, "original Down held")
+          need(try input("A")["operation"] as? String == "cuePress", "same physical Down still available")
+          send([[0x80,0x0c,0]])
+          need(try dispatch("snapshot",probe).get()["deferredCutoffReady"] as? Bool == true, "Up wakes original EOF")
+          send([[0x90,0x0c,127]]) // Readiness did not reserve the input stamp.
+          try refused(retry)
+          send([[0x80,0x0c,0]])
+          let closed = try dispatch("close",retry).get()
+          let final = closed["snapshot"] as? Wire
+          need(closed["drained"] as? Bool == true && final?["eof"] as? Bool == true &&
+            final?["structuralSequence"] as? Int64 == frontier && final?["traversalRevision"] as? Int64 == eof["traversalRevision"] as? Int64 &&
+            calls(3) == 1 && reset() == 0, "same stereo EOF drained once")
+          runner!.shutdown(); print("PASS \(mode): first and retry deferred before input poll; one drain after Up"); return
+        }
+        if mode == "cue-cutoff-vacant" {
+          _ = try dispatch("play", leased, pump: true).get()
+          let state = try dispatch("transportCueState", ["slot":"A", "token":token, "targetFrame":0.0]).get()
+          need(status(state) == "ready", "only A has a CUE traversal")
+          try idle("arm A with B still vacant")
+          let vacancy = try dispatch("primaryVacancy", aWire).get()
+          need(status(vacancy) == "vacant", "callback and accepted vacancy")
+          let snapshot = try dispatch("primarySnapshot", aWire).get()
+          var request = aWire
+          for field in ["vacancyCallbackGeneration", "vacancyAcceptedGeneration"] { request[field] = vacancy[field] }
+          request["primaryTraversal"] = state["traversalRevision"]
+          request["structuralSequence"] = snapshot["structuralSequence"]
+          send([[0x90,0x0c,127]])
+          let refusal = try dispatch("primaryContinueVacant",request).get()
+          need(refusal.count == 3 && refusal["token"] as? String == token && status(refusal) == "deferred" &&
+            refusal["drained"] as? Bool == false && calls(3) == 0,
+               "pending A press must preserve the vacant visit")
+          let offer = try input("A"); need(offer["operation"] as? String == "cuePress", "pending A remains usable")
+          send([[0x90,0x0c,0]])
+          for (field, value) in [("primaryTraversal", Int64(1)), ("vacancyAcceptedGeneration", Int64(1))] {
+            var stale = request; stale[field] = value
+            need(number(request, field) != value, "distinct stale vacancy or traversal")
+            let refusal = try dispatch("primaryContinueVacant",stale).get()
+            need(status(refusal) == "deferred" && calls(3) == 0, "mismatched \(field) cannot park")
+          }
+          func liveAFrame() throws -> Double {
+            _ = try dispatch("mixerState", leased).get() // Poll the callback, not the cached primary snapshot.
+            return locked { pair!.slots.0.transport.source_frame }
+          }
+          let before = try liveAFrame()
+          tick(32)
+          let finalA = try liveAFrame()
+          need(finalA == before + 32 * Double(aPCM.rate) / 48_000, "released A advanced on the fake output")
+          let closed = try dispatch("primaryContinueVacant",request).get()
+          let certificate = closed["vacantTerminal"] as? Wire, selected = certificate?["slotA"] as? Wire
+          need(closed["drained"] as? Bool == true && calls(3) == 1 && selected?["sourceId"] as? Int64 == aKey["sourceId"] &&
+            selected?["generation"] as? Int64 == aKey["generation"] && selected?["traversalRevision"] as? Int64 == request["primaryTraversal"] as? Int64 &&
+            certificate?["structuralSequence"] as? Int64 == request["structuralSequence"] as? Int64 &&
+            selected?["sourceFrame"] as? Double == finalA, "fresh vacant A certificate carries its final native cursor")
+          runner!.shutdown(); print("PASS \(mode)"); return
+        }
+        let bRev = try configure(bID, throughWire: true)
+        try idle("arm both assigned decks")
+        if cueEligibility {
+          let left = mode.hasSuffix("-a"), side = left ? "A" : "B", other = left ? "B" : "A"
+          let pairKeys: Wire = ["token": token, "outputEpoch": epoch, "slotA": aKey,
+            "slotB": ["sourceId": Int64(bID.source), "generation": Int64(bID.generation)]]
+          func fader(_ value: Double, after: Int64? = nil) throws -> Wire {
+            var args = pairKeys; args["operation"] = "crossfader"; args["value"] = value
+            if let after { args["previousCrossfader"] = after }
+            let result = try dispatch(after == nil ? "mixerSubmit" : "mixerEntrance", args).get()
+            if status(result) == "submitted" {
+              let seq = number(result, "sequence")
+              need(try status(mixerAck(seq)) == "pending", "wait for the consuming block")
+              tick(256); tick(256)
+              let ack = try mixerAck(seq)
+              need(status(ack) == "applied" && number(ack, "structuralSequence") == seq, "exact fader ACK")
+            }
+            return result
+          }
+          func start(_ deck: String) throws -> Wire {
+            let slots = locked { pair!.slots }
+            let traversal = (deck == "A" ? slots.0 : slots.1).transport.traversal_revision
+            return try dispatch("mixerStartIncoming", pairKeys.merging(["slot": deck,
+              "traversalRevision": Int64(traversal)]) { x, _ in x }).get()
+          }
+          if entrance {
+            func manualPlay(_ deck: String) throws {
+              if deck == "A" { _ = try dispatch("play", leased, pump: true).get() }
+              else {
+                let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": bRev]) { x, _ in x }).get()
+                need(status(play) == "submitted", "independent ordinary B Play"); tick(1)
+                try expectPlayback(true, bRev, bRev, number(play,"sequence"))
+              }
+            }
+            if mode == "entrance-pending-continue" {
+              try manualPlay("A"); try manualPlay("B")
+              let seq = number(try fader(0), "sequence")
+              try stereo(1, 0, true, true)
+              let slots = locked { pair!.slots }
+              let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+                "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+                "peerTraversal": bRev, "crossfaderSequence": seq]) { x, _ in x }
+              send([[0xb6,0x1f,127]]) // First physical movement; no wake/service before reservation.
+              let closed = try dispatch("primaryContinue",request).get()
+              need(closed["drained"] as? Bool == true && calls(3) == 1 && closed["terminal"] == nil,
+                   "pending physical move cannot certify the old endpoint: \(closed)")
+              runner!.shutdown(); print("PASS \(mode) samples=\(checked)"); return
+            }
+            if faderRace {
+              let beforeStart = mode == "entrance-packet-before-start"
+              try manualPlay("A"); if !beforeStart { try manualPlay("B") }
+              let cut = number(try fader(0), "sequence")
+              let packetFirst = beforeStart || mode == "entrance-packet-first"
+              let delivered = DispatchSemaphore(value: 0)
+              let packet = { DispatchQueue.global().async(execute: DispatchWorkItem {
+                send([[0xb6,0x1f,127]]); delivered.signal()
+              }) }
+              #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+              if packetFirst {
+                flx4.beforeEntranceLockForTest = {
+                  packetLock.beforeNextLock {
+                    packet(); need(delivered.wait(timeout: .now()+3) == .success, "packet captured before entrance lock")
+                  }
+                }
+              } else {
+                locked { beforeEntranceEnqueue = {
+                  // Automatic owns the lock at its bounded write, while the actual packet
+                  // is entering that same lock. Never wait here for packet completion.
+                  let attempting = DispatchSemaphore(value: 0)
+                  packetLock.beforeNextLock { attempting.signal() }
+                  packet(); need(attempting.wait(timeout: .now()+3) == .success, "port entered during automatic enqueue")
+                } }
+              }
+              #endif
+              var args = pairKeys; args["operation"] = "crossfader"; args["value"] = 0.5; args["previousCrossfader"] = cut
+              let result = beforeStart ? try start("B") : try dispatch("mixerEntrance", args).get()
+              #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+              flx4.beforeEntranceLockForTest = nil
+              #endif
+              print("\(mode) automatic=\(result) prior=\(cut)")
+              if packetFirst {
+                need(status(result) == "unavailable" && result["sequence"] == nil, "packet won before FIFO admission")
+                try stereo(1, 0, true, !beforeStart)
+              } else {
+                need(status(result) == "submitted" && number(result,"sequence") == cut+1, "automatic FIFO admission won first")
+                need(delivered.wait(timeout: .now()+3) == .success, "packet captured after automatic enqueue")
+                need(try status(mixerAck(cut+1)) == "pending", "no early automatic ACK")
+                tick(256); tick(256)
+                need(try status(mixerAck(cut+1)) == "applied", "first admission applied")
+                try stereo(1, 1, true, true)
+              }
+              flx4.service()
+              let seq = cut + (packetFirst ? 1 : 2)
+              need(try poll()["crossfader"] == nil, "physical admission is not an ACK")
+              tick(256); tick(256)
+              let physical = try poll()["crossfader"] as? Wire
+              need(physical?["value"] as? Double == 1 && physical?["sequence"] as? Int64 == seq &&
+                physical?["structuralSequence"] as? Int64 == seq && physical?["outputEpoch"] as? Int64 == epoch,
+                "sole exact physical ACK: \(String(describing:physical))")
+              try stereo(0, 1, true, !beforeStart)
+              if beforeStart {
+                try manualPlay("B"); try stereo(0, 1, true, true)
+              }
+              need(try status(dispatch("mixerEntrance", args).get()) == "unavailable", "old automatic CAS cannot override movement")
+              _ = try fader(0); try stereo(1, 0, true, true)
+              try finish(); print("PASS \(mode) physical=\(seq) samples=\(checked)"); return
+            }
+            // side is incoming. Both endpoint files are resident, with independent stereo data.
+            let wins = mode.contains("-play-first-")
+            _ = try fader(left ? 1 : 0); try manualPlay(other)
+            let pcm = left ? bPCM : aPCM
+            func incoming() throws -> Wire {
+              try dispatch(left ? "primarySnapshot" : "deckBObserve", left ? aWire : bWire).get()
+            }
+            while true {
+              _ = try dispatch("mixerState", leased).get()
+              let pos = locked { Int((left ? pair!.slots.1 : pair!.slots.0).transport.source_frame) }
+              let leftToPlay = pcm.frames - 1 - pos
+              need(leftToPlay >= 0, "must not pass last real outgoing frame")
+              if leftToPlay == 0 { break }; tick(UInt32(min(256,leftToPlay)))
+            }
+            var stage: Wire?
+            let pad = mode.hasPrefix("entrance-pad-")
+            if pad {
+              var key = try dispatch("hotCueState", ["slot":side, "token":token]).get()
+              key.removeValue(forKey:"status"); key["targetFrame"] = Double(bPCM.frames - 200); key["preparation"] = 1
+              try wait("private Hot Cue window ready before conditional Play") {
+                try status(dispatch("hotCuePrepare",key).get()) == "prepared"
+              }
+              stage = key
+            } else if mode.hasPrefix("entrance-stage-") {
+              let target = Double(bPCM.frames - 200)
+              var press = try dispatch("transportCueState", ["slot":side, "token":token, "targetFrame":target]).get()
+              need(status(press) == "stageable", "fixture has a nonresident incoming anchor")
+              press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = target
+              press["contactId"] = UUID().uuidString
+              try wait("paused incoming stage ready before conditional Play") {
+                try status(dispatch("transportCueSubmit",press).get()) == "staged"
+              }
+              var foreign = press; foreign["contactId"] = UUID().uuidString
+              need(error(dispatch("transportCueCommit",foreign))?.code == "cue_conflict", "foreign Commit cannot retire the exact stage")
+              stage = press
+            }
+            if !wins { need(holdSigned(1, 1) == 0, "crossing callback captured pre-Play FIFO head") }
+            let result = try start(side)
+            need(status(result) == "submitted", "Play admitted before EOF publication: \(result)")
+            let seq = number(result,"sequence"), before = try incoming()
+            need(number(before,"structuralSequence") < seq && before["appliedPlaySequence"] == nil &&
+              before["playing"] as? Bool == false, "admission is not application")
+            func freshPlay() throws -> (sq_transport_slot_state_v2, UInt64) {
+              // B Observe performs an uncached native pair/Play poll on the owner lane.
+              _ = try dispatch("deckBObserve", bWire).get()
+              return locked {
+                let p = lastEntrancePoll!
+                return left ? (p.snapshot.slots.0, p.applied_play_sequences.0) : (p.snapshot.slots.1, p.applied_play_sequences.1)
+              }
+            }
+            let (admitted, oldPlay) = try freshPlay()
+            need(admitted.transport.accepted_structural_sequence == UInt64(seq) &&
+              admitted.transport.completed_structural_sequence < UInt64(seq) && oldPlay == 0, "exact pending native Play")
+            func crossingPCM() { for ch in 0..<2 {
+              need(sample(UInt32(ch)) == pcm.sample(Double(pcm.frames-1),ch), "last outgoing stereo frame")
+            } }
+            if !wins { finishSigned(); crossingPCM() }
+            need(holdSigned(1, 3) == 0, "hold consuming callback after snapshot, before completion")
+            let (held, earlyPlay) = try freshPlay()
+            need(held.transport.completed_structural_sequence < UInt64(seq) && earlyPlay == 0,
+              "published snapshot never acknowledges an unreturned block")
+            finishSigned()
+            if wins { crossingPCM() } else { need(sample(0) == 0 && sample(1) == 0, "silence just after EOF") }
+            var observed = try incoming()
+            try wait("fresh post-block incoming frontier") {
+              if number(observed,"structuralSequence") >= seq { return true }
+              observed = try incoming(); return false
+            }
+            let frame = observed["sourceFrame"] as? Double
+            print("\(mode) seq=\(seq) frontier=\(number(observed,"structuralSequence")) applied=\(String(describing: observed["appliedPlaySequence"])) cursor=\(String(describing:frame))")
+            need(number(observed,"structuralSequence") == seq && observed["playing"] as? Bool == wins &&
+              frame == (wins ? 1 : 0) && observed["appliedPlaySequence"] as? Int64 == (wins ? seq : nil),
+              "only a callback with an ordinary playing outgoing deck starts its peer")
+            if let stage {
+              let commit = dispatch(pad ? "hotCueCommit" : "transportCueCommit",stage)
+              if wins {
+                need(error(commit)?.code == (pad ? "hotcue_conflict" : "cue_conflict"), "applied Play retired the paused stage")
+                let slots = locked { pair!.slots }
+                let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+                  "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+                  "peerTraversal": bRev]) { x, _ in x }
+                let closed = try dispatch("primaryContinue",request).get() // no Cancel delivered
+                need(closed["drained"] as? Bool == true && calls(3) == 1, "conflicted stage cannot veto Continue")
+                runner!.shutdown()
+              } else {
+                let admitted = try commit.get(); tick(32)
+                var read = stage; read.removeValue(forKey:"preparation"); read["sequence"] = number(admitted,"sequence")
+                let ack = try dispatch(pad ? "hotCueObserve" : "transportCueObserve",read).get()
+                need(status(admitted) == "submitted" && status(ack) == "applied" && (pad || ack["audition"] as? Bool == true) &&
+                  number(ack,"sequence") == number(admitted,"sequence"), "refused Play preserves exact paused CUE stage")
+                try finish()
+              }
+              print("PASS \(mode) stage across conditional Play"); return
+            }
+            // Expose incoming master even when the rejected target would otherwise be inaudible.
+            _ = try fader(left ? 0 : 1); try stereo(left ? 1 : 0, left ? 0 : 1, left && wins, !left && wins)
+            if !wins {
+              try manualPlay(side); try stereo(left ? 1 : 0, left ? 0 : 1, left, !left)
+            }
+            try finish(); print("PASS \(mode) samples=\(checked)"); return
+          }
+          if legacy {
+            _ = try dispatch("play", leased, pump: true).get()
+            let cut = try fader(0)
+            try stereo(1, 0, true, false)
+            let admission = try start("B")
+            need(status(admission) == "unavailable" && active["mixInVersion"] == nil, "no automation without callback-qualified entrance")
+            let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": bRev]) { x, _ in x }).get()
+            tick(32)
+            let cursor = try dispatch("deckBObserve", bWire).get()
+            need(status(play) == "submitted" && number(cursor,"appliedPlaySequence") == number(play,"sequence"), "ordinary Play remains available")
+            need(try status(fader(0.5, after: number(cut,"sequence"))) == "unavailable", "no legacy fallback")
+            _ = try fader(0.5); try stereo(1, 1, true, true)
+            try finish(); print("PASS \(mode) manual Play and fader; no uncertified automation, samples=\(checked)"); return
+          }
+          var press = try dispatch("transportCueState", ["token":token,"slot":side,"targetFrame":0.0]).get()
+          press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = 0.0
+          press["contactId"] = UUID().uuidString
+          let down = try dispatch("transportCueSubmit", press).get()
+          let repeated = try dispatch("transportCueSubmit", press).get()
+          need(status(repeated) == "submitted" && number(repeated,"sequence") == number(down,"sequence"), "same contact replays admission without another C call")
+          var foreign = press; foreign["contactId"] = UUID().uuidString
+          need(try status(dispatch("transportCueObserve",foreign).get()) == "not_submitted", "fresh contact cannot inherit the pending receipt")
+          tick(32)
+          let observed = try dispatch("transportCueObserve", press).get()
+          need(status(down) == "submitted" && observed["audition"] as? Bool == true,
+            "exact paused CUE audition")
+          let cut = try fader(left ? 0 : 1)
+          try stereo(left ? 1 : 0, left ? 0 : 1, left, !left)
+          let frontier = number(cut, "sequence")
+          let testingMix = mode.hasPrefix("cue-mix-")
+          let first = testingMix ? try start(other) : [:]
+          if testingMix { print("\(mode) audition-only Start \(other): \(first)") }
+          if status(first) == "submitted" { // Preserve the actual preimage receipt before failing the oracle.
+            tick(32)
+          } else if left {
+            let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": bRev]) { x, _ in x }).get()
+            need(status(play) == "submitted" && number(play,"sequence") == frontier + 1, "refused Start consumed no sequence")
+            tick(32)
+          } else {
+            _ = try dispatch("play", leased, pump: true).get()
+          }
+          _ = try dispatch("deckBObserve", bWire).get(); _ = try dispatch("primarySnapshot", aWire).get()
+          try stereo(left ? 1 : 0, left ? 0 : 1, true, true)
+          if testingMix {
+            let entrance = try fader(0.5, after: frontier)
+            print("\(mode) audition + ordinary Play automated fader: \(entrance)")
+            need(status(first) == "unavailable" && first["sequence"] == nil &&
+              status(entrance) == "unavailable" && entrance["sequence"] == nil, "neither audition may qualify an entrance")
+          }
+          let manual = try fader(left ? 1 : 0), seq = number(manual, "sequence")
+          need(seq == frontier + 2, "only peer Play and manual fader entered FIFO")
+          var release = press; release["operation"] = "release"; release["traversalRevision"] = number(down, "sequence")
+          var wrongUp = release; wrongUp["contactId"] = foreign["contactId"]
+          need(try status(dispatch("transportCueSubmit",wrongUp).get()) == "superseded", "foreign contact cannot release the original audition")
+          let held = mode.contains("-held-")
+          if !held {
+            let up = try dispatch("transportCueSubmit", release).get(); tick(32)
+            let ack = try dispatch("transportCueObserve", release).get()
+            need(status(ack) == "applied" && number(ack, "sequence") == number(up, "sequence"), "exact release ACK")
+          }
+          try stereo(left ? 0 : 1, left ? 1 : 0, held || !left, held || left)
+          if mode.hasPrefix("cue-cutoff-") {
+            let slots = locked { pair!.slots }
+            let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+              "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+              "peerTraversal": Int64(slots.1.transport.traversal_revision), "crossfaderSequence": seq]) { x, _ in x }
+            let closed = try dispatch("primaryContinue", request).get()
+            if held {
+              need(status(closed) == "deferred" && closed["drained"] as? Bool == false && calls(3)==0,
+                   "held CUE must not drain Continue: \(closed)")
+              let up = try dispatch("transportCueSubmit", release).get(); tick(32)
+              let ack = try dispatch("transportCueObserve", release).get()
+              need(status(ack) == "applied" && number(ack,"sequence") == number(up,"sequence"), "linked Release still admitted")
+              try finish(); print("PASS \(mode): no partial close, linked release then explicit drain"); return
+            }
+            let selected = (closed["terminal"] as? Wire)?["onAir"] as? String
+            need(closed["drained"] as? Bool == true && calls(3) == 1 && selected == other,
+              "cutoff never promotes a CUE; genuine peer is selectable after release: \(closed)")
+            runner!.shutdown(); print("PASS \(mode) selector=\(String(describing:selected)) samples=\(checked) one drain"); return
+          }
+          let ordinary = try start(side); tick(32)
+          need(status(ordinary) == "submitted", "released deck can start")
+          try wait("released deck earns its own ordinary Play") {
+            let applied = try dispatch(left ? "primarySnapshot" : "deckBObserve", left ? aWire : bWire).get()
+            return applied["appliedPlaySequence"] as? Int64 == number(ordinary, "sequence") && applied["playing"] as? Bool == true
+          }
+          let cueTarget: Wire = ["token":token, "slot":side, "targetFrame":0.0]
+          need(try status(dispatch("transportCueState",cueTarget).get()) == "ready", "arm rolling physical CUE")
+          try idle("refresh input grants")
+          send([[left ? 0x90 : 0x91,0x0c,127]]) // No poll or Release before automatic admission.
+          let blocked = try fader(0.5, after: seq)
+          need(status(blocked) == "unavailable" && blocked["sequence"] == nil, "pending physical CUE excludes entrance")
+          let ordinaryCut = try fader(left ? 1 : 0)
+          need(number(ordinaryCut,"sequence") == number(ordinary,"sequence") + 1, "manual fader remained independent")
+          send([[left ? 0x80 : 0x81,0x0c,0]])
+          let moved = try fader(0.5, after: number(ordinaryCut,"sequence"))
+          need(status(moved) == "submitted", "ordinary pair can automate the fader")
+          try stereo(1, 1, true, true)
+          if !left {
+            // A retained Release from this assignment must not end a new audition of the same file.
+            need(try status(dispatch("deckBDetach", bWire).get()) == "submitted", "retire B")
+            tick(32)
+            try wait("old B drained") { try status(dispatch("deckBObserve", bWire).get()) == "drained" }
+            let replacement = Driver.DeckBSource(source: bID.source, generation: bID.generation + 1)
+            _ = try configure(replacement, throughWire: true)
+            var fresh = try dispatch("transportCueState", ["token":token,"slot":"B","targetFrame":0.0]).get()
+            fresh.removeValue(forKey:"status"); fresh["operation"] = "press"; fresh["targetFrame"] = 0.0
+            let newDown = try dispatch("transportCueSubmit", fresh).get(); tick(32)
+            need(try dispatch("transportCueObserve", fresh).get()["audition"] as? Bool == true, "replacement audition")
+            let stale = dispatch("transportCueSubmit", release)
+            let refused: Bool
+            switch stale {
+            case .failure(let error): refused = error.code == "stale_source" || error.code == "stale_traversal"
+            case .success(let wire): refused = wire["sequence"] == nil && status(wire) == "superseded"
+            }
+            need(refused, "old release must not enter successor FIFO: \(show(stale))")
+            let current = try dispatch("deckBObserve", wire(replacement)).get()
+            need(current["cueAudition"] as? Bool == true && number(current,"structuralSequence") == number(newDown,"sequence"), "new assignment still held")
+            fresh["operation"] = "release"; fresh["traversalRevision"] = number(newDown,"sequence")
+            _ = try dispatch("transportCueSubmit", fresh).get(); tick(32)
+            need(try status(dispatch("transportCueObserve", fresh).get()) == "applied", "only new assignment's release returned")
+          }
+          try finish(); print("PASS \(mode) Play=\(number(ordinary,"sequence")) automated=\(number(moved,"sequence")) samples=\(checked)"); return
+        }
+        _ = try dispatch("play", leased, pump: true).get()
+        let bPlay = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": bRev]) { x, _ in x }).get()
+        need(status(bPlay) == "submitted", "B starts independently")
+        tick(16)
+        _ = try dispatch("deckBObserve", bWire).get()
+        try stereo(1, 1, true, true)
+        for left in [true, false] {
+          let side = left ? "A" : "B", down: UInt8 = left ? 0x90 : 0x91
+          let target: Wire = ["token":token, "slot":side, "targetFrame":0.0]
+          var state = try dispatch("transportCueState", target).get()
+          for _ in 0..<1200 where status(state) != "stageable" {
+            tick(256); state = try dispatch("transportCueState", target).get()
+          }
+          need(status(state) == "stageable", "anchor evicted from the rolling file window")
+          if left { _ = try dispatch("pause", leased, pump: true).get() }
+          else { _ = try typedControl(.pause); tick(); _ = try dispatch("deckBObserve", bWire).get() }
+          state = try dispatch("transportCueState", target).get()
+          need(status(state) == "stageable", "paused away from the anchor")
+          var edge = state; edge.removeValue(forKey:"status"); edge["operation"] = "press"; edge["targetFrame"] = 0.0; edge["contactId"] = UUID().uuidString
+          send([[down,0x0c,127],[down,0x0c,127]])
+          let e = try input(side)
+          need(e["operation"] as? String == "cuePress" && number(e,"traversalRevision") == number(edge,"traversalRevision"), "raw unshifted CUE, exact traversal")
+          let args = edge.merging(identity(e)) { x,_ in x }
+          var wrong = args; wrong.removeValue(forKey:"operation"); wrong.removeValue(forKey:"contactId")
+          need(error(dispatch("hotCueSubmit",wrong))?.code == "flx4_expired", "CUE cannot authorize a pad")
+          try wait("decode private anchor") {
+            let r = try dispatch("transportCueSubmit",args).get(); need(r["sequence"] == nil, "no staging sequence")
+            return status(r) == "staged"
+          }
+          send([left ? [down - 0x10,0x0c,64] : [down,0x0c,0]])
+          need(error(dispatch("transportCueCommit",args))?.code == "flx4_expired", "physical up fences already staged commit before next Flutter poll")
+          need(try status(dispatch("transportCueCancel",edge).get()) == "cancelled", "cancel private stage")
+          if !left {
+            var desktop = edge; desktop["contactId"] = UUID().uuidString
+            try wait("desktop B staged while still paused") { try status(dispatch("transportCueSubmit",desktop).get()) == "staged" }
+            let slots = locked { pair!.slots }
+            let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+              "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+              "peerTraversal": number(edge,"traversalRevision")]) { x, _ in x }
+            let refusal = try dispatch("primaryContinue",request).get()
+            need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0,
+                 "desktop stage still owes B Commit without a raw down")
+            need(try status(dispatch("transportCueCancel",desktop).get()) == "cancelled", "desktop stage remains cancellable")
+          }
+          send([[down,0x0c,127]])
+          edge["contactId"] = UUID().uuidString
+          let fresh = try input(side), held = edge.merging(identity(fresh)) { x,_ in x }
+          try wait("fresh still-held stage") { try status(dispatch("transportCueSubmit",held).get()) == "staged" }
+          var oldContact = edge; oldContact["contactId"] = args["contactId"]
+          need(try status(dispatch("transportCueObserve",oldContact).get()) == "not_submitted", "old unadmitted press did not enter FIFO")
+          _ = try dispatch("transportCueCancel",oldContact).get()
+          let admitted = try dispatch("transportCueCommit", held).get(), seq = number(admitted,"sequence")
+          need(status(admitted) == "submitted", "atomic window + press")
+          need(holdSigned(32, 3) == 0, "entered returning block")
+          let pending = try dispatch("transportCueObserve",edge).get(); finishSigned()
+          need(status(pending) == "pending", "no pre-ACK cursor credit even without a submit reply")
+          let ack = try dispatch("transportCueObserve",edge).get()
+          need(status(ack) == "applied" && number(ack,"sequence") == seq && ack["audition"] as? Bool == true, "exact paused audition receipt")
+          try stereo(1,1,true,true)
+          if left {
+            send([[0x90,0x36,127]]); flx4.service()
+            need(locked { jogCalls.last?.1.operation == UInt32(SQ_TRANSPORT_TOP_BEGIN) && jogCalls.last?.2 == UInt32(SQ_TRANSPORT_JOG_CUE_CONFLICT) && jogCalls.last?.3 == 0 }, "conflicting top grab reached native without sequence")
+            _ = try dispatch("snapshot",leased).get()
+            need(calls(3) == 0, "jog conflict does not close the output")
+          }
+          let contact = try poll()["cueContacts"] as? [String:String]
+          need(contact?[side] == fresh["intent"] as? String, "receipt does not retire held contact")
+          send([left ? [down,0x0c,0] : [down - 0x10,0x0c,64]])
+          need((try poll()["cueContacts"] as? [String:String])?[side] == nil, "physical release observable after ACK")
+          var release = edge; release["operation"] = "release"; release["traversalRevision"] = seq
+          _ = try dispatch("deckBObserve", bWire).get()
+          let up = try dispatch("transportCueSubmit",release).get(); tick(11)
+          release["sequence"] = number(up,"sequence")
+          need(try status(dispatch("transportCueObserve",release).get()) == "applied", "exact release receipt")
+          try stereo(1,1,!left,left)
+          _ = try dispatch("transportCueState",target).get()
+          let slots = locked { pair!.slots }
+          need((left ? slots.0 : slots.1).transport.source_frame == 0, "returned to loaded anchor")
+          if left {
+            let count = locked { jogCalls.count }
+            flx4.service(); tick(3)
+            need(locked { jogCalls.count == count }, "releasing CUE cannot replay the rejected grab")
+            send([[0x90,0x36,0]]); flx4.service()
+            send([[0x90,0x36,127]]); flx4.service(); tick(3)
+            need(locked { jogCalls.last?.1.operation == UInt32(SQ_TRANSPORT_TOP_BEGIN) && jogCalls.last?.2 == UInt32(SQ_TRANSPORT_OK) }, "fresh paused grab works")
+            send([[0x90,0x36,0]]); flx4.service(); tick(3)
+            _ = try dispatch("play",leased,pump:true).get()
+          }
+        }
+        send([[0x92,0x0c,127],[0x90,0x48,127],[0xb0,0x0c,127]]); try idle("unverified alternatives refused")
+        let target: Wire = ["token": token, "slot": "B", "targetFrame": 0.0]
+        var press = try dispatch("transportCueState", target).get()
+        press.removeValue(forKey: "status"); press["operation"] = "press"; press["targetFrame"] = 0.0
+        send([[0x91, 0x0c, 127]])
+        let retired = try input("B")
+        try route(false)
+        need(error(dispatch("transportCueSubmit", press))?.code == "flx4_expired", "closed desktop route cannot press")
+        try route(true); try idle("renew pair")
+        send([[0x91, 0x0c, 127]]); try idle("held B cannot rearm after route retirement")
+        need(error(dispatch("transportCueSubmit", press.merging(identity(retired)) { x,_ in x }))?.code == "flx4_expired", "old physical B offer cannot enter renewed visit")
+        send([[0x81, 0x0c, 64]])
+        let resident = try dispatch("transportCueSubmit", press).get(), residentSeq = number(resident, "sequence")
+        tick(8); need(try status(dispatch("transportCueObserve", press).get()) == "applied", "renewed desktop press")
+        try stereo(1, 1, true, true)
+        _ = try dispatch("deckBObserve", bWire).get()
+        try route(false)
+        var release = press; release["traversalRevision"] = residentSeq; release["operation"] = "release"
+        let up = try dispatch("transportCueSubmit", release).get(); release["sequence"] = number(up, "sequence")
+        tick(8); need(try status(dispatch("transportCueObserve", release).get()) == "applied", "old exact return still owed on route retirement")
+        try stereo(1, 1, true, false)
+        try finish(); print("PASS \(mode): both raw release encodings, evicted A/B, cancelled and applied Commit, exact stereo and peer, \(checked) samples")
+        return
+      }
+      if fourBeat || mode == "flx4-manual-loop" {
+        need(active["manualLoopVersion"] as? Int == 1, "real optional manual loop ABI")
+        _ = try configure(bID, throughWire: true)
+        try idle("arm ready pair")
+        send([[0x90, 0x0b, 127], [0x91, 0x0b, 127]])
+        // Independent contacts with identical timestamps are not ordered by slot.
+        for _ in 0..<2 {
+          let e = try poll()
+          if e["slot"] as? String == "A" { try playA(e, true) }
+          else { try playB(e, bID, number(try dispatch("deckBObserve", bWire).get(), "traversalRevision"), true) }
+        }
+        try stereo(1, 1, true, true)
+        func cursors(_ left: Bool) throws -> (Double, Double) {
+          _ = try dispatch("mixerState", leased).get()
+          let slots = locked { pair!.slots }
+          let a = slots.0.transport.source_frame, b = slots.1.transport.source_frame
+          return left ? (a, b) : (b, a)
+        }
+        if fourBeat {
+          let old = mode.contains("-old-"), left = mode.hasSuffix("-a"), slot = left ? "A" : "B"
+          let down: UInt8 = left ? 0x90 : 0x91
+          let deck = left ? aPCM : bPCM, peer = left ? bPCM : aPCM
+          need(deck.frames == 96000 && peer.frames == 96000 && deck.rate == 48000 && peer.rate == 48000, "prepared Queue fixture geometry")
+          let data = try Data(contentsOf: fixture.appendingPathComponent("requests.json"))
+          let tape = (try JSONSerialization.jsonObject(with: data) as! [Wire]).filter { $0["slot"] as? String == slot }
+          need(tape.count == 4, "mounted range/Exit from each input")
+          var start = 0, end = 0
+          var retiredExit: Wire?
+          for (index, row) in tape.enumerated() {
+            let range = index % 2 == 0, physical = index >= 2, op = range ? "range" : "exit"
+            need(row["operation"] as? String == op && (row["flx4Intent"] != nil) == physical, "routed command order")
+            var args = try dispatch("loopState", ["slot":slot,"token":token]).get()
+            need(status(args) == "ready" && (args["beatLoop"] as? Bool == true) == !old, "optional ABI discovery")
+            args["status"] = nil; args["operation"] = op
+            if range {
+              start = Int(number(row,"loopInFrame")); end = Int(number(row,"loopOutFrame"))
+              args["loopInFrame"] = Double(start); args["loopOutFrame"] = Double(end)
+            }
+            let (before, other) = try cursors(left)
+            if old {
+              let frontier = locked { pair!.slots.0.transport.accepted_structural_sequence }
+              need(error(dispatch("loopSubmit",args))?.code == "beat_loop_unavailable", "older host refuses range")
+              send([[down,0x4d,100]])
+              let edge = try input(slot)
+              need(edge["operation"] as? String == "exit", "older image keeps manual-only 4D")
+              need(error(dispatch("loopSubmit",args.merging(identity(edge)) { x,_ in x }))?.code == "flx4_expired", "old offer cannot start range")
+              send([[down,0x4d,0]])
+              let (after,p) = try cursors(left)
+              need(after == before && p == other && locked { pair!.slots.0.transport.accepted_structural_sequence == frontier }, "absence enqueues nothing")
+              break
+            }
+            if !range && !physical {
+              // Issue Exit, then let a pointer Exit win without changing traversal.
+              send([[down,0x4d,100]]); retiredExit = try input(slot)
+              need(retiredExit?["operation"] as? String == "exit", "captured Exit before pointer release")
+              send([[down,0x4d,0]])
+            } else if range && physical, let retiredExit {
+              need(error(dispatch("loopSubmit",args.merging(identity(retiredExit)) { x,_ in x }))?.code == "flx4_expired", "old Exit cannot spend a fresh idle range")
+            }
+            var rotary: Wire?
+            if physical {
+              let e: Wire
+              if range {
+                visit["browserRevision"] = Int64(23)
+                try idle("arm current browser before mixed packet")
+                // One timestamp, same slot. Only the idle envelope may carry
+                // the turn; a Load behind an unpainted turn is never queued.
+                let cueTarget: Wire = ["token":token,"slot":slot,"targetFrame":before]
+                var cuePress = try dispatch("transportCueState", cueTarget).get()
+                need(status(cuePress) == "ready", "resident CUE on the same loop traversal")
+                cuePress["status"] = nil; cuePress["operation"] = "press"; cuePress["targetFrame"] = before
+                send([[0xb6,0x40,1],[down,0x4d,100],[down+0x20,0x07,0],[down,0x0c,127],[0x96,0x47,127],[down,0x4d,100]])
+                let offers = [try input(slot), try input(slot), try input(slot)]
+                need(offers.allSatisfy { $0["browse"] == nil }, "performance before browse")
+                guard let knob = offers.first(where: { $0["operation"] as? String == "eqHigh" }),
+                      let loop = offers.first(where: { $0["operation"] as? String == "range" }),
+                      let cue = offers.first(where: { $0["operation"] as? String == "cuePress" }) else { fatalError("distinct rotary, range and CUE offers") }
+                need(number(cue,"traversalRevision") == number(loop,"traversalRevision"), "shared traversal does not grant a sibling operation")
+                need(error(dispatch("loopSubmit",args.merging(identity(cue)) { _,new in new }))?.code == "flx4_expired" &&
+                     error(dispatch("transportCueSubmit",cuePress.merging(identity(loop)) { _,new in new }))?.code == "flx4_expired", "swapped CUE and range IDs cannot submit")
+                e = loop
+                need(knob["value"] as? Double == -6 && knob["traversalRevision"] == nil, "captured high shelf")
+                rotary = ["token":token,"slot":slot,"slot"+slot:knob["slot"+slot]!,"outputEpoch":epoch,
+                          "operation":"eqHigh","value":-6.0,"flx4Intent":knob["intent"]!]
+                need(error(dispatch("loopSubmit",args.merging(identity(knob)) { _,new in new }))?.code == "flx4_expired" &&
+                     error(dispatch("mixerSubmit",rotary!.merging(identity(loop)) { _,new in new }))?.code == "flx4_expired", "swapped range/shelf IDs cannot submit")
+                let next = try poll(), turn = next["browse"] as? Wire
+                need(status(next) == "idle" && turn?["action"] as? String == "turn" && turn?["steps"] as? Int == 1 &&
+                     turn?["revision"] as? Int64 == 23 && turn?["slot"+slot] as? [String:Int64] == knob["slot"+slot] as? [String:Int64], "one retained rendered turn")
+                need((next["cueContacts"] as? [String:String])?[slot] == cue["intent"] as? String, "idle browse delivery preserves the held CUE")
+                send([[down,0x0c,0]])
+                let released = try poll()
+                need(released["browse"] == nil && (released["cueContacts"] as? [String:String])?[slot] == nil, "CUE up; no Load behind turn")
+                need(error(dispatch("transportCueSubmit",cuePress.merging(identity(cue)) { _,new in new }))?.code == "flx4_expired", "released CUE cannot spend the still-live range or shelf")
+              } else {
+                send([[down,0x4d,100],[down,0x4d,100]])
+                e = try input(slot)
+              }
+              need(e["operation"] as? String == op && number(e,"traversalRevision") == number(args,"traversalRevision"),"4D contact captured exact operation")
+              args["flx4Intent"] = e["intent"]; try idle("held repeat refused")
+              send([range ? [down,0x4d,0] : [down-0x10,0x4d,32]])
+            }
+            let submit = try dispatch("loopSubmit",args).get(), sequence = number(submit,"sequence")
+            need(status(submit) == "submitted", "admitted once")
+            if physical { need(error(dispatch("loopSubmit",args))?.code == "flx4_expired","spent offer") }
+            args["flx4Intent"] = nil; args["sequence"] = sequence
+            need(try status(dispatch("loopObserve",args).get()) == "pending", "no pre-block settlement")
+            var rendered = 0
+            let length = end - start, frames = range ? length + 37 : 57
+            while rendered < frames {
+              let n = min(191,frames-rendered); tick(UInt32(n))
+              for i in 0..<n { for ch in 0..<2 {
+                let elapsed = rendered + i
+                let at = range ? Double(start + elapsed % length) : before + Double(elapsed)
+                let expected = deck.sample(at,ch) + peer.sample(other + Double(elapsed),ch)
+                need(sample(UInt32(2*i+ch)).bitPattern == expected.bitPattern, "prepared stereo/peer mismatch")
+                checked += 1
+              } }
+              rendered += n
+            }
+            let ack = try dispatch("loopObserve",args).get(), (after,p) = try cursors(left)
+            need(status(ack) == "applied" && number(ack,"sequence") == sequence && number(ack,"structuralSequence") >= sequence && ack["operation"] as? String == op &&
+              ack["loopInFrame"] as? Double == (range ? Double(start) : -1) && ack["loopOutFrame"] as? Double == (range ? Double(end) : -1),"exact applied pair")
+            need(p == other + Double(frames) && after == (range ? Double(start+37) : before + Double(frames)),"nonzero wrap or linear Exit")
+            if let rotary {
+              // The first wrap above was dry. Consume the independent shelf,
+              // then compare the next wrap with the unchanged linear peer.
+              let seq = number(try dispatch("mixerSubmit",rotary).get(),"sequence")
+              need(try status(mixerAck(seq)) == "pending", "shelf waits for callback")
+              var advance = end - Int(after) - 37
+              while advance > 0 { let n = min(191, advance); tick(UInt32(n)); advance -= n }
+              let applied = try mixerAck(seq), (near, peerAt) = try cursors(left)
+              need(status(applied) == "applied" && number(applied,"sequence") == seq && near == Double(end-37), "exact shelf ACK before wrap")
+              tick(128)
+              let k = tan(Double.pi * 2500 / 48000), g = pow(10.0, -6.0/20) - 1
+              var nonDry = false
+              for ch in 0..<2 {
+                var x1 = 0.0, y1 = 0.0
+                for i in -1024..<128 {
+                  let at = start + (Int(near) - start + i) % length
+                  let x = Double(deck.sample(Double(at),ch)), y = (x-x1+(1-k)*y1)/(1+k)
+                  x1 = x; y1 = y
+                  if i < 0 { continue }
+                  let dry = Double(peer.sample(peerAt+Double(i),ch)) + x
+                  let actual = Double(sample(UInt32(i*2+ch)))
+                  need(abs(actual-(dry+g*y)) < 1e-7, "shelf across range wrap + independent peer")
+                  if abs(actual-dry) > 1e-6 { nonDry = true }
+                  checked += 1
+                }
+              }
+              need(nonDry, "non-neutral shelf changed returned PCM")
+              send([[0xb6,0x40,1],[down+0x20,0x07,64]])
+              let neutral = try input(slot)
+              need(neutral["operation"] as? String == "eqHigh" && neutral["value"] as? Double == 0 && neutral["browse"] == nil,
+                   "fresh neutral detent does not drain a turn")
+              visit["browserRevision"] = Int64(24)
+              let repainted = try poll()
+              let capturedTurn = repainted["browse"] as? Wire
+              need(status(repainted) == "idle" && capturedTurn?["action"] as? String == "turn" &&
+                   capturedTurn?["steps"] as? Int == 1 && capturedTurn?["revision"] as? Int64 == 23,
+                   "relative turn retains its capture revision across repaint")
+              need(try poll()["browse"] == nil, "repaint cannot replay the turn")
+              let reset = rotary.merging(["value":0.0,"flx4Intent":neutral["intent"]!]) { _,new in new }
+              let resetSeq = number(try dispatch("mixerSubmit",reset).get(),"sequence")
+              for _ in 0..<6 { tick(191) }
+              need(try status(mixerAck(resetSeq)) == "applied", "restore flat before independent Exit")
+            }
+          }
+          try finish()
+          print("PASS \(mode): mounted bounds \(start)..\(end), stereo samples \(checked), one drain")
+          return
+        }
+        for left in [true, false] {
+          let side = left ? "A" : "B", down: UInt8 = left ? 0x90 : 0x91
+          let discovery: Wire = ["slot": side, "token": token]
+          let key = try dispatch("loopState", discovery).get()
+          func args(_ op: String) -> Wire { key.merging(["operation": op]) { _, new in new } }
+          if !left {
+            let oversized = args("range").merging(["loopInFrame": 0.0, "loopOutFrame": Double(bPCM.frames)]) { _, new in new }
+            let (cursor, peerCursor) = try cursors(left)
+            let frontier = locked { pair!.slots.1.transport.accepted_structural_sequence }
+            need(error(dispatch("loopSubmit", oversized))?.code == "loop_range_unavailable", "specific in-file range refusal")
+            let (after, other) = try cursors(left)
+            need(after == cursor && other == peerCursor && locked { pair!.slots.1.transport.accepted_structural_sequence } == frontier,
+                 "unavailable range does not enqueue or move either deck")
+          }
+          func mark(_ op: String) throws -> Wire {
+            let seq = number(try dispatch("loopSubmit", args(op)).get(), "sequence")
+            tick(16)
+            let ack = try dispatch("loopObserve", args(op).merging(["sequence": seq]) { _, new in new }).get()
+            need(status(ack) == "applied", "pointer mark settled")
+            return ack
+          }
+          let issuedNote: UInt8 = left ? 0x11 : 0x10, pendingNote: UInt8 = left ? 0x10 : 0x11
+          let issuedOp = left ? "out" : "in"
+          send([[down, issuedNote, 127]]) // Keep OUT physically down across the first IN on A.
+          if !left { send([[down, issuedNote, 0]]) }
+          let beforeIn = try poll()
+          // A different contact cannot invalidate the issued one by itself.
+          send([[down, pendingNote, 127], [down, pendingNote, 0]])
+          let first = try mark("in")
+          let marked = try dispatch("loopState", discovery).get()
+          need(number(key,"traversalRevision") == number(marked,"traversalRevision"), "IN did not change traversal")
+          if status(beforeIn) == "intent" {
+            need(beforeIn["operation"] as? String == issuedOp && beforeIn["slot"] as? String == side, "original physical loop contact")
+            let stale = dispatch("loopSubmit", args(issuedOp).merging(identity(beforeIn)) { _, new in new })
+            need(error(stale)?.code == "flx4_expired", "issued pre-IN \(issuedOp) reached later pointer mark: \(show(stale))")
+          } else { need(left && status(beforeIn) == "idle", "only an ineligible OUT may be absent") }
+          try idle("pending contact cannot be issued against a later IN")
+          if left {
+            send([[down, issuedNote, 127]])
+            try idle("held OUT repeat cannot retarget the later IN")
+            send([[down - 0x10, issuedNote, 0]])
+          }
+          send([[down, 0x11, 127], [down, 0x11, 0]])
+          let out = try input(side)
+          send([[down, 0x10, 127], [down, 0x10, 0]])
+          let redo = try input(side)
+          let second = try mark("in")
+          need(second["loopInFrame"] as? Double != first["loopInFrame"] as? Double, "same traversal re-marked at a new frame")
+          let renewed = try dispatch("loopState", discovery).get()
+          need(number(out,"loopMarkSequence") == number(first,"sequence") &&
+               number(redo,"loopMarkSequence") == number(first,"sequence") &&
+               number(renewed,"loopMarkSequence") == number(second,"sequence") &&
+               number(renewed,"traversalRevision") == number(marked,"traversalRevision"), "distinct exact mark receipts on unchanged traversal")
+          for (op, edge) in [("out",out),("in",redo)] {
+            need(error(dispatch("loopSubmit", args(op).merging(identity(edge)) { _, new in new }))?.code == "flx4_expired", "issued edge cannot spend replacement mark")
+          }
+          print("MARK \(side) traversal=\(number(renewed,"traversalRevision")) receipts=\(number(first,"sequence"))->\(number(second,"sequence")); stale pending/issued refused")
+          _ = try mark("exit")
+        }
+        var loopRequest: Int64 = 0
+        for physical in [false, true] { for left in [true, false] {
+          let slot = left ? "A" : "B", down: UInt8 = left ? 0x90 : 0x91
+          func submit(_ op: String, note: UInt8, frames: UInt32) throws -> Wire {
+            let s = try dispatch("loopState", ["slot":slot, "token":token]).get()
+            need(status(s) == "ready", "exact loop discovery")
+            var args = s; args.removeValue(forKey:"status"); args["operation"] = op
+            if physical {
+              send([[down, note, 127], [down, note, 127]])
+              let offer = try input(slot)
+              need(offer["operation"] as? String == op && number(offer,"traversalRevision") == number(s,"traversalRevision"), "captured operation/traversal")
+              args["flx4Intent"] = offer["intent"]
+              var wrong = args; wrong["operation"] = op == "in" ? "exit" : "in"
+              need(error(dispatch("loopSubmit", wrong))?.code == "flx4_expired", "another operation cannot spend edge")
+              send([[down, note, 127]])
+              try idle("held edge cannot repeat")
+              send([op == "out" ? [down, note, 0] : [down - 0x10, note, 1]])
+            }
+            loopRequest += 1; args["loopRequest"] = loopRequest
+            let submit = try dispatch("loopSubmit", args).get()
+            let seq = number(submit,"sequence")
+            need(status(submit) == "submitted", "manual action admitted")
+            var recovery = args; recovery["flx4Intent"] = nil
+            if !physical {
+              loopRequest += 1
+              var missed = recovery; missed["loopRequest"] = loopRequest
+              need(try status(dispatch("loopObserve", missed).get()) == "not_submitted", "newer absence doesn't erase an admission")
+            }
+            let resolved = try dispatch("loopObserve", recovery).get()
+            need(status(resolved) == "submitted" && number(resolved, "loopRequest") == number(recovery, "loopRequest") &&
+              number(resolved, "sequence") == seq, "recover exact admission without its returned sequence")
+            if !physical {
+              need(try number(dispatch("loopSubmit", args).get(), "sequence") == seq, "duplicate returns same admission")
+              var foreign = recovery; foreign["operation"] = op == "exit" ? "in" : "exit"
+              need(error(dispatch("loopObserve", foreign))?.code == "loop_request_mismatch", "ID cannot alias another operation")
+            }
+            if physical { need(error(dispatch("loopSubmit", args))?.code == "flx4_expired", "edge spent") }
+            args.removeValue(forKey:"flx4Intent"); args["sequence"] = seq
+            need(try status(dispatch("loopObserve", args).get()) == "pending", "no pre-block receipt")
+            tick(frames)
+            let ack = try dispatch("loopObserve", args).get()
+            need(status(ack) == "applied" && number(ack,"sequence") == seq && number(ack,"structuralSequence") >= seq && ack["operation"] as? String == op, "exact receipt")
+            return ack
+          }
+          let (lo, _) = try cursors(left)
+          let marked = try submit("in", note: 0x10, frames: 39)
+          let (hi, peer) = try cursors(left)
+          need(marked["loopInFrame"] as? Double == lo && hi == lo + 39, "exact IN")
+          let armed = try submit("out", note: 0x11, frames: 48)
+          need(armed["loopInFrame"] as? Double == lo && armed["loopOutFrame"] as? Double == hi, "exact OUT")
+          for i in 0..<48 { for ch in 0..<2 {
+            let d = (left ? aPCM : bPCM).sample(lo + Double(i % 39), ch)
+            let p = (left ? bPCM : aPCM).sample(peer + Double(i), ch)
+            need(sample(UInt32(2*i+ch)).bitPattern == (d+p).bitPattern, "wrapped deck + advancing peer stereo")
+            checked += 1
+          } }
+          let (after, other) = try cursors(left)
+          need(after == lo + 9 && other == peer + 48, "wrap overshoot; peer never wrapped")
+          _ = try submit("exit", note: 0x4d, frames: 48)
+          let (exited, peerExit) = try cursors(left)
+          need(exited == after + 48 && peerExit == other + 48, "EXIT without jump")
+        } }
+        send([[0x90, 0x50, 127], [0x91, 0x51, 127], [0x92, 0x11, 127], [0xb1, 0x4d, 127]])
+        try idle("shifted, neighboring channel and CC do not trigger loop controls")
+        func inArgs() throws -> Wire {
+          var state = try dispatch("loopState", ["slot": "B", "token": token]).get()
+          need(status(state) == "ready", "ready for new B contact")
+          state.removeValue(forKey: "status"); state["operation"] = "in"
+          return state
+        }
+        let old = try inArgs()
+        loopRequest += 1
+        var missing = old; missing["loopRequest"] = loopRequest
+        need(try status(dispatch("loopObserve", missing).get()) == "not_submitted", "confirmed nonadmission")
+        need(error(dispatch("loopSubmit", missing))?.code == "loop_request_closed", "late submit fenced")
+        send([[0x91, 0x10, 127]])
+        let e = try input("B"), oldTime = locked { midiTime }
+        try route(false)
+        need(error(dispatch("loopSubmit", old))?.code == "flx4_expired", "closed desktop route cannot submit")
+        try route(true)
+        need(error(dispatch("loopSubmit", old.merging(identity(e)) { x, _ in x }))?.code == "flx4_expired", "old packet cannot cross route ABA")
+        let detached = try dispatch("deckBDetach", bWire).get()
+        need(status(detached) == "submitted", "retire held B")
+        tick(16)
+        try wait("old B drained") { try status(dispatch("deckBObserve", bWire).get()) == "drained" }
+        _ = try configure(Driver.DeckBSource(source: bID.source, generation: bID.generation + 1), throughWire: true)
+        try idle("arm same-source successor")
+        let fresh = try inArgs()
+        send([[0x91, 0x10, 127]]); try idle("replacement does not rearm a held loop note")
+        send([[0x81, 0x10, 0], [0x91, 0x11, 127]], at: oldTime)
+        try idle("first delivery of old timestamp cannot target replacement")
+        send([[0x81, 0x10, 0], [0x91, 0x10, 127]])
+        let next = try input("B")
+        let accepted = try dispatch("loopSubmit", fresh.merging(identity(next)) { x, _ in x }).get()
+        tick(1)
+        need(try status(dispatch("loopObserve", fresh.merging(["sequence":number(accepted,"sequence")]) { x, _ in x }).get()) == "applied", "fresh replacement edge and exact receipt")
+        try finish()
+        print("PASS \(mode): both decks, pointer/packet, exact nonzero wrap/peer stereo, \(checked) samples, one drain")
+        return
+      }
+      if pflCase {
+        let assignment = try configure(bID, throughWire: true)
+        _ = try dispatch("play", leased, pump: true).get()
+        try idle("arm both exact slots")
+        let ak = ["sourceId": Int64(19), "generation": Int64(5)]
+        let bk = ["sourceId": Int64(bID.source), "generation": Int64(bID.generation)]
+        let cross: Wire = ["token": token, "outputEpoch": epoch, "slotA": ak, "slotB": bk, "operation": "crossfader"]
+        func master(_ x: Double) throws -> Int64 {
+          let submit = try dispatch("mixerSubmit", cross.merging(["value": x]) { _, new in new }).get()
+          need(status(submit) == "submitted", "endpoint admitted")
+          for _ in 0..<4 { tick(256) } // Settle the full-width master slew separately from ACK.
+          return number(submit, "sequence")
+        }
+        func cue(_ side: String, _ on: Bool) throws -> Wire {
+          let key = side == "A" ? ak : bk
+          let op = try input(side)
+          need(op["operation"] as? String == "pfl" && op["value"] == nil && op["slot"+side] as? [String:Int64] == key,
+               "disjoint CH CUE offer")
+          let k = leased.merging(key) { _,new in new }.merging(["slot": side, "outputEpoch": epoch]) { _,new in new }
+          let args = k.merging(["enabled":on,"flx4Intent":op["intent"]!]) { _,new in new }
+          let wrong = k.merging(["flx4Intent":op["intent"]!,"traversalRevision":assignment]) { _,new in new }
+          if side == "B" { need(error(dispatch("deckBPlay", wrong))?.code == "flx4_expired", "PFL ID cannot play B") }
+          let seq = number(try dispatch("pflSubmit", args).get(), "sequence")
+          let read = k.merging(["sequence":seq]) { _,new in new }
+          need(try status(dispatch("pflObserve",read).get()) == "pending", "not an immediate selection")
+          need(holdSigned(32, 3) == 0, "split callback held after snapshot, before ACK")
+          let held = try dispatch("pflObserve",read).get()
+          finishSigned()
+          need(status(held) == "pending", "pre-ACK snapshot does not light headphones")
+          need(error(dispatch("pflSubmit",args))?.code == "flx4_expired", "spent once")
+          return read
+        }
+        func cueAck(_ read:Wire, _ on:Bool) throws {
+          let ack = try dispatch("pflObserve", read).get(), seq = number(read,"sequence")
+          need(status(ack)=="applied" && ack["enabled"] as? Bool == on && number(ack,"sequence")==seq && number(ack,"structuralSequence")>=seq, "exact PFL receipt")
+        }
+        var frames = 0
+        func checkBuses(masterB:Bool, phonesA:Bool, phonesB:Bool, playingB:Bool) throws {
+          _ = try dispatch("mixerState", leased).get()
+          let cursors = locked { (pair!.slots.0.transport.source_frame,pair!.slots.1.transport.source_frame) }
+          tick(64)
+          for i in 0..<64 { for ch in 0..<2 {
+            let a = aPCM.sample(cursors.0+Double(i),ch), b = playingB ? bPCM.sample(cursors.1+Double(i),ch) : 0
+            need(sample(UInt32(4*i+ch)).bitPattern == (masterB ? b : a).bitPattern &&
+              sample(UInt32(4*i+ch+2)).bitPattern == ((phonesA ? a : 0)+(phonesB ? b : 0)).bitPattern, "bus at block \(frames) frame \(i) channel \(ch) cursors \(cursors) got \(sample(UInt32(4*i+ch)))/\(sample(UInt32(4*i+ch+2))) expected \(masterB ? b:a)/\((phonesA ? a:0)+(phonesB ? b:0))")
+          } }
+          frames += 64
+        }
+        if mode == "flx4-pfl-delayed-up" {
+          send([[0x91,0x54,127]])
+          _ = try input("B")
+          let oldUp = locked { midiTime += 1_000_000; return midiTime }
+          locked { midiTime += 1_000_000 }; try route(false); try route(true)
+          try idle("renew channel cue route")
+          send([[0x91,0x54,0]], at: oldUp)
+          try idle("older route release clears contact only")
+          send([[0x91,0x54,127]])
+          let read = try cue("B", true); try cueAck(read, true)
+          send([[0x91,0x54,0]], at: oldUp)
+          send([[0x91,0x54,127]])
+          try idle("older Up cannot clear the successor hold")
+          send([[0x91,0x54,0],[0x91,0x54,127]])
+          let off = try cue("B", false); try cueAck(off, false)
+          let closed = try dispatch("close",leased).get()
+          need(closed["drained"] as? Bool == true && calls(3) == 1 && reset() == 0, "one split-output drain")
+          runner!.shutdown(); print("PASS \(mode)"); return
+        }
+        if mode.hasPrefix("flx4-pfl-continue-") {
+          let target = try dispatch("transportCueState", ["slot":"B", "token":token, "targetFrame":0.0]).get()
+          need(status(target) == "ready", "B CUE ready")
+          try idle("arm both inputs before Continue")
+          let request = aWire.merging(["primaryTraversal": Int64(locked { pair!.slots.0.transport.traversal_revision }),
+            "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+            "peerTraversal": number(target, "traversalRevision")]) { x, _ in x }
+          if mode == "flx4-pfl-continue-settled" {
+            // Hold the captured request as Dart does during bridge-pin acquisition.
+            var press = target; press.removeValue(forKey:"status"); press["operation"] = "press"
+            press["targetFrame"] = 0.0; press["contactId"] = UUID().uuidString
+            send([[0x91,0x0c,127]])
+            let offer = try input("B")
+            let down = try dispatch("transportCueSubmit",press.merging(identity(offer)) { x,_ in x }).get(); tick(32)
+            need(try dispatch("transportCueObserve",press).get()["audition"] as? Bool == true, "real B Press applied")
+            send([[0x81,0x0c,0]])
+            var up = press; up["operation"] = "release"; up["traversalRevision"] = number(down,"sequence")
+            var stop: Wire = [:]
+            try wait("admit linked Release on the post-Press B traversal") {
+              _ = try dispatch("deckBObserve", bWire).get()
+              stop = try dispatch("transportCueSubmit",up).get()
+              if status(stop) == "submitted" { return true }
+              let observation = try dispatch("transportCueObserve",up).get()
+              need(status(stop) == "pending" && stop["sequence"] == nil && status(observation) == "not_submitted",
+                   "only an unadmitted linked Release can retry")
+              return false
+            }
+            tick(32); up["sequence"] = number(stop,"sequence")
+            let ack = try dispatch("transportCueObserve",up).get()
+            need(status(ack) == "applied" && number(ack,"sequence") == number(stop,"sequence") && ack["audition"] as? Bool == false,
+                 "same contact released before Continue dispatch: submit=\(status(stop)) observed=\(status(ack)) seq=\(String(describing:ack["sequence"])) audition=\(String(describing:ack["audition"]))")
+            let refused = try dispatch("primaryContinue", request).get()
+            need(status(refused) == "deferred" && calls(3) == 0, "completed B CUE traversal cannot drain old Continue")
+            let fresh = try dispatch("transportCueState",["slot":"B","token":token,"targetFrame":0.0]).get()
+            let rev = number(fresh,"traversalRevision")
+            need(rev != number(request,"peerTraversal"), "B traversal really changed")
+            let resumed = try dispatch("primaryContinue",request.merging(["peerTraversal":rev]) { _,x in x }).get()
+            need(resumed["drained"] as? Bool == true && calls(3)==1 && reset()==0,"only fresh Continue drained")
+            print("PASS \(mode): captured Continue rejected after linked raw B Press/Release; fresh traversal drained once"); return
+          }
+          // Capture Continue on the wire, then deliver a contact before its staging turn.
+          let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+          runner!.enqueueNoHALStagingWork { entered.signal(); need(resume.wait(timeout:.now()+3) == .success,"release Continue") }
+          need(entered.wait(timeout:.now()+3) == .success,"hold Continue staging")
+          let attempt = queue("primaryContinue", request)
+          var press = target
+          press.removeValue(forKey: "status"); press["operation"] = "press"; press["targetFrame"] = 0.0
+          press["contactId"] = UUID().uuidString
+          let pending = mode.hasSuffix("desktop") ? queue("transportCueSubmit", press) : nil
+          if pending == nil { send([[0x91,0x0c,127]]) }
+          resume.signal()
+          wait("Continue settled") { attempt() != nil }
+          let refusal = try attempt()!.get()
+          need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0,
+               "late pending B must not drain Continue: \(refusal)")
+          if let pending {
+            wait("original CUE settled") { pending() != nil }
+            let down = try pending()!.get(); tick(32)
+            let observation = try dispatch("transportCueObserve",press).get()
+            need(status(down) == "submitted" && observation["audition"] as? Bool == true,
+                 "queued desktop CUE still earns its own ACK")
+            let closed = try dispatch("close", leased).get()
+            need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0, "explicit Close drains the held audition")
+            print("PASS \(mode): same pending desktop contact reached audition; explicit Close drained"); return
+          }
+          let offer = try input("B")
+          need(offer["operation"] as? String == "cuePress", "original routed B input survived")
+          send([[0x81,0x0c,0]])
+          let fresh = try dispatch("primaryContinue",request).get()
+          need(fresh["drained"] as? Bool == true && calls(3)==1 && reset()==0, "fresh Continue after unsubmitted Up")
+          print("PASS \(mode): pending B survived refused Continue; fresh Continue drained once"); return
+        }
+        let raw = mode.hasPrefix("flx4-pfl-raw-") || mode == "flx4-pfl-retry-expired" || mode == "flx4-pfl-lock-expired"
+        if raw || mode.hasPrefix("flx4-pfl-end-") {
+          let onMaster = raw || mode == "flx4-pfl-end-master"
+          let mixSequence = try master(onMaster ? 0 : 1)
+          need(try status(mixerAck(mixSequence)) == "applied", "settled master endpoint")
+          send([[0x90,0x54,127]])
+          try cueAck(cue("A",true),true)
+          let extent = number(active,"sourceFrames")
+          var crossingFrames = 0
+          var expectedCursor: Int64?
+          while true {
+            _ = try dispatch("mixerState",leased).get()
+            let cursor = locked { Int64(pair!.slots.0.transport.source_frame) }
+            if let expectedCursor { need(cursor == expectedCursor, "EOF probe advances one source frame per returned frame") }
+            if cursor == extent { break }
+            need(cursor >= 0 && cursor < extent, "cursor inside decoded extent")
+            let n = min(256, Int(extent - cursor))
+            expectedCursor = cursor + Int64(n)
+            tick(UInt32(n))
+            for i in 0..<n { for ch in 0..<2 {
+              let a = aPCM.sample(Double(cursor)+Double(i),ch)
+              need(sample(UInt32(4*i+ch)) == (onMaster ? a : 0) && sample(UInt32(4*i+ch+2)) == a,
+                   "exact master and phones through EOF")
+            } }
+            crossingFrames += n
+          }
+          tick(16)
+          let terminalRequest = leased.merging(["terminalObservation":true]) { _,new in new }
+          func currentCutoff() throws -> Wire {
+            let a = try dispatch("primarySnapshot",aWire).get()
+            return terminalRequest.merging(["observedCutoffSequence":number(a,"structuralSequence")]) { _,x in x }
+          }
+          let automatic = try currentCutoff()
+          if raw {
+            try wait("real A EOF after the consuming callback") {
+              let a = try dispatch("primarySnapshot", aWire).get()
+              return a["eof"] as? Bool == true && number(a,"naturalEndCount") == 1
+            }
+            var press = try dispatch("transportCueState", ["slot":"B", "token":token, "targetFrame":0.0]).get()
+            need(status(press) == "ready", "B paused and resident")
+            press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = 0.0
+            press["contactId"] = UUID().uuidString
+            try idle("arm current B")
+            if mode == "flx4-pfl-raw-first-frontier" {
+              let a = try dispatch("primarySnapshot",aWire).get(), original = number(a,"structuralSequence")
+              let missing = try dispatch("close",terminalRequest).get()
+              need(missing["drained"] as? Bool == false && calls(3)==0,"unqualified split Close cannot reserve")
+              let next = try dispatch("mixerSubmit",cross.merging(["value":0.25]) { _,x in x }).get()
+              need(number(next,"sequence") > original, "pair changed since original EOF")
+              locked { beforePairPoll = { tick(32) } } // consuming callback before the actual close scope read
+              let attempt = try dispatch("close",automatic.merging(["observedCutoffSequence":original]) { _,x in x }).get()
+              need(status(attempt) == "deferred" && calls(3)==0 && attempt["deferredCutoffSequence"] == nil,"old first EOF did not reserve or rearm")
+              need(try status(mixerAck(number(next,"sequence"))) == "applied", "intervening command applied; same lease live")
+              let closed = try dispatch("close",leased).get()
+              need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0,"explicit Close only")
+              print("PASS \(mode): intervening mixer callback, original first EOF frontier refused; explicit Close drained"); return
+            }
+            var issued: Wire?
+            let deliverBeforeLock = {
+              let returned = DispatchSemaphore(value: 0)
+              DispatchQueue.global().async(execute: DispatchWorkItem {
+                send([[0x91,0x0c,127]]) // advances the monotonic clock before capture
+                returned.signal()
+              })
+              need(returned.wait(timeout: .now()+3) == .success, "packet callback completed before inbox acquisition")
+            }
+            if mode == "flx4-pfl-retry-expired" || mode == "flx4-pfl-lock-expired" {
+              let retry = mode == "flx4-pfl-retry-expired"
+              let a = try dispatch("primarySnapshot", aWire).get()
+              let probe = leased.merging(["deferredCutoffSequence": number(a,"structuralSequence")]) { _,new in new }
+              let replay = probe.merging(["terminalObservation":true]) { _,new in new }
+              if !retry {
+                send([[0x91,0x0c,127]])
+                need(try status(dispatch("close", automatic).get()) == "deferred", "a legitimate CUE veto")
+                send([[0x81,0x0c,0]])
+                need(try dispatch("snapshot", probe).get()["deferredCutoffReady"] as? Bool == true, "same EOF owed before expiry")
+              }
+              var reads = 0
+              locked { beforePairPoll = {
+                let afterBudget = DispatchTime.now() + .milliseconds(350)
+                let hold = { _ = DispatchSemaphore(value: 0).wait(timeout: afterBudget) }
+                locked { reads += 1; beforePairPoll = { locked { reads += 1 } } }
+                if retry {
+                  locked { refuseNextPoll = true }
+                  runner!.enqueueNoHALStagingWork { hold() } // BUSY yields before retry.
+                } else { packetLock.beforeNextLock(hold) } // Snapshot readable, reservation not entered yet.
+              } }
+              let refusal = try dispatch("close",retry ? automatic : replay).get()
+              let observations = locked { beforePairPoll = nil; return reads }
+              need(locked { busyFollowUps } == (retry ? 1 : 0), "only scheduled retry consumed one BUSY scope read")
+              need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0 && observations==1,
+                   "expired cutoff must leave lease live, reads=\(observations) drains=\(calls(3)) reply=\(refusal)")
+              locked { beforePairPoll = { locked { reads += 1 } } }
+              let ready = try dispatch("snapshot", probe).get()["deferredCutoffReady"] as? Bool
+              let repeated = try dispatch("close", replay).get()
+              let allReads = locked { beforePairPoll = nil; return reads }
+              need(ready != true && status(repeated) == "deferred" && calls(3)==0 && allReads==1,
+                   "expiry cannot arm a fresh scope read or drain: ready=\(String(describing:ready)) reads=\(allReads) drains=\(calls(3))")
+              send([[0x91,0x0c,127]])
+              need(try input("B")["operation"] as? String == "cuePress", "same B still accepts input")
+              let explicit = try dispatch("close", leased).get()
+              need(explicit["drained"] as? Bool == true && calls(3)==1 && reset()==0,"explicit cleanup retains its own budget")
+              print("PASS \(mode): one scope read; no park or drain before explicit Close"); return
+            }
+            switch mode {
+            case "flx4-pfl-raw-cutoff-clock":
+              locked { beforePairPoll = {
+                need(packetLock.try(), "cutoff native snapshot outside packet lock"); packetLock.unlock()
+                packetLock.beforeNextLock(deliverBeforeLock)
+              } }
+            case "flx4-pfl-raw-poll-clock":
+              packetLock.beforeNextLock(deliverBeforeLock)
+              issued = try input("B")
+            case "flx4-pfl-raw-future":
+              send([[0x91,0x0c,127]], at: locked { midiTime + 1_000_000 })
+              // A future-at-arrival packet must not become a veto as time advances.
+              locked { midiTime += 2_000_000 }
+            case "flx4-pfl-raw-close-first": break
+            default: send([[0x91,0x0c,127]])
+            }
+            if mode == "flx4-pfl-raw-explicit" || mode == "flx4-pfl-raw-stop" {
+              let malformed = leased.merging(["terminalObservation":1]) { _,new in new }
+              need(error(dispatch("close",malformed))?.code == "invalid_arguments" && calls(3)==0,"malformed flag is never explicit cleanup")
+              need(error(dispatch("close",["token":UUID().uuidString,"terminalObservation":true]))?.code == "stale_lease" && calls(3)==0,"foreign close")
+              if mode.hasSuffix("-stop") { need(try dispatch("park", leased).get()["parked"] as? Bool == true, "Stop parks") }
+              let close = try dispatch("close", leased).get()
+              need(close["drained"] as? Bool == true && calls(3) == 1 && reset()==0,"explicit close drains despite CUE")
+              print("PASS \(mode): explicit retirement supersedes pending B; one drain"); return
+            }
+            if mode == "flx4-pfl-raw-retired" {
+              let old = locked { midiTime }
+              let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+              runner!.enqueueNoHALStagingWork { entered.signal(); need(resume.wait(timeout:.now()+6) == .success,"release cutoff") }
+              need(entered.wait(timeout:.now()+3) == .success,"cutoff waiting for staging")
+              let stale = queue("close", automatic)
+              try route(false); try route(true); resume.signal()
+              wait("old cutoff settled") { stale() != nil }
+              need(try status(stale()!.get()) == "deferred" && calls(3)==0, "old cutoff cannot close reopened route")
+              let currentA = try dispatch("primarySnapshot", aWire).get()
+              let retry = terminalRequest.merging(["deferredCutoffSequence":number(currentA,"structuralSequence")]) { _,new in new }
+              need(try status(dispatch("close",retry).get()) == "deferred" && calls(3)==0,
+                   "an outstanding retry cannot recapture the reopened route")
+              try idle("retired offer")
+              send([[0x81,0x0c,0], [0x91,0x0c,127]], at: old)
+              send([[0x91,0x0c]]) // truncated MIDI packet
+              send([[0x92,0x0c,127],[0xb1,0x0c,127],[0x91,0x54,127]]) // not transport CUE
+            } else if mode == "flx4-pfl-raw-expired" {
+              locked { midiTime += 161_000_000 } // Pending downs have the same expiry as poll.
+            } else if mode == "flx4-pfl-raw-replaced" {
+              need(try status(dispatch("deckBDetach", bWire).get()) == "submitted", "retire old B while held")
+              tick(16); try wait("retired B drained") { try status(dispatch("deckBObserve", bWire).get()) == "drained" }
+              _ = try configure(Driver.DeckBSource(source:bID.source, generation:bID.generation + 1), throughWire:true)
+              // Do not poll away the obsolete pending offer before cutoff checks it.
+            } else if mode != "flx4-pfl-raw-close-first" && mode != "flx4-pfl-raw-future" {
+              if mode == "flx4-pfl-raw-issued" { issued = try input("B") }
+              let refused = try dispatch("close", automatic).get()
+              need(refused["status"] as? String == "deferred" && refused["drained"] as? Bool == false && calls(3)==0, "natural close preserves physical CUE before drain")
+              if mode == "flx4-pfl-raw-deferred-aba" {
+                let owned = number(automatic,"observedCutoffSequence")
+                need(number(refused,"deferredCutoffSequence") == owned,"a real CUE veto owns the original route and sequence")
+                let probe = leased.merging(["deferredCutoffSequence": owned]) { _,x in x }
+                try route(false); try route(true) // identical visible route, no intervening Dart poll
+                var reads = 0
+                locked { beforePairPoll = { locked { reads += 1 } } }
+                let ready = try dispatch("snapshot",probe).get()["deferredCutoffReady"] as? Bool
+                let replay = try dispatch("close", probe.merging(["terminalObservation":true]) { _,x in x }).get()
+                let total = locked { beforePairPoll = nil; return reads }
+                need(ready != true && status(replay) == "deferred" && replay["deferredCutoffSequence"] == nil && total==0 && calls(3)==0,
+                     "route ABA cannot renew the original positive CUE deferral")
+                let closed = try dispatch("close",leased).get()
+                need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0,"only explicit cleanup drained")
+                print("PASS \(mode): old CUE grant cannot read, park or close after route ABA"); return
+              }
+              if mode == "flx4-pfl-raw-up-before-submit" {
+                let a = try dispatch("primarySnapshot", aWire).get()
+                let probe = leased.merging(["deferredCutoffSequence":number(a,"structuralSequence")]) { _,new in new }
+                func clear() throws -> Bool? { try dispatch("snapshot", probe).get()["deferredCutoffReady"] as? Bool }
+                need(try clear() == false && calls(3) == 0, "pending raw Down still owns cutoff; probe must not park")
+                send([[0x81,0x0c,0]]) // never polled, never submitted, no new traversal
+                need(try clear() == true && calls(3) == 0, "raw Up releases only admission, not output")
+                let obsolete = automatic.merging(["observedCutoffSequence":number(a,"structuralSequence") - 1]) { _,new in new }
+                need(try status(dispatch("close", obsolete).get()) == "deferred" && calls(3) == 0,
+                     "a locally suppressed EOF cannot park a different structural frontier")
+                send([[0x91,0x0c,127]]) // A positive probe did not consume the B stamp.
+                let retry = probe.merging(["terminalObservation":true]) { _,new in new }
+                need(try status(dispatch("close", retry).get()) == "deferred" && calls(3) == 0,
+                     "late raw Down still wins at actual reservation")
+                send([[0x81,0x0c,0]])
+                let closed = try dispatch("close", retry).get()
+                need((closed["terminal"] as? Wire)?["onAir"] as? String == "AEnded" && calls(3) == 1,
+                     "same returned EOF and one actual drain")
+                print("PASS \(mode): raw Up before audition, same returned AEnded, one drain"); return
+              }
+              let offer = try issued ?? input("B")
+              need(offer["operation"] as? String == "cuePress", "same B offer survives")
+              send([[0x91,0x54,127]])
+              try cueAck(cue("B",true),true)
+              let down = try dispatch("transportCueSubmit",press.merging(identity(offer)) { x,_ in x }).get(); tick(32)
+              for i in 0..<32 { for ch in 0..<2 {
+                need(sample(UInt32(4*i+ch)) == 0 && sample(UInt32(4*i+2+ch)).bitPattern == bPCM.sample(Double(i),ch).bitPattern,
+                     "only B audition reaches phones after A EOF")
+              } }
+              need(try dispatch("transportCueObserve",press).get()["audition"] as? Bool == true, "native audition")
+              send([[0x81,0x0c,0]])
+              let afterUp = try dispatch("close",automatic).get()
+              need(status(afterUp) == "deferred" && calls(3)==0, "raw Up is not the linked Release receipt")
+              var up = press; up["operation"] = "release"; up["traversalRevision"] = number(down,"sequence")
+              let stop = try dispatch("transportCueSubmit",up).get(); tick(32)
+              for i in 0..<128 { need(sample(UInt32(i)) == 0,"both buses silent after Release") }
+              let ack = try dispatch("transportCueObserve",up).get()
+              need(status(ack)=="applied" && number(ack,"sequence")==number(stop,"sequence") && ack["audition"] as? Bool == false,"linked return")
+            }
+          }
+          let closed: Wire
+          if mode == "flx4-pfl-raw-close-first" {
+            let entered = DispatchSemaphore(value:0), resume = DispatchSemaphore(value:0)
+            locked { beforeTerminalDrain = { entered.signal(); need(resume.wait(timeout:.now()+3) == .success,"packet ingress did not wait on device drain") } }
+            let closing = queue("close", automatic)
+            need(entered.wait(timeout:.now()+3) == .success,"real drain admitted before raw packet")
+            send([[0x91,0x0c,127]]) // Must return while the would-be hardware wait is still held.
+            resume.signal(); wait("drained") { closing() != nil }; closed = try closing()!.get()
+            need(error(dispatch("flx4Input",visit))?.code == "stale_lease", "late packet cannot revive closed lease")
+          } else { closed = try dispatch("close", currentCutoff()).get() }
+          let terminal = closed["terminal"] as? Wire
+          need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0 && crossingFrames>0, "one real drain after EOF")
+          let auditioned = ["flx4-pfl-raw-pending", "flx4-pfl-raw-issued",
+                            "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock"].contains(mode)
+          need(onMaster && !auditioned && mode != "flx4-pfl-raw-replaced" ? terminal?["onAir"] as? String == "AEnded" : terminal == nil,
+               "only a returned master crossing grants natural Next")
+          print("PASS \(mode): \(crossingFrames) exact four-channel frames through EOF, selector \(terminal?["onAir"] ?? "unavailable")")
+          return
+        }
+        // Hold Runner staging (not the owner lane or audio callback). Both
+        // route ACKs overtake the desktop write; neither ingress can rebind.
+        let k = leased.merging(ak) { _, new in new }.merging(["slot":"A", "outputEpoch":epoch]) { _, new in new }
+        let select = k.merging(["enabled":true]) { _, new in new }
+        func frontier() throws -> UInt64 {
+          _ = try dispatch("mixerState", leased).get()
+          return locked { pair!.slots.0.transport.accepted_structural_sequence }
+        }
+        let before = try frontier()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        runner!.enqueueNoHALStagingWork {
+          entered.signal(); need(release.wait(timeout: .now() + 6) == .success, "release PFL staging")
+        }
+        need(entered.wait(timeout: .now() + 3) == .success, "entered real Runner staging")
+        let oldPointer = queue("pflSubmit", select)
+        try route(false)
+        let closedPointer = queue("pflSubmit", select)
+        try route(true)
+        need(oldPointer() == nil && closedPointer() == nil, "rapid reopen precedes both dispatches")
+        release.signal()
+        wait("both pointer outcomes") { oldPointer() != nil && closedPointer() != nil }
+        need(error(oldPointer()!)?.code == "flx4_expired" && error(closedPointer()!)?.code == "flx4_expired", "old and closed desktop PFL cannot cross reopen")
+        need(try frontier() == before, "no native write from either stale pointer")
+        // Now retire the route *inside* PFL preflight, after the owner accepted
+        // the ingress token. Neither route reply can pass this owner turn.
+        let preflight = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        locked { beforePairPoll = {
+          preflight.signal(); need(resume.wait(timeout: .now() + 6) == .success, "release PFL preflight")
+        } }
+        let enteredPointer = queue("pflSubmit", select)
+        need(preflight.wait(timeout: .now() + 3) == .success, "entered native PFL preflight")
+        let closing = queue("flx4RouteAuthority", ["active":false])
+        let reopening = queue("flx4RouteAuthority", ["active":true])
+        need(flx4.hotCueInputEpoch == nil && closing() == nil && reopening() == nil, "rapid reopen remains closed before owner turnover")
+        resume.signal()
+        wait("retire preflight and reopen") { enteredPointer() != nil && closing() != nil && reopening() != nil }
+        _ = try closing()!.get(); _ = try reopening()!.get()
+        need(error(enteredPointer()!)?.code == "flx4_expired", "recheck pointer grant immediately before mixer write")
+        need(try frontier() == before, "cutoff in preflight consumed no sequence")
+        let fresh = try dispatch("pflSubmit", select).get(), seq = number(fresh,"sequence")
+        let observe = k.merging(["sequence":seq]) { _, new in new }
+        try route(false)
+        need(try status(dispatch("pflObserve",observe).get()) == "pending", "closed route retains admitted receipt")
+        tick(32); try cueAck(observe,true)
+        print("PFL retired before staging/admission: frontier=\(before) unchanged; fresh sequence=\(seq) observed while closed")
+        try route(true)
+        let off = try dispatch("pflSubmit", k.merging(["enabled":false]) { _, new in new }).get()
+        tick(32); try cueAck(k.merging(["sequence":number(off,"sequence")]) { _, new in new },false)
+        // Issue both same-slot discrete contacts in one packet. Neither polling
+        // the peer nor refusing the swapped operation may spend either offer.
+        var loopKey = try dispatch("loopState", ["slot":"B", "token":token]).get()
+        need(status(loopKey) == "ready", "B loop discovery on split route")
+        loopKey.removeValue(forKey:"status"); loopKey["operation"] = "in"
+        let pflKey = leased.merging(bk) { _,new in new }.merging(["slot":"B", "outputEpoch":epoch, "enabled":false]) { _,new in new }
+        visit["browserRevision"] = Int64(23)
+        try idle("arm the rendered browser beside the split controls")
+        send([[0x91,0x10,127],[0x91,0x54,127],[0xb6,0x40,1],[0x96,0x47,127]])
+        let offered = [try input("B"), try input("B")]
+        need(offered.allSatisfy { $0["browse"] == nil }, "an intent response must not drain an unread browse turn")
+        let next = try poll(), browse = next["browse"] as? Wire
+        need(status(next) == "idle" && browse?["action"] as? String == "turn" && browse?["steps"] as? Int == 1 && browse?["revision"] as? Int64 == 23,
+          "eligible idle response consumes the captured turn, never the Load behind it")
+        need(try poll()["browse"] == nil, "one browse delivery")
+        guard let lp = offered.first(where: { $0["operation"] as? String == "in" }),
+              let ph = offered.first(where: { $0["operation"] as? String == "pfl" }) else { fatalError("distinct simultaneous loop and phones offers") }
+        func submitEdge(_ method:String, _ args:Wire, _ edge:Wire) -> Reply {
+          dispatch(method,args.merging(["flx4Intent":edge["intent"]!]) { _,new in new })
+        }
+        need(error(submitEdge("loopSubmit",loopKey,ph))?.code == "flx4_expired" && error(submitEdge("pflSubmit",pflKey,lp))?.code == "flx4_expired", "same-key swapped operations rejected")
+        let mark = try submitEdge("loopSubmit",loopKey,lp).get(); tick(16)
+        need(try status(dispatch("loopObserve",loopKey.merging(["sequence":number(mark,"sequence")]) { _,new in new }).get()) == "applied", "loop receipt while PFL offer outstanding")
+        let phones = try submitEdge("pflSubmit",pflKey,ph).get(); tick(16)
+        var readPhones = pflKey; readPhones.removeValue(forKey:"enabled"); readPhones["sequence"] = number(phones,"sequence")
+        try cueAck(readPhones,false)
+        need(error(submitEdge("loopSubmit",loopKey,lp))?.code == "flx4_expired" && error(submitEdge("pflSubmit",pflKey,ph))?.code == "flx4_expired", "each spent exactly once")
+        send([[0x81,0x10,0],[0x91,0x54,0]])
+        // A pressed note is a captured offer, not transferable authority after a modal ABA.
+        send([[0x91,0x54,127]])
+        let old = try input("B")
+        try route(false); try route(true); try idle("renewed visit discards captured contact")
+        let stale = bWire.merging(["outputEpoch":epoch, "slot":"B", "enabled":true, "flx4Intent":old["intent"]!]) { _,new in new }
+        need(error(dispatch("pflSubmit",stale))?.code == "flx4_expired", "expired CH CUE cannot write renewed route")
+        send([[0x91,0x54,0]])
+        let m = try master(0)
+        send([[0x91,0x54,0x7f],[0x91,0x54,0x7f],[0x91,0x0c,0x7f]])
+        let bOn = try cue("B",true)
+        try idle("held CH CUE and deck transport CUE do not toggle again")
+        try cueAck(bOn,true)
+        need(try status(mixerAck(m)) == "applied", "master ACK survives later PFL")
+        try checkBuses(masterB:false,phonesA:false,phonesB:true,playingB:false)
+        let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch":epoch,"traversalRevision":assignment]) { _,new in new }).get()
+        need(status(play)=="submitted", "separate B Play"); tick(256)
+        try checkBuses(masterB:false,phonesA:false,phonesB:true,playingB:true)
+        let pageKey = leased.merging(["outputEpoch":epoch]) { _,new in new }
+        func playedTickets() throws -> [String] {
+          let page = try dispatch("playedRead", pageKey).get()
+          need(status(page) == "available" && page["hasMore"] as? Bool == false && page["outputEpoch"] as? Int64 == epoch,
+               "real Played reader on the same output: \(page)")
+          let rows = page["receipts"] as! [Wire]
+          need(rows.allSatisfy { $0["binding"] as? String == "bound" }, "all master contributions bound")
+          let ackKey = pageKey.merging(["through":number(page,"deliveredThrough"),"final":page["finished"] as? Bool == true]) { _,new in new }
+          let ack = try dispatch("playedAck", ackKey).get()
+          need(number(ack,"acknowledgedThrough") == number(page,"deliveredThrough"), "exact Played page settled")
+          return rows.map { $0["playedTicket"] as! String }
+        }
+        need(try playedTickets() == [aPflTicket], "phones-only B earns no Played credit")
+        send([[0x90,0x54,127]])
+        let aOn = try cue("A",true)
+        let mb = try master(1)
+        try cueAck(aOn,true); need(try status(mixerAck(mb))=="applied", "PFL ACK survives later master")
+        try checkBuses(masterB:true,phonesA:true,phonesB:true,playingB:true)
+        send([[0x91,0x54,0],[0x91,0x54,127]])
+        try cueAck(cue("B",false),false)
+        try checkBuses(masterB:true,phonesA:true,phonesB:false,playingB:true)
+        let frontier = number(try dispatch("primarySnapshot",aWire).get(),"structuralSequence")
+        let close = try dispatch("close", leased.merging(["terminalObservation":true,"observedCutoffSequence":frontier]) { _,new in new }).get()
+        let terminal = close["terminal"] as? Wire
+        need(try playedTickets() == [bPflTicket], "B earns its first and only receipt on master")
+        need(close["drained"] as? Bool == true && terminal?["onAir"] as? String == "B" && calls(0)==1 && calls(3)==1 && reset()==0,
+             "only returned master B can hand back, not phones-only A")
+        print("PASS flx4-pfl: \(frames) exact four-channel frames; independent MIDI contacts, held post-snapshot ACK, both receipt orders, master-only Played and drained selector")
+        return
+      }
       if wakeMix {
         let traversal = try configure(bID, throughWire: true)
         _ = try dispatch("play", leased, pump: true).get()
@@ -1969,7 +3412,7 @@ private struct ManualPickPCM {
       return
     }
     if eqCase {
-      let supported = mode == "dry-eq"
+      let supported = mode == "dry-eq" || rotaryCase
       need((native.mixer?.eqSubmit != nil) == supported, "exact optional export")
       let activationWire = try activation.get()
       need(activationWire["prepareRequestId"] == nil &&
@@ -2102,6 +3545,102 @@ private struct ManualPickPCM {
       settleTone()
       let dryBoth = try compare(true)
       need(dryBoth == 0, "exact nonzero A+B at flat, both images")
+      if rotaryCase {
+        let endpoints = FLX4Endpoints()
+        let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
+        midi.start(foreground: true)
+        defer { midi.stop() }
+        _ = try dispatch("flx4RouteAuthority", ["active": true]).get(); flx4.service()
+        func poll() throws -> Wire { try dispatch("flx4Input", ["token": token, "visit": 1]).get() }
+        need(try status(poll()) == "idle", "arm acknowledged A/B")
+        sendPacket([[0xb0, 0x17, 64], [0xb1, 0x18, 64], [0xb6, 0x07, 64],
+                    [0x96, 0x08, 127], [0xb4, 0x02, 127]], at: nil, to: endpoints.read!)
+        need(try status(poll()) == "idle", "wrong bank, Smart CFX and Beat FX do not offer a dry control")
+        for side in ["A", "B"] {
+          let peer = side == "B", key = peer ? bKey : aKey
+          let deck: UInt8 = peer ? 0xb1 : 0xb0
+          let rows: [(String, UInt8, UInt8)] = [("filter", 0xb6, peer ? 0x18 : 0x17),
+            ("eqHigh", deck, 0x07), ("eqMid", deck, 0x0b), ("eqLow", deck, 0x0f)]
+          // All four same-slot/identical-value offers coexist; swapping a real ID
+          // between any two controls is refused without consuming either offer.
+          sendPacket(rows.map { [$0.1, $0.2, 64] } + rows.map { [$0.1, $0.2 + 0x20, 127] }, at: nil, to: endpoints.read!)
+          var issued = [String: Wire]()
+          func request(_ op: String, _ value: Double, _ offer: Wire) -> Wire {
+            need(status(offer) == "intent" && offer["operation"] as? String == op && offer["slot"] as? String == side &&
+              offer["slot" + side] as? [String: Int64] == key && offer["value"] as? Double == value, "exact rotary \(side) \(op) \(value): \(offer)")
+            return ["token": token, "outputEpoch": epoch, "slot": side, "slot" + side: key,
+              "operation": op, "value": value, "flx4Intent": offer["intent"]!]
+          }
+          @discardableResult func consume(_ fields: Wire) throws -> Int64 {
+            let admit = try dispatch("mixerSubmit", fields).get()
+            need(status(admit) == "submitted", "rotary enters FIFO")
+            need(try status(observeMixer(admit)) == "pending", "wait for actual consuming callback")
+            tick(32)
+            let receipt = try observeMixer(admit), sequence = number(admit, "sequence")
+            need(status(receipt) == "applied" && receipt["token"] as? String == token &&
+                 number(receipt, "outputEpoch") == epoch && number(receipt, "sequence") == sequence &&
+                 number(receipt, "structuralSequence") == sequence, "rotary receipt at exact consuming frontier")
+            return sequence
+          }
+          for _ in rows {
+            let offer = try poll()
+            need(offer["operation"] is String, "no physical rotary offer: \(offer)")
+            let op = offer["operation"] as! String
+            issued[op] = request(op, 0, offer)
+          }
+          need(Set(issued.keys) == Set(rows.map { $0.0 }), "separate offers")
+          need(try status(poll()) == "idle", "LSBs ignored")
+          for (op, fields) in issued {
+            for (other, foreign) in issued where other != op {
+              let swapped = fields.merging(["flx4Intent": foreign["flx4Intent"]!]) { _, new in new }
+              need(error(dispatch("mixerSubmit", swapped))?.code == "flx4_expired", "same-slot same-value swapped \(op)/\(other)")
+            }
+          }
+          for (op, statusByte, cc) in rows {
+            try consume(issued[op]!)
+            let raw: UInt8 = peer ? 127 : 0
+            let value = (peer ? 1.0 : -1.0) * (op == "filter" ? 1 : 6)
+            sendPacket([[statusByte, cc, raw]], at: nil, to: endpoints.read!)
+            let sequence = try consume(request(op, value, try poll()))
+            for _ in 0..<(op == "filter" ? 10 : 5) { tick(256) }
+            if op == "filter" { _ = try compare(true, filter: (peer, peer)) }
+            else {
+              let before = try cursorPair(), count = 128
+              let a = Int(before.slots.0.transport.source_frame), b = Int(before.slots.1.transport.source_frame)
+              tick(UInt32(count))
+              for ch in 0..<2 {
+                // Bilinear first-order shelves and normalized second-order band-pass.
+                let k = tan(Double.pi * (op == "eqMid" ? 1000 : op == "eqLow" ? 180 : 2500) / 48000)
+                let q = sqrt(2.0), g = pow(10, value / 20) - 1
+                var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+                for i in -1024..<count {
+                  let x = Double(pcm(peer, (peer ? b : a) + i, ch)) / 32768
+                  let y: Double
+                  if op == "eqMid" {
+                    y = (q*k*(x-x2) + 2*(1-k*k)*y1 - (1-q*k+k*k)*y2) / (1+q*k+k*k)
+                  } else {
+                    y = ((op == "eqLow" ? k*(x+x1) : x-x1) + (1-k)*y1) / (1+k)
+                  }
+                  (x2,x1,y2,y1) = (x1,x,y1,y)
+                  if i >= 0 {
+                    let dry = Double(pcm(!peer, (peer ? a : b)+i, ch)) / 32768
+                    need(abs(Double(sample(UInt32(2*i+ch))) - (dry + x + g*y)) < 1e-7, "\(side) \(op) returned stereo + dry peer")
+                  }
+                }
+              }
+              pcmFrames += count
+            }
+            let left = sample(0), right = sample(1)
+            sendPacket([[statusByte, cc, peer ? 85 : 32]], at: nil, to: endpoints.read!)
+            try consume(request(op, (peer ? 1.0 / 3 : -0.5) * (op == "filter" ? 1 : 6), try poll()))
+            sendPacket([[statusByte, cc, 64]], at: nil, to: endpoints.read!)
+            try consume(request(op, 0, try poll())); settleTone()
+            need(try compare(true) == 0, "physical neutral restores exact nonzero dry stereo")
+            print("ROTARY \(side) \(op) status=\(statusByte) cc=\(cc) raw=\(raw) value=\(value) postBlock=\(sequence) samples=256 firstStereo=(\(left),\(right)) dryReset=exact")
+          }
+        }
+        try finish(); print("PASS \(mode): eight packet-to-PCM controls, \(pcmFrames) stereo frames, swapped offers refused"); return
+      }
       let beforeStale = try cursorPair()
       let stale = dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch,
         "operation": "filter", "slot": "B", "slotB": ["sourceId": Int64(31), "generation": Int64(6)], "value": -1.0])

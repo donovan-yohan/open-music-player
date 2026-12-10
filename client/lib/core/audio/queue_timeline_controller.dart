@@ -451,8 +451,7 @@ class QueueTimelineController {
     if (_disposed ||
         !stillCurrent() ||
         incumbent == null ||
-        !model.isStraightListeningQueue ||
-        !_engine.fenceSignedQueueHandback(request)) {
+        !model.isStraightListeningQueue) {
       return false;
     }
     final revision = ++_signedCommandRevision;
@@ -479,7 +478,12 @@ class QueueTimelineController {
           final pin = await entry.value.acquireLocal();
           if (pin != null) bridges[entry.key] = pin;
         }
-        final receipt = await _engine.closeSignedQueueHandback(request);
+        // Pin waits can outlive the captured route, pair or contact. Only
+        // reserve signed input once all waits finish and the owner still agrees.
+        if (!current()) return false;
+        final drain = await _engine.closeSignedQueueHandback(request);
+        if (drain == null) return false;
+        final receipt = drain.cursor;
         parked = _engine.positionMs;
         if (!current() ||
             receipt == null ||
@@ -639,6 +643,21 @@ class QueueTimelineController {
     if (_nextQueueIndex() == null) _onSignedQueueEnd(clip);
   }
 
+  // A suppressed split-output crossing belongs to the selection and command
+  // that reached it, not the selection in effect when CUE eventually clears.
+  bool Function() captureSignedEndSelection() {
+    final clip = _currentClip(), model = _engine.model;
+    final selection = _selectionRevision, command = _signedCommandRevision;
+    final continuation = _continuationRevision;
+    return () =>
+        !_disposed &&
+        selection == _selectionRevision &&
+        command == _signedCommandRevision &&
+        continuation == _continuationRevision &&
+        identical(model, _engine.model) &&
+        identical(clip, _currentClip());
+  }
+
   void _onSignedQueueEnd(MixClip clip) {
     final revision = _signedCommandRevision;
     final continuation = _continuationRevision;
@@ -651,21 +670,45 @@ class QueueTimelineController {
     bool incumbentCurrent() =>
         intentCurrent() && identical(clip, _currentClip());
     if (!incumbentCurrent()) return;
-    _engine.parkSignedQueueBackend();
-    unawaited(_enqueueCommand(() async {
-      if (!incumbentCurrent()) return;
-      await _engine.releaseSignedQueueBackend();
-      if (!incumbentCurrent()) return;
-      final next = _nextQueueIndex();
-      if (next == null) {
-        await _handleCompleted(signedNaturalEnd: clip);
-      } else {
-        await _skipToIndexAndResume(next, model, intentCurrent);
-      }
-    }, signedCommand: true)
-        .catchError((Object error) {
-      if (!_disposed) _engine.reportSignedQueueError(error);
-    }));
+    final cutoff = _engine.captureSignedNaturalCutoff(clip);
+    if (cutoff == null && _engine.cueBlocksSignedNaturalCutoff) return;
+    final qualifiesEnd = cutoff?.qualifiesEnd;
+    if (cutoff == null) _engine.parkSignedQueueBackend();
+    void attempt() => unawaited(_enqueueCommand(() async {
+          if (!incumbentCurrent()) return;
+          if (cutoff == null) {
+            await _engine.releaseSignedQueueBackend();
+          } else if (!await cutoff.tryClose(attempt)) {
+            return; // Release the command lane. Only this captured attempt can resume.
+          }
+          if (!incumbentCurrent()) return;
+          final finalSplit = cutoff?.splitOutput == true &&
+              _nextQueueIndex() == null &&
+              _engine.positionMs == clip.timelineEndMs;
+          final replay =
+              finalSplit ? _captureEofRenewalReplay(_currentCue()) : null;
+          if (qualifiesEnd?.call() == false) {
+            // A stopped final occurrence can be replayed by explicit Play. Do not
+            // publish queue exhaustion or select a successor without master EOF.
+            if (replay != null) {
+              _eofRenewalReplay = replay;
+              _processingState = ProcessingState.completed;
+              _publishPlayerState();
+            }
+            return;
+          }
+          final next = _nextQueueIndex();
+          if (next == null) {
+            await _handleCompleted(signedNaturalEnd: clip, splitReplay: replay);
+          } else {
+            await _skipToIndexAndResume(next, model,
+                () => intentCurrent() && qualifiesEnd?.call() != false);
+          }
+        }, signedCommand: true)
+            .catchError((Object error) {
+          if (!_disposed) _engine.reportSignedQueueError(error);
+        }));
+    attempt();
   }
 
   PlaybackEngine get engine => _engine;
@@ -4069,6 +4112,15 @@ class QueueTimelineController {
       model.durationMs > 0 &&
       _engine.positionMs == model.durationMs;
 
+  _EofRenewalReplay? _captureEofRenewalReplay(PlaybackCue? cue) => cue == null
+      ? null
+      : (
+          cue: cue,
+          model: _engine.model,
+          clock: _engine.clock,
+          selectionRevision: _selectionRevision
+        );
+
   bool _ownsEofRenewalSelection(_EofRenewalReplay earned) =>
       !_disposed &&
       identical(_eofRenewalReplay, earned) &&
@@ -4154,7 +4206,9 @@ class QueueTimelineController {
   }
 
   Future<void> _handleCompleted(
-      {bool ordinaryNaturalEnd = false, MixClip? signedNaturalEnd}) async {
+      {bool ordinaryNaturalEnd = false,
+      MixClip? signedNaturalEnd,
+      _EofRenewalReplay? splitReplay}) async {
     if (_loopMode == LoopMode.one && _currentIndex != null) {
       await _skipToIndex(_currentIndex!);
       await _engine.play();
@@ -4172,21 +4226,15 @@ class QueueTimelineController {
     final clip = _currentClip();
     final ordinaryTraversed =
         ordinaryNaturalEnd && clip?.timelineEndMs == _engine.durationMs;
-    _eofRenewalReplay = ordinaryTraversed && cue != null
-        ? (
-            cue: cue,
-            model: _engine.model,
-            clock: _engine.clock,
-            selectionRevision: _selectionRevision
-          )
-        : null;
+    _eofRenewalReplay =
+        ordinaryTraversed ? _captureEofRenewalReplay(cue) : splitReplay;
     _publishQueueState(includeQueue: false);
     // The queue is published as completed *before* the notification so a
     // listener that declines to continue leaves the historical silent-stop
     // behavior exactly as it was.
     if (_queue.isNotEmpty && !_queueExhaustedController.isClosed) {
       // Only the signed clock's confirmed natural-end event can supply this
-      // evidence. It grants Radio eligibility, not ordinary renewal replay.
+      // evidence. Radio eligibility does not derive from replay placement.
       final signedTraversed = signedNaturalEnd != null &&
           identical(clip, signedNaturalEnd) &&
           signedNaturalEnd.timelineEndMs == _engine.durationMs &&

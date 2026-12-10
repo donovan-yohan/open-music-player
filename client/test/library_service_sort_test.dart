@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/services/library_service.dart';
+import 'package:open_music_player/core/services/playlist_service.dart';
 import 'package:open_music_player/features/library/library_sort_logic.dart';
 
 /// Captures the endpoint/params a service asked for and returns a canned parsed
@@ -39,6 +40,28 @@ Map<String, dynamic> _envelope(List<Map<String, dynamic>> tracks) => {
     };
 
 void main() {
+  test('ordinary browsing retains legacy IDs, size and missing total',
+      () async {
+    final detail = await PlaylistService(
+        api: _CapturingApiClient({
+      'id': '9',
+      'name': 'Weekend',
+      'tracks': [
+        {'id': '27', 'title': 'First'},
+        {'id': 27, 'title': 'Repeat'}
+      ],
+    })).getPlaylist(9);
+    expect(detail.id, 9);
+    expect(detail.tracks!.map((t) => t.id), [27, 27]);
+    final page = await LibraryService(_CapturingApiClient({
+      'tracks': [
+        {'id': 27, 'title': 'First', 'file_size_bytes': '2048'}
+      ],
+    })).getLibraryPage();
+    expect(page.total, 1);
+    expect(page.tracks.single.fileSizeBytes, 2048);
+  });
+
   group('LibraryService.getLibraryPage routing', () {
     test('selecting Title issues /library with sort=title&order=asc', () async {
       final api = _CapturingApiClient(_envelope([

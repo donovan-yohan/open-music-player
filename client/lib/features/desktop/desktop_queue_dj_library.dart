@@ -6,21 +6,32 @@ import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/audio/library_deck_source.dart';
+import '../../core/engine/signed_queue_browse.dart';
+import 'desktop_queue_dj_browse.dart';
 import '../../core/engine/tempo_automation.dart';
 import '../../core/audio/signed_audio_url_service.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/network/connectivity_service.dart';
 import '../../core/services/library_service.dart';
+import '../../core/services/playlist_service.dart';
+import '../../shared/models/playlist.dart';
 import '../../core/storage/secure_storage.dart';
 import '../../shared/models/track.dart';
 import '../../shared/widgets/track_tile.dart';
+import '../../shared/widgets/song_list_item.dart';
 
-/// The in-DJ browser's first Library page and owned server search. This never
-/// selects a Queue row, warms media or starts playback while browsing.
+enum _Qualification { none, checking, unavailable }
+
+/// Owned Library search and paged saved playlists inside the DJ console.
+/// Browsing never selects a Queue occurrence or acquires audio.
+
 class DesktopQueueDjLibrary extends StatefulWidget {
   const DesktopQueueDjLibrary({
     super.key,
     required this.active,
+    this.playlists = false,
+    this.browser,
+    this.nextTab,
     required this.loadA,
     required this.loadB,
     required this.replaceA,
@@ -28,6 +39,9 @@ class DesktopQueueDjLibrary extends StatefulWidget {
   });
 
   final bool Function() active;
+  final bool playlists;
+  final DesktopDjBrowseInput? browser;
+  final VoidCallback? nextTab;
   final ValueChanged<LibraryDeckSource>? loadA, loadB;
   final bool replaceA, replaceB;
 
@@ -37,6 +51,9 @@ class DesktopQueueDjLibrary extends StatefulWidget {
 
 class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   static const _limit = 20;
+  final _scroll = ScrollController();
+  List<GlobalKey> _crateKeys = const [];
+  int _crateIndex = -1, _crateOffset = 0, _selectedPosition = 0;
   final _editor = TextEditingController();
   ApiClient? _api;
   AuthState? _auth;
@@ -48,7 +65,30 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   Timer? _debounce;
   List<Track> _rows = const [];
   int _total = 0;
-  Track? _selected;
+  Track? _selected, _qualified;
+  Playlist? _crate;
+  List<Playlist> _crates = const [];
+  _Qualification _qualification = _Qualification.none;
+  bool get _previous => _crateOffset > 0;
+  bool get _next => _crateOffset + _crates.length < _total;
+  int get _crateRows => _crates.length + (_previous ? 1 : 0) + (_next ? 1 : 0);
+
+  void _openCrateRow(int index) {
+    if (index < 0 || index >= _crateKeys.length) return;
+    final i = index - (_previous ? 1 : 0);
+    if (i >= 0 && i < _crates.length) {
+      _openCrate(_crates[i]);
+      return;
+    }
+    setState(() {
+      _crateOffset = i < 0
+          ? (_crateOffset - _limit).clamp(0, _crateOffset)
+          : _crateOffset + _crates.length;
+      _scheduleRead(Duration.zero);
+    });
+  }
+
+  bool get _crateList => widget.playlists && _crate == null;
 
   @override
   void didChangeDependencies() {
@@ -86,20 +126,30 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     _scope = scope;
     _authRevision = revision;
     _online = online;
-    if (retired) _editor.clear();
+    if (retired) {
+      _editor.clear();
+      _crate = null;
+      _crateOffset = 0;
+    }
     _scheduleRead(Duration.zero);
   }
 
   void _scheduleRead(Duration delay) {
+    widget.browser?.retire();
+    _crateIndex = -1;
     final request = ++_queryRevision;
     _debounce?.cancel();
     _rows = const [];
     _total = 0;
-    _selected = null;
+    _selected = _qualified = null;
+    _crates = const [];
+    _crateKeys = const [];
+    _qualification = _Qualification.none;
     _failed = false;
     final api = _api, scope = _scope, auth = _auth;
     final revision = _authRevision;
     final term = _editor.text.trim();
+    final offset = _crateOffset;
     _loading = api != null && scope != null && _online;
     if (api == null || scope == null || auth == null || !_online) return;
     bool current() =>
@@ -113,12 +163,54 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     _debounce = Timer(delay, () async {
       if (!current()) return;
       try {
+        if (widget.playlists) {
+          final service = PlaylistService.forDeckPicker(api: api);
+          final crate = _crate;
+          if (crate == null) {
+            final page = await api.inAuthSession(
+                scope,
+                () => service.getPlaylists(
+                    limit: _limit, offset: offset, q: term));
+            if (!current()) return;
+            if (page.offset != offset ||
+                page.playlists.length > _limit ||
+                page.total < 0 ||
+                (page.playlists.isEmpty && offset < page.total) ||
+                page.playlists.any((p) => p.id <= 0) ||
+                page.playlists.map((p) => p.id).toSet().length !=
+                    page.playlists.length) {
+              throw const FormatException('Invalid playlist list');
+            }
+            setState(() {
+              _crates = page.playlists;
+              _total = page.total;
+              _crateKeys = List.generate(_crateRows, (_) => GlobalKey());
+              _loading = false;
+            });
+          } else {
+            final detail = await api.inAuthSession(
+                scope, () => service.getPlaylist(crate.id));
+            if (!current()) return;
+            if (detail.id != crate.id ||
+                detail.tracks == null ||
+                detail.tracks!.any((t) => t.id <= 0)) {
+              throw const FormatException('Invalid playlist');
+            }
+            setState(() {
+              _crate = detail;
+              _rows = detail.tracks!;
+              _total = _rows.length;
+              _loading = false;
+            });
+          }
+          return;
+        }
         final page = await api.inAuthSession(
           scope,
           () => LibraryService(api).getLibraryPage(
             limit: _limit,
             query: term,
-            fields: [...LibraryService.libraryListFields, 'source_revision'],
+            fields: LibraryService.deckListFields,
           ),
         );
         if (!current()) return;
@@ -153,8 +245,77 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
       auth.sessionRevision == revision &&
       api.acceptsAuthSession(scope);
 
+  void _openCrate(Playlist? crate) => setState(() {
+        _crate = crate;
+        _scheduleRead(Duration.zero);
+      });
+
+  void _selectRow(int index) {
+    final row = _rows[index];
+    // A second click on the very same row isn't a new occurrence. Preserve a
+    // held Load contact; only retry an explicitly unavailable playlist pick.
+    if (identical(_selected, row) &&
+        (_qualified != null ||
+            !widget.playlists ||
+            _qualification == _Qualification.checking)) {
+      return;
+    }
+    final api = _api, scope = _scope, auth = _auth, account = _authRevision;
+    if (api == null || scope == null || auth == null || !widget.active()) {
+      return;
+    }
+    final request = _queryRevision;
+    widget.browser?.retire();
+    final selection = ++_selectionRevision;
+    setState(() {
+      _selected = row;
+      _selectedPosition = index + 1;
+      _qualified = widget.playlists ? null : row;
+      _qualification =
+          widget.playlists ? _Qualification.checking : _Qualification.none;
+    });
+    if (!widget.playlists) return;
+    bool current() =>
+        mounted &&
+        widget.active() &&
+        selection == _selectionRevision &&
+        request == _queryRevision &&
+        identical(_selected, row) &&
+        identical(_api, api) &&
+        identical(_auth, auth) &&
+        _ownerCurrent(api, scope, auth, account) &&
+        _connectivity?.isOnline != false;
+    // Playlist membership is a browse location, not an audio grant. Only the
+    // selected occurrence asks the signed Library owner for its exact row.
+    () async {
+      Track? qualified;
+      try {
+        final track = await api.inAuthSession(
+            scope, () => LibraryService(api).getExactDeckTrack(row.id));
+        if (track != null &&
+            parsePlaybackRevision(track.librarySourceRevision) != null &&
+            (track.durationMs ?? 0) > 0 &&
+            (track.fileSizeBytes ?? 0) > 0) {
+          qualified = track;
+        }
+      } catch (_) {/* A playlist track need not be in the current Library. */}
+      if (current()) {
+        setState(() {
+          _qualified = qualified;
+          _qualification = qualified == null
+              ? _Qualification.unavailable
+              : _Qualification.none;
+        });
+      }
+    }();
+  }
+
   LibraryDeckSource? _captureSelection() {
-    final row = _selected, api = _api, scope = _scope, auth = _auth;
+    final selected = _selected,
+        row = _qualified,
+        api = _api,
+        scope = _scope,
+        auth = _auth;
     final revision = parsePlaybackRevision(row?.librarySourceRevision);
     final duration = row?.durationMs, size = row?.fileSizeBytes;
     if (row == null ||
@@ -182,10 +343,18 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
         ownerCurrent() &&
         query == _queryRevision &&
         selection == _selectionRevision &&
-        identical(_selected, row);
+        identical(_selected, selected) &&
+        identical(_qualified, row);
     if (!selectionCurrent()) return null;
     return LibraryDeckSource(
       trackId: row.id,
+      playlistLocation: _crate == null
+          ? null
+          : (
+              playlistId: _crate!.id,
+              name: _crate!.name,
+              position: _selectedPosition
+            ),
       title: row.title,
       artist: row.artist,
       durationMs: duration,
@@ -205,6 +374,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   void dispose() {
     _api?.authSessionChanges.removeListener(_sessionChanged);
     _debounce?.cancel();
+    _scroll.dispose();
     _editor.dispose();
     super.dispose();
   }
@@ -215,45 +385,131 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     // Keep the rendered action as well as the rendered selection. Reading
     // widget.loadA at tap time could rebind an old callback to a new host.
     final loadA = widget.loadA, loadB = widget.loadB;
+    final revision = _queryRevision;
+    final selection = _selectionRevision;
+    void pick(ValueChanged<LibraryDeckSource>? load) {
+      if (source != null && source.selectionCurrent()) load?.call(source);
+    }
+
+    final rows = _rows, crates = _crates, crateIndex = _crateIndex;
+    widget.browser?.publish((
+      this,
+      revision,
+      rows,
+      crates
+    ), (
+      selection,
+      crateIndex,
+      _qualified,
+      loadA != null,
+      loadB != null
+    ), (action, steps) {
+      if (!mounted ||
+          !widget.active() ||
+          revision != _queryRevision ||
+          selection != _selectionRevision) {
+        return;
+      }
+      switch (action) {
+        case SignedQueueBrowseAction.nextTab:
+          widget.nextTab?.call();
+        case SignedQueueBrowseAction.open:
+          if (widget.playlists && !_crateList) {
+            _openCrate(null);
+          } else if (_crateList) {
+            _openCrateRow(crateIndex);
+          }
+        case SignedQueueBrowseAction.turn:
+          final count = _crateList ? _crateKeys.length : rows.length;
+          if (count == 0) return;
+          final next = DesktopDjBrowseInput.movedIndex(
+              _crateList
+                  ? crateIndex
+                  : rows.indexWhere((row) => identical(row, _selected)),
+              steps,
+              count);
+          if (_crateList) {
+            widget.browser?.retire();
+            setState(() => _crateIndex = next);
+            // A page is bounded (20 playlists plus paging controls). Reveal the
+            // selected tile after layout, including wrapped names and subtitles.
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted ||
+                  revision != _queryRevision ||
+                  _crateIndex != next ||
+                  next < 0 ||
+                  next >= _crateKeys.length) {
+                return;
+              }
+              final box = _crateKeys[next].currentContext?.findRenderObject();
+              if (box == null || !_scroll.hasClients) return;
+              for (final policy in [
+                ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                ScrollPositionAlignmentPolicy.keepVisibleAtStart
+              ]) {
+                _scroll.position.ensureVisible(box, alignmentPolicy: policy);
+              }
+            });
+          } else {
+            _selectRow(next);
+            DesktopDjBrowseInput.reveal(
+                _scroll, next, SongListItem.fullArtworkExtent(context));
+          }
+        case SignedQueueBrowseAction.loadA:
+          pick(loadA);
+        case SignedQueueBrowseAction.loadB:
+          pick(loadB);
+      }
+    });
     if (_scope == null) return const Center(child: Text('Library unavailable'));
     if (!_online) return const Center(child: Text('Library is offline'));
-    final revision = _queryRevision;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Row(children: [
-          Expanded(
-              child: TextField(
-            key: const ValueKey('queue_dj_library_search'),
-            controller: _editor,
-            decoration: const InputDecoration(
-              isDense: true,
-              prefixIcon: Icon(Icons.search, size: 17),
-              hintText: 'Search Library tracks',
-            ),
-            onChanged: (_) => setState(
-                () => _scheduleRead(const Duration(milliseconds: 250))),
-          )),
+          if (widget.playlists && !_crateList)
+            Expanded(
+                child: TextButton.icon(
+                    onPressed: () => _openCrate(null),
+                    icon: const Icon(Icons.arrow_back),
+                    label: Text(_crate!.name, overflow: TextOverflow.ellipsis)))
+          else
+            Expanded(
+                child: TextField(
+              key: const ValueKey('queue_dj_library_search'),
+              controller: _editor,
+              decoration: InputDecoration(
+                isDense: true,
+                prefixIcon: const Icon(Icons.search, size: 17),
+                hintText: widget.playlists
+                    ? 'Search playlists'
+                    : 'Search Library tracks',
+              ),
+              onChanged: (_) => setState(() {
+                _crateOffset = 0;
+                _scheduleRead(const Duration(milliseconds: 250));
+              }),
+            )),
           if (source != null && loadA != null)
             _LibraryPickButton(
               key: const ValueKey('library_pick_a'),
               buttonKey: const ValueKey('queue_dj_library_load_a'),
-              activate: () {
-                if (source.selectionCurrent()) loadA(source);
-              },
+              activate: () => pick(loadA),
               label: widget.replaceA ? 'Replace A' : 'Load A',
             ),
           if (source != null && loadB != null)
             _LibraryPickButton(
               key: const ValueKey('library_pick_b'),
               buttonKey: const ValueKey('queue_dj_library_load_b'),
-              activate: () {
-                if (source.selectionCurrent()) loadB(source);
-              },
+              activate: () => pick(loadB),
               label: widget.replaceB ? 'Replace B' : 'Load B',
             ),
         ]),
       ),
+      if (_qualification != _Qualification.none)
+        Text(_qualification == _Qualification.checking
+            ? 'Checking Library…'
+            : 'Unavailable in Library'),
       Expanded(
           child: _loading
               ? const Center(
@@ -265,54 +521,86 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                           onPressed: () =>
                               setState(() => _scheduleRead(Duration.zero)),
                           child: const Text('Could not load Library · Retry')))
-                  : _rows.isEmpty
-                      ? Center(
-                          child: Text(_editor.text.isEmpty
-                              ? 'No Library tracks'
-                              : 'No matching Library tracks'))
-                      : ListView.builder(
-                          primary: false,
-                          itemCount: _rows.length,
-                          itemBuilder: (context, index) {
-                            final row = _rows[index];
-                            return Semantics(
-                              selected: identical(_selected, row),
-                              child: ColoredBox(
-                                color: identical(_selected, row)
-                                    ? Theme.of(context)
-                                        .colorScheme
-                                        .surfaceContainerHighest
-                                    : Colors.transparent,
-                                child: TrackTile(
-                                  fullRowArtwork: true,
-                                  title: row.title,
-                                  artist: row.artist,
-                                  album: row.album,
-                                  duration: row.durationMs == null
-                                      ? '—'
-                                      : row.formattedDuration,
-                                  coverArtUrl: row.displayArtworkUrl,
-                                  artworkKind: row.artworkKind,
-                                  onTap: () {
-                                    if (!widget.active() ||
-                                        revision != _queryRevision ||
-                                        !identical(_rows.elementAtOrNull(index),
-                                            row)) {
-                                      return;
-                                    }
-                                    setState(() {
-                                      if (!identical(_selected, row)) {
-                                        ++_selectionRevision;
+                  : _crateList
+                      ? (_crateRows == 0
+                          ? const Center(child: Text('No matching playlists'))
+                          : SingleChildScrollView(
+                              controller: _scroll,
+                              primary: false,
+                              child: Column(
+                                  children: List.generate(_crateRows, (i) {
+                                final index = i - (_previous ? 1 : 0);
+                                final crate =
+                                    index < 0 || index >= _crates.length
+                                        ? null
+                                        : _crates[index];
+                                return ListTile(
+                                    key: _crateKeys[i],
+                                    selected: _crateIndex == i,
+                                    title: Text(crate?.name ??
+                                        (index < 0
+                                            ? 'Previous playlists'
+                                            : 'More playlists')),
+                                    subtitle: crate == null
+                                        ? null
+                                        : Text(crate.trackCountLabel),
+                                    onTap: () {
+                                      if (revision == _queryRevision &&
+                                          widget.active()) {
+                                        _openCrateRow(i);
                                       }
-                                      _selected = row;
                                     });
-                                  },
-                                ),
-                              ),
-                            );
-                          },
-                        )),
-      if (_total > _rows.length)
+                              }))))
+                      : _rows.isEmpty
+                          ? Center(
+                              child: Text(widget.playlists
+                                  ? 'No playlist tracks'
+                                  : _editor.text.isEmpty
+                                      ? 'No Library tracks'
+                                      : 'No matching Library tracks'))
+                          : ListView.builder(
+                              controller: _scroll,
+                              primary: false,
+                              padding: EdgeInsets.zero,
+                              itemExtent:
+                                  SongListItem.fullArtworkExtent(context),
+                              itemCount: _rows.length,
+                              itemBuilder: (context, index) {
+                                final row = _rows[index];
+                                return Semantics(
+                                  selected: identical(_selected, row),
+                                  child: ColoredBox(
+                                    color: identical(_selected, row)
+                                        ? Theme.of(context)
+                                            .colorScheme
+                                            .surfaceContainerHighest
+                                        : Colors.transparent,
+                                    child: TrackTile(
+                                      fullRowArtwork: true,
+                                      title: row.title,
+                                      artist: row.artist,
+                                      album: row.album,
+                                      duration: row.durationMs == null
+                                          ? '—'
+                                          : row.formattedDuration,
+                                      coverArtUrl: row.displayArtworkUrl,
+                                      artworkKind: row.artworkKind,
+                                      onTap: () {
+                                        if (!widget.active() ||
+                                            revision != _queryRevision ||
+                                            !identical(
+                                                _rows.elementAtOrNull(index),
+                                                row)) {
+                                          return;
+                                        }
+                                        _selectRow(index);
+                                      },
+                                    ),
+                                  ),
+                                );
+                              },
+                            )),
+      if (!widget.playlists && _total > _rows.length)
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
           child: Text('Search to find more Library tracks'),

@@ -32,7 +32,9 @@ class TransportFile final {
   struct Plan {
     uint64_t first = 0; // page index, not source frame
     uint32_t count = 0;
-    std::array<uint32_t, window_pages> slots{};
+    // A loop can borrow extra slots, but leave two for a disjoint cursor
+    // refill including its interpolation tap. No extra PCM is allocated.
+    std::array<uint32_t, slot_count - 2> slots{};
     uint32_t fresh = 0; // window-relative write mask
     bool same(const Plan &other) const { return first == other.first && count == other.count; }
     bool covers(double cursor, uint64_t frames) const;
@@ -52,6 +54,9 @@ class TransportFile final {
   bool join_exited();
   bool harvest(Reply &result);
   void request(const Plan &plan);
+  static std::optional<Plan> reserve(uint64_t first, uint32_t count, const Plan &active);
+  std::optional<Plan> loop_plan(double in, double out) const;
+  void harvest_loop();
   static Plan around(uint64_t frames, double cursor, bool reverse, const Plan &active);
   soundq::transport::PcmWindow window(const Plan &plan) const;
 
@@ -59,24 +64,33 @@ class TransportFile final {
   // slot ownership until the Engine's post-block structural receipt arrives.
   sq_transport_file_state_v1 state{};
   std::optional<Reply> ready;
+  struct CueWindow {
+    sq_transport_hotcue_command_v1 press;
+    uint64_t play_sequence;
+    bool playing;
+    bool wanted = true;
+  };
+  std::optional<CueWindow> cue_window; // only while its private worker job owns pages
   const double base_speed;
   Plan committed{}, submitted{};
   uint64_t window_sequence = 0, seek_sequence = 0;
   soundq::transport::WindowResult window_result = soundq::transport::WindowResult::Refused;
   bool work_pending = true, retiring = false, fault_paused = false;
   bool loop_window_pinned = false;
+  uint64_t loop_read = 0, loop_cache_traversal = 0;
+  Plan loop_cache{}; // revocable PCM, never an instruction to jump
   struct HotCueWindow {
     sq_transport_hotcue_command_v1 command;
-    uint64_t ticket;
+    uint64_t ticket, play_sequence;
     bool playing, wanted = true, prepared = false;
   };
   std::optional<HotCueWindow> hotcue_window;
   uint64_t last_hotcue_ticket = 0;
 
  private:
-  struct Page { float stereo[page_frames * 2]; };
+  float *page(uint32_t slot) const { return pages_.get() + slot * (2 * page_frames); }
   std::array<char, SQ_TRANSPORT_FILE_MAX_PATH_BYTES + 1> path_{};
-  std::unique_ptr<Page[]> pages_;
+  std::unique_ptr<float[]> pages_;
   int fd_ = -1;
   std::thread thread_;
   std::mutex mutex_;

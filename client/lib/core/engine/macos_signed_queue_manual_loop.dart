@@ -1,0 +1,328 @@
+part of 'macos_signed_queue_transport.dart';
+
+enum SignedQueueLoopAction {
+  markIn('in'),
+  markOut('out'),
+  range('range'),
+  exit('exit');
+
+  const SignedQueueLoopAction(this.operation);
+  final String operation;
+}
+
+typedef SignedQueueLoopRange = ({double start, double end});
+typedef SignedQueueLoopGrid = ({
+  DesktopDjSourceKey key,
+  bool Function() current,
+  SignedQueueLoopRange? Function(double) rangeAt
+});
+
+typedef _LoopMarks = ({_HotCueKey key, int sequence, double start, double end});
+
+// The slot survives modal coverage. A replacement view may observe an exact
+// admitted ticket, never retry an unsent edge belonging to the old view.
+final class _ManualLoopJournal {
+  _HotCueKey? refusedRange;
+  _LoopMarks? marks;
+  _LoopIntent? intent;
+}
+
+final class _LoopIntent {
+  _LoopIntent(this.key, this.action, this.current, this.physical,
+      this.previousIn, this.range);
+  static int _serial = 0;
+  final int request = ++_serial;
+  final SignedQueueLoopRange? range;
+  final _HotCueKey key;
+  final double? previousIn;
+  final SignedQueueLoopAction action;
+  final bool Function() current;
+  final SignedQueueFLX4Command? physical;
+  bool uncertain = false;
+  int? sequence;
+  _LoopMarks? receipt;
+}
+
+extension SignedQueueManualLoops on MacosSignedQueueHotCues {
+  ValueListenable<double?> get loopCursor => _loopFrame;
+  bool get supportsManualLoops => _owner._supportsManualLoop;
+
+  _LoopMarks? get _marks {
+    final marks = _slotCues.loop.marks;
+    return marks?.key == _key ? marks : null;
+  }
+
+  bool get hasLoopIn => (_marks?.start ?? -1) >= 0;
+  bool get rangeDidNotFit =>
+      _slotCues.loop.refusedRange != null &&
+      _slotCues.loop.refusedRange == _key;
+  bool get looping => (_marks?.end ?? -1) >= 0;
+
+  VoidCallback? loopAction(SignedQueueLoopAction action,
+      {required bool Function() inputCurrent,
+      SignedQueueLoopGrid? grid,
+      SignedQueueFLX4Command? physical}) {
+    final key = _loopReady, journal = _slotCues.loop, marks = journal.marks;
+    bool inputValid() =>
+        inputCurrent() &&
+        (action != SignedQueueLoopAction.range ||
+            (_supportsRange &&
+                grid != null &&
+                grid.current() &&
+                grid.key.output == _WaveformIdentity(_owner) &&
+                grid.key.outputEpoch == key?.epoch &&
+                grid.key.sourceId == key?.source &&
+                grid.key.generation == key?.generation &&
+                grid.key.slot ==
+                    (_b == null ? DesktopDjSlot.a : DesktopDjSlot.b)));
+    SignedQueueLoopRange? bounds() {
+      final frame = _setFrame;
+      return frame == null ? null : grid?.rangeAt(frame);
+    }
+
+    bool eligible() =>
+        key != null &&
+        key == _key &&
+        _loopReady == key &&
+        (_ordinaryReady ||
+            (_owner._pairIdle && _peerLoopKeyBeingRefreshed == key)) &&
+        _acceptsInput() &&
+        inputValid() &&
+        identical(marks, journal.marks) &&
+        journal.intent == null &&
+        _slotCues.transportContact == null &&
+        _slotCues.recall == null &&
+        switch (action) {
+          SignedQueueLoopAction.range => !hasLoopIn && bounds() != null,
+          SignedQueueLoopAction.markIn => !looping,
+          SignedQueueLoopAction.markOut => hasLoopIn && !looping,
+          SignedQueueLoopAction.exit => physical == null ? hasLoopIn : looping,
+        };
+    if (key == null || !eligible()) return null;
+    return () {
+      if (!eligible()) return;
+      _owner._straight?.veto();
+      journal.refusedRange = null;
+      journal.intent = _LoopIntent(
+          key,
+          action,
+          inputValid,
+          physical,
+          marks?.start,
+          action == SignedQueueLoopAction.range ? bounds() : null);
+      _publish();
+      unawaited(_poll());
+    };
+  }
+
+  Future<void> _pollLoop() async {
+    final key = _key;
+    if (key == null) return;
+    final journal = _slotCues.loop, intent = journal.intent;
+    if (journal.marks?.key != key) journal.marks = null;
+    if (_loopReady != key) _loopReady = null;
+    if (intent == null) {
+      if (_loopReady == null && _ordinaryReady) {
+        Map<Object?, Object?> reply;
+        try {
+          reply = await _call('loopState');
+        } on MissingPluginException {
+          _loopUnavailable = true;
+          return;
+        } on PlatformException {
+          return; // A failed optional read does not retire the hot cue bank.
+        }
+        if (_key == key &&
+            _envelope(reply) &&
+            reply.length == 3 &&
+            reply['status'] == 'unavailable') {
+          _loopUnavailable = true;
+          return;
+        }
+        if (_key == key &&
+            _envelope(reply) &&
+            reply['status'] == 'ready' &&
+            _matches(reply, key, command: false)) {
+          _supportsRange = reply['beatLoop'] == true;
+          _loopReady = key;
+        }
+      }
+      return;
+    }
+    final captured = intent.key, seq = intent.sequence;
+    final out =
+        intent.action == SignedQueueLoopAction.markOut || intent.range != null;
+    // The traversal may have changed precisely because the unknown OUT won.
+    if (captured.epoch != key.epoch ||
+        captured.source != key.source ||
+        captured.generation != key.generation) {
+      journal.intent = null;
+      return;
+    }
+    final resolving = seq == null && intent.uncertain;
+    if (!resolving && key != captured && !(out && seq == key.traversal)) {
+      journal.intent = null;
+      return;
+    }
+    if (intent.receipt case final marks?) {
+      if (key == marks.key) {
+        journal.marks = marks;
+        journal.intent = null;
+      }
+      return;
+    }
+    if (seq == null && !resolving) {
+      if (!intent.current() ||
+          !_acceptsInput() ||
+          !_ordinaryReady ||
+          intent.physical?.canSubmit() == false) {
+        journal.intent = null;
+        return;
+      }
+      intent.uncertain = true;
+    }
+    final fields = <String, Object>{
+      'outputEpoch': captured.epoch,
+      'sourceId': captured.source,
+      'generation': captured.generation,
+      'traversalRevision': captured.traversal,
+      'operation': intent.action.operation,
+      'loopRequest': intent.request,
+      if (intent.range case final range?) ...{
+        'loopInFrame': range.start,
+        'loopOutFrame': range.end
+      },
+      if (seq != null) 'sequence': seq,
+      if (seq == null && !resolving && intent.physical != null)
+        'flx4Intent': intent.physical!.id
+    };
+    Map<Object?, Object?> reply;
+    try {
+      reply = await _call(
+          seq == null && !resolving ? 'loopSubmit' : 'loopObserve', fields);
+    } on PlatformException catch (error) {
+      final details = error.details;
+      if (!resolving &&
+          seq == null &&
+          details is Map &&
+          details['token'] == _token &&
+          details['drained'] == false &&
+          const {
+            'flx4_expired',
+            'stale_source',
+            'stale_epoch',
+            'stale_traversal',
+            'loop_conflict',
+            'output_failed',
+            'beat_loop_unavailable',
+            'loop_range_unavailable',
+            'native_refused'
+          }.contains(error.code) &&
+          identical(journal.intent, intent)) {
+        if (error.code == 'loop_range_unavailable' &&
+            intent.range != null &&
+            _key == captured) {
+          journal.refusedRange = captured;
+        }
+        journal.intent = null;
+        _loopReady = null;
+      }
+      return;
+    } on Exception {
+      return; // No second submit on an ambiguous reply.
+    }
+    final current = _assignmentKey;
+    if (current == null || !_envelope(reply) || journal.intent != intent) {
+      return;
+    }
+    final status = reply['status'];
+    if (resolving) {
+      // Only Runner can fence an unadmitted ID or identify its admission.
+      // A busy/foreign read must never turn uncertainty into another submit.
+      if (!_matches(reply, captured, command: true) ||
+          reply['operation'] != intent.action.operation ||
+          !MacosSignedQueueHotCues._sameInt(
+              reply, 'loopRequest', intent.request)) {
+        return;
+      }
+      if (status == 'not_submitted' || status == 'superseded') {
+        journal.intent = null;
+        _loopReady = null;
+        return;
+      }
+      if (status != 'submitted') return;
+    }
+    if (reply.length == 3 && status == 'pending') {
+      intent.uncertain = false;
+      return;
+    }
+    if (reply.length == 3 &&
+        ((seq == null && status == 'unavailable') ||
+            (seq != null && status == 'superseded'))) {
+      journal.intent = null;
+      journal.marks = null;
+      _loopReady = null;
+      return;
+    }
+    if (!_matches(reply, captured, command: true) ||
+        reply['operation'] != intent.action.operation) {
+      return;
+    }
+    final ack = reply['sequence'];
+    if (ack is! int || ack <= captured.traversal) return;
+    if (seq == null) {
+      if (status == 'submitted') {
+        intent.sequence = ack;
+        _loopReady = null; // Rediscover the callback's mark version after ACK.
+      }
+      return;
+    }
+    final applied = status == 'applied';
+    final traversal = applied && out ? seq : captured.traversal;
+    final frontier = reply['structuralSequence'],
+        start = reply['loopInFrame'],
+        end = reply['loopOutFrame'];
+    if (seq != ack ||
+        (!applied && status != 'refused') ||
+        frontier is! int ||
+        frontier < seq ||
+        !MacosSignedQueueHotCues._sameInt(
+            reply, 'traversalRevision', traversal) ||
+        start is! double ||
+        end is! double ||
+        !start.isFinite ||
+        !end.isFinite ||
+        (start != -1 && start < 0) ||
+        (end != -1 && (start < 0 || end <= start))) {
+      return;
+    }
+    if (applied &&
+        !switch (intent.action) {
+          SignedQueueLoopAction.range =>
+            start == intent.range?.start && end == intent.range?.end,
+          SignedQueueLoopAction.markIn => start >= 0 && end == -1,
+          SignedQueueLoopAction.markOut =>
+            start >= 0 && end > start && start == intent.previousIn,
+          SignedQueueLoopAction.exit => start == -1 && end == -1,
+        }) {
+      return;
+    }
+    final marks = (
+      key: (
+        epoch: captured.epoch,
+        source: captured.source,
+        generation: captured.generation,
+        traversal: traversal
+      ),
+      sequence: seq,
+      start: start,
+      end: end
+    );
+    if (current == marks.key) {
+      journal.marks = marks;
+      journal.intent = null;
+    } else {
+      intent.receipt = marks;
+    }
+  }
+}
