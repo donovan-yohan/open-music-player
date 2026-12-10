@@ -295,6 +295,118 @@ os.execve(sys.executable,[sys.executable,*sys.argv[4:]],env)
         self.assertFalse(release['released'])
         self.assertTrue(any(alive(r['pid']) for r in self.rows()))
 
+    def exercise_hidden_generation(self, transition):
+        # A recorded worker execs a terminal phase without its ownership token.
+        # Change its real state only after ps captured a live structural row.
+        script = self.work / 'phase.py'
+        script.write_text("""import os, sys
+from pathlib import Path
+root, key, phase = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+(root / phase).touch()
+command = sys.stdin.readline().strip()
+if command != 'exit':
+    env = dict(os.environ)
+    if command == 'hidden': env['PREVIOUS_OWNER'] = env.pop(key)
+    elif command == 'restored': env[key] = env.pop('PREVIOUS_OWNER')
+    else: sys.exit(2)
+    os.execve(sys.executable, [sys.executable, __file__, str(root), key, command], env)
+""")
+        owner = self.runner.uuid.uuid4().hex
+        key = self.runner.OWNER_ENV
+        worker = self.real_popen([sys.executable, str(script), str(self.work), key, 'visible'],
+            stdin=subprocess.PIPE, text=True, env=dict(os.environ, **{key: owner}), start_new_session=True)
+        pipe = worker.stdin
+        assert pipe is not None
+        def rescue():
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=3)
+            pipe.close()
+        self.addCleanup(rescue)
+        def wait_phase(name):
+            deadline = time.monotonic() + 3
+            while not (self.work / name).exists() and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertTrue((self.work / name).exists(), name)
+        def command(name):
+            pipe.write(name + '\n'); pipe.flush()
+        wait_phase('visible')
+        original = self.runner.recorded_processes
+        row, = self.runner.owned_processes(owner)
+        self.assertEqual(row['pid'], worker.pid)
+        command('hidden'); wait_phase('hidden')
+        self.assertEqual(self.runner.owned_processes(owner), [])
+        launcher = self.real_popen([sys.executable, '-c', 'pass'])
+        launcher.wait(timeout=3)
+        states, signals = [], []
+        def observe(identities):
+            rows = original(identities)
+            states.append([r['state'] for r in rows])
+            if len(states) == 1:
+                self.assertEqual(len(rows), 1)
+                self.assertFalse(rows[0]['state'].startswith('Z'))
+                if transition == 'restored':
+                    command('restored'); wait_phase('restored')
+                elif transition in {'retired', 'late'}:
+                    command('exit'); worker.wait(timeout=3)
+                elif transition == 'zombie':
+                    command('exit')  # Don't reap until the runner sees the real zombie.
+                    deadline = time.monotonic() + 3
+                    while not original([row])[0]['state'].startswith('Z'):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.005)
+            elif any(r['state'].startswith('Z') for r in rows):
+                worker.wait(timeout=3)
+            return rows
+        real_kill = os.kill
+        def checked_kill(pid, sig):
+            signals.append((pid, sig))
+            self.assertEqual(transition, 'restored')
+            self.assertEqual(self.runner.owned_processes(owner)[0]['started'], row['started'])
+            self.assertEqual(pid, worker.pid)
+            return real_kill(pid, sig)
+        state: dict = dict(identities=[row], remaining=None, released=False)
+        with patch.object(self.runner, 'recorded_processes', side_effect=observe), \
+                patch.object(self.runner.os, 'kill', side_effect=checked_kill), \
+                patch.object(self.runner, 'time', wraps=time) as clock:
+            # Advance only the drain clock, after the repeat has returned.
+            clock.monotonic.side_effect = lambda: time.monotonic() + (8 if transition == 'late' and len(states) == 2 else 0)
+            if transition == 'late':
+                with self.assertRaisesRegex(RuntimeError, 'cleanup deadline exceeded'):
+                    self.runner.drain_owned(launcher, owner, state)
+                self.assertFalse(state['released'])
+                self.assertEqual(states[1:], [[]])
+            elif transition == 'persistent':
+                with self.assertRaisesRegex(RuntimeError, 'ownership visibility unavailable'):
+                    self.runner.drain_owned(launcher, owner, state)
+                self.assertIsNone(worker.poll())
+                self.assertFalse(state['released'])
+                self.assertEqual(state['remaining'][0]['pid'], worker.pid)
+                self.assertEqual(len(states), 2)
+            else:
+                self.runner.drain_owned(launcher, owner, state)
+                self.assertTrue(state['released'])
+                self.assertEqual(state['remaining'], [])
+                self.assertEqual(states[-1], [])
+        self.assertEqual(signals, [(worker.pid, signal.SIGTERM)] if transition == 'restored' else [])
+        if transition == 'zombie':
+            self.assertTrue(any(s.startswith('Z') for sample in states for s in sample))
+
+    def test_hidden_worker_retires_before_second_inventory(self):
+        self.exercise_hidden_generation('retired')
+
+    def test_hidden_worker_republishes_before_second_inventory(self):
+        self.exercise_hidden_generation('restored')
+
+    def test_hidden_worker_remains_unverified(self):
+        self.exercise_hidden_generation('persistent')
+
+    def test_hidden_worker_recheck_cannot_extend_cleanup_deadline(self):
+        self.exercise_hidden_generation('late')
+
+    def test_hidden_worker_must_be_reaped_after_exit(self):
+        self.exercise_hidden_generation('zombie')
+
     def test_recorded_identity_requires_matching_start_before_signal(self):
         # A stale PID with a different start string is not authority over the
         # real fixture, even if it still carries this invocation's owner token.

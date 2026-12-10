@@ -103,6 +103,7 @@ def drain_owned(proc, owner, state):
     deadline = time.monotonic() + 8
     soft_deadline = time.monotonic() + 4
     seen = {(r['pid'], r['started']): r for r in state['identities']}
+    reconciling = False
     while True:
         proc.poll()  # Reap our launcher, including after external interruption.
         rows = owned_processes(owner)
@@ -112,10 +113,17 @@ def drain_owned(proc, owner, state):
         confirmed = {(row['pid'], row['started']) for row in rows}
         hidden = [row for row in recorded_processes(state['identities'])
             if (row['pid'], row['started']) not in confirmed]
+        if reconciling and time.monotonic() >= deadline:
+            raise RuntimeError('Invocation cleanup deadline exceeded')
         if hidden:
             state['remaining'] = hidden
             if any(not row['state'].startswith('Z') for row in hidden):
-                raise RuntimeError('Recorded process ownership visibility unavailable')
+                # Environment and structural inventories aren't atomic. Withhold
+                # all signals and release until a fresh pair resolves the gap.
+                if reconciling or time.monotonic() >= deadline:
+                    raise RuntimeError('Recorded process ownership visibility unavailable')
+                reconciling = True
+                continue
             # Exited children no longer expose environments while their parent
             # reaps them. Never signal from this structural-only observation.
             if time.monotonic() >= deadline:
@@ -123,6 +131,7 @@ def drain_owned(proc, owner, state):
             if not rows:
                 time.sleep(.05)
                 continue
+        reconciling = False
         if not rows:
             proc.wait(timeout=max(.01, deadline - time.monotonic()))
             state['released'] = True
