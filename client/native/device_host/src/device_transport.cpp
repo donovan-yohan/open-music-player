@@ -1130,10 +1130,11 @@ static sq_transport_result coordinate_submit(sq_transport_device *h, uint64_t ow
   if (!sequence) return SQ_TRANSPORT_INVALID;
   *sequence = 0;
   if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  const uint32_t last_cue_op = staged_api ? uint32_t{SQ_TRANSPORT_CUE_CANCEL_STAGED}
+                                          : uint32_t{SQ_TRANSPORT_CUE_RELEASE};
   if (!c || c->slot >= SQ_TRANSPORT_SLOT_COUNT || !c->output_stream_epoch || !c->source_id ||
       !c->generation || !c->traversal_revision || !std::isfinite(c->target_frame) ||
-      (cue ? (c->reserved < SQ_TRANSPORT_CUE_PRESS ||
-              c->reserved > (staged_api ? SQ_TRANSPORT_CUE_CANCEL_STAGED : SQ_TRANSPORT_CUE_RELEASE)) : c->reserved != 0))
+      (cue ? (c->reserved < SQ_TRANSPORT_CUE_PRESS || c->reserved > last_cue_op) : c->reserved != 0))
     return SQ_TRANSPORT_INVALID;
   if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
   auto &d = h->slots[c->slot];
