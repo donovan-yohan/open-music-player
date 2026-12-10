@@ -194,9 +194,9 @@ private func wrap(_ api: API) -> API {
   }, detach: api.twoSlot!.detach, poll: { h, owner, out in
     // The C snapshot read can be BUSY during callback publication. Inject
     // only that read result, after a witnessed real BAD_STATE submission.
-    if rejectNextPoll() { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     let before = locked { let f = beforePairPoll; beforePairPoll = nil; return f }
     before?()
+    if rejectNextPoll() { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     let result = native.twoSlot!.poll(h, owner, out)
     if result == SQ_TRANSPORT_OK { recordPoll(out.pointee, h, owner) }
     return result
@@ -363,6 +363,7 @@ private struct ManualPickPCM {
                  "flx4-pfl-raw-pending", "flx4-pfl-raw-issued", "flx4-pfl-raw-close-first", "flx4-pfl-raw-retired", "flx4-pfl-raw-explicit",
                  "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-future", "flx4-pfl-raw-stop",
                  "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock", "flx4-pfl-raw-up-before-submit",
+                 "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -480,7 +481,8 @@ private struct ManualPickPCM {
     var runner: Driver?
     #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
     if mode != "activation-refused" {
-      runner = .forNoHALTests(control: flx4, load: load, discoverHeadphones: discover)
+      runner = .forNoHALTests(control: flx4, timeout: mode.hasSuffix("-expired") && !mode.contains("raw") ? .milliseconds(300) : .seconds(5),
+                              load: load, discoverHeadphones: discover)
     }
     #endif
     if runner == nil { runner = Driver(control: flx4, load: load, discoverHeadphones: discover) }
@@ -948,8 +950,16 @@ private struct ManualPickPCM {
               "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
               "peerTraversal": Int64(slots.1.transport.traversal_revision), "crossfaderSequence": seq]) { x, _ in x }
             let closed = try dispatch("primaryContinue", request).get()
+            if held {
+              need(status(closed) == "deferred" && closed["drained"] as? Bool == false && calls(3)==0,
+                   "held CUE must not drain Continue: \(closed)")
+              let up = try dispatch("transportCueSubmit", release).get(); tick(32)
+              let ack = try dispatch("transportCueObserve", release).get()
+              need(status(ack) == "applied" && number(ack,"sequence") == number(up,"sequence"), "linked Release still admitted")
+              try finish(); print("PASS \(mode): no partial close, linked release then explicit drain"); return
+            }
             let selected = (closed["terminal"] as? Wire)?["onAir"] as? String
-            need(closed["drained"] as? Bool == true && calls(3) == 1 && selected == (held ? nil : other),
+            need(closed["drained"] as? Bool == true && calls(3) == 1 && selected == other,
               "cutoff never promotes a CUE; genuine peer is selectable after release: \(closed)")
             runner!.shutdown(); print("PASS \(mode) selector=\(String(describing:selected)) samples=\(checked) one drain"); return
           }
@@ -1029,6 +1039,18 @@ private struct ManualPickPCM {
           send([left ? [down - 0x10,0x0c,64] : [down,0x0c,0]])
           need(error(dispatch("transportCueCommit",args))?.code == "flx4_expired", "physical up fences already staged commit before next Flutter poll")
           need(try status(dispatch("transportCueCancel",edge).get()) == "cancelled", "cancel private stage")
+          if !left {
+            var desktop = edge; desktop["contactId"] = UUID().uuidString
+            try wait("desktop B staged while still paused") { try status(dispatch("transportCueSubmit",desktop).get()) == "staged" }
+            let slots = locked { pair!.slots }
+            let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+              "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+              "peerTraversal": number(edge,"traversalRevision")]) { x, _ in x }
+            let refusal = try dispatch("primaryContinue",request).get()
+            need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0,
+                 "desktop stage still owes B Commit without a raw down")
+            need(try status(dispatch("transportCueCancel",desktop).get()) == "cancelled", "desktop stage remains cancellable")
+          }
           send([[down,0x0c,127]])
           edge["contactId"] = UUID().uuidString
           let fresh = try input(side), held = edge.merging(identity(fresh)) { x,_ in x }
@@ -1477,7 +1499,46 @@ private struct ManualPickPCM {
           } }
           frames += 64
         }
-        let raw = mode.hasPrefix("flx4-pfl-raw-")
+        if mode.hasPrefix("flx4-pfl-continue-") {
+          let target = try dispatch("transportCueState", ["slot":"B", "token":token, "targetFrame":0.0]).get()
+          need(status(target) == "ready", "B CUE ready")
+          try idle("arm both inputs before Continue")
+          let request = aWire.merging(["primaryTraversal": Int64(locked { pair!.slots.0.transport.traversal_revision }),
+            "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+            "peerTraversal": number(target, "traversalRevision")]) { x, _ in x }
+          // Capture Continue on the wire, then deliver a contact before its staging turn.
+          let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+          runner!.enqueueNoHALStagingWork { entered.signal(); need(resume.wait(timeout:.now()+3) == .success,"release Continue") }
+          need(entered.wait(timeout:.now()+3) == .success,"hold Continue staging")
+          let attempt = queue("primaryContinue", request)
+          var press = target
+          press.removeValue(forKey: "status"); press["operation"] = "press"; press["targetFrame"] = 0.0
+          press["contactId"] = UUID().uuidString
+          let pending = mode.hasSuffix("desktop") ? queue("transportCueSubmit", press) : nil
+          if pending == nil { send([[0x91,0x0c,127]]) }
+          resume.signal()
+          wait("Continue settled") { attempt() != nil }
+          let refusal = try attempt()!.get()
+          need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0,
+               "late pending B must not drain Continue: \(refusal)")
+          if let pending {
+            wait("original CUE settled") { pending() != nil }
+            let down = try pending()!.get(); tick(32)
+            let observation = try dispatch("transportCueObserve",press).get()
+            need(status(down) == "submitted" && observation["audition"] as? Bool == true,
+                 "queued desktop CUE still earns its own ACK")
+            let closed = try dispatch("close", leased).get()
+            need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0, "explicit Close drains the held audition")
+            print("PASS \(mode): same pending desktop contact reached audition; explicit Close drained"); return
+          }
+          let offer = try input("B")
+          need(offer["operation"] as? String == "cuePress", "original routed B input survived")
+          send([[0x81,0x0c,0]])
+          let fresh = try dispatch("primaryContinue",request).get()
+          need(fresh["drained"] as? Bool == true && calls(3)==1 && reset()==0, "fresh Continue after unsubmitted Up")
+          print("PASS \(mode): pending B survived refused Continue; fresh Continue drained once"); return
+        }
+        let raw = mode.hasPrefix("flx4-pfl-raw-") || mode == "flx4-pfl-retry-expired" || mode == "flx4-pfl-lock-expired"
         if raw || mode.hasPrefix("flx4-pfl-end-") {
           let onMaster = raw || mode == "flx4-pfl-end-master"
           let mixSequence = try master(onMaster ? 0 : 1)
@@ -1523,6 +1584,29 @@ private struct ManualPickPCM {
                 returned.signal()
               })
               need(returned.wait(timeout: .now()+3) == .success, "packet callback completed before inbox acquisition")
+            }
+            if mode == "flx4-pfl-retry-expired" || mode == "flx4-pfl-lock-expired" {
+              let retry = mode == "flx4-pfl-retry-expired"
+              var reads = 0
+              locked { beforePairPoll = {
+                let afterBudget = DispatchTime.now() + .milliseconds(350)
+                let hold = { _ = DispatchSemaphore(value: 0).wait(timeout: afterBudget) }
+                locked { reads += 1; beforePairPoll = { locked { reads += 1 } } }
+                if retry {
+                  locked { refuseNextPoll = true }
+                  runner!.enqueueNoHALStagingWork { hold() } // BUSY yields before retry.
+                } else { packetLock.beforeNextLock(hold) } // Snapshot readable, reservation not entered yet.
+              } }
+              let refusal = try dispatch("close",automatic).get()
+              let observations = locked { beforePairPoll = nil; return reads }
+              need(locked { busyFollowUps } == (retry ? 1 : 0), "only scheduled retry consumed one BUSY scope read")
+              need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0 && observations==1,
+                   "expired cutoff must leave lease live, reads=\(observations) drains=\(calls(3)) reply=\(refusal)")
+              send([[0x91,0x0c,127]])
+              need(try input("B")["operation"] as? String == "cuePress", "same B still accepts input")
+              let explicit = try dispatch("close", leased).get()
+              need(explicit["drained"] as? Bool == true && calls(3)==1 && reset()==0,"explicit cleanup retains its own budget")
+              print("PASS \(mode): one scope read; no park or drain before explicit Close"); return
             }
             switch mode {
             case "flx4-pfl-raw-cutoff-clock":

@@ -57,6 +57,21 @@ enum _Mp3Case {
   rollbackLoadPaused,
 }
 
+final class _BridgePinStore extends FakePlaybackCacheStore {
+  final hold = _Hold('bridge pin', null);
+  bool armed = false;
+
+  @override
+  Future<void> touchEntry(int trackId, DateTime accessedAt) async {
+    if (armed && trackId == 19) {
+      armed = false;
+      hold.entered.complete();
+      await hold.release.future;
+    }
+    await super.touchEntry(trackId, accessedAt);
+  }
+}
+
 final class _Mp3RecencyFaultStore extends FakePlaybackCacheStore {
   final failedTouchEntered = Completer<void>();
   final releaseFailedTouch = Completer<void>();
@@ -180,6 +195,8 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
   final dependentCheckpoint =
       independentMove || mode == _Mp3Case.measuredCheckpointDependentInsertion;
   final checkpointEdits = independentCheckpoint || dependentCheckpoint;
+  final bridgeStore =
+      mode == _Mp3Case.measuredContinue ? _BridgePinStore() : null;
   final measuredHandback = mode == _Mp3Case.measuredContinue ||
       mode == _Mp3Case.measuredContinueCacheCleared ||
       evictBeforeLoad ||
@@ -424,7 +441,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       ));
       final f = await _Fixture.create(binding,
           startPlaying: false,
-          cacheStore: recencyFault,
+          cacheStore: recencyFault ?? bridgeStore,
           pinOrdinaryCache: true,
           maxCacheBytes: evictBeforeLoad || replaceBeforeLoad
               ? cap
@@ -1211,6 +1228,32 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         expect(
             tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
         final signedBeforeContinue = List<List<int>>.of(signed);
+        if (bridgeStore != null) {
+          var current = true;
+          bridgeStore.armed = true;
+          final before = calls.length;
+          await tester.runAsync(() async {
+            final attempt =
+                state.continueQueueFromDj(null, routeCurrent: () => current);
+            try {
+              await bridgeStore.hold.waitUntilEntered();
+              current = false;
+            } finally {
+              bridgeStore.hold.release.complete();
+            }
+            // Do not wait on the held Close in a broken implementation.
+            await Future.any([attempt, drainEntered.future]);
+            expect(
+                calls.skip(before).where((m) =>
+                    m.startsWith('primaryContinue') ||
+                    m == 'park' ||
+                    m == 'close'),
+                isEmpty,
+                reason: 'superseded during bridge acquisition');
+            expect(await attempt, false);
+            expect(state.signedQueueDeckHostReady, true);
+          });
+        }
         await tap(continueButton);
         await until(
             () => drainEntered.isCompleted, 'Hold cached terminal Close');

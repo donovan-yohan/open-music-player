@@ -451,8 +451,7 @@ class QueueTimelineController {
     if (_disposed ||
         !stillCurrent() ||
         incumbent == null ||
-        !model.isStraightListeningQueue ||
-        !_engine.fenceSignedQueueHandback(request)) {
+        !model.isStraightListeningQueue) {
       return false;
     }
     final revision = ++_signedCommandRevision;
@@ -479,7 +478,12 @@ class QueueTimelineController {
           final pin = await entry.value.acquireLocal();
           if (pin != null) bridges[entry.key] = pin;
         }
-        final receipt = await _engine.closeSignedQueueHandback(request);
+        // Pin waits can outlive the captured route, pair or contact. Only
+        // reserve signed input once all waits finish and the owner still agrees.
+        if (!current()) return false;
+        final drain = await _engine.closeSignedQueueHandback(request);
+        if (drain == null) return false;
+        final receipt = drain.cursor;
         parked = _engine.positionMs;
         if (!current() ||
             receipt == null ||

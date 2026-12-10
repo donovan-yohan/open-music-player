@@ -739,7 +739,10 @@ extension _OccupiedQueue on _SignedQueue {
               _work != null) {
             return false;
           }
-          _fenceInput(); // Do not Park or detach either slot before cutoff.
+          // Suspend competing work, not the poll timer or clock: Runner may
+          // positively refuse this reservation and leave both inputs live.
+          _pairBusy = true;
+          _revision++;
           return fenced = true;
         },
         close: () async {
@@ -748,21 +751,44 @@ extension _OccupiedQueue on _SignedQueue {
           }
           consumed = true;
           SignedQueueHandbackCursor? cursor;
-          await (_closing = _close(
-              pair: {
-                ...key.wire,
-                'primaryTraversal': a.traversal,
-                'peerSourceId': peer._key.sourceId,
-                'peerGeneration': peer._key.generation,
-                'peerTraversal': b.traversal,
-                if (_supportsNativeCrossfader && crossfaderSequence > 0)
-                  'crossfaderSequence': crossfaderSequence,
-              },
-              read: (wire) {
-                cursor = _readPairTerminal(
-                    wire, key, a, aClip, aExtent, peer, bClip, b);
-              }).whenComplete(() => _closing = null));
-          return cursor;
+          var admitted = false;
+          Future<void> reserve() async {
+            final reply = await _command('primaryContinue', {
+              ...key.wire,
+              'primaryTraversal': a.traversal,
+              'peerSourceId': peer._key.sourceId,
+              'peerGeneration': peer._key.generation,
+              'peerTraversal': b.traversal,
+              if (_supportsNativeCrossfader && crossfaderSequence > 0)
+                'crossfaderSequence': crossfaderSequence,
+            });
+            if (reply['token'] == _token &&
+                reply['drained'] == false &&
+                reply['status'] == 'deferred' &&
+                reply.length == 3) {
+              return;
+            }
+            _fenceInput();
+            await _close(
+                drainedPair: reply,
+                read: (wire) {
+                  cursor = _readPairTerminal(
+                      wire, key, a, aClip, aExtent, peer, bClip, b);
+                });
+            admitted = true;
+          }
+
+          try {
+            await (_closing = reserve());
+            return admitted ? (cursor: cursor) : null;
+          } catch (_) {
+            // Unknown outcome: retain custody, no retry.
+            if (!parked) _fenceInput();
+            rethrow;
+          } finally {
+            _closing = null;
+            _pairBusy = false;
+          }
         },
       );
     } catch (_) {

@@ -140,6 +140,13 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
                 closes++;
                 expectSync(args['peerTraversal'], rev['B']);
                 expectSync(args['primaryTraversal'], rev['A']);
+                if (audition == 'B' && closes == 1) {
+                  return {
+                    'token': args['token'],
+                    'drained': false,
+                    'status': 'deferred'
+                  };
+                }
                 return {'token': args['token'], 'drained': true}; // no selector
               case 'mixerState' when bReady:
                 return {
@@ -475,8 +482,33 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
         injectFresh = preflight = false;
         await _routeUntil(tester, () => continuation() != null);
         await tester.runAsync(() => tester.tap(cont));
-        await _routeUntil(
-            tester, () => closes == 1 && !state.signedQueueTransportInUse);
+        if (audition == 'B') {
+          await _routeUntil(
+              tester,
+              () =>
+                  find.text('Queue did not resume').evaluate().isNotEmpty &&
+                  closes == 1);
+          expect(state.signedQueueDeckHostReady, true,
+              reason: 'exact native nonadmission keeps signed inputs');
+          final before = passiveAReads,
+              inputs = rawPolls,
+              n = submissions.length;
+          await _routeUntil(tester,
+              () => passiveAReads > before && rawPolls > inputs && can('B'));
+          final gesture =
+              await tester.startGesture(tester.getCenter(cell('B')));
+          await _routeUntil(
+              tester, () => semantics('B').properties.selected == true);
+          await gesture.up();
+          await _routeUntil(tester, () => can('B') && continuation() != null);
+          expect(submissions.skip(n).map((s) => s['operation']),
+              ['press', 'release']);
+          expect(
+              (parks, closes, fixture.f.plays.length), (0, 1, ordinaryPlays));
+          await tester.runAsync(() => tester.tap(cont));
+        }
+        await _routeUntil(tester, () => !state.signedQueueTransportInUse);
+        expect(closes, audition == 'B' ? 2 : 1);
         expect(fixture.f.plays.length, ordinaryPlays,
             reason: 'drain without selector cannot resume');
         return;

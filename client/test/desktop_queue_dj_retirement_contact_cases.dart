@@ -2,10 +2,14 @@ part of 'signed_queue_core_test.dart';
 
 void _retirementContactCases(TestWidgetsFlutterBinding binding) {
   _straightRetirementAndContactCases(binding);
-  for (final drained in [true, false]) {
-    testWidgets(
-        'desktop /queue DJ retirement after ${drained ? 'renewed custody' : 'current typed Close refusal'}',
-        (tester) async {
+  for (final outcome in [
+    'renewed custody',
+    'current typed Close refusal',
+    'pending Continue deferral'
+  ]) {
+    final drained = outcome == 'renewed custody';
+    final deferred = outcome == 'pending Continue deferral';
+    testWidgets('desktop /queue DJ retirement after $outcome', (tester) async {
       _retirementContactViewport(tester);
       await loadFlightFonts(tester);
       final typedClose = _Hold('primaryContinue', null);
@@ -29,6 +33,13 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
               originalToken = args['token'] as String;
               typedClose.entered.complete();
               await typedClose.release.future;
+              if (deferred) {
+                return {
+                  'token': args['token'],
+                  'drained': false,
+                  'status': 'deferred'
+                };
+              }
               if (!drained) throw PlatformException(code: 'close_failed');
               drainedReply = exact;
               return exact; // Keep the certified B selector and drain unmodified.
@@ -136,6 +147,33 @@ void _retirementContactCases(TestWidgetsFlutterBinding binding) {
         expect(cleanup, isEmpty);
         expect(state.signedQueueTransportInUse, isTrue);
         expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
+        if (deferred) {
+          await tester.runAsync(() async => auth.lockIfBiometricRequired());
+          await _routeUntil(
+              tester,
+              () =>
+                  biometrics.unlockEntered.isCompleted &&
+                  find
+                      .byType(DesktopQueueDjView, skipOffstage: false)
+                      .evaluate()
+                      .isEmpty);
+          expect(cleanup, isEmpty,
+              reason: 'the typed reservation still owns settlement');
+          typedClose.release.complete();
+          await _routeUntil(tester, () => plainClose.entered.isCompleted);
+          expect(cleanup, [
+            for (final method in ['park', 'close'])
+              [
+                method,
+                {'token': originalToken}
+              ]
+          ]);
+          plainClose.release.complete();
+          await _routeUntil(tester, () => !state.signedQueueTransportInUse);
+          expect(typedRequests, 1);
+          expect(f.plays, [(source: f.old.uri, at: 0)]);
+          return;
+        }
         final parkedFile = File('${fixture.peerFile.path}.held');
         if (drained) {
           // Only the ordinary B voice's Load will now refuse. A remains

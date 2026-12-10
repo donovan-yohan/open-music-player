@@ -1435,8 +1435,17 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           return;
         }
         _returnAttempted = true;
-        resumed = await _return.run(() => playback.continueQueueFromDj(primary,
-            peer: peer, routeCurrent: () => _current(visit)));
+        final stillUnparked = playback.captureUnparkedSignedLease();
+        resumed = await _return.run(() async {
+          final resumed = await playback.continueQueueFromDj(primary,
+              peer: peer, routeCurrent: () => _current(visit));
+          // A deferred reservation settled without taking custody. If the
+          // shell retired meanwhile, finish its explicit cleanup, not Continue.
+          if (_visit != visit && stillUnparked()) {
+            await playback.returnToLegacyQueueBackend();
+          }
+          return resumed;
+        });
       } catch (_) {
         /* Retained custody can only be left through guarded cleanup. */
       }
@@ -1445,6 +1454,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _reset();
       } else {
         if (!_custody) _clearAssignments();
+        if (playback.signedQueueDeckHostReady) _returnAttempted = false;
         _notice = 'Queue did not resume';
       }
     });

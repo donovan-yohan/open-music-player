@@ -1905,12 +1905,14 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         primary?._busy == true) {
       return null;
     }
+    final revision = _revision;
+    var latest = sample;
     SignedQueueHandbackCursor? read(Object? wire) {
       if (wire is! Map<Object?, Object?>) return null;
       try {
         // This is the certified block's end, not its start. If no further
         // callback returned after the last sample, the same block is valid.
-        final rendered = _int(wire, 'renderedFrames', min: sample.rendered);
+        final rendered = _int(wire, 'renderedFrames', min: latest.rendered);
         final first = _int(wire, 'masterBlockFirstFrame');
         final count = _int(wire, 'masterBlockFrames', min: 1);
         final gain = wire['masterGain'];
@@ -1939,7 +1941,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         if (frame is! double ||
             !frame.isFinite ||
             frame <= 0 ||
-            frame < sample.frame ||
+            frame < latest.frame ||
             frame >= frames) {
           return null;
         }
@@ -1961,14 +1963,28 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
     return (
       backend: this,
       fence: () {
+        final live = primary?._sample ?? _accepted;
         if (!current() ||
             _primaryKey != key ||
             _work != null ||
             _commandPending ||
             primary?._busy == true ||
-            !identical(sample, primary?._sample ?? _accepted)) {
+            _revision != revision ||
+            live == null ||
+            !live.ready ||
+            !live.playing ||
+            !live.rendererPlaying ||
+            live.eof ||
+            live.cueAudition ||
+            live.sequence != sample.sequence ||
+            live.traversal != sample.traversal ||
+            live.endCount != sample.endCount ||
+            live.rendered < sample.rendered ||
+            live.frame < sample.frame) {
           return false;
         }
+        latest =
+            live; // Passive progress on the captured traversal may cross the pin wait.
         _fenceInput(); // No native Park before the terminal cutoff.
         return fenced = true;
       },
@@ -1987,7 +2003,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
           },
           read: (wire) => cursor = read(wire),
         ).whenComplete(() => _closing = null));
-        return cursor;
+        return (cursor: cursor);
       },
     );
   }
@@ -2097,7 +2113,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   Future<void> _close({
     Map<Object?, Object?>? drainedNatural,
     Map<String, Object>? vacant,
-    Map<String, Object>? pair,
+    Map<Object?, Object?>? drainedPair,
     bool recoverPrepare = false,
     void Function(Object?)? read,
   }) async {
@@ -2106,10 +2122,8 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       bool drainedReply(Map<Object?, Object?> reply) =>
           reply['token'] == _token && reply['drained'] == true;
       Map<Object?, Object?> reply;
-      if (pair != null) {
-        // A lost or refused pair receipt is not permission for another close
-        // or for ordinary Play. Only an explicit parked cleanup may retry.
-        reply = await _command('primaryContinue', pair);
+      if (drainedPair != null) {
+        reply = drainedPair;
       } else if (vacant == null) {
         reply = drainedNatural ?? await _command('close');
       } else {
@@ -2146,7 +2160,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
           /* Optional cursor cannot invalidate drain. */
         }
       }
-      if (pair == null) {
+      if (drainedPair == null) {
         read?.call(reply['vacantTerminal']);
       } else if (!reply.containsKey('vacantTerminal') &&
           !reply.containsKey('snapshot')) {

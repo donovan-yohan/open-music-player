@@ -84,12 +84,15 @@ typedef SignedQueueHandbackCursor = ({
   int? decodedDurationOverrideMs,
 });
 
+/// A certified drain, with or without a usable terminal observation.
+typedef SignedQueueHandbackDrain = ({SignedQueueHandbackCursor? cursor});
+
 /// An intent against the incumbent backend, captured before input retirement.
 typedef SignedQueueHandbackRequest = ({
   SignedQueueBackend backend,
   bool Function() fence,
-  // Null is a confirmed drain without a usable observation; throw on uncertainty.
-  Future<SignedQueueHandbackCursor?> Function() close,
+  // Null means positive nonadmission. An uncertain reply must throw.
+  Future<SignedQueueHandbackDrain?> Function() close,
 });
 
 /// Resolve and stage the exact supplied occurrence with input/output disabled.
@@ -112,6 +115,7 @@ class _SignedQueueLease {
   // already. Retire this reference on Close, without widening READY admission.
   ResolvedAudioSource? rollbackSource;
   bool parked = false;
+  Completer<void>? handback;
   bool accepted = false;
 }
 
@@ -242,8 +246,23 @@ class PlaybackEngine implements PlaybackEngineControls {
   Stream<Object> get playbackErrors => _errors.stream;
 
   bool get hasSignedQueueLease => _signed != null;
+
+  /// For a visit retired during a conditional return: only its original,
+  /// positively unparked lease may still owe explicit teardown.
+  bool Function() captureUnparkedSignedLease() {
+    final lease = _signed;
+    return () =>
+        lease != null &&
+        identical(_signed, lease) &&
+        !lease.parked &&
+        lease.handback == null;
+  }
+
   bool get acceptsSignedQueueInput =>
-      _signed?.accepted == true && !_signed!.parked && _signed!.ownerCurrent();
+      _signed?.accepted == true &&
+      !_signed!.parked &&
+      _signed!.handback == null &&
+      _signed!.ownerCurrent();
   bool get canStageSignedQueueBackend =>
       !_disposed &&
       !_signedActivationBusy &&
@@ -379,40 +398,51 @@ class PlaybackEngine implements PlaybackEngineControls {
     final lease = _signed;
     if (lease == null || lease.parked) return;
     lease.parked = true;
-    lease.backend.park();
+    // A typed close already at Runner owns the next answer. If it loses,
+    // deliver this explicit Park then; never race it with a second close.
+    if (lease.handback == null) lease.backend.park();
   }
 
-  bool fenceSignedQueueHandback(SignedQueueHandbackRequest request) {
+  Future<SignedQueueHandbackDrain?> closeSignedQueueHandback(
+      SignedQueueHandbackRequest request) async {
     final lease = _signed;
     if (lease == null ||
         !acceptsSignedQueueInput ||
         !identical(lease.backend, request.backend) ||
         !request.fence()) {
-      return false;
+      return null;
     }
-    lease.parked = true;
-    return true;
-  }
-
-  Future<SignedQueueHandbackCursor?> closeSignedQueueHandback(
-      SignedQueueHandbackRequest request) async {
-    if (!identical(_signed?.backend, request.backend)) return null;
-    SignedQueueHandbackCursor? receipt;
-    await releaseSignedQueueBackend(close: () async {
-      receipt = await request.close();
-    });
-    return receipt;
+    final handback = lease.handback = Completer<void>();
+    final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
+    try {
+      final drain = await request.close();
+      if (drain == null) {
+        if (lease.parked) lease.backend.park();
+        return null;
+      }
+      await _finishSignedRelease(lease, onAir);
+      return drain;
+    } catch (_) {
+      lease.parked = true; // Unknown admission is never permission to resume.
+      rethrow;
+    } finally {
+      lease.handback = null;
+      handback.complete();
+    }
   }
 
   /// Close error retains the exclusive lease. No caller may resume ordinary
   /// output on an uncertain drain. This is separate from selecting a cursor.
-  Future<void> releaseSignedQueueBackend(
-      {Future<void> Function()? close}) async {
+  Future<void> releaseSignedQueueBackend() async {
     final lease = _signed;
     if (lease == null) return;
     final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
     parkSignedQueueBackend();
-    await (close ?? lease.backend.close)();
+    if (lease.handback case final pending?) {
+      await pending.future;
+      if (!identical(lease, _signed)) return;
+    }
+    await lease.backend.close();
     await _finishSignedRelease(lease, onAir);
   }
 

@@ -437,6 +437,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       _signedQueueTransport?.straightOriginalAPlaying;
   bool get signedQueueTransportInUse =>
       _signedQueueTransport?.hasCustody == true;
+  bool Function() captureUnparkedSignedLease() =>
+      _queueController.engine.captureUnparkedSignedLease();
   bool get signedQueueDeckHostReady =>
       _queueController.engine.acceptsSignedQueueInput;
 
