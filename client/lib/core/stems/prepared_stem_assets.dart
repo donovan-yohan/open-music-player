@@ -40,7 +40,12 @@ class PreparedStemAssets {
 
   Future<PreparedStemLease> acquire(PreparedStemManifest manifest,
       {CancelToken? cancelToken}) async {
-    if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+    void requireCurrent() {
+      manifest.rejectRetiredRead();
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+    }
+
+    requireCurrent();
     final bytes = manifest.totalBytes;
     if (_active >= maxConcurrentAcquisitions) {
       throw StateError('prepared stem acquisition capacity');
@@ -55,19 +60,26 @@ class PreparedStemAssets {
     Directory? owned;
     var transferred = false;
     final transferToken = CancelToken();
-    if (cancelToken != null) {
-      // Keep the slot until an uncooperative downloader really settles.
-      unawaited(cancelToken.whenCancel.then((error) {
-        if (!transferToken.isCancelled) transferToken.cancel(error);
-      }));
-    }
+    final stopObserving = manifest.observeReadRetirement(() {
+      if (!transferToken.isCancelled) {
+        transferToken.cancel('prepared stem read retired');
+      }
+    });
+
+    // Keep the slot until an uncooperative downloader really settles.
+    final cancellation = cancelToken == null
+        ? null
+        : Stream.fromFuture(cancelToken.whenCancel).listen((error) {
+            if (!transferToken.isCancelled) transferToken.cancel(error);
+          });
     try {
       await _root.create(recursive: true);
+      requireCurrent();
       final digest =
           crypto.sha256.convert(utf8.encode(manifest.identity)).toString();
       owned = await _root.createTemp('.staging-$digest-');
       for (final member in manifest.members.values) {
-        if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+        requireCurrent();
         if (!member.expiresAt.isAfter(_now())) {
           throw const FormatException('expired stem download URL');
         }
@@ -83,11 +95,12 @@ class PreparedStemAssets {
             }
           });
         } catch (_) {
+          requireCurrent();
           if (overflow != null) throw overflow!;
           rethrow;
         }
+        requireCurrent();
         if (overflow != null) throw overflow!;
-        if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
         final file = File(path);
         if (await FileSystemEntity.type(path, followLinks: false) !=
             FileSystemEntityType.file) {
@@ -100,10 +113,10 @@ class PreparedStemAssets {
           throw const FormatException('stem member integrity failure');
         }
       }
-      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+      requireCurrent();
       owned = await owned.rename(p.join(_root.path,
           p.basename(owned.path).replaceFirst('.staging-', 'ready-')));
-      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+      requireCurrent();
       final ownership =
           _StemSetOwnership(owned, manifest, () => _reservedBytes -= bytes);
       transferred = true;
@@ -114,6 +127,8 @@ class PreparedStemAssets {
       }
       rethrow;
     } finally {
+      stopObserving();
+      unawaited(cancellation?.cancel());
       _active--;
       if (!transferred) _reservedBytes -= bytes;
     }
@@ -131,7 +146,11 @@ class PreparedStemLease {
   Directory get directory => _owner.directory;
 
   /// Every verified member, including the hybrid drums reference.
-  Map<String, Uri> get files => _owner.files;
+  Map<String, Uri> get files {
+    if (_released) throw StateError('released prepared stem lease');
+    manifest.rejectRetiredRead();
+    return _owner.files;
+  }
 
   /// Disjoint render buses only. Hybrid intentionally excludes retained drums.
   Map<String, Uri> get channelFiles => Map.unmodifiable({
@@ -139,6 +158,7 @@ class PreparedStemLease {
       });
   PreparedStemLease retain() {
     if (_released) throw StateError('released prepared stem lease');
+    manifest.rejectRetiredRead();
     _owner.references++;
     return PreparedStemLease._(_owner);
   }

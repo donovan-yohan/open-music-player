@@ -321,12 +321,36 @@ class SignedAudioUrlService {
           stillCurrent: stillCurrent,
           authored: authored);
 
+  /// A background metadata read must neither refresh credentials nor follow a
+  /// redirect. It returns a revision receipt, not authorization to fetch audio.
+  Future<SignedAudioSourceBinding?> discoverBinding(
+      int trackId,
+      AuthSessionScope scope,
+      CancelToken cancel,
+      bool Function() current) async {
+    final issued = await _requestDescriptors([trackId],
+        requestScope: scope,
+        cancelToken: cancel,
+        stillCurrent: current,
+        passive: true);
+    final descriptor = issued.urls.singleOrNull;
+    if (!current() ||
+        issued.unavailable.isNotEmpty ||
+        descriptor == null ||
+        descriptor.trackId != trackId ||
+        descriptor.isExpired()) {
+      return null;
+    }
+    return descriptor.sourceBinding;
+  }
+
   Future<SignedAudioUrlResponse> _requestDescriptors(
     Iterable<int> trackIds, {
     int? ttlSeconds,
     bool Function()? stillCurrent,
     CancelToken? cancelToken,
     AuthSessionScope? requestScope,
+    bool passive = false,
     bool guardAuthRefresh = false,
     bool authored = false,
   }) async {
@@ -347,7 +371,7 @@ class SignedAudioUrlService {
       final api = _api;
       final scope = requestScope ?? api?.captureRequestAuthSession();
       final data = await _request(body, scope, stillCurrent, cancelToken,
-          guardAuthRefresh: guardAuthRefresh);
+          passive: passive, guardAuthRefresh: guardAuthRefresh);
       if (scope != null && !api!.acceptsAuthSession(scope)) {
         throw const SignedAudioUrlException(
           code: 'PLAYBACK_URL_REQUEST_RETIRED',
@@ -753,6 +777,7 @@ class SignedAudioUrlService {
     bool Function()? stillCurrent,
     CancelToken? cancelToken, {
     required bool guardAuthRefresh,
+    required bool passive,
   }) async {
     final requester = _requester;
     if (requester != null) {
@@ -777,6 +802,8 @@ class SignedAudioUrlService {
             data: body,
             stillCurrent: stillCurrent,
             guardAuthRefresh: guardAuthRefresh,
+            followRedirects: passive ? false : null,
+            retryAuthentication: !passive,
             cancelToken: cancelToken,
           );
     final data = response.data;

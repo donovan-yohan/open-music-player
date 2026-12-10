@@ -1,9 +1,62 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+
 import '../cache/playback_cache_manager.dart';
 
 typedef SignedQueueExtent = ({int rateHz, int frames});
+
+bool supportsSignedQueueStemExtent(int frames, int bytes) =>
+    frames >= 4 * (3584 + 8192) &&
+    bytes == 44 + frames * 4 &&
+    bytes <= 128 * 1024 * 1024;
+
+Future<Digest> readSignedQueueRawSha256(
+    PlaybackCacheLease pin, int frames, bool Function() current) async {
+  final file = File(pin.localPath);
+  if (await file.resolveSymbolicLinks() != pin.localPath ||
+      await file.length() != pin.sizeBytes) {
+    throw StateError('Signed raw path no longer matches its pin');
+  }
+  if (!supportsSignedQueueStemExtent(frames, pin.sizeBytes)) {
+    throw StateError('Unsupported source extent');
+  }
+  final header = Uint8List(44);
+  var bytes = 0;
+  final digest = await sha256
+      .bind(file.openRead(0, pin.sizeBytes).map((chunk) {
+        if (!current()) throw StateError('Signed raw read retired');
+        if (bytes < header.length) {
+          final end = (bytes + chunk.length).clamp(bytes, header.length);
+          header.setRange(bytes, end, chunk);
+        }
+        bytes += chunk.length;
+        return chunk;
+      }))
+      .first;
+  final fields = ByteData.sublistView(header);
+  int word(int n) => fields.getUint32(n, Endian.little);
+  int half(int n) => fields.getUint16(n, Endian.little);
+  if (!current() ||
+      bytes != pin.sizeBytes ||
+      _fourCc(header, 0) != 'RIFF' ||
+      word(4) != bytes - 8 ||
+      _fourCc(header, 8) != 'WAVE' ||
+      _fourCc(header, 12) != 'fmt ' ||
+      word(16) != 16 ||
+      half(20) != 1 ||
+      half(22) != 2 ||
+      word(24) != 48000 ||
+      word(28) != 192000 ||
+      half(32) != 4 ||
+      half(34) != 16 ||
+      _fourCc(header, 36) != 'data' ||
+      word(40) != frames * 4) {
+    throw StateError('Unsupported signed PCM origin');
+  }
+  return digest;
+}
 
 /// The exact cache row selects the bytes; catalog time never qualifies them.
 /// Runner separately checks the decoder extent after opening these bytes.

@@ -614,6 +614,14 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
       // Pause must advance even after the ordinary poll observed this frontier.
       final beforePause = passiveAReads;
       await _routeUntil(tester, () => passiveAReads > beforePause);
+      // CUE discovery can precede readiness of ordinary A transport after B opens.
+      // Wait for the actual Pause control; a disabled tap sends no command.
+      await _routeUntil(
+          tester,
+          () =>
+              can('A') &&
+              tester.widget<IconButton>(_rk('queue_dj_play_A')).onPressed !=
+                  null);
       await tester.runAsync(() => tester.tap(_rk('queue_dj_play_A')));
       await _routeUntil(tester, () => !state.isPlaying && can('A'));
       loseRelease = true;

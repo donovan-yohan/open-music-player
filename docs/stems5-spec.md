@@ -190,3 +190,52 @@ the field nor codec-local `origin_frame=0` grants a deck permission to mix:
 a consumer still needs the exact authorized publication, retained verified
 bytes and a current renderer assignment. No signed Queue controls are enabled
 by the worker.
+
+The macOS Queue DJ view discovers these observations for supported original
+PCM assignments. It reads the authenticated `/tracks/{id}/stems` metadata
+with the exact `sourceRevision` and `includeUrls=0`. A local Queue pin without
+an issued revision first needs a current playback descriptor. The client
+checks the publication and compares the original pin's actual hash before
+reporting measured timing. An unchanged deck can retain this metadata while
+the other deck changes. Missing, unsupported and retired observations leave
+original audio alone. Discovery does not sign or download stem members.
+
+This is **not** independent evidence of what each named role contains. The
+worker writes both the role-to-digest map and its echo in the aggregate
+measurement. Swapping the vocals and melody outputs before naming them leaves
+the reconstruction sum unchanged. No separate per-role attestation is exposed
+by the scoped route. Queue DJ therefore labels these controls **Estimated stems**.
+The original mix is the default. On a playing, eligible deck the listener can
+adjust Vocals, Melody, Bass, Kick and Percussion, then choose **Original Mix**
+without waiting for a member download or a gain acknowledgement. An estimate
+can contain bleed or be mislabeled; it is not a verified isolated instrument.
+
+Discovery alone cannot switch audio. Activation rechecks the account,
+assignment, original bytes and current signed revision, the pinned provider,
+model bundle, role mapping and crossover. Both the reported installed
+`audio-separator` version (`0.47.0`) and the pinned wheel digest must match;
+`unknown` or absent is not a match. Activation calls the authenticated
+`GET /tracks/{id}/stems/observed-members` with `sourceRevision`, `channelSet`,
+`expectedGeneration` and the opaque `publicationMarker` from discovery. The
+marker binds the caller's membership and the exact committed worker manifest
+and attempt; it is not authorization. The server verifies the current rows
+and all member sizes, commits its ownership/publication fence, then signs only
+those immutable descriptors. Older servers without this contract do not offer
+activation; there is no retry against `includeUrls=1`. Ordinary prepared-stem
+reads retain their previous contract. Only verified
+Opus members with matching decoded extents can reach a resident playback
+page. The native grant covers *both* assignments at one output epoch and
+completed structural sequence: changing either invalidates the pair, not
+just one bank. A bound deck must be playing straight at unity pace. A held
+transport CUE audition is not ordinary Play and cannot arm a fresh grant.
+A jog bend, scratch or loop jump cannot carry the old cut into its new
+motion. A range that is only staging PCM does not change traversal or the
+current cut. The consuming callback decides which samples reach master and
+headphones; a successful admission is not a render receipt.
+A failed read or grant falls back to original audio. No
+separation is requested by these controls.
+
+MP3 (including a decoded cache derivative), AAC, FLAC, mono, 44.1 kHz,
+noncanonical WAV headers, unmeasured/older publications, ambiguous timing,
+and sources outside the bounded PCM extent do not qualify. This is not a
+claim that all ordinary Library tracks support stems.

@@ -48,12 +48,13 @@ const (
 	// InferenceProvider and the model artifact constants are the exact health
 	// contract that the API admits at startup. The Go worker independently
 	// verifies the Python helper against these same immutable values.
-	InferenceProvider        = "audio-separator"
-	InferenceProviderVersion = "0.47.0"
-	ModelFamily              = "demucs"
-	ModelName                = "htdemucs_ft"
-	ModelConfigSHA256        = "69470b8c1bbd674437b51bc9fb491327a10ab0396b702c93389b9cf750016346"
-	ModelDevice              = "cpu"
+	InferenceProvider            = "audio-separator"
+	InferenceProviderVersion     = "0.47.0"
+	InferenceProviderWheelSHA256 = "756f3b620d78e581a117c6b6d96fe4f0eafc3432ab2824cb11532b4868bfd9a8"
+	ModelFamily                  = "demucs"
+	ModelName                    = "htdemucs_ft"
+	ModelConfigSHA256            = "69470b8c1bbd674437b51bc9fb491327a10ab0396b702c93389b9cf750016346"
+	ModelDevice                  = "cpu"
 )
 
 var expectedModelWeightSHA256 = map[string]string{

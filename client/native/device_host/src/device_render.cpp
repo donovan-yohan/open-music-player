@@ -53,12 +53,18 @@ Render::Render(TransportOutput &output, uint32_t rate, uint32_t block, bool pfl)
 #endif
 bool Render::ready() const { return scratch != nullptr; }
 void Render::fail(sq_device_result result, int32_t native) {
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  if (transport) transport->wet.fault(); // same linearization word as selection
+#endif
   int32_t expected = SQ_DEVICE_OK;
   if (error.compare_exchange_strong(expected, result, std::memory_order_acq_rel))
     native_error.store(native, std::memory_order_release);
   enabled.store(false); // seq_cst pairs with callback entry/pause drain
 }
 void Render::pause() {
+#ifdef SQ_DEVICE_SIGNED_TRANSPORT
+  if (transport) transport->wet.pause();
+#endif
   enabled.store(false);
   while (active.load() != 0) std::this_thread::yield();
 }
@@ -91,6 +97,10 @@ bool Render::output(float *out, uint32_t frames) {
   NaturalAReturnFold natural;
   MasterContributions::Return contributions(transport ? transport->contributions.get() : nullptr);
   soundq::transport::VacantAMasterChunk vacant_a{};
+  const auto wet_scope = transport ? transport->wet.capture(transport->epoch) : SignedWetScope{};
+  bool complete_wet = wet_scope.token && frames && frames <= TransportOutput::wetCapacity;
+  NaturalASpan wet_span{};
+  uint64_t alternate_end = 0;
 #endif
   for (; offset < frames && enabled.load() &&
        error.load(std::memory_order_acquire) == SQ_DEVICE_OK;) {
@@ -100,7 +110,10 @@ bool Render::output(float *out, uint32_t frames) {
     soundq::transport::PlayedChunk played{};
     if (transport) {
       auto *cue = headphones ? scratch.get() + static_cast<size_t>(max_block)*2 : nullptr;
-      transport->pull(scratch.get(), cue, count, chunk, contributions.collecting() ? &played : nullptr);
+      SignedWetPull candidate{&wet_scope, complete_wet ? transport->tentativeMaster.data() + size_t{offset}*2 : nullptr,
+                              {}, {contributions.credited_generation(0), contributions.credited_generation(1)}};
+      if (cue && complete_wet) candidate.tentativeCue = transport->tentativeCue.data() + size_t{offset}*2;
+      transport->pull(scratch.get(), cue, count, chunk, contributions.collecting() ? &played : nullptr, candidate);
       if (cue) {
         auto *dst = out + static_cast<size_t>(offset)*4;
         for (uint32_t i = 0; i < count; ++i, dst += 4) {
@@ -108,6 +121,17 @@ bool Render::output(float *out, uint32_t frames) {
           dst[2] = cue[2*i]; dst[3] = cue[2*i+1];
         }
         natural.copied(chunk, offset, count, returned_a_end);
+      }
+      if (complete_wet) {
+        const auto &span = candidate.span;
+        complete_wet = span.outputStreamEpoch == wet_scope.epoch &&
+            span.endFrame > span.firstFrame && span.endFrame - span.firstFrame == count &&
+            (!offset || span.follows(wet_span));
+        if (complete_wet) {
+          if (!offset) wet_span = span;
+          else wet_span.endFrame = span.endFrame;
+          if (candidate.alternateEnd) alternate_end = candidate.alternateEnd;
+        }
       }
     } else
 #endif
@@ -133,15 +157,37 @@ bool Render::output(float *out, uint32_t frames) {
     }
 #endif
     offset += count;
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+    if (wet_scope.token && offset < frames) soundq::transport::test::barrier(8); // copied dry prefix
+#endif
   }
 #ifdef SQ_DEVICE_SIGNED_TRANSPORT
   // Replace rather than retain: a gated/silent, partial, or empty quantum
   // cannot leave an earlier returned selector authoritative.
   // Discrete audio may be revoked while the last Engine pull is in flight.
   // Do not let a zeroed four-channel buffer certify either kind of handback.
-  const bool suppressed = headphones && (!enabled.load() || error.load(std::memory_order_acquire) != SQ_DEVICE_OK);
-  if (suppressed) std::fill_n(out, static_cast<size_t>(frames)*width, 0.0f);
+  bool suppressed = headphones && (!enabled.load() || error.load(std::memory_order_acquire) != SQ_DEVICE_OK);
   if (transport) {
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+    if (wet_scope.token) soundq::transport::test::barrier(5); // all dry copies done; no choice
+#endif
+    const bool qualified = complete_wet && ok && offset == frames && !suppressed && enabled.load() &&
+        error.load(std::memory_order_acquire) == SQ_DEVICE_OK && transport->wet.finish(wet_scope.token, wet_span, alternate_end);
+    const bool selected = qualified && alternate_end;
+    if (selected) {
+      const auto *wet = transport->tentativeMaster.data();
+      if (headphones) for (uint32_t i = 0; i < frames; ++i) {
+        out[4*i] = wet[2*i]; out[4*i+1] = wet[2*i+1];
+        out[4*i+2] = transport->tentativeCue[2*i]; out[4*i+3] = transport->tentativeCue[2*i+1];
+      }
+      else std::copy_n(wet, static_cast<size_t>(frames)*2, out);
+    } else {
+      if (frames && !qualified) transport->wet.reject(wet_scope.token);
+      // A discrete fault that won the order word owns suppression even
+      // before diagnostics are published. Explicit withdrawal remains dry.
+      if (headphones && wet_scope.token && (transport->wet.faulted_return() || !enabled.load())) suppressed = true;
+    }
+    if (suppressed) std::fill_n(out, static_cast<size_t>(frames)*width, 0.0f);
     const bool returned = ok && !suppressed && offset == frames;
     returned_master = returned ? master : MasterChunk{};
     returned_a_end = returned ? natural.ended : soundq::transport::NaturalAEnd{};
@@ -151,6 +197,9 @@ bool Render::output(float *out, uint32_t frames) {
     // instead discards all speculative receipts from this device return.
     if (ok && offset && !suppressed && error.load(std::memory_order_acquire) == SQ_DEVICE_OK)
       contributions.publish();
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+    if (wet_scope.token) soundq::transport::test::barrier(6); // choice made; device still owns buffer
+#endif
   }
 #endif
   active.fetch_sub(1);

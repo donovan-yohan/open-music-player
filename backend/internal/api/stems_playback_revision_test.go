@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -136,7 +137,7 @@ func (c *stemRevisionConn) QueryContext(_ context.Context, query string, args []
 	c.step++
 	if c.step == 1 || c.step == 3 {
 		const eligibility = "FROM tracks t JOIN user_library ul ON ul.track_id = t.id JOIN track_stems s ON s.track_id = t.id WHERE ul.user_id = $1 AND t.id = $2 AND (t.private_owner_id IS NULL OR t.private_owner_id = $1) AND s.channel_set = $3 AND s.stem_model_version = $4"
-		if !strings.Contains(q, eligibility) || len(args) != 4 || args[1].Value != int64(42) || args[2].Value != stems.DefaultChannelSet || args[3].Value != stems.StemModelVersionStems5 {
+		if !strings.Contains(q, eligibility) || len(args) != 4 || args[1].Value != c.state.row.TrackID || args[2].Value != stems.DefaultChannelSet || args[3].Value != stems.StemModelVersionStems5 {
 			c.state.t.Errorf("unowned or wrong identity query: %s %v", q, args)
 			return nil, errors.New("bad eligibility")
 		}
@@ -145,13 +146,13 @@ func (c *stemRevisionConn) QueryContext(_ context.Context, query string, args []
 	case 1:
 		c.snapshot = *c.state
 		c.events.record("snapshot")
-		if !strings.HasPrefix(q, "SELECT s.id, COALESCE(t.storage_key, ''), t.source_file_hash, COALESCE(t.file_size_bytes, 0), t.private_owner_id IS NOT NULL ") || strings.Contains(q, "FOR SHARE") {
+		if !strings.HasPrefix(q, "SELECT s.id, COALESCE(t.storage_key, ''), t.source_file_hash, COALESCE(t.file_size_bytes, 0), t.private_owner_id IS NOT NULL, ul.xmin::text || ':' || ul.ctid::text || ':' || s.xmin::text || ':' || s.ctid::text ") || strings.Contains(q, "FOR SHARE") {
 			c.state.t.Errorf("expected initial unlocked rendition join, got %s", q)
 		}
 		if !c.snapshot.owned || c.snapshot.row.ID == 0 || args[0].Value != c.snapshot.owner.String() || (c.snapshot.privateOwner != uuid.Nil && args[0].Value != c.snapshot.privateOwner.String()) {
-			return &stemRevisionRows{n: 5}, nil
+			return &stemRevisionRows{n: 6}, nil
 		}
-		return revisionRow(c.snapshot.row.ID, c.snapshot.key, c.snapshot.hash, c.snapshot.size, c.snapshot.privateOwner != uuid.Nil), nil
+		return revisionRow(c.snapshot.row.ID, c.snapshot.key, c.snapshot.hash, c.snapshot.size, c.snapshot.privateOwner != uuid.Nil, fmt.Sprintf("%d:%d", c.snapshot.membershipVersion, c.snapshot.publicationVersion)), nil
 	case 2:
 		c.events.record("worker-row")
 		if !strings.Contains(q, "FROM track_stems WHERE id = $1") || len(args) != 1 || args[0].Value != c.snapshot.row.ID {

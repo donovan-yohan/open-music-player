@@ -1,5 +1,6 @@
+import 'dart:io' show Directory, File, Platform;
 import 'dart:async';
-import 'dart:convert' show utf8;
+import 'dart:convert' show base64Encode, utf8;
 import 'dart:math' show Random, max;
 
 import 'package:audio_service/audio_service.dart';
@@ -8,9 +9,18 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../audio/library_deck_source.dart';
+import '../api/api_client.dart';
 import '../audio/playback_media_item_source.dart';
-import '../audio/signed_audio_url_service.dart' show hasIssuedColdQueueMp3Grant;
+import '../audio/signed_audio_url_service.dart'
+    show SignedAudioUrlService, hasIssuedColdQueueMp3Grant;
 import '../cache/playback_cache_manager.dart';
+import '../services/stems_service.dart';
+import 'signed_queue_stem_decoder_stub.dart'
+    if (dart.library.io) '../stems/native_stem_decoder.dart'
+    show NativeStemDecoder;
+import '../stems/prepared_stem_manifest.dart';
+import '../stems/prepared_stem_assets.dart';
+import '../storage/secure_storage.dart' show AuthSessionScope;
 import 'native_playback_backend.dart';
 import 'playback_engine.dart';
 import 'signed_queue_browse.dart';
@@ -28,6 +38,7 @@ part 'macos_signed_queue_played.dart';
 part 'macos_signed_queue_phones.dart';
 part 'macos_signed_queue_waveform_readback.dart';
 part 'macos_signed_queue_straight.dart';
+part 'macos_signed_queue_stems.dart';
 
 // Normal macOS builds expose DJ. The build overrides are for explicit opt-out
 // (including CI refusal tests); neither bypasses runtime output admission.
@@ -114,12 +125,16 @@ final class _QueueDeckExtent {
     this.fractionalMp3 = false,
     this.decodedDurationOverrideMs,
     this.timingSource,
+    this.derived = false,
+    this.publicationSource,
   });
 
   final SignedQueueExtent wave;
   final bool fractionalMp3;
   final int? decodedDurationOverrideMs;
   final DesktopDjTimingSource? timingSource;
+  final bool derived;
+  final ({String revision, AuthSessionScope scope})? publicationSource;
   int get rateHz => wave.rateHz;
   int get frames => wave.frames;
 }
@@ -272,6 +287,7 @@ final class MacosSignedQueueTransport {
         extent: _QueueDeckExtent(
           extent,
           decodedDurationOverrideMs: differs ? decodedMs : null,
+          derived: derived != null,
           fractionalMp3: derived != null && scaledFrames % extent.rateHz != 0,
           timingSource: preparedExtent == extent ? timingSource : null,
         ),
@@ -620,6 +636,10 @@ final class MacosSignedQueueTransport {
           pin: pin,
           extent: _QueueDeckExtent(
             extent,
+            publicationSource: (
+              revision: descriptor.sourceRevision!,
+              scope: source.scope
+            ),
             timingSource: DesktopDjTimingSource._(
               source.trackId,
               descriptor.sourceSha256!,

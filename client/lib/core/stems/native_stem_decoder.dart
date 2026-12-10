@@ -121,6 +121,7 @@ class NativeStemDecoder {
     // Consume expected ready failures even if the caller only awaits close().
     unawaited(ready.then<void>((_) {}, onError: (Object _, StackTrace __) {}));
     _eventsSubscription = _events.listen(_receive);
+    _stopObserving = manifest.observeReadRetirement(_retireRead);
     if (cancelToken != null) {
       _openCancellation =
           Stream.fromFuture(cancelToken.whenCancel).listen((error) {
@@ -139,8 +140,10 @@ class NativeStemDecoder {
   final int maxPcmBytes;
   late final PreparedStemLease _lease;
   late final PreparedStemManifest manifest;
-  final _events = ReceivePort();
+  // A stale/released lease can fail construction before we own a worker.
+  late final _events = ReceivePort();
   late final StreamSubscription<dynamic> _eventsSubscription;
+  late final void Function() _stopObserving;
   StreamSubscription<dynamic>? _openCancellation;
   final _ready = Completer<void>();
   final _closed = Completer<void>();
@@ -157,9 +160,18 @@ class NativeStemDecoder {
   int _reservedBytes = 0;
 
   Future<void> get ready => _ready.future;
-  NativeStemMetadata get metadata =>
-      _metadata ?? (throw StateError('native stem decoder is not ready'));
+  NativeStemMetadata get metadata {
+    manifest.rejectRetiredRead();
+    return _metadata ?? (throw StateError('native stem decoder is not ready'));
+  }
+
   int get reservedPcmBytes => _reservedBytes;
+
+  void _retireRead() {
+    if (_closing || !manifest.isReadRetired) return;
+    _failure = StateError('Prepared stem read retired');
+    _beginClose();
+  }
 
   Future<void> _spawn(String libraryPath) async {
     try {
@@ -211,6 +223,7 @@ class NativeStemDecoder {
       {required int sourceStartFrame,
       required int frameCount,
       CancelToken? cancelToken}) {
+    _retireRead();
     if (_closing || _exited) {
       return Future.error(StateError('closed native stem decoder'));
     }
@@ -266,6 +279,7 @@ class NativeStemDecoder {
       return;
     }
     if (message is! List || message.isEmpty) return;
+    _retireRead();
     switch (message[0]) {
       case 'port':
         _commands = message[1] as SendPort;
@@ -377,6 +391,7 @@ class NativeStemDecoder {
   Future<void> _finishExit() async {
     if (_exited) return;
     _exited = true;
+    _stopObserving();
     _failure ??= StateError('native stem decoder worker exited');
     _beginClose();
     if (!_ready.isCompleted) _ready.completeError(_failure!);

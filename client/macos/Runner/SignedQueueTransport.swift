@@ -213,6 +213,18 @@ struct SignedQueueNativeAPI {
   typealias MeasureSpectralWave = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Float>, UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<Float>, UnsafeMutablePointer<UInt32>) -> UInt32
   var measureSpectralWave: MeasureSpectralWave? = nil
   var canMeasureWave: Bool { measureWave != nil || measureSpectralWave != nil }
+  struct Stems {
+    typealias Submit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_stem_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Read = @convention(c) (OpaquePointer, UInt64, UInt64, UnsafeMutablePointer<sq_transport_mixer_receipt_v1>) -> sq_transport_result
+    typealias Enable = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_wet_scope_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+    typealias Disable = @convention(c) (OpaquePointer, UInt64, UInt64, UInt64) -> sq_transport_result
+    let submit: Submit
+    let read: Read
+    let enable: Enable
+    let disable: Disable
+    let current: Disable
+  }
+  var stems: Stems? = nil
 
   var explicitlyCommitsPrimary: Bool {
     manualLoop != nil || hotCue != nil || replacement != nil || transportCue != nil
@@ -324,6 +336,13 @@ struct SignedQueueNativeAPI {
         next: symbol("sq_transport_master_reader_next_v1", MasterReader.Next.self),
         release: symbol("sq_transport_master_reader_release_v1", MasterReader.Release.self))
     }
+    api.stems = twoSlot.flatMap { _ in
+      try? Stems(submit: symbol("sq_transport_stem_submit_v1", Stems.Submit.self),
+        read: symbol("sq_transport_stem_read_v1", Stems.Read.self),
+        enable: symbol("sq_transport_wet_enable_v1", Stems.Enable.self),
+        disable: symbol("sq_transport_wet_disable_v1", Stems.Disable.self),
+        current: symbol("sq_transport_wet_current_v1", Stems.Disable.self))
+    }
     return api
   }
 }
@@ -353,6 +372,296 @@ struct SignedQueueError: Error {
       result["generation"] = Int64(id.generation)
     }
     return result
+  }
+}
+
+// Serialized by the existing owned-driver lane. Only Swift owns addresses
+// borrowed by the native FIFO and renderer; MethodChannel bytes are copies.
+private final class SignedQueueStemIngress {
+  static let methods: Set<String> = ["stemCapture", "stemBind", "stemRefill", "stemGain", "stemObserve", "stemArm", "stemDisable", "stemPosition"]
+  private static let maxFrames = 16_384
+
+  private struct Key: Equatable {
+    let source, generation, assignment, traversal: UInt64
+    init(_ slot: sq_transport_slot_state_v2) {
+      source = slot.transport.source_id
+      generation = slot.transport.generation
+      assignment = source == 0 ? 0 : slot.file.assignment_sequence
+      traversal = slot.transport.traversal_revision
+    }
+    func native(_ binding: UInt64) -> sq_transport_stem_slot_v1 {
+      .init(source: source, generation: generation, assignment: assignment, traversal: traversal, binding: binding)
+    }
+    func sameAssignment(_ current: Key) -> Bool {
+      source == current.source && generation == current.generation && assignment == current.assignment
+    }
+    var wire: [String: Int64] { ["sourceId": Int64(source), "generation": Int64(generation),
+      "assignmentSequence": Int64(assignment), "traversalRevision": Int64(traversal)] }
+  }
+
+  private final class Page {
+    let samples: [UnsafeMutablePointer<Float>]
+    let first: UInt64
+    let count: UInt32
+    init?(first: UInt64, count: UInt32, encoded: [String]) {
+      let bytes = Int(count) * 8
+      guard encoded.count == 5, encoded.allSatisfy({ $0.utf8.count == 4 * ((bytes + 2) / 3) }) else { return nil }
+      let decoded = encoded.compactMap { Data(base64Encoded: $0) }
+      guard decoded.count == 5, decoded.allSatisfy({ $0.count == bytes && $0.withUnsafeBytes { raw in
+        stride(from: 0, to: bytes, by: 4).allSatisfy {
+          Float(bitPattern: UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: $0, as: UInt32.self))).isFinite
+        }
+      } }) else { return nil }
+      self.first = first
+      self.count = count
+      samples = decoded.map { data in
+        let storage = UnsafeMutablePointer<Float>.allocate(capacity: bytes / 4)
+        data.withUnsafeBytes { raw in
+          for i in 0..<(bytes / 4) {
+            (storage + i).initialize(to: Float(bitPattern: UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self))))
+          }
+        }
+        return storage
+      }
+    }
+    deinit { samples.forEach { $0.deallocate() } }
+  }
+
+  private struct Bound {
+    let epoch: UInt64
+    let key: Key
+    let binding: UInt64
+    let page: Page
+  }
+  private struct Pending {
+    let sequence, epoch: UInt64
+    let slot: Int
+    let operation: Int
+    var next: Bound?
+  }
+  private struct Attempt {
+    let id, epoch: UInt64
+    let keys: [Key]
+    var grant: UInt64 = 0
+  }
+  private var next: UInt64 = 0
+  private var attempt: Attempt?
+  private var pending: Pending?
+  private var settled: (sequence: UInt64, applied: Bool)?
+  private var bound: [Bound?] = [nil, nil]
+  // Native Retire drops the page but leaves its binding as the next Bind's
+  // expected predecessor. This record owns no sample pointers.
+  private var predecessor: [(key: Key, binding: UInt64)?] = [nil, nil]
+  var needsService: Bool { attempt != nil || pending != nil || bound.contains { $0 != nil } }
+
+  func withdraw(_ host: OpaquePointer, _ owner: UInt64, _ api: SignedQueueNativeAPI.Stems) {
+    if let old = attempt, old.grant != 0 { _ = api.disable(host, owner, old.epoch, old.grant) }
+    attempt = nil
+  }
+
+  func drained() {
+    attempt = nil
+    pending = nil
+    settled = nil
+    bound = [nil, nil]
+    predecessor = [nil, nil]
+  }
+
+  // Called on the owner lane only at B's exact post-unassign, joined-file
+  // receipt. A pre-assignment cancel has no render borrow to release. A Bind
+  // or Refill may already have completed natively but still await our read:
+  // settle its receipt normally without reinstalling its now-detached page.
+  func didDrainB(_ read: sq_transport_slot_state_v2, unassign: UInt64) {
+    let t = read.transport, f = read.file
+    guard unassign != 0 else { return }
+    func matches(_ page: Bound?) -> Bool {
+      guard let page else { return false }
+      return page.epoch == t.output_stream_epoch && page.key.source == f.source_id &&
+        page.key.generation == f.generation && page.key.assignment == f.assignment_sequence
+    }
+    if matches(bound[1]) {
+      bound[1] = nil
+      predecessor[1] = nil
+    }
+    if let p = pending, p.slot == 1, p.sequence < unassign, matches(p.next) {
+      pending?.next = nil
+    }
+  }
+
+  // Poll can run after disable. It must settle an already-admitted candidate
+  // before retiring a current page. If retirement can no longer be keyed, keep
+  // backing until a certified detach/replacement or permanently drained close.
+  func service(_ host: OpaquePointer, _ owner: UInt64, _ api: SignedQueueNativeAPI.Stems,
+               _ both: sq_transport_snapshot_v2) {
+    let keys = [Key(both.slots.0), Key(both.slots.1)]
+    let epoch = both.slots.0.transport.output_stream_epoch
+    if let live = attempt, live.epoch != epoch || live.keys != keys ||
+        (live.grant != 0 && api.current(host, owner, epoch, live.grant) != SQ_TRANSPORT_OK) {
+      withdraw(host, owner, api)
+    }
+    if let p = pending {
+      var receipt = sq_transport_mixer_receipt_v1()
+      guard api.read(host, owner, p.sequence, &receipt) == SQ_TRANSPORT_OK,
+        receipt.sequence == p.sequence, receipt.output_stream_epoch == p.epoch, receipt.completed_structural_sequence >= p.sequence,
+        receipt.result == SQ_TRANSPORT_MIXER_APPLIED || receipt.result == SQ_TRANSPORT_MIXER_REFUSED else { return }
+      let applied = receipt.result == SQ_TRANSPORT_MIXER_APPLIED
+      if applied {
+        switch p.operation {
+        case SQ_TRANSPORT_STEM_BIND, SQ_TRANSPORT_STEM_REFILL:
+          bound[p.slot] = p.next
+          predecessor[p.slot] = p.next.map { ($0.key, $0.binding) }
+        case SQ_TRANSPORT_STEM_RETIRE: bound[p.slot] = nil
+        default: break
+        }
+      } else if p.operation != SQ_TRANSPORT_STEM_RETIRE {
+        withdraw(host, owner, api)
+      }
+      settled = (p.sequence, applied)
+      pending = nil
+    }
+    if attempt == nil {
+      for i in keys.indices {
+        guard let old = bound[i] else { continue }
+        if !old.key.sameAssignment(keys[i]) {
+          let slot = i == 0 ? both.slots.0 : both.slots.1
+          if slot.transport.output_stream_epoch == old.epoch && keys[i].source > 0 &&
+              slot.file.source_id == keys[i].source && slot.file.generation == keys[i].generation &&
+              keys[i].assignment > old.key.assignment &&
+              slot.transport.completed_structural_sequence >= keys[i].assignment {
+            bound[i] = nil
+            predecessor[i] = nil
+          }
+          continue
+        }
+        // Retire itself advances the structural frontier. A lone A's tagged
+        // EOF may still owe a first or retried CUE reservation on that exact
+        // frontier. The grant is already withdrawn; keep its page borrowed
+        // until drain, or resume normal retirement on a new traversal.
+        let a = both.slots.0, b = both.slots.1.transport
+        if i == 0, old.epoch == epoch, old.key == keys[0], b.source_id == 0,
+          b.accepted_source_id == 0, a.transport.playing == 0,
+          SignedQueueFileDriver.Sample(transport: a.transport, file: a.file).eof { continue }
+        var c = command(epoch, i, keys[i], old.binding, SQ_TRANSPORT_STEM_RETIRE)
+        var sequence: UInt64 = 0
+        if api.submit(host, owner, &c, &sequence) == SQ_TRANSPORT_OK {
+          pending = Pending(sequence: sequence, epoch: epoch, slot: i, operation: SQ_TRANSPORT_STEM_RETIRE, next: nil)
+          return
+        }
+      }
+    }
+  }
+
+  private func command(_ epoch: UInt64, _ slot: Int, _ key: Key, _ binding: UInt64,
+                       _ operation: Int) -> sq_transport_stem_command_v1 {
+    var c = sq_transport_stem_command_v1()
+    c.epoch = epoch; c.slot = UInt32(slot); c.operation = UInt32(operation)
+    c.source = key.source; c.generation = key.generation; c.assignment = key.assignment
+    c.traversal = key.traversal; c.binding = binding
+    return c
+  }
+
+  func request(_ method: String, _ fields: [String: Any], _ host: OpaquePointer, _ owner: UInt64,
+               _ api: SignedQueueNativeAPI.Stems, snapshot: () throws -> sq_transport_snapshot_v2?) throws -> [String: Any] {
+    func integer(_ k: String) -> UInt64? {
+      guard let n = fields[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+      return Int64(n.stringValue).flatMap(UInt64.init(exactly:))
+    }
+    func response(_ status: String, _ attempt: UInt64, _ sequence: UInt64? = nil) -> [String: Any] {
+      var result: [String: Any] = ["status": status, "attempt": Int64(attempt)]
+      if let sequence { result["sequence"] = Int64(sequence) }
+      return result
+    }
+    if method == "stemDisable" {
+      guard let id = integer("attempt"), id == attempt?.id else { throw SignedQueueError("stale_stem_attempt") }
+      withdraw(host, owner, api)
+      return response("disabled", id)
+    }
+    guard let both = try snapshot() else { return ["status": "busy"] }
+    service(host, owner, api, both)
+    let slots = [both.slots.0, both.slots.1]
+    let keys = slots.map(Key.init)
+    let epoch = slots[0].transport.output_stream_epoch
+    if method == "stemCapture" {
+      guard attempt == nil, pending == nil, bound.allSatisfy({ $0 == nil }),
+        next < UInt64(Int64.max), epoch > 0, keys[0].assignment > 0 else { return ["status": "busy"] }
+      settled = nil // Never relabel a prior operation with the fresh attempt.
+      next += 1
+      attempt = Attempt(id: next, epoch: epoch, keys: keys)
+      var reply = response("captured", next)
+      reply["outputStreamEpoch"] = Int64(epoch)
+      reply["slots"] = zip(keys, slots).map { key, slot -> [String: Any] in
+        var value = key.wire.mapValues { $0 as Any }
+        value["sourceFrame"] = slot.transport.source_frame
+        value["sourceFrames"] = Int64(clamping: slot.file.source_frames)
+        value["sourceRateHz"] = Int64(slot.file.source_rate_hz)
+        return value
+      }
+      return reply
+    }
+    guard let active = attempt, integer("attempt") == active.id, active.keys == keys, active.epoch == epoch else {
+      throw SignedQueueError("stale_stem_attempt")
+    }
+    if method == "stemPosition" {
+      var value = response("current", active.id)
+      value["frames"] = slots.map { $0.transport.source_frame }
+      return value
+    }
+    if method == "stemObserve" {
+      guard let sequence = integer("sequence"), sequence != 0 else { throw SignedQueueError("invalid_arguments") }
+      if pending?.sequence == sequence { return response("pending", active.id, sequence) }
+      guard let settled, settled.sequence == sequence else { throw SignedQueueError("stale_stem_receipt") }
+      return response(settled.applied ? "applied" : "refused", active.id, sequence)
+    }
+    guard pending == nil else { return response("busy", active.id) }
+    if method == "stemArm" {
+      guard active.grant == 0 else { throw SignedQueueError("stale_stem_attempt") }
+      let completed = slots[0].transport.completed_structural_sequence
+      guard slots.allSatisfy({ $0.transport.owner == owner && $0.transport.output_stream_epoch == epoch &&
+        $0.transport.accepted_structural_sequence == completed && $0.transport.completed_structural_sequence == completed }) else {
+        return response("busy", active.id)
+      }
+      var scope = sq_transport_wet_scope_v1(epoch: epoch, structural_sequence: completed,
+        slots: (keys[0].native(bound[0]?.binding ?? 0), keys[1].native(bound[1]?.binding ?? 0)))
+      var grant: UInt64 = 0
+      let result = api.enable(host, owner, &scope, &grant)
+      if result == SQ_TRANSPORT_BUSY { return response("busy", active.id) }
+      guard result == SQ_TRANSPORT_OK, grant != 0 else {
+        withdraw(host, owner, api); throw SignedQueueError("stem_arm_refused", nativeResult: result)
+      }
+      attempt?.grant = grant
+      return response("admitted", active.id)
+    }
+    guard let index = integer("slot"), index < 2 else { throw SignedQueueError("invalid_arguments") }
+    let i = Int(index), slot = slots[i], old = bound[i]
+    let operation = method == "stemBind" ? SQ_TRANSPORT_STEM_BIND : method == "stemRefill" ? SQ_TRANSPORT_STEM_REFILL : SQ_TRANSPORT_STEM_GAIN
+    let prior = predecessor[i].flatMap { $0.key.sameAssignment(keys[i]) ? $0.binding : nil }
+    var c = command(epoch, i, keys[i], old?.binding ?? prior ?? 0, operation)
+    var candidate: Page?
+    if operation == SQ_TRANSPORT_STEM_GAIN {
+      guard active.grant != 0, old != nil, let role = integer("role"), role < 5,
+        let gain = fields["gain"] as? NSNumber, CFGetTypeID(gain) != CFBooleanGetTypeID(),
+        (0...1).contains(gain.doubleValue) else { throw SignedQueueError("invalid_arguments") }
+      c.channel = UInt32(role); c.gain = gain.doubleValue
+    } else {
+      guard operation == SQ_TRANSPORT_STEM_BIND ? old == nil && active.grant == 0 : old != nil && active.grant != 0,
+        keys[i].assignment > 0, slot.file.source_rate_hz == 48_000,
+        let first = integer("firstFrame"), let count = integer("frames"), count >= 2, count <= Self.maxFrames,
+        first + count <= slot.file.source_frames, let arrays = fields["members"] as? [String],
+        let page = Page(first: first, count: UInt32(count), encoded: arrays) else { throw SignedQueueError("invalid_arguments") }
+      candidate = page
+      c.source_frames = slot.file.source_frames; c.first_frame = page.first; c.frames = page.count
+      c.samples = (UnsafePointer(page.samples[0]), UnsafePointer(page.samples[1]), UnsafePointer(page.samples[2]),
+        UnsafePointer(page.samples[3]), UnsafePointer(page.samples[4]))
+    }
+    var sequence: UInt64 = 0
+    let result = api.submit(host, owner, &c, &sequence)
+    if result == SQ_TRANSPORT_BUSY { return response("busy", active.id) }
+    guard result == SQ_TRANSPORT_OK else {
+      withdraw(host, owner, api); throw SignedQueueError("stem_submit_refused", nativeResult: result)
+    }
+    pending = Pending(sequence: sequence, epoch: epoch, slot: i, operation: operation,
+      next: candidate.map { Bound(epoch: epoch, key: keys[i], binding: old?.binding ?? sequence, page: $0) })
+    return response("submitted", active.id, sequence)
   }
 }
 
@@ -840,6 +1149,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     }
   }
   private var pendingMixer: PendingMixer?
+  private let stemIngress = SignedQueueStemIngress()
   private var settledMixer: (admission: MixerAdmission, frontier: Int64, applied: Bool)?
   private var settledCrossfader: (admission: MixerAdmission, visit: Int64?, frontier: Int64)?
   private var admittedPhysicalCrossfader = false
@@ -1116,6 +1426,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   func submit(_ op: Int, frame: Double = 0) throws -> Submission {
+    withdrawStems()
     guard let host, failure == nil else { throw SignedQueueError("native_refused") }
     var command = sq_transport_command_v1(source_id: source, generation: generation,
       gesture: 0, event_order: 0, event_time_ns: 0, value: frame, operation: UInt32(op), reserved: 0)
@@ -1143,6 +1454,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     if explicitlyCommitsPrimary, command.operation == SQ_TRANSPORT_TOP_BEGIN, !primaryPlayAdmitted {
       return transportBusy
     }
+    if owner == self.owner { withdrawStems() }
     var command = command
     var sequence: UInt64 = 0
     guard admit() else { return transportBusy }
@@ -1245,6 +1557,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   func close(terminalObservation: Bool = false, vacant: SignedQueueTransport.PrimaryContinueVacant? = nil) throws -> Bool {
+    withdrawStems()
     closing = true
     guard let current = host else { return try finishClose() }
     // Before start, cancel and poll the worker to join without blocking the
@@ -1312,6 +1625,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   }
 
   private func finishClose() throws -> Bool {
+    stemIngress.drained()
     // This can retry a refused reader release after host close; never invoke a
     // second native host close or publish a new terminal observation for that.
     try played.finish(owner: owner)
@@ -1359,6 +1673,9 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let result = v2.poll(host, owner, &read)
     if result == transportBusy { return nil }
     try check(result)
+    if let b = standby, b.retiring, stemIngress.needsService {
+      _ = certifyBDrain(b, read.slots.1)
+    }
     return read
   }
 
@@ -1509,6 +1826,21 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "sourceRateHz": Int64(f.source_rate_hz), "sourceFrames": Int64(clamping: f.source_frames),
       "baseRate": base, "rate": rate, "jogMotion": jog,
       "minSpeed": SQ_TRANSPORT_MIN_BASE_SPEED, "maxSpeed": SQ_TRANSPORT_MAX_BASE_SPEED]
+  }
+
+  func withdrawStems() {
+    if let host, let stems = api.stems { stemIngress.withdraw(host, owner, stems) }
+  }
+
+  func serviceStems() {
+    guard stemIngress.needsService, let host, let stems = api.stems, let v2 = api.twoSlot,
+      let both = try? pollBoth(host, v2) else { return }
+    stemIngress.service(host, owner, stems, both)
+  }
+
+  func stemRequest(_ method: String, _ fields: [String: Any]) throws -> [String: Any] {
+    guard let host, let stems = api.stems, let v2 = api.twoSlot else { throw SignedQueueError("unavailable") }
+    return try stemIngress.request(method, fields, host, owner, stems) { try pollBoth(host, v2) }
   }
 
   // Same native host and FLX4 owner lane as transport and both gesture streams.
@@ -1919,6 +2251,9 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private var lastLoopSubmission: [UInt32: UInt64] = [:]
 
   func manualLoop(_ request: SignedQueueTransport.LoopRequest, canSubmit: Bool) throws -> [String: Any] {
+    // A submit may only stage file pages or replay a receipt. The renderer
+    // checks both traversal keys on the consuming block; serviceStems retires
+    // that attempt on the observed change, not on an unconsumed request.
     let slot = request.slot
     let pending = ["status": "pending"]
     guard let v2 = api.twoSlot, let loop = api.manualLoop else { return ["status": "unavailable"] }
@@ -2146,6 +2481,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   func hotCue(_ request: SignedQueueTransport.HotCueRequest, canSubmit: Bool, transportCue: Bool = false, input: UUID?, physical: UUID?, contact: UUID? = nil,
               performPress: ((sq_transport_hotcue_command_v1, () -> sq_transport_result) throws -> sq_transport_result)? = nil,
               admitsPhysical: (sq_transport_hotcue_command_v1, Bool) -> Bool) throws -> [String: Any] {
+    if case .submit = request { withdrawStems() }
     let slot = request.slot
     let pending = ["status": "pending"]
     guard let v2 = api.twoSlot, let cue = transportCue ? api.transportCue : api.hotCue else { return ["status": "unavailable"] }
@@ -2511,6 +2847,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     var argument = command
     var sequence: UInt64 = 0
     guard admit() else { return (transportBusy, 0) }
+    withdrawStems()
     let result = v2.control(host, owner, Self.slotB, &argument, &sequence)
     if result == transportOK, sequence != 0 {
       b.recordPeerCommand(sequence)
@@ -3024,16 +3361,28 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return .submitted(sequence)
   }
 
+  // Either the stem service or the explicit B observer may poll the joined
+  // receipt first. Only the latter retires Standby's file-lease bookkeeping.
+  private func certifyBDrain(_ b: Standby, _ read: sq_transport_slot_state_v2) -> Bool {
+    let f = read.file, t = read.transport
+    guard b.retiring, let sequence = b.unassign, t.owner == owner,
+      t.output_stream_epoch == primaryOutputEpoch, f.source_id == b.source.source,
+      f.generation == b.source.generation, f.phase == SQ_TRANSPORT_FILE_DRAINED,
+      f.retire_sequence == sequence, f.assignment_sequence == (b.assignment ?? 0),
+      sequence == 0 || (sequence > f.assignment_sequence && t.generation == b.source.generation),
+      f.flags & UInt32(SQ_TRANSPORT_FILE_WORKER_JOINED) != 0,
+      t.completed_structural_sequence >= sequence, t.source_id == 0, t.accepted_source_id == 0 else { return false }
+    stemIngress.didDrainB(read, unassign: sequence)
+    return true
+  }
+
   private func observeB(_ b: Standby, _ read: sq_transport_slot_state_v2,
                         appliedPlaySequence: UInt64 = 0) throws -> Queue.DeckBReceipt {
     let f = read.file, t = read.transport, id = b.source
     guard f.source_id == id.source, f.generation == id.generation,
       t.owner == owner, t.output_stream_epoch > 0 else { throw SignedQueueError("native_identity") }
     if b.retiring {
-      if let sequence = b.unassign, f.phase == SQ_TRANSPORT_FILE_DRAINED,
-        f.retire_sequence == sequence, f.assignment_sequence == (b.assignment ?? 0),
-        f.flags & UInt32(SQ_TRANSPORT_FILE_WORKER_JOINED) != 0,
-        t.completed_structural_sequence >= sequence, t.source_id == 0, t.accepted_source_id == 0 {
+      if certifyBDrain(b, read) {
         standby = nil
         return .drained
       }
@@ -3471,7 +3820,7 @@ final class SignedQueueTransport {
   static func forNoHALTests(control: FLX4TransportControl, timeout: DispatchTimeInterval = .seconds(5),
                             load: @escaping () throws -> SignedQueueNativeAPI,
                             discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = { nil }) -> SignedQueueTransport {
-    SignedQueueTransport(control: control, legacyOutput: NoHALIncumbent(), timeout: timeout, load: load,
+    return SignedQueueTransport(control: control, legacyOutput: NoHALIncumbent(), timeout: timeout, load: load,
       discoverHeadphones: discoverHeadphones)
   }
 
@@ -3502,6 +3851,7 @@ final class SignedQueueTransport {
     guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
     let claim = try deckBClaim(lease)
     guard let receipt = try flx4.withPrimaryCutover(claim: claim, {
+      if case .observe = request {} else { lease.driver.withdrawStems() }
       let (result, update) = try lease.driver.replacePrimary(key, request,
         canCommit: lease.operation == nil, stillCurrent: stillCurrent)
       if case .admitted = update {
@@ -3655,6 +4005,7 @@ final class SignedQueueTransport {
           return self.flx4.admitsBasicInput(flx4Intent, slot: .b, b: Self.flx4Key(epoch, source))
         }
         guard admit() else { throw SignedQueueError("flx4_expired") }
+        if case .observe = request {} else { lease.driver.withdrawStems() }
         let result = try lease.driver.deckB(request, fence: fence, admit: admit)
         if let flx4Intent, case .submitted = result { self.flx4.finishBasicInput(flx4Intent) }
         return result
@@ -3861,6 +4212,10 @@ final class SignedQueueTransport {
   }
 
   func handle(_ method: String, _ arguments: Any?, reply: @escaping Reply) -> Bool {
+    if SignedQueueStemIngress.methods.contains(method) {
+      handleStems(method, arguments, reply: reply)
+      return true
+    }
     if method == "djDeckFrame" || method == "djDeckTempo" || method == "djDeckPeaks" {
       handleDesktopDeck(method, arguments, reply: reply)
       return true
@@ -4017,6 +4372,27 @@ final class SignedQueueTransport {
         if let bands = peaks.bands { wire[Self.waveformBandsField] = bands }
         done(.success(wire))
       }
+    }
+  }
+
+  private func handleStems(_ method: String, _ arguments: Any?, reply: @escaping Reply) {
+    let complete: Reply = { result in DispatchQueue.main.async { reply(result) } }
+    guard let fields = arguments as? [String: Any], let token = fields["token"] as? String else {
+      complete(.failure(SignedQueueError("unavailable")))
+      return
+    }
+    lane.async { [self] in
+      do {
+        guard !stopped, let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+        let claim = try deckBClaim(lease)
+        guard lease.operation == nil || method == "stemDisable" else { throw ownedError("busy", lease) }
+        guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+          Result { try lease.driver.stemRequest(method, fields) }
+        }) else { throw ownedError("stale_lease", lease) }
+        var wire = try result.get()
+        wire["token"] = lease.token
+        complete(.success(wire))
+      } catch { complete(.failure(asError(error))) }
     }
   }
 
@@ -4887,6 +5263,7 @@ final class SignedQueueTransport {
       let result = flx4.withOwnedDriver(claim: claim) { _ in
         Result { () -> (snapshot: [String: Any], ended: Bool)? in
           lease.driver.played.drain(owner: lease.driver.owner)
+          lease.driver.serviceStems()
           let wasPlaying = lease.driver.playing
           guard let sample = try lease.driver.sample() else { return nil }
           // A passive sample can enter playing only from its exact keyed
@@ -5055,7 +5432,13 @@ final class SignedQueueTransport {
   @discardableResult
   private func park(_ lease: Lease, flushGestures: Bool = true, allowPark: () -> Bool = { true }) -> Bool {
     guard !lease.parked else { return true }
-    if let claim = lease.claim, !flx4.parkOwnedDriver(claim, flushGestures: flushGestures, allowPark: allowPark) { return false }
+    if let claim = lease.claim, !flx4.parkOwnedDriver(claim, flushGestures: flushGestures, allowPark: {
+      guard allowPark() else { return false }
+      // A refused cutoff keeps the advancing stem grant. Withdraw only once
+      // the owner lane has admitted this park and before it parks the driver.
+      lease.driver.withdrawStems()
+      return true
+    }) { return false }
     lease.parked = true
     if let operation = lease.operation {
       lease.operation = nil

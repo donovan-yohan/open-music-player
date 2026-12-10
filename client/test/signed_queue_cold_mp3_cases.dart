@@ -1563,6 +1563,9 @@ void _coldMp3Case(
           break;
         case _ColdMp3.fractionalContinue || _ColdMp3.fractionalContinueAtEof:
           expect(deckA, findsOneWidget);
+          final stems = _rk('queue_dj_stem_toggle');
+          expect(tester.widget<OutlinedButton>(stems).onPressed, isNull);
+          expect(calls.where((m) => m.startsWith('stem')), isEmpty);
           final button = _rk('queue_dj_continue');
           expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
           await tap(button);

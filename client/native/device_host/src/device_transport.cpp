@@ -146,6 +146,10 @@ struct sq_transport_device {
   uint64_t sequence = 0, structural = 0;
   uint32_t service_first = SQ_TRANSPORT_SLOT_A;
   tr::MixerReceipt completed_mixer{};
+  uint64_t last_armed[SQ_TRANSPORT_SLOT_COUNT]{};
+  uint64_t pending_stem = 0;
+  tr::WindowResult stem_result{}; // Engine owns writes until the exact post-block ACK
+  tr::MixerReceipt completed_stem{};
 
   sq_transport_device(uint64_t owner_id, uint32_t hz, uint32_t frames, uint64_t epoch)
       : owner(owner_id), rate(hz), block(frames), output(hz, epoch) {}
@@ -156,6 +160,12 @@ struct sq_transport_device {
   void settle_mixer(uint64_t complete, const tr::MixerReceipt &receipt) {
     if (receipt.sequence > completed_mixer.sequence && receipt.sequence <= complete)
       completed_mixer = receipt;
+  }
+  void settle_stem(uint64_t complete) {
+    if (!pending_stem || pending_stem > complete) return;
+    const bool applied = stem_result == tr::WindowResult::Applied;
+    completed_stem = {pending_stem, output.epoch, applied ? tr::MixerResult::Applied : tr::MixerResult::Refused};
+    pending_stem = 0;
   }
   // At most one outstanding structural operation across both decks.
   bool submit(uint32_t slot, tr::Operation op, uint64_t gesture = 0, double value = 0) {
@@ -669,7 +679,139 @@ sq_transport_result close_transport(sq_transport_device **host, uint64_t owner,
 }
 
 extern "C" {
+sq_transport_result sq_transport_stem_submit_v1(sq_transport_device *h,
+    uint64_t owner, const sq_transport_stem_command_v1 *c, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!c || c->slot >= SQ_TRANSPORT_SLOT_COUNT || !c->source || !c->generation ||
+      !c->assignment || !c->traversal || c->operation > SQ_TRANSPORT_STEM_RETIRE) return SQ_TRANSPORT_INVALID;
+  if (c->epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  if (complete != h->structural) return SQ_TRANSPORT_BUSY;
+  h->settle_stem(complete);
+  const auto &slot = h->slots[c->slot];
+  if (!slot.explicit_commit || !slot.file || slot.file->retiring ||
+      slot.source.identity != c->source || slot.source.generation != c->generation ||
+      slot.file->state.assignment_sequence != c->assignment) return SQ_TRANSPORT_STALE_SOURCE;
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  const auto &deck = snapshot.decks[c->slot];
+  if (deck.identity != c->source || deck.generation != c->generation) return SQ_TRANSPORT_STALE_SOURCE;
+  if (deck.traversalRevision != c->traversal) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  h->settle_mixer(complete, snapshot.mixer);
+  auto &engine = h->output.engine;
+  const auto next = h->sequence + 1;
+  const auto id = static_cast<tr::MixerDeck>(c->slot);
+  const tr::MixerAssignment assignment{c->source, c->generation};
+  tr::SignedStemPage page{c->source_frames, c->first_frame, c->frames, {}, c->traversal};
+  if (c->operation == SQ_TRANSPORT_STEM_BIND || c->operation == SQ_TRANSPORT_STEM_REFILL)
+    std::copy_n(c->samples, page.samples.size(), page.samples.begin());
+  bool admitted = false;
+  auto &result = h->stem_result;
+  result = {};
+  switch (c->operation) {
+    case SQ_TRANSPORT_STEM_BIND:
+      admitted = engine.bindSignedStemPage(next, c->epoch, id, assignment, c->binding, page, &result);
+      break;
+    case SQ_TRANSPORT_STEM_REFILL:
+      admitted = engine.refillSignedStemPage(next, c->epoch, id, assignment, c->binding, page, result);
+      break;
+    case SQ_TRANSPORT_STEM_GAIN:
+      admitted = engine.setSignedStemGain(next, c->epoch, id, assignment, c->binding,
+                                           static_cast<tr::SignedStemChannel>(c->channel), c->gain, &result);
+      break;
+    case SQ_TRANSPORT_STEM_RETIRE:
+      admitted = engine.retireSignedStemPage(next, c->epoch, id, assignment, c->binding, &result);
+      break;
+  }
+  if (!admitted) return SQ_TRANSPORT_CORE_REJECTED;
+  h->pending_stem = next;
+  *sequence = h->structural = ++h->sequence;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_stem_read_v1(sq_transport_device *h, uint64_t owner,
+    uint64_t sequence, sq_transport_mixer_receipt_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  h->settle_stem(complete);
+  if (sequence == h->pending_stem) return SQ_TRANSPORT_BUSY;
+  if (sequence != h->completed_stem.sequence) return SQ_TRANSPORT_STALE_SOURCE;
+  *out = mixer_receipt(complete, h->completed_stem);
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_wet_enable_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_wet_scope_v1 *s, uint64_t *token) {
+  if (!token) return SQ_TRANSPORT_INVALID;
+  *token = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!s || !s->epoch || (!s->slots[0].binding && !s->slots[1].binding)) return SQ_TRANSPORT_INVALID;
+  if (s->epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  const auto complete = h->output.engine.completedStructuralSequence();
+  if (complete != h->structural) return SQ_TRANSPORT_BUSY;
+  if (s->structural_sequence != complete) return SQ_TRANSPORT_STALE_TRAVERSAL;
+  if (complete > (UINT64_MAX >> 3)) return SQ_TRANSPORT_EXHAUSTED;
+  h->settle_stem(complete);
+  tr::Snapshot snapshot;
+  if (!h->output.engine.snapshot(snapshot)) return SQ_TRANSPORT_BUSY;
+  tr::SignedWetScope scope{complete, s->epoch, {}};
+  for (unsigned i = 0; i < SQ_TRANSPORT_SLOT_COUNT; ++i) {
+    const auto &key = s->slots[i];
+    const auto &deck = snapshot.decks[i];
+    const auto &slot = h->slots[i];
+    if (key.source != deck.identity || key.generation != deck.generation) return SQ_TRANSPORT_STALE_SOURCE;
+    if (key.traversal != deck.traversalRevision) return SQ_TRANSPORT_STALE_TRAVERSAL;
+    if (key.source) {
+      if (!slot.explicit_commit || !slot.file || slot.file->retiring || slot.file->state.phase == SQ_TRANSPORT_FILE_FAILED ||
+          slot.file->state.assignment_sequence != key.assignment) return SQ_TRANSPORT_STALE_SOURCE;
+    } else if (key.assignment || key.binding) return SQ_TRANSPORT_INVALID;
+    if (key.binding) {
+      if (deck.signedStemBinding != key.binding || deck.signedStemTraversal != key.traversal ||
+          key.binding <= h->last_armed[i] || !deck.playing || deck.cueReturnFrame >= 0 ||
+          deck.performance.loopOut >= 0 || deck.scratching || slot.rim || deck.rate != 1 ||
+          deck.sourceFrame < 0 || deck.sourceFrame >= slot.source.frames) return SQ_TRANSPORT_BAD_STATE;
+      const auto first = static_cast<uint64_t>(deck.sourceFrame);
+      const auto next = std::min(first + 1, slot.source.frames - 1);
+      if (first < deck.signedStemFirst || next >= deck.signedStemEnd) return SQ_TRANSPORT_BAD_STATE;
+    }
+    scope.slots[i] = {{key.source, key.generation, key.traversal}, key.assignment, key.binding};
+  }
+  if (!h->output.wet.arm(scope)) return SQ_TRANSPORT_BAD_STATE;
+  for (unsigned i = 0; i < SQ_TRANSPORT_SLOT_COUNT; ++i)
+    if (s->slots[i].binding) h->last_armed[i] = s->slots[i].binding;
+  *token = scope.token;
+  return SQ_TRANSPORT_OK;
+}
+
+sq_transport_result sq_transport_wet_current_v1(sq_transport_device *h, uint64_t owner,
+    uint64_t epoch, uint64_t token) {
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!token || !epoch) return SQ_TRANSPORT_INVALID;
+  if (epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  return h->output.wet.capture(epoch).token == token ? SQ_TRANSPORT_OK : SQ_TRANSPORT_STALE_SOURCE;
+}
+
+sq_transport_result sq_transport_wet_disable_v1(sq_transport_device *h, uint64_t owner,
+    uint64_t epoch, uint64_t token) {
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!token || !epoch) return SQ_TRANSPORT_INVALID;
+  if (epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  return h->output.wet.disable(token) ? SQ_TRANSPORT_OK : SQ_TRANSPORT_STALE_SOURCE;
+}
+
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+SQ_API uint64_t sq_ffi_test_wet_selected_end(sq_transport_device *h) {
+  return h->output.wet.selected_end();
+}
+
 // Drive a real Engine peer in the same output, without adding a public deck API.
 SQ_API uint64_t sq_ffi_test_play_file_peer(sq_transport_device *h, const float *pcm, uint32_t frames) {
   if (h->pending() || !h->output.engine.submit({tr::Operation::Assign, 1, h->sequence + 1, 1, 0,

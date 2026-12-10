@@ -1,4 +1,5 @@
 #include "soundq_transport_device.h"
+#include "soundq_deck_mixer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,10 @@ uint32_t sq_ffi_test_block();
 uint32_t sq_ffi_test_output_frames();
 int32_t sq_ffi_test_wait_signed_close_gate();
 void sq_ffi_test_finish_block();
+void sq_ffi_test_finish_during_wet_query();
+uint64_t sq_ffi_test_wet_selected_end(sq_transport_device *);
+int32_t sq_ffi_test_pause_signed();
+int32_t sq_ffi_test_signed_after_ack();
 int32_t sq_ffi_test_route(uint32_t, uint32_t, bool, bool, bool, bool);
 int32_t sq_ffi_test_route_nominal_rate(double);
 int32_t sq_ffi_test_interleaved(uint32_t, uint32_t, uint32_t);
@@ -348,6 +353,119 @@ struct Fixture {
     }
   }
 };
+
+sq_transport_wet_scope_v1 wet_scope(Fixture &f, uint64_t bind_a, uint64_t bind_b = 0) {
+  const auto s = f.poll();
+  sq_transport_wet_scope_v1 key{f.epoch, f.last, {}};
+  for (uint32_t slot : {a, b}) {
+    const auto &d = s.slots[slot];
+    key.slots[slot] = {d.transport.source_id, d.transport.generation, d.file.assignment_sequence,
+                      d.transport.traversal_revision, slot == a ? bind_a : bind_b};
+  }
+  return key;
+}
+uint64_t enable(Fixture &f, const sq_transport_wet_scope_v1 &key, sq_transport_result want = SQ_TRANSPORT_OK) {
+  uint64_t token = UINT64_MAX;
+  assert(sq_transport_wet_enable_v1(f.host, owner, &key, &token) == want);
+  assert(token == (want == SQ_TRANSPORT_OK ? key.structural_sequence : 0));
+  return token;
+}
+
+void signed_stem_windows(const std::array<std::string, 2> &paths) {
+  constexpr uint32_t a_frames = 1100, b_frames = 4096, refill_start = 900;
+  constexpr uint32_t vocals = 0, kick = 3;
+  // Independent fixture PCM, kept alive through final drain.
+  const auto member = [](uint32_t slot, uint32_t channel, uint32_t frame, uint32_t side, bool refill) {
+    const auto v = static_cast<int>(13 * slot + 7 * channel + (frame % 19) + 3 * side + (refill ? 8 : 1));
+    return (side ? -v : v) / 1024.f;
+  };
+  using Bank = std::array<std::vector<float>, 5>;
+  const auto make_bank = [&](uint32_t slot, uint32_t first, uint32_t frames, bool refill = false) {
+    Bank bank;
+    for (uint32_t c = 0; c < bank.size(); ++c) {
+      for (uint32_t i = first; i < first + frames; ++i) {
+        bank[c].push_back(member(slot, c, i, 0, refill));
+        bank[c].push_back(member(slot, c, i, 1, refill));
+      }
+    }
+    return bank;
+  };
+  const auto initial_a = make_bank(a, 0, a_frames);
+  const auto initial_b = make_bank(b, 0, b_frames);
+  const auto refill_a = make_bank(a, refill_start, b_frames, true);
+  Fixture f(paths);
+  f.setup();
+  const auto command = [&](uint32_t slot, uint32_t op, uint64_t token = 0) {
+    const auto s = f.poll().slots[slot];
+    return sq_transport_stem_command_v1{f.epoch, s.transport.source_id, s.transport.generation,
+        s.file.assignment_sequence, s.transport.traversal_revision, token, slot, op, 0, 0, 0, 0, {}, 0};
+  };
+  const auto submit = [&](const sq_transport_stem_command_v1 &c, sq_transport_result want = SQ_TRANSPORT_OK) {
+    uint64_t seq = UINT64_MAX;
+    const auto status = sq_transport_stem_submit_v1(f.host, owner, &c, &seq);
+    return f.admit(status, want, seq);
+  };
+  const auto page = [&](sq_transport_stem_command_v1 c, const Bank &bank, uint32_t first) {
+    c.source_frames = extent; c.first_frame = first; c.frames = static_cast<uint32_t>(bank[0].size() / 2);
+    for (uint32_t role = 0; role < bank.size(); ++role) c.samples[role] = bank[role].data();
+    return c;
+  };
+  const auto bind_a = page(command(a, SQ_TRANSPORT_STEM_BIND), initial_a, 0);
+  auto incomplete = bind_a;
+  incomplete.samples[4] = nullptr;
+  submit(incomplete, SQ_TRANSPORT_CORE_REJECTED);
+  auto stale = bind_a;
+  ++stale.assignment;
+  submit(stale, SQ_TRANSPORT_STALE_SOURCE);
+  f.render(1);
+  const auto a_token = submit(bind_a);
+  f.render(1); f.outcome(a_token);
+  const auto b_token = submit(page(command(b, SQ_TRANSPORT_STEM_BIND), initial_b, 0));
+  f.render(1); f.outcome(b_token);
+
+  const auto scope = wet_scope(f, a_token, b_token);
+  const auto grant = enable(f, scope);
+
+  const auto expect_mix = [&](uint32_t n, bool a_cut, bool b_cut, bool refilled = false) {
+    f.callback(n);
+    f.samples(n, [&](uint32_t, uint32_t side, double raw_a, double raw_b, float actual) {
+      const auto x = static_cast<uint32_t>(f.cursors[a]), y = static_cast<uint32_t>(f.cursors[b]);
+      if (a_cut && (refilled || x + 1 < a_frames)) {
+        const auto weight = refilled ? 1. : double(std::min(ramp, a_frames - 1 - x)) / ramp;
+        raw_a -= weight * member(a, vocals, x, side, refilled);
+      }
+      if (b_cut && x + 1 < a_frames) raw_b -= member(b, kick, y, side, false);
+      Fixture::exact(actual, raw_a + raw_b);
+    });
+    f.check_clocks();
+  };
+  auto cut_a = command(a, SQ_TRANSPORT_STEM_GAIN, a_token);
+  cut_a.channel = vocals; cut_a.gain = 0;
+  const auto a_gain = submit(cut_a);
+  f.advance_ramp(); f.outcome(a_gain);
+  expect_mix(16, true, false);
+  auto cut_b = command(b, SQ_TRANSPORT_STEM_GAIN, b_token);
+  cut_b.channel = kick; cut_b.gain = 0;
+  const auto b_gain = submit(cut_b);
+  f.advance_ramp(); f.outcome(b_gain);
+  assert(f.cursors[a] + 1 < a_frames && f.cursors[a] + 160 >= a_frames);
+  expect_mix(16, true, true);
+  expect_mix(160, true, true); // tapered prefix, then raw A+B in the genuine gap
+  expect_mix(8, false, false);
+  assert(sq_transport_wet_disable_v1(f.host, owner, f.epoch, grant) == SQ_TRANSPORT_OK);
+
+  const auto reloaded = submit(page(command(a, SQ_TRANSPORT_STEM_REFILL, a_token), refill_a, refill_start));
+  expect_mix(19, false, false); f.outcome(reloaded);
+  enable(f, wet_scope(f, a_token, b_token), SQ_TRANSPORT_BAD_STATE);
+  const auto retired_a = submit(command(a, SQ_TRANSPORT_STEM_RETIRE, a_token));
+  expect_mix(19, false, false); f.outcome(retired_a);
+  const auto retired_b = submit(command(b, SQ_TRANSPORT_STEM_RETIRE, b_token));
+  expect_mix(19, false, false); f.outcome(retired_b);
+}
+
+#include "signed_wet_return.hpp"
+#include "signed_wet_performance.hpp"
+#include "signed_wet_taper.hpp"
 
 void check_ramp(Fixture &f, uint32_t n, unsigned offset,
     double from_a, double from_b, double to_a, double to_b) {
@@ -2384,6 +2502,11 @@ int main(int argc, char **argv) {
   assert(argc == 3 || argc == 4);
   const std::string test(argv[2]);
   const bool compare_predecessor = argc == 4 && std::strcmp(argv[3], "--compare-predecessor") == 0;
+  constexpr std::array performance_cases{"stem_cue_A", "stem_cue_B", "stem_rim_A", "stem_rim_B", "stem_top_A", "stem_top_B", "stem_range_A", "stem_range_B"};
+  if (std::find(performance_cases.begin(), performance_cases.end(), test) != performance_cases.end()) {
+    wet_performance(argv[1], test, argc == 4 ? argv[3] : nullptr);
+    return 0;
+  }
   constexpr std::array release_cases{
       "close_release_a_end", "close_release_a_cancel", "close_release_b_end", "close_release_b_cancel",
       "close_release_mixed", "close_release_forward_unsettled", "close_release_settled_a", "close_release_settled_b",
@@ -2423,6 +2546,14 @@ int main(int argc, char **argv) {
   constexpr char vacant_prefix[] = "vacant_continue_";
   const bool vacant = test.rfind(vacant_prefix, 0) == 0;
   const auto vacant_mode = vacant ? test.substr(sizeof(vacant_prefix) - 1) : std::string{};
+  constexpr char wet_prefix[] = "wet_return_";
+  const bool wet = test.rfind(wet_prefix, 0) == 0;
+  const auto wet_mode = wet ? test.substr(sizeof(wet_prefix) - 1) : std::string{};
+  if (wet && !wet_return_case(wet_mode)) return 2;
+  constexpr char taper_prefix[] = "wet_taper_";
+  const bool taper = test.rfind(taper_prefix,0) == 0;
+  const auto taper_mode = taper ? test.substr(sizeof(taper_prefix)-1) : std::string{};
+  if (taper && !wet_taper_case(taper_mode)) return 2;
   if (vacant && std::find(vacant_cases.begin(), vacant_cases.end(), vacant_mode) == vacant_cases.end()) return 2;
   if (argc == 4 && !(compare_predecessor && (test == "played_discrete" || vacant_positive(vacant_mode)))) return 2;
   std::string dir = std::string(argv[1]) + "/host-mixer-XXXXXX";
@@ -2447,6 +2578,9 @@ int main(int argc, char **argv) {
   } else if (vacant) vacant_status = vacant_continue(paths, vacant_mode, argv[1], compare_predecessor);
   else if (test == "crossfader") crossfader(paths);
   else if (test == "headroom") { headroom(paths); headroom_spectrum(paths); }
+  else if (test == "signed_stem_windows") signed_stem_windows(paths);
+  else if (wet) wet_return(paths, wet_mode);
+  else if (taper) wet_taper(paths, taper_mode);
   else if (test == "strips") strips(paths);
   else if (test == "strip_gain") passed = strip_gain(paths);
   else if (test == "custody") custody(paths);
