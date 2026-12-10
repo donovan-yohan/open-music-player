@@ -334,7 +334,9 @@ struct Engine::Impl {
     std::array<Deck, 4> decks{};
     std::array<ProducerDeck, 4> producerDecks{}; // serialized control producer only
     std::array<std::optional<mixer::DeckMixer>, 2> wetStrips{};
-    std::array<uint32_t, 2> wetCoverage{};
+    // Both forks return to raw together, so slew one weight against the
+    // earliest member-page edge on the two independently advancing cursors.
+    uint32_t wetCoverage = 0;
     uint64_t wetToken = 0; // render-consumer only, never installed back into raw
     struct Stem {
         PreparedStemKey key{};
@@ -607,8 +609,8 @@ struct Engine::Impl {
             const auto& deck = decks[slot];
             return mixerMatches(update.assignments[slot], deck.source.identity, deck.generation);
         };
-        mixerReceipt = {envelope.command.sequence, update.epoch, MixerResult::Refused};
         if (update.signedStemResult) *update.signedStemResult = WindowResult::Refused;
+        else mixerReceipt = {envelope.command.sequence, update.epoch, MixerResult::Refused};
         if (schedule || !mixerEpoch || update.epoch != mixerEpoch) { reject(); return; }
         const auto strip = [&](uint32_t slot) -> mixer::DeckMixer& {
             auto& current = decks[slot].strip;
@@ -646,13 +648,13 @@ struct Engine::Impl {
                 const bool protect = key && key->binding && key->binding == d.signedStems.binding &&
                     key->key == MasterSlotKey{d.source.identity, d.generation, d.traversalRevision} &&
                     key->assignment == d.assignmentSequence;
-                if (!applySignedStems(d, update.target, envelope.command.sequence, protect, wetCoverage[i])) {
+                if (!applySignedStems(d, update.target, envelope.command.sequence, protect, wetCoverage)) {
                     reject(); return;
                 }
             }
         }
-        mixerReceipt.result = MixerResult::Applied;
         if (update.signedStemResult) *update.signedStemResult = WindowResult::Applied;
+        else mixerReceipt.result = MixerResult::Applied;
         appliedSequence = std::max(appliedSequence, envelope.command.sequence);
     }
     MasterRoute settledMasterRoute(bool ending = false) const noexcept {
@@ -2304,7 +2306,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     if (p.wetToken != token) {
         p.wetToken = token;
         p.wetStrips = {};
-        p.wetCoverage.fill(stemRampFrames);
+        p.wetCoverage = stemRampFrames;
         // Seed before FIFO filter targets: the raw filter may already be hot.
         if (scope) for (unsigned i = 0; i < 2; ++i) if (scope->slots[i].binding) {
             if (p.decks[i].strip) p.wetStrips[i] = p.decks[i].strip;
@@ -2445,12 +2447,13 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         double left = 0; double right = 0;
         double cueLeft = 0, cueRight = 0;
         bool eqLeft = false, eqRight = false;
-        unsigned signedTaps = 0, signedSummands = 0;
+        unsigned signedTaps = 0, signedSummands = 0, wetSummands = 0;
         uint32_t exitFrames = 0;
         bool contributes[2]{};
         double wetLeft = 0, wetRight = 0, wetCueLeft = 0, wetCueRight = 0;
         uint32_t renderedWet = 0;
         bool gap = false;
+        auto weight = stemRampFrames;
         if (candidate) for (unsigned i = 0; i < 2; ++i) if (wetMask & (1U << i)) {
             const auto& d = p.decks[i];
             if (!d.playing || d.cursor < 0 || d.cursor >= d.source.frames) { candidate = false; break; }
@@ -2464,8 +2467,9 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                     candidate = false; break;
                 }
                 gap = true;
-            }
+            } else weight = std::min(weight, SignedStemMix::weight(page, index, p.wetCoverage));
         }
+        if (candidate) p.wetCoverage = gap ? 0 : weight;
         const bool boundaryReady=p.schedule || p.boundarySample();
         const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
             p.advancesBoundary(p.decks[p.boundary.out].playing, p.boundary.begun, p.boundary.elapsed);
@@ -2531,8 +2535,6 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             const bool fork = scopedSlot && !gap;
             double wl = l, wr = r;
             if (fork) {
-                const auto& page = d.signedStems.page;
-                const auto weight = p.wetCoverage[slot] = SignedStemMix::weight(page, index, p.wetCoverage[slot]);
                 d.signedStems.sample(d.traversalRevision, index, next, fraction, wl, wr, double(weight) / stemRampFrames);
                 auto& strip = *p.wetStrips[slot];
                 strip.advance();
@@ -2575,8 +2577,9 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             }
             if (candidate && !gap) {
                 // Same deck order and pre-narrowing peer summand as raw.
-                wetLeft += mainLevel * (fork ? wl : l);
-                wetRight += mainLevel * (fork ? wr : r);
+                const auto ml = mainLevel * (fork ? wl : l), mr = mainLevel * (fork ? wr : r);
+                wetLeft += ml; wetRight += mr;
+                if (signedPair && counts(ml, mr)) ++wetSummands;
                 if (fork && d.cueReturnFrame < 0 && !d.firstNonSilentRenderNanos)
                     candidate &= audible(mainLevel * l, mainLevel * r) == audible(mainLevel * wl, mainLevel * wr);
             }
@@ -2677,7 +2680,11 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 const auto wr = gap ? static_cast<float>(right) : static_cast<float>(wetRight);
                 candidate = renderedWet == wetMask && std::isfinite(wl) && std::isfinite(wr) &&
                     std::isfinite(left) && std::isfinite(right) &&
-                    (!signedPair || (p.overlapGain == 1 && std::max({std::abs(left), std::abs(right), std::abs(wetLeft), std::abs(wetRight)}) <= 1));
+                    // Solo (including a paused or muted signed peer) has no
+                    // overlap limiter. Keep finite solo headroom on either bus;
+                    // refuse to substitute an unprotected overlapping sum.
+                    (signedSummands != 2 || (p.overlapGain == 1 && std::max(std::abs(left), std::abs(right)) <= 1)) &&
+                    (wetSummands != 2 || (p.overlapGain == 1 && std::max(std::abs(wetLeft), std::abs(wetRight)) <= 1));
                 if (candidate) {
                     wet->tentativeMaster[offset] = wl; wet->tentativeMaster[offset + 1] = wr;
                     if (wet->tentativeCue) {
@@ -2707,7 +2714,6 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     // Installed pages cannot change inside a pull. The global gap ends that
     // recursive branch; seed the next attack from the continuing raw strips.
     if (candidate && endedInGap) {
-        p.wetCoverage.fill(0);
         for (unsigned i = 0; i < 2; ++i) if (wetMask & (1U << i)) {
             if (p.decks[i].strip) p.wetStrips[i] = p.decks[i].strip;
             else p.wetStrips[i].emplace();

@@ -376,6 +376,7 @@ void signed_stem_windows(const std::array<std::string, 2> &paths) {
   constexpr uint32_t vocals = 0, kick = 3;
   // Independent fixture PCM, kept alive through final drain.
   const auto member = [](uint32_t slot, uint32_t channel, uint32_t frame, uint32_t side, bool refill) {
+    if (slot == b && channel == kick) return side ? -.125f : .25f;
     const auto v = static_cast<int>(13 * slot + 7 * channel + (frame % 19) + 3 * side + (refill ? 8 : 1));
     return (side ? -v : v) / 1024.f;
   };
@@ -410,6 +411,12 @@ void signed_stem_windows(const std::array<std::string, 2> &paths) {
     for (uint32_t role = 0; role < bank.size(); ++role) c.samples[role] = bank[role].data();
     return c;
   };
+  const auto stem_outcome = [&](uint64_t seq, uint32_t outcome = SQ_TRANSPORT_MIXER_APPLIED) {
+    Receipt r{};
+    assert(sq_transport_stem_read_v1(f.host, owner, seq, &r) == SQ_TRANSPORT_OK);
+    assert(r.sequence == seq && r.output_stream_epoch == f.epoch && r.result == outcome &&
+           r.completed_structural_sequence == f.last && !r.reserved);
+  };
   const auto bind_a = page(command(a, SQ_TRANSPORT_STEM_BIND), initial_a, 0);
   auto incomplete = bind_a;
   incomplete.samples[4] = nullptr;
@@ -419,22 +426,26 @@ void signed_stem_windows(const std::array<std::string, 2> &paths) {
   submit(stale, SQ_TRANSPORT_STALE_SOURCE);
   f.render(1);
   const auto a_token = submit(bind_a);
-  f.render(1); f.outcome(a_token);
+  f.render(1); stem_outcome(a_token);
   const auto b_token = submit(page(command(b, SQ_TRANSPORT_STEM_BIND), initial_b, 0));
-  f.render(1); f.outcome(b_token);
+  f.render(1); stem_outcome(b_token);
 
   const auto scope = wet_scope(f, a_token, b_token);
   const auto grant = enable(f, scope);
 
-  const auto expect_mix = [&](uint32_t n, bool a_cut, bool b_cut, bool refilled = false) {
+  std::array<double, 2> last_covered{}, first_gap{};
+  const auto expect_mix = [&](uint32_t n, bool a_cut, bool b_cut) {
     f.callback(n);
     f.samples(n, [&](uint32_t, uint32_t side, double raw_a, double raw_b, float actual) {
       const auto x = static_cast<uint32_t>(f.cursors[a]), y = static_cast<uint32_t>(f.cursors[b]);
-      if (a_cut && (refilled || x + 1 < a_frames)) {
-        const auto weight = refilled ? 1. : double(std::min(ramp, a_frames - 1 - x)) / ramp;
-        raw_a -= weight * member(a, vocals, x, side, refilled);
+      const auto residual = actual - (raw_a + raw_b);
+      if (x + 2 == a_frames) last_covered[side] = residual;
+      if (x + 1 == a_frames) first_gap[side] = residual;
+      if (x + 1 < a_frames) {
+        const auto weight = double(std::min(ramp, a_frames - 1 - x)) / ramp;
+        if (a_cut) raw_a -= weight * member(a, vocals, x, side, false);
+        if (b_cut) raw_b -= weight * member(b, kick, y, side, false);
       }
-      if (b_cut && x + 1 < a_frames) raw_b -= member(b, kick, y, side, false);
       Fixture::exact(actual, raw_a + raw_b);
     });
     f.check_clocks();
@@ -442,25 +453,45 @@ void signed_stem_windows(const std::array<std::string, 2> &paths) {
   auto cut_a = command(a, SQ_TRANSPORT_STEM_GAIN, a_token);
   cut_a.channel = vocals; cut_a.gain = 0;
   const auto a_gain = submit(cut_a);
-  f.advance_ramp(); f.outcome(a_gain);
+  f.advance_ramp(); stem_outcome(a_gain);
   expect_mix(16, true, false);
   auto cut_b = command(b, SQ_TRANSPORT_STEM_GAIN, b_token);
   cut_b.channel = kick; cut_b.gain = 0;
   const auto b_gain = submit(cut_b);
-  f.advance_ramp(); f.outcome(b_gain);
+  f.advance_ramp(); stem_outcome(b_gain);
   assert(f.cursors[a] + 1 < a_frames && f.cursors[a] + 160 >= a_frames);
   expect_mix(16, true, true);
   expect_mix(160, true, true); // tapered prefix, then raw A+B in the genuine gap
   expect_mix(8, false, false);
+  for (unsigned ch : {0u, 1u}) {
+    assert(first_gap[ch] == 0 && std::abs(last_covered[ch]) > 0 && std::abs(last_covered[ch]) < .001);
+  }
+  printf("last covered master correction L/R %.9g/%.9g; first missing 0/0\n", last_covered[0], last_covered[1]);
+  f.outcome(0); // bind and gain also used only the stem lane
   assert(sq_transport_wet_disable_v1(f.host, owner, f.epoch, grant) == SQ_TRANSPORT_OK);
 
-  const auto reloaded = submit(page(command(a, SQ_TRANSPORT_STEM_REFILL, a_token), refill_a, refill_start));
-  expect_mix(19, false, false); f.outcome(reloaded);
+  // Runner has not read the fader yet. A consumed periodic refill, including
+  // a refused attempt, must not become the mixer's latest result.
+  const auto level = f.submit(f.strip(fader, b, .5)); f.advance_ramp();
+  const auto refill = page(command(a, SQ_TRANSPORT_STEM_REFILL, a_token), refill_a, refill_start);
+  const auto reloaded = submit(refill);
+  assert(sq_ffi_test_hold_signed(19, 3) == 0);
+  Receipt pending{};
+  assert(sq_transport_stem_read_v1(f.host, owner, reloaded, &pending) == SQ_TRANSPORT_BUSY && !pending.sequence);
+  sq_ffi_test_finish_block(); f.exact_samples(19, 1, .5);
+  stem_outcome(reloaded); f.outcome(level);
+  assert(f.read().completed_structural_sequence == reloaded);
+  printf("post-refill frontier %llu; exact fader receipt %llu\n",
+         (unsigned long long)reloaded, (unsigned long long)level);
+  auto wrong_binding = refill; wrong_binding.binding = b_token;
+  const auto refused = submit(wrong_binding);
+  f.render(19, 1, .5); stem_outcome(refused, SQ_TRANSPORT_MIXER_REFUSED); f.outcome(level);
+  assert(sq_transport_stem_read_v1(f.host, owner, reloaded, &pending) == SQ_TRANSPORT_STALE_SOURCE && !pending.sequence);
   enable(f, wet_scope(f, a_token, b_token), SQ_TRANSPORT_BAD_STATE);
   const auto retired_a = submit(command(a, SQ_TRANSPORT_STEM_RETIRE, a_token));
-  expect_mix(19, false, false); f.outcome(retired_a);
+  f.render(19, 1, .5); stem_outcome(retired_a); f.outcome(level);
   const auto retired_b = submit(command(b, SQ_TRANSPORT_STEM_RETIRE, b_token));
-  expect_mix(19, false, false); f.outcome(retired_b);
+  f.render(19, 1, .5); stem_outcome(retired_b); f.outcome(level);
 }
 
 #include "signed_wet_return.hpp"

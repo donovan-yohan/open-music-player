@@ -1,12 +1,13 @@
 // Same device and four published C entry points as the whole-return fixture.
 // Distinct, reproducible member PCM is generated independently of raw WAVs.
 bool wet_taper_case(const std::string &name) {
-  constexpr std::array modes{"resume", "extension", "withdraw", "fault", "split", "seek", "peer"};
+  constexpr std::array modes{"resume", "peer_edge", "extension", "withdraw", "fault", "split", "seek", "peer"};
   return std::find(modes.begin(), modes.end(), name) != modes.end();
 }
 void wet_taper(const std::array<std::string, 2> &paths, const std::string &mode) {
   using namespace soundq::transport::mixer;
-  constexpr uint32_t pull = 17, quantum = 31, a_end = 2900, b_end = 8600, next_end = 7700;
+  constexpr uint32_t pull = 17, quantum = 31, a_end = 2900, next_end = 7700;
+  const uint32_t b_end = mode == "peer_edge" ? 3600 : 8600;
   constexpr std::array<double,5> gains{0., .25, .5, .75, .125};
   const auto member = [](unsigned slot, unsigned role, uint32_t i, unsigned ch, bool fresh) {
     const auto n = int((i * (71 + role * 12 + 4 * ch) + 37 * role + (fresh ? 111 : 0) + slot * 23) % 983);
@@ -67,7 +68,7 @@ void wet_taper(const std::array<std::string, 2> &paths, const std::string &mode)
           for (auto slot : {a,b}) {
             const auto x = index[slot];
             const auto t = f.cursors[slot] - x;
-            weight[slot] = std::min({ramp, weight[slot]+1, end[slot]-1-x});
+            weight[slot] = std::min({ramp, weight[slot]+1, end[a]-1-index[a], end[b]-1-index[b]});
             for (U role = 0; role < gains.size(); ++role) {
               const bool new_bank = fresh[slot];
               const double correction = (gains[role]-1.) * (double(weight[slot])/ramp);
@@ -151,9 +152,20 @@ void wet_taper(const std::array<std::string, 2> &paths, const std::string &mode)
     while (U(f.cursors[a]) < at) step(std::min(64u,at-U(f.cursors[a])),true);
     assert(U(f.cursors[a]) == at);
   };
+  if (mode == "peer_edge") {
+    // The other independently phased cursor is the first to lose coverage.
+    const auto prefix = 12u;
+    run_to(U(f.cursors[a]) + b_end - U(f.cursors[b]) - 1 - prefix);
+    const auto cutoff = f.rendered + prefix;
+    phase = "B_first_missing";
+    step(quantum,true); assert(selected() == cutoff && U(f.cursors[a])+1 < a_end);
+    step(quantum,true); assert(selected() == cutoff);
+    disable(); step(quantum);
+    return;
+  }
   run_to(a_end-ramp);
   phase = "first_covered_taper";
-  step(quantum,true); assert(weight[a] == 449 && weight[b] == 480);
+  step(quantum,true); assert(weight[a] == 449 && weight[b] == 449);
   const auto first = U(f.cursors[a]);
   auto short_bank = bank(a,first,first+2,true);
   auto s = submit(page(command(a,SQ_TRANSPORT_STEM_REFILL,ka),short_bank,first));

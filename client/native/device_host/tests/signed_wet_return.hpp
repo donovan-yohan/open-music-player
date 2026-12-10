@@ -2,7 +2,7 @@
 // is substituted: calls below exercise the public signed producer and Render.
 bool wet_return_case(const std::string &name) {
   constexpr std::array cases{"current", "fifo", "snapshot", "split", "cas", "selected", "fault_stereo", "fault_quad",
-      "fault_late", "pause_stereo", "pause_quad", "over_cap", "refill", "refill_split", "peer", "traversal", "epoch_split"};
+      "fault_late", "solo_peak", "pause_stereo", "pause_quad", "over_cap", "refill", "refill_split", "peer", "traversal", "epoch_split"};
   return std::find(cases.begin(), cases.end(), name) != cases.end();
 }
 void wet_return(const std::array<std::string, 2> &paths, const std::string &mode) {
@@ -13,8 +13,10 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
   assert(dladdr(dlsym(RTLD_DEFAULT, "sq_transport_wet_enable_v1"), &image));
   printf("%s: loaded %s\n", mode.c_str(), image.dli_fname);
   fflush(stdout);
-  const bool quad = mode != "fault_stereo" && mode != "pause_stereo" && mode != "peer" && mode != "traversal";
-  const auto member = [](uint64_t frame, unsigned side, bool refill) {
+  const bool quad = mode != "solo_peak" && mode != "fault_stereo" && mode != "pause_stereo" && mode != "peer" && mode != "traversal";
+  const auto member = [&](uint64_t frame, unsigned side, bool refill) {
+    // Subtract an opposing member: solo peak exceeds unity, while raw fits.
+    if (mode == "solo_peak") return side ? .375f : -1.25f;
     const int v = 300 + static_cast<int>((frame * (side ? 71 : 103) + (refill ? 19 : 0)) % 899);
     return (side ? -v : v) / 8192.f;
   };
@@ -34,6 +36,9 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
   auto successor = bank(0, 6000, true);
   Fixture f(paths, rate, {1, 1}, quad, pull);
   f.setup();
+  if (mode == "solo_peak") {
+    f.control(b, SQ_TRANSPORT_PAUSE); f.playing[b] = false; f.render(1);
+  }
   const auto control_rate = *ControlRate::fromHz(rate);
   std::array<DeckMixer, 2> raw{};
   DeckMixer tentative;
@@ -184,7 +189,16 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
   assert(sq_transport_wet_disable_v1(f.host, owner, f.epoch, grant + 1) == SQ_TRANSPORT_STALE_SOURCE);
   const auto disable = [&] { assert(sq_transport_wet_disable_v1(f.host, owner, f.epoch, grant) == SQ_TRANSPORT_OK); };
   phase = "held_return";
-  if (mode == "current") {
+  if (mode == "solo_peak") {
+    // A signed but paused B did not advance or participate in overlap.
+    const auto peak = std::max(sq_ffi_test_sample(0), sq_ffi_test_sample(2));
+    assert(peak > 1);
+    printf("paused-peer selected solo sample %.9g\n", double(peak));
+    // Now both nonzero summands really would overdrive the tentative bus:
+    // return the exact, still in-range Original Mix and retire the grant.
+    f.control(b, SQ_TRANSPORT_PLAY); f.playing[b] = true;
+    step(split); step(split);
+  } else if (mode == "current") {
     assert(sq_transport_wet_current_v1(f.host, owner + 1, f.epoch, grant) == SQ_TRANSPORT_WRONG_OWNER);
     assert(sq_transport_wet_current_v1(f.host, owner, f.epoch + 1, grant) == SQ_TRANSPORT_STALE_EPOCH);
     assert(current(0) == SQ_TRANSPORT_INVALID && current(grant + 1) == SQ_TRANSPORT_STALE_SOURCE);

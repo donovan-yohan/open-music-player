@@ -473,7 +473,10 @@ public:
     // A successful bind starts at unity; its token is its sequence. Use zero
     // expectedBinding only before the first bind in the exact assignment and
     // epoch. Retire keeps a tombstone: the next bind still compares that token.
-    // Serialize with mixer commands when observing the single mixer receipt.
+    // A supplied result receives this command's outcome instead of updating
+    // snapshot.mixer. Keep it alive and read it only after acquiring the
+    // post-block frontier. Without a result, serialize with mixer commands
+    // when observing the shared mixer receipt.
     // A gain ACK means the target was installed, not that its ramp settled.
     // A bind returning false takes no new borrow. Keep all five admitted PCM
     // ranges immutable and alive while queued or bound. For a mixer command,

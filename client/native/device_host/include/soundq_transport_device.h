@@ -471,7 +471,8 @@ SQ_API sq_transport_result sq_transport_mixer_entrance_submit_v1(sq_transport_de
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
  * zero sequence/epoch; otherwise epoch is the submitted epoch, even on
- * REFUSED. Pre-admission refusals do not change it. Match result, sequence
+ * REFUSED. Stem commands advance the frontier but report only to stem_read.
+ * Pre-admission refusals do not change the receipt. Match result, sequence
  * and epoch. This read does not service file workers; continue poll_v2. */
 SQ_API sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *host, uint64_t owner,
     sq_transport_mixer_receipt_v1 *out);
