@@ -66,6 +66,33 @@ class LibraryService {
     'analysis_updated_at',
   ];
 
+  static const deckListFields = [...libraryListFields, 'source_revision'];
+
+  /// The ordinary page's inferred total is not evidence of an exact match.
+  Future<Track?> getExactDeckTrack(int trackId) async {
+    if (trackId <= 0) return null;
+    final response = await _apiClient
+        .get<Map<String, dynamic>>('/library', queryParameters: {
+      'track_id': trackId.toString(),
+      'limit': '1',
+      'offset': '0',
+      'fields': deckListFields.join(','),
+    });
+    final data = response.data;
+    if (data == null || data['total'] is! int || data['total'] != 1) {
+      return null;
+    }
+    final rows = data['tracks'];
+    if (rows is! List || rows.length != 1) return null;
+    final row = rows.single;
+    if (row is! Map<String, dynamic> ||
+        row['id'] is! int ||
+        row['id'] != trackId) {
+      return null;
+    }
+    return Track.fromLibraryJson(row);
+  }
+
   /// Loads every library track whose `artist` exactly matches [artist], via the
   /// `GET /library?artist=` filter. Parses the `{tracks, total, ...}` envelope
   /// into shared [Track]s. [limit] is generous so an artist's full local
@@ -116,6 +143,7 @@ class LibraryService {
     String? sort,
     String? order,
     bool? mbVerified,
+    int? trackId,
     List<String>? fields,
     bool liked = false,
     String? genre,
@@ -127,6 +155,7 @@ class LibraryService {
       'offset': offset.toString(),
       if (sort != null) 'sort': sort,
       if (order != null) 'order': order,
+      if (trackId != null) 'track_id': trackId.toString(),
       if (mbVerified != null) 'mb_verified': mbVerified.toString(),
       if (fields != null && fields.isNotEmpty) 'fields': fields.join(','),
       if (liked) 'liked': 'true',

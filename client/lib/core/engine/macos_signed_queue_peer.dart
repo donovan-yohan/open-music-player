@@ -537,6 +537,7 @@ extension _OccupiedQueue on _SignedQueue {
   Future<SignedQueueMixerOutcome> _setMixer(MacosSignedQueueDeckA? primary,
       MacosSignedQueueDeckB? peer, double value, bool Function() ownerCurrent,
       {(DesktopDjSlot, SignedQueueToneControl)? tone,
+      bool entrance = false,
       bool Function()? canSubmit,
       SignedQueueFLX4Command? flx4Intent}) async {
     final slot = tone?.$1;
@@ -566,8 +567,13 @@ extension _OccupiedQueue on _SignedQueue {
         ? SignedQueueMixerOutcome.uncertain
         : SignedQueueMixerOutcome.refused;
     try {
+      final previous = _crossfaderSequence;
       final state = await _command('mixerState');
       if (!current() ||
+          (entrance &&
+              (previous <= 0 ||
+                  state['mixInVersion'] is! int ||
+                  state['mixInVersion'] != 1)) ||
           canSubmit?.call() == false ||
           flx4Intent?.canSubmit() == false ||
           !_matchesMixerState(state, key.epoch, a, b, control: control)) {
@@ -581,6 +587,7 @@ extension _OccupiedQueue on _SignedQueue {
       final arguments = <String, Object>{
         'outputEpoch': key.epoch,
         'operation': control?.name ?? 'crossfader',
+        if (entrance) 'previousCrossfader': previous,
         if (flx4Intent != null) 'flx4Intent': flx4Intent.id,
         'value': value,
         if (slot != null) 'slot': slot.name.toUpperCase(),
@@ -597,7 +604,8 @@ extension _OccupiedQueue on _SignedQueue {
           return missed();
         }
         possiblyAdmitted = true;
-        admission = await _command('mixerSubmit', arguments);
+        admission = await _command(
+            entrance ? 'mixerEntrance' : 'mixerSubmit', arguments);
         if (admission['token'] != _token) return missed();
         if (!_supportsNativeCrossfader ||
             admission['status'] != 'pending' ||
@@ -653,7 +661,7 @@ extension _OccupiedQueue on _SignedQueue {
       }
       return missed();
     } on PlatformException catch (error) {
-      if (flx4Intent != null && _expiredFLX4(error)) {
+      if ((entrance || flx4Intent != null) && _expiredFLX4(error)) {
         possiblyAdmitted = false;
       }
       return missed();
@@ -682,6 +690,7 @@ extension _OccupiedQueue on _SignedQueue {
     final revision = _pairRevision, aRevision = _revision;
     bool current() =>
         ownerCurrent() &&
+        !_hasCueContact &&
         _ownsPair(key, primary, peer) &&
         _pairRevision == revision &&
         _revision == aRevision;
@@ -707,6 +716,7 @@ extension _OccupiedQueue on _SignedQueue {
           straight: _straight?.promoted == true);
       if (!current() ||
           b == null ||
+          b.cueAudition ||
           b.playing != priorB.playing ||
           b.sequence != a.sequence ||
           a.sequence < _pairFrontier ||

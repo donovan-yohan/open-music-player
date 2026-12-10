@@ -127,27 +127,56 @@ final class FLX4TransportControl {
 
   enum BasicSlot: String { case a = "A", b = "B", pair }
 
-  fileprivate enum BasicControl: CaseIterable {
-    case playA, playB, crossfader, faderA, faderB, gainA, gainB
+  enum StripControl: String, CaseIterable {
+    case fader, gain, filter, eqHigh, eqMid, eqLow
+
+    var opcode: UInt32 {
+      switch self {
+      case .fader: return UInt32(SQ_TRANSPORT_MIXER_FADER)
+      case .gain: return UInt32(SQ_TRANSPORT_MIXER_GAIN)
+      case .filter: return UInt32(SQ_TRANSPORT_MIXER_FILTER)
+      case .eqHigh: return UInt32(SQ_TRANSPORT_MIXER_EQ_HIGH)
+      case .eqMid: return UInt32(SQ_TRANSPORT_MIXER_EQ_MID)
+      case .eqLow: return UInt32(SQ_TRANSPORT_MIXER_EQ_LOW)
+      }
+    }
   }
 
-  fileprivate struct HotCueContact: Hashable {
+  fileprivate enum BasicControl: Hashable {
+    case playA, playB, crossfader, strip(BasicSlot, StripControl), pflA, pflB
+    static let allCases: [Self] = [.playA, .playB, .crossfader] +
+      StripControl.allCases.flatMap { [.strip(.a, $0), .strip(.b, $0)] } + [.pflA, .pflB]
+  }
+
+  fileprivate struct DiscreteContact: Hashable {
     let slot: BasicSlot
     let note: UInt8
   }
 
   fileprivate struct HotCueEdge {
-    let contact: HotCueContact
+    let contact: DiscreteContact
     let clear: Bool
   }
 
   fileprivate enum BasicAction {
-    case play(BasicSlot), crossfader(Double), fader(BasicSlot, Double), gain(BasicSlot, Double), hotCue(HotCueEdge)
+    case play(BasicSlot), pfl(BasicSlot), crossfader(Double), strip(BasicSlot, StripControl, Double), hotCue(HotCueEdge)
+
+    case transportCue(DiscreteContact, Int64)
+    case manualLoop(DiscreteContact, String, traversal: Int64, markSequence: Int64)
+
+    var contact: DiscreteContact? {
+      switch self {
+      case .manualLoop(let contact, _, _, _), .transportCue(let contact, _): return contact
+      case .hotCue(let edge): return edge.contact
+      default: return nil
+      }
+    }
 
     var slot: BasicSlot {
       switch self {
-      case .play(let slot), .fader(let slot, _), .gain(let slot, _): return slot
+      case .play(let slot), .pfl(let slot), .strip(let slot, _, _): return slot
       case .crossfader: return .pair
+      case .manualLoop(let contact, _, _, _), .transportCue(let contact, _): return contact.slot
       case .hotCue(let edge): return edge.contact.slot
       }
     }
@@ -155,17 +184,17 @@ final class FLX4TransportControl {
     var control: BasicControl? {
       switch self {
       case .play(let slot): return slot == .a ? .playA : .playB
+      case .pfl(let slot): return slot == .a ? .pflA : .pflB
       case .crossfader: return .crossfader
-      case .fader(let slot, _): return slot == .a ? .faderA : .faderB
-      case .gain(let slot, _): return slot == .a ? .gainA : .gainB
-      case .hotCue: return nil
+      case .strip(let slot, let op, _): return .strip(slot, op)
+      case .manualLoop, .transportCue, .hotCue: return nil
       }
     }
 
     var value: Double? {
       switch self {
-      case .crossfader(let value), .fader(_, let value), .gain(_, let value): return value
-      case .play, .hotCue: return nil
+      case .crossfader(let value), .strip(_, _, let value): return value
+      case .play, .pfl, .manualLoop, .transportCue, .hotCue: return nil
       }
     }
 
@@ -193,13 +222,18 @@ final class FLX4TransportControl {
       if let b { result["slotB"] = wire(b) }
       switch action {
       case .play: break
+      case .pfl: result["operation"] = "pfl"
       case .crossfader(let value): result["value"] = value
-      case .gain(_, let value):
-        result["operation"] = "gain"
+      case .strip(_, let op, let value):
+        result["operation"] = op.rawValue
         result["value"] = value
-      case .fader(_, let value):
-        result["operation"] = "fader"
-        result["value"] = value
+      case .transportCue(_, let traversal):
+        result["operation"] = "cuePress"
+        result["traversalRevision"] = traversal
+      case .manualLoop(_, let operation, let traversal, let sequence):
+        result["loopMarkSequence"] = sequence
+        result["operation"] = operation
+        result["traversalRevision"] = traversal
       case .hotCue(let edge):
         result["pad"] = Int(edge.contact.note) + 1
         result["clear"] = edge.clear
@@ -623,10 +657,16 @@ final class FLX4TransportControl {
   // the incumbent command. Checking at native submit also fences the time
   // an intent spent waiting in Flutter or behind another native receipt.
   func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                      nativeCrossfader: Bool = false) -> BasicIntent? {
+                      nativeCrossfader: Bool = false, pflInput: Bool = false) -> BasicIntent? {
     dispatchPrecondition(condition: .onQueue(lane))
     guard claim != nil, !driverRevoked, !rightParked else { return nil }
-    return inbox.pollBasicInput(visit: visit, a: a, b: b, now: clock(), nativeCrossfader: nativeCrossfader)
+    return inbox.pollBasicInput(visit: visit, a: a, b: b, now: clock(), nativeCrossfader: nativeCrossfader, pflInput: pflInput)
+  }
+
+  func pollBrowse(visit: Int64, revision: Int64) -> [String: Any]? {
+    dispatchPrecondition(condition: .onQueue(lane))
+    guard claim != nil, !driverRevoked, !rightParked else { return nil }
+    return inbox.pollBrowse(visit: visit, revision: revision, now: clock())
   }
 
   func hasPhysicalCrossfaderVisit(_ visit: Int64) -> Bool {
@@ -640,10 +680,29 @@ final class FLX4TransportControl {
   }
 
   func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey? = nil,
-                       b: FLX4MixerStripKey? = nil, value: Double? = nil, gain: Bool = false, hotCue: Bool = false,
-                        preparedHotCue: Bool = false) -> Bool {
+                       b: FLX4MixerStripKey? = nil, value: Double? = nil, strip: StripControl? = nil, pfl: Bool = false, hotCue: Bool = false,
+                        preparedHotCue: Bool = false, loop: String? = nil, traversal: Int64? = nil) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, gain: gain, hotCue: hotCue, now: clock(), preparedHotCue: preparedHotCue)
+    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, strip: strip, pfl: pfl, hotCue: hotCue, loop: loop, traversal: traversal, now: clock(), preparedHotCue: preparedHotCue)
+  }
+
+  func registerLoop(_ slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64, markSequence: Int64, four: String) {
+    dispatchPrecondition(condition: .onQueue(lane))
+    inbox.registerLoop(slot, key: key, traversal: traversal, markSequence: markSequence, four: four, now: clock())
+  }
+
+  func retireLoop(_ slot: BasicSlot) {
+    dispatchPrecondition(condition: .onQueue(lane))
+    inbox.retireLoop(slot)
+  }
+
+  func registerTransportCue(_ slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64) {
+    inbox.registerTransportCue(slot, key: key, traversal: traversal, now: clock())
+  }
+  var transportCueContacts: [String: String] { inbox.transportCueContacts }
+  func withCuePress(_ input: UUID?, _ id: UUID?, slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64,
+                    submit: () -> sq_transport_result) -> sq_transport_result? {
+    inbox.withCuePress(input, id, slot: slot, key: key, traversal: traversal, submit: submit)
   }
 
   var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
@@ -1112,16 +1171,71 @@ final class FLX4TransportControl {
     private var basicPending: [BasicControl: BasicIntent] = [:]
     private var basicIssued: [BasicControl: BasicIntent] = [:]
     // Physical contacts survive a track/visit/focus cutoff until release.
-    private var basicHeld: Set<BasicSlot> = []
-    private var basicEdgeTime: [BasicSlot: MIDITimeStamp] = [:]
+    private var basicHeld: Set<BasicControl> = []
+    private var basicEdgeTime: [BasicControl: MIDITimeStamp] = [:]
     private var basicAnalogTime: [BasicControl: MIDITimeStamp] = [:]
-    private var hotCueHeld: Set<HotCueContact> = []
-    private var hotCueEdgeTime: [HotCueContact: MIDITimeStamp] = [:]
+    private var discreteHeld: Set<DiscreteContact> = []
+    private var discreteEdgeTime: [DiscreteContact: MIDITimeStamp] = [:]
     // At most one pending down per physical pad. Other basic controls retain
     // their existing coalescing policy and cannot spend a pad's authority.
-    private var hotCuePending: [BasicIntent] = []
-    private var hotCueIssued: [HotCueContact: BasicIntent] = [:]
+    private var discretePending: [BasicIntent] = []
+    private var discreteIssued: [DiscreteContact: BasicIntent] = [:]
+    private struct BrowseTarget: Equatable {
+      let revision: Int64
+      let a: FLX4MixerStripStamp
+      let b: FLX4MixerStripStamp?
+    }
+    private var browseTarget: BrowseTarget?
+    private var browseSince: MIDITimeStamp = 0
+    private var browsePending: (action: String, steps: Int, time: MIDITimeStamp)?
+    private var browseHeld = Set<UInt8>()
+    private var browseEdgeTime: [UInt8: MIDITimeStamp] = [:]
     private var hotCueEpoch = UUID()
+    private var loopKeys: [BasicSlot: (key: FLX4MixerStripKey, traversal: Int64, markSequence: Int64, four: String, notBefore: MIDITimeStamp)] = [:]
+
+    func retireLoop(_ slot: BasicSlot) {
+      lock.lock(); defer { lock.unlock() }
+      loopKeys.removeValue(forKey: slot)
+    }
+
+    func registerLoop(_ slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64, markSequence: Int64, four: String, now: MIDITimeStamp) {
+      lock.lock(); defer { lock.unlock() }
+      if let old = loopKeys[slot], old.key == key, old.traversal == traversal, old.markSequence == markSequence, old.four == four { return }
+      loopKeys[slot] = (key, traversal, markSequence, four, now)
+    }
+
+    private var spentCue: [BasicSlot: UUID] = [:]
+    private var cueKeys: [BasicSlot: (key: FLX4MixerStripKey, traversal: Int64, notBefore: MIDITimeStamp)] = [:]
+    func registerTransportCue(_ slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64, now: MIDITimeStamp) {
+      lock.lock(); defer { lock.unlock() }
+      if let old = cueKeys[slot], old.key == key, old.traversal == traversal { return }
+      cueKeys[slot] = (key, traversal, now)
+    }
+    var transportCueContacts: [String: String] {
+      lock.lock(); defer { lock.unlock() }
+      var held: [String: String] = [:]
+      for (contact, offer) in discreteIssued where discreteHeld.contains(contact) {
+        if case .transportCue = offer.action { held[contact.slot.rawValue] = offer.id.uuidString }
+      }
+      return held
+    }
+    // The same packet lock linearizes physical Up (and route retirement)
+    // against the final nonblocking native admission, including staged Commit.
+    func withCuePress(_ input: UUID?, _ id: UUID?, slot: BasicSlot, key: FLX4MixerStripKey, traversal: Int64,
+                      submit: () -> sq_transport_result) -> sq_transport_result? {
+      lock.lock(); defer { lock.unlock() }
+      guard input == hotCueEpoch, !legacy, inputRouted, inputForeground else { return nil }
+      if let id {
+        let contact = DiscreteContact(slot: slot, note: 0x0c)
+        guard spentCue[slot] != id, discreteHeld.contains(contact), let offer = discreteIssued[contact], offer.id == id,
+          case .transportCue(_, let rev) = offer.action, rev == traversal,
+          let stamp = offer.a ?? offer.b, stamp.key == key, stamp == (slot == .a ? basicA : basicB)
+          else { return nil }
+      }
+      let result = submit()
+      if let id, result == SQ_TRANSPORT_OK { spentCue[slot] = id }
+      return result
+    }
 
     var routedHotCueEpoch: UUID? {
       lock.lock()
@@ -1276,14 +1390,17 @@ final class FLX4TransportControl {
 
     private func clearBasicInput() {
       hotCueEpoch = UUID()
+      spentCue.removeAll()
+      browseTarget = nil
+      browsePending = nil
       basicPending.removeAll()
       basicIssued.removeAll()
-      hotCuePending.removeAll()
-      hotCueIssued.removeAll()
+      discretePending.removeAll()
+      discreteIssued.removeAll()
     }
 
     func pollBasicInput(visit: Int64, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                        now: MIDITimeStamp, nativeCrossfader: Bool) -> BasicIntent? {
+                        now: MIDITimeStamp, nativeCrossfader: Bool, pflInput: Bool) -> BasicIntent? {
       lock.lock()
       defer { lock.unlock() }
       guard !legacy, inputRouted, visit >= basicVisit, visit > 0 else { return nil }
@@ -1312,16 +1429,17 @@ final class FLX4TransportControl {
       var next: (key: BasicControl, intent: BasicIntent)?
       for control in BasicControl.allCases {
         if self.nativeCrossfader && control == .crossfader { continue }
+        if !pflInput && (control == .pflA || control == .pflB) { basicPending.removeValue(forKey: control); continue }
         guard let candidate = basicPending[control] else { continue }
         if !basicCurrent(candidate, now: now) { basicPending.removeValue(forKey: control); continue }
         if let next, next.intent.time <= candidate.time { continue }
         next = (control, candidate)
       }
-      while let pad = hotCuePending.first, !basicCurrent(pad, now: now) { hotCuePending.removeFirst() }
-      if let pad = hotCuePending.first, let edge = pad.action.hotCue,
+      while let pad = discretePending.first, !basicCurrent(pad, now: now) { discretePending.removeFirst() }
+      if let pad = discretePending.first, let contact = pad.action.contact,
         next.map({ pad.time < $0.intent.time }) ?? true {
-        hotCuePending.removeFirst()
-        hotCueIssued[edge.contact] = pad
+        discretePending.removeFirst()
+        discreteIssued[contact] = pad
         return pad
       }
       guard let next else { return nil }
@@ -1356,31 +1474,106 @@ final class FLX4TransportControl {
     }
 
     func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                         value: Double?, gain: Bool, hotCue: Bool, now: MIDITimeStamp, preparedHotCue: Bool) -> Bool {
+                         value: Double?, strip: StripControl?, pfl: Bool, hotCue: Bool, loop: String?, traversal: Int64?, now: MIDITimeStamp, preparedHotCue: Bool) -> Bool {
       lock.lock()
       defer { lock.unlock() }
-      let candidate = hotCue ? hotCueIssued.values.first { $0.id == id && $0.action.hotCue?.clear == false }
-        : basicIssued.values.first { $0.id == id }
+      let candidate: BasicIntent?
+      if let loop {
+        candidate = discreteIssued.values.first { input in
+          guard case .manualLoop(_, let op, let rev, _) = input.action else { return false }
+          return input.id == id && op == loop && rev == traversal
+        }
+      } else if hotCue {
+        candidate = discreteIssued.values.first { $0.id == id && $0.action.hotCue?.clear == false }
+      } else {
+        candidate = basicIssued.values.first { $0.id == id }
+      }
       guard let offer = candidate, offer.id == id, offer.slot == slot,
         offer.a?.key == a, offer.b?.key == b, offer.action.value == value else { return false }
-      let isGain = offer.action.control == .gainA || offer.action.control == .gainB
-      guard gain == isGain else { return false }
+      if case .strip(_, let op, _) = offer.action {
+        guard strip == op else { return false }
+      } else if strip != nil { return false }
+      let isPfl = offer.action.control == .pflA || offer.action.control == .pflB
+      guard pfl == isPfl else { return false }
       return basicCurrent(offer, now: now, maxAge: hotCue && preparedHotCue ? 2_000_000_000 : 160_000_000)
     }
 
     func finishBasicInput(_ id: UUID) {
       lock.lock()
       if let key = basicIssued.first(where: { $0.value.id == id })?.key { basicIssued.removeValue(forKey: key) }
-      if let pad = hotCueIssued.first(where: { $0.value.id == id })?.key { hotCueIssued.removeValue(forKey: pad) }
+      if let pad = discreteIssued.first(where: { $0.value.id == id })?.key { discreteIssued.removeValue(forKey: pad) }
       lock.unlock()
     }
 
     private func basicCurrent(_ input: BasicIntent, now: MIDITimeStamp, maxAge: UInt64 = 160_000_000) -> Bool {
       guard !legacy, inputRouted, inputForeground, input.time > routeSince, input.time >= stripForegroundSince,
         input.time <= now, nanos(now - input.time) <= maxAge else { return false }
+      // Recheck at both offer publication and spend, not just at packet capture.
+      if case .manualLoop(let contact, _, let traversal, let sequence) = input.action {
+        guard let live = loopKeys[contact.slot], live.traversal == traversal,
+          live.markSequence == sequence, input.time > live.notBefore else { return false }
+      }
       if let a = input.a, a != basicA { return false }
       if let b = input.b, b != basicB { return false }
       return true
+    }
+
+    func pollBrowse(visit: Int64, revision: Int64, now: MIDITimeStamp) -> [String: Any]? {
+      lock.lock()
+      defer { lock.unlock() }
+      guard revision > 0, visit == basicVisit, !legacy, inputForeground, inputRouted,
+        let a = basicA, a.visit == visit else { browseTarget = nil; browsePending = nil; return nil }
+      let target = BrowseTarget(revision: revision, a: a, b: basicB)
+      guard browseTarget == target else {
+        browseTarget = target; browseSince = now; browsePending = nil; return nil
+      }
+      defer { browsePending = nil }
+      guard let event = browsePending, event.time <= now, nanos(now - event.time) <= 160_000_000 else { return nil }
+      var wire: [String: Any] = ["visit": visit, "revision": revision, "action": event.action,
+        "outputEpoch": a.key.outputEpoch, "slotA": ["sourceId": a.key.source, "generation": a.key.generation]]
+      if let b = basicB { wire["slotB"] = ["sourceId": b.key.source, "generation": b.key.generation] }
+      if event.action == "turn" { wire["steps"] = event.steps }
+      return wire
+    }
+
+    // DDJ-FLX4 MIDI Message List E1, page 2, rows 4-1 through 4-3.
+    // Navigation stays in the existing signed port, not the legacy raw sink.
+    private func captureBrowse(_ m: FLX4MIDIMessage, now: MIDITimeStamp) {
+      let shiftedLoad = (m.status == 0x86 || m.status == 0x96 && (m.data2 == 0 || m.data2 == 127)) && (m.data1 == 0x68 || m.data1 == 0x7a)
+      guard Self.isBrowse(m) || shiftedLoad, m.time > routeSince, m.time <= now else { return }
+      let action: String, steps: Int
+      if m.status == 0xb6 {
+        action = "turn"; steps = Int(m.data2) - (m.data2 > 64 ? 128 : 0)
+      } else {
+        // Shift changes the encoder-press note, not the physical contact.
+        let contact: UInt8
+        switch m.data1 {
+        case 0x42: contact = 0x41
+        case 0x68: contact = 0x46
+        case 0x7a: contact = 0x47
+        default: contact = m.data1
+        }
+        guard m.time >= browseEdgeTime[contact, default: 0] else { return }
+        browseEdgeTime[contact] = m.time
+        if m.status == 0x86 || m.data2 == 0 { browseHeld.remove(contact); return }
+        guard browseHeld.insert(contact).inserted else { return }
+        switch m.data1 {
+        case 0x41: action = "open"
+        case 0x42: action = "nextTab"
+        case 0x46: action = "loadA"
+        case 0x47: action = "loadB"
+        default: return
+        }
+        steps = 0
+      }
+      guard !legacy, inputForeground, inputRouted, let target = browseTarget,
+        target.a == basicA, target.b == basicB, m.time > max(browseSince, stripForegroundSince),
+        nanos(now - m.time) <= 160_000_000 else { return }
+      if let old = browsePending, old.time <= now, nanos(now - old.time) <= 160_000_000 {
+        // Never queue a Load behind an unpainted change of highlight.
+        guard old.action == "turn", action == "turn", m.time >= old.time else { return }
+        browsePending = (action, min(4096, max(-4096, old.steps + steps)), m.time)
+      } else { browsePending = (action, steps, m.time) }
     }
 
     private func captureBasic(_ message: FLX4MIDIMessage, now: MIDITimeStamp) {
@@ -1388,28 +1581,44 @@ final class FLX4TransportControl {
       // A delayed pre-cutoff release must not unblock a held button on rearm.
       guard message.time > routeSince, message.time <= now else { return }
       let action: BasicAction
-      if message.isHotCuePad {
-        let noteStatus = message.status | 0x10
-        let slot: BasicSlot = noteStatus <= 0x98 ? .a : .b
-        let contact = HotCueContact(slot: slot, note: message.data1)
-        guard message.time >= hotCueEdgeTime[contact, default: 0] else { return }
-        hotCueEdgeTime[contact] = message.time
+      if message.isTransportCue || message.isManualLoop || message.isHotCuePad {
+        let loop = message.isManualLoop, noteStatus = message.status | 0x10
+        let left = (loop || message.isTransportCue) ? message.status & 1 == 0 : noteStatus <= 0x98
+        let slot: BasicSlot = left ? .a : .b
+        let contact = DiscreteContact(slot: slot, note: message.data1)
+        guard message.time >= discreteEdgeTime[contact, default: 0] else { return }
+        discreteEdgeTime[contact] = message.time
         if message.status < 0x90 || message.data2 == 0 {
-          hotCueHeld.remove(contact)
+          discreteHeld.remove(contact)
+          if message.isTransportCue {
+            discretePending.removeAll { $0.action.contact == contact }
+            discreteIssued.removeValue(forKey: contact)
+          }
           return
         }
-        guard hotCueHeld.insert(contact).inserted else { return }
-        action = .hotCue(.init(contact: contact, clear: noteStatus == 0x98 || noteStatus == 0x9a))
-      } else if message.isPlay {
+        guard discreteHeld.insert(contact).inserted else { return }
+        if message.isTransportCue {
+          guard let key = cueKeys[slot], key.key == (left ? basicA : basicB)?.key,
+            message.time > key.notBefore else { return }
+          action = .transportCue(contact, key.traversal)
+        } else if loop {
+          guard let key = loopKeys[slot], key.key == (left ? basicA : basicB)?.key,
+            message.time > key.notBefore else { return }
+          let operation = message.data1 == 0x10 ? "in" : message.data1 == 0x11 ? "out" : key.four
+          action = .manualLoop(contact, operation, traversal: key.traversal, markSequence: key.markSequence)
+        } else {
+          action = .hotCue(.init(contact: contact, clear: noteStatus == 0x98 || noteStatus == 0x9a))
+        }
+      } else if message.isPlay || message.isChannelCue {
         let slot: BasicSlot = message.status & 1 == 0 ? .a : .b
-        guard message.time >= basicEdgeTime[slot, default: 0] else { return }
-        basicEdgeTime[slot] = message.time
+        action = message.isChannelCue ? .pfl(slot) : .play(slot)
+        guard let contact = action.control, message.time >= basicEdgeTime[contact, default: 0] else { return }
+        basicEdgeTime[contact] = message.time
         if message.status < 0x90 || message.data2 == 0 {
-          basicHeld.remove(slot)
+          basicHeld.remove(contact)
           return
         }
-        guard message.data2 == 0x7f, basicHeld.insert(slot).inserted else { return }
-        action = .play(slot)
+        guard message.data2 == 0x7f, basicHeld.insert(contact).inserted else { return }
       } else if message.isCrossfaderMSB {
         // E1 specifies the 14-bit endpoints, not a physical center reading.
         // With MSB-only input the two central codes straddle 0.5. Map both
@@ -1419,9 +1628,14 @@ final class FLX4TransportControl {
       } else if message.data1 == 0x04, message.data2 <= 127, message.status == 0xb0 || message.status == 0xb1 {
         // DDJ-FLX4 E1 Fig. 3-3: deck-local TRIM MSB; ignore standalone 0x24 LSB.
         let code = Double(message.data2)
-        action = .gain(message.status == 0xb0 ? .a : .b, code <= 63 ? code / 63 : 2 - (127 - code) / 63)
+        action = .strip(message.status == 0xb0 ? .a : .b, .gain, code <= 63 ? code / 63 : 2 - (127 - code) / 63)
       } else if let slot = message.channelFaderSlot {
-        action = .fader(slot, Double(message.data2) / 127)
+        action = .strip(slot, .fader, Double(message.data2) / 127)
+      } else if let (slot, op) = message.dryRotary {
+        // Absolute MSB only. 0x40 is software neutral, not a measured detent.
+        let displacement = Double(message.data2) - 64
+        let unit = displacement / (displacement <= 0 ? 64 : 63)
+        action = .strip(slot, op, unit * (op == .filter ? 1 : 6))
       } else { return }
       let slot = action.slot
       let a = slot == .b ? nil : basicA
@@ -1430,10 +1644,10 @@ final class FLX4TransportControl {
         message.time > max(a?.notBefore ?? 0, b?.notBefore ?? 0) else { return }
       let input = BasicIntent(action: action, time: message.time, a: a, b: b)
       guard basicCurrent(input, now: now) else { return }
-      if let hotCue = action.hotCue {
-        hotCuePending.removeAll { $0.action.hotCue?.contact == hotCue.contact }
-        hotCueIssued.removeValue(forKey: hotCue.contact)
-        hotCuePending.append(input)
+      if let contact = action.contact {
+        discretePending.removeAll { $0.action.contact == contact }
+        discreteIssued.removeValue(forKey: contact)
+        discretePending.append(input)
       } else if let control = action.control {
         if action.value != nil {
           guard message.time >= basicAnalogTime[control, default: 0] else { return }
@@ -1505,7 +1719,7 @@ final class FLX4TransportControl {
       var raw: [FLX4MIDIMessage] = []
       let previousCrossfader = nativeCrossfader ? basicPending[.crossfader]?.id : nil
       FLX4MIDIMessage.visit(packets, openedAt: openedAt) { message in
-        if !projectRaw { captureBasic(message, now: now) }
+        if !projectRaw { captureBasic(message, now: now); captureBrowse(message, now: now) }
         if projectRaw, !legacy, let right = message.mixerStripSlot {
           guard inputForeground, let stamp = right ? stripB : stripA,
             message.time != 0, message.time >= max(stamp.notBefore, stripForegroundSince) else { return }
@@ -1809,6 +2023,11 @@ struct FLX4MIDIMessage {
     (status == 0x90 || status == 0x80 || status == 0x91 || status == 0x81) && data1 == 0x0b
   }
 
+  // DDJ-FLX4 MIDI Message List E1, Fig. 3-6 CH CUE (not transport CUE).
+  var isChannelCue: Bool {
+    (status == 0x90 || status == 0x91) && data1 == 0x54 && (data2 == 0 || data2 == 0x7f)
+  }
+
   // Normal deck CUE only; not shifted transport, Hot Cue, or mixer PFL.
   var isTransportCue: Bool {
     data1 == 0x0c && ((0x80...0x81).contains(status) ||
@@ -1852,10 +2071,28 @@ struct FLX4MIDIMessage {
   // DDJ-FLX4 E1, Figs. 3-5/3-7. Only MSBs; CFX uses the common channel.
   var mixerStripSlot: Bool? {
     if let slot = channelFaderSlot { return slot == .b }
-    guard data2 <= 0x7f else { return nil }
-    switch (status, data1) {
-    case (0xb6, 0x17): return false
-    case (0xb6, 0x18): return true
+    return cfxSlot.map { $0 == .b }
+  }
+
+  private var cfxSlot: FLX4TransportControl.BasicSlot? {
+    guard status == 0xb6, data2 <= 0x7f else { return nil }
+    switch data1 {
+    case 0x17: return .a
+    case 0x18: return .b
+    default: return nil
+    }
+  }
+
+  // AlphaTheta DDJ-FLX4 E1 p.2, Mixer 3-4 / 3-5, ordinary Rotate.
+  // Standalone low bytes, Smart CFX and Beat FX have no dry-strip binding.
+  var dryRotary: (FLX4TransportControl.BasicSlot, FLX4TransportControl.StripControl)? {
+    if let slot = cfxSlot { return (slot, .filter) }
+    guard data2 <= 0x7f, status == 0xb0 || status == 0xb1 else { return nil }
+    let slot: FLX4TransportControl.BasicSlot = status == 0xb0 ? .a : .b
+    switch data1 {
+    case 0x07: return (slot, .eqHigh)
+    case 0x0b: return (slot, .eqMid)
+    case 0x0f: return (slot, .eqLow)
     default: return nil
     }
   }

@@ -10,6 +10,12 @@ import 'voice.dart';
 import 'voice_pool.dart';
 import 'native_playback_backend.dart';
 
+/// Discrete monitoring separates deck EOF from master EOF. A backend can
+/// require an additional certificate from the same drained output lifetime.
+abstract interface class SignedQueueNaturalCutoff {
+  bool Function()? captureNaturalCutoff(MixClip clip);
+}
+
 /// A single staged listening occurrence, not a prepared-stem mix. Its clock
 /// uses canonical global milliseconds (including the occurrence's offset).
 abstract class SignedQueueBackend implements NativePlaybackBackend {
@@ -325,6 +331,17 @@ class PlaybackEngine implements PlaybackEngineControls {
     if (!_legacyPoolNeedsStart) return;
     await _pool.start(syncInitialPosition: syncInitialPosition);
     _legacyPoolNeedsStart = false;
+  }
+
+  bool Function()? captureSignedNaturalCutoff(MixClip clip) {
+    final lease = _signed;
+    final backend = lease?.backend;
+    if (lease == null || backend is! SignedQueueNaturalCutoff) return null;
+    final admitted = lease.ownerCurrent();
+    final cutoff =
+        (backend as SignedQueueNaturalCutoff).captureNaturalCutoff(clip);
+    if (cutoff == null) return null; // Preserve ordinary stereo completion.
+    return () => admitted && cutoff();
   }
 
   void parkSignedQueueBackend() {

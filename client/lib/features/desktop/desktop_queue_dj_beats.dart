@@ -6,7 +6,11 @@ import 'desktop_queue_dj_motion.dart';
 
 /// An optional route-scoped publication. Missing data never triggers a read.
 final class DesktopDjBeatGrids {
-  const DesktopDjBeatGrids({this.a, this.b});
+  const DesktopDjBeatGrids({this.a, this.b, this.commandForSlot});
+
+  // Raster fixtures have no command grant. Only the authenticated timing read
+  // can supply a live capture for its exact source and account.
+  final SignedQueueLoopGrid? Function(DesktopDjSlot)? commandForSlot;
 
   final DesktopDjBeatGrid? a, b;
 
@@ -87,6 +91,17 @@ final class DesktopDjBeatGrid {
       }
     }
     return lo;
+  }
+
+  /// Four complete observed beat intervals; neither bar phase nor BPM is used.
+  SignedQueueLoopRange? fourBeatsAt(double frame) {
+    if (!frame.isFinite) return null;
+    final first = _bound(frame, 0, _frames.length, after: true) - 1;
+    if (first < 0 || first + 4 >= _frames.length) return null;
+    return (
+      start: _frames[first].toDouble(),
+      end: _frames[first + 4].toDouble()
+    );
   }
 
   /// Zero-based counted phase. Do not extrapolate time beyond the first or

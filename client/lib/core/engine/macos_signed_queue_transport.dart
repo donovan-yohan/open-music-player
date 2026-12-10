@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show utf8;
 import 'dart:math' show Random, max;
 
 import 'package:audio_service/audio_service.dart';
@@ -12,6 +13,8 @@ import '../audio/signed_audio_url_service.dart' show hasIssuedColdQueueMp3Grant;
 import '../cache/playback_cache_manager.dart';
 import 'native_playback_backend.dart';
 import 'playback_engine.dart';
+import 'signed_queue_browse.dart';
+export 'signed_queue_browse.dart';
 import 'signed_queue_source_extent.dart';
 import 'timeline_clock.dart';
 import 'timeline_model.dart';
@@ -19,7 +22,10 @@ import 'timeline_model.dart';
 part 'macos_signed_queue_primary.dart';
 part 'macos_signed_queue_peer.dart';
 part 'macos_signed_queue_hot_cue.dart';
+part 'macos_signed_queue_transport_cue.dart';
+part 'macos_signed_queue_manual_loop.dart';
 part 'macos_signed_queue_played.dart';
+part 'macos_signed_queue_phones.dart';
 part 'macos_signed_queue_waveform_readback.dart';
 part 'macos_signed_queue_straight.dart';
 
@@ -53,7 +59,10 @@ typedef SignedQueueFLX4Intent = ({
   String id,
   DesktopDjSlot? slot, // null = pair
   double? value,
+  bool pfl,
   SignedQueueToneControl? strip,
+  SignedQueueLoopAction? loop,
+  bool transportCue,
   ({int index, bool clear})? pad,
   bool Function() isCurrent,
 });
@@ -285,11 +294,19 @@ final class MacosSignedQueueTransport {
     bool Function() stillCurrent, {
     SignedQueuePlayedLoad? played,
     bool measureFullSource = false,
+    SignedQueueHeadphoneOutput? headphoneOutput,
+    bool Function() Function()? captureEndIntent,
     SignedStraightQueuePlan? straight,
   }) async {
     if (!macosSignedQueueEnabled || hasCustody || !stillCurrent()) return null;
     _preparing = true;
     try {
+      if (headphoneOutput != null) {
+        final available = await headphoneOutputs();
+        if (!stillCurrent() || !available.any(headphoneOutput.matches)) {
+          return null; // Do not park stereo or silently substitute another UID.
+        }
+      }
       final source = await _acquire(
         clip,
         selected,
@@ -307,8 +324,12 @@ final class MacosSignedQueueTransport {
         source.ordinaryRollbackAuthorized,
         source.ordinaryRollbackRemoteUri,
         measureFullSource,
+        headphoneOutput,
+        captureEndIntent,
       );
-      if (straight != null) {
+      // Split-output EOF needs a returned-master certificate (only initial A
+      // has that terminal ABI). Keep stereo straight rotation unchanged.
+      if (straight != null && headphoneOutput == null) {
         candidate._straight = _StraightQueueRun(this, candidate, straight);
       }
       if (macosSignedQueuePlayedEnabled &&
@@ -782,7 +803,9 @@ final class MacosSignedQueueTransport {
     final token = lease?._token;
     final epoch = lease?._accepted?.epoch;
     if (lease == null ||
-        !lease._supportsHotCue ||
+        (!lease._supportsHotCue &&
+            !lease._supportsManualLoop &&
+            !lease._supportsTransportCue) ||
         token == null ||
         epoch == null ||
         !stillCurrent()) {
@@ -829,6 +852,7 @@ final class MacosSignedQueueTransport {
     MacosSignedQueueDeckA? primary,
     MacosSignedQueueDeckB? peer, {
     bool Function(double)? onCrossfader,
+    SignedQueueBrowseOffer? browser,
   }) async {
     final lease = _lease;
     if (lease == null || !lease._supportsFLX4 || !lease._pairIdle) return null;
@@ -839,14 +863,35 @@ final class MacosSignedQueueTransport {
     final aTraversal = a == null ? null : lease._hotCueSample(a)?.traversal;
     final bTraversal = b == null ? null : peer!._sample?.traversal;
     if (a == null && b == null) return null;
+    // A late poll describes the contacts at its sample, not a subsequent
+    // press on the same assignment (or a new visit to the same deck).
+    final aContact = (primary?._hotCues ?? lease._hotCues).transportContact;
+    final bContact = peer?._hotCues.transportContact;
+    final aPress = aContact?._pressId, bPress = bContact?._pressId;
     try {
       final nativeCrossfader = lease._supportsNativeCrossfader;
       final reply = await lease._command('flx4Input', {
         'visit': visit,
         if (nativeCrossfader) 'nativeCrossfader': true,
+        if (lease._supportsPflInput) 'pflInput': true,
+        if (lease._supportsBrowse && browser != null)
+          'browserRevision': browser.revision,
       });
-      if (reply['token'] != lease._token || !identical(lease, _lease))
+      if (reply['token'] != lease._token || !identical(lease, _lease)) {
         return null;
+      }
+      final contacts = reply['cueContacts'];
+      if (lease._supportsTransportCue &&
+          contacts is Map &&
+          contacts.entries.every(
+              (e) => (e.key == 'A' || e.key == 'B') && e.value is String)) {
+        if (aPress != null && identical(aContact?._pressId, aPress)) {
+          aContact?.observePhysical(contacts['A']);
+        }
+        if (bPress != null && identical(bContact?._pressId, bPress)) {
+          bContact?.observePhysical(contacts['B']);
+        }
+      }
       final physical = reply['crossfader'];
       if (nativeCrossfader &&
           onCrossfader != null &&
@@ -876,6 +921,38 @@ final class MacosSignedQueueTransport {
           lease._crossfaderSequence = sequence;
         }
       }
+      final browse = reply['browse'];
+      if (lease._supportsBrowse &&
+          browser != null &&
+          browse is Map &&
+          reply['status'] == 'idle' &&
+          browse['revision'] is int &&
+          browse['revision'] == browser.revision &&
+          browse['visit'] is int &&
+          browse['visit'] == visit &&
+          a != null &&
+          browse['outputEpoch'] is int &&
+          browse['outputEpoch'] == a.epoch &&
+          a.matchesAssignment(browse['slotA']) &&
+          lease._primaryKey == a &&
+          identical(lease._primary, primary) &&
+          identical(lease._peer, peer) &&
+          (b == null
+              ? peer == null && !browse.containsKey('slotB')
+              : peer!.isCurrent && b.matchesAssignment(browse['slotB'])) &&
+          !lease.parked &&
+          lease._pairIdle) {
+        final action = SignedQueueBrowseAction.values
+            .where((a) => a.name == browse['action'])
+            .singleOrNull;
+        final steps = browse['steps'];
+        if (action != null &&
+            (action == SignedQueueBrowseAction.turn
+                ? steps is int && steps != 0 && steps.abs() <= 4096
+                : !browse.containsKey('steps'))) {
+          browser.dispatch(action, steps is int ? steps : 0);
+        }
+      }
       if (reply['status'] != 'intent' ||
           reply['intent'] is! String ||
           reply['outputEpoch'] is! int) {
@@ -900,8 +977,9 @@ final class MacosSignedQueueTransport {
         'pair' => null,
         _ => throw _SignedQueue._badReceipt(),
       };
-      if (nativeCrossfader && slot == null)
+      if (nativeCrossfader && slot == null) {
         return null; // Readback is never an offer.
+      }
       final value = reply['value'];
       final index = reply['pad'], clear = reply['clear'];
       final hasPad = reply.containsKey('pad') || reply.containsKey('clear');
@@ -912,10 +990,40 @@ final class MacosSignedQueueTransport {
       final strip = switch (operation) {
         'gain' => SignedQueueToneControl.gain,
         'fader' => SignedQueueToneControl.fader,
+        'filter' => SignedQueueToneControl.filter,
+        'eqHigh' => SignedQueueToneControl.eqHigh,
+        'eqMid' => SignedQueueToneControl.eqMid,
+        'eqLow' => SignedQueueToneControl.eqLow,
         _ => null,
       };
+      final loop = switch (operation) {
+        'in' => SignedQueueLoopAction.markIn,
+        'out' => SignedQueueLoopAction.markOut,
+        'exit' => SignedQueueLoopAction.exit,
+        'range' => SignedQueueLoopAction.range,
+        _ => null,
+      };
+      final cue = operation == 'cuePress';
+      if (cue &&
+          (contacts is! Map || contacts[reply['slot']] != reply['intent'])) {
+        return null;
+      }
+      if ((cue || loop != null) &&
+          ((cue ? !lease._supportsTransportCue : !lease._supportsManualLoop) ||
+              slot == null ||
+              reply['traversalRevision'] is! int ||
+              reply['traversalRevision'] !=
+                  (slot == DesktopDjSlot.a ? aTraversal : bTraversal))) {
+        return null;
+      }
+      if (!cue && loop == null && reply.containsKey('traversalRevision')) {
+        return null;
+      }
+      final pfl = operation == 'pfl' && lease._supportsPflInput;
       final analog = slot == null || strip != null;
-      if ((hasOperation && (slot == null || strip == null)) ||
+      if ((hasOperation &&
+              (slot == null ||
+                  (!cue && !pfl && strip == null && loop == null))) ||
           (slot == DesktopDjSlot.a && reply.containsKey('slotB')) ||
           (slot == DesktopDjSlot.b && reply.containsKey('slotA')) ||
           (hasPad &&
@@ -929,22 +1037,38 @@ final class MacosSignedQueueTransport {
           (analog
               ? value is! double ||
                   !value.isFinite ||
-                  value < 0 ||
+                  value < (strip?.minimum ?? 0) ||
                   value > (strip?.maximum ?? 1)
               : reply.containsKey('value'))) {
         return null;
       }
+      bool currentLoopMark() {
+        if (loop == null) return true;
+        final marks = (slot == DesktopDjSlot.a
+                ? primary?._hotCues ?? lease._hotCues
+                : peer?._hotCues)
+            ?.loop
+            .marks;
+        final version =
+            marks != null && marks.key.traversal == reply['traversalRevision']
+                ? marks.sequence
+                : 0;
+        return reply['loopMarkSequence'] is int &&
+            reply['loopMarkSequence'] == version;
+      }
+
       bool current() =>
           identical(lease, _lease) &&
           !lease.parked &&
+          currentLoopMark() &&
           (slot == DesktopDjSlot.a
               ? currentA() &&
-                  (!hasPad ||
+                  ((!cue && !hasPad && loop == null) ||
                       aTraversal != null &&
                           lease._hotCueSample(a!)?.traversal == aTraversal)
               : slot == DesktopDjSlot.b
                   ? currentB() &&
-                      (!hasPad ||
+                      ((!cue && !hasPad && loop == null) ||
                           bTraversal != null &&
                               peer!._sample?.traversal == bTraversal)
                   : currentA() && currentB());
@@ -954,6 +1078,9 @@ final class MacosSignedQueueTransport {
         slot: slot,
         value: analog ? value as double : null,
         strip: strip,
+        loop: loop,
+        pfl: pfl,
+        transportCue: cue,
         pad: hasPad ? (index: index as int, clear: clear as bool) : null,
         isCurrent: current,
       );
@@ -978,12 +1105,113 @@ final class MacosSignedQueueTransport {
     return current() ? current : null;
   }
 
+  bool get supportsMixIn => _lease?._supportsMixIn == true;
+
+  Future<SignedQueueMixerOutcome> startMixIn(MacosSignedQueueDeckA? primary,
+      MacosSignedQueueDeckB peer, bool left, bool Function() current) async {
+    final lease = _lease, a = lease?._primaryKey;
+    if (lease == null ||
+        a == null ||
+        !supportsMixIn ||
+        !current() ||
+        !lease._ownsPair(a, primary, peer) ||
+        !lease._beginPairWork()) {
+      return SignedQueueMixerOutcome.refused;
+    }
+    bool owned() => !lease.parked && lease._ownsPair(a, primary, peer);
+    final initialA = primary?._sample ?? lease._accepted!;
+    final initialB = peer._sample!;
+    final initial = left ? initialA : peer._straightSample(initialB);
+    var entered = false;
+    try {
+      if (lease._hasCueContact ||
+          initialA.cueAudition ||
+          initialB.cueAudition ||
+          initial.playing ||
+          initial.eof) {
+        return SignedQueueMixerOutcome.refused;
+      }
+      entered = true;
+      final wire = await lease._command('mixerStartIncoming', {
+        'slot': left ? 'A' : 'B',
+        'outputEpoch': a.epoch,
+        'slotA': a.assignmentWire,
+        'slotB': peer._key.assignmentWire,
+        'traversalRevision': initial.traversal,
+      });
+      if (wire['token'] != lease._token) throw _SignedQueue._badReceipt();
+      if ((wire['status'] == 'unavailable' || wire['status'] == 'pending') &&
+          !wire.containsKey('sequence')) {
+        entered = false;
+        return SignedQueueMixerOutcome.refused;
+      }
+      if (wire['status'] != 'submitted' ||
+          _SignedQueue._int(wire, 'outputEpoch') != a.epoch) {
+        throw _SignedQueue._badReceipt();
+      }
+      final sequence = _SignedQueue._int(wire, 'sequence',
+          min: max(initial.sequence, lease._pairFrontier) + 1);
+      // Never resubmit. Observe even after manual takeover; consume only the
+      // actual Play receipt for the original assignment and traversal.
+      if (left) {
+        var applied = false;
+        for (var i = 0; i < _SignedQueue._pairAttempts && owned(); ++i) {
+          final wire = await lease._command('primarySnapshot', a.wire);
+          if (!owned()) break;
+          final sample = primary?._read(wire) ?? lease._readSample(wire);
+          if (sample.sequence >= sequence) {
+            if (!_isStraightPlayApplication(sample, initial,
+                sequence: sequence,
+                frames: primary?._extent!.frames ?? lease._frames)) {
+              break;
+            }
+            if (sample.ready || sample.eof) {
+              if (primary == null && !lease._follows(sample)) break;
+              if (primary == null) {
+                lease._accept(sample);
+              } else {
+                primary._sample = sample;
+              }
+              applied = true;
+              break;
+            }
+          }
+          await Future<void>.delayed(lease.pollInterval);
+        }
+        if (!applied) return SignedQueueMixerOutcome.uncertain;
+      } else {
+        final sample =
+            await peer._waitForCursor(sequence, owned, automaticFrom: initialB);
+        if (sample == null || !owned()) {
+          return SignedQueueMixerOutcome.uncertain;
+        }
+        peer._sample = sample;
+      }
+      entered = false;
+      return SignedQueueMixerOutcome.applied;
+    } catch (_) {
+      return SignedQueueMixerOutcome.uncertain;
+    } finally {
+      if (entered && owned()) {
+        if (!left) {
+          peer._uncertain = true;
+        } else if (primary != null) {
+          primary._uncertain = true;
+        } else {
+          lease._legacyPrimaryUncertain = true;
+        }
+      }
+      lease._pairBusy = false;
+    }
+  }
+
   Future<SignedQueueMixerOutcome> setCrossfader(
     MacosSignedQueueDeckA? primary,
     MacosSignedQueueDeckB peer,
     double value,
     bool Function() current, {
     bool Function()? canSubmit,
+    bool entrance = false,
     SignedQueueFLX4Command? flx4Intent,
   }) async =>
       await _lease?._setMixer(
@@ -992,6 +1220,7 @@ final class MacosSignedQueueTransport {
         value,
         current,
         canSubmit: canSubmit,
+        entrance: entrance,
         flx4Intent: flx4Intent,
       ) ??
       SignedQueueMixerOutcome.refused;
@@ -1056,6 +1285,7 @@ final class MacosSignedQueueTransport {
     final revision = lease._pairRevision;
     bool vacantCurrent() =>
         current() &&
+        !lease._hasCueContact &&
         lease._peer == null &&
         !lease._pairBusy &&
         revision == lease._pairRevision;
@@ -1116,7 +1346,7 @@ extension on _Vacancy {
       };
 }
 
-class _SignedQueue implements SignedQueueBackend {
+class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   _SignedQueue(
     this.clip,
     this.original,
@@ -1127,6 +1357,8 @@ class _SignedQueue implements SignedQueueBackend {
     this.ordinaryRollbackAuthorized,
     this.ordinaryRollbackRemoteUri,
     this.measureFullSource,
+    this.headphoneOutput,
+    this._captureEndIntent,
   ) {
     clock = _SignedQueueClock(clip, _clockCommand, seek, _beginObserving);
     _pins.add(original);
@@ -1143,6 +1375,8 @@ class _SignedQueue implements SignedQueueBackend {
   @override
   final Uri? ordinaryRollbackRemoteUri;
   final bool measureFullSource;
+  final SignedQueueHeadphoneOutput? headphoneOutput;
+  final bool Function() Function()? _captureEndIntent;
   final _errors = StreamController<Object>.broadcast();
   final _pins = <PlaybackCacheLease>{};
   final pollInterval = MacosSignedQueueTransport._pollInterval;
@@ -1260,6 +1494,7 @@ class _SignedQueue implements SignedQueueBackend {
         'localFileAuthorized': true,
         ...key,
         'baseRate': 1.0,
+        if (headphoneOutput case final output?) 'headphoneOutput': output.wire,
         if (_initialPlayed case final binding?) 'playedTicket': binding.ticket,
       });
     } on MissingPluginException {
@@ -1313,14 +1548,20 @@ class _SignedQueue implements SignedQueueBackend {
   final _toneAssignments =
       <DesktopDjSlot, ({_PrimaryKey key, bool eq, bool gain})>{};
 
-  bool _supportsFLX4 = false, _supportsHotCue = false;
-  bool _supportsNativeCrossfader = false;
+  bool _supportsManualLoop = false, _supportsTransportCue = false;
+  bool _supportsFLX4 = false, _supportsHotCue = false, _supportsBrowse = false;
+  bool _supportsNativeCrossfader = false, _supportsPflInput = false;
   int _crossfaderSequence = 0;
+  bool _supportsMixIn = false;
   bool _supportsDjFrames = false;
   bool _supportsDjPeaks = false;
   bool _supportsHotCueWindow = false;
   int _nextHotCuePreparation = 0;
   final _hotCues = _HotCueAssignment();
+
+  bool get _hasCueContact =>
+      (_primary?._hotCues ?? _hotCues).transportContact != null ||
+      _peer?._hotCues.transportContact != null;
 
   _Sample? _hotCueSample(_PrimaryKey key) {
     if (!_activated || parked) return null;
@@ -1376,11 +1617,22 @@ class _SignedQueue implements SignedQueueBackend {
       _played?.observeEpoch(paused.epoch);
       if (!active) return null;
       _assignment = assignment;
+      _supportsMixIn =
+          reply['mixInVersion'] is int && reply['mixInVersion'] == 1;
       _eqEpoch = _supportsEq(reply) ? paused.epoch : null;
       _supportsFLX4 = reply['flx4BasicInput'] == true;
+      _supportsPflInput = headphoneOutput != null &&
+          reply['pflInputVersion'] is int &&
+          reply['pflInputVersion'] == 1;
+      _supportsBrowse =
+          reply['flx4BrowseVersion'] is int && reply['flx4BrowseVersion'] == 1;
       final nativeCrossfader = reply['flx4NativeCrossfaderVersion'];
       _supportsNativeCrossfader =
           nativeCrossfader is int && nativeCrossfader == 1;
+      _supportsTransportCue = reply['transportCueVersion'] is int &&
+          reply['transportCueVersion'] == 1;
+      _supportsManualLoop =
+          reply['manualLoopVersion'] is int && reply['manualLoopVersion'] == 1;
       _supportsHotCue =
           reply['hotCueVersion'] is int && reply['hotCueVersion'] == 1;
       _supportsDjFrames = reply['djDeckFrameVersion'] == 1;
@@ -1484,7 +1736,11 @@ class _SignedQueue implements SignedQueueBackend {
     _accepted = sample;
     clock.accept(
       sample,
-      allowCompletion: _peer == null && _straight?.current != true,
+      allowCompletion: (_peer == null ||
+              (headphoneOutput != null &&
+                  _peer!.isCurrent &&
+                  !_peer!.playing)) &&
+          _straight?.current != true,
     );
   }
 
@@ -1714,6 +1970,30 @@ class _SignedQueue implements SignedQueueBackend {
     );
   }
 
+  _Sample? _naturalCutoff;
+  bool _returnedNaturalMaster = false;
+  @override
+  bool Function()? captureNaturalCutoff(MixClip ended) {
+    if (headphoneOutput == null) return null;
+    final intent = _captureEndIntent?.call();
+    final sample = _accepted;
+    if (!parked &&
+        identical(clip, ended) &&
+        !_legacyAFrozen &&
+        _activated &&
+        sample != null &&
+        sample.eof &&
+        !sample.cueAudition &&
+        sample.endCount > 0 &&
+        !sample.playing &&
+        !sample.rendererPlaying &&
+        sample.frame == _frames) {
+      _naturalCutoff = sample;
+      _fenceInput(); // No intermediate Park/gesture write before observation.
+    }
+    return () => drained && _returnedNaturalMaster && intent?.call() == true;
+  }
+
   void _fenceInput() {
     parked = true;
     _revision++;
@@ -1761,7 +2041,8 @@ class _SignedQueue implements SignedQueueBackend {
         // or for ordinary Play. Only an explicit parked cleanup may retry.
         reply = await _command('primaryContinue', pair);
       } else if (vacant == null) {
-        reply = await _command('close');
+        reply = await _command(
+            'close', {if (_naturalCutoff != null) 'terminalObservation': true});
       } else {
         try {
           reply = await _command('primaryContinueVacant', vacant);
@@ -1773,6 +2054,10 @@ class _SignedQueue implements SignedQueueBackend {
         }
       }
       if (!drainedReply(reply)) throw _badReceipt();
+      if (_naturalCutoff case final ended?) {
+        _returnedNaturalMaster =
+            _isReturnedNaturalMaster(reply['terminal'], ended);
+      }
       final snapshot = reply['snapshot'];
       final freeze =
           _activated && !_legacyAFrozen && identical(clock.clip, clip);

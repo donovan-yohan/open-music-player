@@ -651,16 +651,18 @@ class QueueTimelineController {
     bool incumbentCurrent() =>
         intentCurrent() && identical(clip, _currentClip());
     if (!incumbentCurrent()) return;
+    final masterReturned = _engine.captureSignedNaturalCutoff(clip);
     _engine.parkSignedQueueBackend();
     unawaited(_enqueueCommand(() async {
       if (!incumbentCurrent()) return;
       await _engine.releaseSignedQueueBackend();
-      if (!incumbentCurrent()) return;
+      if (!incumbentCurrent() || masterReturned?.call() == false) return;
       final next = _nextQueueIndex();
       if (next == null) {
         await _handleCompleted(signedNaturalEnd: clip);
       } else {
-        await _skipToIndexAndResume(next, model, intentCurrent);
+        await _skipToIndexAndResume(next, model,
+            () => intentCurrent() && masterReturned?.call() != false);
       }
     }, signedCommand: true)
         .catchError((Object error) {

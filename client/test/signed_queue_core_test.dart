@@ -87,8 +87,11 @@ import 'support/signed_queue_pair_runner_replies.dart';
 import 'support/signed_queue_runner_replies.dart';
 
 part 'signed_queue_pair_cases.dart';
+part 'signed_queue_pfl_cases.dart';
 part 'signed_queue_flx4_route_case.dart';
 part 'signed_queue_hot_cue_route_case.dart';
+part 'signed_queue_manual_loop_route_case.dart';
+part 'signed_queue_transport_cue_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
 part 'signed_queue_cold_mp3_cases.dart';
@@ -110,6 +113,7 @@ part 'desktop_queue_dj_beat_route_cases.dart';
 part 'desktop_queue_dj_live_deck_cases.dart';
 part 'desktop_queue_dj_retirement_contact_cases.dart';
 part 'signed_queue_straight_play_cases.dart';
+part 'signed_queue_mix_in_cases.dart';
 part 'signed_queue_rotated_continue_cases.dart';
 
 const _enabled = signedQueueInBuild;
@@ -118,6 +122,7 @@ const _channel = MethodChannel('soundq/signed_queue_transport');
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   _straightPlayCases(binding);
+  _mixInCases(binding);
 
   setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.macOS);
   tearDown(() {
@@ -154,8 +159,11 @@ void main() {
   _retirementContactCases(binding);
   _flx4RouteCase(binding);
   _hotCueRouteCase(binding);
+  _manualLoopRouteCase(binding);
+  _transportCueRouteCase(binding);
   _rotatedContinueCases(binding);
   _pairCases(binding);
+  _pflCases(binding);
   _playlistJourneyCase(binding);
   _cachedMp3Cases(binding);
   _coldMp3Cases(binding);

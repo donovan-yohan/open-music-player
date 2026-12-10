@@ -68,7 +68,7 @@ private func closeWitness(_ host: UnsafeMutablePointer<OpaquePointer?>, _ owner:
       openPaused: native.openPaused, startOutput: native.startOutput,
       control: native.control, snapshot: native.snapshot, close: { closeWitness($0, $1) },
       terminalClose: native.terminalClose, twoSlot: native.twoSlot, mixer: native.mixer,
-      headphoneRoute: native.headphoneRoute, manualLoop: native.manualLoop, hotCue: native.hotCue,
+      headphoneRoute: native.headphoneRoute, manualLoop: native.manualLoop, loopRangeSubmit: native.loopRangeSubmit, hotCue: native.hotCue,
       replacement: native.replacement, vacantReplacement: native.vacantReplacement,
       masterReader: native.masterReader)
     var loads = 0 // Runner invokes this only on its serial owner lane.

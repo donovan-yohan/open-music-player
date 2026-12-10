@@ -78,8 +78,31 @@ List<int> _intList(dynamic value) {
 
 class PlaylistService {
   final ApiClient _api;
+  final bool _exactIds;
 
-  PlaylistService({required ApiClient api}) : _api = api;
+  PlaylistService({required ApiClient api})
+      : _api = api,
+        _exactIds = false;
+  PlaylistService.forDeckPicker({required ApiClient api})
+      : _api = api,
+        _exactIds = true;
+
+  Playlist _readPlaylist(Map<String, dynamic> json) {
+    // General browsing accepts legacy numeric representations. A deck pick
+    // must never open or load the integer a malformed wire ID would truncate to.
+    if (_exactIds) {
+      bool hasId(Object? row) =>
+          row is Map<String, dynamic> &&
+          row['id'] is int &&
+          (row['id'] as int) > 0;
+      final members = json['tracks'];
+      if (!hasId(json) ||
+          (members != null && (members is! List || !members.every(hasId)))) {
+        throw const FormatException('Invalid playlist identity');
+      }
+    }
+    return Playlist.fromJson(json);
+  }
 
   Future<PlaylistsResponse> getPlaylists({
     int limit = 50,
@@ -101,7 +124,7 @@ class PlaylistService {
     final data = response.data!;
     final playlistsJson =
         data['playlists'] as List? ?? data['data'] as List? ?? [];
-    final playlists = playlistsJson.map((p) => Playlist.fromJson(p)).toList();
+    final playlists = playlistsJson.map((p) => _readPlaylist(p)).toList();
 
     return PlaylistsResponse(
       playlists: playlists,
@@ -113,7 +136,7 @@ class PlaylistService {
 
   Future<Playlist> getPlaylist(int id) async {
     final response = await _api.get<Map<String, dynamic>>('/playlists/$id');
-    return Playlist.fromJson(response.data!);
+    return _readPlaylist(response.data!);
   }
 
   Future<Playlist> createPlaylist({

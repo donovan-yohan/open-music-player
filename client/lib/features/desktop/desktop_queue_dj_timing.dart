@@ -91,10 +91,29 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
       final a = _reconcile(DesktopDjSlot.a), b = _reconcile(DesktopDjSlot.b);
       final old = _publication.value;
       if (a != old.a || b != old.b) {
-        _publication.value = DesktopDjBeatGrids(a: a, b: b);
+        _publication.value = DesktopDjBeatGrids(
+            a: a,
+            b: b,
+            commandForSlot: (slot) =>
+                _command(slot, slot == DesktopDjSlot.a ? a : b));
       }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  SignedQueueLoopGrid? _command(DesktopDjSlot slot, DesktopDjBeatGrid? grid) {
+    final read = _admitted[slot];
+    if (read == null ||
+        grid == null ||
+        !identical(read.grid, grid) ||
+        !_current(slot, read)) {
+      return null;
+    }
+    return (
+      key: grid.key,
+      rangeAt: grid.fourBeatsAt,
+      current: () => _current(slot, read) && identical(read.grid, grid)
+    );
   }
 
   DesktopDjBeatGrid? _reconcile(DesktopDjSlot slot) {

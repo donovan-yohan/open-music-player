@@ -257,6 +257,59 @@ private let end = Int(SQ_TRANSPORT_TOP_END), cancel = Int(SQ_TRANSPORT_TOP_CANCE
 private let rimStep = Int(SQ_TRANSPORT_RIM_STEP), rimReturn = Int(SQ_TRANSPORT_RIM_RETURN)
 private let speed = Int(SQ_TRANSPORT_SET_BASE_SPEED)
 
+private func browseControls() throws {
+  let f = try Fixture()
+  f.input.start(foreground: true)
+  try f.expect([], "initial bind")
+  var rev: Int64 = 1
+  let a = FLX4MixerStripKey(outputEpoch: 1, source: 19, generation: 5)
+  var b: FLX4MixerStripKey?
+  func poll() -> [String: Any]? {
+    f.control.withOwnedDriver(claim: f.ticket.claim) { _ in
+      _ = f.control.pollBasicInput(visit: 1, a: a, b: b)
+      return f.control.pollBrowse(visit: 1, revision: rev)
+    } ?? nil
+  }
+  try require(poll() == nil, "arming is inert")
+  try f.send([[0xb6,0x40,3],[0xb6,0x40,127],[0x96,0x47,127]])
+  let turn = poll()
+  try require(turn?["steps"] as? Int == 2 && turn?["action"] as? String == "turn" && poll() == nil, "relative counts; no Load behind unpainted turn")
+  try f.send([[0x96,0x47,127]])
+  try require(poll() == nil, "unpainted press consumes hold")
+  try f.send([[0x86,0x47,4],[0x96,0x47,127]])
+  let load = poll()
+  try require(load?["action"] as? String == "loadB" && load?["slotB"] == nil, "vacant B uses incumbent host")
+  try f.send([[0x96,0x46,127]])
+  rev += 1
+  try require(poll() == nil, "changed rendered pick retires pending A")
+  try f.send([[0x96,0x46,127],[0x96,0x68,127],[0x96,0x7a,127],[0xb6,0x64,2],[0xb6,0x40,64],[0x95,0x47,127]])
+  try require(poll() == nil, "held, shifted, neutral and foreign controls inert")
+  try f.send([[0x96,0x46,0],[0x96,0x46,127]])
+  try require(poll()?["action"] as? String == "loadA", "fresh A")
+  try f.send([[0x96,0x47,0],[0x96,0x47,127]])
+  b = .init(outputEpoch: 1, source: 27, generation: 6)
+  try require(poll() == nil, "new peer cannot take a vacant Load")
+  for (note, label): (UInt8,String) in [(0x41,"open"),(0x42,"nextTab")] {
+    try f.send([[0x86,0x41,1],[0x96,note,127]])
+    try require(poll()?["action"] as? String == label, label)
+  }
+  try f.send([[0xb6,0x40,126]])
+  try require(poll()?["steps"] as? Int == -2, "negative relative count")
+  try f.send([[0x86,0x46,1],[0x96,0x68,127],[0x96,0x46,127]])
+  try require(poll() == nil, "shifted hold cannot become a normal Load")
+  try f.send([[0x96,0x68,0],[0x96,0x46,127]])
+  f.input.setForeground(false)
+  try f.expect([], "focus cutoff")
+  f.input.setForeground(true)
+  try f.expect([], "focus restored")
+  try require(poll() == nil, "queued Load does not replay on resume")
+  try f.send([[0x96,0x46,127]])
+  try require(poll() == nil, "resume cannot rearm a held Load")
+  try f.send([[0x86,0x46,1],[0x96,0x46,127]])
+  try require(poll()?["action"] as? String == "loadA", "rearmed after fresh release")
+  try f.expect([], "browser did not submit a transport command")
+}
+
 private func nativeControls() throws {
   let f = try Fixture()
   f.input.start(foreground: true)
@@ -520,6 +573,8 @@ private func foreground() throws {
       print("PASS transport ticket survives MIDI lifecycle")
       try await identity()
       print("PASS exact device identity and ambiguous discovery")
+      try browseControls()
+      print("PASS signed FLX4 browse and both Load packet paths, held/shifted/stale refusal")
       try nativeControls()
       print("PASS native touch, first half-turn ordering, reverse, rim and absolute tempo")
       try foreground()

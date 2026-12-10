@@ -4,6 +4,10 @@ import '../api/api_client.dart';
 import '../storage/secure_storage.dart';
 import 'signed_audio_url_service.dart';
 
+/// Browse provenance in the opened playlist snapshot, not a server membership
+/// revision or a resumable Queue occurrence.
+typedef SavedPlaylistLocation = ({int playlistId, String name, int position});
+
 /// One Library browser selection, not a Queue occurrence or a playback grant.
 /// The server rechecks membership and rendition in one snapshot on each load.
 final class LibraryDeckSource {
@@ -12,6 +16,7 @@ final class LibraryDeckSource {
     required this.title,
     required this.artist,
     this.nativeBpm,
+    this.playlistLocation,
     required this.durationMs,
     required this.sizeBytes,
     required this.libraryRevision,
@@ -25,6 +30,7 @@ final class LibraryDeckSource {
   final String title, libraryRevision;
   final String? artist;
   final double? nativeBpm;
+  final SavedPlaylistLocation? playlistLocation;
   final ApiClient api;
   final AuthSessionScope scope;
   final bool Function() ownerCurrent, selectionCurrent;

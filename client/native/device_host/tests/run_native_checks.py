@@ -114,7 +114,7 @@ signed_transport = {'sq_transport_create', 'sq_transport_attach_pcm', 'sq_transp
                     'sq_transport_replace_commit_v1', 'sq_transport_replace_cancel_v1',
                     'sq_transport_vacant_peer_v1_read', 'sq_transport_replace_stage_fd_v2',
                     'sq_transport_replace_commit_v2', 'sq_transport_close_vacant_a_v1',
-                    'sq_transport_loop_submit_v1', 'sq_transport_loop_read_v1',
+                    'sq_transport_loop_submit_v1', 'sq_transport_loop_range_submit_v1', 'sq_transport_loop_read_v1',
                     'sq_transport_hotcue_submit_v1', 'sq_transport_hotcue_read_v1',
                      'sq_transport_hotcue_window_v1',
                     'sq_transport_open_headphones_v1', 'sq_transport_route_read_v1'}

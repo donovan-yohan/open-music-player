@@ -59,6 +59,12 @@ class TransportFile final {
   // slot ownership until the Engine's post-block structural receipt arrives.
   sq_transport_file_state_v1 state{};
   std::optional<Reply> ready;
+  struct CueWindow {
+    sq_transport_hotcue_command_v1 press;
+    bool playing;
+    bool wanted = true;
+  };
+  std::optional<CueWindow> cue_window; // only while its private worker job owns pages
   const double base_speed;
   Plan committed{}, submitted{};
   uint64_t window_sequence = 0, seek_sequence = 0;

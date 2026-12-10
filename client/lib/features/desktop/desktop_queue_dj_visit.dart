@@ -11,6 +11,13 @@ import '../../core/audio/playback_state.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
 
+typedef DesktopDjLibraryAssignment = ({
+  String title,
+  String? artist,
+  SavedPlaylistLocation? location,
+  bool pausedAtStart
+});
+
 typedef DesktopQueueDjMixInput = ({
   bool Function() isCurrent,
   ValueChanged<double> commit,
@@ -90,6 +97,60 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   final _hotCues = <DesktopDjSlot, MacosSignedQueueHotCues>{};
   int _hotCueInputRevision = 0;
 
+  final _pfl = <DesktopDjSlot, MacosSignedQueuePfl>{};
+
+  MacosSignedQueuePfl? pflFor(DesktopDjSlot slot) {
+    final last = _pfl[slot];
+    if (last?.current == true) return last;
+    _pfl.remove(slot)?.dispose();
+    final visit = _visit, scope = _flx4Scope, view = _flx4View;
+    bool current() =>
+        _current(visit) &&
+        _acknowledged &&
+        view != null &&
+        identical(view, _flx4View) &&
+        scope != null &&
+        identical(scope, _flx4Scope) &&
+        scope();
+    final cue = playback.capturePfl(slot, _primary, _peer, current);
+    if (cue != null) _pfl[slot] = cue;
+    if (cue != null || last != null) _refreshPflPeer(slot);
+    return cue;
+  }
+
+  void _refreshPflPeer(DesktopDjSlot slot) =>
+      _pfl[slot == DesktopDjSlot.a ? DesktopDjSlot.b : DesktopDjSlot.a]
+          ?.refresh();
+
+  VoidCallback? pflAction(MacosSignedQueuePfl cue,
+      {SignedQueueFLX4Command? physical}) {
+    final epoch = _mixerViewEpoch, input = _inputEpoch;
+    return cue.action(
+        () =>
+            _flx4Active &&
+            _acceptsMixer &&
+            epoch == _mixerViewEpoch &&
+            input == _inputEpoch &&
+            identical(_pfl[cue.slot], cue),
+        () => _refreshPflPeer(cue.slot),
+        physical: physical);
+  }
+
+  Future<SignedQueueHeadphoneChoices?> headphoneChoices() {
+    final view = _flx4View,
+        visit = _visit,
+        scope = _captureAuthScope(),
+        rev = _auth.sessionRevision;
+    return playback.headphoneChoices(() =>
+        _current(visit) &&
+        scope() &&
+        rev == _auth.sessionRevision &&
+        identical(view, _flx4View) &&
+        _flx4ViewCurrent &&
+        _leaveIntent == null &&
+        !busy);
+  }
+
   MacosSignedQueueHotCues? hotCuesFor(DesktopDjSlot slot) {
     final previous = _hotCues[slot];
     if (previous?.owns(_primary, _peer) == true) return previous;
@@ -106,13 +167,14 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         current, () => current() && _flx4Active && !busy);
     if (next != null) {
       _hotCues[slot] = next;
-      // Marks and ordinary pad readiness belong to the bank. Only a recall
-      // that changes this deck's transport eligibility is structural.
-      var blocksTransport = next.blocksTransport;
+      // Pad readiness stays local. Only ordinary deck or pair eligibility
+      // changes need to rebuild the transport actions.
+      var eligibility = (next.blocksTransport, next.transportCueActive);
       next.addListener(() {
-        final blocks = next.blocksTransport;
-        if (blocks == blocksTransport) return;
-        blocksTransport = blocks;
+        final updated = (next.blocksTransport, next.transportCueActive);
+        if (eligibility == updated) return;
+        eligibility = updated;
+        if (next.transportCueActive) interruptMixIn();
         _changed();
       });
     }
@@ -133,6 +195,10 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       cue.dispose();
     }
     _hotCues.clear();
+    for (final cue in _pfl.values) {
+      cue.dispose();
+    }
+    _pfl.clear();
   }
 
   void attachFLX4View(Object view) {
@@ -252,14 +318,19 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   }
 
   void _enqueueMixer(
-      _StripControl? target, Object intent, Future<void> Function() action) {
+      _StripControl? target, Object intent, Future<void> Function() action,
+      {bool startTransport = false}) {
     // Replace the value in place: fresh samples must not move a waiting
     // target behind a peer that's already had a turn.
-    _pendingMixer[target] = (intent, action);
+    // A Mix in start is not a replaceable fader value. Its admitted Play
+    // settles before the latest manual fader target drains.
+    assert(!startTransport || !busy);
+    if (!startTransport) _pendingMixer[target] = (intent, action);
     ++_mixerRevision;
     if (_runningMixer) return;
     _runningMixer = true;
     _run(() async {
+      if (startTransport) await action();
       while (_pendingMixer.isNotEmpty) {
         final next = _pendingMixer.keys.first;
         await _pendingMixer.remove(next)!.$2();
@@ -361,12 +432,16 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           : null);
   bool get aUncertain => _aUncertain;
   bool get bUncertain => _bUncertain;
-  ({String title, String? artist})? _libraryTrackA, _libraryTrackB;
+  ({
+    String title,
+    String? artist,
+    SavedPlaylistLocation? location
+  })? _libraryTrackA, _libraryTrackB;
   double? _libraryBpmA, _libraryBpmB;
   double? libraryBpm(DesktopDjSlot slot) => slot == DesktopDjSlot.a
       ? (libraryA == null ? null : _libraryBpmA)
       : (libraryB == null ? null : _libraryBpmB);
-  ({String title, String? artist, bool pausedAtStart})? get libraryA {
+  DesktopDjLibraryAssignment? get libraryA {
     final track = _libraryTrackA;
     final ticket = _primary;
     return !_ready || _aUncertain || ticket?.isCurrent != true || track == null
@@ -374,11 +449,12 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         : (
             title: track.title,
             artist: track.artist,
+            location: track.location,
             pausedAtStart: ticket!.pausedAtStart
           );
   }
 
-  ({String title, String? artist, bool pausedAtStart})? get libraryB {
+  DesktopDjLibraryAssignment? get libraryB {
     final track = _libraryTrackB;
     final ticket = _peer;
     return !_ready || _bUncertain || ticket?.isCurrent != true || track == null
@@ -386,6 +462,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         : (
             title: track.title,
             artist: track.artist,
+            location: track.location,
             pausedAtStart: ticket!.pausedAtStart
           );
   }
@@ -671,7 +748,12 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       _appliedTone[(slot, SignedQueueToneControl.fader)] != 0 &&
       _appliedTone[(slot, SignedQueueToneControl.gain)] != 0;
 
-  bool get _hasContinueEndpoint => switch (_peer == null ? 0.0 : appliedMix) {
+  bool get _transportCueActive =>
+      _hotCues.values.any((bank) => bank.transportCueActive);
+
+  bool get _hasContinueEndpoint =>
+      !_transportCueActive &&
+      switch (_peer == null ? 0.0 : appliedMix) {
         0.0 => aPlaying && _stripCanReachMaster(DesktopDjSlot.a),
         1.0 => bPlaying && _stripCanReachMaster(DesktopDjSlot.b),
         _ => false,
@@ -713,7 +795,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _returnAttempted = false;
     final cue = currentCueFor(playback.snapshot)!;
     final visit = _visit;
-    _generation = playback.sessionGeneration;
+    final generation = playback.sessionGeneration;
+    _generation = generation;
     final accountCurrent = _captureAuthScope();
     final authRevision = _auth.sessionRevision;
     bool current() =>
@@ -723,7 +806,14 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _run(() async {
       var accepted = false;
       try {
-        accepted = await playback.activateSignedQueueTransport(current);
+        accepted = await playback.activateSignedQueueTransport(current,
+            // The expected natural Next changes the selected occurrence. The
+            // issuing visit and account, not the old cue, must survive it.
+            naturalReturnViewCurrent: () =>
+                _current(visit) &&
+                _auth.sessionRevision == authRevision &&
+                accountCurrent() &&
+                playback.sessionGeneration == generation);
       } catch (_) {
         // The core retains unproved custody. Never assume a failed ACK drains.
       }
@@ -925,7 +1015,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _primary = ticket;
         _a = null; // The parked Queue cue is not the Library deck's origin.
         _appliedMix = null;
-        _libraryTrackA = (title: source.title, artist: source.artist);
+        _libraryTrackA = (
+          title: source.title,
+          artist: source.artist,
+          location: source.playlistLocation
+        );
         _libraryBpmA = source.nativeBpm;
         await _discoverTone(DesktopDjSlot.a, _visit);
         return;
@@ -941,13 +1035,19 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         return;
       }
       _renewB(ticket);
-      _libraryTrackB = (title: source.title, artist: source.artist);
+      _libraryTrackB = (
+        title: source.title,
+        artist: source.artist,
+        location: source.playlistLocation
+      );
       _libraryBpmB = source.nativeBpm;
       await _discoverTone(DesktopDjSlot.b, _visit);
     });
   }
 
-  Future<void> pollFLX4(int inputVisit, bool Function() viewCurrent) async {
+  Future<void> pollFLX4(int inputVisit, bool Function() viewCurrent,
+      {SignedQueueBrowseOffer? browser,
+      SignedQueueLoopGrid? Function(DesktopDjSlot)? loopGrid}) async {
     final visit = _visit;
     final accountCurrent = _captureAuthScope();
     bool current() =>
@@ -964,7 +1064,20 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         ? null
         : playback.captureSignedQueuePairMixerOwner(primary, peer);
     final event = await playback.pollSignedQueueFLX4(inputVisit, primary, peer,
-        onCrossfader: (value) {
+        browser: browser == null
+            ? null
+            : (
+                revision: browser.revision,
+                dispatch: (action, steps) {
+                  if (current() &&
+                      !busy &&
+                      inputEpoch == _inputEpoch &&
+                      identical(primary, _primary) &&
+                      identical(peer, _peer)) {
+                    browser.dispatch(action, steps);
+                  }
+                }
+              ), onCrossfader: (value) {
       if (peer == null ||
           keysCurrent == null ||
           !keysCurrent() ||
@@ -975,6 +1088,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           !identical(peer, _peer)) {
         return false;
       }
+      interruptMixIn();
       _publishAppliedMix(primary, peer, keysCurrent, value);
       return true;
     });
@@ -987,6 +1101,31 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     }
     final command =
         (id: event.id, canSubmit: () => current() && event.isCurrent());
+    if (event.transportCue) {
+      hotCuesFor(event.slot!)
+          ?.transportCue
+          .pressAction(current, physical: command)
+          ?.call();
+      return;
+    }
+    if (event.loop case final action?) {
+      final revision = _hotCueInputRevision;
+      hotCuesFor(event.slot!)
+          ?.loopAction(action,
+              grid: action == SignedQueueLoopAction.range
+                  ? loopGrid?.call(event.slot!)
+                  : null,
+              physical: command,
+              inputCurrent: () =>
+                  revision == _hotCueInputRevision && command.canSubmit())
+          ?.call();
+      return;
+    }
+    if (event.pfl) {
+      final cue = pflFor(event.slot!);
+      if (cue != null) pflAction(cue, physical: command)?.call();
+      return;
+    }
     if (event.pad case final pad?) {
       final slot = event.slot!;
       final inputRevision = _hotCueInputRevision;
@@ -999,11 +1138,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       return;
     }
     if ((event.slot, event.value) case (final slot?, final value?)) {
-      if (event.strip == SignedQueueToneControl.gain) {
-        captureTone(slot, SignedQueueToneControl.gain, physical: command)
-            ?.commit(value);
-      } else {
+      final control = event.strip;
+      if (control == SignedQueueToneControl.fader) {
         captureFader(slot, flx4Intent: command)?.submit(value);
+      } else if (control != null) {
+        captureTone(slot, control, physical: command)?.commit(value);
       }
       return;
     }
@@ -1070,7 +1209,104 @@ class DesktopQueueDjVisit extends ChangeNotifier {
             settled.satisfiesPlayFor(primary ? aTicket : bTicket));
   }
 
-  DesktopQueueDjMixInput? captureMix({SignedQueueFLX4Command? flx4Intent}) {
+  static const _mixInDuration = Duration(milliseconds: 900);
+  static const _mixInStep = Duration(milliseconds: 30);
+  int _entrance = 0;
+  Timer? _entranceTimer;
+
+  void interruptMixIn() {
+    ++_entrance;
+    _entranceTimer?.cancel();
+    _entranceTimer = null;
+  }
+
+  VoidCallback? mixInAction({required bool primary}) {
+    final a = _primary, b = _peer;
+    final input = _inputEpoch, view = _mixerViewEpoch;
+    final visit = _visit, scope = _captureAuthScope();
+    if (b == null || !playback.supportsSignedQueueMixIn) return null;
+    final pair = playback.captureSignedQueuePairMixerOwner(a, b);
+    bool current() =>
+        _flx4Active &&
+        pair?.call() == true &&
+        _current(visit) &&
+        scope() &&
+        _auth.isAuthenticated &&
+        !_auth.isBiometricLocked &&
+        input == _inputEpoch &&
+        view == _mixerViewEpoch &&
+        canMix &&
+        identical(a, _primary) &&
+        identical(b, _peer);
+    bool ready() =>
+        current() &&
+        !_transportCueActive &&
+        (primary
+            ? canToggleA && !aPlaying && bPlaying
+            : canToggleB && !bPlaying && aPlaying);
+    if (!ready()) return null;
+    return () {
+      if (busy || !ready()) return;
+      interruptMixIn();
+      final entrance = _entrance;
+      final from = appliedMix;
+      _enqueueMixer(null, Object(), () async {
+        // _run has joined any admitted straight Play. Never toggle or replay it.
+        if (!ready()) return;
+        final result =
+            await playback.startSignedQueueMixIn(a, b, primary, current);
+        if (!_current(visit) ||
+            !scope() ||
+            view != _mixerViewEpoch ||
+            input != _inputEpoch ||
+            !identical(a, _primary) ||
+            !identical(b, _peer)) {
+          return;
+        }
+        final accepted = result == SignedQueueMixerOutcome.applied;
+        if (result == SignedQueueMixerOutcome.uncertain) {
+          if (primary) {
+            _aUncertain = true;
+          } else {
+            _bUncertain = true;
+          }
+          _notice = 'Deck ${primary ? 'A' : 'B'} transport not confirmed';
+        } else if (!accepted) {
+          _notice = 'Mix in not applied';
+        }
+        _changed();
+        if (!current() ||
+            !accepted ||
+            entrance != _entrance ||
+            from != (primary ? 1.0 : 0.0) ||
+            appliedMix != from) {
+          return;
+        }
+        final mix = _captureMix(entrance: entrance);
+        if (mix == null) return;
+        // Timer.tick counts elapsed intervals, not callbacks: never replay a
+        // backlog after a late turn. The native control slew is unchanged.
+        _entranceTimer = Timer.periodic(_mixInStep, (timer) {
+          if (!mix.isCurrent() || !aPlaying || !bPlaying) {
+            timer.cancel();
+            return;
+          }
+          final fraction = (timer.tick *
+                  _mixInStep.inMilliseconds /
+                  _mixInDuration.inMilliseconds)
+              .clamp(0.0, 1.0);
+          mix.commit(from! + (.5 - from) * fraction);
+          if (fraction == 1) timer.cancel();
+        });
+      }, startTransport: true);
+    };
+  }
+
+  DesktopQueueDjMixInput? captureMix({SignedQueueFLX4Command? flx4Intent}) =>
+      _captureMix(flx4Intent: flx4Intent);
+
+  DesktopQueueDjMixInput? _captureMix(
+      {SignedQueueFLX4Command? flx4Intent, int? entrance}) {
     if (!canMix) return null;
     final input = _inputEpoch, visit = _visit, viewEpoch = _mixerViewEpoch;
     final a = _primary, b = _peer!, generation = playback.sessionGeneration;
@@ -1096,14 +1332,16 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         viewEpoch == _mixerViewEpoch &&
         _acceptsMixer &&
         !_mixerUncertain &&
+        (entrance == null || (entrance == _entrance && !_transportCueActive)) &&
         ownsPair() &&
         flx4Intent?.canSubmit() != false;
     return (
       isCurrent: canSubmit,
       commit: (value) {
         if (!canSubmit()) return;
+        if (entrance == null) interruptMixIn();
         final intent = Object();
-        final preview = flx4Intent == null
+        final preview = entrance == null && flx4Intent == null
             ? (intent: intent, value: value, current: canSubmit)
             : null;
         if (preview != null) {
@@ -1115,6 +1353,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           try {
             if (!canSubmit()) return;
             final result = await playback.setSignedQueuePairMix(a, b, value,
+                entrance: entrance != null,
                 routeCurrent: ownsPair,
                 canSubmit: canSubmit,
                 flx4Intent: flx4Intent);
@@ -1131,7 +1370,11 @@ class DesktopQueueDjVisit extends ChangeNotifier {
               case SignedQueueMixerOutcome.uncertain:
                 _mixerFailed('Crossfader change not confirmed');
               case SignedQueueMixerOutcome.refused:
-                if (flx4Intent == null && canSubmit()) {
+                if (entrance != null && entrance == _entrance) {
+                  interruptMixIn();
+                } else if (entrance == null &&
+                    flx4Intent == null &&
+                    canSubmit()) {
                   _notice = 'Crossfader change not applied';
                 }
             }
@@ -1333,6 +1576,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   }
 
   void _clearAssignments() {
+    interruptMixIn();
     _retireHotCueViews();
     _acknowledged = false;
     _aUncertain = _bUncertain = _mixerUncertain = false;
@@ -1363,6 +1607,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     _notice = null;
     _activating = activating;
     if (!liveMixer) {
+      interruptMixIn();
       ++_inputEpoch;
       ++_faderEpoch;
     }

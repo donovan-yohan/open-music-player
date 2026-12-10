@@ -3,6 +3,9 @@ part of 'signed_queue_core_test.dart';
 void _playlistJourneyCase(TestWidgetsFlutterBinding binding) {
   for (final mode in _PlaylistAfterDj.values) {
     _playlistAfterDjJourney(binding, mode);
+    if (mode == _PlaylistAfterDj.ranked) {
+      _playlistAfterDjJourney(binding, mode, hardware: true);
+    }
   }
   for (final gain in _GainMode.values) {
     _playlistAfterDjJourney(binding, _PlaylistAfterDj.positionedEnd,
@@ -14,7 +17,7 @@ enum _PlaylistAfterDj { positionedEnd, ranked, manual }
 
 void _playlistAfterDjJourney(
     TestWidgetsFlutterBinding binding, _PlaylistAfterDj mode,
-    {_GainMode? gain}) {
+    {_GainMode? gain, bool hardware = false}) {
   final positionedEnd = mode == _PlaylistAfterDj.positionedEnd;
   final manualWins = mode == _PlaylistAfterDj.manual;
   final name = switch (mode) {
@@ -25,7 +28,7 @@ void _playlistAfterDjJourney(
   };
   testWidgets(
       gain == null
-          ? 'saved playlist continues from the lower Echo after DJ drain: $name'
+          ? 'saved playlist continues from the lower Echo after DJ drain: ${hardware ? 'FLX4 ' : ''}$name'
           : gain == _GainMode.faderEndpoints
               ? 'saved playlist /queue DJ Continue rejects muted channel fader at both endpoints'
               : 'saved playlist /queue DJ deck Gain ${gain.name}',
@@ -50,6 +53,10 @@ void _playlistAfterDjJourney(
     addTearDown(tester.view.reset);
     await loadFlightFonts(tester);
 
+    final physical = hardware ? _BrowseWire(generation: 1) : null;
+    if (hardware) {
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    }
     final signing = Completer<void>();
     final mixer = gain == null ? null : _GainDispatch(gain);
     final radio = RadioRequestFixture(signingGate: signing);
@@ -83,11 +90,21 @@ void _playlistAfterDjJourney(
             expectSync(call.arguments, {'active': isA<bool>()});
             return null;
           }
+          if (call.method == 'flx4Input' && physical != null) {
+            return physical
+                .poll(Map<String, dynamic>.from(call.arguments as Map));
+          }
           Future<Object?> forward() async => _playlistWireGenerations(
               await wire.handle(MethodCall(
                   call.method, _playlistWireGenerations(call.arguments, 4))),
               -4);
-          if (mixer == null) return await forward();
+          if (mixer == null) {
+            final result = await forward();
+            if (call.method == 'activate' && physical != null) {
+              return {...result as Map, ...physical.caps};
+            }
+            return result;
+          }
           return await mixer.handle(call, forward, discovery: () {
             final recordedA = wire.rows['1']['reply'] as Map;
             final liveA = _playlistWireGenerations(recordedA, -4) as Map;
@@ -267,7 +284,13 @@ void _playlistAfterDjJourney(
       }
 
       final load = _rk('queue_dj_load_B_${manualEcho.queueItemId}');
-      await tap(load);
+      if (physical == null) {
+        await tap(load);
+      } else {
+        await physical.send(tester, 'turn', steps: 3);
+        expect(wire.count('deckBStage'), 0);
+        await physical.send(tester, 'loadB');
+      }
       final assigned = _rk('queue_dj_assignment_B_${manualEcho.queueItemId}');
       await until(
           () => assigned.evaluate().isNotEmpty, 'Load lower Echo into B');

@@ -123,6 +123,15 @@ func (h *LibraryHandlers) GetLibrary(w http.ResponseWriter, r *http.Request) {
 		Offset: parseIntParam(r, "offset", 0),
 	}
 
+	if ids, present := r.URL.Query()["track_id"]; present {
+		id, err := strconv.ParseInt(ids[0], 10, 64)
+		if len(ids) != 1 || err != nil || id <= 0 {
+			writeLibraryError(w, http.StatusBadRequest, "INVALID_TRACK_ID", "track_id must identify one positive track")
+			return
+		}
+		opts.TrackID = id
+	}
+
 	// Parse field selection
 	fields := NewFieldSelector(r.URL.Query().Get("fields"))
 

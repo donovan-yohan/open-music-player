@@ -1,0 +1,399 @@
+part of 'signed_queue_core_test.dart';
+
+void _transportCueRouteCase(TestWidgetsFlutterBinding binding) {
+  _mountedTransportCue(binding);
+  for (final side in ['A', 'B']) {
+    _mountedTransportCue(binding, audition: side);
+  }
+}
+
+void _mountedTransportCue(TestWidgetsFlutterBinding binding,
+    {String? audition}) {
+  testWidgets(
+      audition == null
+          ? 'mounted Queue transport CUE: linked pointer and FLX4 release on both decks'
+          : 'mounted Queue transport CUE $audition fences Continue and Mix in',
+      (tester) async {
+    _retirementContactViewport(tester);
+    await loadFlightFonts(tester);
+    const ids = {
+      'A': {'sourceId': 19, 'generation': 5},
+      'B': {'sourceId': 27, 'generation': 6}
+    };
+    final rev = {'A': 2, 'B': 4},
+        seq = <String, int>{},
+        reads = <String, int>{};
+    final contacts = <String, String>{};
+    final submissions = <Map<String, dynamic>>[];
+    var serial = audition == null ? 41 : 1000,
+        closes = 0,
+        starts = 0,
+        moves = 0,
+        rawAudition = false,
+        freshRead = false,
+        injectFresh = false,
+        preflight = false,
+        bPlays = false,
+        wrongRelease = false,
+        staleReleaseReads = 0,
+        bReady = false,
+        exact = true,
+        staging = false,
+        cancelled = 0;
+    _Hold? outgoingPress;
+    Map<String, Object>? offer;
+    Map<String, dynamic>? bCursor;
+    final fixture = (await tester.runAsync(() =>
+        _PairFixture.create(binding, 'b', activate: false,
+            wrap: (wire, call) async {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          final slot = args['slot'];
+          final envelope = {'token': args['token'], 'slot': slot};
+          final command = {
+            ...envelope,
+            'outputEpoch': 1,
+            ...?ids[slot],
+            'commandTraversalRevision': args['traversalRevision'],
+            'targetFrame': args['targetFrame'],
+            'operation': args['operation']
+          };
+          Map<String, dynamic> cursor(Map reply, String side) => {
+                ...Map<String, dynamic>.from(reply),
+                'traversalRevision': rev[side],
+                'structuralSequence': audition == null ? 1000 : serial,
+                'renderedFrames': 2000,
+                if (audition != null && side == 'B') 'playing': bPlays,
+                if (audition == side &&
+                    (rawAudition || (preflight && injectFresh))) ...{
+                  'cueAudition': true,
+                  'playing': false,
+                  if (side == 'A') 'rendererPlaying': true,
+                },
+              };
+          if (audition != null) {
+            switch (call.method) {
+              case 'primarySnapshot':
+                preflight = injectFresh;
+                final base = await wire.handle(
+                    MethodCall('snapshot', {'token': args['token']})) as Map;
+                if (preflight && audition == 'A') freshRead = true;
+                return cursor(base, 'A');
+              case 'deckBObserve' when bCursor != null:
+                if (preflight && audition == 'B') freshRead = true;
+                return cursor(bCursor!, 'B');
+              case 'deckBPlay':
+                expectSync(args['traversalRevision'], rev['B']);
+                bPlays = true;
+                return {...args, 'status': 'submitted', 'sequence': ++serial};
+              case 'primaryContinue':
+                closes++;
+                expectSync(args['peerTraversal'], rev['B']);
+                expectSync(args['primaryTraversal'], rev['A']);
+                return {'token': args['token'], 'drained': true}; // no selector
+              case 'mixerState' when bReady:
+                return {
+                  'token': args['token'],
+                  'status': 'ready',
+                  'outputEpoch': 1,
+                  'slotA': ids['A'],
+                  'slotB': ids['B'],
+                  'mixInVersion': 1
+                };
+              case 'mixerSubmit':
+                expectSync(args['operation'], 'crossfader');
+                moves++;
+                return {
+                  'token': args['token'],
+                  'status': 'submitted',
+                  'outputEpoch': 1,
+                  'sequence': ++serial
+                };
+              case 'mixerObserve':
+                return {
+                  ...args,
+                  'status': 'applied',
+                  'structuralSequence': args['sequence']
+                };
+              case 'mixerStartIncoming':
+                starts++;
+                return {'token': args['token'], 'status': 'unavailable'};
+              case 'primaryPause':
+                return cursor(await wire.handle(call) as Map, 'A');
+            }
+          }
+          switch (call.method) {
+            case 'flx4RouteAuthority':
+              return null;
+            case 'flx4Input':
+              final e = offer;
+              offer = null;
+              return {
+                'token': args['token'],
+                'status': e == null ? 'idle' : 'intent',
+                'cueContacts': Map.of(contacts),
+                ...?e
+              };
+            case 'close':
+            case 'park':
+              return {
+                'token': args['token'],
+                'drained': call.method == 'close'
+              };
+            case 'transportCueState':
+              return slot == 'B' && !bReady
+                  ? {...envelope, 'status': 'pending'}
+                  : {
+                      ...envelope,
+                      'status': staging ? 'stageable' : 'ready',
+                      'outputEpoch': 1,
+                      ...ids[slot]!,
+                      'traversalRevision': rev[slot]
+                    };
+            case 'transportCueSubmit':
+              if (outgoingPress case final hold?) {
+                expectSync(slot, audition == 'A' ? 'B' : 'A');
+                expectSync(args['operation'], 'press');
+                hold.entered.complete();
+                await hold.release.future;
+                return {...envelope, 'status': 'not_submitted'};
+              }
+              if (staging) {
+                reads[slot as String] = -1;
+                return {...command, 'status': 'staging'};
+              }
+              expectSync(args['outputEpoch'], 1);
+              expectSync(args['sourceId'], ids[slot]!['sourceId']);
+              expectSync(args['generation'], ids[slot]!['generation']);
+              expectSync(args['targetFrame'], 0.0);
+              expectSync(args['traversalRevision'], rev[slot]);
+              submissions.add(args);
+              seq[slot as String] = ++serial;
+              return {...command, 'status': 'submitted', 'sequence': serial};
+            case 'transportCueCancel':
+              cancelled++;
+              return {...envelope, 'status': 'cancelled'};
+            case 'transportCueCommit':
+              fail('released staging must never commit');
+            case 'transportCueObserve':
+              final op = args['operation'], n = seq[slot]!;
+              final last =
+                  Map.of(submissions.lastWhere((v) => v['slot'] == slot))
+                    ..remove('flx4Intent');
+              expectSync(args, {...last, 'sequence': n});
+              reads[slot as String] = n;
+              if (exact) {
+                rev[slot] = n;
+                if (slot == audition) rawAudition = op == 'press';
+              }
+              if (wrongRelease && op == 'release') staleReleaseReads++;
+
+              return {
+                ...command,
+                'status': 'applied',
+                if (wrongRelease && op == 'release')
+                  'generation': ids[slot]!['generation']! - 1,
+                'sequence': exact ? n : n - 1,
+                'structuralSequence': n + 1,
+                'traversalRevision': n,
+                'audition': op == 'press'
+              };
+          }
+          if (call.method == 'deckBObserve' && bCursor != null) {
+            return cursor(bCursor!, 'B');
+          }
+          final reply = await wire.handle(call);
+          if (call.method == 'activate') {
+            return {
+              ...reply as Map,
+              'transportCueVersion': 1,
+              if (audition != null) 'mixInVersion': 1,
+              'flx4BasicInput': true
+            };
+          }
+          if (call.method == 'snapshot') return cursor(reply as Map, 'A');
+          if (call.method == 'deckBObserve' &&
+              reply is Map<String, dynamic> &&
+              reply['status'] == 'cursor') {
+            bCursor = reply;
+          }
+          return reply;
+        })))!;
+    final state = fixture.f.state;
+    Finder cell(String side) => _rk('queue_dj_cue_$side');
+    Semantics semantics(String side) => tester.widget<Semantics>(
+        find.ancestor(of: cell(side), matching: find.byType(Semantics)).first);
+    bool can(String side) =>
+        cell(side).evaluate().isNotEmpty &&
+        semantics(side).properties.enabled == true &&
+        semantics(side).properties.selected != true;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    try {
+      await _mountQueue(tester, state);
+      await _retirementContactOpenPair(tester, fixture);
+      await _routeUntil(tester, () => can('A'));
+      expect(can('B'), false);
+      bReady = true;
+      await _routeUntil(tester, () => can('B'));
+      if (audition != null) {
+        final other = audition == 'A' ? 'B' : 'A';
+        Future<void> tap(String key) async =>
+            tester.runAsync(() => tester.tap(_rk(key)));
+        if (audition == 'A') {
+          await tap('queue_dj_play_B');
+          await _routeUntil(tester, () => bPlays && can('B'));
+          await tap('queue_dj_play_A');
+          await _routeUntil(tester, () => !state.isPlaying && can('A'));
+        }
+        await tap('queue_dj_mix_$other');
+        final cont = _rk('queue_dj_continue'),
+            mix = _rk('queue_dj_mix_in_$audition');
+        VoidCallback? continuation() =>
+            tester.widget<FilledButton>(cont).onPressed;
+        VoidCallback? entrance() =>
+            tester.widget<OutlinedButton>(mix).onPressed;
+        await _routeUntil(
+            tester, () => continuation() != null && entrance() != null);
+        final retainedContinue = continuation()!, retainedMix = entrance()!;
+        final ordinaryPlays = fixture.f.plays.length;
+        // Pending CUE on the ordinary outgoing deck: a retained incoming button
+        // cannot start its peer while the native Press reply is still outstanding.
+        final hold = outgoingPress = _Hold('transportCueSubmit', null);
+        final outgoing =
+            await tester.startGesture(tester.getCenter(cell(other)));
+        await _routeUntil(tester, () => hold.entered.isCompleted);
+        try {
+          expect(entrance(), isNull);
+          expect(continuation(), isNull);
+          retainedContinue();
+          retainedMix();
+          await _routeFrames(tester);
+          expect((closes, starts), (0, 0));
+        } finally {
+          outgoingPress = null;
+          hold.release.complete();
+          await outgoing.up();
+        }
+        await _routeUntil(
+            tester, () => continuation() != null && entrance() != null);
+        exact = false;
+        final down =
+            await tester.startGesture(tester.getCenter(cell(audition)));
+        await _routeUntil(tester, () => reads[audition] != null);
+        expect(continuation(), isNull,
+            reason: 'pending CUE cannot drain the output');
+        expect(entrance(), isNull);
+        retainedContinue();
+        retainedMix();
+        await tester.tap(cont);
+        await _routeFrames(tester);
+        expect((closes, starts), (0, 0));
+        exact = true;
+        await _routeUntil(
+            tester, () => semantics(audition).properties.selected == true);
+        expect(continuation(), isNull);
+        retainedContinue();
+        retainedMix();
+        await tap('queue_dj_mix_$other'); // Manual fader remains independent.
+        await _routeUntil(tester, () => moves == 2);
+        wrongRelease = true;
+        await down.up();
+        await _routeUntil(tester, () => staleReleaseReads > 0);
+        expect(continuation(), isNull,
+            reason: 'foreign release cannot lift this assignment’s hold');
+        expect((closes, starts), (0, 0));
+        expect(fixture.f.plays.length, ordinaryPlays);
+        wrongRelease = false;
+        await _routeUntil(
+            tester,
+            () =>
+                can(audition) && continuation() != null && entrance() != null);
+        // A CUE visible only in the fresh native pair read also vetoes Close.
+        injectFresh = true;
+        await tester.runAsync(() => tester.tap(cont));
+        await _routeUntil(tester, () => freshRead);
+        await _routeFrames(tester);
+        expect(closes, 0);
+        expect(state.signedQueueTransportInUse, true);
+        injectFresh = preflight = false;
+        await _routeUntil(tester, () => continuation() != null);
+        await tester.runAsync(() => tester.tap(cont));
+        await _routeUntil(
+            tester, () => closes == 1 && !state.signedQueueTransportInUse);
+        expect(fixture.f.plays.length, ordinaryPlays,
+            reason: 'drain without selector cannot resume');
+        return;
+      }
+      for (final physical in [false, true]) {
+        for (final side in ['A', 'B']) {
+          final before = submissions.length, prior = rev[side]!;
+          TestGesture? gesture;
+          exact = false;
+          if (physical) {
+            contacts[side] = 'edge-$side';
+            offer = {
+              'outputEpoch': 1,
+              'slot': side,
+              'slot$side': ids[side]!,
+              'intent': contacts[side]!,
+              'operation': 'cuePress',
+              'traversalRevision': prior - 1
+            };
+            await _routeUntil(tester, () => offer == null);
+            expect(submissions.length, before);
+            offer = {
+              'outputEpoch': 1,
+              'slot': side,
+              'slot$side': ids[side]!,
+              'intent': contacts[side]!,
+              'operation': 'cuePress',
+              'traversalRevision': prior
+            };
+          } else {
+            gesture = await tester.startGesture(tester.getCenter(cell(side)));
+          }
+          await _routeUntil(
+              tester,
+              () =>
+                  submissions.length == before + 1 && reads[side] == seq[side]);
+          final appliedPress = seq[side];
+          expect(
+              submissions.last['flx4Intent'], physical ? 'edge-$side' : null);
+          expect(semantics(side).properties.selected, false);
+          if (physical) {
+            contacts.remove(side);
+          } else {
+            await gesture!.up();
+          }
+          await _routeFrames(tester);
+          expect(submissions.length, before + 1);
+          exact = true;
+          await _routeUntil(
+              tester,
+              () =>
+                  submissions.length == before + 2 &&
+                  reads[side] == seq[side] &&
+                  can(side));
+          expect(submissions.last['operation'], 'release');
+          expect(submissions.last.containsKey('flx4Intent'), false);
+          expect(submissions.last['traversalRevision'], appliedPress);
+        }
+      }
+      staging = true;
+      final gesture = await tester.startGesture(tester.getCenter(cell('B')));
+      await _routeUntil(tester, () => reads['B'] == -1);
+      await gesture.cancel();
+      await _routeUntil(tester, () => cancelled > 0 && can('B'));
+      expect(submissions.length, 8);
+      expect(fixture.wire.count('seek'), 0);
+      expect(tester.takeException(), isNull);
+    } finally {
+      if (state.signedQueueTransportInUse) {
+        await tester.runAsync(() => state
+            .returnToLegacyQueueBackend()
+            .timeout(const Duration(seconds: 4)));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+}

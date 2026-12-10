@@ -8,8 +8,15 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
       : _slot = deck == DesktopDjSlot.a ? 'A' : 'B',
         _slotCues =
             _b?._hotCues ?? _owner._primary?._hotCues ?? _owner._hotCues {
+    transportCue = MacosSignedQueueTransportCue._(this)
+      ..addListener(_cueChanged);
     _timer = Timer.periodic(_owner.pollInterval, (_) => unawaited(_poll()));
     unawaited(_poll());
+  }
+
+  late final MacosSignedQueueTransportCue transportCue;
+  void _cueChanged() {
+    if (!_disposed) notifyListeners();
   }
 
   static const padCount = 8;
@@ -24,9 +31,24 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   late final Timer _timer;
   final _origin = Object();
   bool _disposed = false, _retired = false, _unavailable = false;
-  (_HotCueKey?, bool, bool, bool, bool)? _shown;
+  (
+    _HotCueKey?,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    _HotCueKey?,
+    _LoopMarks?,
+    _LoopIntent?
+  )? _shown;
+  _HotCueKey? _loopReady;
+  bool _supportsRange = false;
+  final _loopFrame = ValueNotifier<double?>(null);
+  bool _loopUnavailable = false;
   _HotCueKey? _ready;
   bool _peerCursorAccepted = false;
+  _HotCueKey? _peerLoopKeyBeingRefreshed;
 
   final _HotCueAssignment _slotCues;
 
@@ -68,6 +90,7 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   /// Drops only this view's unsent pad intent. Already admitted/uncertain
   /// structural receipts remain assignment-owned even under modal coverage.
   void retireInputIntent() {
+    transportCue.cancelContact();
     final recall = _slotCues.recall;
     if (recall != null && recall.origin == _origin) {
       if (recall.phase == _HotCuePhase.unsubmitted || recall.isPrivate) {
@@ -82,12 +105,26 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
 
   bool get available => _ready != null;
 
+  // A view can retire before the assignment's exact Release settles.
+  bool get transportCueActive =>
+      _slotCues.transportContact != null ||
+      (_b?._sample?.cueAudition ?? _aSample?.cueAudition) == true;
+
   // Do not send ordinary transport on an addressed deck with a potentially
   // stale traversal. The peer is independent. A later accepted cursor can
   // restore ordinary transport after a lost reply, but never rearm the pads.
   bool get blocksTransport {
+    if (_slotCues.transportContact != null) return true;
     final recall = _slotCues.recall;
     final key = _key;
+    final intent = _slotCues.loop.intent;
+    if (key != null && intent != null) {
+      if (!intent.uncertain ||
+          intent.sequence != null ||
+          intent.key.traversal == key.traversal) {
+        return true;
+      }
+    }
     return key != null &&
         recall != null &&
         (recall.phase != _HotCuePhase.uncertain ||
@@ -137,6 +174,8 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
         _key == key &&
         _ready == key &&
         _ordinaryReady &&
+        _slotCues.transportContact == null &&
+        _slotCues.loop.intent == null &&
         identical(_slotCues.recall, previous) &&
         (previous == null ||
             (previous.isPrivate &&
@@ -192,17 +231,24 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   void _disable() {
     _ready = null;
     _unavailable = true;
-    _timer.cancel();
+    if (!_owner._supportsManualLoop && !_owner._supportsTransportCue) {
+      _timer.cancel();
+    }
   }
 
   void _publish() {
     if (!isCurrent) return;
+    if (_supportsRange) _loopFrame.value = _setFrame;
     final shown = (
       _ready,
       _ordinaryReady,
       _setFrame != null,
       blocksTransport,
-      _slotCues.recall?.isPrivate == true
+      transportCueActive,
+      _slotCues.recall?.isPrivate == true,
+      _loopReady,
+      _slotCues.loop.marks,
+      _slotCues.loop.intent
     );
     if (shown == _shown) return;
     _shown = shown;
@@ -210,7 +256,12 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   }
 
   Future<void> _poll() async {
-    if (_key == null || _unavailable) return;
+    if (_key == null ||
+        (_unavailable &&
+            !_owner._supportsManualLoop &&
+            !_owner._supportsTransportCue)) {
+      return;
+    }
     final slot = _slotCues;
     if (slot.reading) {
       _publish();
@@ -222,7 +273,11 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
       // Observe accepted callback cursors without running Deck Play or Seek.
       // B does not have the legacy A engine's passive sample timer.
       if (_owner._pairIdle &&
-          (_b != null || _ready != null || recall != null)) {
+          (_b != null ||
+              _ready != null ||
+              recall != null ||
+              _owner._supportsManualLoop ||
+              _owner._supportsTransportCue)) {
         // A dropped passive sample does not excuse observing an admitted
         // receipt or create another submit right.
         try {
@@ -233,8 +288,10 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
           // An invalid cursor never replaces the accepted sample.
         }
       }
+      if (_owner._supportsTransportCue) await transportCue._poll();
+      if (_owner._supportsManualLoop && !_loopUnavailable) await _pollLoop();
       final key = _key;
-      if (key == null) return;
+      if (key == null || !_owner._supportsHotCue || _unavailable) return;
       if (recall != null && recall.phase != _HotCuePhase.uncertain) {
         await _advance(recall, key);
       } else if (_ready != key) {
@@ -273,8 +330,19 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
         isCurrent && _owner._pairIdle && revision == _owner._pairRevision;
     if (_b case final b?) {
       final before = b._sample;
+      // A loop press can retain intent on the last accepted key while its
+      // refresh is entered. The refresh must still succeed before submission.
+      _peerLoopKeyBeingRefreshed =
+          _peerCursorAccepted && (before?.ready == true || before?.eof == true)
+              ? _key
+              : null;
       _peerCursorAccepted = false;
-      final reply = await b._call('Observe');
+      late final Map<Object?, Object?> reply;
+      try {
+        reply = await b._call('Observe');
+      } finally {
+        _peerLoopKeyBeingRefreshed = null;
+      }
       if (!current() ||
           !identical(before, b._sample) ||
           reply['status'] != 'cursor') {
@@ -484,6 +552,9 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _retireInput();
+    transportCue.removeListener(_cueChanged);
+    transportCue.dispose();
+    _loopFrame.dispose();
     super.dispose();
   }
 }
@@ -495,6 +566,8 @@ final class _HotCuePad {
 
 /// One operation and wire continuation for the lifetime of a native slot.
 final class _HotCueAssignment {
+  MacosSignedQueueTransportCue? transportContact;
+  final loop = _ManualLoopJournal();
   final pads =
       List.generate(MacosSignedQueueHotCues.padCount, (_) => _HotCuePad(null));
   _HotCueRecall? recall;

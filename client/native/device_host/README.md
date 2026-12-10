@@ -161,6 +161,42 @@ engine, but neither the bridge nor that engine is built into the Android
    retry close before dropping the owner. Successful close drains callbacks and
    nulls the handle. No automatic fallback or route recovery.
 
+In the macOS Queue's DJ view, use **IN** on a loaded deck to mark its current
+source frame. Press **OUT** later to repeat that section, then **EXIT** to
+continue from the current position. The DDJ-FLX4's unshifted IN and OUT
+buttons do the same. These manual marks need no BPM or grid. With neither
+mark set, **4 BEAT** (FLX4: **4 BEAT/EXIT**) starts at the most recent
+measured beat at or before the deck's accepted cursor and ends four measured
+intervals later. It requires the current signed rendition's authenticated
+beat markers and optional `sq_transport_loop_range_submit_v1` export, not
+a tempo estimate, bar, or phrase. During an acknowledged loop the same
+FLX4 button exits; a manual IN alone cannot start a four-beat range. A range
+that does not fit the resident window and interpolation guard is not armed. Selected marks reflect the slot's post-block `sq_transport_loop_read_v1`
+receipt, not the button press. If IN is set or moved after a controller press,
+press OUT again to close the new interval. This discards only the old loop
+press, not an independent headphone selection. Leaving the input route drops
+queued headphone presses; selections already submitted still settle against
+their original receipt. The other deck keeps its own traversal.
+
+**Transport CUE** beside Play works on either loaded deck, by pointer or the
+unshifted DDJ-FLX4 deck CUE button. Hold it on a paused deck to hear the
+loaded start; release to park back there. On a playing deck it jumps to that
+start and keeps playing. This is neither a stored hot pad nor a headphone
+selector. The mixer still controls the audible output; a paused audition
+alone earns no Played entry and cannot authorize Continue. If the start has
+rolled out of memory, the host prepares it without moving either cursor and
+commits only while the same press still owns it. An early release cancels
+that preparation. The filled CUE indication follows the callback receipt.
+
+Run `ctest --test-dir "$OWNED_BUILD" -R device_transport_cue --output-on-failure`
+against an assertion-enabled fake host to exercise both slots and evicted
+windows. The no-HAL Swift dispatcher case `flx4-transport-cue` takes the fake
+bundle and a directory containing distinct, low-level stereo PCM16 WAVs named
+`primary.wav` and `peer.wav` (48 kHz, 500000 frames each). It feeds the real
+packet parser and compares the returned stereo against both files. The mounted
+Queue pointer/offer case in `test/signed_queue_core_test.dart` separately checks
+the Flutter route with controlled channel replies; neither test opens hardware.
+
 The signed-device cases (CTest, including `SQ_DEVICE_FFI_FAKE_ONLY=ON`) invoke
 the typed C ABI and the production renderer through the fake platform, with
 exact stereo PCM and cursor oracles. They force a callback after the producer

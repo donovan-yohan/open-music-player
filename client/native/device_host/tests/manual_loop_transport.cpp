@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits>
 #include <string>
@@ -92,14 +93,20 @@ struct Fixture {
   std::array<uint64_t, 2> ids{322, 593}, generations{9, 13};
   std::array<unsigned, 2> variants{};
   sq_transport_device *host = nullptr;
+  sq_transport_master_reader_v1 *played = nullptr;
   uint64_t epoch = 0, rendered = 0;
 
-  Fixture(const std::string &dir, unsigned slot, const char *test = "manual-loop") : active(slot), peer(1 - slot),
+  Fixture(const std::string &dir, unsigned slot, const char *test = "manual-loop", bool read_played = false)
+      : active(slot), peer(1 - slot),
       paths{dir + "/" + test + "-" + std::to_string(slot) + "-A.wav",
             dir + "/" + test + "-" + std::to_string(slot) + "-B.wav"} {
     assert(sq_ffi_test_reset() == 0);
     for (unsigned i : {0, 1}) wav(paths[i], i, extent(i));
     assert(sq_transport_create(owner, 48000, block, &host) == SQ_TRANSPORT_OK);
+    if (read_played) {
+      const auto output_epoch = poll().slots[slot].transport.output_stream_epoch;
+      assert(output_epoch && sq_transport_master_reader_open_v1(host, owner, output_epoch, &played) == SQ_TRANSPORT_OK);
+    }
     assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
     assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
     epoch = poll().slots[active].transport.output_stream_epoch;
@@ -108,7 +115,8 @@ struct Fixture {
     play(peer);
   }
   ~Fixture() {
-    assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
+    if (host) assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
+    if (played) assert(sq_transport_master_reader_release_v1(&played, owner) == SQ_TRANSPORT_OK && !played);
     assert(sq_ffi_test_calls(0) == 1 && sq_ffi_test_calls(1) == 1 && sq_ffi_test_calls(3) == 1);
     for (const auto &p : paths) assert(unlink(p.c_str()) == 0);
   }
@@ -545,6 +553,311 @@ void hotcue(const std::string &dir, unsigned slot) {
   std::printf("slot %u paused and forward recall, exact stereo/peer, loop custody, rejected stale/nonresident keys, same-ID recovery\n", slot);
 }
 
+void transport_cue(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "transport-cue", true);
+  auto &d = f.deck[slot];
+  const auto contribution = [&] {
+    sq_transport_master_contribution_v1 evidence{};
+    assert(sq_transport_master_reader_next_v1(f.played, owner, f.epoch, &evidence) == SQ_TRANSPORT_OK);
+    return evidence;
+  };
+  const auto peer_play = contribution();
+  assert(peer_play.slot == f.peer && peer_play.source_id == f.ids[f.peer] &&
+      peer_play.generation == f.generations[f.peer]);
+  assert(!contribution().source_id);
+  using Cue = sq_transport_hotcue_command_v1;
+  using Reply = sq_transport_hotcue_receipt_v1;
+  const auto capture = [&](double frame, uint32_t op) {
+    const auto t = f.state().transport;
+    return Cue{t.output_stream_epoch, t.source_id, t.generation, t.traversal_revision, frame, slot, op};
+  };
+  const auto submit = [&](const Cue &c, sq_transport_result want = SQ_TRANSPORT_OK) {
+    uint64_t seq = UINT64_MAX;
+    const auto result = sq_transport_cue_submit_v1(f.host, owner, &c, &seq);
+    if (result != want) {
+      std::fprintf(stderr, "transport cue slot %u op %u got %u want %u\n", slot, c.reserved, result, want);
+      std::abort();
+    }
+    assert((seq != 0) == (want == SQ_TRANSPORT_OK));
+    return seq;
+  };
+  const auto receipt = [&] {
+    Reply r{};
+    assert(sq_transport_cue_read_v1(f.host, owner, slot, &r) == SQ_TRANSPORT_OK);
+    return r;
+  };
+  const auto applied = [&](const Cue &c, uint64_t seq, uint32_t audition) {
+    const auto r = receipt();
+    assert(r.sequence == seq && r.completed_structural_sequence >= seq && r.traversal_revision == seq &&
+        r.result == SQ_TRANSPORT_HOTCUE_APPLIED && r.reserved == audition);
+    assert(r.command.output_stream_epoch == c.output_stream_epoch && r.command.slot == c.slot &&
+        r.command.source_id == c.source_id && r.command.generation == c.generation &&
+        r.command.traversal_revision == c.traversal_revision && r.command.target_frame == c.target_frame &&
+        r.command.reserved == c.reserved);
+  };
+  f.seek(123.25);
+  const auto press = capture(23999.25, SQ_TRANSPORT_CUE_PRESS);
+  auto bad = press; ++bad.output_stream_epoch;
+  submit(bad, SQ_TRANSPORT_STALE_EPOCH);
+  bad = press; bad.target_frame = 130000;
+  submit(bad, SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE);
+  f.check_clock();
+  const auto p = submit(press);
+  Cue release = press; release.reserved = SQ_TRANSPORT_CUE_RELEASE; release.traversal_revision = p;
+  submit(release, SQ_TRANSPORT_BUSY); // release cannot overtake the consuming block
+  assert(sq_ffi_test_hold_signed(9, 3) == 0);
+  assert(receipt().sequence == 0 && receipt().completed_structural_sequence < p);
+  sq_ffi_test_finish_block(); d.position = press.target_frame; d.playing = true; f.samples(9);
+  applied(press, p, 1); f.check_clock();
+  assert(f.state().transport.transport_flags & SQ_TRANSPORT_CUE_HELD);
+  // This block was bit-compared and audible, but not ordinary Play.
+  assert(!contribution().source_id && "transport CUE audition earned ordinary Played credit");
+  bad = release; bad.target_frame += 1;
+  submit(bad, SQ_TRANSPORT_BAD_STATE);
+  const auto stop = submit(release);
+  assert(receipt().sequence == p);
+  d.position = press.target_frame; d.playing = false; f.render(7);
+  applied(release, stop, 0); f.check_clock();
+  assert(!(f.state().transport.transport_flags & SQ_TRANSPORT_CUE_HELD));
+  submit(release, SQ_TRANSPORT_STALE_TRAVERSAL);
+
+  f.play(slot);
+  const auto ordinary = contribution();
+  assert(ordinary.slot == slot && ordinary.source_id == f.ids[slot] &&
+      ordinary.generation == f.generations[slot] && ordinary.traversal_revision == stop);
+  assert(!contribution().source_id);
+  const auto moving = capture(391.5, SQ_TRANSPORT_CUE_PRESS);
+  const auto jump = submit(moving);
+  d.position = moving.target_frame; f.render(13); applied(moving, jump, 0);
+  auto moving_up = moving; moving_up.reserved = SQ_TRANSPORT_CUE_RELEASE; moving_up.traversal_revision = jump;
+  submit(moving_up, SQ_TRANSPORT_BAD_STATE);
+  f.render(3); f.check_clock(); f.pause();
+  f.seek(long_extent - 2.25);
+  wait_for([&] {
+    const auto v = f.state();
+    if (v.transport.accepted_structural_sequence != v.transport.completed_structural_sequence) f.render(1);
+    return v.file.phase == SQ_TRANSPORT_FILE_READY;
+  });
+  const auto tail = capture(long_extent - 2.25, SQ_TRANSPORT_CUE_PRESS);
+  const auto ending = submit(tail);
+  d.playing = true; f.render(12);
+  applied(tail, ending, 1); f.check_clock();
+  assert(!d.playing && d.position == long_extent && (f.state().transport.transport_flags & SQ_TRANSPORT_CUE_HELD));
+  auto tail_up = tail; tail_up.reserved = SQ_TRANSPORT_CUE_RELEASE; tail_up.traversal_revision = ending;
+  const auto tail_return = submit(tail_up);
+  d.position = tail.target_frame; f.render(5);
+  applied(tail_up, tail_return, 0); f.check_clock();
+
+  // Retire while held and install a new incarnation of the same source ID.
+  const auto retiring = capture(tail.target_frame, SQ_TRANSPORT_CUE_PRESS);
+  const auto old = submit(retiring);
+  d.playing = true; f.render(1); applied(retiring, old, 1);
+  uint64_t detach = 0;
+  assert(sq_transport_detach_v2(f.host, owner, slot, f.ids[slot], f.generations[slot], &detach) == SQ_TRANSPORT_OK);
+  d.playing = false; f.render(2);
+  wait_for([&] { return f.state().file.phase == SQ_TRANSPORT_FILE_DRAINED; });
+  ++f.generations[slot]; ++f.variants[slot];
+  wav(f.paths[slot], slot, f.extent(slot), f.variants[slot]);
+  f.bind(slot);
+  auto stale = retiring; stale.reserved = SQ_TRANSPORT_CUE_RELEASE; stale.traversal_revision = old;
+  submit(stale, SQ_TRANSPORT_STALE_SOURCE);
+  assert(!receipt().sequence);
+  const auto fresh = capture(2.5, SQ_TRANSPORT_CUE_PRESS);
+  const auto fresh_seq = submit(fresh);
+  d.position = fresh.target_frame; d.playing = true; f.render(5); applied(fresh, fresh_seq, 1);
+  assert(!contribution().source_id);
+  auto fresh_up = fresh; fresh_up.reserved = SQ_TRANSPORT_CUE_RELEASE; fresh_up.traversal_revision = fresh_seq;
+  const auto fresh_end = submit(fresh_up);
+  d.position = fresh.target_frame; d.playing = false; f.render(5); applied(fresh_up, fresh_end, 0);
+  f.check_clock();
+  // Even as the sole audible deck, a held audition cannot authorize Continue.
+  f.control(f.peer, SQ_TRANSPORT_PAUSE); f.deck[f.peer].playing = false; f.render(3);
+  const auto last = capture(7.5, SQ_TRANSPORT_CUE_PRESS);
+  const auto last_seq = submit(last);
+  d.position = last.target_frame; d.playing = true; f.render(19); applied(last, last_seq, 1);
+  sq_transport_close_outcome_v1 terminal{};
+  assert(sq_transport_close_v1(&f.host, owner, f.epoch, &terminal) == SQ_TRANSPORT_OK && !f.host);
+  assert(terminal.slots[slot].intent == SQ_TRANSPORT_TERMINAL_INTENT_PAUSED &&
+      terminal.on_air == SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER);
+  std::printf("slot %u exact signed stereo and peer PCM; pending, hold, return, EOF, playing jump, stale generation and fresh recovery\n", slot);
+}
+
+void nonresident_cue(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "nonresident-cue");
+  auto &d = f.deck[slot];
+  using Cue = sq_transport_hotcue_command_v1;
+  using Submit = decltype(&sq_transport_cue_submit_v1);
+  auto submit = reinterpret_cast<Submit>(dlsym(RTLD_DEFAULT, "sq_transport_cue_submit_v2"));
+  if (!submit) submit = sq_transport_cue_submit_v1; // identical test against resident predecessor
+  const auto at = f.state().transport;
+  const Cue press{f.epoch, at.source_id, at.generation, at.traversal_revision, 119999.25, slot, SQ_TRANSPORT_CUE_PRESS};
+  assert(!f.state().file.window_first_frame && f.state().file.window_end_frame == 96000);
+  uint64_t seq = UINT64_MAX;
+  constexpr int staging = 16, staged = 17; // literal additive wire; predecessor has neither
+  const auto send = [&](const Cue &c) { seq = UINT64_MAX; return submit(f.host, owner, &c, &seq); };
+  sq_ffi_test_hold_file_source_read(2, at.source_id, at.generation);
+  const auto result = send(press);
+  if (result != staging || seq != 0) {
+    std::fprintf(stderr, "FAIL slot %u: nonresident PRESS must start private worker staging with seq=0; got %d seq=%llu\n",
+        slot, static_cast<int>(result), static_cast<unsigned long long>(seq));
+    std::exit(1);
+  }
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  f.render(13); f.check_clock();
+  assert(f.state().transport.accepted_structural_sequence == at.accepted_structural_sequence);
+  Cue cancel = press; cancel.reserved = 4; // CANCEL_STAGED
+  assert(send(cancel) == SQ_TRANSPORT_OK && !seq);
+  const auto refills = sq_ffi_test_finished_file_refills();
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  wait_for([&] { return sq_ffi_test_finished_file_refills() > refills; });
+  f.render(11); f.check_clock();
+  assert(f.state().transport.accepted_structural_sequence == at.accepted_structural_sequence);
+  Cue commit = press; commit.reserved = 3; // COMMIT_STAGED
+  assert(send(commit) == SQ_TRANSPORT_BAD_STATE && !seq);
+  assert(send(press) == staging && !seq);
+  wait_for([&] { const auto s = send(press); assert((s == staging || s == staged) && !seq); return s == staged; });
+  f.render(7); f.check_clock(); // the read exited, but no jump was admitted
+  assert(f.state().file.window_first_frame == 0 && f.state().transport.accepted_structural_sequence == at.accepted_structural_sequence);
+  assert(sq_ffi_test_hold_signed(3, 1) == 0); // callback already captured old FIFO
+  assert(send(commit) == SQ_TRANSPORT_OK && seq == at.accepted_structural_sequence + 1);
+  const auto start = seq;
+  sq_ffi_test_finish_block(); f.samples(3);
+  assert(sq_ffi_test_hold_signed(9, 3) == 0);
+  const auto early = f.state();
+  assert(early.transport.traversal_revision == start && early.transport.completed_structural_sequence < start);
+  assert(early.file.window_first_frame == 0 && early.file.phase != SQ_TRANSPORT_FILE_READY);
+  sq_transport_hotcue_receipt_v1 receipt{};
+  assert(sq_transport_cue_read_v1(f.host, owner, slot, &receipt) == SQ_TRANSPORT_OK && !receipt.sequence);
+  sq_ffi_test_finish_block(); d.position = press.target_frame; d.playing = true; f.samples(9);
+  f.check_clock();
+  assert(sq_transport_cue_read_v1(f.host, owner, slot, &receipt) == SQ_TRANSPORT_OK);
+  assert(receipt.sequence == start && receipt.result == SQ_TRANSPORT_HOTCUE_APPLIED && receipt.reserved == 1 &&
+      receipt.command.reserved == SQ_TRANSPORT_CUE_PRESS && receipt.command.traversal_revision == press.traversal_revision &&
+      receipt.command.target_frame == press.target_frame);
+  auto release = press; release.reserved = SQ_TRANSPORT_CUE_RELEASE; release.traversal_revision = start;
+  assert(send(release) == SQ_TRANSPORT_OK && seq == start + 1);
+  d.position = press.target_frame; d.playing = false; f.render(7); f.check_clock();
+  assert(sq_transport_cue_read_v1(f.host, owner, slot, &receipt) == SQ_TRANSPORT_OK && receipt.sequence == seq &&
+      receipt.result == SQ_TRANSPORT_HOTCUE_APPLIED && !receipt.reserved);
+  assert(f.state().file.window_first_frame > 23999);
+  f.play(slot);
+  auto playing = press; playing.target_frame = 23999.25;
+  playing.traversal_revision = f.state().transport.traversal_revision;
+  auto playing_commit = playing; playing_commit.reserved = 3;
+  sq_ffi_test_hold_file_source_read(2, at.source_id, at.generation);
+  assert(send(playing) == staging && !seq);
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  f.render(23); f.check_clock(); // both old-cursor contributors stay exact
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  wait_for([&] { const auto s = send(playing); assert((s == staging || s == staged) && !seq); return s == staged; });
+  const auto playing_frontier = f.state().transport.accepted_structural_sequence;
+  assert(send(playing_commit) == SQ_TRANSPORT_OK && seq == playing_frontier + 1);
+  const auto jump = seq;
+  d.position = playing.target_frame; f.render(17); f.check_clock();
+  assert(sq_transport_cue_read_v1(f.host, owner, slot, &receipt) == SQ_TRANSPORT_OK && receipt.sequence == jump &&
+      receipt.result == SQ_TRANSPORT_HOTCUE_APPLIED && !receipt.reserved);
+  auto moving_up = playing; moving_up.reserved = SQ_TRANSPORT_CUE_RELEASE; moving_up.traversal_revision = jump;
+  assert(send(moving_up) == SQ_TRANSPORT_BAD_STATE && !seq);
+  f.render(8); f.check_clock(); f.pause();
+  assert(f.state().file.window_end_frame < long_extent);
+
+  auto tail = press; tail.target_frame = long_extent - 2.25; tail.traversal_revision = jump;
+  auto tail_commit = tail; tail_commit.reserved = 3;
+  assert(send(tail) == staging && !seq);
+  wait_for([&] { const auto s = send(tail); assert((s == staging || s == staged) && !seq); return s == staged; });
+  assert(send(tail_commit) == SQ_TRANSPORT_OK && seq > jump);
+  const auto ending = seq;
+  d.position = tail.target_frame; d.playing = true; f.render(13); f.check_clock();
+  assert(!d.playing && d.position == long_extent && (f.state().transport.transport_flags & SQ_TRANSPORT_CUE_HELD));
+  auto tail_up = tail; tail_up.reserved = SQ_TRANSPORT_CUE_RELEASE; tail_up.traversal_revision = ending;
+  assert(send(tail_up) == SQ_TRANSPORT_OK && seq == ending + 1);
+  d.position = tail.target_frame; f.render(7); f.check_clock();
+
+  // A prior block can reach ordinary EOF after Commit enters the FIFO.
+  // Refusal must leave the old window leased, with no partial PCM adoption.
+  f.play(slot);
+  playing.traversal_revision = f.state().transport.traversal_revision;
+  playing_commit = playing; playing_commit.reserved = 3;
+  const auto tail_window = f.state().file.window_first_frame;
+  assert(send(playing) == staging && !seq);
+  wait_for([&] { const auto s = send(playing); assert((s == staging || s == staged) && !seq); return s == staged; });
+  assert(sq_ffi_test_hold_signed(5, 1) == 0);
+  assert(send(playing_commit) == SQ_TRANSPORT_OK && seq);
+  const auto refused = seq;
+  sq_ffi_test_finish_block(); f.samples(5); // admitted old block consumes EOF
+  f.render(9); f.check_clock(1);
+  assert(f.state().file.window_first_frame == tail_window && f.state().transport.traversal_revision == playing.traversal_revision);
+  assert(sq_transport_cue_read_v1(f.host, owner, slot, &receipt) == SQ_TRANSPORT_OK && receipt.sequence == refused &&
+      receipt.result == SQ_TRANSPORT_HOTCUE_REFUSED && receipt.traversal_revision == playing.traversal_revision);
+  f.seek(long_extent - 101.25); // leave the natural end traversal before another press
+
+  // Return to the old anchor again, but drop the assignment while its read
+  // is entered. Old window and worker custody survive until actual drain.
+  playing.traversal_revision = f.state().transport.traversal_revision;
+  playing_commit = playing; playing_commit.reserved = 3;
+  sq_ffi_test_hold_file_source_read(2, at.source_id, at.generation);
+  assert(send(playing) == staging && !seq);
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  uint64_t detach = 0;
+  assert(sq_transport_detach_v2(f.host, owner, slot, f.ids[slot], f.generations[slot], &detach) == SQ_TRANSPORT_OK);
+  f.render(2);
+  assert(f.state().file.phase == SQ_TRANSPORT_FILE_DRAINING && !(f.state().file.flags & SQ_TRANSPORT_FILE_WORKER_JOINED));
+  assert(send(playing_commit) == SQ_TRANSPORT_BAD_STATE && !seq);
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  wait_for([&] { return f.state().file.phase == SQ_TRANSPORT_FILE_DRAINED; });
+  ++f.generations[slot]; ++f.variants[slot];
+  wav(f.paths[slot], slot, f.extent(slot), f.variants[slot]);
+  f.bind(slot);
+  assert(send(playing_commit) == SQ_TRANSPORT_STALE_SOURCE && !seq);
+  assert(send(tail_up) == SQ_TRANSPORT_STALE_SOURCE && !seq);
+  f.render(4); f.check_clock();
+
+  // The new assignment can still release an audition after rolling off its
+  // anchor, even with an unrelated ordinary refill holding the decoder.
+  const auto ready = [&] {
+    wait_for([&] {
+      const auto v = f.state();
+      if (v.transport.accepted_structural_sequence != v.transport.completed_structural_sequence) {
+        f.render(1);
+        return false;
+      }
+      return v.file.phase == SQ_TRANSPORT_FILE_READY;
+    });
+  };
+  f.seek(press.target_frame); ready();
+  const auto replaced = f.state().transport;
+  const Cue low{f.epoch, replaced.source_id, replaced.generation, replaced.traversal_revision,
+                23999.25, slot, SQ_TRANSPORT_CUE_PRESS};
+  auto low_commit = low; low_commit.reserved = 3;
+  assert(send(low) == staging && !seq);
+  wait_for([&] { const auto s = send(low); assert((s == staging || s == staged) && !seq); return s == staged; });
+  assert(send(low_commit) == SQ_TRANSPORT_OK && seq);
+  const auto low_start = seq;
+  d.position = low.target_frame; d.playing = true; f.render(32001);
+  assert(d.position == 48000);
+  wait_for([&] {
+    const auto v = f.state();
+    if (v.transport.accepted_structural_sequence != v.transport.completed_structural_sequence) f.render(1);
+    return v.file.window_first_frame == 24000;
+  });
+  sq_ffi_test_hold_file_source_read(2, replaced.source_id, replaced.generation);
+  f.render(32000); f.check_clock();
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  auto low_up = low; low_up.reserved = SQ_TRANSPORT_CUE_RELEASE; low_up.traversal_revision = low_start;
+  assert(send(low_up) == SQ_TRANSPORT_OK && seq);
+  const auto parked = seq;
+  d.position = low.target_frame; d.playing = false; f.render(7); // peer-only PCM while the read is still held
+  const auto unfilled = f.state();
+  assert(unfilled.transport.source_frame == low.target_frame && !unfilled.transport.playing &&
+      unfilled.transport.natural_end_count == 0 && unfilled.file.phase == SQ_TRANSPORT_FILE_BUFFERING &&
+      unfilled.file.window_first_frame == 24000 && sq_ffi_test_entered_file_read() == 2);
+  assert(sq_transport_cue_read_v1(f.host, owner, slot, &receipt) == SQ_TRANSPORT_OK && receipt.sequence == parked &&
+      receipt.result == SQ_TRANSPORT_HOTCUE_APPLIED && receipt.command.traversal_revision == low_start);
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  ready(); f.check_clock();
+  std::printf("slot %u worker cancellation, private anchor staging, one FIFO command, exact stereo/peer, playing rewind, EOF return, atomic EOF-race refusal, old-generation refusal and evicted return during entered refill\n", slot);
+}
+
 void hotcue_staged_eof_race(const std::string &dir, unsigned slot) {
   Fixture f(dir, slot, "hotcue-staged-eof");
   f.seek(long_extent - 2.0);
@@ -717,6 +1030,78 @@ void traversal_play_pause(const std::string &dir) {
   submit(replay, SQ_TRANSPORT_BAD_STATE);
   state(next, next);
 }
+
+void beat_loop(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "beat-loop");
+  const auto peer_key = f.poll().slots[f.peer].transport.traversal_revision;
+  auto &d = f.deck[slot];
+  const auto key = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+  constexpr double start = 23998.25, end = 26101.75;
+  auto submit = [&](const Command &c, double lo, double hi, sq_transport_result expected) {
+    uint64_t sequence = UINT64_MAX;
+    const auto got = sq_transport_loop_range_submit_v1(f.host, owner, &c, lo, hi, &sequence);
+    assert(got == expected && (expected == SQ_TRANSPORT_OK ? sequence > c.traversal_revision : sequence == 0));
+    return sequence;
+  };
+  f.submit(key, SQ_TRANSPORT_INVALID); // old API cannot silently accept a range
+  auto stale = key;
+  ++stale.traversal_revision;
+  submit(stale, start, end, SQ_TRANSPORT_STALE_TRAVERSAL);
+  ++stale.generation;
+  submit(stale, start, end, SQ_TRANSPORT_STALE_SOURCE);
+  submit(key, start, std::numeric_limits<double>::infinity(), SQ_TRANSPORT_INVALID);
+  submit(key, end, end, SQ_TRANSPORT_INVALID);
+  submit(key, start, long_extent + 1, SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE);
+  submit(key, start, long_extent, SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE);
+  assert(f.receipt().sequence == 0);
+  f.check_clock();
+
+  const auto mark = f.capture(in);
+  const auto marked = f.submit(mark);
+  d.lo = d.position;
+  f.render(1);
+  f.result(mark, marked, d.lo, -1);
+  submit(key, start, end, SQ_TRANSPORT_BAD_STATE); // cannot overwrite manual In
+  f.result(mark, marked, d.lo, -1);
+  const auto clear = f.capture(exit_loop);
+  const auto cleared = f.submit(clear);
+  d.clear(); f.render(1); f.result(clear, cleared, -1, -1);
+  f.play(slot);
+  const auto seq = submit(key, start, end, SQ_TRANSPORT_OK);
+  const auto accepted = f.state().transport;
+  assert(accepted.accepted_structural_sequence == seq && accepted.completed_structural_sequence < seq);
+  assert(accepted.source_frame == d.position);
+  // Callback's new snapshot is not the completion fence.
+  assert(sq_ffi_test_hold_signed(11, 3) == 0);
+  assert(f.state().transport.traversal_revision == seq);
+  f.result(clear, cleared, -1, -1);
+  sq_ffi_test_finish_block();
+  d.lo = d.position = start; d.hi = end;
+  f.samples(11);
+  const auto active = f.receipt();
+  assert(active.sequence == seq && active.operation == SQ_TRANSPORT_LOOP_RANGE &&
+      active.result == SQ_TRANSPORT_LOOP_APPLIED && active.traversal_revision == seq &&
+      active.command_traversal_revision == key.traversal_revision && active.source_id == key.source_id &&
+      active.generation == key.generation && active.output_stream_epoch == key.output_stream_epoch &&
+      active.loop_in_frame == start && active.loop_out_frame == end);
+  auto current = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+  submit(current, start, end, SQ_TRANSPORT_BAD_STATE);
+  f.render(2801); // total 2812 * .75: wrap once with 5.5 source frames overshoot
+  f.check_clock();
+  assert(d.position == start + 5.5);
+  const auto release = f.capture(exit_loop);
+  const auto release_seq = f.submit(release);
+  d.clear(); f.render(19); f.check_clock(); f.result(release, release_seq, -1, -1);
+  f.pause();
+  current = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+  const auto parked_seq = submit(current, start, end, SQ_TRANSPORT_OK);
+  d.lo = d.position = start; d.hi = end;
+  f.render(11); f.check_clock();
+  assert(f.receipt().sequence == parked_seq && f.receipt().loop_out_frame == end);
+  assert(f.poll().slots[f.peer].transport.traversal_revision == peer_key);
+  std::printf("slot %u range %.2f..%.2f: exact stereo and advancing peer, post-block receipt, wrap, Exit and paused arm\n",
+      slot, start, end);
+}
 }
 
 int main(int argc, char **argv) {
@@ -728,6 +1113,9 @@ int main(int argc, char **argv) {
       hotcue(argv[1], slot);
       hotcue_staged_eof_race(argv[1], slot);
     }
+    else if (!std::strcmp(argv[3], "transport-cue")) transport_cue(argv[1], slot);
+    else if (!std::strcmp(argv[3], "nonresident-cue")) nonresident_cue(argv[1], slot);
+    else if (std::strcmp(argv[3], "beatloop") == 0) beat_loop(argv[1], slot);
     else if (slot == SQ_TRANSPORT_SLOT_B && std::strcmp(argv[3], "play_pause") == 0) traversal_play_pause(argv[1]);
     else return 2;
     return 0;
