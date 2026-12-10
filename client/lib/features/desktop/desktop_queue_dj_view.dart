@@ -18,13 +18,17 @@ import 'desktop_queue_dj_beats.dart';
 import 'desktop_queue_dj_browse.dart';
 import 'desktop_queue_dj_control_region.dart';
 import 'desktop_queue_dj_fader.dart';
+import 'desktop_queue_dj_dial.dart';
 import 'desktop_queue_dj_library.dart';
 import 'desktop_queue_dj_motion.dart';
 import 'desktop_queue_dj_phones.dart';
 import 'desktop_queue_dj_tempo.dart';
+import 'desktop_queue_dj_timing.dart';
 import 'desktop_queue_dj_tone.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
+
+part 'desktop_queue_dj_stem_controls.dart';
 
 /// The existing Queue route's DJ presentation. It borrows physical input only
 /// from the already active signed output; mounting creates no MIDI port.
@@ -1404,29 +1408,52 @@ class _Mixer extends StatelessWidget {
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                 ),
-                OutlinedButton(
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(0, 32),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: null,
-                  child: const Text('Smart Stems'),
-                ),
+                Builder(builder: (context) {
+                  final evidence = context.watch<DeckStemObservations?>();
+                  final tooltip = [
+                    for (final slot in DesktopDjSlot.values)
+                      if ((slot == DesktopDjSlot.a ? evidence?.a : evidence?.b)
+                              ?.call()
+                              ?.pinnedProducer ==
+                          true)
+                        'Deck ${slot.name.toUpperCase()}: Estimated stems available.'
+                  ].join('\n');
+                  final button = OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    key: const ValueKey('queue_dj_stem_toggle'),
+                    onPressed: visit.toggleStems({
+                      if (evidence?.a case final a?) DesktopDjSlot.a: a,
+                      if (evidence?.b case final b?) DesktopDjSlot.b: b,
+                    }),
+                    child: Text(visit.hasStemAttempt
+                        ? 'Original Mix'
+                        : 'Estimated stems'),
+                  );
+                  return tooltip.isEmpty || visit.hasStemAttempt
+                      ? button
+                      : Tooltip(message: tooltip, child: button);
+                }),
               ],
             ),
-            Expanded(
-              child: Column(
-                children: [
-                  DesktopQueueDjEq(visit: visit),
-                  DesktopQueueDjStripToneRow.gain(visit: visit),
-                  DesktopQueueDjStripToneRow.filter(visit: visit),
-                  DesktopQueueDjPhones(visit: visit),
-                  Expanded(
-                    child: DesktopQueueDjChannelFaders(visit: visit),
-                  ),
-                ],
+            if (visit.hasStemAttempt)
+              Expanded(child: _StemControls(visit))
+            else
+              Expanded(
+                child: Column(
+                  children: [
+                    DesktopQueueDjEq(visit: visit),
+                    DesktopQueueDjStripToneRow.gain(visit: visit),
+                    DesktopQueueDjStripToneRow.filter(visit: visit),
+                    DesktopQueueDjPhones(visit: visit),
+                    Expanded(
+                      child: DesktopQueueDjChannelFaders(visit: visit),
+                    ),
+                  ],
+                ),
               ),
-            ),
             RepaintBoundary(
               child: ListenableBuilder(
                 listenable: visit.pairMixChanges,

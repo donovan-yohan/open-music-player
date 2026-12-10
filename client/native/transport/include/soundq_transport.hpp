@@ -34,7 +34,7 @@ struct PagedSource {
     double speed = 1;
     // Opt-in for raw, unshifted, finite source-coordinate PCM on signed DJ
     // decks. Replacements/rate changes must retain that same coordinate map.
-    // Not compatible with queue crossfades or prepared stem bindings.
+    // Not compatible with queue crossfades or ordinary single-stem bindings.
     bool signedPerformance = false;
 };
 // Ordinary listening speed bounds accepted by the engine envelope. Products may
@@ -94,6 +94,17 @@ struct MixerReceipt {
     MixerResult result = MixerResult::None;
 };
 
+// Independent linear controls in canonical stems5-hybrid-v1 order; not the
+// FLX4 EZRemix group law. The full drums member is a reference, never a bus.
+enum class SignedStemChannel : uint32_t { Vocals, Melody, Bass, Kick, Percussion };
+struct SignedStemPage {
+    // One bounded, coextensive window of unshifted 48 kHz stereo float32.
+    uint64_t sourceFrames = 0, firstFrame = 0;
+    uint32_t frames = 0;
+    std::array<const float*, 5> samples{};
+    uint64_t traversal = 0;
+};
+
 struct DeckSnapshot {
     uint64_t generation = 0;
     uint64_t identity = 0;
@@ -137,6 +148,7 @@ struct DeckSnapshot {
     uint64_t firstNonSilentRenderNanos = 0;
     PerformanceReceipt performance{};
     double cueReturnFrame = -1; // pending momentary audition; valid even after its EOF
+    uint64_t signedStemBinding = 0, signedStemTraversal = 0, signedStemFirst = 0, signedStemEnd = 0;
 };
 struct LiveSync {
     uint64_t incoming = 0, reference = 0;
@@ -212,6 +224,12 @@ struct PlayedChunk {
         uint32_t offsetPlusOne = 0;
     } slots[2]{};
 };
+// One device-owner grant, with both exact deck incarnations frozen. Zero
+// binding means that slot contributes raw PCM only.
+struct SignedWetScope {
+    uint64_t token = 0, epoch = 0;
+    struct Slot { MasterSlotKey key{}; uint64_t assignment = 0, binding = 0; } slots[2]{};
+};
 // Discrete-only evidence. Quiet pulls may extend a returned crossing, but
 // never create one. The slot and frontier keys fence every copied extent.
 enum class NaturalAPhase { Unavailable, Prefix, Crossing, Silence };
@@ -223,6 +241,14 @@ struct NaturalASpan {
             structuralSequence == prefix.structuralSequence && firstFrame == prefix.endFrame &&
             firstFrame < endFrame && slots == prefix.slots;
     }
+};
+struct SignedWetPull {
+    const SignedWetScope* scope = nullptr;
+    float* tentativeMaster = nullptr;
+    NaturalASpan span{}; // only populated for complete, post-block-ACKed pulls
+    std::array<uint64_t, 2> creditedGeneration{};
+    float* tentativeCue = nullptr; // selected together with master, never independently
+    uint64_t alternateEnd = 0; // last covered frame (exclusive); zero for an entirely raw gap
 };
 struct NaturalAEnd {
     NaturalASpan span{};
@@ -441,6 +467,53 @@ public:
     // assignment replacement, unassign, schedule install or epoch change clears it.
     bool setMixerCue(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                      MixerAssignment assignment, bool enabled) noexcept;
+    // Internal signed renderer seam, not content authorization. The producer
+    // must own the exact qualified five-stem publication, tied to the actual
+    // raw assignment's source bytes and decoded origin, before borrowing PCM.
+    // A successful bind starts at unity; its token is its sequence. Use zero
+    // expectedBinding only before the first bind in the exact assignment and
+    // epoch. Retire keeps a tombstone: the next bind still compares that token.
+    // A supplied result receives this command's outcome instead of updating
+    // snapshot.mixer. Keep it alive and read it only after acquiring the
+    // post-block frontier. Without a result, serialize with mixer commands
+    // when observing the shared mixer receipt.
+    // A gain ACK means the target was installed, not that its ramp settled.
+    // A bind returning false takes no new borrow. Keep all five admitted PCM
+    // ranges immutable and alive while queued or bound. For a mixer command,
+    // acquire completedStructuralSequence() >= its sequence, then match the
+    // sequence, epoch and result in snapshot.mixer to the submitted command
+    // (and thus its exact deck, assignment and binding).
+    // - A Refused bind ends only its candidate borrow, not the current one.
+    // - An Applied replacing bind or retire ends the borrow it targets, not
+    //   any new binding. A Refused replacement/retire does not end that borrow.
+    // A structural operation retiring the exact assignment also ends its
+    // binding after that operation's acquired post-block completion. Verify
+    // the assignment retired; the completion frontier alone does not show it.
+    // Reclaim only when no other queued or current borrow uses those bytes.
+    // Without that evidence, teardown must permanently shut down Engine
+    // consumption (including future renders or control drains) and wait for
+    // in-flight users to finish. A temporary pause, drain or stop is not
+    // teardown and does not release a binding.
+    // This queued retire only affects a block that captures it. The fallback
+    // is raw input to the existing strip, not a second dry filter history.
+    bool bindSignedStemPage(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                           MixerAssignment assignment, uint64_t expectedBinding,
+                           const SignedStemPage& page, WindowResult* result = nullptr) noexcept;
+    // Replace residency of an existing binding, retaining its token and gain
+    // ramps. The callback checks the exact traversal and live interpolation
+    // pair; old traversal PCM is never used, even after a same-position seek.
+    // Keep a distinct result and both page backings alive until this sequence's
+    // post-block frontier. Refused releases only the candidate; Applied
+    // replaces the previous page (unless later/current references borrow it).
+    bool refillSignedStemPage(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                             MixerAssignment assignment, uint64_t binding,
+                             const SignedStemPage& page, WindowResult& result) noexcept;
+    bool setSignedStemGain(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                          MixerAssignment assignment, uint64_t binding,
+                          SignedStemChannel channel, double gain, WindowResult* result = nullptr) noexcept;
+    bool retireSignedStemPage(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                             MixerAssignment assignment, uint64_t binding,
+                             WindowResult* result = nullptr) noexcept;
     // Binding token is the bind sequence. Serialize bind/control and observe
     // snapshot.stem.sequence AND completedStructuralSequence() before reusing
     // storage. Keep the immutable window alive through Refused bind, Retired,
@@ -457,6 +530,8 @@ public:
     // A replaced window may be reclaimed after its replacing structural receipt
     // ONLY if no later queued/current publication references those same bytes.
     // Once callbacks stop, quiesce output before releasing any remaining pages.
+    // For signed stem pages, temporary quiescence is not teardown; use the
+    // signed borrow rules above.
     uint64_t completedStructuralSequence() const noexcept;
     // Bounded coalescing lane, never stores structural events. Move can arrive
     // before Begin is rendered; do not consume it until its matching lease applies.
@@ -477,14 +552,22 @@ public:
                              uint64_t outputStreamEpoch, MasterChunk* chunk = nullptr) noexcept;
     void renderOutputWithCue(float* stereoMaster, float* stereoCue, uint32_t frames,
                              uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played) noexcept;
+    // Master and cue are raw. The same advance may additionally produce a
+    // bounded alternate master for subsequent whole-device selection.
+    void renderSignedDevice(float* master, float* cue, uint32_t frames, uint64_t epoch,
+                            MasterChunk& chunk, PlayedChunk* played, SignedWetPull& wet) noexcept;
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
     bool submitCommand(const Command& command, const PcmWindow* window, WindowResult* result) noexcept;
+    bool enqueueSignedStemPage(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                               MixerAssignment assignment, uint64_t binding,
+                               const SignedStemPage& page, bool refill, WindowResult* result) noexcept;
     bool enqueueWindow(uint32_t deck, uint64_t sequence, uint64_t generation,
                        const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, float* stereoCue, uint32_t frames, uint64_t callbackNanos,
-                     uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played = nullptr) noexcept;
+                     uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played = nullptr,
+                     SignedWetPull* wet = nullptr) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
                             uint64_t traversal) noexcept;
     struct Impl;

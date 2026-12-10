@@ -1,4 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
+
+import 'package:dio/dio.dart';
+
+import '../storage/secure_storage.dart' show AuthSessionScope;
 
 /// Validated encoded stem descriptors. This is not the UI/energy DTO and does
 /// not establish decoder readiness: PCM alignment is claimed metadata until a
@@ -14,7 +19,12 @@ class PreparedStemManifest {
     required this.durationMs,
     required this.channels,
     required this.members,
-  });
+    required this.readSession,
+    required this.publicationSourceRevision,
+    required this.hasMeasuredReconstruction,
+    required this.pinnedProducer,
+    required CancelToken? slotIntent,
+  }) : _slotIntent = slotIntent;
 
   static const schemaVersion = 1;
   static const hybridChannelSet = 'stems5-hybrid-v1';
@@ -37,6 +47,46 @@ class PreparedStemManifest {
   final int durationMs;
   final List<String> channels;
 
+  /// Local revocation fence captured by the authenticated reader. Not stored
+  /// in publication identity and never a signed source/slot grant. Null is
+  /// for offline descriptor parsing; it proves no authenticated read.
+  final AuthSessionScope? readSession;
+
+  /// Commit-time source provenance only; not a slot or alignment grant.
+  final String? publicationSourceRevision;
+
+  /// Producer evidence of the five-role sum on this exact publication. Not
+  /// per-role separation quality, decoder authority, or a live mixing grant.
+  final bool hasMeasuredReconstruction;
+  final bool pinnedProducer;
+  final CancelToken? _slotIntent;
+
+  bool get isReadRetired =>
+      readSession?.isCurrent == false || _slotIntent?.isCancelled == true;
+
+  /// Offline descriptors carry no session and prove no account authority.
+  void rejectRetiredRead() {
+    if (isReadRetired) throw StateError('Prepared stem read retired');
+  }
+
+  /// Wake entered work so it can cancel/drain. Callers still check retirement
+  /// synchronously at each readiness/read boundary, including before observing.
+  void Function() observeReadRetirement(void Function() onRetire) {
+    void changed() {
+      if (isReadRetired) onRetire();
+    }
+
+    readSession?.changes.addListener(changed);
+    final intent = _slotIntent;
+    final cancellation = intent == null
+        ? null
+        : Stream.fromFuture(intent.whenCancel).listen((_) => changed());
+    return () {
+      readSession?.changes.removeListener(changed);
+      unawaited(cancellation?.cancel());
+    };
+  }
+
   /// Hybrid manifests include the drums null-sum reference in addition to the
   /// five disjoint DJ channels; never sum drums together with kick/perc.
   final Map<String, PreparedStemMember> members;
@@ -49,10 +99,12 @@ class PreparedStemManifest {
   /// Immutable publication identity, deliberately independent of URL/query/TTL.
   String get identity => '$trackId/$channelSet/$stemModelVersion/'
       '$sourceFileHash/g$generation/'
+      '${publicationSourceRevision == null ? '' : '$publicationSourceRevision/'}'
       '${members.values.map((member) => '${member.channel}:${member.sha256}:${member.bytes}').join('/')}';
 
   static void validateRequest(int trackId, String channelSet,
-      String expectedSourceFileHash, int? expectedGeneration) {
+      String expectedSourceFileHash, int? expectedGeneration,
+      {String? sourceRevision}) {
     _require(trackId > 0 && trackId <= _maxInteger, 'invalid track identity');
     _require(_models.containsKey(channelSet), 'unknown channel set');
     _require(
@@ -61,6 +113,12 @@ class PreparedStemManifest {
         expectedGeneration == null ||
             (expectedGeneration > 0 && expectedGeneration <= _maxInteger),
         'invalid expected generation');
+    _require(
+        sourceRevision == null ||
+            (sourceRevision.length == 64 &&
+                _digest.hasMatch(sourceRevision) &&
+                expectedGeneration != null),
+        'invalid stored playback revision or missing expected generation');
   }
 
   factory PreparedStemManifest.fromStatusJson(
@@ -71,9 +129,20 @@ class PreparedStemManifest {
     int? expectedGeneration,
     DateTime? now,
     bool allowLoopbackHttp = false,
+    AuthSessionScope? readSession,
+    String? expectedSourceRevision,
+    CancelToken? slotIntent,
   }) {
-    validateRequest(expectedTrackId, channelSet, expectedSourceFileHash,
-        expectedGeneration);
+    validateRequest(
+        expectedTrackId, channelSet, expectedSourceFileHash, expectedGeneration,
+        sourceRevision: expectedSourceRevision);
+    _require(
+        expectedSourceRevision == null
+            ? slotIntent == null
+            : status['publicationSourceRevision'] == expectedSourceRevision &&
+                readSession?.isCurrent == true &&
+                slotIntent?.isCancelled == false,
+        'unproven playback revision or retired read');
     final manifest = _map(status['publishedManifest'], 'publishedManifest');
     final model = _models[channelSet]!;
     final generation = _integer(status['generation'], 'generation');
@@ -261,10 +330,261 @@ class PreparedStemManifest {
             _string(manifest['source_storage_key'], 'source_storage_key'),
         generation: generation,
         durationMs: _integer(manifest['duration_ms'], 'duration_ms'),
+        readSession: readSession,
+        publicationSourceRevision: expectedSourceRevision,
+        pinnedProducer: _pinnedEstimateProducer(manifest, provenance),
+        hasMeasuredReconstruction: expectedSourceRevision != null &&
+            channelSet == hybridChannelSet &&
+            _matchesReconstruction(
+                provenance['reconstruction_landmarks'],
+                {for (final m in members.values) m.channel: m.sha256},
+                members.values.first.sampleFrames,
+                expectedSourceFileHash),
+        slotIntent: slotIntent,
         channels: List.unmodifiable(_channels[channelSet]!),
         members:
             Map.unmodifiable({for (final role in roles) role: members[role]!}));
   }
+}
+
+/// URL-free result of the scoped metadata route. This describes the producer's
+/// aggregate measurement, not independent identification of the named roles.
+final class MeasuredStemPublication {
+  MeasuredStemPublication._(
+      this.trackId,
+      this.revision,
+      this.sourceHash,
+      this.generation,
+      this.frames,
+      this.memberHashes,
+      this.publicationMarker,
+      this.observations,
+      this.pinnedProducer);
+  final bool pinnedProducer;
+  final int trackId, generation, frames;
+  final String revision, sourceHash, publicationMarker;
+  final Map<String, String> memberHashes;
+  final List<({int start, int channel, double correlation, double margin})>
+      observations;
+
+  static MeasuredStemPublication? fromScopedMetadata(
+    Object? data, {
+    required int track,
+    required String revision,
+    required String sourceHash,
+    required int frames,
+  }) {
+    const channelSet = PreparedStemManifest.hybridChannelSet;
+    final model = PreparedStemManifest._models[channelSet]!;
+    if (data is! Map ||
+        data['publishedManifest'] is! Map ||
+        data['publicationSourceRevision'] != revision ||
+        data['status'] != 'ready') {
+      return null;
+    }
+    final m = data['publishedManifest'] as Map, gen = data['generation'];
+    final marker = data['publicationMarker'];
+    if (marker is! String ||
+        marker.length != 64 ||
+        !_digest.hasMatch(marker) ||
+        gen is! int ||
+        gen <= 0 ||
+        gen > _maxInteger ||
+        track <= 0 ||
+        track > _maxInteger ||
+        revision.length != 64 ||
+        !_digest.hasMatch(revision) ||
+        sourceHash.length != 71 ||
+        !_sourceHash.hasMatch(sourceHash) ||
+        data['trackId'] is! int ||
+        data['trackId'] != track ||
+        m['track_id'] is! int ||
+        m['track_id'] != track ||
+        data['schemaVersion'] is! int ||
+        data['schemaVersion'] != 1 ||
+        m['schema_version'] is! int ||
+        m['schema_version'] != 1 ||
+        data['sourceFileHash'] != sourceHash ||
+        m['source_file_hash'] != sourceHash ||
+        data['stemModelVersion'] != model ||
+        m['stem_model_version'] != model ||
+        data['channelSet'] != channelSet ||
+        m['channel_set'] != channelSet ||
+        m['generation'] is! int ||
+        m['generation'] != gen) {
+      return null;
+    }
+    final provenance = m['provenance'], artifacts = m['artifacts'];
+    if (provenance is! Map ||
+        provenance['worker'] != 'stemsep-worker' ||
+        provenance['worker_version'] != '2026-08-30-1' ||
+        artifacts is! Map) {
+      return null;
+    }
+    final objects = artifacts['objects'];
+    final roles = {...PreparedStemManifest._channels[channelSet]!, 'drums'};
+    if (objects is! List || objects.length != roles.length) return null;
+    final hashes = <String, String>{};
+    for (final row in objects) {
+      if (row is! Map) return null;
+      final role = row['channel'], digest = row['sha256'];
+      if (role is! String ||
+          !roles.remove(role) ||
+          digest is! String ||
+          digest.length != 64 ||
+          !_digest.hasMatch(digest) ||
+          row['sample_frames'] is! int ||
+          row['sample_frames'] != frames ||
+          row['sample_rate_hz'] is! int ||
+          row['sample_rate_hz'] != 48000 ||
+          row['channels'] is! int ||
+          row['channels'] != 2 ||
+          row['key'] !=
+              'stems/$track/$model/${sourceHash.substring(7)}/g$gen/${role == 'melody' ? 'other' : role}/$digest.opus') {
+        return null;
+      }
+      hashes[role] = digest;
+    }
+    final proof = provenance['reconstruction_landmarks'];
+    if (!_matchesReconstruction(proof, hashes, frames, sourceHash)) return null;
+    return MeasuredStemPublication._(
+        track,
+        revision,
+        sourceHash,
+        gen,
+        frames,
+        Map.unmodifiable(hashes),
+        marker,
+        List.unmodifiable([
+          for (final row in proof['observations'])
+            (
+              start: row['start_frame'] as int,
+              channel: row['channel'] as int,
+              correlation: (row['correlation'] as num).toDouble(),
+              margin: (row['peak_margin'] as num).toDouble()
+            )
+        ]),
+        _pinnedEstimateProducer(m, provenance));
+  }
+}
+
+// These byte identities and the four-way producer mapping are pinned by
+// backend/cmd/stems-worker/stems_dsp.py. The authenticated revision route
+// supplies the publication; a matching timing measurement alone is not enough.
+bool _pinnedEstimateProducer(Map manifest, Map provenance) {
+  final model = provenance['model'],
+      provider = provenance['inference_provider'];
+  final separator = provenance['separator'],
+      crossover = provenance['crossover'];
+  const weights = {
+    '04573f0d-f3cf25b2.th':
+        'f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49',
+    '92cfc3b6-ef3bcb9c.th':
+        'ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2',
+    'd12395a8-e57c48e6.th':
+        'e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6',
+    'f7e0c4bc-ba3fe64a.th':
+        'ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066',
+  };
+  bool sameMap(Object? value, Map<String, Object> expected) =>
+      value is Map &&
+      value.length == expected.length &&
+      expected.entries.every((e) => value[e.key] == e.value);
+  return provider is Map &&
+      provider['name'] == 'audio-separator' &&
+      provider['version'] == '0.47.0' &&
+      provider['wheel_sha256'] ==
+          '756f3b620d78e581a117c6b6d96fe4f0eafc3432ab2824cb11532b4868bfd9a8' &&
+      model is Map &&
+      model['family'] == 'demucs' &&
+      model['name'] == 'htdemucs_ft' &&
+      sameMap(model['config'], const {
+        'file': 'htdemucs_ft.yaml',
+        'sha256':
+            '69470b8c1bbd674437b51bc9fb491327a10ab0396b702c93389b9cf750016346'
+      }) &&
+      sameMap(model['download_checks'], const {
+        'file': 'download_checks.json',
+        'sha256':
+            'd3622e1fa19c161d3cf704927711b453d593a3f1eb0f2e0838c3136907935151'
+      }) &&
+      sameMap(model['weights'], weights) &&
+      separator is Map &&
+      separator['model'] == 'htdemucs_ft' &&
+      separator['shifts'] == 0 &&
+      separator['overlap'] == .25 &&
+      separator['output_boundary'] is Map &&
+      separator['output_boundary']['format'] == 'wav' &&
+      separator['output_boundary']['normalization_threshold'] == 1 &&
+      separator['output_boundary']['amplification_threshold'] == 0 &&
+      separator['sample_rate_hz'] == 44100 &&
+      manifest['sample_rate_hz'] == 44100 &&
+      sameMap(separator['output_mapping'], const {
+        'vocals': 'omp-vocals.wav',
+        'bass': 'omp-bass.wav',
+        'drums': 'omp-drums.wav',
+        'other': 'omp-other.wav'
+      }) &&
+      sameMap(crossover, const {
+        'cutoff_hz': 180,
+        'order': 2,
+        'type': 'lr4',
+        'zero_phase': true,
+        'design': 'butterworth-filtfilt'
+      }) &&
+      provenance['source'] is Map &&
+      manifest['source_storage_key'] is String &&
+      provenance['source']['file_hash'] == manifest['source_file_hash'] &&
+      provenance['source']['storage_key'] == manifest['source_storage_key'];
+}
+
+bool _matchesReconstruction(
+    Object? data, Map<String, String> members, int frames, String sourceHash) {
+  if (data is! Map ||
+      data['method'] != 'pcm16-wave48-stereo-five-opus-ncc-v1' ||
+      data['source_file_hash'] != sourceHash) {
+    return false;
+  }
+  const width = 3584, radius = 4096;
+  final span = frames - width - 2 * radius;
+  if (frames < 4 * (width + 2 * radius) ||
+      frames * 4 + 44 > 128 * 1024 * 1024 ||
+      data['sample_frames'] is! int ||
+      data['sample_frames'] != frames) {
+    return false;
+  }
+  final hashes = data['member_sha256'], observations = data['observations'];
+  if (hashes is! Map ||
+      hashes.length != members.length ||
+      !members.entries.every((entry) => hashes[entry.key] == entry.value) ||
+      observations is! List ||
+      observations.length != 8) {
+    return false;
+  }
+  for (var i = 0; i < observations.length; i++) {
+    final row = observations[i];
+    if (row is! Map ||
+        row['start_frame'] is! int ||
+        row['start_frame'] != radius + span * (i ~/ 2) ~/ 3 ||
+        row['channel'] is! int ||
+        row['channel'] != i % 2 ||
+        row['lag_frames'] is! int ||
+        row['lag_frames'] != 0) {
+      return false;
+    }
+    final score = row['correlation'], margin = row['peak_margin'];
+    if (score is! num ||
+        !score.isFinite ||
+        score < .70 ||
+        score > 1 + 1e-12 ||
+        margin is! num ||
+        !margin.isFinite ||
+        margin < .07 ||
+        margin > score) {
+      return false;
+    }
+  }
+  return true;
 }
 
 class PreparedStemMember {

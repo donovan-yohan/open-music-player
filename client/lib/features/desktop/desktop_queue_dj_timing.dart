@@ -11,8 +11,13 @@ import '../../core/storage/secure_storage.dart';
 import 'desktop_queue_dj_beats.dart';
 import 'desktop_queue_dj_visit.dart';
 
-/// Non-blocking detail reads for the mounted signed Queue DJ route. This owns
-/// no audio, playback commands, or track-wide analysis cache.
+typedef DeckStemObservations = ({
+  DeckStemObservation? a,
+  DeckStemObservation? b
+});
+
+/// Non-blocking, assignment-scoped source metadata: beat grids and aggregate
+/// stem measurements. This owns no audio, playback commands or track cache.
 class DesktopQueueDjTiming extends StatefulWidget {
   const DesktopQueueDjTiming({
     super.key,
@@ -31,6 +36,7 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
     with WidgetsBindingObserver {
   static final _budgets = Expando<_TimingBudget>();
   final _publication = ValueNotifier(const DesktopDjBeatGrids());
+  final _stems = ValueNotifier<DeckStemObservations>((a: null, b: null));
   // The current admission is also the one-shot receipt, even for a refusal.
   // Retirement discards that receipt; a returning source can be read anew.
   final _admitted = <DesktopDjSlot, _TimingRead>{};
@@ -59,7 +65,7 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
 
   void _retire(DesktopDjSlot slot) {
     final read = _admitted.remove(slot);
-    if (read != null && read.pending) read.cancel.cancel();
+    read?.cancel.cancel();
   }
 
   void _retireAll() {
@@ -89,6 +95,13 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
       _scheduled = false;
       if (_disposed) return;
       final a = _reconcile(DesktopDjSlot.a), b = _reconcile(DesktopDjSlot.b);
+      DeckStemObservation? observation(DesktopDjSlot slot) {
+        final read = _admitted[slot];
+        return read != null && _current(slot, read) ? read.observation : null;
+      }
+
+      _stems.value =
+          (a: observation(DesktopDjSlot.a), b: observation(DesktopDjSlot.b));
       final old = _publication.value;
       if (a != old.a || b != old.b) {
         _publication.value = DesktopDjBeatGrids(
@@ -119,29 +132,79 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
   DesktopDjBeatGrid? _reconcile(DesktopDjSlot slot) {
     final read = _admitted[slot];
     if (read != null) {
-      if (_current(slot, read)) return read.grid;
+      if (_current(slot, read)) {
+        if (read.refreshStems && _budget.acquire(slot)) {
+          read.refreshStems = false;
+          unawaited(_fetch(slot, read, _budget, stemsOnly: true));
+        }
+        return read.grid;
+      }
       _retire(slot);
     }
     if (!_onRoute) return null;
     final source = widget.visit.waveformSource(slot);
     if (source == null) return null;
-    if (source.timingSource == null) {
-      // Existing mounted raster fixture only. There is no production ancestor
-      // that supplies grids; fixtures cannot replace a real proof or refusal.
-      final grid = _fixtures?.forSlot(slot);
-      return grid?.matches(source.key, source.extent) == true ? grid : null;
-    }
+    // The existing raster-only grid fallback has no bearing on discovery.
+    final fixture =
+        source.timingSource == null ? _fixtures?.forSlot(slot) : null;
+    final grid =
+        fixture?.matches(source.key, source.extent) == true ? fixture : null;
     final api = _api;
-    if (api == null) return null;
+    if (api == null ||
+        source.timingSource == null && !source.supportsStemDiscovery) {
+      return grid;
+    }
     final auth = api.captureAuthSession();
     if (!api.acceptsAuthSession(auth) || !_budget.acquire(slot)) return null;
-    final next = _admitted[slot] = _TimingRead(widget.visit, source, api, auth);
+    final next = _admitted[slot] = _TimingRead(widget.visit, source, api, auth)
+      ..grid = grid;
     unawaited(_fetch(slot, next, _budget));
-    return null;
+    return grid;
   }
 
   Future<void> _fetch(
-      DesktopDjSlot slot, _TimingRead read, _TimingBudget budget) async {
+      DesktopDjSlot slot, _TimingRead read, _TimingBudget budget,
+      {bool stemsOnly = false}) async {
+    try {
+      await Future.wait([
+        if (!stemsOnly && read.source.timingSource != null)
+          _fetchGrid(slot, read),
+        if (read.source.supportsStemDiscovery)
+          _fetchStemObservation(slot, read),
+      ]);
+    } finally {
+      budget.release(slot);
+    }
+  }
+
+  Future<void> _fetchStemObservation(
+      DesktopDjSlot slot, _TimingRead read) async {
+    bool current() => _current(slot, read);
+    try {
+      final evidence = await read.source
+          .discoverStemPublication(read.api, read.auth, read.cancel, current);
+      if (evidence != null && current()) {
+        late final DeckStemObservation observation;
+        bool ownsObservation() =>
+            current() && identical(read.observation, observation);
+        observation =
+            DeckStemObservation(() => ownsObservation() ? evidence : null, () {
+          if (!ownsObservation()) return;
+          read.observation = null;
+          read.refreshStems = true;
+          _schedule(); // Metadata only. A fresh gesture must request members.
+        });
+        read.observation = observation;
+        _schedule();
+      }
+    } on Exception {
+      // Optional evidence: no read error can interrupt the original.
+    } on StateError {
+      // Pin or assignment retired during the hash pass.
+    }
+  }
+
+  Future<void> _fetchGrid(DesktopDjSlot slot, _TimingRead read) async {
     try {
       final proof = read.source.timingSource!;
       final response = await read.api.sessionRequest<Object?>(
@@ -155,12 +218,10 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
       );
       if (response.statusCode == 200 && _current(slot, read)) {
         read.grid = _qualifiedGrid(response.data, read.source, proof);
+        _schedule();
       }
     } on DioException {
       // Optional presentation. Refusals settle once; no refresh/timing poll.
-    } finally {
-      read.pending = false;
-      budget.release(slot);
     }
   }
 
@@ -219,6 +280,7 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
     _api?.authSessionChanges.removeListener(_observe);
     WidgetsBinding.instance.removeObserver(this);
     _publication.dispose();
+    _stems.dispose();
     super.dispose();
   }
 
@@ -226,7 +288,8 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
   Widget build(BuildContext context) =>
       ValueListenableProvider<DesktopDjBeatGrids>.value(
         value: _publication,
-        child: widget.child,
+        child: ValueListenableProvider<DeckStemObservations>.value(
+            value: _stems, child: widget.child),
       );
 }
 
@@ -256,8 +319,9 @@ final class _TimingRead {
   final ApiClient api;
   final AuthSessionScope auth;
   final cancel = CancelToken();
-  bool pending = true;
+  bool refreshStems = false;
   DesktopDjBeatGrid? grid;
+  DeckStemObservation? observation;
 }
 
 const _observedModel =

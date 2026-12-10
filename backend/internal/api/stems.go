@@ -130,6 +130,7 @@ type StemsStatusResponse struct {
 
 	// Opt-in, commit-time source/publication provenance, not a playback grant.
 	PublicationSourceRevision string `json:"publicationSourceRevision,omitempty"`
+	PublicationMarker         string `json:"publicationMarker,omitempty"`
 }
 
 // RequestStems triggers separation for one track. It is idempotent: repeated
@@ -249,7 +250,7 @@ func (h *StemsHandlers) GetStems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if revisions, optedIn := query["sourceRevision"]; optedIn {
-		h.getStemsForPlaybackRevision(w, r, query, revisions)
+		h.getStemsForPlaybackRevision(w, r, query, revisions, nil)
 		return
 	}
 	_, trackID, ok := h.authorize(w, r, false)
@@ -335,14 +336,25 @@ func validateStemPublication(row *db.TrackStems, trackID int64, identity db.Stem
 }
 
 func (h *StemsHandlers) signStemMembers(ctx context.Context, members []stems.Member) ([]StemMemberDownload, *stemStatusProblem) {
+	if problem := h.statStemMembers(ctx, members); problem != nil {
+		return nil, problem
+	}
+	return h.mintStemURLs(ctx, members)
+}
+
+func (h *StemsHandlers) statStemMembers(ctx context.Context, members []stems.Member) *stemStatusProblem {
 	// Validate all members before signing any. The downloading client checks
 	// content digests; object sizes and ETags are not hashes.
 	for _, member := range members {
 		info, err := h.storage.StatObject(ctx, member.Key)
 		if err != nil || info == nil || info.Size != member.Bytes {
-			return nil, &stemStatusProblem{http.StatusConflict, "STEMS_MEMBER_UNAVAILABLE", "stem member missing or wrong size"}
+			return &stemStatusProblem{http.StatusConflict, "STEMS_MEMBER_UNAVAILABLE", "stem member missing or wrong size"}
 		}
 	}
+	return nil
+}
+
+func (h *StemsHandlers) mintStemURLs(ctx context.Context, members []stems.Member) ([]StemMemberDownload, *stemStatusProblem) {
 	ttl := 10 * time.Minute
 	expires := time.Now().UTC().Add(ttl)
 	downloads := make([]StemMemberDownload, 0, len(members))

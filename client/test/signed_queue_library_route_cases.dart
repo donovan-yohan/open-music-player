@@ -45,6 +45,45 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
   if (!_enabled) return;
   _firstLibraryBRetirementCases(binding);
   _malformedPickCases(binding);
+  test('incumbent signer refusal cannot hide an unauthorized Library pick',
+      () async {
+    final ordinary = {
+      'trackIds': [19],
+      'ttlSeconds': defaultSignedAudioTtlSeconds,
+    };
+    for (final kind in [
+      'repeat',
+      'after membership',
+      'extra field',
+      'invalid JSON'
+    ]) {
+      final fixture = _ExactLibraryRoute(hold: false, fault: null, trackId: 19)
+        ..mayRefuseIncumbent = true;
+      await fixture.open();
+      Future<void> refused(Object body) => expectLater(
+          fixture.api.post<Object?>('/playback/urls', data: body),
+          throwsException);
+      if (kind == 'repeat') {
+        await refused(ordinary);
+        expect(fixture.exactRequests, 0);
+      } else if (kind == 'after membership') {
+        await fixture.api.get<Object?>('/library', queryParameters: {
+          'track_id': '19',
+        });
+        expect(fixture.memberReads, [19]);
+      }
+      await refused(kind == 'invalid JSON'
+          ? '{'
+          : {
+              ...ordinary,
+              if (kind == 'extra field')
+                'librarySourceRevision': 'not-authorized',
+            });
+      expect(fixture.exactRequests, 1, reason: kind);
+      expect(fixture.exactSettled, 0);
+      expect(fixture.objectReads, 0);
+    }
+  });
   for (final (expires, fault, name) in [
     (
       false,
@@ -79,6 +118,8 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
         binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       }
       final (fixture, pair) = p;
+      fixture.mayRefuseIncumbent = physical != null;
+      if (physical != null) addTearDown(() => expect(fixture.exactRequests, 1));
       fixture.paged = physical != null;
       fixture.membershipUnavailable = physical != null;
       fixture.legacyPage = name.contains('ignored filter') ? name : null;
@@ -485,6 +526,8 @@ void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
         await f.seedRecordedGeneration();
         return (f, library);
       }))!;
+      library.mayRefuseIncumbent = hardware;
+      if (hardware) addTearDown(() => expect(library.exactRequests, 1));
       final physical = hardware ? _BrowseWire() : null;
       if (hardware) {
         binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -1173,6 +1216,7 @@ final class _ExactLibraryRoute {
   int get librarySize =>
       bytes.length + (fault == _LibraryFault.objectLength ? 1 : 0);
 
+  bool mayRefuseIncumbent = false;
   bool paged = false, membershipUnavailable = false;
   String? legacyPage;
   void Function(Uri, Map<String, Object>)? editResponse;
@@ -1299,8 +1343,25 @@ final class _ExactLibraryRoute {
               ]
             };
           } else {
-            expectSync(request.url.path, endsWith('/playback/urls'));
+            // A resumed Queue can discover its existing A before a picker read.
+            // Only that one ordinary wire gets a no-URL reply. Count every
+            // other attempt before parsing: even a malformed pick must show up.
+            if (mayRefuseIncumbent &&
+                memberReads.isEmpty &&
+                exactRequests == 0 &&
+                request.method == 'POST' &&
+                request.url.path == '/api/v1/playback/urls' &&
+                !request.url.hasQuery &&
+                request.body ==
+                    jsonEncode({
+                      'trackIds': [19],
+                      'ttlSeconds': defaultSignedAudioTtlSeconds,
+                    })) {
+              mayRefuseIncumbent = false;
+              return http.Response('{}', 404);
+            }
             ++exactRequests;
+            expectSync(request.url.path, endsWith('/playback/urls'));
             expectSync(request.url.hasQuery, isFalse);
             expectSync(request.method, 'POST');
             expectSync(jsonDecode(request.body), {

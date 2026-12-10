@@ -44,25 +44,31 @@ NativePlaybackBackendFactory? applicationNativePlaybackFactory(ApiClient api,
       libraryPath: path,
       loadManifest: (clip, hash, token) async {
         if (token.isCancelled) throw token.cancelError!;
+        final scope = api.captureAuthSession();
         final account = await accountIdProvider();
         if (account == null) {
           throw StateError('Prepared playback requires an account.');
         }
         final manifest = await service.getPreparedManifest(
             int.parse(clip.trackId),
+            originatingSession: scope,
+            cancelToken: token,
             expectedSourceFileHash: hash,
             channelSet: clip.stemEdits?.channelSet.id ?? defaultStemChannelSet);
         if (account != await accountIdProvider() || token.isCancelled) {
           throw StateError('Prepared playback account changed.');
         }
+        manifest.rejectRetiredRead();
         return manifest;
       },
       loadPreparedAsset: (manifest, token) async {
+        manifest.rejectRetiredRead();
         final account = await accountIdProvider();
         if (account == null) {
           throw StateError('Prepared playback requires an account.');
         }
         final directory = await getApplicationCacheDirectory();
+        manifest.rejectRetiredRead();
         // Account segment is encoded; cannot escape the application profile root.
         if (assetsAccount != account) {
           assetsAccount = account;
@@ -72,11 +78,16 @@ NativePlaybackBackendFactory? applicationNativePlaybackFactory(ApiClient api,
         }
         final manager = assets!;
         final lease = await manager.acquire(manifest, cancelToken: token);
-        if (account != await accountIdProvider() || token.isCancelled) {
+        try {
+          if (account != await accountIdProvider() || token.isCancelled) {
+            throw StateError('Prepared playback account changed.');
+          }
+          manifest.rejectRetiredRead();
+          return lease;
+        } catch (_) {
           await lease.release();
-          throw StateError('Prepared playback account changed.');
+          rethrow;
         }
-        return lease;
       });
 }
 

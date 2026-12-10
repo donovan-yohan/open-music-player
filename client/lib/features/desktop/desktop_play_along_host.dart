@@ -121,6 +121,7 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
 
   void _bind(PlaybackState? playback, ApiClient? api) {
     if (identical(playback, _playback) && identical(api, _api)) return;
+    if (!identical(api, _api)) _dj?.withdrawStems();
     _detach();
     _retire();
     _endVisit();
@@ -476,7 +477,8 @@ class _DesktopPlayAlongHostState extends State<DesktopPlayAlongHost> {
               identical(widget.queueDjExit, exit) &&
               widget.routerDelegate.currentConfiguration.uri.path == '/queue',
           exit.auth,
-          _captureDjAuthScope);
+          _captureDjAuthScope,
+          stemApi: () => _api);
     }
     final registry =
         macosSignedQueueEnabled ? context.read<CommandRegistry?>() : null;

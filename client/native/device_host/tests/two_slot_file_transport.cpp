@@ -208,6 +208,9 @@ void exercise(const std::string &a_wav, const std::string &b_wav) {
   const int rejected = fd(b_wav, false);
   ++b_gen;
   assert(sq_transport_stage_fd_v2(host, owner, b, b_id, b_gen, rejected, 1) == SQ_TRANSPORT_OK);
+  // The B worker may fail before wait_phase needs to render. Give admitted A Play
+  // a real callback, independently of B worker scheduling, and verify its PCM.
+  render(1);
   assert(wait_phase(b, SQ_TRANSPORT_FILE_FAILED, true, false).file.decoder_status != 0);
   commit(b, b_id, b_gen, SQ_TRANSPORT_BAD_STATE);
   assert(detach(b, b_id, b_gen) == 0);

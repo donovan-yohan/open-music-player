@@ -7,7 +7,8 @@ import 'dart:ui' as ui;
 import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:crypto/crypto.dart';
-import 'package:dio/dio.dart' show CancelToken, InterceptorsWrapper;
+import 'package:dio/dio.dart' show CancelToken, InterceptorsWrapper, Dio;
+import 'package:dio/io.dart' show IOHttpClientAdapter;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -18,6 +19,7 @@ import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_riverpod/flutter_riverpod.dart' as riverpod;
 import 'package:open_music_player/app/router.dart';
+import 'package:open_music_player/app/desktop_theme.dart';
 import 'package:open_music_player/app/theme.dart';
 import 'package:open_music_player/core/api/api_client.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
@@ -52,6 +54,9 @@ import 'package:open_music_player/features/desktop/desktop_queue_dj_dial.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_library.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_motion.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_view.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_visit.dart';
+import 'package:open_music_player/features/desktop/desktop_transport.dart';
+import 'package:open_music_player/features/desktop/desktop_queue_dj_timing.dart';
 import 'package:open_music_player/features/desktop/desktop_queue_dj_waveform.dart';
 import 'package:open_music_player/features/player/player_screen.dart';
 import 'package:open_music_player/features/player/widgets/mini_player.dart';
@@ -99,6 +104,8 @@ part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_playlist_availability_cases.dart';
 part 'signed_queue_played_panel_cases.dart';
 part 'signed_queue_route_cases.dart';
+part 'signed_queue_qualified_stem_cases.dart';
+part 'signed_queue_qualified_return_cases.dart';
 part 'signed_queue_dj_artwork_cases.dart';
 part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
@@ -145,6 +152,10 @@ void main() {
   });
 
   _routeCases(binding);
+  if (const bool.fromEnvironment('SOUNDQ_STEM_REPLAY')) {
+    _qualifiedStemCases(binding);
+    _qualifiedReturnCases(binding);
+  }
   _djArtworkCases(binding);
   _transientStartCases(binding);
   _playlistAvailabilityCases(binding);

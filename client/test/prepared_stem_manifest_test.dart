@@ -115,6 +115,57 @@ PreparedStemManifest parsePrepared(Map<String, dynamic> body,
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+      'URL-free discovery requires exact scoped identity and all measured windows',
+      () {
+    final revision = 'e' * 64;
+    final status = preparedStatus()
+      ..remove('memberDownloads')
+      ..['publicationSourceRevision'] = revision;
+    // JSON wire types, not a mutable map inferred from its initial strings.
+    final body = jsonDecode(jsonEncode(status)) as Map<String, dynamic>;
+    final manifest = body['publishedManifest'];
+    MeasuredStemPublication? read() =>
+        MeasuredStemPublication.fromScopedMetadata(body,
+            track: 42,
+            revision: revision,
+            sourceHash: preparedSource,
+            frames: 48000);
+    expect(read(), isNull);
+    final proof = manifest['provenance']['reconstruction_landmarks'] = {
+      'method': 'pcm16-wave48-stereo-five-opus-ncc-v1',
+      'source_file_hash': preparedSource,
+      'sample_frames': 48000,
+      'member_sha256': {
+        for (final obj in manifest['artifacts']['objects'])
+          obj['channel']: obj['sha256']
+      },
+      'observations': [
+        for (var i = 0; i < 8; i++)
+          {
+            'start_frame': 4096 + (48000 - 3584 - 8192) * (i ~/ 2) ~/ 3,
+            'channel': i % 2,
+            'lag_frames': 0,
+            'correlation': .82,
+            'peak_margin': .12
+          }
+      ],
+    };
+    expect(read(), isNull,
+        reason: 'legacy metadata has no compare-before-sign marker');
+    body['publicationMarker'] = 'x' * 64;
+    expect(read(), isNull);
+    body['publicationMarker'] = '1' * 64;
+    expect(read()!.memberHashes.keys, unorderedEquals(preparedRoles));
+    body['publicationSourceRevision'] = 'f' * 64;
+    expect(read(), isNull);
+    body['publicationSourceRevision'] = revision;
+    manifest['generation'] = 8;
+    expect(read(), isNull);
+    manifest['generation'] = 7;
+    (proof['observations'] as List)[7]['lag_frames'] = 1;
+    expect(read(), isNull);
+  });
   test('rejects incomplete, mismatched, unsafe or unaligned publications', () {
     final mutations = <String, void Function(Map<String, dynamic>)>{
       'missing member': (s) =>

@@ -33,7 +33,7 @@ namespace test { void beforeSignedCommandPublish() noexcept; }
 #endif
 namespace {
 constexpr uint64_t queueCapacity = 64;
-constexpr std::size_t deckWords = 40;
+constexpr std::size_t deckWords = 44;
 constexpr std::size_t stemAt = 5 + 4 * deckWords + 10 + 64 * 3;
 constexpr std::size_t mixerAt = stemAt + 9;
 constexpr std::size_t naturalAt = mixerAt + 3;
@@ -95,14 +95,19 @@ struct NaturalCut {
 };
 struct CueTarget { bool enabled; };
 struct GainTarget { double value; };
+struct SignedStemBind { uint64_t expected; SignedStemPage page; bool refill; };
+struct SignedStemGain { uint64_t binding; uint32_t channel; double gain; };
+struct SignedStemRetire { uint64_t binding; };
 using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::EqTarget, mixer::FaderTarget,
-                                 mixer::CrossfaderTarget, CueTarget, GainTarget>;
+                                 mixer::CrossfaderTarget, CueTarget, GainTarget,
+                                 SignedStemBind, SignedStemGain, SignedStemRetire>;
 static_assert(std::is_trivially_copyable_v<MixerTarget>);
 struct MixerChange {
     uint64_t epoch = 0;
     std::array<MixerAssignment, 2> assignments{}; // slot-indexed; pair consumes both
     MixerTarget target{};
     bool entrance = false;
+    WindowResult* signedStemResult = nullptr;
 };
 struct Envelope {
     EnvelopeKind kind = EnvelopeKind::Command;
@@ -181,6 +186,40 @@ bool validWindow(const PcmWindow& window, uint64_t extent) noexcept {
     }
     return true;
 }
+struct SignedStemMix {
+    uint64_t binding = 0; // stays fenced after retire, until assignment/epoch retirement
+    SignedStemPage page{};
+    std::array<Ramp, 5> gains{};
+
+    void advance() noexcept {
+        if (page.frames) for (auto& gain : gains) gain.advance();
+    }
+    static bool covers(const SignedStemPage& page, uint64_t first, uint64_t next) noexcept {
+        return first >= page.firstFrame && next >= page.firstFrame &&
+            first - page.firstFrame < page.frames && next - page.firstFrame < page.frames;
+    }
+    static uint64_t end(const SignedStemPage& p) noexcept { return p.firstFrame + p.frames; }
+    static uint32_t weight(const SignedStemPage& p, uint64_t first, uint32_t previous) noexcept {
+        // Caller proved the interpolation pair. Use the source index for the
+        // edge (including fractional playback) and one processed-frame attack.
+        return static_cast<uint32_t>(std::min<uint64_t>(end(p) - 1 - first,
+            std::min(stemRampFrames, previous + 1)));
+    }
+    void sample(uint64_t traversal, uint64_t first, uint64_t next, double fraction,
+                double& l, double& r, double envelope = 1.) const noexcept {
+        // No partial mix. At an uncovered tap retain the exact raw stereo
+        // pair and do not stall/rewind the shared signed cursor.
+        if (traversal != page.traversal || !covers(page, first, next)) return;
+        const auto a = (first - page.firstFrame) * 2, b = (next - page.firstFrame) * 2;
+        for (size_t i = 0; i < gains.size(); ++i) {
+            const auto delta = (gains[i].value - 1) * envelope;
+            if (delta == 0) continue; // bit-exact raw at unity, not a resynthesized stem sum
+            const auto* pcm = page.samples[i];
+            l += delta * (pcm[a] * (1 - fraction) + pcm[b] * fraction);
+            r += delta * (pcm[a + 1] * (1 - fraction) + pcm[b + 1] * fraction);
+        }
+    }
+};
 const float* pagedTap(const PcmWindow& window, uint64_t frame) noexcept {
     for (uint32_t i = 0; i < window.count; ++i) {
         const auto& page = window.pages[i];
@@ -203,6 +242,7 @@ struct Deck {
     std::optional<mixer::DeckMixer> strip;
     Ramp mixerTrim{};
     bool cueSelected = false;
+    SignedStemMix signedStems{};
     void clearLoop() noexcept { dj.loopIn = dj.loopOut = -1; }
     bool residentThrough(uint64_t first, uint64_t last) const noexcept {
         for (uint32_t i = 0; i < window.count; ++i) {
@@ -293,6 +333,11 @@ struct Engine::Impl {
     alignas(64) std::atomic<uint64_t> tail{0};
     std::array<Deck, 4> decks{};
     std::array<ProducerDeck, 4> producerDecks{}; // serialized control producer only
+    std::array<std::optional<mixer::DeckMixer>, 2> wetStrips{};
+    // Both forks return to raw together, so slew one weight against the
+    // earliest member-page edge on the two independently advancing cursors.
+    uint32_t wetCoverage = 0;
+    uint64_t wetToken = 0; // render-consumer only, never installed back into raw
     struct Stem {
         PreparedStemKey key{};
         uint64_t traversal = 0;
@@ -467,6 +512,9 @@ struct Engine::Impl {
             data[at+36]=bits(d.dj.loopIn); data[at+37]=bits(d.dj.loopOut);
             data[at+38]=d.appliedPlayTraversal == d.traversalRevision ? d.appliedPlaySequence : 0;
             data[at+39]=bits(d.cueReturnFrame);
+            const auto& page = d.signedStems.page;
+            data[at+40]=d.signedStems.binding; data[at+41]=page.traversal;
+            data[at+42]=page.firstFrame; data[at+43]=page.firstFrame + page.frames;
         }
         constexpr auto at=5+4*deckWords;
         data[at] = schedule ? schedule->revision : 0;
@@ -489,7 +537,8 @@ struct Engine::Impl {
         publication.store(data);
     }
     bool enqueueMixer(uint64_t sequence, uint64_t epoch, MixerDeck slot,
-                      MixerPair pair, MixerTarget target, bool entrance = false) noexcept {
+                      MixerPair pair, MixerTarget target, WindowResult* result = nullptr,
+                      bool entrance = false) noexcept {
         const auto deck = static_cast<uint32_t>(slot);
         if (producerSchedule || deck >= 2 || !sequence || sequence <= admittedSequence || !epoch)
             return reject();
@@ -504,17 +553,64 @@ struct Engine::Impl {
         Envelope e;
         e.kind = EnvelopeKind::Mixer;
         e.command.deck = deck; e.command.sequence = sequence;
-        e.mixer = {epoch, assignments, target, entrance};
+        e.mixer = {epoch, assignments, target, entrance, result};
         return enqueue(e, producerDecks[deck]);
     }
-    void applyMixer(const Envelope& envelope) noexcept {
+    bool enqueueSignedStems(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                            MixerAssignment assignment, MixerTarget target,
+                            WindowResult* result = nullptr) noexcept {
+        const auto slot = static_cast<uint32_t>(deck);
+        if (slot >= 2 || !producerDecks[slot].signedPerformance) return reject();
+        const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+        return enqueueMixer(sequence, epoch, deck, pair, target, result);
+    }
+    bool applySignedStems(Deck& deck, const MixerTarget& target, uint64_t sequence,
+                          bool protectCoverage, uint32_t previousWeight) const noexcept {
+        if (!deck.signedPerformance || deck.source.sourceRate != stemRate) return false;
+        auto& stems = deck.signedStems;
+        if (const auto* bind = std::get_if<SignedStemBind>(&target)) {
+            if (bind->expected != stems.binding || bind->page.sourceFrames != deck.source.frames ||
+                bind->page.traversal != deck.traversalRevision || deck.cursor >= deck.source.frames) return false;
+            const auto first = static_cast<uint64_t>(deck.cursor);
+            if (!SignedStemMix::covers(bind->page, first, nextTap(first, deck.source.frames))) return false;
+            if (bind->refill) {
+                if (!stems.page.frames) return false; // Retire is final for this bind token.
+                // Do not install a shorter live page that lowers the next
+                // covered weight. A naturally exhausted page has no pair to protect.
+                if (protectCoverage && deck.playing && stems.page.traversal == deck.traversalRevision &&
+                    SignedStemMix::covers(stems.page, first, nextTap(first, deck.source.frames)) &&
+                    SignedStemMix::weight(bind->page, first, previousWeight) <
+                    SignedStemMix::weight(stems.page, first, previousWeight)) return false;
+                stems.page = bind->page;
+            } else {
+                stems = {sequence, bind->page, {}};
+            }
+            return true;
+        }
+        if (!stems.page.frames) return false;
+        if (const auto* gain = std::get_if<SignedStemGain>(&target)) {
+            if (gain->binding != stems.binding) return false;
+            const auto next = gain->gain;
+            auto& ramp = stems.gains[gain->channel];
+            if (ramp.target != next) ramp.set(next, std::max(1U, outputRate / 100));
+            return true;
+        }
+        if (const auto* retire = std::get_if<SignedStemRetire>(&target)) {
+            if (retire->binding != stems.binding) return false;
+            stems.page = {};
+            return true;
+        }
+        return false;
+    }
+    void applyMixer(const Envelope& envelope, const SignedWetScope* wet) noexcept {
         const auto& update = envelope.mixer;
         const auto i = envelope.command.deck;
         const auto matches = [&](uint32_t slot) {
             const auto& deck = decks[slot];
             return mixerMatches(update.assignments[slot], deck.source.identity, deck.generation);
         };
-        mixerReceipt = {envelope.command.sequence, update.epoch, MixerResult::Refused};
+        if (update.signedStemResult) *update.signedStemResult = WindowResult::Refused;
+        else mixerReceipt = {envelope.command.sequence, update.epoch, MixerResult::Refused};
         if (schedule || !mixerEpoch || update.epoch != mixerEpoch) { reject(); return; }
         const auto strip = [&](uint32_t slot) -> mixer::DeckMixer& {
             auto& current = decks[slot].strip;
@@ -532,16 +628,33 @@ struct Engine::Impl {
             crossfaderPair = update.assignments;
         } else {
             if (!matches(i)) { reject(); return; }
-            if (const auto* filter = std::get_if<mixer::FilterTarget>(&update.target)) strip(i).applyFilter(*filter);
-            else if (const auto* eq = std::get_if<mixer::EqTarget>(&update.target)) strip(i).applyEq(*eq);
+            if (const auto* filter = std::get_if<mixer::FilterTarget>(&update.target)) {
+                strip(i).applyFilter(*filter);
+                if (wetStrips[i]) wetStrips[i]->applyFilter(*filter);
+            }
+            else if (const auto* eq = std::get_if<mixer::EqTarget>(&update.target)) {
+                strip(i).applyEq(*eq);
+                if (wetStrips[i]) wetStrips[i]->applyEq(*eq);
+            }
             else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
             else if (const auto* cue = std::get_if<CueTarget>(&update.target)) decks[i].cueSelected = cue->enabled;
             else if (const auto* gain = std::get_if<GainTarget>(&update.target)) {
                 auto& trim = decks[i].mixerTrim;
                 if (trim.target != gain->value) trim.set(gain->value);
-            } else { reject(); return; }
+            }
+            else {
+                auto& d = decks[i];
+                const auto* key = wet && wet->epoch == mixerEpoch ? &wet->slots[i] : nullptr;
+                const bool protect = key && key->binding && key->binding == d.signedStems.binding &&
+                    key->key == MasterSlotKey{d.source.identity, d.generation, d.traversalRevision} &&
+                    key->assignment == d.assignmentSequence;
+                if (!applySignedStems(d, update.target, envelope.command.sequence, protect, wetCoverage)) {
+                    reject(); return;
+                }
+            }
         }
-        mixerReceipt.result = MixerResult::Applied;
+        if (update.signedStemResult) *update.signedStemResult = WindowResult::Applied;
+        else mixerReceipt.result = MixerResult::Applied;
         appliedSequence = std::max(appliedSequence, envelope.command.sequence);
     }
     MasterRoute settledMasterRoute(bool ending = false) const noexcept {
@@ -1063,14 +1176,14 @@ struct Engine::Impl {
         windowAttempts.last = {};
         windowAttempts.count = 0;
     }
-    void apply(const Envelope& envelope) noexcept {
+    void apply(const Envelope& envelope, const SignedWetScope* wet) noexcept {
         const auto& c = envelope.command;
         const auto originalTraversal = decks[0].traversalRevision;
         if (envelope.kind == EnvelopeKind::StemBind || envelope.kind == EnvelopeKind::StemGain ||
             envelope.kind == EnvelopeKind::StemRetire || envelope.kind == EnvelopeKind::StemWindow) {
             applyStem(envelope);
         } else if (envelope.kind == EnvelopeKind::Mixer) {
-            applyMixer(envelope);
+            applyMixer(envelope, wet);
         } else if (envelope.kind == EnvelopeKind::EntrancePlay) {
             bool eligible = !schedule && mixerEpoch == envelope.entrance.epoch;
             for (uint32_t i = 0; i < 2; ++i) {
@@ -1748,7 +1861,7 @@ bool Engine::setMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pai
     auto& p = *impl_;
     const auto rate = mixer::ControlRate::fromHz(p.outputRate);
     const auto target = rate ? rate->crossfader(position) : std::nullopt;
-    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target, entrance) : p.reject();
+    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target, nullptr, entrance) : p.reject();
 }
 bool Engine::bypassMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair) noexcept {
     auto& p = *impl_;
@@ -1759,6 +1872,57 @@ bool Engine::setMixerCue(uint64_t sequence, uint64_t epoch, MixerDeck deck,
                          MixerAssignment assignment, bool enabled) noexcept {
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return impl_->enqueueMixer(sequence, epoch, deck, pair, CueTarget{enabled});
+}
+bool Engine::bindSignedStemPage(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                               MixerAssignment assignment, uint64_t expected, const SignedStemPage& page,
+                               WindowResult* result) noexcept {
+    return enqueueSignedStemPage(sequence, epoch, deck, assignment, expected, page, false, result);
+}
+bool Engine::refillSignedStemPage(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                                 MixerAssignment assignment, uint64_t binding, const SignedStemPage& page,
+                                 WindowResult& result) noexcept {
+    if (!binding) return impl_->reject();
+    return enqueueSignedStemPage(sequence, epoch, deck, assignment, binding, page, true, &result);
+}
+bool Engine::enqueueSignedStemPage(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                                   MixerAssignment assignment, uint64_t expected, const SignedStemPage& page,
+                                   bool refill, WindowResult* result) noexcept {
+    auto& p = *impl_;
+    const auto slot = static_cast<uint32_t>(deck);
+    if (slot >= 2 || !epoch || expected >= sequence || !page.traversal || page.traversal >= sequence ||
+        sequence <= p.admittedSequence || p.producerSchedule ||
+        p.producerDecks[slot].frames != page.sourceFrames ||
+        !p.producerDecks[slot].signedPerformance ||
+        !mixerMatches(assignment, p.producerDecks[slot].identity, p.producerDecks[slot].generation))
+        return p.reject();
+    for (size_t channel = 0; channel < page.samples.size(); ++channel) {
+        const auto* pcm = page.samples[channel];
+        // Reuse the existing off-callback geometry, pointer and finite PCM checks.
+        const PcmWindow window{{PcmPage{pcm, page.firstFrame, page.frames}}, 1};
+        if (!validWindow(window, page.sourceFrames)) return p.reject();
+        for (size_t peer = 0; peer < channel; ++peer) {
+            const auto a = reinterpret_cast<std::uintptr_t>(pcm);
+            const auto b = reinterpret_cast<std::uintptr_t>(page.samples[peer]);
+            if (std::max(a, b) - std::min(a, b) < uint64_t{page.frames} * 2 * sizeof(float))
+                return p.reject();
+        }
+    }
+    return p.enqueueSignedStems(sequence, epoch, deck, assignment, SignedStemBind{expected, page, refill}, result);
+}
+bool Engine::setSignedStemGain(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                              MixerAssignment assignment, uint64_t binding,
+                              SignedStemChannel channel, double gain, WindowResult* result) noexcept {
+    auto& p = *impl_;
+    const auto index = static_cast<uint32_t>(channel);
+    if (!binding || binding >= sequence || index > static_cast<uint32_t>(SignedStemChannel::Percussion) ||
+        !std::isfinite(gain) || gain < 0 || gain > 1) return p.reject();
+    return p.enqueueSignedStems(sequence, epoch, deck, assignment, SignedStemGain{binding, index, gain}, result);
+}
+bool Engine::retireSignedStemPage(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                                 MixerAssignment assignment, uint64_t binding, WindowResult* result) noexcept {
+    auto& p = *impl_;
+    if (!binding || binding >= sequence) return p.reject();
+    return p.enqueueSignedStems(sequence, epoch, deck, assignment, SignedStemRetire{binding}, result);
 }
 bool Engine::bindPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window) noexcept {
     return attachPreparedStem(sequence,key,window,0);
@@ -2113,8 +2277,14 @@ void Engine::renderOutputWithCue(float* output, float* cue, uint32_t frames, uin
 void Engine::renderAt(float* output, uint32_t frames, uint64_t now) noexcept {
     renderBlock(output, nullptr, frames, now, 0, nullptr);
 }
+void Engine::renderSignedDevice(float* output, float* cue, uint32_t frames, uint64_t epoch,
+                                MasterChunk& chunk, PlayedChunk* played, SignedWetPull& wet) noexcept {
+    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    renderBlock(output, cue, frames, now, epoch, &chunk, played, &wet);
+}
 void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
-                         MasterChunk* chunk, PlayedChunk* played) noexcept {
+                         MasterChunk* chunk, PlayedChunk* played, SignedWetPull* wet) noexcept {
     auto& p = *impl_;
     p.callbackNanos=now;
     if (p.mixerEpoch != outputStreamEpoch) {
@@ -2122,18 +2292,33 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             deck.strip.reset();
             deck.mixerTrim.jump(1);
             deck.cueSelected = false;
+            deck.signedStems = {};
         }
         p.mixerEpoch = outputStreamEpoch;
         p.crossfaderPair = {};
         p.overlapGain = 1;
         p.overlapHold = 0;
+        p.wetToken = 0;
+        p.wetStrips = {};
+    }
+    const auto* scope = wet && wet->tentativeMaster ? wet->scope : nullptr;
+    const auto token = scope ? scope->token : 0;
+    if (p.wetToken != token) {
+        p.wetToken = token;
+        p.wetStrips = {};
+        p.wetCoverage = stemRampFrames;
+        // Seed before FIFO filter targets: the raw filter may already be hot.
+        if (scope) for (unsigned i = 0; i < 2; ++i) if (scope->slots[i].binding) {
+            if (p.decks[i].strip) p.wetStrips[i] = p.decks[i].strip;
+            else p.wetStrips[i].emplace();
+        }
     }
     auto tail = p.tail.load(std::memory_order_relaxed);
     const auto end = p.head.load(std::memory_order_acquire);
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
     test::barrier(1); // Capture head independently from newer mailbox moves.
 #endif
-    while (tail != end) { p.apply(p.queue[tail % queueCapacity]); ++tail; }
+    while (tail != end) { p.apply(p.queue[tail % queueCapacity], scope); ++tail; }
     p.tail.store(tail, std::memory_order_release);
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
     test::barrier(4); // FIFO slots reusable before conditional window resolution.
@@ -2232,15 +2417,59 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         }
         overlapCount = 0;
     };
+    uint32_t wetMask = 0;
+    bool candidate = scope && scope->epoch == outputStreamEpoch && output && frames &&
+        !p.schedule && !p.boundaryCurrent() && !p.decks[2].source.identity && !p.decks[3].source.identity;
+    if (candidate) for (unsigned i = 0; i < 2; ++i) {
+        const auto& d = p.decks[i];
+        const auto& key = scope->slots[i];
+        candidate &= key.key == MasterSlotKey{d.source.identity, d.generation, d.traversalRevision} &&
+            (!d.source.identity || key.assignment == d.assignmentSequence);
+        if (!key.binding) continue;
+        wetMask |= 1U << i;
+        candidate &= d.signedPerformance && d.playing && d.cueReturnFrame < 0 && !d.scratching && d.dj.loopOut < 0 &&
+            d.listening == 1 && d.rate.value == 1 && d.rate.target == 1 &&
+            d.signedStems.binding == key.binding && d.signedStems.page.traversal == d.traversalRevision &&
+            d.signedStems.page.frames;
+    }
+    candidate &= wetMask != 0;
+    uint32_t wetThrough = 0;
+    bool endedInGap = false;
+    const auto counts = [](double l, double r) noexcept {
+        return std::isfinite(l) && std::isfinite(r) && (l != 0 || r != 0);
+    };
+    const auto audible = [](double l, double r) noexcept {
+        return std::abs(l) > 0.000001 || std::abs(r) > 0.000001;
+    };
     for (uint32_t frame = 0; frame < frames; ++frame) {
         if (output) p.startNaturalFrame(outputStreamEpoch,p.renderedFrames+frame);
         else if (p.naturalCut.crossing) p.naturalCut={};
         double left = 0; double right = 0;
         double cueLeft = 0, cueRight = 0;
         bool eqLeft = false, eqRight = false;
-        unsigned signedTaps = 0, signedSummands = 0;
+        unsigned signedTaps = 0, signedSummands = 0, wetSummands = 0;
         uint32_t exitFrames = 0;
         bool contributes[2]{};
+        double wetLeft = 0, wetRight = 0, wetCueLeft = 0, wetCueRight = 0;
+        uint32_t renderedWet = 0;
+        bool gap = false;
+        auto weight = stemRampFrames;
+        if (candidate) for (unsigned i = 0; i < 2; ++i) if (wetMask & (1U << i)) {
+            const auto& d = p.decks[i];
+            if (!d.playing || d.cursor < 0 || d.cursor >= d.source.frames) { candidate = false; break; }
+            const auto index = static_cast<uint64_t>(d.cursor);
+            const auto next = nextTap(index, d.source.frames);
+            const auto& page = d.signedStems.page;
+            if (!SignedStemMix::covers(page, index, next)) {
+                // Only the natural interior tail of the current installed
+                // page can carry the token. A hole at its head or EOF cannot.
+                if (index < page.firstFrame || SignedStemMix::end(page) >= d.source.frames) {
+                    candidate = false; break;
+                }
+                gap = true;
+            } else weight = std::min(weight, SignedStemMix::weight(page, index, p.wetCoverage));
+        }
+        if (candidate) p.wetCoverage = gap ? 0 : weight;
         const bool boundaryReady=p.schedule || p.boundarySample();
         const bool advanceBoundary = !p.schedule && boundaryReady && p.boundaryCurrent() &&
             p.advancesBoundary(p.decks[p.boundary.out].playing, p.boundary.begun, p.boundary.elapsed);
@@ -2253,6 +2482,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             d.gain.advance();
             d.mixerTrim.advance();
             if (d.strip) d.strip->advance();
+            d.signedStems.advance();
             if (!d.playing || d.rate.value == 0 || (!boundaryReady && p.boundaryCurrent() && (&d==&p.decks[p.boundary.out] || &d==&p.decks[p.boundary.in]))) {
                 if (stemDeck && p.stemCorrection.nonzero()) p.stemCorrection = {};
                 if (d.strip) d.strip->clearHistory();
@@ -2288,13 +2518,29 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             const auto* firstTap = d.tap(index);
             const auto* nextTap = d.tap(next);
             if (!firstTap || !nextTap) {
+                candidate = false; // a raw underrun is not a natural member gap
                 if (stemDeck) p.stemCorrection = {};
                 if (d.strip) d.strip->clearHistory();
                 ++d.missingPcmFrames; continue;
             }
             double l = firstTap[0] * (1 - fraction) + nextTap[0] * fraction;
             double r = firstTap[1] * (1 - fraction) + nextTap[1] * fraction;
-            if (stemDeck) p.sampleStem(index,l,r);
+            if (!wet && stemDeck) p.sampleStem(index,l,r);
+            // Standalone Engine clients keep their original in-block mix.
+            // A device callback never mixes borrowed members into raw history.
+            if (!wet) d.signedStems.sample(d.traversalRevision, index, next, fraction, l, r);
+            const auto slot = static_cast<uint32_t>(&d - p.decks.data());
+            const bool scopedSlot = candidate && ((wetMask >> slot) & 1U);
+            if (scopedSlot) renderedWet |= 1U << slot;
+            const bool fork = scopedSlot && !gap;
+            double wl = l, wr = r;
+            if (fork) {
+                d.signedStems.sample(d.traversalRevision, index, next, fraction, wl, wr, double(weight) / stemRampFrames);
+                auto& strip = *p.wetStrips[slot];
+                strip.advance();
+                const auto taps = strip.process(wl, wr).prefader;
+                wl = taps.left; wr = taps.right;
+            }
             auto mainLevel = level;
             if (d.strip) {
                 const auto taps = d.strip->process(l, r, level);
@@ -2329,6 +2575,14 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 eqLeft |= mainLevel * l != 0;
                 eqRight |= mainLevel * r != 0;
             }
+            if (candidate && !gap) {
+                // Same deck order and pre-narrowing peer summand as raw.
+                const auto ml = mainLevel * (fork ? wl : l), mr = mainLevel * (fork ? wr : r);
+                wetLeft += ml; wetRight += mr;
+                if (signedPair && counts(ml, mr)) ++wetSummands;
+                if (fork && d.cueReturnFrame < 0 && !d.firstNonSilentRenderNanos)
+                    candidate &= audible(mainLevel * l, mainLevel * r) == audible(mainLevel * wl, mainLevel * wr);
+            }
             if (observePlayed && d.cueReturnFrame < 0 && &d <= &p.decks[1]) {
                 const uint32_t slot = stemDeck ? 0 : 1;
                 if (!contributionOffsets[slot] && mainLevel > 0) {
@@ -2336,8 +2590,11 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                     // product can cancel with its peer before float egress.
                     const auto lMaster = mainLevel * l;
                     const auto rMaster = mainLevel * r;
-                    contributes[slot] = std::isfinite(lMaster) && std::isfinite(rMaster) &&
-                        (lMaster != 0 || rMaster != 0);
+                    contributes[slot] = counts(lMaster, rMaster);
+                    // Raw Played facts may be reused only if the tentative
+                    // return earns the very same first-summand witness.
+                    if (fork && d.generation > wet->creditedGeneration[slot])
+                        candidate &= contributes[slot] == counts(mainLevel * wl, mainLevel * wr);
                 }
             }
             // Count only real resident A taps at the settled master gain.
@@ -2359,9 +2616,13 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             if (cue && d.cueSelected) {
                 cueLeft += l;
                 cueRight += r;
+                if (candidate && wet->tentativeCue) {
+                    wetCueLeft += fork ? wl : l;
+                    wetCueRight += fork ? wr : r;
+                }
             }
             if (d.cueReturnFrame < 0 && !d.firstNonSilentRenderNanos && output &&
-                (std::abs(mainLevel * l) > 0.000001 || std::abs(mainLevel * r) > 0.000001))
+                audible(mainLevel * l, mainLevel * r))
                 d.firstNonSilentRenderNanos = now;
             d.cursor = p.steppedCursor(d, position, d.rate.value);
             if (d.dj.loopOut >= 0) d.atEnd = false;
@@ -2413,6 +2674,27 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 if (p.overlapGain != 1) resetOverlap();
                 writeMaster(frame, left, right, eqLeft, eqRight, contributes);
             }
+            const auto offset = static_cast<std::size_t>(frame) * 2;
+            if (candidate) {
+                const auto wl = gap ? static_cast<float>(left) : static_cast<float>(wetLeft);
+                const auto wr = gap ? static_cast<float>(right) : static_cast<float>(wetRight);
+                candidate = renderedWet == wetMask && std::isfinite(wl) && std::isfinite(wr) &&
+                    std::isfinite(left) && std::isfinite(right) &&
+                    // Solo (including a paused or muted signed peer) has no
+                    // overlap limiter. Keep finite solo headroom on either bus;
+                    // refuse to substitute an unprotected overlapping sum.
+                    (signedSummands != 2 || (p.overlapGain == 1 && std::max(std::abs(left), std::abs(right)) <= 1)) &&
+                    (wetSummands != 2 || (p.overlapGain == 1 && std::max(std::abs(wetLeft), std::abs(wetRight)) <= 1));
+                if (candidate) {
+                    wet->tentativeMaster[offset] = wl; wet->tentativeMaster[offset + 1] = wr;
+                    if (wet->tentativeCue) {
+                        wet->tentativeCue[offset] = toBoundedFloat(gap ? cueLeft : wetCueLeft);
+                        wet->tentativeCue[offset + 1] = toBoundedFloat(gap ? cueRight : wetCueRight);
+                    }
+                    endedInGap = gap;
+                    if (!gap) wetThrough = frame + 1;
+                }
+            }
         }
         if (cue) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
@@ -2429,6 +2711,14 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 cue[offset] == 0 && cue[offset + 1] == 0;
         }
     }
+    // Installed pages cannot change inside a pull. The global gap ends that
+    // recursive branch; seed the next attack from the continuing raw strips.
+    if (candidate && endedInGap) {
+        for (unsigned i = 0; i < 2; ++i) if (wetMask & (1U << i)) {
+            if (p.decks[i].strip) p.wetStrips[i] = p.decks[i].strip;
+            else p.wetStrips[i].emplace();
+        }
+    }
 #ifdef SOUNDQ_TRANSPORT_TEST_BARRIERS
     test::barrier(2); // All PCM reads finished, receipt not yet published.
 #endif
@@ -2440,6 +2730,19 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     // FIFO capacity release is not PCM retirement. Complete only after every
     // sample read from this block, and never copy the mixed move-lane maximum.
     p.completedStructural.store(p.consumedStructuralSequence, std::memory_order_release);
+    if (wet) {
+        wet->span = {};
+        wet->alternateEnd = 0;
+        if (candidate) {
+            // Ordinary decoded EOF is not a resumable coverage gap.
+            for (unsigned i = 0; i < 2; ++i) if ((wetMask & (1U << i)) && !p.decks[i].playing) candidate = false;
+            if (candidate) {
+                wet->span = {outputStreamEpoch, p.consumedStructuralSequence,
+                    p.renderedFrames - frames, p.renderedFrames, {scope->slots[0].key, scope->slots[1].key}};
+                if (wetThrough) wet->alternateEnd = wet->span.firstFrame + wetThrough;
+            }
+        }
+    }
     if (played) {
         *played = {outputStreamEpoch, p.consumedStructuralSequence, p.renderedFrames - frames, p.renderedFrames, {}};
         for (uint32_t slot = 0; slot < 2; ++slot) {
@@ -2518,6 +2821,8 @@ bool Engine::snapshot(Snapshot& destination) const noexcept {
         d.naturalEndOutputStreamEpoch=data[at+31];
         d.appliedSeekSequence=data[at+32];
         d.endpointEofSeekSequence=data[at+33];
+        d.signedStemBinding = data[at+40]; d.signedStemTraversal = data[at+41];
+        d.signedStemFirst = data[at+42]; d.signedStemEnd = data[at+43];
         d.performance = {data[at+34], static_cast<PerformanceResult>(data[at+35]),
                          number(data[at+36]), number(data[at+37])};
         d.appliedPlaySequence=data[at+38];

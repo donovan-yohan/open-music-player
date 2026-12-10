@@ -471,10 +471,64 @@ SQ_API sq_transport_result sq_transport_mixer_entrance_submit_v1(sq_transport_de
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
  * zero sequence/epoch; otherwise epoch is the submitted epoch, even on
- * REFUSED. Pre-admission refusals do not change it. Match result, sequence
+ * REFUSED. Stem commands advance the frontier but report only to stem_read.
+ * Pre-admission refusals do not change the receipt. Match result, sequence
  * and epoch. This read does not service file workers; continue poll_v2. */
 SQ_API sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *host, uint64_t owner,
     sq_transport_mixer_receipt_v1 *out);
+
+enum { SQ_TRANSPORT_STEM_BIND, SQ_TRANSPORT_STEM_REFILL, SQ_TRANSPORT_STEM_GAIN, SQ_TRANSPORT_STEM_RETIRE };
+typedef struct sq_transport_stem_slot_v1 {
+  uint64_t source, generation, assignment, traversal, binding;
+} sq_transport_stem_slot_v1;
+typedef struct sq_transport_stem_command_v1 {
+  uint64_t epoch, source, generation, assignment, traversal, binding;
+  uint32_t slot, operation;
+  uint64_t source_frames, first_frame;
+  uint32_t frames, channel;
+  const float *samples[5]; /* vocals, melody, bass, kick, percussion */
+  double gain;
+} sq_transport_stem_command_v1;
+typedef struct sq_transport_wet_scope_v1 {
+  uint64_t epoch, structural_sequence;
+  sq_transport_stem_slot_v1 slots[SQ_TRANSPORT_SLOT_COUNT];
+} sq_transport_wet_scope_v1;
+
+/* Same serialized mixer producer. Bind/refill stage immutable, independently
+ * origin-qualified 48 kHz member PCM for this exact signed raw assignment.
+ * Both stage dry unless selected by an existing exact wet grant. Bind names
+ * the prior binding (zero for fresh assignment); a successful bind creates
+ * the sequence as its binding. Gain is linear [0,1]. Zero unused fields.
+ *
+ * On OK, keep all admitted arrays alive. Refused completion releases only the
+ * candidate; Applied replacement/retire releases only the outgoing borrow.
+ * Also safe after exact assignment retirement ACK or permanent drained close.
+ * No other queued/current borrow may reference released bytes. Read the exact
+ * stem receipt before submitting another stem operation; unrelated mixer
+ * commands cannot overwrite this lane. None of disable, pause, or returned
+ * audio is a release fence. */
+SQ_API sq_transport_result sq_transport_stem_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_stem_command_v1 *command, uint64_t *sequence);
+SQ_API sq_transport_result sq_transport_stem_read_v1(sq_transport_device *host, uint64_t owner,
+    uint64_t sequence, sq_transport_mixer_receipt_v1 *out);
+
+/* Explicitly enable only after the exact current page(s) and structural
+ * frontier are complete. Zero a peer's binding to leave it raw, not its
+ * assignment/traversal key. Returned token is scoped to this owner/epoch;
+ * disable it before leaving the visit or changing its source/traversal.
+ * Disable never queues, also works during a held callback, and only revokes
+ * that token. Only natural interior exhaustion of the still-current page
+ * can return raw and keep the grant for a later coherent covered refill. A
+ * lost or split-incoherent return retires it; a fresh grant needs fresh
+ * binding(s). This is admission, not evidence of a wet
+ * return. No UI or automatic activation is provided by these operations. */
+SQ_API sq_transport_result sq_transport_wet_enable_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_wet_scope_v1 *scope, uint64_t *token);
+/* Control-lane liveness only; not an audible-selection receipt. */
+SQ_API sq_transport_result sq_transport_wet_current_v1(sq_transport_device *host, uint64_t owner,
+    uint64_t epoch, uint64_t token);
+SQ_API sq_transport_result sq_transport_wet_disable_v1(sq_transport_device *host, uint64_t owner,
+    uint64_t epoch, uint64_t token);
 
 enum {
   SQ_TRANSPORT_ROUTE_NONE = 0,

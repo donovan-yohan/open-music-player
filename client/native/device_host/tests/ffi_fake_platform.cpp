@@ -15,7 +15,11 @@ void beforeSignedCommandPublish() noexcept;
 #endif
 
 namespace {
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+constexpr uint32_t max_frames = 4096;
+#else
 constexpr uint32_t max_frames = 256;
+#endif
 sq_device *device = nullptr; // control-thread only; never exported
 std::array<sq_device_result, 4> results{}; // open/start/pause/close
 std::array<int32_t, 4> native_codes{};
@@ -32,6 +36,7 @@ constexpr float tail = 123.25f;
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
 uint32_t compound_frames = 0;
 std::atomic<uint64_t> next_cue_epoch{0};
+thread_local bool finish_on_scope_read = false;
 #endif
 
 sq_device_result control(unsigned op, sq_device *d) {
@@ -121,10 +126,14 @@ SQ_API int32_t sq_ffi_test_interrupt_compound(uint32_t frames) {
   return 0;
 }
 SQ_API uint32_t sq_ffi_test_output_frames() { return output_frames; }
+SQ_API int32_t sq_ffi_test_pause_signed() {
+  return device ? sq_device_pause(device) : SQ_DEVICE_INVALID;
+}
 // Called only with a positively held signed render. That callback pins the
 // context until the caller releases the barrier; no fake device read after it.
 SQ_API int32_t sq_ffi_test_wait_signed_close_gate() {
-  if (!device || soundq::transport::test::reachedStage.load() != 1) return 1;
+  const auto stage = soundq::transport::test::reachedStage.load();
+  if (!device || (stage != 1 && stage != 8)) return 1;
   const auto &render = device->render;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (render.enabled.load() && std::chrono::steady_clock::now() < deadline)
@@ -142,10 +151,19 @@ SQ_API int32_t sq_ffi_test_step_signed_split() {
     std::this_thread::yield();
   return reachedStage.load() == 1 ? 0 : 2;
 }
+SQ_API int32_t sq_ffi_test_signed_after_ack() {
+  using namespace soundq::transport::test;
+  if (!worker.joinable() || reachedStage.load() != 3 || holdStage.load() != 3) return 1;
+  holdStage.store(5);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (reachedStage.load() != 5 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  return reachedStage.load() == 5 ? 0 : 2;
+}
 SQ_API int32_t sq_ffi_test_hold_signed(uint32_t frames, unsigned stage) {
   using namespace soundq::transport::test;
   if (!device || !device->render.transport || worker.joinable() || !frames ||
-      frames > max_frames || stage < 1 || stage > 3) return 1;
+      frames > max_frames || stage < 1 || stage > 8) return 1;
   output_frames = frames;
   reachedStage.store(0);
   holdStage.store(stage);
@@ -220,9 +238,24 @@ SQ_API void sq_ffi_test_finish_block() {
 #endif
   if (worker.joinable()) worker.join();
 }
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+// Release a held callback inside the control reader, after its scope cells are loaded.
+SQ_API void sq_ffi_test_finish_during_wet_query() {
+  const auto stage = soundq::transport::test::reachedStage.load();
+  if (!worker.joinable() || (stage != 5 && stage != 7)) std::abort();
+  finish_on_scope_read = true;
+}
+#endif
 SQ_API int32_t sq_ffi_test_fail(int32_t result, int32_t code) {
   if (!device || result <= SQ_DEVICE_OK || result > SQ_DEVICE_CALLBACK_FAILED) return 1;
   device->render.fail(static_cast<sq_device_result>(result), code);
   return 0;
 }
 }
+#ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
+void soundq::transport::test::after_wet_scope_read() noexcept {
+  if (!finish_on_scope_read) return;
+  finish_on_scope_read = false;
+  sq_ffi_test_finish_block();
+}
+#endif

@@ -17,6 +17,9 @@ class AuthSessionScope {
   final bool _admitted;
   bool get isCurrent => _admitted && _owner.ready && epoch == _owner.epoch;
 
+  /// Use with [isCurrent] to retire work without waiting for another request.
+  Listenable get changes => _owner;
+
   /// Failure feedback only, never permission to dispatch authenticated work.
   /// A subsequent intent (including same-token reauthentication) clears it.
   bool get wasRetiredByFailedRefresh =>

@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/google/uuid"
 
@@ -13,12 +15,43 @@ import (
 )
 
 type stemsPlaybackPublicationRepository interface {
-	WithStemsPlaybackPublication(context.Context, uuid.UUID, int64, db.StemsIdentity, string, func(context.Context, db.StemsPlaybackPublication) error) error
+	WithStemsPlaybackPublication(context.Context, uuid.UUID, int64, db.StemsIdentity, string, func(context.Context, db.StemsPlaybackPublication) error, func(context.Context) error) error
 }
 
 var _ stemsPlaybackPublicationRepository = (*db.TrackStemsRepository)(nil)
 
-func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *http.Request, query url.Values, revisions []string) {
+type observedPublication struct {
+	generation int64
+	marker     string
+}
+
+// Older manifests remain readable by ordinary prepared-stem clients.
+func hasPinnedEstimateProvider(m stems.Manifest) bool {
+	var evidence struct {
+		Provider struct {
+			Name        string `json:"name"`
+			Version     string `json:"version"`
+			WheelSHA256 string `json:"wheel_sha256"`
+		} `json:"inference_provider"`
+	}
+	return m.ChannelSet == stems.ChannelSetStems5Hybrid && json.Unmarshal(m.Provenance, &evidence) == nil &&
+		evidence.Provider.Name == stems.InferenceProvider && evidence.Provider.Version == stems.InferenceProviderVersion && evidence.Provider.WheelSHA256 == stems.InferenceProviderWheelSHA256
+}
+
+// Distinct path: servers predating compare-before-sign cannot ignore these
+// preconditions and mint URLs for a replacement publication.
+func (h *StemsHandlers) GetObservedStemMembers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	g, genErr := strconv.ParseInt(q.Get("expectedGeneration"), 10, 64)
+	if err != nil || genErr != nil || g <= 0 || strconv.FormatInt(g, 10) != q.Get("expectedGeneration") || len(q["expectedGeneration"]) != 1 || len(q["publicationMarker"]) != 1 || !stems.ValidSHA256(q.Get("publicationMarker")) || q.Has("includeUrls") {
+		writeLibraryError(w, http.StatusBadRequest, "INVALID_REQUEST", "expected one observed publication")
+		return
+	}
+	h.getStemsForPlaybackRevision(w, r, q, q["sourceRevision"], &observedPublication{g, q.Get("publicationMarker")})
+}
+
+func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *http.Request, query url.Values, revisions []string, expected *observedPublication) {
 	user, trackID, ok := h.stemsCaller(w, r, false)
 	if !ok {
 		return
@@ -38,9 +71,24 @@ func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *ht
 		writeLibraryError(w, http.StatusServiceUnavailable, "STEMS_REVISION_UNAVAILABLE", "playback revision verification is unavailable")
 		return
 	}
-	// Nothing is written (including presigns) until the database validates
-	// that all of the original rows are still current and commits the fence.
+	// Legacy reads buffer signed URLs; the observed-members path only buffers
+	// validated descriptors until the repository commits its issuance fence.
+	var admitted []stems.Member
 	var response StemsStatusResponse
+	var issue func(context.Context) error
+	if expected != nil {
+		issue = func(ctx context.Context) error {
+			downloads, problem := h.mintStemURLs(ctx, admitted)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if problem != nil {
+				return problem
+			}
+			response.MemberDownloads = downloads
+			return nil
+		}
+	}
 	err := repo.WithStemsPlaybackPublication(r.Context(), user.UserID, trackID, identity, revisions[0],
 		func(ctx context.Context, snapshot db.StemsPlaybackPublication) error {
 			row := &snapshot.Row
@@ -51,9 +99,15 @@ func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *ht
 				row.TrackID != trackID || row.ChannelSet != identity.ChannelSet || row.StemModelVersion != identity.StemModelVersion || row.SchemaVersion != stems.SchemaVersion {
 				return invalidStemPublication()
 			}
+			if expected != nil && (snapshot.Marker != expected.marker || row.Generation != expected.generation) {
+				return db.ErrStemsPublicationChanged
+			}
 			manifest, members, problem := validateStemPublication(row, trackID, identity, snapshot.StorageKey, snapshot.SourceHash)
 			if problem != nil {
 				return problem
+			}
+			if expected != nil && !hasPinnedEstimateProvider(manifest) {
+				return invalidStemPublication()
 			}
 			// Match the same size predicate used by /playback/urls. ETag is not
 			// source identity, and only the canonical create-only key is read.
@@ -70,7 +124,11 @@ func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *ht
 			// separate status-artifacts representation. This is provenance only.
 			response.Artifacts = manifest.Artifacts
 			response.PublicationSourceRevision = snapshot.Revision
-			if urls == "1" {
+			response.PublicationMarker = snapshot.Marker
+			if expected != nil {
+				problem = h.statStemMembers(ctx, members)
+				admitted = members
+			} else if urls == "1" {
 				response.MemberDownloads, problem = h.signStemMembers(ctx, members)
 			}
 			// Give the revision budget precedence over member Stat/presign
@@ -82,7 +140,7 @@ func (h *StemsHandlers) getStemsForPlaybackRevision(w http.ResponseWriter, r *ht
 				return problem
 			}
 			return nil
-		})
+		}, issue)
 	if err != nil {
 		var problem *stemStatusProblem
 		switch {

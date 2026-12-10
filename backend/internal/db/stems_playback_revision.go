@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,6 +30,7 @@ type StemsPlaybackPublication struct {
 	SourceHash string
 	Size       int64
 	Revision   string
+	Marker     string
 }
 
 const ownedStemsPublication = `
@@ -40,8 +43,11 @@ const ownedStemsPublication = `
 
 // WithStemsPlaybackPublication lets prepare buffer a candidate response after
 // coherent admission. It must not expose evidence or URLs; only a successful
-// return authorizes sending the buffered result. Do not retry a stale read.
-func (r *TrackStemsRepository) WithStemsPlaybackPublication(ctx context.Context, userID uuid.UUID, trackID int64, identity StemsIdentity, revision string, prepare func(context.Context, StemsPlaybackPublication) error) error {
+// return authorizes sending the buffered result. An optional afterCommit only
+// mints from admitted immutable descriptors. The successful lock+commit is
+// the authorization instant; later changes do not revoke already issued URLs.
+// Both callbacks retain the same deadline and permit. Do not retry stale reads.
+func (r *TrackStemsRepository) WithStemsPlaybackPublication(ctx context.Context, userID uuid.UUID, trackID int64, identity StemsIdentity, revision string, prepare func(context.Context, StemsPlaybackPublication) error, afterCommit func(context.Context) error) error {
 	if err := identity.validate(); err != nil {
 		return err
 	}
@@ -72,9 +78,11 @@ func (r *TrackStemsRepository) WithStemsPlaybackPublication(ctx context.Context,
 	var snapshot StemsPlaybackPublication
 	var rowID int64
 	var private bool
+	var tupleIdentity string
 	err = tx.QueryRowContext(ctx, `SELECT s.id, COALESCE(t.storage_key, ''), t.source_file_hash,
-		COALESCE(t.file_size_bytes, 0), t.private_owner_id IS NOT NULL`+ownedStemsPublication, args...).
-		Scan(&rowID, &snapshot.StorageKey, &snapshot.SourceHash, &snapshot.Size, &private)
+		COALESCE(t.file_size_bytes, 0), t.private_owner_id IS NOT NULL,
+		ul.xmin::text || ':' || ul.ctid::text || ':' || s.xmin::text || ':' || s.ctid::text`+ownedStemsPublication, args...).
+		Scan(&rowID, &snapshot.StorageKey, &snapshot.SourceHash, &snapshot.Size, &private, &tupleIdentity)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrTrackNotFound
 	}
@@ -93,6 +101,13 @@ func (r *TrackStemsRepository) WithStemsPlaybackPublication(ctx context.Context,
 	if err != nil {
 		return err
 	}
+	// An opaque comparison token, not a grant. Bind the owner's exact joined
+	// tuples and worker attempt as well as every byte of the stored manifest
+	// (including role descriptors, producer pins and measured landmarks).
+	h := sha256.New()
+	fmt.Fprintf(h, "observed-members-v1\x00%s\x00%s\x00%s\x00%d\x00%s\x00", userID, revision, tupleIdentity, rowID, snapshot.Row.AttemptID)
+	h.Write(snapshot.Row.PublishedManifestJSON)
+	snapshot.Marker = fmt.Sprintf("%x", h.Sum(nil))
 	if err := prepare(ctx, snapshot); err != nil {
 		return err
 	}
@@ -110,7 +125,16 @@ func (r *TrackStemsRepository) WithStemsPlaybackPublication(ctx context.Context,
 	if lockedID != rowID {
 		return ErrStemsPublicationChanged
 	}
-	return stemsPublicationFenceError(tx.Commit())
+	if err := stemsPublicationFenceError(tx.Commit()); err != nil {
+		return err
+	}
+	if afterCommit != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return afterCommit(ctx)
+	}
+	return nil
 }
 
 func stemsPublicationFenceError(err error) error {

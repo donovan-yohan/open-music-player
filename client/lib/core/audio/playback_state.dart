@@ -5,12 +5,14 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:rxdart/rxdart.dart';
+import '../api/api_client.dart';
 import '../cache/playback_cache_manager.dart';
 import '../engine/click_audition_projection.dart';
 import '../engine/click_auditioner.dart';
 import '../engine/engine_audio_source_resolver.dart'
     show isAuthoredObjectRejection, requireMatchingAuthoredRendition;
 import '../engine/macos_signed_queue_transport.dart';
+import '../stems/prepared_stem_manifest.dart';
 import '../engine/playback_engine.dart';
 import '../engine/voice.dart' show JustAudioVoice;
 import '../engine/voice_pool.dart'
@@ -475,6 +477,15 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           DesktopDjSourceKey key, double speed) async =>
       await _signedQueueTransport?.setDesktopDjTempo(key, speed) ??
       DesktopDjTempoResult.refused;
+  SignedQueueStemControls? captureSignedQueueEstimatedStems(
+          Map<DesktopDjSlot, MeasuredStemPublication> publications,
+          ApiClient api,
+          Map<DesktopDjSlot, DesktopDjSourceSnapshot> sources,
+          bool Function() visitCurrent) =>
+      !signedQueueDeckHostReady
+          ? null
+          : _signedQueueTransport?.captureEstimatedStems(
+              publications, api, sources, visitCurrent);
 
   /// In-memory input to an account-owned DJ setlist, not listening history.
   /// A replacement Queue does not retire the authenticated account's credits.

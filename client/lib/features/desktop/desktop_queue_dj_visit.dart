@@ -4,12 +4,22 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/audio/playback_media_item_source.dart';
+import '../../core/api/api_client.dart';
 import '../../core/audio/playback_queue_projection.dart';
 import '../../core/audio/playback_session.dart';
 import '../../core/audio/library_deck_source.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/auth/auth_state.dart';
+import '../../core/stems/prepared_stem_manifest.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
+
+/// A retained handle can read or reject only its own scoped discovery result.
+final class DeckStemObservation {
+  DeckStemObservation(this._read, this.invalidate);
+  final MeasuredStemPublication? Function() _read;
+  final VoidCallback invalidate;
+  MeasuredStemPublication? call() => _read();
+}
 
 typedef DesktopDjLibraryAssignment = ({
   String title,
@@ -64,11 +74,14 @@ class _OutputReturn extends ChangeNotifier {
 /// tickets remain the only owners of output, assignments and handback.
 class DesktopQueueDjVisit extends ChangeNotifier {
   DesktopQueueDjVisit(
-      this.playback, this._isQueueRoute, this._auth, this._captureAuthScope) {
+      this.playback, this._isQueueRoute, this._auth, this._captureAuthScope,
+      {ApiClient? Function()? stemApi})
+      : _stemApi = stemApi {
     _observedBlock = blocksOrdinaryTransport;
     playback.addListener(_observe);
     _return.addListener(_observe);
     _auth.addListener(syncFLX4Authority);
+    _auth.addListener(_observeStemAuthority);
   }
 
   static final _returns = Expando<_OutputReturn>();
@@ -365,6 +378,125 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   int _faderEpoch = 0;
   String? _notice;
+  final ApiClient? Function()? _stemApi;
+  SignedQueueStemControls? _stems;
+  bool Function()? _stemsCurrent;
+  final _stemGains = <(DesktopDjSlot, int), double>{};
+
+  bool get hasStemAttempt => _stems != null;
+  bool hasStemSlot(DesktopDjSlot slot) => _stems?.includes(slot) == true;
+  double stemGain(DesktopDjSlot slot, int role) =>
+      _stemGains[(slot, role)] ?? 1;
+
+  VoidCallback? toggleStems(
+      Map<DesktopDjSlot, DeckStemObservation> observations) {
+    final existing = _stems;
+    if (existing != null) {
+      return () {
+        if (!identical(_stems, existing)) return;
+        _withdrawStems();
+        _changed();
+      };
+    }
+    if (!_acceptsInput || !libraryBrowserActive) return null;
+    final input = _inputEpoch;
+    final sources = <DesktopDjSlot, DesktopDjSourceSnapshot>{};
+    final publications = <DesktopDjSlot, MeasuredStemPublication>{};
+    for (final entry in observations.entries) {
+      final slot = entry.key;
+      if (!(slot == DesktopDjSlot.a ? aPlaying : bPlaying)) continue;
+      final source = waveformSource(slot), publication = entry.value();
+      if (source != null &&
+          publication != null &&
+          publication.pinnedProducer &&
+          publication.trackId == source.key.sourceId &&
+          publication.frames == source.extent.frames) {
+        sources[slot] = source;
+        publications[slot] = publication;
+      }
+    }
+    if (sources.isEmpty) return null;
+    return () {
+      if (!_acceptsInput || input != _inputEpoch || _stems != null) return;
+      final api = _stemApi?.call();
+      if (api == null) return;
+      final visit = _visit, revision = _auth.sessionRevision;
+      bool current() =>
+          _current(visit) &&
+          _isQueueRoute() &&
+          _auth.isAuthenticated &&
+          !_auth.isBiometricLocked &&
+          revision == _auth.sessionRevision &&
+          identical(api, _stemApi?.call()) &&
+          publications.entries
+              .every((e) => identical(observations[e.key]?.call(), e.value)) &&
+          sources.entries.every(
+              (entry) => waveformSource(entry.key)?.key == entry.value.key);
+      if (!current()) return;
+      final controls = playback.captureSignedQueueEstimatedStems(
+          publications, api, sources, current);
+      if (controls == null) return;
+      _stemsCurrent = current;
+      _stems = controls;
+      controls.onRetired = () {
+        if (!identical(_stems, controls)) return;
+        _stems = null;
+        _stemsCurrent = null;
+        _stemGains.clear();
+        _changed();
+      };
+      _run(() async {
+        if (!await controls.start(
+                onPublicationChanged: (slot) =>
+                    observations[slot]?.invalidate()) &&
+            identical(_stems, controls)) {
+          _withdrawStems();
+        }
+      }, preserveStems: true);
+    };
+  }
+
+  ({Object generation, ValueChanged<double>? commit})? stemGainTarget(
+      DesktopDjSlot slot, int role) {
+    final controls = _stems;
+    if (controls == null || !controls.allows(slot)) return null;
+    void commit(double gain) {
+      if (!_acceptsInput ||
+          !controls.allows(slot) ||
+          !identical(_stems, controls)) {
+        return;
+      }
+      _run(() async {
+        final applied = await controls.gain(slot, role, gain);
+        if (!identical(_stems, controls)) return;
+        if (applied && controls.allows(slot)) {
+          _stemGains[(slot, role)] = gain;
+        } else {
+          _withdrawStems();
+        }
+      }, preserveStems: true);
+    }
+
+    return (
+      generation: (controls, slot, role),
+      commit: _acceptsInput ? commit : null
+    );
+  }
+
+  void _observeStemAuthority() {
+    if (_stemsCurrent?.call() == false) _withdrawStems();
+  }
+
+  // The shell also requests withdrawal before replacing an API instance.
+  void withdrawStems() => _withdrawStems();
+
+  void _withdrawStems() {
+    final old = _stems;
+    _stems = null;
+    old?.retire();
+    _stemsCurrent = null;
+    _stemGains.clear();
+  }
 
   // The console can reparent its panel on resize; selection belongs to the
   // visit, not to either of the console layouts.
@@ -1418,6 +1550,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final visit = _visit;
     final primary = _primary;
     final peer = _peer;
+    // Both Continue routes reserve first. A deferral keeps the active cut;
+    // an accepted native park withdraws it before draining the output.
     _run(() async {
       var resumed = false;
       try {
@@ -1457,7 +1591,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         if (playback.signedQueueDeckHostReady) _returnAttempted = false;
         _notice = 'Queue did not resume';
       }
-    });
+    }, preserveStems: true);
   }
 
   Future<bool> requestLeave(BuildContext context) async {
@@ -1477,6 +1611,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     final scopeCurrent = _captureAuthScope();
     if (!scopeCurrent()) return false;
     final intent = _leaveIntent = Object();
+    _withdrawStems();
     ++_inputEpoch;
     ++_faderEpoch;
     // The root dialog doesn't make the nested Queue route non-current.
@@ -1589,6 +1724,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   void _clearAssignments() {
     interruptMixIn();
     _retireHotCueViews();
+    _withdrawStems();
     _acknowledged = false;
     _aUncertain = _bUncertain = _mixerUncertain = false;
     _parked = _a = _b = null;
@@ -1605,11 +1741,13 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   Future<void> _run(Future<void> Function() action,
       {bool activating = false,
+      bool preserveStems = false,
       bool returningPaused = false,
       bool liveMixer = false,
       bool Function(SignedStraightPlaySettlement)?
           settledPlaySatisfiesAction}) {
     assert(!busy);
+    if (!preserveStems && !liveMixer) withdrawStems();
     if (!activating) playback.vetoSignedStraightPlay();
     // Capture this turn at input admission; it may finish before the action
     // microtask starts. A later turn cannot satisfy the captured click.
@@ -1674,6 +1812,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
 
   void _observe() {
     syncFLX4Authority();
+    _observeStemAuthority();
     if (_disposed ||
         _observing ||
         (!_shown && !_observedBlock && !blocksOrdinaryTransport)) {
@@ -1728,6 +1867,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     retire();
     _disposed = true;
     _auth.removeListener(syncFLX4Authority);
+    _auth.removeListener(_observeStemAuthority);
     playback.removeListener(_observe);
     _return.removeListener(_observe);
     _queuePanelShowsPlayed.dispose();

@@ -450,10 +450,12 @@ func (r *Router) setupRoutes() {
 	if r.stemsHandlers != nil {
 		r.mux.HandleFunc("POST /api/v1/tracks/{track_id}/stems", r.withAuth(r.stemsHandlers.RequestStems))
 		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/stems", r.withAuth(r.stemsHandlers.GetStems))
+		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/stems/observed-members", r.withAuth(r.stemsHandlers.GetObservedStemMembers))
 	} else {
 		stemsUnavailable := r.withAuth(unavailableHandler("Stem separation is unavailable"))
 		r.mux.HandleFunc("POST /api/v1/tracks/{track_id}/stems", stemsUnavailable)
 		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/stems", stemsUnavailable)
+		r.mux.HandleFunc("GET /api/v1/tracks/{track_id}/stems/observed-members", stemsUnavailable)
 	}
 
 	// Direct playback/download URL issuance (auth required)

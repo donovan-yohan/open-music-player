@@ -80,7 +80,8 @@ final class DesktopDjPcmPeaks {
 }
 
 final class _WaveformIdentity {
-  const _WaveformIdentity(this._owner, [this._timingSource]);
+  const _WaveformIdentity(this._owner, [this._timingSource, this._stemSource]);
+  final _StemSource? _stemSource;
   final Object _owner;
   final DesktopDjTimingSource? _timingSource;
 
@@ -281,7 +282,8 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
           assignmentSequence: assignment,
           occurrenceId: occurrenceId,
           queueItemId: queueItemId,
-          rendition: _WaveformIdentity(pin, extent.timingSource),
+          rendition: _WaveformIdentity(pin, extent.timingSource,
+              _StemSource.capture(key.sourceId, pin, extent, clip)),
         ),
         extent: extent.wave,
         sourceFrame: sourceFrame,

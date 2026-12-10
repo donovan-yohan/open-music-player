@@ -1,6 +1,11 @@
+import 'dart:async';
+
+import 'package:dio/dio.dart';
+
 import '../api/api_client.dart';
-import '../stems/stem_channel_source.dart';
 import '../stems/prepared_stem_manifest.dart';
+import '../stems/stem_channel_source.dart';
+import '../storage/secure_storage.dart' show AuthSessionScope;
 
 /// Additive typed resolution keeps existing UI service implementers compatible.
 /// Member bytes travel through AudioArtifactDownloader, never this auth client.
@@ -12,23 +17,149 @@ extension PreparedStemManifestResolution on StemsService {
     int? expectedGeneration,
     DateTime? now,
     bool allowLoopbackHttp = false,
-  }) async {
-    PreparedStemManifest.validateRequest(
-        trackId, channelSet, expectedSourceFileHash, expectedGeneration);
-    return _apiClient.withServerError('Failed to load prepared stems',
-        () async {
-      final response = await _apiClient.get<Map<String, dynamic>>(
-        '/tracks/$trackId/stems',
-        queryParameters: {'channelSet': channelSet, 'includeUrls': '1'},
-      );
-      return PreparedStemManifest.fromStatusJson(response.data!,
-          expectedTrackId: trackId,
-          channelSet: channelSet,
+    AuthSessionScope? originatingSession,
+    CancelToken? cancelToken,
+  }) =>
+      _getPreparedManifest(trackId,
           expectedSourceFileHash: expectedSourceFileHash,
+          channelSet: channelSet,
           expectedGeneration: expectedGeneration,
           now: now,
-          allowLoopbackHttp: allowLoopbackHttp);
-    });
+          allowLoopbackHttp: allowLoopbackHttp,
+          originatingSession: originatingSession,
+          cancelToken: cancelToken);
+
+  /// Read commit-time provenance for an exact stored playback rendition.
+  /// The owner captures both lifetimes before resolving the source and retires
+  /// [slotIntent] permanently on replacement, detach or output-epoch change.
+  /// Success permits only verified member acquisition, not live mixing.
+  Future<PreparedStemManifest> getPreparedManifestForPlayback(
+    int trackId, {
+    required String sourceRevision,
+    required String expectedSourceFileHash,
+    required int expectedGeneration,
+    required AuthSessionScope originatingSession,
+    required CancelToken slotIntent,
+    String channelSet = defaultStemChannelSet,
+    DateTime? now,
+  }) =>
+      _getPreparedManifest(trackId,
+          sourceRevision: sourceRevision,
+          expectedSourceFileHash: expectedSourceFileHash,
+          channelSet: channelSet,
+          expectedGeneration: expectedGeneration,
+          originatingSession: originatingSession,
+          cancelToken: slotIntent,
+          now: now);
+
+  /// Compare-and-sign only. Never retry against an older generic signer.
+  Future<PreparedStemManifest> getObservedManifest(
+    MeasuredStemPublication entry, {
+    required AuthSessionScope originatingSession,
+    required CancelToken slotIntent,
+    DateTime? now,
+  }) =>
+      _getPreparedManifest(entry.trackId,
+          channelSet: PreparedStemManifest.hybridChannelSet,
+          sourceRevision: entry.revision,
+          expectedSourceFileHash: entry.sourceHash,
+          expectedGeneration: entry.generation,
+          publicationMarker: entry.publicationMarker,
+          originatingSession: originatingSession,
+          cancelToken: slotIntent,
+          now: now);
+
+  Future<PreparedStemManifest> _getPreparedManifest(
+    int trackId, {
+    required String expectedSourceFileHash,
+    required String channelSet,
+    int? expectedGeneration,
+    String? sourceRevision,
+    String? publicationMarker,
+    DateTime? now,
+    bool allowLoopbackHttp = false,
+    AuthSessionScope? originatingSession,
+    CancelToken? cancelToken,
+  }) async {
+    PreparedStemManifest.validateRequest(
+        trackId, channelSet, expectedSourceFileHash, expectedGeneration,
+        sourceRevision: sourceRevision);
+    final scope = originatingSession ?? _apiClient.captureRequestAuthSession();
+    void requireCurrent() {
+      if (!_apiClient.acceptsAuthSession(scope)) {
+        throw StateError('Prepared stem read session retired');
+      }
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+    }
+
+    requireCurrent();
+    final wire = CancelToken();
+    void authChanged() {
+      if (!scope.isCurrent && !wire.isCancelled) {
+        wire.cancel('Prepared stem read session retired');
+      }
+    }
+
+    final cancellation = cancelToken == null
+        ? null
+        : Stream.fromFuture(cancelToken.whenCancel).listen((error) {
+            if (!wire.isCancelled) wire.cancel(error);
+          });
+    scope.changes.addListener(authChanged);
+    try {
+      return await _apiClient.withServerError('Failed to load prepared stems',
+          () async {
+        final Response<Map<String, dynamic>> response;
+        try {
+          response = await _apiClient.sessionRequest<Map<String, dynamic>>(
+            scope,
+            publicationMarker == null
+                ? '/tracks/$trackId/stems'
+                : '/tracks/$trackId/stems/observed-members',
+            method: 'GET',
+            followRedirects: publicationMarker == null ? null : false,
+            queryParameters: {
+              'channelSet': channelSet,
+              if (publicationMarker == null)
+                'includeUrls': '1'
+              else ...{
+                'expectedGeneration': expectedGeneration!.toString(),
+                'publicationMarker': publicationMarker,
+              },
+              if (sourceRevision != null) 'sourceRevision': sourceRevision,
+            },
+            cancelToken: wire,
+            stillCurrent: () =>
+                scope.isCurrent && cancelToken?.isCancelled != true,
+            guardAuthRefresh: true,
+          );
+        } catch (_) {
+          requireCurrent();
+          rethrow;
+        }
+        // Dispatch authorization does not authorize late publication. The
+        // session request has also drained its adapter before returning here.
+        requireCurrent();
+        if (publicationMarker != null &&
+            (response.statusCode != 200 ||
+                response.data?['publicationMarker'] != publicationMarker)) {
+          throw const FormatException('Observed stem publication changed');
+        }
+        return PreparedStemManifest.fromStatusJson(response.data!,
+            expectedTrackId: trackId,
+            channelSet: channelSet,
+            expectedSourceFileHash: expectedSourceFileHash,
+            expectedGeneration: expectedGeneration,
+            now: now,
+            allowLoopbackHttp: allowLoopbackHttp,
+            readSession: scope,
+            expectedSourceRevision: sourceRevision,
+            slotIntent: sourceRevision == null ? null : cancelToken);
+      });
+    } finally {
+      scope.changes.removeListener(authChanged);
+      unawaited(cancellation?.cancel());
+    }
   }
 }
 
