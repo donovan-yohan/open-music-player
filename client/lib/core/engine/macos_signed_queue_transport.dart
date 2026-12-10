@@ -927,7 +927,10 @@ final class MacosSignedQueueTransport {
           browse is Map &&
           reply['status'] == 'idle' &&
           browse['revision'] is int &&
-          browse['revision'] == browser.revision &&
+          (browse['revision'] == browser.revision ||
+              (browse['action'] == 'turn' &&
+                  (browse['revision'] as int) >= browser.firstTurnRevision &&
+                  (browse['revision'] as int) < browser.revision)) &&
           browse['visit'] is int &&
           browse['visit'] == visit &&
           a != null &&

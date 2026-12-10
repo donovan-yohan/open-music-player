@@ -1167,6 +1167,8 @@ final class FLX4TransportControl {
     private var inputForeground = false
     private var routeRequest = UUID()
     private var inputRouted = false
+    // Contact edges follow the request; new offers must also postdate settlement.
+    private var routeContactSince: MIDITimeStamp = 0
     private var routeSince: MIDITimeStamp = 0
     private let left = Mailbox()
     private let right = Mailbox()
@@ -1284,6 +1286,7 @@ final class FLX4TransportControl {
       defer { lock.unlock() }
       routeRequest = UUID()
       inputRouted = false
+      routeContactSince = notBefore
       routeSince = notBefore
       clearBasicInput() // Offers only; accepted driver operations own their receipts.
       left.suspend(notBefore: notBefore)
@@ -1325,6 +1328,11 @@ final class FLX4TransportControl {
       defer { lock.unlock() }
       guard next != requestedBinding else { return }
       requestedBinding = next
+      // A new port never observed the predecessor’s physical downs. Keep
+      // tombstones on same-binding route/focus/assignment changes only.
+      browseHeld.removeAll(); browseEdgeTime.removeAll()
+      basicHeld.removeAll(); basicEdgeTime.removeAll(); basicAnalogTime.removeAll()
+      discreteHeld.removeAll(); discreteEdgeTime.removeAll()
       invalidated = nil
       legacyEpoch = UUID()
       clearBasicInput()
@@ -1546,12 +1554,17 @@ final class FLX4TransportControl {
       guard revision > 0, visit == basicVisit, !legacy, inputForeground, inputRouted,
         let a = basicA, a.visit == visit else { browseTarget = nil; browsePending = nil; return nil }
       let target = BrowseTarget(revision: revision, a: a, b: basicB)
-      guard browseTarget == target else {
-        browseTarget = target; browseSince = now; browsePending = nil; return nil
-      }
+      let captured = browseTarget
       defer { browsePending = nil }
-      guard let event = browsePending, event.time <= now, nanos(now - event.time) <= 160_000_000 else { return nil }
-      var wire: [String: Any] = ["visit": visit, "revision": revision, "action": event.action,
+      if captured != target {
+        browseTarget = target
+        browseSince = now
+        // Only motion is portable. Echo its ORIGINAL revision; Flutter can
+        // tell a highlight change from a different tab, page, account or query.
+        guard captured?.a == a, captured?.b == basicB, browsePending?.action == "turn" else { return nil }
+      }
+      guard let captured, let event = browsePending, event.time <= now, nanos(now - event.time) <= 160_000_000 else { return nil }
+      var wire: [String: Any] = ["visit": visit, "revision": captured.revision, "action": event.action,
         "outputEpoch": a.key.outputEpoch, "slotA": ["sourceId": a.key.source, "generation": a.key.generation]]
       if let b = basicB { wire["slotB"] = ["sourceId": b.key.source, "generation": b.key.generation] }
       if event.action == "turn" { wire["steps"] = event.steps }
@@ -1562,7 +1575,7 @@ final class FLX4TransportControl {
     // Navigation stays in the existing signed port, not the legacy raw sink.
     private func captureBrowse(_ m: FLX4MIDIMessage, now: MIDITimeStamp) {
       let shiftedLoad = (m.status == 0x86 || m.status == 0x96 && (m.data2 == 0 || m.data2 == 127)) && (m.data1 == 0x68 || m.data1 == 0x7a)
-      guard Self.isBrowse(m) || shiftedLoad, m.time > routeSince, m.time <= now else { return }
+      guard Self.isBrowse(m) || shiftedLoad, m.time > routeContactSince, m.time <= now else { return }
       let action: String, steps: Int
       if m.status == 0xb6 {
         action = "turn"; steps = Int(m.data2) - (m.data2 > 64 ? 128 : 0)
@@ -1589,7 +1602,7 @@ final class FLX4TransportControl {
         steps = 0
       }
       guard !legacy, inputForeground, inputRouted, let target = browseTarget,
-        target.a == basicA, target.b == basicB, m.time > max(browseSince, stripForegroundSince),
+        target.a == basicA, target.b == basicB, m.time > routeSince, m.time > max(browseSince, stripForegroundSince),
         nanos(now - m.time) <= 160_000_000 else { return }
       if let old = browsePending, old.time <= now, nanos(now - old.time) <= 160_000_000 {
         // Never queue a Load behind an unpainted change of highlight.
@@ -1601,7 +1614,7 @@ final class FLX4TransportControl {
     private func captureBasic(_ message: FLX4MIDIMessage, now: MIDITimeStamp) {
       // While closed still track fresh Play and pad contacts, never mint an offer.
       // A delayed pre-cutoff release must not unblock a held button on rearm.
-      guard message.time > routeSince, message.time <= now else { return }
+      guard message.time > routeContactSince, message.time <= now else { return }
       let action: BasicAction
       if message.isTransportCue || message.isManualLoop || message.isHotCuePad {
         let loop = message.isManualLoop, noteStatus = message.status | 0x10

@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/audio/playback_queue_projection.dart';
@@ -449,14 +450,8 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           ? null
           : visit.queueLoadAction(cue,
               primary: false, browserCurrent: selected);
-      _browse.publish((
-        this,
-        _browserRevision,
-        _queueIdentity,
-        index,
-        loadA != null,
-        loadB != null
-      ), (action, steps) {
+      _browse.publish((this, _browserRevision, _queueIdentity),
+          (index, loadA != null, loadB != null), (action, steps) {
         if (!queueBrowserCurrent()) return;
         switch (action) {
           case SignedQueueBrowseAction.nextTab:
@@ -466,7 +461,8 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
             final next =
                 DesktopDjBrowseInput.movedIndex(index, steps, tracks.length);
             _highlight(tracks[next].queueItemId);
-            DesktopDjBrowseInput.reveal(_queueScroll, next, tracks.length);
+            DesktopDjBrowseInput.reveal(
+                _queueScroll, next, SongListItem.fullArtworkExtent(context));
           case SignedQueueBrowseAction.loadA:
             loadA?.call();
           case SignedQueueBrowseAction.loadB:
@@ -780,6 +776,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                                           'queue_dj_tracks',
                                         ),
                                         controller: _queueScroll,
+                                        padding: EdgeInsets.zero,
+                                        itemExtent:
+                                            SongListItem.fullArtworkExtent(
+                                                context),
                                         primary: false,
                                         itemCount: tracks.length,
                                         itemBuilder: (context, index) {
@@ -1817,12 +1817,27 @@ class _TransportCueCell extends StatefulWidget {
 
 class _TransportCueCellState extends State<_TransportCueCell> {
   int? _pointer;
+  PhysicalKeyboardKey? _key;
+  bool _focused = false;
   VoidCallback? _release;
+
+  void _begin(VoidCallback? Function()? press,
+      {int? pointer, PhysicalKeyboardKey? key}) {
+    if (_release != null) return;
+    final release = press?.call();
+    if (release == null) return;
+    setState(() {
+      _pointer = pointer;
+      _key = key;
+      _release = release;
+    });
+  }
 
   void _end() {
     final release = _release;
     _release = null;
     _pointer = null;
+    _key = null;
     release?.call();
   }
 
@@ -1843,45 +1858,92 @@ class _TransportCueCellState extends State<_TransportCueCell> {
     final press = widget.control?.pressAction(widget.inputCurrent);
     final held = widget.control?.held == true;
     final theme = Theme.of(context);
-    return Semantics(
-      button: true,
-      enabled: press != null || held,
-      selected: held,
-      label: 'Transport CUE Deck ${widget.side}',
-      child: Listener(
-        key: ValueKey('queue_dj_cue_${widget.side}'),
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (event) {
-          if (_pointer != null || event.buttons != kPrimaryButton) return;
-          final release = press?.call();
-          if (release == null) return;
-          _pointer = event.pointer;
-          _release = release;
+    // A rolling deck's press can finish without an audition. Unlike a real
+    // finger or key, a semantic latch then has no outstanding contact to end.
+    if (_pointer == null && _key == null && widget.control?.blocking != true) {
+      _release = null;
+    }
+    final semanticRelease = _pointer == null && _key == null ? _release : null;
+    final enabled = press != null || _release != null || held;
+    return Focus(
+        canRequestFocus: enabled || _focused,
+        includeSemantics: false,
+        onFocusChange: (focused) {
+          if (!focused && _key != null) _end();
+          if (mounted) setState(() => _focused = focused);
         },
-        onPointerUp: (event) {
-          if (_pointer == event.pointer) _end();
+        onKeyEvent: (_, event) {
+          if (event is KeyUpEvent && _key == event.physicalKey) {
+            _end();
+            return KeyEventResult.handled;
+          }
+          if (event.logicalKey != LogicalKeyboardKey.space &&
+              event.logicalKey != LogicalKeyboardKey.enter &&
+              event.logicalKey != LogicalKeyboardKey.numpadEnter) {
+            return KeyEventResult.ignored;
+          }
+          if (event is KeyDownEvent) _begin(press, key: event.physicalKey);
+          return KeyEventResult.handled;
         },
-        onPointerCancel: (event) {
-          if (_pointer == event.pointer) _end();
-        },
-        child: Container(
-          height: 34,
-          margin: const EdgeInsets.fromLTRB(0, 1, 3, 1),
-          decoration: BoxDecoration(
-            color: held ? theme.colorScheme.primaryContainer : null,
-            border: Border.all(color: theme.colorScheme.outlineVariant),
+        child: Semantics(
+          button: true,
+          enabled: enabled,
+          focusable: enabled,
+          focused: _focused,
+          selected: held,
+          label: 'Transport CUE Deck ${widget.side}',
+          hint: semanticRelease != null
+              ? 'Activate to release'
+              : press != null
+                  ? 'Activate to press, then activate again to release'
+                  : null,
+          onTap: semanticRelease != null
+              ? () {
+                  if (identical(_release, semanticRelease)) setState(_end);
+                }
+              : press == null
+                  ? null
+                  : () => _begin(press),
+          onDidLoseAccessibilityFocus: () {
+            if (_pointer == null && _key == null && _release != null) {
+              setState(_end);
+            }
+          },
+          child: Listener(
+            key: ValueKey('queue_dj_cue_${widget.side}'),
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: (event) {
+              if (event.buttons == kPrimaryButton) {
+                _begin(press, pointer: event.pointer);
+              }
+            },
+            onPointerUp: (event) {
+              if (_pointer == event.pointer) _end();
+            },
+            onPointerCancel: (event) {
+              if (_pointer == event.pointer) _end();
+            },
+            child: Container(
+              height: 34,
+              margin: const EdgeInsets.fromLTRB(0, 1, 3, 1),
+              decoration: BoxDecoration(
+                color: held ? theme.colorScheme.primaryContainer : null,
+                border: Border.all(
+                    color: _focused
+                        ? theme.colorScheme.primary
+                        : theme.colorScheme.outlineVariant),
+              ),
+              alignment: Alignment.center,
+              child: Text('CUE',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                      color: held
+                          ? theme.colorScheme.onPrimaryContainer
+                          : press == null
+                              ? theme.disabledColor
+                              : theme.colorScheme.primary)),
+            ),
           ),
-          alignment: Alignment.center,
-          child: Text('CUE',
-              style: theme.textTheme.labelSmall?.copyWith(
-                  color: held
-                      ? theme.colorScheme.onPrimaryContainer
-                      : press == null
-                          ? theme.disabledColor
-                          : theme.colorScheme.primary)),
-        ),
-      ),
-    );
+        ));
   }
 }
 

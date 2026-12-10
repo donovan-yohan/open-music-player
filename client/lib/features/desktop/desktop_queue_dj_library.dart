@@ -18,6 +18,7 @@ import '../../shared/models/playlist.dart';
 import '../../core/storage/secure_storage.dart';
 import '../../shared/models/track.dart';
 import '../../shared/widgets/track_tile.dart';
+import '../../shared/widgets/song_list_item.dart';
 
 enum _Qualification { none, checking, unavailable }
 
@@ -51,6 +52,7 @@ class DesktopQueueDjLibrary extends StatefulWidget {
 class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   static const _limit = 20;
   final _scroll = ScrollController();
+  List<GlobalKey> _crateKeys = const [];
   int _crateIndex = -1, _crateOffset = 0, _selectedPosition = 0;
   final _editor = TextEditingController();
   ApiClient? _api;
@@ -141,6 +143,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     _total = 0;
     _selected = _qualified = null;
     _crates = const [];
+    _crateKeys = const [];
     _qualification = _Qualification.none;
     _failed = false;
     final api = _api, scope = _scope, auth = _auth;
@@ -181,6 +184,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
             setState(() {
               _crates = page.playlists;
               _total = page.total;
+              _crateKeys = List.generate(_crateRows, (_) => GlobalKey());
               _loading = false;
             });
           } else {
@@ -193,6 +197,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
               throw const FormatException('Invalid playlist');
             }
             setState(() {
+              _crate = detail;
               _rows = detail.tracks!;
               _total = _rows.length;
               _loading = false;
@@ -390,9 +395,10 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     widget.browser?.publish((
       this,
       revision,
-      selection,
       rows,
-      crates,
+      crates
+    ), (
+      selection,
       crateIndex,
       _qualified,
       loadA != null,
@@ -425,10 +431,28 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
           if (_crateList) {
             widget.browser?.retire();
             setState(() => _crateIndex = next);
-          } else if (!identical(_selected, rows[next])) {
+            // A page is bounded (20 playlists plus paging controls). Reveal the
+            // selected tile after layout, including wrapped names and subtitles.
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted ||
+                  revision != _queryRevision ||
+                  _crateIndex != next) {
+                return;
+              }
+              final box = _crateKeys[next].currentContext?.findRenderObject();
+              if (box == null || !_scroll.hasClients) return;
+              for (final policy in [
+                ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                ScrollPositionAlignmentPolicy.keepVisibleAtStart
+              ]) {
+                _scroll.position.ensureVisible(box, alignmentPolicy: policy);
+              }
+            });
+          } else {
             _selectRow(next);
+            DesktopDjBrowseInput.reveal(
+                _scroll, next, SongListItem.fullArtworkExtent(context));
           }
-          DesktopDjBrowseInput.reveal(_scroll, next, count);
         case SignedQueueBrowseAction.loadA:
           pick(loadA);
         case SignedQueueBrowseAction.loadB:
@@ -498,17 +522,18 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                   : _crateList
                       ? (_crateRows == 0
                           ? const Center(child: Text('No matching playlists'))
-                          : ListView.builder(
+                          : SingleChildScrollView(
                               controller: _scroll,
                               primary: false,
-                              itemCount: _crateRows,
-                              itemBuilder: (_, i) {
+                              child: Column(
+                                  children: List.generate(_crateRows, (i) {
                                 final index = i - (_previous ? 1 : 0);
                                 final crate =
                                     index < 0 || index >= _crates.length
                                         ? null
                                         : _crates[index];
                                 return ListTile(
+                                    key: _crateKeys[i],
                                     selected: _crateIndex == i,
                                     title: Text(crate?.name ??
                                         (index < 0
@@ -523,7 +548,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                                         _openCrateRow(i);
                                       }
                                     });
-                              }))
+                              }))))
                       : _rows.isEmpty
                           ? Center(
                               child: Text(widget.playlists
@@ -534,6 +559,9 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                           : ListView.builder(
                               controller: _scroll,
                               primary: false,
+                              padding: EdgeInsets.zero,
+                              itemExtent:
+                                  SongListItem.fullArtworkExtent(context),
                               itemCount: _rows.length,
                               itemBuilder: (context, index) {
                                 final row = _rows[index];

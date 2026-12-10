@@ -279,7 +279,13 @@ private func browseControls() throws {
   try f.send([[0x86,0x47,4],[0x96,0x47,127]])
   let load = poll()
   try require(load?["action"] as? String == "loadB" && load?["slotB"] == nil, "vacant B uses incumbent host")
-  try f.send([[0x96,0x46,127]])
+  let captured = rev
+  try f.send([[0xb6,0x40,2],[0x96,0x46,127]])
+  rev += 1
+  let continued = poll()
+  try require(continued?["revision"] as? Int64 == captured && continued?["steps"] as? Int == 2 && poll() == nil,
+    "detent between highlight paint and poll must survive once, with original revision and no Load")
+  try f.send([[0x86,0x46,1],[0x96,0x46,127]])
   rev += 1
   try require(poll() == nil, "changed rendered pick retires pending A")
   try f.send([[0x96,0x46,127],[0x96,0x68,127],[0x96,0x7a,127],[0xb6,0x64,2],[0xb6,0x40,64],[0x95,0x47,127]])
@@ -308,6 +314,91 @@ private func browseControls() throws {
   try f.send([[0x86,0x46,1],[0x96,0x46,127]])
   try require(poll()?["action"] as? String == "loadA", "rearmed after fresh release")
   try f.expect([], "browser did not submit a transport command")
+}
+
+private func buttonLifetimes(rebind: Bool) throws {
+  let f = try Fixture()
+  f.input.start(foreground: true)
+  try f.expect([], "initial button binding")
+  let a = FLX4MixerStripKey(outputEpoch: 1, source: 19, generation: 5)
+  let downs: [[UInt8]] = [[0x96,0x46,127], [0x90,0x0b,127], [0x90,0x54,127],
+    [0x90,0x0c,127], [0x90,0x10,127], [0x97,0,127]]
+  let ups = downs.map { [$0[0], $0[1], UInt8(0)] }
+  let expected = ["loadA", "play", "pfl", "cuePress", "in", "pad"].sorted()
+  func offers() -> [String] {
+    f.control.withOwnedDriver(claim: f.ticket.claim) { _ in
+      var result = [String]()
+      for _ in 0..<8 {
+        guard let intent = f.control.pollBasicInput(visit: 1, a: a, b: nil, pflInput: true) else { break }
+        let fields = intent.fields
+        result.append(fields["operation"] as? String ?? (fields["pad"] == nil ? "play" : "pad"))
+      }
+      f.control.registerTransportCue(.a, key: a, traversal: 7)
+      f.control.registerLoop(.a, key: a, traversal: 7, markSequence: 0, four: "four")
+      if let label = f.control.pollBrowse(visit: 1, revision: 3)?["action"] as? String { result.append(label) }
+      return result.sorted()
+    } ?? []
+  }
+  try require(offers().isEmpty, "initially inert")
+  try f.send(downs)
+  try require(offers() == expected, "all initial contacts are distinct")
+  if rebind {
+    f.input.stop()
+    f.input.start(foreground: true)
+    try f.expect([], "replacement port")
+    try require(offers().isEmpty, "binding did not replay old offers")
+    try f.send(downs, port: 0)
+    try require(offers().isEmpty, "retired port cannot install a hold")
+    try f.send(downs, port: 1)
+    try require(offers() == expected, "first downs on replacement port lost to old contacts")
+    try f.send(ups, port: 0)
+    try f.send(downs, port: 1)
+    try require(offers().isEmpty, "retired release cannot clear successor holds")
+  } else {
+    func reopen() throws -> (before: UInt64, during: UInt64) {
+      f.control.setRoutedInput(false); f.control.service()
+      let stale = f.clock.advance()
+      let entered = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+      DispatchQueue.global().async {
+        _ = f.control.withOwnedDriver(claim: f.ticket.claim) { _ in
+          entered.signal(); _ = finish.wait(timeout: .now() + .seconds(4))
+        }
+      }
+      let during: UInt64
+      do {
+        defer { finish.signal() }
+        try require(entered.wait(timeout: .now() + .seconds(3)) == .success, "lane hold")
+        _ = f.clock.advance(); f.control.setRoutedInput(true)
+        during = f.clock.advance(); _ = f.clock.advance()
+      }
+      f.control.service()
+      return (stale, during)
+    }
+    let (stale, during) = try reopen()
+    try require(offers().isEmpty, "reopening cannot mint offers")
+    try f.send(ups, at: stale)
+    try f.send(downs)
+    try require(offers().isEmpty, "pre-request releases cannot rearm held contacts")
+    // A later edge supersedes the delayed release at 'during'.
+    try f.send(ups, at: during)
+    try f.send(downs)
+    try require(offers().isEmpty, "older releases cannot clear newer contacts")
+    // Reproduce the useful delayed-release order with no intervening edge.
+    let releaseTime = try reopen().during
+    try require(offers().isEmpty, "settlement is inert")
+    try f.send(ups, at: releaseTime)
+    try require(offers().isEmpty, "a delayed release is not an offer")
+    try f.send(downs)
+    try require(offers() == expected, "release between request and settle was dropped on delayed delivery")
+    try f.send(ups)
+    let closedDown = try reopen().during
+    try require(offers().isEmpty, "third settlement")
+    try f.send(downs, at: closedDown)
+    try f.send(downs)
+    try require(offers().isEmpty, "pre-settle downs suppress repeats but do not mint offers")
+    try f.send(ups + downs)
+    try require(offers() == expected, "fresh release/down after suppressed repeat")
+  }
 }
 
 private func nativeControls() throws {
@@ -575,6 +666,10 @@ private func foreground() throws {
       print("PASS exact device identity and ambiguous discovery")
       try browseControls()
       print("PASS signed FLX4 browse and both Load packet paths, held/shifted/stale refusal")
+      try buttonLifetimes(rebind: true)
+      print("PASS new binding owns fresh browse, play, PFL, CUE, loop and pad contacts")
+      try buttonLifetimes(rebind: false)
+      print("PASS request-time release and settlement-time offer cutoffs")
       try nativeControls()
       print("PASS native touch, first half-turn ordering, reverse, rim and absolute tempo")
       try foreground()

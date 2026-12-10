@@ -1068,6 +1068,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
             ? null
             : (
                 revision: browser.revision,
+                firstTurnRevision: browser.firstTurnRevision,
                 dispatch: (action, steps) {
                   if (current() &&
                       !busy &&

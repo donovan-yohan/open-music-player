@@ -445,12 +445,67 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
           expect(observeUnknownRelease, false);
         }
       }
+      expect(submissions.length, 8);
+      // Physical key edges, not repeated activations: release owns the press
+      // it captured even if the key leaves focus before its up.
+      final cueFocus = Focus.of(tester.element(cell('B')));
+      cueFocus.requestFocus();
+      await tester.pump();
+      for (final blur in [false, true]) {
+        final count = submissions.length;
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+        await _routeUntil(
+            tester, () => semantics('B').properties.selected == true);
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.space);
+        expect(submissions.length, count + 1);
+        if (blur) {
+          cueFocus.unfocus();
+          await _routeUntil(tester, () => can('B'));
+        }
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+        await _routeUntil(tester, () => can('B'));
+        expect(
+            submissions.skip(count).map((c) => [c['slot'], c['operation']]), [
+          ['B', 'press'],
+          ['B', 'release']
+        ]);
+      }
+      final beforeSemantics = submissions.length;
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        void activateCue() {
+          final node = tester.getSemantics(cell('B'));
+          expect(node.getSemanticsData().hasAction(ui.SemanticsAction.tap),
+              isTrue);
+          binding.performSemanticsAction(ui.SemanticsActionEvent(
+              type: ui.SemanticsAction.tap,
+              viewId: tester.view.viewId,
+              nodeId: node.id));
+        }
+
+        activateCue();
+        await _routeUntil(
+            tester, () => semantics('B').properties.selected == true);
+        activateCue();
+        await _routeUntil(tester, () => can('B'));
+        expect(
+            submissions
+                .skip(beforeSemantics)
+                .map((c) => [c['slot'], c['operation']]),
+            [
+              ['B', 'press'],
+              ['B', 'release']
+            ]);
+      } finally {
+        semanticsHandle.dispose();
+      }
       staging = true;
+      final beforeStaging = submissions.length;
       final gesture = await tester.startGesture(tester.getCenter(cell('B')));
       await _routeUntil(tester, () => reads['B'] == -1);
       await gesture.cancel();
       await _routeUntil(tester, () => cancelled > 0 && can('B'));
-      expect(submissions.length, 8);
+      expect(submissions.length, beforeStaging);
       expect(fixture.wire.count('seek'), 0);
       expect(tester.takeException(), isNull);
     } finally {
