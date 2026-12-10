@@ -44,11 +44,11 @@ int code(unsigned slot, uint32_t frame, unsigned channel, unsigned variant = 0) 
 void le(FILE *file, uint32_t bits, unsigned bytes) {
   for (unsigned n = 0; n < bytes; ++n) assert(fputc((bits >> (8 * n)) & 255, file) != EOF);
 }
-void wav(const std::string &path, unsigned slot, uint32_t frames, unsigned variant = 0) {
+void wav(const std::string &path, unsigned slot, uint32_t frames, unsigned variant = 0, uint32_t rate = 24000) {
   auto *file = fopen(path.c_str(), "wb"); assert(file);
   assert(fwrite("RIFF", 1, 4, file) == 4); le(file, 36 + 4 * frames, 4);
   assert(fwrite("WAVEfmt ", 1, 8, file) == 8); le(file, 16, 4);
-  le(file, 1, 2); le(file, 2, 2); le(file, 24000, 4); le(file, 96000, 4);
+  le(file, 1, 2); le(file, 2, 2); le(file, rate, 4); le(file, rate * 4, 4);
   le(file, 4, 2); le(file, 16, 2);
   assert(fwrite("data", 1, 4, file) == 4); le(file, 4 * frames, 4);
   for (uint32_t i = 0; i < frames; ++i)
@@ -65,7 +65,7 @@ template<class Predicate> void wait_for(Predicate until) {
 
 struct Model {
   double position = 0, speed = 0, level = 1;
-  double lo = -1, hi = -1;
+  double lo = -1, hi = -1, clock_ratio = .5;
   bool playing = false;
   uint32_t rate_ramp = 0;
   double target = 0, delta = 0;
@@ -79,7 +79,7 @@ struct Model {
   }
   void advance(uint32_t extent) {
     if (!playing) return;
-    position += speed / 2; // both WAV clocks are 24k, output is 48k
+    position += speed * clock_ratio;
     if (hi >= 0 && position >= hi) position = lo + std::fmod(position - hi, hi - lo);
     else if (position >= extent) { position = extent; playing = false; }
   }
@@ -87,7 +87,7 @@ struct Model {
 };
 
 struct Fixture {
-  const unsigned active, peer;
+  const unsigned active, peer, active_rate;
   const std::array<std::string, 2> paths;
   std::array<Model, 2> deck{};
   std::array<uint64_t, 2> ids{322, 593}, generations{9, 13};
@@ -96,12 +96,12 @@ struct Fixture {
   sq_transport_master_reader_v1 *played = nullptr;
   uint64_t epoch = 0, rendered = 0;
 
-  Fixture(const std::string &dir, unsigned slot, const char *test = "manual-loop", bool read_played = false)
-      : active(slot), peer(1 - slot),
+  Fixture(const std::string &dir, unsigned slot, const char *test = "manual-loop", bool read_played = false, unsigned rate = 24000)
+      : active(slot), peer(1 - slot), active_rate(rate),
       paths{dir + "/" + test + "-" + std::to_string(slot) + "-A.wav",
             dir + "/" + test + "-" + std::to_string(slot) + "-B.wav"} {
     assert(sq_ffi_test_reset() == 0);
-    for (unsigned i : {0, 1}) wav(paths[i], i, extent(i));
+    for (unsigned i : {0, 1}) wav(paths[i], i, extent(i), 0, i == active ? active_rate : 24000);
     assert(sq_transport_create(owner, 48000, block, &host) == SQ_TRANSPORT_OK);
     if (read_played) {
       const auto output_epoch = poll().slots[slot].transport.output_stream_epoch;
@@ -139,15 +139,15 @@ struct Fixture {
   }
   void bind(unsigned slot) {
     const auto fd = open(paths[slot].c_str(), O_RDONLY | O_CLOEXEC); assert(fd >= 0);
-    const double base = slot == active ? 1.5 : .5;
+    const double base = slot == active ? (active_rate == 48000 ? .75 : 1.5) : .5;
     assert(sq_transport_stage_fd_v2(host, owner, slot, ids[slot], generations[slot], fd, base) == SQ_TRANSPORT_OK);
     wait_for([&] { return poll().slots[slot].file.phase == SQ_TRANSPORT_FILE_PRIMED; });
     const auto staged = poll().slots[slot];
     assert(!staged.transport.source_id && !staged.file.assignment_sequence);
-    assert(staged.file.source_frames == extent(slot) && staged.file.source_rate_hz == 24000);
+    assert(staged.file.source_frames == extent(slot) && staged.file.source_rate_hz == (slot == active ? active_rate : 24000));
     uint64_t s = 0;
     assert(sq_transport_commit_v2(host, owner, slot, ids[slot], generations[slot], &s) == SQ_TRANSPORT_OK);
-    deck[slot] = {}; deck[slot].speed = base;
+    deck[slot] = {}; deck[slot].speed = base; deck[slot].clock_ratio = staged.file.source_rate_hz / 48000.;
     render(1);
     const auto ready = poll().slots[slot];
     assert(s && ready.transport.completed_structural_sequence == s && ready.file.phase == SQ_TRANSPORT_FILE_READY);
@@ -1031,6 +1031,89 @@ void traversal_play_pause(const std::string &dir) {
   state(next, next);
 }
 
+void abandoned_loop_read(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "stale-measured-loop", false, 48000);
+  const auto old = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+  const auto frontier = f.state().transport.accepted_structural_sequence;
+  const auto finished = sq_ffi_test_finished_file_refills();
+  sq_ffi_test_hold_file_source_read(2, f.ids[slot], f.generations[slot]);
+  const auto submit = [&](const Command &key, uint64_t &seq) {
+    return sq_transport_loop_range_submit_v1(f.host, owner, &key, 0, 96000, &seq);
+  };
+  uint64_t seq = UINT64_MAX;
+  assert(submit(old, seq) == SQ_TRANSPORT_BUSY && !seq);
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  assert(submit(old, seq) == SQ_TRANSPORT_BUSY && !seq);
+  f.render(5); f.check_clock();
+  assert(f.state().transport.accepted_structural_sequence == frontier);
+  f.seek(123); // takes ownership before the old read returns
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  wait_for([&] { return sq_ffi_test_finished_file_refills() > finished; });
+  assert(submit(old, seq) == SQ_TRANSPORT_STALE_TRAVERSAL && !seq);
+  const auto fresh = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+  assert(f.state().transport.accepted_structural_sequence == fresh.traversal_revision && !f.receipt().sequence);
+  // Fresh traversal must stage again. Retire this assignment during that read.
+  sq_ffi_test_hold_file_source_read(2, f.ids[slot], f.generations[slot]);
+  assert(submit(fresh, seq) == SQ_TRANSPORT_BUSY && !seq);
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  uint64_t detach = 0;
+  assert(sq_transport_detach_v2(f.host, owner, slot, f.ids[slot], f.generations[slot], &detach) == SQ_TRANSPORT_OK);
+  f.render(3); sq_ffi_test_hold_file_source_read(0, 0, 0);
+  wait_for([&] { return f.state().file.phase == SQ_TRANSPORT_FILE_DRAINED; });
+  ++f.generations[slot]; ++f.variants[slot];
+  wav(f.paths[slot], slot, f.extent(slot), f.variants[slot], 48000); f.bind(slot);
+  assert(submit(fresh, seq) == SQ_TRANSPORT_STALE_SOURCE && !seq && !f.receipt().sequence);
+  f.play(slot);
+  const auto replacement = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+  wait_for([&] { const auto r = submit(replacement, seq); assert(r == SQ_TRANSPORT_OK || (r == SQ_TRANSPORT_BUSY && !seq)); return seq != 0; });
+  f.deck[slot].position = f.deck[slot].lo = 0; f.deck[slot].hi = 96000;
+  f.render(13); f.check_clock();
+  assert(f.receipt().sequence == seq && f.receipt().generation == f.generations[slot]);
+}
+
+void common_tempo_loop(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "measured-loop", false, 48000);
+  f.seek(60000);
+  // Allow the ordinary cursor refill to settle before holding the range read.
+  wait_for([&] {
+    const auto s = f.state();
+    if (s.transport.accepted_structural_sequence != s.transport.completed_structural_sequence) f.render(1);
+    return s.file.window_first_frame == 24000;
+  });
+  f.play(slot);
+  auto &d = f.deck[slot];
+  for (double beat : {24000., 28800.}) { // 120 and 100 BPM; four measured intervals
+    const double start = beat == 24000 ? 48000 : 0, end = start + 4 * beat;
+    const auto c = f.capture(SQ_TRANSPORT_LOOP_RANGE);
+    auto submit = [&](uint64_t &seq) { return sq_transport_loop_range_submit_v1(f.host, owner, &c, start, end, &seq); };
+    uint64_t seq = UINT64_MAX;
+    wait_for([&] {
+      const auto result = submit(seq);
+      if (result == SQ_TRANSPORT_OK) return true;
+      assert(result == SQ_TRANSPORT_BUSY && !seq); // private staging never commands playback
+      const auto state = f.state();
+      assert(state.transport.traversal_revision == c.traversal_revision);
+      if (state.transport.accepted_structural_sequence != state.transport.completed_structural_sequence) f.render(1);
+      return false;
+    });
+    const auto g = f.state().file;
+    assert(sq_ffi_test_hold_signed(3, 3) == 0);
+    const auto held = f.state();
+    assert(held.transport.traversal_revision == seq && held.transport.completed_structural_sequence < seq);
+    assert(held.file.phase != SQ_TRANSPORT_FILE_READY && held.file.window_first_frame == g.window_first_frame &&
+           held.file.window_end_frame == g.window_end_frame);
+    sq_ffi_test_finish_block(); d.lo = d.position = start; d.hi = end; f.samples(3);
+    assert(f.receipt().sequence == seq && f.receipt().loop_out_frame == end);
+    f.render(static_cast<unsigned>((end-start)/d.speed) - 4);
+    assert(d.position == end - .75);
+    f.render(1); // stereo interpolation reads the guard at end, then wraps
+    assert(d.position == start);
+    f.render(3); f.check_clock();
+    const auto exit = f.capture(exit_loop);
+    const auto done = f.submit(exit); d.clear(); f.render(1); f.result(exit, done, -1, -1);
+  }
+}
+
 void beat_loop(const std::string &dir, unsigned slot) {
   Fixture f(dir, slot, "beat-loop");
   const auto peer_key = f.poll().slots[f.peer].transport.traversal_revision;
@@ -1115,7 +1198,7 @@ int main(int argc, char **argv) {
     }
     else if (!std::strcmp(argv[3], "transport-cue")) transport_cue(argv[1], slot);
     else if (!std::strcmp(argv[3], "nonresident-cue")) nonresident_cue(argv[1], slot);
-    else if (std::strcmp(argv[3], "beatloop") == 0) beat_loop(argv[1], slot);
+    else if (std::strcmp(argv[3], "beatloop") == 0) { beat_loop(argv[1], slot); common_tempo_loop(argv[1], slot); abandoned_loop_read(argv[1], slot); }
     else if (slot == SQ_TRANSPORT_SLOT_B && std::strcmp(argv[3], "play_pause") == 0) traversal_play_pause(argv[1]);
     else return 2;
     return 0;

@@ -16,6 +16,7 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
     final reads = <String, int>{};
     var serial = 41;
     var bReady = false, exact = true, lose = false;
+    var resolvingReads = 0, allowResolve = false, dropBeforeAdmission = false;
     Map<String, Object>? offer;
     Map<String, dynamic>? bCursor;
     Completer<void>? peerPoll;
@@ -59,6 +60,9 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
                     };
             case 'loopSubmit':
               submitted.add(args);
+              if (dropBeforeAdmission) {
+                throw PlatformException(code: 'lost_before_admission');
+              }
               seq[slot as String] = ++serial;
               if (lose) {
                 rev[slot] = serial;
@@ -78,6 +82,27 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
               final original =
                   Map.of(submitted.lastWhere((v) => v['slot'] == slot))
                     ..remove('flx4Intent');
+              if ((lose || dropBeforeAdmission) &&
+                  !args.containsKey('sequence')) {
+                expectSync(args, original);
+                expectSync(args['loopRequest'], isA<int>());
+                resolvingReads++;
+                if (!allowResolve && resolvingReads.isOdd) {
+                  return {...envelope, 'status': 'pending'};
+                }
+                return {
+                  ...envelope,
+                  ...ids[slot]!,
+                  'status': dropBeforeAdmission || !allowResolve
+                      ? 'not_submitted'
+                      : 'submitted',
+                  'loopRequest': args['loopRequest'] + (allowResolve ? 0 : 1),
+                  'outputEpoch': 1,
+                  'commandTraversalRevision': args['traversalRevision'],
+                  if (allowResolve && !dropBeforeAdmission) 'sequence': s,
+                  'operation': op,
+                };
+              }
               expectSync(args, {...original, 'sequence': s});
               reads[slot as String] = s;
               return {
@@ -258,7 +283,27 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
       expect(enabled('A', 'in'), false,
           reason: 'unknown ticket cannot be rearmed by newer traversal');
       expect(enabled('B', 'in'), true);
+      await _routeUntil(tester, () => resolvingReads >= 2);
+      expect(enabled('A', 'exit'), false);
       expect(submitted, hasLength(14));
+      allowResolve = true;
+      await _routeUntil(tester, () => enabled('A', 'exit'));
+      lose = false;
+      await press('A', 'exit', false);
+      await _routeUntil(tester, () => enabled('A', 'in'));
+      expect(submitted, hasLength(15));
+      expect(submitted.last['operation'], 'exit');
+      dropBeforeAdmission = true;
+      await press('A', 'in', false);
+      await _routeUntil(
+          tester, () => submitted.length == 16 && enabled('A', 'in'));
+      expect(enabled('A', 'out'), false,
+          reason: 'confirmed nonadmission did not create a mark');
+      dropBeforeAdmission = false;
+      final missed = submitted.last['loopRequest'];
+      await press('A', 'in', false);
+      await _routeUntil(tester, () => enabled('A', 'out'));
+      expect(submitted.last['loopRequest'], greaterThan(missed as int));
       expect(fixture.wire.count('seek'), 0);
       expect(tester.takeException(), isNull);
     } finally {

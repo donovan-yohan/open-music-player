@@ -332,9 +332,10 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
     if (s.phase != SQ_TRANSPORT_FILE_FAILED && complete >= s.assignment_sequence) {
       // The callback snapshot can lead its block ACK and show the jump before
       // its worker bank has become the committed window.
-      const bool early_cue = f.window_sequence && f.window_sequence == d.submitted_cue.sequence &&
+      const bool early_jump = f.window_sequence && (f.window_sequence == d.submitted_cue.sequence ||
+          f.window_sequence == d.submitted_loop.sequence) &&
           deck.traversalRevision == f.window_sequence && complete < f.window_sequence;
-      s.phase = !early_cue && !missing && complete >= f.seek_sequence ?
+      s.phase = !early_jump && !missing && complete >= f.seek_sequence ?
           SQ_TRANSPORT_FILE_READY : SQ_TRANSPORT_FILE_BUFFERING;
     }
   }
@@ -353,11 +354,13 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
     harvest_cue_window(f);
     if (f.cue_window) return SQ_TRANSPORT_OK; // the private job still owns these pages
   }
+  f.harvest_loop();
+  if (f.loop_read) return SQ_TRANSPORT_OK; // worker still owns its reserved slots
   // OUT and explicit range reserve the acknowledged descriptor from admission, before
   // the callback can see it. Existing jobs only write disjoint fresh slots;
   // leave their replies reserved, without publishing or reacting to them.
   // A newer snapshot may expose a clear before its block has returned.
-  if (f.loop_window_pinned) {
+  if (f.loop_window_pinned && !(f.ready && f.ready->status != SQ_FILE_OK)) {
     if (!idle || !assigned || deck.performance.loopOut >= 0) return SQ_TRANSPORT_OK;
     f.loop_window_pinned = false;
   }
@@ -1057,12 +1060,27 @@ static sq_transport_result submit_loop(sq_transport_device *h, uint64_t owner,
   const auto &window = d.file->committed;
   using tr::Operation;
   auto op = Operation::LoopExit;
+  TransportFile::Plan replacement{};
   if (c->operation != SQ_TRANSPORT_LOOP_EXIT) {
     if (deck.rate <= 0) return SQ_TRANSPORT_BAD_STATE;
     if (range) {
       if (marks.loopIn >= 0 || marks.loopOut >= 0) return SQ_TRANSPORT_BAD_STATE;
-      if (!window.covers_loop(in_frame, out_frame, d.source.frames))
-        return SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE;
+      if (!window.covers_loop(in_frame, out_frame, d.source.frames)) {
+        auto &f = *d.file;
+        const auto plan = f.loop_plan(in_frame, out_frame);
+        if (!plan) return SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE;
+        f.harvest_loop();
+        if (f.work_pending) return SQ_TRANSPORT_BUSY;
+        if (f.loop_cache_traversal == c->traversal_revision && f.loop_cache.same(*plan)) {
+          replacement = f.loop_cache;
+        } else {
+          // Only decode. The caller must still own this edge and retry after
+          // explicit nonadmission; a worker reply cannot enqueue a command.
+          f.loop_read = c->traversal_revision; f.work_pending = true;
+          f.request(*plan);
+          return SQ_TRANSPORT_BUSY;
+        }
+      }
       op = Operation::LoopRange;
     } else if (c->operation == SQ_TRANSPORT_LOOP_IN) {
       if (deck.sourceFrame >= d.source.frames || !window.covers(deck.sourceFrame, d.source.frames))
@@ -1078,8 +1096,13 @@ static sq_transport_result submit_loop(sq_transport_device *h, uint64_t owner,
   }
   if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
   const auto next = h->sequence + 1;
-  if (!h->output.engine.submit({op, c->slot, next, c->generation, 0, {}, in_frame, false, c->source_id, out_frame}))
-    return SQ_TRANSPORT_CORE_REJECTED;
+  const tr::Command command{op, c->slot, next, c->generation, 0, {}, in_frame, false, c->source_id, out_frame};
+  if (replacement.count) {
+    auto &f = *d.file;
+    if (!h->output.engine.submitLoopWithWindow(command, f.window(replacement), f.window_result))
+      return SQ_TRANSPORT_CORE_REJECTED;
+    f.submitted = replacement; f.window_sequence = next; f.loop_cache = {};
+  } else if (!h->output.engine.submit(command)) return SQ_TRANSPORT_CORE_REJECTED;
   d.submitted_loop.sequence = next;
   d.submitted_loop.output_stream_epoch = c->output_stream_epoch;
   d.submitted_loop.source_id = c->source_id;

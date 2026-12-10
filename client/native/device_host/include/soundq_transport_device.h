@@ -527,7 +527,7 @@ typedef struct sq_transport_loop_receipt_v1 {
  * refuses loop commands while leased; starting scratch or seeking clears marks.
  * IN/OUT require forward pace. OUT requires an IN on this traversal and the
  * complete range, including interpolation taps, in the acknowledged window
- * (at most four 24,000-frame pages, no allocation or seek for looping). Known
+ * (normally four 24,000-frame pages; no allocation or seek for manual loops). Known
  * nonresident range returns LOOP_RANGE_UNAVAILABLE: place closer marks within
  * the current window. The consuming cursor may advance beyond coverage before
  * application; then read REFUSED and re-mark within coverage. Neither refusal
@@ -538,7 +538,12 @@ SQ_API sq_transport_result sq_transport_loop_submit_v1(sq_transport_device *host
     const sq_transport_loop_command_v1 *command, uint64_t *sequence);
 /* Additive atomic [in_frame,out_frame) on the same signed file slot. Command
  * operation must be RANGE. Coordinates are finite source frames, not output
- * frames; the full resident range and guard tap are required, as for OUT.
+ * frames. A missing range and its interpolation guard may be staged by the
+ * assigned decoder in unused slots of its fixed PCM pool. BUSY with sequence
+ * zero never queued a loop: retry only the original still-authorized edge.
+ * A range that cannot fit alongside live pages returns LOOP_RANGE_UNAVAILABLE.
+ * Staging alone never changes marks, cursor or playback. Adoption of staged
+ * PCM and the jump are one callback operation, settled at its post-block ACK.
  * A manual mark/active loop or held top refuses admission. Consumption jumps
  * to in_frame without changing Play/Pause. Read through loop_read_v1. */
 SQ_API sq_transport_result sq_transport_loop_range_submit_v1(sq_transport_device *host,

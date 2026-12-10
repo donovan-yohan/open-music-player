@@ -728,9 +728,12 @@ struct Engine::Impl {
             in < 0 || out <= in || out > d.source.frames) return false;
         // Ordinary interpolation in [in, out) can read the guard tap at
         // ceil(out), unless it clamps at true EOF.
-        if (!d.residentThrough(static_cast<uint64_t>(in),
-                              std::min(static_cast<uint64_t>(std::ceil(out)), d.source.frames - 1)))
-            return false;
+        if (!coversRange(replacement ? *replacement : d.window, static_cast<uint64_t>(in),
+                         std::min(static_cast<uint64_t>(std::ceil(out)), d.source.frames - 1))) return false;
+        if (replacement) {
+            windowAttempts.supersede(c.deck);
+            d.window = *replacement;
+        }
         d.dj.loopIn = in;
         d.dj.loopOut = out;
         d.cursor = in;
@@ -1505,7 +1508,10 @@ bool Engine::submit(const Command& c) noexcept {
     return submitCommand(c, nullptr, nullptr);
 }
 bool Engine::submitCueWithWindow(const Command& c, const PcmWindow& window, WindowResult& result) noexcept {
-    return submitCommand(c, &window, &result);
+    return c.operation == Operation::CuePress ? submitCommand(c, &window, &result) : impl_->reject();
+}
+bool Engine::submitLoopWithWindow(const Command& c, const PcmWindow& window, WindowResult& result) noexcept {
+    return c.operation == Operation::LoopRange ? submitCommand(c, &window, &result) : impl_->reject();
 }
 bool Engine::submitCommand(const Command& c, const PcmWindow* window, WindowResult* result) noexcept {
     auto& p = *impl_;
@@ -1520,7 +1526,7 @@ bool Engine::submitCommand(const Command& c, const PcmWindow* window, WindowResu
     if (c.operation == Operation::Assign &&
         (!c.source.samples || !validExtent(c.source.frames, c.source.sourceRate, c.source.identity))) return p.reject();
     auto next = p.producerDecks[c.deck];
-    if (window && (c.operation != Operation::CuePress || !next.paged || !next.frames ||
+    if (window && (!next.paged || !next.frames ||
                    !validWindow(*window, next.frames))) return p.reject();
     if (c.operation == Operation::Assign) {
         if (c.generation <= next.generation) return p.reject();

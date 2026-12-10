@@ -1856,9 +1856,21 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
               expect(deckB, findsOneWidget);
               expect(state.snapshot.cues.map((c) => c.queueItemId), queueIds);
             } else {
+              loops.refuseRange = true;
+              await tap(loops.button('A', 'four'));
+              await until(
+                  () => find
+                      .text('4 beats won’t fit in the deck buffer.')
+                      .evaluate()
+                      .isNotEmpty,
+                  'specific range refusal visible');
+              expect(loops.submits, isEmpty);
+              loops.refuseRange = false;
               for (final physical in [false, true]) {
                 for (final side in ['A', 'B']) {
                   await loops.exercise(tester, side, physical, until, tap);
+                  expect(find.text('4 beats won’t fit in the deck buffer.'),
+                      findsNothing);
                 }
               }
             }
@@ -2137,7 +2149,7 @@ final class _FourBeatReplay {
   final markReceipts =
       <String, (int, int)>{}; // (traversal, post-block mark sequence)
   int observed = 0;
-  bool wrongEnd = true, turn = false;
+  bool wrongEnd = true, turn = false, refuseRange = false;
   Map<String, Object>? offer;
   Map<String, int> ids(String side) =>
       {'sourceId': side == 'A' ? 19 : 27, 'generation': side == 'A' ? 1 : 2};
@@ -2209,6 +2221,11 @@ final class _FourBeatReplay {
       'commandTraversalRevision': args['traversalRevision']
     };
     if (method == 'loopSubmit') {
+      if (refuseRange && op == 'range') {
+        throw PlatformException(
+            code: 'loop_range_unavailable',
+            details: {'token': args['token'], 'drained': false});
+      }
       submits.add(args);
       return {
         ...base,
@@ -2263,6 +2280,7 @@ final class _FourBeatReplay {
         ...ids(side),
         'outputEpoch': 1,
         'traversalRevision': old,
+        'loopRequest': isA<int>(),
         'operation': op,
         if (physical) 'flx4Intent': '$side-$op',
         if (op == 'range') ...{

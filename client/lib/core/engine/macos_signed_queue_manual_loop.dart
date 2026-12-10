@@ -22,6 +22,7 @@ typedef _LoopMarks = ({_HotCueKey key, int sequence, double start, double end});
 // The slot survives modal coverage. A replacement view may observe an exact
 // admitted ticket, never retry an unsent edge belonging to the old view.
 final class _ManualLoopJournal {
+  _HotCueKey? refusedRange;
   _LoopMarks? marks;
   _LoopIntent? intent;
 }
@@ -29,6 +30,8 @@ final class _ManualLoopJournal {
 final class _LoopIntent {
   _LoopIntent(this.key, this.action, this.current, this.physical,
       this.previousIn, this.range);
+  static int _serial = 0;
+  final int request = ++_serial;
   final SignedQueueLoopRange? range;
   final _HotCueKey key;
   final double? previousIn;
@@ -50,6 +53,9 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
   }
 
   bool get hasLoopIn => (_marks?.start ?? -1) >= 0;
+  bool get rangeDidNotFit =>
+      _slotCues.loop.refusedRange != null &&
+      _slotCues.loop.refusedRange == _key;
   bool get looping => (_marks?.end ?? -1) >= 0;
 
   VoidCallback? loopAction(SignedQueueLoopAction action,
@@ -96,6 +102,7 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
     return () {
       if (!eligible()) return;
       _owner._straight?.veto();
+      journal.refusedRange = null;
       journal.intent = _LoopIntent(
           key,
           action,
@@ -146,8 +153,14 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
     final out =
         intent.action == SignedQueueLoopAction.markOut || intent.range != null;
     // The traversal may have changed precisely because the unknown OUT won.
-    if (seq == null && intent.uncertain) return;
-    if (key != captured && !(out && seq == key.traversal)) {
+    if (captured.epoch != key.epoch ||
+        captured.source != key.source ||
+        captured.generation != key.generation) {
+      journal.intent = null;
+      return;
+    }
+    final resolving = seq == null && intent.uncertain;
+    if (!resolving && key != captured && !(out && seq == key.traversal)) {
       journal.intent = null;
       return;
     }
@@ -158,7 +171,7 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
       }
       return;
     }
-    if (seq == null) {
+    if (seq == null && !resolving) {
       if (!intent.current() ||
           !_acceptsInput() ||
           !_ordinaryReady ||
@@ -174,20 +187,23 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
       'generation': captured.generation,
       'traversalRevision': captured.traversal,
       'operation': intent.action.operation,
+      'loopRequest': intent.request,
       if (intent.range case final range?) ...{
         'loopInFrame': range.start,
         'loopOutFrame': range.end
       },
       if (seq != null) 'sequence': seq,
-      if (seq == null && intent.physical != null)
+      if (seq == null && !resolving && intent.physical != null)
         'flx4Intent': intent.physical!.id
     };
     Map<Object?, Object?> reply;
     try {
-      reply = await _call(seq == null ? 'loopSubmit' : 'loopObserve', fields);
+      reply = await _call(
+          seq == null && !resolving ? 'loopSubmit' : 'loopObserve', fields);
     } on PlatformException catch (error) {
       final details = error.details;
-      if (seq == null &&
+      if (!resolving &&
+          seq == null &&
           details is Map &&
           details['token'] == _token &&
           details['drained'] == false &&
@@ -199,8 +215,15 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
             'loop_conflict',
             'output_failed',
             'beat_loop_unavailable',
+            'loop_range_unavailable',
             'native_refused'
-          }.contains(error.code)) {
+          }.contains(error.code) &&
+          identical(journal.intent, intent)) {
+        if (error.code == 'loop_range_unavailable' &&
+            intent.range != null &&
+            _key == captured) {
+          journal.refusedRange = captured;
+        }
         journal.intent = null;
         _loopReady = null;
       }
@@ -213,6 +236,22 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
       return;
     }
     final status = reply['status'];
+    if (resolving) {
+      // Only Runner can fence an unadmitted ID or identify its admission.
+      // A busy/foreign read must never turn uncertainty into another submit.
+      if (!_matches(reply, captured, command: true) ||
+          reply['operation'] != intent.action.operation ||
+          !MacosSignedQueueHotCues._sameInt(
+              reply, 'loopRequest', intent.request)) {
+        return;
+      }
+      if (status == 'not_submitted' || status == 'superseded') {
+        journal.intent = null;
+        _loopReady = null;
+        return;
+      }
+      if (status != 'submitted') return;
+    }
     if (reply.length == 3 && status == 'pending') {
       intent.uncertain = false;
       return;

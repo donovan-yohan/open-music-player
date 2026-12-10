@@ -1207,6 +1207,15 @@ private struct ManualPickPCM {
           let discovery: Wire = ["slot": side, "token": token]
           let key = try dispatch("loopState", discovery).get()
           func args(_ op: String) -> Wire { key.merging(["operation": op]) { _, new in new } }
+          if !left {
+            let oversized = args("range").merging(["loopInFrame": 0.0, "loopOutFrame": Double(bPCM.frames)]) { _, new in new }
+            let (cursor, peerCursor) = try cursors(left)
+            let frontier = locked { pair!.slots.1.transport.accepted_structural_sequence }
+            need(error(dispatch("loopSubmit", oversized))?.code == "loop_range_unavailable", "specific in-file range refusal")
+            let (after, other) = try cursors(left)
+            need(after == cursor && other == peerCursor && locked { pair!.slots.1.transport.accepted_structural_sequence } == frontier,
+                 "unavailable range does not enqueue or move either deck")
+          }
           func mark(_ op: String) throws -> Wire {
             let seq = number(try dispatch("loopSubmit", args(op)).get(), "sequence")
             tick(16)
@@ -1252,6 +1261,7 @@ private struct ManualPickPCM {
           print("MARK \(side) traversal=\(number(renewed,"traversalRevision")) receipts=\(number(first,"sequence"))->\(number(second,"sequence")); stale pending/issued refused")
           _ = try mark("exit")
         }
+        var loopRequest: Int64 = 0
         for physical in [false, true] { for left in [true, false] {
           let slot = left ? "A" : "B", down: UInt8 = left ? 0x90 : 0x91
           func submit(_ op: String, note: UInt8, frames: UInt32) throws -> Wire {
@@ -1269,9 +1279,24 @@ private struct ManualPickPCM {
               try idle("held edge cannot repeat")
               send([op == "out" ? [down, note, 0] : [down - 0x10, note, 1]])
             }
+            loopRequest += 1; args["loopRequest"] = loopRequest
             let submit = try dispatch("loopSubmit", args).get()
             let seq = number(submit,"sequence")
             need(status(submit) == "submitted", "manual action admitted")
+            var recovery = args; recovery["flx4Intent"] = nil
+            if !physical {
+              loopRequest += 1
+              var missed = recovery; missed["loopRequest"] = loopRequest
+              need(try status(dispatch("loopObserve", missed).get()) == "not_submitted", "newer absence doesn't erase an admission")
+            }
+            let resolved = try dispatch("loopObserve", recovery).get()
+            need(status(resolved) == "submitted" && number(resolved, "loopRequest") == number(recovery, "loopRequest") &&
+              number(resolved, "sequence") == seq, "recover exact admission without its returned sequence")
+            if !physical {
+              need(try number(dispatch("loopSubmit", args).get(), "sequence") == seq, "duplicate returns same admission")
+              var foreign = recovery; foreign["operation"] = op == "exit" ? "in" : "exit"
+              need(error(dispatch("loopObserve", foreign))?.code == "loop_request_mismatch", "ID cannot alias another operation")
+            }
             if physical { need(error(dispatch("loopSubmit", args))?.code == "flx4_expired", "edge spent") }
             args.removeValue(forKey:"flx4Intent"); args["sequence"] = seq
             need(try status(dispatch("loopObserve", args).get()) == "pending", "no pre-block receipt")
@@ -1307,6 +1332,10 @@ private struct ManualPickPCM {
           return state
         }
         let old = try inArgs()
+        loopRequest += 1
+        var missing = old; missing["loopRequest"] = loopRequest
+        need(try status(dispatch("loopObserve", missing).get()) == "not_submitted", "confirmed nonadmission")
+        need(error(dispatch("loopSubmit", missing))?.code == "loop_request_closed", "late submit fenced")
         send([[0x91, 0x10, 127]])
         let e = try input("B"), oldTime = locked { midiTime }
         try route(false)

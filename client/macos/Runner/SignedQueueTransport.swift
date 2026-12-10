@@ -1851,6 +1851,21 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   // Loop marks are callback evidence, never a projection of a requested frame
   // or of a host-wide frontier. The native journal has one receipt per slot.
+  // A bounded admission log on the same serial lane as native submit. A
+  // resolve for an unseen ID tombstones it before reporting non-admission.
+  private struct LoopRequestKey: Equatable {
+    let id, epoch, source, generation, traversal: UInt64
+    let operation: UInt32
+    let start, end: Double?
+    init(_ id: UInt64, _ c: sq_transport_loop_command_v1, _ range: SignedQueueTransport.LoopRange?) {
+      self.id = id; epoch = c.output_stream_epoch; source = c.source_id; generation = c.generation
+      traversal = c.traversal_revision; operation = c.operation; start = range?.start; end = range?.end
+    }
+  }
+  private enum LoopAdmission { case open, uncertain, retired }
+  // A newer refused or never-delivered request cannot erase the last actual admission.
+  private var admittedLoop: [UInt32: (key: LoopRequestKey, sequence: Int64)] = [:]
+  private var loopRequests: [UInt32: (key: LoopRequestKey, admission: LoopAdmission)] = [:]
   private var lastLoopSubmission: [UInt32: UInt64] = [:]
 
   func manualLoop(_ request: SignedQueueTransport.LoopRequest, canSubmit: Bool) throws -> [String: Any] {
@@ -1867,9 +1882,45 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     case .state:
       return try performanceState(slot, id: id, assignment: assignment, b: b, host: host, v2: v2,
                                   minimumSequence: lastLoopSubmission[slot] ?? 0, loop: loop)
-    case .submit(var command, let operation, let range):
-      guard id?.source == command.source_id, id?.generation == command.generation else {
-        throw SignedQueueError("stale_source")
+    case .resolve(let command, let operation, let range, let request):
+      guard id?.source == command.source_id, id?.generation == command.generation else { throw SignedQueueError("stale_source") }
+      guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      let key = LoopRequestKey(request, command, range)
+      var wire = loopIdentity(command, operation)
+      wire["loopRequest"] = Int64(request)
+      if let admitted = admittedLoop[slot], admitted.key.id == request {
+        guard admitted.key == key else { throw SignedQueueError("loop_request_mismatch") }
+        wire["status"] = "submitted"; wire["sequence"] = admitted.sequence; return wire
+      }
+      if let prior = loopRequests[slot], prior.key.id >= request {
+        guard prior.key.id == request else { wire["status"] = "superseded"; return wire }
+        guard prior.key == key else { throw SignedQueueError("loop_request_mismatch") }
+        switch prior.admission {
+        case .uncertain: return pending
+        case .open, .retired: break
+        }
+      }
+      loopRequests[slot] = (key, .retired)
+      wire["status"] = "not_submitted"
+      return wire
+    case .submit(var command, let operation, let range, let request):
+      guard id?.source == command.source_id, id?.generation == command.generation else { throw SignedQueueError("stale_source") }
+      guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      let key = request.map { LoopRequestKey($0, command, range) }
+      if let key {
+        if let admitted = admittedLoop[slot], admitted.key.id == key.id {
+          guard admitted.key == key else { throw SignedQueueError("loop_request_mismatch") }
+          var wire = loopIdentity(command, operation)
+          wire["status"] = "replayed"; wire["sequence"] = admitted.sequence; return wire
+        }
+        if let prior = loopRequests[slot], prior.key.id >= key.id {
+          guard prior.key == key else { throw SignedQueueError("loop_request_mismatch") }
+          switch prior.admission {
+          case .open: break
+          case .uncertain, .retired: throw SignedQueueError("loop_request_closed")
+          }
+        }
+        loopRequests[slot] = (key, .open)
       }
       guard canSubmit, assignment != nil, b?.reachedReady != false, b?.ordinary == nil,
         b?.pendingTraversal == nil else { return pending }
@@ -1882,22 +1933,30 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         result = loop.submit(host, owner, &command, &sequence)
       }
       guard result == transportOK else {
-        guard sequence == 0 else { throw SignedQueueError("native_receipt") }
+        guard sequence == 0 else {
+          if let key { loopRequests[slot] = (key, .uncertain) }
+          throw SignedQueueError("native_receipt")
+        }
         if result == transportBusy { return pending }
+        if let key { loopRequests[slot] = (key, .retired) }
         let code: String
         switch Int(result) {
         case SQ_TRANSPORT_STALE_SOURCE: code = "stale_source"
         case SQ_TRANSPORT_STALE_EPOCH: code = "stale_epoch"
         case SQ_TRANSPORT_STALE_TRAVERSAL: code = "stale_traversal"
         case SQ_TRANSPORT_BAD_STATE: code = "loop_conflict"
+        case SQ_TRANSPORT_LOOP_RANGE_UNAVAILABLE where range != nil: code = "loop_range_unavailable"
         case SQ_TRANSPORT_DEVICE_ERROR: code = "output_failed"
         default: code = "native_refused"
         }
         throw SignedQueueError(code, nativeResult: result)
       }
       guard sequence > command.traversal_revision, let wireSequence = Int64(exactly: sequence) else {
+        if let key { loopRequests[slot] = (key, .uncertain) }
         throw SignedQueueError("native_receipt")
       }
+      admittedLoop[slot] = key.map { ($0, wireSequence) }
+      if let key { loopRequests[slot] = (key, .retired) }
       b?.recordPeerCommand(sequence)
       lastLoopSubmission[slot] = sequence
       if operation == .out || operation == .range { b?.pendingTraversal = .loopJump(command, range, sequence) }
@@ -1905,11 +1964,17 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       wire["status"] = "submitted"
       wire["sequence"] = wireSequence
       return wire
-    case .observe(let command, let operation, let range, let sequence):
+    case .observe(let command, let operation, let range, let sequence, let request):
       guard id?.source == command.source_id, id?.generation == command.generation else {
         throw SignedQueueError("stale_source")
       }
       guard command.output_stream_epoch == primaryOutputEpoch else { throw SignedQueueError("stale_epoch") }
+      if let request {
+        guard let admission = admittedLoop[slot], admission.key.id == request else { return ["status": "superseded"] }
+        guard admission.key == LoopRequestKey(request, command, range), admission.sequence == Int64(sequence) else {
+          throw SignedQueueError("loop_request_mismatch")
+        }
+      }
       var receipt = sq_transport_loop_receipt_v1()
       let result = loop.read(host, owner, slot, &receipt)
       if result == transportBusy { return pending }
@@ -3124,13 +3189,14 @@ final class SignedQueueTransport {
 
   fileprivate enum LoopRequest {
     case state(UInt32)
-    case submit(sq_transport_loop_command_v1, LoopOperation, LoopRange?)
-    case observe(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64)
+    case submit(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64?)
+    case resolve(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64)
+    case observe(sq_transport_loop_command_v1, LoopOperation, LoopRange?, UInt64, UInt64?)
 
     var slot: UInt32 {
       switch self {
       case .state(let slot): return slot
-      case .submit(let c, _, _), .observe(let c, _, _, _): return c.slot
+      case .submit(let c, _, _, _), .resolve(let c, _, _, _), .observe(let c, _, _, _, _): return c.slot
       }
     }
   }
@@ -3997,9 +4063,12 @@ final class SignedQueueTransport {
         guard f["loopInFrame"] == nil, f["loopOutFrame"] == nil else { return nil }
         range = nil
       }
-      if method == "loopSubmit", f["sequence"] == nil { return .loop(.submit(command, op, range)) }
+      let request = id("loopRequest")
+      guard f["loopRequest"] == nil || request != nil else { return nil }
+      if method == "loopSubmit", f["sequence"] == nil { return .loop(.submit(command, op, range, request)) }
+      if method == "loopObserve", f["sequence"] == nil, let request { return .loop(.resolve(command, op, range, request)) }
       if method == "loopObserve", let sequence = id("sequence"), sequence > traversal {
-        return .loop(.observe(command, op, range, sequence))
+        return .loop(.observe(command, op, range, sequence, request))
       }
       return nil
     }
@@ -4256,7 +4325,7 @@ final class SignedQueueTransport {
     case .loop(let request):
       receivePerformance(lease, slot: request.slot, reply: reply) { canSubmit in
         let slot: FLX4TransportControl.BasicSlot = request.slot == UInt32(SQ_TRANSPORT_SLOT_A) ? .a : .b
-        if case .submit(let c, let op, _) = request {
+        if case .submit(let c, let op, _, _) = request {
           guard let cueInput, cueInput == self.flx4.hotCueInputEpoch else { throw SignedQueueError("flx4_expired") }
           if let flx4Intent {
             let key = Self.flx4Key(c.output_stream_epoch, DeckBSource(source: c.source_id, generation: c.generation))
@@ -4265,7 +4334,11 @@ final class SignedQueueTransport {
               else { throw SignedQueueError("flx4_expired") }
           }
         }
-        let wire = try lease.driver.manualLoop(request, canSubmit: canSubmit)
+        var wire = try lease.driver.manualLoop(request, canSubmit: canSubmit)
+        if wire["status"] as? String == "replayed" {
+          wire["status"] = "submitted" // no new FIFO admission or input retirement
+          return wire
+        }
         if case .state = request, wire["status"] as? String == "ready",
           let epoch = wire["outputEpoch"] as? Int64, let source = wire["sourceId"] as? Int64,
           let generation = wire["generation"] as? Int64, let traversal = wire["traversalRevision"] as? Int64,

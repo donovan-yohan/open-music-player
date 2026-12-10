@@ -376,6 +376,8 @@ public:
     // Adoption and jump are one callback decision. Retain both windows and
     // result storage through this sequence's post-block structural receipt.
     bool submitCueWithWindow(const Command& command, const PcmWindow& window, WindowResult& result) noexcept;
+    // Atomically adopt a staged signed range and its guard, or neither.
+    bool submitLoopWithWindow(const Command&, const PcmWindow&, WindowResult&) noexcept;
     // Same producer/FIFO/sequence namespace as submit. Failure borrows nothing.
     // Pages are sorted, nonoverlapping and inside the exact logical source.
     bool assignPaged(uint32_t deck, uint64_t sequence, uint64_t generation,
