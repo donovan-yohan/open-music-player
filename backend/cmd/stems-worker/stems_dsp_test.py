@@ -63,6 +63,104 @@ def fake_separator(_audio_path: str, sample_rate: int):
 
 class SourceLinkedPublicationTest(unittest.TestCase):
     @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg required")
+    def test_reconstruction_landmarks_measure_original_against_final_five_opus_roles(self):
+        # Nonperiodic, independent stereo. These are signal-processing controls,
+        # not learned-model tests. Read the same source in every provider case.
+        import hashlib
+        import wave
+        n = 144000
+        rng = np.random.default_rng(809)
+        noise = rng.integers(-6000, 6000, (n + 1, 2))
+        # Band-limit the positive: wideband noise loses correlation under Opus.
+        samples = ((noise[:-1] + noise[1:]) // 2).astype("<i2")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.wav"
+            def write_source(values):
+                with wave.open(str(source), "wb") as out:
+                    out.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                    out.writeframes(values.tobytes())
+            write_source(samples)
+            before = source.read_bytes()
+            expected = "sha256:" + hashlib.sha256(before).hexdigest()
+            def prepare(offset_right=0):
+                def separator(path, rate):
+                    pcm = stems_dsp.decode_pcm(path, rate)
+                    if offset_right:
+                        pcm[1] = np.roll(pcm[1], offset_right)
+                    return {role: pcm * gain for role, gain in
+                            zip(("drums", "other", "bass", "vocals"), (.1, .2, .3, .4))}
+                return stems_dsp.run_separation(audio_path=str(source), out_dir=tmp,
+                    track_id=7, separator=separator, generation=12)
+            aligned = prepare()
+            proof = aligned["provenance"].get("reconstruction_landmarks")
+            self.assertIsNotNone(proof, "missing source-to-final-members measurement")
+            self.assertEqual(proof["method"], "pcm16-wave48-stereo-five-opus-ncc-v1")
+            self.assertEqual(proof["source_file_hash"], expected)
+            self.assertEqual(proof["sample_frames"], n)
+            self.assertEqual(proof["member_sha256"], {
+                o["channel"]: hashlib.sha256(Path(o["path"]).read_bytes()).hexdigest()
+                for o in aligned["artifacts"]["objects"]})
+            self.assertEqual(len(proof["observations"]), 8)
+            self.assertEqual({(o["start_frame"], o["channel"]) for o in proof["observations"]},
+                {(s, ch) for s in (4096, 48170, 92245, 136320) for ch in (0, 1)})
+            # Reconstruct independently from reopened files, never the retained
+            # drums reference or the provider arrays. Check the observed value,
+            # not just threshold acceptance (even double-counting can pass it).
+            buses = {o["channel"]: stems_dsp.decode_pcm(o["path"], 48000).astype(np.float64)
+                     for o in aligned["artifacts"]["objects"]}
+            mix = sum(buses[role] for role in ("vocals", "melody", "bass", "kick", "perc"))
+            for obs in proof["observations"]:
+                span = slice(obs["start_frame"], obs["start_frame"] + 3584)
+                ch = obs["channel"]
+                oracle = np.corrcoef(samples[span, ch], mix[ch, span])[0, 1]
+                self.assertAlmostEqual(obs["correlation"], oracle, places=9)
+                self.assertEqual(obs["lag_frames"], 0)
+                self.assertGreaterEqual(obs["correlation"], .70)
+                self.assertGreaterEqual(obs["peak_margin"], .07)
+            displaced = prepare(441)  # one channel displaced with identical extent and source
+            self.assertEqual(displaced["source_file_hash"], expected)
+            self.assertNotIn("reconstruction_landmarks", displaced["provenance"])
+            self.assertEqual(len(displaced["artifacts"]["objects"]), 6)
+            self.assertEqual(source.read_bytes(), before)
+            # Never promote codec-local origin=0, a millisecond-rounded extent,
+            # repeated peaks or silence to positive source-time evidence.
+            for kind, values in (("one-frame", samples[:-1]),
+                                 ("ambiguous", np.tile(samples[:256], (563, 1))[:n]),
+                                 ("silence", np.zeros_like(samples))):
+                with self.subTest(kind=kind):
+                    write_source(values)
+                    result = prepare()
+                    if kind == "one-frame":
+                        self.assertNotEqual(result["artifacts"]["objects"][0]["sample_frames"], len(values))
+                    self.assertNotIn("reconstruction_landmarks", result["provenance"])
+
+    def test_source_markers_take_only_the_same_hashed_pcm16_wave_bytes(self):
+        import hashlib
+        import wave
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.bin"
+            # Force the second landmark to straddle a one-MiB hash-read boundary.
+            n = 2 * 4096 + 3584 + 3 * (262144 - 4096 - 1024)
+            source = np.arange(n * 2, dtype="<i2").reshape(n, 2)
+            with wave.open(str(path), "wb") as out:
+                out.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                out.writeframes(source.tobytes())
+            data = path.read_bytes()
+            digest, marks = stems_dsp._source_digest_and_landmarks(path)
+            self.assertEqual(digest, "sha256:" + hashlib.sha256(data).hexdigest())
+            self.assertEqual(marks.frames, n)
+            for start, part in zip(marks.starts, marks.raw):
+                self.assertEqual(bytes(part), source[start:start + 3584].tobytes())
+            for label, corrupt in (("truncated", data[:-4]), ("trailing", data + b"0000"),
+                                   ("rate", data[:24] + (44100).to_bytes(4, "little") + data[28:]),
+                                   ("foreign", b"OggS" + data[4:])):
+                with self.subTest(label=label):
+                    path.write_bytes(corrupt)
+                    digest, marks = stems_dsp._source_digest_and_landmarks(path)
+                    self.assertEqual(digest, "sha256:" + hashlib.sha256(corrupt).hexdigest())
+                    self.assertIsNone(marks)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg required")
     def test_encoded_members_have_verified_identity_and_pcm_timeline(self):
         import hashlib
         with tempfile.TemporaryDirectory() as root:
