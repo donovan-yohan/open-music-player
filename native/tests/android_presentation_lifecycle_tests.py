@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 RUNNER = Path(__file__).with_name('android_presentation_regressions.py')
 HELPER = r'''
@@ -170,8 +170,8 @@ os.execve(sys.executable,[sys.executable,*sys.argv[4:]],env)
                 time.sleep(.005)
             self.assertTrue(release.with_suffix('.ready').exists())
             return proc
-        def observe(owner):
-            rows = real_owned(owner)
+        def observe(owner, deadline=None):
+            rows = real_owned(owner, deadline)
             if not snapshots:
                 self.assertIsNone(self.processes[0].poll(), 'unpublished launcher really lives')
                 self.assertNotIn(self.processes[0].pid, [r['pid'] for r in rows])
@@ -196,8 +196,8 @@ os.execve(sys.executable,[sys.executable,*sys.argv[4:]],env)
         # liveness. Detached descendants still require synchronous cleanup.
         original = self.runner.owned_processes
         observed = []
-        def exiting_snapshot(owner):
-            rows = original(owner)
+        def exiting_snapshot(owner, deadline=None):
+            rows = original(owner, deadline)
             if not observed:
                 self.ready()
                 observed.extend(rows)
@@ -246,8 +246,8 @@ os.execve(sys.executable,[sys.executable,*sys.argv[4:]],env)
                 return result
             proc.poll = exiting_poll
             return proc
-        def observe(owner):
-            rows = real_owned(owner)
+        def observe(owner, deadline=None):
+            rows = real_owned(owner, deadline)
             observations.append(rows)
             return rows
         with patch.object(self.runner.subprocess, 'Popen', side_effect=spawn), \
@@ -263,8 +263,8 @@ os.execve(sys.executable,[sys.executable,*sys.argv[4:]],env)
         original = self.runner.owned_processes
         reads = []
         primary = OSError('second ownership observation refused')
-        def observe(owner):
-            rows = original(owner)
+        def observe(owner, deadline=None):
+            rows = original(owner, deadline)
             reads.append(rows)
             if len(reads) == 1:
                 return [r for r in rows if r['pid'] != self.processes[0].pid]
@@ -339,8 +339,8 @@ if command != 'exit':
         launcher = self.real_popen([sys.executable, '-c', 'pass'])
         launcher.wait(timeout=3)
         states, signals = [], []
-        def observe(identities):
-            rows = original(identities)
+        def observe(identities, deadline=None):
+            rows = original(identities, deadline)
             states.append([r['state'] for r in rows])
             if len(states) == 1:
                 self.assertEqual(len(rows), 1)
@@ -407,6 +407,87 @@ if command != 'exit':
     def test_hidden_worker_must_be_reaped_after_exit(self):
         self.exercise_hidden_generation('zombie')
 
+    def deadline_schedule(self, script, *, wait_cost=0, honor_timeout=True):
+        # Preserve both ps parsers. Only the clock, ps transport, launcher and
+        # signal syscall are scripted; no fixture PID is ever signalled.
+        owner, pid, start = 'deadline-fixture', 900001, 'Mon Jan 1 00:00:00 2024'
+        now = 0.0
+        reads, waits, sleeps, signals = [], [], [], []
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+        def ps(argv, *, timeout, **kwargs):
+            kind, visible, cost = script[len(reads)]
+            self.assertEqual(kind, 'env' if 'axeww' in argv else 'struct')
+            reads.append((now, timeout))
+            if honor_timeout and cost > timeout:
+                advance(timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            advance(cost)
+            if kind == 'env':
+                marker = kwargs['env']['SOUNDQ_PRESENTATION_ENUMERATION']
+                output = f'1 0 1 {start} S ps SOUNDQ_PRESENTATION_ENUMERATION={marker}\n'
+                if visible:
+                    output += f'{pid} 1 {pid} {start} S worker {self.runner.OWNER_ENV}={owner}\n'
+            else:
+                output = f'{os.getpid()} {start} S\n'
+                if visible:
+                    output += f'{pid} {start} {visible}\n'
+            return subprocess.CompletedProcess(argv, 0, output, '')
+        def sleep(seconds):
+            sleeps.append((now, seconds))
+            advance(seconds)
+        def wait(timeout):
+            waits.append((now, timeout))
+            advance(wait_cost)  # A completed wait can return to a late caller.
+        state = dict(identities=[dict(pid=pid, started=start)], released=False, remaining=None)
+        with patch.object(self.runner, 'time') as clock, \
+                patch.object(self.runner.subprocess, 'run', side_effect=ps), \
+                patch.object(self.runner.os, 'kill', side_effect=lambda p, s: signals.append((now, p, s))):
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = sleep
+            launcher = Mock()
+            launcher.wait.side_effect = wait
+            refusal = None
+            try:
+                self.runner.drain_owned(launcher, owner, state)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                refusal = str(error)
+        self.assertEqual((signals, state['released']), ([], False), f'at +{now:.3f}s')
+        self.assertRegex(refusal or '', 'cleanup deadline exceeded|timed out')
+        for at, timeout in reads:
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, min(2, 8 - at))
+        for at, timeout in waits + sleeps:
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 8 - at)
+        return len(reads), len(waits), len(sleeps)
+
+    def test_deadline_restoration_cannot_authorize_a_late_signal(self):
+        # Original schedule: restored at +7.6, revalidated at +9.5,
+        # SIGKILL, then two absent snapshots and release at +9.7.
+        script = [('env', False, 1.9), ('struct', 'S', 1.9),
+                  ('env', True, 1.9), ('struct', 'S', 1.9), ('env', True, 1.9),
+                  ('env', False, .075), ('struct', False, .075)]
+        for honor in (True, False):  # bounded timeout OR delayed successful return
+            with self.subTest(honor_timeout=honor):
+                self.assertEqual(self.deadline_schedule(script, honor_timeout=honor), (5, 0, 0))
+
+    def test_deadline_expired_empty_scan_cannot_launch_wait(self):
+        self.assertEqual(self.deadline_schedule([('env', False, 8), ('struct', False, 0)],
+                                                honor_timeout=False), (1, 0, 0))
+
+    def test_deadline_late_launcher_wait_cannot_commit_release(self):
+        # A delayed observer returns less than 10 ms before expiry: neither
+        # the structural read nor launcher's wait may impose a timeout floor.
+        self.assertEqual(self.deadline_schedule([('env', False, 7.995), ('struct', False, 0)],
+                                                wait_cost=.01, honor_timeout=False), (2, 1, 0))
+
+    def test_deadline_bounds_zombie_reap_sleep(self):
+        self.assertEqual(self.deadline_schedule([('env', False, 7.99), ('struct', 'Z', 0),
+                                                 ('env', False, 0), ('struct', False, 0)],
+                                                honor_timeout=False), (2, 0, 1))
+
     def test_recorded_identity_requires_matching_start_before_signal(self):
         # A stale PID with a different start string is not authority over the
         # real fixture, even if it still carries this invocation's owner token.
@@ -427,7 +508,7 @@ if command != 'exit':
             def guarded_kill(pid, sig):
                 signalled.append((pid, sig))
                 return real_kill(pid, sig)
-            def inventory(_owner):
+            def inventory(_owner, deadline=None):
                 try:
                     return next(inventories)
                 except StopIteration:
