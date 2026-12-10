@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 CENTRAL = 'https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented'
@@ -54,40 +55,61 @@ def verify_jar(jar, version):
     jar.chmod(0o400)
 
 
-def verify(directory):
+def verify(directory, check):
     if {p.name for p in directory.iterdir()} != {jar_name(v) for v in SDK_PINS}:
         raise SystemExit('Robolectric SDK staging: incomplete or unexpected native cache inventory')
     for version in SDK_PINS:
+        check()
         verify_jar(directory / jar_name(version), version)
 
 
-def download(version, jar, size):
+def download(version, jar, size, check):
+    check()
     try:
-        result = subprocess.run([
+        child = subprocess.Popen([
             'curl', '--disable', '--silent', '--fail', '--proto', '=https',
             '--connect-timeout', '8', '--max-time', '30', '--retry', '0',
             '--max-filesize', str(size), '--output', str(jar), '--write-out', '%{http_code}',
             f'{CENTRAL}/{version}/{jar.name}',
-        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=75)
-    except subprocess.TimeoutExpired:
-        raise SystemExit(f'Robolectric SDK staging: {version}: transfer deadline') from None
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         raise SystemExit(f'Robolectric SDK staging: {version}: cannot launch downloader') from None
-    if result.returncode or result.stdout != b'200':
-        status = result.stdout.decode('ascii') if re.fullmatch(rb'[0-9]{3}', result.stdout) else 'unknown'
-        raise SystemExit(f'Robolectric SDK staging: {version}: HTTP {status}, curl exit {result.returncode}')
+    # The handler only latches. Even a signal inside Popen returns here with
+    # the direct curl child owned; kill on failure and reap before unwinding.
+    with child:
+        try:
+            deadline = time.monotonic() + 75
+            while True:
+                check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SystemExit(f'Robolectric SDK staging: {version}: transfer deadline')
+                try:
+                    output, _ = child.communicate(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            child.kill()
+            raise
+    check()
+    if child.returncode or output != b'200':
+        status = output.decode('ascii') if re.fullmatch(rb'[0-9]{3}', output) else 'unknown'
+        raise SystemExit(f'Robolectric SDK staging: {version}: HTTP {status}, curl exit {child.returncode}')
 
 
-def stage_sdk(output):
+def stage_sdk(output, check=lambda: None):
+    check()
     root = Path(os.environ['RUNNER_TEMP'])
     if (os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or not root.is_absolute()
             or any(c in str(root) for c in '\r\n') or output.parent != root
             or not output.is_dir() or output.resolve(strict=True) != output):
         raise SystemExit('Robolectric SDK staging: expected a fresh hosted job directory')
     ready = root / 'native-robolectric-cache'
-    if cache_hit('NATIVE_CACHE', ready):
+    restored = cache_hit('NATIVE_CACHE', ready)
+    if restored:
         ready.chmod(0o700)
-        verify(ready)
+        verify(ready, check)
         source = 'native cache'
     else:
         compose = root / 'compose-robolectric-cache'
@@ -96,6 +118,7 @@ def stage_sdk(output):
             pending = Path(staging) / 'sdk'
             pending.mkdir(mode=0o700)
             for version, (size, _) in SDK_PINS.items():
+                check()
                 jar = pending / jar_name(version)
                 if bootstrap and version == API34:
                     # Consume only this shared leaf, never the donor directory as an SDK.
@@ -103,11 +126,21 @@ def stage_sdk(output):
                     regular_jar(donor, size)
                     shutil.copyfile(donor, jar)
                 else:
-                    download(version, jar, size)
+                    download(version, jar, size, check)
+                check()
                 verify_jar(jar, version)
             # The private root moves only after the entire native inventory has passed.
+            check()
             pending.rename(ready)
         source = 'Compose API 34 + Maven Central API 35' if bootstrap else 'Maven Central'
+    try:
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+            check()
+            stream.write(f'stage={ready}\n')
+    except BaseException:
+        if not restored:
+            shutil.rmtree(ready)  # Verified on this miss, but never handed off.
+        raise
     # Both forks (and any detached descendants) keep the admitted tree until hosted job teardown.
     print(f'Robolectric SDK staging: verified API 34 runtime and API 35 compile resources from {source}', flush=True)
     return ready
@@ -146,14 +179,21 @@ def report_presentation_failure(phase, output, test_class):
           + (', '.join(sorted(found)) if found else 'no classified setup cause'), file=sys.stderr)
 
 
-def interrupted(signum, _frame):
-    # Unwind the pending directory and subprocess.run's owned curl on cancellation.
-    raise SystemExit(128 + signum)
+def main():
+    cancelled = 0
+
+    def interrupt(signum, _frame):
+        nonlocal cancelled
+        cancelled = cancelled or signum
+
+    def check():
+        if cancelled:
+            raise SystemExit(128 + cancelled)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, interrupt)
+    stage_sdk(Path(os.environ['NATIVE_CURSOR_ROOT']), check)
 
 
 if __name__ == '__main__':
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, interrupted)
-    sdk_dir = stage_sdk(Path(os.environ['NATIVE_CURSOR_ROOT']))
-    with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
-        print(f'stage={sdk_dir}', file=stream)
+    main()

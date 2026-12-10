@@ -3,6 +3,10 @@
 import hashlib
 import os
 from pathlib import Path
+import runpy
+import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,18 +21,23 @@ class NativeSdkTest(unittest.TestCase):
         self.root = Path(work.name).resolve()
         self.output = self.root / 'cursor'
         self.output.mkdir()
+        self.step_output = self.root / 'step-output'
+        self.step_output.touch()
         self.native = self.root / 'native-robolectric-cache'
         self.compose = self.root / 'compose-robolectric-cache'
         self.api34, self.api35 = sdk.SDK_PINS
         self.data = {v: os.urandom(47) for v in sdk.SDK_PINS}
         self.enter(patch.object(sdk, 'SDK_PINS', {
             v: (len(b), hashlib.sha512(b).hexdigest()) for v, b in self.data.items()}))
-        self.enter(patch.dict(os.environ, RUNNER_ENVIRONMENT='github-hosted', RUNNER_TEMP=str(self.root),
+        self.enter(patch.dict(os.environ, GITHUB_OUTPUT=str(self.step_output), NATIVE_CURSOR_ROOT=str(self.output),
+                              RUNNER_ENVIRONMENT='github-hosted', RUNNER_TEMP=str(self.root),
                               NATIVE_CACHE_KEY='native', NATIVE_CACHE_LOOKUP='', NATIVE_CACHE_RESTORED='',
                               COMPOSE_CACHE_KEY='compose', COMPOSE_CACHE_LOOKUP='', COMPOSE_CACHE_RESTORED=''))
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         self.requests = []
 
-        def download(version, jar, _size):
+        def download(version, jar, _size, _check):
             self.requests.append(version)
             jar.write_bytes(self.data[version])
         self.fetch = self.enter(patch.object(sdk, 'download', side_effect=download))
@@ -141,6 +150,74 @@ class NativeSdkTest(unittest.TestCase):
             self.assertIn('fail-on-cache-miss: true', step(restore))
             self.assertNotIn('restore-keys:', step(restore) + step(lookup))
         self.assertIn('NATIVE_SDK_DIR: ${{ steps.native-sdk.outputs.stage }}', workflow)
+
+    def test_signal_before_popen_returns_reaps_child_and_refuses_stage(self):
+        launch = subprocess.Popen
+        children = []
+
+        def interrupted_launch(argv, **kwargs):
+            self.assertEqual(argv[0], 'curl')
+            Path(argv[argv.index('--output') + 1]).write_bytes(b'partial')
+            child = launch([sys.executable, '-c', 'import time; time.sleep(10)'], **kwargs)
+            children.append(child)
+            # The OS child exists but the staging caller does not own its handle yet.
+            signal.raise_signal(signal.SIGTERM)
+            return child
+
+        try:
+            with patch.object(subprocess, 'Popen', interrupted_launch), self.assertRaises(SystemExit) as exc:
+                runpy.run_path(sdk.__file__, run_name='__main__')
+            self.assertEqual(128 + signal.SIGTERM, exc.exception.code)
+            child, = children
+            with self.assertRaises(ChildProcessError, msg='downloader not reaped before stage exit'):
+                os.waitpid(child.pid, os.WNOHANG)
+            self.assertLess(child.returncode, 0, 'the stager must stop the transfer, not wait for it to finish')
+            self.assertEqual('', self.step_output.read_text())
+            self.assertFalse(self.native.exists())
+            self.assertEqual([], list(self.output.iterdir()))
+        finally:
+            for child in children:
+                child.kill()
+                child.wait()
+                child.stdout.close()
+
+    def test_signal_after_last_digest_prevents_rename(self):
+        verify = sdk.verify_jar
+
+        def interrupt(jar, version):
+            verify(jar, version)
+            if version == self.api35:
+                signal.raise_signal(signal.SIGINT)
+
+        with patch.object(sdk, 'verify_jar', interrupt), patch.object(Path, 'rename') as promote, \
+                self.assertRaises(SystemExit) as exc:
+            sdk.main()
+        self.assertEqual(128 + signal.SIGINT, exc.exception.code)
+        promote.assert_not_called()
+        self.assertFalse(self.native.exists())
+        self.assertEqual([], list(self.output.iterdir()))
+        self.assertEqual('', self.step_output.read_text())
+
+    def test_signal_before_export_only_removes_new_stage(self):
+        def interrupt(path, mode):
+            self.assertEqual(path, str(self.step_output))
+            self.assertEqual({p.name: p.read_bytes() for p in self.native.iterdir()},
+                             {sdk.jar_name(v): b for v, b in self.data.items()})
+            signal.raise_signal(signal.SIGTERM)
+            return open(path, mode)
+
+        for restored in (False, True):
+            with self.subTest(restored=restored):
+                if restored:
+                    self.hit('NATIVE')
+                    for version in self.data:
+                        self.seed(self.native, version)
+                with patch.object(sdk, 'open', interrupt, create=True), self.assertRaises(SystemExit) as exc:
+                    sdk.main()
+                self.assertEqual(128 + signal.SIGTERM, exc.exception.code)
+                self.assertEqual(restored, self.native.exists())
+                self.assertEqual([], list(self.output.iterdir()))
+                self.assertEqual('', self.step_output.read_text())
 
     def test_non_hosted_runner_cannot_own_stage(self):
         os.environ['RUNNER_ENVIRONMENT'] = 'self-hosted'
