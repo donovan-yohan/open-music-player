@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openmusicplayer/backend/internal/stems"
 
@@ -287,7 +288,9 @@ func checkRealDSPPublication(t *testing.T, python string, measured bool) {
 	store.objects["source"] = []byte("hashed source fixture, injected separator")
 	if measured {
 		// Independent stereo PCM source, not a model/weight or an external service.
-		wav, err := exec.Command(python, "-c", `import io,sys,wave,numpy as np
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		wav, err := exec.CommandContext(ctx, python, "-c", `import io,sys,wave,numpy as np
 r=np.random.default_rng(809).integers(-6000,6000,(48001,2))
 b=io.BytesIO()
 with wave.open(b,'wb') as w:
