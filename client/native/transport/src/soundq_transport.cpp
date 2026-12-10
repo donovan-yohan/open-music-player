@@ -2218,6 +2218,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                         if (framesLeft && (!exitFrames || framesLeft < exitFrames)) exitFrames = framesLeft;
                     };
                     if (d.strip) considerExit(d.strip->framesUntilMute());
+                    if (d.mixerTrim.target == 0) considerExit(d.mixerTrim.remaining);
                     if (!d.scratching && !d.rate.remaining && d.rate.value > 0 && d.source.frames && d.dj.loopOut < 0) {
                         const auto step = d.rate.value * d.source.sourceRate / p.outputRate;
                         const auto distance = static_cast<double>(d.source.frames) - position;

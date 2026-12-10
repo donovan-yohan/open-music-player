@@ -283,7 +283,50 @@ void _playlistAfterDjJourney(
       expect(wire.count('deckBPlay'), 1);
       expect(wire.playbackRequests['deckBPlay']!.single,
           containsPair('outputEpoch', 1));
-      if (mixer != null) {
+      if (gain == _GainMode.continueEndpoints) {
+        // Five post-Play edits fill sequences 6..10, ending at the recorded
+        // returned block's frontier. Do not manufacture a terminal selector.
+        final cont = _rk('queue_dj_continue');
+        final semantics = tester.ensureSemantics();
+        try {
+          for (final side in ['A', 'B']) {
+            await tap(_rk('queue_dj_mix_$side'));
+            await until(
+                () => tester.widget<FilledButton>(cont).onPressed != null,
+                'Playing $side endpoint eligible with positive Gain');
+            final knob = _gainDial(side);
+            await tester.runAsync(() =>
+                tester.tapAt(tester.getCenter(knob) - const Offset(14, 0)));
+            await until(() => tester.getSemantics(knob).value == '0.00×',
+                'Mute $side ACK');
+            expect(tester.widget<FilledButton>(cont).onPressed, isNull,
+                reason: 'Selected $side is muted');
+            await tap(cont);
+            await _routeFrames(tester);
+            expect(wire.calls.where((m) => m.startsWith('primaryContinue')),
+                isEmpty);
+            expect(mixer!.cleanupCalls, isEmpty);
+            expect(state.signedQueueTransportInUse, true);
+            expect(f.plays, started);
+          }
+          // A remains muted. Only the selected B needs positive Gain.
+          final knob = _gainDial('B');
+          await tester.runAsync(
+              () => tester.tapAt(tester.getCenter(knob) + const Offset(14, 0)));
+          await until(
+              () => tester.getSemantics(knob).value == '2.00×', 'Refill B ACK');
+          expect(mixer!.edits, [
+            (null, 'crossfader', 0.0),
+            ('A', 'gain', 0.0),
+            (null, 'crossfader', 1.0),
+            ('B', 'gain', 0.0),
+            ('B', 'gain', 2.0),
+          ]);
+          expect(mixer.sequence, 10);
+        } finally {
+          semantics.dispose();
+        }
+      } else if (mixer != null) {
         expect(['A', 'B'].map((side) => tester.getRect(_gainDial(side))),
             gainBoxes,
             reason: 'admission does not reflow the Gain row');
@@ -299,14 +342,16 @@ void _playlistAfterDjJourney(
         expect(wireFailure, isNull);
         expect(tester.takeException(), isNull);
         return;
+      } else {
+        final crossfader = tester.getRect(_rk('queue_dj_mix_track'));
+        await tester.runAsync(
+            () => tester.tapAt(crossfader.centerRight - const Offset(1, 0)));
+        await until(
+            () =>
+                find.text('Crossfader • 100% B applied').evaluate().isNotEmpty,
+            'Apply B-only crossfader');
+        expect(wire.count('mixerSubmit'), 1);
       }
-      final crossfader = tester.getRect(_rk('queue_dj_mix_track'));
-      await tester.runAsync(
-          () => tester.tapAt(crossfader.centerRight - const Offset(1, 0)));
-      await until(
-          () => find.text('Crossfader • 100% B applied').evaluate().isNotEmpty,
-          'Apply B-only crossfader');
-      expect(wire.count('mixerSubmit'), 1);
 
       final returning = wire.hold('primaryContinue');
       final continueButton = _rk('queue_dj_continue');

@@ -661,15 +661,17 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         (_peer != null && b == null)) {
       return false;
     }
-    return _peer == null ? aPlaying : _hasPairedContinueEndpoint;
+    return _hasContinueEndpoint;
   }
 
-  bool get _hasPairedContinueEndpoint => switch (appliedMix) {
-        // A paused or ended peer still has an occupied strip. Require the
-        // exact current pair's endpoint on a playing deck before draining.
-        // Only the native returned-master receipt can authorize resuming.
-        0.0 => aPlaying,
-        1.0 => bPlaying,
+  // Refuse a known mute before the destructive drain. No Gain edit (including
+  // older renderers without trim) means unity, not mute. A positive trim is
+  // only an admission check; the native returned-master receipt selects audio.
+  bool get _hasContinueEndpoint => switch (_peer == null ? 0.0 : appliedMix) {
+        0.0 => aPlaying &&
+            _appliedTone[(DesktopDjSlot.a, SignedQueueToneControl.gain)] != 0,
+        1.0 => bPlaying &&
+            _appliedTone[(DesktopDjSlot.b, SignedQueueToneControl.gain)] != 0,
         _ => false,
       };
 
@@ -1181,10 +1183,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           return;
         }
         if (!_current(visit) ||
-            (peer != null &&
-                (!identical(primary, _primary) ||
-                    !identical(peer, _peer) ||
-                    !_hasPairedContinueEndpoint))) {
+            !identical(primary, _primary) ||
+            !identical(peer, _peer) ||
+            !_hasContinueEndpoint) {
           return;
         }
         _returnAttempted = true;

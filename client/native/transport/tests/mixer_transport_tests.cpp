@@ -332,6 +332,41 @@ void signedHeadroomBoundaries() {
         f.ack(f.sequence);
     }
 
+    // Both decks overload the master before a deliberate mute. The dry peer
+    // must return smoothly, whether zero lands at callback entry or inside it.
+    for (auto deck : {MixerDeck::A, MixerDeck::B}) {
+        const auto key = deck == MixerDeck::A ? a : b;
+        for (bool trim : {false, true}) for (bool splitAtMute : {false, true}) {
+            Fixture f(false, true);
+            for (uint32_t i = 0; i < extent; ++i) {
+                f.left[2*i] = f.right[2*i] = .75f;
+                f.left[2*i+1] = f.right[2*i+1] = -.375f;
+            }
+            assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, .5));
+            assert(f.engine.setMixerCue(f.next(), epoch, deck, key, true));
+            exact(f.render(ramp), 1.f, -.5f);
+            assert(trim ? f.engine.setMixerGain(f.next(), epoch, deck, key, 0)
+                        : f.engine.setMixerFader(f.next(), epoch, deck, key, 0));
+            const uint32_t muteFrames = trim ? 128 : ramp;
+            std::vector<float> master(2 * (muteFrames + 2)), cue(master.size());
+            const uint32_t first = splitAtMute ? muteFrames - 1 : muteFrames + 1;
+            f.engine.renderOutputWithCue(master.data(), cue.data(), first, epoch);
+            f.engine.renderOutputWithCue(master.data()+2*first, cue.data()+2*first,
+                                         muteFrames + 2 - first, epoch);
+            f.ack(f.sequence);
+            exact(cue, .75f, -.375f);
+            const auto before = master[2 * (muteFrames - 2)], at = master[2 * (muteFrames - 1)];
+            std::fprintf(stderr, "%s %s mute %s: %.9f -> %.9f\n", deck == MixerDeck::A ? "A" : "B",
+                         trim ? "trim" : "fader", splitAtMute ? "at callback entry" : "inside callback", before, at);
+            near(before, .75 * (1. + 1. / muteFrames)); // unity protection by the last overlap frame
+            for (uint32_t i = 0; i < muteFrames + 2; ++i) {
+                assert(master[2*i] <= 1.f && master[2*i+1] == -.5f * master[2*i]);
+                if (i) assert(std::abs(master[2*i] - master[2*i-2]) < .01f);
+                if (i >= muteFrames - 1) assert(master[2*i] == .75f);
+            }
+        }
+    }
+
     // Lose a real resident peer at true EOF. A quiet tail permits unity at
     // the exit, and B's retirement cannot duck the surviving deck.
     for (const uint32_t split : {511u, 512u, 513u}) {

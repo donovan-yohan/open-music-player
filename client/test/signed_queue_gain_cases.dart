@@ -8,6 +8,7 @@ enum _GainMode {
   nonIntegerActivate,
   wrongDiscoveryVersion,
   wrongDiscoveryKey,
+  continueEndpoints,
   versionLostOnWrite,
   oldAck,
 }
@@ -54,14 +55,30 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
       expect(old.trackId, target.trackId);
       final load = _rk('queue_dj_load_A_${target.queueItemId}');
       final dialOwner = tester.element(a);
+      final cont = _rk('queue_dj_continue');
+      final previousContinue = tester.widget<FilledButton>(cont).onPressed!;
+      final plays = [...f.plays];
       await tester.runAsync(() => tester.tapAt(at(-14)));
       await _routeUntil(tester, () => mixer.held.entered.isCompleted);
       expect(value(a), unity);
       expect(mixer.edits, [('A', 'gain', 0.0)]);
+      // Even a retained callback from before the pending mute cannot drain.
+      await tester.runAsync(() async => previousContinue());
+      expect(tester.widget<FilledButton>(cont).onPressed, isNull);
       await tester.tap(load);
       expect(f.wire.calls, isNot(contains('primaryStage')));
       mixer.release();
       await _routeUntil(tester, () => value(a) == '0.00×');
+
+      expect(tester.widget<FilledButton>(cont).onPressed, isNull,
+          reason: 'A is muted and B is vacant');
+      await tester.tap(cont);
+      await _routeFrames(tester);
+      expect(
+          f.wire.calls.where((m) => m.startsWith('primaryContinue')), isEmpty);
+      expect(mixer.cleanupCalls, isEmpty);
+      expect(f.plays, plays);
+      expect(state.signedQueueTransportInUse, true);
 
       final contact =
           await tester.startGesture(at(14), kind: ui.PointerDeviceKind.mouse);
@@ -109,13 +126,15 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
 // transport and Load requests still run through the recorded Runner fixture.
 // Match the shipping Gain dispatcher's full maps, not a UI-only test callback.
 final class _GainDispatch {
-  _GainDispatch(this.mode);
+  _GainDispatch(this.mode)
+      : sequence = mode == _GainMode.continueEndpoints ? 5 : 40;
 
   final _GainMode mode;
   final writes = <Map<String, dynamic>>[];
   final observations = <Map<String, dynamic>>[];
   final held = _Hold('mixerObserve', 'applied');
-  int sequence = 40;
+  int sequence;
+  final cleanupCalls = <String>[];
   bool loseVersion = false;
   Map<String, Object?>? offer;
   bool pendingFirst = true;
@@ -166,21 +185,33 @@ final class _GainDispatch {
         };
       case 'mixerSubmit':
         final side = args['slot'];
-        expectSync(side == 'A' || side == 'B', true);
-        final key = (side == 'A' ? a : b)!;
-        expectSync((key['sourceId'] as int) > 0, true);
-        expectSync((key['generation'] as int) > 0, true);
-        final op = args['operation'];
-        expectSync(['gain', 'eqHigh', 'filter'].contains(op), true);
-        expectSync(args, {
-          'token': token,
-          'outputEpoch': epoch,
-          'operation': op,
-          'slot': side,
-          'slot$side': key,
-          if (mode == _GainMode.physical) 'flx4Intent': 'trim-$side',
-          'value': args['value'],
-        });
+        if (mode == _GainMode.continueEndpoints &&
+            args['operation'] == 'crossfader') {
+          expectSync(args, {
+            'token': token,
+            'outputEpoch': epoch,
+            'operation': 'crossfader',
+            'slotA': a,
+            'slotB': b,
+            'value': args['value']
+          });
+        } else {
+          expectSync(side == 'A' || side == 'B', true);
+          final key = (side == 'A' ? a : b)!;
+          expectSync((key['sourceId'] as int) > 0, true);
+          expectSync((key['generation'] as int) > 0, true);
+          final op = args['operation'];
+          expectSync(['gain', 'eqHigh', 'filter'].contains(op), true);
+          expectSync(args, {
+            'token': token,
+            'outputEpoch': epoch,
+            'operation': op,
+            'slot': side,
+            'slot$side': key,
+            if (mode == _GainMode.physical) 'flx4Intent': 'trim-$side',
+            'value': args['value'],
+          });
+        }
         writes.add(args);
         return {
           'token': token,
@@ -209,8 +240,10 @@ final class _GainDispatch {
           'structuralSequence': sequence,
         };
       case 'park':
+        cleanupCalls.add(call.method);
         return {'token': token};
       case 'close':
+        cleanupCalls.add(call.method);
         return {'token': token, 'drained': true};
       default:
         return forward();
