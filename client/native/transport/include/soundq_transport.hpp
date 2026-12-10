@@ -359,6 +359,9 @@ public:
     // Zero frames cancels the ordinary pair, keeping outgoing at its current cursor.
     bool crossfade(uint64_t sequence, uint32_t outgoing, uint64_t outgoingGeneration,
                    uint32_t incoming, uint64_t incomingGeneration, uint64_t frames) noexcept;
+    // Pre-EOF only: consume Play against the exact paused/playing signed pair.
+    bool startEntrance(uint64_t sequence, uint64_t epoch, uint32_t incoming,
+                       const std::array<MasterSlotKey, 2>& slots) noexcept;
     // Admission is FIFO only. The renderer certifies both assignments, exact
     // traversal and zero-frame taps before consuming the one-shot live token.
     bool armNaturalHandoff(uint64_t sequence, uint32_t outgoing, uint64_t outgoingGeneration, uint64_t outgoingTraversal,

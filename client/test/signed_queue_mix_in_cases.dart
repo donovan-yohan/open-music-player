@@ -9,6 +9,7 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
       'retired preflight',
       'manual preflight',
       'manual blend',
+      'consumed refusal',
       'foreign Play'
     ]) {
       testWidgets('Mix in $side: $mode', (tester) async {
@@ -59,7 +60,7 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
                           : wire._peerCursor!['traversalRevision']);
                   starts++;
                   play = ++sim.frontier;
-                  if (left) sim._playA = play;
+                  if (left && mode != 'consumed refusal') sim._playA = play;
                   if (mode == 'pending start') {
                     held.complete();
                     await release.future;
@@ -103,12 +104,13 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
               if (!left && play != 0 && m == 'deckBObserve') {
                 return {
                   ...wire._peerCursor!,
-                  'playing': true,
+                  'playing': mode != 'consumed refusal',
                   'structuralSequence': sim.frontier,
                   'renderedFrames': 200010 + sim.frontier,
-                  'sourceFrame': 12.0,
-                  'appliedPlaySequence':
-                      mode == 'foreign Play' ? play - 1 : play
+                  'sourceFrame': mode == 'consumed refusal' ? 0.0 : 12.0,
+                  if (mode != 'consumed refusal')
+                    'appliedPlaySequence':
+                        mode == 'foreign Play' ? play - 1 : play
                 };
               }
               final value = await sim.handle(wire, call);
@@ -188,6 +190,24 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
                 () => Future<void>.delayed(const Duration(milliseconds: 1000)));
             expect(writes, hasLength(count));
             expect(times.length, mode == 'interrupt ramp' ? 1 : 0);
+          } else if (mode == 'consumed refusal') {
+            await _routeUntil(
+                tester,
+                () =>
+                    find.text('Mix in not applied').evaluate().isNotEmpty ||
+                    find
+                        .text('Deck $side transport not confirmed')
+                        .evaluate()
+                        .isNotEmpty);
+            expect(find.text('Mix in not applied'), findsOneWidget);
+            expect(times, isEmpty);
+            final manual = _rk('queue_dj_play_$side');
+            expect(tester.widget<IconButton>(manual).onPressed, isNotNull);
+            final verb = left ? 'primaryPlay' : 'deckBPlay';
+            final count = sim.calls.where((m) => m == verb).length;
+            await tap('queue_dj_play_$side');
+            await _routeUntil(tester,
+                () => sim.calls.where((m) => m == verb).length == count + 1);
           } else if (mode == 'ramp') {
             await _routeUntil(tester, () => writes.last.$2 == .5);
             expect(times.length, greaterThan(5));

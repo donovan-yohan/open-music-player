@@ -325,6 +325,8 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
   const bool idle = complete == h.structural;
   const bool assigned = deck.generation == s.generation && deck.identity == s.source_id;
   if (assigned) {
+    // A conditional entrance may have been consumed without applying Play.
+    if (deck.appliedPlaySequence && deck.appliedPlaySequence <= complete) d.play_admitted = true;
     const bool missing = !f.committed.covers(deck.sourceFrame, s.source_frames);
     s.flags = (missing ? static_cast<uint32_t>(SQ_TRANSPORT_FILE_NO_DATA) : 0u) |
               (deck.heldZero ? static_cast<uint32_t>(SQ_TRANSPORT_FILE_HELD_ZERO) : 0u);
@@ -1698,6 +1700,34 @@ static sq_transport_result control(sq_transport_device *h, uint64_t owner, uint3
 sq_transport_result sq_transport_control_v2(sq_transport_device *h, uint64_t owner, uint32_t slot,
     const sq_transport_command_v1 *c, uint64_t *sequence) {
   return control(h, owner, slot, c, sequence);
+}
+
+sq_transport_result sq_transport_entrance_play_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_entrance_play_v1 *c, uint64_t *sequence) {
+  if (!sequence) return SQ_TRANSPORT_INVALID;
+  *sequence = 0;
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!c || c->reserved || c->incoming >= SQ_TRANSPORT_SLOT_COUNT || !c->output_stream_epoch) return SQ_TRANSPORT_INVALID;
+  if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  if (h->pending()) return SQ_TRANSPORT_BUSY;
+  if (h->sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
+  std::array<tr::MasterSlotKey, 2> keys{};
+  for (uint32_t i = 0; i < keys.size(); ++i) {
+    const auto &d = h->slots[i];
+    const auto &k = c->slots[i];
+    if (!k.source_id || !k.generation || !k.traversal_revision) return SQ_TRANSPORT_INVALID;
+    if (k.source_id != d.source.identity || k.generation != d.source.generation) return SQ_TRANSPORT_STALE_SOURCE;
+    if (!d.explicit_commit || !d.file || d.file->retiring || d.file->state.phase != SQ_TRANSPORT_FILE_READY || d.top || d.rim)
+      return SQ_TRANSPORT_BAD_STATE;
+    keys[i] = {k.source_id, k.generation, k.traversal_revision};
+  }
+  if (!h->output.engine.startEntrance(h->sequence + 1, c->output_stream_epoch, c->incoming, keys)) return SQ_TRANSPORT_CORE_REJECTED;
+  *sequence = h->structural = ++h->sequence;
+  auto &file = *h->slots[c->incoming].file;
+  if (file.hotcue_window) file.hotcue_window->wanted = false;
+  if (file.cue_window) file.cue_window->wanted = false;
+  return SQ_TRANSPORT_OK;
 }
 
 sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device *h, uint64_t owner,

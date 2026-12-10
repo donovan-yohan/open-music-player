@@ -1156,42 +1156,71 @@ final class MacosSignedQueueTransport {
           min: max(initial.sequence, lease._pairFrontier) + 1);
       // Never resubmit. Observe even after manual takeover; consume only the
       // actual Play receipt for the original assignment and traversal.
-      if (left) {
-        var applied = false;
-        for (var i = 0; i < _SignedQueue._pairAttempts && owned(); ++i) {
-          final wire = await lease._command('primarySnapshot', a.wire);
-          if (!owned()) break;
-          final sample = primary?._read(wire) ?? lease._readSample(wire);
-          if (sample.sequence >= sequence) {
-            if (!_isStraightPlayApplication(sample, initial,
-                sequence: sequence,
-                frames: primary?._extent!.frames ?? lease._frames)) {
-              break;
-            }
-            if (sample.ready || sample.eof) {
-              if (primary == null && !lease._follows(sample)) break;
-              if (primary == null) {
-                lease._accept(sample);
-              } else {
-                primary._sample = sample;
-              }
-              applied = true;
-              break;
-            }
-          }
+      for (var i = 0; i < _SignedQueue._pairAttempts && owned(); ++i) {
+        final reply = left
+            ? await lease._command('primarySnapshot', a.wire)
+            : await peer._call('Observe');
+        if (!owned()) break;
+        if (!left && reply['straightPlayVetoed'] == true) {
+          lease._straight?.veto();
+        }
+        if (!left && reply['status'] == 'pending') {
           await Future<void>.delayed(lease.pollInterval);
+          continue;
         }
-        if (!applied) return SignedQueueMixerOutcome.uncertain;
-      } else {
-        final sample =
-            await peer._waitForCursor(sequence, owned, automaticFrom: initialB);
-        if (sample == null || !owned()) {
-          return SignedQueueMixerOutcome.uncertain;
+        if (!left && reply['status'] != 'cursor') break;
+        final b =
+            left ? null : peer._read(reply, straight: true, allowUnready: true);
+        final sample = b == null
+            ? (primary?._read(reply) ?? lease._readSample(reply))
+            : peer._straightSample(b);
+        if (sample.sequence >= sequence) {
+          // A consumed conditional Play can lose to the outgoing EOF. On its
+          // exact frontier an unchanged paused traversal with the old Play
+          // receipt is a refusal, not an unknown write. A later frontier or a
+          // changed receipt cannot establish that negative result.
+          if (sample.sequence == sequence &&
+              sample.epoch == initial.epoch &&
+              sample.traversal == initial.traversal &&
+              sample.frame == initial.frame &&
+              sample.rendered > initial.rendered &&
+              sample.endCount == initial.endCount &&
+              sample.ready &&
+              !sample.eof &&
+              !sample.cueAudition &&
+              !sample.playing &&
+              !sample.rendererPlaying &&
+              (initial.appliedPlaySequence == null
+                  ? !reply.containsKey('appliedPlaySequence')
+                  : reply['appliedPlaySequence'] is int &&
+                      sample.appliedPlaySequence ==
+                          initial.appliedPlaySequence)) {
+            entered = false;
+            return SignedQueueMixerOutcome.refused;
+          }
+          if (!_isStraightPlayApplication(sample, initial,
+              sequence: sequence,
+              frames: left
+                  ? (primary?._extent!.frames ?? lease._frames)
+                  : peer._extent!.frames)) {
+            break;
+          }
+          if (sample.ready || sample.eof) {
+            if (b != null) {
+              peer._sample = b;
+            } else if (primary != null) {
+              primary._sample = sample;
+            } else {
+              if (!lease._follows(sample)) break;
+              lease._accept(sample);
+            }
+            entered = false;
+            return SignedQueueMixerOutcome.applied;
+          }
         }
-        peer._sample = sample;
+        await Future<void>.delayed(lease.pollInterval);
       }
-      entered = false;
-      return SignedQueueMixerOutcome.applied;
+      return SignedQueueMixerOutcome.uncertain;
     } catch (_) {
       return SignedQueueMixerOutcome.uncertain;
     } finally {

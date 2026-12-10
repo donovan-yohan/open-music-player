@@ -182,6 +182,8 @@ struct SignedQueueNativeAPI {
   var hotCueWindow: HotCueWindow? = nil
   typealias PlayPause = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_play_pause_command_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
   var playPause: PlayPause? = nil
+  typealias EntrancePlay = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_entrance_play_v1>, UnsafeMutablePointer<UInt64>) -> sq_transport_result
+  var entrancePlay: EntrancePlay? = nil
   typealias PollPlay = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_play_snapshot_v1>) -> sq_transport_result
   var pollPlay: PollPlay? = nil
 
@@ -297,6 +299,7 @@ struct SignedQueueNativeAPI {
     api.playPause = twoSlot.flatMap { _ in
       try? symbol("sq_transport_play_pause_submit_v1", PlayPause.self)
     }
+    api.entrancePlay = try? symbol("sq_transport_entrance_play_submit_v1", EntrancePlay.self)
     api.measureWave = try? symbol("sq_transport_measure_waveform_fd_v1", MeasureWave.self)
     api.measureSpectralWave = try? symbol("sq_transport_measure_waveform_fd_v2", MeasureSpectralWave.self)
     api.pollPlay = twoSlot.flatMap { _ in
@@ -732,7 +735,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     var midiPlaying = false
     var firstPlayAcknowledged = false
     var lastGesture: UInt64 = 0
-    var ordinary: (sequence: UInt64, action: Queue.DeckBControl)?
+    var ordinary: (sequence: UInt64, action: Queue.DeckBControl, conditional: Bool)?
     var pendingTraversal: PendingTraversal?
     var traversalRimReturn: (anchor: FLX4DeckBAnchor, gesture: UInt64, traversal: UInt64)?
     // Per-B authority, not the host-wide FIFO frontier. Play/Pause and a rim
@@ -852,7 +855,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   var supportsDeckB: Bool { api.twoSlot != nil }
   var supportsPflInput: Bool { headphoneOutput != nil && api.headphoneRoute != nil }
   var supportsMixerGain: Bool { api.mixer?.gainSubmit != nil }
-  var supportsEntrance: Bool { supportsStraightPlay && api.mixer?.entranceSubmit != nil }
+  var supportsEntrance: Bool { supportsStraightPlay && api.entrancePlay != nil && api.mixer?.entranceSubmit != nil }
 
   var supportsStraightPlay: Bool {
     supportsDeckB && api.playPause != nil && api.pollPlay != nil && api.replacement != nil
@@ -1051,6 +1054,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       straightPrimaryPlay = nil
       if primaryKey == pending.key, read.output_stream_epoch == pending.key.epoch,
         sample.appliedPlaySequence == pending.sequence, read.traversal_revision == pending.traversal {
+        primaryPlayAdmitted = true
         playing = read.playing != 0
       }
     }
@@ -1518,7 +1522,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     switch request {
     case .start(let slot, let epoch, let a, let b, let traversal):
       let no = ["status": "unavailable"]
-      guard supportsEntrance, let submit = api.playPause, primaryOutputEpoch == epoch,
+      guard supportsEntrance, let submit = api.entrancePlay, primaryOutputEpoch == epoch,
         primaryKey?.source == a, let peer = standby, peer.source == b, peer.reachedReady,
         !peer.retiring, !replacingPrimary, peer.ordinary == nil, straightPrimaryPlay == nil,
         let read = try pollBoth(host, v2) else { return no }
@@ -1535,13 +1539,14 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
           t.device_result == SQ_DEVICE_OK.rawValue, sample.ready, !sample.eof, !t.cueHeld,
           t.source_frame < Double(state.file.source_frames), t.top_gesture == 0, t.rim_gesture == 0 else { return no }
       }
-      let target = left ? a : b
       guard incoming.transport.traversal_revision == traversal, incoming.transport.playing == 0,
         outgoing.transport.playing != 0,
         admit() else { return no }
-      var command = sq_transport_play_pause_command_v1(output_stream_epoch: epoch,
-        source_id: target.source, generation: target.generation, traversal_revision: traversal,
-        operation: UInt32(SQ_TRANSPORT_PLAY), slot: slot)
+      func key(_ t: sq_transport_snapshot_v1) -> sq_transport_entrance_slot_v1 {
+        .init(source_id: t.source_id, generation: t.generation, traversal_revision: t.traversal_revision)
+      }
+      var command = sq_transport_entrance_play_v1(output_stream_epoch: epoch,
+        slots: (key(read.slots.0.transport), key(read.slots.1.transport)), incoming: slot, reserved: 0)
       var sequence: UInt64 = 0
       guard let result = withEntrance({ submit(host, owner, &command, &sequence) }) else { return no }
       guard result == transportOK else {
@@ -1551,12 +1556,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       guard sequence > incoming.transport.completed_structural_sequence else { throw SignedQueueError("native_receipt") }
       straightPlayVetoed = true
       if left {
-        primaryPlayAdmitted = true
         straightPrimaryPlay = (.init(epoch: epoch, source: a), sequence, traversal)
       } else {
         peer.midiVisible = false
         peer.recordPeerCommand(sequence)
-        peer.ordinary = (sequence, .play)
+        peer.ordinary = (sequence, .play, true)
       }
       return ["status": "submitted", "sequence": Int64(sequence), "outputEpoch": Int64(epoch)]
     case .state(let stripVisit):
@@ -1609,7 +1613,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       let submit: SignedQueueNativeAPI.Mixer.Submit
       // The legacy submitters intentionally refuse Gain, even when EQ is available.
       if previous != nil {
-        guard let entranceSubmit = mixer.entranceSubmit else { return ["status": "unavailable"] }
+        guard supportsEntrance, let entranceSubmit = mixer.entranceSubmit else { return ["status": "unavailable"] }
         submit = entranceSubmit
       } else if command.operation == UInt32(SQ_TRANSPORT_MIXER_GAIN) {
         guard let gainSubmit = mixer.gainSubmit else { return ["status": "unavailable"] }
@@ -2426,7 +2430,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         b.traversalRimReturn = (old, t.rim_gesture, sequence)
       }
     }
-    observeDeckBInput(b, status)
+    observeDeckBInput(b, status, sampledPlayReceipt: false)
   }
 
   func deckBInput() -> FLX4DeckBInput? {
@@ -2523,7 +2527,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return (result == transportOK ? badState : result, 0)
   }
 
-  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt) {
+  private func observeDeckBInput(_ b: Standby, _ status: Queue.DeckBReceipt, sampledPlayReceipt: Bool = true) {
     // TOP_BEGIN reserves the next input traversal on admission. A passive
     // desktop read can still see the predecessor until that block completes.
     guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal,
@@ -2534,8 +2538,13 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       guard cursor.completed >= ordinary.sequence, !inGesture else { return }
       switch ordinary.action {
       case .play:
-        guard cursor.playing || Sample(transport: t, file: .init()).eof else { return }
-        b.firstPlayAcknowledged = true
+        if ordinary.conditional {
+          guard sampledPlayReceipt else { return }
+          if cursor.appliedPlaySequence == ordinary.sequence { b.firstPlayAcknowledged = true }
+        } else {
+          guard cursor.playing || Sample(transport: t, file: .init()).eof else { return }
+          b.firstPlayAcknowledged = true
+        }
       case .pause:
         guard !cursor.playing else { return }
       case .seekPaused(let frame):
@@ -2946,7 +2955,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         guard sequence > cursor.completed else { throw SignedQueueError("native_receipt") }
         b.midiVisible = false
         b.recordPeerCommand(sequence)
-        b.ordinary = (sequence, playing ? .play : .pause)
+        b.ordinary = (sequence, playing ? .play : .pause, false)
       case SQ_TRANSPORT_STALE_TRAVERSAL: try check(result, code: "stale_traversal")
       case SQ_TRANSPORT_STALE_EPOCH: try check(result, code: "stale_epoch")
       case SQ_TRANSPORT_STALE_SOURCE: try check(result, code: "stale_source")
@@ -2998,7 +3007,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
             b.base = command.value
           }
         case .play, .pause, .seekPaused:
-          b.ordinary = (sequence, action)
+          b.ordinary = (sequence, action, false)
         }
       }
     case .stage, .detach: preconditionFailure("handled above")
@@ -4574,10 +4583,8 @@ final class SignedQueueTransport {
         guard let result = flx4.withOwnedDriver(claim: claim, { _ in
           Result {
             func admit() -> Bool {
-              if case .start = request { return mixInRoute.map(self.flx4.admitsDesktopTempo) == true }
-              if case .submit(_, .some) = request {
-                return mixInRoute.map(self.flx4.admitsDesktopTempo) == true && !self.flx4.hasPendingPhysicalCrossfader
-              }
+              // Automated requests take their route, CUE and physical fader
+              // decision together in withEntrance, immediately around enqueue.
               guard let flx4Intent else { return true }
               guard case .submit(let command, _) = request else { return false }
               let a = command.slots.0, b = command.slots.1

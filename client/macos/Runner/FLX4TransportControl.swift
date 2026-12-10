@@ -589,9 +589,15 @@ final class FLX4TransportControl {
   // Capture before the staging hop, without waiting for the native owner.
   func captureDesktopTempoRoute() -> DesktopTempoRoute? { inbox.desktopTempoRoute }
 
+  #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+  var beforeEntranceLockForTest: (() -> Void)?
+  #endif
   // No MIDI binding or AppKit focus is needed for an on-screen fader.
   func withEntrance(_ route: DesktopTempoRoute?, submit: () -> sq_transport_result) -> sq_transport_result? {
-    inbox.withEntrance(route, submit: submit)
+    #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+    beforeEntranceLockForTest?()
+    #endif
+    return inbox.withEntrance(route, submit: submit)
   }
 
   func admitsDesktopTempo(_ route: DesktopTempoRoute) -> Bool {
@@ -1237,7 +1243,7 @@ final class FLX4TransportControl {
     }
     func withEntrance(_ route: DesktopTempoRoute?, submit: () -> sq_transport_result) -> sq_transport_result? {
       lock.lock(); defer { lock.unlock() }
-      guard inputRouted, route?.request == routeRequest else { return nil }
+      guard inputRouted, route?.request == routeRequest, physicalCrossfaderLocked() == nil else { return nil }
       func blocks(_ intent: BasicIntent) -> Bool {
         if case .transportCue(let contact, _) = intent.action { return discreteHeld.contains(contact) }
         return false
@@ -1520,6 +1526,10 @@ final class FLX4TransportControl {
     func physicalCrossfader() -> FLX4PhysicalCrossfader? {
       lock.lock()
       defer { lock.unlock() }
+      return physicalCrossfaderLocked()
+    }
+
+    private func physicalCrossfaderLocked() -> FLX4PhysicalCrossfader? {
       guard nativeCrossfader, let input = basicPending[.crossfader] else { return nil }
       guard basicCurrent(input, now: clock()), let a = input.a, let b = input.b,
         a.visit == basicVisit, b.visit == basicVisit, let value = input.action.value else {

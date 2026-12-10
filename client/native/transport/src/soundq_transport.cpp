@@ -86,7 +86,7 @@ struct Ramp {
         else if (remaining != 0) value += step;
     }
 };
-enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer, NaturalHandoff };
+enum class EnvelopeKind { Command, AssignPaged, Window, WindowRate, Unassign, ScheduleInstall, ScheduleBind, ScheduleTransport, Scratch, Sync, TempoHandoff, TempoUnchanged, Crossfade, StemBind, StemGain, StemRetire, StemWindow, Mixer, EntrancePlay, NaturalHandoff };
 struct NaturalCut {
     NaturalHandoffGate* gate = nullptr;
     uint64_t token = 0, outGeneration = 0, inGeneration = 0, outTraversal = 0, inTraversal = 0;
@@ -120,6 +120,7 @@ struct Envelope {
     bool hotCuePlaying = false;
     MixerChange mixer{};
     NaturalCut cut{};
+    struct { uint64_t epoch; std::array<MasterSlotKey, 2> slots; } entrance{};
     std::array<uint64_t, 4> retiredGenerations{}; // ScheduleInstall
 };
 struct WindowAttempt {
@@ -1070,6 +1071,18 @@ struct Engine::Impl {
             applyStem(envelope);
         } else if (envelope.kind == EnvelopeKind::Mixer) {
             applyMixer(envelope);
+        } else if (envelope.kind == EnvelopeKind::EntrancePlay) {
+            bool eligible = !schedule && mixerEpoch == envelope.entrance.epoch;
+            for (uint32_t i = 0; i < 2; ++i) {
+                const auto& d = decks[i];
+                const MasterSlotKey current{d.source.identity, d.generation, d.traversalRevision};
+                eligible = eligible && current == envelope.entrance.slots[i] && d.playing == (i != c.deck) &&
+                    !d.scratching && d.cueReturnFrame < 0 && !d.atEnd && d.residentAt(d.cursor);
+            }
+            if (eligible) {
+                naturalCut = {};
+                apply(c, nullptr, nullptr);
+            } else reject(); // Advance the consumed frontier, never the applied Play receipt.
         } else if(envelope.kind==EnvelopeKind::NaturalHandoff) {
             const auto& cut=envelope.cut;
             if (cut.gate->live(cut.token) && naturalPair(cut) && decks[cut.out].playing &&
@@ -1511,6 +1524,23 @@ Engine::Engine(uint32_t outputRate) {
     impl_ = std::make_unique<Impl>(outputRate);
 }
 Engine::~Engine() = default;
+
+bool Engine::startEntrance(uint64_t sequence, uint64_t epoch, uint32_t incoming,
+                           const std::array<MasterSlotKey, 2>& slots) noexcept {
+    auto& p = *impl_;
+    if (p.producerSchedule || incoming >= 2 || !epoch || sequence <= p.admittedSequence) return p.reject();
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto& d = p.producerDecks[i];
+        const auto& key = slots[i];
+        if (!d.signedPerformance || d.gesture || key.identity != d.identity || key.generation != d.generation ||
+            !key.traversalRevision || key.traversalRevision >= sequence) return p.reject();
+    }
+    Envelope e;
+    e.kind = EnvelopeKind::EntrancePlay;
+    e.command = {Operation::Play, incoming, sequence, slots[incoming].generation};
+    e.entrance = {epoch, slots};
+    return p.enqueue(e, p.producerDecks[incoming]);
+}
 
 bool Engine::submit(const Command& c) noexcept {
     return submitCommand(c, nullptr, nullptr);

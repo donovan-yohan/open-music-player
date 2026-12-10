@@ -616,6 +616,18 @@ typedef struct sq_transport_play_pause_command_v1 {
 SQ_API sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_play_pause_command_v1 *command, uint64_t *sequence);
 
+/* Automatic pre-EOF Mix In only. Both traversals must still be eligible at
+ * dequeue. OK reserves a structural sequence, not a Play receipt. After the
+ * consuming block poll_play_v1 reports that sequence only if Play applied. */
+typedef struct sq_transport_entrance_slot_v1 { uint64_t source_id, generation, traversal_revision; } sq_transport_entrance_slot_v1;
+typedef struct sq_transport_entrance_play_v1 {
+  uint64_t output_stream_epoch;
+  sq_transport_entrance_slot_v1 slots[SQ_TRANSPORT_SLOT_COUNT];
+  uint32_t incoming, reserved;
+} sq_transport_entrance_play_v1;
+SQ_API sq_transport_result sq_transport_entrance_play_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_entrance_play_v1 *command, uint64_t *sequence);
+
 /* Transport CUE reuses the fixed coordinate receipt shape, not the hot-cue
  * command or journal. In the CUE functions, command.reserved carries its
  * operation; v1 accepts only PRESS or RELEASE. PRESS jumps and starts a momentary preview if paused, or

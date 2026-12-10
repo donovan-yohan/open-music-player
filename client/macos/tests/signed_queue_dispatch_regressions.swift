@@ -7,7 +7,7 @@
 // Pass a WAV except for these directory-based modes:
 //   manual-pick-a/b: the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE.
 //   four-beat-*: SOUNDQ_FOUR_BEAT_BRIDGE capture with A.wav, B.wav and requests.json.
-//   flx4-transport-cue, cue-mix-* and cue-cutoff-*: primary.wav and peer.wav.
+//   flx4-transport-cue, entrance-*, cue-mix-* and cue-cutoff-*: primary.wav and peer.wav.
 // Use a private TMPDIR and a fake-only bundle.
 import CoreMIDI
 import Darwin
@@ -64,6 +64,8 @@ private var file: sq_transport_file_state_v1?
 private var raceOperation: UInt32?
 private var raceRead: sq_transport_snapshot_v1?
 private var pair: sq_transport_snapshot_v2?
+private var lastEntrancePoll: sq_transport_play_snapshot_v1?
+private var auditEntrance = false
 private var mixerHost: (OpaquePointer, UInt64)?
 private var playbackCalls = [(command: sq_transport_play_pause_command_v1, result: sq_transport_result, sequence: UInt64)]()
 private var primaryPlays = [(source: UInt64, generation: UInt64, sequence: UInt64)]()
@@ -147,6 +149,7 @@ private final class PacketOrderLock: NSLock, @unchecked Sendable {
     super.lock()
   }
 }
+private var beforeEntranceEnqueue: (() -> Void)?
 private var beforePairPoll: (() -> Void)?
 private var beforePrimaryTempoControl: (() -> Void)?
 
@@ -209,7 +212,11 @@ private func wrap(_ api: API) -> API {
         mixAdmitted.signal()
       }
       return result
-    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit, entranceSubmit: original.entranceSubmit)
+    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit, entranceSubmit: original.entranceSubmit == nil ? nil : { h, owner, cmd, seq in
+      let hook = locked { let f = beforeEntranceEnqueue; beforeEntranceEnqueue = nil; return f }
+      hook?()
+      return native.mixer!.entranceSubmit!(h, owner, cmd, seq)
+    })
   } : api.mixer
   let terminalClose: API.TerminalClose? = api.terminalClose == nil ? nil : { h, owner, epoch, receipt in
     let before = locked { let f = beforeTerminalDrain; beforeTerminalDrain = nil; return f }
@@ -235,6 +242,7 @@ private func wrap(_ api: API) -> API {
     close: api.close, terminalClose: terminalClose, vacantClose: api.vacantClose, twoSlot: v2,
     mixer: auditMix, headphoneRoute: api.headphoneRoute, manualLoop: api.manualLoop, loopRangeSubmit: api.loopRangeSubmit, hotCue: auditCue,
     replacement: api.replacement, vacantReplacement: api.vacantReplacement)
+  wrapped.entrancePlay = api.entrancePlay
   wrapped.masterReader = api.masterReader
   wrapped.transportCue = api.transportCue
   wrapped.stagedTransportCue = api.stagedTransportCue
@@ -270,6 +278,7 @@ private func wrap(_ api: API) -> API {
       let result = native.pollPlay!(h, owner, out)
       if result == SQ_TRANSPORT_OK {
         recordPoll(out.pointee.snapshot, h, owner)
+        if auditEntrance { locked { lastEntrancePoll = out.pointee } }
         if traceLiveDeck && locked({ wrongFailedAssignment }) {
           need(out.pointee.snapshot.slots.1.file.phase == SQ_TRANSPORT_FILE_FAILED, "rekey only a real failed B read")
           out.pointee.snapshot.slots.1.file.assignment_sequence += 1
@@ -365,7 +374,8 @@ private struct ManualPickPCM {
                  "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock", "flx4-pfl-raw-up-before-submit",
                  "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
-                 "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
+                 "entrance-eof-a", "entrance-eof-b", "entrance-play-first-a", "entrance-play-first-b",
+                 "entrance-packet-first", "entrance-write-first", "entrance-packet-before-start", "cue-mix-before-paired-play", "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
                  "flx4-cold-b", "flx4-cue-before", "flx4-cue-rebase", "flx4-cue-route",
                  "keyed-flx4-rim-burst", "keyed-flx4-rim-after-up-held", "keyed-flx4-rim-after-up-snapshot",
@@ -388,10 +398,13 @@ private struct ManualPickPCM {
     let hotCue = evictedCue || mode == "flx4-hotcue" || mode == "flx4-cold-b" || audit.hasPrefix("cue-")
     let legacyLaw = mode == "flx4-basic-legacy-law"
     let wakeMix = mode.hasPrefix("flx4-crossfader-")
-    traceMix = wakeMix
     let fourBeat = mode.hasPrefix("four-beat-")
     let pflCase = mode.hasPrefix("flx4-pfl")
-    let cueEligibility = mode.hasPrefix("cue-mix-") || mode.hasPrefix("cue-cutoff-")
+    let entrance = mode.hasPrefix("entrance-")
+    auditEntrance = entrance
+    let faderRace = ["entrance-packet-first", "entrance-write-first", "entrance-packet-before-start"].contains(mode)
+    traceMix = wakeMix || faderRace
+    let cueEligibility = entrance || mode.hasPrefix("cue-mix-") || mode.hasPrefix("cue-cutoff-")
     let transportCue = mode == "flx4-transport-cue" || cueEligibility
     let basic = fourBeat || pflCase || transportCue || mode == "flx4-manual-loop" || mode == "flx4-basic" || legacyLaw || hotCue || wakeMix
     let keyed = mode.hasPrefix("keyed-")
@@ -762,7 +775,7 @@ private struct ManualPickPCM {
       try route(true)
       let visitId: Int64 = wakeMix ? 2 : 1
       var visit = leased.merging(["visit": visitId]) { x, _ in x }
-      if wakeMix, active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
+      if wakeMix || faderRace, active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
       func poll() throws -> Wire { try dispatch("flx4Input", visit).get() }
       let aKey: [String: Int64] = ["sourceId": 19, "generation": 5]
       let aWire = leased.merging(aKey) { x, _ in x }.merging(["outputEpoch": epoch]) { x, _ in x }
@@ -856,8 +869,8 @@ private struct ManualPickPCM {
       }
       try idle("arm exact paused A")
       if transportCue {
-        let legacy = mode == "cue-mix-legacy"
-        need(legacy ? active["transportCueVersion"] == nil : active["transportCueVersion"] as? Int == 1, "cue capability")
+        let legacy = mode == "cue-mix-legacy" || mode == "cue-mix-before-paired-play"
+        need(mode == "cue-mix-legacy" ? active["transportCueVersion"] == nil : active["transportCueVersion"] as? Int == 1, "cue capability")
         let bRev = try configure(bID, throughWire: true)
         try idle("arm both assigned decks")
         if cueEligibility {
@@ -882,6 +895,132 @@ private struct ManualPickPCM {
             let traversal = (deck == "A" ? slots.0 : slots.1).transport.traversal_revision
             return try dispatch("mixerStartIncoming", pairKeys.merging(["slot": deck,
               "traversalRevision": Int64(traversal)]) { x, _ in x }).get()
+          }
+          if entrance {
+            func manualPlay(_ deck: String) throws {
+              if deck == "A" { _ = try dispatch("play", leased, pump: true).get() }
+              else {
+                let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": bRev]) { x, _ in x }).get()
+                need(status(play) == "submitted", "independent ordinary B Play"); tick(1)
+                try expectPlayback(true, bRev, bRev, number(play,"sequence"))
+              }
+            }
+            if faderRace {
+              let beforeStart = mode == "entrance-packet-before-start"
+              try manualPlay("A"); if !beforeStart { try manualPlay("B") }
+              let cut = number(try fader(0), "sequence")
+              let packetFirst = beforeStart || mode == "entrance-packet-first"
+              let delivered = DispatchSemaphore(value: 0)
+              let packet = { DispatchQueue.global().async(execute: DispatchWorkItem {
+                send([[0xb6,0x1f,127]]); delivered.signal()
+              }) }
+              #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+              if packetFirst {
+                flx4.beforeEntranceLockForTest = {
+                  packetLock.beforeNextLock {
+                    packet(); need(delivered.wait(timeout: .now()+3) == .success, "packet captured before entrance lock")
+                  }
+                }
+              } else {
+                locked { beforeEntranceEnqueue = {
+                  // Automatic owns the lock at its bounded write, while the actual packet
+                  // is entering that same lock. Never wait here for packet completion.
+                  let attempting = DispatchSemaphore(value: 0)
+                  packetLock.beforeNextLock { attempting.signal() }
+                  packet(); need(attempting.wait(timeout: .now()+3) == .success, "port entered during automatic enqueue")
+                } }
+              }
+              #endif
+              var args = pairKeys; args["operation"] = "crossfader"; args["value"] = 0.5; args["previousCrossfader"] = cut
+              let result = beforeStart ? try start("B") : try dispatch("mixerEntrance", args).get()
+              #if SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS
+              flx4.beforeEntranceLockForTest = nil
+              #endif
+              print("\(mode) automatic=\(result) prior=\(cut)")
+              if packetFirst {
+                need(status(result) == "unavailable" && result["sequence"] == nil, "packet won before FIFO admission")
+                try stereo(1, 0, true, !beforeStart)
+              } else {
+                need(status(result) == "submitted" && number(result,"sequence") == cut+1, "automatic FIFO admission won first")
+                need(delivered.wait(timeout: .now()+3) == .success, "packet captured after automatic enqueue")
+                need(try status(mixerAck(cut+1)) == "pending", "no early automatic ACK")
+                tick(256); tick(256)
+                need(try status(mixerAck(cut+1)) == "applied", "first admission applied")
+                try stereo(1, 1, true, true)
+              }
+              flx4.service()
+              let seq = cut + (packetFirst ? 1 : 2)
+              need(try poll()["crossfader"] == nil, "physical admission is not an ACK")
+              tick(256); tick(256)
+              let physical = try poll()["crossfader"] as? Wire
+              need(physical?["value"] as? Double == 1 && physical?["sequence"] as? Int64 == seq &&
+                physical?["structuralSequence"] as? Int64 == seq && physical?["outputEpoch"] as? Int64 == epoch,
+                "sole exact physical ACK: \(String(describing:physical))")
+              try stereo(0, 1, true, !beforeStart)
+              if beforeStart {
+                try manualPlay("B"); try stereo(0, 1, true, true)
+              }
+              need(try status(dispatch("mixerEntrance", args).get()) == "unavailable", "old automatic CAS cannot override movement")
+              _ = try fader(0); try stereo(1, 0, true, true)
+              try finish(); print("PASS \(mode) physical=\(seq) samples=\(checked)"); return
+            }
+            // side is incoming. Both endpoint files are resident, with independent stereo data.
+            let wins = mode.hasPrefix("entrance-play-first-")
+            _ = try fader(left ? 1 : 0); try manualPlay(other)
+            let pcm = left ? bPCM : aPCM
+            func incoming() throws -> Wire {
+              try dispatch(left ? "primarySnapshot" : "deckBObserve", left ? aWire : bWire).get()
+            }
+            while true {
+              _ = try dispatch("mixerState", leased).get()
+              let pos = locked { Int((left ? pair!.slots.1 : pair!.slots.0).transport.source_frame) }
+              let leftToPlay = pcm.frames - 1 - pos
+              need(leftToPlay >= 0, "must not pass last real outgoing frame")
+              if leftToPlay == 0 { break }; tick(UInt32(min(256,leftToPlay)))
+            }
+            if !wins { need(holdSigned(1, 1) == 0, "crossing callback captured pre-Play FIFO head") }
+            let result = try start(side)
+            need(status(result) == "submitted", "Play admitted before EOF publication: \(result)")
+            let seq = number(result,"sequence"), before = try incoming()
+            need(number(before,"structuralSequence") < seq && before["appliedPlaySequence"] == nil &&
+              before["playing"] as? Bool == false, "admission is not application")
+            func freshPlay() throws -> (sq_transport_slot_state_v2, UInt64) {
+              // B Observe performs an uncached native pair/Play poll on the owner lane.
+              _ = try dispatch("deckBObserve", bWire).get()
+              return locked {
+                let p = lastEntrancePoll!
+                return left ? (p.snapshot.slots.0, p.applied_play_sequences.0) : (p.snapshot.slots.1, p.applied_play_sequences.1)
+              }
+            }
+            let (admitted, oldPlay) = try freshPlay()
+            need(admitted.transport.accepted_structural_sequence == UInt64(seq) &&
+              admitted.transport.completed_structural_sequence < UInt64(seq) && oldPlay == 0, "exact pending native Play")
+            func crossingPCM() { for ch in 0..<2 {
+              need(sample(UInt32(ch)) == pcm.sample(Double(pcm.frames-1),ch), "last outgoing stereo frame")
+            } }
+            if !wins { finishSigned(); crossingPCM() }
+            need(holdSigned(1, 3) == 0, "hold consuming callback after snapshot, before completion")
+            let (held, earlyPlay) = try freshPlay()
+            need(held.transport.completed_structural_sequence < UInt64(seq) && earlyPlay == 0,
+              "published snapshot never acknowledges an unreturned block")
+            finishSigned()
+            if wins { crossingPCM() } else { need(sample(0) == 0 && sample(1) == 0, "silence just after EOF") }
+            var observed = try incoming()
+            try wait("fresh post-block incoming frontier") {
+              if number(observed,"structuralSequence") >= seq { return true }
+              observed = try incoming(); return false
+            }
+            let frame = observed["sourceFrame"] as? Double
+            print("\(mode) seq=\(seq) frontier=\(number(observed,"structuralSequence")) applied=\(String(describing: observed["appliedPlaySequence"])) cursor=\(String(describing:frame))")
+            need(number(observed,"structuralSequence") == seq && observed["playing"] as? Bool == wins &&
+              frame == (wins ? 1 : 0) && observed["appliedPlaySequence"] as? Int64 == (wins ? seq : nil),
+              "only a callback with an ordinary playing outgoing deck starts its peer")
+            // Expose incoming master even when the rejected target would otherwise be inaudible.
+            _ = try fader(left ? 0 : 1); try stereo(left ? 1 : 0, left ? 0 : 1, left && wins, !left && wins)
+            if !wins {
+              try manualPlay(side); try stereo(left ? 1 : 0, left ? 0 : 1, left, !left)
+            }
+            try finish(); print("PASS \(mode) samples=\(checked)"); return
           }
           if legacy {
             _ = try dispatch("play", leased, pump: true).get()
