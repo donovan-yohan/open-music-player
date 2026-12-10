@@ -327,10 +327,10 @@ jobs:
           gradle-version: '9.1.0'
       - run: scripts/build native-android
       - name: Test exact settled restore cursor (Cursor6)
+        id: native-cursor
         run: |
           python3 -B <<'PY'
           import os
-          import shlex
           from pathlib import Path
           import shutil
           import subprocess
@@ -359,9 +359,83 @@ jobs:
           os.environ.setdefault('TMPDIR', str(output))
           env = dict(os.environ, SOUNDQ_KOTLINC=str(launcher))
           subprocess.run([sys.executable, '-B', 'native/tests/queue_restore_cursor_regressions.py', '--source-root', str(Path.cwd()), '--output', str(output / 'cursor')], env=env, check=True)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              print(f'root={output}', file=stream)
+          PY
+      - name: Test native SDK cache admission
+        run: python3 -B native/tests/test_ci_robolectric_sdk.py
+      - name: Look up Native Robolectric cache
+        id: native-sdk-lookup
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/native-robolectric-cache
+          key: soundq-native-robolectric-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/tests/ci_robolectric_sdk.py') }}
+          lookup-only: true
+      - name: Restore Native Robolectric cache
+        id: native-sdk-restore
+        if: steps.native-sdk-lookup.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/native-robolectric-cache
+          key: ${{ steps.native-sdk-lookup.outputs.cache-primary-key }}
+          fail-on-cache-miss: true
+      # Bootstrap only: the Compose cache has the same API 34 JAR, not native's API 35.
+      - name: Look up existing Compose SDK donor
+        id: donor-lookup
+        if: runner.environment == 'github-hosted' && steps.native-sdk-lookup.outputs.cache-hit == ''
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/compose-robolectric-cache
+          key: soundq-compose-robolectric-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('android/ci/compose_robolectric.py') }}
+          lookup-only: true
+      - name: Restore existing Compose SDK donor
+        id: donor-restore
+        if: steps.donor-lookup.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/compose-robolectric-cache
+          key: ${{ steps.donor-lookup.outputs.cache-primary-key }}
+          fail-on-cache-miss: true
+      - name: Admit native runtime and compile resources
+        id: native-sdk
+        env:
+          NATIVE_CURSOR_ROOT: ${{ steps.native-cursor.outputs.root }}
+          NATIVE_CACHE_KEY: ${{ steps.native-sdk-lookup.outputs.cache-primary-key }}
+          NATIVE_CACHE_LOOKUP: ${{ steps.native-sdk-lookup.outputs.cache-hit }}
+          NATIVE_CACHE_RESTORED: ${{ steps.native-sdk-restore.outputs.cache-hit }}
+          COMPOSE_CACHE_KEY: ${{ steps.donor-lookup.outputs.cache-primary-key }}
+          COMPOSE_CACHE_LOOKUP: ${{ steps.donor-lookup.outputs.cache-hit }}
+          COMPOSE_CACHE_RESTORED: ${{ steps.donor-restore.outputs.cache-hit }}
+        run: exec python3 -B native/tests/ci_robolectric_sdk.py
+      - name: Save verified Native Robolectric cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-sdk.outcome == 'success' && steps.native-sdk-lookup.outputs.cache-hit == ''
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/native-robolectric-cache
+          key: ${{ steps.native-sdk-lookup.outputs.cache-primary-key }}
+      - name: Test native Android Library, Queue and registration
+        if: success() && steps.native-sdk.outcome == 'success'
+        env:
+          NATIVE_CURSOR_ROOT: ${{ steps.native-cursor.outputs.root }}
+          NATIVE_SDK_DIR: ${{ steps.native-sdk.outputs.stage }}
+        run: |
+          python3 -B <<'PY'
+          import os
+          from pathlib import Path
+          import shlex
+          import subprocess
+          import sys
+
+          output = Path(os.environ['NATIVE_CURSOR_ROOT'])
+          launcher = output / 'kotlinc'
+          os.environ.setdefault('TMPDIR', str(output))
+          env = dict(os.environ, SOUNDQ_KOTLINC=str(launcher))
           sys.path.insert(0, str(Path.cwd() / 'native/tests'))
-          from ci_robolectric_sdk import report_presentation_failure, stage_sdk
-          sdk_dir = stage_sdk(output)
+          from ci_robolectric_sdk import report_presentation_failure
+          sdk_dir = os.environ['NATIVE_SDK_DIR']
+          if not sdk_dir:
+              raise SystemExit('Native SDK stage was not admitted')
           sdk_args = shlex.quote(f'-Drobolectric.dependency.dir={sdk_dir}')
           # Production Library admission and retained Queue disclosure use the
           # installed compiler; the preceding SDK build compiles the full shell.
