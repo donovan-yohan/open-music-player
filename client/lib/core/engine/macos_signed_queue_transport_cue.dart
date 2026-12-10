@@ -9,7 +9,7 @@ final class MacosSignedQueueTransportCue extends ChangeNotifier {
   Timer? _retiringTimer;
   SignedQueueFLX4Command? _physical;
   _HotCueKey? _ready, _contact;
-  Object? _pressId;
+  String? _pressId;
   double _target = 0;
   int? _sequence;
   bool _released = false, _observing = false, _returning = false;
@@ -64,7 +64,7 @@ final class MacosSignedQueueTransportCue extends ChangeNotifier {
     _released = _observing = _returning = _staging = _staged = false;
     _sequence = null;
     // A retained release owns only this capture, never a later press.
-    final contact = _pressId = Object();
+    final contact = _pressId = _newSignedQueueId();
     notifyListeners(); // Fence competing actions before a pending Press RPC.
     unawaited(_poll());
     return () {
@@ -93,6 +93,7 @@ final class MacosSignedQueueTransportCue extends ChangeNotifier {
         'traversalRevision': captured.traversal,
         'targetFrame': _target,
         'operation': operation,
+        'contactId': _pressId!,
       };
 
   void _finish() {
@@ -167,7 +168,15 @@ final class MacosSignedQueueTransportCue extends ChangeNotifier {
       if (wire.length == 3) {
         if (status == 'pending' && submit) {
           _observing = false; // positively not queued
-        } else if (status == 'not_submitted' ||
+        } else if (status == 'not_submitted' &&
+            !submit &&
+            _returning &&
+            _sequence == null &&
+            _key!.traversal <= captured.traversal) {
+          // Only authoritative nonadmission can rearm this exact Release. A
+          // passive cursor may lag the Press ACK; never recapture its key.
+          _observing = false;
+        } else if ((status == 'not_submitted' && _sequence == null) ||
             status == 'superseded' ||
             status == 'unavailable') {
           _finish();

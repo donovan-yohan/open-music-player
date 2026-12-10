@@ -2,17 +2,20 @@ part of 'signed_queue_core_test.dart';
 
 void _transportCueRouteCase(TestWidgetsFlutterBinding binding) {
   _mountedTransportCue(binding);
+  _mountedTransportCue(binding, rolling: true);
   for (final side in ['A', 'B']) {
     _mountedTransportCue(binding, audition: side);
   }
 }
 
 void _mountedTransportCue(TestWidgetsFlutterBinding binding,
-    {String? audition}) {
+    {String? audition, bool rolling = false}) {
   testWidgets(
-      audition == null
-          ? 'mounted Queue transport CUE: linked pointer and FLX4 release on both decks'
-          : 'mounted Queue transport CUE $audition fences Continue and Mix in',
+      rolling
+          ? 'mounted rolling A transport CUE needs no Release'
+          : audition == null
+              ? 'mounted Queue transport CUE: linked pointer and FLX4 release on both decks'
+              : 'mounted Queue transport CUE $audition fences Continue and Mix in',
       (tester) async {
     _retirementContactViewport(tester);
     await loadFlightFonts(tester);
@@ -24,6 +27,11 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
         seq = <String, int>{},
         reads = <String, int>{};
     final contacts = <String, String>{};
+    final ordinaryPlaying = <String, bool>{};
+    final auditions = <String, bool>{};
+    bool loseRelease = false, releaseNotSubmitted = false;
+    bool loseAdmittedRelease = false, observeUnknownRelease = false;
+    Map<String, dynamic>? unsubmittedRelease;
     final submissions = <Map<String, dynamic>>[];
     var serial = audition == null ? 41 : 1000,
         closes = 0,
@@ -57,27 +65,34 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
             'targetFrame': args['targetFrame'],
             'operation': args['operation']
           };
-          Map<String, dynamic> cursor(Map reply, String side) => {
-                ...Map<String, dynamic>.from(reply),
-                'traversalRevision': rev[side],
-                'structuralSequence': audition == null ? 1000 : serial,
-                'renderedFrames': 2000,
-                if (audition != null && side == 'B') 'playing': bPlays,
-                if (audition == side &&
-                    (rawAudition || (preflight && injectFresh))) ...{
-                  'cueAudition': true,
-                  'playing': false,
-                  if (side == 'A') 'rendererPlaying': true,
-                },
-              };
+          Map<String, dynamic> cursor(Map reply, String side) {
+            ordinaryPlaying[side] = side == 'B' && audition != null
+                ? bPlays
+                : reply['playing'] == true;
+            return {
+              ...Map<String, dynamic>.from(reply),
+              'traversalRevision': rev[side],
+              'structuralSequence': audition == null ? 1000 : serial,
+              'renderedFrames': 2000,
+              if (audition != null && side == 'B') 'playing': bPlays,
+              if (audition == side &&
+                  (rawAudition || (preflight && injectFresh))) ...{
+                'cueAudition': true,
+                'playing': false,
+                if (side == 'A') 'rendererPlaying': true,
+              },
+            };
+          }
+
+          if (call.method == 'primarySnapshot') {
+            preflight = injectFresh;
+            final base = await wire.handle(
+                MethodCall('snapshot', {'token': args['token']})) as Map;
+            if (preflight && audition == 'A') freshRead = true;
+            return cursor(base, 'A');
+          }
           if (audition != null) {
             switch (call.method) {
-              case 'primarySnapshot':
-                preflight = injectFresh;
-                final base = await wire.handle(
-                    MethodCall('snapshot', {'token': args['token']})) as Map;
-                if (preflight && audition == 'A') freshRead = true;
-                return cursor(base, 'A');
               case 'deckBObserve' when bCursor != null:
                 if (preflight && audition == 'B') freshRead = true;
                 return cursor(bCursor!, 'B');
@@ -150,6 +165,12 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
                       'traversalRevision': rev[slot]
                     };
             case 'transportCueSubmit':
+              if (args['operation'] == 'release' && loseRelease) {
+                loseRelease = false;
+                releaseNotSubmitted = true;
+                unsubmittedRelease = Map.of(args);
+                throw PlatformException(code: 'reply_lost');
+              }
               if (outgoingPress case final hold?) {
                 expectSync(slot, audition == 'A' ? 'B' : 'A');
                 expectSync(args['operation'], 'press');
@@ -166,8 +187,20 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
               expectSync(args['generation'], ids[slot]!['generation']);
               expectSync(args['targetFrame'], 0.0);
               expectSync(args['traversalRevision'], rev[slot]);
+              auditions[slot as String] =
+                  args['operation'] == 'press' && ordinaryPlaying[slot] != true;
+              if (args['operation'] == 'release' &&
+                  unsubmittedRelease != null) {
+                expectSync(args, unsubmittedRelease);
+                unsubmittedRelease = null;
+              }
               submissions.add(args);
-              seq[slot as String] = ++serial;
+              seq[slot] = ++serial;
+              if (args['operation'] == 'release' && loseAdmittedRelease) {
+                loseAdmittedRelease = false;
+                observeUnknownRelease = true;
+                throw PlatformException(code: 'admitted_reply_lost');
+              }
               return {...command, 'status': 'submitted', 'sequence': serial};
             case 'transportCueCancel':
               cancelled++;
@@ -175,11 +208,20 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
             case 'transportCueCommit':
               fail('released staging must never commit');
             case 'transportCueObserve':
+              if (args['operation'] == 'release' && releaseNotSubmitted) {
+                releaseNotSubmitted = false;
+                return {...envelope, 'status': 'not_submitted'};
+              }
               final op = args['operation'], n = seq[slot]!;
               final last =
                   Map.of(submissions.lastWhere((v) => v['slot'] == slot))
                     ..remove('flx4Intent');
-              expectSync(args, {...last, 'sequence': n});
+              if (op == 'release' && observeUnknownRelease) {
+                expectSync(args, last); // historical admission, no resubmit
+                observeUnknownRelease = false;
+              } else {
+                expectSync(args, {...last, 'sequence': n});
+              }
               reads[slot as String] = n;
               if (exact) {
                 rev[slot] = n;
@@ -195,13 +237,16 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
                 'sequence': exact ? n : n - 1,
                 'structuralSequence': n + 1,
                 'traversalRevision': n,
-                'audition': op == 'press'
+                'audition': auditions[slot]
               };
           }
           if (call.method == 'deckBObserve' && bCursor != null) {
             return cursor(bCursor!, 'B');
           }
           final reply = await wire.handle(call);
+          if (call.method == 'play' || call.method == 'activate') {
+            ordinaryPlaying['A'] = (reply as Map)['playing'] == true;
+          }
           if (call.method == 'activate') {
             return {
               ...reply as Map,
@@ -210,7 +255,9 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
               'flx4BasicInput': true
             };
           }
-          if (call.method == 'snapshot') return cursor(reply as Map, 'A');
+          if (call.method == 'snapshot' || call.method == 'primaryPause') {
+            return cursor(reply as Map, 'A');
+          }
           if (call.method == 'deckBObserve' &&
               reply is Map<String, dynamic> &&
               reply['status'] == 'cursor') {
@@ -323,9 +370,25 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
             reason: 'drain without selector cannot resume');
         return;
       }
+      // A enters the visit rolling. Its cue jump is not a momentary audition.
+      if (rolling) {
+        expect(state.isPlaying, true);
+        final gesture = await tester.startGesture(tester.getCenter(cell('A')));
+        await _routeUntil(tester, () => reads['A'] != null);
+        await gesture.up();
+        await _routeFrames(tester);
+        expect(submissions.map((v) => v['operation']), ['press'],
+            reason: 'rolling A: $ordinaryPlaying / $auditions');
+        expect(state.isPlaying, true);
+        return;
+      }
+      await tester.runAsync(() => tester.tap(_rk('queue_dj_play_A')));
+      await _routeUntil(tester, () => !state.isPlaying && can('A'));
+      loseRelease = true;
       for (final physical in [false, true]) {
         for (final side in ['A', 'B']) {
           final before = submissions.length, prior = rev[side]!;
+          loseAdmittedRelease = physical && side == 'B';
           TestGesture? gesture;
           exact = false;
           if (physical) {
@@ -376,6 +439,10 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
           expect(submissions.last['operation'], 'release');
           expect(submissions.last.containsKey('flx4Intent'), false);
           expect(submissions.last['traversalRevision'], appliedPress);
+          expect(
+              submissions.last['contactId'], submissions[before]['contactId']);
+          expect(unsubmittedRelease, isNull);
+          expect(observeUnknownRelease, false);
         }
       }
       staging = true;

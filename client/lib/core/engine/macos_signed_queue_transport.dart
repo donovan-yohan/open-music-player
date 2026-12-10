@@ -1736,7 +1736,8 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
     _accepted = sample;
     clock.accept(
       sample,
-      allowCompletion: (_peer == null ||
+      allowCompletion: !cueBlocksNaturalCutoff &&
+          (_peer == null ||
               (headphoneOutput != null &&
                   _peer!.isCurrent &&
                   !_peer!.playing)) &&
@@ -1969,6 +1970,12 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       },
     );
   }
+
+  @override
+  bool get cueBlocksNaturalCutoff =>
+      _hasCueContact ||
+      _accepted?.cueAudition == true ||
+      _peer?._sample?.cueAudition == true;
 
   _Sample? _naturalCutoff;
   bool _returnedNaturalMaster = false;

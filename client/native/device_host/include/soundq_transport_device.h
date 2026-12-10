@@ -464,6 +464,10 @@ SQ_API sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *hos
  * Uses the same command layout, FIFO and post-block mixer_read_v1 receipt. */
 SQ_API sq_transport_result sq_transport_mixer_gain_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Automatic entrance only: same exact pair and post-block receipt as a manual
+ * crossfader. Refused by the renderer unless both decks are ordinarily playing. */
+SQ_API sq_transport_result sq_transport_mixer_entrance_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
  * zero sequence/epoch; otherwise epoch is the submitted epoch, even on
@@ -621,6 +625,8 @@ SQ_API sq_transport_result sq_transport_play_pause_submit_v1(sq_transport_device
  * Submit OK is admission only. Read returns the exact post-block result;
  * receipt.reserved is one only for an applied paused-to-audition PRESS. */
 enum { SQ_TRANSPORT_CUE_PRESS = 1, SQ_TRANSPORT_CUE_RELEASE = 2 };
+/* A new jog gesture conflicts with a held transport CUE. No gesture or sequence was admitted. */
+enum { SQ_TRANSPORT_JOG_CUE_CONFLICT = 18 };
 SQ_API sq_transport_result sq_transport_cue_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_hotcue_command_v1 *command, uint64_t *sequence);
 SQ_API sq_transport_result sq_transport_cue_read_v1(sq_transport_device *host, uint64_t owner,

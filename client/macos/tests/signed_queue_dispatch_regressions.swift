@@ -191,7 +191,7 @@ private func wrap(_ api: API) -> API {
         mixAdmitted.signal()
       }
       return result
-    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit)
+    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit, entranceSubmit: original.entranceSubmit)
   } : api.mixer
   var wrapped = API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
     openPaused: api.openPaused, startOutput: api.startOutput, control: { h, owner, command, sequence in
@@ -394,7 +394,7 @@ private struct ManualPickPCM {
     let wakeJog = mode == "keyed-flx4-jog-wake"
     let jogFrame = mode == "keyed-flx4-jog-frame"
     let jog = mode == "keyed-flx4-jog" || jogFrame || wakeJog || (keyed && !audit.isEmpty)
-    traceJog = jog || wakeMix || !audit.isEmpty || liveDeckFailure
+    traceJog = mode == "flx4-transport-cue" || jog || wakeMix || !audit.isEmpty || liveDeckFailure
     let flx4Authority = mode == "keyed-flx4-authority"
     let desktopTempoRoute = mode == "keyed-desktop-tempo-route"
     let foreignA = mode == "keyed-straight-midi-a-foreign"
@@ -858,18 +858,25 @@ private struct ManualPickPCM {
             _ = try dispatch("play", leased, pump: true).get()
             let cut = try fader(0)
             try stereo(1, 0, true, false)
-            let admission = try start("B"); tick(32)
+            let admission = try start("B")
+            need(status(admission) == "unavailable" && active["mixInVersion"] == nil, "no automation without callback-qualified entrance")
+            let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch": epoch, "traversalRevision": bRev]) { x, _ in x }).get()
+            tick(32)
             let cursor = try dispatch("deckBObserve", bWire).get()
-            need(status(admission) == "submitted" && number(cursor,"appliedPlaySequence") == number(admission,"sequence"),
-              "no-CUE image still admits genuine ordinary Mix in")
-            let moved = try fader(0.5, after: number(cut,"sequence"))
-            need(status(moved) == "submitted", "ordinary automation without CUE capability")
-            try stereo(1, 1, true, true)
-            try finish(); print("PASS \(mode) Start=\(number(admission,"sequence")) entrance=\(number(moved,"sequence")) samples=\(checked)"); return
+            need(status(play) == "submitted" && number(cursor,"appliedPlaySequence") == number(play,"sequence"), "ordinary Play remains available")
+            need(try status(fader(0.5, after: number(cut,"sequence"))) == "unavailable", "no legacy fallback")
+            _ = try fader(0.5); try stereo(1, 1, true, true)
+            try finish(); print("PASS \(mode) manual Play and fader; no uncertified automation, samples=\(checked)"); return
           }
           var press = try dispatch("transportCueState", ["token":token,"slot":side,"targetFrame":0.0]).get()
           press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = 0.0
-          let down = try dispatch("transportCueSubmit", press).get(); tick(32)
+          press["contactId"] = UUID().uuidString
+          let down = try dispatch("transportCueSubmit", press).get()
+          let repeated = try dispatch("transportCueSubmit", press).get()
+          need(status(repeated) == "submitted" && number(repeated,"sequence") == number(down,"sequence"), "same contact replays admission without another C call")
+          var foreign = press; foreign["contactId"] = UUID().uuidString
+          need(try status(dispatch("transportCueObserve",foreign).get()) == "not_submitted", "fresh contact cannot inherit the pending receipt")
+          tick(32)
           let observed = try dispatch("transportCueObserve", press).get()
           need(status(down) == "submitted" && observed["audition"] as? Bool == true,
             "exact paused CUE audition")
@@ -899,6 +906,8 @@ private struct ManualPickPCM {
           let manual = try fader(left ? 1 : 0), seq = number(manual, "sequence")
           need(seq == frontier + 2, "only peer Play and manual fader entered FIFO")
           var release = press; release["operation"] = "release"; release["traversalRevision"] = number(down, "sequence")
+          var wrongUp = release; wrongUp["contactId"] = foreign["contactId"]
+          need(try status(dispatch("transportCueSubmit",wrongUp).get()) == "superseded", "foreign contact cannot release the original audition")
           let held = mode.contains("-held-")
           if !held {
             let up = try dispatch("transportCueSubmit", release).get(); tick(32)
@@ -923,7 +932,16 @@ private struct ManualPickPCM {
             let applied = try dispatch(left ? "primarySnapshot" : "deckBObserve", left ? aWire : bWire).get()
             return applied["appliedPlaySequence"] as? Int64 == number(ordinary, "sequence") && applied["playing"] as? Bool == true
           }
-          let moved = try fader(0.5, after: seq)
+          let cueTarget: Wire = ["token":token, "slot":side, "targetFrame":0.0]
+          need(try status(dispatch("transportCueState",cueTarget).get()) == "ready", "arm rolling physical CUE")
+          try idle("refresh input grants")
+          send([[left ? 0x90 : 0x91,0x0c,127]]) // No poll or Release before automatic admission.
+          let blocked = try fader(0.5, after: seq)
+          need(status(blocked) == "unavailable" && blocked["sequence"] == nil, "pending physical CUE excludes entrance")
+          let ordinaryCut = try fader(left ? 1 : 0)
+          need(number(ordinaryCut,"sequence") == number(ordinary,"sequence") + 1, "manual fader remained independent")
+          send([[left ? 0x80 : 0x81,0x0c,0]])
+          let moved = try fader(0.5, after: number(ordinaryCut,"sequence"))
           need(status(moved) == "submitted", "ordinary pair can automate the fader")
           try stereo(1, 1, true, true)
           if !left {
@@ -970,12 +988,12 @@ private struct ManualPickPCM {
           else { _ = try typedControl(.pause); tick(); _ = try dispatch("deckBObserve", bWire).get() }
           state = try dispatch("transportCueState", target).get()
           need(status(state) == "stageable", "paused away from the anchor")
-          var edge = state; edge.removeValue(forKey:"status"); edge["operation"] = "press"; edge["targetFrame"] = 0.0
+          var edge = state; edge.removeValue(forKey:"status"); edge["operation"] = "press"; edge["targetFrame"] = 0.0; edge["contactId"] = UUID().uuidString
           send([[down,0x0c,127],[down,0x0c,127]])
           let e = try input(side)
           need(e["operation"] as? String == "cuePress" && number(e,"traversalRevision") == number(edge,"traversalRevision"), "raw unshifted CUE, exact traversal")
           let args = edge.merging(identity(e)) { x,_ in x }
-          var wrong = args; wrong.removeValue(forKey:"operation")
+          var wrong = args; wrong.removeValue(forKey:"operation"); wrong.removeValue(forKey:"contactId")
           need(error(dispatch("hotCueSubmit",wrong))?.code == "flx4_expired", "CUE cannot authorize a pad")
           try wait("decode private anchor") {
             let r = try dispatch("transportCueSubmit",args).get(); need(r["sequence"] == nil, "no staging sequence")
@@ -985,8 +1003,12 @@ private struct ManualPickPCM {
           need(error(dispatch("transportCueCommit",args))?.code == "flx4_expired", "physical up fences already staged commit before next Flutter poll")
           need(try status(dispatch("transportCueCancel",edge).get()) == "cancelled", "cancel private stage")
           send([[down,0x0c,127]])
+          edge["contactId"] = UUID().uuidString
           let fresh = try input(side), held = edge.merging(identity(fresh)) { x,_ in x }
           try wait("fresh still-held stage") { try status(dispatch("transportCueSubmit",held).get()) == "staged" }
+          var oldContact = edge; oldContact["contactId"] = args["contactId"]
+          need(try status(dispatch("transportCueObserve",oldContact).get()) == "not_submitted", "old unadmitted press did not enter FIFO")
+          _ = try dispatch("transportCueCancel",oldContact).get()
           let admitted = try dispatch("transportCueCommit", held).get(), seq = number(admitted,"sequence")
           need(status(admitted) == "submitted", "atomic window + press")
           need(holdSigned(32, 3) == 0, "entered returning block")
@@ -995,6 +1017,12 @@ private struct ManualPickPCM {
           let ack = try dispatch("transportCueObserve",edge).get()
           need(status(ack) == "applied" && number(ack,"sequence") == seq && ack["audition"] as? Bool == true, "exact paused audition receipt")
           try stereo(1,1,true,true)
+          if left {
+            send([[0x90,0x36,127]]); flx4.service()
+            need(locked { jogCalls.last?.1.operation == UInt32(SQ_TRANSPORT_TOP_BEGIN) && jogCalls.last?.2 == UInt32(SQ_TRANSPORT_JOG_CUE_CONFLICT) && jogCalls.last?.3 == 0 }, "conflicting top grab reached native without sequence")
+            _ = try dispatch("snapshot",leased).get()
+            need(calls(3) == 0, "jog conflict does not close the output")
+          }
           let contact = try poll()["cueContacts"] as? [String:String]
           need(contact?[side] == fresh["intent"] as? String, "receipt does not retire held contact")
           send([left ? [down,0x0c,0] : [down - 0x10,0x0c,64]])
@@ -1008,7 +1036,16 @@ private struct ManualPickPCM {
           _ = try dispatch("transportCueState",target).get()
           let slots = locked { pair!.slots }
           need((left ? slots.0 : slots.1).transport.source_frame == 0, "returned to loaded anchor")
-          if left { _ = try dispatch("play",leased,pump:true).get() }
+          if left {
+            let count = locked { jogCalls.count }
+            flx4.service(); tick(3)
+            need(locked { jogCalls.count == count }, "releasing CUE cannot replay the rejected grab")
+            send([[0x90,0x36,0]]); flx4.service()
+            send([[0x90,0x36,127]]); flx4.service(); tick(3)
+            need(locked { jogCalls.last?.1.operation == UInt32(SQ_TRANSPORT_TOP_BEGIN) && jogCalls.last?.2 == UInt32(SQ_TRANSPORT_OK) }, "fresh paused grab works")
+            send([[0x90,0x36,0]]); flx4.service(); tick(3)
+            _ = try dispatch("play",leased,pump:true).get()
+          }
         }
         send([[0x92,0x0c,127],[0x90,0x48,127],[0xb0,0x0c,127]]); try idle("unverified alternatives refused")
         let target: Wire = ["token": token, "slot": "B", "targetFrame": 0.0]
@@ -1417,11 +1454,15 @@ private struct ManualPickPCM {
           try cueAck(cue("A",true),true)
           let extent = number(active,"sourceFrames")
           var crossingFrames = 0
+          var expectedCursor: Int64?
           while true {
             _ = try dispatch("mixerState",leased).get()
             let cursor = locked { Int64(pair!.slots.0.transport.source_frame) }
-            if cursor >= extent { break }
+            if let expectedCursor { need(cursor == expectedCursor, "EOF probe advances one source frame per returned frame") }
+            if cursor == extent { break }
+            need(cursor >= 0 && cursor < extent, "cursor inside decoded extent")
             let n = min(256, Int(extent - cursor))
+            expectedCursor = cursor + Int64(n)
             tick(UInt32(n))
             for i in 0..<n { for ch in 0..<2 {
               let a = aPCM.sample(Double(cursor)+Double(i),ch)

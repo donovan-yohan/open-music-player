@@ -203,33 +203,48 @@ void transport_cue_audition() {
           s.decks[0].performance.result == PerformanceResult::Applied &&
           engine.completedStructuralSequence() == 4 && s.decks[1].sourceFrame == 3,
           "held audition ends without a natural listen and peer consumes exact PCM");
-    // The decoder can roll the window beyond the anchor during a long hold.
-    check(engine.publishWindow(0, 5, 1, {{{{a.data() + 6, 3, 1}}}, 1}), "only tail taps remain resident");
+    check(!s.decks[0].firstNonSilentRenderNanos && s.decks[1].firstNonSilentRenderNanos,
+          "audible CUE does not claim first ordinary render; the peer does");
+    // A second public producer can enqueue Seek even while file-host input is gated.
+    check(engine.submit(command(Operation::Seek, 5, 0, 1, 0)), "conflicting seek reached renderer");
     engine.render(nullptr, 0);
-    check(engine.submit({release, 0, 6, 1, 4, {}, 2, false, 41}), "transport CUE release admitted at EOF");
+    check(snapshot(engine).decks[0].traversalRevision == 4 && snapshot(engine).decks[0].sourceFrame == 4,
+          "conflicting seek cannot steal the held traversal");
+    // The decoder can roll the window beyond the anchor during a long hold.
+    check(engine.publishWindow(0, 6, 1, {{{{a.data() + 6, 3, 1}}}, 1}), "only tail taps remain resident");
+    engine.render(nullptr, 0);
+    check(engine.submit({release, 0, 7, 1, 4, {}, 2, false, 41}), "transport CUE release admitted at EOF");
     engine.render(pcm.data(), 2);
     s = snapshot(engine);
     check(pcm == std::array<float, 4>{.125f,.125f,.25f,0} && s.decks[0].sourceFrame == 2 &&
-          !s.decks[0].playing && s.decks[0].traversalRevision == 6 && s.decks[0].naturalEndCount == 0 &&
-          s.decks[0].performance.sequence == 6 && s.decks[0].performance.result == PerformanceResult::Applied &&
-          engine.completedStructuralSequence() == 6 && s.decks[1].sourceFrame == 5,
+          !s.decks[0].playing && s.decks[0].traversalRevision == 7 && s.decks[0].naturalEndCount == 0 &&
+          s.decks[0].performance.sequence == 7 && s.decks[0].performance.result == PerformanceResult::Applied &&
+          engine.completedStructuralSequence() == 7 && s.decks[1].sourceFrame == 5,
           "nonresident return parks in silence, retaining exact advancing peer PCM");
-    check(engine.publishWindow(0, 7, 1, {{{{a.data(), 0, 4}}}, 1}), "replenish taps at returned cursor");
-    check(engine.submit(command(Operation::Play, 8)), "fresh explicit Play after return");
+    check(engine.publishWindow(0, 8, 1, {{{{a.data(), 0, 4}}}, 1}), "replenish taps at returned cursor");
+    check(engine.submit(command(Operation::Play, 9)), "fresh explicit Play after return");
     engine.render(pcm.data(), 2);
     s = snapshot(engine);
-    check(s.decks[0].naturalEndCount == 1 && s.decks[0].naturalEndTraversalRevision == 6,
+    check(s.decks[0].firstNonSilentRenderNanos && s.decks[0].naturalEndCount == 1 && s.decks[0].naturalEndTraversalRevision == 7,
           "explicit Play owns actual natural end, not the held audition");
     // A press captured playing can lose to EOF without a newer traversal.
-    Command racingPress{press, 0, 9, 1, 6, {}, 2, false, 41};
+    Command racingPress{press, 0, 10, 1, 7, {}, 2, false, 41};
     racingPress.expectedCuePlaying = true;
     check(engine.submit(racingPress), "racing press enters renderer");
     engine.render(pcm.data(), 2);
     s = snapshot(engine);
     check(pcm == std::array<float, 4>{} && s.decks[0].sourceFrame == 4 &&
-          s.decks[0].naturalEndCount == 1 && s.decks[0].traversalRevision == 6 &&
-          s.decks[0].performance.sequence == 9 && s.decks[0].performance.result == PerformanceResult::Refused,
+          s.decks[0].naturalEndCount == 1 && s.decks[0].traversalRevision == 7 &&
+          s.decks[0].performance.sequence == 10 && s.decks[0].performance.result == PerformanceResult::Refused,
           "racing press cannot consume ordinary EOF or turn into a new audition");
+    check(engine.submit({press, 0, 11, 1, 7, {}, 1, false, 41}), "fresh paused press");
+    check(engine.submit({Operation::BeginScratchHeld, 0, 12, 1, 97}), "competing grab enters FIFO");
+    check(engine.submit({release, 0, 13, 1, 11, {}, 1, false, 41}), "competing grab cannot block exact CUE release");
+    engine.render(pcm.data(), 2);
+    s = snapshot(engine);
+    check(s.decks[0].performance.result == PerformanceResult::Applied && s.decks[0].performance.sequence == 13 &&
+          !s.decks[0].playing && s.decks[0].sourceFrame == 1 && pcm == std::array<float, 4>{},
+          "the callback rejects the grab and consumes the physical return");
 }
 void resident_performance_coverage() {
     Engine engine(48000);

@@ -360,7 +360,8 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
   // the callback can see it. Existing jobs only write disjoint fresh slots;
   // leave their replies reserved, without publishing or reacting to them.
   // A newer snapshot may expose a clear before its block has returned.
-  if (f.loop_window_pinned && !(f.ready && f.ready->status != SQ_FILE_OK)) {
+  if (f.loop_window_pinned && s.phase != SQ_TRANSPORT_FILE_FAILED &&
+      !(f.ready && f.ready->status != SQ_FILE_OK)) {
     if (!idle || !assigned || deck.performance.loopOut >= 0) return SQ_TRANSPORT_OK;
     f.loop_window_pinned = false;
   }
@@ -1339,7 +1340,7 @@ sq_transport_result sq_transport_cue_read_v1(sq_transport_device *h, uint64_t ow
   return coordinate_read(h, owner, slot, out, true);
 }
 
-enum class MixerSubmit { Legacy, Eq, GainOnly };
+enum class MixerSubmit { Legacy, Eq, GainOnly, Entrance };
 
 static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
     const sq_transport_mixer_command_v1 *c, uint64_t *sequence, MixerSubmit entry) {
@@ -1351,6 +1352,8 @@ static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
       c->operation <= SQ_TRANSPORT_MIXER_EQ_HIGH;
   const bool legacy = c->operation >= SQ_TRANSPORT_MIXER_FILTER && c->operation <= SQ_TRANSPORT_MIXER_PFL;
   const bool gain = c->operation == SQ_TRANSPORT_MIXER_GAIN;
+  if (entry == MixerSubmit::Entrance && (c->operation != SQ_TRANSPORT_MIXER_CROSSFADER ||
+      !c->slots[0].source_id || !c->slots[1].source_id)) return SQ_TRANSPORT_INVALID;
   if (entry == MixerSubmit::GainOnly ? !gain : !(legacy || eq)) return SQ_TRANSPORT_INVALID;
   const bool pair = c->operation == SQ_TRANSPORT_MIXER_CROSSFADER ||
       c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
@@ -1406,7 +1409,7 @@ static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
     case SQ_TRANSPORT_MIXER_FADER:
       accepted = engine.setMixerFader(next, epoch, slot, key(c->slot), c->value); break;
     case SQ_TRANSPORT_MIXER_CROSSFADER:
-      accepted = engine.setMixerCrossfader(next, epoch, {key(0), key(1)}, c->value); break;
+      accepted = engine.setMixerCrossfader(next, epoch, {key(0), key(1)}, c->value, entry == MixerSubmit::Entrance); break;
     case SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS:
       accepted = engine.bypassMixerCrossfader(next, epoch, {key(0), key(1)}); break;
     case SQ_TRANSPORT_MIXER_PFL:
@@ -1432,6 +1435,11 @@ sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *h, uint64_
 sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *h, uint64_t owner,
     const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
   return mixer_submit(h, owner, c, sequence, MixerSubmit::Eq);
+}
+
+sq_transport_result sq_transport_mixer_entrance_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  return mixer_submit(h, owner, c, sequence, MixerSubmit::Entrance);
 }
 
 sq_transport_result sq_transport_mixer_gain_submit_v1(sq_transport_device *h, uint64_t owner,
@@ -1625,6 +1633,8 @@ static sq_transport_result control(sq_transport_device *h, uint64_t owner, uint3
       return SQ_TRANSPORT_BUSY;
     }
     d.settle_coordinates(h->structural, deck);
+    if (deck.cueReturnFrame >= 0 && (op == SQ_TRANSPORT_TOP_BEGIN || starts_rim))
+      return SQ_TRANSPORT_JOG_CUE_CONFLICT;
     if ((op != SQ_TRANSPORT_PAUSE && op != SQ_TRANSPORT_SET_BASE_SPEED && deck.cueReturnFrame >= 0) || (starts_rim && !deck.playing) || (op == SQ_TRANSPORT_SEEK_PAUSED && deck.playing))
       return SQ_TRANSPORT_BAD_STATE;
     // READY describes tap coverage, not the existence of forward audio.

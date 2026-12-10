@@ -6,6 +6,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
     'phones only',
     'wrong epoch',
     'paused peer',
+    'pending B CUE',
     'retired peer',
     'view retired',
     'pause during close',
@@ -17,7 +18,9 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
       final seen = <String>[],
           closing = Completer<void>(),
           release = Completer<void>();
+      final pressEntered = Completer<void>(), pressRelease = Completer<void>();
       bool ended = false, viewCurrent = true;
+      int eofReads = 0;
       Map<Object?, Object?>? last;
       Map<String, dynamic>? peerCursor;
       final p = await _PairFixture.create(binding, 'a', activate: false,
@@ -41,7 +44,40 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
               {'uid': 'fixture:flx4', 'nominalRateHz': 48000});
           return wire.handle(MethodCall('prepare', args));
         }
+        if (mode == 'pending B CUE') {
+          switch (call.method) {
+            case 'close' when release.isCompleted:
+              return {
+                'token': args['token'],
+                'drained': true
+              }; // explicit teardown
+            case 'activate':
+              return {
+                ...await wire.handle(call) as Map,
+                'transportCueVersion': 1
+              };
+            case 'deckBObserve' when peerCursor != null:
+              return peerCursor;
+            case 'transportCueState':
+              return {...args, ...peerCursor!, 'status': 'ready'};
+            case 'transportCueSubmit':
+              pressEntered.complete();
+              await pressRelease.future;
+              return {
+                'token': args['token'],
+                'slot': 'B',
+                'status': 'not_submitted'
+              };
+            case 'transportCueCancel':
+              return {
+                'token': args['token'],
+                'slot': 'B',
+                'status': 'cancelled'
+              };
+          }
+        }
         if (call.method == 'snapshot' && ended) {
+          eofReads++;
           final base = await wire.handle(call) as Map;
           return last = {
             ...base,
@@ -118,6 +154,32 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                   (mode != 'successor selection' || state.currentIndex == 0),
               naturalReturnViewCurrent: () => viewCurrent),
           true);
+      if (mode == 'pending B CUE') {
+        final b = await p.load();
+        peerCursor = p.wire._peerCursor!;
+        final bank = state.captureSignedQueueHotCues(
+            DesktopDjSlot.b, null, b, () => true, () => true)!;
+        try {
+          await _waitStraight(() => bank.transportCue.ready, seen);
+          final up = bank.transportCue.pressAction(() => true)!()!;
+          await pressEntered.future.timeout(const Duration(seconds: 2));
+          ended = true;
+          await _waitStraight(
+              () =>
+                  eofReads >= 2 || closing.isCompleted || seen.contains('park'),
+              seen);
+          expect(seen, isNot(contains('close')));
+          expect(seen, isNot(contains('park')));
+          expect(state.signedQueueTransportInUse, true);
+          expect(p.f.plays, hasLength(1));
+          up();
+        } finally {
+          pressRelease.complete();
+          release.complete();
+          bank.dispose();
+        }
+        return;
+      }
       if (mode.endsWith('peer')) {
         await p.load();
         peerCursor = p.wire._peerCursor!;
@@ -152,6 +214,13 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         await Future<void>.delayed(const Duration(milliseconds: 60));
         expect(p.f.plays, hasLength(1));
         expect(state.isPlaying, false);
+      }
+      if (mode == 'tail phones only') {
+        await state.play();
+        await _waitStraight(() => p.f.plays.length == 2, seen);
+        expect(state.currentIndex, 0);
+        expect(p.f.plays.last.source, p.f.plays.first.source);
+        expect(p.f.plays.last.at, 0);
       }
       expect(seen.where((m) => m == 'close'), hasLength(1));
     });

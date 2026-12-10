@@ -13,6 +13,7 @@ import 'native_playback_backend.dart';
 /// Discrete monitoring separates deck EOF from master EOF. A backend can
 /// require an additional certificate from the same drained output lifetime.
 abstract interface class SignedQueueNaturalCutoff {
+  bool get cueBlocksNaturalCutoff;
   bool Function()? captureNaturalCutoff(MixClip clip);
 }
 
@@ -331,6 +332,12 @@ class PlaybackEngine implements PlaybackEngineControls {
     if (!_legacyPoolNeedsStart) return;
     await _pool.start(syncInitialPosition: syncInitialPosition);
     _legacyPoolNeedsStart = false;
+  }
+
+  bool get cueBlocksSignedNaturalCutoff {
+    final backend = _signed?.backend;
+    return backend is SignedQueueNaturalCutoff &&
+        (backend as SignedQueueNaturalCutoff).cueBlocksNaturalCutoff;
   }
 
   bool Function()? captureSignedNaturalCutoff(MixClip clip) {

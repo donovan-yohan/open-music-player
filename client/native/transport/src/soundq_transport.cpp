@@ -102,6 +102,7 @@ struct MixerChange {
     uint64_t epoch = 0;
     std::array<MixerAssignment, 2> assignments{}; // slot-indexed; pair consumes both
     MixerTarget target{};
+    bool entrance = false;
 };
 struct Envelope {
     EnvelopeKind kind = EnvelopeKind::Command;
@@ -487,7 +488,7 @@ struct Engine::Impl {
         publication.store(data);
     }
     bool enqueueMixer(uint64_t sequence, uint64_t epoch, MixerDeck slot,
-                      MixerPair pair, MixerTarget target) noexcept {
+                      MixerPair pair, MixerTarget target, bool entrance = false) noexcept {
         const auto deck = static_cast<uint32_t>(slot);
         if (producerSchedule || deck >= 2 || !sequence || sequence <= admittedSequence || !epoch)
             return reject();
@@ -502,7 +503,7 @@ struct Engine::Impl {
         Envelope e;
         e.kind = EnvelopeKind::Mixer;
         e.command.deck = deck; e.command.sequence = sequence;
-        e.mixer = {epoch, assignments, target};
+        e.mixer = {epoch, assignments, target, entrance};
         return enqueue(e, producerDecks[deck]);
     }
     void applyMixer(const Envelope& envelope) noexcept {
@@ -521,7 +522,10 @@ struct Engine::Impl {
         };
         if (const auto* cross = std::get_if<mixer::CrossfaderTarget>(&update.target)) {
             // Validate the complete assignment pair before changing either side.
-            if (!matches(0) || !matches(1)) { reject(); return; }
+            if (!matches(0) || !matches(1) || (update.entrance &&
+                (!decks[0].playing || !decks[1].playing || decks[0].cueReturnFrame >= 0 || decks[1].cueReturnFrame >= 0))) {
+                reject(); return;
+            }
             if (update.assignments[0].identity) strip(0).applyCrossfader(*cross, mixer::CrossfaderSide::left);
             if (update.assignments[1].identity) strip(1).applyCrossfader(*cross, mixer::CrossfaderSide::right);
             crossfaderPair = update.assignments;
@@ -755,6 +759,10 @@ struct Engine::Impl {
             if (adoption && applied) *adoption = WindowResult::Applied;
             d.dj.result = applied ? PerformanceResult::Applied : PerformanceResult::Refused;
             if (!applied) { reject(); return; }
+        } else if (d.cueReturnFrame >= 0 && (c.operation == Operation::Seek || c.operation == Operation::Play ||
+                   c.operation == Operation::SetRate || c.operation == Operation::BeginScratch ||
+                   c.operation == Operation::BeginScratchHeld)) {
+            reject(); return; // Physical release still owns this traversal, even at EOF.
         } else if (c.operation == Operation::Play) {
             d.playing = d.cursor < static_cast<double>(d.source.frames) || d.rate.target < 0 || !d.atEnd;
             if (d.playing) {
@@ -1539,7 +1547,10 @@ bool Engine::submitCommand(const Command& c, const PcmWindow* window, WindowResu
             const bool validValue = c.operation == Operation::HotCueJump || cue ?
                 c.value >= 0 && c.value < next.frames : c.operation == Operation::LoopRange ?
                 c.value >= 0 && c.value < c.rangeEnd && c.rangeEnd <= next.frames : c.value == 0;
-            if (!next.signedPerformance || c.expectedIdentity != next.identity || next.gesture ||
+            // A queued grab might be refused behind a held CUE. Only the
+            // callback can arbitrate its exact release against actual scratch.
+            if (!next.signedPerformance || c.expectedIdentity != next.identity ||
+                (next.gesture && c.operation != Operation::CueRelease) ||
                 (cue ? !c.gesture || c.gesture >= c.sequence : c.gesture != 0) || !validValue) return p.reject();
         }
         if (c.operation == Operation::Seek && (c.value < 0 || c.value > static_cast<double>(next.frames ? next.frames : (uint64_t{1} << 52))))
@@ -1703,11 +1714,11 @@ bool Engine::setMixerFader(uint64_t sequence, uint64_t epoch, MixerDeck deck,
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
 }
-bool Engine::setMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair, double position) noexcept {
+bool Engine::setMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair, double position, bool entrance) noexcept {
     auto& p = *impl_;
     const auto rate = mixer::ControlRate::fromHz(p.outputRate);
     const auto target = rate ? rate->crossfader(position) : std::nullopt;
-    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target) : p.reject();
+    return target ? p.enqueueMixer(sequence, epoch, MixerDeck::A, pair, *target, entrance) : p.reject();
 }
 bool Engine::bypassMixerCrossfader(uint64_t sequence, uint64_t epoch, MixerPair pair) noexcept {
     auto& p = *impl_;
@@ -2319,7 +2330,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 cueLeft += l;
                 cueRight += r;
             }
-            if (!d.firstNonSilentRenderNanos && output &&
+            if (d.cueReturnFrame < 0 && !d.firstNonSilentRenderNanos && output &&
                 (std::abs(mainLevel * l) > 0.000001 || std::abs(mainLevel * r) > 0.000001))
                 d.firstNonSilentRenderNanos = now;
             d.cursor = p.steppedCursor(d, position, d.rate.value);

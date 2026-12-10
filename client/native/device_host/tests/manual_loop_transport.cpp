@@ -642,6 +642,12 @@ void transport_cue(const std::string &dir, unsigned slot) {
   const auto ending = submit(tail);
   d.playing = true; f.render(12);
   applied(tail, ending, 1); f.check_clock();
+  for (unsigned op : {SQ_TRANSPORT_TOP_BEGIN, SQ_TRANSPORT_RIM_STEP}) {
+    const sq_transport_command_v1 c{tail.source_id, tail.generation, 1, 1, 0,
+        op == SQ_TRANSPORT_RIM_STEP ? 1.5 : 0., op, 0};
+    uint64_t seq = UINT64_MAX;
+    assert(sq_transport_control_v2(f.host, owner, slot, &c, &seq) == SQ_TRANSPORT_JOG_CUE_CONFLICT && !seq);
+  }
   assert(!d.playing && d.position == long_extent && (f.state().transport.transport_flags & SQ_TRANSPORT_CUE_HELD));
   auto tail_up = tail; tail_up.reserved = SQ_TRANSPORT_CUE_RELEASE; tail_up.traversal_revision = ending;
   const auto tail_return = submit(tail_up);
@@ -680,6 +686,26 @@ void transport_cue(const std::string &dir, unsigned slot) {
   assert(terminal.slots[slot].intent == SQ_TRANSPORT_TERMINAL_INTENT_PAUSED &&
       terminal.on_air == SQ_TRANSPORT_TERMINAL_ON_AIR_UNAVAILABLE_NO_SETTLED_MASTER);
   std::printf("slot %u exact signed stereo and peer PCM; pending, hold, return, EOF, playing jump, stale generation and fresh recovery\n", slot);
+}
+
+void failed_staged_cue_under_loop(const std::string &dir, unsigned slot) {
+  Fixture f(dir, slot, "failed-staged-cue");
+  auto &d = f.deck[slot];
+  f.play(slot);
+  f.submit(f.capture(in)); d.lo = d.position; f.render(17);
+  f.submit(f.capture(out)); d.hi = d.position; d.position = d.lo; f.render(3);
+  const auto t = f.state().transport;
+  const sq_transport_hotcue_command_v1 press{f.epoch, t.source_id, t.generation, t.traversal_revision,
+      119999.25, slot, SQ_TRANSPORT_CUE_PRESS};
+  sq_ffi_test_hold_file_source_read(2, t.source_id, t.generation);
+  uint64_t sequence = UINT64_MAX;
+  assert(sq_transport_cue_submit_v2(f.host, owner, &press, &sequence) == SQ_TRANSPORT_CUE_STAGING && !sequence);
+  wait_for([] { return sq_ffi_test_entered_file_read() == 2; });
+  assert(truncate(f.paths[slot].c_str(), 44) == 0);
+  sq_ffi_test_hold_file_source_read(0, 0, 0);
+  wait_for([&] { return f.state().file.phase == SQ_TRANSPORT_FILE_FAILED; });
+  d.playing = false; f.render(7); f.check_clock();
+  assert(f.state().file.decoder_status != 0);
 }
 
 void nonresident_cue(const std::string &dir, unsigned slot) {
@@ -1197,7 +1223,7 @@ int main(int argc, char **argv) {
       hotcue_staged_eof_race(argv[1], slot);
     }
     else if (!std::strcmp(argv[3], "transport-cue")) transport_cue(argv[1], slot);
-    else if (!std::strcmp(argv[3], "nonresident-cue")) nonresident_cue(argv[1], slot);
+    else if (!std::strcmp(argv[3], "nonresident-cue")) { nonresident_cue(argv[1], slot); failed_staged_cue_under_loop(argv[1], slot); }
     else if (std::strcmp(argv[3], "beatloop") == 0) { beat_loop(argv[1], slot); common_tempo_loop(argv[1], slot); abandoned_loop_read(argv[1], slot); }
     else if (slot == SQ_TRANSPORT_SLOT_B && std::strcmp(argv[3], "play_pause") == 0) traversal_play_pause(argv[1]);
     else return 2;

@@ -117,7 +117,23 @@ void waitFor(unsigned stage) {
     }
 }
 
+void entranceEofRace() {
+    Fixture f(false, true, 3);
+    exact(f.render(2), .25f, -.5f);
+    test::reachedStage.store(0); test::holdStage.store(1);
+    std::vector<float> crossing(2);
+    std::thread last([&] { f.engine.renderOutput(crossing.data(), 1, epoch); });
+    waitFor(1); // Both are playing now; B ends before the next FIFO head.
+    assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, 1, true));
+    test::holdStage.store(0, std::memory_order_release); last.join();
+    exact(crossing, .25f, -.5f);
+    exact(f.render(13), .25f, 0);
+    f.ack(f.sequence, MixerResult::Refused);
+    assert(f.engine.setMixerCrossfader(f.next(), epoch, pair, 1)); // manual cut still works
+    f.render(ramp); exact(f.render(11), 0, 0); f.ack(f.sequence);
+}
 void crossfaderEndpointsAndInFlight() {
+    entranceEofRace();
     Fixture f;
     exact(f.render(23), .25f, -.5f);
     // Interlock with a real callback after it captured the previous FIFO head.

@@ -588,6 +588,10 @@ final class FLX4TransportControl {
   func captureDesktopTempoRoute() -> DesktopTempoRoute? { inbox.desktopTempoRoute }
 
   // No MIDI binding or AppKit focus is needed for an on-screen fader.
+  func withEntrance(_ route: DesktopTempoRoute?, submit: () -> sq_transport_result) -> sq_transport_result? {
+    inbox.withEntrance(route, submit: submit)
+  }
+
   func admitsDesktopTempo(_ route: DesktopTempoRoute) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
     return inbox.desktopTempoRoute == route
@@ -1039,6 +1043,12 @@ final class FLX4TransportControl {
     if !terminal {
       guard let binding, inbox.isCurrent(binding, right: deck.right) else { return false }
     }
+    func refusedCueGrab(_ result: sq_transport_result) -> Bool {
+      guard result == SQ_TRANSPORT_JOG_CUE_CONFLICT, op == .begin || op == .rim else { return false }
+      // Inbox owns the down tombstone until Up. Drop this intent, not the lease.
+      deck.wantsTop = false; deck.downTime = nil; deck.motion = nil
+      return true
+    }
     if deck.right {
       guard let anchor = gesture.anchor else { return false }
       guard terminal || rightInput?.anchor == anchor else { return false }
@@ -1060,6 +1070,7 @@ final class FLX4TransportControl {
         }
         return true
       }
+      if refusedCueGrab(receipt.result) { return false }
       if receipt.result != SQ_TRANSPORT_BUSY {
         // B never revokes or submits to A. A definitive B refusal retires
         // the gesture and requires a physical release before a fresh grab.
@@ -1075,6 +1086,7 @@ final class FLX4TransportControl {
     }
     if result == SQ_TRANSPORT_OK { return true }
     if result == SQ_TRANSPORT_BUSY { return false }
+    if refusedCueGrab(result) { return false }
     // A stale/invalid/bad-state response is not a cue to retry on the new source or
     // to go back to legacy playback. Fail closed and transfer drain to the driver.
     retireAssignment()
@@ -1210,6 +1222,16 @@ final class FLX4TransportControl {
       lock.lock(); defer { lock.unlock() }
       if let old = cueKeys[slot], old.key == key, old.traversal == traversal { return }
       cueKeys[slot] = (key, traversal, now)
+    }
+    func withEntrance(_ route: DesktopTempoRoute?, submit: () -> sq_transport_result) -> sq_transport_result? {
+      lock.lock(); defer { lock.unlock() }
+      guard inputRouted, route?.request == routeRequest else { return nil }
+      func blocks(_ intent: BasicIntent) -> Bool {
+        if case .transportCue(let contact, _) = intent.action { return discreteHeld.contains(contact) }
+        return false
+      }
+      guard !discretePending.contains(where: blocks), !discreteIssued.values.contains(where: blocks) else { return nil }
+      return submit() // Same packet lock as down/up; no polling or native read under it.
     }
     var transportCueContacts: [String: String] {
       lock.lock(); defer { lock.unlock() }

@@ -650,13 +650,23 @@ class QueueTimelineController {
         identical(model, _engine.model);
     bool incumbentCurrent() =>
         intentCurrent() && identical(clip, _currentClip());
-    if (!incumbentCurrent()) return;
+    if (!incumbentCurrent() || _engine.cueBlocksSignedNaturalCutoff) return;
     final masterReturned = _engine.captureSignedNaturalCutoff(clip);
     _engine.parkSignedQueueBackend();
     unawaited(_enqueueCommand(() async {
       if (!incumbentCurrent()) return;
       await _engine.releaseSignedQueueBackend();
-      if (!incumbentCurrent() || masterReturned?.call() == false) return;
+      if (!incumbentCurrent()) return;
+      if (masterReturned?.call() == false) {
+        // A stopped final occurrence can be replayed by explicit Play. Do not
+        // publish queue exhaustion or select a successor without master EOF.
+        if (_nextQueueIndex() == null &&
+            _engine.positionMs == clip.timelineEndMs) {
+          _processingState = ProcessingState.completed;
+          _publishPlayerState();
+        }
+        return;
+      }
       final next = _nextQueueIndex();
       if (next == null) {
         await _handleCompleted(signedNaturalEnd: clip);

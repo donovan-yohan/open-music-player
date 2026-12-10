@@ -432,7 +432,7 @@ public:
     bool setMixerFader(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                        MixerAssignment assignment, double gain) noexcept;
     bool setMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair,
-                            double position) noexcept;
+                            double position, bool entrance = false) noexcept;
     bool bypassMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair) noexcept;
     // Headphone PFL, not a transport CUE/jump. Same FIFO and mixer receipt;
     // assignment replacement, unassign, schedule install or epoch change clears it.
