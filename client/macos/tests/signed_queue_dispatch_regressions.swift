@@ -1655,10 +1655,20 @@ private struct ManualPickPCM {
             need(try dispatch("transportCueObserve",press).get()["audition"] as? Bool == true, "real B Press applied")
             send([[0x81,0x0c,0]])
             var up = press; up["operation"] = "release"; up["traversalRevision"] = number(down,"sequence")
-            let stop = try dispatch("transportCueSubmit",up).get(); tick(32)
+            var stop: Wire = [:]
+            try wait("admit linked Release on the post-Press B traversal") {
+              _ = try dispatch("deckBObserve", bWire).get()
+              stop = try dispatch("transportCueSubmit",up).get()
+              if status(stop) == "submitted" { return true }
+              let observation = try dispatch("transportCueObserve",up).get()
+              need(status(stop) == "pending" && stop["sequence"] == nil && status(observation) == "not_submitted",
+                   "only an unadmitted linked Release can retry")
+              return false
+            }
+            tick(32); up["sequence"] = number(stop,"sequence")
             let ack = try dispatch("transportCueObserve",up).get()
             need(status(ack) == "applied" && number(ack,"sequence") == number(stop,"sequence") && ack["audition"] as? Bool == false,
-                 "same contact released before Continue dispatch")
+                 "same contact released before Continue dispatch: submit=\(status(stop)) observed=\(status(ack)) seq=\(String(describing:ack["sequence"])) audition=\(String(describing:ack["audition"]))")
             let refused = try dispatch("primaryContinue", request).get()
             need(status(refused) == "deferred" && calls(3) == 0, "completed B CUE traversal cannot drain old Continue")
             let fresh = try dispatch("transportCueState",["slot":"B","token":token,"targetFrame":0.0]).get()
