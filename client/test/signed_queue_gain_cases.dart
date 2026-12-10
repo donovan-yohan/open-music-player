@@ -4,6 +4,7 @@ enum _GainMode {
   wide,
   compact,
   physical,
+  relativeSteps,
   preGain,
   nonIntegerActivate,
   wrongDiscoveryVersion,
@@ -13,6 +14,9 @@ enum _GainMode {
   versionLostOnWrite,
   oldAck,
 }
+
+const _acceptedTrimA = '10000000-0000-4000-8000-000000000001';
+const _acceptedTrimB = '10000000-0000-4000-8000-000000000002';
 
 Finder _gainDial(String side) => _rk('queue_dj_strip_${side}_gain');
 
@@ -223,7 +227,7 @@ final class _GainDispatch {
   final cleanupCalls = <String>[];
   bool loseVersion = false;
   Map<String, Object?>? offer;
-  _Hold? nextMuteAck;
+  _Hold? nextAck;
   bool pendingFirst = true;
   int pendingCount = 0;
   String? token;
@@ -296,7 +300,8 @@ final class _GainDispatch {
             'operation': op,
             'slot': side,
             'slot$side': key,
-            if (mode == _GainMode.physical) 'flx4Intent': 'trim-$side',
+            if (mode == _GainMode.physical)
+              'flx4Intent': side == 'A' ? _acceptedTrimA : _acceptedTrimB,
             'value': args['value'],
           });
         }
@@ -311,8 +316,8 @@ final class _GainDispatch {
         expectSync(
             args, {'token': token, 'outputEpoch': epoch, 'sequence': sequence});
         observations.add(args);
-        if (nextMuteAck case final hold?) {
-          nextMuteAck = null;
+        if (nextAck case final hold?) {
+          nextAck = null;
           hold.entered.complete();
           await hold.release.future;
         }
@@ -377,22 +382,35 @@ Future<void> _exercisePlaylistGain(
     if (mode == _GainMode.physical) {
       TestWidgetsFlutterBinding.ensureInitialized()
           .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      for (final (side, key, knob, target) in [
-        ('A', mixer.a!, a, 2.0),
-        ('B', mixer.b!, b, 0.5)
+      for (final (side, key, knob, target, accepted, rejected) in [
+        (
+          'A',
+          mixer.a!,
+          a,
+          2.0,
+          _acceptedTrimA,
+          '10000000-0000-4000-8000-000000000003'
+        ),
+        (
+          'B',
+          mixer.b!,
+          b,
+          0.5,
+          _acceptedTrimB,
+          '10000000-0000-4000-8000-000000000004'
+        )
       ]) {
         final next = {
-          'intent': 'trim-$side',
           'outputEpoch': mixer.epoch,
           'slot': side,
           'slot$side': key,
           'operation': 'gain',
           'value': target
         };
-        mixer.offer = {...next, 'value': 2.1};
+        mixer.offer = {...next, 'intent': rejected, 'value': 2.1};
         await _routeUntil(tester, () => mixer.offer == null);
         expect(mixer.writes.length, side == 'A' ? 0 : 1);
-        mixer.offer = next;
+        mixer.offer = {...next, 'intent': accepted};
         if (side == 'A') {
           await _routeUntil(tester, () => mixer.held.entered.isCompleted);
           expect(value(knob), 'Unity (1.00×)');
@@ -403,6 +421,76 @@ Future<void> _exercisePlaylistGain(
       }
       expect(mixer.edits, [('A', 'gain', 2.0), ('B', 'gain', 0.5)]);
       expect(value(a), '2.00×');
+      return;
+    }
+    if (mode == _GainMode.relativeSteps) {
+      for (final (
+            dial,
+            side,
+            op,
+            firstValue,
+            target,
+            initial,
+            firstAck,
+            lastAck
+          ) in [
+        (a, 'A', 'gain', 1.05, 1.10, 'Unity (1.00×)', '1.05×', '1.10×'),
+        (
+          filterB,
+          'B',
+          'filter',
+          -.05,
+          -.05 * 3,
+          'Dry',
+          'Low-pass 5%',
+          'Low-pass 15%'
+        ),
+        (eqA, 'A', 'eqHigh', 1.0, 3.0, '0 dB', '+1.0 dB', '+3.0 dB'),
+      ]) {
+        Focus.of(
+                tester.element(find
+                    .descendant(of: dial, matching: find.byType(Listener))
+                    .last),
+                createDependency: false)
+            .requestFocus();
+        await _routeFrames(tester);
+        final start = mixer.edits.length;
+        final first = op == 'gain'
+            ? mixer.held
+            : (mixer.nextAck = _Hold('mixerObserve', 'applied'));
+        final trailing = _Hold('mixerObserve', 'applied');
+        final key = firstValue < 0
+            ? LogicalKeyboardKey.arrowDown
+            : LogicalKeyboardKey.arrowUp;
+        final action = firstValue < 0
+            ? ui.SemanticsAction.decrease
+            : ui.SemanticsAction.increase;
+        try {
+          await tester.runAsync(() => tester.sendKeyEvent(key));
+          await _routeUntil(tester, () => first.entered.isCompleted);
+          expect(mixer.edits.skip(start), [(side, op, firstValue)]);
+          mixer.nextAck = trailing;
+          final node = tester.getSemantics(dial);
+          await tester.runAsync(() async {
+            // The sibling dials receive both actions without another frame.
+            if (op != 'gain') await tester.sendKeyEvent(key);
+            node.owner!.performAction(node.id, action);
+          });
+          await _routeFrames(tester);
+          expect(mixer.edits.skip(start), [(side, op, firstValue)]);
+          expect(value(dial), initial);
+          first.release.complete();
+          await _routeUntil(tester, () => trailing.entered.isCompleted);
+          expect(mixer.edits.skip(start),
+              [(side, op, firstValue), (side, op, target)]);
+          expect(value(dial), firstAck);
+          trailing.release.complete();
+          await _routeUntil(tester, () => value(dial) == lastAck);
+        } finally {
+          if (!first.release.isCompleted) first.release.complete();
+          if (!trailing.release.isCompleted) trailing.release.complete();
+        }
+      }
       return;
     }
     final unsupported = {

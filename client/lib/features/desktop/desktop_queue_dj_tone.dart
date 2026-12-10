@@ -151,9 +151,14 @@ class _ToneDialState extends State<_ToneDial> {
     };
     final label = 'Deck $side ${widget.title}${isEq ? ' EQ' : ''}';
     final colors = Theme.of(context).colorScheme;
-    double step(int direction) =>
-        ((applied ?? control.neutral) + direction * control.step)
+    double step(int direction, double? base) =>
+        ((base ?? control.neutral) + direction * control.step)
             .clamp(control.minimum, control.maximum);
+
+    double stepFromIntent(int direction) => step(
+        direction,
+        visit.submittedStripPreview(slot, control) ??
+            visit.appliedTone(slot, control));
 
     return Semantics(
       key: ValueKey(isEq
@@ -166,10 +171,10 @@ class _ToneDialState extends State<_ToneDial> {
       enabled: enabled,
       onTapHint: enabled ? 'Reset to $neutralLabel' : null,
       onTap: offer == null ? null : () => offer.commit(control.neutral),
-      onIncrease: offer == null ? null : () => offer.commit(step(1)),
-      onDecrease: offer == null ? null : () => offer.commit(step(-1)),
-      increasedValue: enabled ? _readback(step(1)) : null,
-      decreasedValue: enabled ? _readback(step(-1)) : null,
+      onIncrease: offer == null ? null : () => offer.commit(stepFromIntent(1)),
+      onDecrease: offer == null ? null : () => offer.commit(stepFromIntent(-1)),
+      increasedValue: enabled ? _readback(step(1, applied)) : null,
+      decreasedValue: enabled ? _readback(step(-1, applied)) : null,
       child: Tooltip(
         excludeFromSemantics: true,
         message: '$label • ${_readback(applied)}',
@@ -187,10 +192,10 @@ class _ToneDialState extends State<_ToneDial> {
             final value = switch (event.logicalKey) {
               LogicalKeyboardKey.arrowUp ||
               LogicalKeyboardKey.arrowRight =>
-                step(1),
+                stepFromIntent(1),
               LogicalKeyboardKey.arrowDown ||
               LogicalKeyboardKey.arrowLeft =>
-                step(-1),
+                stepFromIntent(-1),
               LogicalKeyboardKey.home => control.minimum,
               LogicalKeyboardKey.end => control.maximum,
               LogicalKeyboardKey.enter ||

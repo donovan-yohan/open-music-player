@@ -304,7 +304,7 @@ void _playlistAfterDjJourney(
             final knob = control(side);
             final previousContinue =
                 tester.widget<FilledButton>(cont).onPressed!;
-            final hold = mixer!.nextMuteAck = _Hold('mixerObserve', 'applied');
+            final hold = mixer!.nextAck = _Hold('mixerObserve', 'applied');
             try {
               await tester.runAsync(() => tester.tapAt(fader
                   ? _faderStop(tester, knob, muted: true)
@@ -343,6 +343,8 @@ void _playlistAfterDjJourney(
               () =>
                   tester.getSemantics(knob).value == (fader ? '100%' : '2.00×'),
               'Refill B ACK');
+          expect(
+              tester.getSemantics(control('A')).value, fader ? '0%' : '0.00×');
           expect(mixer!.edits, [
             (null, 'crossfader', 0.0),
             ('A', op, 0.0),
@@ -402,6 +404,7 @@ void _playlistAfterDjJourney(
               wire.count('park') +
               wire.count('close'),
           0);
+      if (mixer != null) expect(mixer.cleanupCalls, isEmpty);
       expect(state.signedQueueTransportInUse, isFalse);
       expect(state.currentIndex, 2);
       expect(state.snapshot.currentCueId, manualEcho.cueId);
