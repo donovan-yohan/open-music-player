@@ -766,12 +766,7 @@ extension _OccupiedQueue on _SignedQueue {
               if (_supportsNativeCrossfader && crossfaderSequence > 0)
                 'crossfaderSequence': crossfaderSequence,
             });
-            if (reply['token'] == _token &&
-                reply['drained'] == false &&
-                reply['status'] == 'deferred' &&
-                reply.length == 3) {
-              return;
-            }
+            if (_deferredContinue(reply)) return;
             _fenceInput();
             await _close(
                 drainedPair: reply,

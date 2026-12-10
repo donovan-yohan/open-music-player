@@ -2017,8 +2017,8 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         }
         latest =
             live; // Passive progress on the captured traversal may cross the pin wait.
-        _fenceInput(); // No native Park before the terminal cutoff.
-        return fenced = true;
+        // Reserve competing input without retiring the clock or the lease.
+        return fenced = _beginPairWork();
       },
       close: () async {
         if (!fenced || consumed || drained || _closing != null) {
@@ -2026,16 +2026,38 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         }
         consumed = true;
         SignedQueueHandbackCursor? cursor;
-        await (_closing = _close(
-          vacant: {
-            ...key.wire,
-            ...vacancy.wire,
-            'primaryTraversal': sample.traversal,
-            'structuralSequence': sample.sequence,
-          },
-          read: (wire) => cursor = read(wire),
-        ).whenComplete(() => _closing = null));
-        return (cursor: cursor);
+        Future<void> reserve() async {
+          Map<Object?, Object?>? confirmed;
+          try {
+            final reply = await _command('primaryContinueVacant', {
+              ...key.wire,
+              ...vacancy.wire,
+              'primaryTraversal': sample.traversal,
+              'structuralSequence': sample.sequence,
+            });
+            if (_deferredContinue(reply)) return;
+            if (reply['token'] == _token && reply['drained'] == true) {
+              confirmed = reply;
+            }
+          } catch (_) {
+            // Lost or refused vacant reservation: preserve cleanup-only Close.
+          }
+          _fenceInput();
+          await _close(
+            drainedSingle: confirmed,
+            read: confirmed != null && !confirmed.containsKey('status')
+                ? (wire) => cursor = read(wire)
+                : null,
+          );
+        }
+
+        try {
+          await (_closing = reserve());
+          return drained ? (cursor: cursor) : null;
+        } finally {
+          _closing = null;
+          _pairBusy = false;
+        }
       },
     );
   }
@@ -2097,7 +2119,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
           owed.current() &&
           _isReturnedNaturalMaster(reply['terminal'], current);
       _fenceInput(); // Only a confirmed drain retires the poll and the visit.
-      await _close(drainedNatural: reply);
+      await _close(drainedSingle: reply);
       return true;
     }
 
@@ -2111,6 +2133,12 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
           drained && returned && owed?.intent?.current() == true,
     );
   }
+
+  bool _deferredContinue(Map<Object?, Object?> reply) =>
+      reply.length == 3 &&
+      reply['token'] == _token &&
+      reply['drained'] == false &&
+      reply['status'] == 'deferred';
 
   void _fenceInput() {
     _queueEnd = null;
@@ -2150,8 +2178,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   }
 
   Future<void> _close({
-    Map<Object?, Object?>? drainedNatural,
-    Map<String, Object>? vacant,
+    Map<Object?, Object?>? drainedSingle,
     Map<Object?, Object?>? drainedPair,
     bool recoverPrepare = false,
     void Function(Object?)? read,
@@ -2160,21 +2187,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
     if (_token != null) {
       bool drainedReply(Map<Object?, Object?> reply) =>
           reply['token'] == _token && reply['drained'] == true;
-      Map<Object?, Object?> reply;
-      if (drainedPair != null) {
-        reply = drainedPair;
-      } else if (vacant == null) {
-        reply = drainedNatural ?? await _command('close');
-      } else {
-        try {
-          reply = await _command('primaryContinueVacant', vacant);
-          if (!drainedReply(reply)) throw _badReceipt();
-        } catch (_) {
-          // Lost or refused typed reply can authorize *cleanup* only.
-          read = null;
-          reply = await _command('close');
-        }
-      }
+      final reply = drainedPair ?? drainedSingle ?? await _command('close');
       if (!drainedReply(reply)) throw _badReceipt();
       final snapshot = reply['snapshot'];
       final freeze =

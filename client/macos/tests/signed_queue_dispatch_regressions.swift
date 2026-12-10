@@ -890,7 +890,8 @@ private struct ManualPickPCM {
           request["structuralSequence"] = snapshot["structuralSequence"]
           send([[0x90,0x0c,127]])
           let refusal = try dispatch("primaryContinueVacant",request).get()
-          need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3) == 0,
+          need(refusal.count == 3 && refusal["token"] as? String == token && status(refusal) == "deferred" &&
+            refusal["drained"] as? Bool == false && calls(3) == 0,
                "pending A press must preserve the vacant visit")
           let offer = try input("A"); need(offer["operation"] as? String == "cuePress", "pending A remains usable")
           send([[0x90,0x0c,0]])
@@ -900,12 +901,20 @@ private struct ManualPickPCM {
             let refusal = try dispatch("primaryContinueVacant",stale).get()
             need(status(refusal) == "deferred" && calls(3) == 0, "mismatched \(field) cannot park")
           }
+          func liveAFrame() throws -> Double {
+            _ = try dispatch("mixerState", leased).get() // Poll the callback, not the cached primary snapshot.
+            return locked { pair!.slots.0.transport.source_frame }
+          }
+          let before = try liveAFrame()
           tick(32)
+          let finalA = try liveAFrame()
+          need(finalA == before + 32 * Double(aPCM.rate) / 48_000, "released A advanced on the fake output")
           let closed = try dispatch("primaryContinueVacant",request).get()
           let certificate = closed["vacantTerminal"] as? Wire, selected = certificate?["slotA"] as? Wire
           need(closed["drained"] as? Bool == true && calls(3) == 1 && selected?["sourceId"] as? Int64 == aKey["sourceId"] &&
             selected?["generation"] as? Int64 == aKey["generation"] && selected?["traversalRevision"] as? Int64 == request["primaryTraversal"] as? Int64 &&
-            certificate?["structuralSequence"] as? Int64 == request["structuralSequence"] as? Int64, "fresh vacant A certificate")
+            certificate?["structuralSequence"] as? Int64 == request["structuralSequence"] as? Int64 &&
+            selected?["sourceFrame"] as? Double == finalA, "fresh vacant A certificate carries its final native cursor")
           runner!.shutdown(); print("PASS \(mode)"); return
         }
         let bRev = try configure(bID, throughWire: true)
