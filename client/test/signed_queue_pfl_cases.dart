@@ -137,6 +137,11 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         }
         return wire.handle(call);
       });
+      // Registered after fixture teardown so a failed pre-drain assertion
+      // cannot leave retireAccount waiting on our close handler.
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
       final state = p.f.state;
       if (mode.startsWith('tail')) {
         await state.removeFromQueue(2);
@@ -225,7 +230,13 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
       expect(seen.where((m) => m == 'close'), hasLength(1));
     });
   }
-  for (final mode in ['split', 'stereo', 'changed rate', 'unavailable']) {
+  for (final mode in [
+    'split',
+    'initial read recovery',
+    'stereo',
+    'changed rate',
+    'unavailable'
+  ]) {
     testWidgets('desktop /queue next-open headphone choice: $mode',
         (tester) async {
       _retirementContactViewport(tester);
@@ -241,7 +252,9 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
       final states = {'A': false, 'B': false};
       final sequences = {'A': 0, 'B': 0};
       final exact = Completer<void>(), lateA = Completer<void>();
-      var heldA = false;
+      final recovered = Completer<void>(), cleared = Completer<void>();
+      final discoverB = Completer<void>();
+      var heldA = false, heldPeerRead = false, stalePeerRead = false;
       Map<String, Object>? physical;
       final fixture = (await tester.runAsync(() =>
           _PairFixture.create(binding, 'a', activate: false,
@@ -274,7 +287,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                 prepares++;
                 expectSync(
                     args.remove('headphoneOutput'),
-                    mode == 'split' || mode == 'unavailable'
+                    mode != 'stereo' && mode != 'changed rate'
                         ? {'uid': 'fixture:flx4', 'nominalRateHz': 48000}
                         : null);
                 return wire.handle(MethodCall('prepare', args));
@@ -303,6 +316,35 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
               case 'pflState':
                 expectSync(args, envelope);
                 reads.add(side as String);
+                if (mode == 'split' && side == 'B') await discoverB.future;
+                if (mode == 'initial read recovery' && side == 'A') {
+                  if (reads.length == 1) {
+                    throw PlatformException(code: 'interrupted');
+                  }
+                  if (reads.length == 2) {
+                    return {
+                      ...key,
+                      'outputEpoch': 2,
+                      'status': 'ready',
+                      'enabled': true,
+                      'stateSequence': 9
+                    };
+                  }
+                  await recovered.future;
+                }
+                if (side == 'A' && sequences[side] == 28) {
+                  if (!stalePeerRead) {
+                    stalePeerRead = true;
+                    return {
+                      ...key,
+                      'status': 'ready',
+                      'enabled': true,
+                      'stateSequence': 27
+                    };
+                  }
+                  heldPeerRead = true;
+                  await cleared.future;
+                }
                 if (mode == 'unavailable') {
                   return {...envelope, 'status': 'unavailable'};
                 }
@@ -321,6 +363,11 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                   if (id != null) 'flx4Intent': id
                 });
                 writes.add((side as String, enabled, id));
+                if (mode == 'initial read recovery') {
+                  states[side] = enabled;
+                  sequences[side] = 21;
+                  throw PlatformException(code: 'lost_submit_reply');
+                }
                 return {
                   ...key,
                   'status': 'submitted',
@@ -344,7 +391,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                     'enabled': desired
                   };
                 }
-                if (seq == 26) {
+                if (seq == 26 || seq == 28) {
                   states.updateAll((_, value) => false);
                   sequences.updateAll((_, value) => seq);
                   return {
@@ -354,7 +401,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                     'structuralSequence': seq
                   };
                 }
-                if (writes.length == 1) {
+                if (mode == 'split' && writes.length == 1) {
                   observes++;
                   if (observes <= 3) {
                     return {
@@ -422,6 +469,27 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         expect(prepares, 1);
         expect(find.text('Next open: Stereo'), findsOneWidget);
         expect(inventories, 2);
+        IconButton button(String side) =>
+            tester.widget<IconButton>(_rk('queue_dj_headphone_$side'));
+        bool ready(String side) =>
+            _rk('queue_dj_headphone_$side').evaluate().isNotEmpty &&
+            button(side).onPressed != null;
+        if (mode == 'initial read recovery') {
+          await _routeUntil(tester, () => reads.length >= 3);
+          expect(reads, ['A', 'A', 'A']);
+          expect(_rk('queue_dj_headphone_A_unavailable'), findsOneWidget);
+          expect(writes, isEmpty);
+          recovered.complete();
+          await _routeUntil(tester, () => ready('A'));
+          await tester.runAsync(() => tester.tap(_rk('queue_dj_headphone_A')));
+          await _routeUntil(
+              tester, () => ready('A') && button('A').isSelected == true);
+          expect(
+              reads, ['A', 'A', 'A', 'A']); // Lost submit: read, never replay.
+          expect(writes, [('A', true, null)]);
+          expect(closed, 0);
+          return;
+        }
         final b = state.snapshot.cues[1];
         await tester.runAsync(
             () => tester.tap(_rk('queue_dj_load_B_${b.queueItemId}')));
@@ -433,10 +501,11 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         await tester.runAsync(() => tester.tap(_rk('queue_dj_mix_A')));
         await _routeUntil(tester,
             () => find.text('Crossfader • 0% B applied').evaluate().isNotEmpty);
-        IconButton button(String side) =>
-            tester.widget<IconButton>(_rk('queue_dj_headphone_$side'));
         if (mode == 'split') {
-          await _routeUntil(tester, () => button('B').onPressed != null);
+          await _routeUntil(tester, () => reads.contains('B'));
+          expect(ready('B'), false); // The keyed button does not exist yet.
+          discoverB.complete();
+          await _routeUntil(tester, () => ready('B'));
           final captured = button('B').onPressed!;
           await tester.runAsync(() => tester.tap(_rk('queue_dj_headphone_B')));
           await _routeUntil(tester, () => observes == 4);
@@ -484,6 +553,26 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           await _routeUntil(tester, () => button('A').isSelected == true);
           expect(writes.last, ('A', true, null));
           expect(writes, hasLength(7));
+          final staleToggle = button('A').onPressed!;
+          await tester.runAsync(() => tester.tap(_rk('queue_dj_headphone_B')));
+          await _routeUntil(tester, () => stalePeerRead);
+          // A paired refusal revoked A even though its captured button and an
+          // earlier keyed ready reply both still said on.
+          staleToggle();
+          await _routeFrames(tester);
+          expect(writes, hasLength(8));
+          await _routeUntil(tester, () => heldPeerRead);
+          final unavailable = _rk('queue_dj_headphone_A_unavailable');
+          expect(unavailable, findsOneWidget);
+          await tester.runAsync(() => tester.tap(unavailable));
+          expect(writes, hasLength(8));
+          cleared.complete();
+          await _routeUntil(tester, () => ready('A'));
+          expect(button('A').isSelected, false);
+          staleToggle();
+          await tester.runAsync(() => tester.tap(_rk('queue_dj_headphone_A')));
+          await _routeUntil(tester, () => button('A').isSelected == true);
+          expect(writes.skip(7), [('B', true, null), ('A', true, null)]);
           expect(fixture.wire.count('deckBPlay'), 0);
           expect(fixture.wire.count('primaryPause'), 0);
         } else {
@@ -505,6 +594,9 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         expect(state.isPlaying, true);
         expect(tester.takeException(), isNull);
       } finally {
+        if (!discoverB.isCompleted) discoverB.complete();
+        if (!recovered.isCompleted) recovered.complete();
+        if (!cleared.isCompleted) cleared.complete();
         if (!lateA.isCompleted) lateA.complete();
         if (!exact.isCompleted) exact.complete();
         if (state.signedQueueTransportInUse) {

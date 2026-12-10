@@ -129,6 +129,15 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
 
   bool _refreshOwed = false;
   void refresh() {
+    if (!current) return;
+    if (_selected != null) {
+      _selected = null;
+      ++_revision; // Revoke even an already-captured button callback now.
+      // Peer assignment discovery can request this read during widget build.
+      scheduleMicrotask(() {
+        if (current && _selected == null) notifyListeners();
+      });
+    }
     if (_busy) {
       // A peer refusal may have cleared this selection after our captured ACK.
       _refreshOwed = true;
@@ -140,8 +149,8 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
   Future<void> _refresh() async {
     final read = ++_read;
     bool valid() => current && !_busy && read == _read;
-    try {
-      for (var i = 0; i < _SignedQueue._pairAttempts && valid(); i++) {
+    for (var i = 0; i < _SignedQueue._pairAttempts && valid(); i++) {
+      try {
         final r = await _owner._command('pflState', {'slot': _side});
         if (!valid()) return;
         final seq = r['stateSequence'];
@@ -149,7 +158,8 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
             r['status'] == 'ready' &&
             r['enabled'] is bool &&
             seq is int &&
-            seq >= _sequence) {
+            seq >= _sequence &&
+            seq >= _owner._pflClearedThrough) {
           final changed = _selected != r['enabled'] || _sequence != seq;
           _selected = r['enabled'] as bool;
           _sequence = seq;
@@ -163,13 +173,10 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
             (r['status'] == 'unavailable' || r['status'] == 'unassigned')) {
           break;
         }
-        await Future<void>.delayed(_owner.pollInterval);
+      } catch (_) {
+        // Retrying a read is safe. Never turn a lost reply into another toggle.
       }
-    } catch (_) {/* Discovery cannot grant an output. */}
-    if (valid() && _selected != null) {
-      _selected = null;
-      ++_revision;
-      notifyListeners();
+      if (valid()) await Future<void>.delayed(_owner.pollInterval);
     }
   }
 
@@ -237,6 +244,7 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
             return;
           }
           if (r['status'] == 'refused' && !r.containsKey('enabled')) {
+            _owner._pflClearedThrough = max(_owner._pflClearedThrough, seq);
             reconcile = true;
             break;
           }

@@ -1409,6 +1409,8 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       _mixerUncertain = false,
       _legacyPrimaryUncertain = false;
   int _pairRevision = 0, _pairFrontier = 0;
+  // A confirmed native PFL refusal clears both slot selections on this lease.
+  int _pflClearedThrough = 0;
   void Function()? onDrained;
 
   bool get _pairIdle =>

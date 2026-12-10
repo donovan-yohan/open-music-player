@@ -3,8 +3,11 @@
 // swiftc -D SOUNDQ_SIGNED_QUEUE_NO_HAL_TESTS -I ../native/mix_renderer/include \
 //   -import-objc-header Runner/FLX4TransportABI.h Runner/FLX4TransportControl.swift \
 //   Runner/FLX4MIDIInput.swift Runner/SignedQueueTransport.swift tests/signed_queue_dispatch_regressions.swift -o <scratch>/dispatch
-// Run: dispatch <case> <fake bundle> <primable PCM WAV>. For manual-pick-a/b,
-// pass the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE instead of a WAV.
+// Run: dispatch <case> <fake bundle> <primable PCM WAV or fixture directory>.
+// Pass a WAV except for these directory-based modes:
+//   manual-pick-a/b: the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE.
+//   four-beat-*: SOUNDQ_FOUR_BEAT_BRIDGE capture with A.wav, B.wav and requests.json.
+//   flx4-transport-cue, cue-mix-* and cue-cutoff-*: primary.wav and peer.wav.
 // Use a private TMPDIR and a fake-only bundle.
 import CoreMIDI
 import Darwin
@@ -347,7 +350,7 @@ private struct ManualPickPCM {
                  "flx4-hotcue-evicted-b-paused", "flx4-hotcue-evicted-b-playing",
                  "flx4-hotcue-evicted-b-eof", "flx4-hotcue-evicted-b-cancel", "flx4-hotcue-evicted-b-jog",
                  "hotcue-lease-renewal", "keyed-flx4-jog-frame"]
-    need(a.count == 4 && modes.contains(a[1]), "known case, no-HAL bundle and A WAV arguments")
+    need(a.count == 4 && modes.contains(a[1]), "expected a known case, no-HAL bundle and its WAV or fixture directory")
     let mode = a[1]
     let audit: String
     switch mode {
