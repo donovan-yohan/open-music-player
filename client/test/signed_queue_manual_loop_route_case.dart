@@ -17,6 +17,8 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
     var serial = 41;
     var bReady = false, exact = true, lose = false;
     var resolvingReads = 0, allowResolve = false, dropBeforeAdmission = false;
+    final absent = Completer<void>();
+    var exactAbsenceEntered = false;
     Map<String, Object>? offer;
     Map<String, dynamic>? bCursor;
     Completer<void>? peerPoll;
@@ -89,6 +91,10 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
                 resolvingReads++;
                 if (!allowResolve && resolvingReads.isOdd) {
                   return {...envelope, 'status': 'pending'};
+                }
+                if (dropBeforeAdmission && allowResolve) {
+                  exactAbsenceEntered = true;
+                  await absent.future;
                 }
                 return {
                   ...envelope,
@@ -294,9 +300,21 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
       expect(submitted, hasLength(15));
       expect(submitted.last['operation'], 'exit');
       dropBeforeAdmission = true;
+      allowResolve = false;
+      resolvingReads = 0;
       await press('A', 'in', false);
-      await _routeUntil(
-          tester, () => submitted.length == 16 && enabled('A', 'in'));
+      try {
+        // A pending observation and a foreign request's absence do not rearm IN.
+        await _routeUntil(tester, () => resolvingReads >= 2);
+        expect(enabled('A', 'in'), false);
+        allowResolve = true;
+        await _routeUntil(tester, () => exactAbsenceEntered);
+        expect(enabled('A', 'in'), false);
+        expect(submitted, hasLength(16));
+      } finally {
+        absent.complete();
+      }
+      await _routeUntil(tester, () => enabled('A', 'in'));
       expect(enabled('A', 'out'), false,
           reason: 'confirmed nonadmission did not create a mark');
       dropBeforeAdmission = false;

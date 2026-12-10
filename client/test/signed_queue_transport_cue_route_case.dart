@@ -516,11 +516,22 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
       // A enters the visit rolling. Its cue jump is not a momentary audition.
       if (rolling) {
         expect(state.isPlaying, true);
+        exact = false;
         final gesture = await tester.startGesture(tester.getCenter(cell('A')));
         await _routeUntil(tester, () => reads['A'] != null);
         await gesture.up();
         await _routeFrames(tester);
-        expect(submissions.map((v) => v['operation']), ['press'],
+        await tester.tap(cell('A'));
+        await _routeFrames(tester);
+        expect(submissions, hasLength(1), reason: 'stale receipt cannot rearm');
+        exact = true;
+        await _routeUntil(tester, () => rev['A'] == seq['A'] && can('A'));
+        await _routeFrames(tester);
+        final next = await tester.startGesture(tester.getCenter(cell('A')));
+        await _routeUntil(tester, () => submissions.length == 2);
+        await next.up();
+        await _routeUntil(tester, () => can('A'));
+        expect(submissions.map((v) => v['operation']), ['press', 'press'],
             reason: 'rolling A: $ordinaryPlaying / $auditions');
         expect(state.isPlaying, true);
         return;
@@ -585,8 +596,15 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
           expect(submissions.last['operation'], 'release');
           expect(submissions.last.containsKey('flx4Intent'), false);
           expect(submissions.last['traversalRevision'], appliedPress);
+          final pressId = submissions[before]['contactId'];
           expect(
-              submissions.last['contactId'], submissions[before]['contactId']);
+              pressId,
+              isA<String>().having(
+                  (id) => id,
+                  'UUID v4',
+                  matches(
+                      r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')));
+          expect(submissions.last['contactId'], pressId);
           expect(unsubmittedRelease, isNull);
           expect(observeUnknownRelease, false);
         }
