@@ -10,6 +10,8 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
       'manual preflight',
       'manual blend',
       'consumed refusal',
+      'held application',
+      'lost Start reply',
       'foreign Play'
     ]) {
       testWidgets('Mix in $side: $mode', (tester) async {
@@ -60,6 +62,9 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
                           : wire._peerCursor!['traversalRevision']);
                   starts++;
                   play = ++sim.frontier;
+                  if (mode == 'lost Start reply') {
+                    throw PlatformException(code: 'reply_lost');
+                  }
                   if (left && mode != 'consumed refusal') sim._playA = play;
                   if (mode == 'pending start') {
                     held.complete();
@@ -100,6 +105,13 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
                   'status': 'applied',
                   'structuralSequence': previous
                 };
+              }
+              if (mode == 'held application' &&
+                  play != 0 &&
+                  m == (left ? 'primarySnapshot' : 'deckBObserve') &&
+                  !release.isCompleted) {
+                if (!held.isCompleted) held.complete();
+                await release.future;
               }
               if (!left && play != 0 && m == 'deckBObserve') {
                 return {
@@ -166,7 +178,15 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
               () => tester.widget<OutlinedButton>(action).onPressed != null);
           final retained = tester.widget<OutlinedButton>(action).onPressed!;
           await tap('queue_dj_mix_in_$side');
-          if (mode == 'retired preflight') {
+          if (mode == 'held application') {
+            await _routeUntil(tester, () => held.isCompleted);
+            expect(times, isEmpty,
+                reason: 'Start admission is not its post-block Play receipt');
+            expect(starts, 1);
+            release.complete();
+            await _routeUntil(tester, () => writes.last.$2 == .5);
+            expect(times, isNotEmpty);
+          } else if (mode == 'retired preflight') {
             await _routeUntil(tester, () => held.isCompleted);
             binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
             await tester.pump();

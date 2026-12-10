@@ -372,7 +372,7 @@ private struct ManualPickPCM {
                  "flx4-pfl-raw-pending", "flx4-pfl-raw-issued", "flx4-pfl-raw-close-first", "flx4-pfl-raw-retired", "flx4-pfl-raw-explicit",
                  "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-future", "flx4-pfl-raw-stop",
                  "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock", "flx4-pfl-raw-up-before-submit",
-                 "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
+                 "flx4-pfl-raw-first-frontier", "flx4-pfl-raw-deferred-aba", "flx4-pfl-continue-settled", "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "entrance-eof-a", "entrance-eof-b", "entrance-play-first-a", "entrance-play-first-b",
                  "entrance-packet-first", "entrance-write-first", "entrance-packet-before-start", "cue-mix-before-paired-play", "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
@@ -1645,6 +1645,29 @@ private struct ManualPickPCM {
           let request = aWire.merging(["primaryTraversal": Int64(locked { pair!.slots.0.transport.traversal_revision }),
             "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
             "peerTraversal": number(target, "traversalRevision")]) { x, _ in x }
+          if mode == "flx4-pfl-continue-settled" {
+            // Hold the captured request as Dart does during bridge-pin acquisition.
+            var press = target; press.removeValue(forKey:"status"); press["operation"] = "press"
+            press["targetFrame"] = 0.0; press["contactId"] = UUID().uuidString
+            send([[0x91,0x0c,127]])
+            let offer = try input("B")
+            let down = try dispatch("transportCueSubmit",press.merging(identity(offer)) { x,_ in x }).get(); tick(32)
+            need(try dispatch("transportCueObserve",press).get()["audition"] as? Bool == true, "real B Press applied")
+            send([[0x81,0x0c,0]])
+            var up = press; up["operation"] = "release"; up["traversalRevision"] = number(down,"sequence")
+            let stop = try dispatch("transportCueSubmit",up).get(); tick(32)
+            let ack = try dispatch("transportCueObserve",up).get()
+            need(status(ack) == "applied" && number(ack,"sequence") == number(stop,"sequence") && ack["audition"] as? Bool == false,
+                 "same contact released before Continue dispatch")
+            let refused = try dispatch("primaryContinue", request).get()
+            need(status(refused) == "deferred" && calls(3) == 0, "completed B CUE traversal cannot drain old Continue")
+            let fresh = try dispatch("transportCueState",["slot":"B","token":token,"targetFrame":0.0]).get()
+            let rev = number(fresh,"traversalRevision")
+            need(rev != number(request,"peerTraversal"), "B traversal really changed")
+            let resumed = try dispatch("primaryContinue",request.merging(["peerTraversal":rev]) { _,x in x }).get()
+            need(resumed["drained"] as? Bool == true && calls(3)==1 && reset()==0,"only fresh Continue drained")
+            print("PASS \(mode): captured Continue rejected after linked raw B Press/Release; fresh traversal drained once"); return
+          }
           // Capture Continue on the wire, then deliver a contact before its staging turn.
           let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
           runner!.enqueueNoHALStagingWork { entered.signal(); need(resume.wait(timeout:.now()+3) == .success,"release Continue") }
@@ -1704,7 +1727,12 @@ private struct ManualPickPCM {
             crossingFrames += n
           }
           tick(16)
-          let automatic = leased.merging(["terminalObservation":true]) { _,new in new }
+          let terminalRequest = leased.merging(["terminalObservation":true]) { _,new in new }
+          func currentCutoff() throws -> Wire {
+            let a = try dispatch("primarySnapshot",aWire).get()
+            return terminalRequest.merging(["observedCutoffSequence":number(a,"structuralSequence")]) { _,x in x }
+          }
+          let automatic = try currentCutoff()
           if raw {
             try wait("real A EOF after the consuming callback") {
               let a = try dispatch("primarySnapshot", aWire).get()
@@ -1715,6 +1743,20 @@ private struct ManualPickPCM {
             press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = 0.0
             press["contactId"] = UUID().uuidString
             try idle("arm current B")
+            if mode == "flx4-pfl-raw-first-frontier" {
+              let a = try dispatch("primarySnapshot",aWire).get(), original = number(a,"structuralSequence")
+              let missing = try dispatch("close",terminalRequest).get()
+              need(missing["drained"] as? Bool == false && calls(3)==0,"unqualified split Close cannot reserve")
+              let next = try dispatch("mixerSubmit",cross.merging(["value":0.25]) { _,x in x }).get()
+              need(number(next,"sequence") > original, "pair changed since original EOF")
+              locked { beforePairPoll = { tick(32) } } // consuming callback before the actual close scope read
+              let attempt = try dispatch("close",automatic.merging(["observedCutoffSequence":original]) { _,x in x }).get()
+              need(status(attempt) == "deferred" && calls(3)==0 && attempt["deferredCutoffSequence"] == nil,"old first EOF did not reserve or rearm")
+              need(try status(mixerAck(number(next,"sequence"))) == "applied", "intervening command applied; same lease live")
+              let closed = try dispatch("close",leased).get()
+              need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0,"explicit Close only")
+              print("PASS \(mode): intervening mixer callback, original first EOF frontier refused; explicit Close drained"); return
+            }
             var issued: Wire?
             let deliverBeforeLock = {
               let returned = DispatchSemaphore(value: 0)
@@ -1726,6 +1768,15 @@ private struct ManualPickPCM {
             }
             if mode == "flx4-pfl-retry-expired" || mode == "flx4-pfl-lock-expired" {
               let retry = mode == "flx4-pfl-retry-expired"
+              let a = try dispatch("primarySnapshot", aWire).get()
+              let probe = leased.merging(["deferredCutoffSequence": number(a,"structuralSequence")]) { _,new in new }
+              let replay = probe.merging(["terminalObservation":true]) { _,new in new }
+              if !retry {
+                send([[0x91,0x0c,127]])
+                need(try status(dispatch("close", automatic).get()) == "deferred", "a legitimate CUE veto")
+                send([[0x81,0x0c,0]])
+                need(try dispatch("snapshot", probe).get()["deferredCutoffReady"] as? Bool == true, "same EOF owed before expiry")
+              }
               var reads = 0
               locked { beforePairPoll = {
                 let afterBudget = DispatchTime.now() + .milliseconds(350)
@@ -1736,11 +1787,17 @@ private struct ManualPickPCM {
                   runner!.enqueueNoHALStagingWork { hold() } // BUSY yields before retry.
                 } else { packetLock.beforeNextLock(hold) } // Snapshot readable, reservation not entered yet.
               } }
-              let refusal = try dispatch("close",automatic).get()
+              let refusal = try dispatch("close",retry ? automatic : replay).get()
               let observations = locked { beforePairPoll = nil; return reads }
               need(locked { busyFollowUps } == (retry ? 1 : 0), "only scheduled retry consumed one BUSY scope read")
               need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3)==0 && observations==1,
                    "expired cutoff must leave lease live, reads=\(observations) drains=\(calls(3)) reply=\(refusal)")
+              locked { beforePairPoll = { locked { reads += 1 } } }
+              let ready = try dispatch("snapshot", probe).get()["deferredCutoffReady"] as? Bool
+              let repeated = try dispatch("close", replay).get()
+              let allReads = locked { beforePairPoll = nil; return reads }
+              need(ready != true && status(repeated) == "deferred" && calls(3)==0 && allReads==1,
+                   "expiry cannot arm a fresh scope read or drain: ready=\(String(describing:ready)) reads=\(allReads) drains=\(calls(3))")
               send([[0x91,0x0c,127]])
               need(try input("B")["operation"] as? String == "cuePress", "same B still accepts input")
               let explicit = try dispatch("close", leased).get()
@@ -1782,7 +1839,7 @@ private struct ManualPickPCM {
               wait("old cutoff settled") { stale() != nil }
               need(try status(stale()!.get()) == "deferred" && calls(3)==0, "old cutoff cannot close reopened route")
               let currentA = try dispatch("primarySnapshot", aWire).get()
-              let retry = automatic.merging(["deferredCutoffSequence":number(currentA,"structuralSequence")]) { _,new in new }
+              let retry = terminalRequest.merging(["deferredCutoffSequence":number(currentA,"structuralSequence")]) { _,new in new }
               need(try status(dispatch("close",retry).get()) == "deferred" && calls(3)==0,
                    "an outstanding retry cannot recapture the reopened route")
               try idle("retired offer")
@@ -1800,6 +1857,22 @@ private struct ManualPickPCM {
               if mode == "flx4-pfl-raw-issued" { issued = try input("B") }
               let refused = try dispatch("close", automatic).get()
               need(refused["status"] as? String == "deferred" && refused["drained"] as? Bool == false && calls(3)==0, "natural close preserves physical CUE before drain")
+              if mode == "flx4-pfl-raw-deferred-aba" {
+                let owned = number(automatic,"observedCutoffSequence")
+                need(number(refused,"deferredCutoffSequence") == owned,"a real CUE veto owns the original route and sequence")
+                let probe = leased.merging(["deferredCutoffSequence": owned]) { _,x in x }
+                try route(false); try route(true) // identical visible route, no intervening Dart poll
+                var reads = 0
+                locked { beforePairPoll = { locked { reads += 1 } } }
+                let ready = try dispatch("snapshot",probe).get()["deferredCutoffReady"] as? Bool
+                let replay = try dispatch("close", probe.merging(["terminalObservation":true]) { _,x in x }).get()
+                let total = locked { beforePairPoll = nil; return reads }
+                need(ready != true && status(replay) == "deferred" && replay["deferredCutoffSequence"] == nil && total==0 && calls(3)==0,
+                     "route ABA cannot renew the original positive CUE deferral")
+                let closed = try dispatch("close",leased).get()
+                need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0,"only explicit cleanup drained")
+                print("PASS \(mode): old CUE grant cannot read, park or close after route ABA"); return
+              }
               if mode == "flx4-pfl-raw-up-before-submit" {
                 let a = try dispatch("primarySnapshot", aWire).get()
                 let probe = leased.merging(["deferredCutoffSequence":number(a,"structuralSequence")]) { _,new in new }
@@ -1849,7 +1922,7 @@ private struct ManualPickPCM {
             send([[0x91,0x0c,127]]) // Must return while the would-be hardware wait is still held.
             resume.signal(); wait("drained") { closing() != nil }; closed = try closing()!.get()
             need(error(dispatch("flx4Input",visit))?.code == "stale_lease", "late packet cannot revive closed lease")
-          } else { closed = try dispatch("close", automatic).get() }
+          } else { closed = try dispatch("close", currentCutoff()).get() }
           let terminal = closed["terminal"] as? Wire
           need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0 && crossingFrames>0, "one real drain after EOF")
           let auditioned = ["flx4-pfl-raw-pending", "flx4-pfl-raw-issued",
@@ -1973,7 +2046,8 @@ private struct ManualPickPCM {
         send([[0x91,0x54,0],[0x91,0x54,127]])
         try cueAck(cue("B",false),false)
         try checkBuses(masterB:true,phonesA:true,phonesB:false,playingB:true)
-        let close = try dispatch("close", leased.merging(["terminalObservation":true]) { _,new in new }).get()
+        let frontier = number(try dispatch("primarySnapshot",aWire).get(),"structuralSequence")
+        let close = try dispatch("close", leased.merging(["terminalObservation":true,"observedCutoffSequence":frontier]) { _,new in new }).get()
         let terminal = close["terminal"] as? Wire
         need(try playedTickets() == [bPflTicket], "B earns its first and only receipt on master")
         need(close["drained"] as? Bool == true && terminal?["onAir"] as? String == "B" && calls(0)==1 && calls(3)==1 && reset()==0,

@@ -4,6 +4,7 @@ const _mp3Channel = MethodChannel('soundq/queue_mp3_preparation');
 
 enum _Mp3Case {
   good,
+  pairedPinTraversal,
   ordinaryRecencyFailure,
   ordinaryRecencyAuthRetired,
   ordinaryRecencyCorruptRetry,
@@ -196,7 +197,9 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       independentMove || mode == _Mp3Case.measuredCheckpointDependentInsertion;
   final checkpointEdits = independentCheckpoint || dependentCheckpoint;
   final bridgeStore =
-      mode == _Mp3Case.measuredContinue ? _BridgePinStore() : null;
+      mode == _Mp3Case.measuredContinue || mode == _Mp3Case.pairedPinTraversal
+          ? _BridgePinStore()
+          : null;
   final measuredHandback = mode == _Mp3Case.measuredContinue ||
       mode == _Mp3Case.measuredContinueCacheCleared ||
       evictBeforeLoad ||
@@ -557,6 +560,11 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         drainEntered = Completer<void>(),
         releaseDrain = Completer<void>();
     Object? wireError;
+    // Model only the Runner boundary here; the no-HAL Continue-settled case
+    // drives the real raw down, native Press/Release ACKs and reservation.
+    var capturePair = false;
+    int? hiddenTraversal;
+    final pairRequests = <int>[];
     var generationOffset = 4;
     final cue = _RangePhonesReplay();
     var cleanup = false, detached = false, refusedClose = false;
@@ -616,6 +624,27 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         };
       }
       calls.add(call.method);
+      if (capturePair) {
+        final cursor = wire._peerCursor!;
+        if (call.method == 'primarySnapshot' || call.method == 'deckBObserve') {
+          final sample = call.method == 'deckBObserve'
+              ? cursor
+              : wire._reply(wire.rows['2'] as Map);
+          return _playlistWireGenerations(
+              {...sample, 'structuralSequence': cursor['structuralSequence']},
+              -generationOffset);
+        }
+        if (call.method == 'primaryContinue') {
+          pairRequests.add(args['peerTraversal'] as int);
+          expectSync(args['peerTraversal'], cursor['traversalRevision']);
+          expectSync(hiddenTraversal, isNot(args['peerTraversal']));
+          return {
+            'token': args['token'],
+            'drained': false,
+            'status': 'deferred'
+          };
+        }
+      }
       if (call.method == 'park') return <String, Object?>{};
       if (call.method == 'close') {
         expectSync(args, {'token': activation['reply']['token']});
@@ -1610,6 +1639,33 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                 (after, 6000)
               ]);
         }
+        return;
+      }
+      if (mode == _Mp3Case.pairedPinTraversal) {
+        await tester.runAsync(() async {
+          final peer = await state.loadSignedQueuePeer(b.queueItemId,
+              routeCurrent: () => true, selectionCurrent: () => true);
+          expect(peer, isNotNull);
+          capturePair = true;
+          final pin = bridgeStore!;
+          pin.armed = true;
+          final before = f.plays.length;
+          final attempt = state.continueQueueFromDj(null,
+              peer: peer, routeCurrent: () => true);
+          try {
+            await pin.hold.waitUntilEntered();
+            expect(pairRequests, isEmpty);
+            hiddenTraversal =
+                (wire._peerCursor!['structuralSequence'] as int) + 2;
+          } finally {
+            pin.hold.release.complete();
+          }
+          expect(await attempt, false);
+          expect(pairRequests, [wire._peerCursor!['traversalRevision']]);
+          expect(calls.where((m) => m == 'close' || m == 'park'), isEmpty);
+          expect(state.signedQueueDeckHostReady, true);
+          expect(f.plays, hasLength(before));
+        });
         return;
       }
       final deckB = _rk('queue_dj_assignment_B_${b.queueItemId}');

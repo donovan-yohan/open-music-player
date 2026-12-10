@@ -13,6 +13,9 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
     'deferred frontier changed',
     'deferred EOF withdrawn',
     'deferred detached peer',
+    'first frontier changed behind reservation',
+    'budget expired',
+    'route ABA after deferral',
     'uncertain close',
     'deferred account',
     'tail deferred Next',
@@ -29,7 +32,12 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           closing = Completer<void>(),
           release = Completer<void>();
       final pressEntered = Completer<void>(), pressRelease = Completer<void>();
-      final deferred = mode.contains('deferred');
+      final routeAba = mode == 'route ABA after deferral';
+      final firstChanged = mode == 'first frontier changed behind reservation';
+      final expired = mode == 'budget expired';
+      final deferred = mode.contains('deferred') || routeAba;
+      int probeCalls = 0, nativeRoute = 1;
+      int? refusedRoute;
       final pendingCue = mode.startsWith('pending B CUE');
       final radio =
           mode.startsWith('tail deferred') ? RadioRequestFixture() : null;
@@ -100,12 +108,13 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         }
         if (call.method == 'snapshot' && ended) {
           eofReads++;
+          if (args.containsKey('deferredCutoffSequence')) probeCalls++;
           final base = await wire.handle(call) as Map;
           if (terminalCalls > 0 && deferred) deferredReads++;
           return last = {
             ...base,
             if (deferred && args.containsKey('deferredCutoffSequence'))
-              'deferredCutoffReady': clear,
+              'deferredCutoffReady': clear && nativeRoute == refusedRoute,
             if (changed)
               'structuralSequence': (base['structuralSequence'] as int) + 1,
             'playing': false,
@@ -121,10 +130,22 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         }
         if (call.method == 'close') {
           terminalCalls++;
+          if (firstChanged) {
+            closing.complete();
+            await release
+                .future; // Native pair advanced; no Dart poll observed it.
+            final protected =
+                args['observedCutoffSequence'] == last!['structuralSequence'];
+            return {
+              'token': args['token'],
+              'drained': !protected,
+              if (protected) 'status': 'deferred'
+            };
+          }
           expectSync(args, {
             'token': last!['token'],
             'terminalObservation': true,
-            if (pendingCue)
+            if (terminalCalls == 1)
               'observedCutoffSequence': last!['structuralSequence'],
             if (deferred && terminalCalls > 1)
               'deferredCutoffSequence': last!['structuralSequence']
@@ -137,11 +158,14 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
               'unexpected': true
             };
           }
-          if (deferred && terminalCalls == 1) {
+          if ((deferred || expired) && terminalCalls == 1) {
+            refusedRoute = nativeRoute;
             return {
               'token': args['token'],
               'drained': false,
-              'status': 'deferred'
+              'status': 'deferred',
+              if (deferred)
+                'deferredCutoffSequence': last!['structuralSequence'],
             };
           }
           closing.complete();
@@ -261,6 +285,36 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         peerCursor = p.wire._peerCursor!;
       }
       ended = true;
+      if (firstChanged || expired || routeAba) {
+        if (firstChanged) {
+          await closing.future.timeout(const Duration(seconds: 2));
+          release.complete();
+        }
+        if (routeAba) {
+          await _waitStraight(() => probeCalls > 0, seen);
+          nativeRoute++; // Closed and reopened between samples. The view looks identical.
+          clear = true;
+        }
+        final before = eofReads;
+        await _waitStraight(
+            () =>
+                (terminalCalls > 0 && eofReads > before + 4) ||
+                !state.signedQueueTransportInUse ||
+                seen.contains('park'),
+            seen);
+        expect(state.signedQueueTransportInUse, true,
+            reason: 'unseen pair frontier must not drain');
+        expect(seen, isNot(contains('park')));
+        expect(terminalCalls, 1);
+        if (routeAba) {
+          expect(probeCalls, greaterThan(0));
+        } else {
+          expect(probeCalls, 0);
+        }
+        expect(state.currentIndex, 0);
+        expect(p.f.plays, hasLength(1));
+        return;
+      }
       if (mode == 'uncertain close') {
         await _waitStraight(() => seen.contains('park'), seen);
         expect(terminalCalls, 1);

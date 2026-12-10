@@ -78,6 +78,10 @@ fileprivate struct FLX4MixerStripStamp: Equatable {
 }
 
 final class FLX4TransportControl {
+  // Only a CUE veto carries a frontier that a later Up may release. A busy
+  // publication can retry inside this request, never mint a new one.
+  enum Cutoff: Equatable { case ready, busy, ineligible, cue(UInt64) }
+
   enum Playback { case playing, paused }
   struct Assignment {
     let owner: UInt64
@@ -718,9 +722,9 @@ final class FLX4TransportControl {
   }
 
   var cutoffRoute: UUID { inbox.cutoffRoute }
-  func checkCueCutoff(_ route: UUID, until: DispatchTime, reserving: Bool, desktopPending: (UUID) -> Bool, matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
+  func checkCueCutoff(_ route: UUID, until: DispatchTime, reserving: Bool, sequence: UInt64, desktopPending: (UUID) -> Bool, matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Cutoff {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.checkCueCutoff(route, until: until, reserving: reserving, desktopPending: desktopPending, matches: matches)
+    return inbox.checkCueCutoff(route, until: until, reserving: reserving, sequence: sequence, desktopPending: desktopPending, matches: matches)
   }
   var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
 
@@ -1252,10 +1256,10 @@ final class FLX4TransportControl {
       return submit() // Same packet lock as down/up; no polling or native read under it.
     }
     var cutoffRoute: UUID { lock.lock(); defer { lock.unlock() }; return routeRequest }
-    func checkCueCutoff(_ route: UUID, until: DispatchTime, reserving: Bool, desktopPending: (UUID) -> Bool,
-                          matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
+    func checkCueCutoff(_ route: UUID, until: DispatchTime, reserving: Bool, sequence: UInt64, desktopPending: (UUID) -> Bool,
+                          matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Cutoff {
       lock.lock(); defer { lock.unlock() }
-      guard route == routeRequest, !(inputRouted && inputForeground && !legacy && desktopPending(hotCueEpoch)) else { return false }
+      guard route == routeRequest else { return .ineligible }
       let now = clock()
       func blocks(_ offer: BasicIntent, issued: Bool) -> Bool {
         guard case .transportCue(let contact, let rev) = offer.action, discreteHeld.contains(contact),
@@ -1263,13 +1267,15 @@ final class FLX4TransportControl {
         // Undelivered offers expire at poll; an issued held CUE can still Commit.
         return basicCurrent(offer, now: now, maxAge: issued ? .max : 160_000_000)
       }
-      guard !discretePending.contains(where: { blocks($0, issued: false) }),
-        !discreteIssued.values.contains(where: { blocks($0, issued: true) }),
-        DispatchTime.now() < until else { return false }
+      let blocked = (inputRouted && inputForeground && !legacy && desktopPending(hotCueEpoch)) ||
+        discretePending.contains(where: { blocks($0, issued: false) }) ||
+        discreteIssued.values.contains(where: { blocks($0, issued: true) })
+      guard DispatchTime.now() < until else { return .ineligible }
+      if blocked { return .cue(sequence) }
       // Linearization point: captureBasic can no longer stamp a new down. The
       // owner lane finishes parking before another poll can rearm either stamp.
       if reserving { basicA = nil; basicB = nil }
-      return true
+      return .ready
     }
     var transportCueContacts: [String: String] {
       lock.lock(); defer { lock.unlock() }

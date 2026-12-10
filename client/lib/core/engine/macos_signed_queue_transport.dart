@@ -2058,7 +2058,6 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         return false;
       }
       if (cueBlocksNaturalCutoff) {
-        owed.suppressed = true;
         owed.retry = whenRetryable; // A local down raced completion delivery.
         return false;
       }
@@ -2067,15 +2066,23 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         'terminalObservation': true,
         if (owed.deferred)
           'deferredCutoffSequence': owed.sample.sequence
-        else if (owed.suppressed)
+        else
           'observedCutoffSequence': owed.sample.sequence,
       });
       if (reply['token'] == _token &&
           reply['drained'] == false &&
-          reply['status'] == 'deferred' &&
-          reply.length == 3) {
-        // Only positive nonadmission returns this crossing to the poller. A
-        // lost or malformed reply still parks via the engine's failure path.
+          reply['status'] == 'deferred') {
+        // Nonadmission keeps the lease live, but only a current native CUE
+        // veto can return this particular EOF to the poller.
+        if (reply.length == 3) {
+          if (identical(owed, _splitEnd)) _splitEnd = null;
+          return false;
+        }
+        if (reply.length != 4 ||
+            reply['deferredCutoffSequence'] is! int ||
+            reply['deferredCutoffSequence'] != owed.sample.sequence) {
+          throw _badReceipt();
+        }
         owed.deferred = true;
         owed.retry = whenRetryable;
         return false;

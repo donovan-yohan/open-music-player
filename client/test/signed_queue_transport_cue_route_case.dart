@@ -196,7 +196,8 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
                 return {
                   'token': args['token'],
                   'status': 'deferred',
-                  'drained': false
+                  'drained': false,
+                  'deferredCutoffSequence': args['observedCutoffSequence'],
                 };
               }
               expectSync(endCount, 2,

@@ -12,7 +12,7 @@ final class _SplitEnd {
   final _Sample sample;
   final SignedQueueEndIntent? intent;
   final bool Function() current;
-  bool published = false, suppressed = false, deferred = false;
+  bool published = false, deferred = false;
   void Function()? retry;
 }
 
@@ -52,9 +52,7 @@ extension on _SignedQueue {
     if (owed == null) return;
     if (!owed.current()) {
       _splitEnd = null;
-    } else if (cueBlocksNaturalCutoff) {
-      owed.suppressed = true;
-    } else {
+    } else if (!cueBlocksNaturalCutoff) {
       if (!owed.published) {
         owed.published = true;
         clock._completed.add(null);
