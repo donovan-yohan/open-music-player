@@ -94,8 +94,9 @@ struct NaturalCut {
     uint32_t out = 0, in = 0;
 };
 struct CueTarget { bool enabled; };
+struct GainTarget { double value; };
 using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::EqTarget, mixer::FaderTarget,
-                                 mixer::CrossfaderTarget, CueTarget>;
+                                 mixer::CrossfaderTarget, CueTarget, GainTarget>;
 static_assert(std::is_trivially_copyable_v<MixerTarget>);
 struct MixerChange {
     uint64_t epoch = 0;
@@ -198,6 +199,7 @@ struct Deck {
     bool signedPerformance = false;
     PerformanceReceipt dj{};
     std::optional<mixer::DeckMixer> strip;
+    Ramp mixerTrim{};
     bool cueSelected = false;
     void clearLoop() noexcept { dj.loopIn = dj.loopOut = -1; }
     bool residentThrough(uint64_t first, uint64_t last) const noexcept {
@@ -521,7 +523,10 @@ struct Engine::Impl {
             else if (const auto* eq = std::get_if<mixer::EqTarget>(&update.target)) strip(i).applyEq(*eq);
             else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
             else if (const auto* cue = std::get_if<CueTarget>(&update.target)) decks[i].cueSelected = cue->enabled;
-            else { reject(); return; }
+            else if (const auto* gain = std::get_if<GainTarget>(&update.target)) {
+                auto& trim = decks[i].mixerTrim;
+                if (trim.target != gain->value) trim.set(gain->value);
+            } else { reject(); return; }
         }
         mixerReceipt.result = MixerResult::Applied;
         appliedSequence = std::max(appliedSequence, envelope.command.sequence);
@@ -543,7 +548,9 @@ struct Engine::Impl {
             if (!d.source.identity) return MasterRoute::Unavailable;
             const auto gain = d.strip ? d.strip->settledMasterGain() : std::optional<double>{1};
             if (!gain) return MasterRoute::Unavailable;
-            gains[i] = *gain;
+            // A strip already at exact mute stays silent even during a trim ramp.
+            if (*gain != 0 && d.mixerTrim.remaining) return MasterRoute::Unavailable;
+            gains[i] = *gain * d.mixerTrim.value;
         }
         const auto settledPlaying = [](const Deck& d) noexcept {
             // End/Cancel restores Playing before the signed release ramp settles.
@@ -558,14 +565,14 @@ struct Engine::Impl {
         const auto& a = decks[0];
         if (!mixerEpoch || schedule || boundaryCurrent() || decks[2].source.identity || decks[3].source.identity ||
                 decks[1].source.identity || !a.source.identity || !a.signedPerformance || !a.playing ||
-                a.scratching || a.rate.value <= 0 || a.rate.remaining || a.gain.remaining)
+                a.scratching || a.rate.value <= 0 || a.rate.remaining || a.gain.remaining || a.mixerTrim.remaining)
             return 0;
         // Only paired handback needs the historical crossfader assignment
         // pair. A retained A keeps its settled attenuation; replacement A's
         // strip starts fresh. Neither needs a new write keyed to absent B.
         const auto strip = a.strip ? a.strip->settledMasterGain() : std::optional<double>{1};
         const auto level = a.gain.value * std::min(1.0, a.rate.value / a.listening);
-        return strip ? level * *strip : 0;
+        return strip ? (level * *strip) * a.mixerTrim.value : 0;
     }
     bool stemUnitClock() const noexcept {
         const auto& d = decks[0];
@@ -1627,6 +1634,12 @@ bool Engine::setMixerEq(uint64_t sequence, uint64_t epoch, MixerDeck deck,
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return target ? p.enqueueMixer(sequence, epoch, deck, pair, *target) : p.reject();
 }
+bool Engine::setMixerGain(uint64_t sequence, uint64_t epoch, MixerDeck deck,
+                          MixerAssignment assignment, double gain) noexcept {
+    if (!std::isfinite(gain) || gain < 0 || gain > 2) return impl_->reject();
+    const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
+    return impl_->enqueueMixer(sequence, epoch, deck, pair, GainTarget{gain});
+}
 bool Engine::setMixerFader(uint64_t sequence, uint64_t epoch, MixerDeck deck,
                            MixerAssignment assignment, double gain) noexcept {
     auto& p = *impl_;
@@ -2011,6 +2024,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     if (p.mixerEpoch != outputStreamEpoch) {
         for (auto& deck : p.decks) {
             deck.strip.reset();
+            deck.mixerTrim.jump(1);
             deck.cueSelected = false;
         }
         p.mixerEpoch = outputStreamEpoch;
@@ -2141,6 +2155,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             // No timer, callback-clock conversion or stale mailbox replay.
             p.advanceDeckRate(d, d.rate, p.renderedFrames + frame);
             d.gain.advance();
+            d.mixerTrim.advance();
             if (d.strip) d.strip->advance();
             if (!d.playing || d.rate.value == 0 || (!boundaryReady && p.boundaryCurrent() && (&d==&p.decks[p.boundary.out] || &d==&p.decks[p.boundary.in]))) {
                 if (stemDeck && p.stemCorrection.nonzero()) p.stemCorrection = {};
@@ -2190,6 +2205,8 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                 l = taps.prefader.left; r = taps.prefader.right;
                 mainLevel = taps.mainLevel;
             }
+            const auto trim = d.mixerTrim.value;
+            if (trim != 1) mainLevel *= trim;
             left += mainLevel * l;
             right += mainLevel * r;
             if (signedPair && &d <= &p.decks[1] && mainLevel != 0) {
@@ -2201,6 +2218,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                         if (framesLeft && (!exitFrames || framesLeft < exitFrames)) exitFrames = framesLeft;
                     };
                     if (d.strip) considerExit(d.strip->framesUntilMute());
+                    if (d.mixerTrim.target == 0) considerExit(d.mixerTrim.remaining);
                     if (!d.scratching && !d.rate.remaining && d.rate.value > 0 && d.source.frames && d.dj.loopOut < 0) {
                         const auto step = d.rate.value * d.source.sourceRate / p.outputRate;
                         const auto distance = static_cast<double>(d.source.frames) - position;
@@ -2209,9 +2227,9 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
                     }
                 }
             }
-            // A muted or silent EQ strip must not change another deck's dry
-            // headroom. The mask also covers an in-flight EQ ramp.
-            if (d.strip && d.strip->eqActive() && mainLevel != 0) {
+            // Only actual EQ or amplifying-trim contributions qualify the
+            // channel. Muted/silent strips must not change dry peer headroom.
+            if ((trim > 1 || (d.strip && d.strip->eqActive())) && mainLevel != 0) {
                 eqLeft |= mainLevel * l != 0;
                 eqRight |= mainLevel * r != 0;
             }

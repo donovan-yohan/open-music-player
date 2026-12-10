@@ -685,6 +685,159 @@ void pfl_exact(const std::array<std::string, 2> &paths) {
   puts("PFL exact: independent L/R pairs, both speakers muted, crossfader, fader, OFF, 256-frame callback plus tail");
 }
 
+using Stereo = std::array<float, 2>;
+
+void gain_wav(const std::string &path, const Stereo &pcm) {
+  auto *file = fopen(path.c_str(), "wb"); assert(file);
+  assert(fwrite("RIFF", 1, 4, file) == 4); little(file, 36 + 8 * extent, 4);
+  assert(fwrite("WAVEfmt ", 1, 8, file) == 8); little(file, 16, 4);
+  little(file, 3, 2); little(file, 2, 2); little(file, rate, 4); little(file, rate * 8, 4);
+  little(file, 8, 2); little(file, 32, 2);
+  assert(fwrite("data", 1, 4, file) == 4); little(file, 8 * extent, 4);
+  for (uint32_t i = 0; i < extent; ++i) for (float x : pcm) {
+    uint32_t bits; std::memcpy(&bits, &x, sizeof bits); little(file, bits, 4);
+  }
+  assert(fclose(file) == 0);
+}
+
+bool strip_gain(const std::array<std::string, 2> &paths) {
+  constexpr uint32_t gain = 6; // same fixture compiles against installed v1/v2 headers
+  using Submit = decltype(&sq_transport_mixer_submit_v1);
+  const auto write_gain = reinterpret_cast<Submit>(dlsym(RTLD_DEFAULT, "sq_transport_mixer_gain_submit_v1"));
+  Dl_info image{};
+  assert(dladdr(dlsym(RTLD_DEFAULT, "sq_transport_mixer_submit_v2"), &image));
+  printf("loaded %s\n", image.dli_fname);
+  constexpr float limit = std::numeric_limits<float>::max();
+  constexpr std::array<Stereo, 2> input{{{.375f, -.3125f}, {-.3125f, .375f}}};
+  gain_wav(paths[a], input[a]); gain_wav(paths[b], input[b]);
+  for (bool quad : {false, true}) {
+    Fixture f(paths, rate, {1, 1}, quad); f.start();
+    const auto submit = [&](Submit fn, const Command &cmd, sq_transport_result want = SQ_TRANSPORT_OK,
+                            uint64_t token = owner) {
+      uint64_t seq = UINT64_MAX;
+      const auto got = fn(f.host, token, &cmd, &seq);
+      return f.admit(got, want, seq);
+    };
+    const auto returned = [&](uint32_t n, double ga, double gb, bool cue_a, bool cue_b) {
+      const auto narrow = [](double x) { return std::clamp(x, -double(limit), double(limit)); };
+      for (uint32_t i = 0; i < n; ++i) for (unsigned ch = 0; ch < 2; ++ch) {
+        const double va = f.playing[a] ? input[a][ch] : 0;
+        const double vb = f.playing[b] ? input[b][ch] : 0;
+        const float actual = quad ? sq_ffi_test_raw_sample(4 * i + ch) : sq_ffi_test_sample(2 * i + ch);
+        assert(std::isfinite(actual));
+        Fixture::exact(actual, narrow(ga * va + gb * vb));
+        if (quad) Fixture::exact(sq_ffi_test_raw_sample(4 * i + ch + 2),
+            narrow((cue_a ? va : 0) + (cue_b ? vb : 0)));
+      }
+      for (auto slot : {a, b}) if (f.playing[slot]) f.cursors[slot] += n;
+      f.rendered += n;
+      f.check_clocks();
+    };
+    const auto render = [&](uint32_t n, double ga = 1, double gb = 1, bool ca = true, bool cb = true) {
+      f.callback(n); returned(n, ga, gb, ca, cb);
+    };
+    const auto assign = [&](uint32_t slot, double ga = 1) {
+      f.stage(slot); const auto seq = f.commit(slot); render(1, ga);
+      const auto state = f.poll().slots[slot];
+      assert(state.file.phase == SQ_TRANSPORT_FILE_READY && state.file.assignment_sequence == seq);
+      assert(state.transport.source_id == ids[slot] && state.transport.generation == f.generations[slot]);
+    };
+    const auto play = [&](uint32_t slot, bool on, double ga = 1, double gb = 1, bool cb = true) {
+      f.control(slot, on ? SQ_TRANSPORT_PLAY : SQ_TRANSPORT_PAUSE);
+      f.playing[slot] = on; render(1, ga, gb, true, cb);
+    };
+    const auto expect = [&](uint64_t seq, uint64_t frontier) {
+      f.outcome(seq);
+      assert(f.read().completed_structural_sequence == frontier);
+    };
+
+    assign(a); assign(b);
+    const auto v1 = sq_transport_mixer_submit_v1, v2 = sq_transport_mixer_submit_v2;
+    auto legacy = submit(v1, f.strip(filter, a, 0)); render(1); expect(legacy, legacy);
+    for (auto op : {SQ_TRANSPORT_MIXER_EQ_LOW, SQ_TRANSPORT_MIXER_EQ_MID, SQ_TRANSPORT_MIXER_EQ_HIGH}) {
+      const auto eq = f.strip(op, b, 0);
+      submit(v1, eq, SQ_TRANSPORT_INVALID);
+      legacy = submit(v2, eq); render(1); expect(legacy, legacy);
+    }
+    for (auto slot : {a, b}) for (double value : {0., 1., 2.}) {
+      submit(v1, f.strip(gain, slot, value), SQ_TRANSPORT_INVALID);
+      submit(v2, f.strip(gain, slot, value), SQ_TRANSPORT_INVALID);
+    }
+    if (!write_gain) {
+      f.control(a, SQ_TRANSPORT_PLAY); f.playing[a] = true;
+      render(block + 1, 1, 1, false, false); expect(legacy, f.last);
+      fprintf(stderr, "Gain capability absent; legacy admission/refusal and dry PCM retained\n");
+      return false;
+    }
+    Dl_info gain_image{};
+    assert(dladdr(dlsym(RTLD_DEFAULT, "sq_transport_mixer_gain_submit_v1"), &gain_image));
+    assert(gain_image.dli_fbase == image.dli_fbase);
+    for (unsigned op = 0; op <= 10; ++op) if (op != gain)
+      submit(write_gain, f.strip(op, a, 0), SQ_TRANSPORT_INVALID);
+    for (auto fn : {v1, v2, write_gain}) for (unsigned op : {0u, 10u, UINT32_MAX})
+      submit(fn, f.strip(op, a, 0), SQ_TRANSPORT_INVALID);
+    for (double invalid : {std::nextafter(0., -1.), std::nextafter(2., 3.),
+                            std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+      submit(write_gain, f.strip(gain, a, invalid), SQ_TRANSPORT_INVALID);
+    const auto boost = f.strip(gain, a, 2);
+    submit(write_gain, boost, SQ_TRANSPORT_WRONG_OWNER, owner + 1);
+    auto wrong = boost; ++wrong.output_stream_epoch;
+    submit(write_gain, wrong, SQ_TRANSPORT_STALE_EPOCH);
+    wrong = boost; wrong.slots[b] = f.key(b);
+    submit(write_gain, wrong, SQ_TRANSPORT_INVALID);
+    wrong = boost; wrong.slot = SQ_TRANSPORT_MIXER_PAIR;
+    submit(write_gain, wrong, SQ_TRANSPORT_INVALID);
+    wrong = boost; ++wrong.slots[a].source_id;
+    submit(write_gain, wrong, SQ_TRANSPORT_STALE_SOURCE);
+    if (quad) for (auto slot : {a, b}) { legacy = f.submit(f.strip(pfl, slot, 1)); render(1); }
+
+    play(a, true);
+    const auto before = f.last;
+    const auto seq = submit(write_gain, boost);
+    submit(v2, f.strip(SQ_TRANSPORT_MIXER_EQ_LOW, b, 0), SQ_TRANSPORT_BUSY);
+    expect(legacy, before);
+    assert(sq_ffi_test_hold_signed(1, 3) == 0); // consumed, snapshot visible, ACK withheld
+    const auto held = f.poll().slots[a].transport;
+    assert(held.owner == owner && held.output_stream_epoch == f.epoch && held.accepted_structural_sequence == seq);
+    assert(held.rendered_frames == f.rendered + 1 && held.completed_structural_sequence == before);
+    expect(legacy, before);
+    sq_ffi_test_finish_block(); returned(1, 1 + 1. / 128, 1, true, true); expect(seq, seq);
+    const auto settle = [&](double ga, double gb, bool cb = true) {
+      f.callback(block); // inspect every ramp sample for finiteness; destination verified on next return
+      for (uint32_t i = 0; i < block * f.width; ++i) assert(std::isfinite(sq_ffi_test_raw_sample(i)));
+      for (auto slot : {a, b}) if (f.playing[slot]) f.cursors[slot] += block;
+      f.rendered += block;
+      render(block + 1, ga, gb, true, cb); // split device callback, actual returned PCM
+    };
+    settle(2, 1);
+    play(b, true, 2); // opposing signals: amplify A independently without disturbing the peer
+    render(block + 1, 2, 1);
+    const auto unity = submit(write_gain, f.strip(gain, a, 1)); settle(1, 1); expect(unity, unity);
+    const auto gb = submit(write_gain, f.strip(gain, b, 2)); settle(1, 2); expect(gb, gb);
+    play(a, false, 1, 2); // B boosted alone; cue stays bit-exact pre-fader
+    render(block + 1, 1, 2);
+    play(a, true, 1, 2); // B remains boosted when A returns
+    const auto mute = submit(write_gain, f.strip(gain, b, 0)); settle(1, 0); expect(mute, mute);
+
+    const auto trim_a = submit(write_gain, f.strip(gain, a, .5)); settle(.5, 0);
+    const auto stale = f.strip(gain, b, 2);
+    uint64_t retire = UINT64_MAX;
+    const auto result = sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &retire);
+    f.admit(result, SQ_TRANSPORT_OK, retire);
+    submit(write_gain, stale, SQ_TRANSPORT_BUSY);
+    f.playing[b] = false; f.cursors[b] = 0;
+    render(1, .5, 0); f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
+    expect(trim_a, retire); submit(write_gain, stale, SQ_TRANSPORT_STALE_SOURCE);
+    ++f.generations[b]; assign(b, .5);
+    submit(write_gain, stale, SQ_TRANSPORT_STALE_SOURCE);
+    play(b, true, .5, 1, false); // B resets to unity, A keeps its trim; B PFL also starts off
+    const auto renewed = submit(write_gain, f.strip(gain, b, .5)); settle(.5, .5, false); expect(renewed, renewed);
+    printf("Gain %s: both slots, exact held ACK, finite split returns, cancellation, unity and replacement\n",
+           quad ? "discrete" : "stereo");
+  }
+  return true;
+}
+
 void pfl_replacement(const std::array<std::string, 2> &paths) {
   uint64_t retired_epoch = 0;
   {
@@ -2295,6 +2448,7 @@ int main(int argc, char **argv) {
   else if (test == "crossfader") crossfader(paths);
   else if (test == "headroom") { headroom(paths); headroom_spectrum(paths); }
   else if (test == "strips") strips(paths);
+  else if (test == "strip_gain") passed = strip_gain(paths);
   else if (test == "custody") custody(paths);
   else if (test == "neutral") neutral(paths);
   else if (test == "stereo_pfl_refused") stereo_pfl_refused(paths);

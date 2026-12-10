@@ -197,7 +197,8 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
         expect(writes, [('A', 'filter', -1.0)]);
         final face = find.descendant(
             of: dial('A'), matching: find.byType(DesktopQueueDjDial));
-        work?.expectOnly('A filter released, ACK held', 'dial_7');
+        work?.expectOnly(
+            'A filter released, ACK held', 'queue_dj_strip_A_filter');
         expect(tester.widget<DesktopQueueDjDial>(face).position, 0);
         expect(tester.widget<DesktopQueueDjDial>(face).preview, isTrue);
         held.release.complete();
@@ -209,7 +210,7 @@ void _filterCases(TestWidgetsFlutterBinding binding) {
           return;
         }
         await _routeUntil(tester, () => readback('A') == 'Low-pass 100%');
-        work?.expectOnly('A filter exact ACK', 'dial_7');
+        work?.expectOnly('A filter exact ACK', 'queue_dj_strip_A_filter');
         expect(tester.widget<DesktopQueueDjDial>(face).position, 0);
         expect(tester.widget<DesktopQueueDjDial>(face).preview, isFalse);
         if (mode == 'wrong discovery generation') return;

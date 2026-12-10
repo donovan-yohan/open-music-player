@@ -104,6 +104,7 @@ part 'signed_queue_library_route_cases.dart';
 part 'signed_queue_library_contact_cases.dart';
 part 'signed_queue_manual_replace_route_cases.dart';
 part 'signed_queue_manual_occupied_a_cases.dart';
+part 'signed_queue_gain_cases.dart';
 part 'desktop_queue_dj_waveform_route_cases.dart';
 part 'desktop_queue_dj_beat_route_cases.dart';
 part 'desktop_queue_dj_live_deck_cases.dart';
@@ -159,6 +160,8 @@ void main() {
   _cachedMp3Cases(binding);
   _coldMp3Cases(binding);
   _cachedReplacementLaneCases(binding);
+  _stripReplacementCase(binding);
+  _stripReplacementCase(binding, fader: true);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {

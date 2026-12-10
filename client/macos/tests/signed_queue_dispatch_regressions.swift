@@ -61,6 +61,7 @@ private var file: sq_transport_file_state_v1?
 private var raceOperation: UInt32?
 private var raceRead: sq_transport_snapshot_v1?
 private var pair: sq_transport_snapshot_v2?
+private var mixerHost: (OpaquePointer, UInt64)?
 private var playbackCalls = [(command: sq_transport_play_pause_command_v1, result: sq_transport_result, sequence: UInt64)]()
 private var primaryPlays = [(source: UInt64, generation: UInt64, sequence: UInt64)]()
 private var beforePlayback: ((OpaquePointer, UInt64, sq_transport_play_pause_command_v1) -> Void)?
@@ -120,8 +121,11 @@ private func rejectNextPoll() -> Bool {
   }
 }
 
-private func recordPoll(_ out: sq_transport_snapshot_v2) {
-  locked { pair = out; file = out.slots.1.file }
+private func recordPoll(_ out: sq_transport_snapshot_v2, _ host: OpaquePointer?, _ owner: UInt64) {
+  locked {
+    pair = out; file = out.slots.1.file
+    if let host { mixerHost = (host, owner) }
+  }
 }
 
 private var cueSubmits = [(sq_transport_result, UInt64)]()
@@ -176,7 +180,7 @@ private func wrap(_ api: API) -> API {
     let before = locked { let f = beforePairPoll; beforePairPoll = nil; return f }
     before?()
     let result = native.twoSlot!.poll(h, owner, out)
-    if result == SQ_TRANSPORT_OK { recordPoll(out.pointee) }
+    if result == SQ_TRANSPORT_OK { recordPoll(out.pointee, h, owner) }
     return result
   })
   let auditMix: API.Mixer? = traceMix ? api.mixer.map { original in
@@ -187,7 +191,7 @@ private func wrap(_ api: API) -> API {
         mixAdmitted.signal()
       }
       return result
-    }, read: original.read, eqSubmit: original.eqSubmit)
+    }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit)
   } : api.mixer
   var wrapped = API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
     openPaused: api.openPaused, startOutput: api.startOutput, control: { h, owner, command, sequence in
@@ -239,7 +243,7 @@ private func wrap(_ api: API) -> API {
       }
       let result = native.pollPlay!(h, owner, out)
       if result == SQ_TRANSPORT_OK {
-        recordPoll(out.pointee.snapshot)
+        recordPoll(out.pointee.snapshot, h, owner)
         if traceLiveDeck && locked({ wrongFailedAssignment }) {
           need(out.pointee.snapshot.slots.1.file.phase == SQ_TRANSPORT_FILE_FAILED, "rekey only a real failed B read")
           out.pointee.snapshot.slots.1.file.assignment_sequence += 1
@@ -322,7 +326,7 @@ private struct ManualPickPCM {
     let a = CommandLine.arguments
     let modes = ["activation-refused", "refill-health", "live-deck-failure", "range-source", "range-generation", "cue-play", "cue-pause",
                  "keyed-play-pause", "keyed-stale-play", "keyed-stale-pause", "keyed-eof", "keyed-eof-busy",
-                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy",
+                 "keyed-native-refused", "keyed-unavailable", "dry-eq", "dry-eq-legacy", "gain", "gain-legacy",
                  "manual-pick-a", "manual-pick-b",
                  "keyed-straight-rotation", "keyed-straight-stale", "keyed-straight-manual-a", "keyed-straight-native-veto",
                  "keyed-straight-fast-end-b", "keyed-straight-fast-end-a",
@@ -362,6 +366,7 @@ private struct ManualPickPCM {
     let fixture = URL(fileURLWithPath: a[3], isDirectory: true)
     let pickSlot = mode == "manual-pick-a" ? "a" : "b"
     let incumbentURL = fixture.appendingPathComponent("\(pickSlot)-incumbent.wav")
+    let gainCase = mode.hasPrefix("gain")
     guard let tmp = ProcessInfo.processInfo.environment["TMPDIR"], tmp.hasPrefix("/") else {
       fatalError("set TMPDIR to an absolute private scratch directory")
     }
@@ -382,11 +387,11 @@ private struct ManualPickPCM {
     let desktopTempoRoute = mode == "keyed-desktop-tempo-route"
     let foreignA = mode == "keyed-straight-midi-a-foreign"
     let peerFrames = jog ? 32_768 : refillB ? 144_000 : 96
-    if keyed || eqCase || basic || liveDeckFailure || renewCue {
-      try makeWAV(aURL, frames: evictedCue || renewCue ? 240_000 : eqCase || basic || jog ? 32_768 : 4096, peer: false, oscillator: basic)
+    if keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue {
+      try makeWAV(aURL, frames: evictedCue || renewCue ? 240_000 : eqCase || gainCase || basic || jog ? 32_768 : 4096, peer: false, oscillator: basic)
     }
     if mode != "activation-refused" && !manualPick {
-      try makeWAV(bURL, frames: evictedCue ? 144_000 : eqCase ? 32_768 : keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7,
+      try makeWAV(bURL, frames: evictedCue ? 144_000 : eqCase || gainCase ? 32_768 : keyed ? peerFrames : Int(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 7,
         peer: true, rate: refillB ? 24_000 : 48_000)
     }
     let bundleURL = URL(fileURLWithPath: a[2], isDirectory: true)
@@ -394,7 +399,7 @@ private struct ManualPickPCM {
     let image = bundleURL.appendingPathComponent("Contents/Frameworks/libsoundq_device.dylib").resolvingSymlinksInPath()
     var loads = 0
     var midiTime: MIDITimeStamp = 1
-    let flx4 = midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure || desktopCue
+    let flx4 = gainCase || midiA || basic || flx4Authority || jog || desktopTempoRoute || liveDeckFailure || desktopCue
       ? FLX4TransportControl(automatic: false, inputWake: wakeJog || wakeMix || audit.hasPrefix("cue-"), clock: { locked { midiTime } }, nanos: { $0 })
       : FLX4TransportControl()
     let load = {
@@ -418,11 +423,12 @@ private struct ManualPickPCM {
         finishSigned = hook("sq_ffi_test_finish_block", (@convention(c) () -> Void).self)
       }
       need(reset() == 0, "idle before acquire")
-      if wakeMix {
+      if wakeMix || gainCase {
         typealias SetupRoute = @convention(c) (UInt32, UInt32, Bool, Bool, Bool, Bool) -> Int32
         need(hook("sq_ffi_test_route", SetupRoute.self)(1, 4, true, true, true, true) == 0, "declare fake discrete endpoint")
         interleaved = hook("sq_ffi_test_interleaved", (@convention(c) (UInt32, UInt32, UInt32) -> Int32).self)
         render = drawPhones
+
       }
       native = api
       print("IMAGE \(image.path)")
@@ -474,11 +480,12 @@ private struct ManualPickPCM {
     }
     let batch = flx4.capture(UnsafePointer(list), binding: binding, openedAt: 1)!
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
-    var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase || basic || liveDeckFailure || renewCue ? aURL.path : a[3],
+    var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue ? aURL.path : a[3],
       "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
     if wakeMix { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
     let prepareRequestId = "9C55B61C-3A84-4902-99FD-4EAA0A000618"
     if eqCase { input["prepareRequestId"] = prepareRequestId }
+    if gainCase { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
     let prepared = try dispatch("prepare", input).get()
     if eqCase {
       need(prepared["prepareRequestId"] as? String == prepareRequestId &&
@@ -487,6 +494,10 @@ private struct ManualPickPCM {
     }
     let token = prepared["token"] as! String
     let leased: Wire = ["token": token]
+    if gainCase {
+      need(prepared["mixerGainVersion"] == nil, "Prepare is not Gain discovery")
+      need(error(dispatch("mixerState", leased)) != nil, "no mixer discovery before activation")
+    }
     need(loads == 1 && calls(0) == 0 && calls(1) == 0 && flx4.mayPublish(batch), "prepare did not claim or start")
     let activate = leased.merging(["sourceFrame": 0.0]) { x, _ in x }
     let activation = dispatch("activate", activate, pump: true)
@@ -671,8 +682,22 @@ private struct ManualPickPCM {
       runner!.shutdown(); runner = nil
       wait("coordinator deallocated") { weakRunner == nil }
     }
+      func sendPacket(_ events: [[UInt8]], at time: UInt64?, to receiver: MIDIReadBlock) {
+        let timestamp = time ?? locked { midiTime += 1_000_000; return midiTime }
+        var packet: UnsafeMutablePointer<MIDIPacket>? = MIDIPacketListInit(list)
+        for bytes in events {
+          packet = bytes.withUnsafeBufferPointer {
+            MIDIPacketListAdd(list, 512, packet!, timestamp, $0.count, $0.baseAddress!)
+          }
+          need(packet != nil, "packet fits in owned storage")
+        }
+        receiver(UnsafePointer(list), nil)
+      }
     if basic {
       let endpoints = FLX4Endpoints()
+      func send(_ events: [[UInt8]], at time: UInt64? = nil, to receiver: MIDIReadBlock? = nil) {
+        sendPacket(events, at: time, to: receiver ?? endpoints.read!)
+      }
       let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
       midi.start(foreground: true)
       defer { midi.stop() }
@@ -685,17 +710,6 @@ private struct ManualPickPCM {
       var visit = leased.merging(["visit": visitId]) { x, _ in x }
       if wakeMix, active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
       func poll() throws -> Wire { try dispatch("flx4Input", visit).get() }
-      func send(_ events: [[UInt8]], at time: UInt64? = nil, to receiver: MIDIReadBlock? = nil) {
-        let timestamp = time ?? locked { midiTime += 1_000_000; return midiTime }
-        var packet: UnsafeMutablePointer<MIDIPacket>? = MIDIPacketListInit(list)
-        for bytes in events {
-          packet = bytes.withUnsafeBufferPointer {
-            MIDIPacketListAdd(list, 512, packet!, timestamp, $0.count, $0.baseAddress!)
-          }
-          need(packet != nil, "packet fits in owned storage")
-        }
-        (receiver ?? endpoints.read!)(UnsafePointer(list), nil)
-      }
       let aKey: [String: Int64] = ["sourceId": 19, "generation": 5]
       let aWire = leased.merging(aKey) { x, _ in x }.merging(["outputEpoch": epoch]) { x, _ in x }
       func idle(_ label: String) throws { need(try status(poll()) == "idle", label) }
@@ -1479,9 +1493,9 @@ private struct ManualPickPCM {
       send([[0x91, 0x0b, 127]])
       try playB(input("B"), bID, bTraversal, true)
       try stereo(1, 1, true, true)
-      send([[0xb0, 0x04, 0], [0xb1, 0x04, 0], [0xb0, 0x33, 127], [0xb1, 0x33, 127],
+      send([[0xb0, 0x24, 0], [0xb1, 0x24, 0], [0xb0, 0x33, 127], [0xb1, 0x33, 127],
             [0x90, 0x66, 127], [0x91, 0x52, 127]])
-      try idle("trim, independent LSB and shifted fader-start are not channel volume")
+      try idle("trim/volume LSB and shifted fader-start are not channel volume")
       send([[0xb0, 0x13, 127], [0xb0, 0x13, 0], [0xb1, 0x13, 64]])
       let leftVolume = try input("A")
       need(leftVolume["slotA"] as? [String: Int64] == aKey && leftVolume["slotB"] == nil &&
@@ -1739,6 +1753,221 @@ private struct ManualPickPCM {
       print("PASS \(mode): \(checked) exact stereo values, exact Stage, paused READY, keyed Play, worker join, one close")
       return
     }
+    if gainCase {
+      let supported = mode == "gain"
+      let activationWire = try activation.get()
+      need((dlsym(native.image.handle, "sq_transport_mixer_gain_submit_v1") != nil) == supported && native.mixer?.eqSubmit != nil,
+        "the exact fake cohort has v2 EQ with the expected optional Gain export")
+      need(activationWire["mixerGainVersion"] as? Int == (supported ? 1 : nil) && activationWire["mixerEqVersion"] as? Int == 1,
+        "activation advertises only real capabilities and retains EQ")
+      let snapshot = try dispatch("snapshot", leased).get()
+      need(snapshot["mixerGainVersion"] == nil, "ordinary snapshot is not Gain discovery")
+      need(error(dispatch("mixerState", ["token": UUID().uuidString]))?.code == "stale_lease", "foreign lease has no discovery")
+
+      let aKey: [String: Int64] = ["sourceId": 19, "generation": 5]
+      func key(_ id: Driver.DeckBSource) -> [String: Int64] { ["sourceId": Int64(id.source), "generation": Int64(id.generation)] }
+      let bKey = key(bID)
+      @discardableResult func discover(_ peer: [String: Int64]) throws -> sq_transport_snapshot_v2 {
+        let state = try dispatch("mixerState", leased).get()
+        need(status(state) == "ready" && state["token"] as? String == token && number(state, "outputEpoch") == epoch &&
+             state["slotA"] as? [String: Int64] == aKey && state["slotB"] as? [String: Int64] == peer &&
+             state["mixerGainVersion"] as? Int == (supported ? 1 : nil) && state["mixerEqVersion"] as? Int == 1,
+             "discovery binds both capabilities to the exact live epoch and keys")
+        return locked { pair! }
+      }
+      try discover(["sourceId": 0, "generation": 0])
+      _ = try dispatch("play", leased, pump: true).get()
+      func playB(_ id: Driver.DeckBSource) throws {
+        let assignment = try configure(id, throughWire: true)
+        let reply = try dispatch("deckBPlay", wire(id).merging(["outputEpoch": epoch, "traversalRevision": assignment]) { x, _ in x }).get()
+        need(status(reply) == "submitted", "B play admits the exact renewed assignment")
+        tick()
+      }
+      try playB(bID)
+      let discovered = try discover(bKey)
+      let (host, owner) = locked { mixerHost! }
+      let mixer = native.mixer!
+      // Direct callers still get the actual native legacy ABI refusal.
+      for write in [mixer.submit, mixer.eqSubmit!] {
+        var command = sq_transport_mixer_command_v1()
+        command.output_stream_epoch = UInt64(epoch)
+        command.operation = UInt32(SQ_TRANSPORT_MIXER_GAIN)
+        command.slot = UInt32(SQ_TRANSPORT_SLOT_A)
+        command.slots.0 = .init(source_id: 19, generation: 5)
+        command.value = 2
+        var seq: UInt64 = 0
+        need(write(host, owner, &command, &seq) == SQ_TRANSPORT_INVALID && seq == 0, "v1/v2 reject op 6 with valid keys")
+      }
+      func command(_ side: String, _ key: [String: Int64], _ value: Double) -> Wire {
+        ["token": token, "outputEpoch": epoch, "operation": "gain", "slot": side, "slot\(side)": key, "value": value]
+      }
+      let aGain = command("A", aKey, 2), bGain = command("B", bKey, 0.5)
+      func replacing(_ base: Wire, _ field: String, _ value: Any) -> Wire { base.merging([field: value]) { _, new in new } }
+      let malformed = [-0.001, 2.001, Double.nan, Double.infinity].map { replacing(aGain, "value", $0) } + [
+        replacing(aGain, "value", true), replacing(aGain, "operation", 6), replacing(aGain, "slot", "B"),
+        replacing(aGain, "slotB", ["sourceId": 0, "generation": 0]), replacing(bGain, "slotA", aKey),
+        replacing(aGain, "sequence", 1), replacing(aGain, "slotA", ["sourceId": 19, "generation": 5, "extra": 1])]
+      for fields in malformed {
+        need(error(dispatch("mixerSubmit", fields))?.code == "invalid_arguments", "malformed Gain never reaches native admission")
+      }
+      for fields in [aGain, bGain] where !supported {
+        let refusal = try dispatch("mixerSubmit", fields).get()
+        need(status(refusal) == "unavailable" && refusal["token"] as? String == token && refusal["sequence"] == nil,
+          "present v2 is not Gain support; legacy never admits op 6")
+      }
+      let unchanged = try discover(bKey)
+      need(unchanged.slots.0.transport.accepted_structural_sequence == discovered.slots.0.transport.accepted_structural_sequence &&
+           unchanged.slots.0.transport.completed_structural_sequence == discovered.slots.0.transport.completed_structural_sequence,
+           "refusals do not enter the FIFO")
+      print("CAPS epoch=\(epoch) gain=\(supported ? "1" : "absent") eq=1; \(malformed.count) invalid envelopes and both direct legacy submits refused")
+
+      func observe(_ seq: Int64) throws -> Wire {
+        try dispatch("mixerObserve", ["token": token, "outputEpoch": epoch, "sequence": seq]).get()
+      }
+      func exact(_ reply: Wire, _ seq: Int64) {
+        need(status(reply) == "applied" && reply["token"] as? String == token && number(reply, "outputEpoch") == epoch &&
+          number(reply, "sequence") == seq && number(reply, "structuralSequence") == seq, "exact post-block receipt, not admission")
+      }
+      func apply(_ fields: Wire, holding: Bool = false) throws -> Int64 {
+        let submit = try dispatch("mixerSubmit", fields).get()
+        need(status(submit) == "submitted" && submit["token"] as? String == token && number(submit, "outputEpoch") == epoch,
+          "exact mixer admission for \(fields["slot"]!) \(fields["operation"]!)")
+        let seq = number(submit, "sequence")
+        let pending = try observe(seq)
+        need(status(pending) == "pending", "admission without callback is not applied")
+        if holding {
+          typealias Hold = @convention(c) (UInt32, UInt32) -> Int32
+          typealias Release = @convention(c) () -> Void
+          let hold = unsafeBitCast(dlsym(native.image.handle, "sq_ffi_test_hold_signed")!, to: Hold.self)
+          let release = unsafeBitCast(dlsym(native.image.handle, "sq_ffi_test_finish_block")!, to: Release.self)
+          need(hold(17, 3) == 0, "real callback held after snapshot before ACK")
+          let mid = dispatch("mixerObserve", ["token": token, "outputEpoch": epoch, "sequence": seq])
+          let state = dispatch("mixerState", leased)
+          release()
+          let discovery = try state.get()
+          need(status(try mid.get()) == "pending" && status(discovery) == "pending" && discovery["mixerGainVersion"] == nil,
+            "pre-ACK snapshot neither completes the sequence nor advertises discovery")
+        } else { tick(17) }
+        let ack = try observe(seq)
+        exact(ack, seq)
+        if holding {
+          print("ACK \(fields["operation"]!) \(fields["slot"]!) epoch=\(epoch) sequence=\(seq) frontier=\(number(ack, "structuralSequence")) held=pending")
+        }
+        return seq
+      }
+      // The old image still executes v2 through this same wire, without Gain.
+      _ = try apply(replacing(command("A", aKey, 0), "operation", "eqLow"))
+      func enableCue(_ side: String, _ key: [String: Int64]) throws -> Wire {
+        let request: Wire = ["token": token, "outputEpoch": epoch, "sourceId": key["sourceId"]!,
+          "generation": key["generation"]!, "slot": side]
+        let admitted = try dispatch("pflSubmit", replacing(request, "enabled", true)).get()
+        need(status(admitted) == "submitted", "\(side) PFL admits on the exact fake route")
+        tick()
+        return replacing(request, "sequence", number(admitted, "sequence"))
+      }
+      let cueA = try enableCue("A", aKey), cueB = try enableCue("B", bKey)
+      func checkCue(_ request: Wire) throws {
+        let ack = try dispatch("pflObserve", request).get()
+        exact(ack, number(request, "sequence"))
+        need(ack["enabled"] as? Bool == true && ack["slot"] as? String == request["slot"] as? String &&
+          number(ack, "sourceId") == number(request, "sourceId") && number(ack, "generation") == number(request, "generation"),
+          "Gain preserves the exact assignment-owned PFL receipt")
+      }
+      try checkCue(cueA); try checkCue(cueB)
+      var compared = 0
+      func compare(_ peer: [String: Int64], _ trimA: Double, _ trimB: Double, cueB: Bool = true) throws {
+        let before = try discover(peer)
+        let startA = Int(before.slots.0.transport.source_frame), startB = Int(before.slots.1.transport.source_frame)
+        let frames = 41
+        tick(UInt32(frames))
+        for i in 0..<frames {
+          for ch in 0..<2 {
+            let a = Double(pcm(false, startA + i, ch)) / 32768, b = Double(pcm(true, startB + i, ch)) / 32768
+            need(sample(UInt32(4*i + ch)).bitPattern == Float(trimA*a + trimB*b).bitPattern, "exact master PCM \(i):\(ch) at \(trimA)/\(trimB)")
+            need(sample(UInt32(4*i + ch + 2)).bitPattern == Float(a + (cueB ? b : 0)).bitPattern,
+              "bit-exact unchanged nonzero pre-fader cue \(i):\(ch)")
+          }
+        }
+        let after = try discover(peer)
+        need(after.slots.0.transport.source_frame == Double(startA + frames) && after.slots.1.transport.source_frame == Double(startB + frames),
+          "same block advances both exact source cursors")
+        compared += frames
+      }
+      try compare(bKey, 1, 1)
+      if supported {
+        let before = try discover(bKey).slots.0.transport
+        need(error(dispatch("mixerSubmit", replacing(aGain, "outputEpoch", epoch + 1)))?.code == "stale_epoch", "Gain rejects stale epoch")
+        need(error(dispatch("mixerSubmit", command("A", ["sourceId": 31, "generation": 7], 2)))?.code == "stale_source", "Gain rejects a live key for the wrong slot")
+        let after = try discover(bKey).slots.0.transport
+        need(before.accepted_structural_sequence == after.accepted_structural_sequence, "stale requests never enqueue")
+        let endpoints = FLX4Endpoints()
+        let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
+        midi.start(foreground: true)
+        defer { midi.stop() }
+        _ = try dispatch("flx4RouteAuthority", ["active": true]).get(); flx4.service()
+        func pollTrim() throws -> Wire { try dispatch("flx4Input", ["token": token, "visit": 1]).get() }
+        need(try status(pollTrim()) == "idle", "arm both strips")
+        sendPacket([[0xb0, 0x04, 0], [0xb0, 0x04, 127], [0xb1, 0x04, 63],
+                    [0xb0, 0x24, 0], [0xb1, 0x24, 127]], at: nil, to: endpoints.read!)
+        func physical(_ side: String, _ key: [String: Int64], _ value: Double) throws -> Wire {
+          let offer = try pollTrim()
+          need(offer["operation"] as? String == "gain" && offer["slot"] as? String == side &&
+               offer["slot" + side] as? [String: Int64] == key && offer["value"] as? Double == value,
+               "exact TRIM MSB and strip: \(offer)")
+          return command(side, key, value).merging(["flx4Intent": offer["intent"]!]) { _, new in new }
+        }
+        let physicalA = try physical("A", aKey, 2), physicalB = try physical("B", bKey, 1)
+        need(try status(pollTrim()) == "idle", "no LSB or overwritten A offers")
+        need(error(dispatch("mixerSubmit", replacing(physicalB, "operation", "fader")))?.code == "flx4_expired",
+             "even at identical value and strip, trim is not channel volume")
+        sendPacket([[0xb1, 0x13, 127]], at: nil, to: endpoints.read!)
+        let level = try pollTrim()
+        need(level["operation"] as? String == "fader" && level["value"] as? Double == 1, "independent B fader offer")
+        need(error(dispatch("mixerSubmit", replacing(physicalB, "flx4Intent", level["intent"]!)))?.code == "flx4_expired",
+             "channel volume cannot authorize trim either")
+        _ = try apply(physicalB)
+        _ = try apply(physicalA, holding: true)
+        need(error(dispatch("mixerSubmit", physicalA))?.code == "flx4_expired", "trim offer spent once")
+        tick(128); try compare(bKey, 2, 1)
+        sendPacket([[0xb1, 0x04, 64]], at: nil, to: endpoints.read!)
+        _ = try apply(physical("B", bKey, 1))  // both middle MSBs map to unity
+        sendPacket([[0xb1, 0x04, 21]], at: nil, to: endpoints.read!)
+        _ = try apply(physical("B", bKey, 1.0 / 3))
+        tick(128); try compare(bKey, 2, 1.0 / 3)
+        sendPacket([[0xb1, 0x04, 0]], at: nil, to: endpoints.read!)
+        _ = try apply(physical("B", bKey, 0), holding: true)
+        tick(128); try compare(bKey, 2, 0)
+        let old = try apply(bGain, holding: true)
+        tick(128); try compare(bKey, 2, 0.5)
+        try checkCue(cueA); try checkCue(cueB)
+        sendPacket([[0xb1, 0x04, 0]], at: nil, to: endpoints.read!)
+        let retiredOffer = try physical("B", bKey, 0)
+
+        let detach = try dispatch("deckBDetach", bWire).get()
+        need(status(detach) == "submitted", "B retire admits")
+        tick()
+        try wait("B exact worker drain") { try status(dispatch("deckBObserve", bWire).get()) == "drained" }
+        let renewed = Driver.DeckBSource(source: bID.source, generation: bID.generation + 1)
+        try playB(renewed)
+        let fresh = key(renewed)
+        let staleReceipt = try observe(old)
+        need(status(staleReceipt) == "superseded" && staleReceipt["sequence"] == nil, "old B Gain cannot settle for the same-ID replacement")
+        need(error(dispatch("mixerSubmit", bGain))?.code == "stale_source", "old B key cannot write the replacement")
+        try compare(fresh, 2, 1, cueB: false)
+        try checkCue(cueA)
+        need(error(dispatch("pflObserve", cueB))?.code == "stale_source", "B's PFL receipt cannot address the replacement")
+        need(try status(pollTrim()) == "idle", "arm only the newly admitted B")
+        need(error(dispatch("mixerSubmit", replacing(retiredOffer, "slotB", fresh)))?.code == "flx4_expired",
+             "a held B offer cannot be restamped onto the renewed generation")
+        sendPacket([[0xb1, 0x04, 0]], at: nil, to: endpoints.read!)
+        _ = try apply(physical("B", fresh, 0))
+        tick(128); try compare(fresh, 2, 0, cueB: false)
+        print("REPLACE B source=\(renewed.source) generation=\(bID.generation)->\(renewed.generation) trim=unity, old sequence=\(old) superseded, A trim and cue retained")
+      }
+      try finish()
+      print("PASS \(mode) exact keyed master and unchanged PFL, \(compared) four-channel frames, one drained endpoint")
+      return
+    }
     if eqCase {
       let supported = mode == "dry-eq"
       need((native.mixer?.eqSubmit != nil) == supported, "exact optional export")
@@ -1844,9 +2073,9 @@ private struct ManualPickPCM {
       }
       try checkState(false)
       let beforeUnsupported = try cursorPair()
-      let invalidGain = dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch,
-        "operation": "gain", "slot": "A", "slotA": aKey, "value": 1.0])
-      need(error(invalidGain)?.code == "invalid_arguments", "unsupported Gain never reaches the mixer")
+      let invalidOpcode = dispatch("mixerSubmit", ["token": token, "outputEpoch": epoch,
+        "operation": 6, "slot": "A", "slotA": aKey, "value": 1.0])
+      need(error(invalidOpcode)?.code == "invalid_arguments", "raw native opcodes never reach the mixer")
       let afterUnsupported = try cursorPair()
       need(beforeUnsupported.slots.0.transport.accepted_structural_sequence == afterUnsupported.slots.0.transport.accepted_structural_sequence &&
            beforeUnsupported.slots.0.transport.completed_structural_sequence == afterUnsupported.slots.0.transport.completed_structural_sequence,

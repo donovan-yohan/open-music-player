@@ -475,7 +475,8 @@ extension _OccupiedQueue on _SignedQueue {
     return !_mixerUncertain &&
         discovered != null &&
         _currentToneKey(slot) == discovered.key &&
-        (!control.requiresEq || discovered.eq);
+        (!control.requiresEq || discovered.eq) &&
+        (control != SignedQueueToneControl.gain || discovered.gain);
   }
 
   bool _ownsStrip(DesktopDjSlot slot, MacosSignedQueueDeckA? primary,
@@ -486,10 +487,12 @@ extension _OccupiedQueue on _SignedQueue {
           : identical(peer, _peer));
 
   bool _matchesMixerState(Map<Object?, Object?> state, int epoch,
-          _PrimaryKey? a, _PrimaryKey? b, {required bool eq}) =>
+          _PrimaryKey? a, _PrimaryKey? b, {SignedQueueToneControl? control}) =>
       state['token'] == _token &&
       state['status'] == 'ready' &&
-      (!eq || _SignedQueue._supportsEq(state)) &&
+      (control?.requiresEq != true || _SignedQueue._supportsEq(state)) &&
+      (control != SignedQueueToneControl.gain ||
+          _SignedQueue._supportsGain(state)) &&
       _SignedQueue._int(state, 'outputEpoch') == epoch &&
       (a == null || a.matchesAssignment(state['slotA'])) &&
       (b == null || b.matchesAssignment(state['slotB']));
@@ -513,13 +516,13 @@ extension _OccupiedQueue on _SignedQueue {
             state,
             key.epoch,
             slot == DesktopDjSlot.a ? key : null,
-            slot == DesktopDjSlot.b ? key : null,
-            eq: false)) {
-          // Filter uses the incumbent v1 mixer. EQ still requires the
-          // supported version both at activation and on this keyed read.
+            slot == DesktopDjSlot.b ? key : null)) {
+          // Filter uses the incumbent mixer. Optional controls each require
+          // their own version at activation and on this exact keyed read.
           _toneAssignments[slot] = (
             key: key,
             eq: _eqEpoch == key.epoch && _SignedQueue._supportsEq(state),
+            gain: _gainEpoch == key.epoch && _SignedQueue._supportsGain(state),
           );
         }
         return;
@@ -567,8 +570,7 @@ extension _OccupiedQueue on _SignedQueue {
       if (!current() ||
           canSubmit?.call() == false ||
           flx4Intent?.canSubmit() == false ||
-          !_matchesMixerState(state, key.epoch, a, b,
-              eq: control?.requiresEq == true)) {
+          !_matchesMixerState(state, key.epoch, a, b, control: control)) {
         return missed();
       }
       final floor = [

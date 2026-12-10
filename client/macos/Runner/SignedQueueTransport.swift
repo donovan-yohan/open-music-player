@@ -111,6 +111,7 @@ struct SignedQueueNativeAPI {
     let submit: Submit
     let read: Read
     let eqSubmit: Submit?
+    let gainSubmit: Submit?
   }
 
 
@@ -240,7 +241,8 @@ struct SignedQueueNativeAPI {
     let mixer = twoSlot.flatMap { _ in
       try? Mixer(submit: symbol("sq_transport_mixer_submit_v1", Mixer.Submit.self),
         read: symbol("sq_transport_mixer_read_v1", Mixer.Read.self),
-        eqSubmit: try? symbol("sq_transport_mixer_submit_v2", Mixer.Submit.self))
+        eqSubmit: try? symbol("sq_transport_mixer_submit_v2", Mixer.Submit.self),
+        gainSubmit: try? symbol("sq_transport_mixer_gain_submit_v1", Mixer.Submit.self))
     }
     let headphoneRoute = mixer.flatMap { _ in
       try? HeadphoneRoute(open: symbol("sq_transport_open_headphones_v1", HeadphoneRoute.Open.self),
@@ -819,6 +821,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private(set) var vacantReceipt: SignedQueueVacantReceipt?
 
   var supportsDeckB: Bool { api.twoSlot != nil }
+  var supportsMixerGain: Bool { api.mixer?.gainSubmit != nil }
   var supportsStraightPlay: Bool {
     supportsDeckB && api.playPause != nil && api.pollPlay != nil && api.replacement != nil
   }
@@ -1467,6 +1470,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       }
       var wire: [String: Any] = ["status": "ready", "outputEpoch": epoch, "slotA": key(a), "slotB": key(b)]
       if mixer.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
+      if mixer.gainSubmit != nil { wire["mixerGainVersion"] = 1 }
       if let stripVisit {
         func strip(_ t: sq_transport_snapshot_v1) -> FLX4MixerStripKey {
           .init(outputEpoch: epoch, source: Int64(t.source_id), generation: Int64(t.generation))
@@ -1479,7 +1483,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     case .submit(var command):
       if replacingPrimary && command.slot != Self.slotB { return pending }
       let submit: SignedQueueNativeAPI.Mixer.Submit
-      if command.operation >= UInt32(SQ_TRANSPORT_MIXER_EQ_LOW) {
+      // The legacy submitters intentionally refuse Gain, even when EQ is available.
+      if command.operation == UInt32(SQ_TRANSPORT_MIXER_GAIN) {
+        guard let gainSubmit = mixer.gainSubmit else { return ["status": "unavailable"] }
+        submit = gainSubmit
+      } else if command.operation >= UInt32(SQ_TRANSPORT_MIXER_EQ_LOW) {
         guard let eqSubmit = mixer.eqSubmit else { return ["status": "unavailable"] }
         submit = eqSubmit
       } else { submit = mixer.submit }
@@ -3782,11 +3790,15 @@ final class SignedQueueTransport {
     }
   }
 
-  // Explicit stereo surface: no PFL, transport gain, or raw ABI opcodes.
+  // Explicit master mixer surface: no PFL, transport gain, or raw ABI opcodes.
   // The caller sends captured keys; never retarget a delayed intent.
   private static func mixerCommand(_ f: [String: Any], _ epoch: UInt64, _ value: Double?) -> sq_transport_mixer_command_v1? {
+    guard let value, value.isFinite, let operation = f["operation"] as? String else { return nil }
+    let gain = operation == "gain"
+    // Gain addresses one exact strip, not a pair or a transport command.
+    if gain && f.count != (f["flx4Intent"] == nil ? 6 : 7) { return nil }
     func key(_ name: String) -> sq_transport_mixer_assignment_v1? {
-      guard let fields = f[name] as? [String: Any] else { return nil }
+      guard let fields = f[name] as? [String: Any], !gain || fields.count == 2 else { return nil }
       func field(_ name: String) -> UInt64? {
         guard let n = fields[name] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
           let i = Int64(n.stringValue), i >= 0 else { return nil }
@@ -3797,16 +3809,18 @@ final class SignedQueueTransport {
       }
       return .init(source_id: source, generation: generation)
     }
-    guard let value, let operation = f["operation"] as? String else { return nil }
     let eq = operation == "eqLow" || operation == "eqMid" || operation == "eqHigh"
-    guard ((eq ? -6.0 : operation == "filter" ? -1.0 : 0)...(eq ? 6.0 : 1.0)).contains(value) else { return nil }
+    let min = eq ? -6.0 : operation == "filter" ? -1.0 : 0
+    let max = eq ? 6.0 : gain ? 2.0 : 1.0
+    guard (min...max).contains(value) else { return nil }
     var command = sq_transport_mixer_command_v1()
     command.output_stream_epoch = epoch
     command.value = value
     switch operation {
-    case "filter", "fader", "eqLow", "eqMid", "eqHigh":
+    case "filter", "fader", "gain", "eqLow", "eqMid", "eqHigh":
       switch operation {
       case "filter": command.operation = UInt32(SQ_TRANSPORT_MIXER_FILTER)
+      case "gain": command.operation = UInt32(SQ_TRANSPORT_MIXER_GAIN)
       case "eqLow": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_LOW)
       case "eqMid": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_MID)
       case "eqHigh": command.operation = UInt32(SQ_TRANSPORT_MIXER_EQ_HIGH)
@@ -4008,13 +4022,13 @@ final class SignedQueueTransport {
               let slot: FLX4TransportControl.BasicSlot
               switch command.operation {
               case UInt32(SQ_TRANSPORT_MIXER_CROSSFADER): slot = .pair
-              case UInt32(SQ_TRANSPORT_MIXER_FADER): slot = command.slot == SQ_TRANSPORT_SLOT_A ? .a : .b
+              case UInt32(SQ_TRANSPORT_MIXER_GAIN), UInt32(SQ_TRANSPORT_MIXER_FADER): slot = command.slot == SQ_TRANSPORT_SLOT_A ? .a : .b
               default: return false
               }
               return self.flx4.admitsBasicInput(flx4Intent, slot: slot,
                 a: slot == .b ? nil : Self.flx4Key(epoch, .init(source: a.source_id, generation: a.generation)),
                 b: slot == .a ? nil : Self.flx4Key(epoch, .init(source: b.source_id, generation: b.generation)),
-                value: command.value)
+                value: command.value, gain: command.operation == SQ_TRANSPORT_MIXER_GAIN)
             }
             guard admit() else { throw SignedQueueError("flx4_expired") }
             let result = try lease.driver.mixer(request, admit: admit) { visit, a, b in
@@ -4333,6 +4347,7 @@ final class SignedQueueTransport {
     lease.active = true
     lease.lastSnapshot = wire
     if case .activate = op.action {
+      if d.supportsMixerGain { wire["mixerGainVersion"] = 1 }
       wire["flx4BasicInput"] = true
       if d.supportsNativeCrossfader { wire["flx4NativeCrossfaderVersion"] = 1 }
       if d.supportsHotCue { wire["hotCueVersion"] = 1 }

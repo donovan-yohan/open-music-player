@@ -4,12 +4,17 @@ void _playlistJourneyCase(TestWidgetsFlutterBinding binding) {
   for (final mode in _PlaylistAfterDj.values) {
     _playlistAfterDjJourney(binding, mode);
   }
+  for (final gain in _GainMode.values) {
+    _playlistAfterDjJourney(binding, _PlaylistAfterDj.positionedEnd,
+        gain: gain);
+  }
 }
 
 enum _PlaylistAfterDj { positionedEnd, ranked, manual }
 
 void _playlistAfterDjJourney(
-    TestWidgetsFlutterBinding binding, _PlaylistAfterDj mode) {
+    TestWidgetsFlutterBinding binding, _PlaylistAfterDj mode,
+    {_GainMode? gain}) {
   final positionedEnd = mode == _PlaylistAfterDj.positionedEnd;
   final manualWins = mode == _PlaylistAfterDj.manual;
   final name = switch (mode) {
@@ -19,7 +24,11 @@ void _playlistAfterDjJourney(
     _PlaylistAfterDj.manual => 'manual wins while signing Radio',
   };
   testWidgets(
-      'saved playlist continues from the lower Echo after DJ drain: $name',
+      gain == null
+          ? 'saved playlist continues from the lower Echo after DJ drain: $name'
+          : gain == _GainMode.faderEndpoints
+              ? 'saved playlist /queue DJ Continue rejects muted channel fader at both endpoints'
+              : 'saved playlist /queue DJ deck Gain ${gain.name}',
       (tester) async {
     const playlistRoute = '/playlists/7';
     const playlistName = 'Night ferry';
@@ -35,11 +44,14 @@ void _playlistAfterDjJourney(
     addTearDown(() => HttpOverrides.global = previousHttp);
     FlutterSecureStorage.setMockInitialValues({});
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.physicalSize = gain != null && gain != _GainMode.wide
+        ? const Size(1280, 740)
+        : const Size(1440, 900);
     addTearDown(tester.view.reset);
     await loadFlightFonts(tester);
 
     final signing = Completer<void>();
+    final mixer = gain == null ? null : _GainDispatch(gain);
     final radio = RadioRequestFixture(signingGate: signing);
     Object? wireFailure;
     var now = DateTime.utc(2026);
@@ -71,9 +83,18 @@ void _playlistAfterDjJourney(
             expectSync(call.arguments, {'active': isA<bool>()});
             return null;
           }
-          final reply = await wire.handle(MethodCall(
-              call.method, _playlistWireGenerations(call.arguments, 4)));
-          return _playlistWireGenerations(reply, -4);
+          Future<Object?> forward() async => _playlistWireGenerations(
+              await wire.handle(MethodCall(
+                  call.method, _playlistWireGenerations(call.arguments, 4))),
+              -4);
+          if (mixer == null) return await forward();
+          return await mixer.handle(call, forward, discovery: () {
+            final recordedA = wire.rows['1']['reply'] as Map;
+            final liveA = _playlistWireGenerations(recordedA, -4) as Map;
+            final liveB =
+                _playlistWireGenerations(wire._peerCursor, -4) as Map?;
+            return _stripDiscovery(liveA, liveB ?? const {});
+          });
         } catch (error) {
           wireFailure ??= error;
           rethrow;
@@ -221,8 +242,25 @@ void _playlistAfterDjJourney(
           _rk('queue_dj_assignment_A_${harbor.queueItemId}'), findsOneWidget);
       expect(find.byTooltip('Pause Deck A'), findsOneWidget);
       expect(find.byTooltip('Play Deck B'), findsOneWidget);
+      if (mixer != null) {
+        expect(_gainDial('A'), findsOneWidget);
+        expect(_gainDial('B'), findsOneWidget);
+      }
+      final gainBoxes = mixer == null
+          ? null
+          : ['A', 'B'].map((side) => tester.getRect(_gainDial(side))).toList();
+      if (mixer != null) {
+        await tester.pump(const Duration(seconds: 5)); // Queue-add toast.
+        await _routeFrames(tester);
+        if (gain == _GainMode.compact) {
+          await _routeCapture(tester, 'gain-vacant-b-1280');
+        }
+      }
       double previousY = -1;
-      for (final id in order) {
+      // At 740 px the final row is below the viewport; the loaded Echo is
+      // still reachable in the ordinary, scrollable Tracks list.
+      for (final id
+          in gain != null && gain != _GainMode.wide ? order.take(3) : order) {
         final y = tester.getCenter(_rk('queue_dj_load_B_$id')).dy;
         expect(y, greaterThan(previousY));
         previousY = y;
@@ -248,13 +286,102 @@ void _playlistAfterDjJourney(
       expect(wire.count('deckBPlay'), 1);
       expect(wire.playbackRequests['deckBPlay']!.single,
           containsPair('outputEpoch', 1));
-      final crossfader = tester.getRect(_rk('queue_dj_mix_track'));
-      await tester.runAsync(
-          () => tester.tapAt(crossfader.centerRight - const Offset(1, 0)));
-      await until(
-          () => find.text('Crossfader • 100% B applied').evaluate().isNotEmpty,
-          'Apply B-only crossfader');
-      expect(wire.count('mixerSubmit'), 1);
+      if (gain == _GainMode.continueEndpoints ||
+          gain == _GainMode.faderEndpoints) {
+        final fader = gain == _GainMode.faderEndpoints;
+        final control = fader ? _channelFader : _gainDial;
+        final op = fader ? 'fader' : 'gain';
+        // Five post-Play edits fill sequences 6..10, ending at the recorded
+        // returned block's frontier. Do not manufacture a terminal selector.
+        final cont = _rk('queue_dj_continue');
+        final semantics = tester.ensureSemantics();
+        try {
+          for (final side in ['A', 'B']) {
+            await tap(_rk('queue_dj_mix_$side'));
+            await until(
+                () => tester.widget<FilledButton>(cont).onPressed != null,
+                'Playing $side endpoint eligible with positive $op');
+            final knob = control(side);
+            final previousContinue =
+                tester.widget<FilledButton>(cont).onPressed!;
+            final hold = mixer!.nextAck = _Hold('mixerObserve', 'applied');
+            try {
+              await tester.runAsync(() => tester.tapAt(fader
+                  ? _faderStop(tester, knob, muted: true)
+                  : tester.getCenter(knob) - const Offset(14, 0)));
+              await until(
+                  () => hold.entered.isCompleted, 'Pending $op $side mute');
+              expect(tester.getSemantics(knob).value,
+                  fader ? '100%' : 'Unity (1.00×)');
+              await tester.runAsync(() async => previousContinue());
+              expect(tester.widget<FilledButton>(cont).onPressed, isNull);
+              expect(wire.calls.where((m) => m.startsWith('primaryContinue')),
+                  isEmpty);
+            } finally {
+              hold.release.complete();
+            }
+            await until(
+                () =>
+                    tester.getSemantics(knob).value == (fader ? '0%' : '0.00×'),
+                'Mute $side ACK');
+            expect(tester.widget<FilledButton>(cont).onPressed, isNull,
+                reason: 'Selected $side is muted');
+            await tap(cont);
+            await _routeFrames(tester);
+            expect(wire.calls.where((m) => m.startsWith('primaryContinue')),
+                isEmpty);
+            expect(mixer.cleanupCalls, isEmpty);
+            expect(state.signedQueueTransportInUse, true);
+            expect(f.plays, started);
+          }
+          // Leave A muted; only the selected B contributes to master.
+          final knob = control('B');
+          await tester.runAsync(() => tester.tapAt(fader
+              ? _faderStop(tester, knob, muted: false)
+              : tester.getCenter(knob) + const Offset(14, 0)));
+          await until(
+              () =>
+                  tester.getSemantics(knob).value == (fader ? '100%' : '2.00×'),
+              'Refill B ACK');
+          expect(
+              tester.getSemantics(control('A')).value, fader ? '0%' : '0.00×');
+          expect(mixer!.edits, [
+            (null, 'crossfader', 0.0),
+            ('A', op, 0.0),
+            (null, 'crossfader', 1.0),
+            ('B', op, 0.0),
+            ('B', op, fader ? 1.0 : 2.0),
+          ]);
+          expect(mixer.sequence, 10);
+        } finally {
+          semantics.dispose();
+        }
+      } else if (mixer != null) {
+        expect(['A', 'B'].map((side) => tester.getRect(_gainDial(side))),
+            gainBoxes,
+            reason: 'admission does not reflow the Gain row');
+        await _exercisePlaylistGain(
+            tester, mixer, 'queue_dj_load_B_${savedEcho.queueItemId}');
+        expect(wire.count('deckBCommit'), 1);
+        expect(router.routerDelegate.currentConfiguration.uri.path, '/queue');
+        expect(state.snapshot.currentCueId, harbor.cueId);
+        expect(find.byTooltip('Pause Deck A'), findsOneWidget);
+        expect(find.byTooltip('Pause Deck B'), findsOneWidget);
+        expect(f.plays, started);
+        expect(radio.radioRequests, isEmpty);
+        expect(wireFailure, isNull);
+        expect(tester.takeException(), isNull);
+        return;
+      } else {
+        final crossfader = tester.getRect(_rk('queue_dj_mix_track'));
+        await tester.runAsync(
+            () => tester.tapAt(crossfader.centerRight - const Offset(1, 0)));
+        await until(
+            () =>
+                find.text('Crossfader • 100% B applied').evaluate().isNotEmpty,
+            'Apply B-only crossfader');
+        expect(wire.count('mixerSubmit'), 1);
+      }
 
       final returning = wire.hold('primaryContinue');
       final continueButton = _rk('queue_dj_continue');
@@ -277,6 +404,7 @@ void _playlistAfterDjJourney(
               wire.count('park') +
               wire.count('close'),
           0);
+      if (mixer != null) expect(mixer.cleanupCalls, isEmpty);
       expect(state.signedQueueTransportInUse, isFalse);
       expect(state.currentIndex, 2);
       expect(state.snapshot.currentCueId, manualEcho.cueId);
@@ -427,6 +555,14 @@ void _playlistAfterDjJourney(
     } finally {
       if (!signing.isCompleted) signing.complete();
       wire.releaseRouteHold();
+      if (mixer != null) {
+        mixer.release();
+        if (state.signedQueueTransportInUse) {
+          await tester.runAsync(() => state
+              .returnToLegacyQueueBackend()
+              .timeout(const Duration(seconds: 4)));
+        }
+      }
       await tester.pumpWidget(const SizedBox.shrink());
       debugDefaultTargetPlatformOverride = null;
     }

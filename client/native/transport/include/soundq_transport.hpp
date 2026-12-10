@@ -416,6 +416,9 @@ public:
                         MixerAssignment assignment, double position) noexcept;
     bool setMixerEq(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                     MixerAssignment assignment, mixer::EqBand band, double db) noexcept;
+    // Assignment-scoped master trim, independent of SetGain and the PFL tap.
+    bool setMixerGain(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
+                      MixerAssignment assignment, double gain) noexcept;
     bool setMixerFader(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                        MixerAssignment assignment, double gain) noexcept;
     bool setMixerCrossfader(uint64_t sequence, uint64_t outputStreamEpoch, MixerPair pair,

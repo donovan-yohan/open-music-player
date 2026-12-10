@@ -5,6 +5,7 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
   for (final mode in [
     'Queue',
     'late waveform and cursor',
+    'Queue with held Gain',
     'Library',
     'availability refusal',
     'unproven unassign',
@@ -24,6 +25,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       }
       var refuse = false, refused = 0, cleaningUp = false;
+      final gain = mode == 'Queue with held Gain'
+          ? _GainDispatch(_GainMode.compact)
+          : null;
       final library = mode == 'Library'
           ? _ExactLibraryRoute(hold: false, fault: null)
           : null;
@@ -96,6 +100,14 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
             if (cleaningUp && call.method == 'park') return {'parked': true};
             if (cleaningUp && call.method == 'close') {
               return {'token': args['token'], 'drained': true};
+            }
+            if (gain != null &&
+                (call.method == 'activate' ||
+                    call.method.startsWith('mixer'))) {
+              return gain.handle(call, () => wire.handle(call),
+                  discovery: () => _stripDiscovery(
+                      wire.rows['1']['reply'] as Map,
+                      wire._peerCursor ?? const {}));
             }
             if (library != null) {
               if (call.method == 'activate') {
@@ -203,8 +215,11 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       final cont = _rk('queue_dj_continue');
       final semantics = tester.ensureSemantics();
       final lowA = _rk('queue_dj_eq_A_Low'), lowB = _rk('queue_dj_eq_B_Low');
+      final gainA = _gainDial('A'), gainB = _gainDial('B');
       String value(Finder dial) => tester.getSemantics(dial).value;
-      TestGesture? staleEq;
+      Offset gainPoint(Finder dial, double dx) =>
+          tester.getCenter(dial) + Offset(dx, 0);
+      TestGesture? staleEq, staleGain;
       IconButton icon(Finder finder) => tester.widget<IconButton>(finder);
       Future<void> click(Finder target) async {
         expect(target.hitTestable(), findsOneWidget);
@@ -308,6 +323,44 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         final libraryTab =
             find.widgetWithText(TextButton, 'Library').hitTestable();
         final queueTab = find.widgetWithText(TextButton, 'Queue').hitTestable();
+        const unity = 'Unity (1.00×)';
+        if (gain != null) {
+          expect(first.trackId, next.trackId);
+          expect(first.queueItemId, isNot(next.queueItemId));
+          expect(value(gainA), unity);
+          expect(value(gainB), unity);
+          // Insert two mixer commands after the recorded B Pause. Rebase the
+          // later structural receipts, not the recorded source keys or frames.
+          final frontier = wire._peerCursor!['structuralSequence'] as int;
+          gain.sequence = frontier;
+          for (final row in wire.rows.values) {
+            final reply = row['reply'] as Map;
+            for (final field in [
+              'sequence',
+              'structuralSequence',
+              'assignmentSequence',
+              'traversalRevision',
+            ]) {
+              if (reply[field] case final int sequence
+                  when sequence > frontier) {
+                reply[field] = sequence + 2;
+              }
+            }
+          }
+          await tester.runAsync(() => tester.tapAt(gainPoint(gainA, 14)));
+          await _routeUntil(tester, () => gain.held.entered.isCompleted);
+          expect(value(gainA), unity, reason: 'trim waits for the exact ACK');
+          await tester.tap(load);
+          await _routeFrames(tester);
+          expect(detach.entered.isCompleted, false);
+          gain.release();
+          await _routeUntil(tester, () => value(gainA) == '2.00×');
+          await tester.runAsync(() => tester.tapAt(gainPoint(gainB, -14)));
+          await _routeUntil(tester, () => value(gainB) == '0.00×');
+          expect(tester.widget<OutlinedButton>(load).onPressed, isNotNull);
+          staleGain = await tester.startGesture(gainPoint(gainB, 14),
+              kind: ui.PointerDeviceKind.mouse);
+        }
         if (library == null) {
           await click(load);
         } else {
@@ -345,7 +398,13 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
           expect(state.isPlaying, true);
           return;
         }
-        await _routeUntil(tester, () => detach.entered.isCompleted);
+        await _routeUntil(tester, () {
+          if (gain != null) {
+            expect(find.text('Deck B load not confirmed'), findsNothing,
+                reason: wire.calls.join(', '));
+          }
+          return detach.entered.isCompleted;
+        });
         await _routeFrames(tester);
         if (library != null) {
           expect(value(lowA), '0 dB');
@@ -483,6 +542,17 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         if (library != null) await tester.tap(queueTab);
         await _routeFrames(tester);
         expect(firstAssignment, findsNothing);
+        if (gain != null) {
+          expect(value(gainA), '2.00×');
+          expect(value(gainB), unity);
+          await tester.runAsync(staleGain!.up);
+          staleGain = null;
+          await _routeFrames(tester);
+          expect(gain.edits, [('A', 'gain', 2.0), ('B', 'gain', 0.0)],
+              reason: 'held B contact cannot retarget the duplicate');
+          expect(value(lowB), '0 dB');
+          expect(value(_rk('queue_dj_strip_B_filter')), 'Dry');
+        }
         if (library != null) {
           expect(nextAssignment, findsNothing);
           expect(tester.widget<FilledButton>(cont).onPressed, isNull,
@@ -505,8 +575,24 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         expect(wire._peerCursor!['sourceFrame'], 0.0);
         expect(wire._peerCursor!['generation'], 7);
         expect(state.isPlaying, true);
-        await _routeCapture(tester, 'manual-replace-b-$mode-ready-1280');
+        if (gain == null) {
+          await _routeCapture(tester, 'manual-replace-b-$mode-ready-1280');
+        }
         await toggle('B', 'Play', 'Pause');
+        if (gain != null) {
+          gain.sequence = wire._peerCursor!['structuralSequence'] as int;
+          await tester.runAsync(() => tester.tapAt(gainPoint(gainB, 14)));
+          await _routeUntil(tester, () => value(gainB) == '2.00×');
+          expect(gain.edits,
+              [('A', 'gain', 2.0), ('B', 'gain', 0.0), ('B', 'gain', 2.0)]);
+          expect(gain.writes[1]['slotB'], {'sourceId': 27, 'generation': 6});
+          expect(gain.writes[2]['slotB'], {'sourceId': 27, 'generation': 7});
+          expect(value(gainA), '2.00×');
+          FocusManager.instance.primaryFocus?.unfocus();
+          await _routeFrames(tester);
+          await _routeCapture(tester, 'manual-gain-both-loaded-1280');
+        }
+
         if (library != null) {
           await tester.runAsync(() => tester.tapAt(
               tester.getCenter(lowB) + const Offset(14, 0),
@@ -529,6 +615,8 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         expect(tester.takeException(), isNull);
       } finally {
         cleaningUp = true;
+        gain?.release();
+        await staleGain?.cancel();
         await staleEq?.cancel();
         semantics.dispose();
         for (final hold in [detach, ready, stage, oldWave, oldFrame]) {

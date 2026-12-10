@@ -515,7 +515,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                       SizedBox(
                         key: const ValueKey('queue_dj_mixer'),
                         width: 264,
-                        child: _Mixer(visit: visit),
+                        child: _Mixer(visit: visit, compact: short),
                       ),
                       Expanded(
                         child: _consolePaintRegion(_DeckPanel(
@@ -1231,8 +1231,9 @@ class _DeckPanel extends StatelessWidget {
 Widget _consolePaintRegion(Widget child) => RepaintBoundary(child: child);
 
 class _Mixer extends StatelessWidget {
-  const _Mixer({required this.visit});
+  const _Mixer({required this.visit, required this.compact});
   final DesktopQueueDjVisit visit;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1241,7 +1242,8 @@ class _Mixer extends StatelessWidget {
       left: true,
       right: true,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding:
+            EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 2 : 6),
         child: Column(
           children: [
             Row(
@@ -1266,40 +1268,35 @@ class _Mixer extends StatelessWidget {
               child: Column(
                 children: [
                   DesktopQueueDjEq(visit: visit),
-                  for (final control in ['Gain', 'Filter', 'Headphones'])
-                    if (control == 'Filter')
-                      DesktopQueueDjFilterRow(visit: visit)
-                    else
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Icon(
-                                Icons.horizontal_rule,
-                                size: 16,
-                                color: colors.outlineVariant,
-                              ),
-                            ),
-                            Text(
-                              control,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                            Expanded(
-                              child: Icon(
-                                Icons.horizontal_rule,
-                                key: control == 'Headphones'
-                                    ? const ValueKey(
-                                        'queue_dj_headphone_B_unavailable',
-                                      )
-                                    : null,
-                                size: 16,
-                                color: colors.outlineVariant,
-                              ),
-                            ),
-                          ],
+                  DesktopQueueDjStripToneRow.gain(visit: visit),
+                  DesktopQueueDjStripToneRow.filter(visit: visit),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Icon(
+                            Icons.horizontal_rule,
+                            size: 16,
+                            color: colors.outlineVariant,
+                          ),
                         ),
-                      ),
+                        Text(
+                          'Headphones',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        Expanded(
+                          child: Icon(
+                            Icons.horizontal_rule,
+                            key: const ValueKey(
+                                'queue_dj_headphone_B_unavailable'),
+                            size: 16,
+                            color: colors.outlineVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                   Expanded(
                     child: DesktopQueueDjChannelFaders(visit: visit),
                   ),
