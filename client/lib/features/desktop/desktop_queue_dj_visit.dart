@@ -664,14 +664,16 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     return _hasContinueEndpoint;
   }
 
-  // Refuse a known mute before the destructive drain. No Gain edit (including
-  // older renderers without trim) means unity, not mute. A positive trim is
-  // only an admission check; the native returned-master receipt selects audio.
+  // A fresh assignment starts at unity, including on renderers without Gain.
+  // Only master-path controls can veto here; the returned native master
+  // receipt, never this preflight or the pre-fader cue, selects the handback.
+  bool _stripCanReachMaster(DesktopDjSlot slot) =>
+      _appliedTone[(slot, SignedQueueToneControl.fader)] != 0 &&
+      _appliedTone[(slot, SignedQueueToneControl.gain)] != 0;
+
   bool get _hasContinueEndpoint => switch (_peer == null ? 0.0 : appliedMix) {
-        0.0 => aPlaying &&
-            _appliedTone[(DesktopDjSlot.a, SignedQueueToneControl.gain)] != 0,
-        1.0 => bPlaying &&
-            _appliedTone[(DesktopDjSlot.b, SignedQueueToneControl.gain)] != 0,
+        0.0 => aPlaying && _stripCanReachMaster(DesktopDjSlot.a),
+        1.0 => bPlaying && _stripCanReachMaster(DesktopDjSlot.b),
         _ => false,
       };
 

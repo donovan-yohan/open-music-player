@@ -160,7 +160,8 @@ void main() {
   _cachedMp3Cases(binding);
   _coldMp3Cases(binding);
   _cachedReplacementLaneCases(binding);
-  _gainReplacementCase(binding);
+  _stripReplacementCase(binding);
+  _stripReplacementCase(binding, fader: true);
 
   test('ordinary Play waiting at entry cannot park a newer signed adoption',
       () async {

@@ -9,24 +9,59 @@ enum _GainMode {
   wrongDiscoveryVersion,
   wrongDiscoveryKey,
   continueEndpoints,
+  faderEndpoints,
   versionLostOnWrite,
   oldAck,
 }
 
 Finder _gainDial(String side) => _rk('queue_dj_strip_${side}_gain');
 
-void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
-  testWidgets('desktop /queue DJ Gain retires held same-source A contact',
+Finder _channelFader(String side) => _rk('queue_dj_strip_${side}_fader');
+Offset _faderStop(WidgetTester tester, Finder fader, {required bool muted}) {
+  final rect = tester.getRect(fader);
+  return muted
+      ? rect.bottomCenter - const Offset(0, 1)
+      : rect.topCenter + const Offset(0, 1);
+}
+
+void _stripReplacementCase(TestWidgetsFlutterBinding binding,
+    {bool fader = false}) {
+  testWidgets(
+      fader
+          ? 'desktop /queue DJ vacant Continue rejects muted channel fader until assignment retirement'
+          : 'desktop /queue DJ Gain retires held same-source A contact',
       (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 740);
     addTearDown(tester.view.reset);
     await loadFlightFonts(tester);
-    final mixer = _GainDispatch(_GainMode.compact);
+    final mixer = _GainDispatch(_GainMode.compact)..sequence = 3;
     final f = (await tester.runAsync(() async {
       final f = await _Fixture.create(binding);
       await f.appendDuplicates();
       await f.seedRecordedGeneration();
+      // Play of the original A is sequence 3. Insert its mute at 4 before
+      // replaying replacement; preserve every recorded cursor and source key.
+      void insertMute(Map row) {
+        for (final key in row.keys) {
+          final value = row[key];
+          if (value is Map) {
+            insertMute(value);
+          } else if (value is int &&
+              value >= 4 &&
+              const {
+                'sequence',
+                'structuralSequence',
+                'assignmentSequence',
+                'traversalRevision',
+                'primaryTraversal'
+              }.contains(key)) {
+            row[key] = value + 1;
+          }
+        }
+      }
+
+      insertMute(f.wire.data);
       binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel, (call) {
         return mixer.handle(call, () => f.wire.handle(call), discovery: () {
           final row = f.wire.observe >= 3 ? 'stereo:13' : 'stereo:1';
@@ -38,9 +73,12 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
     final state = f.state;
     final ready = f.wire.routeLoadAReady = _Hold('primaryObserve', 'ready');
     final semantics = tester.ensureSemantics();
-    final a = _gainDial('A'), b = _gainDial('B');
+    final dial = fader ? _channelFader : _gainDial;
+    final a = dial('A'), b = dial('B');
     String value(Finder dial) => tester.getSemantics(dial).value;
-    const unity = 'Unity (1.00×)';
+    final unity = fader ? '100%' : 'Unity (1.00×)';
+    final mute = fader ? '0%' : '0.00×';
+    final op = fader ? 'fader' : 'gain';
     Offset at([double offset = 0]) => tester.getCenter(a) + Offset(offset, 0);
     try {
       await _mountQueue(tester, state);
@@ -58,17 +96,18 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
       final cont = _rk('queue_dj_continue');
       final previousContinue = tester.widget<FilledButton>(cont).onPressed!;
       final plays = [...f.plays];
-      await tester.runAsync(() => tester.tapAt(at(-14)));
+      await tester.runAsync(() =>
+          tester.tapAt(fader ? _faderStop(tester, a, muted: true) : at(-14)));
       await _routeUntil(tester, () => mixer.held.entered.isCompleted);
       expect(value(a), unity);
-      expect(mixer.edits, [('A', 'gain', 0.0)]);
+      expect(mixer.edits, [('A', op, 0.0)]);
       // Even a retained callback from before the pending mute cannot drain.
       await tester.runAsync(() async => previousContinue());
       expect(tester.widget<FilledButton>(cont).onPressed, isNull);
       await tester.tap(load);
       expect(f.wire.calls, isNot(contains('primaryStage')));
       mixer.release();
-      await _routeUntil(tester, () => value(a) == '0.00×');
+      await _routeUntil(tester, () => value(a) == mute);
 
       expect(tester.widget<FilledButton>(cont).onPressed, isNull,
           reason: 'A is muted and B is vacant');
@@ -80,8 +119,9 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
       expect(f.plays, plays);
       expect(state.signedQueueTransportInUse, true);
 
-      final contact =
-          await tester.startGesture(at(14), kind: ui.PointerDeviceKind.mouse);
+      final contact = fader
+          ? null
+          : await tester.startGesture(at(14), kind: ui.PointerDeviceKind.mouse);
       await _tapUntil(tester, load, ready);
       expect(_rk('queue_dj_assignment_A_${old.queueItemId}'), findsOneWidget);
       expect(_rk('queue_dj_assignment_A_${target.queueItemId}'), findsNothing);
@@ -91,7 +131,50 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
           _rk('queue_dj_assignment_A_${target.queueItemId}'), findsOneWidget);
       expect(tester.element(a), same(dialOwner));
       expect(value(b), 'Unavailable');
-      await tester.runAsync(contact.up);
+      // READY for the replacement (5) retired only the old strip's mute.
+      mixer.sequence = 5;
+      if (fader) {
+        expect(tester.widget<FilledButton>(cont).onPressed, isNull);
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_play_A')));
+        await _routeUntil(
+            tester, () => tester.widget<FilledButton>(cont).onPressed != null);
+        await tester.runAsync(() async => previousContinue());
+        expect(f.wire.calls.where((m) => m.startsWith('primaryContinue')),
+            isEmpty);
+        expect(f.plays, plays);
+        expect(value(_gainDial('A')), 'Unity (1.00×)');
+        // Finish the captured Pause/Play traversal, then supply the tape's
+        // final half-volume master block on the replacement, not its sibling.
+        for (final action in ['Play', 'Pause']) {
+          await tester.runAsync(() => tester.tap(_rk('queue_dj_play_A')));
+          await _routeUntil(
+              tester,
+              () =>
+                  find.byTooltip('$action Deck A').evaluate().isNotEmpty &&
+                  tester.widget<IconButton>(_rk('queue_dj_play_A')).onPressed !=
+                      null);
+        }
+        mixer.sequence = 8;
+        await tester.runAsync(() => tester.tapAt(tester.getCenter(a)));
+        await _routeUntil(tester, () => value(a) == '50%');
+        expect(mixer.edits, [('A', op, 0.0), ('A', op, .5)]);
+        final oldKey = mixer.writes.first['slotA'] as Map;
+        final newKey = mixer.writes.last['slotA'] as Map;
+        expect(newKey['sourceId'], oldKey['sourceId']);
+        expect(newKey['generation'], isNot(oldKey['generation']));
+        await tester.runAsync(() => tester.tap(cont));
+        await _routeUntil(tester,
+            () => _rk('soundq_desktop_transport').evaluate().isNotEmpty);
+        expect(f.wire.calls.where((m) => m.startsWith('primaryContinue')),
+            ['primaryContinueVacant']);
+        expect(mixer.cleanupCalls, isEmpty);
+        expect(state.snapshot.currentCueId, target.cueId);
+        expect(state.position.inMilliseconds, 43);
+        expect(f.plays, [...plays, (source: f.replacement.uri, at: 43)]);
+        expect(tester.takeException(), isNull);
+        return;
+      }
+      await tester.runAsync(contact!.up);
       await _routeFrames(tester);
       expect(mixer.edits, [('A', 'gain', 0.0)]);
 
@@ -127,7 +210,10 @@ void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
 // Match the shipping Gain dispatcher's full maps, not a UI-only test callback.
 final class _GainDispatch {
   _GainDispatch(this.mode)
-      : sequence = mode == _GainMode.continueEndpoints ? 5 : 40;
+      : sequence = (mode == _GainMode.continueEndpoints ||
+                mode == _GainMode.faderEndpoints)
+            ? 5
+            : 40;
 
   final _GainMode mode;
   final writes = <Map<String, dynamic>>[];
@@ -137,6 +223,7 @@ final class _GainDispatch {
   final cleanupCalls = <String>[];
   bool loseVersion = false;
   Map<String, Object?>? offer;
+  _Hold? nextMuteAck;
   bool pendingFirst = true;
   int pendingCount = 0;
   String? token;
@@ -185,7 +272,8 @@ final class _GainDispatch {
         };
       case 'mixerSubmit':
         final side = args['slot'];
-        if (mode == _GainMode.continueEndpoints &&
+        if ((mode == _GainMode.continueEndpoints ||
+                mode == _GainMode.faderEndpoints) &&
             args['operation'] == 'crossfader') {
           expectSync(args, {
             'token': token,
@@ -201,7 +289,7 @@ final class _GainDispatch {
           expectSync((key['sourceId'] as int) > 0, true);
           expectSync((key['generation'] as int) > 0, true);
           final op = args['operation'];
-          expectSync(['gain', 'eqHigh', 'filter'].contains(op), true);
+          expectSync(['gain', 'eqHigh', 'filter', 'fader'].contains(op), true);
           expectSync(args, {
             'token': token,
             'outputEpoch': epoch,
@@ -223,7 +311,13 @@ final class _GainDispatch {
         expectSync(
             args, {'token': token, 'outputEpoch': epoch, 'sequence': sequence});
         observations.add(args);
-        if (writes.length == 1 && writes.first['operation'] == 'gain') {
+        if (nextMuteAck case final hold?) {
+          nextMuteAck = null;
+          hold.entered.complete();
+          await hold.release.future;
+        }
+        if (writes.length == 1 &&
+            ['gain', 'fader'].contains(writes.first['operation'])) {
           if (pendingFirst) {
             pendingFirst = false;
             pendingCount++;

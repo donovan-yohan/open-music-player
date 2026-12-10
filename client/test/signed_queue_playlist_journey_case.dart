@@ -26,7 +26,10 @@ void _playlistAfterDjJourney(
   testWidgets(
       gain == null
           ? 'saved playlist continues from the lower Echo after DJ drain: $name'
-          : 'saved playlist /queue DJ deck Gain ${gain.name}', (tester) async {
+          : gain == _GainMode.faderEndpoints
+              ? 'saved playlist /queue DJ Continue rejects muted channel fader at both endpoints'
+              : 'saved playlist /queue DJ deck Gain ${gain.name}',
+      (tester) async {
     const playlistRoute = '/playlists/7';
     const playlistName = 'Night ferry';
     const saved = {
@@ -283,7 +286,11 @@ void _playlistAfterDjJourney(
       expect(wire.count('deckBPlay'), 1);
       expect(wire.playbackRequests['deckBPlay']!.single,
           containsPair('outputEpoch', 1));
-      if (gain == _GainMode.continueEndpoints) {
+      if (gain == _GainMode.continueEndpoints ||
+          gain == _GainMode.faderEndpoints) {
+        final fader = gain == _GainMode.faderEndpoints;
+        final control = fader ? _channelFader : _gainDial;
+        final op = fader ? 'fader' : 'gain';
         // Five post-Play edits fill sequences 6..10, ending at the recorded
         // returned block's frontier. Do not manufacture a terminal selector.
         final cont = _rk('queue_dj_continue');
@@ -293,11 +300,29 @@ void _playlistAfterDjJourney(
             await tap(_rk('queue_dj_mix_$side'));
             await until(
                 () => tester.widget<FilledButton>(cont).onPressed != null,
-                'Playing $side endpoint eligible with positive Gain');
-            final knob = _gainDial(side);
-            await tester.runAsync(() =>
-                tester.tapAt(tester.getCenter(knob) - const Offset(14, 0)));
-            await until(() => tester.getSemantics(knob).value == '0.00×',
+                'Playing $side endpoint eligible with positive $op');
+            final knob = control(side);
+            final previousContinue =
+                tester.widget<FilledButton>(cont).onPressed!;
+            final hold = mixer!.nextMuteAck = _Hold('mixerObserve', 'applied');
+            try {
+              await tester.runAsync(() => tester.tapAt(fader
+                  ? _faderStop(tester, knob, muted: true)
+                  : tester.getCenter(knob) - const Offset(14, 0)));
+              await until(
+                  () => hold.entered.isCompleted, 'Pending $op $side mute');
+              expect(tester.getSemantics(knob).value,
+                  fader ? '100%' : 'Unity (1.00×)');
+              await tester.runAsync(() async => previousContinue());
+              expect(tester.widget<FilledButton>(cont).onPressed, isNull);
+              expect(wire.calls.where((m) => m.startsWith('primaryContinue')),
+                  isEmpty);
+            } finally {
+              hold.release.complete();
+            }
+            await until(
+                () =>
+                    tester.getSemantics(knob).value == (fader ? '0%' : '0.00×'),
                 'Mute $side ACK');
             expect(tester.widget<FilledButton>(cont).onPressed, isNull,
                 reason: 'Selected $side is muted');
@@ -305,22 +330,25 @@ void _playlistAfterDjJourney(
             await _routeFrames(tester);
             expect(wire.calls.where((m) => m.startsWith('primaryContinue')),
                 isEmpty);
-            expect(mixer!.cleanupCalls, isEmpty);
+            expect(mixer.cleanupCalls, isEmpty);
             expect(state.signedQueueTransportInUse, true);
             expect(f.plays, started);
           }
-          // A remains muted. Only the selected B needs positive Gain.
-          final knob = _gainDial('B');
-          await tester.runAsync(
-              () => tester.tapAt(tester.getCenter(knob) + const Offset(14, 0)));
+          // Leave A muted; only the selected B contributes to master.
+          final knob = control('B');
+          await tester.runAsync(() => tester.tapAt(fader
+              ? _faderStop(tester, knob, muted: false)
+              : tester.getCenter(knob) + const Offset(14, 0)));
           await until(
-              () => tester.getSemantics(knob).value == '2.00×', 'Refill B ACK');
+              () =>
+                  tester.getSemantics(knob).value == (fader ? '100%' : '2.00×'),
+              'Refill B ACK');
           expect(mixer!.edits, [
             (null, 'crossfader', 0.0),
-            ('A', 'gain', 0.0),
+            ('A', op, 0.0),
             (null, 'crossfader', 1.0),
-            ('B', 'gain', 0.0),
-            ('B', 'gain', 2.0),
+            ('B', op, 0.0),
+            ('B', op, fader ? 1.0 : 2.0),
           ]);
           expect(mixer.sequence, 10);
         } finally {
