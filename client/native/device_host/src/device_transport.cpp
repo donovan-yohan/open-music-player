@@ -344,15 +344,16 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
   if (f.hotcue_window) {
     auto &stage = *f.hotcue_window;
     if (!assigned || stage.command.traversal_revision != deck.traversalRevision ||
-        stage.playing != deck.playing || deck.scratching || hotcue_refill_due(f, deck)) stage.wanted = false;
+        stage.play_sequence != deck.appliedPlaySequence || stage.playing != deck.playing ||
+        deck.scratching || hotcue_refill_due(f, deck)) stage.wanted = false;
     harvest_hotcue_window(f);
     if (f.hotcue_window) return SQ_TRANSPORT_OK; // private reply is not normal refill
   }
   if (f.cue_window) {
     auto &staged = *f.cue_window;
     if (!assigned || staged.press.traversal_revision != deck.traversalRevision ||
-        staged.playing != deck.playing || d.top || d.rim || deck.cueReturnFrame >= 0 ||
-        hotcue_refill_due(f, deck)) staged.wanted = false;
+        staged.play_sequence != deck.appliedPlaySequence || staged.playing != deck.playing ||
+        d.top || d.rim || deck.cueReturnFrame >= 0 || hotcue_refill_due(f, deck)) staged.wanted = false;
     harvest_cue_window(f);
     if (f.cue_window) return SQ_TRANSPORT_OK; // the private job still owns these pages
   }
@@ -1216,7 +1217,8 @@ static sq_transport_result coordinate_submit(sq_transport_device *h, uint64_t ow
   const bool commit = c->reserved == SQ_TRANSPORT_CUE_COMMIT_STAGED;
   if (action) {
     if (f.hotcue_window && (f.hotcue_window->command.traversal_revision != deck.traversalRevision ||
-        f.hotcue_window->playing != deck.playing || hotcue_refill_due(f, deck))) f.hotcue_window->wanted = false;
+        f.hotcue_window->play_sequence != deck.appliedPlaySequence || f.hotcue_window->playing != deck.playing ||
+        hotcue_refill_due(f, deck))) f.hotcue_window->wanted = false;
     harvest_hotcue_window(f);
     if (exact() && f.hotcue_window->wanted) {
       if (!f.ready) return SQ_TRANSPORT_BUSY;
@@ -1230,13 +1232,14 @@ static sq_transport_result coordinate_submit(sq_transport_device *h, uint64_t ow
       if (action == SQ_TRANSPORT_HOTCUE_COMMIT || ticket <= f.last_hotcue_ticket) return SQ_TRANSPORT_BAD_STATE;
       if (f.work_pending || hotcue_refill_due(f, deck)) return SQ_TRANSPORT_BUSY;
       f.last_hotcue_ticket = ticket;
-      f.hotcue_window = TransportFile::HotCueWindow{*c, ticket, deck.playing};
+      f.hotcue_window = TransportFile::HotCueWindow{*c, ticket, deck.appliedPlaySequence, deck.playing};
       f.work_pending = true;
       f.request(TransportFile::around(d.source.frames, c->target_frame, false, f.committed));
       return SQ_TRANSPORT_BUSY;
     }
   } else if (staged_api && (commit || (!release && !resident))) {
     if (f.cue_window && (f.cue_window->press.traversal_revision != deck.traversalRevision ||
+                         f.cue_window->play_sequence != deck.appliedPlaySequence ||
                          f.cue_window->playing != deck.playing)) f.cue_window->wanted = false;
     harvest_cue_window(f);
     const bool exact = f.cue_window && f.cue_window->wanted && same_cue_window(f.cue_window->press, *c);
@@ -1248,7 +1251,7 @@ static sq_transport_result coordinate_submit(sq_transport_device *h, uint64_t ow
       return f.ready ? SQ_TRANSPORT_CUE_STAGED : SQ_TRANSPORT_CUE_STAGING;
     } else {
       if (f.work_pending || hotcue_refill_due(f, deck)) return SQ_TRANSPORT_BUSY;
-      f.cue_window = TransportFile::CueWindow{*c, deck.playing};
+      f.cue_window = TransportFile::CueWindow{*c, deck.appliedPlaySequence, deck.playing};
       f.work_pending = true;
       f.request(TransportFile::around(d.source.frames, c->target_frame, false, f.committed));
       return SQ_TRANSPORT_CUE_STAGING;
@@ -1724,9 +1727,8 @@ sq_transport_result sq_transport_entrance_play_submit_v1(sq_transport_device *h,
   }
   if (!h->output.engine.startEntrance(h->sequence + 1, c->output_stream_epoch, c->incoming, keys)) return SQ_TRANSPORT_CORE_REJECTED;
   *sequence = h->structural = ++h->sequence;
-  auto &file = *h->slots[c->incoming].file;
-  if (file.hotcue_window) file.hotcue_window->wanted = false;
-  if (file.cue_window) file.cue_window->wanted = false;
+  // Conditional admission is not Play. Pump/Commit compare a private stage's
+  // captured applied Play sequence, including when playback already hit EOF.
   return SQ_TRANSPORT_OK;
 }
 

@@ -66,6 +66,7 @@ class TransportFile final {
   std::optional<Reply> ready;
   struct CueWindow {
     sq_transport_hotcue_command_v1 press;
+    uint64_t play_sequence;
     bool playing;
     bool wanted = true;
   };
@@ -80,7 +81,7 @@ class TransportFile final {
   Plan loop_cache{}; // revocable PCM, never an instruction to jump
   struct HotCueWindow {
     sq_transport_hotcue_command_v1 command;
-    uint64_t ticket;
+    uint64_t ticket, play_sequence;
     bool playing, wanted = true, prepared = false;
   };
   std::optional<HotCueWindow> hotcue_window;

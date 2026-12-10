@@ -2260,6 +2260,12 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
           wire["status"] = result == SQ_TRANSPORT_CUE_STAGED ? "staged" : "staging"
           return wire
         }
+        // Commit was checked against this exact contact and command above.
+        // Native refused it definitively; a best-effort Cancel may never arrive.
+        if commitStaged && result == SQ_TRANSPORT_BAD_STATE {
+          do { try cancelCueWindow(host, command, contact: contact) }
+          catch { stagedCuePresses.removeValue(forKey: slot) } // Preserve the definitive Commit refusal below.
+        }
         let code: String
         switch Int(result) {
         case SQ_TRANSPORT_STALE_SOURCE: code = "stale_source"
@@ -3555,9 +3561,11 @@ final class SignedQueueTransport {
   // Match a queued desktop Press and a raw physical down against the same
   // native publication. Preserve the submit lock order: contact, then packet.
   private func checkCueCutoff(_ lease: Lease, route: UUID, until: DispatchTime = .distantFuture, reserving: Bool,
-                              expectedSequence: UInt64? = nil, pair: PrimaryContinuePair? = nil) throws -> FLX4TransportControl.Cutoff {
-    try lease.driver.withCueCutoffScope(until: until, expectedSequence: expectedSequence) { sequence, matches in
-      if let pair, !(matches(.a, Self.flx4Key(pair.primary.epoch, pair.primary.source), Int64(pair.primaryTraversal)) &&
+                              expectedSequence: UInt64? = nil, cutoff: ContinueCutoff? = nil) throws -> FLX4TransportControl.Cutoff {
+    if case .vacant(let key) = cutoff, try lease.driver.primaryVacancy(key.primary) != key.vacancy { return .ineligible }
+    return try lease.driver.withCueCutoffScope(until: until, expectedSequence: cutoff?.vacantKey?.frontier ?? expectedSequence) { sequence, matches in
+      if case .vacant(let key) = cutoff, !matches(.a, Self.flx4Key(key.primary.epoch, key.primary.source), Int64(key.traversal)) { return .ineligible }
+      if case .pair(let pair) = cutoff, !(matches(.a, Self.flx4Key(pair.primary.epoch, pair.primary.source), Int64(pair.primaryTraversal)) &&
           matches(.b, Self.flx4Key(pair.primary.epoch, pair.peer), Int64(pair.peerTraversal))) { return .ineligible }
       cueGate.lock(); defer { cueGate.unlock() }
       return flx4.checkCueCutoff(route, until: until, reserving: reserving, sequence: sequence, desktopPending: { input in
@@ -3594,14 +3602,13 @@ final class SignedQueueTransport {
         }) == true else { throw ownedError("stale_source", lease) }
         var terminalAllowed = true, failure: Error?
         let parked = park(lease, flushGestures: false, allowPark: {
-          guard case .pair(let pair) = cutoff else { return true }
-          do { return try checkCueCutoff(lease, route: route, reserving: true, pair: pair) == .ready }
-          catch { failure = error; return false }
-        }, beforePark: {
-          if case .pair(let pair) = cutoff {
-            terminalAllowed = lease.driver.agreesWithPhysicalCrossfader(pair,
-              pending: flx4.hasPendingPhysicalCrossfader)
-          }
+          do {
+            guard case .ready(let pending) = try checkCueCutoff(lease, route: route, reserving: true, cutoff: cutoff) else { return false }
+            if case .pair(let pair) = cutoff {
+              terminalAllowed = lease.driver.agreesWithPhysicalCrossfader(pair, pending: pending)
+            }
+            return true
+          } catch { failure = error; return false }
         })
         guard parked else {
           if let failure { throw failure }
@@ -4430,7 +4437,7 @@ final class SignedQueueTransport {
             let read = flx4.withOwnedDriver(claim: claim) { _ in
               Result { try self.checkCueCutoff(lease, route: owed.route, reserving: false, expectedSequence: seq) }
             }
-            snapshot["deferredCutoffReady"] = try read?.get() == .ready
+            snapshot["deferredCutoffReady"] = try read?.get().readyToPark == true
           } catch { reply(.failure(asError(error))); return }
         }
         reply(.success(snapshot))
@@ -5046,9 +5053,9 @@ final class SignedQueueTransport {
   }
 
   @discardableResult
-  private func park(_ lease: Lease, flushGestures: Bool = true, allowPark: () -> Bool = { true }, beforePark: () -> Void = {}) -> Bool {
+  private func park(_ lease: Lease, flushGestures: Bool = true, allowPark: () -> Bool = { true }) -> Bool {
     guard !lease.parked else { return true }
-    if let claim = lease.claim, !flx4.parkOwnedDriver(claim, flushGestures: flushGestures, allowPark: allowPark, beforePark: beforePark) { return false }
+    if let claim = lease.claim, !flx4.parkOwnedDriver(claim, flushGestures: flushGestures, allowPark: allowPark) { return false }
     lease.parked = true
     if let operation = lease.operation {
       lease.operation = nil
@@ -5079,7 +5086,7 @@ final class SignedQueueTransport {
     let parked = park(lease, flushGestures: false, allowPark: {
       do { decision = try checkCueCutoff(lease, route: route, until: until, reserving: true, expectedSequence: expectedSequence) }
       catch { failure = error }
-      return decision == .ready
+      return decision.readyToPark
     })
     if parked { startClose(lease, terminal: true, reply: reply) }
     else if let failure { reply(.failure(asError(failure))) }

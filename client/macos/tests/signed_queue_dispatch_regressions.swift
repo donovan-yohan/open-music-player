@@ -8,6 +8,8 @@
 //   manual-pick-a/b: the directory captured by SOUNDQ_MANUAL_PICK_BRIDGE.
 //   four-beat-*: SOUNDQ_FOUR_BEAT_BRIDGE capture with A.wav, B.wav and requests.json.
 //   flx4-transport-cue, entrance-*, cue-mix-* and cue-cutoff-*: primary.wav and peer.wav.
+// entrance-* modes require both files to be 48 kHz stereo PCM16 (one source
+// frame per output frame); entrance-stage-* and entrance-pad-* need a nonresident B tail.
 // Use a private TMPDIR and a fake-only bundle.
 import CoreMIDI
 import Darwin
@@ -374,6 +376,8 @@ private struct ManualPickPCM {
                  "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock", "flx4-pfl-raw-up-before-submit",
                  "flx4-pfl-raw-first-frontier", "flx4-pfl-raw-deferred-aba", "flx4-pfl-continue-settled", "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
+                 "entrance-stage-eof-b", "entrance-stage-play-first-b", "entrance-pad-eof-b", "entrance-pad-play-first-b",
+                 "cue-cutoff-vacant", "entrance-pending-continue", "flx4-pfl-delayed-up",
                  "entrance-eof-a", "entrance-eof-b", "entrance-play-first-a", "entrance-play-first-b",
                  "entrance-packet-first", "entrance-write-first", "entrance-packet-before-start", "cue-mix-before-paired-play", "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -775,7 +779,7 @@ private struct ManualPickPCM {
       try route(true)
       let visitId: Int64 = wakeMix ? 2 : 1
       var visit = leased.merging(["visit": visitId]) { x, _ in x }
-      if wakeMix || faderRace, active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
+      if wakeMix || faderRace || mode == "entrance-pending-continue", active["flx4NativeCrossfaderVersion"] as? Int == 1 { visit["nativeCrossfader"] = true }
       func poll() throws -> Wire { try dispatch("flx4Input", visit).get() }
       let aKey: [String: Int64] = ["sourceId": 19, "generation": 5]
       let aWire = leased.merging(aKey) { x, _ in x }.merging(["outputEpoch": epoch]) { x, _ in x }
@@ -844,6 +848,7 @@ private struct ManualPickPCM {
         for _ in 0..<2 { tick(256) } // Settle gain separately from the ACK.
       }
       let aPCM = try ManualPickPCM(aURL), bPCM = try ManualPickPCM(bURL)
+      if entrance { need(aPCM.rate == 48_000 && bPCM.rate == 48_000, "entrance fixtures require 48 kHz stereo PCM16") }
       var checked = 0
       func stereo(_ aGain: Double, _ bGain: Double, _ aPlays: Bool, _ bPlays: Bool) throws {
         func cursors() throws -> (Double, Double) {
@@ -871,6 +876,38 @@ private struct ManualPickPCM {
       if transportCue {
         let legacy = mode == "cue-mix-legacy" || mode == "cue-mix-before-paired-play"
         need(mode == "cue-mix-legacy" ? active["transportCueVersion"] == nil : active["transportCueVersion"] as? Int == 1, "cue capability")
+        if mode == "cue-cutoff-vacant" {
+          _ = try dispatch("play", leased, pump: true).get()
+          let state = try dispatch("transportCueState", ["slot":"A", "token":token, "targetFrame":0.0]).get()
+          need(status(state) == "ready", "only A has a CUE traversal")
+          try idle("arm A with B still vacant")
+          let vacancy = try dispatch("primaryVacancy", aWire).get()
+          need(status(vacancy) == "vacant", "callback and accepted vacancy")
+          let snapshot = try dispatch("primarySnapshot", aWire).get()
+          var request = aWire
+          for field in ["vacancyCallbackGeneration", "vacancyAcceptedGeneration"] { request[field] = vacancy[field] }
+          request["primaryTraversal"] = state["traversalRevision"]
+          request["structuralSequence"] = snapshot["structuralSequence"]
+          send([[0x90,0x0c,127]])
+          let refusal = try dispatch("primaryContinueVacant",request).get()
+          need(status(refusal) == "deferred" && refusal["drained"] as? Bool == false && calls(3) == 0,
+               "pending A press must preserve the vacant visit")
+          let offer = try input("A"); need(offer["operation"] as? String == "cuePress", "pending A remains usable")
+          send([[0x90,0x0c,0]])
+          for (field, value) in [("primaryTraversal", Int64(1)), ("vacancyAcceptedGeneration", Int64(1))] {
+            var stale = request; stale[field] = value
+            need(number(request, field) != value, "distinct stale vacancy or traversal")
+            let refusal = try dispatch("primaryContinueVacant",stale).get()
+            need(status(refusal) == "deferred" && calls(3) == 0, "mismatched \(field) cannot park")
+          }
+          tick(32)
+          let closed = try dispatch("primaryContinueVacant",request).get()
+          let certificate = closed["vacantTerminal"] as? Wire, selected = certificate?["slotA"] as? Wire
+          need(closed["drained"] as? Bool == true && calls(3) == 1 && selected?["sourceId"] as? Int64 == aKey["sourceId"] &&
+            selected?["generation"] as? Int64 == aKey["generation"] && selected?["traversalRevision"] as? Int64 == request["primaryTraversal"] as? Int64 &&
+            certificate?["structuralSequence"] as? Int64 == request["structuralSequence"] as? Int64, "fresh vacant A certificate")
+          runner!.shutdown(); print("PASS \(mode)"); return
+        }
         let bRev = try configure(bID, throughWire: true)
         try idle("arm both assigned decks")
         if cueEligibility {
@@ -904,6 +941,20 @@ private struct ManualPickPCM {
                 need(status(play) == "submitted", "independent ordinary B Play"); tick(1)
                 try expectPlayback(true, bRev, bRev, number(play,"sequence"))
               }
+            }
+            if mode == "entrance-pending-continue" {
+              try manualPlay("A"); try manualPlay("B")
+              let seq = number(try fader(0), "sequence")
+              try stereo(1, 0, true, true)
+              let slots = locked { pair!.slots }
+              let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+                "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+                "peerTraversal": bRev, "crossfaderSequence": seq]) { x, _ in x }
+              send([[0xb6,0x1f,127]]) // First physical movement; no wake/service before reservation.
+              let closed = try dispatch("primaryContinue",request).get()
+              need(closed["drained"] as? Bool == true && calls(3) == 1 && closed["terminal"] == nil,
+                   "pending physical move cannot certify the old endpoint: \(closed)")
+              runner!.shutdown(); print("PASS \(mode) samples=\(checked)"); return
             }
             if faderRace {
               let beforeStart = mode == "entrance-packet-before-start"
@@ -965,7 +1016,7 @@ private struct ManualPickPCM {
               try finish(); print("PASS \(mode) physical=\(seq) samples=\(checked)"); return
             }
             // side is incoming. Both endpoint files are resident, with independent stereo data.
-            let wins = mode.hasPrefix("entrance-play-first-")
+            let wins = mode.contains("-play-first-")
             _ = try fader(left ? 1 : 0); try manualPlay(other)
             let pcm = left ? bPCM : aPCM
             func incoming() throws -> Wire {
@@ -977,6 +1028,28 @@ private struct ManualPickPCM {
               let leftToPlay = pcm.frames - 1 - pos
               need(leftToPlay >= 0, "must not pass last real outgoing frame")
               if leftToPlay == 0 { break }; tick(UInt32(min(256,leftToPlay)))
+            }
+            var stage: Wire?
+            let pad = mode.hasPrefix("entrance-pad-")
+            if pad {
+              var key = try dispatch("hotCueState", ["slot":side, "token":token]).get()
+              key.removeValue(forKey:"status"); key["targetFrame"] = Double(bPCM.frames - 200); key["preparation"] = 1
+              try wait("private Hot Cue window ready before conditional Play") {
+                try status(dispatch("hotCuePrepare",key).get()) == "prepared"
+              }
+              stage = key
+            } else if mode.hasPrefix("entrance-stage-") {
+              let target = Double(bPCM.frames - 200)
+              var press = try dispatch("transportCueState", ["slot":side, "token":token, "targetFrame":target]).get()
+              need(status(press) == "stageable", "fixture has a nonresident incoming anchor")
+              press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = target
+              press["contactId"] = UUID().uuidString
+              try wait("paused incoming stage ready before conditional Play") {
+                try status(dispatch("transportCueSubmit",press).get()) == "staged"
+              }
+              var foreign = press; foreign["contactId"] = UUID().uuidString
+              need(error(dispatch("transportCueCommit",foreign))?.code == "cue_conflict", "foreign Commit cannot retire the exact stage")
+              stage = press
             }
             if !wins { need(holdSigned(1, 1) == 0, "crossing callback captured pre-Play FIFO head") }
             let result = try start(side)
@@ -1015,6 +1088,27 @@ private struct ManualPickPCM {
             need(number(observed,"structuralSequence") == seq && observed["playing"] as? Bool == wins &&
               frame == (wins ? 1 : 0) && observed["appliedPlaySequence"] as? Int64 == (wins ? seq : nil),
               "only a callback with an ordinary playing outgoing deck starts its peer")
+            if let stage {
+              let commit = dispatch(pad ? "hotCueCommit" : "transportCueCommit",stage)
+              if wins {
+                need(error(commit)?.code == (pad ? "hotcue_conflict" : "cue_conflict"), "applied Play retired the paused stage")
+                let slots = locked { pair!.slots }
+                let request = aWire.merging(["primaryTraversal": Int64(slots.0.transport.traversal_revision),
+                  "peerSourceId": Int64(bID.source), "peerGeneration": Int64(bID.generation),
+                  "peerTraversal": bRev]) { x, _ in x }
+                let closed = try dispatch("primaryContinue",request).get() // no Cancel delivered
+                need(closed["drained"] as? Bool == true && calls(3) == 1, "conflicted stage cannot veto Continue")
+                runner!.shutdown()
+              } else {
+                let admitted = try commit.get(); tick(32)
+                var read = stage; read.removeValue(forKey:"preparation"); read["sequence"] = number(admitted,"sequence")
+                let ack = try dispatch(pad ? "hotCueObserve" : "transportCueObserve",read).get()
+                need(status(admitted) == "submitted" && status(ack) == "applied" && (pad || ack["audition"] as? Bool == true) &&
+                  number(ack,"sequence") == number(admitted,"sequence"), "refused Play preserves exact paused CUE stage")
+                try finish()
+              }
+              print("PASS \(mode) stage across conditional Play"); return
+            }
             // Expose incoming master even when the rejected target would otherwise be inaudible.
             _ = try fader(left ? 0 : 1); try stereo(left ? 1 : 0, left ? 0 : 1, left && wins, !left && wins)
             if !wins {
@@ -1637,6 +1731,25 @@ private struct ManualPickPCM {
               sample(UInt32(4*i+ch+2)).bitPattern == ((phonesA ? a : 0)+(phonesB ? b : 0)).bitPattern, "bus at block \(frames) frame \(i) channel \(ch) cursors \(cursors) got \(sample(UInt32(4*i+ch)))/\(sample(UInt32(4*i+ch+2))) expected \(masterB ? b:a)/\((phonesA ? a:0)+(phonesB ? b:0))")
           } }
           frames += 64
+        }
+        if mode == "flx4-pfl-delayed-up" {
+          send([[0x91,0x54,127]])
+          _ = try input("B")
+          let oldUp = locked { midiTime += 1_000_000; return midiTime }
+          locked { midiTime += 1_000_000 }; try route(false); try route(true)
+          try idle("renew channel cue route")
+          send([[0x91,0x54,0]], at: oldUp)
+          try idle("older route release clears contact only")
+          send([[0x91,0x54,127]])
+          let read = try cue("B", true); try cueAck(read, true)
+          send([[0x91,0x54,0]], at: oldUp)
+          send([[0x91,0x54,127]])
+          try idle("older Up cannot clear the successor hold")
+          send([[0x91,0x54,0],[0x91,0x54,127]])
+          let off = try cue("B", false); try cueAck(off, false)
+          let closed = try dispatch("close",leased).get()
+          need(closed["drained"] as? Bool == true && calls(3) == 1 && reset() == 0, "one split-output drain")
+          runner!.shutdown(); print("PASS \(mode)"); return
         }
         if mode.hasPrefix("flx4-pfl-continue-") {
           let target = try dispatch("transportCueState", ["slot":"B", "token":token, "targetFrame":0.0]).get()

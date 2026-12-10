@@ -80,7 +80,13 @@ fileprivate struct FLX4MixerStripStamp: Equatable {
 final class FLX4TransportControl {
   // Only a CUE veto carries a frontier that a later Up may release. A busy
   // publication can retry inside this request, never mint a new one.
-  enum Cutoff: Equatable { case ready, busy, ineligible, cue(UInt64) }
+  enum Cutoff: Equatable {
+    case ready(pendingCrossfader: Bool), busy, ineligible, cue(UInt64)
+    var readyToPark: Bool {
+      if case .ready = self { return true }
+      return false
+    }
+  }
 
   enum Playback { case playing, paused }
   struct Assignment {
@@ -480,10 +486,9 @@ final class FLX4TransportControl {
   }
 
   @discardableResult
-  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true, allowPark: () -> Bool = { true }, beforePark: () -> Void = {}) -> Bool {
+  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true, allowPark: () -> Bool = { true }) -> Bool {
     lane.sync {
       guard expected == claim, allowPark() else { return false }
-      beforePark()
       rightParked = true
       inbox.retireMixerStrips()
       if flushGestures {
@@ -688,11 +693,6 @@ final class FLX4TransportControl {
   func hasPhysicalCrossfaderVisit(_ visit: Int64) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
     return inbox.hasPhysicalCrossfaderVisit(visit)
-  }
-
-  var hasPendingPhysicalCrossfader: Bool {
-    dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.physicalCrossfader() != nil
   }
 
   func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey? = nil,
@@ -1270,12 +1270,13 @@ final class FLX4TransportControl {
       let blocked = (inputRouted && inputForeground && !legacy && desktopPending(hotCueEpoch)) ||
         discretePending.contains(where: { blocks($0, issued: false) }) ||
         discreteIssued.values.contains(where: { blocks($0, issued: true) })
+      let pending = reserving && !blocked && physicalCrossfaderLocked(at: now) != nil
       guard DispatchTime.now() < until else { return .ineligible }
       if blocked { return .cue(sequence) }
       // Linearization point: captureBasic can no longer stamp a new down. The
       // owner lane finishes parking before another poll can rearm either stamp.
       if reserving { basicA = nil; basicB = nil }
-      return .ready
+      return .ready(pendingCrossfader: pending)
     }
     var transportCueContacts: [String: String] {
       lock.lock(); defer { lock.unlock() }
@@ -1535,9 +1536,9 @@ final class FLX4TransportControl {
       return physicalCrossfaderLocked()
     }
 
-    private func physicalCrossfaderLocked() -> FLX4PhysicalCrossfader? {
+    private func physicalCrossfaderLocked(at now: MIDITimeStamp? = nil) -> FLX4PhysicalCrossfader? {
       guard nativeCrossfader, let input = basicPending[.crossfader] else { return nil }
-      guard basicCurrent(input, now: clock()), let a = input.a, let b = input.b,
+      guard basicCurrent(input, now: now ?? clock()), let a = input.a, let b = input.b,
         a.visit == basicVisit, b.visit == basicVisit, let value = input.action.value else {
         basicPending.removeValue(forKey: .crossfader)
         return nil
@@ -1663,8 +1664,9 @@ final class FLX4TransportControl {
 
     private func captureBasic(_ message: FLX4MIDIMessage, now: MIDITimeStamp) {
       // While closed still track fresh Play and pad contacts, never mint an offer.
-      // A delayed pre-cutoff release must not unblock a held button on rearm.
-      guard message.time > routeContactSince, message.time <= now else { return }
+      // CH CUE Up owns only its recorded contact edge, not a routed offer.
+      let channelUp = message.isChannelCue && message.data2 == 0
+      guard message.time != 0, message.time <= now, channelUp || message.time > routeContactSince else { return }
       let action: BasicAction
       if message.isTransportCue || message.isManualLoop || message.isHotCuePad {
         let loop = message.isManualLoop, noteStatus = message.status | 0x10

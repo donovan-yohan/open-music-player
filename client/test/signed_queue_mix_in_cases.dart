@@ -24,6 +24,7 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
         final held = Completer<void>(), release = Completer<void>();
         final writes = <(String, double)>[];
         int starts = 0, play = 0, previous = 0;
+        Map<Object?, Object?>? lostPlayKey;
         final elapsed = Stopwatch();
         final times = <int>[];
         final p = (await tester.runAsync(() =>
@@ -62,10 +63,15 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
                           : wire._peerCursor!['traversalRevision']);
                   starts++;
                   play = ++sim.frontier;
+                  if (left && mode != 'consumed refusal') sim._playA = play;
                   if (mode == 'lost Start reply') {
+                    lostPlayKey = {
+                      'token': args['token'],
+                      if (left) 'outputEpoch': args['outputEpoch'],
+                      ...args['slot$side'] as Map,
+                    };
                     throw PlatformException(code: 'reply_lost');
                   }
-                  if (left && mode != 'consumed refusal') sim._playA = play;
                   if (mode == 'pending start') {
                     held.complete();
                     await release.future;
@@ -180,8 +186,8 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
           await tap('queue_dj_mix_in_$side');
           if (mode == 'held application') {
             await _routeUntil(tester, () => held.isCompleted);
-            expect(times, isEmpty,
-                reason: 'Start admission is not its post-block Play receipt');
+            expect(writes, [('mixerSubmit', left ? 1.0 : 0.0)],
+                reason: 'Neither fader verb may precede the Play receipt');
             expect(starts, 1);
             release.complete();
             await _routeUntil(tester, () => writes.last.$2 == .5);
@@ -246,6 +252,18 @@ void _mixInCases(TestWidgetsFlutterBinding binding) {
                     tester.widget<OutlinedButton>(action).onPressed == null);
             await tester.runAsync(
                 () => Future<void>.delayed(const Duration(milliseconds: 100)));
+            if (mode == 'lost Start reply') {
+              // A lost sequence leaves the console uncertain. Read the same
+              // assignment independently; do not synthesize a Start ACK for it.
+              final cursor = await tester.runAsync(() =>
+                  _channel.invokeMapMethod(
+                      left ? 'primarySnapshot' : 'deckBObserve', lostPlayKey!));
+              expect(cursor?['playing'], true);
+              expect(cursor?['appliedPlaySequence'], play);
+              await tester.runAsync(() =>
+                  Future<void>.delayed(const Duration(milliseconds: 1000)));
+              expect(writes, [('mixerSubmit', left ? 1.0 : 0.0)]);
+            }
             expect(times, isEmpty);
           }
           retained();
