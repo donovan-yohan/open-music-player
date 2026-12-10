@@ -682,12 +682,16 @@ class QueueTimelineController {
             return; // Release the command lane. Only this captured attempt can resume.
           }
           if (!incumbentCurrent()) return;
+          final finalSplit = masterReturned != null &&
+              _nextQueueIndex() == null &&
+              _engine.positionMs == clip.timelineEndMs;
+          final replay =
+              finalSplit ? _captureEofRenewalReplay(_currentCue()) : null;
           if (masterReturned?.call() == false) {
             // A stopped final occurrence can be replayed by explicit Play. Do not
             // publish queue exhaustion or select a successor without master EOF.
-            if (_nextQueueIndex() == null &&
-                _engine.positionMs == clip.timelineEndMs) {
-              _eofRenewalReplay = _captureEofRenewalReplay(_currentCue());
+            if (replay != null) {
+              _eofRenewalReplay = replay;
               _processingState = ProcessingState.completed;
               _publishPlayerState();
             }
@@ -695,7 +699,7 @@ class QueueTimelineController {
           }
           final next = _nextQueueIndex();
           if (next == null) {
-            await _handleCompleted(signedNaturalEnd: clip);
+            await _handleCompleted(signedNaturalEnd: clip, splitReplay: replay);
           } else {
             await _skipToIndexAndResume(next, model,
                 () => intentCurrent() && masterReturned?.call() != false);
@@ -4202,7 +4206,9 @@ class QueueTimelineController {
   }
 
   Future<void> _handleCompleted(
-      {bool ordinaryNaturalEnd = false, MixClip? signedNaturalEnd}) async {
+      {bool ordinaryNaturalEnd = false,
+      MixClip? signedNaturalEnd,
+      _EofRenewalReplay? splitReplay}) async {
     if (_loopMode == LoopMode.one && _currentIndex != null) {
       await _skipToIndex(_currentIndex!);
       await _engine.play();
@@ -4221,14 +4227,14 @@ class QueueTimelineController {
     final ordinaryTraversed =
         ordinaryNaturalEnd && clip?.timelineEndMs == _engine.durationMs;
     _eofRenewalReplay =
-        ordinaryTraversed ? _captureEofRenewalReplay(cue) : null;
+        ordinaryTraversed ? _captureEofRenewalReplay(cue) : splitReplay;
     _publishQueueState(includeQueue: false);
     // The queue is published as completed *before* the notification so a
     // listener that declines to continue leaves the historical silent-stop
     // behavior exactly as it was.
     if (_queue.isNotEmpty && !_queueExhaustedController.isClosed) {
       // Only the signed clock's confirmed natural-end event can supply this
-      // evidence. It grants Radio eligibility, not ordinary renewal replay.
+      // evidence. Radio eligibility does not derive from replay placement.
       final signedTraversed = signedNaturalEnd != null &&
           identical(clip, signedNaturalEnd) &&
           signedNaturalEnd.timelineEndMs == _engine.durationMs &&

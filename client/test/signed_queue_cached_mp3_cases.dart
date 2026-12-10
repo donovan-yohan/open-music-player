@@ -565,6 +565,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
     var capturePair = false;
     int? hiddenTraversal;
     final pairRequests = <int>[];
+    final pairReads = <String>[];
     var generationOffset = 4;
     final cue = _RangePhonesReplay();
     var cleanup = false, detached = false, refusedClose = false;
@@ -627,12 +628,19 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       if (capturePair) {
         final cursor = wire._peerCursor!;
         if (call.method == 'primarySnapshot' || call.method == 'deckBObserve') {
+          pairReads.add(call.method);
           final sample = call.method == 'deckBObserve'
-              ? cursor
+              ? {
+                  ...cursor,
+                  if (hiddenTraversal != null)
+                    'traversalRevision': hiddenTraversal
+                }
               : wire._reply(wire.rows['2'] as Map);
-          return _playlistWireGenerations(
-              {...sample, 'structuralSequence': cursor['structuralSequence']},
-              -generationOffset);
+          return _playlistWireGenerations({
+            ...sample,
+            'structuralSequence':
+                hiddenTraversal ?? cursor['structuralSequence']
+          }, -generationOffset);
         }
         if (call.method == 'primaryContinue') {
           pairRequests.add(args['peerTraversal'] as int);
@@ -1655,12 +1663,14 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           try {
             await pin.hold.waitUntilEntered();
             expect(pairRequests, isEmpty);
+            expect(pairReads, ['primarySnapshot', 'deckBObserve']);
             hiddenTraversal =
                 (wire._peerCursor!['structuralSequence'] as int) + 2;
           } finally {
             pin.hold.release.complete();
           }
           expect(await attempt, false);
+          expect(pairReads, ['primarySnapshot', 'deckBObserve']);
           expect(pairRequests, [wire._peerCursor!['traversalRevision']]);
           expect(calls.where((m) => m == 'close' || m == 'park'), isEmpty);
           expect(state.signedQueueDeckHostReady, true);

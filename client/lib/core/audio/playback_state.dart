@@ -153,6 +153,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   int _playRequestGeneration = 0;
   int _transportCommandGeneration = 0;
   int _accountGeneration = 0;
+  int _headphoneChoiceRevision = 0;
   SignedQueueHeadphoneOutput? _nextHeadphoneOutput;
   SignedQueueHeadphoneOutput? get nextHeadphoneOutput => _nextHeadphoneOutput;
   Future<void>? _accountRetirement;
@@ -642,7 +643,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       );
     }
 
-    return _queueController.trySelectSignedQueueBackend(
+    int? openingChoice;
+    final opened = await _queueController.trySelectSignedQueueBackend(
       ownerCurrent: () => owner() && signerCurrent(),
       transportCurrent: () => currentIntent() && signerCurrent(),
       prepare: (clip, current) async {
@@ -662,10 +664,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             : _capturePlayedLoad(cue, authScope, account, loadCurrent);
         if (!loadCurrent() || transport.hasCustody) return null;
         final output = _nextHeadphoneOutput;
-        _nextHeadphoneOutput = null;
+        openingChoice = _headphoneChoiceRevision;
         return transport.prepare(clip, cue.mediaItem, loadCurrent,
             headphoneOutput: output,
-            captureEndIntent: output == null ? null : captureEndIntent,
+            captureEndIntent: captureEndIntent,
             measureFullSource: _queueController.allowsMeasuredQueueExtent,
             played: played,
             straight: straightPlay
@@ -682,6 +684,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
                 : null);
       },
     );
+    if (opened &&
+        _isCurrentAccount(account) &&
+        openingChoice == _headphoneChoiceRevision &&
+        _nextHeadphoneOutput != null) {
+      _nextHeadphoneOutput = null;
+      notifyListeners();
+    }
+    return opened;
   }
 
   /// Called with the clicked occurrence, never by track ID or selection index.
@@ -831,6 +841,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       outputs: outputs,
       choose: (output) {
         if (!current() || (output != null && !outputs.contains(output))) return;
+        ++_headphoneChoiceRevision;
         _nextHeadphoneOutput = output;
         notifyListeners();
       }
@@ -2642,7 +2653,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     var canRecover = true;
     while (target != null) {
       final attempt = target;
-      bool expired() => attempt.expiresAt?.isAfter(DateTime.now()) == false;
+      bool expired() =>
+          attempt.expiresAt?.isAfter(_signedAudioUrlService.grantNow()) ==
+          false;
       bool canPlay() => attempt.current() && !expired();
       if (canPlay()) {
         try {
@@ -2869,7 +2882,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             (parsed == null ||
                 !SignedAudioDescriptor(
                         trackId: trackId, url: '', expiresAt: parsed)
-                    .shouldRefreshSoon()))) {
+                    .shouldRefreshSoon(
+                        now: _signedAudioUrlService.grantNow())))) {
       return currentTarget(parsed);
     }
 

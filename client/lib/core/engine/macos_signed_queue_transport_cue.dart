@@ -219,8 +219,8 @@ final class MacosSignedQueueTransportCue extends ChangeNotifier {
           MacosSignedQueueHotCues._sameInt(wire, 'traversalRevision', ack) &&
           wire['audition'] is bool) {
         // The receipt can precede the passive A/B cursor refresh.
-        if ((_owner._splitEnd?.sample.sequence ?? ack) < ack) {
-          _owner._splitEnd = null;
+        if ((_owner._queueEnd?.sample.sequence ?? ack) < ack) {
+          _owner._queueEnd = null;
         }
         if (_returning || wire['audition'] == false) {
           _finish();

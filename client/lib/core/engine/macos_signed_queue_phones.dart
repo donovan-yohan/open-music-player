@@ -5,23 +5,27 @@ typedef SignedQueueEndIntent = ({
   bool Function() selected
 });
 
-// One observed crossing on this lease. Polls can wake its owner, but only
-// the terminal certificate from an admitted drain authorizes Queue or Radio.
-final class _SplitEnd {
-  _SplitEnd(this.sample, this.intent, this.current);
+// Polls may wake the owner of this exact crossing. On split output, only
+// a master certificate from its admitted drain authorizes Queue or Radio.
+final class _QueueEnd {
+  _QueueEnd(this.sample, this.intent, this.current, this.waitingForPeer);
   final _Sample sample;
   final SignedQueueEndIntent? intent;
-  final bool Function() current;
+  final bool Function() current, waitingForPeer;
   bool published = false, deferred = false;
   void Function()? retry;
 }
 
 extension on _SignedQueue {
-  void _observeSplitEnd(_Sample sample,
+  void _observeQueueEnd(_Sample sample,
       {required bool fresh, required bool deferredReady}) {
     if (fresh && sample.eof && !sample.cueAudition) {
       final peer = _peer, traversal = _peer?._sample?.traversal;
       final intent = _captureEndIntent?.call();
+      bool waitingForPeer() =>
+          peer != null &&
+          peer.isCurrent &&
+          peer._sample!.rendered < sample.rendered;
       bool current() {
         final a = _accepted;
         return !parked &&
@@ -41,18 +45,21 @@ extension on _SignedQueue {
             identical(peer, _peer) &&
             (peer == null ||
                 peer.isCurrent &&
-                    !peer.playing &&
-                    peer._sample?.cueAudition == false &&
-                    peer._sample?.traversal == traversal);
+                    peer._sample?.traversal == traversal &&
+                    peer._sample!.sequence <= sample.sequence &&
+                    (waitingForPeer() ||
+                        peer._sample!.sequence == sample.sequence &&
+                            !peer.playing &&
+                            !peer._sample!.cueAudition));
       }
 
-      _splitEnd = _SplitEnd(sample, intent, current);
+      _queueEnd = _QueueEnd(sample, intent, current, waitingForPeer);
     }
-    final owed = _splitEnd;
+    final owed = _queueEnd;
     if (owed == null) return;
     if (!owed.current()) {
-      _splitEnd = null;
-    } else if (!cueBlocksNaturalCutoff) {
+      _queueEnd = null;
+    } else if (!owed.waitingForPeer() && !cueBlocksNaturalCutoff) {
       if (!owed.published) {
         owed.published = true;
         clock._completed.add(null);
@@ -61,6 +68,29 @@ extension on _SignedQueue {
         owed.retry = null;
         resume?.call(); // Wake the original Queue command, not a second EOF.
       }
+    }
+  }
+
+  // B is observed independently from A. An older callback cannot veto or
+  // authorize this crossing, even if it still shows B playing.
+  Future<void> _refreshEndPeer(
+      _QueueEnd end, MacosSignedQueueDeckB peer, int revision) async {
+    final before = peer._sample;
+    try {
+      final wire = await peer._call('Observe');
+      if (!identical(end, _queueEnd) ||
+          _revision != revision ||
+          !end.current() ||
+          !identical(before, peer._sample) ||
+          wire['status'] != 'cursor') {
+        return;
+      }
+      peer._sample = peer._read(wire, passive: true, allowUnready: true);
+      _observeQueueEnd(_accepted!, fresh: false, deferredReady: false);
+    } on StateError {
+      // Malformed or stale B observation. No authority to close the lease.
+    } on PlatformException {
+      // A later poll can still qualify the original callback.
     }
   }
 

@@ -182,8 +182,12 @@ final class MacosSignedQueueDeckB {
         !frame.isFinite ||
         frame < 0 ||
         (eof
-            ? (frame != _extent!.frames || playing || endCount == 0)
-            : frame >= _extent!.frames) ||
+            ? (frame != _extent!.frames ||
+                playing ||
+                cueAudition ||
+                endCount == 0)
+            : frame > _extent!.frames ||
+                (frame == _extent!.frames && (playing || !cueAudition))) ||
         (previous != null &&
             (traversal < previous.traversal ||
                 (!passive &&

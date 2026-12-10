@@ -1409,7 +1409,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   final bool measureFullSource;
   final SignedQueueHeadphoneOutput? headphoneOutput;
   final SignedQueueEndIntent Function()? _captureEndIntent;
-  _SplitEnd? _splitEnd;
+  _QueueEnd? _queueEnd;
   final _errors = StreamController<Object>.broadcast();
   final _pins = <PlaybackCacheLease>{};
   final pollInterval = MacosSignedQueueTransport._pollInterval;
@@ -1498,7 +1498,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
 
   void _fenceLegacyPrimary() {
     _legacyAFrozen = true;
-    _splitEnd = null;
+    _queueEnd = null;
     if (_straight?.promoted != true) {
       _poll?.cancel();
       _poll = null;
@@ -1744,15 +1744,19 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         return;
       }
       if (!identical(clock.clip, clip)) return;
-      final owed = _splitEnd;
+      final owed = _queueEnd;
       final reply = await _command('snapshot', {
         if (owed != null && owed.deferred)
           'deferredCutoffSequence': owed.sample.sequence,
       });
       if (!parked && revision == _revision) {
         _accept(_readSample(reply),
-            deferredReady: identical(owed, _splitEnd) &&
+            deferredReady: identical(owed, _queueEnd) &&
                 reply['deferredCutoffReady'] == true);
+        final end = _queueEnd, peer = _peer;
+        if (end != null && peer != null && end.waitingForPeer()) {
+          await _refreshEndPeer(end, peer, revision);
+        }
       }
     } catch (error) {
       if (!parked && revision == _revision) {
@@ -1780,19 +1784,18 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
     if (!_follows(sample)) return;
     final previous = _accepted!;
     _accepted = sample;
-    if (headphoneOutput != null) {
+    final stereoEligible = _peer == null && _straight?.current != true;
+    if (headphoneOutput != null ||
+        (stereoEligible && (cueBlocksNaturalCutoff || _queueEnd != null))) {
       clock.accept(sample, allowCompletion: false);
-      _observeSplitEnd(sample,
+      _observeQueueEnd(sample,
           fresh: sample.endCount > previous.endCount,
           deferredReady: deferredReady);
       return;
     }
-    clock.accept(
-      sample,
-      allowCompletion: !cueBlocksNaturalCutoff &&
-          _peer == null &&
-          _straight?.current != true,
-    );
+    _queueEnd = null;
+    clock.accept(sample,
+        allowCompletion: stereoEligible && sample.endCount > previous.endCount);
   }
 
   @override
@@ -2047,11 +2050,11 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   @override
   SignedNaturalCutoff? captureNaturalCutoff(MixClip ended) {
     if (headphoneOutput == null) return null;
-    final owed = _splitEnd;
+    final owed = _queueEnd;
     bool returned = false;
     Future<bool> attempt(void Function() whenRetryable) async {
       if (owed == null ||
-          !identical(owed, _splitEnd) ||
+          !identical(owed, _queueEnd) ||
           !identical(clip, ended) ||
           !owed.current() ||
           !owed.published) {
@@ -2075,7 +2078,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         // Nonadmission keeps the lease live, but only a current native CUE
         // veto can return this particular EOF to the poller.
         if (reply.length == 3) {
-          if (identical(owed, _splitEnd)) _splitEnd = null;
+          if (identical(owed, _queueEnd)) _queueEnd = null;
           return false;
         }
         if (reply.length != 4 ||
@@ -2090,7 +2093,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       if (reply['token'] != _token || reply['drained'] != true) {
         throw _badReceipt();
       }
-      returned = identical(owed, _splitEnd) &&
+      returned = identical(owed, _queueEnd) &&
           owed.current() &&
           _isReturnedNaturalMaster(reply['terminal'], current);
       _fenceInput(); // Only a confirmed drain retires the poll and the visit.
@@ -2110,7 +2113,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   }
 
   void _fenceInput() {
-    _splitEnd = null;
+    _queueEnd = null;
     parked = true;
     _revision++;
     _poll?.cancel();

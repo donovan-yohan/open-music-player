@@ -35,7 +35,8 @@ final class SignedAudioSourceBinding {
 /// The exact remote URL issued for a requested track. This grants no byte,
 /// cache, rendition, or native-route authority.
 final class SignedAudioUrlIssuer {
-  SignedAudioUrlIssuer._(this.trackId, this.url, this._scope);
+  SignedAudioUrlIssuer._(this.trackId, this.url, this._scope, this._grantNow);
+  final DateTime Function() _grantNow;
 
   final int trackId;
   final String url;
@@ -141,14 +142,14 @@ class SignedAudioDescriptor {
   }
 
   bool isExpired({DateTime? now}) {
-    return !(now ?? DateTime.now().toUtc()).isBefore(expiresAt);
+    return !(now ?? issuer?._grantNow() ?? DateTime.now()).isBefore(expiresAt);
   }
 
   bool shouldRefreshSoon({
     DateTime? now,
     Duration threshold = const Duration(seconds: 60),
   }) {
-    final current = now ?? DateTime.now().toUtc();
+    final current = now ?? issuer?._grantNow() ?? DateTime.now();
     return !current.add(threshold).isBefore(expiresAt);
   }
 }
@@ -285,10 +286,12 @@ class SignedAudioUrlService {
   final ApiClient? _api;
   final PlaybackUrlRequester? _requester;
   final DateTime Function()? _batchNow;
+  final DateTime Function() grantNow;
   final int defaultTtlSeconds;
 
   const SignedAudioUrlService(
     ApiClient api, {
+    this.grantNow = DateTime.now,
     this.defaultTtlSeconds = defaultSignedAudioTtlSeconds,
   })  : _api = api,
         _requester = null,
@@ -300,6 +303,7 @@ class SignedAudioUrlService {
     this.defaultTtlSeconds = defaultSignedAudioTtlSeconds,
     DateTime Function()? batchNow,
   })  : _api = null,
+        grantNow = DateTime.now,
         _requester = requester,
         _batchNow = batchNow;
 
@@ -366,7 +370,7 @@ class SignedAudioUrlService {
               uri.userInfo.isEmpty &&
               !uri.hasFragment) {
             _urlIssuers[descriptor] = SignedAudioUrlIssuer._(
-                descriptor.trackId, descriptor.url, scope);
+                descriptor.trackId, descriptor.url, scope, grantNow);
           }
           if (descriptor.issuer != null &&
               tag != null &&
@@ -549,7 +553,7 @@ class SignedAudioUrlService {
       }
       // An earlier batch may expire while a later request is on the wire.
       // Sample once for the complete requested set; partial rows have no URL.
-      final now = (_batchNow?.call() ?? DateTime.now()).toUtc();
+      final now = (_batchNow?.call() ?? grantNow()).toUtc();
       for (final id in ids) {
         if (descriptors[id]?.isExpired(now: now) == true) {
           throw SignedAudioUrlException(
@@ -692,7 +696,7 @@ class SignedAudioUrlService {
     }
     if (!current()) return const {};
     // The first accepted batch can expire while a later request is in flight.
-    final now = (_batchNow?.call() ?? DateTime.now()).toUtc();
+    final now = (_batchNow?.call() ?? grantNow()).toUtc();
     for (final descriptor in admitted.values) {
       if (descriptor.isExpired(now: now)) {
         throw _expiredPlaylistDescriptor(descriptor.trackId);
