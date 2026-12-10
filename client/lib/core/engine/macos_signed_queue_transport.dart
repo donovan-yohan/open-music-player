@@ -1760,7 +1760,11 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       }
     } catch (error) {
       if (!parked && revision == _revision) {
-        park();
+        if (headphoneOutput == null && _queueEnd != null) {
+          _fenceInput(); // An unreadable stereo retry probe is not a drain grant.
+        } else {
+          park();
+        }
         _errors.add(error);
       }
     } finally {
@@ -1786,7 +1790,10 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
     _accepted = sample;
     final stereoEligible = _peer == null && _straight?.current != true;
     if (headphoneOutput != null ||
-        (stereoEligible && (cueBlocksNaturalCutoff || _queueEnd != null))) {
+        (stereoEligible &&
+            (_supportsTransportCue ||
+                cueBlocksNaturalCutoff ||
+                _queueEnd != null))) {
       clock.accept(sample, allowCompletion: false);
       _observeQueueEnd(sample,
           fresh: sample.endCount > previous.endCount,
@@ -2071,7 +2078,12 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   Future<bool>? _naturalAttempt;
   @override
   SignedNaturalCutoff? captureNaturalCutoff(MixClip ended) {
-    if (headphoneOutput == null) return null;
+    final split = headphoneOutput != null;
+    // Legacy stereo has no physical CUE producer. A CUE-capable original A
+    // must reserve even if Dart has not polled the Down yet.
+    if (!split && (!_supportsTransportCue || !identical(ended, clip))) {
+      return null;
+    }
     final owed = _queueEnd;
     bool returned = false;
     Future<bool> attempt(void Function() whenRetryable) async {
@@ -2117,19 +2129,27 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       }
       returned = identical(owed, _queueEnd) &&
           owed.current() &&
-          _isReturnedNaturalMaster(reply['terminal'], current);
+          (split
+              ? _isReturnedNaturalMaster(reply['terminal'], current)
+              : _isDrainedStereoEnd(reply['snapshot'], current));
       _fenceInput(); // Only a confirmed drain retires the poll and the visit.
       await _close(drainedSingle: reply);
       return true;
     }
 
     return (
+      splitOutput: split,
       tryClose: (whenRetryable) {
         if (_naturalAttempt != null) return Future.value(false);
         return _naturalAttempt =
-            attempt(whenRetryable).whenComplete(() => _naturalAttempt = null);
+            attempt(whenRetryable).catchError((Object error) {
+          // Park on the wire is an unconditional native drain. An ambiguous
+          // stereo reservation must fence local input until explicit cleanup.
+          if (!split) _fenceInput();
+          throw error;
+        }).whenComplete(() => _naturalAttempt = null);
       },
-      masterReturned: () =>
+      qualifiesEnd: () =>
           drained && returned && owed?.intent?.current() == true,
     );
   }

@@ -170,6 +170,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           release = Completer<void>();
       int ends = 0, eofReads = 0;
       bool ended = false, moved = false;
+      Map<Object?, Object?>? eofSnapshot;
       final p = await _PairFixture.create(binding, 'a', activate: false,
           wrap: (wire, call) async {
         final args = Map<String, Object?>.from(call.arguments as Map);
@@ -199,11 +200,15 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           case 'park':
             return {'parked': true};
           case 'close':
-            return {'token': args['token'], 'drained': true};
+            return {
+              'token': args['token'],
+              'drained': true,
+              'snapshot': eofSnapshot
+            };
           case 'snapshot' when ended:
             eofReads++;
             final base = await wire.handle(call) as Map;
-            return {
+            return eofSnapshot = {
               ...base,
               'playing': false,
               'rendererPlaying': false,

@@ -8,17 +8,21 @@ typedef SignedQueueEndIntent = ({
 // Polls may wake the owner of this exact crossing. On split output, only
 // a master certificate from its admitted drain authorizes Queue or Radio.
 final class _QueueEnd {
-  _QueueEnd(this.sample, this.intent, this.current, this.waitingForPeer);
+  _QueueEnd(this.sample, this.intent, this.current, this.waitingForPeer,
+      this.publish);
   final _Sample sample;
   final SignedQueueEndIntent? intent;
   final bool Function() current, waitingForPeer;
   bool published = false, deferred = false;
+  final void Function() publish;
   void Function()? retry;
 }
 
 extension on _SignedQueue {
   void _observeQueueEnd(_Sample sample,
-      {required bool fresh, required bool deferredReady}) {
+      {required bool fresh,
+      required bool deferredReady,
+      void Function()? publish}) {
     if (fresh && sample.eof && !sample.cueAudition) {
       final peer = _peer, traversal = _peer?._sample?.traversal;
       final intent = _captureEndIntent?.call();
@@ -53,7 +57,8 @@ extension on _SignedQueue {
                             !peer._sample!.cueAudition));
       }
 
-      _queueEnd = _QueueEnd(sample, intent, current, waitingForPeer);
+      _queueEnd = _QueueEnd(sample, intent, current, waitingForPeer,
+          publish ?? () => clock._completed.add(null));
     }
     final owed = _queueEnd;
     if (owed == null) return;
@@ -62,7 +67,7 @@ extension on _SignedQueue {
     } else if (!owed.waitingForPeer() && !cueBlocksNaturalCutoff) {
       if (!owed.published) {
         owed.published = true;
-        clock._completed.add(null);
+        owed.publish();
       } else if (!owed.deferred || deferredReady) {
         final resume = owed.retry;
         owed.retry = null;
@@ -91,6 +96,22 @@ extension on _SignedQueue {
       // Malformed or stale B observation. No authority to close the lease.
     } on PlatformException {
       // A later poll can still qualify the original callback.
+    }
+  }
+
+  // The stereo drain carries its ordinary A snapshot, not a split selector.
+  bool _isDrainedStereoEnd(Object? raw, _Sample ended) {
+    if (raw is! Map<Object?, Object?>) return false;
+    try {
+      final last = _readSample(raw);
+      return last.eof &&
+          !last.cueAudition &&
+          _follows(last) &&
+          last.sequence == ended.sequence &&
+          last.traversal == ended.traversal &&
+          last.endCount == ended.endCount;
+    } on StateError {
+      return false; // Drained, but no longer the original tagged crossing.
     }
   }
 

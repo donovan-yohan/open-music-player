@@ -91,6 +91,93 @@ void main() {
     expect(radio.radioRequests, isEmpty);
   });
 
+  test('withdrawn stereo crossing in the drained snapshot cannot start Radio',
+      () async {
+    final radio = RadioRequestFixture();
+    final f = await _fixture(messenger, count: 1, radio: radio);
+    f.wire.straightCue = true;
+    expect(await f.state.activateSignedQueueTransport(() => true), isTrue);
+    f.wire.atEnd = true;
+    await _until(() => f.wire.probes > 0, 'exact deferred crossing');
+    f.wire.withdrawEof = f.wire.released = true;
+    await _until(() => !f.engine.hasSignedQueueLease, 'confirmed native drain');
+    await _until(() => f.clock.positionMs == 999,
+        'ordinary clock rebased to the non-EOF snapshot');
+    await Future<void>.delayed(Duration.zero);
+    expect(f.wire.reservations, hasLength(2));
+    expect(
+        f.state.snapshot.continuationDisposition, ContinuationDisposition.none);
+    expect(radio.radioRequests, isEmpty);
+    expect(f.plays, hasLength(1));
+  }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+
+  for (final failure in ['first Close', 'retry probe', 'retry Close']) {
+    test('uncertain stereo $failure waits for explicit cleanup', () async {
+      final f = await _fixture(messenger, count: 1);
+      f.wire.straightCue = true;
+      f.wire.failReservation = failure;
+      expect(await f.state.activateSignedQueueTransport(() => true), isTrue);
+      final error = f.engine.playbackErrors.first;
+      f.wire.atEnd = true;
+      if (failure == 'retry Close') {
+        await _until(() => f.wire.probes > 0, 'held raw Down was probed');
+        f.wire.released = true;
+      }
+      await error.timeout(_deadline);
+      expect(f.engine.hasSignedQueueLease, true);
+      expect(f.engine.acceptsSignedQueueInput, false);
+      expect(f.wire.calls, isNot(contains('park')));
+      expect(f.wire.calls.where((m) => m == 'close'),
+          hasLength(failure == 'retry Close' ? 2 : 1));
+      expect(f.plays, hasLength(1));
+      await f.state.returnToLegacyQueueBackend();
+      expect(f.engine.hasSignedQueueLease, false);
+      expect(f.wire.calls.last, 'close');
+      expect(f.plays, hasLength(1));
+    }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+  }
+
+  test('stereo straight tail reserves the tagged A crossing before Radio',
+      () async {
+    final signing = Completer<void>();
+    final radio = RadioRequestFixture(signingGate: signing);
+    final f = await _fixture(messenger, count: 1, radio: radio);
+    f.wire.straightCue = true;
+    try {
+      expect(await f.state.activateSignedQueueTransport(() => true), isTrue);
+      f.wire.atEnd = true;
+      await _until(() => f.wire.probes > 1 || f.wire.calls.contains('park'),
+          'original tail reservation reaches its CUE probe');
+      expect(f.wire.reservations, [
+        {
+          'token': _Runner._identity['token'],
+          'terminalObservation': true,
+          'observedCutoffSequence': 4
+        }
+      ]);
+      expect(f.wire.calls, isNot(contains('park')));
+      expect(radio.radioRequests, isEmpty);
+      expect(f.engine.hasSignedQueueLease, true);
+      f.wire.released = true;
+      await _until(() => radio.signingRequests.isNotEmpty,
+          'Radio after one acknowledged drain');
+      expect(f.wire.reservations.skip(1), [
+        {
+          'token': _Runner._identity['token'],
+          'terminalObservation': true,
+          'deferredCutoffSequence': 4
+        }
+      ]);
+      expect(radio.radioRequests, hasLength(1));
+      expect(f.plays, [(source: f.files.first.uri, at: 0)]);
+      signing.complete();
+      await _until(() => f.plays.length == 2, 'one ordinary Radio Play');
+      expect(f.state.queue[f.state.currentIndex!].id, '91');
+    } finally {
+      if (!signing.isCompleted) signing.complete();
+    }
+  }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+
   for (final intent in _Intent.values) {
     test('signed natural EOF: ${intent.name} during ordinary successor Load',
         () async {
@@ -679,6 +766,10 @@ final class _Runner {
   bool holdClose = false;
   bool drain = true;
   bool refuseFirstClose = false;
+  bool straightCue = false, released = false, withdrawEof = false;
+  int probes = 0;
+  String? failReservation;
+  final reservations = <Map<Object?, Object?>>[];
   bool _playing = false;
   final closeEntered = Completer<void>();
   final _closeReleased = Completer<void>();
@@ -727,6 +818,39 @@ final class _Runner {
       });
       return {..._identity, ..._extent};
     }
+    final args = Map<Object?, Object?>.from(call.arguments as Map);
+    if (straightCue &&
+        call.method == 'snapshot' &&
+        args.containsKey('deferredCutoffSequence')) {
+      expect(args, {'token': _identity['token'], 'deferredCutoffSequence': 4});
+      probes++;
+      if (failReservation == 'retry probe') {
+        throw PlatformException(code: 'lost_reply');
+      }
+      return {
+        ..._sample(4, _frames.toDouble(), eof: true),
+        'deferredCutoffReady': released
+      };
+    }
+    if (straightCue &&
+        call.method == 'close' &&
+        args['terminalObservation'] == true) {
+      reservations.add(args);
+      if (failReservation == 'first Close' ||
+          released && failReservation == 'retry Close') {
+        return {'drained': true, 'token': 'other-lease'};
+      }
+      return {
+        'token': _identity['token'],
+        'drained': released,
+        if (released)
+          'snapshot': {
+            ..._sample(4, _frames.toDouble(), eof: true),
+            if (withdrawEof) 'eof': false
+          },
+        if (!released) ...{'status': 'deferred', 'deferredCutoffSequence': 4}
+      };
+    }
     expect(call.arguments, {
       'token': _identity['token'],
       if (call.method == 'activate') 'sourceFrame': 0.0,
@@ -742,7 +866,14 @@ final class _Runner {
       };
     }
     return switch (call.method) {
-      'activate' => {..._sample(2, 0.0), 'acceptedSourceFrame': 0.0},
+      'activate' => {
+          ..._sample(2, 0.0),
+          'acceptedSourceFrame': 0.0,
+          if (straightCue) ...{
+            'transportCueVersion': 1,
+            'straightPlayWithReceipt': true
+          }
+        },
       'play' => _sample(3, 1.0, playing: true),
       'snapshot' => atEnd
           ? _sample(4, _frames.toDouble(), eof: true)

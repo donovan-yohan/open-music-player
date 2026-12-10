@@ -14,7 +14,8 @@ import 'native_playback_backend.dart';
 /// require an additional certificate from the same drained output lifetime.
 typedef SignedNaturalCutoff = ({
   Future<bool> Function(void Function() whenRetryable) tryClose,
-  bool Function() masterReturned
+  bool splitOutput,
+  bool Function() qualifiesEnd
 });
 
 abstract interface class SignedQueueNaturalCutoff {
@@ -371,7 +372,7 @@ class PlaybackEngine implements PlaybackEngineControls {
     final admitted = lease.ownerCurrent();
     final cutoff =
         (backend as SignedQueueNaturalCutoff).captureNaturalCutoff(clip);
-    if (cutoff == null) return null; // Preserve ordinary stereo completion.
+    if (cutoff == null) return null;
     return (
       tryClose: (whenRetryable) async {
         if (!identical(lease, _signed) ||
@@ -390,7 +391,8 @@ class PlaybackEngine implements PlaybackEngineControls {
         await _finishSignedRelease(lease, lease.clip);
         return true;
       },
-      masterReturned: () => admitted && cutoff.masterReturned(),
+      splitOutput: cutoff.splitOutput,
+      qualifiesEnd: () => admitted && cutoff.qualifiesEnd(),
     );
   }
 

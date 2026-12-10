@@ -377,7 +377,7 @@ private struct ManualPickPCM {
                  "flx4-pfl-raw-first-frontier", "flx4-pfl-raw-deferred-aba", "flx4-pfl-continue-settled", "flx4-pfl-continue-pending", "flx4-pfl-continue-desktop", "flx4-pfl-retry-expired", "flx4-pfl-lock-expired",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "entrance-stage-eof-b", "entrance-stage-play-first-b", "entrance-pad-eof-b", "entrance-pad-play-first-b",
-                 "cue-cutoff-vacant", "entrance-pending-continue", "flx4-pfl-delayed-up",
+                 "cue-cutoff-stereo-eof", "cue-cutoff-vacant", "entrance-pending-continue", "flx4-pfl-delayed-up",
                  "entrance-eof-a", "entrance-eof-b", "entrance-play-first-a", "entrance-play-first-b",
                  "entrance-packet-first", "entrance-write-first", "entrance-packet-before-start", "cue-mix-before-paired-play", "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -543,6 +543,11 @@ private struct ManualPickPCM {
     need(batch.messages.count == 1 && flx4.mayPublish(batch), "pre-claim witness is live")
     var input: Wire = ["path": manualPick ? incumbentURL.path : keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue ? aURL.path : a[3],
       "localFileAuthorized": true, "baseRate": 1.0, "sourceId": 19, "generation": 5]
+    if mode == "cue-cutoff-stereo-eof" {
+      let short = dir.appendingPathComponent("short.wav")
+      try makeWAV(short, frames: 4096, peer: false, oscillator: true)
+      input["path"] = short.path
+    }
     if wakeMix || pflCase { input["headphoneOutput"] = ["uid": "fixture:flx4", "nominalRateHz": 48_000] }
     let prepareRequestId = "9C55B61C-3A84-4902-99FD-4EAA0A000618"
     if eqCase { input["prepareRequestId"] = prepareRequestId }
@@ -876,6 +881,54 @@ private struct ManualPickPCM {
       if transportCue {
         let legacy = mode == "cue-mix-legacy" || mode == "cue-mix-before-paired-play"
         need(mode == "cue-mix-legacy" ? active["transportCueVersion"] == nil : active["transportCueVersion"] as? Int == 1, "cue capability")
+        if mode == "cue-cutoff-stereo-eof" {
+          need(active["pflInputVersion"] == nil, "ordinary stereo output")
+          _ = try dispatch("play", leased, pump: true).get()
+          let extent = number(active, "sourceFrames")
+          while true {
+            _ = try dispatch("mixerState", leased).get()
+            let remaining = extent - locked { Int64(pair!.slots.0.transport.source_frame) }
+            need(remaining > 0, "A still rolling")
+            if remaining <= 32 {
+              let anchor = try dispatch("transportCueState", ["token": token, "slot": "A", "targetFrame": 0.0]).get()
+              need(status(anchor) == "ready", "A has a stamped CUE target")
+              try idle("publish A input before the last callback")
+              send([[0x90,0x0c,127]])
+              tick(UInt32(remaining + 1)); break
+            }
+            tick(UInt32(min(256, remaining - 16)))
+          }
+          var eof: Wire = [:]
+          try wait("passive stereo EOF before next physical input poll") {
+            eof = try dispatch("snapshot", leased).get()
+            return eof["eof"] as? Bool == true
+          }
+          need(number(eof,"naturalEndCount") == 1 && eof["cueAudition"] as? Bool == false, "ordinary tagged crossing")
+          let frontier = number(eof,"structuralSequence")
+          let first: Wire = ["token": token, "terminalObservation": true, "observedCutoffSequence": frontier]
+          let probe: Wire = ["token": token, "deferredCutoffSequence": frontier]
+          let retry = probe.merging(["terminalObservation": true]) { _, x in x }
+          func refused(_ args: Wire) throws {
+            let result = try dispatch("close",args).get()
+            need(result.count == 4 && status(result) == "deferred" && result["token"] as? String == token &&
+              result["drained"] as? Bool == false && number(result,"deferredCutoffSequence") == frontier && calls(3) == 0,
+              "raw Down retains the original stereo frontier without drain")
+          }
+          try refused(first)
+          need(try dispatch("snapshot",probe).get()["deferredCutoffReady"] as? Bool == false, "original Down held")
+          need(try input("A")["operation"] as? String == "cuePress", "same physical Down still available")
+          send([[0x80,0x0c,0]])
+          need(try dispatch("snapshot",probe).get()["deferredCutoffReady"] as? Bool == true, "Up wakes original EOF")
+          send([[0x90,0x0c,127]]) // Readiness did not reserve the input stamp.
+          try refused(retry)
+          send([[0x80,0x0c,0]])
+          let closed = try dispatch("close",retry).get()
+          let final = closed["snapshot"] as? Wire
+          need(closed["drained"] as? Bool == true && final?["eof"] as? Bool == true &&
+            final?["structuralSequence"] as? Int64 == frontier && final?["traversalRevision"] as? Int64 == eof["traversalRevision"] as? Int64 &&
+            calls(3) == 1 && reset() == 0, "same stereo EOF drained once")
+          runner!.shutdown(); print("PASS \(mode): first and retry deferred before input poll; one drain after Up"); return
+        }
         if mode == "cue-cutoff-vacant" {
           _ = try dispatch("play", leased, pump: true).get()
           let state = try dispatch("transportCueState", ["slot":"A", "token":token, "targetFrame":0.0]).get()

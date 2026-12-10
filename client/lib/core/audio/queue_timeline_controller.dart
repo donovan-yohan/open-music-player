@@ -672,7 +672,7 @@ class QueueTimelineController {
     if (!incumbentCurrent()) return;
     final cutoff = _engine.captureSignedNaturalCutoff(clip);
     if (cutoff == null && _engine.cueBlocksSignedNaturalCutoff) return;
-    final masterReturned = cutoff?.masterReturned;
+    final qualifiesEnd = cutoff?.qualifiesEnd;
     if (cutoff == null) _engine.parkSignedQueueBackend();
     void attempt() => unawaited(_enqueueCommand(() async {
           if (!incumbentCurrent()) return;
@@ -682,12 +682,12 @@ class QueueTimelineController {
             return; // Release the command lane. Only this captured attempt can resume.
           }
           if (!incumbentCurrent()) return;
-          final finalSplit = masterReturned != null &&
+          final finalSplit = cutoff?.splitOutput == true &&
               _nextQueueIndex() == null &&
               _engine.positionMs == clip.timelineEndMs;
           final replay =
               finalSplit ? _captureEofRenewalReplay(_currentCue()) : null;
-          if (masterReturned?.call() == false) {
+          if (qualifiesEnd?.call() == false) {
             // A stopped final occurrence can be replayed by explicit Play. Do not
             // publish queue exhaustion or select a successor without master EOF.
             if (replay != null) {
@@ -702,7 +702,7 @@ class QueueTimelineController {
             await _handleCompleted(signedNaturalEnd: clip, splitReplay: replay);
           } else {
             await _skipToIndexAndResume(next, model,
-                () => intentCurrent() && masterReturned?.call() != false);
+                () => intentCurrent() && qualifiesEnd?.call() != false);
           }
         }, signedCommand: true)
             .catchError((Object error) {
