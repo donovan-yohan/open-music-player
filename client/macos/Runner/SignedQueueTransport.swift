@@ -1358,6 +1358,27 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return read
   }
 
+  func reserveNaturalCutoff(_ route: UUID, flx4: FLX4TransportControl) throws -> Bool? {
+    guard let host else { throw SignedQueueError("not_active") }
+    guard let v2 = api.twoSlot else {
+      // No two-slot transport means no admissible two-slot physical CUE.
+      return flx4.reserveNaturalCutoff(route) { _, _, _ in false }
+    }
+    // Native publication is read on the serial file owner, outside the packet lock.
+    guard let both = try pollBoth(host, v2) else { return nil }
+    let a = both.slots.0.transport, b = both.slots.1.transport
+    for (slot, t) in [(Self.slotA, a), (Self.slotB, b)] {
+      if t.cueHeld { return false }
+      if let (c, sequence, _) = cueAdmissions[slot], c.source_id == t.source_id,
+        c.generation == t.generation, sequence > t.completed_structural_sequence { return false }
+    }
+    return flx4.reserveNaturalCutoff(route) { slot, key, rev in
+      let t = slot == .a ? a : b
+      return t.source_id == key.source && t.generation == key.generation &&
+        t.output_stream_epoch == key.outputEpoch && t.traversal_revision == rev
+    }
+  }
+
   private func pollBothWithPlay(_ host: OpaquePointer, _ v2: SignedQueueNativeAPI.TwoSlot) throws -> sq_transport_play_snapshot_v1? {
     var read = sq_transport_play_snapshot_v1()
     guard let poll = api.pollPlay else {
@@ -3528,12 +3549,12 @@ final class SignedQueueTransport {
         }) == true else { throw ownedError("stale_source", lease) }
         lease.continueCutoff = cutoff
         var terminalAllowed = true
-        park(lease, flushGestures: false) {
+        park(lease, flushGestures: false, beforePark: {
           if case .pair(let pair) = cutoff {
             terminalAllowed = lease.driver.agreesWithPhysicalCrossfader(pair,
               pending: flx4.hasPendingPhysicalCrossfader)
           }
-        }
+        })
         lease.terminalObservation = terminalAllowed
         lease.closing = (.now() + timeout, complete)
         tick()
@@ -3822,7 +3843,8 @@ final class SignedQueueTransport {
     // input lifetime before staging, never from a reopened route.
     let cueInput: UUID?
     let mixInRoute = method == "mixerEntrance" || method == "mixerStartIncoming" ? flx4.captureDesktopTempoRoute() : nil
-    if case .loop(.submit) = request { cueInput = flx4.hotCueInputEpoch }
+    if case .close(true) = request { cueInput = flx4.cutoffRoute }
+    else if case .loop(.submit) = request { cueInput = flx4.hotCueInputEpoch }
     else if case .pfl(.submit) = request { cueInput = flx4.hotCueInputEpoch }
     else if case .hotCue(let cue) = request, cue.requiresRoutedInput { cueInput = flx4.hotCueInputEpoch }
     else if case .transportCue(.submit(let c, _)) = request, c.reserved == SQ_TRANSPORT_CUE_PRESS { cueInput = flx4.hotCueInputEpoch }
@@ -4190,7 +4212,9 @@ final class SignedQueueTransport {
     case "play": return .play
     case "pause": return .pause
     case "park": return .park
-    case "close": return .close(terminalObservation: flag("terminalObservation") == true)
+    case "close":
+      guard f["terminalObservation"] == nil || flag("terminalObservation") != nil else { return nil }
+      return .close(terminalObservation: flag("terminalObservation") == true)
     case "activate", "seek":
       guard let frame = number("sourceFrame")?.doubleValue, frame.isFinite, frame >= 0 else { return nil }
       if method == "activate" { return .activate(frame) }
@@ -4312,11 +4336,13 @@ final class SignedQueueTransport {
       guard lease.closing == nil else { reply(.failure(ownedError("busy", lease))); return }
       // A Continue close fences new input, but neither flushes a gesture into
       // the callback nor detaches B before the incumbent drains.
-      lease.continueCutoff = nil
-      lease.terminalObservation = terminalObservation && !lease.replacedPrimary
-      park(lease, flushGestures: !terminalObservation)
-      lease.closing = (.now() + timeout, reply)
-      tick()
+      if terminalObservation {
+        guard let route = cueInput else { reply(.failure(ownedError("invalid_arguments", lease))); return }
+        closeAtNaturalCutoff(lease, route: route, until: .now() + timeout, reply: reply)
+      } else {
+        park(lease)
+        startClose(lease, terminal: false, reply: reply)
+      }
     case .park:
       let shouldGate = !lease.parked && lease.claim != nil
       park(lease)
@@ -4942,10 +4968,11 @@ final class SignedQueueTransport {
     return nil
   }
 
-  private func park(_ lease: Lease, flushGestures: Bool = true, beforePark: () -> Void = {}) {
-    guard !lease.parked else { return }
+  @discardableResult
+  private func park(_ lease: Lease, flushGestures: Bool = true, allowPark: () -> Bool = { true }, beforePark: () -> Void = {}) -> Bool {
+    guard !lease.parked else { return true }
+    if let claim = lease.claim, !flx4.parkOwnedDriver(claim, flushGestures: flushGestures, allowPark: allowPark, beforePark: beforePark) { return false }
     lease.parked = true
-    if let claim = lease.claim { flx4.parkOwnedDriver(claim, flushGestures: flushGestures, beforePark: beforePark) }
     if let operation = lease.operation {
       lease.operation = nil
       operation.reply(.failure(ownedError("parked", lease)))
@@ -4954,6 +4981,35 @@ final class SignedQueueTransport {
       lease.preparing = nil
       pending.1(.failure(ownedError("parked", lease)))
     }
+    return true
+  }
+
+  private func startClose(_ lease: Lease, terminal: Bool, reply: @escaping Reply) {
+    lease.continueCutoff = nil
+    lease.terminalObservation = terminal
+    lease.closing = (.now() + timeout, reply)
+    tick()
+  }
+
+  private func closeAtNaturalCutoff(_ lease: Lease, route: UUID, until: DispatchTime, reply: @escaping Reply) {
+    let deferred: [String: Any] = ["token": lease.token, "drained": false, "status": "deferred"]
+    guard !stopped, self.lease === lease, lease.closing == nil, !lease.parked, !lease.replacedPrimary,
+      lease.claim != nil, route == flx4.cutoffRoute else { reply(.success(deferred)); return }
+    var decision: Bool? = false, failure: Error?
+    let parked = park(lease, flushGestures: false, allowPark: {
+      do { decision = try lease.driver.reserveNaturalCutoff(route, flx4: self.flx4) }
+      catch { failure = error }
+      return decision == true
+    })
+    if parked { startClose(lease, terminal: true, reply: reply) }
+    else if let failure { reply(.failure(asError(failure))) }
+    else if decision == nil, DispatchTime.now() < until {
+      // A busy snapshot is not a CUE veto. Yield both owners and keep the
+      // original lease/route; an explicit close or route retirement may win.
+      lane.asyncAfter(deadline: .now() + .milliseconds(2)) { [self] in
+        closeAtNaturalCutoff(lease, route: route, until: until, reply: reply)
+      }
+    } else { reply(.success(deferred)) }
   }
 
   private func fault(_ lease: Lease, _ error: SignedQueueError) {

@@ -1691,6 +1691,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
 
   Future<void> _sample() async {
     if (parked ||
+        _naturalAttempt != null ||
         (_legacyAFrozen && _straight?.promoted != true) ||
         _polling ||
         _commandPending ||
@@ -1982,28 +1983,56 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       _accepted?.cueAudition == true ||
       _peer?._sample?.cueAudition == true;
 
-  _Sample? _naturalCutoff;
-  bool _returnedNaturalMaster = false;
+  Future<bool>? _naturalAttempt;
   @override
-  bool Function()? captureNaturalCutoff(MixClip ended) {
+  SignedNaturalCutoff? captureNaturalCutoff(MixClip ended) {
     if (headphoneOutput == null) return null;
     final intent = _captureEndIntent?.call();
     final sample = _accepted;
-    if (!parked &&
-        identical(clip, ended) &&
-        !_legacyAFrozen &&
-        _activated &&
-        sample != null &&
-        sample.eof &&
-        !sample.cueAudition &&
-        sample.endCount > 0 &&
-        !sample.playing &&
-        !sample.rendererPlaying &&
-        sample.frame == _frames) {
-      _naturalCutoff = sample;
-      _fenceInput(); // No intermediate Park/gesture write before observation.
+    bool returned = false;
+    Future<bool> attempt() async {
+      final current = _accepted;
+      if (parked ||
+          !identical(clip, ended) ||
+          _legacyAFrozen ||
+          !_activated ||
+          cueBlocksNaturalCutoff ||
+          sample == null ||
+          current == null ||
+          current.epoch != sample.epoch ||
+          current.traversal != sample.traversal ||
+          current.endCount != sample.endCount ||
+          !current.eof ||
+          current.playing ||
+          current.rendererPlaying ||
+          current.frame != _frames ||
+          current.endCount == 0) {
+        return false;
+      }
+      final reply = await _command('close', {'terminalObservation': true});
+      if (reply['token'] == _token &&
+          reply['drained'] == false &&
+          reply['status'] == 'deferred' &&
+          reply.length == 3) {
+        return false;
+      }
+      if (reply['token'] != _token || reply['drained'] != true) {
+        throw _badReceipt();
+      }
+      _fenceInput(); // Only a confirmed drain retires the poll and the visit.
+      returned = _isReturnedNaturalMaster(reply['terminal'], current);
+      await _close(drainedNatural: reply);
+      return true;
     }
-    return () => drained && _returnedNaturalMaster && intent?.call() == true;
+
+    return (
+      tryClose: () {
+        if (_naturalAttempt != null) return Future.value(false);
+        return _naturalAttempt =
+            attempt().whenComplete(() => _naturalAttempt = null);
+      },
+      masterReturned: () => drained && returned && intent?.call() == true,
+    );
   }
 
   void _fenceInput() {
@@ -2026,18 +2055,24 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
 
   @override
   Future<void> close() {
-    park();
+    park(); // Explicit retirement is unconditional, including after a veto.
     return _closeOnce();
   }
 
-  Future<void> _closeOnce({bool recoverPrepare = false}) {
-    if (drained) return Future.value();
+  Future<void> _closeOnce({bool recoverPrepare = false}) async {
+    if (_naturalAttempt case final pending?) {
+      try {
+        await pending;
+      } catch (_) {/* Explicit cleanup may recover a lost drain. */}
+    }
+    if (drained) return;
     return _closing ??= _close(
       recoverPrepare: recoverPrepare,
     ).whenComplete(() => _closing = null);
   }
 
   Future<void> _close({
+    Map<Object?, Object?>? drainedNatural,
     Map<String, Object>? vacant,
     Map<String, Object>? pair,
     bool recoverPrepare = false,
@@ -2053,8 +2088,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         // or for ordinary Play. Only an explicit parked cleanup may retry.
         reply = await _command('primaryContinue', pair);
       } else if (vacant == null) {
-        reply = await _command(
-            'close', {if (_naturalCutoff != null) 'terminalObservation': true});
+        reply = drainedNatural ?? await _command('close');
       } else {
         try {
           reply = await _command('primaryContinueVacant', vacant);
@@ -2066,10 +2100,6 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         }
       }
       if (!drainedReply(reply)) throw _badReceipt();
-      if (_naturalCutoff case final ended?) {
-        _returnedNaturalMaster =
-            _isReturnedNaturalMaster(reply['terminal'], ended);
-      }
       final snapshot = reply['snapshot'];
       final freeze =
           _activated && !_legacyAFrozen && identical(clock.clip, clip);

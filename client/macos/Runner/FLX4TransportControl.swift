@@ -475,9 +475,10 @@ final class FLX4TransportControl {
     }
   }
 
-  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true, beforePark: () -> Void = {}) {
+  @discardableResult
+  func parkOwnedDriver(_ expected: Claim, flushGestures: Bool = true, allowPark: () -> Bool = { true }, beforePark: () -> Void = {}) -> Bool {
     lane.sync {
-      guard expected == claim else { return }
+      guard expected == claim, allowPark() else { return false }
       beforePark()
       rightParked = true
       inbox.retireMixerStrips()
@@ -490,6 +491,7 @@ final class FLX4TransportControl {
         right.held = nil
         driverRevoked = true
       }
+      return true
     }
   }
 
@@ -709,6 +711,11 @@ final class FLX4TransportControl {
     inbox.withCuePress(input, id, slot: slot, key: key, traversal: traversal, submit: submit)
   }
 
+  var cutoffRoute: UUID { inbox.cutoffRoute }
+  func reserveNaturalCutoff(_ route: UUID, matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return inbox.reserveNaturalCutoff(route, now: clock(), matches: matches)
+  }
   var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
 
   func finishBasicInput(_ id: UUID) {
@@ -1234,6 +1241,24 @@ final class FLX4TransportControl {
       }
       guard !discretePending.contains(where: blocks), !discreteIssued.values.contains(where: blocks) else { return nil }
       return submit() // Same packet lock as down/up; no polling or native read under it.
+    }
+    var cutoffRoute: UUID { lock.lock(); defer { lock.unlock() }; return routeRequest }
+    func reserveNaturalCutoff(_ route: UUID, now: MIDITimeStamp,
+                              matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
+      lock.lock(); defer { lock.unlock() }
+      guard route == routeRequest else { return false }
+      func blocks(_ offer: BasicIntent, issued: Bool) -> Bool {
+        guard case .transportCue(let contact, let rev) = offer.action, discreteHeld.contains(contact),
+          let stamp = offer.a ?? offer.b, matches(contact.slot, stamp.key, rev) else { return false }
+        // Undelivered offers expire at poll; an issued held CUE can still Commit.
+        return basicCurrent(offer, now: now, maxAge: issued ? .max : 160_000_000)
+      }
+      guard !discretePending.contains(where: { blocks($0, issued: false) }),
+        !discreteIssued.values.contains(where: { blocks($0, issued: true) }) else { return false }
+      // Linearization point: captureBasic can no longer stamp a new down. The
+      // owner lane finishes parking before another poll can rearm either stamp.
+      basicA = nil; basicB = nil
+      return true
     }
     var transportCueContacts: [String: String] {
       lock.lock(); defer { lock.unlock() }

@@ -136,6 +136,7 @@ private var cueWindows = [(UInt32, UInt64, sq_transport_result, UInt64)]()
 private var beforePairPoll: (() -> Void)?
 private var beforePrimaryTempoControl: (() -> Void)?
 
+private var beforeTerminalDrain: (() -> Void)?
 private var beforeAuditCueSubmit: (() -> Void)?
 private var traceMix = false
 private var mixerCommands = [(sq_transport_mixer_command_v1, UInt64)]()
@@ -196,6 +197,11 @@ private func wrap(_ api: API) -> API {
       return result
     }, read: original.read, eqSubmit: original.eqSubmit, gainSubmit: original.gainSubmit, entranceSubmit: original.entranceSubmit)
   } : api.mixer
+  let terminalClose: API.TerminalClose? = api.terminalClose == nil ? nil : { h, owner, epoch, receipt in
+    let before = locked { let f = beforeTerminalDrain; beforeTerminalDrain = nil; return f }
+    before?()
+    return native.terminalClose!(h, owner, epoch, receipt)
+  }
   var wrapped = API(image: api.image, create: api.create, attach: api.attach, poll: api.poll, detach: api.detach,
     openPaused: api.openPaused, startOutput: api.startOutput, control: { h, owner, command, sequence in
       if command.pointee.operation == SQ_TRANSPORT_SET_BASE_SPEED {
@@ -212,7 +218,7 @@ private func wrap(_ api: API) -> API {
       }
       return result
     }, snapshot: api.snapshot,
-    close: api.close, terminalClose: api.terminalClose, vacantClose: api.vacantClose, twoSlot: v2,
+    close: api.close, terminalClose: terminalClose, vacantClose: api.vacantClose, twoSlot: v2,
     mixer: auditMix, headphoneRoute: api.headphoneRoute, manualLoop: api.manualLoop, loopRangeSubmit: api.loopRangeSubmit, hotCue: auditCue,
     replacement: api.replacement, vacantReplacement: api.vacantReplacement)
   wrapped.masterReader = api.masterReader
@@ -340,6 +346,8 @@ private struct ManualPickPCM {
                  "keyed-straight-midi-a", "keyed-straight-midi-a-foreign", "keyed-flx4-authority", "keyed-desktop-tempo-route",
                  "keyed-straight-refill-b", "keyed-straight-refill-a", "keyed-straight-legacy", "flx4-basic",
                  "four-beat-a", "four-beat-b", "four-beat-old-a", "four-beat-old-b",
+                 "flx4-pfl-raw-pending", "flx4-pfl-raw-issued", "flx4-pfl-raw-close-first", "flx4-pfl-raw-retired", "flx4-pfl-raw-explicit",
+                 "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-stop",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -1453,8 +1461,9 @@ private struct ManualPickPCM {
           } }
           frames += 64
         }
-        if mode.hasPrefix("flx4-pfl-end-") {
-          let onMaster = mode == "flx4-pfl-end-master"
+        let raw = mode.hasPrefix("flx4-pfl-raw-")
+        if raw || mode.hasPrefix("flx4-pfl-end-") {
+          let onMaster = raw || mode == "flx4-pfl-end-master"
           let mixSequence = try master(onMaster ? 0 : 1)
           need(try status(mixerAck(mixSequence)) == "applied", "settled master endpoint")
           send([[0x90,0x54,127]])
@@ -1479,10 +1488,85 @@ private struct ManualPickPCM {
             crossingFrames += n
           }
           tick(16)
-          let closed = try dispatch("close", leased.merging(["terminalObservation":true]) { _,new in new }).get()
+          let automatic = leased.merging(["terminalObservation":true]) { _,new in new }
+          if raw {
+            try wait("real A EOF after the consuming callback") {
+              let a = try dispatch("primarySnapshot", aWire).get()
+              return a["eof"] as? Bool == true && number(a,"naturalEndCount") == 1
+            }
+            var press = try dispatch("transportCueState", ["slot":"B", "token":token, "targetFrame":0.0]).get()
+            need(status(press) == "ready", "B paused and resident")
+            press.removeValue(forKey:"status"); press["operation"] = "press"; press["targetFrame"] = 0.0
+            press["contactId"] = UUID().uuidString
+            try idle("arm current B")
+            if mode != "flx4-pfl-raw-close-first" { send([[0x91,0x0c,127]]) }
+            if mode == "flx4-pfl-raw-explicit" || mode == "flx4-pfl-raw-stop" {
+              let malformed = leased.merging(["terminalObservation":1]) { _,new in new }
+              need(error(dispatch("close",malformed))?.code == "invalid_arguments" && calls(3)==0,"malformed flag is never explicit cleanup")
+              need(error(dispatch("close",["token":UUID().uuidString,"terminalObservation":true]))?.code == "stale_lease" && calls(3)==0,"foreign close")
+              if mode.hasSuffix("-stop") { need(try dispatch("park", leased).get()["parked"] as? Bool == true, "Stop parks") }
+              let close = try dispatch("close", leased).get()
+              need(close["drained"] as? Bool == true && calls(3) == 1 && reset()==0,"explicit close drains despite CUE")
+              print("PASS \(mode): explicit retirement supersedes pending B; one drain"); return
+            }
+            if mode == "flx4-pfl-raw-retired" {
+              let old = locked { midiTime }
+              let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+              runner!.enqueueNoHALStagingWork { entered.signal(); need(resume.wait(timeout:.now()+6) == .success,"release cutoff") }
+              need(entered.wait(timeout:.now()+3) == .success,"cutoff waiting for staging")
+              let stale = queue("close", automatic)
+              try route(false); try route(true); resume.signal()
+              wait("old cutoff settled") { stale() != nil }
+              need(try status(stale()!.get()) == "deferred" && calls(3)==0, "old cutoff cannot close reopened route")
+              try idle("retired offer")
+              send([[0x81,0x0c,0], [0x91,0x0c,127]], at: old)
+              send([[0x91,0x0c]]) // truncated MIDI packet
+              send([[0x92,0x0c,127],[0xb1,0x0c,127],[0x91,0x54,127]]) // not transport CUE
+            } else if mode == "flx4-pfl-raw-expired" {
+              locked { midiTime += 161_000_000 } // Pending downs have the same expiry as poll.
+            } else if mode == "flx4-pfl-raw-replaced" {
+              need(try status(dispatch("deckBDetach", bWire).get()) == "submitted", "retire old B while held")
+              tick(16); try wait("retired B drained") { try status(dispatch("deckBObserve", bWire).get()) == "drained" }
+              _ = try configure(Driver.DeckBSource(source:bID.source, generation:bID.generation + 1), throughWire:true)
+              // Do not poll away the obsolete pending offer before cutoff checks it.
+            } else if mode != "flx4-pfl-raw-close-first" {
+              let issued = mode == "flx4-pfl-raw-issued" ? try input("B") : nil
+              let refused = try dispatch("close", automatic).get()
+              need(refused["status"] as? String == "deferred" && refused["drained"] as? Bool == false && calls(3)==0, "natural close preserves physical CUE before drain")
+              let offer = try issued ?? input("B")
+              need(offer["operation"] as? String == "cuePress", "same B offer survives")
+              send([[0x91,0x54,127]])
+              try cueAck(cue("B",true),true)
+              let down = try dispatch("transportCueSubmit",press.merging(identity(offer)) { x,_ in x }).get(); tick(32)
+              for i in 0..<32 { for ch in 0..<2 {
+                need(sample(UInt32(4*i+ch)) == 0 && sample(UInt32(4*i+2+ch)).bitPattern == bPCM.sample(Double(i),ch).bitPattern,
+                     "only B audition reaches phones after A EOF")
+              } }
+              need(try dispatch("transportCueObserve",press).get()["audition"] as? Bool == true, "native audition")
+              send([[0x81,0x0c,0]])
+              let afterUp = try dispatch("close",automatic).get()
+              need(status(afterUp) == "deferred" && calls(3)==0, "raw Up is not the linked Release receipt")
+              var up = press; up["operation"] = "release"; up["traversalRevision"] = number(down,"sequence")
+              let stop = try dispatch("transportCueSubmit",up).get(); tick(32)
+              for i in 0..<128 { need(sample(UInt32(i)) == 0,"both buses silent after Release") }
+              let ack = try dispatch("transportCueObserve",up).get()
+              need(status(ack)=="applied" && number(ack,"sequence")==number(stop,"sequence") && ack["audition"] as? Bool == false,"linked return")
+            }
+          }
+          let closed: Wire
+          if mode == "flx4-pfl-raw-close-first" {
+            let entered = DispatchSemaphore(value:0), resume = DispatchSemaphore(value:0)
+            locked { beforeTerminalDrain = { entered.signal(); need(resume.wait(timeout:.now()+3) == .success,"packet ingress did not wait on device drain") } }
+            let closing = queue("close", automatic)
+            need(entered.wait(timeout:.now()+3) == .success,"real drain admitted before raw packet")
+            send([[0x91,0x0c,127]]) // Must return while the would-be hardware wait is still held.
+            resume.signal(); wait("drained") { closing() != nil }; closed = try closing()!.get()
+            need(error(dispatch("flx4Input",visit))?.code == "stale_lease", "late packet cannot revive closed lease")
+          } else { closed = try dispatch("close", automatic).get() }
           let terminal = closed["terminal"] as? Wire
           need(closed["drained"] as? Bool == true && calls(3)==1 && reset()==0 && crossingFrames>0, "one real drain after EOF")
-          need(onMaster ? terminal?["onAir"] as? String == "AEnded" : terminal == nil,
+          let auditioned = ["flx4-pfl-raw-pending", "flx4-pfl-raw-issued"].contains(mode)
+          need(onMaster && !auditioned && mode != "flx4-pfl-raw-replaced" ? terminal?["onAir"] as? String == "AEnded" : terminal == nil,
                "only a returned master crossing grants natural Next")
           print("PASS \(mode): \(crossingFrames) exact four-channel frames through EOF, selector \(terminal?["onAir"] ?? "unavailable")")
           return

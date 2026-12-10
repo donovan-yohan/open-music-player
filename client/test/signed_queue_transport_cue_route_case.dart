@@ -3,19 +3,22 @@ part of 'signed_queue_core_test.dart';
 void _transportCueRouteCase(TestWidgetsFlutterBinding binding) {
   _mountedTransportCue(binding);
   _mountedTransportCue(binding, rolling: true);
+  _mountedTransportCue(binding, rawEof: true);
   for (final side in ['A', 'B']) {
     _mountedTransportCue(binding, audition: side);
   }
 }
 
 void _mountedTransportCue(TestWidgetsFlutterBinding binding,
-    {String? audition, bool rolling = false}) {
+    {String? audition, bool rolling = false, bool rawEof = false}) {
   testWidgets(
-      rolling
-          ? 'mounted rolling A transport CUE needs no Release'
-          : audition == null
-              ? 'mounted Queue transport CUE: linked pointer and FLX4 release on both decks'
-              : 'mounted Queue transport CUE $audition fences Continue and Mix in',
+      rawEof
+          ? 'mounted split EOF refusal preserves physical B input and later EOF'
+          : rolling
+              ? 'mounted rolling A transport CUE needs no Release'
+              : audition == null
+                  ? 'mounted Queue transport CUE: linked pointer and FLX4 release on both decks'
+                  : 'mounted Queue transport CUE $audition fences Continue and Mix in',
       (tester) async {
     _retirementContactViewport(tester);
     await loadFlightFonts(tester);
@@ -29,7 +32,8 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
     final contacts = <String, String>{};
     final ordinaryPlaying = <String, bool>{};
     final auditions = <String, bool>{};
-    var passiveAReads = 0;
+    var passiveAReads = 0, endCount = 0, parks = 0, rawPolls = 0;
+    bool atEnd = false;
     bool loseRelease = false, releaseNotSubmitted = false;
     bool loseAdmittedRelease = false, observeUnknownRelease = false;
     Map<String, dynamic>? unsubmittedRelease;
@@ -51,7 +55,7 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
         cancelled = 0;
     _Hold? outgoingPress;
     Map<String, Object>? offer;
-    Map<String, dynamic>? bCursor;
+    Map<String, dynamic>? bCursor, eofCursor;
     final fixture = (await tester.runAsync(() =>
         _PairFixture.create(binding, 'b', activate: false,
             wrap: (wire, call) async {
@@ -74,7 +78,16 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
               ...Map<String, dynamic>.from(reply),
               'traversalRevision': rev[side],
               'structuralSequence': serial,
-              'renderedFrames': 2000,
+              'renderedFrames': rawEof ? 2000 + endCount * 480000 : 2000,
+              if (rawEof && side == 'A') ...{
+                'naturalEndCount': endCount,
+                if (atEnd) ...{
+                  'eof': true,
+                  'playing': false,
+                  'rendererPlaying': false,
+                  'sourceFrame': (reply['sourceFrames'] as int).toDouble()
+                },
+              },
               if (audition != null && side == 'B') 'playing': bPlays,
               if (audition == side &&
                   (rawAudition || (preflight && injectFresh))) ...{
@@ -85,6 +98,23 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
             };
           }
 
+          if (rawEof && call.method == 'pflOutputs') {
+            return {
+              'status': 'ready',
+              'outputs': [
+                {
+                  'uid': 'fixture:flx4',
+                  'name': 'DDJ-FLX4',
+                  'nominalRateHz': 48000
+                }
+              ]
+            };
+          }
+          if (rawEof && call.method == 'prepare' && args['generation'] == 5) {
+            expectSync(args.remove('headphoneOutput'),
+                {'uid': 'fixture:flx4', 'nominalRateHz': 48000});
+            return wire.handle(MethodCall('prepare', args));
+          }
           if (call.method == 'primarySnapshot') {
             preflight = injectFresh;
             final base = await wire.handle(
@@ -144,6 +174,7 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
             case 'flx4RouteAuthority':
               return null;
             case 'flx4Input':
+              rawPolls++;
               final e = offer;
               offer = null;
               return {
@@ -152,8 +183,33 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
                 'cueContacts': Map.of(contacts),
                 ...?e
               };
+            case 'close' when rawEof && args['terminalObservation'] == true:
+              closes++;
+              if (closes == 1) {
+                return {
+                  'token': args['token'],
+                  'status': 'deferred',
+                  'drained': false
+                };
+              }
+              expectSync(endCount, 2,
+                  reason: 'a deferred crossing is not a new natural end');
+              return {
+                'token': args['token'],
+                'drained': true,
+                'terminal': {
+                  'schema': 1,
+                  'onAir': 'AEnded',
+                  'outputEpoch': 1,
+                  'renderedFrames': eofCursor!['renderedFrames'],
+                  'structuralSequence': serial,
+                  'slotA': eofCursor,
+                  'slotB': cursor(bCursor!, 'B'),
+                },
+              };
             case 'close':
             case 'park':
+              if (call.method == 'park') parks++;
               return {
                 'token': args['token'],
                 'drained': call.method == 'close'
@@ -261,7 +317,9 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
           }
           if (call.method == 'snapshot') {
             passiveAReads++;
-            return cursor(reply as Map, 'A');
+            final value = cursor(reply as Map, 'A');
+            if (rawEof && atEnd) eofCursor = value;
+            return value;
           }
           if (call.method == 'deckBObserve' &&
               reply is Map<String, dynamic> &&
@@ -281,11 +339,59 @@ void _mountedTransportCue(TestWidgetsFlutterBinding binding,
     binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     try {
       await _mountQueue(tester, state);
+      if (rawEof) {
+        final choices =
+            (await tester.runAsync(() => state.headphoneChoices(() => true)))!;
+        choices.choose(choices.outputs.single);
+      }
       await _retirementContactOpenPair(tester, fixture);
       await _routeUntil(tester, () => can('A'));
       expect(can('B'), false);
       bReady = true;
       await _routeUntil(tester, () => can('B'));
+      if (rawEof) {
+        final ordinary = fixture.f.plays.length;
+        atEnd = true;
+        endCount = 1;
+        await _routeUntil(tester, () => closes == 1);
+        final before = rawPolls, snapshots = passiveAReads;
+        await _routeUntil(
+            tester, () => rawPolls > before && passiveAReads > snapshots);
+        expect((parks, state.signedQueueTransportInUse), (0, true));
+        contacts['B'] = 'held-b';
+        offer = {
+          'outputEpoch': 1,
+          'slot': 'B',
+          'slotB': ids['B']!,
+          'intent': 'held-b',
+          'operation': 'cuePress',
+          'traversalRevision': rev['B']!
+        };
+        await _routeUntil(
+            tester, () => semantics('B').properties.selected == true);
+        final pressSeq = reads['B'];
+        contacts.clear();
+        await _routeUntil(
+            tester,
+            () =>
+                submissions.length == 2 && reads['B'] == seq['B'] && can('B'));
+        expect(submissions.map((s) => s['operation']), ['press', 'release']);
+        expect(submissions.last['traversalRevision'], pressSeq);
+        expect((parks, closes, fixture.f.plays.length), (0, 1, ordinary));
+        // A fresh ordinary traversal rolls before its own distinct native EOF.
+        atEnd = false;
+        rev['A'] = ++serial;
+        await _routeUntil(tester, () => state.isPlaying);
+        atEnd = true;
+        endCount++;
+        await _routeUntil(tester, () => !state.signedQueueTransportInUse);
+        await _routeUntil(tester, () => fixture.f.plays.length > ordinary);
+        await _routeFrames(tester);
+        expect((parks, closes, fixture.f.plays.length), (0, 2, ordinary + 1));
+        expect(state.currentIndex, 1);
+        expect(fixture.f.plays.last.source, fixture.peerFile.uri);
+        return;
+      }
       if (audition != null) {
         final other = audition == 'A' ? 'B' : 'A';
         Future<void> tap(String key) async =>

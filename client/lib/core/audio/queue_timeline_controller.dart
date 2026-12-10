@@ -651,11 +651,16 @@ class QueueTimelineController {
     bool incumbentCurrent() =>
         intentCurrent() && identical(clip, _currentClip());
     if (!incumbentCurrent() || _engine.cueBlocksSignedNaturalCutoff) return;
-    final masterReturned = _engine.captureSignedNaturalCutoff(clip);
-    _engine.parkSignedQueueBackend();
+    final cutoff = _engine.captureSignedNaturalCutoff(clip);
+    final masterReturned = cutoff?.masterReturned;
+    if (cutoff == null) _engine.parkSignedQueueBackend();
     unawaited(_enqueueCommand(() async {
       if (!incumbentCurrent()) return;
-      await _engine.releaseSignedQueueBackend();
+      if (cutoff == null) {
+        await _engine.releaseSignedQueueBackend();
+      } else if (!await cutoff.tryClose()) {
+        return; // Packet or assignment won: this EOF owns no handback.
+      }
       if (!incumbentCurrent()) return;
       if (masterReturned?.call() == false) {
         // A stopped final occurrence can be replayed by explicit Play. Do not

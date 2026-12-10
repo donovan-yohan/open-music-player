@@ -12,9 +12,14 @@ import 'native_playback_backend.dart';
 
 /// Discrete monitoring separates deck EOF from master EOF. A backend can
 /// require an additional certificate from the same drained output lifetime.
+typedef SignedNaturalCutoff = ({
+  Future<bool> Function() tryClose,
+  bool Function() masterReturned
+});
+
 abstract interface class SignedQueueNaturalCutoff {
   bool get cueBlocksNaturalCutoff;
-  bool Function()? captureNaturalCutoff(MixClip clip);
+  SignedNaturalCutoff? captureNaturalCutoff(MixClip clip);
 }
 
 /// A single staged listening occurrence, not a prepared-stem mix. Its clock
@@ -340,7 +345,7 @@ class PlaybackEngine implements PlaybackEngineControls {
         (backend as SignedQueueNaturalCutoff).cueBlocksNaturalCutoff;
   }
 
-  bool Function()? captureSignedNaturalCutoff(MixClip clip) {
+  SignedNaturalCutoff? captureSignedNaturalCutoff(MixClip clip) {
     final lease = _signed;
     final backend = lease?.backend;
     if (lease == null || backend is! SignedQueueNaturalCutoff) return null;
@@ -348,7 +353,26 @@ class PlaybackEngine implements PlaybackEngineControls {
     final cutoff =
         (backend as SignedQueueNaturalCutoff).captureNaturalCutoff(clip);
     if (cutoff == null) return null; // Preserve ordinary stereo completion.
-    return () => admitted && cutoff();
+    return (
+      tryClose: () async {
+        if (!identical(lease, _signed) ||
+            lease.parked ||
+            !lease.ownerCurrent()) {
+          return false;
+        }
+        try {
+          if (!await cutoff.tryClose()) return false;
+        } catch (_) {
+          // No affirmative nonadmission: never resume input or ordinary audio.
+          if (identical(lease, _signed)) parkSignedQueueBackend();
+          rethrow;
+        }
+        if (!identical(lease, _signed)) return false;
+        await _finishSignedRelease(lease, lease.clip);
+        return true;
+      },
+      masterReturned: () => admitted && cutoff.masterReturned(),
+    );
   }
 
   void parkSignedQueueBackend() {
@@ -389,6 +413,12 @@ class PlaybackEngine implements PlaybackEngineControls {
     final onAir = lease.backend.activeClips.singleOrNull ?? lease.clip;
     parkSignedQueueBackend();
     await (close ?? lease.backend.close)();
+    await _finishSignedRelease(lease, onAir);
+  }
+
+  Future<void> _finishSignedRelease(
+      _SignedQueueLease lease, MixClip onAir) async {
+    if (!identical(_signed, lease)) return;
     final observed = lease.backend.clock.positionMs;
     final position = lease.accepted &&
             observed >= onAir.timelineStartMs &&
