@@ -77,64 +77,117 @@ class _StemKnobState extends State<_StemKnob> {
   Widget build(BuildContext context) {
     final commit = widget.target?.commit;
     String percent(double gain) => '${(gain * 100).round()}%';
+    // Step in tenths so ten cuts from unity reach exact silence, not a
+    // positive rounding residue that the tap toggle would mute again.
+    double step(int direction) =>
+        (widget.applied * 10 + direction).clamp(0, 10) / 10;
     return Semantics(
       label: widget.label,
       slider: true,
       value: percent(widget.applied),
       enabled: commit != null,
-      increasedValue:
-          commit == null ? null : percent((widget.applied + .1).clamp(0, 1)),
-      decreasedValue:
-          commit == null ? null : percent((widget.applied - .1).clamp(0, 1)),
-      onIncrease: commit == null
-          ? null
-          : () => commit((widget.applied + .1).clamp(0, 1)),
-      onDecrease: commit == null
-          ? null
-          : () => commit((widget.applied - .1).clamp(0, 1)),
+      increasedValue: commit == null ? null : percent(step(1)),
+      decreasedValue: commit == null ? null : percent(step(-1)),
+      onIncrease: commit == null ? null : () => commit(step(1)),
+      onDecrease: commit == null ? null : () => commit(step(-1)),
       onTap: commit == null ? null : () => commit(widget.applied == 0 ? 1 : 0),
-      child: Listener(
-          behavior: HitTestBehavior.opaque,
-          onPointerDown: (e) {
-            if (!_down.add(e.pointer)) return;
-            if (_down.length != 1) {
-              setState(_clear);
-              return;
-            }
-            if (commit == null || e.buttons != kPrimaryButton) return;
-            _pointer = e.pointer;
-            _target = widget.target;
-            _start = e.position.dx;
-          },
-          onPointerMove: (e) {
-            if (e.pointer != _pointer) return;
-            if ((_start - e.position.dx).abs() > 3 || _draft != null) {
-              setState(() => _draft =
-                  (widget.applied + (e.position.dx - _start) / 80).clamp(0, 1));
-            }
-          },
-          onPointerCancel: (e) {
-            _down.remove(e.pointer);
-            if (_pointer == e.pointer) setState(_clear);
-          },
-          onPointerUp: (e) {
-            _down.remove(e.pointer);
-            if (_pointer != e.pointer) return;
-            final captured = _target,
-                value = _draft ?? (widget.applied == 0 ? 1.0 : 0.0);
+      child: Focus(
+        // Keep an existing focus through a pending gain, without offering
+        // disabled roles as Tab stops or treating them as writable.
+        canRequestFocus: widget.target != null,
+        skipTraversal: commit == null,
+        onKeyEvent: (_, event) {
+          final keyboard = HardwareKeyboard.instance;
+          if (event is KeyUpEvent ||
+              keyboard.isAltPressed ||
+              keyboard.isControlPressed ||
+              keyboard.isMetaPressed ||
+              keyboard.isShiftPressed) {
+            return KeyEventResult.ignored;
+          }
+          if (event is KeyDownEvent &&
+              event.logicalKey == LogicalKeyboardKey.escape &&
+              _pointer != null) {
             setState(_clear);
-            if (captured?.generation == widget.target?.generation) {
-              captured?.commit?.call(value);
-            }
-          },
-          child: SizedBox.square(
-              dimension: 32,
-              child: Center(
-                  child: DesktopQueueDjDial(
-                      diameter: 24,
-                      position: _draft ?? widget.applied,
-                      enabled: widget.target != null,
-                      preview: _draft != null)))),
+            return KeyEventResult.handled;
+          }
+          final level = switch (event.logicalKey) {
+            LogicalKeyboardKey.arrowUp ||
+            LogicalKeyboardKey.arrowRight =>
+              step(1),
+            LogicalKeyboardKey.arrowDown ||
+            LogicalKeyboardKey.arrowLeft =>
+              step(-1),
+            LogicalKeyboardKey.home => 0.0,
+            LogicalKeyboardKey.end ||
+            LogicalKeyboardKey.enter ||
+            LogicalKeyboardKey.numpadEnter =>
+              1.0,
+            _ => null,
+          };
+          if (level == null) return KeyEventResult.ignored;
+          // Do not let a repeat or a second arrow during ACK become a
+          // directional focus move. Tab and transport shortcuts still bubble.
+          if (event is KeyDownEvent && commit != null) {
+            if (_pointer != null) setState(_clear);
+            commit(level);
+          }
+          return KeyEventResult.handled;
+        },
+        child: Builder(builder: (context) {
+          final focus = Focus.of(context);
+          return Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (e) {
+                if (!_down.add(e.pointer)) return;
+                if (_down.length != 1) {
+                  setState(_clear);
+                  return;
+                }
+                if (commit == null || e.buttons != kPrimaryButton) return;
+                focus.requestFocus();
+                _pointer = e.pointer;
+                _target = widget.target;
+                _start = e.position.dx;
+              },
+              onPointerMove: (e) {
+                if (e.pointer != _pointer) return;
+                if ((_start - e.position.dx).abs() > 3 || _draft != null) {
+                  setState(() => _draft =
+                      (widget.applied + (e.position.dx - _start) / 80)
+                          .clamp(0, 1));
+                }
+              },
+              onPointerCancel: (e) {
+                _down.remove(e.pointer);
+                if (_pointer == e.pointer) setState(_clear);
+              },
+              onPointerUp: (e) {
+                _down.remove(e.pointer);
+                if (_pointer != e.pointer) return;
+                final captured = _target,
+                    value = _draft ?? (widget.applied == 0 ? 1.0 : 0.0);
+                setState(_clear);
+                if (captured?.generation == widget.target?.generation) {
+                  captured?.commit?.call(value);
+                }
+              },
+              child: DecoratedBox(
+                  decoration: BoxDecoration(
+                      border: focus.hasFocus
+                          ? Border.all(
+                              color: Theme.of(context).colorScheme.primary)
+                          : null),
+                  child: SizedBox.square(
+                      dimension: 32,
+                      child: Center(
+                          child: DesktopQueueDjDial(
+                              diameter: 24,
+                              position: _draft ?? widget.applied,
+                              enabled: widget.target != null,
+                              preview: _draft != null)))));
+        }),
+      ),
     );
   }
 }
