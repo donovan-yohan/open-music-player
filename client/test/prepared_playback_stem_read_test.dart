@@ -54,6 +54,32 @@ class _Fixture {
 }
 
 void main() {
+  test('generic reads keep the outer account across an asynchronous switch',
+      () async {
+    final storage = SecureStorage(tokenStorage: MemoryTokens());
+    final wire = Wire((_) => reply(preparedStatus()));
+    final api = client(storage, wire);
+    final service = StemsService(api);
+    final old = api.captureAuthSession();
+    final switched = Completer<void>();
+    final action = api.inAuthSession(old, () async {
+      await switched.future;
+      Future<PreparedStemManifest> read([AuthSessionScope? scope]) =>
+          service.getPreparedManifest(42,
+              expectedSourceFileHash: preparedSource,
+              originatingSession: scope,
+              now: preparedNow);
+      await expectLater(read(), throwsStateError);
+      expect(wire.requests, isEmpty);
+      final fresh = api.captureAuthSession();
+      expect((await read(fresh)).readSession, fresh);
+      expect(wire.requests.single.headers['Authorization'], 'Bearer fresh');
+    });
+    await storage.saveTokens(accessToken: 'fresh', refreshToken: 'test');
+    switched.complete();
+    await action;
+  });
+
   test('retired and foreign account scopes cannot enter the scoped wire',
       () async {
     final f = _Fixture();

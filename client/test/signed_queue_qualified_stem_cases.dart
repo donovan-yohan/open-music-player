@@ -11,7 +11,8 @@ Future<
       ApiClient api,
       Dio dio,
       Future<void> Function(Future<void> Function()) withIO,
-      List<String> gets
+      List<String> gets,
+      Set<String> readyPaths
     })> _stemPeer(SecureStorage secure, String mode, {String? pair}) async {
   final env = Platform.environment;
   final dir = await Directory.systemTemp.createTemp('estimate-route-');
@@ -37,6 +38,7 @@ Future<
   final h = jsonDecode(await hello.readAsString());
   await secure.saveTokens(accessToken: h['token'], refreshToken: 'offline');
   final gets = <String>[];
+  final readyPaths = <String>{};
   final dio = Dio()
     ..httpClientAdapter = IOHttpClientAdapter(
         createHttpClient: () => _LoopbackClient().createHttpClient(null)
@@ -69,15 +71,28 @@ Future<
                 }
                 return 'DIRECT';
               }),
-        fseGetType: (path, follow) =>
-            outer.run(() => FileSystemEntity.type(path, followLinks: follow)),
+        fseGetType: (path, follow) {
+          // Capture only this fixture's verified member directory.
+          final staging = File(path).parent.path;
+          if (RegExp(r'/\.staging-[0-9a-f]{64}-[^/]+$').hasMatch(staging)) {
+            readyPaths.add(staging.replaceFirst('/.staging-', '/ready-'));
+          }
+          return outer
+              .run(() => FileSystemEntity.type(path, followLinks: follow));
+        },
         createFile: (path) => outer.run(() => File(
             path == Platform.resolvedExecutable
                 ? '$bundle/Contents/MacOS/Runner'
                 : path)));
   }
 
-  return (api: api, dio: dio, withIO: withIO, gets: gets);
+  return (
+    api: api,
+    dio: dio,
+    withIO: withIO,
+    gets: gets,
+    readyPaths: readyPaths
+  );
 }
 
 // Keep the normal Dio session/adapter stack; only the endpoint and synthetic
@@ -112,6 +127,9 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
   for (final mode in [
     'A',
     'B',
+    'held decoder A',
+    'close failure A',
+    'discover recovery A',
     'discover A',
     'discover B',
     'discover swapped A',
@@ -135,6 +153,14 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
       final storage = SecureStorage(tokenStorage: MemoryTokens());
       await tester.runAsync(() => storage.saveTokens(
           accessToken: 'private-fixture', refreshToken: 'fake'));
+      final recovery = mode == 'discover recovery A';
+      final markers = <String>[];
+      final metadata = <String>[];
+      final secondSign = Completer<void>();
+      final captures = <String>[];
+      final held = [Completer<void>(), Completer<void>()];
+      int? active;
+      var deferred = false;
       final requests = <String>[];
       final entered = Completer<void>(), release = Completer<void>();
       final peer = discover
@@ -166,6 +192,16 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
                       }
                     ]
                   };
+                } else if (recovery && path.endsWith('/observed-members')) {
+                  markers
+                      .add(request.uri.queryParameters['publicationMarker']!);
+                  if (markers.length == 2) await secondSign.future;
+                  request.response.statusCode = markers.length == 1 ? 409 : 404;
+                  body = {
+                    'code': markers.length == 1
+                        ? 'STEMS_PUBLICATION_CHANGED'
+                        : 'STEMS_NOT_FOUND'
+                  };
                 } else {
                   expectSync(path, '/api/v1/tracks/$track/stems');
                   expectSync(request.uri.queryParameters, {
@@ -179,7 +215,9 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
                   // control runs through the real router in the return cases.
                   body = Map.of(status)
                     ..remove('memberDownloads')
-                    ..['publicationMarker'] = 'f' * 64;
+                    ..['publicationMarker'] =
+                        (metadata.isEmpty ? 'f' : 'e') * 64;
+                  metadata.add(body['publicationMarker'] as String);
                   body['publishedManifest']['provenance']['inference_provider']
                       ['version'] = '0.47.0';
                   if (mode.contains('swapped')) {
@@ -240,7 +278,23 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
         if (call.method.startsWith('stem')) {
           expect(args['token'], token);
           wire.add({'method': call.method, 'arguments': args});
-          final base = {'token': token, 'attempt': 1};
+          var id = 1;
+          if (recovery && call.method == 'stemCapture') {
+            if (active != null) return {'token': token, 'status': 'busy'};
+            captures.add(args['captureId'] as String);
+            id = active = captures.length;
+            if (id <= held.length) await held[id - 1].future;
+          } else if (recovery && call.method == 'stemDisable') {
+            if (active != null &&
+                (args['attempt'] == active ||
+                    args['captureId'] == captures[active! - 1])) {
+              id = active!;
+              active = null;
+            } else {
+              throw PlatformException(code: 'stale_stem_attempt');
+            }
+          }
+          final base = {'token': token, 'attempt': id};
           return switch (call.method) {
             'stemCapture' => {
                 ...base,
@@ -276,6 +330,12 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
             _ => throw StateError(call.method),
           };
         }
+        if (mode == 'held decoder A' &&
+            call.method == 'primaryContinueVacant') {
+          expect(args['token'], token);
+          deferred = true;
+          return {'token': token, 'drained': false, 'status': 'deferred'};
+        }
         if (call.method == 'flx4RouteAuthority' || call.method == 'park') {
           return <String, Object?>{};
         }
@@ -287,6 +347,7 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
               {'token': token, 'outputEpoch': 1, ...key}, const {});
         }
         final name = {
+          'primaryVacancy': 'stereo:5',
           'prepare': 'stereo:0',
           'activate': 'stereo:1',
           'play': 'stereo:2',
@@ -330,6 +391,89 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
             expect(notice, findsOneWidget);
             final accepted =
                 tester.element(notice).read<DeckStemObservations>().a!;
+            if (recovery) {
+              final toggle = _rk('queue_dj_stem_toggle');
+              bool offered() =>
+                  tester.widget<OutlinedButton>(toggle).onPressed != null;
+              Future<void> tap() async {
+                await tester.runAsync(() => tester.tap(toggle));
+              }
+
+              try {
+                await tap();
+                await _routeUntil(tester, () => captures.length == 1);
+                // The host has captured, but Dart will never see the reply before timeout.
+                await tester.runAsync(() =>
+                    Future<void>.delayed(const Duration(milliseconds: 3100)));
+                await _routeUntil(tester, () => active == null && offered());
+                expect(markers, isEmpty);
+                await tap();
+                await _routeUntil(
+                    tester,
+                    () =>
+                        captures.length == 2 &&
+                        find.text('Original Mix').evaluate().isNotEmpty);
+                await tap(); // Cancel without waiting for the channel (or decoder) to drain.
+                await _routeUntil(
+                    tester,
+                    () =>
+                        active == null &&
+                        offered() &&
+                        find.text('Original Mix').evaluate().isEmpty);
+                expect(held[1].isCompleted, false);
+                expect(
+                    wire
+                        .where((e) => e['method'] == 'stemDisable')
+                        .map((e) => (e['arguments'] as Map)['captureId']),
+                    captures);
+                await tap();
+                await _routeUntil(
+                    tester, () => metadata.length == 2 && offered());
+                expect(accepted(), isNull);
+                expect(markers,
+                    [metadata.first]); // no automatic signing on refresh
+                await _routeUntil(
+                    tester,
+                    () =>
+                        tester
+                            .element(toggle)
+                            .read<DeckStemObservations>()
+                            .a
+                            ?.call()
+                            ?.publicationMarker ==
+                        metadata.last);
+                await tap();
+                await _routeUntil(
+                    tester, () => markers.length == 2 && active == 4);
+                for (final old in held) {
+                  old.complete();
+                }
+                await _routeUntil(
+                    tester,
+                    () => wire.any((e) =>
+                        e['method'] == 'stemDisable' &&
+                        (e['arguments'] as Map)['attempt'] == 2));
+                expect(active, 4,
+                    reason: 'late capture cannot disable its successor');
+                expect(accepted(), isNull);
+                secondSign.complete();
+                await _routeUntil(tester, () => active == null && offered());
+                expect(markers, metadata);
+                expect(captures.toSet(), hasLength(4));
+                expect(
+                    wire.where((e) =>
+                        e['method'] == 'stemBind' || e['method'] == 'stemArm'),
+                    isEmpty);
+                expect(
+                    requests.where((p) => p.endsWith('/stems')), hasLength(2));
+                return;
+              } finally {
+                if (!secondSign.isCompleted) secondSign.complete();
+                for (final old in held) {
+                  if (!old.isCompleted) old.complete();
+                }
+              }
+            }
             final evidence = accepted()!;
             expect(evidence.trackId, track);
             expect(evidence.generation, row['generation']);
@@ -364,6 +508,61 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
         final toggle = _rk('queue_dj_stem_toggle');
         await _routeUntil(tester,
             () => tester.widget<OutlinedButton>(toggle).onPressed != null);
+        if (mode == 'held decoder A') {
+          // Delay delivery of the real isolate's open receipt. No changes to
+          // member bytes, decoder implementation or worker teardown protocol.
+          var delivered = false;
+          void Function()? deliver;
+          final gate = ZoneSpecification(
+              runUnary: <R, T>(self, parent, zone, callback, value) {
+            if (deliver == null &&
+                value is List &&
+                value.length == 2 &&
+                value.first == 'ready' &&
+                value.last is List) {
+              deliver = () {
+                if (delivered) return;
+                delivered = true;
+                parent.runUnary(zone, callback, value);
+              };
+              return null as R;
+            }
+            return parent.runUnary(zone, callback, value);
+          });
+          try {
+            await tester.runAsync(() => runZoned(
+                () => peer!.withIO(() async {
+                      await tester.tap(toggle);
+                    }),
+                zoneSpecification: gate));
+            await _routeUntil(tester, () => deliver != null);
+            final path = peer!.readyPaths.single;
+            expect(Directory(path).existsSync(), isTrue);
+            final cont = _rk('queue_dj_continue');
+            expect(tester.widget<FilledButton>(cont).onPressed, isNull);
+            await tester.runAsync(() => tester.tap(toggle));
+            await _routeUntil(tester,
+                () => tester.widget<FilledButton>(cont).onPressed != null);
+            await tester.runAsync(() => tester.tap(cont));
+            await _routeUntil(
+                tester,
+                () =>
+                    deferred &&
+                    find.text('Queue did not resume').evaluate().isNotEmpty);
+            expect(Directory(path).existsSync(), isTrue,
+                reason: 'worker still owns verified members');
+            expect(
+                wire.map((e) => e['method']), ['stemCapture', 'stemDisable']);
+            deliver!();
+            await _routeUntil(tester, () => !Directory(path).existsSync());
+            expect(
+                wire.map((e) => e['method']), ['stemCapture', 'stemDisable']);
+            return;
+          } finally {
+            // Even on an assertion failure the worker must receive its ready receipt.
+            deliver?.call();
+          }
+        }
         await tester.runAsync(() => peer!.withIO(() async {
               await tester.tap(toggle);
               for (var i = 0;
@@ -374,6 +573,36 @@ void _qualifiedStemCases(TestWidgetsFlutterBinding binding) {
             }));
         expect(wire.map((r) => r['method']), contains('stemArm'));
         await _routeFrames(tester);
+        if (mode == 'close failure A') {
+          final original = Directory(peer!.readyPaths.single);
+          // The native worker is already ready. Only move our unique fixture
+          // directory; release must now surface its real deletion failure.
+          final moved = original.renameSync('${original.path}-moved');
+          final prior = FlutterError.onError;
+          final reports = <FlutterErrorDetails>[];
+          FlutterError.onError = (details) {
+            if (details.exception case PathNotFoundException(:final path)
+                when path == original.path &&
+                    details.library == 'signed Queue DJ') {
+              reports.add(details);
+            } else {
+              prior?.call(details);
+            }
+          };
+          try {
+            await tester.runAsync(() => tester.tap(toggle));
+            await _routeUntil(tester, () => reports.isNotEmpty);
+            expect(reports, hasLength(1));
+            expect(reports.single.context.toString(),
+                contains('closing a retired stem decoder'));
+            expect(wire.last['method'], 'stemDisable');
+            expect(tester.widget<OutlinedButton>(toggle).onPressed, isNotNull);
+          } finally {
+            FlutterError.onError = prior;
+            moved.deleteSync(recursive: true);
+          }
+          return;
+        }
         for (var r = 0; r < 5; r++) {
           await tester.runAsync(() =>
               tester.tap(_rk('queue_dj_stem_a_${signedQueueStemRoles[r]}')));

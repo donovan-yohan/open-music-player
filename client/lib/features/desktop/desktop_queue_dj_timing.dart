@@ -8,12 +8,9 @@ import '../../core/api/api_client.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
 import '../../core/engine/tempo_automation.dart';
 import '../../core/storage/secure_storage.dart';
-import '../../core/stems/prepared_stem_manifest.dart';
 import 'desktop_queue_dj_beats.dart';
 import 'desktop_queue_dj_visit.dart';
 
-/// Retaining an observation does not retain the account, route or assignment.
-typedef DeckStemObservation = MeasuredStemPublication? Function();
 typedef DeckStemObservations = ({
   DeckStemObservation? a,
   DeckStemObservation? b
@@ -68,7 +65,7 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
 
   void _retire(DesktopDjSlot slot) {
     final read = _admitted.remove(slot);
-    if (read != null && read.pending) read.cancel.cancel();
+    read?.cancel.cancel();
   }
 
   void _retireAll() {
@@ -135,7 +132,13 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
   DesktopDjBeatGrid? _reconcile(DesktopDjSlot slot) {
     final read = _admitted[slot];
     if (read != null) {
-      if (_current(slot, read)) return read.grid;
+      if (_current(slot, read)) {
+        if (read.refreshStems && _budget.acquire(slot)) {
+          read.refreshStems = false;
+          unawaited(_fetch(slot, read, _budget, stemsOnly: true));
+        }
+        return read.grid;
+      }
       _retire(slot);
     }
     if (!_onRoute) return null;
@@ -160,15 +163,16 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
   }
 
   Future<void> _fetch(
-      DesktopDjSlot slot, _TimingRead read, _TimingBudget budget) async {
+      DesktopDjSlot slot, _TimingRead read, _TimingBudget budget,
+      {bool stemsOnly = false}) async {
     try {
       await Future.wait([
-        if (read.source.timingSource != null) _fetchGrid(slot, read),
+        if (!stemsOnly && read.source.timingSource != null)
+          _fetchGrid(slot, read),
         if (read.source.supportsStemDiscovery)
           _fetchStemObservation(slot, read),
       ]);
     } finally {
-      read.pending = false;
       budget.release(slot);
     }
   }
@@ -180,7 +184,17 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
       final evidence = await read.source
           .discoverStemPublication(read.api, read.auth, read.cancel, current);
       if (evidence != null && current()) {
-        read.observation = () => current() ? evidence : null;
+        late final DeckStemObservation observation;
+        bool ownsObservation() =>
+            current() && identical(read.observation, observation);
+        observation =
+            DeckStemObservation(() => ownsObservation() ? evidence : null, () {
+          if (!ownsObservation()) return;
+          read.observation = null;
+          read.refreshStems = true;
+          _schedule(); // Metadata only. A fresh gesture must request members.
+        });
+        read.observation = observation;
         _schedule();
       }
     } on Exception {
@@ -305,7 +319,7 @@ final class _TimingRead {
   final ApiClient api;
   final AuthSessionScope auth;
   final cancel = CancelToken();
-  bool pending = true;
+  bool refreshStems = false;
   DesktopDjBeatGrid? grid;
   DeckStemObservation? observation;
 }

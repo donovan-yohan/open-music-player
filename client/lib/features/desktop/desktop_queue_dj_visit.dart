@@ -13,6 +13,14 @@ import '../../core/auth/auth_state.dart';
 import '../../core/stems/prepared_stem_manifest.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
 
+/// A retained handle can read or reject only its own scoped discovery result.
+final class DeckStemObservation {
+  DeckStemObservation(this._read, this.invalidate);
+  final MeasuredStemPublication? Function() _read;
+  final VoidCallback invalidate;
+  MeasuredStemPublication? call() => _read();
+}
+
 typedef DesktopDjLibraryAssignment = ({
   String title,
   String? artist,
@@ -381,7 +389,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       _stemGains[(slot, role)] ?? 1;
 
   VoidCallback? toggleStems(
-      Map<DesktopDjSlot, MeasuredStemPublication? Function()> observations) {
+      Map<DesktopDjSlot, DeckStemObservation> observations) {
     final existing = _stems;
     if (existing != null) {
       return () {
@@ -438,7 +446,10 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _changed();
       };
       _run(() async {
-        if (!await controls.start() && identical(_stems, controls)) {
+        if (!await controls.start(
+                onPublicationChanged: (slot) =>
+                    observations[slot]?.invalidate()) &&
+            identical(_stems, controls)) {
           _withdrawStems();
         }
       }, preserveStems: true);

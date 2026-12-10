@@ -84,7 +84,7 @@ extension PreparedStemManifestResolution on StemsService {
     PreparedStemManifest.validateRequest(
         trackId, channelSet, expectedSourceFileHash, expectedGeneration,
         sourceRevision: sourceRevision);
-    final scope = originatingSession ?? _apiClient.captureAuthSession();
+    final scope = originatingSession ?? _apiClient.captureRequestAuthSession();
     void requireCurrent() {
       if (!_apiClient.acceptsAuthSession(scope)) {
         throw StateError('Prepared stem read session retired');

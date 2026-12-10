@@ -119,7 +119,8 @@ final class SignedQueueStemReader {
       MeasuredStemPublication entry,
       String measuredHash,
       int extent,
-      bool Function() current) async {
+      bool Function() current,
+      {void Function()? onPublicationChanged}) async {
     final track = entry.trackId;
     void guard() {
       if (!current() ||
@@ -144,8 +145,18 @@ final class SignedQueueStemReader {
         !api.acceptsAuthSession(binding.authScope)) {
       throw StateError('Signed playback revision changed');
     }
-    final manifest = await StemsService(api).getObservedManifest(entry,
-        originatingSession: account, slotIntent: intent, now: now?.call());
+    final PreparedStemManifest manifest;
+    try {
+      manifest = await StemsService(api).getObservedManifest(entry,
+          originatingSession: account, slotIntent: intent, now: now?.call());
+    } on ApiException catch (error) {
+      if (error.statusCode == 409 &&
+          error.errorCode == 'STEMS_PUBLICATION_CHANGED') {
+        guard();
+        onPublicationChanged?.call();
+      }
+      rethrow;
+    }
     guard();
     if (!manifest.hasMeasuredReconstruction ||
         !manifest.pinnedProducer ||
@@ -157,24 +168,39 @@ final class SignedQueueStemReader {
       throw StateError('Unqualified stem origin');
     }
     final lease = await assets.acquire(manifest, cancelToken: intent);
+    final NativeStemDecoder decoder;
     try {
       guard();
-      final decoder = NativeStemDecoder(
+      decoder = NativeStemDecoder(
           lease: lease,
           libraryPath: decoderLibrary,
           maxWindowFrames: 16384,
           cancelToken: intent);
-      try {
-        await decoder.ready;
-        guard();
-        return decoder;
-      } catch (_) {
-        await decoder.close();
-        rethrow;
-      }
     } finally {
+      // Construction retains synchronously. The worker's close now owns the
+      // final deletion, even when the visit retires before ready.
       await lease.release();
     }
+    try {
+      await decoder.ready;
+      guard();
+      return decoder;
+    } catch (_) {
+      await _closeStemDecoder(decoder);
+      rethrow;
+    }
+  }
+}
+
+Future<void> _closeStemDecoder(NativeStemDecoder decoder) async {
+  try {
+    await decoder.close();
+  } catch (error, stack) {
+    FlutterError.reportError(FlutterErrorDetails(
+        exception: error,
+        stack: stack,
+        library: 'signed Queue DJ',
+        context: ErrorDescription('while closing a retired stem decoder')));
   }
 }
 
@@ -255,6 +281,10 @@ final class SignedQueueStemControls {
   final bool Function() _visitCurrent;
   final _intent = CancelToken();
   final _decoders = <DesktopDjSlot, NativeStemDecoder>{};
+  // Runner may have accepted capture even if its numeric attempt reply was
+  // lost. Only this capture on this transport token may be withdrawn then.
+  final _captureId = _newSignedQueueId();
+  bool _captureSent = false;
   int? _attempt;
   bool _admitted = false;
   Timer? _refillTimer;
@@ -278,19 +308,21 @@ final class SignedQueueStemControls {
     _intent.cancel('Queue stems retired');
     _refillTimer?.cancel();
     _account.changes.removeListener(_observeAccount);
+    if (_captureSent) unawaited(_disable(_attempt));
     for (final decoder in _decoders.values) {
-      unawaited(decoder.close());
+      unawaited(_closeStemDecoder(decoder));
     }
     _decoders.clear();
-    if (_attempt case final int attempt) unawaited(_disable(attempt));
     final notify = onRetired;
     onRetired = null;
     notify?.call();
   }
 
-  Future<void> _disable(int attempt) async {
+  Future<void> _disable(int? attempt) async {
     try {
-      await _owner._command('stemDisable', {'attempt': attempt});
+      await _owner._command('stemDisable', {
+        if (attempt != null) 'attempt': attempt else 'captureId': _captureId,
+      });
     } catch (_) {
       /* A retired/closed Runner lease can refuse this exact attempt. */
     }
@@ -350,9 +382,21 @@ final class SignedQueueStemControls {
     }
   }
 
-  Future<bool> start() async {
+  // Withdrawal releases the visit's input lane, not the decoder's file lease.
+  // The background continuation still drains its resources and checks _current
+  // before adopting a decoder or submitting anything else to Runner.
+  Future<bool> start({void Function(DesktopDjSlot)? onPublicationChanged}) =>
+      Future.any([
+        _activate(onPublicationChanged),
+        _intent.whenCancel.then((_) => false)
+      ]);
+
+  Future<bool> _activate(
+      void Function(DesktopDjSlot)? onPublicationChanged) async {
     try {
-      final capture = await _call('stemCapture', {});
+      if (!_current) return false;
+      _captureSent = true;
+      final capture = await _call('stemCapture', {'captureId': _captureId});
       final id = capture['attempt'];
       if (capture['status'] != 'captured' || id is! int || id <= 0) {
         throw _SignedQueue._badReceipt();
@@ -395,9 +439,10 @@ final class SignedQueueStemControls {
             _publications[entry.key]!,
             'sha256:$raw',
             extent,
-            () => _current);
+            () => _current,
+            onPublicationChanged: () => onPublicationChanged?.call(entry.key));
         if (!_current) {
-          await decoder.close();
+          await _closeStemDecoder(decoder);
           throw StateError('Retired stem decoder');
         }
         _decoders[entry.key] = decoder;
