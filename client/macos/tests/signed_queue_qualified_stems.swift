@@ -12,7 +12,7 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
 @main private enum Probe {
   static func main() throws {
     let args = CommandLine.arguments
-    require(args.count == 4 || (args.count == 5 && ["--bridge", "--discover", "--master", "--mp3", "--loop-range", "--stereo-eof"].contains(args[4])), "usage: probe <no-HAL image> <qualified pair input> <fresh verified decode output>")
+    require(args.count == 4 || (args.count == 5 && ["--bridge", "--discover", "--master", "--mp3", "--loop-range", "--stereo-eof", "--paused-b-eof", "--vacated-b-eof", "--stem-refusal", "--jog-admission"].contains(args[4])), "usage: probe <no-HAL image> <qualified pair input> <fresh verified decode output>")
     let image = URL(fileURLWithPath: args[1]).resolvingSymlinksInPath()
     let fixture = URL(fileURLWithPath: args[2], isDirectory: true)
     let wav = fixture.appendingPathComponent("A/source.wav")
@@ -20,8 +20,10 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
     let originals = try [wav, wavB].map { try findWaveSamples(Data(contentsOf: $0)) }
     let roles = ["vocals", "melody", "bass", "kick", "perc"]
     let mp3 = args.last == "--mp3"
-    let stereoEOF = args.last == "--stereo-eof"
-    let discovery = args.last == "--discover" || mp3, masterOnly = args.last == "--master" || mp3 || stereoEOF
+    let stereoEOF = args.last == "--stereo-eof", pausedB = args.last == "--paused-b-eof", vacatedB = args.last == "--vacated-b-eof"
+    let refusal = args.last == "--stem-refusal", jog = args.last == "--jog-admission"
+    let boundaryProbe = stereoEOF || pausedB || vacatedB || refusal || jog
+    let discovery = args.last == "--discover" || mp3, masterOnly = args.last == "--master" || mp3 || stereoEOF || refusal || jog
     let pcm: [[Data]] = discovery ? [] : try ["A","B"].map { side in try roles.map { role in
       try Data(contentsOf: URL(fileURLWithPath: args[3]).appendingPathComponent("\(side)/\(role).f32"))
     } }
@@ -45,7 +47,7 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
     // Mirror the window foreground notification; no MIDI endpoint is attached.
     let control = FLX4TransportControl()
     let binding = UUID()
-    if stereoEOF { control.setBinding(binding) }
+    if boundaryProbe { control.setBinding(binding) }
     control.setForeground(true)
     let runner = SignedQueueTransport.forNoHALTests(control: control, load: { api })
     let idle = SignedQueueTransport(control: FLX4TransportControl(), load: { fatalError("a stale lease cannot load native") })
@@ -64,23 +66,55 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
       case .failure(let error): throw NSError(domain: "\(method):\(error.code)", code: Int(error.nativeResult ?? 0))
       }
     }
-    if stereoEOF {
+    if boundaryProbe {
       // Withhold the input poll across a real crossing on the sealed source.
       // A callback that extends beyond EOF rejects the alternate return. Its
       // automatic page cleanup must not change the frontier owed to Close.
       let extent = originals[0].count / 4
-      let prepared = try wire("prepare", ["path":wav.path, "localFileAuthorized":true,
-        "sourceId":ids[0], "generation":5, "baseRate":1.0])
+      var prepare: Wire = ["path":wav.path, "localFileAuthorized":true, "sourceId":ids[0], "generation":5, "baseRate":1.0]
+      if !masterOnly { prepare["headphoneOutput"] = ["uid":"fixture:flx4", "nominalRateHz":48000] }
+      let prepared = try wire("prepare", prepare)
       let token = prepared["token"] as! String
       @discardableResult func send(_ method: String, _ args: Wire = [:], pump: Bool = false) throws -> Wire {
         try wire(method, args.merging(["token":token]) { $1 }, pump:pump)
       }
       let active = try send("activate", ["sourceFrame":Double(extent - 4096)], pump:true)
-      require(active["transportCueVersion"] as? Int == 1 && active["pflInputVersion"] == nil, "stereo CUE")
-      try wire("flx4RouteAuthority", ["active":true]); try send("play", pump:true)
+      require(active["transportCueVersion"] as? Int == 1 && (active["pflInputVersion"] == nil) == masterOnly, "endpoint CUE/PFL shape")
+      try wire("flx4RouteAuthority", ["active":true])
+      if pausedB || vacatedB {
+        let b = SignedQueueTransport.DeckBSource(source: UInt64(ids[1]), generation: 6)
+        func waitB(_ ready: (SignedQueueTransport.DeckBReceipt) -> Bool) throws {
+          let limit = DispatchTime.now() + .seconds(3)
+          while !ready(try runner.deckB(token, .observe(b))) {
+            require(DispatchTime.now() < limit, "B setup"); tick(); Thread.sleep(forTimeInterval: 0.001)
+          }
+        }
+        guard case .staged = try runner.deckB(token, .stage(b, wavB, 1, NSObject())) else { fatalError("stage B") }
+        try waitB { if case .primed = $0 { return true }; return false }
+        guard case .submitted = try runner.deckB(token, .commit(b)) else { fatalError("commit B") }
+        try waitB { if case .cursor(let c) = $0 { return c.ready && !c.playing && c.sourceFrame == 0 }; return false }
+        if vacatedB {
+          guard case .submitted = try runner.deckB(token, .detach(b)) else { fatalError("detach B") }
+          try waitB { if case .drained = $0 { return true }; return false }
+        }
+      }
+      try send("play", pump:true)
+      let captureID = UUID().uuidString.lowercased()
+      if refusal {
+        // Dart can lose the attempt reply. Only its original capture UUID can
+        // cancel that attempt without the number, never a later one.
+        let lost = UUID().uuidString.lowercased()
+        require(try send("stemCapture", ["captureId":lost])["status"] as? String == "captured", "admit unobserved capture")
+        require(try send("stemDisable", ["captureId":lost])["status"] as? String == "disabled", "retire without attempt number")
+        let fresh = try send("stemCapture", ["captureId":captureID]); require(fresh["status"] as? String == "captured", "same-assignment recovery")
+        do { try send("stemDisable", ["captureId":lost]); require(false,"late cancellation spent new capture") }
+        catch { require((error as NSError).domain == "stemDisable:stale_stem_attempt", "old UUID refused") }
+        try send("stemDisable", ["attempt":fresh["attempt"]!])
+      }
       let cap = try send("stemCapture"), attempt = number(cap,"attempt")
       let slots = cap["slots"] as! [Wire], key = slots[0]
-      require(number(slots[1],"sourceId") == 0, "B is vacant")
+      require(number(slots[1],"sourceId") == (pausedB ? ids[1] : 0) &&
+        (!vacatedB || number(slots[1],"generation") == 6), "captured exact B assignment or vacancy")
       func cursor() throws -> Int {
         let read = try send("djDeckFrame", ["slot":"A", "outputEpoch":cap["outputStreamEpoch"]!,
           "sourceId":ids[0], "generation":5, "assignmentSequence":key["assignmentSequence"]!])
@@ -98,17 +132,66 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
         "members":pcm[0].map { $0.subdata(in:first*8..<extent*8).base64EncodedString() }])
       require(try send("stemArm", ["attempt":attempt])["status"] as? String == "admitted", "armed")
       try apply("stemGain", ["slot":0, "role":2, "gain":0.0]); tick(480)
-      let start = try cursor(); tick(97); var changed = [false,false]
-      for i in 0..<194 {
-        let index = start*2+i
-        let raw = originals[0].withUnsafeBytes { Double(Int16(littleEndian:$0.loadUnaligned(fromByteOffset:2*index,as:Int16.self))) / 32768 }
-        let bass = pcm[0][2].withUnsafeBytes { Double($0.loadUnaligned(fromByteOffset:4*index,as:Float.self)) }
-        let actual = sample(UInt32(i))
-        require(actual.bitPattern == Float(raw-bass).bitPattern, "settled stereo bass cut")
-        changed[i%2] = changed[i%2] || actual != Float(raw)
+      func master(_ frame: Int, _ channel: Int) -> Float { sample(UInt32(frame*(masterOnly ? 2 : 4)+channel)) }
+      func raw(_ index: Int) -> Float { originals[0].withUnsafeBytes {
+        Float(Int16(littleEndian:$0.loadUnaligned(fromByteOffset:2*index,as:Int16.self))) / 32768 } }
+      func checkCut(_ wet: Bool) throws {
+        let start = try cursor(); tick(97); var changed = [false,false]
+        for i in 0..<194 {
+          let index = start*2+i, dry = raw(index)
+          let bass = pcm[0][2].withUnsafeBytes { Double($0.loadUnaligned(fromByteOffset:4*index,as:Float.self)) }
+          let actual = master(i/2,i%2)
+          require(actual.bitPattern == (wet ? Float(Double(dry)-bass) : dry).bitPattern, "returned bass cut=\(wet)")
+          changed[i%2] = changed[i%2] || Float(Double(dry)-bass) != dry
+        }
+        require(changed.allSatisfy { $0 }, "distinguishable cut on each channel")
       }
-      require(changed.allSatisfy { $0 }, "distinguishable cut on each channel")
-      while try cursor() < extent-32 { tick(UInt32(min(128, extent-32-(try cursor())))) }
+      try checkCut(true)
+      if jog {
+        var cmd = sq_transport_command_v1(source_id:UInt64(ids[0]), generation:5, gesture:1, event_order:1,
+          event_time_ns:0, value:1, operation:UInt32(SQ_TRANSPORT_RIM_STEP), reserved:0)
+        cmd.generation += 1
+        require(runner.submitNoHALJog(token,cmd) { true } == UInt32(SQ_TRANSPORT_STALE_SOURCE), "stale packet"); try checkCut(true)
+        cmd.generation -= 1
+        require(runner.submitNoHALJog(token,cmd) { false } == UInt32(SQ_TRANSPORT_BUSY), "lost packet admission"); try checkCut(true)
+        cmd.value = 100
+        require(runner.submitNoHALJog(token,cmd) { true } == UInt32(SQ_TRANSPORT_INVALID), "native refusal"); try checkCut(true)
+        cmd.value = 1
+        require(runner.submitNoHALJog(token,cmd) { true } == UInt32(SQ_TRANSPORT_OK), "admitted rim packet"); try checkCut(false)
+        require(try send("close")["drained"] as? Bool == true && reset() == 0, "drained jog fixture")
+        print("PASS stale, non-admitted and native-refused jog preserve the cut; admitted jog returns Original Mix"); return
+      }
+      if refusal {
+        // Valid page/assignment, but the current interpolation taps are outside it.
+        let reply = try send("stemRefill", ["attempt":attempt, "slot":0, "firstFrame":0, "frames":8,
+          "members":pcm[0].map { $0.prefix(64).base64EncodedString() }])
+        require(reply["status"] as? String == "submitted", "submitted uncovered refill")
+        let sequence = number(reply,"sequence"), observed: Wire = ["attempt":attempt,"sequence":sequence]
+        require(try send("stemObserve",observed)["status"] as? String == "pending", "not refused before callback"); tick()
+        for _ in 0..<2 {
+          let ack = try send("stemObserve",observed)
+          require(ack["status"] as? String == "refused" && number(ack,"attempt") == attempt && number(ack,"sequence") == sequence, "exact user refusal survives Retire")
+          tick() // Complete the internal Retire; it must not overwrite the user result.
+        }
+        do { try send("stemGain",["attempt":attempt,"slot":0,"role":2,"gain":0]); require(false,"refusal granted authority") }
+        catch { require((error as NSError).domain == "stemGain:stale_stem_attempt","withdrawn authority") }
+        for bad: Wire in [["attempt":attempt+1,"sequence":sequence], ["attempt":attempt,"sequence":sequence+1]] {
+          do { try send("stemObserve",bad); require(false,"foreign attempt or internal Retire receipt leaked") }
+          catch { require((error as NSError).domain == "stemObserve:stale_stem_attempt","exact refusal keys required") }
+        }
+        try checkCut(false)
+        let fresh = try send("stemCapture"); require(number(fresh,"attempt") != attempt,"fresh capture")
+        do { try send("stemObserve",observed); require(false,"old result in new capture") }
+        catch { require((error as NSError).domain == "stemObserve:stale_stem_attempt","retired capture") }
+        require(try send("close")["drained"] as? Bool == true && reset() == 0,"drained refusal fixture")
+        print("PASS callback-refused refill stays readable without a grant, including after internal Retire"); return
+      }
+      let limit = DispatchTime.now() + .seconds(3)
+      var last = try cursor()
+      while last < extent-32 {
+        require(DispatchTime.now() < limit, "EOF boundary stalled: cursor=\(last), target=\(extent-32)")
+        tick(UInt32(min(128,extent-32-last))); last = try cursor()
+      }
       let cue = try send("transportCueState", ["slot":"A", "targetFrame":Double(try cursor())])
       let visit: Wire = ["visit":Int64(1)]
       let idleInput = try send("flx4Input", visit)
@@ -122,10 +205,17 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
         }
         require(added != nil,"raw CUE packet"); _ = control.capture(UnsafePointer(list),binding:binding,openedAt:0,projectRaw:false)
       }
+      let originalFrontier = number(try send("snapshot"),"structuralSequence")
+      let crossing = try cursor(); require(crossing == extent-32, "exact crossing start")
       edge(true); tick(33)
+      for frame in 0..<33 { for ch in 0..<2 {
+        let expected: Float = crossing+frame < extent ? raw((crossing+frame)*2+ch) : 0
+        require(master(frame,ch).bitPattern == expected.bitPattern, "raw EOF crossing frame=\(frame) ch=\(ch)")
+      } }
       let until = DispatchTime.now() + .seconds(3); var eof: Wire
       repeat { eof = try send("snapshot"); require(DispatchTime.now() < until,"tagged crossing") } while eof["eof"] as? Bool != true
       let seq = number(eof,"structuralSequence"), probe: Wire = ["deferredCutoffSequence":seq]
+      require(seq == originalFrontier, "retirement changed the original crossing frontier")
       let retry = probe.merging(["terminalObservation":true]) { $1 }
       func deferred(_ fields: Wire) throws {
         let r = try send("close",fields)
@@ -139,7 +229,12 @@ private func number(_ w: Wire, _ key: String) -> Int64 { (w[key] as! NSNumber).i
       let close = try send("close",retry), final = close["snapshot"] as? Wire
       require(close["drained"] as? Bool == true && final?["structuralSequence"] as? Int64 == seq &&
         final?["eof"] as? Bool == true && calls(3) == 1 && reset() == 0,"one original EOF after release")
-      print("PASS stereo wet EOF: first and retry preserve raw CUE and the original frontier"); return
+      if !masterOnly {
+        let terminal = close["terminal"] as? Wire, peer = terminal?["slotB"] as? Wire
+        require(terminal?["onAir"] as? String == "AEnded" && terminal?["structuralSequence"] as? Int64 == seq &&
+          (pausedB ? peer?["sourceId"] as? Int64 == ids[1] && peer?["playing"] as? Bool == false : peer == nil), "exact returned AEnded with original peer: \(String(describing: terminal))")
+      }
+      print("PASS \(args.last!): raw crossing and silence, CUE first and retry on the original EOF frontier"); return
     }
     if args.count == 5 && args.last != "--loop-range" {
       var lease = "", attemptID: Int64 = 0, keys = [Wire]()

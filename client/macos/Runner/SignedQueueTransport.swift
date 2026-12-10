@@ -435,19 +435,21 @@ private final class SignedQueueStemIngress {
   }
   private struct Pending {
     let sequence, epoch: UInt64
+    let attemptID: UInt64? // Internal page retirement is not a user-command receipt.
     let slot: Int
     let operation: Int
     var next: Bound?
   }
   private struct Attempt {
     let id, epoch: UInt64
+    let captureID: UUID?
     let keys: [Key]
     var grant: UInt64 = 0
   }
   private var next: UInt64 = 0
   private var attempt: Attempt?
   private var pending: Pending?
-  private var settled: (sequence: UInt64, applied: Bool)?
+  private var settled: (attemptID: UInt64, sequence: UInt64, applied: Bool)?
   private var bound: [Bound?] = [nil, nil]
   // Native Retire drops the page but leaves its binding as the next Bind's
   // expected predecessor. This record owns no sample pointers.
@@ -516,7 +518,7 @@ private final class SignedQueueStemIngress {
       } else if p.operation != SQ_TRANSPORT_STEM_RETIRE {
         withdraw(host, owner, api)
       }
-      settled = (p.sequence, applied)
+      if let id = p.attemptID { settled = (id, p.sequence, applied) }
       pending = nil
     }
     if attempt == nil {
@@ -533,18 +535,20 @@ private final class SignedQueueStemIngress {
           }
           continue
         }
-        // Retire itself advances the structural frontier. A lone A's tagged
-        // EOF may still owe a first or retried CUE reservation on that exact
-        // frontier. The grant is already withdrawn; keep its page borrowed
-        // until drain, or resume normal retirement on a new traversal.
+        // A's tagged EOF can still certify Continue with a paused or vacant B.
+        // Retiring either page would advance the frontier owed to a CUE retry.
+        // A joined vacancy may retain its callback generation, not its source.
         let a = both.slots.0, b = both.slots.1.transport
-        if i == 0, old.epoch == epoch, old.key == keys[0], b.source_id == 0,
-          b.accepted_source_id == 0, a.transport.playing == 0,
+        if old.epoch == epoch, old.key == keys[i],
+          b.source_id == b.accepted_source_id, b.source_id == 0 || b.generation == b.accepted_generation,
+          b.playing == 0, a.transport.playing == 0,
+          a.transport.source_id != 0, a.transport.source_id == a.transport.accepted_source_id,
+          a.transport.generation == a.transport.accepted_generation,
           SignedQueueFileDriver.Sample(transport: a.transport, file: a.file).eof { continue }
         var c = command(epoch, i, keys[i], old.binding, SQ_TRANSPORT_STEM_RETIRE)
         var sequence: UInt64 = 0
         if api.submit(host, owner, &c, &sequence) == SQ_TRANSPORT_OK {
-          pending = Pending(sequence: sequence, epoch: epoch, slot: i, operation: SQ_TRANSPORT_STEM_RETIRE, next: nil)
+          pending = Pending(sequence: sequence, epoch: epoch, attemptID: nil, slot: i, operation: SQ_TRANSPORT_STEM_RETIRE, next: nil)
           return
         }
       }
@@ -571,10 +575,23 @@ private final class SignedQueueStemIngress {
       if let sequence { result["sequence"] = Int64(sequence) }
       return result
     }
+    // The caller may have lost Capture's reply. Its UUID is only a cleanup
+    // key on this lease, not authority to arm, bind or change a gain.
+    let captureID: UUID?
+    if let field = fields["captureId"] {
+      guard let text = field as? String, text.utf8.count == 36, let uuid = UUID(uuidString: text),
+        (method == "stemCapture" || method == "stemDisable"), fields["attempt"] == nil else {
+        throw SignedQueueError("invalid_arguments")
+      }
+      captureID = uuid
+    } else { captureID = nil }
     if method == "stemDisable" {
-      guard let id = integer("attempt"), id == attempt?.id else { throw SignedQueueError("stale_stem_attempt") }
+      guard let active = attempt,
+        captureID.map({ $0 == active.captureID }) ?? (integer("attempt") == active.id) else {
+        throw SignedQueueError("stale_stem_attempt")
+      }
       withdraw(host, owner, api)
-      return response("disabled", id)
+      return response("disabled", active.id)
     }
     guard let both = try snapshot() else { return ["status": "busy"] }
     service(host, owner, api, both)
@@ -586,7 +603,7 @@ private final class SignedQueueStemIngress {
         next < UInt64(Int64.max), epoch > 0, keys[0].assignment > 0 else { return ["status": "busy"] }
       settled = nil // Never relabel a prior operation with the fresh attempt.
       next += 1
-      attempt = Attempt(id: next, epoch: epoch, keys: keys)
+      attempt = Attempt(id: next, epoch: epoch, captureID: captureID, keys: keys)
       var reply = response("captured", next)
       reply["outputStreamEpoch"] = Int64(epoch)
       reply["slots"] = zip(keys, slots).map { key, slot -> [String: Any] in
@@ -597,6 +614,11 @@ private final class SignedQueueStemIngress {
         return value
       }
       return reply
+    }
+    // A callback refusal ends authority, not the observer's right to its result.
+    if method == "stemObserve", let settled, !settled.applied,
+      integer("attempt") == settled.attemptID, integer("sequence") == settled.sequence {
+      return response("refused", settled.attemptID, settled.sequence)
     }
     guard let active = attempt, integer("attempt") == active.id, active.keys == keys, active.epoch == epoch else {
       throw SignedQueueError("stale_stem_attempt")
@@ -609,7 +631,7 @@ private final class SignedQueueStemIngress {
     if method == "stemObserve" {
       guard let sequence = integer("sequence"), sequence != 0 else { throw SignedQueueError("invalid_arguments") }
       if pending?.sequence == sequence { return response("pending", active.id, sequence) }
-      guard let settled, settled.sequence == sequence else { throw SignedQueueError("stale_stem_receipt") }
+      guard let settled, settled.attemptID == active.id, settled.sequence == sequence else { throw SignedQueueError("stale_stem_receipt") }
       return response(settled.applied ? "applied" : "refused", active.id, sequence)
     }
     guard pending == nil else { return response("busy", active.id) }
@@ -659,7 +681,7 @@ private final class SignedQueueStemIngress {
     guard result == SQ_TRANSPORT_OK else {
       withdraw(host, owner, api); throw SignedQueueError("stem_submit_refused", nativeResult: result)
     }
-    pending = Pending(sequence: sequence, epoch: epoch, slot: i, operation: operation,
+    pending = Pending(sequence: sequence, epoch: epoch, attemptID: active.id, slot: i, operation: operation,
       next: candidate.map { Bound(epoch: epoch, key: keys[i], binding: old?.binding ?? sequence, page: $0) })
     return response("submitted", active.id, sequence)
   }
@@ -1454,12 +1476,14 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     if explicitlyCommitsPrimary, command.operation == SQ_TRANSPORT_TOP_BEGIN, !primaryPlayAdmitted {
       return transportBusy
     }
-    if owner == self.owner { withdrawStems() }
     var command = command
     var sequence: UInt64 = 0
     guard admit() else { return transportBusy }
     let result = api.control(host, owner, &command, &sequence)
-    if result == SQ_TRANSPORT_OK, sequence != 0 { recordManualMotion(command.operation) }
+    if result == SQ_TRANSPORT_OK, sequence != 0 {
+      if owner == self.owner { withdrawStems() }
+      recordManualMotion(command.operation)
+    }
     if result == SQ_TRANSPORT_OK, sequence != 0, command.operation == SQ_TRANSPORT_SET_BASE_SPEED {
       previousBase = baseRate
       tempoSequence = sequence
@@ -3822,6 +3846,14 @@ final class SignedQueueTransport {
                             discoverHeadphones: @escaping () -> [SignedQueueHeadphoneCandidate]? = { nil }) -> SignedQueueTransport {
     return SignedQueueTransport(control: control, legacyOutput: NoHALIncumbent(), timeout: timeout, load: load,
       discoverHeadphones: discoverHeadphones)
+  }
+
+  // Exercise a packet captured before the last owner-lane admission check.
+  func submitNoHALJog(_ token: String, _ command: sq_transport_command_v1, admit: () -> Bool) -> sq_transport_result? {
+    lane.sync {
+      guard let lease, lease.token == token, let claim = lease.claim else { return nil }
+      return flx4.withOwnedDriver(claim: claim) { $0.submitJog(owner: lease.driver.owner, command: command, admit: admit) }
+    }
   }
 
   // Hold staging independently of the native submission/route owner.

@@ -37,7 +37,10 @@ if learned := os.environ.get('SOUNDQ_LEARNED_STEM_PAIR'):
 PY
 grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$client/native/device_host" "$build/CMakeCache.txt"
 grep -Fxq 'SQ_DEVICE_FFI_FAKE_ONLY:BOOL=ON' "$build/CMakeCache.txt"
-grep -Fxq 'FETCHCONTENT_FULLY_DISCONNECTED:BOOL=ON' "$build/CMakeCache.txt"
+if ! grep -Fxq 'FETCHCONTENT_FULLY_DISCONNECTED:BOOL=ON' "$build/CMakeCache.txt"; then
+  printf '%s\n' 'Populate the fake-only build from pinned local archives, then reconfigure the same build with -DFETCHCONTENT_FULLY_DISCONNECTED:BOOL=ON (see client/macos/README.md, Optional developer replay).' >&2
+  exit 1
+fi
 work=$(mktemp -d "$TMPDIR/queue-five.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work" SOUNDQ_STEM_PROBE="$work/probe" SOUNDQ_STEM_OUTPUT="$work/decoded"
@@ -59,6 +62,8 @@ flutter test --no-pub test/fixtures/qualified_signed_stem_pair.dart test/prepare
 /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$SOUNDQ_STEM_PROBE" "$SOUNDQ_STEM_LIBRARY" "$SOUNDQ_STEM_PAIR" "$SOUNDQ_STEM_OUTPUT"
 /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$SOUNDQ_STEM_PROBE" "$SOUNDQ_STEM_LIBRARY" "$SOUNDQ_STEM_PAIR" "$SOUNDQ_STEM_OUTPUT" --loop-range
 if [[ -n ${SOUNDQ_LEARNED_STEM_PAIR:-} ]]; then
-  /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$SOUNDQ_STEM_PROBE" "$SOUNDQ_STEM_LIBRARY" "$SOUNDQ_LEARNED_STEM_PAIR" "$SOUNDQ_LEARNED_STEM_PAIR/oracle" --stereo-eof
+  for boundary in --stereo-eof --paused-b-eof --vacated-b-eof --stem-refusal --jog-admission; do
+    /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$SOUNDQ_STEM_PROBE" "$SOUNDQ_STEM_LIBRARY" "$SOUNDQ_LEARNED_STEM_PAIR" "$SOUNDQ_LEARNED_STEM_PAIR/oracle" "$boundary"
+  done
 fi
 flutter test --no-pub --dart-define=SOUNDQ_STEM_REPLAY=true --reporter=expanded test/signed_queue_core_test.dart --name 'desktop /queue qualified five roles|mounted dual-deck estimated stem callback'
