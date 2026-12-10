@@ -13,7 +13,7 @@ import 'native_playback_backend.dart';
 /// Discrete monitoring separates deck EOF from master EOF. A backend can
 /// require an additional certificate from the same drained output lifetime.
 typedef SignedNaturalCutoff = ({
-  Future<bool> Function() tryClose,
+  Future<bool> Function(void Function() whenRetryable) tryClose,
   bool Function() masterReturned
 });
 
@@ -354,14 +354,14 @@ class PlaybackEngine implements PlaybackEngineControls {
         (backend as SignedQueueNaturalCutoff).captureNaturalCutoff(clip);
     if (cutoff == null) return null; // Preserve ordinary stereo completion.
     return (
-      tryClose: () async {
+      tryClose: (whenRetryable) async {
         if (!identical(lease, _signed) ||
             lease.parked ||
             !lease.ownerCurrent()) {
           return false;
         }
         try {
-          if (!await cutoff.tryClose()) return false;
+          if (!await cutoff.tryClose(whenRetryable)) return false;
         } catch (_) {
           // No affirmative nonadmission: never resume input or ordinary audio.
           if (identical(lease, _signed)) parkSignedQueueBackend();

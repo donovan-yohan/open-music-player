@@ -377,12 +377,14 @@ final class _PairFixture {
       TestWidgetsFlutterBinding binding, String mode,
       {QueuePersistenceStore? persistence,
       bool activate = true,
+      RadioRequestFixture? radio,
       bool withDjBpm = false,
       SecureStorage? playedAuth,
       AudioArtifactDownloader? downloader,
       Future<Object?> Function(_PairWire wire, MethodCall call)? wrap}) async {
     final f = await _Fixture.create(binding,
         persistence: persistence,
+        radio: radio,
         playedAuth: playedAuth,
         djSourceBpm: withDjBpm ? 120 : null,
         downloader: downloader);

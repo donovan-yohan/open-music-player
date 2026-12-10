@@ -1358,21 +1358,25 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return read
   }
 
-  func reserveNaturalCutoff(_ route: UUID, flx4: FLX4TransportControl) throws -> Bool? {
+  func checkNaturalCutoff(_ route: UUID, flx4: FLX4TransportControl, reserving: Bool,
+                          expectedSequence: UInt64?) throws -> Bool? {
     guard let host else { throw SignedQueueError("not_active") }
     guard let v2 = api.twoSlot else {
       // No two-slot transport means no admissible two-slot physical CUE.
-      return flx4.reserveNaturalCutoff(route) { _, _, _ in false }
+      return expectedSequence == nil && flx4.checkNaturalCutoff(route, reserving: reserving) { _, _, _ in false }
     }
     // Native publication is read on the serial file owner, outside the packet lock.
     guard let both = try pollBoth(host, v2) else { return nil }
     let a = both.slots.0.transport, b = both.slots.1.transport
+    if let seq = expectedSequence, a.completed_structural_sequence != seq || a.accepted_structural_sequence != seq {
+      return false // An intervening command broke the original returned span.
+    }
     for (slot, t) in [(Self.slotA, a), (Self.slotB, b)] {
       if t.cueHeld { return false }
       if let (c, sequence, _) = cueAdmissions[slot], c.source_id == t.source_id,
         c.generation == t.generation, sequence > t.completed_structural_sequence { return false }
     }
-    return flx4.reserveNaturalCutoff(route) { slot, key, rev in
+    return flx4.checkNaturalCutoff(route, reserving: reserving) { slot, key, rev in
       let t = slot == .a ? a : b
       return t.source_id == key.source && t.generation == key.generation &&
         t.output_stream_epoch == key.outputEpoch && t.traversal_revision == rev
@@ -3306,7 +3310,8 @@ final class SignedQueueTransport {
     case pflOutputs
     case prepare(String, UInt64, UInt64, Double, HeadphoneOutput?, playedTicket: String?, recovery: PrepareKey?)
     case recoverPrepare(PrepareKey)
-    case activate(Double), snapshot, play, pause, seek(Double, Bool?), park, close(terminalObservation: Bool)
+    case activate(Double), snapshot(deferredSequence: UInt64?), play, pause, seek(Double, Bool?), park
+    case close(terminalObservation: Bool, expectedSequence: UInt64? = nil, retry: Bool = false)
     case playedRead(UInt64?), playedAck(UInt64?, through: Int64, final: Bool)
     case deckBAvailability(DeckBSource), deckB(DeckBRequest), unqualifiedDeckBPlayback
     case mixer(MixerRequest), flx4Input(Int64, nativeCrossfader: Bool, pflInput: Bool, browser: Int64?)
@@ -3364,6 +3369,7 @@ final class SignedQueueTransport {
     var operation: Operation?
     var automaticClose = false
     var terminalObservation = false
+    var deferredCutoffRoute: UUID?
     var replacedPrimary = false
     var continueCutoff: ContinueCutoff?
 
@@ -3843,7 +3849,7 @@ final class SignedQueueTransport {
     // input lifetime before staging, never from a reopened route.
     let cueInput: UUID?
     let mixInRoute = method == "mixerEntrance" || method == "mixerStartIncoming" ? flx4.captureDesktopTempoRoute() : nil
-    if case .close(true) = request { cueInput = flx4.cutoffRoute }
+    if case .close(true, _, _) = request { cueInput = flx4.cutoffRoute }
     else if case .loop(.submit) = request { cueInput = flx4.hotCueInputEpoch }
     else if case .pfl(.submit) = request { cueInput = flx4.hotCueInputEpoch }
     else if case .hotCue(let cue) = request, cue.requiresRoutedInput { cueInput = flx4.hotCueInputEpoch }
@@ -4207,14 +4213,21 @@ final class SignedQueueTransport {
       default: return nil
       }
     }
+    let deferred = id("deferredCutoffSequence")
+    if f["deferredCutoffSequence"] != nil && (deferred == nil ||
+        !(method == "snapshot" || method == "close" && flag("terminalObservation") == true)) { return nil }
     switch method {
-    case "snapshot": return .snapshot
+    case "snapshot": return .snapshot(deferredSequence: deferred)
     case "play": return .play
     case "pause": return .pause
     case "park": return .park
     case "close":
       guard f["terminalObservation"] == nil || flag("terminalObservation") != nil else { return nil }
-      return .close(terminalObservation: flag("terminalObservation") == true)
+      let observed = id("observedCutoffSequence")
+      guard f["observedCutoffSequence"] == nil ||
+        (observed != nil && deferred == nil && flag("terminalObservation") == true) else { return nil }
+      return .close(terminalObservation: flag("terminalObservation") == true,
+                    expectedSequence: deferred ?? observed, retry: deferred != nil)
     case "activate", "seek":
       guard let frame = number("sourceFrame")?.doubleValue, frame.isFinite, frame >= 0 else { return nil }
       if method == "activate" { return .activate(frame) }
@@ -4332,13 +4345,16 @@ final class SignedQueueTransport {
     }
     switch request {
     case .prepare, .recoverPrepare, .pflOutputs, .playedRead, .playedAck: break
-    case .close(let terminalObservation):
+    case .close(let terminalObservation, let expectedSequence, let retry):
       guard lease.closing == nil else { reply(.failure(ownedError("busy", lease))); return }
       // A Continue close fences new input, but neither flushes a gesture into
       // the callback nor detaches B before the incumbent drains.
       if terminalObservation {
         guard let route = cueInput else { reply(.failure(ownedError("invalid_arguments", lease))); return }
-        closeAtNaturalCutoff(lease, route: route, until: .now() + timeout, reply: reply)
+        guard !retry || lease.deferredCutoffRoute == route else {
+          reply(.success(["token": lease.token, "drained": false, "status": "deferred"])); return
+        }
+        closeAtNaturalCutoff(lease, route: route, until: .now() + timeout, expectedSequence: expectedSequence, reply: reply)
       } else {
         park(lease)
         startClose(lease, terminal: false, reply: reply)
@@ -4348,12 +4364,22 @@ final class SignedQueueTransport {
       park(lease)
       if shouldGate { lease.automaticClose = true }
       reply(.success(["parked": true]))
-    case .snapshot:
+    case .snapshot(let deferred):
       if lease.replacedPrimary {
         reply(.failure(ownedError("assignment_required", lease)))
       } else if lease.parked || lease.failure != nil {
         reply(.failure(lease.failure ?? ownedError("parked", lease)))
-      } else if let snapshot = lease.lastSnapshot, lease.active {
+      } else if var snapshot = lease.lastSnapshot, lease.active {
+        if let seq = deferred, let route = lease.deferredCutoffRoute, let claim = lease.claim {
+          // Read-only on the existing poll cadence. Do not consume a CUE,
+          // invalidate input stamps, or close until a separate reservation wins.
+          do {
+            let read = flx4.withOwnedDriver(claim: claim) { _ in
+              Result { try lease.driver.checkNaturalCutoff(route, flx4: self.flx4, reserving: false, expectedSequence: seq) }
+            }
+            snapshot["deferredCutoffReady"] = try read?.get() == true
+          } catch { reply(.failure(asError(error))); return }
+        }
         reply(.success(snapshot))
       } else {
         reply(.failure(ownedError("not_active", lease)))
@@ -4991,13 +5017,16 @@ final class SignedQueueTransport {
     tick()
   }
 
-  private func closeAtNaturalCutoff(_ lease: Lease, route: UUID, until: DispatchTime, reply: @escaping Reply) {
-    let deferred: [String: Any] = ["token": lease.token, "drained": false, "status": "deferred"]
+  private func closeAtNaturalCutoff(_ lease: Lease, route: UUID, until: DispatchTime, expectedSequence: UInt64?, reply: @escaping Reply) {
+    func deferCutoff() {
+      lease.deferredCutoffRoute = route // Only affirmative nonadmission can arm a read-only probe.
+      reply(.success(["token": lease.token, "drained": false, "status": "deferred"]))
+    }
     guard !stopped, self.lease === lease, lease.closing == nil, !lease.parked, !lease.replacedPrimary,
-      lease.claim != nil, route == flx4.cutoffRoute else { reply(.success(deferred)); return }
+      lease.claim != nil, route == flx4.cutoffRoute else { deferCutoff(); return }
     var decision: Bool? = false, failure: Error?
     let parked = park(lease, flushGestures: false, allowPark: {
-      do { decision = try lease.driver.reserveNaturalCutoff(route, flx4: self.flx4) }
+      do { decision = try lease.driver.checkNaturalCutoff(route, flx4: self.flx4, reserving: true, expectedSequence: expectedSequence) }
       catch { failure = error }
       return decision == true
     })
@@ -5007,9 +5036,9 @@ final class SignedQueueTransport {
       // A busy snapshot is not a CUE veto. Yield both owners and keep the
       // original lease/route; an explicit close or route retirement may win.
       lane.asyncAfter(deadline: .now() + .milliseconds(2)) { [self] in
-        closeAtNaturalCutoff(lease, route: route, until: until, reply: reply)
+        closeAtNaturalCutoff(lease, route: route, until: until, expectedSequence: expectedSequence, reply: reply)
       }
-    } else { reply(.success(deferred)) }
+    } else { deferCutoff() }
   }
 
   private func fault(_ lease: Lease, _ error: SignedQueueError) {

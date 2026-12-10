@@ -1,6 +1,71 @@
 part of 'macos_signed_queue_transport.dart';
 
+typedef SignedQueueEndIntent = ({
+  bool Function() current,
+  bool Function() selected
+});
+
+// One observed crossing on this lease. Polls can wake its owner, but only
+// the terminal certificate from an admitted drain authorizes Queue or Radio.
+final class _SplitEnd {
+  _SplitEnd(this.sample, this.intent, this.current);
+  final _Sample sample;
+  final SignedQueueEndIntent? intent;
+  final bool Function() current;
+  bool published = false, suppressed = false, deferred = false;
+  void Function()? retry;
+}
+
 extension on _SignedQueue {
+  void _observeSplitEnd(_Sample sample,
+      {required bool fresh, required bool deferredReady}) {
+    if (fresh && sample.eof && !sample.cueAudition) {
+      final peer = _peer, traversal = _peer?._sample?.traversal;
+      final intent = _captureEndIntent?.call();
+      bool current() {
+        final a = _accepted;
+        return !parked &&
+            !_legacyAFrozen &&
+            identical(clock.clip, clip) &&
+            (intent?.selected() ?? true) &&
+            (intent?.current() ?? true) &&
+            a != null &&
+            a.eof &&
+            !a.cueAudition &&
+            a.epoch == sample.epoch &&
+            a.traversal == sample.traversal &&
+            a.endCount == sample.endCount &&
+            // Native's returned natural span can extend through silence, but
+            // not through an intervening structural command on either deck.
+            a.sequence == sample.sequence &&
+            identical(peer, _peer) &&
+            (peer == null ||
+                peer.isCurrent &&
+                    !peer.playing &&
+                    peer._sample?.cueAudition == false &&
+                    peer._sample?.traversal == traversal);
+      }
+
+      _splitEnd = _SplitEnd(sample, intent, current);
+    }
+    final owed = _splitEnd;
+    if (owed == null) return;
+    if (!owed.current()) {
+      _splitEnd = null;
+    } else if (cueBlocksNaturalCutoff) {
+      owed.suppressed = true;
+    } else {
+      if (!owed.published) {
+        owed.published = true;
+        clock._completed.add(null);
+      } else if (!owed.deferred || deferredReady) {
+        final resume = owed.retry;
+        owed.retry = null;
+        resume?.call(); // Wake the original Queue command, not a second EOF.
+      }
+    }
+  }
+
   bool _isReturnedNaturalMaster(Object? raw, _Sample ended) {
     if (raw is! Map) return false;
     bool integer(Map row, String field, int value) =>

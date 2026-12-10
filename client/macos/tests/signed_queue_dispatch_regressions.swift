@@ -362,7 +362,7 @@ private struct ManualPickPCM {
                  "four-beat-a", "four-beat-b", "four-beat-old-a", "four-beat-old-b",
                  "flx4-pfl-raw-pending", "flx4-pfl-raw-issued", "flx4-pfl-raw-close-first", "flx4-pfl-raw-retired", "flx4-pfl-raw-explicit",
                  "flx4-pfl-raw-replaced", "flx4-pfl-raw-expired", "flx4-pfl-raw-future", "flx4-pfl-raw-stop",
-                 "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock",
+                 "flx4-pfl-raw-cutoff-clock", "flx4-pfl-raw-poll-clock", "flx4-pfl-raw-up-before-submit",
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -1558,6 +1558,10 @@ private struct ManualPickPCM {
               try route(false); try route(true); resume.signal()
               wait("old cutoff settled") { stale() != nil }
               need(try status(stale()!.get()) == "deferred" && calls(3)==0, "old cutoff cannot close reopened route")
+              let currentA = try dispatch("primarySnapshot", aWire).get()
+              let retry = automatic.merging(["deferredCutoffSequence":number(currentA,"structuralSequence")]) { _,new in new }
+              need(try status(dispatch("close",retry).get()) == "deferred" && calls(3)==0,
+                   "an outstanding retry cannot recapture the reopened route")
               try idle("retired offer")
               send([[0x81,0x0c,0], [0x91,0x0c,127]], at: old)
               send([[0x91,0x0c]]) // truncated MIDI packet
@@ -1573,6 +1577,26 @@ private struct ManualPickPCM {
               if mode == "flx4-pfl-raw-issued" { issued = try input("B") }
               let refused = try dispatch("close", automatic).get()
               need(refused["status"] as? String == "deferred" && refused["drained"] as? Bool == false && calls(3)==0, "natural close preserves physical CUE before drain")
+              if mode == "flx4-pfl-raw-up-before-submit" {
+                let a = try dispatch("primarySnapshot", aWire).get()
+                let probe = leased.merging(["deferredCutoffSequence":number(a,"structuralSequence")]) { _,new in new }
+                func clear() throws -> Bool? { try dispatch("snapshot", probe).get()["deferredCutoffReady"] as? Bool }
+                need(try clear() == false && calls(3) == 0, "pending raw Down still owns cutoff; probe must not park")
+                send([[0x81,0x0c,0]]) // never polled, never submitted, no new traversal
+                need(try clear() == true && calls(3) == 0, "raw Up releases only admission, not output")
+                let obsolete = automatic.merging(["observedCutoffSequence":number(a,"structuralSequence") - 1]) { _,new in new }
+                need(try status(dispatch("close", obsolete).get()) == "deferred" && calls(3) == 0,
+                     "a locally suppressed EOF cannot park a different structural frontier")
+                send([[0x91,0x0c,127]]) // A positive probe did not consume the B stamp.
+                let retry = probe.merging(["terminalObservation":true]) { _,new in new }
+                need(try status(dispatch("close", retry).get()) == "deferred" && calls(3) == 0,
+                     "late raw Down still wins at actual reservation")
+                send([[0x81,0x0c,0]])
+                let closed = try dispatch("close", retry).get()
+                need((closed["terminal"] as? Wire)?["onAir"] as? String == "AEnded" && calls(3) == 1,
+                     "same returned EOF and one actual drain")
+                print("PASS \(mode): raw Up before audition, same returned AEnded, one drain"); return
+              }
               let offer = try issued ?? input("B")
               need(offer["operation"] as? String == "cuePress", "same B offer survives")
               send([[0x91,0x54,127]])

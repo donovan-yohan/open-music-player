@@ -639,6 +639,21 @@ class QueueTimelineController {
     if (_nextQueueIndex() == null) _onSignedQueueEnd(clip);
   }
 
+  // A suppressed split-output crossing belongs to the selection and command
+  // that reached it, not the selection in effect when CUE eventually clears.
+  bool Function() captureSignedEndSelection() {
+    final clip = _currentClip(), model = _engine.model;
+    final selection = _selectionRevision, command = _signedCommandRevision;
+    final continuation = _continuationRevision;
+    return () =>
+        !_disposed &&
+        selection == _selectionRevision &&
+        command == _signedCommandRevision &&
+        continuation == _continuationRevision &&
+        identical(model, _engine.model) &&
+        identical(clip, _currentClip());
+  }
+
   void _onSignedQueueEnd(MixClip clip) {
     final revision = _signedCommandRevision;
     final continuation = _continuationRevision;
@@ -650,39 +665,41 @@ class QueueTimelineController {
         identical(model, _engine.model);
     bool incumbentCurrent() =>
         intentCurrent() && identical(clip, _currentClip());
-    if (!incumbentCurrent() || _engine.cueBlocksSignedNaturalCutoff) return;
+    if (!incumbentCurrent()) return;
     final cutoff = _engine.captureSignedNaturalCutoff(clip);
+    if (cutoff == null && _engine.cueBlocksSignedNaturalCutoff) return;
     final masterReturned = cutoff?.masterReturned;
     if (cutoff == null) _engine.parkSignedQueueBackend();
-    unawaited(_enqueueCommand(() async {
-      if (!incumbentCurrent()) return;
-      if (cutoff == null) {
-        await _engine.releaseSignedQueueBackend();
-      } else if (!await cutoff.tryClose()) {
-        return; // Packet or assignment won: this EOF owns no handback.
-      }
-      if (!incumbentCurrent()) return;
-      if (masterReturned?.call() == false) {
-        // A stopped final occurrence can be replayed by explicit Play. Do not
-        // publish queue exhaustion or select a successor without master EOF.
-        if (_nextQueueIndex() == null &&
-            _engine.positionMs == clip.timelineEndMs) {
-          _processingState = ProcessingState.completed;
-          _publishPlayerState();
-        }
-        return;
-      }
-      final next = _nextQueueIndex();
-      if (next == null) {
-        await _handleCompleted(signedNaturalEnd: clip);
-      } else {
-        await _skipToIndexAndResume(next, model,
-            () => intentCurrent() && masterReturned?.call() != false);
-      }
-    }, signedCommand: true)
-        .catchError((Object error) {
-      if (!_disposed) _engine.reportSignedQueueError(error);
-    }));
+    void attempt() => unawaited(_enqueueCommand(() async {
+          if (!incumbentCurrent()) return;
+          if (cutoff == null) {
+            await _engine.releaseSignedQueueBackend();
+          } else if (!await cutoff.tryClose(attempt)) {
+            return; // Release the command lane. Only this captured attempt can resume.
+          }
+          if (!incumbentCurrent()) return;
+          if (masterReturned?.call() == false) {
+            // A stopped final occurrence can be replayed by explicit Play. Do not
+            // publish queue exhaustion or select a successor without master EOF.
+            if (_nextQueueIndex() == null &&
+                _engine.positionMs == clip.timelineEndMs) {
+              _processingState = ProcessingState.completed;
+              _publishPlayerState();
+            }
+            return;
+          }
+          final next = _nextQueueIndex();
+          if (next == null) {
+            await _handleCompleted(signedNaturalEnd: clip);
+          } else {
+            await _skipToIndexAndResume(next, model,
+                () => intentCurrent() && masterReturned?.call() != false);
+          }
+        }, signedCommand: true)
+            .catchError((Object error) {
+          if (!_disposed) _engine.reportSignedQueueError(error);
+        }));
+    attempt();
   }
 
   PlaybackEngine get engine => _engine;

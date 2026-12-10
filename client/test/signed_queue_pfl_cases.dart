@@ -7,6 +7,16 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
     'wrong epoch',
     'paused peer',
     'pending B CUE',
+    'pending B CUE withdrawn',
+    'deferred then up',
+    'deferred withdrawn',
+    'deferred frontier changed',
+    'deferred EOF withdrawn',
+    'deferred detached peer',
+    'uncertain close',
+    'deferred account',
+    'tail deferred Next',
+    'tail deferred Radio',
     'retired peer',
     'view retired',
     'pause during close',
@@ -19,12 +29,19 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           closing = Completer<void>(),
           release = Completer<void>();
       final pressEntered = Completer<void>(), pressRelease = Completer<void>();
-      bool ended = false, viewCurrent = true;
+      final deferred = mode.contains('deferred');
+      final pendingCue = mode.startsWith('pending B CUE');
+      final radio =
+          mode.startsWith('tail deferred') ? RadioRequestFixture() : null;
+      bool ended = false, viewCurrent = true, clear = false, changed = false;
+      int deferredReads = 0, terminalCalls = 0;
       int eofReads = 0;
+      var withdrawEof = false;
+      MacosSignedQueueDeckB? peer;
       Map<Object?, Object?>? last;
       Map<String, dynamic>? peerCursor;
-      final p = await _PairFixture.create(binding, 'a', activate: false,
-          wrap: (wire, call) async {
+      final p = await _PairFixture.create(binding, 'a',
+          activate: false, radio: radio, wrap: (wire, call) async {
         final args = Map<String, Object?>.from(call.arguments as Map);
         seen.add(call.method);
         if (call.method == 'pflOutputs') {
@@ -44,13 +61,18 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
               {'uid': 'fixture:flx4', 'nominalRateHz': 48000});
           return wire.handle(MethodCall('prepare', args));
         }
-        if (mode == 'pending B CUE') {
+        if (call.method == 'deckBDetach' && mode == 'deferred detached peer') {
+          return {...args, 'status': 'drained'};
+        }
+        if (call.method == 'park') return {'parked': true};
+        if (call.method == 'close' && args['terminalObservation'] != true) {
+          return {
+            'token': args['token'],
+            'drained': true
+          }; // deliberate retirement
+        }
+        if (pendingCue) {
           switch (call.method) {
-            case 'close' when release.isCompleted:
-              return {
-                'token': args['token'],
-                'drained': true
-              }; // explicit teardown
             case 'activate':
               return {
                 ...await wire.handle(call) as Map,
@@ -79,11 +101,16 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         if (call.method == 'snapshot' && ended) {
           eofReads++;
           final base = await wire.handle(call) as Map;
+          if (terminalCalls > 0 && deferred) deferredReads++;
           return last = {
             ...base,
+            if (deferred && args.containsKey('deferredCutoffSequence'))
+              'deferredCutoffReady': clear,
+            if (changed)
+              'structuralSequence': (base['structuralSequence'] as int) + 1,
             'playing': false,
             'rendererPlaying': false,
-            'eof': true,
+            'eof': !withdrawEof,
             'naturalEndCount': 1,
             if (peerCursor != null)
               'structuralSequence': peerCursor['structuralSequence'],
@@ -93,8 +120,30 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           };
         }
         if (call.method == 'close') {
-          expectSync(
-              args, {'token': last!['token'], 'terminalObservation': true});
+          terminalCalls++;
+          expectSync(args, {
+            'token': last!['token'],
+            'terminalObservation': true,
+            if (pendingCue)
+              'observedCutoffSequence': last!['structuralSequence'],
+            if (deferred && terminalCalls > 1)
+              'deferredCutoffSequence': last!['structuralSequence']
+          });
+          if (mode == 'uncertain close') {
+            return {
+              'token': args['token'],
+              'drained': false,
+              'status': 'deferred',
+              'unexpected': true
+            };
+          }
+          if (deferred && terminalCalls == 1) {
+            return {
+              'token': args['token'],
+              'drained': false,
+              'status': 'deferred'
+            };
+          }
           closing.complete();
           await release.future;
           return {
@@ -143,6 +192,14 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         if (!release.isCompleted) release.complete();
       });
       final state = p.f.state;
+      final crossings = <String?>[];
+      final subscription = p.f.engine.signedQueueEnds
+          .listen((clip) => crossings.add(clip.queueItemId));
+      addTearDown(subscription.cancel);
+      if (radio != null) {
+        p.f.paths.overrides.addAll({90: null, 91: null});
+        state.setEndOfQueueMode(EndOfQueueMode.similarRadio);
+      }
       if (mode.startsWith('tail')) {
         await state.removeFromQueue(2);
         await state.removeFromQueue(1);
@@ -159,7 +216,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                   (mode != 'successor selection' || state.currentIndex == 0),
               naturalReturnViewCurrent: () => viewCurrent),
           true);
-      if (mode == 'pending B CUE') {
+      if (pendingCue) {
         final b = await p.load();
         peerCursor = p.wire._peerCursor!;
         final bank = state.captureSignedQueueHotCues(
@@ -177,19 +234,79 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           expect(seen, isNot(contains('park')));
           expect(state.signedQueueTransportInUse, true);
           expect(p.f.plays, hasLength(1));
+          if (mode == 'pending B CUE withdrawn') {
+            final original = state.endOfQueueMode;
+            state.setEndOfQueueMode(EndOfQueueMode.similarRadio);
+            state.setEndOfQueueMode(original); // same value, new user intent
+          }
           up();
+          pressRelease.complete(); // no FIFO admission, no new EOF
+          if (mode == 'pending B CUE withdrawn') {
+            final before = eofReads;
+            await _waitStraight(
+                () => bank.transportCue.ready && eofReads > before + 2, seen);
+            expect(terminalCalls, 0);
+            expect(crossings, isEmpty);
+            expect(p.f.plays, hasLength(1));
+            return;
+          }
+          await closing.future.timeout(const Duration(seconds: 2));
         } finally {
-          pressRelease.complete();
-          release.complete();
+          if (!pressRelease.isCompleted) pressRelease.complete();
           bank.dispose();
         }
-        return;
       }
       if (mode.endsWith('peer')) {
-        await p.load();
+        peer = await p.load();
         peerCursor = p.wire._peerCursor!;
       }
       ended = true;
+      if (mode == 'uncertain close') {
+        await _waitStraight(() => seen.contains('park'), seen);
+        expect(terminalCalls, 1);
+        expect(crossings, [state.snapshot.cues.first.queueItemId]);
+        expect(p.f.plays, hasLength(1));
+        return;
+      }
+      if (deferred) {
+        await _waitStraight(() => deferredReads >= 3, seen);
+        expect(terminalCalls, 1,
+            reason: 'unchanged blocker is not another Close');
+        expect(p.f.plays, hasLength(1));
+        expect(radio?.radioRequests ?? [], isEmpty);
+        if (mode == 'deferred account' || mode == 'tail deferred Next') {
+          if (mode == 'deferred account') {
+            await state.retireAccount();
+            expect(state.queue, isEmpty);
+          } else {
+            await state.skipToNext();
+            expect(state.currentIndex, 0);
+            expect(radio!.radioRequests, isEmpty);
+          }
+          expect(terminalCalls, 1);
+          expect(p.f.plays, hasLength(1));
+          return;
+        }
+        if (mode == 'deferred detached peer') {
+          expect(await peer!.detach(), true);
+          expect(peer.isCurrent, false);
+        }
+        changed = mode == 'deferred frontier changed';
+        withdrawEof = mode == 'deferred EOF withdrawn';
+        if (mode == 'deferred withdrawn') viewCurrent = false;
+        clear = true;
+        if (changed || !viewCurrent || withdrawEof || peer != null) {
+          final before = deferredReads;
+          await _waitStraight(() => deferredReads > before + 2, seen);
+          // Reopening the projection cannot re-adopt the old crossing.
+          viewCurrent = true;
+          withdrawEof = false; // same counter cannot recreate a withdrawn EOF
+          await _waitStraight(() => deferredReads > before + 5, seen);
+          expect(terminalCalls, 1);
+          expect(p.f.plays, hasLength(1));
+          return;
+        }
+      }
       await closing.future.timeout(const Duration(seconds: 3));
       expect(seen, isNot(contains('park')));
       expect(p.f.plays, hasLength(1));
@@ -200,11 +317,21 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
       await _waitStraight(() => !state.signedQueueTransportInUse, seen);
       if (mode == 'returned A' ||
           mode == 'paused peer' ||
-          mode == 'successor selection') {
+          mode == 'successor selection' ||
+          mode == 'pending B CUE' ||
+          mode == 'deferred then up') {
         await _waitStraight(() => p.f.plays.length == 2, seen);
         expect(state.currentIndex, 1);
+        expect(state.snapshot.currentCueId, state.snapshot.cues[1].cueId);
         expect(state.isPlaying, true);
         expect(p.f.plays.last.source, p.peerFile.uri);
+      } else if (mode == 'tail deferred Radio') {
+        await _waitStraight(() => p.f.plays.length == 2, seen);
+        expect(radio!.radioRequests, hasLength(1));
+        expect(radio.signingBatches, [
+          [91, 90]
+        ]);
+        expect(p.f.plays.last.source, Uri.parse('https://example.com/91.mp3'));
       } else if (mode == 'tail returned A') {
         await _waitStraight(
             () =>
@@ -227,7 +354,9 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         expect(p.f.plays.last.source, p.f.plays.first.source);
         expect(p.f.plays.last.at, 0);
       }
-      expect(seen.where((m) => m == 'close'), hasLength(1));
+      expect(seen.where((m) => m == 'close'), hasLength(deferred ? 2 : 1));
+      expect(crossings, [state.snapshot.cues.first.queueItemId],
+          reason: 'a retry is not a new EOF');
     });
   }
   for (final mode in [

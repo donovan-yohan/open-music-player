@@ -712,9 +712,9 @@ final class FLX4TransportControl {
   }
 
   var cutoffRoute: UUID { inbox.cutoffRoute }
-  func reserveNaturalCutoff(_ route: UUID, matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
+  func checkNaturalCutoff(_ route: UUID, reserving: Bool, matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.reserveNaturalCutoff(route, matches: matches)
+    return inbox.checkNaturalCutoff(route, reserving: reserving, matches: matches)
   }
   var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
 
@@ -1246,8 +1246,8 @@ final class FLX4TransportControl {
       return submit() // Same packet lock as down/up; no polling or native read under it.
     }
     var cutoffRoute: UUID { lock.lock(); defer { lock.unlock() }; return routeRequest }
-    func reserveNaturalCutoff(_ route: UUID,
-                              matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
+    func checkNaturalCutoff(_ route: UUID, reserving: Bool,
+                            matches: (BasicSlot, FLX4MixerStripKey, Int64) -> Bool) -> Bool {
       lock.lock(); defer { lock.unlock() }
       guard route == routeRequest else { return false }
       let now = clock()
@@ -1261,7 +1261,7 @@ final class FLX4TransportControl {
         !discreteIssued.values.contains(where: { blocks($0, issued: true) }) else { return false }
       // Linearization point: captureBasic can no longer stamp a new down. The
       // owner lane finishes parking before another poll can rearm either stamp.
-      basicA = nil; basicB = nil
+      if reserving { basicA = nil; basicB = nil }
       return true
     }
     var transportCueContacts: [String: String] {

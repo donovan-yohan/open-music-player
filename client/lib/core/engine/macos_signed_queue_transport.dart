@@ -295,7 +295,7 @@ final class MacosSignedQueueTransport {
     SignedQueuePlayedLoad? played,
     bool measureFullSource = false,
     SignedQueueHeadphoneOutput? headphoneOutput,
-    bool Function() Function()? captureEndIntent,
+    SignedQueueEndIntent Function()? captureEndIntent,
     SignedStraightQueuePlan? straight,
   }) async {
     if (!macosSignedQueueEnabled || hasCustody || !stillCurrent()) return null;
@@ -1379,7 +1379,8 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   final Uri? ordinaryRollbackRemoteUri;
   final bool measureFullSource;
   final SignedQueueHeadphoneOutput? headphoneOutput;
-  final bool Function() Function()? _captureEndIntent;
+  final SignedQueueEndIntent Function()? _captureEndIntent;
+  _SplitEnd? _splitEnd;
   final _errors = StreamController<Object>.broadcast();
   final _pins = <PlaybackCacheLease>{};
   final pollInterval = MacosSignedQueueTransport._pollInterval;
@@ -1468,6 +1469,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
 
   void _fenceLegacyPrimary() {
     _legacyAFrozen = true;
+    _splitEnd = null;
     if (_straight?.promoted != true) {
       _poll?.cancel();
       _poll = null;
@@ -1713,8 +1715,16 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         return;
       }
       if (!identical(clock.clip, clip)) return;
-      final reply = await _command('snapshot');
-      if (!parked && revision == _revision) _accept(_readSample(reply));
+      final owed = _splitEnd;
+      final reply = await _command('snapshot', {
+        if (owed != null && owed.deferred)
+          'deferredCutoffSequence': owed.sample.sequence,
+      });
+      if (!parked && revision == _revision) {
+        _accept(_readSample(reply),
+            deferredReady: identical(owed, _splitEnd) &&
+                reply['deferredCutoffReady'] == true);
+      }
     } catch (error) {
       if (!parked && revision == _revision) {
         park();
@@ -1737,16 +1747,21 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
         sample.endCount >= previous.endCount;
   }
 
-  void _accept(_Sample sample) {
+  void _accept(_Sample sample, {bool deferredReady = false}) {
     if (!_follows(sample)) return;
+    final previous = _accepted!;
     _accepted = sample;
+    if (headphoneOutput != null) {
+      clock.accept(sample, allowCompletion: false);
+      _observeSplitEnd(sample,
+          fresh: sample.endCount > previous.endCount,
+          deferredReady: deferredReady);
+      return;
+    }
     clock.accept(
       sample,
       allowCompletion: !cueBlocksNaturalCutoff &&
-          (_peer == null ||
-              (headphoneOutput != null &&
-                  _peer!.isCurrent &&
-                  !_peer!.playing)) &&
+          _peer == null &&
           _straight?.current != true,
     );
   }
@@ -1987,55 +2002,63 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   @override
   SignedNaturalCutoff? captureNaturalCutoff(MixClip ended) {
     if (headphoneOutput == null) return null;
-    final intent = _captureEndIntent?.call();
-    final sample = _accepted;
+    final owed = _splitEnd;
     bool returned = false;
-    Future<bool> attempt() async {
-      final current = _accepted;
-      if (parked ||
+    Future<bool> attempt(void Function() whenRetryable) async {
+      if (owed == null ||
+          !identical(owed, _splitEnd) ||
           !identical(clip, ended) ||
-          _legacyAFrozen ||
-          !_activated ||
-          cueBlocksNaturalCutoff ||
-          sample == null ||
-          current == null ||
-          current.epoch != sample.epoch ||
-          current.traversal != sample.traversal ||
-          current.endCount != sample.endCount ||
-          !current.eof ||
-          current.playing ||
-          current.rendererPlaying ||
-          current.frame != _frames ||
-          current.endCount == 0) {
+          !owed.current() ||
+          !owed.published) {
         return false;
       }
-      final reply = await _command('close', {'terminalObservation': true});
+      if (cueBlocksNaturalCutoff) {
+        owed.suppressed = true;
+        owed.retry = whenRetryable; // A local down raced completion delivery.
+        return false;
+      }
+      final current = _accepted!;
+      final reply = await _command('close', {
+        'terminalObservation': true,
+        if (owed.deferred)
+          'deferredCutoffSequence': owed.sample.sequence
+        else if (owed.suppressed)
+          'observedCutoffSequence': owed.sample.sequence,
+      });
       if (reply['token'] == _token &&
           reply['drained'] == false &&
           reply['status'] == 'deferred' &&
           reply.length == 3) {
+        // Only positive nonadmission returns this crossing to the poller. A
+        // lost or malformed reply still parks via the engine's failure path.
+        owed.deferred = true;
+        owed.retry = whenRetryable;
         return false;
       }
       if (reply['token'] != _token || reply['drained'] != true) {
         throw _badReceipt();
       }
+      returned = identical(owed, _splitEnd) &&
+          owed.current() &&
+          _isReturnedNaturalMaster(reply['terminal'], current);
       _fenceInput(); // Only a confirmed drain retires the poll and the visit.
-      returned = _isReturnedNaturalMaster(reply['terminal'], current);
       await _close(drainedNatural: reply);
       return true;
     }
 
     return (
-      tryClose: () {
+      tryClose: (whenRetryable) {
         if (_naturalAttempt != null) return Future.value(false);
         return _naturalAttempt =
-            attempt().whenComplete(() => _naturalAttempt = null);
+            attempt(whenRetryable).whenComplete(() => _naturalAttempt = null);
       },
-      masterReturned: () => drained && returned && intent?.call() == true,
+      masterReturned: () =>
+          drained && returned && owed?.intent?.current() == true,
     );
   }
 
   void _fenceInput() {
+    _splitEnd = null;
     parked = true;
     _revision++;
     _poll?.cancel();

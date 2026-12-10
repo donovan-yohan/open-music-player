@@ -602,10 +602,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _mixPreview == null &&
         !_isResolvingSignedUrl;
     // Capture current intent at the tagged crossing, not at the initial open.
-    bool Function() captureEndIntent() {
+    SignedQueueEndIntent captureEndIntent() {
       final command = _transportCommandGeneration;
       final play = _playRequestGeneration, route = _signedQueueRouteRevision;
-      return () =>
+      bool current() =>
           _isCurrentAccount(account) &&
           signerCurrent() &&
           (naturalReturnViewCurrent ?? viewCurrent)() &&
@@ -614,6 +614,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
           route == _signedQueueRouteRevision &&
           _mixPreview == null &&
           !_isResolvingSignedUrl;
+      return (
+        current: current,
+        selected: _queueController.captureSignedEndSelection()
+      );
     }
 
     SignedStraightQueueCandidate? next(MixClip incumbent) {
