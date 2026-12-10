@@ -273,18 +273,44 @@ func TestRealDSPMemberPublicationWithFFmpeg(t *testing.T) {
 	if python == "" {
 		t.Skip("set OMP_STEMS_DSP_TEST_PYTHON to Python with numpy/scipy; no model required")
 	}
+	for _, item := range []struct {
+		name     string
+		measured bool
+	}{{"opaque_source", false}, {"pcm_source", true}} {
+		t.Run(item.name, func(t *testing.T) { checkRealDSPPublication(t, python, item.measured) })
+	}
+}
+
+func checkRealDSPPublication(t *testing.T, python string, measured bool) {
+	t.Helper()
 	store := newFakeStore()
 	store.objects["source"] = []byte("hashed source fixture, injected separator")
+	if measured {
+		// Independent stereo PCM source, not a model/weight or an external service.
+		wav, err := exec.Command(python, "-c", `import io,sys,wave,numpy as np
+r=np.random.default_rng(809).integers(-6000,6000,(48001,2))
+b=io.BytesIO()
+with wave.open(b,'wb') as w:
+ w.setparams((2,2,48000,0,'NONE','not compressed')); w.writeframes(((r[:-1]+r[1:])//2).astype('<i2').tobytes())
+sys.stdout.buffer.write(b.getvalue())`).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.objects["source"] = wav
+	}
 	server := newTestServer(t, store, "")
 	server.separate = func(ctx context.Context, src, out string, id int64, set string) (*separateManifest, error) {
 		script := `import sys,json,numpy as np,stems_dsp
 n=44100
 t=np.arange(n)/44100
 signal=np.stack([.2*np.sin(2*np.pi*440*t)]*2).astype(np.float32)
-def separate(path,rate): return {name:signal.copy() for name in stems_dsp.BASE_CHANNELS}
+def separate(path,rate):
+ if sys.argv[5]=='true':
+  x=stems_dsp.decode_pcm(path,rate); return {name:x/4 for name in stems_dsp.BASE_CHANNELS}
+ return {name:signal.copy() for name in stems_dsp.BASE_CHANNELS}
 m=stems_dsp.run_separation(audio_path=sys.argv[1],out_dir=sys.argv[2],track_id=int(sys.argv[3]),channel_set=sys.argv[4],separator=separate)
 print(json.dumps(m))`
-		cmd := exec.CommandContext(ctx, python, "-c", script, src, out, strconv.FormatInt(id, 10), set)
+		cmd := exec.CommandContext(ctx, python, "-c", script, src, out, strconv.FormatInt(id, 10), set, strconv.FormatBool(measured))
 		body, err := cmd.CombinedOutput()
 		if err != nil {
 			return nil, fmt.Errorf("DSP probe: %w: %s", err, body)
@@ -306,7 +332,29 @@ print(json.dumps(m))`
 	}
 	var artifacts stems.Artifacts
 	_ = json.Unmarshal(manifest.Artifacts, &artifacts)
+	var provenance struct {
+		Landmarks *struct {
+			Source       string            `json:"source_file_hash"`
+			Frames       int               `json:"sample_frames"`
+			Members      map[string]string `json:"member_sha256"`
+			Observations []json.RawMessage `json:"observations"`
+		} `json:"reconstruction_landmarks"`
+	}
+	if err := json.Unmarshal(manifest.Provenance, &provenance); err != nil {
+		t.Fatal(err)
+	}
+	proof := provenance.Landmarks
+	if (proof != nil) != measured {
+		t.Fatalf("unexpected measurement presence %v", proof != nil)
+	}
+	if measured && (proof.Source != fmt.Sprintf("sha256:%x", sha256.Sum256(store.objects["source"])) ||
+		proof.Frames != 48000 || len(proof.Members) != 6 || len(proof.Observations) != 8) {
+		t.Fatal("measurement lost original source or members in publication")
+	}
 	for _, member := range artifacts.Objects {
+		if measured && proof.Members[member.Channel] != member.SHA256 {
+			t.Fatalf("measurement lost %s", member.Channel)
+		}
 		data := store.uploads[member.Key]
 		digest := sha256.Sum256(data)
 		if hex.EncodeToString(digest[:]) != member.SHA256 || int64(len(data)) != member.Bytes || member.SampleFrames != 48000 {
