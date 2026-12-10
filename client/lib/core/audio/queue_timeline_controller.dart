@@ -687,6 +687,7 @@ class QueueTimelineController {
             // publish queue exhaustion or select a successor without master EOF.
             if (_nextQueueIndex() == null &&
                 _engine.positionMs == clip.timelineEndMs) {
+              _eofRenewalReplay = _captureEofRenewalReplay(_currentCue());
               _processingState = ProcessingState.completed;
               _publishPlayerState();
             }
@@ -4107,6 +4108,15 @@ class QueueTimelineController {
       model.durationMs > 0 &&
       _engine.positionMs == model.durationMs;
 
+  _EofRenewalReplay? _captureEofRenewalReplay(PlaybackCue? cue) => cue == null
+      ? null
+      : (
+          cue: cue,
+          model: _engine.model,
+          clock: _engine.clock,
+          selectionRevision: _selectionRevision
+        );
+
   bool _ownsEofRenewalSelection(_EofRenewalReplay earned) =>
       !_disposed &&
       identical(_eofRenewalReplay, earned) &&
@@ -4210,14 +4220,8 @@ class QueueTimelineController {
     final clip = _currentClip();
     final ordinaryTraversed =
         ordinaryNaturalEnd && clip?.timelineEndMs == _engine.durationMs;
-    _eofRenewalReplay = ordinaryTraversed && cue != null
-        ? (
-            cue: cue,
-            model: _engine.model,
-            clock: _engine.clock,
-            selectionRevision: _selectionRevision
-          )
-        : null;
+    _eofRenewalReplay =
+        ordinaryTraversed ? _captureEofRenewalReplay(cue) : null;
     _publishQueueState(includeQueue: false);
     // The queue is published as completed *before* the notification so a
     // listener that declines to continue leaves the historical silent-stop
