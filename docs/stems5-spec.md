@@ -161,3 +161,32 @@ Modern specialist vocal, instrumental, and drum-component routes remain
 future evaluation work only. They are neither bundled nor fetched by this
 runtime and require independent license, quality, immutable-identity, and
 stale-transition review.
+
+### Optional source-clock observations for five-role publications
+
+`publishedManifest.provenance.reconstruction_landmarks` records where the
+**sum of the five final decoded Opus roles** matched the original. The worker
+emits method `pcm16-wave48-stereo-five-opus-ncc-v1` only for a canonical
+44-byte-header stereo PCM16 WAV at 48 kHz, at most 128 MiB. It takes the
+reference samples from the same pass that hashes the original. All six decoded
+members must have the original's exact frame count; `drums` is a retained
+reference and never enters the sum.
+
+Four 3,584-frame windows cover equally spaced positions from 4,096 frames
+inside the head to 4,096 frames inside the tail. Their search regions must not
+overlap. On **each** stereo channel all four mean-centered normalized
+correlation peaks must be at lag zero, scoring at least 0.70 with a margin of
+at least 0.07 over eligible absolute competitors outside ±8 frames within the
+±4,096-frame search. Candidate RMS must be at least 1% of reference RMS.
+The receipt includes all eight observations, the exact original hash, the
+sample extent and the six role-to-member SHA-256s. Publication generation,
+model, and track remain properties of the parent manifest, not the metric.
+
+Older manifests, other containers, extent mismatches, silence and ambiguous
+matches have no observation. That omission does not fail separation or
+change the original. These sampled measurements do not establish isolated
+role alignment, sub-sample timing or alignment between landmarks. Neither
+the field nor codec-local `origin_frame=0` grants a deck permission to mix:
+a consumer still needs the exact authorized publication, retained verified
+bytes and a current renderer assignment. No signed Queue controls are enabled
+by the worker.

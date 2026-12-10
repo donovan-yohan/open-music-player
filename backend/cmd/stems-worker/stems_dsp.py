@@ -30,6 +30,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
-from scipy.signal import butter, filtfilt
+from scipy.signal import butter, correlate, filtfilt
 
 SCHEMA_VERSION = 1
 
@@ -397,6 +398,106 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Per-rendition observations of the *decoded five-role sum*, not a wet-playback
+# grant or evidence about isolated role quality. No second full-track decode:
+# take bounded samples from the existing source hash and member decode passes.
+_LANDMARK_WIDTH = 3584
+_LANDMARK_RADIUS = 4096
+
+
+class _ReconstructionLandmarks:
+    def __init__(self, frames: int):
+        self.frames = frames
+        width, radius = _LANDMARK_WIDTH, _LANDMARK_RADIUS
+        span = frames - width - 2 * radius
+        self.starts = [radius + span * i // 3 for i in range(4)]
+        self.raw = [bytearray() for _ in self.starts]
+        self.sums = np.zeros((4, 2, width + 2 * radius), dtype=np.float64)
+
+    def take_source(self, offset: int, chunk: bytes) -> None:
+        for start, raw in zip(self.starts, self.raw):
+            begin = 44 + 4 * start - offset
+            end = begin + 4 * _LANDMARK_WIDTH
+            if end > 0 and begin < len(chunk):
+                raw.extend(chunk[max(0, begin):end])
+
+    def add_role(self, pcm: np.ndarray) -> None:
+        for start, mix in zip(self.starts, self.sums):
+            begin = start - _LANDMARK_RADIUS
+            mix += pcm[:, begin:begin + mix.shape[1]]
+
+    def observation(self, source_hash: str, objects: list) -> dict | None:
+        observations = []
+        for start, raw, mix in zip(self.starts, self.raw, self.sums):
+            marker = np.frombuffer(raw, dtype="<i2").reshape(-1, 2).T / 32768.0
+            for channel in range(2):
+                result = _zero_lag_measurement(marker[channel], mix[channel])
+                if result is None:
+                    return None
+                observations.append({"start_frame": start, "channel": channel, **result})
+        return {"method": "pcm16-wave48-stereo-five-opus-ncc-v1",
+                "sample_frames": self.frames, "source_file_hash": source_hash,
+                "member_sha256": {o["channel"]: o["sha256"] for o in objects},
+                "observations": observations}
+
+
+def _zero_lag_measurement(marker: np.ndarray, scan: np.ndarray) -> dict | None:
+    # Compare every integer lag within the symmetric search; don't crop, fit
+    # a shift, skip a weak channel, or pick landmarks after seeing the result.
+    width, radius = _LANDMARK_WIDTH, _LANDMARK_RADIUS
+    ref = marker - marker.mean()
+    energy = np.dot(ref, ref)
+    if energy < width * (1 / 32768.0) ** 2 or not np.isfinite(scan).all():
+        return None
+
+    def box_sum(x):
+        integral = np.concatenate(([0.0], np.cumsum(x)))
+        return integral[width:] - integral[:-width]
+
+    variance = np.maximum(box_sum(scan * scan) - box_sum(scan) ** 2 / width, 0.0)
+    usable = variance >= energy * .01 ** 2
+    if not usable[radius]:
+        return None
+    numerator = correlate(scan, ref, mode="valid", method="fft")
+    scores = np.zeros_like(variance)
+    scores[usable] = numerator[usable] / np.sqrt(variance[usable] * energy)
+    score = scores[radius]
+    if score < .70 or np.argmax(scores) != radius or np.count_nonzero(scores == score) != 1:
+        return None
+    rivals = usable & (np.abs(np.arange(len(scores)) - radius) > 8)
+    if not rivals.any():
+        return None
+    margin = score - np.max(np.abs(scores[rivals]))
+    if margin < .07:
+        return None
+    return {"lag_frames": 0, "correlation": float(score), "peak_margin": float(margin)}
+
+
+def _source_digest_and_landmarks(path: Path) -> tuple[str, _ReconstructionLandmarks | None]:
+    # Narrow, unambiguous subset of the signed FD WAV decoder. Path extension,
+    # guessed duration, FFmpeg resampling or compressed decoder priming are not
+    # evidence of the signed clock. All reference samples come from hashed bytes.
+    digest = hashlib.sha256()
+    evidence = None
+    with path.open("rb") as stream:
+        header = stream.read(44)
+        digest.update(header)
+        size = os.fstat(stream.fileno()).st_size
+        if 44 < size <= 128 * 1024 * 1024 and (size - 44) % 4 == 0:
+            frames = (size - 44) // 4
+            shape = struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", size - 8, b"WAVEfmt ",
+                                16, 1, 2, 48000, 192000, 4, 16, b"data", size - 44)
+            if shape == header and frames >= 4 * (_LANDMARK_WIDTH + 2 * _LANDMARK_RADIUS):
+                evidence = _ReconstructionLandmarks(frames)
+        offset = len(header)
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+            if evidence is not None:
+                evidence.take_source(offset, chunk)
+            offset += len(chunk)
+    return "sha256:" + digest.hexdigest(), evidence if offset == size else None
+
+
 def validate_model_bundle(model_dir: Path = MODEL_DIR) -> None:
     """Fail closed unless every mutable provider input is the pinned artifact."""
     expected = {
@@ -646,7 +747,12 @@ def run_separation(
     """
     channels = channels_for(channel_set)
     # Hash original compressed bytes before the provider decodes anything.
-    source_hash = "sha256:" + _sha256(Path(audio_path)) if encode else ""
+    landmarks = None
+    source_hash = ""
+    if encode and channel_set == "stems5-hybrid-v1":
+        source_hash, landmarks = _source_digest_and_landmarks(Path(audio_path))
+    elif encode:
+        source_hash = "sha256:" + _sha256(Path(audio_path))
     separate = separator or audio_separator_htdemucs_ft_separator
     stems = separate(audio_path, sample_rate)
 
@@ -698,6 +804,11 @@ def run_separation(
         if encode:
             digest = _sha256(local)
             decoded = decode_pcm(local, 48000)
+            if landmarks is not None:
+                if decoded.shape != (2, landmarks.frames):
+                    landmarks = None
+                elif channel in channels:  # never double-count the drums reference
+                    landmarks.add_role(decoded)
             header = local.read_bytes()[:65536]
             marker = header.find(b"OpusHead")
             if marker < 0 or marker + 12 > len(header):
@@ -732,6 +843,10 @@ def run_separation(
         null_sum_db=null_sum_db,
         energy=quantize_energy(curves),
     )
+    if landmarks is not None:
+        observed = landmarks.observation(source_hash, objects)
+        if observed is not None:
+            manifest["provenance"]["reconstruction_landmarks"] = observed
     manifest["generation"] = generation
     manifest["source_file_hash"] = source_hash
     return manifest
