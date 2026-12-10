@@ -29,14 +29,24 @@ class _ConsoleWork {
                 'deck': 2,
                 'wave': 2,
                 'bank': 2,
-                'dial': 8,
+                'dial': 10, // six EQ, two Gain, two Filter
                 'fader': 2,
               }[name] ??
               1),
           reason: name);
       for (final (i, element) in matches.indexed) {
-        final id = '${name}_${i + 1}';
         final root = find.byElementPredicate((e) => identical(e, element));
+        // Inserting a new strip row must not silently change the control
+        // whose paint/build identity a regression is measuring.
+        final id = name == 'dial'
+            ? (tester
+                    .widget<Semantics>(find.descendant(
+                        of: root,
+                        matching: find.byWidgetPredicate((w) =>
+                            w is Semantics && w.key is ValueKey<String>)))
+                    .key as ValueKey<String>)
+                .value
+            : '${name}_${i + 1}';
         final paint = switch (name) {
           'tracks' => find
               .descendant(of: root, matching: find.byType(SongListItem))

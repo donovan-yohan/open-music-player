@@ -53,6 +53,7 @@ typedef SignedQueueFLX4Intent = ({
   String id,
   DesktopDjSlot? slot, // null = pair
   double? value,
+  SignedQueueToneControl? strip,
   ({int index, bool clear})? pad,
   bool Function() isCurrent,
 });
@@ -73,12 +74,17 @@ enum SignedQueueToneControl {
   eqMid(-6, 6, 1),
   eqLow(-6, 6, 1),
   filter(-1, 1, .05),
-  fader(0, 1, .05);
+  fader(0, 1, .05, neutral: 1),
+  gain(0, 2, .05, neutral: 1);
 
-  const SignedQueueToneControl(this.minimum, this.maximum, this.step);
+  const SignedQueueToneControl(this.minimum, this.maximum, this.step,
+      {this.neutral = 0});
 
-  final double minimum, maximum, step;
-  bool get requiresEq => this != filter && this != fader;
+  final double minimum, maximum, step, neutral;
+  bool get requiresEq => switch (this) {
+        eqHigh || eqMid || eqLow => true,
+        filter || fader || gain => false,
+      };
 }
 
 enum SignedQueueMixerOutcome { applied, refused, uncertain }
@@ -901,10 +907,15 @@ final class MacosSignedQueueTransport {
       final hasPad = reply.containsKey('pad') || reply.containsKey('clear');
       final hasOperation = reply.containsKey('operation');
       final operation = reply['operation'];
-      // Play and the crossfader keep their legacy shape. Only a strip fader
-      // names an operation, and only a pad carries the pad/clear pair.
-      final analog = slot == null || operation == 'fader';
-      if ((hasOperation && (slot == null || operation != 'fader')) ||
+      // Play and the crossfader keep their legacy shape. Strip analog controls
+      // name their operation, and only a pad carries the pad/clear pair.
+      final strip = switch (operation) {
+        'gain' => SignedQueueToneControl.gain,
+        'fader' => SignedQueueToneControl.fader,
+        _ => null,
+      };
+      final analog = slot == null || strip != null;
+      if ((hasOperation && (slot == null || strip == null)) ||
           (slot == DesktopDjSlot.a && reply.containsKey('slotB')) ||
           (slot == DesktopDjSlot.b && reply.containsKey('slotA')) ||
           (hasPad &&
@@ -916,7 +927,10 @@ final class MacosSignedQueueTransport {
                   index > MacosSignedQueueHotCues.padCount ||
                   clear is! bool)) ||
           (analog
-              ? value is! double || !value.isFinite || value < 0 || value > 1
+              ? value is! double ||
+                  !value.isFinite ||
+                  value < 0 ||
+                  value > (strip?.maximum ?? 1)
               : reply.containsKey('value'))) {
         return null;
       }
@@ -939,6 +953,7 @@ final class MacosSignedQueueTransport {
         id: reply['intent'] as String,
         slot: slot,
         value: analog ? value as double : null,
+        strip: strip,
         pad: hasPad ? (index: index as int, clear: clear as bool) : null,
         isCurrent: current,
       );
@@ -1294,8 +1309,9 @@ class _SignedQueue implements SignedQueueBackend {
       reply['generation'] is int &&
       _prepareKey.entries.every((e) => reply[e.key] == e.value);
 
-  int? _assignment, _eqEpoch;
-  final _toneAssignments = <DesktopDjSlot, ({_PrimaryKey key, bool eq})>{};
+  int? _assignment, _eqEpoch, _gainEpoch;
+  final _toneAssignments =
+      <DesktopDjSlot, ({_PrimaryKey key, bool eq, bool gain})>{};
 
   bool _supportsFLX4 = false, _supportsHotCue = false;
   bool _supportsNativeCrossfader = false;
@@ -1327,6 +1343,9 @@ class _SignedQueue implements SignedQueueBackend {
 
   static bool _supportsEq(Map<Object?, Object?> reply) =>
       reply['mixerEqVersion'] is int && reply['mixerEqVersion'] == 1;
+
+  static bool _supportsGain(Map<Object?, Object?> reply) =>
+      reply['mixerGainVersion'] is int && reply['mixerGainVersion'] == 1;
 
   @override
   Future<int?> activate({
@@ -1368,6 +1387,7 @@ class _SignedQueue implements SignedQueueBackend {
       _supportsDjPeaks = reply['djDeckPeaksVersion'] == 1;
       _supportsHotCueWindow = reply['hotCueWindowVersion'] is int &&
           reply['hotCueWindowVersion'] == 1;
+      _gainEpoch = _supportsGain(reply) ? paused.epoch : null;
       _accepted = paused;
       clock.durationMs = canonicalDurationMs;
       clock.anchor(globalPositionMs, frame);

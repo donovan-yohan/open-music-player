@@ -37,20 +37,27 @@ class DesktopQueueDjEq extends StatelessWidget {
   }
 }
 
-class DesktopQueueDjFilterRow extends StatelessWidget {
-  const DesktopQueueDjFilterRow({super.key, required this.visit});
+class DesktopQueueDjStripToneRow extends StatelessWidget {
+  const DesktopQueueDjStripToneRow.filter({super.key, required this.visit})
+      : control = SignedQueueToneControl.filter,
+        title = 'Filter';
+
+  const DesktopQueueDjStripToneRow.gain({super.key, required this.visit})
+      : control = SignedQueueToneControl.gain,
+        title = 'Gain';
 
   final DesktopQueueDjVisit visit;
+  final SignedQueueToneControl control;
+  final String title;
 
   @override
   Widget build(BuildContext context) => Row(children: [
         Expanded(child: _dial(DesktopDjSlot.a)),
-        Text('Filter', style: Theme.of(context).textTheme.bodySmall),
+        Text(title, style: Theme.of(context).textTheme.bodySmall),
         Expanded(child: _dial(DesktopDjSlot.b)),
       ]);
 
-  Widget _dial(DesktopDjSlot slot) =>
-      _toneDial(visit, slot, SignedQueueToneControl.filter, 'Filter');
+  Widget _dial(DesktopDjSlot slot) => _toneDial(visit, slot, control, title);
 }
 
 Widget _toneDial(DesktopQueueDjVisit visit, DesktopDjSlot slot,
@@ -105,13 +112,18 @@ class _ToneDialState extends State<_ToneDial> {
     final offset = event.localPosition.dx - width / 2;
     final control = widget.control;
     return offset.abs() <= 1
-        ? 0
-        : (control.maximum * offset / travel)
+        ? control.neutral
+        : (control.neutral +
+                (control.maximum - control.minimum) / 2 * offset / travel)
             .clamp(control.minimum, control.maximum);
   }
 
   String _readback(double? value) {
     if (value == null) return 'Unavailable';
+    if (widget.control == SignedQueueToneControl.gain) {
+      final multiplier = '${value.toStringAsFixed(2)}×';
+      return value == 1 ? 'Unity ($multiplier)' : multiplier;
+    }
     if (widget.control == SignedQueueToneControl.filter) {
       if (value == 0) return 'Dry';
       return '${value < 0 ? 'Low-pass' : 'High-pass'} ${(value.abs() * 100).round()}%';
@@ -132,22 +144,28 @@ class _ToneDialState extends State<_ToneDial> {
     final preview = draft ?? visit.submittedStripPreview(slot, control);
     final shown = preview ?? applied;
     final isEq = control.requiresEq;
+    final neutralLabel = switch (control) {
+      SignedQueueToneControl.gain => 'Unity',
+      SignedQueueToneControl.filter => 'Dry',
+      _ => '0 dB',
+    };
     final label = 'Deck $side ${widget.title}${isEq ? ' EQ' : ''}';
     final colors = Theme.of(context).colorScheme;
-    double step(int direction) => ((applied ?? 0) + direction * control.step)
-        .clamp(control.minimum, control.maximum);
+    double step(int direction) =>
+        ((applied ?? control.neutral) + direction * control.step)
+            .clamp(control.minimum, control.maximum);
 
     return Semantics(
       key: ValueKey(isEq
           ? 'queue_dj_eq_${side}_${widget.title}'
-          : 'queue_dj_strip_${side}_filter'),
+          : 'queue_dj_strip_${side}_${control.name}'),
       container: true,
       label: label,
       value: _readback(applied),
       slider: true,
       enabled: enabled,
-      onTapHint: enabled ? (isEq ? 'Reset to 0 dB' : 'Reset to Dry') : null,
-      onTap: offer == null ? null : () => offer.commit(0),
+      onTapHint: enabled ? 'Reset to $neutralLabel' : null,
+      onTap: offer == null ? null : () => offer.commit(control.neutral),
       onIncrease: offer == null ? null : () => offer.commit(step(1)),
       onDecrease: offer == null ? null : () => offer.commit(step(-1)),
       increasedValue: enabled ? _readback(step(1)) : null,
@@ -175,7 +193,9 @@ class _ToneDialState extends State<_ToneDial> {
                 step(-1),
               LogicalKeyboardKey.home => control.minimum,
               LogicalKeyboardKey.end => control.maximum,
-              LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter => 0.0,
+              LogicalKeyboardKey.enter ||
+              LogicalKeyboardKey.numpadEnter =>
+                control.neutral,
               _ => null,
             };
             if (value == null) return KeyEventResult.ignored;

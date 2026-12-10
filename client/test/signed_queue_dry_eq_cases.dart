@@ -259,7 +259,7 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
         await tester.pump();
         expect(face(high).position, 1);
         expect(face(high).preview, isTrue);
-        work?.expectOnly('A high drag', 'dial_1');
+        work?.expectOnly('A high drag', 'queue_dj_eq_A_High');
         await tester.runAsync(contact.up);
         await _routeUntil(tester, () => held.entered.isCompleted);
         expect(value('A', 'High'), '0 dB');
@@ -268,7 +268,7 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
         expect(writes.map((w) => (w['slot'], w['operation'], w['value'])),
             [('A', 'eqHigh', 6.0)]);
         if (work != null) {
-          work.expectOnly('A high released, ACK held', 'dial_1');
+          work.expectOnly('A high released, ACK held', 'queue_dj_eq_A_High');
           expect(face(high).position, 1,
               reason: 'no thumb snap-back before ACK');
           expect(face(high).preview, isTrue);
@@ -319,7 +319,7 @@ void _dryEqCases(TestWidgetsFlutterBinding binding) {
           return;
         }
         await _routeUntil(tester, () => value('A', 'High') == '+6.0 dB');
-        work?.expectOnly('A high exact ACK', 'dial_1');
+        work?.expectOnly('A high exact ACK', 'queue_dj_eq_A_High');
         expect(face(high).position, 1);
         expect(face(high).preview, isFalse);
         if (mode == 'A only') {

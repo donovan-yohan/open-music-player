@@ -1,0 +1,400 @@
+part of 'signed_queue_core_test.dart';
+
+enum _GainMode {
+  wide,
+  compact,
+  physical,
+  preGain,
+  nonIntegerActivate,
+  wrongDiscoveryVersion,
+  wrongDiscoveryKey,
+  versionLostOnWrite,
+  oldAck,
+}
+
+Finder _gainDial(String side) => _rk('queue_dj_strip_${side}_gain');
+
+void _gainReplacementCase(TestWidgetsFlutterBinding binding) {
+  testWidgets('desktop /queue DJ Gain retires held same-source A contact',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 740);
+    addTearDown(tester.view.reset);
+    await loadFlightFonts(tester);
+    final mixer = _GainDispatch(_GainMode.compact);
+    final f = (await tester.runAsync(() async {
+      final f = await _Fixture.create(binding);
+      await f.appendDuplicates();
+      await f.seedRecordedGeneration();
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel, (call) {
+        return mixer.handle(call, () => f.wire.handle(call), discovery: () {
+          final row = f.wire.observe >= 3 ? 'stereo:13' : 'stereo:1';
+          return _stripDiscovery(f.wire.data[row]['reply'] as Map, const {});
+        });
+      });
+      return f;
+    }))!;
+    final state = f.state;
+    final ready = f.wire.routeLoadAReady = _Hold('primaryObserve', 'ready');
+    final semantics = tester.ensureSemantics();
+    final a = _gainDial('A'), b = _gainDial('B');
+    String value(Finder dial) => tester.getSemantics(dial).value;
+    const unity = 'Unity (1.00×)';
+    Offset at([double offset = 0]) => tester.getCenter(a) + Offset(offset, 0);
+    try {
+      await _mountQueue(tester, state);
+      await _routeFrames(tester);
+      await tester.tap(_rk('queue_dj_view_switch'));
+      await _routeFrames(tester);
+      await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+      await _routeUntil(tester, () => value(a) == unity);
+      expect(value(b), 'Unavailable');
+      await tester.runAsync(f.appendDuplicatesBeforeAdoptionCheck);
+      final old = state.snapshot.cues[0], target = state.snapshot.cues[1];
+      expect(old.trackId, target.trackId);
+      final load = _rk('queue_dj_load_A_${target.queueItemId}');
+      final dialOwner = tester.element(a);
+      await tester.runAsync(() => tester.tapAt(at(-14)));
+      await _routeUntil(tester, () => mixer.held.entered.isCompleted);
+      expect(value(a), unity);
+      expect(mixer.edits, [('A', 'gain', 0.0)]);
+      await tester.tap(load);
+      expect(f.wire.calls, isNot(contains('primaryStage')));
+      mixer.release();
+      await _routeUntil(tester, () => value(a) == '0.00×');
+
+      final contact =
+          await tester.startGesture(at(14), kind: ui.PointerDeviceKind.mouse);
+      await _tapUntil(tester, load, ready);
+      expect(_rk('queue_dj_assignment_A_${old.queueItemId}'), findsOneWidget);
+      expect(_rk('queue_dj_assignment_A_${target.queueItemId}'), findsNothing);
+      ready.release.complete();
+      await _routeUntil(tester, () => value(a) == unity);
+      expect(
+          _rk('queue_dj_assignment_A_${target.queueItemId}'), findsOneWidget);
+      expect(tester.element(a), same(dialOwner));
+      expect(value(b), 'Unavailable');
+      await tester.runAsync(contact.up);
+      await _routeFrames(tester);
+      expect(mixer.edits, [('A', 'gain', 0.0)]);
+
+      await tester.runAsync(() => tester.tapAt(at(14)));
+      await _routeUntil(tester, () => value(a) == '2.00×');
+      await tester.runAsync(() => tester.tapAt(at(.5)));
+      await _routeUntil(tester, () => value(a) == unity);
+      expect(mixer.edits,
+          [('A', 'gain', 0.0), ('A', 'gain', 2.0), ('A', 'gain', 1.0)]);
+      final oldKey = mixer.writes[0]['slotA'] as Map;
+      final newKey = mixer.writes[1]['slotA'] as Map;
+      expect(newKey['sourceId'], oldKey['sourceId']);
+      expect(newKey['generation'], isNot(oldKey['generation']));
+      expect(mixer.writes[2]['slotA'], newKey);
+      expect(tester.takeException(), isNull);
+    } finally {
+      mixer.release();
+      if (!ready.release.isCompleted) ready.release.complete();
+      if (state.signedQueueTransportInUse) {
+        await tester.runAsync(() => state
+            .returnToLegacyQueueBackend()
+            .timeout(const Duration(seconds: 4)));
+      }
+      semantics.dispose();
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+}
+
+// Only the mixer portion is projected here. The ordinary playlist, activation,
+// transport and Load requests still run through the recorded Runner fixture.
+// Match the shipping Gain dispatcher's full maps, not a UI-only test callback.
+final class _GainDispatch {
+  _GainDispatch(this.mode);
+
+  final _GainMode mode;
+  final writes = <Map<String, dynamic>>[];
+  final observations = <Map<String, dynamic>>[];
+  final held = _Hold('mixerObserve', 'applied');
+  int sequence = 40;
+  bool loseVersion = false;
+  Map<String, Object?>? offer;
+  bool pendingFirst = true;
+  int pendingCount = 0;
+  String? token;
+  int? epoch;
+  Map? a, b;
+
+  Future<Object?> handle(MethodCall call, Future<Object?> Function() forward,
+      {required Map Function() discovery}) async {
+    final args = Map<String, dynamic>.from(call.arguments as Map);
+    switch (call.method) {
+      case 'activate':
+        final reply = await forward() as Map;
+        token = reply['token'] as String;
+        epoch = reply['outputEpoch'] as int;
+        return {
+          ...reply,
+          if (mode == _GainMode.physical) 'flx4BasicInput': true,
+          'mixerEqVersion': 1,
+          if (mode == _GainMode.nonIntegerActivate)
+            'mixerGainVersion': 1.0
+          else if (mode != _GainMode.preGain)
+            'mixerGainVersion': 1,
+        };
+      case 'flx4Input' when mode == _GainMode.physical:
+        final input = offer;
+        offer = null;
+        return {
+          'token': token,
+          'status': input == null ? 'idle' : 'intent',
+          ...?input
+        };
+      case 'mixerState':
+        expectSync(args, {'token': token});
+        final exact = discovery();
+        a = exact['slotA'] as Map;
+        b = exact['slotB'] as Map;
+        final bKey = b!;
+        return {
+          ...exact,
+          'mixerEqVersion': 1,
+          if (mode != _GainMode.preGain)
+            'mixerGainVersion':
+                mode == _GainMode.wrongDiscoveryVersion || loseVersion ? 2 : 1,
+          if (mode == _GainMode.wrongDiscoveryKey && bKey['sourceId'] != 0)
+            'slotB': {...bKey, 'generation': (bKey['generation'] as int) + 1},
+        };
+      case 'mixerSubmit':
+        final side = args['slot'];
+        expectSync(side == 'A' || side == 'B', true);
+        final key = (side == 'A' ? a : b)!;
+        expectSync((key['sourceId'] as int) > 0, true);
+        expectSync((key['generation'] as int) > 0, true);
+        final op = args['operation'];
+        expectSync(['gain', 'eqHigh', 'filter'].contains(op), true);
+        expectSync(args, {
+          'token': token,
+          'outputEpoch': epoch,
+          'operation': op,
+          'slot': side,
+          'slot$side': key,
+          if (mode == _GainMode.physical) 'flx4Intent': 'trim-$side',
+          'value': args['value'],
+        });
+        writes.add(args);
+        return {
+          'token': token,
+          'status': 'submitted',
+          'outputEpoch': epoch,
+          'sequence': ++sequence
+        };
+      case 'mixerObserve':
+        expectSync(
+            args, {'token': token, 'outputEpoch': epoch, 'sequence': sequence});
+        observations.add(args);
+        if (writes.length == 1 && writes.first['operation'] == 'gain') {
+          if (pendingFirst) {
+            pendingFirst = false;
+            pendingCount++;
+            return {'token': token, 'status': 'pending'};
+          }
+          held.entered.complete();
+          await held.release.future;
+        }
+        return {
+          'token': token,
+          'status': 'applied',
+          'outputEpoch': epoch,
+          'sequence': mode == _GainMode.oldAck ? sequence - 1 : sequence,
+          'structuralSequence': sequence,
+        };
+      case 'park':
+        return {'token': token};
+      case 'close':
+        return {'token': token, 'drained': true};
+      default:
+        return forward();
+    }
+  }
+
+  List<(Object?, Object?, Object?)> get edits =>
+      writes.map((w) => (w['slot'], w['operation'], w['value'])).toList();
+
+  void release() {
+    if (!held.release.isCompleted) held.release.complete();
+  }
+}
+
+Future<void> _exercisePlaylistGain(
+    WidgetTester tester, _GainDispatch mixer, String replacementTarget) async {
+  final semantics = tester.ensureSemantics();
+  final mode = mixer.mode;
+  final a = _gainDial('A'), b = _gainDial('B');
+  String value(Finder f) => tester.getSemantics(f).value;
+  Offset point(Finder f, double dx) => tester.getCenter(f) + Offset(dx, 0);
+  Future<void> click(Finder f, [double dx = 0]) => tester.runAsync(
+      () => tester.tapAt(point(f, dx), kind: ui.PointerDeviceKind.mouse));
+  final eqA = _rk('queue_dj_eq_A_High');
+  final filterB = _rk('queue_dj_strip_B_filter');
+  try {
+    expect(tester.getSemantics(a).label, 'Deck A Gain');
+    expect(tester.getSemantics(b).label, 'Deck B Gain');
+    expect(tester.getRect(a).overlaps(tester.getRect(b)), false);
+    expect(tester.getSize(a), tester.getSize(b));
+    expect(tester.getSize(a).height, 32);
+    for (final lane in [a, b]) {
+      for (final other in [eqA, filterB, _rk('queue_dj_mix_track')]) {
+        expect(tester.getRect(lane).overlaps(tester.getRect(other)), false);
+      }
+    }
+    if (mode == _GainMode.physical) {
+      TestWidgetsFlutterBinding.ensureInitialized()
+          .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      for (final (side, key, knob, target) in [
+        ('A', mixer.a!, a, 2.0),
+        ('B', mixer.b!, b, 0.5)
+      ]) {
+        final next = {
+          'intent': 'trim-$side',
+          'outputEpoch': mixer.epoch,
+          'slot': side,
+          'slot$side': key,
+          'operation': 'gain',
+          'value': target
+        };
+        mixer.offer = {...next, 'value': 2.1};
+        await _routeUntil(tester, () => mixer.offer == null);
+        expect(mixer.writes.length, side == 'A' ? 0 : 1);
+        mixer.offer = next;
+        if (side == 'A') {
+          await _routeUntil(tester, () => mixer.held.entered.isCompleted);
+          expect(value(knob), 'Unity (1.00×)');
+          mixer.release();
+        }
+        await _routeUntil(
+            tester, () => value(knob) == '${target.toStringAsFixed(2)}×');
+      }
+      expect(mixer.edits, [('A', 'gain', 2.0), ('B', 'gain', 0.5)]);
+      expect(value(a), '2.00×');
+      return;
+    }
+    final unsupported = {
+      _GainMode.preGain,
+      _GainMode.nonIntegerActivate,
+      _GainMode.wrongDiscoveryVersion,
+    }.contains(mode);
+    expect(value(a), unsupported ? 'Unavailable' : 'Unity (1.00×)');
+    expect(
+        value(b),
+        unsupported || mode == _GainMode.wrongDiscoveryKey
+            ? 'Unavailable'
+            : 'Unity (1.00×)');
+    if (unsupported || mode == _GainMode.wrongDiscoveryKey) {
+      if (unsupported) await click(a, 14);
+      await click(b, 14);
+      expect(
+          tester
+              .getSemantics(b)
+              .getSemanticsData()
+              .hasAction(ui.SemanticsAction.tap),
+          false);
+      expect(mixer.writes, isEmpty);
+      expect(value(eqA), '0 dB');
+      await click(eqA, 14);
+      await _routeUntil(tester, () => value(eqA) == '+6.0 dB');
+      expect(mixer.edits, [('A', 'eqHigh', 6.0)]);
+      return;
+    }
+    if (mode == _GainMode.versionLostOnWrite) {
+      mixer.loseVersion = true;
+      await click(a, 14);
+      await _routeUntil(tester,
+          () => find.text('Gain change not applied').evaluate().isNotEmpty);
+      expect(value(a), 'Unity (1.00×)');
+      expect(mixer.writes, isEmpty);
+      return;
+    }
+
+    final first = await tester.startGesture(point(a, 14));
+    final second = await tester.startGesture(point(a, 0));
+    try {
+      final third = await tester.startGesture(point(a, 5));
+      await third.moveTo(point(a, -14));
+      await tester.runAsync(third.up);
+      expect(mixer.writes, isEmpty);
+    } finally {
+      await first.cancel();
+      await second.up();
+    }
+    await _routeFrames(tester);
+    expect(mixer.writes, isEmpty);
+    final intent = await tester.startGesture(point(a, 0),
+        kind: ui.PointerDeviceKind.mouse);
+    await intent.moveTo(point(a, 14));
+    await _routeFrames(tester);
+    expect(value(a), 'Unity (1.00×)');
+    expect(mixer.writes, isEmpty);
+    await tester.runAsync(intent.up);
+    await _routeUntil(tester, () => mixer.held.entered.isCompleted);
+    expect(mixer.pendingCount, 1);
+    expect(mixer.observations, hasLength(2));
+    expect(mixer.observations.first, mixer.observations.last);
+    expect(mixer.edits, [('A', 'gain', 2.0)]);
+    expect(value(a), 'Unity (1.00×)');
+    await click(b, -14);
+    await click(eqA, 14);
+    await click(filterB, 14);
+    await tester.runAsync(() => tester.tap(_rk(replacementTarget)));
+    await _routeFrames(tester);
+    expect(mixer.edits, [('A', 'gain', 2.0)]);
+    mixer.release();
+    if (mode == _GainMode.oldAck) {
+      await _routeUntil(tester, () => value(a) == 'Unavailable');
+      expect(value(b), 'Unavailable');
+      expect(mixer.edits, [('A', 'gain', 2.0)]);
+      return;
+    }
+    await _routeUntil(tester, () => value(a) == '2.00×');
+    await _routeUntil(tester, () => value(filterB) == 'High-pass 100%');
+    expect(value(b), '0.00×');
+    await click(b, -14);
+    await _routeFrames(tester);
+    expect(value(a), '2.00×');
+    await tester.runAsync(() => tester.sendKeyEvent(LogicalKeyboardKey.enter));
+    await _routeUntil(tester, () => value(b) == 'Unity (1.00×)');
+    expect(value(a), '2.00×');
+    if (mode == _GainMode.wide) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      await _routeFrames(tester);
+      await _routeCapture(tester, 'gain-acknowledged-both-1440');
+    }
+    final readsBeforeReset = mixer.observations.length;
+    await tester.runAsync(() async {
+      final node = tester.getSemantics(a);
+      expect(node.getSemanticsData().hasAction(ui.SemanticsAction.tap), true);
+      node.owner!.performAction(node.id, ui.SemanticsAction.tap);
+      // The real async mock observation must run before leaving this zone.
+      for (var i = 0;
+          i < 80 && mixer.observations.length == readsBeforeReset;
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(mixer.observations, hasLength(readsBeforeReset + 1));
+    });
+    await _routeUntil(tester, () => value(a) == 'Unity (1.00×)');
+    expect(mixer.edits, [
+      ('A', 'gain', 2.0),
+      ('B', 'gain', 0.0),
+      ('A', 'eqHigh', 6.0),
+      ('B', 'filter', 1.0),
+      ('B', 'gain', 0.0),
+      ('B', 'gain', 1.0),
+      ('A', 'gain', 1.0)
+    ]);
+    expect(value(eqA), '+6.0 dB');
+    expect(value(filterB), 'High-pass 100%');
+  } finally {
+    mixer.release();
+    semantics.dispose();
+  }
+}

@@ -458,10 +458,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         !playback.signedQueueHasTone(slot, control)) {
       return null;
     }
-    // Native assignments start at unity channel volume and flat tone.
-    // Subsequent values come only from exact post-block mixer receipts.
-    return _appliedTone[(slot, control)] ??
-        (control == SignedQueueToneControl.fader ? 1 : 0);
+    // Each newly admitted native assignment starts at the control's neutral.
+    // All edits come from this visit's exact post-block mixer receipts.
+    return _appliedTone[(slot, control)] ?? control.neutral;
   }
 
   bool _canOfferTone(DesktopDjSlot slot, SignedQueueToneControl control) =>
@@ -475,9 +474,14 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   }
 
   DesktopQueueDjMixInput? captureTone(
-      DesktopDjSlot slot, SignedQueueToneControl control) {
+      DesktopDjSlot slot, SignedQueueToneControl control,
+      {SignedQueueFLX4Command? physical}) {
     if (!_canOfferTone(slot, control)) return null;
-    final label = control.requiresEq ? 'EQ' : 'Filter';
+    final label = switch (control) {
+      SignedQueueToneControl.gain => 'Gain',
+      SignedQueueToneControl.filter => 'Filter',
+      _ => 'EQ',
+    };
     final visit = _visit, primary = _primary, peer = _peer;
     final input = _inputEpoch, authRevision = _auth.sessionRevision;
     final viewEpoch = _mixerViewEpoch;
@@ -499,7 +503,8 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         viewEpoch == _mixerViewEpoch &&
         ownsStrip() &&
         _acceptsMixer &&
-        _canOfferTone(slot, control);
+        _canOfferTone(slot, control) &&
+        physical?.canSubmit() != false;
     return (
       isCurrent: canSubmit,
       commit: (value) {
@@ -507,7 +512,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _enqueueStrip(key, Object(), value, canSubmit, () async {
           final result = await playback.setSignedQueueTone(
               slot, control, value, primary, peer,
-              routeCurrent: ownsStrip, canSubmit: canSubmit);
+              routeCurrent: ownsStrip,
+              canSubmit: canSubmit,
+              flx4Intent: physical);
           if (!ownsStrip()) return false;
           switch (result) {
             case SignedQueueMixerOutcome.applied:
@@ -517,10 +524,12 @@ class DesktopQueueDjVisit extends ChangeNotifier {
             case SignedQueueMixerOutcome.uncertain:
               _mixerFailed('$label change not confirmed');
             case SignedQueueMixerOutcome.refused:
-              if (canSubmit()) _notice = '$label change not applied';
+              if (physical == null && canSubmit()) {
+                _notice = '$label change not applied';
+              }
           }
           return false;
-        }, showPreview: true);
+        }, showPreview: physical == null);
       },
     );
   }
@@ -986,7 +995,12 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       return;
     }
     if ((event.slot, event.value) case (final slot?, final value?)) {
-      captureFader(slot, flx4Intent: command)?.submit(value);
+      if (event.strip == SignedQueueToneControl.gain) {
+        captureTone(slot, SignedQueueToneControl.gain, physical: command)
+            ?.commit(value);
+      } else {
+        captureFader(slot, flx4Intent: command)?.submit(value);
+      }
       return;
     }
     switch (event.slot) {

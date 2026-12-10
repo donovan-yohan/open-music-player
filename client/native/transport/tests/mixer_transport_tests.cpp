@@ -789,6 +789,74 @@ bool eqMasterEgress() {
     return ok;
 }
 
+void gainCustody() {
+    using Pair = std::array<float, 2>;
+    constexpr float max = std::numeric_limits<float>::max(), inf = std::numeric_limits<float>::infinity();
+    constexpr Pair inputA{.125f * max, 0}, inputB{.75f * max, .75f * max};
+    constexpr uint32_t frames = 4096;
+    std::array<float, 2 * frames> pcmA{}, pcmB{};
+    for (uint32_t i = 0; i < frames; ++i) {
+        pcmA[2 * i] = inputA[0]; pcmB[2 * i] = pcmB[2 * i + 1] = inputB[0];
+    }
+    Engine engine{rate};
+    uint64_t seq = 0;
+    const auto assign = [&](uint32_t slot, MixerAssignment key, const auto& pcm) {
+        PcmWindow window{};
+        window.pages[0] = {pcm.data(), 0, frames}; window.count = 1;
+        assert(engine.assignPaged(slot, ++seq, key.generation, {frames, rate, key.identity}, window));
+    };
+    const auto submit = [&](uint32_t slot, MixerAssignment key, Operation op, double value = 0) {
+        Command c{};
+        c.deck = slot; c.sequence = ++seq; c.generation = key.generation; c.operation = op; c.value = value;
+        assert(engine.submit(c));
+    };
+    Pair master{}, cue{};
+    const auto pull = [&](uint64_t stream = epoch) {
+        engine.renderOutput(nullptr, ramp, stream);
+        engine.renderOutputWithCue(master.data(), cue.data(), 1, stream);
+        assert(engine.completedStructuralSequence() == seq);
+    };
+    assign(0, a, pcmA); assign(1, b, pcmB);
+    submit(1, b, Operation::SetGain, 2);
+    assert(engine.setMixerCue(++seq, epoch, MixerDeck::A, a, true));
+    submit(0, a, Operation::Play); submit(1, b, Operation::Play);
+    pull(); assert((master == Pair{inf, inf} && cue == inputA)); // incumbent transport gain, not the DJ trim
+
+    assert(engine.setMixerGain(++seq, epoch, MixerDeck::A, a, 2));
+    pull(); assert((master == Pair{max, inf} && cue == inputA)); // silent R must not bound a dry R peer
+    assert(engine.setMixerFader(++seq, epoch, MixerDeck::A, a, 0));
+    pull(); assert((master == Pair{inf, inf} && cue == inputA)); // muted boosted A must not bound either lane
+
+    assert(engine.setMixerFader(++seq, epoch, MixerDeck::A, a, .5));
+    assert(engine.setMixerEq(++seq, epoch, MixerDeck::A, a, mixer::EqBand::Low, 6));
+    submit(0, a, Operation::SetGain, .5); submit(1, b, Operation::SetGain, .5);
+    pull(); // Both legacy SetGain edits, the fader, EQ and the accepted trim compose on one master lane.
+    const double eq = std::pow(10., .3) * inputA[0];
+    const double peer = .5 * inputB[0];
+    assert((master == Pair{static_cast<float>(.5 * .5 * 2 * eq + peer), static_cast<float>(peer)}));
+    assert((cue == Pair{static_cast<float>(eq), 0}));
+
+    pull(epoch + 1); // Retire mixer state, not either occupied deck or its legacy transport gain.
+    assert((master == Pair{static_cast<float>(.5 * inputA[0] + peer), static_cast<float>(peer)} && cue == Pair{}));
+    assert(snapshot(engine).decks[0].identity == a.identity && snapshot(engine).decks[1].identity == b.identity);
+    // An opposing peer must rescue a wide trim summand before float narrowing.
+    // Above-limit detector policy for the signed pair is covered separately.
+    assert(engine.unassign(0, ++seq, a.generation)); assert(engine.unassign(1, ++seq, b.generation));
+    pull();
+    for (uint32_t i = 0; i < frames; ++i) {
+        pcmA[2*i] = .75f * max; pcmA[2*i+1] = -.75f * max;
+        pcmB[2*i] = -.625f * max; pcmB[2*i+1] = .625f * max;
+    }
+    auto freshA = a, freshB = b; ++freshA.generation; ++freshB.generation;
+    assign(0, freshA, pcmA); assign(1, freshB, pcmB);
+    submit(0, freshA, Operation::Play); submit(1, freshB, Operation::Play);
+    assert(engine.setMixerGain(++seq, epoch, MixerDeck::A, freshA, 2));
+    pull();
+    const auto rescued = static_cast<float>(2. * pcmA[0] + pcmB[0]);
+    assert((master == Pair{rescued, -rescued}));
+    std::puts("Gain composes with EQ/fader/SetGain, bounds only its contributing lanes, and resets with mixer epoch");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -805,6 +873,7 @@ int main(int argc, char** argv) {
     else if (test == "authored") authoredPathRemainsDry();
     else if (test == "eq") independentToneControls();
     else if (test == "eq_master_egress") return eqMasterEgress() ? 0 : 1;
+    else if (test == "gain_custody") gainCustody();
     else if (test == "played_summands") return playedSummands() ? 0 : 1;
     else assert(false);
 }

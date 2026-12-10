@@ -128,7 +128,7 @@ final class FLX4TransportControl {
   enum BasicSlot: String { case a = "A", b = "B", pair }
 
   fileprivate enum BasicControl: CaseIterable {
-    case playA, playB, crossfader, faderA, faderB
+    case playA, playB, crossfader, faderA, faderB, gainA, gainB
   }
 
   fileprivate struct HotCueContact: Hashable {
@@ -142,11 +142,11 @@ final class FLX4TransportControl {
   }
 
   fileprivate enum BasicAction {
-    case play(BasicSlot), crossfader(Double), fader(BasicSlot, Double), hotCue(HotCueEdge)
+    case play(BasicSlot), crossfader(Double), fader(BasicSlot, Double), gain(BasicSlot, Double), hotCue(HotCueEdge)
 
     var slot: BasicSlot {
       switch self {
-      case .play(let slot), .fader(let slot, _): return slot
+      case .play(let slot), .fader(let slot, _), .gain(let slot, _): return slot
       case .crossfader: return .pair
       case .hotCue(let edge): return edge.contact.slot
       }
@@ -157,13 +157,14 @@ final class FLX4TransportControl {
       case .play(let slot): return slot == .a ? .playA : .playB
       case .crossfader: return .crossfader
       case .fader(let slot, _): return slot == .a ? .faderA : .faderB
+      case .gain(let slot, _): return slot == .a ? .gainA : .gainB
       case .hotCue: return nil
       }
     }
 
     var value: Double? {
       switch self {
-      case .crossfader(let value), .fader(_, let value): return value
+      case .crossfader(let value), .fader(_, let value), .gain(_, let value): return value
       case .play, .hotCue: return nil
       }
     }
@@ -193,6 +194,9 @@ final class FLX4TransportControl {
       switch action {
       case .play: break
       case .crossfader(let value): result["value"] = value
+      case .gain(_, let value):
+        result["operation"] = "gain"
+        result["value"] = value
       case .fader(_, let value):
         result["operation"] = "fader"
         result["value"] = value
@@ -636,10 +640,10 @@ final class FLX4TransportControl {
   }
 
   func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey? = nil,
-                       b: FLX4MixerStripKey? = nil, value: Double? = nil, hotCue: Bool = false,
+                       b: FLX4MixerStripKey? = nil, value: Double? = nil, gain: Bool = false, hotCue: Bool = false,
                         preparedHotCue: Bool = false) -> Bool {
     dispatchPrecondition(condition: .onQueue(lane))
-    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, hotCue: hotCue, now: clock(), preparedHotCue: preparedHotCue)
+    return inbox.admitsBasicInput(id, slot: slot, a: a, b: b, value: value, gain: gain, hotCue: hotCue, now: clock(), preparedHotCue: preparedHotCue)
   }
 
   var hotCueInputEpoch: UUID? { inbox.routedHotCueEpoch }
@@ -1352,13 +1356,15 @@ final class FLX4TransportControl {
     }
 
     func admitsBasicInput(_ id: UUID, slot: BasicSlot, a: FLX4MixerStripKey?, b: FLX4MixerStripKey?,
-                         value: Double?, hotCue: Bool, now: MIDITimeStamp, preparedHotCue: Bool) -> Bool {
+                         value: Double?, gain: Bool, hotCue: Bool, now: MIDITimeStamp, preparedHotCue: Bool) -> Bool {
       lock.lock()
       defer { lock.unlock() }
       let candidate = hotCue ? hotCueIssued.values.first { $0.id == id && $0.action.hotCue?.clear == false }
         : basicIssued.values.first { $0.id == id }
       guard let offer = candidate, offer.id == id, offer.slot == slot,
         offer.a?.key == a, offer.b?.key == b, offer.action.value == value else { return false }
+      let isGain = offer.action.control == .gainA || offer.action.control == .gainB
+      guard gain == isGain else { return false }
       return basicCurrent(offer, now: now, maxAge: hotCue && preparedHotCue ? 2_000_000_000 : 160_000_000)
     }
 
@@ -1410,6 +1416,10 @@ final class FLX4TransportControl {
         // to exact software center and retain monotone, symmetric flanks.
         let code = Double(message.data2)
         action = .crossfader(code <= 63 ? code / 126 : 1 - (127 - code) / 126)
+      } else if message.data1 == 0x04, message.data2 <= 127, message.status == 0xb0 || message.status == 0xb1 {
+        // DDJ-FLX4 E1 Fig. 3-3: deck-local TRIM MSB; ignore standalone 0x24 LSB.
+        let code = Double(message.data2)
+        action = .gain(message.status == 0xb0 ? .a : .b, code <= 63 ? code / 63 : 2 - (127 - code) / 63)
       } else if let slot = message.channelFaderSlot {
         action = .fader(slot, Double(message.data2) / 127)
       } else { return }

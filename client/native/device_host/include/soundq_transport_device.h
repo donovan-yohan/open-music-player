@@ -329,7 +329,7 @@ enum {
   SQ_TRANSPORT_MIXER_FILTER = 1, SQ_TRANSPORT_MIXER_FADER = 2,
   SQ_TRANSPORT_MIXER_CROSSFADER = 3, SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS = 4,
   SQ_TRANSPORT_MIXER_PFL = 5,
-  /* Opcode 6 is intentionally unsupported here. */
+  SQ_TRANSPORT_MIXER_GAIN = 6, /* Gain-only submit; rejected by submit_v1/v2. */
   SQ_TRANSPORT_MIXER_EQ_LOW = 7, SQ_TRANSPORT_MIXER_EQ_MID = 8, SQ_TRANSPORT_MIXER_EQ_HIGH = 9,
   SQ_TRANSPORT_MIXER_PAIR = 2,
   SQ_TRANSPORT_STALE_EPOCH = 11,
@@ -457,6 +457,12 @@ SQ_API sq_transport_result sq_transport_mixer_submit_v1(sq_transport_device *hos
  * EQ_LOW/MID/HIGH on one exact deck. 0 dB is flat. EQ precedes the sweep
  * filter and all DJ attenuation; PFL uses the same pre-fader tone tap. */
 SQ_API sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Optional capability: admits only GAIN on one exact assigned deck (zero
+ * peer key), finite linear trim [0,2] with unity at 1. Master only; does not
+ * set the channel fader, transport gain or PFL. New assignments start at 1.
+ * Uses the same command layout, FIFO and post-block mixer_read_v1 receipt. */
+SQ_API sq_transport_result sq_transport_mixer_gain_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
 /* Latest callback outcome at or below the reported post-block structural
  * frontier, not a history, enqueue receipt or ramp-completion ACK. NONE has
