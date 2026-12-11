@@ -41,7 +41,7 @@ class PlayerClockConsumerTest {
                     }
                     if(songOnly)FullPlayerClock(state.value,{p,m,pos,v,done->seek(p,m,pos,v,null,done)},routeCurrent={routeCurrent},songContent={time,cue->
                         SideEffect {sourceTime=time;cueSeek=cue}
-                    }) else FullPlayerClock(state.value,seek)
+                    }) else FullPlayerClock(state.value,seek=seek)
                 }
             }}
         }
@@ -202,6 +202,13 @@ class PlayerClockConsumerTest {
     @Test fun staleDraftFinishCannotDispatchAfterSelectionAba()=Harness().use {h->
         h.r.choices[1]();h.render();h.r.change(.8125f);h.render();val finish=h.r.finish
         h.state.value=h.state.value.copy(selectionIncarnation=12);h.render();finish();h.render();assertEquals(0,h.commands)
+    }
+    @Test fun heldDraftIsRetiredByTwoModeIntentsBeforeAFrame()=Harness().use {h->
+        h.r.change(.625f)
+        h.r.choices[1]();h.r.choices[0]();h.r.finish();h.render()
+        assertEquals(0,h.commands);assertTrue(h.r.texts.contains("0:05 / 0:20"))
+        h.r.change(.625f);h.render();h.r.finish();h.render()
+        assertEquals(1,h.commands);assertEquals(ClockDestination("b",12500),h.destination)
     }
     @Test fun sameSelectionRevisionKeepsPending()=Harness().use {h->
         h.start();h.state.value=h.state.value.copy(clockAuthority=h.authority.copy(owner=h.authority.owner.copy(revision=3)));h.render()

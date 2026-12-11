@@ -1,10 +1,15 @@
 package com.soundq.designsystem
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -43,5 +48,32 @@ class SharedSeekRepairTest {
         compose.onNodeWithText("0:12 / —").assertIsDisplayed()
         compose.runOnIdle {assertTrue(seeks.isEmpty());duration.longValue=100000}
         compose.onNodeWithText("0:12 / 1:40").assertIsDisplayed()
+    }
+
+    @Test fun canceledAndSecondFingerScrubsCannotCommitAndFreshTapWorks() {
+        val seeks=mutableListOf<Long>()
+        compose.setContent {SoundQTheme(reducedMotion=true) {Column {
+            Spacer(Modifier.height(180.dp))
+            SoundQSeek(12_345L,25_000L,"current",{seeks.add(it)})
+        }}}
+        val rail=compose.onNodeWithContentDescription("Playback position")
+        val tooltip=compose.onNodeWithTag("playback-scrub-tooltip",useUnmergedTree=true)
+        val lens=compose.onNodeWithTag("playback-scrub-lens",useUnmergedTree=true)
+        lens.assertDoesNotExist()
+        rail.performTouchInput {down(center);moveBy(Offset(0f,-155.dp.toPx()));moveBy(Offset(5.dp.toPx(),0f))}
+        tooltip.assertIsDisplayed().assertTextEquals("0:12.350 / 0:25")
+        lens.assertIsDisplayed()
+        rail.performTouchInput {cancel()}
+        tooltip.assertDoesNotExist()
+        lens.assertDoesNotExist()
+        compose.runOnIdle {assertTrue(seeks.isEmpty())}
+        rail.performTouchInput {down(0,center);moveBy(Offset(0f,-155.dp.toPx()));moveBy(Offset(5.dp.toPx(),0f))}
+        tooltip.assertIsDisplayed()
+        rail.performTouchInput {down(1,Offset(width*.25f,center.y));up(1);up(0)}
+        tooltip.assertDoesNotExist()
+        lens.assertDoesNotExist()
+        compose.runOnIdle {assertTrue(seeks.isEmpty())}
+        rail.performTouchInput {click(center)}
+        compose.runOnIdle {assertEquals(listOf(12_500L),seeks)}
     }
 }

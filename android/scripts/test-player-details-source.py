@@ -146,6 +146,7 @@ import com.soundq.android.playback.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 fun <T> remember(block:()->T)=block()
+fun key(vararg keys:Any?,block:()->Unit)=block()
 val disposals=mutableListOf<()->Unit>()
 class Disposal {fun onDispose(block:()->Unit){disposals.add(block)}}
 fun DisposableEffect(key:Any?,block:Disposal.()->Unit){Disposal().block()}
@@ -184,7 +185,7 @@ class DetailCallerSpeed {val cell:Any?=null;val content:(()->Unit)?=null}
 fun rememberFullPlayerSpeed(p:PlaybackProjection,request:(PlaybackProjection,Double,()->Boolean,(Boolean)->Unit)->Unit)=DetailCallerSpeed()
 class DetailCallerPhone {internal fun observed(ref:PlaybackRef.Device):com.soundq.android.data.deviceaudio.DeviceAudio?=null}
 class DetailCallerGraph(val session:AccountSession,val trackDetails:TrackDetailsRepository){val phoneAudio=DetailCallerPhone()}
-fun FullPlayerClock(p:PlaybackProjection,seek:(PlaybackProjection,com.soundq.android.playback.PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit){}
+fun FullPlayerClock(p:PlaybackProjection,routeCurrent:()->Boolean,seek:(PlaybackProjection,com.soundq.android.playback.PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit){}
 class DetailCallerController {var commands=0;fun toggle(){commands++};fun seek(p:Long){commands++};fun previous(){commands++};fun next(){commands++};fun shuffle(){commands++};fun repeat(){commands++};fun seekClock(p:PlaybackProjection,m:com.soundq.android.playback.PlayerClockMode,t:Long,v:()->Boolean,id:String,d:(Boolean)->Unit){error("Out of scope clock")};fun setListeningSpeed(p:PlaybackProjection,s:Double,v:()->Boolean,d:(Boolean)->Unit){error("Out of scope speed")}}
 class DetailCallerModel(val graph:DetailCallerGraph,p:PlaybackProjection) {val playback=MutableStateFlow(p);val controller=DetailCallerController();var scheduled:DetailsRoute?=null;fun loadTrackDetails(r:DetailsRoute){scheduled=r}}
 class DetailCaller(val model:DetailCallerModel) {internal var selectedPhone:com.soundq.android.data.deviceaudio.DeviceAudio?=null;var phoneImportVisit=0L;

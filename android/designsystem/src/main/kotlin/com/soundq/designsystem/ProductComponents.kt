@@ -455,22 +455,16 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
 
 @Composable fun SoundQSeek(position:Long,duration:Long,identity:String?,onSeek:(Long)->Unit) {
     val known=duration>0
-    // Losing duration retires a held draft as well as disabling future seek admission.
-    var draft by remember(identity,known) {mutableStateOf<Float?>(null)}
-    val value=if(known)draft ?: (position.toDouble()/duration).toFloat() else 0f
     val semantics=if(known)Modifier.semantics {contentDescription="Playback position"}
         else Modifier.clearAndSetSemantics {
             contentDescription="Playback position";stateDescription="Duration unavailable";disabled()
             progressBarRangeInfo=ProgressBarRangeInfo.Indeterminate
         }
-    Slider(value.coerceIn(0f,1f),{if(known)draft=it},Modifier.fillMaxWidth().heightIn(min=SoundQ.sizes.target).then(semantics),
-        enabled=known,onValueChangeFinished={if(known)draft?.let {onSeek((it*duration).toLong())};draft=null})
-    val elapsed=formatTime(if(known)draft?.let {it*duration}?.toLong() ?: position else position)
-    Text("$elapsed / ${if(known)formatTime(duration) else "—"}",
-        modifier=Modifier.fillMaxWidth().then(if(known)Modifier else Modifier.semantics {contentDescription="Elapsed $elapsed, Duration unavailable"}),
-        style=SoundQ.typography.mono,textAlign=androidx.compose.ui.text.style.TextAlign.Center)
+    val elapsed=formatSongTime(position)
+    SoundQScrubSlider(position,duration,known,identity,{},onSeek,"$elapsed / ${if(known)formatSongTime(duration) else "—"}",
+        modifier=Modifier.fillMaxWidth().heightIn(min=SoundQ.sizes.target).then(semantics),
+        clockModifier=Modifier.fillMaxWidth().then(if(known)Modifier else Modifier.semantics {contentDescription="Elapsed $elapsed, Duration unavailable"}))
 }
-private fun formatTime(ms:Long):String = formatSongTime(ms)
 
 /** Only downs in this full-size target may request drag dismissal. Body/nested scroll never may. */
 @Composable private fun SoundQSheetDragHandle(title:String,onDismiss:()->Unit) {
