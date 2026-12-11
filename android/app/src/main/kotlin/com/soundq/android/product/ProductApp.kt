@@ -618,12 +618,15 @@ import com.soundq.android.product.preferences.*
                         val speed=rememberFullPlayerSpeed(playback,model.controller::setListeningSpeed)
                         val playerCurrent={playerEntry.get()&&panel=="Player"}
                         val playAlong=rememberPlayerPlayAlong(model,playback,playerCurrent)
-                        fun scrubScope(p:com.soundq.android.playback.PlaybackProjection)=with(p) {
-                            listOf(accountEpoch,arrangementService,sourceQueueIncarnation,selectionIncarnation,selectedOccurrence,sessionIdentity,source,connection,durationMs)
+                        // A held fallback can release before the authoritative clock is rendered.
+                        fun fallbackScrubScope(p:com.soundq.android.playback.PlaybackProjection)=with(p) {
+                            if(source==com.soundq.android.playback.PlaybackSource.Queue&&clockAuthority!=null)null
+                            else listOf(accountEpoch,arrangementService,sourceQueueIncarnation,selectionIncarnation,selectedOccurrence,sessionIdentity,source,connection,durationMs)
                         }
-                        val capturedScope=scrubScope(playback)
+                        val capturedFallbackScope=fallbackScrubScope(playback)
                         val seekFallback:(Long)->Unit={position->
-                            if(playerCurrent()&&scrubScope(model.playback.value)==capturedScope)model.controller.seek(position)
+                            if(capturedFallbackScope!=null&&playerCurrent()&&fallbackScrubScope(model.playback.value)==capturedFallbackScope)
+                                model.controller.seek(position)
                         }
                         SoundQFullPlayer(playback.title ?: "No track selected",playback.artist,playback.isPlaying,
                             playback.canPlay,playback.preparing,playback.positionMs,playback.durationMs,playback.selectedOccurrence,
@@ -632,9 +635,9 @@ import com.soundq.android.product.preferences.*
                             shuffle=playback.shuffle,repeat=playback.repeat,onShuffle=model.controller::shuffle,onRepeat=model.controller::repeat,
                             onDevices=if(auth is AuthState.SignedIn){{panel="Devices"}}else null,onInfo=openInfo,error=playback.error,
                             clockContent={
-                                if(playback.source==com.soundq.android.playback.PlaybackSource.Queue&&playback.clockAuthority!=null)
+                                if(capturedFallbackScope==null)
                                     FullPlayerClock(playback,playerCurrent,model.controller::seekClock)
-                                else key(capturedScope) {SoundQSeek(playback.positionMs,playback.durationMs,playback.selectedOccurrence,seekFallback)}
+                                else key(capturedFallbackScope) {SoundQSeek(playback.positionMs,playback.durationMs,playback.selectedOccurrence,seekFallback)}
                             },
                             speedCell=speed.cell,speedContent=speed.content,onPlayAlong=playAlong.open,alternateContent=playAlong.content,
                             artwork={BoxWithConstraints(Modifier.fillMaxSize()) {

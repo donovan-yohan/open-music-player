@@ -1,8 +1,10 @@
 package com.soundq.designsystem
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -21,6 +23,41 @@ import org.robolectric.annotation.Config
 @Config(sdk=[34])
 class SharedSeekRepairTest {
     @get:Rule val compose=createComposeRule()
+
+    @Test fun verticalDragFromOffThumbRailScrollsWithoutSeekingAndFreshTapWorks() {
+        val scroll = ScrollState(0)
+        val seeks = mutableListOf<Long>()
+        compose.setContent {
+            SoundQTheme {
+                Column(Modifier.height(240.dp).verticalScroll(scroll)) {
+                    Spacer(Modifier.height(96.dp))
+                    SoundQSeek(12_345L, 25_000L, "current", { seeks.add(it) })
+                    Spacer(Modifier.height(360.dp))
+                }
+            }
+        }
+        val rail = compose.onNodeWithContentDescription("Playback position").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(0, scroll.value)
+            assertTrue(scroll.maxValue > 0)
+        }
+        rail.performTouchInput {
+            down(Offset(width * 0.25f, center.y))
+            moveBy(Offset(0f, -72.dp.toPx()))
+        }
+        compose.runOnIdle {
+            assertTrue("The parent must scroll while the rail contact is held", scroll.value > 0)
+            assertTrue(seeks.isEmpty())
+        }
+        rail.performTouchInput {
+            moveBy(Offset(40.dp.toPx(), 0f), delayMillis = 100L)
+            advanceEventTime(100L)
+            up()
+        }
+        compose.runOnIdle { assertTrue(seeks.isEmpty()) }
+        rail.assertIsDisplayed().performTouchInput { click(center) }
+        compose.runOnIdle { assertEquals(listOf(12_500L), seeks) }
+    }
 
     @Test fun unknownDurationRetainsRealElapsedAndDoesNotClaimZeroTotalOrProgress() {
         val duration=mutableLongStateOf(0L);val position=mutableLongStateOf(65000L)

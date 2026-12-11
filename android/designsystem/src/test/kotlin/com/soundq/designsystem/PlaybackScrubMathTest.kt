@@ -17,14 +17,14 @@ class PlaybackScrubMathTest {
         val tap = PlaybackScrubMotion(ltr, 32.0, 0.0, 4_537, 8.0, 160.0)
         tap.moveTo(35.0, -3.0)
         assertEquals(900L, tap.releasePositionMs)
-        assertFalse(tap.showsPreview)
+        assertFalse(tap.ownsDrag)
     }
 
     @Test fun nearThumbDragAnchorsAtTheExactCurrentMillisecond() {
         val rail = PlaybackScrubRail(304.0, 4.0, false, 7_200_000)
         val motion = PlaybackScrubMotion(rail, 149.0, 0.0, 3_600_123, 8.0, 160.0)
         motion.moveTo(149.0, -150.0)
-        assertTrue(motion.showsPreview)
+        assertTrue(motion.ownsDrag)
         assertEquals(3, motion.fractionalDigits)
         assertEquals(3_600_123L, motion.positionMs)
         assertNull(motion.releasePositionMs)
@@ -38,13 +38,36 @@ class PlaybackScrubMathTest {
         assertEquals(3_600_140L, motion.positionMs)
     }
 
-    @Test fun aVerticalOnlyContactAwayFromThumbDoesNotJumpOrSeek() {
+    @Test fun offThumbVerticalAndOnThumbDownwardWinsPermanentlyHandOff() {
         val rail = PlaybackScrubRail(304.0, 4.0, false, 9_000)
-        val motion = PlaybackScrubMotion(rail, 30.0, 0.0, 6_000, 8.0, 160.0)
-        motion.moveTo(30.0, -72.0)
-        motion.moveTo(30.0, 0.0)
-        assertFalse(motion.showsPreview)
-        assertNull(motion.releasePositionMs)
+        val offThumb = PlaybackScrubMotion(rail, 32.0, 0.0, 6_000, 8.0, 160.0)
+        val thumbX = rail.xAt(6_000)
+        val onThumb = PlaybackScrubMotion(rail, thumbX, 0.0, 6_000, 8.0, 160.0)
+        offThumb.moveTo(32.0, -72.0)
+        onThumb.moveTo(thumbX + 12.0, 20.0)
+        for ((motion, x) in listOf(offThumb to 32.0, onThumb to thumbX)) {
+            assertFalse(motion.ownsDrag)
+            assertNull(motion.releasePositionMs)
+            motion.moveTo(x, 0.0)
+            motion.moveTo(x + 36.0, -72.0)
+            assertFalse(motion.ownsDrag)
+            assertNull(motion.releasePositionMs)
+        }
+    }
+
+    @Test fun horizontalWinnerUsesOnlyTravelBeyondSlopAndKeepsTheContact() {
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 9_000)
+        val motion = PlaybackScrubMotion(rail, 32.0, 0.0, 6_000, 8.0, 160.0)
+        motion.moveTo(40.0, 4.0)
+        assertFalse(motion.ownsDrag)
+        assertEquals(900L, motion.releasePositionMs)
+        motion.moveTo(52.0, 12.0)
+        assertTrue(motion.ownsDrag)
+        assertEquals(1_260L, motion.releasePositionMs)
+        motion.moveTo(52.0, 72.0)
+        motion.moveTo(51.0, 72.0)
+        assertTrue(motion.ownsDrag)
+        assertEquals(1_230L, motion.releasePositionMs)
     }
 
     @Test fun gainAdaptsToDurationWidthAndAvailableLiftWithoutMakingShortTracksFaster() {

@@ -115,50 +115,57 @@ internal class PlaybackScrubMotion(
     private val slop: Double,
     spaceAboveRail: Double,
 ) {
+    private enum class Claim { Pending, Scrubbing, HandedOff }
+
     private val nearThumb = abs(downX - rail.xAt(currentMs)) <= maxOf(slop, 12.0)
     private val anchorMs = if (nearThumb) currentMs else rail.positionAt(downX)
     private val gain = PlaybackScrubGain(rail.coarseGain, slop, maxOf(slop + 1, playbackScrubLift(spaceAboveRail)))
     private var x = downX
     private var y = downY
     private var deltaMs = 0.0
-    private var acquired = false
+    private var claim = Claim.Pending
     private var movedHorizontally = false
-    private var tapCandidate = true
 
     val positionMs: Long
         get() = anchorMs + deltaMs.roundToLong().coerceIn(-anchorMs, rail.durationMs - anchorMs)
     val fractionalDigits: Int get() = gain.digits(downY - y)
     val zoom: PlaybackScrubZoom? get() = gain.zoom(downY - y)
-    val showsPreview: Boolean get() = movedHorizontally || (nearThumb && acquired)
+    val ownsDrag: Boolean get() = claim == Claim.Scrubbing
     val releasePositionMs: Long? get() = when {
         movedHorizontally -> positionMs
-        tapCandidate -> rail.positionAt(downX)
+        claim == Claim.Pending -> rail.positionAt(downX)
         else -> null
     }
 
     fun moveTo(nextX: Double, nextY: Double) {
-        if (abs(nextY - downY) > slop) tapCandidate = false
-        if (!acquired) {
-            val horizontal = if (abs(nextX - downX) > slop) {
-                val boundary = downX + if (nextX > downX) slop else -slop
-                (boundary - x) / (nextX - x)
-            } else 1.0
-            val upward = if (downY - nextY > slop) (downY - slop - y) / (nextY - y) else 1.0
-            val crossing = minOf(horizontal, upward)
+        if (claim == Claim.HandedOff) return
+        if (claim == Claim.Pending) {
+            val horizontal = slopCrossing(downX, x, nextX)
+            val vertical = slopCrossing(downY, y, nextY)
+            if (vertical < horizontal && (!nearThumb || nextY > downY)) {
+                claim = Claim.HandedOff
+                return
+            }
+            val crossing = minOf(horizontal, vertical)
             if (crossing < 1.0) {
-                acquired = true
-                tapCandidate = false
+                claim = Claim.Scrubbing
                 x += (nextX - x) * crossing
                 y += (nextY - y) * crossing
             }
         }
-        if (acquired && nextX != x) {
+        if (ownsDrag && nextX != x) {
             movedHorizontally = true
             deltaMs = (deltaMs + rail.forward(nextX - x) * gain.average(downY - y, downY - nextY))
                 .coerceIn(-anchorMs.toDouble(), (rail.durationMs - anchorMs).toDouble())
         }
         x = nextX
         y = nextY
+    }
+
+    private fun slopCrossing(down: Double, previous: Double, next: Double): Double {
+        if (abs(next - down) <= slop) return 1.0
+        val boundary = down + if (next > down) slop else -slop
+        return (boundary - previous) / (next - previous)
     }
 }
 

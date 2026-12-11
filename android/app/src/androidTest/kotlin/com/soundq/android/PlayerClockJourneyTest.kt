@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -14,6 +15,7 @@ import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
@@ -159,6 +161,39 @@ class PlayerClockJourneyTest {
             assertEquals(2,requests.size)
             assertTrue(requests.last() in 3_590_000L..3_610_000L)
         }
+    }
+
+    @Test fun verticalDragFromTheRailStillScrollsShortNowPlayingWithoutSeeking() {
+        val requests=mutableListOf<Long>()
+        compose.setContent {SoundQTheme(reducedMotion=true) {
+            Box(Modifier.height(350.dp)) {
+                SoundQFullPlayerContent("Long recording","Artist",false,true,false,12_000,25_000,"recording",
+                    {},{},{requests+=it},{})
+            }
+        }}
+        val scroll=compose.onNode(hasScrollAction() and hasAnyAncestor(hasTestTag("player-body")),useUnmergedTree=true)
+        fun scrollPosition():Float {
+            val range=scroll.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+            assertTrue("short fixture must overflow",range.maxValue()>0f)
+            return range.value()
+        }
+        val rail=compose.onNodeWithContentDescription("Playback position").assertIsDisplayed()
+        val baseline=scrollPosition()
+        rail.performTouchInput {
+            val offThumb=Offset(width*.20f,center.y)
+            swipe(offThumb,offThumb-Offset(0f,60.dp.toPx()),400)
+        }
+        val scrolled=scrollPosition()
+        assertTrue("vertical swipe starting on the rail must scroll Now playing",scrolled>baseline)
+        rail.performTouchInput {
+            val offThumb=Offset(width*.20f,center.y)
+            swipe(offThumb,offThumb+Offset(0f,60.dp.toPx()),400)
+        }
+        assertTrue("downward swipe must return toward the start",scrollPosition()<scrolled)
+        compose.onNodeWithTag("playback-scrub-tooltip",useUnmergedTree=true).assertDoesNotExist()
+        compose.runOnIdle {assertTrue(requests.isEmpty())}
+        rail.performTouchInput {click(center)}
+        compose.runOnIdle {assertEquals(1,requests.size)}
     }
 
     @Test fun seekReceiptSurvivesItsOwnRevisionButModeChangeCannotReplay() {

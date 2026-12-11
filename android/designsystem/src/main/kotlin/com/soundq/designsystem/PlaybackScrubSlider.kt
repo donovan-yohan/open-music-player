@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -22,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -66,8 +68,8 @@ private class ScrubLease(val duration: Long?, val enabled: Boolean, val reversed
     }
 }
 
-// This survives lease changes to keep draining an old physical contact through its final up.
-private class ScrubContactGate(var capturing: Boolean = false)
+// Callback suppression covers the whole contact, independently of drag ownership.
+private class ScrubContactGate(var blocksMaterial: Boolean = false)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,84 +117,18 @@ fun SoundQScrubSlider(
             value = fraction,
             onValueChange = { target ->
                 val guard = lease.nativeGuard ?: currentGuard
-                if (contactGate.capturing || !mayDeliver(lease, guard)) return@Slider
+                if (contactGate.blocksMaterial || !mayDeliver(lease, guard)) return@Slider
                 if (target.isFinite() && duration != null) {
                     lease.nativeGuard = guard
                     lease.preview(nativePlaybackScrubPosition(target, duration), null, currentPreview)
                 }
             },
-            modifier = modifier.onGloballyPositioned { topInRootPx = it.positionInRoot().y.roundToInt() }
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        val owner = currentLease
-                        if (!owner.enabled) return@awaitEachGesture
-                        if (down.isConsumed) {
-                            // Material's draggable can track a consumed down. Do not claim it or
-                            // let its callbacks turn the ancestor's contact into a keyboard seek.
-                            contactGate.capturing = true
-                            try {
-                                owner.clearPreview()
-                                while (currentEvent.changes.any { it.pressed }) awaitPointerEvent(PointerEventPass.Final)
-                            } finally {
-                                contactGate.capturing = false
-                            }
-                            return@awaitEachGesture
-                        }
-                        val capturedGuard = currentGuard
-                        val capturedPreview = currentPreview
-                        var refused = currentEvent.refusesScrub(down.id)
-                        contactGate.capturing = true
-                        currentEvent.changes.forEach { it.consume() }
-                        try {
-                            owner.clearPreview()
-                            val railWidth = size.width / density.toDouble()
-                            val thumbWidth = thumbWidthPx / density.toDouble()
-                            val total = owner.duration
-                            val motion = if (!refused && total != null && thumbWidth > 0 &&
-                                railWidth > thumbWidth && mayDeliver(owner, capturedGuard)
-                            ) {
-                                val rail = PlaybackScrubRail(railWidth, thumbWidth, owner.reversed, total)
-                                PlaybackScrubMotion(
-                                    rail, down.position.x / density.toDouble(), down.position.y / density.toDouble(),
-                                    (currentPosition ?: 0L).coerceIn(0L, total), viewConfiguration.touchSlop / density.toDouble(),
-                                    (topInRootPx + size.height / 2.0) / density,
-                                )
-                            } else null
-                            while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                val change = event.changes.firstOrNull { it.id == down.id }
-                                // Android CANCEL can arrive as an already-consumed synthetic UP.
-                                refused = refused || event.refusesScrub(down.id)
-                                event.changes.forEach { it.consume() }
-                                if (motion != null && !refused && change != null && mayDeliver(owner, capturedGuard)) {
-                                    if (change.pressed) {
-                                        motion.moveTo(change.position.x / density.toDouble(), change.position.y / density.toDouble())
-                                        if (motion.showsPreview) {
-                                            owner.preview(motion.positionMs, motion.fractionalDigits, capturedPreview, motion.zoom)
-                                        }
-                                    } else {
-                                        // Release commits the held target, not the coordinates of a rolling fingertip.
-                                        val target = motion.releasePositionMs
-                                        if (target != null && mayDeliver(owner, capturedGuard)) currentSeek(target)
-                                    }
-                                } else {
-                                    refused = true
-                                    owner.clearPreview()
-                                }
-                                if (event.changes.none { it.pressed }) break
-                            }
-                        } finally {
-                            contactGate.capturing = false
-                            owner.clearPreview()
-                        }
-                    }
-                },
+            modifier = modifier,
             enabled = available,
             onValueChangeFinished = {
                 val guard = lease.nativeGuard
                 val target = lease.draft?.positionMs
-                if (!contactGate.capturing && guard != null) {
+                if (!contactGate.blocksMaterial && guard != null) {
                     try {
                         if (target != null && mayDeliver(lease, guard)) currentSeek(target)
                     } finally {
@@ -212,6 +148,67 @@ fun SoundQScrubSlider(
             },
         )
         Text(clockLabel, clockModifier, style = SoundQ.typography.mono, textAlign = TextAlign.Center)
+        // Material's tap detector consumes DOWN even with callbacks gated. A rail-sized sibling
+        // owns pointer hit testing instead, leaving Material's focus and semantics on the Slider.
+        Box(Modifier.onGloballyPositioned { topInRootPx = it.positionInRoot().y.roundToInt() }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val owner = currentLease
+                    val capturedGuard = currentGuard
+                    val capturedPreview = currentPreview
+                    var refused = currentEvent.refusesScrub(down.id)
+                    contactGate.blocksMaterial = true
+                    try {
+                        owner.clearPreview()
+                        val railWidth = size.width / density.toDouble()
+                        val thumbWidth = thumbWidthPx / density.toDouble()
+                        val total = owner.duration
+                        val motion = if (!refused && total != null && thumbWidth > 0 &&
+                            railWidth > thumbWidth && mayDeliver(owner, capturedGuard)
+                        ) {
+                            val rail = PlaybackScrubRail(railWidth, thumbWidth, owner.reversed, total)
+                            PlaybackScrubMotion(
+                                rail, down.position.x / density.toDouble(), down.position.y / density.toDouble(),
+                                (currentPosition ?: 0L).coerceIn(0L, total), viewConfiguration.touchSlop / density.toDouble(),
+                                (topInRootPx + size.height / 2.0) / density,
+                            )
+                        } else null
+                        refused = awaitPointerEvent(PointerEventPass.Final).refusesScrub(down.id) || refused
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            // Android CANCEL can arrive as an already-consumed synthetic UP.
+                            if (!refused && motion != null && change != null &&
+                                !event.refusesScrub(down.id) && mayDeliver(owner, capturedGuard)
+                            ) {
+                                if (change.pressed) {
+                                    motion.moveTo(change.position.x / density.toDouble(), change.position.y / density.toDouble())
+                                    if (motion.ownsDrag) {
+                                        event.changes.forEach { it.consume() }
+                                        owner.preview(motion.positionMs, motion.fractionalDigits, capturedPreview, motion.zoom)
+                                    }
+                                } else if (change.changedToUpIgnoreConsumed()) {
+                                    // Never integrate UP coordinates. A tap uses DOWN; a drag uses the held target.
+                                    val target = motion.releasePositionMs
+                                    if (motion.ownsDrag || target != null) change.consume()
+                                    if (target != null && mayDeliver(owner, capturedGuard)) currentSeek(target)
+                                }
+                            } else {
+                                refused = true
+                                owner.clearPreview()
+                                if (motion?.ownsDrag == true) event.changes.forEach { it.consume() }
+                            }
+                            val final = awaitPointerEvent(PointerEventPass.Final)
+                            if (final.changes.none { it.pressed }) break
+                            if (motion?.ownsDrag != true && final.refusesScrub(down.id)) refused = true
+                        }
+                    } finally {
+                        contactGate.blocksMaterial = false
+                        owner.clearPreview()
+                    }
+                }
+            })
         if (tooltipDigits != null && duration != null) {
             Text(
                 playbackScrubTooltip(shown, duration, tooltipDigits),
@@ -230,13 +227,16 @@ fun SoundQScrubSlider(
         val slider = measurables[0].measure(constraints)
         val labelConstraints = constraints.copy(minWidth = 0, maxWidth = slider.width, minHeight = 0)
         val label = measurables[1].measure(labelConstraints)
-        val tooltip = if (tooltipDigits != null && duration != null) measurables[2].measure(labelConstraints) else null
+        val railConstraints = Constraints.fixed(slider.width, slider.height)
+        val touchSurface = measurables[2].measure(railConstraints)
+        val tooltip = if (tooltipDigits != null && duration != null) measurables[3].measure(labelConstraints) else null
         val lens = if (zoom != null && duration != null) {
-            measurables.last().measure(Constraints.fixed(slider.width, slider.height))
+            measurables.last().measure(railConstraints)
         } else null
         layout(slider.width, slider.height + label.height) {
             slider.place(0, 0)
             lens?.place(0, 0)
+            touchSurface.place(0, 0)
             if (tooltip == null) {
                 label.place((slider.width - label.width) / 2, slider.height)
             } else {
