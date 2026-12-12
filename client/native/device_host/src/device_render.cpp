@@ -100,6 +100,8 @@ bool Render::output(float *out, uint32_t frames) {
   const auto wet_scope = transport ? transport->wet.capture(transport->epoch) : SignedWetScope{};
   bool complete_wet = wet_scope.token && frames && frames <= TransportOutput::wetCapacity;
   NaturalASpan wet_span{};
+  SignedMeterPull peaks{};
+  bool meterable = true;
   uint64_t alternate_end = 0;
 #endif
   for (; offset < frames && enabled.load() &&
@@ -113,7 +115,10 @@ bool Render::output(float *out, uint32_t frames) {
       SignedWetPull candidate{&wet_scope, complete_wet ? transport->tentativeMaster.data() + size_t{offset}*2 : nullptr,
                               {}, {contributions.credited_generation(0), contributions.credited_generation(1)}};
       if (cue && complete_wet) candidate.tentativeCue = transport->tentativeCue.data() + size_t{offset}*2;
-      transport->pull(scratch.get(), cue, count, chunk, contributions.collecting() ? &played : nullptr, candidate);
+      const auto prefix = peaks.span;
+      transport->pull(scratch.get(), cue, count, chunk, contributions.collecting() ? &played : nullptr, candidate, peaks);
+      meterable &= peaks.span.outputStreamEpoch == transport->epoch &&
+          (!offset || peaks.span.follows(prefix));
       if (cue) {
         auto *dst = out + static_cast<size_t>(offset)*4;
         for (uint32_t i = 0; i < count; ++i, dst += 4) {
@@ -200,6 +205,7 @@ bool Render::output(float *out, uint32_t frames) {
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
     if (wet_scope.token) soundq::transport::test::barrier(6); // choice made; device still owns buffer
 #endif
+    transport->meters.publish(peaks, selected, out, width, returned && meterable ? frames : 0, sample_rate);
   }
 #endif
   active.fetch_sub(1);

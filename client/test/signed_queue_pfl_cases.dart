@@ -748,6 +748,9 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
   }
   for (final mode in [
     'split',
+    'blend',
+    'blend activation only',
+    'blend discovery only',
     'initial read recovery',
     'stereo',
     'changed rate',
@@ -765,6 +768,8 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
       };
       var inventories = 0, prepares = 0, closed = 0, observes = 0;
       final reads = <String>[], writes = <(String, bool, Object?)>[];
+      final blends = <double>[];
+      var blendSequence = 0, masterShare = 0.0;
       final states = {'A': false, 'B': false};
       final sequences = {'A': 0, 'B': 0};
       final exact = Completer<void>(), lateA = Completer<void>();
@@ -811,6 +816,8 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                 return {
                   ...await wire.handle(call) as Map,
                   'pflInputVersion': 1,
+                  if (mode == 'blend' || mode == 'blend activation only')
+                    'pflBlendVersion': 1,
                   'flx4BasicInput': true
                 };
               case 'flx4Input':
@@ -868,8 +875,68 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
                   ...key,
                   'status': 'ready',
                   'enabled': states[side],
+                  if (side == 'A' &&
+                      (mode == 'blend' || mode == 'blend discovery only')) ...{
+                    'pflBlendVersion': 1,
+                    'blendSequence': blendSequence,
+                    'masterShare': masterShare,
+                  },
                   'stateSequence': sequences[side]
                 };
+              case 'pflBlendSubmit':
+                expectSync(mode, 'blend');
+                expectSync(side, 'A');
+                final value = args['masterShare'] as double;
+                expectSync(args, {...key, 'masterShare': value});
+                blends.add(value);
+                return {
+                  ...key,
+                  'status': 'submitted',
+                  'sequence': 30 + blends.length
+                };
+              case 'pflBlendObserve':
+                final seq = 30 + blends.length;
+                expectSync(args, {...key, 'sequence': seq});
+                final ack = {
+                  ...key,
+                  'status': 'applied',
+                  'sequence': seq,
+                  'structuralSequence': seq,
+                  'masterShare': blends.last
+                };
+                if (blends.length == 1) {
+                  switch (++observes) {
+                    case 1:
+                      return {
+                        ...ack,
+                        'sequence': seq - 1,
+                        'structuralSequence': seq + 1
+                      };
+                    case 2:
+                      return {...ack, 'structuralSequence': seq - 1};
+                    case 3:
+                      return {...ack, 'generation': 59};
+                    case 4:
+                      return {...ack, 'outputEpoch': 2};
+                    case 5:
+                      return {...ack, 'masterShare': 1.0};
+                  }
+                  await exact.future;
+                }
+                blendSequence = seq;
+                if (blends.last == .25) {
+                  masterShare = 0;
+                  states.updateAll((_, value) => false);
+                  sequences.updateAll((_, value) => seq);
+                  return {
+                    ...key,
+                    'status': 'refused',
+                    'sequence': seq,
+                    'structuralSequence': seq
+                  };
+                }
+                masterShare = blends.last;
+                return ack;
               case 'pflSubmit':
                 final enabled = args['enabled'] as bool,
                     id = args['flx4Intent'];
@@ -1026,7 +1093,57 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
         await tester.runAsync(() => tester.tap(_rk('queue_dj_mix_A')));
         await _routeUntil(tester,
             () => find.text('Crossfader • 0% B applied').evaluate().isNotEmpty);
-        if (mode == 'split') {
+        final blend = _rk('queue_dj_headphone_blend');
+        if (mode.startsWith('blend')) {
+          await _routeUntil(tester, () => ready('A') && ready('B'));
+          if (mode != 'blend') {
+            expect(blend, findsNothing);
+            expect(blends, isEmpty);
+            return;
+          }
+          bool shows(String label) => find
+              .descendant(of: blend, matching: find.text(label))
+              .evaluate()
+              .isNotEmpty;
+          Future<void> chooseShare(double share) async {
+            await tester.tap(blend);
+            final item = _rk('queue_dj_blend_$share');
+            await _routeUntil(
+                tester, () => item.hitTestable().evaluate().isNotEmpty);
+            if (share == .5) await _routeCapture(tester, 'blend-menu');
+            await tester.runAsync(() => tester.tap(item));
+          }
+
+          expect(shows('Cue only'), isTrue);
+          await tester.runAsync(() => tester.tap(_rk('queue_dj_headphone_B')));
+          await _routeUntil(tester, () => button('B').isSelected == true);
+          await chooseShare(.5);
+          await _routeUntil(tester, () => observes == 6);
+          expect(blends, [.5]);
+          expect(shows('Cue only'), isTrue);
+          expect(tester.widget<TextButton>(blend).onPressed, isNull);
+          exact.complete();
+          await _routeUntil(tester, () => shows('50% master'));
+          await _routeCapture(tester, 'blend-ack');
+          expect(button('B').isSelected, isTrue);
+          await chooseShare(1);
+          await _routeUntil(tester, () => shows('Master only'));
+          await chooseShare(0);
+          await _routeUntil(tester, () => shows('Cue only'));
+          await chooseShare(.75);
+          await _routeUntil(tester, () => shows('75% master'));
+          await chooseShare(.25);
+          await _routeUntil(
+              tester,
+              () =>
+                  shows('Cue only') &&
+                  ready('B') &&
+                  button('B').isSelected == false);
+          expect(blends, [.5, 1, 0, .75, .25]);
+          expect(writes, [('B', true, null)]);
+          expect(fixture.wire.count('deckBPlay'), 0);
+        } else if (mode == 'split') {
+          expect(blend, findsNothing);
           await _routeUntil(tester, () => reads.contains('B'));
           expect(ready('B'), false); // The keyed button does not exist yet.
           discoverB.complete();
@@ -1101,6 +1218,7 @@ void _pflCases(TestWidgetsFlutterBinding binding) {
           expect(fixture.wire.count('deckBPlay'), 0);
           expect(fixture.wire.count('primaryPause'), 0);
         } else {
+          expect(blend, findsNothing);
           expect(_rk('queue_dj_headphone_B_unavailable'), findsOneWidget);
           expect(writes, isEmpty);
           if (mode == 'stereo') {

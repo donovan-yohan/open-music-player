@@ -51,10 +51,75 @@ typedef DesktopDjTempoSample = ({
 
 enum DesktopDjJogMotion { scratch, rimBend }
 
+typedef DesktopDjPeak = ({
+  double left,
+  double right,
+  double displayLeft,
+  double displayRight,
+  int clip,
+});
+
+typedef DesktopDjMeters = ({
+  int end,
+  (int, int, int)? peer,
+  DesktopDjPeak a,
+  DesktopDjPeak? b,
+  DesktopDjPeak master,
+});
+
+// Optional on A's already keyed frame. Refuse malformed meters independently
+// of cursor/tempo, including a pair with a missing assignment or channel.
+DesktopDjMeters? _readMeters(Object? wire) {
+  if (wire is! Map || wire['end'] is! int) return null;
+  final end = wire['end'] as int;
+  DesktopDjPeak? peak(Object? data) {
+    if (data is! Map) return null;
+    final l = data['left'], r = data['right'], clip = data['clip'];
+    final dl = data['displayLeft'], dr = data['displayRight'];
+    bool valid(Object? raw, Object? display) =>
+        raw is num &&
+        raw.isFinite &&
+        raw >= 0 &&
+        display is num &&
+        display >= raw.clamp(0, 1) &&
+        display <= 1;
+    if (!valid(l, dl) ||
+        !valid(r, dr) ||
+        clip is! int ||
+        clip < 0 ||
+        clip > 3) {
+      return null;
+    }
+    return (
+      left: (l as num).toDouble(),
+      right: (r as num).toDouble(),
+      displayLeft: (dl as num).toDouble(),
+      displayRight: (dr as num).toDouble(),
+      clip: clip,
+    );
+  }
+
+  final a = peak(wire['a']), master = peak(wire['master']);
+  if (end <= 0 || a == null || master == null) return null;
+  final b = peak(wire['b']);
+  (int, int, int)? peer;
+  if (wire.containsKey('peer') || wire.containsKey('b')) {
+    if (wire['peer'] case [int id, int generation, int assignment]
+        when id > 0 && generation > 0 && assignment > 0 && b != null) {
+      peer = (id, generation, assignment);
+    } else {
+      return null;
+    }
+  }
+  return (end: end, peer: peer, a: a, b: b, master: master);
+}
+
 typedef DesktopDjDeckFrame = ({
   double sourceFrame,
   DesktopDjTempoSample tempo,
   DesktopDjJogMotion? jog,
+  DesktopDjMeters? meters,
+  bool metersOmitted,
   int? scratchTraversal,
 });
 
@@ -212,6 +277,8 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
       return (
         frame: (
           sourceFrame: frame,
+          meters: _readMeters(reply['metersV1']),
+          metersOmitted: !reply.containsKey('metersV1'),
           scratchTraversal: reply['jogMotion'] == 'scratch' &&
                   scratch is int &&
                   scratch > source.key.assignmentSequence

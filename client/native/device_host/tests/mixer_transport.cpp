@@ -248,6 +248,14 @@ struct Fixture {
     const auto got = sq_transport_mixer_submit_v1(host, owner_arg, &c, &s);
     return admit(got, want, s);
   }
+  uint64_t blend(const Command &c, sq_transport_result want = SQ_TRANSPORT_OK) {
+    using Submit = decltype(&sq_transport_mixer_pfl_blend_submit_v1);
+    const auto write = reinterpret_cast<Submit>(dlsym(RTLD_DEFAULT, "sq_transport_mixer_pfl_blend_submit_v1"));
+    assert(write);
+    uint64_t seq = UINT64_MAX;
+    const auto got = write(host, owner, &c, &seq);
+    return admit(got, want, seq);
+  }
   uint64_t control(uint32_t slot, uint32_t op, double value = 0, sq_transport_result want = SQ_TRANSPORT_OK) {
     uint64_t s = UINT64_MAX;
     const sq_transport_command_v1 c{ids[slot], generations[slot], 0, 0, 0, value, op, 0};
@@ -802,6 +810,149 @@ void stereo_pfl_refused(const std::array<std::string, 2> &paths) {
   f.route(SQ_TRANSPORT_ROUTE_NONE); f.check_clocks();
 }
 
+void pfl_blend(const std::array<std::string, 2> &paths) {
+  constexpr auto blend = SQ_TRANSPORT_MIXER_PFL_BLEND;
+  {
+    Fixture stereo(paths); stereo.setup();
+    stereo.blend(stereo.strip(blend, a, 1), SQ_TRANSPORT_ROUTE_UNAVAILABLE);
+    stereo.render(19); stereo.outcome(0); stereo.check_clocks();
+  }
+  Fixture f(paths, rate, {1, 1}, true);
+  const auto half = f.strip(blend, a, .5);
+  f.blend(half, SQ_TRANSPORT_BAD_STATE);
+  f.setup();
+  for (auto legacy : {sq_transport_mixer_submit_v1, sq_transport_mixer_submit_v2,
+                      sq_transport_mixer_gain_submit_v1, sq_transport_mixer_entrance_submit_v1}) {
+    uint64_t seq = UINT64_MAX;
+    assert(legacy(f.host, owner, &half, &seq) == SQ_TRANSPORT_INVALID && !seq);
+  }
+  f.blend(f.strip(pfl, a, 1), SQ_TRANSPORT_INVALID);
+  f.blend(f.strip(blend, b, 1), SQ_TRANSPORT_INVALID);
+  auto bad = half; bad.slots[b] = f.key(b); f.blend(bad, SQ_TRANSPORT_INVALID);
+  bad = half; ++bad.output_stream_epoch; f.blend(bad, SQ_TRANSPORT_STALE_EPOCH);
+  bad = half; ++bad.slots[a].generation; f.blend(bad, SQ_TRANSPORT_STALE_SOURCE);
+  for (double value : {-0.1, 1.1, std::numeric_limits<double>::quiet_NaN()})
+    f.blend(f.strip(blend, a, value), SQ_TRANSPORT_INVALID);
+  f.submit(f.pair(0)); f.advance_ramp();
+  const auto on = f.submit(f.strip(pfl, b, 1)); f.phones(7, 1, 0, false, true);
+  const auto seq = f.blend(half);
+  f.blend(half, SQ_TRANSPORT_BUSY);
+  assert(sq_ffi_test_hold_signed(32, 3) == 0);
+  f.outcome(on);
+  sq_ffi_test_finish_block();
+  const auto check = [&](uint32_t n, double start, double target, bool both, bool held = false) {
+    if (!held) f.callback(n);
+    f.samples(n, [&](uint32_t i, unsigned ch, double va, double vb, float main) {
+      const double x = start + (target - start) * std::min(i + 1, 128u) / 128;
+      Fixture::exact(main, va);
+      const float sum = static_cast<float>(both ? va + vb : vb);
+      Fixture::exact(sq_ffi_test_raw_sample(4*i + 2 + ch), (1 - x)*sum + x*main);
+    });
+    f.check_clocks();
+  };
+  check(32, 0, .5, false, true); f.outcome(seq);
+  // Retarget mid-ramp, including the tail of a split device callback.
+  f.blend(f.strip(blend, a, 1)); check(block + 1, .125, 1, false);
+  f.submit(f.strip(pfl, a, 1)); check(19, 1, 1, true);
+  f.blend(half); check(block + 1, 1, .5, true);
+  f.blend(f.strip(blend, a, 0)); check(block + 1, .5, 0, true);
+  f.phones(11, 1, 0, true, true);
+  f.blend(half); check(128, 0, .5, true);
+  const auto refused = f.blend(f.strip(blend, a, 1));
+  sq_ffi_test_next_cue_epoch(f.epoch + 1);
+  f.phones(17, 1, 1, false, false); f.outcome(refused, SQ_TRANSPORT_MIXER_REFUSED);
+  f.phones(17, 1, 1, false, false); f.check_clocks();
+  f.blend(f.strip(blend, a, 1)); f.render(128);
+  f.phones(17, 1, 1, true, true); // No taps selected; listening to master only.
+  uint64_t detach = 0;
+  const auto result = sq_transport_detach_v2(f.host, owner, a, ids[a], f.generations[a], &detach);
+  f.admit(result, SQ_TRANSPORT_OK, detach);
+  f.playing[a] = false;
+  f.phones(17, 0, 1, false, false); f.wait(a, SQ_TRANSPORT_FILE_DRAINED);
+  ++f.generations[a]; f.stage(a); f.ready(a, 0, 1); f.play(a);
+  f.blend(half, SQ_TRANSPORT_STALE_SOURCE);
+  f.phones(17, 1, 1, false, false); f.check_clocks();
+  f.blend(f.strip(blend, a, 1));
+  assert(sq_ffi_test_hold_signed(19, 2) == 0);
+  assert(sq_ffi_test_fail(SQ_DEVICE_DISCONNECTED, -50) == 0);
+  f.blend(f.strip(blend, a, .25), SQ_TRANSPORT_ROUTE_UNAVAILABLE);
+  sq_ffi_test_finish_block();
+  for (uint32_t i = 0; i < 76; ++i) Fixture::exact(sq_ffi_test_raw_sample(i), 0);
+  puts("PFL blend: split PCM, two selected taps, ramp retarget, exact ACK, route reset and stereo refusal");
+}
+
+void pfl_blend_peak(const std::array<std::string, 2> &paths) {
+  Fixture f(paths, rate, {1, 1}, true);
+  f.start(); f.stage(a); f.ready(a);
+  // Set the monitor before B is loaded. Loading a peer is not a reset.
+  const auto seq = f.blend(f.strip(SQ_TRANSPORT_MIXER_PFL_BLEND, a, .5));
+  f.render(128); f.outcome(seq);
+  f.stage(b); f.ready(b);
+  for (const auto slot : {a, b}) {
+    f.submit(f.strip(pfl, slot, 1)); f.render(1);
+  }
+  for (const auto slot : {a, b}) {
+    f.control(slot, SQ_TRANSPORT_PLAY); f.playing[slot] = true;
+    f.callback(1); f.samples(1, [](auto, auto, auto, auto, auto) {});
+  }
+  f.callback(block + 1);
+  f.samples(block + 1, [](uint32_t i, unsigned ch, double, double, float main) {
+    // Unity PFL sums to (1.5, .375). Only the master has linked protection.
+    const double master = ch == 0 ? 1. : .25;
+    Fixture::exact(main, master);
+    Fixture::exact(sq_ffi_test_raw_sample(4*i + ch + 2), ch == 0 ? 1.25 : .3125);
+  });
+  f.check_clocks();
+}
+
+void pfl_blend_meters(const std::array<std::string, 2> &paths) {
+  Fixture f(paths, rate, {1, 1}, true, 17);
+  f.start(); f.stage(a); f.ready(a); f.stage(b); f.ready(b);
+  f.submit(f.strip(fader, b, 0)); f.advance_ramp();
+  for (auto slot : {a, b}) {
+    f.submit(f.strip(pfl, slot, 1)); f.callback(1);
+    f.control(slot, SQ_TRANSPORT_PLAY); f.callback(1);
+  }
+  auto read = [&] {
+    sq_transport_meters_v1 m{};
+    assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_OK);
+    assert(m.output_stream_epoch == f.epoch && m.structural_sequence == f.last &&
+           m.rendered_frames == f.poll().slots[a].transport.rendered_frames);
+    return m;
+  };
+  // Both cue taps are live. The muted B must not light a meter even when
+  // phones exceed full scale throughout a split 128-frame blend ramp.
+  const auto seq = f.blend(f.strip(SQ_TRANSPORT_MIXER_PFL_BLEND, a, .5));
+  f.callback(129); f.outcome(seq);
+  for (unsigned i = 0; i < 129; ++i) {
+    const double x = std::min(i + 1, 128u) / 256.;
+    Fixture::exact(sq_ffi_test_raw_sample(4*i), .875);
+    Fixture::exact(sq_ffi_test_raw_sample(4*i+1), -.25);
+    Fixture::exact(sq_ffi_test_raw_sample(4*i+2), (1-x)*1.5 + x*.875);
+    Fixture::exact(sq_ffi_test_raw_sample(4*i+3), (1-x)*.375 - x*.25);
+  }
+  auto m = read();
+  assert(m.a.left == .875 && m.a.right == .25 && !m.a.clip_mask);
+  assert(!m.b.left && !m.b.right && !m.b.display_left && !m.b.display_right && !m.b.clip_mask);
+  assert(m.master.left == .875 && m.master.right == .25 && !m.master.clip_mask);
+  f.submit(f.strip(fader, b, 1)); f.advance_ramp(); f.callback(31);
+  m = read();
+  assert(m.a.left == .875 && m.a.right == .25 && m.b.left == .625 && m.b.right == .625);
+  assert(m.master.left == 1 && m.master.right == .25 && m.master.clip_mask == 1);
+  Fixture::exact(sq_ffi_test_raw_sample(2), 1.25);
+  Fixture::exact(sq_ffi_test_raw_sample(3), .3125);
+  f.control(b, SQ_TRANSPORT_PAUSE); f.callback(1);
+  f.control(a, SQ_TRANSPORT_PAUSE);
+  for (unsigned left = rate / 2 - 2; left;) {
+    const auto n = std::min(left, block);
+    f.callback(n); left -= n;
+  }
+  m = read();
+  assert(!m.master.left && !m.master.display_left && m.master.clip_mask == 1);
+  f.callback(1); assert(!read().master.clip_mask);
+  puts("PASS 128-frame split blend, over-range PFL excluded, protected master, 500 ms clip expiry");
+}
+
 void pfl_exact(const std::array<std::string, 2> &paths) {
   Fixture f(paths, rate, {1, 1}, true);
   f.submit(f.strip(pfl, a, 1), SQ_TRANSPORT_BAD_STATE);
@@ -847,6 +998,74 @@ void gain_wav(const std::string &path, const Stereo &pcm) {
     uint32_t bits; std::memcpy(&bits, &x, sizeof bits); little(file, bits, 4);
   }
   assert(fclose(file) == 0);
+}
+
+void meters(const std::array<std::string, 2> &paths) {
+  for (bool phones : {false, true}) {
+    Fixture f(paths, rate, {1, 1}, phones);
+    sq_transport_meters_v1 m{};
+    auto read = [&] {
+      assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_OK);
+      assert(m.output_stream_epoch == f.epoch && m.rendered_frames == f.rendered && m.structural_sequence == f.last);
+    };
+    f.start(); f.stage(a); f.ready(a); read();
+    assert(!m.master.left && !m.master.right && !m.a.left && !m.b.right);
+    f.play(a); f.stage(b); f.ready(b); f.play(b);
+    if (phones) f.submit(f.strip(pfl, b, 1));
+    f.callback(241); // the last pull alone cannot account for both peaks
+    double expected[3][2]{};
+    f.samples(241, [&](unsigned, unsigned ch, double av, double bv, float actual) {
+      Fixture::exact(actual, av + bv);
+      for (unsigned i = 0; i < 3; ++i) {
+        const double values[] = {av, bv, actual};
+        expected[i][ch] = std::max(expected[i][ch], std::abs(values[i]));
+      }
+    });
+    read();
+    unsigned bus = 0;
+    for (auto p : {m.a, m.b, m.master}) {
+      assert(p.left == expected[bus][0] && p.right == expected[bus][1]);
+      ++bus;
+    }
+    assert(sq_transport_read_meters_v1(f.host, owner + 1, &m) == SQ_TRANSPORT_WRONG_OWNER && !m.rendered_frames);
+    f.submit(f.pair(0)); f.advance_ramp();
+    if (phones) f.phones(31, 1, 0, false, true); else f.render(31, 1, 0);
+    read();
+    assert(m.a.left > 0 && !m.b.left && !m.b.right && m.master.right == m.a.right);
+    f.submit(f.strip(fader, a, 0)); f.advance_ramp();
+    if (phones) f.phones(31, 0, 0, false, true);
+    else {
+      f.callback(31);
+      f.samples(31, [](auto, auto, auto, auto, float value) { Fixture::exact(value, 0); });
+    }
+    read();
+    assert(!m.a.left && !m.a.right && !m.master.left && !m.master.right);
+    uint64_t seq = 0;
+    const auto result = sq_transport_detach_v2(f.host, owner, b, ids[b], f.generations[b], &seq);
+    f.admit(result, SQ_TRANSPORT_OK, seq);
+    assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_BUSY && !m.rendered_frames);
+    f.playing[b] = false;
+    f.render(1, 0, 0); f.wait(b, SQ_TRANSPORT_FILE_DRAINED);
+    ++f.generations[b]; f.stage(b); f.ready(b, 0, 0); read();
+    assert(!m.b.display_left && !m.b.display_right && !m.master.display_left);
+  }
+  gain_wav(paths[a], {1.25f, -.25f}); gain_wav(paths[b], {-.75f, -.5f});
+  Fixture f(paths);
+  f.start(); f.stage(a); f.ready(a);
+  f.control(a, SQ_TRANSPORT_PLAY); f.callback(16);
+  sq_transport_meters_v1 m{};
+  auto read = [&] { assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_OK); };
+  read();
+  assert(m.master.left == 1.25 && m.master.right == .25 && m.master.clip_mask == 1 && m.a.clip_mask == 1);
+  f.stage(b); f.commit(b); f.callback(1); f.control(b, SQ_TRANSPORT_PLAY); f.callback(16); read();
+  assert(m.a.left == 1.25 && m.b.left == .75 && m.master.left == .5 && m.master.right == .75);
+  Fixture::exact(sq_ffi_test_sample(0), .5); Fixture::exact(sq_ffi_test_sample(1), -.75);
+  f.control(a, SQ_TRANSPORT_PAUSE); f.callback(16); read();
+  assert(!m.a.left && m.a.clip_mask && m.a.display_left > 0);
+  for (unsigned i = 0; i < 150; ++i) f.callback(block);
+  read();
+  assert(!m.a.clip_mask && !m.a.display_left && !m.master.clip_mask && !m.master.display_left);
+  puts("PASS whole-return stereo summands, master cancellation, silent PFL isolation, retirement, clip and release");
 }
 
 bool strip_gain(const std::array<std::string, 2> &paths) {
@@ -2593,11 +2812,12 @@ int main(int argc, char **argv) {
   const auto length = test == "close_master_window" || test == "played_missing" ? long_extent : extent;
   const auto lead = test == "played_both" || test == "played_order" || test == "played_cancel" ? 32u : 0u;
   constexpr std::array<int, 2> loud_a{28672, -8192}, loud_b{20480, 20480};
+  const bool loud = test == "headroom" || test == "pfl_blend_peak" || test == "pfl_blend_meters";
   wav(paths[a], a, rate, test == "played_refusals", length, lead, false,
-      test == "headroom" ? &loud_a : nullptr);
+      loud ? &loud_a : nullptr);
   wav(paths[b], b, (test == "neutral" || test == "close_race") ? rate / 2 : rate,
       test == "close_master_silence", length, lead, test == "played_cancel",
-      test == "headroom" ? &loud_b : nullptr);
+      loud ? &loud_b : nullptr);
   bool passed = true;
   int vacant_status = 0;
   if (vacant_mode == "played") {
@@ -2607,6 +2827,7 @@ int main(int argc, char **argv) {
       passed = vacant_continue(paths, mode, argv[1], false, &receipts) == 0 && passed;
     }
   } else if (vacant) vacant_status = vacant_continue(paths, vacant_mode, argv[1], compare_predecessor);
+  else if (test == "meters") meters(paths);
   else if (test == "crossfader") crossfader(paths);
   else if (test == "headroom") { headroom(paths); headroom_spectrum(paths); }
   else if (test == "signed_stem_windows") signed_stem_windows(paths);
@@ -2618,6 +2839,9 @@ int main(int argc, char **argv) {
   else if (test == "neutral") neutral(paths);
   else if (test == "stereo_pfl_refused") stereo_pfl_refused(paths);
   else if (test == "pfl_exact") pfl_exact(paths);
+  else if (test == "pfl_blend") pfl_blend(paths);
+  else if (test == "pfl_blend_peak") pfl_blend_peak(paths);
+  else if (test == "pfl_blend_meters") pfl_blend_meters(paths);
   else if (test == "pfl_replacement") pfl_replacement(paths);
   else if (test == "pfl_refusal") pfl_refusal(paths);
   else if (test == "pfl_route") pfl_route(paths);

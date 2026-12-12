@@ -30,6 +30,7 @@ import 'desktop_queue_dj_waveform.dart';
 
 part 'desktop_queue_dj_match_bpm.dart';
 part 'desktop_queue_dj_stem_controls.dart';
+part 'desktop_queue_dj_meters.dart';
 
 /// The existing Queue route's DJ presentation. It borrows physical input only
 /// from the already active signed output; mounting creates no MIDI port.
@@ -75,6 +76,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
       slot: ValueNotifier<DesktopDjRead<DesktopDjJogMotion?>?>(null),
   };
   final _readingDeck = <DesktopDjSlot, DesktopDjReadKey>{};
+  final _meters = _MeterReadback();
   final _deckPeaks = {
     for (final slot in DesktopDjSlot.values)
       slot: ValueNotifier<DesktopDjPeakInk?>(null),
@@ -172,6 +174,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     final request = (source.key, _flx4Visit);
     if (_readingDeck[slot] == request) return;
     _readingDeck[slot] = request;
+    final meterTick = _flx4Timer!.tick;
+    final peer = slot == DesktopDjSlot.a
+        ? visit.waveformSource(DesktopDjSlot.b)?.key
+        : null;
     try {
       final read = await visit.playback.readDesktopDjDeck(source);
       if (active() &&
@@ -180,6 +186,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           !read.pending &&
           visit.waveformSource(slot)?.key == source.key) {
         final frame = read.frame;
+        if (slot == DesktopDjSlot.a &&
+            peer == visit.waveformSource(DesktopDjSlot.b)?.key) {
+          _meters.receive((request, peer), frame, meterTick, _flx4Timer!.tick);
+        }
         if (frame?.scratchTraversal case final traversal?) {
           visit.hotCuesFor(slot)?.observeLoopScratch(source, traversal);
         }
@@ -299,7 +309,9 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     super.initState();
     widget.visit.attachFLX4View(this);
     WidgetsBinding.instance.addObserver(this);
-    _flx4Timer = Timer.periodic(const Duration(milliseconds: 32), (_) async {
+    _flx4Timer =
+        Timer.periodic(const Duration(milliseconds: 32), (timer) async {
+      _meters.expire(timer.tick);
       final inputVisit = _flx4Visit;
       final owner = widget.visit;
       bool active() =>
@@ -402,6 +414,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     WidgetsBinding.instance.removeObserver(this);
     _flx4Timer?.cancel();
     _matchPending.dispose();
+    _meters.dispose();
     for (final slot in DesktopDjSlot.values) {
       _deckCursors[slot]!.dispose();
       _deckTempos[slot]!.dispose();
@@ -636,7 +649,11 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                       SizedBox(
                         key: const ValueKey('queue_dj_mixer'),
                         width: 264,
-                        child: _Mixer(visit: visit, compact: short),
+                        child: _Mixer(
+                          visit: visit,
+                          compact: short,
+                          meters: _MeterBank(_meters, visit, _flx4Visit),
+                        ),
                       ),
                       Expanded(
                         child: _consolePaintRegion(_DeckPanel(
@@ -1472,7 +1489,11 @@ class _DeckPanel extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
                       child: DesktopDjJogMonitor(
-                          side: side, cursor: cursor, jog: jog),
+                          side: side,
+                          cursor: cursor,
+                          jog: jog,
+                          input: hotCues,
+                          inputCurrent: hotCueInput),
                     ),
                   ),
                   if (left) SizedBox(width: 176, child: controls),
@@ -1491,7 +1512,9 @@ class _DeckPanel extends StatelessWidget {
 Widget _consolePaintRegion(Widget child) => RepaintBoundary(child: child);
 
 class _Mixer extends StatelessWidget {
-  const _Mixer({required this.visit, required this.compact});
+  const _Mixer(
+      {required this.visit, required this.compact, required this.meters});
+  final Widget meters;
   final DesktopQueueDjVisit visit;
   final bool compact;
 
@@ -1502,7 +1525,7 @@ class _Mixer extends StatelessWidget {
       right: true,
       child: Padding(
         padding:
-            EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 2 : 6),
+            EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 1 : 6),
         child: Column(
           children: [
             Row(
@@ -1543,6 +1566,7 @@ class _Mixer extends StatelessWidget {
                 }),
               ],
             ),
+            meters,
             if (visit.hasStemAttempt)
               Expanded(child: _StemControls(visit))
             else

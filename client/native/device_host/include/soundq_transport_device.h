@@ -272,6 +272,23 @@ typedef struct sq_transport_play_snapshot_v1 {
 SQ_API sq_transport_result sq_transport_poll_play_v1(sq_transport_device *host, uint64_t owner,
     sq_transport_play_snapshot_v1 *out);
 
+/* Absolute stereo sample maxima of the latest complete device return. A/B
+ * are master summands before joint protection, master is returned Float32
+ * after protection. No headphone samples. Display levels decay in render
+ * time; clip_mask holds >= full scale for 500ms (left bit 0, right bit 1).
+ * Join only to the identical output epoch, rendered_frames and completed
+ * structural sequence in poll_v2. BUSY means no usable return, not silence. */
+typedef struct sq_transport_peak_v1 {
+  double left, right, display_left, display_right;
+  uint64_t clip_mask;
+} sq_transport_peak_v1;
+typedef struct sq_transport_meters_v1 {
+  uint64_t output_stream_epoch, rendered_frames, structural_sequence;
+  sq_transport_peak_v1 a, b, master;
+} sq_transport_meters_v1;
+SQ_API sq_transport_result sq_transport_read_meters_v1(sq_transport_device *host, uint64_t owner,
+    sq_transport_meters_v1 *out);
+
 /* One off-renderer candidate per occupied, explicitly committed file slot.
  * Stage consumes the FD under v2 rules, without changing either live deck.
  * Every operation is keyed to the same output, incumbent and candidate. */
@@ -331,6 +348,7 @@ enum {
   SQ_TRANSPORT_MIXER_PFL = 5,
   SQ_TRANSPORT_MIXER_GAIN = 6, /* Gain-only submit; rejected by submit_v1/v2. */
   SQ_TRANSPORT_MIXER_EQ_LOW = 7, SQ_TRANSPORT_MIXER_EQ_MID = 8, SQ_TRANSPORT_MIXER_EQ_HIGH = 9,
+  SQ_TRANSPORT_MIXER_PFL_BLEND = 10,
   SQ_TRANSPORT_MIXER_PAIR = 2,
   SQ_TRANSPORT_STALE_EPOCH = 11,
   SQ_TRANSPORT_ROUTE_UNAVAILABLE = 12
@@ -463,6 +481,12 @@ SQ_API sq_transport_result sq_transport_mixer_submit_v2(sq_transport_device *hos
  * set the channel fader, transport gain or PFL. New assignments start at 1.
  * Uses the same command layout, FIFO and post-block mixer_read_v1 receipt. */
 SQ_API sq_transport_result sq_transport_mixer_gain_submit_v1(sq_transport_device *host, uint64_t owner,
+    const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
+/* Optional PFL_BLEND only. On a started split output, anchor this shared
+ * control to primary A (zero peer key), independent of B occupancy. Slew
+ * phones from pure selected PFL (0, default) to post-sum master (1).
+ * A replacement or epoch change resets it. Same FIFO and mixer_read_v1. */
+SQ_API sq_transport_result sq_transport_mixer_pfl_blend_submit_v1(sq_transport_device *host, uint64_t owner,
     const sq_transport_mixer_command_v1 *command, uint64_t *sequence);
 /* Automatic entrance only: same exact pair and post-block receipt as a manual
  * crossfader. Refused by the renderer unless both decks are ordinarily playing. */

@@ -91,6 +91,8 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   /// structural receipts remain assignment-owned even under modal coverage.
   void retireInputIntent() {
     transportCue.cancelContact();
+    final jog = _slotCues.jog;
+    if (jog?._bank == this) jog!.finish(cancel: true);
     final recall = _slotCues.recall;
     if (recall != null && recall.origin == _origin) {
       if (recall.phase == _HotCuePhase.unsubmitted || recall.isPrivate) {
@@ -107,6 +109,7 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
 
   // A view can retire before the assignment's exact Release settles.
   bool get transportCueActive =>
+      _slotCues.jog != null ||
       _slotCues.transportContact != null ||
       (_b?._sample?.cueAudition ?? _aSample?.cueAudition) == true;
 
@@ -114,7 +117,9 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   // stale traversal. The peer is independent. A later accepted cursor can
   // restore ordinary transport after a lost reply, but never rearm the pads.
   bool get blocksTransport {
-    if (_slotCues.transportContact != null) return true;
+    if (_slotCues.transportContact != null || _slotCues.jog != null) {
+      return true;
+    }
     final recall = _slotCues.recall;
     final key = _key;
     final intent = _slotCues.loop.intent;
@@ -137,7 +142,8 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
 
   bool get _ordinaryReady {
     final b = _b;
-    return _owner._pairIdle &&
+    return _slotCues.jog == null &&
+        _owner._pairIdle &&
         (b == null
             ? _aSample?.ready == true &&
                 !(_owner._primary?._uncertain ?? _owner._legacyPrimaryUncertain)
@@ -322,7 +328,9 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   void _disable() {
     _ready = null;
     _unavailable = true;
-    if (!_owner._supportsManualLoop && !_owner._supportsTransportCue) {
+    if (!_owner._supportsManualLoop &&
+        !_owner._supportsTransportCue &&
+        !_owner._supportsJog) {
       _timer.cancel();
     }
   }
@@ -350,7 +358,8 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
     if (_key == null ||
         (_unavailable &&
             !_owner._supportsManualLoop &&
-            !_owner._supportsTransportCue)) {
+            !_owner._supportsTransportCue &&
+            !_owner._supportsJog)) {
       return;
     }
     final slot = _slotCues;
@@ -368,11 +377,25 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
               _ready != null ||
               recall != null ||
               _owner._supportsManualLoop ||
-              _owner._supportsTransportCue)) {
+              _owner._supportsTransportCue ||
+              slot.jog != null)) {
         // A dropped passive sample does not excuse observing an admitted
         // receipt or create another submit right.
         try {
+          final settling = slot.jog;
+          final afterRelease = settling?._released == true;
           await _refreshCursor();
+          // A's cache can outlive an entire playing rim without a traversal
+          // change. Only a passive sample stamped for this contact counts.
+          // B's live Observe rejects inGesture and pre-ACK snapshots.
+          if (afterRelease &&
+              identical(settling, slot.jog) &&
+              (_b == null
+                  ? _aSample?.settledJogContact == settling!._wire['contact']
+                  : _peerCursorAccepted) &&
+              (_key?.traversal ?? 0) >= settling!._acceptedTraversal) {
+            slot.jog = null;
+          }
         } on PlatformException {
           // Keep the last accepted sample.
         } on StateError {
@@ -666,6 +689,7 @@ final class _HotCuePad {
 /// One operation and wire continuation for the lifetime of a native slot.
 final class _HotCueAssignment {
   MacosSignedQueueTransportCue? transportContact;
+  DesktopDjJogContact? jog;
   final loop = _ManualLoopJournal();
   final pads =
       List.generate(MacosSignedQueueHotCues.padCount, (_) => _HotCuePad(null));

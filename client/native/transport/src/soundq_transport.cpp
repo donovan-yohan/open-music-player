@@ -94,12 +94,13 @@ struct NaturalCut {
     uint32_t out = 0, in = 0;
 };
 struct CueTarget { bool enabled; };
+struct CueBlendTarget { double masterShare; };
 struct GainTarget { double value; };
 struct SignedStemBind { uint64_t expected; SignedStemPage page; bool refill; };
 struct SignedStemGain { uint64_t binding; uint32_t channel; double gain; };
 struct SignedStemRetire { uint64_t binding; };
 using MixerTarget = std::variant<std::monostate, mixer::FilterTarget, mixer::EqTarget, mixer::FaderTarget,
-                                 mixer::CrossfaderTarget, CueTarget, GainTarget,
+                                 mixer::CrossfaderTarget, CueTarget, CueBlendTarget, GainTarget,
                                  SignedStemBind, SignedStemGain, SignedStemRetire>;
 static_assert(std::is_trivially_copyable_v<MixerTarget>);
 struct MixerChange {
@@ -242,6 +243,7 @@ struct Deck {
     std::optional<mixer::DeckMixer> strip;
     Ramp mixerTrim{};
     bool cueSelected = false;
+    Ramp cueBlend{0, 0}; // Owned by the primary assignment, not either PFL switch.
     SignedStemMix signedStems{};
     void clearLoop() noexcept { dj.loopIn = dj.loopOut = -1; }
     bool residentThrough(uint64_t first, uint64_t last) const noexcept {
@@ -638,6 +640,10 @@ struct Engine::Impl {
             }
             else if (const auto* fader = std::get_if<mixer::FaderTarget>(&update.target)) strip(i).applyFader(*fader);
             else if (const auto* cue = std::get_if<CueTarget>(&update.target)) decks[i].cueSelected = cue->enabled;
+            else if (const auto* blend = std::get_if<CueBlendTarget>(&update.target)) {
+                auto& ramp = decks[0].cueBlend;
+                if (ramp.target != blend->masterShare) ramp.set(blend->masterShare);
+            }
             else if (const auto* gain = std::get_if<GainTarget>(&update.target)) {
                 auto& trim = decks[i].mixerTrim;
                 if (trim.target != gain->value) trim.set(gain->value);
@@ -1873,6 +1879,10 @@ bool Engine::setMixerCue(uint64_t sequence, uint64_t epoch, MixerDeck deck,
     const MixerPair pair = deck == MixerDeck::A ? MixerPair{assignment, {}} : MixerPair{{}, assignment};
     return impl_->enqueueMixer(sequence, epoch, deck, pair, CueTarget{enabled});
 }
+bool Engine::setMixerCueBlend(uint64_t sequence, uint64_t epoch, MixerAssignment primary, double share) noexcept {
+    if (!std::isfinite(share) || share < 0 || share > 1) return impl_->reject();
+    return impl_->enqueueMixer(sequence, epoch, MixerDeck::A, {primary, {}}, CueBlendTarget{share});
+}
 bool Engine::bindSignedStemPage(uint64_t sequence, uint64_t epoch, MixerDeck deck,
                                MixerAssignment assignment, uint64_t expected, const SignedStemPage& page,
                                WindowResult* result) noexcept {
@@ -2283,8 +2293,15 @@ void Engine::renderSignedDevice(float* output, float* cue, uint32_t frames, uint
         std::chrono::steady_clock::now().time_since_epoch()).count());
     renderBlock(output, cue, frames, now, epoch, &chunk, played, &wet);
 }
+void Engine::renderSignedMetered(float* output, float* cue, uint32_t frames, uint64_t epoch,
+                                 MasterChunk& chunk, PlayedChunk* played, SignedWetPull& wet,
+                                 SignedMeterPull& meters) noexcept {
+    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    renderBlock(output, cue, frames, now, epoch, &chunk, played, &wet, &meters);
+}
 void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t now, uint64_t outputStreamEpoch,
-                         MasterChunk* chunk, PlayedChunk* played, SignedWetPull* wet) noexcept {
+                         MasterChunk* chunk, PlayedChunk* played, SignedWetPull* wet, SignedMeterPull* meters) noexcept {
     auto& p = *impl_;
     p.callbackNanos=now;
     if (p.mixerEpoch != outputStreamEpoch) {
@@ -2292,6 +2309,7 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             deck.strip.reset();
             deck.mixerTrim.jump(1);
             deck.cueSelected = false;
+            deck.cueBlend.jump(0);
             deck.signedStems = {};
         }
         p.mixerEpoch = outputStreamEpoch;
@@ -2551,6 +2569,14 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
             if (trim != 1) mainLevel *= trim;
             left += mainLevel * l;
             right += mainLevel * r;
+            if (meters && slot < 2) {
+                const auto measure = [mainLevel](SignedMeterPull::Peak& peak, double x, double y) {
+                    peak.left = std::max(peak.left, std::abs(mainLevel * x));
+                    peak.right = std::max(peak.right, std::abs(mainLevel * y));
+                };
+                measure(meters->raw[slot], l, r);
+                if (candidate) measure(meters->alternate[slot], fork ? wl : l, fork ? wr : r);
+            }
             if (signedPair && &d <= &p.decks[1] && mainLevel != 0) {
                 const auto masterLeft = mainLevel * l, masterRight = mainLevel * r;
                 if (std::isfinite(masterLeft) && std::isfinite(masterRight)) {
@@ -2704,11 +2730,30 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
         }
     }
     if (overlapCount) flushOverlap(frames);
+    // A monitor preference must not hide a live cue tail from handback.
     if (observeEnd && (startedEnded || crossing)) {
         for (uint32_t frame = startedEnded ? 0 : crossing; frame < frames; ++frame) {
             const auto offset = static_cast<std::size_t>(frame) * 2;
             silentEndTail &= output[offset] == 0 && output[offset + 1] == 0 &&
                 cue[offset] == 0 && cue[offset + 1] == 0;
+        }
+    }
+    // Only now is every protected master sample final. Advance one ramp per
+    // frame for both candidate returns, never another deck or filter pass.
+    auto& blend = p.decks[0].cueBlend;
+    if (cue && output && (blend.value != 0 || blend.remaining)) {
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            blend.advance();
+            const auto share = blend.value;
+            if (!share && !blend.remaining) break;
+            const auto mix = [&](float* phones, const float* master) {
+                for (auto i = size_t{frame} * 2; i < size_t{frame} * 2 + 2; ++i) {
+                    const double main = std::isfinite(master[i]) ? master[i] : 0;
+                    phones[i] = toBoundedFloat((1 - share) * phones[i] + share * main);
+                }
+            };
+            mix(cue, output);
+            if (candidate && wet->tentativeCue) mix(wet->tentativeCue, wet->tentativeMaster);
         }
     }
     // Installed pages cannot change inside a pull. The global gap ends that
@@ -2730,6 +2775,14 @@ void Engine::renderBlock(float* output, float* cue, uint32_t frames, uint64_t no
     // FIFO capacity release is not PCM retirement. Complete only after every
     // sample read from this block, and never copy the mixed move-lane maximum.
     p.completedStructural.store(p.consumedStructuralSequence, std::memory_order_release);
+    if (meters) {
+        meters->span = {outputStreamEpoch, p.consumedStructuralSequence,
+                        p.renderedFrames - frames, p.renderedFrames, {}};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& d = p.decks[i];
+            meters->span.slots[i] = {d.source.identity, d.generation, d.traversalRevision};
+        }
+    }
     if (wet) {
         wet->span = {};
         wet->alternateEnd = 0;

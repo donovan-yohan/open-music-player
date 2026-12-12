@@ -32,6 +32,7 @@ import 'timeline_model.dart';
 part 'macos_signed_queue_primary.dart';
 part 'macos_signed_queue_peer.dart';
 part 'macos_signed_queue_hot_cue.dart';
+part 'macos_signed_queue_jog.dart';
 part 'macos_signed_queue_transport_cue.dart';
 part 'macos_signed_queue_manual_loop.dart';
 part 'macos_signed_queue_played.dart';
@@ -825,7 +826,8 @@ final class MacosSignedQueueTransport {
     if (lease == null ||
         (!lease._supportsHotCue &&
             !lease._supportsManualLoop &&
-            !lease._supportsTransportCue) ||
+            !lease._supportsTransportCue &&
+            !lease._supportsJog) ||
         token == null ||
         epoch == null ||
         !stillCurrent()) {
@@ -1607,9 +1609,11 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
   bool _supportsManualLoop = false, _supportsTransportCue = false;
   bool _supportsFLX4 = false, _supportsHotCue = false, _supportsBrowse = false;
   bool _supportsNativeCrossfader = false, _supportsPflInput = false;
+  int? _pflBlendEpoch;
   int _crossfaderSequence = 0;
   bool _supportsMixIn = false;
-  bool _supportsDjFrames = false;
+  bool _supportsDjFrames = false, _supportsJog = false;
+  int _nextJogContact = 0;
   bool _supportsDjPeaks = false;
   bool _supportsHotCueWindow = false;
   int _nextHotCuePreparation = 0;
@@ -1680,6 +1684,11 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       _supportsPflInput = headphoneOutput != null &&
           reply['pflInputVersion'] is int &&
           reply['pflInputVersion'] == 1;
+      _pflBlendEpoch = headphoneOutput != null &&
+              reply['pflBlendVersion'] is int &&
+              reply['pflBlendVersion'] == 1
+          ? paused.epoch
+          : null;
       _supportsBrowse =
           reply['flx4BrowseVersion'] is int && reply['flx4BrowseVersion'] == 1;
       final nativeCrossfader = reply['flx4NativeCrossfaderVersion'];
@@ -1692,6 +1701,7 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       _supportsHotCue =
           reply['hotCueVersion'] is int && reply['hotCueVersion'] == 1;
       _supportsDjFrames = reply['djDeckFrameVersion'] == 1;
+      _supportsJog = _supportsDjFrames && reply['djDeckJogVersion'] == 1;
       _supportsDjPeaks = reply['djDeckPeaksVersion'] == 1;
       _supportsHotCueWindow = reply['hotCueWindowVersion'] is int &&
           reply['hotCueWindowVersion'] == 1;
@@ -2353,6 +2363,10 @@ class _SignedQueue implements SignedQueueBackend, SignedQueueNaturalCutoff {
       playing: _flag(reply, 'playing'),
       rendererPlaying: _flag(reply, 'rendererPlaying'),
       cueAudition: reply['cueAudition'] == true,
+      settledJogContact:
+          reply['jogSettled'] == true && reply['settledJogContact'] is int
+              ? reply['settledJogContact'] as int
+              : null,
       ready: _flag(reply, 'ready') && !_flag(reply, 'missingPcm'),
       epoch: _int(reply, 'outputEpoch', min: 1),
       traversal: traversal,
@@ -2421,7 +2435,9 @@ class _Sample {
     required this.sequence,
     required this.rendered,
     this.appliedPlaySequence,
+    this.settledJogContact,
   });
+  final int? settledJogContact;
   final int? appliedPlaySequence;
   final double frame;
   final int rate, epoch, traversal, endCount, sequence, rendered;

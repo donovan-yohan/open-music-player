@@ -396,12 +396,23 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
       if (idle && h.started() && !d.explicit_commit) return bind_file(h, slot, f);
       s.phase = SQ_TRANSPORT_FILE_PRIMED;
     } else if (idle && h.started()) {
-      if (assigned && f.ready->plan.covers(deck.sourceFrame, s.source_frames)) {
+      const auto &plan = f.ready->plan;
+      bool publish = assigned && plan.covers(deck.sourceFrame, s.source_frames);
+      if (publish && plan.ahead) {
+        // Keep early PCM private. Do not evict turnaround coverage or take
+        // the shared command frontier until the normal window would slide.
+        const auto due = TransportFile::around(s.source_frames, deck.sourceFrame, deck.rate < 0, f.committed);
+        const bool reverse = plan.first < f.committed.first;
+        if (due.same(f.committed) && deck.scratching && deck.playing &&
+            (reverse ? deck.rate < 0 : deck.rate > 0)) return SQ_TRANSPORT_OK;
+        publish = reverse ? due.first < f.committed.first : due.first > f.committed.first;
+      }
+      if (publish) {
         if (h.sequence == max_sequence) return SQ_TRANSPORT_EXHAUSTED;
-        const auto window = f.window(f.ready->plan);
+        const auto window = f.window(plan);
         if (!h.output.engine.publishCoveringWindow(slot, h.sequence + 1, s.generation, window, f.window_result))
           return SQ_TRANSPORT_CORE_REJECTED;
-        f.submitted = f.ready->plan;
+        f.submitted = plan;
         f.window_sequence = h.structural = ++h.sequence;
       }
       // A newer seek or scratch may pass the reply; never displace known-good
@@ -422,7 +433,7 @@ sq_transport_result pump_file(sq_transport_device &h, uint32_t slot, uint64_t co
     return SQ_TRANSPORT_OK;
   }
   if (!idle || !assigned || f.work_pending || !f.committed.count || !h.started()) return SQ_TRANSPORT_OK;
-  const auto plan = TransportFile::around(s.source_frames, deck.sourceFrame, deck.rate < 0, f.committed);
+  const auto plan = f.refill(deck);
   if (!plan.same(f.committed)) {
     f.work_pending = true;
     f.request(plan);
@@ -1161,6 +1172,19 @@ sq_transport_result sq_transport_poll_v2(sq_transport_device *h, uint64_t owner,
   return poll_slots(h, owner, out, nullptr);
 }
 
+sq_transport_result sq_transport_read_meters_v1(sq_transport_device *h, uint64_t owner,
+                                                sq_transport_meters_v1 *out) {
+  if (!out) return SQ_TRANSPORT_INVALID;
+  *out = {};
+  if (const auto status = check(h, owner); status != SQ_TRANSPORT_OK) return status;
+  if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
+  sq_transport_meters_v1 sample{};
+  if (!h->output.meters.read(sample) || sample.output_stream_epoch != h->output.epoch ||
+      sample.structural_sequence != h->structural) return SQ_TRANSPORT_BUSY;
+  *out = sample;
+  return SQ_TRANSPORT_OK;
+}
+
 sq_transport_result sq_transport_poll_play_v1(sq_transport_device *h, uint64_t owner,
                                               sq_transport_play_snapshot_v1 *out) {
   if (!out) return SQ_TRANSPORT_INVALID;
@@ -1487,7 +1511,7 @@ sq_transport_result sq_transport_cue_read_v1(sq_transport_device *h, uint64_t ow
   return coordinate_read(h, owner, slot, out, true);
 }
 
-enum class MixerSubmit { Legacy, Eq, GainOnly, Entrance };
+enum class MixerSubmit { Legacy, Eq, GainOnly, Entrance, PflBlend };
 
 static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
     const sq_transport_mixer_command_v1 *c, uint64_t *sequence, MixerSubmit entry) {
@@ -1501,7 +1525,11 @@ static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
   const bool gain = c->operation == SQ_TRANSPORT_MIXER_GAIN;
   if (entry == MixerSubmit::Entrance && (c->operation != SQ_TRANSPORT_MIXER_CROSSFADER ||
       !c->slots[0].source_id || !c->slots[1].source_id)) return SQ_TRANSPORT_INVALID;
-  if (entry == MixerSubmit::GainOnly ? !gain : !(legacy || eq)) return SQ_TRANSPORT_INVALID;
+  const bool blend = entry == MixerSubmit::PflBlend;
+  if (blend) {
+    if (c->operation != SQ_TRANSPORT_MIXER_PFL_BLEND || c->slot != SQ_TRANSPORT_SLOT_A)
+      return SQ_TRANSPORT_INVALID;
+  } else if (entry == MixerSubmit::GainOnly ? !gain : !(legacy || eq)) return SQ_TRANSPORT_INVALID;
   const bool pair = c->operation == SQ_TRANSPORT_MIXER_CROSSFADER ||
       c->operation == SQ_TRANSPORT_MIXER_CROSSFADER_BYPASS;
   const bool filter = c->operation == SQ_TRANSPORT_MIXER_FILTER;
@@ -1519,7 +1547,7 @@ static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
       return SQ_TRANSPORT_INVALID;
   }
   if (c->output_stream_epoch != h->output.epoch) return SQ_TRANSPORT_STALE_EPOCH;
-  if (pfl && (!h->opened || !h->device->render.headphones || h->device_result() != SQ_DEVICE_OK))
+  if ((pfl || blend) && (!h->opened || !h->device->render.headphones || h->device_result() != SQ_DEVICE_OK))
     return SQ_TRANSPORT_ROUTE_UNAVAILABLE;
   if (h->device && h->device_result() != SQ_DEVICE_OK) return SQ_TRANSPORT_DEVICE_ERROR;
   if (!h->started()) return SQ_TRANSPORT_BAD_STATE;
@@ -1561,6 +1589,8 @@ static sq_transport_result mixer_submit(sq_transport_device *h, uint64_t owner,
       accepted = engine.bypassMixerCrossfader(next, epoch, {key(0), key(1)}); break;
     case SQ_TRANSPORT_MIXER_PFL:
       accepted = engine.setMixerCue(next, epoch, slot, key(c->slot), c->value == 1); break;
+    case SQ_TRANSPORT_MIXER_PFL_BLEND:
+      accepted = engine.setMixerCueBlend(next, epoch, key(0), c->value); break;
     case SQ_TRANSPORT_MIXER_GAIN:
       accepted = engine.setMixerGain(next, epoch, slot, key(c->slot), c->value); break;
     case SQ_TRANSPORT_MIXER_EQ_LOW: case SQ_TRANSPORT_MIXER_EQ_MID: case SQ_TRANSPORT_MIXER_EQ_HIGH: {
@@ -1592,6 +1622,11 @@ sq_transport_result sq_transport_mixer_entrance_submit_v1(sq_transport_device *h
 sq_transport_result sq_transport_mixer_gain_submit_v1(sq_transport_device *h, uint64_t owner,
     const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
   return mixer_submit(h, owner, c, sequence, MixerSubmit::GainOnly);
+}
+
+sq_transport_result sq_transport_mixer_pfl_blend_submit_v1(sq_transport_device *h, uint64_t owner,
+    const sq_transport_mixer_command_v1 *c, uint64_t *sequence) {
+  return mixer_submit(h, owner, c, sequence, MixerSubmit::PflBlend);
 }
 
 sq_transport_result sq_transport_mixer_read_v1(sq_transport_device *h, uint64_t owner,

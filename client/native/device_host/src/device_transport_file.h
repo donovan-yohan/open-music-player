@@ -36,6 +36,7 @@ class TransportFile final {
     // refill including its interpolation tap. No extra PCM is allocated.
     std::array<uint32_t, slot_count - 2> slots{};
     uint32_t fresh = 0; // window-relative write mask
+    bool ahead = false; // decode only until the ordinary slide is due
     bool same(const Plan &other) const { return first == other.first && count == other.count; }
     bool covers(double cursor, uint64_t frames) const;
     bool covers_loop(double in, double out, uint64_t frames) const;
@@ -58,6 +59,7 @@ class TransportFile final {
   std::optional<Plan> loop_plan(double in, double out) const;
   void harvest_loop();
   static Plan around(uint64_t frames, double cursor, bool reverse, const Plan &active);
+  Plan refill(const soundq::transport::DeckSnapshot &deck) const;
   soundq::transport::PcmWindow window(const Plan &plan) const;
 
   // Serialized control-side state. A queued window cannot replace committed

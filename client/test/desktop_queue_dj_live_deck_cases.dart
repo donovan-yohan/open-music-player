@@ -1,6 +1,7 @@
 part of 'signed_queue_core_test.dart';
 
 void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
+  _pointerJogRouteCase(binding);
   testWidgets(
       'desktop /queue follows both live sources with linked center zoom and accepted BPM',
       (tester) async {
@@ -20,6 +21,8 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
     final jogMotion = <String, String>{};
     final status = <String, String>{};
     final frameReads = <String>[];
+    Map<String, dynamic>? meters, nativeMeters;
+    var explicitNull = false, staleA = false;
     Completer<void>? tempoAck;
     String Function(double)? tempoStatus;
     final writes = <(String, double)>[];
@@ -71,6 +74,8 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
             frameReads.add(side);
             return {
               ...fields,
+              if (side == 'A' && staleA)
+                'generation': (admitted['generation'] as int) + 1,
               'status': status[side] ?? 'sample',
               'sourceRateHz': admitted['sourceRateHz'],
               'sourceFrames': admitted['sourceFrames'],
@@ -78,6 +83,8 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
               'rate': effective[side] ?? speed[side],
               'baseRate': speed[side],
               'jogMotion': jogMotion[side],
+              if (side == 'A' && (meters != null || explicitNull))
+                'metersV1': meters,
               'minSpeed': 0.84,
               'maxSpeed': 1.16
             };
@@ -104,6 +111,7 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
           : jsonDecode(
                   await File('$nativeWire/spectral-wire.json').readAsString())
               as Map<String, dynamic>;
+      nativeMeters = wire?['meters'] as Map<String, dynamic>?;
       for (final (side, file) in [
         ('A', fixture.f.old),
         ('B', fixture.peerFile)
@@ -255,6 +263,10 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(peaksRead, ['A', 'B']);
       await verifyInk([('A', 10), ('B', 15)]);
       await _routeCapture(tester, 'waveform-spectral-paused');
+      await tester.runAsync(() => tester.tap(_rk('queue_dj_play_B')));
+      await _routeUntil(tester, () => anchors['B']?['playing'] == true);
+      expect(fixture.wire.count('deckBPlay'), 1);
+      await tick();
       expect((bpm('A'), bpm('B')), ('120.0', '100.0'));
       final width = tester.getSize(plotA).width;
       expect(tester.getSize(plotB).width, width);
@@ -325,6 +337,96 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
         _rk('queue_dj_dock'),
       ];
       final controlWidgets = controls.map(tester.widget).toList();
+      // Replay Runner's returned-output measurement separately from source
+      // extrema. Only this mock lease's B identity replaces the recorded key.
+      final peer = anchors['B']!;
+      final peerKey = [
+        peer['sourceId'],
+        peer['generation'],
+        peer['assignmentSequence']
+      ];
+      Map<String, num> peak(double l, double r, [int clip = 0]) => {
+            'left': l,
+            'right': r,
+            'displayLeft': l,
+            'displayRight': r,
+            'clip': clip,
+          };
+      String meter(String name) => tester
+          .widget<Semantics>(_rk('queue_dj_meter_$name'))
+          .properties
+          .value!;
+      expect(meter('Master'), 'Unavailable');
+      if (nativeWire.isNotEmpty) expect(nativeMeters, isNotNull);
+      final activeMeters = <String, dynamic>{
+        ...nativeMeters ??
+            {
+              'end': 240,
+              'a': peak(.25, .5),
+              'b': peak(.125, .5),
+              'master': peak(.375, 1, 2),
+            },
+        'peer': peerKey,
+      };
+      meters = activeMeters;
+      await tick();
+      expect(meter('A'), contains('dBFS'));
+      expect(meter('B'), contains('dBFS'));
+      expect(meter('Master'), endsWith('right 0.0 dBFS, clip'));
+      final bars = _rk('queue_dj_meter_ink_Master');
+      final size = tester.getSize(bars);
+      final colors = Theme.of(tester.element(bars)).colorScheme;
+      expect(
+          tester.renderObject<RenderBox>(bars),
+          paints
+            ..rect(color: colors.outlineVariant)
+            ..rect()
+            ..rect(color: colors.outlineVariant)
+            ..rect(color: colors.outlineVariant)
+            ..rect(color: colors.primary)
+            ..rect(
+                rect: Rect.fromLTWH(size.width - 4, 6, 4, 4),
+                color: colors.error));
+      expect(controls.map(tester.widget), controlWidgets);
+      expect(pictures(), before);
+      await _routeCapture(tester, 'meters-active');
+      // Re-reading one native end frame must not sustain a stale peak.
+      for (int i = 0; i < 5; i++) {
+        await tick();
+      }
+      expect(meter('Master'), 'Unavailable');
+      var end = activeMeters['end'] as int;
+      Future<void> light() async {
+        meters = {...activeMeters, 'end': ++end};
+        await tick();
+        expect(meter('Master'), endsWith('right 0.0 dBFS, clip'));
+      }
+
+      await light();
+      meters = {
+        ...activeMeters,
+        'end': ++end,
+        'peer': [peerKey.first, (peerKey[1] as int) + 1, peerKey.last]
+      };
+      await tick();
+      expect(meter('B'), 'Unavailable');
+      expect(meter('Master'), 'Unavailable');
+      await light();
+      meters = {...activeMeters, 'end': ++end, 'b': peak(double.nan, 0)};
+      await tick();
+      expect(meter('Master'), 'Unavailable');
+      expect(painter(plotA).centerFrame, frame['A']);
+      meters = {
+        'end': ++end,
+        'peer': peerKey,
+        for (final bus in ['a', 'b', 'master']) bus: peak(0, 0)
+      };
+      await tick();
+      for (final name in ['A', 'Master', 'B']) {
+        expect(meter(name), 'Left silent, right silent');
+      }
+      await _routeCapture(tester, 'meters-silent');
+      meters = null;
       jogMotion['A'] = 'scratch'; // Vinyl contact holds the cursor still.
       await tick();
       final held = pictures();
@@ -643,9 +745,57 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
           beforePointer,
           reason: 'Feedback-only platter does not issue mouse jog commands');
 
+      // At callback barrier 3 Runner returns an advanced, valid A frame
+      // without metersV1. This is neither a new measurement nor a denial.
+      await light();
+      const buses = ['A', 'Master', 'B'];
+      final levels = buses.map(meter).toList();
+      final lit = tester.widget<CustomPaint>(bars);
+      await _routeCapture(tester, 'meters-before-overlap');
+      meters = null;
+      for (var i = 1; i <= 4; i++) {
+        final count = frameReads.length;
+        frame['A'] = frame['A']! + 32;
+        await tick();
+        expect(frameReads.skip(count), ['A', 'B']);
+        expect(painter(plotA).centerFrame, frame['A']);
+        if (i < 4) {
+          expect(buses.map(meter), levels, reason: 'miss at tick $i');
+          expect(tester.widget<CustomPaint>(bars), same(lit));
+          if (i == 1) await _routeCapture(tester, 'meters-overlap');
+        }
+      }
+      expect(buses.map(meter), everyElement('Unavailable'));
+      await _routeCapture(tester, 'meters-expired');
+      meters = {...activeMeters, 'end': end};
+      await tick();
+      expect(meter('Master'), 'Unavailable'); // No stale relight.
+      await light();
+      meters = null;
+      explicitNull = true;
+      await tick();
+      explicitNull = false;
+      expect(buses.map(meter), everyElement('Unavailable'));
+      expect(painter(plotA).centerFrame, frame['A']);
+
+      final cursor = frame['A']!;
+      for (final wrongKey in [false, true]) {
+        await light();
+        meters = null;
+        staleA = wrongKey;
+        if (!wrongKey) frame['A'] = -1;
+        await tick();
+        expect(plotA, findsNothing);
+        expect(buses.map(meter), everyElement('Unavailable'));
+        frame['A'] = cursor;
+        staleA = false;
+      }
       final atRestB = jog('B').phase;
+      await light();
+      meters = null;
       status['A'] = 'unavailable';
       await tick();
+      expect(buses.map(meter), everyElement('Unavailable'));
       expect(jog('A').phase, isNull);
       expect(plotA, findsNothing);
       expect(sliderA, findsNothing);
@@ -672,6 +822,14 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(jog('A').phase, isNotNull);
       expect(_rk('queue_dj_elapsed_A'), findsOneWidget);
       expect(sliderA, findsOneWidget);
+
+      await light();
+      meters = null;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tick();
+      expect(buses.map(meter), everyElement('Unavailable'));
     } finally {
       tempoAck?.complete();
       try {
@@ -686,6 +844,325 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
         } finally {
           debugDefaultTargetPlatformOverride = null;
         }
+      }
+    }
+  }, skip: !_enabled);
+}
+
+void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
+  testWidgets('desktop /queue drags signed jog across seam and fences release',
+      (tester) async {
+    _retirementContactViewport(tester);
+    await loadFlightFonts(tester);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final commands = <Map<String, dynamic>>[];
+    final anchors = <String, Map<String, dynamic>>{};
+    var release = Completer<void>();
+    Completer<void>? beginReply, turnReply;
+    var holdB = false;
+    var readsHeld = 0;
+    final releaseOldA = Completer<void>();
+    var holdA = false, oldEntered = false, loseEnd = false;
+    var readsA = 0;
+    int? settledA;
+    var quietA = true;
+    int? playTraversal, pauseTraversal;
+    final fixture = (await tester.runAsync(() =>
+        _PairFixture.create(binding, 'rate', activate: false,
+            wrap: (wire, call) async {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          if (call.method == 'flx4RouteAuthority') return {};
+          if (call.method == 'park' || call.method == 'close') {
+            return {'token': args['token'], 'drained': call.method == 'close'};
+          }
+          if (call.method == 'deckBObserve' && anchors.containsKey('B')) {
+            if (holdB) {
+              readsHeld++;
+              await release.future;
+            }
+            return {...anchors['B']!};
+          }
+          if (call.method == 'deckBPlay' || call.method == 'deckBPause') {
+            final playing = call.method == 'deckBPlay';
+            if (playing) {
+              playTraversal = args['traversalRevision'] as int;
+            } else {
+              pauseTraversal = args['traversalRevision'] as int;
+            }
+            final peer = anchors['B']!;
+            peer['playing'] = playing;
+            peer['structuralSequence'] =
+                (peer['structuralSequence'] as int) + 1;
+            return {
+              ...args,
+              'status': 'submitted',
+              'sequence': peer['structuralSequence']
+            };
+          }
+          if (call.method.startsWith('djDeck')) {
+            final slot = args['slot'] as String;
+            final anchor = anchors[slot]!;
+            for (final field in [
+              'token',
+              'outputEpoch',
+              'sourceId',
+              'generation',
+              'assignmentSequence'
+            ]) {
+              expectSync(args[field], anchor[field]);
+            }
+            if (call.method == 'djDeckFrame') {
+              return {
+                ...args,
+                'status': 'sample',
+                'sourceFrames': anchor['sourceFrames'],
+                'sourceRateHz': anchor['sourceRateHz'],
+                'sourceFrame': anchor['sourceFrame'],
+                'baseRate': 1.0,
+                'rate': 1.0,
+                'minSpeed': .84,
+                'maxSpeed': 1.16
+              };
+            }
+            expectSync(call.method, 'djDeckJog');
+            commands.add(args);
+            if (args['action'] == 'begin' && beginReply != null) {
+              await beginReply.future;
+            }
+            if (args['action'] == 'turn' && turnReply != null) {
+              await turnReply.future;
+            }
+            if (args['action'] == 'end' || args['action'] == 'cancel') {
+              if (slot == 'A' && loseEnd) throw PlatformException(code: 'lost');
+              return {...args, 'status': 'released'};
+            }
+            if ((args['top'] == true && args['action'] == 'begin') ||
+                (args['action'] == 'turn' &&
+                    args['top'] == false &&
+                    args['playing'] == false)) {
+              final next = (anchor['structuralSequence'] as int) + 1;
+              anchor['traversalRevision'] = anchor['structuralSequence'] = next;
+            }
+            return {
+              ...args,
+              'status': 'accepted',
+              'acceptedTraversal': anchor['traversalRevision']
+            };
+          }
+          final result = await wire.handle(call);
+          if (call.method == 'snapshot') {
+            final sample = result as Map;
+            final a = anchors['A']!;
+            final settled = settledA;
+            if (holdA && !oldEntered) {
+              oldEntered = true;
+              await releaseOldA.future;
+            }
+            readsA++;
+            return {
+              ...sample,
+              'jogSettled': quietA,
+              if (settled != null) 'settledJogContact': settled,
+              'traversalRevision': a['traversalRevision'],
+              'structuralSequence': max(sample['structuralSequence'] as int,
+                  a['structuralSequence'] as int)
+            };
+          }
+          if (call.method == 'activate') {
+            anchors['A'] = Map<String, dynamic>.from(result as Map);
+            return {...result, 'djDeckFrameVersion': 1, 'djDeckJogVersion': 1};
+          }
+          if (call.method == 'deckBObserve' &&
+              (result as Map)['status'] == 'cursor') {
+            anchors['B'] = Map<String, dynamic>.from(result);
+          }
+          return result;
+        })))!;
+    final state = fixture.f.state;
+    bool enabled(String side) =>
+        tester.widget<IconButton>(_rk('queue_dj_play_$side')).onPressed != null;
+    Rect face(String side) => tester.getRect(_rk('queue_dj_jog_ink_$side'));
+    Future<TestGesture> down(Rect rect, double radius) async {
+      final pointer = await tester.startGesture(
+          rect.center + Offset(-rect.width * radius, 2),
+          kind: ui.PointerDeviceKind.mouse);
+      await tester.pump();
+      return pointer;
+    }
+
+    try {
+      await _mountQueue(tester, state);
+      await _retirementContactOpenPair(tester, fixture);
+      await _routeFrames(tester);
+      final a = face('A'), b = face('B');
+      holdA = true;
+      await _routeUntil(tester, () => oldEntered);
+      final rim = await down(a, .44);
+      await rim.moveBy(const Offset(0, -4),
+          timeStamp: const Duration(milliseconds: 40));
+      await tester.pump();
+      await rim.moveBy(const Offset(0, 4),
+          timeStamp: const Duration(milliseconds: 80));
+      await rim.up();
+      await tester.pump();
+      expect(
+          commands.map((c) => c['action']), ['begin', 'turn', 'turn', 'end']);
+      expect(
+          commands.every((c) =>
+              c['slot'] == 'A' && c['top'] == false && c['playing'] == true),
+          isTrue);
+      expect(commands[1]['value'], inExclusiveRange(0, .2));
+      expect(commands[2]['value'], inExclusiveRange(-.2, 0));
+      Future<void> stillBlocked(String why) async {
+        final before = readsA;
+        await _routeUntil(tester, () => readsA >= before + 2);
+        expect(enabled('A'), isFalse, reason: why);
+        expect(enabled('B'), isTrue);
+      }
+
+      releaseOldA.complete();
+      await stillBlocked('A late or cached quiet cursor predates this rim');
+      final first = commands.last['contact'] as int;
+      settledA = first + 1;
+      await stillBlocked('A foreign contact is not this Return');
+      settledA = first;
+      quietA = false;
+      await stillBlocked('The callback has not yet acknowledged Return');
+      quietA = true;
+      await _routeUntil(tester, () => enabled('A'));
+
+      loseEnd = true;
+      final again = await down(a, .44);
+      await again.moveBy(const Offset(0, -5));
+      await tester.pump();
+      await again.up();
+      await tester.pump();
+      expect(commands.last['action'], 'end');
+      expect(commands.last['contact'], greaterThan(first));
+      await stillBlocked('Lost End cannot spend the prior same-traversal ACK');
+      settledA = commands.last['contact'] as int;
+      await _routeUntil(tester, () => enabled('A'));
+      loseEnd = false;
+      final scratch = await down(a, .28);
+      await scratch.moveBy(const Offset(0, 8));
+      await tester.pump();
+      expect(commands.last['top'], true);
+      expect(commands.last['value'], lessThan(0));
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(commands.last['action'], 'cancel');
+      settledA = commands.last['contact'] as int;
+      final count = commands.length;
+      await scratch.up();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await _routeFrames(tester);
+      expect(commands.length, count);
+      // A short paused drag can finish before Begin returns. Keep the
+      // captured detents, but never apply them after the view loses input.
+      for (final exit in ['up', 'inactive', 'watchdog']) {
+        final loseInput = exit != 'up';
+        await _routeUntil(tester, () => enabled('B'));
+        final start = commands.length;
+        beginReply = Completer<void>();
+        turnReply = Completer<void>();
+        final quick = await down(b, .44);
+        await quick.moveBy(const Offset(0, -12));
+        await quick.up();
+        await tester.pump();
+        final sent = commands.skip(start).map((c) => c['action']);
+        expect(sent, ['begin']);
+        expect(enabled('B'), false);
+        if (exit == 'watchdog') {
+          await tester.pump(const Duration(milliseconds: 701));
+        } else if (exit == 'inactive') {
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          await tester.pump();
+        }
+        beginReply.complete();
+        await tester.pump();
+        expect(sent, ['begin', loseInput ? 'cancel' : 'turn']);
+        if (!loseInput) {
+          expect(commands.last['value'], greaterThanOrEqualTo(1));
+          expect(enabled('B'), false);
+        }
+        turnReply.complete();
+        await tester.pump();
+        expect(
+            sent, loseInput ? ['begin', 'cancel'] : ['begin', 'turn', 'end']);
+        expect(commands.skip(start).map((c) => c['contact']).toSet(),
+            hasLength(1));
+        beginReply = turnReply = null;
+        if (exit == 'inactive') {
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await _routeFrames(tester);
+        }
+      }
+      await _routeUntil(tester, () => enabled('B'));
+      holdB = true;
+      final nav = await down(b, .44);
+      await nav.moveBy(const Offset(0, -12));
+      await tester.pump();
+      expect(commands.last['playing'], false);
+      expect(commands.last['value'], greaterThanOrEqualTo(1));
+      await nav.up();
+      await _routeUntil(tester, () => readsHeld > 0);
+      expect(commands.last['action'], 'end');
+      expect(enabled('B'), false);
+      await tester.tap(_rk('queue_dj_play_B'));
+      expect(playTraversal, isNull);
+      release.complete();
+      await _routeUntil(tester, () => enabled('B'));
+      await tester.tap(_rk('queue_dj_play_B'));
+      await _routeUntil(tester, () => playTraversal != null);
+      expect(playTraversal, anchors['B']!['traversalRevision']);
+      expect(playTraversal,
+          greaterThan(commands.last['traversalRevision'] as int));
+      await _routeUntil(tester, () => enabled('B') && enabled('A'));
+      release = Completer<void>();
+      readsHeld = 0;
+      final top = await down(b, .3);
+      await top.moveBy(const Offset(0, -6));
+      await tester.pump();
+      expect(commands.last['playing'], true);
+      expect(commands.last['top'], true);
+      expect(commands.last['value'], greaterThan(0));
+      await top.up();
+      await _routeUntil(tester, () => readsHeld > 0);
+      expect(commands.last['action'], 'end');
+      expect(enabled('B'), false);
+      await tester.tap(_rk('queue_dj_play_B'));
+      expect(pauseTraversal, isNull);
+      // The refill has completed. Runner keeps inGesture true even when
+      // the callback has cleared its top but has not yet acknowledged End.
+      final peer = anchors['B']!;
+      peer['inGesture'] = true;
+      final refill = (peer['structuralSequence'] as int) + 1;
+      peer['structuralSequence'] = refill;
+      final before = readsHeld;
+      release.complete();
+      await _routeUntil(tester, () => readsHeld >= before + 2);
+      expect(enabled('B'), false);
+      await tester.tap(_rk('queue_dj_play_B'));
+      expect(pauseTraversal, isNull);
+      peer['inGesture'] = false;
+      peer['structuralSequence'] = refill + 1;
+      await _routeUntil(tester, () => enabled('B'));
+      await tester.tap(_rk('queue_dj_play_B'));
+      await _routeUntil(tester, () => pauseTraversal != null);
+      expect(pauseTraversal, anchors['B']!['traversalRevision']);
+      expect(pauseTraversal, greaterThan(playTraversal!));
+    } finally {
+      if (beginReply?.isCompleted == false) beginReply!.complete();
+      if (turnReply?.isCompleted == false) turnReply!.complete();
+      if (!releaseOldA.isCompleted) releaseOldA.complete();
+      if (!release.isCompleted) release.complete();
+      try {
+        if (state.signedQueueTransportInUse) {
+          await tester.runAsync(() => state.returnToLegacyQueueBackend());
+        }
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
       }
     }
   }, skip: !_enabled);

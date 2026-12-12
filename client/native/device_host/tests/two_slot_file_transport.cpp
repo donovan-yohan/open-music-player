@@ -23,6 +23,8 @@ int32_t sq_ffi_test_hold_signed(uint32_t, unsigned);
 void sq_ffi_test_finish_block();
 void sq_ffi_test_hold_file_source_read(unsigned, uint64_t, uint64_t);
 unsigned sq_ffi_test_entered_file_read();
+void sq_ffi_test_hold_file_read(unsigned);
+uint64_t sq_ffi_test_finished_file_refills();
 }
 
 namespace {
@@ -53,14 +55,14 @@ int pcm(uint32_t deck, uint64_t i, unsigned ch) {
 void little(FILE *file, uint32_t bits, unsigned bytes) {
   for (unsigned n = 0; n < bytes; ++n) assert(fputc((bits >> (8 * n)) & 255, file) != EOF);
 }
-void wav(const std::string &path, uint32_t deck) {
+void wav(const std::string &path, uint32_t deck, uint32_t frames = extent) {
   auto *file = fopen(path.c_str(), "wb"); assert(file);
-  assert(fwrite("RIFF", 1, 4, file) == 4); little(file, 36 + 4 * extent, 4);
+  assert(fwrite("RIFF", 1, 4, file) == 4); little(file, 36 + 4 * frames, 4);
   assert(fwrite("WAVEfmt ", 1, 8, file) == 8); little(file, 16, 4);
   little(file, 1, 2); little(file, 2, 2); little(file, rate, 4); little(file, rate * 4, 4);
   little(file, 4, 2); little(file, 16, 2);
-  assert(fwrite("data", 1, 4, file) == 4); little(file, 4 * extent, 4);
-  for (uint32_t i = 0; i < extent; ++i)
+  assert(fwrite("data", 1, 4, file) == 4); little(file, 4 * frames, 4);
+  for (uint32_t i = 0; i < frames; ++i)
     for (unsigned ch = 0; ch < 2; ++ch) little(file, static_cast<uint16_t>(pcm(deck, i, ch)), 2);
   assert(fclose(file) == 0);
 }
@@ -172,6 +174,154 @@ void verify_eof(const sq_transport_snapshot_v1 &s, uint64_t id, uint64_t gen, ui
   assert(s.source_frame == extent && !s.playing && s.natural_end_count == 1);
   assert(s.natural_end_source_id == id && s.natural_end_generation == gen);
   assert(s.natural_end_traversal_revision == traversal && s.natural_end_output_stream_epoch == epoch);
+}
+
+// Equal-distance scratch in opposite directions. Poll once per 8 ms, not per
+// sample. Derive the first inaccessible tap from the original acknowledged
+// windows, independently of when a worker wakes or a new window is submitted.
+void scratch_pressure(const std::string &left, const std::string &right, const std::string &mode) {
+  const bool exhaust = mode == "refill_edge", short_a = mode == "refill_short";
+  constexpr uint32_t quantum = 128, group = 3 * quantum, delay = 18 * group;
+  static_assert(1000 * delay == 144 * rate);
+  assert(sq_transport_create(owner, rate, 4096, &host) == SQ_TRANSPORT_OK);
+  assert(sq_transport_open_paused(host, owner) == SQ_TRANSPORT_OK);
+  assert(sq_transport_start_output(host, owner) == SQ_TRANSPORT_OK);
+  for (auto slot : {a, b}) {
+    const auto id = slot == a ? a_id : b_id, gen = slot == a ? a_gen : b_gen;
+    assert(sq_transport_stage_fd_v2(host, owner, slot, id, gen, fd(slot == a ? left : right), 1) == SQ_TRANSPORT_OK);
+    wait_phase(slot, SQ_TRANSPORT_FILE_PRIMED, false, false);
+    commit(slot, id, gen); render(1, false, false);
+    assert(poll().slots[slot].file.phase == SQ_TRANSPORT_FILE_READY);
+  }
+  control(b, b_id, b_gen, SQ_TRANSPORT_SEEK_PAUSED, 12 * page - 130);
+  render(1, false, false);
+  wait_phase(b, SQ_TRANSPORT_FILE_READY, false, false);
+  control(a, a_id, a_gen, SQ_TRANSPORT_PLAY); render(4);
+  control(a, a_id, a_gen, SQ_TRANSPORT_TOP_BEGIN, 0, 1, 1);
+  assert(sq_ffi_test_callback(quantum) == 0);
+  control(b, b_id, b_gen, SQ_TRANSPORT_PLAY); assert(sq_ffi_test_callback(1) == 0);
+  control(b, b_id, b_gen, SQ_TRANSPORT_TOP_BEGIN, 0, 1, 1);
+  assert(sq_ffi_test_callback(quantum) == 0);
+  auto snap = poll();
+  const auto initial = snap;
+  double pos[]{67.5, 12 * page - 65.5};
+  const auto upper = initial.slots[a].file.window_end_frame;
+  const auto lower = initial.slots[b].file.window_first_frame;
+  assert(upper == 4 * page && lower == 8 * page);
+  for (auto slot : {a, b}) {
+    assert(snap.slots[slot].transport.source_frame == pos[slot]);
+    assert(snap.slots[slot].file.flags == SQ_TRANSPORT_FILE_HELD_ZERO);
+  }
+  // The first 128 steps sum to 516, 508 fewer than a full-speed block.
+  const uint32_t edge[]{static_cast<uint32_t>(std::ceil((upper - 1 - pos[a] + 508) / 8)),
+                        static_cast<uint32_t>((pos[b] - lower + 508) / 8) + 1};
+  const auto replies = sq_ffi_test_finished_file_refills();
+  sq_ffi_test_hold_file_read(2);
+  uint32_t elapsed = 0, missed[2]{};
+  bool slides[2]{};
+  double speed = 0;
+  auto tick = [&](double target = 8.) {
+    const auto prior = snap.slots[a].transport;
+    const bool pending = prior.accepted_structural_sequence != prior.completed_structural_sequence;
+    // B was the last seek serviced, so A wins a simultaneous reply.
+    const bool extended[]{slides[a] || pending, slides[b] || (pending && slides[a])};
+    const sq_transport_mixer_command_v1 center{epoch, {{a_id, a_gen}, {b_id, b_gen}}, .5,
+        SQ_TRANSPORT_MIXER_CROSSFADER, SQ_TRANSPORT_MIXER_PAIR};
+    uint64_t mixer = 0, moves[2]{};
+    if (pending) assert(sq_transport_mixer_submit_v1(host, owner, &center, &mixer) == SQ_TRANSPORT_BUSY && !mixer);
+    for (unsigned block_index = 0; block_index < 3; ++block_index) {
+      if (block_index == unsigned(pending)) {
+        const auto order = 2 + elapsed / group;
+        moves[a] = control(a, a_id, a_gen, SQ_TRANSPORT_TOP_MOVE, target, 1, order);
+        moves[b] = control(b, b_id, b_gen, SQ_TRANSPORT_TOP_MOVE, -target, 1, order);
+        assert(sq_transport_mixer_submit_v1(host, owner, &center, &mixer) == SQ_TRANSPORT_OK && mixer > moves[b]);
+      }
+      assert(sq_ffi_test_callback(quantum) == 0);
+      const double step = (target - speed) / quantum;
+      for (unsigned i = 0; i < quantum; ++i, ++elapsed) {
+        speed += step;
+        double sum[2]{};
+        for (auto slot : {a, b}) {
+          if (!extended[slot] && (slot == a ? pos[a] >= upper - 1 : pos[b] < lower)) {
+            assert(missed[slot] || elapsed == edge[slot]);
+            ++missed[slot];
+            continue;
+          }
+          for (unsigned ch = 0; ch < 2; ++ch) sum[ch] += tap(slot, pos[slot], ch) * std::min(1., std::abs(speed));
+          pos[slot] += slot == a ? speed : -speed;
+        }
+        for (unsigned ch = 0; ch < 2; ++ch) assert(sq_ffi_test_sample(2 * i + ch) == float(sum[ch]));
+      }
+    }
+    sq_transport_mixer_receipt_v1 ack{};
+    assert(sq_transport_mixer_read_v1(host, owner, &ack) == SQ_TRANSPORT_OK);
+    assert(ack.sequence == mixer && ack.result == SQ_TRANSPORT_MIXER_APPLIED && ack.completed_structural_sequence == mixer);
+    snap = poll();
+    for (auto slot : {a, b}) {
+      const auto &d = snap.slots[slot];
+      assert(d.transport.playing && d.transport.source_frame == pos[slot] && d.transport.rate == (slot == a ? target : -target));
+      assert(d.transport.last_move_sequence == moves[slot] && d.transport.top_gesture == 1);
+      assert(d.transport.traversal_revision == initial.slots[slot].transport.traversal_revision);
+      assert(d.transport.rendered_frames == initial.slots[slot].transport.rendered_frames + elapsed);
+      assert(!d.file.decoder_status && d.file.missing_pcm_frames == missed[slot]);
+      slides[slot] = d.file.window_first_frame != initial.slots[slot].file.window_first_frame;
+    }
+  };
+  // Fixed checkpoints on the gesture clock. Hold past both old edges as a
+  // negative control; otherwise give the workers exactly 144 ms of pressure.
+  while (elapsed < (exhaust ? 16 : 9) * group) tick();
+  phase = "scratch refill did not start by the tap budget checkpoint";
+  until([] { return sq_ffi_test_entered_file_read() == 2; }, [] {});
+  if (mode == "refill_turn" || short_a) {
+    // Do not poll again until all expected workers have replied. One entered
+    // gate alone cannot prove simultaneous requests. A fully resident A
+    // must not try to read past the last page even at full scratch speed.
+    const auto expected = replies + (short_a ? 1 : 2);
+    sq_ffi_test_hold_file_read(0);
+    phase = "scratch workers requested by the same checkpoint";
+    until([&] { return sq_ffi_test_finished_file_refills() == expected; }, [] {});
+    snap = poll();
+    const auto &t = snap.slots[a].transport;
+    assert(t.completed_structural_sequence == t.accepted_structural_sequence);
+    // Turn back into the pages an immediate slide would have evicted.
+    for (int i = 0; i < 16; ++i) tick(-1);
+    assert(pos[a] < page && pos[b] > 11 * page);
+    for (int i = 0; i < 8; ++i) tick(0);
+    for (const auto &d : snap.slots) assert(d.file.flags == SQ_TRANSPORT_FILE_HELD_ZERO);
+    for (int i = 0; i < 48; ++i) tick(1);
+    assert(pos[a] > page && pos[b] < 11 * page && !slides[a] && !slides[b]);
+    assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
+    assert(sq_ffi_test_finished_file_refills() == expected);
+    return;
+  }
+  const auto start = elapsed;
+  while (elapsed < start + delay) tick();
+  assert(sq_ffi_test_entered_file_read() == 2 && sq_ffi_test_finished_file_refills() == replies);
+  assert(!slides[a] && !slides[b]);
+  printf("at=%u delay=%u first unavailable A/B=%u/%u remaining=%u/%u missing=%u/%u cursor=%.1f/%.1f\n",
+         start, delay, edge[a], edge[b], edge[a] - start, edge[b] - start, missed[a], missed[b], pos[a], pos[b]);
+  fflush(stdout);
+  sq_ffi_test_hold_file_read(0);
+  until([&] { return sq_ffi_test_finished_file_refills() == replies + 2; }, [] {});
+  snap = poll();
+  assert(snap.slots[a].transport.accepted_structural_sequence > snap.slots[a].transport.completed_structural_sequence);
+  // The shared frontier admits one replacement at a time. Hold any further
+  // catch-up reads so the first pair alone must clear the original edges.
+  sq_ffi_test_hold_file_read(2);
+  tick(); assert(slides[a] && !slides[b]);
+  const auto ack_a = elapsed;
+  tick(); assert(slides[a] && slides[b]);
+  const auto ack_b = elapsed;
+  while (elapsed < 36 * group) tick();
+  assert(snap.slots[a].file.window_end_frame == upper + page && snap.slots[b].file.window_first_frame == lower - page);
+  for (auto slot : {a, b}) {
+    assert(missed[slot] == (exhaust ? start + delay + slot * group - edge[slot] : 0));
+    assert(snap.slots[slot].file.phase == SQ_TRANSPORT_FILE_READY);
+  }
+  printf("slides observed by A/B=%u/%u; checked %u frames; total missing=%u/%u\n",
+         ack_a, ack_b, elapsed, missed[a], missed[b]);
+  sq_ffi_test_hold_file_read(0);
+  assert(sq_transport_close(&host, owner) == SQ_TRANSPORT_OK && !host);
 }
 
 void exercise(const std::string &a_wav, const std::string &b_wav) {
@@ -788,18 +938,23 @@ int replace_vacant(const std::string &a_wav, const std::string &b_wav, const std
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2 && (argc != 3 || (std::string(argv[2]) != "replace" &&
-                                   std::string(argv[2]) != "replace_renewed" && std::string(argv[2]) != "vacant" &&
-                                   std::string(argv[2]) != "vacant_close_retry"))) {
-    fprintf(stderr, "usage: %s directory [replace|replace_renewed|vacant|vacant_close_retry]\n", argv[0]);
+  const std::string mode = argc == 3 ? argv[2] : "";
+  const bool refill = mode == "refill_pressure" || mode == "refill_edge" || mode == "refill_turn" || mode == "refill_short";
+  if (argc != 2 && !refill && mode != "replace" && mode != "replace_renewed" &&
+      mode != "vacant" && mode != "vacant_close_retry") {
+    fprintf(stderr, "usage: %s directory [refill_pressure|refill_edge|refill_turn|refill_short|"
+                    "replace|replace_renewed|vacant|vacant_close_retry]\n", argv[0]);
     return 2;
   }
   std::string dir = std::string(argv[1]) + "/two-slot-XXXXXX";
   assert(mkdtemp(dir.data()));
   const auto a_wav = dir + "/a.wav", b_wav = dir + "/b.wav";
-  wav(a_wav, a); wav(b_wav, b);
+  wav(a_wav, a, mode == "refill_short" ? 4 * page : extent);
+  wav(b_wav, b, refill ? 12 * page : extent);
   int status = 0;
-  if (argc == 3) {
+  if (refill) {
+    scratch_pressure(a_wav, b_wav, mode);
+  } else if (argc == 3) {
     const auto next_wav = dir + "/next.wav";
     wav(next_wav, 2);
     raw = fopen((std::string(argv[1]) + "/" + argv[2] + "-a-pcm.csv").c_str(), "w"); assert(raw);

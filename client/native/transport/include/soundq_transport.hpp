@@ -242,6 +242,12 @@ struct NaturalASpan {
             firstFrame < endFrame && slots == prefix.slots;
     }
 };
+// One callback's post-strip, post-fader summands, before joint protection.
+// Keep both branches until the device chooses the actual stereo return.
+struct SignedMeterPull {
+    struct Peak { double left = 0, right = 0; } raw[2]{}, alternate[2]{};
+    NaturalASpan span{};
+};
 struct SignedWetPull {
     const SignedWetScope* scope = nullptr;
     float* tentativeMaster = nullptr;
@@ -467,6 +473,8 @@ public:
     // assignment replacement, unassign, schedule install or epoch change clears it.
     bool setMixerCue(uint64_t sequence, uint64_t outputStreamEpoch, MixerDeck deck,
                      MixerAssignment assignment, bool enabled) noexcept;
+    bool setMixerCueBlend(uint64_t sequence, uint64_t outputStreamEpoch,
+                          MixerAssignment primary, double masterShare) noexcept;
     // Internal signed renderer seam, not content authorization. The producer
     // must own the exact qualified five-stem publication, tied to the actual
     // raw assignment's source bytes and decoded origin, before borrowing PCM.
@@ -556,6 +564,9 @@ public:
     // bounded alternate master for subsequent whole-device selection.
     void renderSignedDevice(float* master, float* cue, uint32_t frames, uint64_t epoch,
                             MasterChunk& chunk, PlayedChunk* played, SignedWetPull& wet) noexcept;
+    void renderSignedMetered(float* master, float* cue, uint32_t frames, uint64_t epoch,
+                             MasterChunk& chunk, PlayedChunk* played, SignedWetPull& wet,
+                             SignedMeterPull& meters) noexcept;
     // Coherent published snapshot. Nonblocking: false if reader falls behind.
     bool snapshot(Snapshot& destination) const noexcept;
 private:
@@ -567,7 +578,7 @@ private:
                        const PcmWindow& window, WindowResult* result) noexcept;
     void renderBlock(float* stereoOutput, float* stereoCue, uint32_t frames, uint64_t callbackNanos,
                      uint64_t outputStreamEpoch, MasterChunk* chunk, PlayedChunk* played = nullptr,
-                     SignedWetPull* wet = nullptr) noexcept;
+                     SignedWetPull* wet = nullptr, SignedMeterPull* meters = nullptr) noexcept;
     bool attachPreparedStem(uint64_t sequence, const PreparedStemKey& key, const PcmWindow& window,
                             uint64_t traversal) noexcept;
     struct Impl;
