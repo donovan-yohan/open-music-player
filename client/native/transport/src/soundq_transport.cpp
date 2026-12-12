@@ -821,9 +821,10 @@ struct Engine::Impl {
         if (d.rate.value <= 0 || d.rate.target <= 0) return false;
         if (c.operation == Operation::HotCueJump || c.operation == Operation::CuePress) {
             const bool cue = c.operation == Operation::CuePress;
-            if ((cue && (c.gesture != d.traversalRevision || c.expectedCuePlaying != d.playing)) ||
-                (replacement ? !d.paged || !coversPair(d, *replacement, static_cast<uint64_t>(c.value))
-                             : !d.residentAt(c.value))) return false;
+            if ((cue || c.gesture) && (c.gesture != d.traversalRevision || c.expectedCuePlaying != d.playing))
+                return false;
+            if (replacement ? !d.paged || !coversPair(d, *replacement, static_cast<uint64_t>(c.value))
+                            : !d.residentAt(c.value)) return false;
             if (replacement) {
                 windowAttempts.supersede(c.deck);
                 d.window = *replacement;
@@ -1693,6 +1694,7 @@ bool Engine::submitCommand(const Command& c, const PcmWindow* window, WindowResu
         if (c.generation != next.generation || (next.frames == 0 && !next.paged)) return p.reject();
         if (isDjCommand(c.operation)) {
             const bool cue = c.operation == Operation::CuePress || c.operation == Operation::CueRelease;
+            const bool keyed = cue || (c.operation == Operation::HotCueJump && c.gesture != 0);
             const bool validValue = c.operation == Operation::HotCueJump || cue ?
                 c.value >= 0 && c.value < next.frames : c.operation == Operation::LoopRange ?
                 c.value >= 0 && c.value < c.rangeEnd && c.rangeEnd <= next.frames : c.value == 0;
@@ -1700,7 +1702,7 @@ bool Engine::submitCommand(const Command& c, const PcmWindow* window, WindowResu
             // callback can arbitrate its exact release against actual scratch.
             if (!next.signedPerformance || c.expectedIdentity != next.identity ||
                 (next.gesture && c.operation != Operation::CueRelease) ||
-                (cue ? !c.gesture || c.gesture >= c.sequence : c.gesture != 0) || !validValue) return p.reject();
+                (keyed ? !c.gesture || c.gesture >= c.sequence : c.gesture != 0) || !validValue) return p.reject();
         }
         if (c.operation == Operation::Seek && (c.value < 0 || c.value > static_cast<double>(next.frames ? next.frames : (uint64_t{1} << 52))))
             return p.reject();

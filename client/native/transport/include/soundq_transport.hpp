@@ -342,14 +342,16 @@ struct Command {
     uint32_t deck = 0;
     uint64_t sequence = 0;
     uint64_t generation = 0;
-    uint64_t gesture = 0; // CuePress/Release instead use the captured traversal
+    // CuePress/Release and file-host resident HotCueJump carry the captured
+    // traversal here. Unkeyed HotCueJump (zero) keeps callback-time intent.
+    uint64_t gesture = 0;
     Source source{};
     double value = 0;
     // File-lease End/Cancel opt-in: settle saved pace if held release parks at EOF.
     bool settleHeldPaceAtEnd = false;
     uint64_t expectedIdentity = 0; // required for signed performance commands
     double rangeEnd = 0; // Exclusive source frame for LoopRange.
-    bool expectedCuePlaying = false; // CuePress must not absorb a racing natural EOF
+    bool expectedCuePlaying = false; // CuePress and keyed jumps must not absorb a racing EOF
 };
 struct ScratchMove {
     uint32_t deck = 0;

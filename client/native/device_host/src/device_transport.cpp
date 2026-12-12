@@ -1433,10 +1433,13 @@ static sq_transport_result coordinate_submit(sq_transport_device *h, uint64_t ow
   const auto next = h->sequence + 1;
   using tr::Operation;
   const auto op = !cue ? Operation::HotCueJump : release ? Operation::CueRelease : Operation::CuePress;
-  tr::Command command{op, c->slot, next, c->generation, cue ? c->traversal_revision : 0, {},
+  // An old-head block can stop playback at EOF without changing traversal.
+  // Staged jumps carry both expectations separately in the window envelope.
+  const bool staged_jump = action == SQ_TRANSPORT_HOTCUE_COMMIT;
+  tr::Command command{op, c->slot, next, c->generation, staged_jump ? 0 : c->traversal_revision, {},
                       c->target_frame, false, c->source_id};
-  command.expectedCuePlaying = cue && !release && deck.playing;
-  if (commit || action == SQ_TRANSPORT_HOTCUE_COMMIT) {
+  command.expectedCuePlaying = !staged_jump && !release && deck.playing;
+  if (commit || staged_jump) {
     const bool admitted = cue ? h->output.engine.submitCueWithWindow(command, f.window(f.ready->plan), f.window_result) :
         h->output.engine.submitHotCueWithWindow(command, f.window(f.ready->plan), f.window_result,
                                                 c->traversal_revision, f.hotcue_window->playing);

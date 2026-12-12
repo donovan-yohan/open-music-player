@@ -505,6 +505,7 @@ void signed_stem_windows(const std::array<std::string, 2> &paths) {
 #include "signed_wet_return.hpp"
 #include "signed_wet_performance.hpp"
 #include "signed_wet_taper.hpp"
+#include "signed_music_jumps.hpp"
 
 void check_ramp(Fixture &f, uint32_t n, unsigned offset,
     double from_a, double from_b, double to_a, double to_b) {
@@ -2925,6 +2926,7 @@ int main(int argc, char **argv) {
       passed = vacant_continue(paths, mode, argv[1], false, &receipts) == 0 && passed;
     }
   } else if (vacant) vacant_status = vacant_continue(paths, vacant_mode, argv[1], compare_predecessor);
+  else if (test == "music_jumps") music_jumps(paths);
   else if (test == "meters") meters(paths);
   else if (test == "meter_hold") meter_hold(paths);
   else if (test == "crossfader") crossfader(paths);
