@@ -146,6 +146,7 @@ import com.soundq.android.playback.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 fun <T> remember(block:()->T)=block()
+fun key(vararg keys:Any?,block:()->Unit)=block()
 val disposals=mutableListOf<()->Unit>()
 class Disposal {fun onDispose(block:()->Unit){disposals.add(block)}}
 fun DisposableEffect(key:Any?,block:Disposal.()->Unit){Disposal().block()}
@@ -158,11 +159,12 @@ fun SoundQIconButton(icon:SoundQIcon,label:String,action:()->Unit){icons[label]=
 fun SoundQSheet(label:String,onDismiss:()->Unit,content:()->Unit){content()}
 fun Text(text:String,style:Int=0){}
 fun SoundQFeedback(text:String,kind:FeedbackKind,detail:String){}
-fun SoundQSeek(p:Long,d:Long,o:String?,seek:(Long)->Unit){}
+private var renderedFallbackSeek:((Long)->Unit)?=null
+private var renderedClock:PlaybackProjection?=null
+fun SoundQSeek(p:Long,d:Long,o:String?,seek:(Long)->Unit){renderedFallbackSeek=seek}
 fun SoundQTransport(p:Boolean,c:Boolean,b:Boolean,t:()->Unit,prev:()->Unit,next:()->Unit,cp:Boolean,cn:Boolean){}
 fun SoundQButton(label:String,action:()->Unit,variant:SoundQButtonVariant){}
-// Typed visual boundary, matching PlayerComponents.kt. Record Info only; no
-// transport, dismissal, slot acquisition or network action is simulated here.
+// Record the callbacks supplied by ProductApp without running Compose or Media3.
 class FocusRequester
 class Dp
 object Modifier {fun fillMaxSize()=this}
@@ -177,15 +179,20 @@ fun SoundQFullPlayer(
  onDevices:(()->Unit)?=null,onInfo:(()->Unit)?=null,artwork:(()->Unit)?=null,error:String?=null,
  returnFocus:FocusRequester?=null,clockContent:(()->Unit)?=null,
  speedCell:Any?=null,speedContent:(()->Unit)?=null,onPlayAlong:(()->Unit)?=null,alternateContent:(()->Unit)?=null,
-) {if(onInfo!=null)icons["Song details"]=onInfo}
+) {
+ renderedFallbackSeek=null;renderedClock=null
+ if(alternateContent!=null){alternateContent();return}
+ if(onInfo!=null)icons["Song details"]=onInfo
+ if(clockContent!=null)clockContent() else SoundQSeek(position,duration,selectedOccurrence,onSeek)
+}
 class UnusedPlayAlong {val open:(()->Unit)?=null;val content:(()->Unit)?=null;fun close()=false}
 fun rememberPlayerPlayAlong(model:DetailCallerModel,playback:PlaybackProjection,playerCurrent:()->Boolean)=UnusedPlayAlong()
 class DetailCallerSpeed {val cell:Any?=null;val content:(()->Unit)?=null}
 fun rememberFullPlayerSpeed(p:PlaybackProjection,request:(PlaybackProjection,Double,()->Boolean,(Boolean)->Unit)->Unit)=DetailCallerSpeed()
 class DetailCallerPhone {internal fun observed(ref:PlaybackRef.Device):com.soundq.android.data.deviceaudio.DeviceAudio?=null}
 class DetailCallerGraph(val session:AccountSession,val trackDetails:TrackDetailsRepository){val phoneAudio=DetailCallerPhone()}
-fun FullPlayerClock(p:PlaybackProjection,seek:(PlaybackProjection,com.soundq.android.playback.PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit){}
-class DetailCallerController {var commands=0;fun toggle(){commands++};fun seek(p:Long){commands++};fun previous(){commands++};fun next(){commands++};fun shuffle(){commands++};fun repeat(){commands++};fun seekClock(p:PlaybackProjection,m:com.soundq.android.playback.PlayerClockMode,t:Long,v:()->Boolean,id:String,d:(Boolean)->Unit){error("Out of scope clock")};fun setListeningSpeed(p:PlaybackProjection,s:Double,v:()->Boolean,d:(Boolean)->Unit){error("Out of scope speed")}}
+fun FullPlayerClock(p:PlaybackProjection,routeCurrent:()->Boolean,seek:(PlaybackProjection,com.soundq.android.playback.PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit){renderedClock=p}
+class DetailCallerController {var commands=0;val legacySeeks=mutableListOf<Long>();fun toggle(){commands++};fun seek(p:Long){commands++;legacySeeks+=p};fun previous(){commands++};fun next(){commands++};fun shuffle(){commands++};fun repeat(){commands++};fun seekClock(p:PlaybackProjection,m:com.soundq.android.playback.PlayerClockMode,t:Long,v:()->Boolean,id:String,d:(Boolean)->Unit){error("Out of scope clock")};fun setListeningSpeed(p:PlaybackProjection,s:Double,v:()->Boolean,d:(Boolean)->Unit){error("Out of scope speed")}}
 class DetailCallerModel(val graph:DetailCallerGraph,p:PlaybackProjection) {val playback=MutableStateFlow(p);val controller=DetailCallerController();var scheduled:DetailsRoute?=null;fun loadTrackDetails(r:DetailsRoute){scheduled=r}}
 class DetailCaller(val model:DetailCallerModel) {internal var selectedPhone:com.soundq.android.data.deviceaudio.DeviceAudio?=null;var phoneImportVisit=0L;
  var panel:String?="Player";var detailsRoute:DetailsRoute?=null
@@ -230,6 +237,29 @@ class PlayerDetailsCallerExtractedTest {
    model.playback.value=p.copy(selectionIncarnation=p.selectionIncarnation+2);stale();assertNull(caller.detailsRoute)
    caller.render();val closed=icons.getValue("Song details");disposals.forEach {it()};closed();assertNull(caller.detailsRoute)
    assertEquals(0,f.server.requestCount);assertEquals(0,model.controller.commands)
+  }
+ }
+ @org.junit.Test fun retainedFallbackReleaseRejectsQueueClockPromotionBeforeRender() {
+  HttpsFixture().use {f->
+   val (api,_,repo)=detailsSetup(f);val scope=api.session.capture()!!
+   val p=PlaybackProjection(connection=PlaybackProjection.Connection.Connected,canPlay=true,isPlaying=true,
+    queue=listOf(QueueOccurrence("a",7,"Queued","",false,durationMs=12_000)),selectedOccurrence="a",durationMs=12_000,
+    source=PlaybackSource.Queue,sessionIdentity="session",arrangementService="service",sourceQueueIncarnation="queue",accountEpoch=scope.epoch)
+   val model=DetailCallerModel(DetailCallerGraph(api.session,repo),p);val caller=DetailCaller(model)
+   caller.render()
+   val release=checkNotNull(renderedFallbackSeek);assertNull(renderedClock)
+   val tick=p.copy(positionMs=1_003,isPlaying=false)
+   model.playback.value=tick;release(2_003)
+   assertEquals(listOf(2_003L),model.controller.legacySeeks)
+
+   val authority=PlaybackClockAuthority(ClockOwner("service",scope.epoch,"queue",1,"a"),listOf(ClockSpan("a",12_000)))
+   val promoted=tick.copy(clockAuthority=authority)
+   model.playback.value=promoted
+   release(4_109) // The old slider releases before the ProductApp branch renders again.
+   assertEquals(listOf(2_003L),model.controller.legacySeeks)
+
+   caller.render()
+   assertNull(renderedFallbackSeek);assertSame(promoted,renderedClock)
   }
  }
 }

@@ -106,12 +106,15 @@ class PlayAlongJourneyTest {
             compose.waitUntil(10000) { compose.onAllNodesWithText("Estimated chords").fetchSemanticsNodes().isNotEmpty() }
             val before = model.playback.value.positionMs
             val clock = compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
+            val tooltip = compose.onNodeWithTag("playback-scrub-tooltip", useUnmergedTree = true)
             clock.performTouchInput { down(Offset(width * 0.20f, center.y)); moveTo(Offset(width * 0.71f, center.y)) }
+            tooltip.assertIsDisplayed()
             compose.onNodeWithTag("play-along-lyric-1").assertIsSelected()
             compose.onNodeWithTag("play-along-chord-now").assertTextEquals("G")
             assertEquals(before, model.playback.value.positionMs)
             clock.performTouchInput { cancel() }
             compose.waitForIdle()
+            tooltip.assertDoesNotExist()
             assertEquals(before, model.playback.value.positionMs)
             clock.performTouchInput { down(Offset(width * 0.20f, center.y)); moveTo(Offset(width * 0.71f, center.y)); up() }
             compose.waitUntil(10000) { model.playback.value.positionMs in 7600..9400 }
