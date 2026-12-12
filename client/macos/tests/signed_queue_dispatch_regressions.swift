@@ -4075,6 +4075,9 @@ private struct ManualPickPCM {
         let sequence = admitted.accepted_structural_sequence
         need(sequence > initial.accepted_structural_sequence && admitted.completed_structural_sequence < sequence,
              "A write owes its callback receipt")
+        let unconfirmed = try dispatch("djDeckFrame", aKey).get()
+        need(unconfirmed["tempoSequence"] == nil && unconfirmed["baseRate"] as? Double == 1,
+             "no Match grant for an unacknowledged base")
         let bWrites = locked { controls.count }
         need(try status(dispatch("djDeckTempo", tempo(bKey, 0.9)).get()) == "pending" && locked { controls.count } == bWrites,
              "real busy frontier does not admit B")
@@ -4104,7 +4107,15 @@ private struct ManualPickPCM {
              aRead["baseRate"] as? Double == 1.12 && bRead["baseRate"] as? Double == 1,
              "only the admitted A receipt settled across cutoff, with unchanged B base")
 
-        need(try status(dispatch("djDeckTempo", tempo(bKey, 0.86)).get()) == "submitted", "fresh B intent on reopened route")
+        need(number(aRead, "tempoSequence") == Int64(sequence) && number(bRead, "tempoSequence") == 0,
+             "A's ACK does not change the initial B sequence")
+        var fresh = tempo(bKey, 0.86)
+        for invalid: Any in [true, 0.0, -1, NSNull()] {
+          fresh["expectedTempoSequence"] = invalid
+          need(error(dispatch("djDeckTempo", fresh))?.code == "invalid_arguments", "reject malformed Match guard")
+        }
+        fresh["expectedTempoSequence"] = bRead["tempoSequence"]
+        need(try status(dispatch("djDeckTempo", fresh).get()) == "submitted", "fresh B intent on reopened route")
         tick(128)
         let bSettled = try dispatch("djDeckFrame", bKey).get(), aAfter = try dispatch("djDeckFrame", aKey).get()
         let final = try observe()
@@ -4113,6 +4124,38 @@ private struct ManualPickPCM {
              final.slots.0.transport.traversal_revision == initial.traversal_revision &&
              final.slots.0.transport.source_frame > settled.source_frame,
              "fresh B receipt, unchanged A traversal and advancing A cursor")
+
+        // Same assignment, no Dart sample between a busy Match and its retry.
+        let endpoints = FLX4Endpoints()
+        let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
+        midi.start(foreground: true)
+        defer { midi.stop() }
+        flx4.service()
+        var match = tempo(bKey, 0.92)
+        match["expectedTempoSequence"] = number(bSettled, "tempoSequence")
+        need(try status(dispatch("djDeckTempo", tempo(aKey, 1)).get()) == "submitted", "occupy FIFO with peer tempo")
+        need(try status(dispatch("djDeckTempo", match).get()) == "pending", "busy Match did not submit")
+        tick(128)
+        let beforeMidi = locked { controls.count }
+        sendPacket([[0xb1, 0, 0x7f, 0xb1, 0x20, 0x7f]], at: nil, to: endpoints.read!)
+        flx4.service()
+        let physical = try observe().slots.1.transport.accepted_structural_sequence
+        need(locked { controls.count == beforeMidi + 1 && controls.last!.2 == physical && physical != 0 },
+             "physical B tempo admitted on the same assignment")
+        tick(128)
+        let retry = try dispatch("djDeckTempo", match).get()
+        let after = try observe().slots.1.transport
+        print("B MIDI sequence=\(physical) retry=\(status(retry)) frontier=\(after.accepted_structural_sequence)")
+        need(status(retry) == "superseded" && locked { controls.count == beforeMidi + 1 } &&
+             after.accepted_structural_sequence == physical && after.completed_structural_sequence == physical,
+             "a stale Match must not overwrite a newer FLX4 tempo")
+        let renewed = try dispatch("djDeckFrame", bKey).get()
+        need(number(renewed, "tempoSequence") == Int64(physical) &&
+             renewed["baseRate"] as? Double == SQ_TRANSPORT_MAX_BASE_SPEED, "exact B MIDI receipt survives retry")
+        match["expectedTempoSequence"] = renewed["tempoSequence"]
+        need(try status(dispatch("djDeckTempo", match).get()) == "submitted", "fresh Match after MIDI ACK")
+        tick(128)
+        need(try dispatch("djDeckFrame", bKey).get()["baseRate"] as? Double == 0.92, "fresh Match settles")
         try finish()
         print("PASS \(mode): busy B retry retired, exact A callback receipt preserved, fresh B applied")
         return

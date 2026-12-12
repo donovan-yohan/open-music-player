@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
 
 typedef DesktopDjTempoControl = ({
+  int? tempoSequence,
   double baseRate,
   double minSpeed,
   double maxSpeed
@@ -16,11 +17,13 @@ class DesktopDjTempo extends StatefulWidget {
       {super.key,
       required this.side,
       required this.frame,
+      required this.matchStarted,
       required this.beginEdit,
       required this.submit});
 
   final String side;
   final DesktopDjTempoControl? frame;
+  final Listenable matchStarted;
   final VoidCallback Function() beginEdit;
   final Future<DesktopDjTempoResult> Function(double) submit;
 
@@ -34,8 +37,25 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
   Timer? _expiry;
 
   @override
+  void initState() {
+    super.initState();
+    widget.matchStarted.addListener(_discardPreview);
+  }
+
+  // Match can replace a submitted target between two renderer samples.
+  void _discardPreview() {
+    if (_requested == null) return;
+    _expiry?.cancel();
+    setState(() => _requested = null);
+  }
+
+  @override
   void didUpdateWidget(covariant DesktopDjTempo oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.matchStarted != widget.matchStarted) {
+      oldWidget.matchStarted.removeListener(_discardPreview);
+      widget.matchStarted.addListener(_discardPreview);
+    }
     if (_requested == widget.frame?.baseRate && _unsent == null) {
       _expiry?.cancel();
       _requested = null;
@@ -103,6 +123,7 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
 
   @override
   void dispose() {
+    widget.matchStarted.removeListener(_discardPreview);
     _expiry?.cancel();
     super.dispose();
   }

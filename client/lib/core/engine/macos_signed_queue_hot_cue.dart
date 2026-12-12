@@ -442,7 +442,15 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
       // Follow acknowledged jog/recall traversal independently of pad intent.
       // EOF is already keyed by Runner; its count is cumulative, not a veto on
       // a new traversal. A cursor alone never settles an outstanding write.
-      b._sample = b._read(reply, allowUnready: true, passive: true);
+      final cursor = b._observeCursor(reply, allowUnready: true, passive: true);
+      if (cursor.settled == null) {
+        if (before != null && cursor.traversal > before.traversal) {
+          _slotCues.loop.retireBefore(cursor.traversal);
+        }
+        return;
+      }
+      if (cursor.traversal < _slotCues.loop.traversalFloor) return;
+      b._sample = cursor.settled;
       _peerCursorAccepted = true;
     } else if (_owner._primary case final a?) {
       final before = a._sample;

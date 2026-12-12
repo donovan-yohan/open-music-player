@@ -22,9 +22,12 @@ final class _MatchReplay {
   final bases = {'A': 1.0, 'B': 1.0};
   final frames = {'A': 18000.0, 'B': 18000.0};
   final writes = <(String, double)>[];
+  final sequences = <String, Object?>{'A': 0, 'B': 17};
+  final guards = <int?>[];
   Completer<void>? hold;
   String status = 'submitted';
   String? deny;
+  final motion = <String, String>{};
 
   void release() {
     hold?.complete();
@@ -35,6 +38,9 @@ final class _MatchReplay {
     final side = args['slot'] as String;
     if (method == 'djDeckTempo') {
       writes.add((side, args.remove('speed') as double));
+      guards.add(args.containsKey('expectedTempoSequence')
+          ? args['expectedTempoSequence'] as int
+          : null);
       final result = status;
       await hold?.future;
       return {
@@ -49,7 +55,9 @@ final class _MatchReplay {
       'sourceRateHz': 48000,
       'sourceFrames': side == deny ? 95999 : 96000,
       'sourceFrame': frames[side],
+      'jogMotion': motion[side] ?? 'idle',
       'baseRate': bases[side],
+      if (sequences[side] != null) 'tempoSequence': sequences[side],
       'rate': rates[side],
       'minSpeed': .84,
       'maxSpeed': 1.16,
@@ -97,6 +105,26 @@ final class _MatchReplay {
       return;
     }
     await _routeUntil(tester, ready);
+    // A legacy or malformed frame still grants manual tempo, never Match.
+    for (final unavailable in [null, -1, 0.0, true]) {
+      final stale = action('B')!;
+      sequences['B'] = unavailable;
+      await tick();
+      disabled();
+      expect(bpm('B'), '111.1');
+      expect(tester.widget<Slider>(_rk('queue_dj_tempo_slider_B')).onChanged,
+          isNotNull);
+      stale();
+      expect(writes, isEmpty);
+      sequences['B'] = 17;
+      await tick();
+    }
+    // A move back to the same base still supersedes the captured intent.
+    final oldTarget = action('B')!;
+    sequences['B'] = 19;
+    await tick();
+    oldTarget();
+    expect(writes, isEmpty);
     final buttonA = tester.widget(button('A'));
     frames['A'] = 18240;
     await tick();
@@ -204,6 +232,9 @@ final class _MatchReplay {
     await tick();
     await tick();
     expect(writes.skip(5), [('A', 111.11 / 120), ('A', 111.11 / 120)]);
+    expect(guards, [0, 19, null, 0, 19, 0, 0],
+        reason:
+            'each Match attempt uses its target sample; manual is unguarded');
     expect(bpm('A'), '120.0');
     // A fresh accepted rate on either deck retires a pending retry.
     for (final side in ['A', 'B']) {
@@ -251,6 +282,82 @@ final class _MatchReplay {
     await tick();
     await tick();
     expect(writes.skip(beforeFine + 2), [('A', 111.11 / 120), ('A', .999)]);
+
+    // Let the renderer skip the intermediate manual target entirely. Match
+    // must retire just its own deck's preview before the next fine step.
+    final beforeMatch = writes.length;
+    const matched = 111.11 / 120;
+    status = 'submitted';
+    for (final side in ['A', 'B']) {
+      await tester.tap(_rk('queue_dj_tempo_increase_$side'));
+      await tester.pump();
+    }
+    expect(ready(), true);
+    await tester.tap(button('A'));
+    await tester.pump();
+    bases['A'] = rates['A'] = matched;
+    await tick();
+    expect(tester.widget<Slider>(slider).value, 1.001);
+    expect(
+        tester.widget<Slider>(_rk('queue_dj_tempo_slider_A')).value, matched);
+    await tester.tap(_rk('queue_dj_tempo_increase_A'));
+    await tester.pump();
+    expect(writes.skip(beforeMatch).take(3), [
+      ('A', 1.001),
+      ('B', 1.001),
+      ('A', matched),
+    ]);
+    expect(writes.length, beforeMatch + 4);
+    expect(writes.last.$1, 'A');
+    expect(writes.last.$2, closeTo(matched + .001, 1e-12));
+    bases['A'] = rates['A'] = 1;
+    await tester.pump(const Duration(milliseconds: 610));
+    await tick();
+
+    // B's older edit retries and fails while A waits for Match admission.
+    // The accepted reference never changes, even as the cursor advances.
+    final beforePeer = writes.length;
+    final peerReply = hold = Completer<void>();
+    status = 'pending';
+    await tester.tap(_rk('queue_dj_tempo_increase_B'));
+    await tick();
+    hold = Completer<void>();
+    await tester.tap(button('A'));
+    await tick();
+    final matchReply = hold!;
+    hold = null;
+    frames['B'] = 21500;
+    status = 'refused';
+    peerReply.complete();
+    await tick();
+    await tick();
+    expect(
+        writes.skip(beforePeer), [('B', 1.001), ('A', matched), ('B', 1.001)]);
+    status = 'submitted';
+    matchReply.complete();
+    await tick();
+    await tick();
+    expect(writes.skip(beforePeer + 3), [('A', matched)]);
+
+    for (final (side, jog) in [('B', 'scratch'), ('A', 'rimBend')]) {
+      final beforeJog = writes.length;
+      hold = Completer<void>();
+      status = 'pending';
+      await tester.tap(button('A'));
+      await tick();
+      motion[side] = jog;
+      await tick();
+      disabled();
+      motion.clear();
+      await tick();
+      status = 'submitted';
+      release();
+      await tick();
+      await tick();
+      expect(writes.skip(beforeJog), [('A', matched)],
+          reason: 'return to idle after $jog cannot revive a retry');
+      expect(ready(), true);
+    }
     final oldA = action('A')!, oldB = action('B')!;
     final beforeReplacement = writes.length;
     final key = visit.waveformSource(DesktopDjSlot.b)!.key;

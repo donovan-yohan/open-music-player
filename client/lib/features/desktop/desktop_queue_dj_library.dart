@@ -411,9 +411,9 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
       title: row.title,
       artist: row.artist,
       durationMs: duration,
-      nativeBpm: row.analysis == null
-          ? null
-          : ClipTempoMetadata.fromTrackAnalysis(row.analysis!).nativeBpm,
+      tempo: row.analysis == null
+          ? ClipTempoMetadata.empty
+          : ClipTempoMetadata.fromTrackAnalysis(row.analysis!),
       sizeBytes: size,
       libraryRevision: revision,
       api: api,

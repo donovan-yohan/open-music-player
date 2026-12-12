@@ -35,8 +35,21 @@ typedef _LoopMarks = ({_HotCueKey key, int sequence, double start, double end});
 // admitted ticket, never retry an unsent edge belonging to the old view.
 final class _ManualLoopJournal {
   ({_HotCueKey key, SignedQueueLoopSize size})? refusedRange;
-  _LoopMarks? marks;
   _LoopIntent? intent;
+  int traversalFloor = 0;
+  _LoopMarks? _marks;
+  _LoopMarks? get marks => _marks;
+  set marks(_LoopMarks? value) {
+    _marks =
+        value != null && value.key.traversal >= traversalFloor ? value : null;
+  }
+
+  // Continue observing admitted edges, but a late receipt cannot redraw
+  // a loop that the renderer already cleared on scratch Begin.
+  void retireBefore(int traversal) {
+    traversalFloor = max(traversalFloor, traversal);
+    _marks = null;
+  }
 }
 
 final class _LoopIntent {
@@ -72,6 +85,26 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
   }
 
   bool get looping => (_marks?.end ?? -1) >= 0;
+
+  /// The independent waveform poll can see a settled top grab before
+  /// deckBObserve returns. A delayed frame must not clear a successor loop.
+  VoidCallback? captureLoopScratch(DesktopDjSourceSnapshot source) {
+    final journal = _slotCues.loop;
+    if (_b == null || (journal.marks == null && journal.intent == null)) {
+      return null;
+    }
+    final key = _assignmentKey;
+    if (key == null || !_matchesSource(source.key, source.extent)) return null;
+    return () {
+      if (!_matchesSource(source.key, source.extent) || key != _assignmentKey) {
+        return;
+      }
+      journal.retireBefore(key.traversal + 1);
+      _peerCursorAccepted = false;
+      _peerLoopKeyBeingRefreshed = null;
+      _publish();
+    };
+  }
 
   /// The last settled renderer marks on this traversal. A null end means IN
   /// is armed. Plot reads must not use the input gate (_key can retire it).

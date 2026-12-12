@@ -116,9 +116,18 @@ Future<void> _lightLoopPlots(WidgetTester tester, String name) async {
 }
 
 void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
-  testWidgets(
-      'mounted Queue DJ manual loops both decks: pointer, FLX4 and exact ACK',
-      (tester) async {
+  _loopRoute(binding,
+      'mounted Queue DJ manual loops both decks: pointer, FLX4 and exact ACK');
+  for (final first in ['cursor', 'waveform']) {
+    _loopRoute(
+        binding, 'mounted Queue DJ scratch retires B loop marks ($first first)',
+        scratchFirst: first);
+  }
+}
+
+void _loopRoute(TestWidgetsFlutterBinding binding, String name,
+    {String? scratchFirst}) {
+  testWidgets(name, (tester) async {
     _retirementContactViewport(tester);
     await loadFlightFonts(tester);
     const ids = {
@@ -132,6 +141,8 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
     final peaks = <String, List<double>>{};
     final frames = {'A': 24000.5, 'B': 48000.0};
     var denyA = false;
+    var jogB = 'idle', inGesture = false, gestureReads = 0;
+    var frontier = 1000;
     var markIn = 24000.5;
     var serial = 41;
     var bReady = false, exact = true, lose = false;
@@ -159,6 +170,12 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
               if (call.method == 'djDeckFrame' && denyA && slot == 'A') {
                 return {...args, 'status': 'unavailable'};
               }
+              if (call.method == 'djDeckFrame' &&
+                  slot == 'B' &&
+                  inGesture &&
+                  jogB == 'idle') {
+                return {...args, 'status': 'pending'};
+              }
               return {
                 ...args,
                 'sourceRateHz': 48000,
@@ -169,7 +186,8 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
                 } else ...{
                   'status': 'sample',
                   'sourceFrame': frames[slot],
-                  'rate': 1.0,
+                  'rate': slot == 'B' && jogB == 'rimBend' ? 1.02 : 1.0,
+                  if (slot == 'B' && scratchFirst != null) 'jogMotion': jogB,
                   'baseRate': 1.0,
                   'minSpeed': .84,
                   'maxSpeed': 1.16,
@@ -198,6 +216,7 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
                   : {
                       ...envelope,
                       'status': 'ready',
+                      if (scratchFirst != null) 'beatLoop': true,
                       'outputEpoch': 1,
                       ...ids[slot]!,
                       'traversalRevision': rev[slot]
@@ -253,6 +272,7 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
               }
               expectSync(args, {...original, 'sequence': s});
               reads[slot as String] = s;
+              if (scratchFirst != null) frontier = s;
               return {
                 ...envelope,
                 ...ids[slot]!,
@@ -263,7 +283,7 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
                     op == 'out' ? s : args['traversalRevision'],
                 'operation': op,
                 'sequence': exact ? s : s - 1,
-                'structuralSequence': s + 1,
+                'structuralSequence': scratchFirst == null ? s + 1 : s,
                 'loopInFrame': op == 'exit' ? -1.0 : markIn,
                 'loopOutFrame': op == 'out' ? 84000.0 : -1.0
               };
@@ -272,8 +292,14 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
               {
                 ...old,
                 'traversalRevision': rev[side],
-                'structuralSequence': 1000,
-                'renderedFrames': 2000
+                'structuralSequence': frontier,
+                'renderedFrames': 2000,
+                if (side == 'B' && scratchFirst != null) ...{
+                  'sourceFrame': frames['B'],
+                  'playing': true,
+                  'inGesture': inGesture,
+                  if (inGesture) 'primaryPeerRevision': 0,
+                }
               };
           if (call.method == 'deckBObserve' && bCursor != null) {
             final barrier = peerPoll;
@@ -281,6 +307,7 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
               stalledReads++;
               await barrier.future;
             }
+            if (inGesture) gestureReads++;
             return cursor(bCursor!, 'B');
           }
           final reply = await wire.handle(call);
@@ -348,6 +375,112 @@ void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
       await _routeUntil(tester, () => enabled('B', 'in'));
       _expectLoopPlots('A', false);
       _expectLoopPlots('B', false);
+      if (scratchFirst != null) {
+        final bank = visit.hotCuesFor(DesktopDjSlot.b)!;
+        DesktopDjJogPainter jog() =>
+            tester.widget<CustomPaint>(_rk('queue_dj_jog_ink_B')).painter!
+                as DesktopDjJogPainter;
+        serial = frontier;
+        frames['B'] = markIn;
+        for (final side in ['A', 'B']) {
+          await press(side, 'in', false);
+          await _routeUntil(tester, () => enabled(side, 'out'));
+        }
+        frames['B'] = 84000;
+        await press('B', 'out', false);
+        await _routeUntil(tester, () => reads['B'] == seq['B']);
+        frames['B'] = 48000;
+        rev['B'] = seq['B']!;
+        await _routeUntil(tester, () => enabled('B', 'exit'));
+        final exit =
+            tester.widget<OutlinedButton>(button('B', 'exit')).onPressed!;
+        // The rim also sets inGesture, but leaves the traversal intact.
+        jogB = 'rimBend';
+        inGesture = true;
+        frames['B'] = 60000;
+        await _routeUntil(
+            tester,
+            () =>
+                gestureReads > 0 &&
+                jog().motion == DesktopDjJogMotion.rimBend &&
+                !enabled('B', 'exit'));
+        await _checkLoopInk(tester, 'B', 24000.5, 84000, 60000, 8);
+        jogB = 'idle';
+        inGesture = false;
+        await _routeUntil(tester, () => enabled('B', 'exit'));
+        expect(bank.loopCursor.value, 60000);
+        // A published traversal ahead of its structural ACK is insufficient.
+        inGesture = true;
+        gestureReads = 0;
+        rev['B'] = ++serial;
+        await _routeUntil(
+            tester, () => gestureReads > 0 && !enabled('B', 'exit'));
+        _expectLoopPlots('B', true);
+        final held =
+            scratchFirst == 'waveform' ? peerPoll = Completer<void>() : null;
+        try {
+          if (held != null) await _routeUntil(tester, () => stalledReads > 0);
+          gestureReads = 0;
+          frontier = serial;
+          frames['B'] = 36000;
+          if (held != null) {
+            jogB = 'scratch';
+            await _routeUntil(
+                tester,
+                () =>
+                    jog().motion == DesktopDjJogMotion.scratch &&
+                    jog().cursor.frame == 36000);
+            expect(gestureReads, 0);
+          } else {
+            await _routeUntil(tester, () => gestureReads >= 2);
+          }
+          final plots = [
+            for (final overview in [false, true])
+              _loopPlot('B', overview: overview).evaluate().length
+          ];
+          expect(plots, [0, 0],
+              reason: 'detail and overview must retire before release');
+        } finally {
+          peerPoll = null;
+          held?.complete();
+        }
+        jogB = 'scratch';
+        frames['B'] = 12000;
+        await _routeUntil(
+            tester,
+            () =>
+                gestureReads >= 2 &&
+                jog().motion == DesktopDjJogMotion.scratch &&
+                jog().cursor.frame == 12000);
+        _expectLoopPlots('B', false);
+        _expectLoopPlots('A', true);
+        expect(
+            bank.loopMarksFor(visit.waveformSource(DesktopDjSlot.b)!), isNull);
+        expect(enabled('B', 'in'), false);
+        expect(enabled('B', 'exit'), false);
+        expect(discoveredB, seq['B']);
+        expect(bank.loopCursor.value, 60000,
+            reason: 'scratch motion is not an ordinary B cursor');
+        exit();
+        await _routeFrames(tester);
+        expect(submitted, hasLength(3));
+        // Release must not restore the old marks. Only fresh IN can publish.
+        jogB = 'idle';
+        inGesture = false;
+        frontier = ++serial;
+        await _routeUntil(
+            tester, () => discoveredB == rev['B'] && enabled('B', 'in'));
+        expect(bank.loopCursor.value, 12000);
+        _expectLoopPlots('B', false);
+        exit();
+        markIn = frames['B']!;
+        await press('B', 'in', false);
+        await _routeUntil(tester, () => enabled('B', 'out'));
+        expect(submitted, hasLength(4));
+        expect(submitted.last['traversalRevision'], rev['B']);
+        await _checkLoopInk(tester, 'B', 12000, null, 12000, 8);
+        return;
+      }
       // A changed traversal in that held read cannot borrow this down edge.
       final refused = peerPoll = Completer<void>();
       try {

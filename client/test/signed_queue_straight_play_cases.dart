@@ -368,7 +368,7 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
     }, skip: !_enabled);
   }
 
-  test('strip discovery invalidates an entered straight arm read', () async {
+  Future<void> crossDiscovery({required bool freshRead}) async {
     final sim = _StraightWire();
     final entered = Completer<void>(), release = Completer<void>();
     final p =
@@ -396,21 +396,32 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
               DesktopDjSlot.b, SignedQueueToneControl.filter),
           true);
       expect(sim.initialArmRead, false);
+      if (!freshRead) sim.endA = true;
       release.complete();
       await turn;
-      await _waitStraight(() => sim.initialArmRead, sim.calls);
-      await state.settleSignedStraightPlay();
-      expect(state.snapshot.currentCueId, first.cueId);
-      sim.endA = true;
+      if (freshRead) {
+        await _waitStraight(() => sim.initialArmRead, sim.calls);
+        await state.settleSignedStraightPlay();
+        expect(state.snapshot.currentCueId, first.cueId);
+        sim.endA = true;
+      }
       await _waitStraight(() => sim.endedAReads > 0, sim.calls);
       await state.settleSignedStraightPlay();
-      expect(state.snapshot.currentCueId, next.cueId);
-      expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+      expect(state.snapshot.currentCueId, (freshRead ? next : first).cueId);
+      expect(sim.calls.where((m) => m == 'deckBPlay'),
+          hasLength(freshRead ? 1 : 0));
     } finally {
       if (!release.isCompleted) release.complete();
       await state.returnToLegacyQueueBackend();
     }
-  }, skip: !_enabled);
+  }
+
+  test('strip discovery invalidates an entered straight arm read',
+      () => crossDiscovery(freshRead: true),
+      skip: !_enabled);
+  test('strip discovery followed by immediate EOF cannot arm from a stale read',
+      () => crossDiscovery(freshRead: false),
+      skip: !_enabled);
 
   for (final liveAAtPreloadFrontier in [false, true]) {
     test(

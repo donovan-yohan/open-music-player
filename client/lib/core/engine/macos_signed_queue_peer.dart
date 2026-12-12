@@ -152,6 +152,21 @@ final class MacosSignedQueueDeckB {
   // The passive pad observer can follow a new acknowledged traversal. Operation
   // waits and handback still validate against their captured key.
   _PeerSample _read(Map<Object?, Object?> reply,
+          {bool straight = false,
+          bool allowUnready = false,
+          bool followTraversal = false,
+          bool passive = false}) =>
+      _observeCursor(reply,
+              straight: straight,
+              allowUnready: allowUnready,
+              followTraversal: followTraversal,
+              passive: passive)
+          .settled ??
+      (throw _SignedQueue._badReceipt());
+
+  // A gesture can prove traversal supersession, never a transport sample.
+  ({int traversal, _PeerSample? settled}) _observeCursor(
+      Map<Object?, Object?> reply,
       {bool straight = false,
       bool allowUnready = false,
       bool followTraversal = false,
@@ -174,7 +189,6 @@ final class MacosSignedQueueDeckB {
     if (_SignedQueue._int(reply, 'assignmentSequence') != assignment ||
         _SignedQueue._int(reply, 'outputEpoch') != _key.epoch ||
         (!allowUnready && !ready) ||
-        _SignedQueue._flag(reply, 'inGesture') ||
         (!straight &&
             !passive &&
             (eof || endCount != (previous?.endCount ?? 0))) ||
@@ -199,7 +213,10 @@ final class MacosSignedQueueDeckB {
                 endCount < previous.endCount))) {
       throw _SignedQueue._badReceipt();
     }
-    return (
+    if (_SignedQueue._flag(reply, 'inGesture')) {
+      return (traversal: traversal, settled: null);
+    }
+    final sample = (
       frame: frame,
       ready: ready,
       playing: playing,
@@ -211,6 +228,7 @@ final class MacosSignedQueueDeckB {
       endCount: endCount,
       appliedPlaySequence: _SignedQueue._readPlaySequence(reply),
     );
+    return (traversal: traversal, settled: sample);
   }
 
   Future<_PeerSample?> _waitForCursor(int floor, bool Function() current,

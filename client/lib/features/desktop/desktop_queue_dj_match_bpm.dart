@@ -25,21 +25,20 @@ extension _MatchBpm on _DesktopQueueDjViewState {
       return null;
     }
     final cue = slot == DesktopDjSlot.a ? owner.a : owner.b;
-    final bpm = cue?.tempo.nativeBpm ?? owner.libraryBpm(slot);
-    if (bpm == null ||
-        !bpm.isFinite ||
-        bpm <= 0 ||
-        cue?.tempo.hasReliableBpm == false ||
-        (cue?.tempo.bpmConfidence ?? 0) > 1) {
+    final tempo = cue?.tempo ?? owner.libraryTempo(slot);
+    if (tempo == null ||
+        !tempo.hasReliableBpm ||
+        (tempo.bpmConfidence ?? 0) > 1) {
       return null;
     }
+    final bpm = tempo.nativeBpm!;
     final capture = (source.key, _flx4Visit);
     final control = _deckTempos[slot]!.value;
     final rate = _deckRates[slot]!.value;
     final cursor = _deckCursors[slot]!.value;
     final motion = _deckJogs[slot]!.value;
     if (control?.$1 != capture ||
-        control?.$2 == null ||
+        control?.$2?.tempoSequence == null ||
         rate?.$1 != capture ||
         rate?.$2 == null ||
         cursor?.$1 != capture ||
@@ -92,14 +91,16 @@ extension _MatchBpm on _DesktopQueueDjViewState {
         !_editing(pair, slot) &&
         _pair(context.read<DesktopDjBeatGrids?>()) == pair;
     if (!current() || _matchPending.value?.$1 == pair) return;
-    final request = (pair, Object());
+    final request = (pair, slot, Object());
     _matchPending.value = request;
+    _matchStarts[slot]!.value++;
     final target = slot == DesktopDjSlot.a ? pair.a : pair.b;
     try {
       for (var attempt = 0; attempt < 8; attempt++) {
         if (_matchPending.value != request || !current()) return;
-        final result = await widget.visit.playback
-            .setDesktopDjTempo(target.grid.key, speed);
+        final result = await widget.visit.playback.setDesktopDjTempo(
+            target.grid.key, speed,
+            expectedTempoSequence: target.control.tempoSequence!);
         // Submission is not a rate ACK. Only the ordinary live samples can
         // change the displayed tempo. Retry only an explicit busy refusal.
         if (result != DesktopDjTempoResult.pending) return;

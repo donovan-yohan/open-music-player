@@ -474,8 +474,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       (peaks: null, pending: false);
 
   Future<DesktopDjTempoResult> setDesktopDjTempo(
-          DesktopDjSourceKey key, double speed) async =>
-      await _signedQueueTransport?.setDesktopDjTempo(key, speed) ??
+          DesktopDjSourceKey key, double speed,
+          {int? expectedTempoSequence}) async =>
+      await _signedQueueTransport?.setDesktopDjTempo(key, speed,
+          expectedTempoSequence: expectedTempoSequence) ??
       DesktopDjTempoResult.refused;
   SignedQueueStemControls? captureSignedQueueEstimatedStems(
           Map<DesktopDjSlot, MeasuredStemPublication> publications,

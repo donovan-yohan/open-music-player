@@ -173,6 +173,9 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     if (_readingDeck[slot] == request) return;
     _readingDeck[slot] = request;
     try {
+      final retireLoop = slot == DesktopDjSlot.b
+          ? visit.hotCuesFor(slot)?.captureLoopScratch(source)
+          : null;
       final read = await visit.playback.readDesktopDjDeck(source);
       if (active() &&
           _readingDeck[slot] == request &&
@@ -180,6 +183,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           !read.pending &&
           visit.waveformSource(slot)?.key == source.key) {
         final frame = read.frame;
+        if (frame?.jog == DesktopDjJogMotion.scratch) retireLoop?.call();
         // Independently distinct render inputs; no whole-deck invalidation.
         _deckCursors[slot]!.value = (request, frame?.sourceFrame);
         final tempo = frame?.tempo;
@@ -188,6 +192,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           tempo == null
               ? null
               : (
+                  tempoSequence: tempo.tempoSequence,
                   baseRate: tempo.baseRate,
                   minSpeed: tempo.minSpeed,
                   maxSpeed: tempo.maxSpeed,
@@ -195,13 +200,25 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
         );
         _deckRates[slot]!.value = (request, tempo?.rate);
         _deckJogs[slot]!.value = (request, frame?.jog);
+        // A scratch or rate change can begin and end within one pending RPC.
+        // Retire on observation, not just when the retry wakes up.
+        final pending = _matchPending.value;
+        if (pending != null &&
+            mounted &&
+            _pair(context.read<DesktopDjBeatGrids?>()) != pending.$1) {
+          _matchPending.value = null;
+        }
       }
     } finally {
       if (_readingDeck[slot] == request) _readingDeck.remove(slot);
     }
   }
 
-  final _matchPending = ValueNotifier<(_MatchPair, Object)?>(null);
+  final _matchPending =
+      ValueNotifier<(_MatchPair, DesktopDjSlot, Object)?>(null);
+  final _matchStarts = {
+    for (final slot in DesktopDjSlot.values) slot: ValueNotifier<int>(0),
+  };
   final _manualTempo = {
     for (final slot in DesktopDjSlot.values)
       slot: ValueNotifier<(DesktopDjReadKey, Object)?>(null),
@@ -224,10 +241,12 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
               key: ValueKey((capture, frame != null)),
               side: side,
               frame: frame,
+              matchStarted: _matchStarts[slot]!,
               beginEdit: () {
                 final active = _manualTempo[slot]!;
                 final edit = ((key!, epoch), Object());
                 active.value = edit;
+                if (_matchPending.value?.$2 == slot) _matchPending.value = null;
                 return () {
                   if (mounted && active.value == edit) active.value = null;
                 };
@@ -244,8 +263,6 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                     owner.waveformSource(slot)?.key != key) {
                   return DesktopDjTempoResult.refused;
                 }
-                // A newer manual edit supersedes any unsent match retry.
-                _matchPending.value = null;
                 return owner.playback.setDesktopDjTempo(key, speed);
               },
             );
@@ -389,6 +406,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     for (final slot in DesktopDjSlot.values) {
       _deckCursors[slot]!.dispose();
       _deckTempos[slot]!.dispose();
+      _matchStarts[slot]!.dispose();
       _manualTempo[slot]!.dispose();
       _deckRates[slot]!.dispose();
       _deckJogs[slot]!.dispose();

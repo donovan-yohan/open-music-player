@@ -41,8 +41,181 @@ class _BrowseWire {
 
 enum _LibraryFault { staleRevision, descriptorLength, objectHash, objectLength }
 
+void _libraryMatchBpmCases(TestWidgetsFlutterBinding binding) {
+  for (final (name, confidenceA, confidenceB, enabled) in [
+    ('low Library B', .92, .2, false),
+    ('low playlist A', .2, .92, false),
+    ('out-of-range playlist A', 1.1, .92, false),
+    ('trusted pair', .92, .92, true),
+  ]) {
+    testWidgets('desktop /queue Library Match BPM $name', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final sim = _ManualOccupiedAWire('Library')..holdAJoin = false;
+      final match = _MatchReplay();
+      match.frames['A'] = 0;
+      match.rates['B'] = 1.05;
+      final library = _ExactLibraryRoute(
+          hold: false,
+          fault: null,
+          audioBytes: _wave(144000, 24000, 1900, -2100, 19, 43,
+              '9940079e95381dde88dac70f4259279d698103f028bb9cbdf4d7ab9c49853b28')
+            ..[44] ^= 1);
+      // Refresh the same track through the playlist's exact membership read.
+      // Each deck must keep the confidence of its own admitted selection.
+      library.mayRefuseIncumbent = true;
+      library.editResponse = (url, data) {
+        if (!url.path.endsWith('/library')) return;
+        final row = (data['tracks'] as List).single as Map;
+        if (row['id'] != 27) return;
+        expectSync(url.queryParameters['fields']!.split(','),
+            contains('analysis_summary'));
+        row['analysis_status'] = 'analyzed';
+        row['analysis_summary'] = {
+          'bpm': {
+            'value': 120.0,
+            'confidence': url.queryParameters.containsKey('track_id')
+                ? confidenceA
+                : confidenceB,
+          }
+        };
+      };
+      const stamp =
+          'beat-this-final0-v1.1.0-audio2frames-postprocessor-dynamic-meter-posterior-v3';
+      final releaseA = Completer<void>();
+      var grids = 0;
+      library.analysis = () async {
+        if (++grids == 2) await releaseA.future;
+        return {
+          'track_id': 27,
+          'schema_version': 1,
+          'status': 'analyzed',
+          'summary': {
+            'beat_grid': {
+              'provenance': stamp,
+              'confidence': .91,
+              'beats_ms': [0, 500, 1000, 1500, 2000, 2500],
+            },
+          },
+          'provenance': {
+            'analyzer': 'omp-mir-analyzer',
+            'model_versions': {'tempo': stamp},
+            'source_timing_receipt': {
+              'version': 1,
+              'source_sha256': 'sha256:${sha256.convert(library.bytes)}',
+              'encoded_bytes': library.bytes.length,
+              'source_rate_hz': 24000,
+              'source_frames': 144000,
+              'source_time_origin_frame': 0,
+            },
+          },
+        };
+      };
+      final pair = (await tester.runAsync(() async {
+        await library.open();
+        return _PairFixture.create(binding, 'rate',
+            activate: false,
+            downloader: library.download, wrap: (wire, call) async {
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          switch (call.method) {
+            case 'activate':
+              return {
+                ...await wire.handle(call) as Map,
+                'djDeckFrameVersion': 1
+              };
+            case 'flx4RouteAuthority':
+              return null;
+            case 'djDeckFrame':
+              return {
+                ...await match.handle(call.method, args),
+                if (args['sourceId'] == 27) ...{
+                  'sourceRateHz': 24000,
+                  'sourceFrames': 144000,
+                },
+              };
+            case 'djDeckTempo':
+              return match.handle(call.method, args);
+          }
+          return sim.handle(wire, call);
+        });
+      }))!;
+      sim.queuePeerPath = pair.peerFile.path;
+      final state = pair.f.state;
+      Future<void> tap(Finder target) async {
+        await _routeUntil(
+            tester, () => target.hitTestable().evaluate().isNotEmpty);
+        await tester.runAsync(() => tester.tap(target.hitTestable().last));
+      }
+
+      Finder button(String side) => _rk('queue_dj_match_bpm_$side');
+      bool available(String side) =>
+          tester.widget<OutlinedButton>(button(side)).enabled;
+      try {
+        await _mountQueue(tester, state,
+            api: library.api, auth: _LibraryRouteAuth());
+        await tap(_rk('queue_dj_view_switch'));
+        await tap(_rk('queue_dj_activate'));
+        await _routeUntil(
+            tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
+        await tap(find.widgetWithText(TextButton, 'Library'));
+        await _routeUntil(tester,
+            () => find.text('Recent Library track').evaluate().isNotEmpty);
+        await tester.enterText(_rk('queue_dj_library_search'), 'rendition');
+        final row = find.descendant(
+            of: find.byType(DesktopQueueDjLibrary),
+            matching: find.text('Exact Library rendition'));
+        await tap(row);
+        await tap(_rk('queue_dj_library_load_b'));
+        await _routeUntil(
+            tester, () => _rk('queue_dj_beat_notches_B').evaluate().isNotEmpty);
+        await tap(_rk('queue_dj_play_B'));
+        await _routeUntil(
+            tester, () => find.byTooltip('Pause Deck B').evaluate().isNotEmpty);
+        await tap(find.widgetWithText(TextButton, 'Playlists'));
+        await tap(find.text('Weekend'));
+        await tap(row);
+        await tap(_rk('queue_dj_library_load_a'));
+        await _routeUntil(tester, () => grids == 2);
+        await _routeFrames(tester);
+        expect(library.memberReads, [27]);
+        expect(library.exactRequests, 2);
+        final visit = tester
+            .widget<DesktopQueueDjView>(find.byType(DesktopQueueDjView))
+            .visit;
+        expect((visit.a, visit.b), (null, null));
+        expect(visit.libraryA!.location?.playlistId, 9);
+        expect(visit.libraryB!.location, isNull);
+        expect(tester.widget<Text>(_rk('queue_dj_live_bpm_A')).data, '120.0');
+        expect(tester.widget<Text>(_rk('queue_dj_live_bpm_B')).data, '126.0');
+        expect((available('A'), available('B')), (false, false));
+        releaseA.complete();
+        await _routeUntil(
+            tester, () => _rk('queue_dj_beat_notches_A').evaluate().isNotEmpty);
+        await _routeFrames(tester);
+        expect(_rk('queue_dj_beat_notches_B'), findsOneWidget);
+        final offered = (available('A'), available('B'));
+        for (final side in ['A', 'B']) {
+          await tester.tap(button(side));
+          await _routeFrames(tester);
+        }
+        expect(match.writes, enabled ? [('A', 1.05), ('B', 1.0)] : isEmpty);
+        expect(offered, (enabled, enabled));
+      } finally {
+        if (!releaseA.isCompleted) releaseA.complete();
+        await tester.runAsync(state.returnToLegacyQueueBackend);
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+}
+
 void _libraryRouteCases(TestWidgetsFlutterBinding binding) {
   if (!_enabled) return;
+  _libraryMatchBpmCases(binding);
   _firstLibraryBRetirementCases(binding);
   _malformedPickCases(binding);
   _libraryPagingCases();
@@ -1462,6 +1635,7 @@ final class _ExactLibraryRoute {
   bool mayRefuseIncumbent = false;
   bool paged = false, membershipUnavailable = false;
   String? legacyPage;
+  Future<Map<String, Object>> Function()? analysis;
   void Function(Uri, Map<String, Object>)? editResponse;
   Completer<void>? secondPage;
   final offsets = <int>[];
@@ -1519,7 +1693,11 @@ final class _ExactLibraryRoute {
         dio: mockQueueDio((request) async {
           expectSync(request.headers['authorization'], 'Bearer fixture-a');
           Map<String, Object> data;
-          if (request.url.path.endsWith('/playlists')) {
+          if (analysis != null &&
+              request.url.path == '/api/v1/tracks/$trackId/analysis') {
+            expectSync(request.method, 'GET');
+            data = await analysis!();
+          } else if (request.url.path.endsWith('/playlists')) {
             final offset =
                 int.parse(request.url.queryParameters['offset'] ?? '0');
             offsets.add(offset);
