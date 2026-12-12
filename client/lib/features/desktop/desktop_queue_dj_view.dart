@@ -173,9 +173,6 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     if (_readingDeck[slot] == request) return;
     _readingDeck[slot] = request;
     try {
-      final retireLoop = slot == DesktopDjSlot.b
-          ? visit.hotCuesFor(slot)?.captureLoopScratch(source)
-          : null;
       final read = await visit.playback.readDesktopDjDeck(source);
       if (active() &&
           _readingDeck[slot] == request &&
@@ -183,7 +180,9 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           !read.pending &&
           visit.waveformSource(slot)?.key == source.key) {
         final frame = read.frame;
-        if (frame?.jog == DesktopDjJogMotion.scratch) retireLoop?.call();
+        if (frame?.scratchTraversal case final traversal?) {
+          visit.hotCuesFor(slot)?.observeLoopScratch(source, traversal);
+        }
         // Independently distinct render inputs; no whole-deck invalidation.
         _deckCursors[slot]!.value = (request, frame?.sourceFrame);
         final tempo = frame?.tempo;

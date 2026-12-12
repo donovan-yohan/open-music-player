@@ -118,7 +118,7 @@ Future<void> _lightLoopPlots(WidgetTester tester, String name) async {
 void _manualLoopRouteCase(TestWidgetsFlutterBinding binding) {
   _loopRoute(binding,
       'mounted Queue DJ manual loops both decks: pointer, FLX4 and exact ACK');
-  for (final first in ['cursor', 'waveform']) {
+  for (final first in ['cursor', 'waveform', 'outstanding waveform']) {
     _loopRoute(
         binding, 'mounted Queue DJ scratch retires B loop marks ($first first)',
         scratchFirst: first);
@@ -142,6 +142,8 @@ void _loopRoute(TestWidgetsFlutterBinding binding, String name,
     final frames = {'A': 24000.5, 'B': 48000.0};
     var denyA = false;
     var jogB = 'idle', inGesture = false, gestureReads = 0;
+    Completer<void>? beforeSample;
+    var sampling = false;
     var frontier = 1000;
     var markIn = 24000.5;
     var serial = 41;
@@ -172,6 +174,13 @@ void _loopRoute(TestWidgetsFlutterBinding binding, String name,
               }
               if (call.method == 'djDeckFrame' &&
                   slot == 'B' &&
+                  beforeSample != null) {
+                if (sampling) return {...args, 'status': 'pending'};
+                sampling = true;
+                await beforeSample.future;
+              }
+              if (call.method == 'djDeckFrame' &&
+                  slot == 'B' &&
                   inGesture &&
                   jogB == 'idle') {
                 return {...args, 'status': 'pending'};
@@ -188,6 +197,8 @@ void _loopRoute(TestWidgetsFlutterBinding binding, String name,
                   'sourceFrame': frames[slot],
                   'rate': slot == 'B' && jogB == 'rimBend' ? 1.02 : 1.0,
                   if (slot == 'B' && scratchFirst != null) 'jogMotion': jogB,
+                  if (slot == 'B' && jogB == 'scratch')
+                    'scratchTraversal': rev['B'],
                   'baseRate': 1.0,
                   'minSpeed': .84,
                   'maxSpeed': 1.16,
@@ -389,9 +400,37 @@ void _loopRoute(TestWidgetsFlutterBinding binding, String name,
         frames['B'] = 84000;
         await press('B', 'out', false);
         await _routeUntil(tester, () => reads['B'] == seq['B']);
+        if (scratchFirst == 'outstanding waveform') {
+          // OUT is acknowledged but the passive cursor still precedes it.
+          beforeSample = Completer<void>();
+          await _routeUntil(tester, () => sampling);
+          expect(rev['B'], lessThan(seq['B']!));
+        }
         frames['B'] = 48000;
         rev['B'] = seq['B']!;
         await _routeUntil(tester, () => enabled('B', 'exit'));
+        if (beforeSample != null) {
+          _expectLoopPlots('B', true);
+          final held = peerPoll = Completer<void>();
+          try {
+            await _routeUntil(tester, () => stalledReads > 0);
+            inGesture = true;
+            jogB = 'scratch';
+            frames['B'] = 36000;
+            rev['B'] = frontier = ++serial;
+            beforeSample.complete();
+            await _routeUntil(
+                tester, () => jog().motion == DesktopDjJogMotion.scratch);
+            expect(gestureReads, 0);
+            _expectLoopPlots('B', false);
+            _expectLoopPlots('A', true);
+            expect(enabled('B', 'exit'), false);
+          } finally {
+            peerPoll = null;
+            held.complete();
+          }
+          return;
+        }
         final exit =
             tester.widget<OutlinedButton>(button('B', 'exit')).onPressed!;
         // The rim also sets inGesture, but leaves the traversal intact.
@@ -479,6 +518,12 @@ void _loopRoute(TestWidgetsFlutterBinding binding, String name,
         expect(submitted, hasLength(4));
         expect(submitted.last['traversalRevision'], rev['B']);
         await _checkLoopInk(tester, 'B', 12000, null, 12000, 8);
+        // A delayed Top frame from the same traversal must not erase the
+        // fresh IN that followed its release.
+        jogB = 'scratch';
+        await _routeUntil(
+            tester, () => jog().motion == DesktopDjJogMotion.scratch);
+        _expectLoopPlots('B', true);
         return;
       }
       // A changed traversal in that held read cannot borrow this down edge.
@@ -686,6 +731,7 @@ void _loopRoute(TestWidgetsFlutterBinding binding, String name,
       expect(fixture.wire.count('seek'), 0);
       expect(tester.takeException(), isNull);
     } finally {
+      if (beforeSample?.isCompleted == false) beforeSample!.complete();
       if (state.signedQueueTransportInUse) {
         await tester.runAsync(() => state
             .returnToLegacyQueueBackend()

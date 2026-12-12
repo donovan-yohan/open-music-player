@@ -3775,9 +3775,10 @@ private struct ManualPickPCM {
         flx4.service()
         let acceptedBegin = locked { jogCalls.last! }
         need(acceptedBegin.command.operation == SQ_TRANSPORT_TOP_BEGIN && acceptedBegin.result == SQ_TRANSPORT_OK, "one real B Begin is admitted")
+        let jogFrameKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { x, _ in x }
         if jogFrame {
-          let frameKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { x, _ in x }
-          let frame = try dispatch("djDeckFrame", frameKey).get()
+          let frame = try dispatch("djDeckFrame", jogFrameKey).get()
+          need(frame["scratchTraversal"] == nil, "no scratch retirement on admission")
           let predecessor = locked { pair!.slots.1.transport }
           print("DESKTOP B pre-ACK: status=\(status(frame)) traversal=\(predecessor.traversal_revision) completed=\(predecessor.completed_structural_sequence) Begin=\(acceptedBegin.sequence)")
           need(predecessor.traversal_revision == bs.traversal_revision && predecessor.completed_structural_sequence < acceptedBegin.sequence,
@@ -3788,6 +3789,10 @@ private struct ManualPickPCM {
         let pending = try dispatch("deckBObserve", bWire).get()
         let held = locked { pair!.slots.1.transport }
         need(status(pending) == "pending", "ordinary should not publish ahead of Begin ACK")
+        if jogFrame {
+          let frame = try dispatch("djDeckFrame", jogFrameKey).get()
+          need(status(frame) == "pending" && frame["scratchTraversal"] == nil, "no scratch retirement before callback completion")
+        }
         need(held.completed_structural_sequence < acceptedBegin.sequence && held.top_gesture != 0 &&
              held.last_move_sequence == acceptedBegin.sequence, "Move may not overtake held Begin ACK")
         finishSigned(); ordinal += 1; outputFrames += 128
@@ -3796,6 +3801,11 @@ private struct ManualPickPCM {
         need(first.command.operation == SQ_TRANSPORT_TOP_MOVE && first.command.event_time_ns == touchStamp &&
              first.result == SQ_TRANSPORT_OK, "same-tick Move retries without more packets and retains raw time")
         let moving = try draw(240, "first Move")
+        if jogFrame {
+          let frame = try dispatch("djDeckFrame", jogFrameKey).get()
+          need(frame["jogMotion"] as? String == "scratch" && frame["scratchTraversal"] as? Int64 == Int64(acceptedBegin.sequence),
+               "scratch feedback identifies its acknowledged traversal")
+        }
         need(moving.slots.1.transport.last_move_sequence == first.sequence &&
              moving.slots.1.transport.completed_structural_sequence == acceptedBegin.sequence &&
              moving.slots.1.file.assignment_sequence == UInt64(assignment), "first eligible callback applies Move without replacing assignment")

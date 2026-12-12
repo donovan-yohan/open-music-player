@@ -55,6 +55,7 @@ typedef DesktopDjDeckFrame = ({
   double sourceFrame,
   DesktopDjTempoSample tempo,
   DesktopDjJogMotion? jog,
+  int? scratchTraversal,
 });
 
 typedef DesktopDjDeckRead = ({DesktopDjDeckFrame? frame, bool pending});
@@ -192,6 +193,7 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
       double read(String field) => (reply[field] as num).toDouble();
       final frame = read('sourceFrame'), base = read('baseRate');
       final sequence = reply['tempoSequence'];
+      final scratch = reply['scratchTraversal'];
       final rate = read('rate'), min = read('minSpeed'), max = read('maxSpeed');
       if (!frame.isFinite ||
           frame < 0 ||
@@ -210,6 +212,11 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
       return (
         frame: (
           sourceFrame: frame,
+          scratchTraversal: reply['jogMotion'] == 'scratch' &&
+                  scratch is int &&
+                  scratch > source.key.assignmentSequence
+              ? scratch
+              : null,
           tempo: (
             tempoSequence: sequence is int && sequence >= 0 ? sequence : null,
             baseRate: base,

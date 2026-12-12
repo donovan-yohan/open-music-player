@@ -1858,6 +1858,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "minSpeed": SQ_TRANSPORT_MIN_BASE_SPEED, "maxSpeed": SQ_TRANSPORT_MAX_BASE_SPEED]
     // Zero is the initial base. Never pair an unacknowledged sequence with the prior base.
     if completed { sample["tempoSequence"] = Int64(exactly: rateSequence) }
+    if t.top_gesture != 0 { sample["scratchTraversal"] = Int64(exactly: t.traversal_revision) }
     return sample
   }
 

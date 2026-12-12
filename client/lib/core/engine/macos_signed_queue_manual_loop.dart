@@ -86,24 +86,21 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
 
   bool get looping => (_marks?.end ?? -1) >= 0;
 
-  /// The independent waveform poll can see a settled top grab before
-  /// deckBObserve returns. A delayed frame must not clear a successor loop.
-  VoidCallback? captureLoopScratch(DesktopDjSourceSnapshot source) {
-    final journal = _slotCues.loop;
-    if (_b == null || (journal.marks == null && journal.intent == null)) {
-      return null;
-    }
+  /// The waveform and passive cursor can straddle a loop OUT. Only the
+  /// traversal sampled with Top can retire older marks, never a later IN.
+  void observeLoopScratch(DesktopDjSourceSnapshot source, int traversal) {
     final key = _assignmentKey;
-    if (key == null || !_matchesSource(source.key, source.extent)) return null;
-    return () {
-      if (!_matchesSource(source.key, source.extent) || key != _assignmentKey) {
-        return;
-      }
-      journal.retireBefore(key.traversal + 1);
-      _peerCursorAccepted = false;
-      _peerLoopKeyBeingRefreshed = null;
-      _publish();
-    };
+    if (_b == null ||
+        key == null ||
+        traversal <= key.traversal ||
+        traversal <= _slotCues.loop.traversalFloor ||
+        !_matchesSource(source.key, source.extent)) {
+      return;
+    }
+    _slotCues.loop.retireBefore(traversal);
+    _peerCursorAccepted = false;
+    _peerLoopKeyBeingRefreshed = null;
+    _publish();
   }
 
   /// The last settled renderer marks on this traversal. A null end means IN
