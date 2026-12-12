@@ -77,6 +77,8 @@ void main() {
         Map.of(page)..remove('total'),
         Map.of(page)..remove('offset'),
         {...page, 'total': 40},
+        {...page, 'total': 42},
+        {...page, 'total': 80},
         {...page, 'offset': 40.0},
         {...page, 'limit': 50},
         {...page, 'tracks': []},

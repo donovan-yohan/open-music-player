@@ -1390,6 +1390,30 @@ void _libraryPagingCases() {
       await show(10, await fixture.searchPage('', 0));
       expect(find.text('Recent Library track').hitTestable(), findsOneWidget);
       expect(fixture.libraryOffsets.skip(9), [20, 0]);
+
+      // A truncated middle page must not shift the next offset or expose picks.
+      await tester.tap(next);
+      await received(12);
+      await show(11, {
+        'offset': 20,
+        'limit': 20,
+        'total': 60,
+        'tracks': [
+          {'id': 51, 'title': 'Truncated row'}
+        ],
+      });
+      expect(retry, findsOneWidget);
+      expect(find.text('Truncated row'), findsNothing);
+      expect(load, findsNothing);
+      await tester.tap(retry);
+      await received(13);
+      await show(12, await fixture.searchPage('', 20));
+      expect(find.text('21–22 of 22'), findsOneWidget);
+      await tester.tap(back);
+      await received(14);
+      await show(13, await fixture.searchPage('', 0));
+      expect(fixture.libraryOffsets.skip(11), [20, 20, 0]);
+      expect(find.text('1–20 of 22'), findsOneWidget);
     } finally {
       for (final request in pending) {
         if (!request.isCompleted) request.complete({});
