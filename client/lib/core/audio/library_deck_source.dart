@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 
 import '../api/api_client.dart';
+import '../engine/tempo_automation.dart';
 import '../storage/secure_storage.dart';
 import 'signed_audio_url_service.dart';
 
@@ -15,7 +16,7 @@ final class LibraryDeckSource {
     required this.trackId,
     required this.title,
     required this.artist,
-    this.nativeBpm,
+    required this.tempo,
     this.playlistLocation,
     required this.durationMs,
     required this.sizeBytes,
@@ -29,7 +30,7 @@ final class LibraryDeckSource {
   final int trackId, durationMs, sizeBytes;
   final String title, libraryRevision;
   final String? artist;
-  final double? nativeBpm;
+  final ClipTempoMetadata tempo;
   final SavedPlaylistLocation? playlistLocation;
   final ApiClient api;
   final AuthSessionScope scope;

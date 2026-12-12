@@ -93,13 +93,26 @@ final class DesktopDjBeatGrid {
     return lo;
   }
 
-  int _loopStart(double frame) =>
+  int _beatAt(double frame) =>
       frame.isFinite ? _bound(frame, 0, _frames.length, after: true) - 1 : -1;
+
+  /// A marker maps to a marker, even at the last measured beat. Between
+  /// markers both intervals must be known, and their lengths can differ.
+  double? jumpAt(double frame, {required bool forward}) {
+    final from = _beatAt(frame);
+    final to = from + (forward ? 4 : -4);
+    if (from < 0 || to < 0 || to >= _frames.length) return null;
+    final offset = frame - _frames[from];
+    if (offset == 0) return _frames[to].toDouble();
+    if (from + 1 >= _frames.length || to + 1 >= _frames.length) return null;
+    final fraction = offset / (_frames[from + 1] - _frames[from]);
+    return _frames[to] + fraction * (_frames[to + 1] - _frames[to]);
+  }
 
   /// Repaint the chooser only when the set of complete sizes changes.
   SignedQueueLoopSize? largestLoopAt(double? frame) {
     if (frame == null) return null;
-    final first = _loopStart(frame);
+    final first = _beatAt(frame);
     if (first < 0) return null;
     for (final size in SignedQueueLoopSize.values.reversed) {
       if (first + size.beats < _frames.length) return size;
@@ -109,7 +122,7 @@ final class DesktopDjBeatGrid {
 
   /// Complete observed intervals only. Neither bar phase nor BPM is used.
   SignedQueueLoopRange? loopAt(double frame, SignedQueueLoopSize size) {
-    final first = _loopStart(frame);
+    final first = _beatAt(frame);
     if (first < 0 || first + size.beats >= _frames.length) return null;
     return (
       start: _frames[first].toDouble(),

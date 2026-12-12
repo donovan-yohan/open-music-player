@@ -5,6 +5,7 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
   for (final mode in [
     'Queue',
     'late waveform and cursor',
+    'held fine tempo',
     'Queue with held Gain',
     'Library',
     'availability refusal',
@@ -21,7 +22,8 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       addTearDown(tester.view.reset);
       await loadFlightFonts(tester);
       final lateWave = mode == 'late waveform and cursor';
-      if (lateWave) {
+      final lateTempo = mode == 'held fine tempo';
+      if (lateWave || lateTempo) {
         binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       }
       var refuse = false, refused = 0, cleaningUp = false;
@@ -39,6 +41,8 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       final stage = _Hold('deckBStage', 'staged');
       final oldWave = _Hold('djDeckPeaks', 'measured');
       final oldFrame = _Hold('djDeckFrame', 'sample');
+      final oldTempo = _Hold('djDeckTempo', 'pending');
+      final tempoWrites = <(int, double)>[];
       final publishedWaves = <int>[];
       var cancelledCandidate = 0, joinedCandidate = 0;
       final eqWrites = <Map<String, dynamic>>[];
@@ -47,7 +51,7 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
               activate: false,
               downloader: library?.download, wrap: (wire, call) async {
             final args = Map<String, dynamic>.from(call.arguments as Map);
-            if (lateWave) {
+            if (lateWave || lateTempo) {
               if (call.method == 'flx4RouteAuthority') return {};
               if (call.method == 'activate') {
                 return {
@@ -71,9 +75,18 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
                   expectSync(args[key], captured[key]);
                 }
                 final generation = args['generation'] as int;
+                if (call.method == 'djDeckTempo') {
+                  tempoWrites.add((generation, args.remove('speed') as double));
+                  if (generation == 6) {
+                    oldTempo.entered.complete();
+                    await oldTempo.release.future;
+                    return {...args, 'status': 'pending'};
+                  }
+                  return {...args, 'status': 'submitted'};
+                }
                 final frameRead = call.method == 'djDeckFrame';
                 final held = frameRead ? oldFrame : oldWave;
-                if (generation == 6 && !held.entered.isCompleted) {
+                if (lateWave && generation == 6 && !held.entered.isCompleted) {
                   held.entered.complete();
                   await held.release.future;
                 }
@@ -219,7 +232,9 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
       String value(Finder dial) => tester.getSemantics(dial).value;
       Offset gainPoint(Finder dial, double dx) =>
           tester.getCenter(dial) + Offset(dx, 0);
-      TestGesture? staleEq, staleGain;
+      TestGesture? staleEq, staleGain, staleTempo;
+      final lessB = _rk('queue_dj_tempo_decrease_B');
+      final tempoB = _rk('queue_dj_tempo_slider_B');
       IconButton icon(Finder finder) => tester.widget<IconButton>(finder);
       Future<void> click(Finder target) async {
         expect(target.hitTestable(), findsOneWidget);
@@ -324,6 +339,19 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
             find.widgetWithText(TextButton, 'Library').hitTestable();
         final queueTab = find.widgetWithText(TextButton, 'Queue').hitTestable();
         const unity = 'Unity (1.00×)';
+        if (lateTempo) {
+          expect(first.trackId, next.trackId);
+          expect(first.queueItemId, isNot(next.queueItemId));
+          expect(tester.widget<Slider>(tempoB).value, 1.16);
+          await tester.tap(_rk('queue_dj_tempo_reset_B'));
+          await _routeUntil(tester, () => oldTempo.entered.isCompleted);
+          await tester.tap(lessB);
+          await tester.pump();
+          expect(tester.widget<Slider>(tempoB).value, .999);
+          expect(tempoWrites, [(6, 1.0)]);
+          staleTempo = await tester.startGesture(tester.getCenter(lessB),
+              kind: ui.PointerDeviceKind.mouse);
+        }
         if (gain != null) {
           expect(first.trackId, next.trackId);
           expect(first.queueItemId, isNot(next.queueItemId));
@@ -508,6 +536,21 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         final adopted =
             library == null ? nextAssignment : _rk('queue_dj_library_b_zero');
         await _routeUntil(tester, () => adopted.evaluate().isNotEmpty);
+        if (lateTempo) {
+          await _routeUntil(tester, () => tempoB.evaluate().isNotEmpty);
+          expect(wire._peerCursor!['generation'], 7);
+          expect(tester.widget<Slider>(tempoB).value, 1);
+          await staleTempo!.up();
+          staleTempo = null;
+          oldTempo.release.complete();
+          await _routeFrames(tester);
+          expect(tempoWrites, [(6, 1.0)],
+              reason: 'No reset retry, queued fine edit or old click on new B');
+          expect(tester.widget<Slider>(tempoB).value, 1);
+          await tester.tap(lessB);
+          await tester.pump();
+          expect(tempoWrites, [(6, 1.0), (7, .999)]);
+        }
         if (lateWave) {
           // Generation changes but the logical track, cache rendition and
           // measured extent are identical. Only the new assignment may paint.
@@ -617,9 +660,11 @@ void _manualReplaceRouteCases(TestWidgetsFlutterBinding binding) {
         cleaningUp = true;
         gain?.release();
         await staleGain?.cancel();
+        await staleTempo?.cancel();
         await staleEq?.cancel();
         semantics.dispose();
-        for (final hold in [detach, ready, stage, oldWave, oldFrame]) {
+        final holds = [detach, ready, stage, oldWave, oldFrame, oldTempo];
+        for (final hold in holds) {
           if (!hold.release.isCompleted) hold.release.complete();
         }
         await _routeFrames(tester);

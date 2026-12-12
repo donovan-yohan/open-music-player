@@ -12,6 +12,7 @@ import '../../core/audio/playback_state.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/stems/prepared_stem_manifest.dart';
 import '../../core/engine/macos_signed_queue_transport.dart';
+import '../../core/engine/tempo_automation.dart';
 
 /// A retained handle can read or reject only its own scoped discovery result.
 final class DeckStemObservation {
@@ -567,12 +568,13 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   ({
     String title,
     String? artist,
-    SavedPlaylistLocation? location
+    SavedPlaylistLocation? location,
+    ClipTempoMetadata tempo
   })? _libraryTrackA, _libraryTrackB;
-  double? _libraryBpmA, _libraryBpmB;
-  double? libraryBpm(DesktopDjSlot slot) => slot == DesktopDjSlot.a
-      ? (libraryA == null ? null : _libraryBpmA)
-      : (libraryB == null ? null : _libraryBpmB);
+  ClipTempoMetadata? libraryTempo(DesktopDjSlot slot) => slot == DesktopDjSlot.a
+      ? (libraryA == null ? null : _libraryTrackA?.tempo)
+      : (libraryB == null ? null : _libraryTrackB?.tempo);
+  double? libraryBpm(DesktopDjSlot slot) => libraryTempo(slot)?.nativeBpm;
   DesktopDjLibraryAssignment? get libraryA {
     final track = _libraryTrackA;
     final ticket = _primary;
@@ -1150,9 +1152,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _libraryTrackA = (
           title: source.title,
           artist: source.artist,
-          location: source.playlistLocation
+          location: source.playlistLocation,
+          tempo: source.tempo
         );
-        _libraryBpmA = source.nativeBpm;
         await _discoverTone(DesktopDjSlot.a, _visit);
         return;
       }
@@ -1170,9 +1172,9 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       _libraryTrackB = (
         title: source.title,
         artist: source.artist,
-        location: source.playlistLocation
+        location: source.playlistLocation,
+        tempo: source.tempo
       );
-      _libraryBpmB = source.nativeBpm;
       await _discoverTone(DesktopDjSlot.b, _visit);
     });
   }

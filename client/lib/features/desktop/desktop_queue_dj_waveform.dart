@@ -222,44 +222,53 @@ class DesktopDjSourcePlot extends StatelessWidget {
             ..sort((a, b) => a.frame == b.frame
                 ? a.pad.compareTo(b.pad)
                 : a.frame.compareTo(b.frame));
-          if (marks.isEmpty) return const SizedBox.expand();
+          final loop = bank.loopMarksFor(captured);
+          if (marks.isEmpty && loop == null) return const SizedBox.expand();
           final theme = Theme.of(context);
           final colors = theme.colorScheme;
           final detail = detailSeconds != null;
-          return ExcludeSemantics(
-            child: Flow(
-              delegate: _HotCueFlow([for (final mark in marks) mark.frame],
-                  captured, detailSeconds, detail ? liveCursor : null),
-              children: [
-                for (final mark in marks)
-                  SizedBox(
-                    key: ValueKey(detail
-                        ? 'queue_dj_hot_cue_tick_${side}_${mark.pad}'
-                        : 'queue_dj_overview_tick_${side}_${mark.pad}'),
-                    width: detail ? 2 : 4,
-                    height: double.infinity,
-                    child: Padding(
-                      padding: EdgeInsets.only(top: detail ? 11 : 0),
-                      child: ColoredBox(color: colors.primary),
-                    ),
-                  ),
-                if (detail)
-                  for (final mark in marks)
-                    Container(
-                      key:
-                          ValueKey('queue_dj_hot_cue_flag_${side}_${mark.pad}'),
-                      width: _HotCueFlow.flagSize,
-                      height: _HotCueFlow.flagSize,
-                      color: colors.primary,
-                      alignment: Alignment.center,
-                      child: Text('${mark.pad}',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                              height: 1,
-                              fontWeight: FontWeight.bold,
-                              color: colors.onPrimary)),
-                    ),
-              ],
-            ),
+          Widget cues() => ExcludeSemantics(
+                child: Flow(
+                  delegate: _HotCueFlow([for (final mark in marks) mark.frame],
+                      captured, detailSeconds, detail ? liveCursor : null),
+                  children: [
+                    for (final mark in marks)
+                      SizedBox(
+                        key: ValueKey(detail
+                            ? 'queue_dj_hot_cue_tick_${side}_${mark.pad}'
+                            : 'queue_dj_overview_tick_${side}_${mark.pad}'),
+                        width: detail ? 2 : 4,
+                        height: double.infinity,
+                        child: Padding(
+                          padding: EdgeInsets.only(top: detail ? 11 : 0),
+                          child: ColoredBox(color: colors.primary),
+                        ),
+                      ),
+                    if (detail)
+                      for (final mark in marks)
+                        Container(
+                          key: ValueKey(
+                              'queue_dj_hot_cue_flag_${side}_${mark.pad}'),
+                          width: _HotCueFlow.flagSize,
+                          height: _HotCueFlow.flagSize,
+                          color: colors.primary,
+                          alignment: Alignment.center,
+                          child: Text('${mark.pad}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                  height: 1,
+                                  fontWeight: FontWeight.bold,
+                                  color: colors.onPrimary)),
+                        ),
+                  ],
+                ),
+              );
+          if (loop == null) return cues();
+          return CustomPaint(
+            key: ValueKey(
+                'queue_dj_loop_${detail ? 'detail' : 'overview'}_$side'),
+            painter: _LoopOverlay(loop, captured, detailSeconds,
+                detail ? liveCursor : null, colors.secondary),
+            child: marks.isEmpty ? null : cues(),
           );
         },
       ),
@@ -328,6 +337,75 @@ class DesktopDjSourcePlot extends StatelessWidget {
   }
 }
 
+// Sample once per paint. Both overlays share the same unclamped time axis.
+double Function(double)? _markerAxis(DesktopDjSourceSnapshot source,
+    DesktopDjSourceCursor? cursor, double? seconds, double width) {
+  if (seconds == null) return (frame) => width * frame / source.extent.frames;
+  final center = cursor == null ? source.sourceFrame : cursor.frame;
+  if (center == null || !seconds.isFinite || seconds <= 0) return null;
+  final window = seconds * source.extent.rateHz;
+  return (frame) => DesktopDjDetailPainter._x(frame, center, width, window);
+}
+
+/// Paint under the cue flags and needle. The overview has no cursor listener:
+/// only the detail translates these source coordinates as the deck moves.
+class _LoopOverlay extends CustomPainter {
+  _LoopOverlay(this.marks, this.source, this.seconds, this.cursor, this.color)
+      : super(repaint: cursor?.samples);
+
+  final SignedQueueLoopMarks marks;
+  final DesktopDjSourceSnapshot source;
+  final double? seconds;
+  final DesktopDjSourceCursor? cursor;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final xAt = _markerAxis(source, cursor, seconds, size.width);
+    if (xAt == null) return;
+    final left = xAt(marks.start);
+    final right = marks.end == null ? null : xAt(marks.end!);
+    if (left > size.width || (right ?? left) < 0) return;
+
+    // Leave the beat notches clear. The inward tabs remain visible when
+    // a cue or the guide shares a boundary, even on the short overview.
+    final top = seconds == null ? 0.0 : 11.0;
+    final paint = Paint()..color = color;
+    void boundary(double x, double direction) {
+      if (x < 0 || x > size.width) return;
+      canvas.drawRect(Rect.fromLTRB(x - 2, top, x + 2, size.height), paint);
+      canvas.drawPath(
+          Path()
+            ..moveTo(x, top)
+            ..relativeLineTo(10 * direction, 0)
+            ..relativeLineTo(-10 * direction, 9)
+            ..close(),
+          paint);
+    }
+
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    if (right != null) {
+      canvas.drawRect(Rect.fromLTRB(left, top, right, size.height),
+          Paint()..color = color.withValues(alpha: .22));
+      canvas.drawRect(Rect.fromLTRB(left, top, right, top + 2), paint);
+      boundary(right, -1);
+    }
+    boundary(left, 1);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_LoopOverlay old) =>
+      old.marks != marks ||
+      old.source.extent != source.extent ||
+      (seconds != null && old.source.sourceFrame != source.sourceFrame) ||
+      old.seconds != seconds ||
+      old.cursor != cursor ||
+      old.color != color;
+}
+
 /// Move retained ticks and numbers in paint with the same source sample and
 /// time scale as the peaks. No text layout or pad-bank reads on cursor ticks.
 class _HotCueFlow extends FlowDelegate {
@@ -348,17 +426,12 @@ class _HotCueFlow extends FlowDelegate {
   void paintChildren(FlowPaintingContext context) {
     final size = context.size;
     if (size.isEmpty) return;
-    final span = seconds;
-    final center = cursor == null ? source.sourceFrame : cursor!.frame;
-    if (span != null && (center == null || !span.isFinite || span <= 0)) return;
-    double xAt(int i) => span == null
-        ? size.width * frames[i] / source.extent.frames
-        : DesktopDjDetailPainter._x(
-            frames[i], center!, size.width, span * source.extent.rateHz);
+    final xAt = _markerAxis(source, cursor, seconds, size.width);
+    if (xAt == null) return;
     // Paint all stems first so a neighboring tick cannot cut through a digit.
     var first = 0, end = frames.length;
     for (var i = 0; i < frames.length; i++) {
-      final x = xAt(i);
+      final x = xAt(frames[i]);
       if (x < 0) {
         first = i + 1;
         continue;
@@ -371,14 +444,14 @@ class _HotCueFlow extends FlowDelegate {
       context.paintChild(i,
           transform: Matrix4.translationValues(x - half, 0, 0));
     }
-    if (span == null || size.height < flagSize + 10) return;
+    if (seconds == null || size.height < flagSize + 10) return;
     final guide = size.width / 2;
     var left = 0.0;
     for (var i = first; i < end; i++) {
       // Ticks never move off their source frame. Pack only the flags, in
       // source order, reserving space for coincident pads at the right edge.
       final last = size.width - (end - i) * (flagSize + 1);
-      var start = math.max(left, math.min(xAt(i) + 1, last));
+      var start = math.max(left, math.min(xAt(frames[i]) + 1, last));
       if (start < guide + 2 && start + flagSize > guide - 2) start = guide + 2;
       if (start + flagSize > size.width) continue;
       context.paintChild(frames.length + i,

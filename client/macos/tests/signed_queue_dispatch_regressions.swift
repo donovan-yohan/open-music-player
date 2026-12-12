@@ -3775,9 +3775,10 @@ private struct ManualPickPCM {
         flx4.service()
         let acceptedBegin = locked { jogCalls.last! }
         need(acceptedBegin.command.operation == SQ_TRANSPORT_TOP_BEGIN && acceptedBegin.result == SQ_TRANSPORT_OK, "one real B Begin is admitted")
+        let jogFrameKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { x, _ in x }
         if jogFrame {
-          let frameKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { x, _ in x }
-          let frame = try dispatch("djDeckFrame", frameKey).get()
+          let frame = try dispatch("djDeckFrame", jogFrameKey).get()
+          need(frame["scratchTraversal"] == nil, "no scratch retirement on admission")
           let predecessor = locked { pair!.slots.1.transport }
           print("DESKTOP B pre-ACK: status=\(status(frame)) traversal=\(predecessor.traversal_revision) completed=\(predecessor.completed_structural_sequence) Begin=\(acceptedBegin.sequence)")
           need(predecessor.traversal_revision == bs.traversal_revision && predecessor.completed_structural_sequence < acceptedBegin.sequence,
@@ -3788,6 +3789,10 @@ private struct ManualPickPCM {
         let pending = try dispatch("deckBObserve", bWire).get()
         let held = locked { pair!.slots.1.transport }
         need(status(pending) == "pending", "ordinary should not publish ahead of Begin ACK")
+        if jogFrame {
+          let frame = try dispatch("djDeckFrame", jogFrameKey).get()
+          need(status(frame) == "pending" && frame["scratchTraversal"] == nil, "no scratch retirement before callback completion")
+        }
         need(held.completed_structural_sequence < acceptedBegin.sequence && held.top_gesture != 0 &&
              held.last_move_sequence == acceptedBegin.sequence, "Move may not overtake held Begin ACK")
         finishSigned(); ordinal += 1; outputFrames += 128
@@ -3796,6 +3801,11 @@ private struct ManualPickPCM {
         need(first.command.operation == SQ_TRANSPORT_TOP_MOVE && first.command.event_time_ns == touchStamp &&
              first.result == SQ_TRANSPORT_OK, "same-tick Move retries without more packets and retains raw time")
         let moving = try draw(240, "first Move")
+        if jogFrame {
+          let frame = try dispatch("djDeckFrame", jogFrameKey).get()
+          need(frame["jogMotion"] as? String == "scratch" && frame["scratchTraversal"] as? Int64 == Int64(acceptedBegin.sequence),
+               "scratch feedback identifies its acknowledged traversal")
+        }
         need(moving.slots.1.transport.last_move_sequence == first.sequence &&
              moving.slots.1.transport.completed_structural_sequence == acceptedBegin.sequence &&
              moving.slots.1.file.assignment_sequence == UInt64(assignment), "first eligible callback applies Move without replacing assignment")
@@ -4075,6 +4085,9 @@ private struct ManualPickPCM {
         let sequence = admitted.accepted_structural_sequence
         need(sequence > initial.accepted_structural_sequence && admitted.completed_structural_sequence < sequence,
              "A write owes its callback receipt")
+        let unconfirmed = try dispatch("djDeckFrame", aKey).get()
+        need(unconfirmed["tempoSequence"] == nil && unconfirmed["baseRate"] as? Double == 1,
+             "no Match grant for an unacknowledged base")
         let bWrites = locked { controls.count }
         need(try status(dispatch("djDeckTempo", tempo(bKey, 0.9)).get()) == "pending" && locked { controls.count } == bWrites,
              "real busy frontier does not admit B")
@@ -4104,7 +4117,15 @@ private struct ManualPickPCM {
              aRead["baseRate"] as? Double == 1.12 && bRead["baseRate"] as? Double == 1,
              "only the admitted A receipt settled across cutoff, with unchanged B base")
 
-        need(try status(dispatch("djDeckTempo", tempo(bKey, 0.86)).get()) == "submitted", "fresh B intent on reopened route")
+        need(number(aRead, "tempoSequence") == Int64(sequence) && number(bRead, "tempoSequence") == 0,
+             "A's ACK does not change the initial B sequence")
+        var fresh = tempo(bKey, 0.86)
+        for invalid: Any in [true, 0.0, -1, NSNull()] {
+          fresh["expectedTempoSequence"] = invalid
+          need(error(dispatch("djDeckTempo", fresh))?.code == "invalid_arguments", "reject malformed Match guard")
+        }
+        fresh["expectedTempoSequence"] = bRead["tempoSequence"]
+        need(try status(dispatch("djDeckTempo", fresh).get()) == "submitted", "fresh B intent on reopened route")
         tick(128)
         let bSettled = try dispatch("djDeckFrame", bKey).get(), aAfter = try dispatch("djDeckFrame", aKey).get()
         let final = try observe()
@@ -4113,6 +4134,38 @@ private struct ManualPickPCM {
              final.slots.0.transport.traversal_revision == initial.traversal_revision &&
              final.slots.0.transport.source_frame > settled.source_frame,
              "fresh B receipt, unchanged A traversal and advancing A cursor")
+
+        // Same assignment, no Dart sample between a busy Match and its retry.
+        let endpoints = FLX4Endpoints()
+        let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
+        midi.start(foreground: true)
+        defer { midi.stop() }
+        flx4.service()
+        var match = tempo(bKey, 0.92)
+        match["expectedTempoSequence"] = number(bSettled, "tempoSequence")
+        need(try status(dispatch("djDeckTempo", tempo(aKey, 1)).get()) == "submitted", "occupy FIFO with peer tempo")
+        need(try status(dispatch("djDeckTempo", match).get()) == "pending", "busy Match did not submit")
+        tick(128)
+        let beforeMidi = locked { controls.count }
+        sendPacket([[0xb1, 0, 0x7f, 0xb1, 0x20, 0x7f]], at: nil, to: endpoints.read!)
+        flx4.service()
+        let physical = try observe().slots.1.transport.accepted_structural_sequence
+        need(locked { controls.count == beforeMidi + 1 && controls.last!.2 == physical && physical != 0 },
+             "physical B tempo admitted on the same assignment")
+        tick(128)
+        let retry = try dispatch("djDeckTempo", match).get()
+        let after = try observe().slots.1.transport
+        print("B MIDI sequence=\(physical) retry=\(status(retry)) frontier=\(after.accepted_structural_sequence)")
+        need(status(retry) == "superseded" && locked { controls.count == beforeMidi + 1 } &&
+             after.accepted_structural_sequence == physical && after.completed_structural_sequence == physical,
+             "a stale Match must not overwrite a newer FLX4 tempo")
+        let renewed = try dispatch("djDeckFrame", bKey).get()
+        need(number(renewed, "tempoSequence") == Int64(physical) &&
+             renewed["baseRate"] as? Double == SQ_TRANSPORT_MAX_BASE_SPEED, "exact B MIDI receipt survives retry")
+        match["expectedTempoSequence"] = renewed["tempoSequence"]
+        need(try status(dispatch("djDeckTempo", match).get()) == "submitted", "fresh Match after MIDI ACK")
+        tick(128)
+        need(try dispatch("djDeckFrame", bKey).get()["baseRate"] as? Double == 0.92, "fresh Match settles")
         try finish()
         print("PASS \(mode): busy B retry retired, exact A callback receipt preserved, fresh B applied")
         return

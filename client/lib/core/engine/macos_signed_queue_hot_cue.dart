@@ -158,12 +158,9 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   bool hasCue(int pad) =>
       pad >= 1 && pad <= padCount && isCurrent && _pads[pad - 1].frame != null;
 
-  /// Read the assignment's pad bank, not recall readiness or a particular
-  /// traversal. Unlike the input gate, a plot read must never retire intent.
-  List<({int pad, double frame})> markersFor(DesktopDjSourceSnapshot source) {
-    if (_disposed || _retired || !_stillCurrent()) return const [];
+  bool _matchesSource(DesktopDjSourceKey key, SignedQueueExtent wave) {
+    if (_disposed || _retired || !_stillCurrent()) return false;
     final assignment = _assignmentKey;
-    final key = source.key;
     final (clip, pin, sequence, extent) = switch ((_b, _owner._primary)) {
       (final b?, _) => (b._queueClip, b._pin, b._assignment, b._extent),
       (_, final a?) => (a.clip, a._pin, a._assignment, a._extent),
@@ -180,15 +177,77 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
         key.queueItemId != clip?.queueItemId ||
         pin == null ||
         key.rendition != _WaveformIdentity(pin) ||
-        source.extent != extent?.wave) {
-      return const [];
+        wave != extent?.wave) {
+      return false;
     }
+    return true;
+  }
+
+  /// Read the assignment's pad bank, not recall readiness or a particular
+  /// traversal. Unlike the input gate, a plot read must never retire intent.
+  List<({int pad, double frame})> markersFor(DesktopDjSourceSnapshot source) {
+    if (!_matchesSource(source.key, source.extent)) return const [];
     return List.unmodifiable([
       for (final (index, mark) in _pads.indexed)
         if (mark.frame case final frame?
             when frame >= 0 && frame < source.extent.frames)
           (pad: index + 1, frame: frame),
     ]);
+  }
+
+  bool get supportsBeatJump => _owner._supportsHotCue && !_unavailable;
+  int? get jumpTraversal => _ready?.traversal;
+
+  VoidCallback? beatJumpAction({
+    required bool Function() inputCurrent,
+    required SignedQueueLoopGrid grid,
+    required SignedQueueExtent extent,
+    required double? Function(double) targetAt,
+  }) {
+    final key = _ready;
+    if (key == null) return null;
+    final loop = _slotCues.loop;
+    final marks = loop.marks;
+    bool current() =>
+        inputCurrent() &&
+        grid.current() &&
+        _matchesSource(grid.key, extent) &&
+        _key == key &&
+        identical(loop.marks, marks) &&
+        !hasLoopIn &&
+        loop.intent == null &&
+        !transportCueActive &&
+        (_ordinaryReady ||
+            (_owner._pairIdle && _peerLoopKeyBeingRefreshed == key)) &&
+        _setFrame != null;
+    double? target() {
+      if (_ready != key ||
+          _slotCues.recall != null ||
+          !_acceptsInput() ||
+          !current()) {
+        return null;
+      }
+      final frame = targetAt(_setFrame!);
+      return frame != null && frame >= 0 && frame < extent.frames
+          ? frame
+          : null;
+    }
+
+    if (target() == null) return null;
+    return () {
+      // Freeze the accepted fractional cursor at activation. Refresh and
+      // staging may revoke that target, never recompute it on a later beat.
+      final frame = target();
+      if (frame == null) return;
+      _recall(_HotCueRecall(_origin, key, null, frame, current, null));
+      notifyListeners();
+    };
+  }
+
+  void _recall(_HotCueRecall recall) {
+    _owner._straight?.veto();
+    _slotCues.recall = recall;
+    unawaited(_poll());
   }
 
   VoidCallback? action(int pad,
@@ -212,6 +271,7 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
         identical(_slotCues.recall, previous) &&
         (previous == null ||
             (previous.isPrivate &&
+                previous.pad != null &&
                 previous.pad != pad &&
                 !clear &&
                 mark.frame != null)) &&
@@ -227,11 +287,9 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
         // Neither set nor clear issues any command or changes Play intent.
         _pads[index] = _HotCuePad(clear ? null : _setFrame!);
       } else {
-        _owner._straight?.veto();
         if (previous != null) _cancelPreparation(previous);
-        _slotCues.recall =
-            _HotCueRecall(_origin, key, pad, frame, inputCurrent, physical);
-        unawaited(_poll());
+        _recall(
+            _HotCueRecall(_origin, key, pad, frame, inputCurrent, physical));
       }
       notifyListeners();
     };
@@ -271,7 +329,7 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
 
   void _publish() {
     if (!isCurrent) return;
-    if (_supportsRange) _loopFrame.value = _setFrame;
+    if (_supportsRange || _owner._supportsHotCue) _loopFrame.value = _setFrame;
     final shown = (
       _ready,
       _ordinaryReady,
@@ -384,7 +442,15 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
       // Follow acknowledged jog/recall traversal independently of pad intent.
       // EOF is already keyed by Runner; its count is cumulative, not a veto on
       // a new traversal. A cursor alone never settles an outstanding write.
-      b._sample = b._read(reply, allowUnready: true, passive: true);
+      final cursor = b._observeCursor(reply, allowUnready: true, passive: true);
+      if (cursor.settled == null) {
+        if (before != null && cursor.traversal > before.traversal) {
+          _slotCues.loop.retireBefore(cursor.traversal);
+        }
+        return;
+      }
+      if (cursor.traversal < _slotCues.loop.traversalFloor) return;
+      b._sample = cursor.settled;
       _peerCursorAccepted = true;
     } else if (_owner._primary case final a?) {
       final before = a._sample;
@@ -621,7 +687,7 @@ final class _HotCueRecall {
       this.physical);
   final Object origin;
   final _HotCueKey key;
-  final int pad;
+  final int? pad; // A measured jump has no stored pad.
   final double frame;
   final bool Function() inputCurrent;
   final SignedQueueFLX4Command? physical;

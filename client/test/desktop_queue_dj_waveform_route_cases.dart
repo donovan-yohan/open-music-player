@@ -1,5 +1,21 @@
 part of 'signed_queue_core_test.dart';
 
+// Measure both channels of the prepared 96k-frame fixture, 100 frames per bin.
+List<double> _queueWaveBins(ByteData data) {
+  expectSync(data.lengthInBytes, 44 + 96000 * 4);
+  final bins = <double>[];
+  for (var offset = 44; offset < data.lengthInBytes; offset += 400) {
+    var lo = 1.0, hi = -1.0;
+    for (var i = offset; i < offset + 400; i += 2) {
+      final value = data.getInt16(i, Endian.little) / 32768;
+      if (value < lo) lo = value;
+      if (value > hi) hi = value;
+    }
+    bins.addAll([lo, hi]);
+  }
+  return bins;
+}
+
 void _waveformRouteCases(TestWidgetsFlutterBinding binding) {
   if (_enabled) _waveformHotCueCase(binding);
   testWidgets('desktop /queue uses only accepted source waveform cursors',
@@ -102,6 +118,7 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
     addTearDown(grids.dispose);
     final peaks = <String, List<double>>{};
     final cursor = {'A': 24000.25, 'B': 0.0};
+    final armed = <String>{};
     var denyA = false, passiveB = false;
     final fixture = (await tester.runAsync(() =>
         _PairFixture.create(binding, 'replace', activate: false,
@@ -111,12 +128,13 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
           if (call.method == 'park' || call.method == 'close') {
             return {'token': args['token'], 'drained': call.method == 'close'};
           }
-          if (call.method == 'hotCueState' ||
+          if (call.method.startsWith('loop') ||
+              call.method == 'hotCueState' ||
               call.method.startsWith('djDeck')) {
             final side = args['slot'] as String;
             final anchor =
                 side == 'A' ? wire.rows['1']['reply'] : wire._peerCursor!;
-            if (call.method == 'hotCueState') {
+            if (call.method == 'hotCueState' || call.method == 'loopState') {
               return {
                 ...args,
                 'status': 'ready',
@@ -127,6 +145,28 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
                   'traversalRevision'
                 ])
                   key: anchor[key],
+              };
+            }
+            if (call.method == 'loopSubmit' || call.method == 'loopObserve') {
+              final observe = call.method == 'loopObserve';
+              final sequence = side == 'A' ? 9 : 10;
+              expectSync(args['operation'], 'in');
+              expectSync(
+                  args['traversalRevision'], anchor['traversalRevision']);
+              if (observe) {
+                expectSync(args['sequence'], sequence);
+                armed.add(side);
+              }
+              return {
+                ...args,
+                'status': observe ? 'applied' : 'submitted',
+                'commandTraversalRevision': args['traversalRevision'],
+                'sequence': sequence,
+                if (observe) ...{
+                  'structuralSequence': sequence,
+                  'loopInFrame': side == 'A' ? 24000.25 : 34.0,
+                  'loopOutFrame': -1.0,
+                },
               };
             }
             for (final key in [
@@ -166,7 +206,11 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
             passiveB = false;
           }
           if (call.method == 'deckBObserve' && passiveB) {
-            return wire._peerCursor!;
+            return {
+              ...wire._peerCursor!,
+              if (armed.isNotEmpty && wire._peerCursor!['generation'] == 6)
+                'structuralSequence': 8 + armed.length,
+            };
           }
           final reply = await wire.handle(call);
           if (call.method == 'deckBObserve' &&
@@ -174,12 +218,17 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
             passiveB = true;
           }
           if (call.method == 'snapshot') {
-            return {...reply as Map, 'sourceFrame': 24000.25};
+            return {
+              ...reply as Map,
+              'sourceFrame': 24000.25,
+              if (armed.isNotEmpty) 'structuralSequence': 8 + armed.length,
+            };
           }
           if (call.method == 'activate') {
             return {
               ...reply as Map,
               'hotCueVersion': 1,
+              'manualLoopVersion': 1,
               'djDeckFrameVersion': 1,
               'djDeckPeaksVersion': 1
             };
@@ -193,16 +242,7 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
         ('B', fixture.peerFile)
       ]) {
         final data = ByteData.sublistView(await file.readAsBytes());
-        final bins = peaks[side] = [];
-        for (var offset = 44; offset < data.lengthInBytes; offset += 400) {
-          var lo = 1.0, hi = -1.0;
-          for (var i = offset; i < offset + 400; i += 2) {
-            final value = data.getInt16(i, Endian.little) / 32768;
-            if (value < lo) lo = value;
-            if (value > hi) hi = value;
-          }
-          bins.addAll([lo, hi]);
-        }
+        peaks[side] = _queueWaveBins(data);
       }
     });
     Finder pad(String side, int n) => _rk('queue_dj_hot_cue_${side}_$n');
@@ -354,6 +394,37 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
       expect(oldBank.markersFor(previous), [(pad: 8, frame: 0.0)]);
       expect(bank.markersFor(previous), isEmpty);
       check('B', 8, .375);
+      // Insert two IN receipts after the recorded Pause (8), then move
+      // Detach and the following assignment forward by those two commands.
+      for (final index in ['21', '26', '27', '28']) {
+        final reply = fixture.wire.rows[index]['reply'] as Map;
+        for (final key in [
+          'sequence',
+          'assignmentSequence',
+          'structuralSequence',
+          'traversalRevision'
+        ]) {
+          if (reply.containsKey(key)) reply[key] += 2;
+        }
+      }
+      cursor['A'] = 24000.25;
+      cursor['B'] = 34;
+      for (final side in ['A', 'B']) {
+        await tap(_rk('queue_dj_loop_${side}_in'));
+        await _routeUntil(tester, () => _loopPlot(side).evaluate().isNotEmpty);
+        _expectLoopPlots(side, true);
+      }
+      expect(oldBank.loopMarksFor(previous), (start: 34.0, end: null));
+      expect(bank.loopMarksFor(previous), isNull);
+      for (var n = 1; n <= 8; n++) {
+        check('A', n, .5);
+        expect(tester.getRect(flag('A', n)).left,
+            greaterThan(tester.getCenter(plot('A')).dx));
+      }
+      await _routeCapture(tester, 'loop-cue-overlap-1440');
+      cursor['A'] = .25;
+      cursor['B'] = 24000;
+      await _routeFrames(tester);
       await tap(_rk('queue_dj_load_B_${next.queueItemId}'));
       await _routeUntil(
           tester,
@@ -366,6 +437,10 @@ void _waveformHotCueCase(TestWidgetsFlutterBinding binding) {
       expect(successor.key.generation, isNot(previous.key.generation));
       expect(oldBank.markersFor(previous), isEmpty);
       expect(oldBank.markersFor(successor), isEmpty);
+      expect(oldBank.loopMarksFor(previous), isNull);
+      expect(oldBank.loopMarksFor(successor), isNull);
+      _expectLoopPlots('B', false);
+      _expectLoopPlots('A', true);
       expect(_rk('queue_dj_overview_tick_B_8'), findsNothing);
       expect(stem('B', 8), findsNothing);
       expect(flag('B', 8), findsNothing);

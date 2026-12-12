@@ -1767,7 +1767,8 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   // One native callback sample on the existing output owner. The source cursor
   // is never derived from the listening clock or from a transport command ACK.
   func desktopDeck(_ key: SignedQueueTransport.PrimaryKey, slot: UInt32, assignment: UInt64,
-                   speed: Double?, canSubmitTempo: () -> Bool) throws -> [String: Any] {
+                   speed: Double?, expectedTempoSequence: UInt64?,
+                   canSubmitTempo: () -> Bool) throws -> [String: Any] {
     guard let host, let v2 = api.twoSlot, !closing, failure == nil,
       primaryOutputEpoch == key.epoch else { throw SignedQueueError("stale_source") }
     let pending: [String: Any] = ["status": "pending"]
@@ -1811,6 +1812,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let rateSequence = peer?.tempoSequence ?? tempoSequence
     if let speed {
       guard canSubmitTempo() else { throw SignedQueueError("stale_route") }
+      // A controller move can win before Flutter sees its next sample. Compare
+      // the target assignment's latest admission, not the shared FIFO frontier.
+      if let expectedTempoSequence, expectedTempoSequence != rateSequence {
+        return ["status": "superseded"]
+      }
       guard t.completed_structural_sequence >= t.accepted_structural_sequence,
         t.top_gesture == 0, t.rim_gesture == 0 else { return pending }
       if speed == target { return ["status": "unchanged"] }
@@ -1846,10 +1852,14 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let jog = t.top_gesture != 0 ? "scratch" :
       (t.rim_gesture != 0 && t.completed_structural_sequence == t.accepted_structural_sequence &&
         t.playing != 0 && rate != base ? "rimBend" : "idle")
-    return ["status": "sample", "sourceFrame": t.source_frame,
+    var sample: [String: Any] = ["status": "sample", "sourceFrame": t.source_frame,
       "sourceRateHz": Int64(f.source_rate_hz), "sourceFrames": Int64(clamping: f.source_frames),
       "baseRate": base, "rate": rate, "jogMotion": jog,
       "minSpeed": SQ_TRANSPORT_MIN_BASE_SPEED, "maxSpeed": SQ_TRANSPORT_MAX_BASE_SPEED]
+    // Zero is the initial base. Never pair an unacknowledged sequence with the prior base.
+    if completed { sample["tempoSequence"] = Int64(exactly: rateSequence) }
+    if t.top_gesture != 0 { sample["scratchTraversal"] = Int64(exactly: t.traversal_revision) }
+    return sample
   }
 
   func withdrawStems() {
@@ -4325,9 +4335,13 @@ final class SignedQueueTransport {
       return UInt64(i)
     }
     let speed = numeric("speed")?.doubleValue
+    let expectedTempoSequence = numeric("expectedTempoSequence").flatMap { n -> UInt64? in
+      guard !CFNumberIsFloatType(n), let value = Int64(n.stringValue), value >= 0 else { return nil }
+      return UInt64(value)
+    }
     guard let epoch = id("outputEpoch"), let source = id("sourceId"),
       let generation = id("generation"), let assignment = id("assignmentSequence"),
-      (method != "djDeckTempo" ? f.count == 6 : f.count == 7 &&
+      (method != "djDeckTempo" ? f.count == 6 : f.count == (expectedTempoSequence == nil ? 7 : 8) &&
         speed.map({ (SQ_TRANSPORT_MIN_BASE_SPEED...SQ_TRANSPORT_MAX_BASE_SPEED).contains($0) }) == true) else {
       done(.failure(SignedQueueError("invalid_arguments"))); return
     }
@@ -4359,7 +4373,7 @@ final class SignedQueueTransport {
             guard canSubmitTempo() else { throw SignedQueueError("stale_route") }
             guard speed == nil || lease.operation == nil else { return ["status": "pending"] }
             let wire = try lease.driver.desktopDeck(key, slot: slot, assignment: assignment,
-              speed: speed, canSubmitTempo: canSubmitTempo)
+              speed: speed, expectedTempoSequence: expectedTempoSequence, canSubmitTempo: canSubmitTempo)
             if side == "A", wire["status"] as? String == "submitted", let update = lease.driver.assignment {
               flx4.adoptDesktopTempo(update)
             }

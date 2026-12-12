@@ -22,6 +22,7 @@ enum SignedQueueLoopSize {
 }
 
 typedef SignedQueueLoopRange = ({double start, double end});
+typedef SignedQueueLoopMarks = ({double start, double? end});
 typedef SignedQueueLoopGrid = ({
   DesktopDjSourceKey key,
   bool Function() current,
@@ -34,8 +35,21 @@ typedef _LoopMarks = ({_HotCueKey key, int sequence, double start, double end});
 // admitted ticket, never retry an unsent edge belonging to the old view.
 final class _ManualLoopJournal {
   ({_HotCueKey key, SignedQueueLoopSize size})? refusedRange;
-  _LoopMarks? marks;
   _LoopIntent? intent;
+  int traversalFloor = 0;
+  _LoopMarks? _marks;
+  _LoopMarks? get marks => _marks;
+  set marks(_LoopMarks? value) {
+    _marks =
+        value != null && value.key.traversal >= traversalFloor ? value : null;
+  }
+
+  // Continue observing admitted edges, but a late receipt cannot redraw
+  // a loop that the renderer already cleared on scratch Begin.
+  void retireBefore(int traversal) {
+    traversalFloor = max(traversalFloor, traversal);
+    _marks = null;
+  }
 }
 
 final class _LoopIntent {
@@ -71,6 +85,38 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
   }
 
   bool get looping => (_marks?.end ?? -1) >= 0;
+
+  /// The waveform and passive cursor can straddle a loop OUT. Only the
+  /// traversal sampled with Top can retire older marks, never a later IN.
+  void observeLoopScratch(DesktopDjSourceSnapshot source, int traversal) {
+    final key = _assignmentKey;
+    if (_b == null ||
+        key == null ||
+        traversal <= key.traversal ||
+        traversal <= _slotCues.loop.traversalFloor ||
+        !_matchesSource(source.key, source.extent)) {
+      return;
+    }
+    _slotCues.loop.retireBefore(traversal);
+    _peerCursorAccepted = false;
+    _peerLoopKeyBeingRefreshed = null;
+    _publish();
+  }
+
+  /// The last settled renderer marks on this traversal. A null end means IN
+  /// is armed. Plot reads must not use the input gate (_key can retire it).
+  SignedQueueLoopMarks? loopMarksFor(DesktopDjSourceSnapshot source) {
+    final marks = _slotCues.loop.marks;
+    if (marks == null ||
+        marks.start < 0 ||
+        !_matchesSource(source.key, source.extent) ||
+        marks.key != _assignmentKey ||
+        marks.start >= source.extent.frames ||
+        marks.end > source.extent.frames) {
+      return null;
+    }
+    return (start: marks.start, end: marks.end == -1 ? null : marks.end);
+  }
 
   VoidCallback? loopAction(SignedQueueLoopAction action,
       {required bool Function() inputCurrent,

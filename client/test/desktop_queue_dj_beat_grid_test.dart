@@ -20,6 +20,30 @@ void main() {
   const extent = (rateHz: 48000, frames: 900000);
   final beats = List.generate(24, (i) => 1317 + (i * 21831) + (i % 3) * 41);
 
+  test('four-beat jumps preserve measured phase without extrapolation', () {
+    final grid = DesktopDjBeatGrid.fromQualifiedSource(
+        key: key(),
+        extent: extent,
+        beatFrames: [30, 110, 270, 310, 450, 570, 650])!;
+    // 20.5 / 80 of a beat maps into a 120-frame interval.
+    expect(grid.jumpAt(50.5, forward: true), 480.75);
+    expect(grid.jumpAt(480.75, forward: false), 50.5);
+    expect(grid.jumpAt(270, forward: true), 650);
+    expect(grid.jumpAt(650, forward: false), 270);
+    expect(grid.jumpAt(270.01, forward: true), isNull);
+    expect(grid.jumpAt(449.99, forward: false), isNull);
+    for (final frame in [
+      29.99,
+      650.01,
+      900000.0,
+      double.nan,
+      double.infinity
+    ]) {
+      expect(grid.jumpAt(frame, forward: true), isNull);
+      expect(grid.jumpAt(frame, forward: false), isNull);
+    }
+  });
+
   test('loops use complete measured intervals including the last one', () {
     final grid = DesktopDjBeatGrid.fromQualifiedSource(
         key: key(), extent: extent, beatFrames: beats)!;

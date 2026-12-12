@@ -42,6 +42,7 @@ final class DesktopDjTimingSource {
 }
 
 typedef DesktopDjTempoSample = ({
+  int? tempoSequence,
   double baseRate,
   double rate,
   double minSpeed,
@@ -54,6 +55,7 @@ typedef DesktopDjDeckFrame = ({
   double sourceFrame,
   DesktopDjTempoSample tempo,
   DesktopDjJogMotion? jog,
+  int? scratchTraversal,
 });
 
 typedef DesktopDjDeckRead = ({DesktopDjDeckFrame? frame, bool pending});
@@ -190,6 +192,8 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
       }
       double read(String field) => (reply[field] as num).toDouble();
       final frame = read('sourceFrame'), base = read('baseRate');
+      final sequence = reply['tempoSequence'];
+      final scratch = reply['scratchTraversal'];
       final rate = read('rate'), min = read('minSpeed'), max = read('maxSpeed');
       if (!frame.isFinite ||
           frame < 0 ||
@@ -208,7 +212,18 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
       return (
         frame: (
           sourceFrame: frame,
-          tempo: (baseRate: base, rate: rate, minSpeed: min, maxSpeed: max),
+          scratchTraversal: reply['jogMotion'] == 'scratch' &&
+                  scratch is int &&
+                  scratch > source.key.assignmentSequence
+              ? scratch
+              : null,
+          tempo: (
+            tempoSequence: sequence is int && sequence >= 0 ? sequence : null,
+            baseRate: base,
+            rate: rate,
+            minSpeed: min,
+            maxSpeed: max,
+          ),
           // Optional wire field: old Runners still publish cursor and tempo.
           jog: switch (reply['jogMotion']) {
             'scratch' => DesktopDjJogMotion.scratch,
@@ -224,9 +239,13 @@ extension MacosSignedQueueWaveformReadback on MacosSignedQueueTransport {
   }
 
   Future<DesktopDjTempoResult> setDesktopDjTempo(
-      DesktopDjSourceKey key, double speed) async {
+      DesktopDjSourceKey key, double speed,
+      {int? expectedTempoSequence}) async {
     final wire = _desktopDeckWire(key);
     if (wire == null || !speed.isFinite) return DesktopDjTempoResult.refused;
+    if (expectedTempoSequence != null) {
+      wire['expectedTempoSequence'] = expectedTempoSequence;
+    }
     try {
       final reply =
           await _SignedQueue._call('djDeckTempo', {...wire, 'speed': speed});
