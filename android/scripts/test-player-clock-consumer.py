@@ -14,13 +14,14 @@ p.add_argument('--source', type=Path, default=ROOT)
 a = p.parse_args()
 source = a.source / 'app/src/main/kotlin/com/soundq/android/product/FullPlayerClock.kt'
 text = source.read_text()
-body = text[text.index('/** Presentation only.'):]
+body = text[text.index('private class ClockSeekReceipt('):]
 # Keep all production declarations/bodies unchanged; replace imports/UI collaborators only.
 header = '''package com.soundq.android.clockconsumer
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.soundq.android.playback.*
 import com.soundq.designsystem.formatSongTime
+import kotlinx.coroutines.delay
 '''
 a.generate.mkdir(parents=True, exist_ok=True)
 (a.generate / 'FullPlayerClockExact.kt').write_text(header + body)

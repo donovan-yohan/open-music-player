@@ -3,12 +3,15 @@ package com.soundq.android
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.Player
 import androidx.test.platform.app.InstrumentationRegistry
+import com.soundq.android.data.AuthState
 import com.soundq.android.playback.*
 import com.soundq.android.product.ProductViewModel
 import mockwebserver3.*
@@ -33,14 +36,11 @@ class PlayerClockNativeRecoveryJourneyTest {
         check(BuildConfig.APPLICATION_ID.startsWith("com.soundq.android.dev.goal"))
         val graph=app.graph
         compose.runOnIdle {graph.session.retire()}
-        compose.waitUntil(10000){compose.onAllNodesWithContentDescription("Email").fetchSemanticsNodes().isNotEmpty()}
         compose.waitUntil(5000){graph.crossfadePreferences.state.value.ready}
         compose.runOnIdle {assertTrue(graph.crossfadePreferences.setSeconds(requireNotNull(graph.crossfadePreferences.capture()),0){true})}
         val hash=java.security.MessageDigest.getInstance("SHA-256").digest((graph.endpoint.identity+"\u0000fixture-account").toByteArray()).joinToString(""){"%02x".format(it)}
         QueueSnapshotStore(graph.directory.resolve("queue-$hash.json")).write(QueueSnapshot(graph.endpoint.identity,"fixture-account",rows,selected,3000))
-        compose.onNodeWithContentDescription("Email").performTextInput("clock@example.test")
-        compose.onNodeWithContentDescription("Password").performTextInput("test-only-password")
-        compose.onAllNodesWithText("Sign in").filterToOne(hasClickAction()).performClick()
+        compose.signInThroughSettings("clock@example.test","test-only-password") {graph.session.state.value is AuthState.SignedIn}
         val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
         compose.waitUntil(15000){model.playback.value.clockAuthority?.owner?.selected==rows[selected].occurrence}
         compose.onNode(hasContentDescription("Fixture 2, Synthetic ensemble") and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Paused")).performClick()
@@ -55,7 +55,7 @@ class PlayerClockNativeRecoveryJourneyTest {
         try {directory.resolve("$label.png").outputStream().use {check(image.compress(Bitmap.CompressFormat.PNG,100,it))}}finally {image.recycle()}
     }
     private fun observation(label:String,app:CallbackFrontendFixtureApplication,model:ProductViewModel,extra:JSONObject=JSONObject()) {
-        val result=compose.runOnIdle {
+        val result=compose.runOnUiThread {
             val native=app.callbackPlayer;val p=model.playback.value
             extra.put("selectedOccurrence",p.selectedOccurrence).put("projectedCount",p.queue.size)
                 .put("playerCount",native.mediaItemCount).put("playerIndex",native.currentMediaItemIndex)
@@ -92,18 +92,41 @@ class PlayerClockNativeRecoveryJourneyTest {
         compose.runOnIdle {native.addListener(listener);assertFalse(native.playWhenReady)}
         try {
             compose.onNodeWithContentDescription("Whole queue clock").performClick()
+            val rail=compose.onNodeWithTag("player-clock-progress",useUnmergedTree=true).fetchSemanticsNode()
+            val setProgress=checkNotNull(rail.config[SemanticsActions.SetProgress].action)
+            val root=compose.runOnUiThread {generateSequence(rail){it.parent}.last()}
+            // A normal semantics query waits for Espresso idle. The native seek polls
+            // every 10 ms until settlement, so read the live tree on Main instead.
+            fun assertPending(loading:Boolean)=compose.runOnUiThread {
+                fun SemanticsNode.tagged(tag:String):SemanticsNode? =
+                    if(config.getOrNull(SemanticsProperties.TestTag)==tag)this else children.firstNotNullOfOrNull {it.tagged(tag)}
+                val bar=checkNotNull(root.tagged("player-clock-progress")).config
+                assertTrue(SemanticsProperties.Disabled in bar)
+                assertEquals(.75f,bar[SemanticsProperties.ProgressBarRangeInfo].current,0f)
+                assertEquals("0:27 / 0:36",checkNotNull(root.tagged("player-clock-time")).config[SemanticsProperties.Text].single().text)
+                assertEquals(loading,bar.getOrNull(SemanticsProperties.StateDescription)=="Seeking")
+                val shimmer=root.tagged("playback-seek-shimmer")
+                if(loading)assertFalse(checkNotNull(shimmer).boundsInRoot.isEmpty) else assertNull(shimmer)
+            }
+            compose.mainClock.autoAdvance=false
             val started=SystemClock.elapsedRealtime()
-            compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.75f)}
+            assertTrue("Mounted Queue rail did not accept the gesture",compose.runOnUiThread {setProgress(.75f)})
             assertTrue("Real target source was not requested",entered.await(5,TimeUnit.SECONDS))
-            assertTrue("Native destination was not selected",destination.await(5,TimeUnit.SECONDS))
-            compose.onNodeWithText("Seeking").assertIsDisplayed()
-            compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
+            val remaining=(started+5_000-SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            assertTrue("Native destination was not selected",destination.await(remaining,TimeUnit.MILLISECONDS))
+            compose.mainClock.advanceTimeBy(64)
+            assertPending(false)
+            compose.mainClock.advanceTimeBy(3_200)
+            assertPending(true)
             screenshot("$label-pending")
             observation("$label-pending",app,model,JSONObject().put("heldSourceEntered",true).put("pendingRendered",true).put("nativeReceiptSuccessClaimed",false))
+            assertTrue("Missed the native receipt window",SystemClock.elapsedRealtime()-started<8_000)
             if(!expire)release.countDown()
+            compose.mainClock.autoAdvance=true
             compose.waitUntil(15000){compose.onAllNodesWithText("Seek not confirmed. Try again.").fetchSemanticsNodes().isNotEmpty()}
             compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
             compose.onNodeWithText("Seeking").assertDoesNotExist()
+            compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
             val elapsed=SystemClock.elapsedRealtime()-started
             if(expire)assertTrue("Native expiry settled before its actual deadline",elapsed>=8000)
             compose.runOnIdle {assertEquals("clock-a2",native.currentMediaItem!!.mediaId);assertFalse(native.playWhenReady);assertFalse(native.isPlaying)}
@@ -111,6 +134,7 @@ class PlayerClockNativeRecoveryJourneyTest {
             observation(label,app,model,JSONObject().put("elapsedMs",elapsed).put("heldSourceEntered",true).put("pendingAndFailedRendered",true).put("nativeReceiptSuccessClaimed",false))
         }finally {
             release.countDown()
+            compose.mainClock.autoAdvance=true
             ProductTransportFixture.server.dispatcher=fallback
             compose.runOnIdle {native.removeListener(listener)}
         }

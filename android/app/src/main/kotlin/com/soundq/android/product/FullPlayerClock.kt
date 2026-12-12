@@ -13,12 +13,15 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import com.soundq.android.playback.*
 import com.soundq.designsystem.*
+import kotlinx.coroutines.delay
 
-/** Presentation only. Positions come from accepted playback; no UI timer or optimistic cursor. */
-private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:PlayerClockMode,destination:ClockDestination,appendRequest:String?) {
+/** The captured target is visual only; transport and cue timing still use accepted playback. */
+private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:PlayerClockMode,destination:ClockDestination,appendRequest:String?,
+    val positionMs:Long,val totalMs:Long) {
     private val custody=ClockSeekCustody(origin,destination,appendRequest)
     private var active=true
     var pending by mutableStateOf(true)
+    var loading by mutableStateOf(false)
     var failure by mutableStateOf(false)
     fun accepts(p:PlaybackProjection,currentMode:PlayerClockMode):Boolean {
         active=active&&currentMode==mode&&custody.accepts(p)
@@ -61,20 +64,33 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
     val currentIdentity by rememberUpdatedState(identity)
     val currentOwner by rememberUpdatedState(owner)
     val currentProjection by rememberUpdatedState(p)
-    if(receipt?.accepts(p,mode)==false)receipt=null
-    val pending=receipt?.pending==true
+    val currentRoute by rememberUpdatedState {routeCurrent()}
+    if(receipt!=null&&(!routeCurrent()||receipt?.accepts(p,mode)==false))receipt=null
+    val pendingReceipt=receipt?.takeIf {it.pending}
+    val pending=pendingReceipt!=null
+    val loading=pendingReceipt?.loading==true
+    LaunchedEffect(pendingReceipt) {
+        if(pendingReceipt!=null) {
+            delay(3_000)
+            if(receipt===pendingReceipt&&pendingReceipt.pending&&currentRoute())pendingReceipt.loading=true
+        }
+    }
     val failure=receipt?.failure==true
-    val total=clock.totalMs
-    val enabled=total!=null&&total>0&&clock.destination(0)!=null&&!pending
-    val canScrub={enabled&&routeCurrent()&&live.get()&&currentOwner===owner&&scrubGeneration==capturedGeneration&&receipt?.pending!=true}
+    // An accepted destination can precede its matching clock authority publication.
+    val total=clock.totalMs ?: pendingReceipt?.totalMs
+    val seekable=clock.destination(0)!=null
+    val scrubEnabled=seekable&&!pending
+    val canScrub={scrubEnabled&&routeCurrent()&&live.get()&&currentOwner===owner&&scrubGeneration==capturedGeneration&&receipt?.pending!=true}
     fun commit(position:Long,fromCue:Boolean=false) {
         if(!canScrub())return
         val destination=clock.destination(position) ?: return
-        if(fromCue){draft=null;scrubGeneration++}
+        draft=null
+        if(fromCue)scrubGeneration++
         val request=java.util.UUID.randomUUID().toString()
-        val admitted=ClockSeekReceipt(p,mode,destination,request.takeIf {songContent==null})
+        val admitted=ClockSeekReceipt(p,mode,destination,request.takeIf {songContent==null},position,checkNotNull(clock.totalMs))
         receipt=admitted
         val valid={live.get()&&routeCurrent()&&(songContent==null||currentIdentity==identity)&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
+        // The controller publishes the acknowledged position before delivering success.
         seek(p,mode,position,valid,request) {ok->if(valid()){admitted.pending=false;admitted.failure=!ok}}
     }
     if(songContent==null)Row(Modifier.selectableGroup().testTag("player-clock-choice"),verticalAlignment=Alignment.CenterVertically) {
@@ -87,15 +103,19 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
         }
     }
     val progressLabel=if(mode==PlayerClockMode.Song)"Playback position" else "Queue playback position"
-    val progressSemantics=if(total!=null)Modifier.semantics {contentDescription=progressLabel}
+    val progressSemantics=if(total!=null)Modifier.semantics {
+        contentDescription=progressLabel
+        if(loading){stateDescription="Seeking";liveRegion=LiveRegionMode.Polite}
+    }
         else Modifier.clearAndSetSemantics {contentDescription=progressLabel;stateDescription="Duration unavailable";disabled();progressBarRangeInfo=ProgressBarRangeInfo.Indeterminate}
-    val elapsed=draft ?: clock.elapsedMs
-    songContent?.invoke(elapsed,if(enabled){{position->commit(position,fromCue=true)}} else null)
+    songContent?.invoke(draft ?: clock.elapsedMs,if(scrubEnabled){{position->commit(position,fromCue=true)}} else null)
+    val elapsed=pendingReceipt?.positionMs ?: draft ?: clock.elapsedMs
     val slider=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("player-clock-progress").then(progressSemantics)
-    SoundQScrubSlider(clock.elapsedMs,total,enabled,owner,
+    SoundQScrubSlider(pendingReceipt?.positionMs ?: clock.elapsedMs,total,seekable||pending,owner,
         onPreview={if(it==null||canScrub())draft=it},onSeek={commit(it)},
         clockLabel="${elapsed?.let(::formatSongTime) ?: "—"} / ${total?.let(::formatSongTime) ?: "—"}",
-        modifier=slider,clockModifier=Modifier.fillMaxWidth().testTag("player-clock-time"),canScrub=canScrub)
-    val status=when {pending->"Seeking";failure->"Seek not confirmed. Try again.";clock.elapsedMs==null->if(mode==PlayerClockMode.Queue)"Queue clock unavailable" else "Song clock unavailable";total==null->"Duration unavailable";else->null}
+        modifier=slider,clockModifier=Modifier.fillMaxWidth().testTag("player-clock-time"),canScrub=canScrub,
+        seekPending=pending,seekLoading=loading)
+    val status=when {pending->null;failure->"Seek not confirmed. Try again.";clock.elapsedMs==null->if(mode==PlayerClockMode.Queue)"Queue clock unavailable" else "Song clock unavailable";total==null->"Duration unavailable";else->null}
     if(status!=null)Text(status,Modifier.semantics {liveRegion=LiveRegionMode.Polite},style=SoundQ.typography.caption,color=if(failure)SoundQ.colors.error else SoundQ.colors.muted)
 }

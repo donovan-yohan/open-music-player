@@ -26,6 +26,9 @@ internal class Recording {
     var change:(Float)->Unit={error("No slider")}
     var finish:()->Unit={error("No slider")}
     var enabled=false
+    var positionMs:Long?=null
+    var seekPending=false
+    var seekLoading=false
 }
 internal val LocalRecording=staticCompositionLocalOf<Recording>{error("No recording")}
 @Composable @NonRestartableComposable internal fun Row(modifier:Modifier,verticalAlignment:Int,content:@Composable ()->Unit)=content()
@@ -39,13 +42,17 @@ internal val LocalRecording=staticCompositionLocalOf<Recording>{error("No record
     SideEffect {r.texts+=text}
 }
 @Composable @NonRestartableComposable internal fun SoundQScrubSlider(positionMs:Long?,durationMs:Long?,enabled:Boolean,gestureOwner:Any?,
-    onPreview:(Long?)->Unit,onSeek:(Long)->Unit,clockLabel:String,modifier:Modifier,clockModifier:Modifier,canScrub:()->Boolean) {
+    onPreview:(Long?)->Unit,onSeek:(Long)->Unit,clockLabel:String,modifier:Modifier,clockModifier:Modifier,canScrub:()->Boolean,
+    seekPending:Boolean=false,seekLoading:Boolean=false) {
     val r=LocalRecording.current
     var draft by remember(gestureOwner) {mutableStateOf<Long?>(null)}
     SideEffect {
         r.change={fraction->if(canScrub()) {draft=durationMs?.let {(it*fraction.toDouble()).toLong()};onPreview(draft)}}
         r.finish={val target=draft;draft=null;onPreview(null);if(target!=null&&canScrub())onSeek(target)}
-        r.enabled=enabled
+        r.enabled=enabled&&!seekPending
+        r.positionMs=positionMs
+        r.seekPending=seekPending
+        r.seekLoading=seekLoading
         r.texts+=clockLabel
     }
 }

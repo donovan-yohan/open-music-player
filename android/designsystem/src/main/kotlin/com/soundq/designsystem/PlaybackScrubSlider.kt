@@ -1,5 +1,10 @@
 package com.soundq.designsystem
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -20,6 +25,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
@@ -84,11 +97,13 @@ fun SoundQScrubSlider(
     modifier: Modifier = Modifier,
     clockModifier: Modifier = Modifier,
     canScrub: () -> Boolean = { true },
+    seekPending: Boolean = false,
+    seekLoading: Boolean = false,
 ) {
     val direction = LocalLayoutDirection.current
     val duration = durationMs?.takeIf { it > 0 }
-    val available = enabled && duration != null
-    val lease = remember(gestureOwner, durationMs, enabled, direction) {
+    val available = enabled && duration != null && !seekPending && !seekLoading
+    val lease = remember(gestureOwner, durationMs, available, direction) {
         ScrubLease(duration, available, direction == LayoutDirection.Rtl)
     }
     val contactGate = remember { ScrubContactGate() }
@@ -101,6 +116,12 @@ fun SoundQScrubSlider(
 
     val interactions = remember { MutableInteractionSource() }
     val colors = SliderDefaults.colors()
+    val loading = seekLoading && duration != null
+    val paintEnabled = !loading && (available || (seekPending && duration != null))
+    val trackColors = if (loading) {
+        val gray = lerp(SoundQ.colors.surface, colors.disabledThumbColor, 0.72f)
+        colors.copy(disabledActiveTrackColor = gray, disabledInactiveTrackColor = gray)
+    } else colors
     var thumbWidthPx by remember { mutableIntStateOf(0) }
     var topInRootPx by remember { mutableIntStateOf(0) }
     val draft = lease.draft
@@ -143,7 +164,15 @@ fun SoundQScrubSlider(
                     interactionSource = interactions,
                     modifier = Modifier.onSizeChanged { thumbWidthPx = it.width },
                     colors = colors,
-                    enabled = available,
+                    enabled = paintEnabled,
+                )
+            },
+            track = { state ->
+                SliderDefaults.Track(
+                    sliderState = state,
+                    modifier = if (loading) playbackSeekShimmerModifier() else Modifier,
+                    colors = trackColors,
+                    enabled = paintEnabled,
                 )
             },
         )
@@ -250,6 +279,40 @@ fun SoundQScrubSlider(
             }
         }
     }
+}
+
+@Composable
+private fun playbackSeekShimmerModifier(): Modifier {
+    val taggedTrack = Modifier.testTag("playback-seek-shimmer")
+    if (SoundQ.motion.reduced) return taggedTrack
+
+    val phase by rememberInfiniteTransition(label = "Playback seek shimmer").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 1400, easing = LinearEasing)),
+        label = "Sweep phase",
+    )
+    val highlight = SoundQ.colors.muted.copy(alpha = 0.26f)
+    val gradient = remember(highlight) {
+        val edge = highlight.copy(alpha = 0f)
+        listOf(edge, highlight, edge)
+    }
+    // Isolate the native track so its painted corners and thumb gap mask the sweep.
+    return taggedTrack.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithContent {
+            drawContent()
+            val bandWidth = minOf(size.width * 0.36f, 120.dp.toPx())
+            if (bandWidth > 0f) {
+                val travel = if (layoutDirection == LayoutDirection.Rtl) 1f - phase else phase
+                val left = (size.width + bandWidth) * travel - bandWidth
+                drawRect(
+                    brush = Brush.horizontalGradient(gradient, startX = left, endX = left + bandWidth),
+                    topLeft = Offset(left, 0f),
+                    size = Size(bandWidth, size.height),
+                    blendMode = BlendMode.SrcAtop,
+                )
+            }
+        }
 }
 
 private fun PointerEvent.refusesScrub(primary: PointerId): Boolean =

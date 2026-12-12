@@ -203,9 +203,9 @@ class PlayerClockJourneyTest {
         var commands=0
         compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {FullPlayerClock(state.value) {_,_,_,valid,_,done->assertTrue(valid());commands++;completion=done}}}}
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {state.value=state.value.copy(clockAuthority=authority.copy(owner=authority.owner.copy(revision=3)))}
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {completion!!(false)}
         compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
@@ -222,15 +222,14 @@ class PlayerClockJourneyTest {
             FullPlayerClock(state.value) {_,_,_,valid,id,done->assertTrue(valid());request=id;completion=done}
         }}}
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {
             assertTrue(request.isNotEmpty())
             state.value=state.value.copy(selectionIncarnation=11,sourceQueueIncarnation="appended",sessionIdentity="after-session",clockScopeRevision=1,
                 clockSeekAppend=ClockSeekAppend(request,"queue","appended","redacted","after-session"),
                 clockAuthority=authority.copy(owner=authority.owner.copy(queue="appended",revision=3)))
         }
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
-        compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
+        assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {completion!!(true)}
         compose.onNodeWithText("Seeking").assertDoesNotExist()
         compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
@@ -252,14 +251,13 @@ class PlayerClockJourneyTest {
         }}}
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.8125f)}
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        assertQuietPending("0:32 / 0:40")
         compose.runOnIdle {
             // onMediaItemTransition and publish can both retire the old controller selection.
             state.value=state.value.copy(selectedOccurrence="a2",selectionIncarnation=12,clockOccurrenceRevision=1,durationMs=10000,positionMs=2500,
                 clockAuthority=authority.copy(owner=authority.owner.copy(selected="a2",revision=3)))
         }
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
-        compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
+        assertQuietPending("0:32 / 0:40")
         compose.runOnIdle {assertTrue(validity!!());assertEquals(1,requests);completion!!(ok)}
         compose.onNodeWithText("Seeking").assertDoesNotExist()
         compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
@@ -275,12 +273,61 @@ class PlayerClockJourneyTest {
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.8125f)}
         compose.runOnIdle {state.value=state.value.copy(selectedOccurrence="a2",selectionIncarnation=12,clockOccurrenceRevision=1,durationMs=10000,clockAuthority=authority.copy(owner=authority.owner.copy(selected="a2",revision=3)))}
-        compose.onNodeWithText("Seeking").assertIsDisplayed()
+        assertQuietPending("0:32 / 0:40")
         compose.runOnIdle {state.value=state.value.copy(selectionIncarnation=14,clockOccurrenceRevision=3)}
         compose.onNodeWithText("Seeking").assertDoesNotExist()
         compose.runOnIdle {assertFalse(validity!!());completion!!(false)}
         compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
     }
+    private fun assertQuietPending(clock:String) {
+        compose.onNodeWithTag("player-clock-time").assertTextEquals(clock)
+        compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
+        compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
+        compose.onNodeWithText("Seeking").assertDoesNotExist()
+    }
+
+    @Test fun seekKeepsTheTargetWithoutGrayUntilThreeSecondsThenShimmersAtTheSamePosition() {
+        val authority=PlaybackClockAuthority(ClockOwner("service",1,"queue",2,"b"),listOf(ClockSpan("b",20_000)))
+        val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",
+            positionMs=15_000,durationMs=20_000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
+        var complete:((Boolean)->Unit)?=null
+        compose.setContent {SoundQTheme {SoundQFullPlayerContent("Long recording","Artist",false,true,false,15_000,20_000,"b",
+            {},{},{},{},clockContent={FullPlayerClock(state.value) {_,_,_,valid,_,finish->
+            assertTrue(valid());complete=finish
+        }})}}
+        val rail=compose.onNodeWithTag("player-clock-progress")
+        val shimmer=compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true)
+        val settled=rail.captureToImage().toPixelMap()
+        val bounds=rail.fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle {state.value=state.value.copy(positionMs=5_000)}
+        rail.assertIsEnabled().performSemanticsAction(SemanticsActions.SetProgress){it(.75f)}
+        compose.runOnIdle {state.value=state.value.copy(preparing=true,positionMs=5_100)}
+        assertQuietPending("0:15 / 0:20")
+        assertEquals("quiet pending must paint exactly like the settled rail at the same target",0,
+            changedRailWidth(settled,rail.captureToImage().toPixelMap()))
+        compose.mainClock.autoAdvance=false
+        try {
+            compose.mainClock.advanceTimeBy(2_850)
+            compose.waitForIdle()
+            assertQuietPending("0:15 / 0:20")
+            compose.mainClock.advanceTimeBy(250)
+            compose.waitForIdle()
+            shimmer.assertIsDisplayed()
+            rail.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
+            compose.onNodeWithTag("player-clock-time").assertTextEquals("0:15 / 0:20")
+            assertEquals(bounds,rail.fetchSemanticsNode().boundsInRoot)
+            val slow=rail.captureToImage().toPixelMap()
+            assertTrue("slow rail must visibly change",changedRailWidth(settled,slow)>0)
+            compose.mainClock.advanceTimeBy(320)
+            compose.waitForIdle()
+            assertTrue("shimmer must move across the native rail",changedRailWidth(slow,rail.captureToImage().toPixelMap())>0)
+        } finally {compose.mainClock.autoAdvance=true}
+        compose.runOnIdle {state.value=state.value.copy(preparing=false,positionMs=15_125);complete!!(true)}
+        shimmer.assertDoesNotExist()
+        rail.assertIsEnabled()
+        compose.onNodeWithTag("player-clock-time").assertTextEquals("0:15 / 0:20")
+    }
+
     @Test fun modeChangesOnlyPresentationAndQueueSeekUsesExactSecondA() {
         val authority=PlaybackClockAuthority(ClockOwner("service",1,"queue",2,"b"),listOf(ClockSpan("a1",10000),ClockSpan("b",20000),ClockSpan("a2",10000)))
         val state=mutableStateOf(PlaybackProjection(connection=PlaybackProjection.Connection.Connected,selectedOccurrence="b",positionMs=5000,durationMs=20000,accountEpoch=1,arrangementService="service",sourceQueueIncarnation="queue",clockAuthority=authority))
