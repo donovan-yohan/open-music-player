@@ -63,6 +63,45 @@ void main() {
   });
 
   group('LibraryService.getLibraryPage routing', () {
+    test('DJ pages require a bounded response for the requested offset',
+        () async {
+      final page = {
+        'tracks': [
+          {'id': 43, 'title': 'Last track'}
+        ],
+        'limit': 20,
+        'offset': 40,
+        'total': 41,
+      };
+      for (final malformed in [
+        Map.of(page)..remove('total'),
+        Map.of(page)..remove('offset'),
+        {...page, 'total': 40},
+        {...page, 'offset': 40.0},
+        {...page, 'limit': 50},
+        {...page, 'tracks': []},
+        {
+          ...page,
+          'total': 61,
+          'tracks': [
+            for (var i = 0; i < 21; i++) {'id': i + 1, 'title': 'Row $i'}
+          ],
+        },
+      ]) {
+        await expectLater(
+            LibraryService(_CapturingApiClient(malformed))
+                .getLibraryPage(offset: 40, requirePageBounds: true),
+            throwsFormatException,
+            reason: '$malformed');
+      }
+      final api = _CapturingApiClient(page);
+      final last = await LibraryService(api)
+          .getLibraryPage(offset: 40, query: ' Last ', requirePageBounds: true);
+      expect(last.total, 41);
+      expect(last.tracks.single.id, 43);
+      expect(api.capturedParams, {'offset': '40', 'limit': '20', 'q': 'Last'});
+    });
+
     test('selecting Title issues /library with sort=title&order=asc', () async {
       final api = _CapturingApiClient(_envelope([
         {'id': 1, 'title': 'Highway to Hell'}

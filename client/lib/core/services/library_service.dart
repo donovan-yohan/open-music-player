@@ -140,6 +140,7 @@ class LibraryService {
   Future<({List<Track> tracks, int total})> getLibraryPage({
     int limit = 20,
     int offset = 0,
+    bool requirePageBounds = false,
     String? sort,
     String? order,
     bool? mbVerified,
@@ -168,6 +169,25 @@ class LibraryService {
         queryParameters: params,
       );
       final json = response.data!;
+      if (requirePageBounds) {
+        // A legacy single page may omit the zero offset. Never infer a
+        // continuation or a result count from the size of a DJ search page.
+        final total = json['total'], rows = json['tracks'];
+        final start = json['offset'];
+        if (total is! int ||
+            total < 0 ||
+            rows is! List ||
+            rows.length > limit ||
+            ((json.containsKey('offset') ||
+                    offset != 0 ||
+                    total > rows.length) &&
+                (start is! int || start != offset)) ||
+            (json.containsKey('limit') &&
+                (json['limit'] is! int || json['limit'] != limit)) ||
+            (rows.isEmpty ? offset < total : offset + rows.length > total)) {
+          throw const FormatException('Invalid Library page bounds');
+        }
+      }
       final tracks = _parseLibraryTracks(json);
       final total = json['total'] as int? ?? tracks.length;
       return (tracks: tracks, total: total);

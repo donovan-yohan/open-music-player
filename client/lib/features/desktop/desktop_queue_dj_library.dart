@@ -22,6 +22,8 @@ import '../../shared/widgets/song_list_item.dart';
 
 enum _Qualification { none, checking, unavailable }
 
+enum _PageAction { previous, next }
+
 /// Owned Library search and paged saved playlists inside the DJ console.
 /// Browsing never selects a Queue occurrence or acquires audio.
 
@@ -51,9 +53,10 @@ class DesktopQueueDjLibrary extends StatefulWidget {
 
 class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   static const _limit = 20;
-  final _scroll = ScrollController();
+  final _scroll = ScrollController(keepScrollOffset: false);
   List<GlobalKey> _crateKeys = const [];
-  int _crateIndex = -1, _crateOffset = 0, _selectedPosition = 0;
+  int _crateIndex = -1, _offset = 0, _selectedPosition = 0;
+  _PageAction? _pageFocus;
   final _editor = TextEditingController();
   ApiClient? _api;
   AuthState? _auth;
@@ -69,9 +72,23 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   Playlist? _crate;
   List<Playlist> _crates = const [];
   _Qualification _qualification = _Qualification.none;
-  bool get _previous => _crateOffset > 0;
-  bool get _next => _crateOffset + _crates.length < _total;
+  int get _end => _offset + (_crateList ? _crates.length : _rows.length);
+  bool get _previous => _offset > 0;
+  bool get _next => _end < _total;
   int get _crateRows => _crates.length + (_previous ? 1 : 0) + (_next ? 1 : 0);
+
+  bool _canPage(_PageAction action) =>
+      !_loading && (action == _PageAction.previous ? _previous : _next);
+
+  void _changePage(_PageAction action) {
+    if (!_canPage(action)) return;
+    setState(() {
+      _offset = action == _PageAction.previous
+          ? (_offset - _limit).clamp(0, _offset)
+          : _end;
+      _scheduleRead(Duration.zero);
+    });
+  }
 
   void _openCrateRow(int index) {
     if (index < 0 || index >= _crateKeys.length) return;
@@ -80,15 +97,20 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
       _openCrate(_crates[i]);
       return;
     }
-    setState(() {
-      _crateOffset = i < 0
-          ? (_crateOffset - _limit).clamp(0, _crateOffset)
-          : _crateOffset + _crates.length;
-      _scheduleRead(Duration.zero);
-    });
+    _changePage(i < 0 ? _PageAction.previous : _PageAction.next);
   }
 
   bool get _crateList => widget.playlists && _crate == null;
+
+  @override
+  void didUpdateWidget(DesktopQueueDjLibrary oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Two tab changes before a frame can leave the same keyed State mounted.
+    if (oldWidget.playlists != widget.playlists ||
+        (!oldWidget.active() && widget.active())) {
+      _sync(replaced: true);
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -129,7 +151,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     if (retired) {
       _editor.clear();
       _crate = null;
-      _crateOffset = 0;
+      _offset = 0;
     }
     _scheduleRead(Duration.zero);
   }
@@ -137,6 +159,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
   void _scheduleRead(Duration delay) {
     widget.browser?.retire();
     _crateIndex = -1;
+    _pageFocus = null;
     final request = ++_queryRevision;
     _debounce?.cancel();
     _rows = const [];
@@ -149,7 +172,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     final api = _api, scope = _scope, auth = _auth;
     final revision = _authRevision;
     final term = _editor.text.trim();
-    final offset = _crateOffset;
+    final offset = _offset;
     _loading = api != null && scope != null && _online;
     if (api == null || scope == null || auth == null || !_online) return;
     bool current() =>
@@ -209,16 +232,16 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
           scope,
           () => LibraryService(api).getLibraryPage(
             limit: _limit,
+            offset: offset,
+            requirePageBounds: true,
             query: term,
             fields: LibraryService.deckListFields,
           ),
         );
         if (!current()) return;
-        if (page.tracks.length > _limit ||
-            page.tracks.any((row) => row.id <= 0) ||
+        if (page.tracks.any((row) => row.id <= 0) ||
             page.tracks.map((row) => row.id).toSet().length !=
-                page.tracks.length ||
-            (page.tracks.isEmpty && page.total > 0)) {
+                page.tracks.length) {
           throw const FormatException('Invalid Library page');
         }
         setState(() {
@@ -250,6 +273,35 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
         _scheduleRead(Duration.zero);
       });
 
+  // Like the playlist picker, a turn beyond the tracks highlights a page
+  // action. Only Open follows it; Load must never use the last track instead.
+  void _turnTracks(int steps) {
+    final count = _rows.length;
+    if (_loading || (count == 0 && (widget.playlists || !_previous))) return;
+    final index = switch (_pageFocus) {
+      _PageAction.previous => -1,
+      _PageAction.next => count,
+      null =>
+        _selected == null ? (steps < 0 ? count : -1) : _selectedPosition - 1,
+    };
+    final next = (index + steps).clamp(!widget.playlists && _previous ? -1 : 0,
+        !widget.playlists && _next ? count : count - 1);
+    if (next >= 0 && next < count) {
+      _selectRow(next);
+      DesktopDjBrowseInput.reveal(
+          _scroll, next, SongListItem.fullArtworkExtent(context));
+      return;
+    }
+    final action = next < 0 ? _PageAction.previous : _PageAction.next;
+    if (_pageFocus == action) return;
+    widget.browser?.retire();
+    setState(() {
+      ++_selectionRevision;
+      _selected = _qualified = null;
+      _pageFocus = action;
+    });
+  }
+
   void _selectRow(int index) {
     final row = _rows[index];
     // A second click on the very same row isn't a new occurrence. Preserve a
@@ -268,6 +320,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     widget.browser?.retire();
     final selection = ++_selectionRevision;
     setState(() {
+      _pageFocus = null;
       _selected = row;
       _selectedPosition = index + 1;
       _qualified = widget.playlists ? null : row;
@@ -387,6 +440,25 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     final loadA = widget.loadA, loadB = widget.loadB;
     final revision = _queryRevision;
     final selection = _selectionRevision;
+    final loading = _loading;
+    bool pageCurrent() =>
+        mounted && widget.active() && revision == _queryRevision;
+
+    Widget pageButton(_PageAction action) {
+      final previous = action == _PageAction.previous;
+      return IconButton(
+        key: ValueKey('queue_dj_library_${action.name}'),
+        tooltip: previous ? 'Previous Library page' : 'Next Library page',
+        isSelected: _pageFocus == action,
+        onPressed: _canPage(action)
+            ? () {
+                if (pageCurrent()) _changePage(action);
+              }
+            : null,
+        icon: Icon(previous ? Icons.chevron_left : Icons.chevron_right),
+      );
+    }
+
     void pick(ValueChanged<LibraryDeckSource>? load) {
       if (source != null && source.selectionCurrent()) load?.call(source);
     }
@@ -395,6 +467,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     widget.browser?.publish((
       this,
       revision,
+      loading,
       rows,
       crates
     ), (
@@ -404,9 +477,8 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
       loadA != null,
       loadB != null
     ), (action, steps) {
-      if (!mounted ||
-          !widget.active() ||
-          revision != _queryRevision ||
+      if (!pageCurrent() ||
+          loading != _loading ||
           selection != _selectionRevision) {
         return;
       }
@@ -418,17 +490,16 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
             _openCrate(null);
           } else if (_crateList) {
             _openCrateRow(crateIndex);
+          } else if (_pageFocus != null) {
+            _changePage(_pageFocus!);
+          } else if (_failed) {
+            setState(() => _scheduleRead(Duration.zero));
           }
         case SignedQueueBrowseAction.turn:
-          final count = _crateList ? _crateKeys.length : rows.length;
-          if (count == 0) return;
-          final next = DesktopDjBrowseInput.movedIndex(
-              _crateList
-                  ? crateIndex
-                  : rows.indexWhere((row) => identical(row, _selected)),
-              steps,
-              count);
           if (_crateList) {
+            if (_crateKeys.isEmpty) return;
+            final next = DesktopDjBrowseInput.movedIndex(
+                crateIndex, steps, _crateKeys.length);
             widget.browser?.retire();
             setState(() => _crateIndex = next);
             // A page is bounded (20 playlists plus paging controls). Reveal the
@@ -451,9 +522,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
               }
             });
           } else {
-            _selectRow(next);
-            DesktopDjBrowseInput.reveal(
-                _scroll, next, SongListItem.fullArtworkExtent(context));
+            _turnTracks(steps);
           }
         case SignedQueueBrowseAction.loadA:
           pick(loadA);
@@ -486,10 +555,17 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                     : 'Search Library tracks',
               ),
               onChanged: (_) => setState(() {
-                _crateOffset = 0;
+                _offset = 0;
                 _scheduleRead(const Duration(milliseconds: 250));
               }),
             )),
+          if (!widget.playlists && !_loading && (_previous || _next)) ...[
+            pageButton(_PageAction.previous),
+            if (rows.isNotEmpty)
+              Text('${_offset + 1}–$_end of $_total',
+                  style: Theme.of(context).textTheme.labelMedium),
+            pageButton(_PageAction.next),
+          ],
           if (source != null && loadA != null)
             _LibraryPickButton(
               key: const ValueKey('library_pick_a'),
@@ -518,8 +594,11 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
               : _failed
                   ? Center(
                       child: TextButton(
-                          onPressed: () =>
-                              setState(() => _scheduleRead(Duration.zero)),
+                          onPressed: () {
+                            if (pageCurrent()) {
+                              setState(() => _scheduleRead(Duration.zero));
+                            }
+                          },
                           child: const Text('Could not load Library · Retry')))
                   : _crateList
                       ? (_crateRows == 0
@@ -555,10 +634,13 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                           ? Center(
                               child: Text(widget.playlists
                                   ? 'No playlist tracks'
-                                  : _editor.text.isEmpty
-                                      ? 'No Library tracks'
-                                      : 'No matching Library tracks'))
+                                  : _previous
+                                      ? 'No tracks on this page'
+                                      : _editor.text.isEmpty
+                                          ? 'No Library tracks'
+                                          : 'No matching Library tracks'))
                           : ListView.builder(
+                              key: ValueKey(revision),
                               controller: _scroll,
                               primary: false,
                               padding: EdgeInsets.zero,
@@ -600,11 +682,6 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                                 );
                               },
                             )),
-      if (!widget.playlists && _total > _rows.length)
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          child: Text('Search to find more Library tracks'),
-        ),
     ]);
   }
 }

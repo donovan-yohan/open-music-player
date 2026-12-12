@@ -560,6 +560,8 @@ void _deniedCursorLifecycleCase(TestWidgetsFlutterBinding binding) {
     }
 
     void showsNoFrame() {
+      expect(_rk('queue_dj_elapsed_B'), findsNothing);
+      expect(_rk('queue_dj_remaining_B'), findsNothing);
       expect(guide, findsNothing);
       expect(peaks, findsNothing);
       expect(notches, findsNothing);
@@ -672,6 +674,7 @@ void _deniedCursorLifecycleCase(TestWidgetsFlutterBinding binding) {
       qualify(successor);
       await _routeUntil(tester, () => peaks.evaluate().isNotEmpty);
       showsFrame(0, 'Beat 1 of 4, cycle 1 of 16');
+      expect(tester.widget<Text>(_rk('queue_dj_elapsed_B')).data, '0:00.0');
       status = 'sample';
       final beforeReplacementSample = reads.length;
       await tick();

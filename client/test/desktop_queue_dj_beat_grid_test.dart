@@ -20,6 +20,33 @@ void main() {
   const extent = (rateHz: 48000, frames: 900000);
   final beats = List.generate(24, (i) => 1317 + (i * 21831) + (i % 3) * 41);
 
+  test('loops use complete measured intervals including the last one', () {
+    final grid = DesktopDjBeatGrid.fromQualifiedSource(
+        key: key(), extent: extent, beatFrames: beats)!;
+    expect(
+        SignedQueueLoopSize.values.map((size) => size.beats), [1, 2, 4, 8, 16]);
+    for (final size in SignedQueueLoopSize.values) {
+      final last = beats.length - 1 - size.beats;
+      for (final cursor in [beats[last].toDouble(), beats[last + 1] - .01]) {
+        expect(grid.loopAt(cursor, size),
+            (start: beats[last].toDouble(), end: beats.last.toDouble()));
+        expect(grid.largestLoopAt(cursor), size);
+      }
+      for (final invalid in [
+        beats.first - .01,
+        beats[last + 1].toDouble(),
+        beats.last.toDouble(),
+        extent.frames - .01,
+        double.nan,
+        double.infinity
+      ]) {
+        expect(grid.loopAt(invalid, size), isNull);
+      }
+    }
+    expect(grid.largestLoopAt(beats.last.toDouble()), isNull);
+    expect(grid.largestLoopAt(null), isNull);
+  });
+
   test('qualified phase uses measured ordinals, independent explicit origins',
       () {
     final grid = DesktopDjBeatGrid.fromQualifiedSource(

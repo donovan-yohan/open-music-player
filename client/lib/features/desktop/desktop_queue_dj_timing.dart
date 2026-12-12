@@ -117,6 +117,7 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
   SignedQueueLoopGrid? _command(DesktopDjSlot slot, DesktopDjBeatGrid? grid) {
     final read = _admitted[slot];
     if (read == null ||
+        read.source.timingSource == null ||
         grid == null ||
         !identical(read.grid, grid) ||
         !_current(slot, read)) {
@@ -124,7 +125,7 @@ class _DesktopQueueDjTimingState extends State<DesktopQueueDjTiming>
     }
     return (
       key: grid.key,
-      rangeAt: grid.fourBeatsAt,
+      rangeAt: grid.loopAt,
       current: () => _current(slot, read) && identical(read.grid, grid)
     );
   }

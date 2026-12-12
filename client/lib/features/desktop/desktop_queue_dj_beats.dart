@@ -93,14 +93,27 @@ final class DesktopDjBeatGrid {
     return lo;
   }
 
-  /// Four complete observed beat intervals; neither bar phase nor BPM is used.
-  SignedQueueLoopRange? fourBeatsAt(double frame) {
-    if (!frame.isFinite) return null;
-    final first = _bound(frame, 0, _frames.length, after: true) - 1;
-    if (first < 0 || first + 4 >= _frames.length) return null;
+  int _loopStart(double frame) =>
+      frame.isFinite ? _bound(frame, 0, _frames.length, after: true) - 1 : -1;
+
+  /// Repaint the chooser only when the set of complete sizes changes.
+  SignedQueueLoopSize? largestLoopAt(double? frame) {
+    if (frame == null) return null;
+    final first = _loopStart(frame);
+    if (first < 0) return null;
+    for (final size in SignedQueueLoopSize.values.reversed) {
+      if (first + size.beats < _frames.length) return size;
+    }
+    return null;
+  }
+
+  /// Complete observed intervals only. Neither bar phase nor BPM is used.
+  SignedQueueLoopRange? loopAt(double frame, SignedQueueLoopSize size) {
+    final first = _loopStart(frame);
+    if (first < 0 || first + size.beats >= _frames.length) return null;
     return (
       start: _frames[first].toDouble(),
-      end: _frames[first + 4].toDouble()
+      end: _frames[first + size.beats].toDouble()
     );
   }
 
