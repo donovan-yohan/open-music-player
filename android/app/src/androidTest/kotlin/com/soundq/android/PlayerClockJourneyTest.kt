@@ -221,19 +221,23 @@ class PlayerClockJourneyTest {
         compose.setContent {SoundQTheme {androidx.compose.foundation.layout.Column {
             FullPlayerClock(state.value) {_,_,_,valid,id,done->assertTrue(valid());request=id;completion=done}
         }}}
-        compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
+        compose.onNodeWithContentDescription("Whole queue clock").performClick()
+        val rail=compose.onNodeWithTag("player-clock-progress")
+        rail.performSemanticsAction(SemanticsActions.SetProgress){it(.5f)}
         assertQuietPending("0:10 / 0:20")
         compose.runOnIdle {
             assertTrue(request.isNotEmpty())
             state.value=state.value.copy(selectionIncarnation=11,sourceQueueIncarnation="appended",sessionIdentity="after-session",clockScopeRevision=1,
                 clockSeekAppend=ClockSeekAppend(request,"queue","appended","redacted","after-session"),
-                clockAuthority=authority.copy(owner=authority.owner.copy(queue="appended",revision=3)))
+                clockAuthority=authority.copy(owner=authority.owner.copy(queue="appended",revision=3),
+                    spans=listOf(ClockSpan("b",20000),ClockSpan("c",20000))))
         }
         assertQuietPending("0:10 / 0:20")
-        compose.runOnIdle {completion!!(true)}
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        assertEquals(.5f,rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current,0f)
+        compose.runOnIdle {state.value=state.value.copy(positionMs=10000);completion!!(true)}
+        assertSettled(.25f)
+        compose.onNodeWithTag("player-clock-time").assertTextEquals("0:10 / 0:40")
         compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
-        compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
     }
     @Test fun expectedDestinationStaysSeekingUntilFailedReceipt()=destinationReceipt(false)
     @Test fun expectedDestinationStaysSeekingUntilSuccessfulReceipt()=destinationReceipt(true)
@@ -259,8 +263,7 @@ class PlayerClockJourneyTest {
         }
         assertQuietPending("0:32 / 0:40")
         compose.runOnIdle {assertTrue(validity!!());assertEquals(1,requests);completion!!(ok)}
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
-        compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
+        assertSettled(.8125f)
         if(ok)compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
         else compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
     }
@@ -274,16 +277,23 @@ class PlayerClockJourneyTest {
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.8125f)}
         compose.runOnIdle {state.value=state.value.copy(selectedOccurrence="a2",selectionIncarnation=12,clockOccurrenceRevision=1,durationMs=10000,clockAuthority=authority.copy(owner=authority.owner.copy(selected="a2",revision=3)))}
         assertQuietPending("0:32 / 0:40")
-        compose.runOnIdle {state.value=state.value.copy(selectionIncarnation=14,clockOccurrenceRevision=3)}
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        compose.runOnIdle {state.value=state.value.copy(selectionIncarnation=14,clockOccurrenceRevision=3,positionMs=0)}
+        assertSettled(.75f)
         compose.runOnIdle {assertFalse(validity!!());completion!!(false)}
+        assertSettled(.75f)
         compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
+    }
+    private fun assertSettled(fraction:Float) {
+        val rail=compose.onNodeWithTag("player-clock-progress").assertIsEnabled()
+        rail.assert(!SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
+        assertEquals(fraction,rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current,0f)
+        compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
     }
     private fun assertQuietPending(clock:String) {
         compose.onNodeWithTag("player-clock-time").assertTextEquals(clock)
         compose.onNodeWithTag("player-clock-progress").assertIsNotEnabled()
         compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        compose.onNodeWithTag("player-clock-progress").assert(!SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
     }
 
     @Test fun seekKeepsTheTargetWithoutGrayUntilThreeSecondsThenShimmersAtTheSamePosition() {

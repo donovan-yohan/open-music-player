@@ -76,8 +76,8 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
         }
     }
     val failure=receipt?.failure==true
-    // An accepted destination can precede its matching clock authority publication.
-    val total=clock.totalMs ?: pendingReceipt?.totalMs
+    // A queue append or duration correction must not move the pending thumb.
+    val total=pendingReceipt?.totalMs ?: clock.totalMs
     val seekable=clock.destination(0)!=null
     val scrubEnabled=seekable&&!pending
     val canScrub={scrubEnabled&&routeCurrent()&&live.get()&&currentOwner===owner&&scrubGeneration==capturedGeneration&&receipt?.pending!=true}

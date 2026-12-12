@@ -6,6 +6,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.soundq.android.data.AuthState
 import com.soundq.android.playback.*
 import com.soundq.android.product.ProductViewModel
 import org.junit.Assert.*
@@ -21,7 +22,7 @@ class PlayerClockNativeJourneyTest {
         val app=InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as CallbackFrontendFixtureApplication
         val graph=app.graph
         compose.runOnIdle {graph.session.retire()}
-        compose.waitUntil(10000){compose.onAllNodesWithContentDescription("Email").fetchSemanticsNodes().isNotEmpty()}
+
         val hash=java.security.MessageDigest.getInstance("SHA-256").digest((graph.endpoint.identity+"\u0000fixture-account").toByteArray()).joinToString(""){"%02x".format(it)}
         val saved=QueueSnapshot(graph.endpoint.identity,"fixture-account",listOf(
             SavedOccurrence("clock-a1",1,"Fixture 1","Synthetic ensemble",false,false,12000,QueueOrigin.Context),
@@ -29,9 +30,7 @@ class PlayerClockNativeJourneyTest {
             SavedOccurrence("clock-a2",1,"Fixture 1","Synthetic ensemble",false,false,12000,QueueOrigin.Context)
         ),1,3000)
         QueueSnapshotStore(graph.directory.resolve("queue-$hash.json")).write(saved)
-        compose.onNodeWithContentDescription("Email").performTextInput("clock@example.test")
-        compose.onNodeWithContentDescription("Password").performTextInput("test-only-password")
-        compose.onAllNodesWithText("Sign in").filterToOne(hasClickAction()).performClick()
+        compose.signInThroughSettings("clock@example.test","test-only-password") {graph.session.state.value is AuthState.SignedIn}
         val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
         compose.waitUntil(15000){model.playback.value.clockAuthority?.owner?.selected=="clock-b"}
         val captured=compose.runOnIdle {model.playback.value}
@@ -47,7 +46,11 @@ class PlayerClockNativeJourneyTest {
             observed.readback.acknowledged(3,"clock-a2")&&kotlin.math.abs(observed.projection.positionMs-3000)<=250&&
                 kotlin.math.abs(native.currentPosition-3000)<=250&&!observed.projection.preparing
         }}
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        val rail=compose.onNodeWithTag("player-clock-progress")
+        compose.waitUntil(5000){SemanticsProperties.Disabled !in rail.fetchSemanticsNode().config}
+        rail.assert(!SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
+        compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
+        compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
         compose.onNodeWithContentDescription("Current song clock").performClick()
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:03 / 0:12")
         var refused:Boolean?=null

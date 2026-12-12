@@ -125,8 +125,7 @@ class PlayerClockNativeRecoveryJourneyTest {
             compose.mainClock.autoAdvance=true
             compose.waitUntil(15000){compose.onAllNodesWithText("Seek not confirmed. Try again.").fetchSemanticsNodes().isNotEmpty()}
             compose.onNodeWithText("Seek not confirmed. Try again.").assertIsDisplayed()
-            compose.onNodeWithText("Seeking").assertDoesNotExist()
-            compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
+            assertSettled(model)
             val elapsed=SystemClock.elapsedRealtime()-started
             if(expire)assertTrue("Native expiry settled before its actual deadline",elapsed>=8000)
             compose.runOnIdle {assertEquals("clock-a2",native.currentMediaItem!!.mediaId);assertFalse(native.playWhenReady);assertFalse(native.isPlaying)}
@@ -140,6 +139,15 @@ class PlayerClockNativeRecoveryJourneyTest {
         }
     }
 
+    private fun assertSettled(model:ProductViewModel) {
+        val rail=compose.onNodeWithTag("player-clock-progress")
+        compose.waitUntil(5000){SemanticsProperties.Disabled !in rail.fetchSemanticsNode().config}
+        rail.assert(!SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
+        compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()
+        val accepted=projectPlayerClock(model.playback.value,PlayerClockMode.Queue)
+        assertEquals(checkNotNull(accepted.fraction),rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current,0f)
+    }
+
     @Test fun logical1001NativeQueueKeepsWholeClockInverseAndPlannedFadeSongFallback() {
         val rows=(0 until 1001).map {row("logical-clock-$it",if(it==1000)2 else 1)}
         val (app,model)=start(rows,1000)
@@ -151,7 +159,7 @@ class PlayerClockNativeRecoveryJourneyTest {
         val target=750*12000L+3500
         compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(target.toFloat()/total)}
         compose.waitUntil(20000){compose.runOnIdle {native.currentMediaItem?.mediaId==rows[750].occurrence&&kotlin.math.abs(native.currentPosition-3500)<=250&&!model.playback.value.preparing}}
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        assertSettled(model)
         compose.onNodeWithText("Seek not confirmed. Try again.").assertDoesNotExist()
         screenshot("clock-native-logical1001");observation("clock-native-logical1001",app,model,JSONObject().put("nativeCursorReceiptSettled",true))
         val preferences=app.graph.crossfadePreferences

@@ -142,8 +142,10 @@ class PlayerClockConsumerTest {
         h.start()
         h.append(render=false)
         h.expected(selection=13)
-        h.assertPending();assertTrue(h.r.texts.contains("0:32 / 0:50"));assertTrue(h.valid!!())
+        h.assertPending();assertTrue(h.r.texts.contains("0:32 / 0:40"));assertTrue(h.valid!!())
+        h.advance(3000);h.assertPending(loading=true);assertTrue(h.r.texts.contains("0:32 / 0:40"))
         h.completion!!(true);h.render()
+        assertTrue(h.r.texts.contains("0:32 / 0:50"))
         assertFalse(h.r.texts.contains("Seeking"));assertFalse(h.r.texts.contains("Seek not confirmed. Try again."));assertTrue(h.r.enabled)
     }
     @Test fun exactAppendAndDestinationStillOwnedWithResultFirst()=Harness().use {h->
