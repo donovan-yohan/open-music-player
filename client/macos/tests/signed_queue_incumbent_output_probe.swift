@@ -214,6 +214,21 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
         return
       }
       let pageKey: Wire = ["outputEpoch": epoch]
+      let meterKey = a.merging(["slot": "A", "outputEpoch": epoch,
+        "assignmentSequence": ready["assignmentSequence"]!]) { _, value in value }
+      func meterSample(_ count: UInt32) throws -> Wire {
+        let frame = try request("djDeckFrame", meterKey)
+        guard let meters = frame["metersV1"] as? Wire, let master = meters["master"] as? Wire,
+          let peer = meters["peer"] as? [Int64], peer == [27, 6, paused["assignmentSequence"] as! Int64]
+          else { throw SignedQueueError("missing_meter_receipt") }
+        typealias Sample = @convention(c) (UInt32) -> Float
+        let pcm = hook("sq_ffi_test_sample", Sample.self)
+        for (lane, field) in [(UInt32(0), "left"), (UInt32(1), "right")] {
+          let peak = (0..<count).reduce(0.0) { max($0, abs(Double(pcm(2 * $1 + lane)))) }
+          check(master[field] as? Double == peak, "meter vs returned \(field) PCM")
+        }
+        return meters
+      }
       let silent = try request("playedRead", pageKey)
       check(silent["status"] as? String == "available" && (silent["receipts"] as? [Wire])?.isEmpty == true,
         "paused READY earned neither ticket")
@@ -334,6 +349,13 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
         }
         let finalA = try until("primarySnapshot", primary) { $0["structuralSequence"] as? Int64 == prev }
         let finalB = try request("deckBObserve", b)
+        if api.readMeters != nil {
+          let meters = try meterSample(240)
+          guard let aPeak = meters["a"] as? Wire, let bPeak = meters["b"] as? Wire else { throw SignedQueueError("missing_strips") }
+          check((aPeak["left"] as! Double) > 0 && ((bPeak["right"] as! Double) == 0) == muted,
+            "master summands distinguish muted B from playing B")
+          print("PASS signed meters: \(meters)")
+        }
         check(finalA["sourceFrame"] as? Double == Double(offsetA+43680) && finalB["sourceFrame"] as? Double == Double(offsetB+43680), "both exact uninterrupted cursors")
         let cut = try cross(out)["sequence"] as! Int64; step(240); step(240); try ack(cut)
         let stale = try cross(0.5, after: prev)
@@ -366,6 +388,10 @@ extension JustAudioPlugin: SignedQueueLegacyOutput {}
         if spectralDecks {
           let legacy = ProcessInfo.processInfo.environment["SQR_EXPECT_LEGACY_WAVEFORM"] == "1"
           var export: [String: Wire] = [:]
+          if api.readMeters != nil {
+            step(240)
+            export["meters"] = try meterSample(240)
+          }
           for (side, key, hz, frames, expected) in [
             ("A", djA, 48000, 96000, [0, 1, 2]), ("B", djB, 24000, 144000, [2, 1, 0]),
           ] {

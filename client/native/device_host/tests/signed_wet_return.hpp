@@ -1,7 +1,7 @@
 // Included by the signed two-file mixer fixture. Only the hardware endpoint
 // is substituted: calls below exercise the public signed producer and Render.
 bool wet_return_case(const std::string &name) {
-  constexpr std::array cases{"current", "fifo", "snapshot", "split", "cas", "selected", "fault_stereo", "fault_quad",
+  constexpr std::array cases{"current", "fifo", "snapshot", "split", "cas", "selected", "fault_stereo", "fault_quad", "pfl_blend",
       "fault_late", "solo_peak", "pause_stereo", "pause_quad", "over_cap", "refill", "refill_split", "peer", "traversal", "epoch_split"};
   return std::find(cases.begin(), cases.end(), name) != cases.end();
 }
@@ -48,9 +48,11 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
   bool fresh = false;
   bool forked = false;
   uint64_t checked = 0;
+  uint32_t blendFrames = 0;
   const char *phase = "prime";
   const auto check_pcm = [&](uint32_t frames, bool wet, uint32_t advanced, bool suppressed = false, uint64_t pending = 0) {
     unsigned distinguishing = 0;
+    double peaks[3][2]{};
     std::array<float, 4> expected{};
     f.samples(advanced, [&](uint32_t i, unsigned ch, double va, double vb, float actual) {
       // Fixture::samples invokes both lanes before advancing either cursor.
@@ -77,6 +79,18 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
                     float(0. + (wet ? wa.right*level : ra.right) + rb.right),
                     float((cue[a] ? (wet ? wa.left : in[a].prefader.left) : 0.) + (cue[b] ? in[b].prefader.left : 0.)),
                     float((cue[a] ? (wet ? wa.right : in[a].prefader.right) : 0.) + (cue[b] ? in[b].prefader.right : 0.))};
+        if (blendFrames) {
+          // Fold the selected strip history, not the louder of the two
+          // candidates. Master peaks use the rounded stereo return only.
+          const double buses[][2] = {{wet ? wa.left*level : ra.left, wet ? wa.right*level : ra.right},
+                                     {rb.left, rb.right}, {expected[0], expected[1]}};
+          for (unsigned bus = 0; bus < 3; ++bus)
+            for (unsigned lane = 0; lane < 2; ++lane)
+              peaks[bus][lane] = std::max(peaks[bus][lane], std::abs(buses[bus][lane]));
+          const double share = std::min(blendFrames++, 128u) / 256.;
+          for (unsigned channel = 0; channel < 2; ++channel)
+            expected[channel+2] = float((1-share)*expected[channel+2] + share*expected[channel]);
+        }
       }
       const auto eq = [&](unsigned lane, float observed) {
         const auto want = suppressed ? 0.f : expected[lane];
@@ -90,6 +104,16 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
       eq(ch, actual);
       if (quad) eq(ch + 2, sq_ffi_test_raw_sample(4*i + ch + 2));
     });
+    if (blendFrames) {
+      sq_transport_meters_v1 m{};
+      assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_OK);
+      assert(m.output_stream_epoch == f.epoch && m.rendered_frames == f.rendered && m.structural_sequence == f.last);
+      unsigned bus = 0;
+      for (const auto &peak : {m.a, m.b, m.master}) {
+        assert(peak.left == peaks[bus][0] && peak.right == peaks[bus][1] && !peak.clip_mask);
+        ++bus;
+      }
+    }
     if (wet) assert(distinguishing);
     for (uint32_t i = advanced; i < frames; ++i)
       for (unsigned lane = 0; lane < f.width; ++lane) {
@@ -173,6 +197,11 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
   gain_remaining = ramp - split;
   for (unsigned i = 0; i < split; ++i) gain -= 1. / ramp;
   phase = "wet_gain";
+  if (mode == "pfl_blend") {
+    const auto seq = f.blend(f.strip(SQ_TRANSPORT_MIXER_PFL_BLEND, a, .5));
+    blendFrames = 1;
+    step(split, true); f.outcome(seq);
+  }
   for (unsigned i = 0; i < 8; ++i) step(64, true);
   if (quad && mode != "epoch_split") {
     phase = "wet_filter_retarget_and_raw_pfl";
@@ -193,11 +222,17 @@ void wet_return(const std::array<std::string, 2> &paths, const std::string &mode
     // A signed but paused B did not advance or participate in overlap.
     const auto peak = std::max(sq_ffi_test_sample(0), sq_ffi_test_sample(2));
     assert(peak > 1);
+    sq_transport_meters_v1 meters{};
+    assert(sq_transport_read_meters_v1(f.host, owner, &meters) == SQ_TRANSPORT_OK);
+    assert(meters.a.left > 1 && meters.a.left == meters.master.left && !meters.b.left);
+    assert(meters.a.clip_mask == 1 && meters.master.clip_mask == 1);
     printf("paused-peer selected solo sample %.9g\n", double(peak));
     // Now both nonzero summands really would overdrive the tentative bus:
     // return the exact, still in-range Original Mix and retire the grant.
     f.control(b, SQ_TRANSPORT_PLAY); f.playing[b] = true;
     step(split); step(split);
+    assert(sq_transport_read_meters_v1(f.host, owner, &meters) == SQ_TRANSPORT_OK);
+    assert(meters.a.left < .25 && meters.b.left > 0 && meters.master.left < .5);
   } else if (mode == "current") {
     assert(sq_transport_wet_current_v1(f.host, owner + 1, f.epoch, grant) == SQ_TRANSPORT_WRONG_OWNER);
     assert(sq_transport_wet_current_v1(f.host, owner, f.epoch + 1, grant) == SQ_TRANSPORT_STALE_EPOCH);

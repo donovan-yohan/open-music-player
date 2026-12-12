@@ -234,8 +234,12 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
   bool _disposed = false, _busy = false;
   int _revision = 0, _sequence = 0, _read = 0;
   bool? _selected;
+  double? _masterShare;
+  int _blendSequence = 0;
   bool get current => !_disposed && _owns();
   bool? get selected => current ? _selected : null;
+  double? get masterShare => selected == null ? null : _masterShare;
+  int get revision => _revision;
   bool _envelope(Map<Object?, Object?> r) =>
       r['token'] == _owner._token && r['slot'] == _side;
   bool _keyed(Map<Object?, Object?> r) =>
@@ -274,7 +278,22 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
             seq is int &&
             seq >= _sequence &&
             seq >= _owner._pflClearedThrough) {
-          final changed = _selected != r['enabled'] || _sequence != seq;
+          final share = r['masterShare'], blendSeq = r['blendSequence'];
+          final blendReady = slot == DesktopDjSlot.a &&
+              _owner._pflBlendEpoch == _key.epoch &&
+              r['pflBlendVersion'] is int &&
+              r['pflBlendVersion'] == 1 &&
+              blendSeq is int &&
+              blendSeq >= max(_blendSequence, _owner._pflClearedThrough) &&
+              share is double &&
+              share >= 0 &&
+              share <= 1 &&
+              (blendSeq != 0 || share == 0);
+          final changed = _selected != r['enabled'] ||
+              _sequence != seq ||
+              _masterShare != (blendReady ? share : null);
+          _masterShare = blendReady ? share : null;
+          if (blendReady) _blendSequence = blendSeq;
           _selected = r['enabled'] as bool;
           _sequence = seq;
           if (changed) {
@@ -295,8 +314,17 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
   }
 
   VoidCallback? action(bool Function() accepts, VoidCallback reconcilePeer,
-      {SignedQueueFLX4Command? physical}) {
+      {SignedQueueFLX4Command? physical, double? blend}) {
     final before = selected, rev = _revision;
+    if (blend != null &&
+        (masterShare == null ||
+            physical != null ||
+            !blend.isFinite ||
+            blend < 0 ||
+            blend > 1 ||
+            blend == masterShare)) {
+      return null;
+    }
     bool valid() => current && accepts() && (physical?.canSubmit() ?? true);
     if (before == null || _busy || !valid()) return null;
     return () {
@@ -305,19 +333,24 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
       ++_revision;
       ++_read;
       notifyListeners();
-      unawaited(_write(!before, valid, reconcilePeer, physical));
+      unawaited(_write(!before, valid, reconcilePeer, physical, blend));
     };
   }
 
-  Future<void> _write(bool desired, bool Function() valid,
-      VoidCallback reconcilePeer, SignedQueueFLX4Command? physical) async {
+  Future<void> _write(
+      bool desired,
+      bool Function() valid,
+      VoidCallback reconcilePeer,
+      SignedQueueFLX4Command? physical,
+      double? blend) async {
+    final method = blend == null ? 'pfl' : 'pflBlend';
     int? seq;
     bool reconcile = false;
     try {
       for (var i = 0; i < _SignedQueue._pairAttempts && valid(); i++) {
-        final r = await _owner._command('pflSubmit', {
+        final r = await _owner._command('${method}Submit', {
           ..._wire,
-          'enabled': desired,
+          if (blend == null) 'enabled': desired else 'masterShare': blend,
           if (physical != null) 'flx4Intent': physical.id
         });
         if (!_envelope(r)) {
@@ -332,7 +365,7 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
         if (!_keyed(r) ||
             r['status'] != 'submitted' ||
             admitted is! int ||
-            admitted <= _sequence) {
+            admitted <= max(_sequence, _blendSequence)) {
           reconcile = true;
           return;
         }
@@ -342,22 +375,34 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
       if (seq == null) return;
       // Observe the admitted keys, never the keys currently under the pointer.
       for (var i = 0; i < _SignedQueue._pairAttempts && !_owner.parked; i++) {
-        final r =
-            await _owner._command('pflObserve', {..._wire, 'sequence': seq});
+        final r = await _owner
+            ._command('${method}Observe', {..._wire, 'sequence': seq});
         final frontier = r['structuralSequence'];
         if (_keyed(r) &&
             r['sequence'] is int &&
             r['sequence'] == seq &&
             frontier is int &&
             frontier >= seq) {
-          if (r['status'] == 'applied' && r['enabled'] == desired) {
+          final matches = blend == null
+              ? r['enabled'] == desired && !r.containsKey('masterShare')
+              : r['masterShare'] is double &&
+                  r['masterShare'] == blend &&
+                  !r.containsKey('enabled');
+          if (r['status'] == 'applied' && matches) {
             if (current) {
-              _selected = desired;
-              _sequence = seq;
+              if (blend == null) {
+                _selected = desired;
+                _sequence = seq;
+              } else {
+                _masterShare = blend;
+                _blendSequence = seq;
+              }
             }
             return;
           }
-          if (r['status'] == 'refused' && !r.containsKey('enabled')) {
+          if (r['status'] == 'refused' &&
+              !r.containsKey('enabled') &&
+              !r.containsKey('masterShare')) {
             _owner._pflClearedThrough = max(_owner._pflClearedThrough, seq);
             reconcile = true;
             break;
@@ -381,7 +426,11 @@ final class MacosSignedQueuePfl extends ChangeNotifier {
       if (reread) {
         if (current) {
           _selected = null;
-          _sequence = max(_sequence, seq ?? 0);
+          if (blend == null) {
+            _sequence = max(_sequence, seq ?? 0);
+          } else {
+            _blendSequence = max(_blendSequence, seq ?? 0);
+          }
           refresh();
         }
         if (reconcile) reconcilePeer();

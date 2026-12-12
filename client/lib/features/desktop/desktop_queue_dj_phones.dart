@@ -94,8 +94,7 @@ class DesktopQueueDjPhones extends StatelessWidget {
               minimumSize: const Size(40, 20),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap),
           icon: const Icon(Icons.headphones_outlined, size: 16),
-          selectedIcon: Icon(Icons.headphones,
-              size: 16, color: Theme.of(context).colorScheme.primary));
+          selectedIcon: const Icon(Icons.headphones, size: 16));
     }
 
     return Expanded(
@@ -104,12 +103,60 @@ class DesktopQueueDjPhones extends StatelessWidget {
             : ListenableBuilder(listenable: cue, builder: (_, __) => build()));
   }
 
+  Widget _blend(BuildContext context) {
+    final cue = visit.pflFor(DesktopDjSlot.a);
+    final style = Theme.of(context).textTheme.bodySmall;
+    final title = Text('Headphones', style: style);
+    if (cue == null) return title;
+    return ListenableBuilder(
+        listenable: cue,
+        builder: (context, _) {
+          final share = cue.masterShare;
+          if (share == null) return title;
+          String label(double value) => switch (value) {
+                0 => 'Cue only',
+                1 => 'Master only',
+                _ => '${(value * 100).round()}% master',
+              };
+          final choices = {
+            for (final value in [0.0, .25, .5, .75, 1.0])
+              value: visit.pflAction(cue, blend: value)
+          };
+          final enabled = choices.values.any((action) => action != null);
+          return MenuAnchor(
+              key: ValueKey((cue, cue.revision, visit.inputEpoch, enabled)),
+              menuChildren: [
+                for (final entry in choices.entries)
+                  MenuItemButton(
+                      key: ValueKey('queue_dj_blend_${entry.key}'),
+                      onPressed: entry.value,
+                      child: Text(label(entry.key)))
+              ],
+              builder: (_, menu, __) => Tooltip(
+                  message: 'Headphone mix · Cue to master',
+                  child: TextButton(
+                      key: const ValueKey('queue_dj_headphone_blend'),
+                      onPressed: !enabled
+                          ? null
+                          : () => menu.isOpen ? menu.close() : menu.open(),
+                      style: TextButton.styleFrom(
+                          textStyle: style,
+                          padding: EdgeInsets.zero,
+                          minimumSize: const Size(104, 20),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Text(label(share)),
+                        const Icon(Icons.arrow_drop_down, size: 16),
+                      ]))));
+        });
+  }
+
   @override
   Widget build(BuildContext context) => SizedBox(
       height: 20,
       child: Row(children: [
         _side(context, DesktopDjSlot.a),
-        Text('Headphones', style: Theme.of(context).textTheme.bodySmall),
+        _blend(context),
         _side(context, DesktopDjSlot.b)
       ]));
 }

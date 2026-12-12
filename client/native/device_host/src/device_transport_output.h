@@ -4,7 +4,10 @@
 #include "soundq_transport.hpp"
 #include "soundq_transport_device.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstring>
 #include <memory>
 
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
@@ -165,24 +168,94 @@ public:
 #endif
 };
 
+// Single callback writer. Like the engine snapshot, every payload word is
+// atomic. A reader overlapping publication skips the sample, never the audio.
+class OutputMeters {
+  using Pull = soundq::transport::SignedMeterPull;
+  using Sample = sq_transport_meters_v1;
+  static constexpr size_t count = sizeof(Sample) / sizeof(uint64_t);
+  static_assert(sizeof(Sample) == 18 * sizeof(uint64_t));
+  std::atomic<uint64_t> version_{0};
+  std::array<std::atomic<uint64_t>, count> words_{};
+  std::array<soundq::transport::MasterSlotKey, 2> keys_{};
+  struct Lane {
+    double level = 0;
+    uint32_t clip = 0;
+    void advance(double peak, uint32_t frames, uint32_t rate) noexcept {
+      // Immediate attack, 300ms full-scale release, independent clip lamp.
+      level = std::max(std::min(peak, 1.), level - frames / (.3 * rate));
+      clip = peak >= 1 ? rate / 2 : clip - std::min(clip, frames);
+    }
+  } lanes_[6]{};
+
+public:
+  void publish(const Pull &pull, bool selected, const float *out, uint32_t width,
+               uint32_t frames, uint32_t rate, bool meterable) noexcept {
+    Sample sample{};
+    if (keys_ != pull.span.slots || !frames) {
+      keys_ = pull.span.slots;
+      for (auto &lane : lanes_) lane = {};
+    }
+    if (frames && !meterable) {
+      // A split frontier hides the whole sample, not elapsed render time.
+      // Release existing lanes without accepting peaks from either pull.
+      for (auto &lane : lanes_) lane.advance(0, frames, rate);
+    } else if (frames) {
+      Pull::Peak master{};
+      for (uint32_t i = 0; i < frames; ++i, out += width) {
+        master.left = std::max(master.left, std::abs(double(out[0])));
+        master.right = std::max(master.right, std::abs(double(out[1])));
+      }
+      const auto bus = [&](unsigned i, Pull::Peak peak) {
+        auto &l = lanes_[2*i], &r = lanes_[2*i+1];
+        l.advance(peak.left, frames, rate);
+        r.advance(peak.right, frames, rate);
+        return sq_transport_peak_v1{peak.left, peak.right, l.level, r.level,
+                                    (l.clip ? 1u : 0u) | (r.clip ? 2u : 0u)};
+      };
+      const auto *channels = selected ? pull.alternate : pull.raw;
+      sample = {pull.span.outputStreamEpoch, pull.span.endFrame, pull.span.structuralSequence,
+                bus(0, channels[0]), bus(1, channels[1]), bus(2, master)};
+    }
+    std::array<uint64_t, count> data;
+    std::memcpy(data.data(), &sample, sizeof sample);
+    const auto v = version_.load();
+    version_.store(v + 1);
+    for (size_t i = 0; i < count; ++i) words_[i].store(data[i]);
+    version_.store(v + 2);
+  }
+
+  bool read(Sample &sample) const noexcept {
+    const auto v = version_.load();
+    if (!v || (v & 1)) return false;
+    std::array<uint64_t, count> data;
+    for (size_t i = 0; i < count; ++i) data[i] = words_[i].load();
+    if (version_.load() != v) return false;
+    std::memcpy(&sample, data.data(), sizeof sample);
+    return sample.rendered_frames != 0;
+  }
+};
+
 struct TransportOutput {
   soundq::transport::Engine engine;
   const uint64_t epoch;
   static constexpr uint32_t wetCapacity = 2048; // whole device quantum, not max pull
   std::array<float, 2 * wetCapacity> tentativeMaster{}, tentativeCue{};
   SignedWetReturn wet;
+  OutputMeters meters;
   // Bound on control before output open and immutable through callback drain.
   std::shared_ptr<MasterContributions> contributions;
 
   TransportOutput(uint32_t rate, uint64_t stream_epoch) : engine(rate), epoch(stream_epoch) {}
   void pull(float *master, float *cue, uint32_t frames, soundq::transport::MasterChunk &chunk,
-            soundq::transport::PlayedChunk *played, soundq::transport::SignedWetPull &candidate) noexcept {
+            soundq::transport::PlayedChunk *played, soundq::transport::SignedWetPull &candidate,
+            soundq::transport::SignedMeterPull &peaks) noexcept {
 #ifdef SQ_DEVICE_SIGNED_TEST_HOOKS
     const auto render_epoch = cue ? soundq::transport::test::cue_endpoint_epoch(epoch) : epoch;
 #else
     const auto render_epoch = epoch;
 #endif
-    engine.renderSignedDevice(master, cue, frames, render_epoch, chunk, played, candidate);
+    engine.renderSignedMetered(master, cue, frames, render_epoch, chunk, played, candidate, peaks);
   }
 };
 }

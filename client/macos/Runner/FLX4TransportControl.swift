@@ -283,6 +283,9 @@ final class FLX4TransportControl {
     var tempo: Intent?
     var held: Held?
     var lastGesture: UInt64 = 0
+    var pointer: PointerContact?
+    var lastPointer: UInt64 = 0
+    var attempt: (key: PointerKey, epoch: UUID?, published: Bool)?
 
     init(right: Bool) { self.right = right }
 
@@ -292,6 +295,7 @@ final class FLX4TransportControl {
     }
 
     func retireGesture() {
+      pointer = nil
       wantsTop = false
       downTime = nil
       motion = nil
@@ -354,6 +358,8 @@ final class FLX4TransportControl {
       let next = Claim(id: UUID(), owner: owner)
       inbox.useLegacy(false)
       claim = next
+      left.lastPointer = 0; right.lastPointer = 0
+      left.attempt = nil; right.attempt = nil
       driver = candidate
       driverRevoked = false
       rightParked = false
@@ -822,7 +828,7 @@ final class FLX4TransportControl {
   }
 
   private func refreshRight() {
-    let next = foreground && inbox.isRouted && binding != nil && !rightParked && !driverRevoked
+    let next = foreground && inbox.isRouted && (binding != nil || right.pointer != nil) && !rightParked && !driverRevoked
       ? driver?.deckBInput() : nil
     if next?.anchor != rightInput?.anchor {
       retireRight()
@@ -871,6 +877,29 @@ final class FLX4TransportControl {
   }
 
   private func drain(_ deck: GestureLane, _ batch: [Intent], suspended: Bool = false) {
+    if let pointer = deck.pointer {
+      // Physical contact wins. Consume its edges below only after detaching
+      // the pointer, so neither a Move nor a delayed Up can borrow its lease.
+      let collision = batch.contains { $0.kind != .tempo }
+      let now = nanos(clock())
+      if collision || now >= pointer.until || !admitsPointer(deck, pointer) {
+        finishPointer(deck, cancel: true)
+      } else {
+        for intent in batch where intent.kind == .tempo { deck.tempo = intent }
+        if let held = deck.held, let stop = held.motionUntil, now >= stop {
+          if !held.top {
+            // Idle ends this bend, not the mouse contact. A new bend needs
+            // a new gesture after this exact Return clears the FIFO.
+            deck.held?.terminal = .rimReturn
+            flushTerminal(deck)
+          } else if send(.move, to: held, deck: deck, order: held.order + 1) == .accepted {
+            deck.held?.order += 1
+            deck.held?.motionUntil = nil
+          }
+        }
+        return
+      }
+    }
     for intent in batch {
       switch intent.kind {
       case .down:
@@ -926,14 +955,14 @@ final class FLX4TransportControl {
       if let gesture = deck.held {
         if let latest = deck.motion, latest.kind == .top {
           if send(.move, to: gesture, deck: deck, order: gesture.order + 1,
-                  time: latest.time, value: latest.value) {
+                  time: latest.time, value: latest.value) == .accepted {
             deck.held?.order += 1
             deck.held?.motionUntil = latest.time + Self.topStopNs
             deck.motion = nil
           }
         } else if let until = gesture.motionUntil, now >= until {
           // Synthetic stationary target: no packet timestamp is fabricated.
-          if send(.move, to: gesture, deck: deck, order: gesture.order + 1) {
+          if send(.move, to: gesture, deck: deck, order: gesture.order + 1) == .accepted {
             deck.held?.order += 1
             deck.held?.motionUntil = nil
           }
@@ -948,12 +977,12 @@ final class FLX4TransportControl {
       }
       let value = min(4, max(0.25, assignment.baseSpeed * (1 + latest.value)))
       if let gesture = deck.held {
-        if send(.rim, to: gesture, deck: deck, order: gesture.order + 1, value: value) {
+        if send(.rim, to: gesture, deck: deck, order: gesture.order + 1, value: value) == .accepted {
           deck.held?.order += 1
           deck.held?.motionUntil = deadline(for: latest)
           deck.motion = nil
         }
-      } else if start(.rim, deck: deck, on: assignment, value: value, until: deadline(for: latest)) {
+      } else if start(.rim, deck: deck, on: assignment, value: value, until: deadline(for: latest)) == .accepted {
         deck.motion = nil
       }
     } else if let gesture = deck.held, !gesture.top, let until = gesture.motionUntil, now >= until {
@@ -1026,30 +1055,193 @@ final class FLX4TransportControl {
     if left.assignment != nil { left.assignment = updated }
   }
 
+  struct PointerKey: Equatable {
+    let start: FLX4TraversalKey
+    let assignment, contact: UInt64
+    let top, playing: Bool
+  }
+
+  enum PointerAction: String { case begin, turn, contact, end, cancel }
+  private struct PointerContact {
+    let key: PointerKey
+    let epoch: UUID
+    var anchor: FLX4TraversalKey
+    var until: UInt64
+  }
+
+  private func admitsPointer(_ deck: GestureLane, _ pointer: PointerContact) -> Bool {
+    nanos(clock()) < pointer.until && inbox.admitsPointer(pointer.epoch, onRight: deck.right)
+  }
+
+  private func finishPointer(_ deck: GestureLane, cancel: Bool) {
+    deck.pointer = nil
+    if let held = deck.held {
+      deck.held?.terminal = held.top ? (cancel ? .cancel : .end) : .rimReturn
+      flushTerminal(deck) // BUSY leaves the exact terminal on the shared retry lane.
+    }
+  }
+
+  // Called only under withOwnedDriver. The pointer never becomes a MIDI
+  // packet. It borrows the same gesture counter, terminal and signed driver.
+  func desktopJog(_ key: PointerKey, right useRight: Bool, action: PointerAction,
+                  epoch: UUID?, at stamp: UInt64, value: Double, sample: sq_transport_snapshot_v1?,
+                  beginSequence: () -> UInt64) -> [String: Any] {
+    dispatchPrecondition(condition: .onQueue(lane))
+    let deck = useRight ? right : left
+    let no = ["status": "refused"], busy = ["status": "pending"]
+    let now = nanos(clock())
+    if action == .end || action == .cancel {
+      guard deck.pointer?.key == key else {
+        if deck.pointer == nil { spendJogAttempt(key, right: useRight) }
+        return no
+      }
+      finishPointer(deck, cancel: action == .cancel)
+      return ["status": "released"]
+    }
+    guard let epoch, let driver, !driverRevoked, !leftTransaction,
+      !(useRight && rightParked), now >= stamp, now - stamp < Self.rimIdleNs,
+      inbox.admitsPointer(epoch, onRight: useRight), let t = sample else { return no }
+    guard t.completed_structural_sequence >= t.accepted_structural_sequence else { return busy }
+    if action == .begin {
+      guard deck.pointer == nil, key.contact > deck.lastPointer, !deck.wantsTop,
+        deck.attempt?.key == key, deck.attempt?.epoch == epoch,
+        deck.held == nil, deck.motion == nil, t.top_gesture == 0, t.rim_gesture == 0,
+        t.traversal_revision == key.start.traversal, (t.playing != 0) == key.playing else { return no }
+      if useRight {
+        guard let input = driver.deckBInput(), input.anchor == key.start,
+          !key.top || input.topEnabled else { return no }
+        rightInput = input
+        deck.assignment = input.assignment
+        deck.lastGesture = max(deck.lastGesture, input.lastGesture)
+      }
+      guard let a = deck.assignment, a.source == key.start.source, a.generation == key.start.generation,
+        (a.playback == .playing) == key.playing else { return no }
+      deck.pointer = PointerContact(key: key, epoch: epoch, anchor: key.start, until: stamp + 750_000_000)
+      if key.top {
+        let result = start(.begin, deck: deck, on: a, value: 0, until: nil)
+        if result != .accepted {
+          deck.pointer = nil
+          if useRight && result == .busy { return busy }
+          return no
+        }
+        deck.pointer?.anchor.traversal = useRight ? rightInput!.anchor.traversal : beginSequence()
+      }
+    } else {
+      guard let pointer = deck.pointer, pointer.key == key, pointer.epoch == epoch,
+        admitsPointer(deck, pointer), let a = deck.assignment else { return no }
+      guard t.traversal_revision == pointer.anchor.traversal else {
+        if t.completed_structural_sequence < pointer.anchor.traversal { return busy }
+        finishPointer(deck, cancel: true); return no
+      }
+      if action == .contact {
+        // A sub-detent arc renews only this paused rim, never a seek or rate.
+        guard !key.top, !key.playing, t.playing == 0, t.top_gesture == 0, t.rim_gesture == 0 else { return no }
+      } else if key.top {
+        guard let held = deck.held, t.top_gesture == held.id else { return no }
+        guard send(.move, to: held, deck: deck, order: held.order + 1, time: stamp, value: value) == .accepted else { return busy }
+        deck.held?.order += 1
+        deck.held?.motionUntil = stamp + Self.topStopNs
+      } else if key.playing {
+        guard t.playing != 0 else { finishPointer(deck, cancel: true); return no }
+        let speed = min(4, max(0.25, a.baseSpeed * (1 + value)))
+        if let held = deck.held {
+          guard held.terminal == nil,
+            send(.rim, to: held, deck: deck, order: held.order + 1, value: speed) == .accepted else { return busy }
+          deck.held?.order += 1
+          deck.held?.motionUntil = stamp + Self.rimIdleNs
+        } else if start(.rim, deck: deck, on: a, value: speed, until: stamp + Self.rimIdleNs) != .accepted { return busy }
+      } else {
+        let turn = driver.navigatePausedRim(a, anchor: pointer.anchor, right: useRight, detents: [Int(value)]) {
+          admitsPointer(deck, pointer)
+        }
+        if turn.result == SQ_TRANSPORT_BUSY { return busy }
+        guard turn.result == SQ_TRANSPORT_OK else { return no }
+        if turn.sequence != 0 {
+          deck.pointer?.anchor.traversal = turn.sequence
+          if useRight {
+            rightInput?.anchor.traversal = turn.sequence
+            inbox.setRimKey(rightInput?.anchor, right: true, notBefore: clock())
+          } else if let anchor = deck.pointer?.anchor { publishPrimaryRim(anchor) }
+        }
+      }
+      deck.pointer?.until = stamp + 750_000_000
+    }
+    guard let anchor = deck.pointer?.anchor else { return no }
+    return ["status": "accepted", "acceptedTraversal": Int64(clamping: anchor.traversal)]
+  }
+
+  // Reserve the full key before preflight. BUSY may retry this contact on
+  // the same route; admission, definitive refusal or its terminal spends it.
+  func recordJogAttempt(_ key: PointerKey, right useRight: Bool, action: PointerAction, epoch: UUID?) -> Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    let deck = useRight ? right : left
+    guard deck.pointer == nil, key.contact > deck.lastPointer else { return false }
+    if let prior = deck.attempt {
+      if prior.key == key { return action == .begin && prior.epoch == epoch }
+      guard key.contact > prior.key.contact else { return false }
+      // A hardware hold can outlive a missing Begin. Reserve its Cancel
+      // independently, but never overwrite a desktop receipt still owed.
+      if !useRight, !prior.published, prior.key.assignment == key.assignment,
+        prior.key.start.outputEpoch == key.start.outputEpoch { return false }
+    }
+    deck.attempt = (key, epoch, false)
+    return true
+  }
+
+  func spendJogAttempt(_ key: PointerKey, right useRight: Bool) {
+    dispatchPrecondition(condition: .onQueue(lane))
+    let deck = useRight ? right : left
+    guard deck.attempt?.key == key else { return }
+    deck.lastPointer = key.contact
+  }
+
+  var deckBPointerActive: Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return right.pointer != nil
+  }
+
+  var primaryJogIdle: Bool {
+    dispatchPrecondition(condition: .onQueue(lane))
+    return left.pointer == nil && left.held == nil
+  }
+
+  func publishRetiredPrimaryJog(_ t: sq_transport_snapshot_v1, assignment: UInt64) -> Int64? {
+    guard primaryJogIdle, let key = left.attempt?.key, key.contact == left.lastPointer,
+      key.assignment == assignment, key.start.outputEpoch == t.output_stream_epoch,
+      key.start.source == t.source_id, key.start.generation == t.generation else { return nil }
+    left.attempt?.published = true
+    return Int64(key.contact)
+  }
+
+  var pointerTime: UInt64 { nanos(clock()) }
+
   private func deadline(for intent: Intent) -> UInt64 {
     intent.time + (intent.kind == .top ? Self.topIdleNs : Self.rimIdleNs)
   }
 
+  private enum GestureResult { case accepted, busy, refused }
+
   @discardableResult
-  private func start(_ op: Op, deck: GestureLane, on assignment: Assignment, value: Double, until: UInt64?) -> Bool {
-    guard deck.lastGesture < UInt64.max else { return false }
+  private func start(_ op: Op, deck: GestureLane, on assignment: Assignment, value: Double, until: UInt64?) -> GestureResult {
+    guard deck.lastGesture < UInt64.max else { return .refused }
     var gesture = Held(assignment: assignment, id: deck.lastGesture + 1, top: op == .begin,
                        anchor: deck.right ? rightInput?.anchor : nil, motionUntil: until)
-    guard send(op, to: gesture, deck: deck, order: gesture.order, value: value) else { return false }
+    let result = send(op, to: gesture, deck: deck, order: gesture.order, value: value)
+    guard result == .accepted else { return result }
     if deck.right { gesture.anchor = rightInput?.anchor }
     deck.lastGesture = gesture.id
     deck.held = gesture
-    return true
+    return .accepted
   }
 
   private func flushTerminal(_ deck: GestureLane) {
     guard let gesture = deck.held, let terminal = gesture.terminal else { return }
-    if send(terminal, to: gesture, deck: deck, order: gesture.order + 1) { deck.held = nil }
+    if send(terminal, to: gesture, deck: deck, order: gesture.order + 1) == .accepted { deck.held = nil }
   }
 
   private func send(_ op: Op, to gesture: Held, deck: GestureLane, order: UInt64,
-                    time: UInt64 = 0, value: Double = 0) -> Bool {
-    guard let driver else { return false }
+                    time: UInt64 = 0, value: Double = 0) -> GestureResult {
+    guard let driver else { return .refused }
     let a = gesture.assignment
     let command = sq_transport_command_v1(source_id: a.source, generation: a.generation,
       gesture: gesture.id, event_order: order, event_time_ns: time, value: value,
@@ -1057,9 +1249,12 @@ final class FLX4TransportControl {
     let terminal = op == .end || op == .cancel || op == .rimReturn
     // Invalidation can clear the inbox after take() has handed us a batch.
     // Only a terminal may still use its captured lease after that cutoff.
-    if !terminal {
-      guard let binding, inbox.isCurrent(binding, right: deck.right) else { return false }
+    func admitted() -> Bool {
+      if terminal { return true }
+      if let pointer = deck.pointer { return admitsPointer(deck, pointer) }
+      return binding.map { inbox.isCurrent($0, right: deck.right) } == true
     }
+    guard admitted() else { return .refused }
     func refusedCueGrab(_ result: sq_transport_result) -> Bool {
       guard result == SQ_TRANSPORT_JOG_CUE_CONFLICT, op == .begin || op == .rim else { return false }
       // Inbox owns the down tombstone until Up. Drop this intent, not the lease.
@@ -1067,8 +1262,8 @@ final class FLX4TransportControl {
       return true
     }
     if deck.right {
-      guard let anchor = gesture.anchor else { return false }
-      guard terminal || rightInput?.anchor == anchor else { return false }
+      guard let anchor = gesture.anchor else { return .refused }
+      guard terminal || rightInput?.anchor == anchor else { return .refused }
       let expires: UInt64?
       switch op {
       case .begin: expires = deck.downTime.map { $0 + Self.rimIdleNs }
@@ -1077,33 +1272,31 @@ final class FLX4TransportControl {
       case .end, .cancel, .rimReturn: expires = nil
       }
       let receipt = driver.submitDeckBJog(anchor, command: command) {
-        terminal || ((expires.map { nanos(clock()) < $0 } ?? true) &&
-          binding.map { inbox.isCurrent($0, right: true) } == true)
+        (expires.map { nanos(clock()) < $0 } ?? true) && admitted()
       }
       if receipt.result == SQ_TRANSPORT_OK {
         if op == .begin {
           rightInput?.anchor.traversal = receipt.sequence
           inbox.setRimKey(rightInput?.anchor, right: true, notBefore: clock())
         }
-        return true
+        return .accepted
       }
-      if refusedCueGrab(receipt.result) { return false }
-      if receipt.result != SQ_TRANSPORT_BUSY {
-        // B never revokes or submits to A. A definitive B refusal retires
-        // the gesture and requires a physical release before a fresh grab.
-        retireRight()
-        // Only stale native custody proves there is no terminal left to send.
-        if terminal || receipt.result == SQ_TRANSPORT_STALE_SOURCE ||
-          receipt.result == SQ_TRANSPORT_STALE_GESTURE { deck.held = nil }
-      }
-      return false
+      if refusedCueGrab(receipt.result) { return .refused }
+      if receipt.result == SQ_TRANSPORT_BUSY { return .busy }
+      // B never revokes or submits to A. A definitive B refusal retires
+      // the gesture and requires a physical release before a fresh grab.
+      retireRight()
+      // Only stale native custody proves there is no terminal left to send.
+      if terminal || receipt.result == SQ_TRANSPORT_STALE_SOURCE ||
+        receipt.result == SQ_TRANSPORT_STALE_GESTURE { deck.held = nil }
+      return .refused
     }
     let result = driver.submitJog(owner: a.owner, command: command) {
-      terminal || binding.map { inbox.isCurrent($0, right: false) } == true
+      admitted()
     }
-    if result == SQ_TRANSPORT_OK { return true }
-    if result == SQ_TRANSPORT_BUSY { return false }
-    if refusedCueGrab(result) { return false }
+    if result == SQ_TRANSPORT_OK { return .accepted }
+    if result == SQ_TRANSPORT_BUSY { return .busy }
+    if refusedCueGrab(result) { return .refused }
     // A stale/invalid/bad-state response is not a cue to retry on the new source or
     // to go back to legacy playback. Fail closed and transfer drain to the driver.
     retireAssignment()
@@ -1112,7 +1305,7 @@ final class FLX4TransportControl {
     driverRevoked = true
     inbox.retireMixerStrips()
     driver.revokeJogDriver(failure: result)
-    return false
+    return .refused
   }
 
   static func hostNanos(_ ticks: MIDITimeStamp) -> UInt64 {
@@ -1302,6 +1495,13 @@ final class FLX4TransportControl {
       let result = submit()
       if let id, result == SQ_TRANSPORT_OK { spentCue[slot] = id }
       return result
+    }
+
+    func admitsPointer(_ epoch: UUID, onRight: Bool) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return inputForeground && inputRouted && !legacy && hotCueEpoch == epoch &&
+        !(onRight ? right : left).physicalContact
     }
 
     var routedHotCueEpoch: UUID? {
@@ -1908,6 +2108,7 @@ final class FLX4TransportControl {
     private(set) var armed = false
     private var top = false
     var hasJog: Bool { !intents.isEmpty }
+    var physicalContact: Bool { contact != .up || hasJog }
 
     func configure(armed: Bool, top: Bool, notBefore: MIDITimeStamp, newBinding: Bool) {
       if newBinding {

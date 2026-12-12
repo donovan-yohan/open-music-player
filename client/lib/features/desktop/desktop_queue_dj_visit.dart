@@ -137,7 +137,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
           ?.refresh();
 
   VoidCallback? pflAction(MacosSignedQueuePfl cue,
-      {SignedQueueFLX4Command? physical}) {
+      {SignedQueueFLX4Command? physical, double? blend}) {
     final epoch = _mixerViewEpoch, input = _inputEpoch;
     return cue.action(
         () =>
@@ -147,6 +147,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
             input == _inputEpoch &&
             identical(_pfl[cue.slot], cue),
         () => _refreshPflPeer(cue.slot),
+        blend: blend,
         physical: physical);
   }
 

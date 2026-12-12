@@ -136,6 +136,7 @@ struct SignedQueueNativeAPI {
 
     let open: Open
     let read: Read
+    let blendSubmit: Mixer.Submit?
   }
 
   typealias LoopRangeSubmit = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_loop_command_v1>, Double, Double, UnsafeMutablePointer<UInt64>) -> sq_transport_result
@@ -186,6 +187,8 @@ struct SignedQueueNativeAPI {
   var entrancePlay: EntrancePlay? = nil
   typealias PollPlay = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_play_snapshot_v1>) -> sq_transport_result
   var pollPlay: PollPlay? = nil
+  typealias ReadMeters = @convention(c) (OpaquePointer, UInt64, UnsafeMutablePointer<sq_transport_meters_v1>) -> sq_transport_result
+  var readMeters: ReadMeters? = nil
 
   struct Replacement {
     typealias Stage = @convention(c) (OpaquePointer, UInt64, UnsafePointer<sq_transport_replacement_key_v1>, Int32, Double) -> sq_transport_result
@@ -273,7 +276,8 @@ struct SignedQueueNativeAPI {
     }
     let headphoneRoute = mixer.flatMap { _ in
       try? HeadphoneRoute(open: symbol("sq_transport_open_headphones_v1", HeadphoneRoute.Open.self),
-        read: symbol("sq_transport_route_read_v1", HeadphoneRoute.Read.self))
+        read: symbol("sq_transport_route_read_v1", HeadphoneRoute.Read.self),
+        blendSubmit: try? symbol("sq_transport_mixer_pfl_blend_submit_v1", Mixer.Submit.self))
     }
     let manualLoop = twoSlot.flatMap { _ in
       try? ManualLoop(submit: symbol("sq_transport_loop_submit_v1", ManualLoop.Submit.self),
@@ -313,6 +317,7 @@ struct SignedQueueNativeAPI {
     }
     api.entrancePlay = try? symbol("sq_transport_entrance_play_submit_v1", EntrancePlay.self)
     api.measureWave = try? symbol("sq_transport_measure_waveform_fd_v1", MeasureWave.self)
+    api.readMeters = try? symbol("sq_transport_read_meters_v1", ReadMeters.self)
     api.measureSpectralWave = try? symbol("sq_transport_measure_waveform_fd_v2", MeasureSpectralWave.self)
     api.pollPlay = twoSlot.flatMap { _ in
       try? symbol("sq_transport_poll_play_v1", PollPlay.self)
@@ -1028,7 +1033,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private struct PFLAdmission {
     let key: Queue.PFLKey
     let sequence: UInt64
-    let enabled: Bool
+    let target: Queue.PFLTarget
   }
 
   private struct PFLSettlement {
@@ -1036,7 +1041,11 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let frontier: Int64
     let applied: Bool
 
-    var enabled: Bool { applied && admission.enabled }
+    var enabled: Bool { applied && admission.target == .cue(true) }
+    var blend: Double {
+      if applied, case .blend(let value) = admission.target { return value }
+      return 0
+    }
   }
 
   private enum PendingTraversal {
@@ -1073,10 +1082,15 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     // return can leave both B's mode and traversal looking exactly as before.
     var peerRevision: UInt64 = 1
     var peerSequence: UInt64 = 0
+    var jogTerminalSequence: UInt64 = 0
 
-    func recordPeerCommand(_ sequence: UInt64) {
+    func recordPeerCommand(_ sequence: UInt64, operation: UInt32? = nil) {
       peerRevision += 1
       peerSequence = max(peerSequence, sequence)
+      if let operation, operation == SQ_TRANSPORT_TOP_END || operation == SQ_TRANSPORT_TOP_CANCEL ||
+        operation == SQ_TRANSPORT_RIM_RETURN {
+        jogTerminalSequence = sequence
+      }
     }
 
     init(_ source: Queue.DeckBSource, _ fileLease: AnyObject, base: Double, playedTicket: String?) {
@@ -1143,9 +1157,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private var hasFile = false
   private var detaching = false
   private var starting = false
-  private var primaryAssignment: UInt64?
+  private(set) var primaryAssignment: UInt64?
   private var primaryOutputEpoch: UInt64?
   private var primaryPlayAdmitted = false
+  private(set) var primaryScratchSequence: UInt64 = 0
   private var stagedCuePresses: [UInt32: (command: sq_transport_hotcue_command_v1, contact: UUID?, desktopInput: UUID?)] = [:]
   private var cueAdmissions: [UInt32: (sq_transport_hotcue_command_v1, UInt64, UUID?)] = [:]
   private var closing = false
@@ -1178,6 +1193,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
   private var desktopMixerPriorityUntil = DispatchTime(uptimeNanoseconds: 0)
   private var pflClearedThrough: UInt64 = 0
   private var settledPFL: [UInt32: PFLSettlement] = [:]
+  private var settledBlend: PFLSettlement?
   private(set) var failure: SignedQueueError?
   private(set) var extent: (rate: UInt32, frames: UInt64)?
   private(set) var playing = false
@@ -1186,6 +1202,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   var supportsDeckB: Bool { api.twoSlot != nil }
   var supportsPflInput: Bool { headphoneOutput != nil && api.headphoneRoute != nil }
+  var supportsPflBlend: Bool { supportsPflInput && api.headphoneRoute?.blendSubmit != nil }
   var supportsMixerGain: Bool { api.mixer?.gainSubmit != nil }
   var supportsEntrance: Bool { supportsStraightPlay && api.entrancePlay != nil && api.mixer?.entranceSubmit != nil }
 
@@ -1439,7 +1456,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
 
   private func hasManualPFL(slot: UInt32, source: Queue.DeckBSource, epoch: UInt64) -> Bool {
     let key = Queue.PFLKey(slot: slot, source: source, epoch: epoch)
-    if case .phones(let pending) = pendingMixer, pending.key == key { return true }
+    if case .phones(let pending) = pendingMixer, pending.key == key, case .cue = pending.target { return true }
     return settledPFL[slot]?.admission.key == key
   }
 
@@ -1482,6 +1499,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let result = api.control(host, owner, &command, &sequence)
     if result == SQ_TRANSPORT_OK, sequence != 0 {
       if owner == self.owner { withdrawStems() }
+      if command.operation == SQ_TRANSPORT_TOP_BEGIN { primaryScratchSequence = sequence }
       recordManualMotion(command.operation)
     }
     if result == SQ_TRANSPORT_OK, sequence != 0, command.operation == SQ_TRANSPORT_SET_BASE_SPEED {
@@ -1684,10 +1702,15 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "missingPcm": f.flags & UInt32(SQ_TRANSPORT_FILE_NO_DATA) != 0,
       "renderedFrames": Int64(clamping: t.rendered_frames),
       "structuralSequence": Int64(clamping: t.completed_structural_sequence)]
+    wire["jogSettled"] = t.top_gesture == 0 && t.rim_gesture == 0 &&
+      t.completed_structural_sequence >= t.accepted_structural_sequence
     if sample.appliedPlaySequence != 0 { wire["appliedPlaySequence"] = Int64(exactly: sample.appliedPlaySequence) }
     if straightPlayVetoed { wire["straightPlayVetoed"] = true }
     if activating, api.mixer?.eqSubmit != nil { wire["mixerEqVersion"] = 1 }
-    if activating, api.twoSlot != nil { wire["djDeckFrameVersion"] = 1 }
+    if activating, api.twoSlot != nil {
+      wire["djDeckFrameVersion"] = 1
+      wire["djDeckJogVersion"] = 1
+    }
     if activating, api.canMeasureWave { wire["djDeckPeaksVersion"] = 1 }
     return wire
   }
@@ -1764,23 +1787,22 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return (waveInput, api, extent.rate, extent.frames)
   }
 
+  func ownsDesktopDeck(_ key: SignedQueueTransport.PrimaryKey, slot: UInt32, assignment: UInt64) -> Bool {
+    guard primaryOutputEpoch == key.epoch else { return false }
+    if slot == Self.slotA { return primaryKey == key && primaryAssignment == assignment }
+    guard let b = standby, b.reachedReady, !b.retiring else { return false }
+    return b.source == key.source && b.assignment == assignment
+  }
+
   // One native callback sample on the existing output owner. The source cursor
   // is never derived from the listening clock or from a transport command ACK.
   func desktopDeck(_ key: SignedQueueTransport.PrimaryKey, slot: UInt32, assignment: UInt64,
-                   speed: Double?, expectedTempoSequence: UInt64?,
-                   canSubmitTempo: () -> Bool) throws -> [String: Any] {
+                   speed: Double?, expectedTempoSequence: UInt64?, canSubmitTempo: () -> Bool,
+                   jogInput: ((sq_transport_snapshot_v1) -> [String: Any])? = nil) throws -> [String: Any] {
     guard let host, let v2 = api.twoSlot, !closing, failure == nil,
-      primaryOutputEpoch == key.epoch else { throw SignedQueueError("stale_source") }
+      ownsDesktopDeck(key, slot: slot, assignment: assignment) else { throw SignedQueueError("stale_source") }
     let pending: [String: Any] = ["status": "pending"]
-    let peer: Standby?
-    if slot == Self.slotA {
-      guard primaryKey == key, primaryAssignment == assignment else { throw SignedQueueError("stale_source") }
-      peer = nil
-    } else {
-      guard let b = standby, b.reachedReady, !b.retiring, b.source == key.source,
-        b.assignment == assignment else { throw SignedQueueError("stale_source") }
-      peer = b
-    }
+    let peer = slot == Self.slotA ? nil : standby
     let preflight = try pollBothWithPlay(host, v2)
     // Main can retire the captured route while the owner's native read is in
     // flight. Refuse even a busy result so it cannot offer a stale retry.
@@ -1807,6 +1829,10 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       reconcileBTraversal(b, read)
       let status = try observeB(b, read, appliedPlaySequence: poll.applied_play_sequences.1)
       observeDeckBInput(b, status)
+    }
+    if let jogInput {
+      guard !t.cueHeld else { return ["status": "refused"] }
+      return jogInput(t)
     }
     let target = peer?.base ?? baseRate
     let rateSequence = peer?.tempoSequence ?? tempoSequence
@@ -1859,6 +1885,31 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     // Zero is the initial base. Never pair an unacknowledged sequence with the prior base.
     if completed { sample["tempoSequence"] = Int64(exactly: rateSequence) }
     if t.top_gesture != 0 { sample["scratchTraversal"] = Int64(exactly: t.traversal_revision) }
+    // One coherent pair per A cursor read. A skipped or older meter image
+    // cannot veto a cursor sample or introduce another command/poll lane.
+    var meters = sq_transport_meters_v1()
+    if slot == Self.slotA, let measure = api.readMeters, measure(host, owner, &meters) == transportOK,
+      meters.output_stream_epoch == t.output_stream_epoch, meters.rendered_frames == t.rendered_frames,
+      meters.structural_sequence == t.completed_structural_sequence {
+      let b = poll.snapshot.slots.1
+      func peak(_ p: sq_transport_peak_v1) -> [String: Any] {
+        ["left": p.left, "right": p.right, "displayLeft": p.display_left,
+         "displayRight": p.display_right, "clip": Int64(p.clip_mask)]
+      }
+      var wire: [String: Any] = ["end": Int64(clamping: meters.rendered_frames),
+        "a": peak(meters.a), "master": peak(meters.master)]
+      if b.transport.source_id != 0 {
+        guard b.transport.source_id == b.transport.accepted_source_id,
+          b.transport.generation == b.transport.accepted_generation,
+          b.file.source_id == b.transport.source_id, b.file.generation == b.transport.generation,
+          b.file.assignment_sequence > 0, b.file.assignment_sequence <= meters.structural_sequence,
+          b.file.phase != SQ_TRANSPORT_FILE_FAILED else { return sample }
+        wire["b"] = peak(meters.b)
+        wire["peer"] = [Int64(clamping: b.transport.source_id), Int64(clamping: b.transport.generation),
+          Int64(clamping: b.file.assignment_sequence)]
+      }
+      sample["metersV1"] = wire
+    }
     return sample
   }
 
@@ -2144,9 +2195,14 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       // prove that either previously applied indication is still current.
       if !applied {
         settledPFL.removeAll()
+        settledBlend = nil
         pflClearedThrough = admission.sequence
       }
-      settledPFL[admission.key.slot] = PFLSettlement(admission: admission, frontier: frontier, applied: applied)
+      let result = PFLSettlement(admission: admission, frontier: frontier, applied: applied)
+      switch admission.target {
+      case .cue: settledPFL[admission.key.slot] = result
+      case .blend: settledBlend = result
+      }
     }
     pendingMixer = nil
     return true
@@ -2227,26 +2283,42 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     let phonesPending: PFLAdmission?
     if case .phones(let pending) = pendingMixer { phonesPending = pending } else { phonesPending = nil }
     let last = settledPFL[slot].flatMap { $0.admission.key == key ? $0 : nil }
+    let blend = settledBlend.flatMap { $0.admission.key == key ? $0 : nil }
     var wire: [String: Any] = ["outputEpoch": epoch, "sourceId": Int64(id.source), "generation": Int64(id.generation)]
     switch request {
     case .state:
       wire["status"] = "ready"
       wire["enabled"] = last?.enabled ?? false
       if phonesPending == nil { wire["stateSequence"] = Int64(max(pflClearedThrough, last?.admission.sequence ?? 0)) }
-    case .submit(_, let enabled):
+      if slot == Self.slotA, supportsPflBlend, phonesPending == nil {
+        wire["pflBlendVersion"] = 1
+        wire["masterShare"] = blend?.blend ?? 0.0
+        wire["blendSequence"] = Int64(max(pflClearedThrough, blend?.admission.sequence ?? 0))
+      }
+    case .submit(_, let target):
       guard canSubmit else { return pending }
       guard journalSettled else { yieldPhysicalToDesktop(); return pending }
       var command = sq_transport_mixer_command_v1()
       command.output_stream_epoch = key.epoch
-      command.operation = UInt32(SQ_TRANSPORT_MIXER_PFL)
       command.slot = slot
-      command.value = enabled ? 1 : 0
+      let submit: SignedQueueNativeAPI.Mixer.Submit
+      switch target {
+      case .cue(let enabled):
+        submit = mixer.submit
+        command.operation = UInt32(SQ_TRANSPORT_MIXER_PFL)
+        command.value = enabled ? 1 : 0
+      case .blend(let value):
+        guard let write = route.blendSubmit else { return unavailable }
+        submit = write
+        command.operation = UInt32(SQ_TRANSPORT_MIXER_PFL_BLEND)
+        command.value = value
+      }
       let assignment = sq_transport_mixer_assignment_v1(source_id: id.source, generation: id.generation)
       if slot == Self.slotA { command.slots.0 = assignment } else { command.slots.1 = assignment }
       let submitted: Int64?
       do {
-        submitted = try submitMixer(host, mixer, &command, admit: admit) {
-          .phones(PFLAdmission(key: key, sequence: $0, enabled: enabled))
+        submitted = try submitMixer(host, mixer, &command, submit: submit, admit: admit) {
+          .phones(PFLAdmission(key: key, sequence: $0, target: target))
         }
       } catch let error as SignedQueueError where error.nativeResult == UInt32(SQ_TRANSPORT_ROUTE_UNAVAILABLE) {
         return unavailable
@@ -2254,13 +2326,15 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       guard let submitted else { return pending }
       wire["status"] = "submitted"
       wire["sequence"] = submitted
-    case .observe(_, let sequence):
+    case .observe(_, let sequence, let isBlend):
       if phonesPending?.key == key, phonesPending?.sequence == sequence { return pending }
-      guard let last, last.admission.sequence == sequence else { return ["status": "superseded"] }
-      wire["status"] = last.applied ? "applied" : "refused"
+      guard let result = isBlend ? blend : last, result.admission.sequence == sequence else { return ["status": "superseded"] }
+      wire["status"] = result.applied ? "applied" : "refused"
       wire["sequence"] = Int64(sequence)
-      wire["structuralSequence"] = last.frontier
-      if last.applied { wire["enabled"] = last.enabled }
+      wire["structuralSequence"] = result.frontier
+      if result.applied {
+        if isBlend { wire["masterShare"] = result.blend } else { wire["enabled"] = result.enabled }
+      }
     }
     return wire
   }
@@ -2884,7 +2958,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     withdrawStems()
     let result = v2.control(host, owner, Self.slotB, &argument, &sequence)
     if result == transportOK, sequence != 0 {
-      b.recordPeerCommand(sequence)
+      b.recordPeerCommand(sequence, operation: op)
       recordManualMotion(op)
       if op == SQ_TRANSPORT_RIM_RETURN { b.traversalRimReturn = nil }
       if op == SQ_TRANSPORT_TOP_BEGIN { b.midiAnchor?.traversal = sequence }
@@ -2910,7 +2984,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     guard case .cursor(let cursor) = status, cursor.completed >= cursor.traversal,
       cursor.traversal >= (b.midiAnchor?.traversal ?? 0) else { return }
     let t = cursor.native
-    let inGesture = t.top_gesture != 0 || t.rim_gesture != 0
+    let inGesture = cursor.inGesture
     if let ordinary = b.ordinary {
       guard cursor.completed >= ordinary.sequence, !inGesture else { return }
       switch ordinary.action {
@@ -3204,7 +3278,9 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       r.outgoing = nil
       r.drained = true
       settledPFL.removeValue(forKey: Self.slotA)
-      r.ready = .init(source: r.key.candidate, extent: size, ready: true, assignmentSequence: sequence, native: t)
+      settledBlend = nil
+      r.ready = .init(source: r.key.candidate, extent: size, ready: true, assignmentSequence: sequence,
+                      native: t, inGesture: false)
       update = assignment.map { .ready($0) }
       return update
     }
@@ -3374,7 +3450,7 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       }
       result = v2.control(host, owner, slot, &command, &sequence)
       if result == transportOK, sequence != 0 {
-        b.recordPeerCommand(sequence)
+        b.recordPeerCommand(sequence, operation: command.operation)
         switch action {
         case .jog:
           b.lastGesture = max(b.lastGesture, command.gesture)
@@ -3456,13 +3532,16 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
         t.top_gesture == 0, t.rim_gesture == 0 else { throw SignedQueueError("native_receipt") }
       b.reachedReady = true
     }
+    // The gesture can disappear from the snapshot before its terminal block
+    // returns. A refill ACK is not the End, Cancel or Rim Return receipt.
+    let inGesture = t.top_gesture != 0 || t.rim_gesture != 0 || t.completed_structural_sequence < b.jogTerminalSequence
     let stable = !t.cueHeld && ready && !Sample(transport: t, file: f).eof && t.source_frame < Double(extent.frames) &&
-      t.top_gesture == 0 && t.rim_gesture == 0 && b.ordinary == nil && b.pendingTraversal == nil &&
+      !inGesture && b.ordinary == nil && b.pendingTraversal == nil &&
       t.completed_structural_sequence >= max(t.traversal_revision, b.peerSequence)
     let peer: Queue.PrimaryPeerFence? = stable
       ? .init(revision: b.peerRevision, traversal: t.traversal_revision, playing: t.playing != 0) : nil
     return .cursor(.init(source: id, extent: extent, ready: ready, assignmentSequence: sequence, native: t,
-      primaryPeerFence: peer, appliedPlaySequence: appliedPlaySequence))
+      inGesture: inGesture, primaryPeerFence: peer, appliedPlaySequence: appliedPlaySequence))
   }
 }
 
@@ -3494,6 +3573,7 @@ final class SignedQueueTransport {
     let ready: Bool
     let assignmentSequence: UInt64
     let native: sq_transport_snapshot_v1
+    var inGesture: Bool
     var primaryPeerFence: PrimaryPeerFence? = nil
     var appliedPlaySequence: UInt64 = 0
     var sourceFrame: Double { native.source_frame }
@@ -3625,20 +3705,24 @@ final class SignedQueueTransport {
     let epoch: UInt64
   }
 
+  fileprivate enum PFLTarget: Equatable {
+    case cue(Bool), blend(Double)
+  }
+
   fileprivate enum PFLRequest {
-    case state(UInt32), submit(PFLKey, Bool), observe(PFLKey, UInt64)
+    case state(UInt32), submit(PFLKey, PFLTarget), observe(PFLKey, UInt64, blend: Bool)
 
     var slot: UInt32 {
       switch self {
       case .state(let slot): return slot
-      case .submit(let key, _), .observe(let key, _): return key.slot
+      case .submit(let key, _), .observe(let key, _, _): return key.slot
       }
     }
 
     var key: PFLKey? {
       switch self {
       case .state: return nil
-      case .submit(let key, _), .observe(let key, _): return key
+      case .submit(let key, _), .observe(let key, _, _): return key
       }
     }
   }
@@ -4049,6 +4133,13 @@ final class SignedQueueTransport {
         guard admit() else { throw SignedQueueError("flx4_expired") }
         if case .observe = request {} else { lease.driver.withdrawStems() }
         let result = try lease.driver.deckB(request, fence: fence, admit: admit)
+        // An idle Return can clear the renderer while the pointer is still
+        // down. Observe must not rearm B on a lost Up in that gap.
+        if case .cursor(var cursor) = result, flx4.deckBPointerActive {
+          cursor.inGesture = true
+          cursor.primaryPeerFence = nil
+          return DeckBReceipt.cursor(cursor)
+        }
         if let flx4Intent, case .submitted = result { self.flx4.finishBasicInput(flx4Intent) }
         return result
       }
@@ -4258,7 +4349,7 @@ final class SignedQueueTransport {
       handleStems(method, arguments, reply: reply)
       return true
     }
-    if method == "djDeckFrame" || method == "djDeckTempo" || method == "djDeckPeaks" {
+    if method == "djDeckFrame" || method == "djDeckTempo" || method == "djDeckPeaks" || method == "djDeckJog" {
       handleDesktopDeck(method, arguments, reply: reply)
       return true
     }
@@ -4278,6 +4369,7 @@ final class SignedQueueTransport {
       "deckBAvailability", "deckBStage", "deckBObserve", "deckBCommit", "deckBPlay", "deckBPause", "deckBDetach",
       "mixerState", "mixerSubmit", "mixerEntrance", "mixerStartIncoming", "mixerObserve", "flx4Input", "loopState", "loopSubmit", "loopObserve",
       "hotCueState", "hotCueSubmit", "hotCueObserve", "hotCuePrepare", "hotCueCommit", "hotCueCancel", "pflState", "pflSubmit", "pflObserve", "pflOutputs",
+      "pflBlendSubmit", "pflBlendObserve",
       "transportCueState", "transportCueSubmit", "transportCueObserve", "transportCueCommit", "transportCueCancel"]
     guard known.contains(method) else { return false }
     let completion: Reply = { result in DispatchQueue.main.async { reply(result) } }
@@ -4341,12 +4433,70 @@ final class SignedQueueTransport {
     }
     guard let epoch = id("outputEpoch"), let source = id("sourceId"),
       let generation = id("generation"), let assignment = id("assignmentSequence"),
-      (method != "djDeckTempo" ? f.count == 6 : f.count == (expectedTempoSequence == nil ? 7 : 8) &&
+      (method == "djDeckJog" ? f.count == 12 : method != "djDeckTempo" ? f.count == 6 :
+        f.count == (expectedTempoSequence == nil ? 7 : 8) &&
         speed.map({ (SQ_TRANSPORT_MIN_BASE_SPEED...SQ_TRANSPORT_MAX_BASE_SPEED).contains($0) }) == true) else {
       done(.failure(SignedQueueError("invalid_arguments"))); return
     }
     let slot = UInt32(side == "A" ? SQ_TRANSPORT_SLOT_A : SQ_TRANSPORT_SLOT_B)
     let key = PrimaryKey(epoch: epoch, source: .init(source: source, generation: generation))
+    if method == "djDeckJog" {
+      func flag(_ name: String) -> Bool? {
+        guard let n = f[name] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+      }
+      guard let contact = id("contact"), let traversal = id("traversalRevision"), traversal >= assignment,
+        let name = f["action"] as? String, let action = FLX4TransportControl.PointerAction(rawValue: name),
+        let top = flag("top"), let playing = flag("playing"), let value = numeric("value")?.doubleValue,
+        value.isFinite, (action == .turn ? top ? abs(value) <= 8 : playing ? abs(value) <= 0.20 :
+          (1...45).contains(abs(value)) && value.rounded() == value : value == 0) else {
+        done(.failure(SignedQueueError("invalid_arguments"))); return
+      }
+      let input = flx4.hotCueInputEpoch, stamp = flx4.pointerTime
+      lane.async { [self] in
+        do {
+          guard let lease, lease.token == token else { throw SignedQueueError("stale_lease") }
+          let claim = try deckBClaim(lease)
+          let anchor = FLX4TraversalKey(owner: lease.driver.owner, source: source, generation: generation,
+            outputEpoch: epoch, traversal: traversal)
+          let capture = FLX4TransportControl.PointerKey(start: anchor, assignment: assignment,
+            contact: contact, top: top, playing: playing)
+          guard let result = flx4.withOwnedDriver(claim: claim, { _ in
+            Result<[String: Any], Error> {
+              func submit(_ sample: sq_transport_snapshot_v1?) -> [String: Any] {
+                flx4.desktopJog(capture, right: side == "B", action: action, epoch: input,
+                  at: stamp, value: value, sample: sample, beginSequence: { lease.driver.primaryScratchSequence })
+              }
+              // Only pending leaves the exact reservation retryable. Preflight
+              // can refuse or throw without ever entering desktopJog.
+              var pending = false
+              defer {
+                if action == .begin && !pending { flx4.spendJogAttempt(capture, right: side == "B") }
+              }
+              if action == .begin || (side == "A" && action == .cancel),
+                lease.driver.ownsDesktopDeck(key, slot: slot, assignment: assignment) {
+                let recorded = flx4.recordJogAttempt(capture, right: side == "B", action: action, epoch: input)
+                if !recorded && action == .begin { return ["status": "refused"] }
+                if recorded && side == "A" {
+                  // Keep the cached cursor, but revoke its release authority
+                  // before either snapshot method can serve it again.
+                  lease.lastSnapshot?["jogSettled"] = false
+                  lease.lastSnapshot?["settledJogContact"] = nil
+                }
+              }
+              if action == .end || action == .cancel { return submit(nil) }
+              guard lease.operation == nil else { return ["status": "refused"] }
+              let result = try lease.driver.desktopDeck(key, slot: slot, assignment: assignment, speed: nil,
+                expectedTempoSequence: nil, canSubmitTempo: { false }, jogInput: { submit($0) })
+              pending = result["status"] as? String == "pending"
+              return result
+            }
+          }) else { throw SignedQueueError("stale_lease") }
+          done(.success(f.merging(try result.get()) { _, next in next }))
+        } catch { done(.failure(asError(error))) }
+      }
+      return
+    }
     let tempoRoute: FLX4TransportControl.DesktopTempoRoute?
     if speed != nil {
       guard let route = flx4.captureDesktopTempoRoute() else {
@@ -4544,10 +4694,18 @@ final class SignedQueueTransport {
       if method == "pflState" { return .pfl(.state(slot)) }
       guard let epoch = id("outputEpoch"), let source = id("sourceId"), let generation = id("generation") else { return nil }
       let key = PFLKey(slot: slot, source: DeckBSource(source: source, generation: generation), epoch: epoch)
-      if method == "pflSubmit", let enabled = flag("enabled"), f["sequence"] == nil {
-        return .pfl(.submit(key, enabled))
+      if method == "pflBlendSubmit" || method == "pflBlendObserve" {
+        guard slot == SQ_TRANSPORT_SLOT_A, f.count == 6, f["token"] is String else { return nil }
+        if method == "pflBlendObserve", let sequence = id("sequence") { return .pfl(.observe(key, sequence, blend: true)) }
+        guard method == "pflBlendSubmit", let value = number("masterShare")?.doubleValue,
+              value.isFinite, (0...1).contains(value) else { return nil }
+        return .pfl(.submit(key, .blend(value)))
       }
-      if method == "pflObserve", let sequence = id("sequence"), f["enabled"] == nil { return .pfl(.observe(key, sequence)) }
+      guard f["masterShare"] == nil else { return nil }
+      if method == "pflSubmit", let enabled = flag("enabled"), f["sequence"] == nil {
+        return .pfl(.submit(key, .cue(enabled)))
+      }
+      if method == "pflObserve", let sequence = id("sequence"), f["enabled"] == nil { return .pfl(.observe(key, sequence, blend: false)) }
       return nil
     }
     let transportCue = method.hasPrefix("transportCue")
@@ -5212,7 +5370,7 @@ final class SignedQueueTransport {
       if t.cueHeld { wire["cueAudition"] = true }
       wire["primaryPeerRevision"] = Int64(clamping: cursor.primaryPeerFence?.revision ?? 0)
       if lease.driver.straightPlayVetoed { wire["straightPlayVetoed"] = true }
-      wire["inGesture"] = t.top_gesture != 0 || t.rim_gesture != 0
+      wire["inGesture"] = cursor.inGesture
       wire["outputEpoch"] = Int64(clamping: cursor.outputEpoch)
       wire["traversalRevision"] = Int64(clamping: cursor.traversal)
       wire["structuralSequence"] = Int64(clamping: cursor.completed)
@@ -5318,7 +5476,15 @@ final class SignedQueueTransport {
           if !wasPlaying, lease.driver.playing, let accepted = lease.driver.assignment {
             flx4.acknowledgeAutomaticPrimaryPlay(accepted)
           }
-          return (lease.driver.wire(sample, token: lease.token), wasPlaying && !lease.driver.playing)
+          var wire = lease.driver.wire(sample, token: lease.token)
+          // Stamp only at sample acquisition on the gesture owner. A cached
+          // quiet sample cannot prove that a later same-traversal rim ended.
+          if !flx4.primaryJogIdle || !(sample.ready || sample.eof) {
+            wire["jogSettled"] = false
+          } else if wire["jogSettled"] as? Bool == true {
+            wire["settledJogContact"] = flx4.publishRetiredPrimaryJog(sample.transport, assignment: sample.file.assignment_sequence)
+          }
+          return (wire, wasPlaying && !lease.driver.playing)
         }
       }
       do {
@@ -5370,6 +5536,7 @@ final class SignedQueueTransport {
       if d.supportsNativeCrossfader && d.supportsEntrance { wire["mixInVersion"] = 1 }
       if d.supportsMixerGain { wire["mixerGainVersion"] = 1 }
       if d.supportsPflInput { wire["pflInputVersion"] = 1 }
+      if d.supportsPflBlend { wire["pflBlendVersion"] = 1 }
       wire["flx4BasicInput"] = true
       wire["flx4BrowseVersion"] = 1
       if d.supportsNativeCrossfader { wire["flx4NativeCrossfaderVersion"] = 1 }

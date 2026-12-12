@@ -145,6 +145,29 @@ TransportFile::Plan TransportFile::around(uint64_t frames, double cursor, bool r
   assert(free >= 2 && free < count);
   return *reserve(std::min(center, total - free), free, active);
 }
+TransportFile::Plan TransportFile::refill(const soundq::transport::DeckSnapshot &deck) const {
+  const bool reverse = deck.rate < 0;
+  const auto plan = around(state.source_frames, deck.sourceFrame, reverse, committed);
+  if (!plan.same(committed) || !deck.scratching || !deck.playing || deck.rate == 0 ||
+      committed.count != window_pages) return plan;
+
+  // Budget 180 ms of source travel (144 ms read plus polling and shared
+  // publication margin), capped at one page earlier than the two-page slide.
+  // A forward sample needs its right tap even at an integer cursor.
+  const double travel = std::min(3. * page_frames, .180 * state.source_rate_hz * std::abs(deck.rate));
+  const double remaining = reverse ? deck.sourceFrame - state.window_first_frame :
+      state.window_end_frame - 1 - deck.sourceFrame;
+  if (travel <= 2 * page_frames || remaining > travel ||
+      (reverse ? !committed.first : state.window_end_frame == state.source_frames)) return plan;
+
+  // Reuse three immutable pages. Only the adjacent page needs a worker read.
+  const auto first = reverse ? committed.first - 1 : committed.first + 1;
+  auto next = reserve(first, window_pages, committed);
+  if (!next) return plan;
+  next->ahead = true;
+  return *next;
+}
+
 std::optional<TransportFile::Plan> TransportFile::reserve(uint64_t first, uint32_t count, const Plan &active) {
   Plan plan;
   if (!count || count > plan.slots.size()) return {};

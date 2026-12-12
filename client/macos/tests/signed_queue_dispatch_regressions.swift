@@ -53,6 +53,7 @@ private var calls: (@convention(c) (UInt32) -> UInt32)!
 private var reset: (@convention(c) () -> Int32)!
 private var holdRead: (@convention(c) (UInt32, UInt64, UInt64) -> Void)!
 private var enteredRead: (@convention(c) () -> UInt32)!
+private var finishedRefills: (@convention(c) () -> UInt64)!
 private var sample: (@convention(c) (UInt32) -> Float)!
 private let instrumentation = NSLock()
 private func locked<T>(_ action: () -> T) -> T { instrumentation.lock(); defer { instrumentation.unlock() }; return action() }
@@ -60,6 +61,9 @@ private var stages = [(source: UInt64, generation: UInt64, result: UInt32)]()
 private var controls = [(operation: UInt32, result: UInt32, sequence: UInt64)]()
 private var primaryRim = [(command: sq_transport_command_v1, result: sq_transport_result, sequence: UInt64)]()
 private var traceJog = false
+private var holdRimPolls = false
+private enum FaceRead { case notReady, failed }
+private var nextFaceRead: FaceRead?
 private var jogCalls = [(slot: UInt32, command: sq_transport_command_v1, result: sq_transport_result, sequence: UInt64)]()
 private var usePeerPlayForPrimary = false
 private var file: sq_transport_file_state_v1?
@@ -203,7 +207,18 @@ private func wrap(_ api: API) -> API {
     before?()
     if rejectNextPoll() { return sq_transport_result(SQ_TRANSPORT_BUSY) }
     let result = native.twoSlot!.poll(h, owner, out)
-    if result == SQ_TRANSPORT_OK { recordPoll(out.pointee, h, owner) }
+    if result == SQ_TRANSPORT_OK {
+      recordPoll(out.pointee, h, owner)
+      // desktopDeck preflights via pollPlay. Only the subsequent submit
+      // polls v2 directly, so the passive timer cannot spend this fault.
+      if traceJog, let fault = locked({ defer { nextFaceRead = nil }; return nextFaceRead }) {
+        need(out.pointee.slots.1.file.phase == SQ_TRANSPORT_FILE_READY, "real B file ready before override")
+        switch fault {
+        case .notReady: out.pointee.slots.1.file.flags |= UInt32(SQ_TRANSPORT_FILE_NO_DATA)
+        case .failed: out.pointee.slots.1.file.phase = UInt32(SQ_TRANSPORT_FILE_FAILED)
+        }
+      }
+    }
     return result
   })
   let auditMix: API.Mixer? = traceMix ? api.mixer.map { original in
@@ -246,6 +261,7 @@ private func wrap(_ api: API) -> API {
     replacement: api.replacement, vacantReplacement: api.vacantReplacement)
   wrapped.entrancePlay = api.entrancePlay
   wrapped.masterReader = api.masterReader
+  wrapped.readMeters = api.readMeters
   wrapped.transportCue = api.transportCue
   wrapped.stagedTransportCue = api.stagedTransportCue
   if api.hotCueWindow != nil {
@@ -274,7 +290,8 @@ private func wrap(_ api: API) -> API {
   }
   if api.pollPlay != nil {
     wrapped.pollPlay = { h, owner, out in
-      if rejectNextPoll() || (traceLiveDeck && locked({ liveDeckPollBusy })) {
+      if rejectNextPoll() || (traceLiveDeck && locked({ liveDeckPollBusy })) ||
+          (traceJog && locked({ holdRimPolls && !primaryRim.isEmpty })) {
         return sq_transport_result(SQ_TRANSPORT_BUSY)
       }
       let result = native.pollPlay!(h, owner, out)
@@ -378,6 +395,7 @@ private struct ManualPickPCM {
                  "flx4-pfl", "flx4-pfl-end-master", "flx4-pfl-end-phones", "flx4-basic-legacy-law", "flx4-transport-cue", "flx4-manual-loop", "flx4-crossfader-wake", "flx4-crossfader-stale-continue", "flx4-hotcue", "keyed-flx4-jog", "keyed-flx4-jog-wake",
                  "entrance-stage-eof-b", "entrance-stage-play-first-b", "entrance-pad-eof-b", "entrance-pad-play-first-b",
                  "cue-cutoff-stereo-eof", "cue-cutoff-vacant", "entrance-pending-continue", "flx4-pfl-delayed-up",
+                 "flx4-pfl-blend", "flx4-pfl-blend-legacy",
                  "entrance-eof-a", "entrance-eof-b", "entrance-play-first-a", "entrance-play-first-b",
                  "entrance-packet-first", "entrance-write-first", "entrance-packet-before-start", "cue-mix-before-paired-play", "cue-mix-a", "cue-mix-b", "cue-mix-legacy", "cue-cutoff-held-a", "cue-cutoff-held-b",
                  "cue-cutoff-released-a", "cue-cutoff-released-b",
@@ -387,7 +405,7 @@ private struct ManualPickPCM {
                  "flx4-hotcue-evicted-a-paused", "flx4-hotcue-evicted-a-playing",
                  "flx4-hotcue-evicted-b-paused", "flx4-hotcue-evicted-b-playing",
                  "flx4-hotcue-evicted-b-eof", "flx4-hotcue-evicted-b-cancel", "flx4-hotcue-evicted-b-jog",
-                 "hotcue-lease-renewal", "keyed-flx4-jog-frame"]
+                 "hotcue-lease-renewal", "keyed-flx4-jog-frame", "keyed-desktop-jog", "keyed-jog-collision"]
     need(a.count == 4 && modes.contains(a[1]), "expected a known case, no-HAL bundle and its WAV or fixture directory")
     let mode = a[1]
     let audit: String
@@ -437,12 +455,12 @@ private struct ManualPickPCM {
     let midiA = mode == "keyed-straight-midi-a" || mode == "keyed-straight-midi-a-foreign"
     let wakeJog = mode == "keyed-flx4-jog-wake"
     let jogFrame = mode == "keyed-flx4-jog-frame"
-    let jog = mode == "keyed-flx4-jog" || jogFrame || wakeJog || (keyed && !audit.isEmpty)
+    let jog = mode == "keyed-jog-collision" || mode == "keyed-desktop-jog" || mode == "keyed-flx4-jog" || jogFrame || wakeJog || (keyed && !audit.isEmpty)
     traceJog = mode == "flx4-transport-cue" || jog || wakeMix || !audit.isEmpty || liveDeckFailure
     let flx4Authority = mode == "keyed-flx4-authority"
     let desktopTempoRoute = mode == "keyed-desktop-tempo-route"
     let foreignA = mode == "keyed-straight-midi-a-foreign"
-    let peerFrames = jog ? 32_768 : refillB ? 144_000 : 96
+    let peerFrames = mode == "keyed-desktop-jog" || refillB ? 144_000 : jog ? 32_768 : 96
     if !transportCue && !fourBeat && (keyed || eqCase || gainCase || basic || liveDeckFailure || renewCue) {
       try makeWAV(aURL, frames: evictedCue || renewCue ? 240_000 : eqCase || gainCase || basic || jog ? 32_768 : 4096, peer: false, oscillator: basic)
     }
@@ -475,6 +493,9 @@ private struct ManualPickPCM {
       sample = hook("sq_ffi_test_raw_sample", (@convention(c) (UInt32) -> Float).self)
       holdRead = hook("sq_ffi_test_hold_file_source_read", (@convention(c) (UInt32, UInt64, UInt64) -> Void).self)
       enteredRead = hook("sq_ffi_test_entered_file_read", (@convention(c) () -> UInt32).self)
+      if mode == "keyed-desktop-jog" {
+        finishedRefills = hook("sq_ffi_test_finished_file_refills", (@convention(c) () -> UInt64).self)
+      }
       if refill || midiA || basic || jog || desktopTempoRoute || liveDeckFailure {
         holdSigned = hook("sq_ffi_test_hold_signed", (@convention(c) (UInt32, UInt32) -> Int32).self)
         finishSigned = hook("sq_ffi_test_finish_block", (@convention(c) () -> Void).self)
@@ -591,7 +612,7 @@ private struct ManualPickPCM {
     let active = try activation.get()
     let epoch = number(active, "outputEpoch")
     need(!flx4.mayPublish(batch) && calls(0) == 1 && calls(1) == 1, "explicit fake claim/open/start")
-    if desktopCue || gainCase {
+    if desktopCue || gainCase || liveDeckFailure || mode == "keyed-desktop-jog" {
       // Retire the pre-claim witness binding and admit the actual desktop
       // route after signed activation; pointer writes must not depend on MIDI.
       flx4.setBinding(nil)
@@ -2132,6 +2153,8 @@ private struct ManualPickPCM {
         }
         need(entered.wait(timeout: .now() + 3) == .success, "entered real Runner staging")
         let oldPointer = queue("pflSubmit", select)
+        let blendArgs = k.merging(["masterShare":0.5]) { _, new in new }
+        let oldBlend = mode == "flx4-pfl-blend" ? queue("pflBlendSubmit", blendArgs) : nil
         try route(false)
         let closedPointer = queue("pflSubmit", select)
         try route(true)
@@ -2139,6 +2162,7 @@ private struct ManualPickPCM {
         release.signal()
         wait("both pointer outcomes") { oldPointer() != nil && closedPointer() != nil }
         need(error(oldPointer()!)?.code == "flx4_expired" && error(closedPointer()!)?.code == "flx4_expired", "old and closed desktop PFL cannot cross reopen")
+        if let oldBlend { need(error(oldBlend()!)?.code == "flx4_expired", "blend cannot cross route ABA") }
         need(try frontier() == before, "no native write from either stale pointer")
         // Now retire the route *inside* PFL preflight, after the owner accepted
         // the ingress token. Neither route reply can pass this owner turn.
@@ -2210,6 +2234,91 @@ private struct ManualPickPCM {
         let play = try dispatch("deckBPlay", bWire.merging(["outputEpoch":epoch,"traversalRevision":assignment]) { _,new in new }).get()
         need(status(play)=="submitted", "separate B Play"); tick(256)
         try checkBuses(masterB:false,phonesA:false,phonesB:true,playingB:true)
+        if mode.hasPrefix("flx4-pfl-blend") {
+          let state: Wire = ["token": token, "slot": "A"]
+          let discovery = try dispatch("pflState", state).get()
+          let prior = try frontier()
+          let frameKey = k.merging(["assignmentSequence": number(active, "assignmentSequence")]) { _, new in new }
+          if mode == "flx4-pfl-blend-legacy" {
+            let frame = try dispatch("djDeckFrame", frameKey).get()
+            need(status(frame) == "sample" && (native.readMeters != nil || frame["metersV1"] == nil),
+                 "no meter symbol cannot veto a keyed frame or fabricate a level")
+            let denied = try dispatch("pflBlendSubmit", blendArgs).get()
+            need(active["pflBlendVersion"] == nil && discovery["pflBlendVersion"] == nil &&
+                 discovery["masterShare"] == nil && status(denied) == "unavailable" && denied["sequence"] == nil,
+                 "older image has PFL but no blend capability")
+            need(try frontier() == prior, "unsupported blend cannot enqueue")
+          } else {
+            need(active["pflBlendVersion"] as? Int == 1 && discovery["pflBlendVersion"] as? Int == 1 &&
+                 discovery["masterShare"] as? Double == 0 && number(discovery,"blendSequence") == 0,
+                 "pure cue default and two capability checks")
+            for invalid: Wire in [["slot":"B"], ["masterShare":true], ["masterShare":1.1], ["enabled":true]] {
+              need(error(dispatch("pflBlendSubmit", blendArgs.merging(invalid) { _,new in new }))?.code == "invalid_arguments", "no hybrid or malformed blend")
+            }
+            for (field, reason) in [("generation", "stale_source"), ("outputEpoch", "stale_epoch")] {
+              need(error(dispatch("pflBlendSubmit", blendArgs.merging([field:99]) { _,new in new }))?.code == reason, "stale blend key")
+            }
+            need(try frontier() == prior, "invalid writes preserve frontier")
+            for share in [0.5, 1.0, 0.0] {
+              let post = try dispatch("pflBlendSubmit", k.merging(["masterShare":share]) { _,new in new }).get()
+              let sequence = number(post,"sequence"), read = k.merging(["sequence":number(post,"sequence")]) { _,new in new }
+              need(status(post) == "submitted" && post["masterShare"] == nil, "admission only")
+              need(holdSigned(32,3) == 0, "hold blend before structural ACK")
+              let held = try dispatch("pflBlendObserve", read).get()
+              finishSigned()
+              need(status(held) == "pending", "not acknowledged on snapshot publication")
+              let later = try master(0)
+              try cueAck(bOn,true)
+              let ack = try dispatch("pflBlendObserve", read).get()
+              need(status(ack) == "applied" && number(ack,"sequence") == sequence && number(ack,"structuralSequence") >= sequence &&
+                   ack["masterShare"] as? Double == share && ack["enabled"] == nil, "retained blend receipt")
+              need(try status(dispatch("pflObserve", read).get()) == "superseded", "not a cue receipt")
+              need(try status(mixerAck(later)) == "applied", "retained master receipt")
+              let actual = try dispatch("pflState", state).get()
+              need(number(actual,"blendSequence") == sequence && actual["masterShare"] as? Double == share && actual["enabled"] as? Bool == false,
+                   "blend readback independent of A cue")
+              let pos = locked { (pair!.slots.0.transport.source_frame, pair!.slots.1.transport.source_frame) }
+              tick(64)
+              for i in 0..<64 { for ch in 0..<2 {
+                let a = aPCM.sample(pos.0+Double(i),ch), b = bPCM.sample(pos.1+Double(i),ch)
+                let phones = Float(Double(b)*(1-share) + Double(a)*share)
+                need(sample(UInt32(4*i+ch)).bitPattern == a.bitPattern && sample(UInt32(4*i+2+ch)).bitPattern == phones.bitPattern,
+                     "unchanged A master, B cue blend \(share), sample \(i)/\(ch)")
+              } }
+              if native.readMeters != nil {
+                let frame = try dispatch("djDeckFrame", frameKey).get()
+                let meters = frame["metersV1"] as? Wire
+                let peer = [Int64(bID.source), Int64(bID.generation), assignment]
+                need(meters?["peer"] as? [Int64] == peer, "meters name the playing B assignment")
+                for (lane, field) in [(0, "left"), (1, "right")] {
+                  let peak = (0..<64).reduce(0.0) { max($0, abs(Double(sample(UInt32(4*$1+lane))))) }
+                  need(peak > 0 && (meters?["master"] as? Wire)?[field] as? Double == peak &&
+                       (meters?["a"] as? Wire)?[field] as? Double == peak &&
+                       (meters?["b"] as? Wire)?[field] as? Double == 0, "B cue must not enter \(field) meters")
+                }
+                print("PASS split meters share=\(share) A=returned master, B=0")
+                // No command in this block. The cursor leads the last returned
+                // meter image between transport publication and device return.
+                let end = number(meters!, "end")
+                need(holdSigned(32, 3) == 0, "hold ordinary callback after snapshot publication")
+                let overlap = dispatch("djDeckFrame", frameKey)
+                let published = locked { pair!.slots.0.transport.rendered_frames }
+                finishSigned()
+                let miss = try overlap.get()
+                need(status(miss) == "sample" && miss["sourceFrame"] as? Double == pos.0 + 96 &&
+                     published == end + 32 && miss["metersV1"] == nil, "advanced cursor without stale meters")
+                let settled = try dispatch("djDeckFrame", frameKey).get()
+                let fresh = settled["metersV1"] as? Wire
+                need(status(settled) == "sample" && settled["sourceFrame"] as? Double == pos.0 + 96 &&
+                     fresh?["peer"] as? [Int64] == peer && fresh?["end"] as? Int64 == end + 32,
+                     "same cursor gains its own meter image only after return")
+                print("PASS barrier 3 end=\(end) published=\(published) sample without metersV1, returned end=\(end + 32)")
+              }
+              print("PASS blend share=\(share) sequence=\(sequence) retained across master=\(later) 64 exact four-channel frames")
+            }
+          }
+          try checkBuses(masterB:false,phonesA:false,phonesB:true,playingB:true)
+        }
         let pageKey = leased.merging(["outputEpoch":epoch]) { _,new in new }
         func playedTickets() throws -> [String] {
           let page = try dispatch("playedRead", pageKey).get()
@@ -3688,6 +3797,471 @@ private struct ManualPickPCM {
         need(status(reply) == "cursor", "exact wire B cursor, got \(reply)")
         return locked { pair! }
       }
+      if mode == "keyed-desktop-jog" {
+        need(active["djDeckJogVersion"] as? Int == 1, "jog capability")
+        let apcm = try ManualPickPCM(aURL), bpcm = try ManualPickPCM(bURL)
+        func pointer(_ side: String, _ contact: Int, top: Bool, playing: Bool, traversal: Int64) -> Wire {
+          var fields: Wire = side == "B" ? bWire : ["token": token, "sourceId": 19, "generation": 5]
+          fields["slot"] = side; fields["outputEpoch"] = epoch
+          fields["assignmentSequence"] = side == "B" ? assignment : number(active, "assignmentSequence")
+          fields["traversalRevision"] = traversal; fields["contact"] = contact
+          fields["top"] = top; fields["playing"] = playing
+          return fields
+        }
+        @discardableResult func inputJog(_ fields: Wire, _ action: String, _ value: Double = 0,
+                                         _ expected: String = "accepted") throws -> Wire {
+          locked { midiTime += 4_000_000 }
+          let args = fields.merging(["action": action, "value": value]) { _, v in v }
+          let result = try dispatch("djDeckJog", args).get()
+          need(status(result) == expected, "expected \(expected) on \(action), got \(result)")
+          return result
+        }
+        let paused = pointer("B", 1, top: false, playing: false, traversal: assignment)
+        try inputJog(paused, "begin")
+        let pausedCount = locked { jogCalls.count }
+        need(error(dispatch("djDeckJog", paused.merging(["action": "contact", "value": 1.0]) { _, v in v })) != nil,
+             "a contact cannot carry detents")
+        for _ in 1...3 {
+          locked { midiTime += 246_000_000 }; flx4.service() // inputJog advances another 4 ms.
+          let held = try inputJog(paused, "contact")
+          need(number(held, "acceptedTraversal") == assignment && locked { jogCalls.count } == pausedCount,
+               "sub-detent motion keeps the paused contact without seeking")
+        }
+        locked { midiTime += 246_000_000 }; flx4.service()
+        let back = try inputJog(paused, "turn", -1)
+        need(number(back, "acceptedTraversal") == assignment && locked { jogCalls.count } == pausedCount,
+             "backwards at frame zero clamps before the forward step")
+        let forward = try inputJog(paused, "turn", 1)
+        tick(128)
+        let one = try observe().slots.1.transport
+        need(one.source_frame == 960 && one.traversal_revision == UInt64(number(forward, "acceptedTraversal")),
+             "one forward step after the reversal")
+        let pausedBefore = try observe().slots.0.transport.source_frame
+        let seek = try inputJog(paused, "turn", 2)
+        try inputJog(paused, "end", 0, "released")
+        tick(128)
+        let after = try observe()
+        let at = number(seek, "acceptedTraversal")
+        need(after.slots.1.transport.traversal_revision == UInt64(at) && after.slots.1.transport.source_frame == 2880 &&
+          after.slots.1.transport.playing == 0, "cold B navigates silently")
+        for i in 0..<128 { for ch in 0..<2 {
+          need(sample(UInt32(2*i+ch)) == apcm.sample(pausedBefore + Double(i), ch), "silent seek leaves exact A")
+        } }
+        try inputJog(paused, "contact", 0, "refused")
+        try inputJog(paused, "turn", -1, "refused")
+        let play = try dispatch("deckBPlay", key(at)).get()
+        need(status(play) == "submitted", "ordinary Play on paused jog traversal")
+        tick(256)
+        var now = try observe()
+        func verify(_ aRate: Double, _ bRate: Double) throws {
+          let a = now.slots.0.transport.source_frame, b = now.slots.1.transport.source_frame
+          tick(128)
+          now = try observe()
+          for i in 0..<128 { for ch in 0..<2 {
+            let expected = apcm.sample(a + Double(i)*aRate, ch) + bpcm.sample(b + Double(i)*bRate, ch)
+            need(abs(sample(UInt32(2*i+ch)) - expected) < 0.000002, "returned PCM follows each signed trajectory")
+          } }
+          need(abs(now.slots.0.transport.source_frame - a - 128*aRate) < 1e-7 &&
+            abs(now.slots.1.transport.source_frame - b - 128*bRate) < 1e-7, "independent frame advance")
+          print("PCM 128 stereo frames verified A=\(aRate) B=\(bRate)")
+        }
+        let rim = pointer("A", 1, top: false, playing: true, traversal: Int64(now.slots.0.transport.traversal_revision))
+        need(locked { primaryRim.isEmpty }, "first A rim starts on a quiet deck")
+        let aKey: Wire = ["token": token, "outputEpoch": epoch, "sourceId": 19, "generation": 5]
+        func primary() throws -> Wire { try dispatch("primarySnapshot", aKey).get() }
+        func waitForRelease(_ contact: Int64, at least: UInt64) throws {
+          try wait("post-block contact receipt on both cached A paths") {
+            for read in [try primary(), try dispatch("snapshot", leased).get()] {
+              guard read["settledJogContact"] as? Int64 == contact, read["jogSettled"] as? Bool == true,
+                    number(read, "structuralSequence") >= least else { return false }
+            }
+            return true
+          }
+        }
+        // Freeze the passive poll immediately after the first real Rim Step.
+        // Both cached reads still have the pre-contact traversal and cursor.
+        let frontier = now.slots.0.transport.completed_structural_sequence
+        try wait("ordinary quiet A publication") {
+          let read = try primary()
+          return read["jogSettled"] as? Bool == true && number(read, "structuralSequence") == frontier
+        }
+        locked { holdRimPolls = true }
+        try inputJog(rim, "begin")
+        try inputJog(rim, "contact", 0, "refused")
+        try inputJog(rim, "turn", 0.125)
+        let step = locked { primaryRim.last! }
+        need(step.result == SQ_TRANSPORT_OK && step.sequence > frontier, "actual A rim entered")
+        need(holdSigned(128, 3) == 0, "hold Rim Step before ACK")
+        var foreign = rim; foreign["contact"] = 99
+        try inputJog(foreign, "cancel", 0, "refused")
+        try inputJog(rim, "end", 0, "released")
+        let attempt = locked { primaryRim.last! }
+        try inputJog(foreign, "cancel", 0, "refused")
+        let staleReads = [try primary(), try dispatch("snapshot", leased).get()]
+        locked { holdRimPolls = false }
+        finishSigned()
+        need(attempt.command.operation == SQ_TRANSPORT_RIM_RETURN && attempt.command.gesture == step.command.gesture &&
+             attempt.result == SQ_TRANSPORT_BUSY && attempt.sequence == 0, "A owes exact Return behind Step")
+        for read in staleReads {
+          need(number(read, "structuralSequence") == frontier && number(read, "traversalRevision") == number(rim, "traversalRevision"),
+               "pre-rim cursor is still cached")
+          need(read["jogSettled"] as? Bool == false && read["settledJogContact"] == nil,
+               "cached pre-rim sample cannot authorize A during Return")
+        }
+        flx4.service() // Retry on the same owner without a MIDI binding.
+        let returned = locked { primaryRim.last! }
+        need(returned.command.operation == SQ_TRANSPORT_RIM_RETURN && returned.command.gesture == step.command.gesture &&
+             returned.result == SQ_TRANSPORT_OK && returned.sequence > step.sequence, "exact A Return after step")
+        need(holdSigned(128, 3) == 0, "hold Return after snapshot before ACK")
+        let earlyA = try observe().slots.0.transport
+        need(earlyA.rim_gesture == 0 && earlyA.completed_structural_sequence == step.sequence &&
+             earlyA.accepted_structural_sequence == returned.sequence, "returned snapshot visible ahead of ACK")
+        try wait("A cursor reached Return snapshot without settling") {
+          number(try primary(), "renderedFrames") == earlyA.rendered_frames
+        }
+        let pending = try primary()
+        need(pending["jogSettled"] as? Bool == false && pending["settledJogContact"] == nil, "no pre-ACK A receipt")
+        finishSigned()
+        try waitForRelease(1, at: returned.sequence)
+        print("A cached=\(frontier) step=\(step.sequence) Return attempt=\(attempt.result) ACK=\(returned.sequence)")
+        var bend = rim; bend["contact"] = 2
+        try inputJog(bend, "begin"); try inputJog(bend, "turn", 0.125)
+        tick(256); now = try observe(); try verify(1.125, 1)
+        try inputJog(bend, "turn", -0.125)
+        tick(256); now = try observe(); try verify(0.875, 1)
+        try inputJog(bend, "end", 0, "released")
+        tick(256); now = try observe(); try verify(1, 1)
+        var bad = rim; bad["contact"] = 2; bad["assignmentSequence"] = 1
+        bad["generation"] = 999
+        need(error(dispatch("djDeckJog", bad.merging(["action": "begin", "value": 0.0]) { _, v in v })) != nil,
+          "stale source rejected")
+        let top = pointer("B", 2, top: true, playing: true, traversal: at)
+        let receipt = try inputJog(top, "begin")
+        let begin = locked { jogCalls.last! }
+        need(begin.command.operation == SQ_TRANSPORT_TOP_BEGIN && begin.sequence == UInt64(number(receipt, "acceptedTraversal")), "exact top begin")
+        need(holdSigned(128, 3) == 0, "hold Begin callback before ACK")
+        try inputJog(top, "turn", -1, "pending")
+        need(locked { jogCalls.last!.sequence == begin.sequence }, "no Move ahead of Begin ACK")
+        finishSigned()
+        try inputJog(top, "turn", -1)
+        tick(128); now = try observe(); try verify(1, -1)
+        try inputJog(top, "turn", 1)
+        tick(128); now = try observe(); try verify(1, 1)
+        try inputJog(top, "end", 0, "released")
+        tick(256); now = try observe(); try verify(1, 1)
+        let successor = Int64(now.slots.1.transport.traversal_revision)
+        need(successor == Int64(begin.sequence) && now.slots.1.transport.top_gesture == 0, "settled exact B traversal")
+        let next = pointer("B", 3, top: true, playing: true, traversal: successor)
+        try inputJog(next, "begin"); tick(128)
+        try inputJog(top, "end", 0, "refused")
+        try inputJog(top, "turn", -2, "refused")
+        try inputJog(next, "turn", -1)
+        tick(128); now = try observe(); try verify(1, -1)
+        flx4.setForeground(false)
+        tick(256); now = try observe(); try verify(1, 1)
+        need(now.slots.1.transport.top_gesture == 0, "focus loss released")
+        flx4.setForeground(true)
+        var lost = rim; lost["contact"] = 3
+        try inputJog(lost, "begin"); try inputJog(lost, "turn", 0.125)
+        tick(256); now = try observe(); try verify(1.125, 1)
+        locked { midiTime += 90_000_000 }; flx4.service()
+        tick(256); now = try observe(); try verify(1, 1)
+        need(now.slots.0.transport.rim_gesture == 0, "watchdog returned rim")
+        let idleReturn = locked { primaryRim.last! }
+        try wait("idle Return reached passive A") { number(try primary(), "structuralSequence") == idleReturn.sequence }
+        let down = try primary()
+        need(down["jogSettled"] as? Bool == false && down["settledJogContact"] == nil, "idle is not Up")
+        try inputJog(bend, "end", 0, "refused")
+        locked { midiTime += 6_000_000 } // 100 ms since motion, including the stale Up.
+        try inputJog(lost, "turn", -0.125)
+        need(locked { primaryRim.last!.command.gesture > idleReturn.command.gesture }, "new bend on same pointer")
+        tick(256); now = try observe(); try verify(0.875, 1)
+        try inputJog(lost, "end", 0, "released")
+        tick(256); now = try observe(); try verify(1, 1)
+        try inputJog(lost, "turn", 0.125, "refused")
+        let aTop = pointer("A", 4, top: true, playing: true, traversal: Int64(now.slots.0.transport.traversal_revision))
+        let aReceipt = try inputJog(aTop, "begin")
+        tick(128); flx4.service()
+        try inputJog(aTop, "turn", -1)
+        tick(128); now = try observe(); try verify(-1, 1)
+        need(now.slots.0.transport.traversal_revision == UInt64(number(aReceipt, "acceptedTraversal")), "A owns its exact Begin")
+        locked { midiTime += 760_000_000 }; flx4.service()
+        tick(256); now = try observe(); try verify(1, 1)
+        need(now.slots.0.transport.top_gesture == 0, "stalled top cancelled")
+        try waitForRelease(4, at: now.slots.0.transport.completed_structural_sequence)
+        let lostUp = pointer("A", 5, top: false, playing: true, traversal: Int64(now.slots.0.transport.traversal_revision))
+        try inputJog(lostUp, "begin"); try inputJog(lostUp, "turn", 0.125)
+        need(holdSigned(128, 3) == 0, "hold Step when idle fires")
+        locked { midiTime += 100_000_000 }; flx4.service()
+        let owed = locked { primaryRim.last! }
+        finishSigned()
+        need(owed.command.operation == SQ_TRANSPORT_RIM_RETURN && owed.result == SQ_TRANSPORT_BUSY, "idle Return busy")
+        try inputJog(lostUp, "turn", -0.125, "pending")
+        flx4.service()
+        try inputJog(lostUp, "turn", -0.125, "pending")
+        tick(256); now = try observe(); try verify(1, 1)
+        let idleAck = now.slots.0.transport.completed_structural_sequence
+        try wait("no End, cursor past Return") { number(try primary(), "structuralSequence") == idleAck }
+        need(try primary()["settledJogContact"] == nil, "lost End stays fenced after idle Return")
+        locked { midiTime += 760_000_000 }; flx4.service()
+        try waitForRelease(5, at: idleAck)
+        try inputJog(lostUp, "turn", -0.125, "refused")
+        print("A idle BUSY, unconsumed, lost Up, watchdog recovered at \(idleAck)")
+        let bTraversal = Int64(now.slots.1.transport.traversal_revision)
+        let bRim = pointer("B", 4, top: false, playing: true, traversal: bTraversal)
+        try inputJog(bRim, "begin"); try inputJog(bRim, "turn", -0.125)
+        tick(256); flx4.service(); now = try observe(); try verify(1, 0.875)
+        locked { midiTime += 100_000_000 }; flx4.service()
+        tick(256); now = try observe(); try verify(1, 1)
+        need(try dispatch("deckBObserve", bWire).get()["inGesture"] as? Bool == true, "idle B is still held")
+        try inputJog(bRim, "turn", 0.125)
+        tick(256); now = try observe(); try verify(1, 1.125)
+        _ = try dispatch("flx4RouteAuthority", ["active": false]).get()
+        tick(256); now = try observe(); try verify(1, 1)
+        _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
+        try inputJog(bRim, "turn", 0.125, "refused")
+        let pause = try dispatch("deckBPause", key(bTraversal)).get()
+        need(status(pause) == "submitted", "B Pause after settled jog")
+        tick(256); now = try observe()
+        let pausedTop = pointer("B", 5, top: true, playing: false, traversal: bTraversal)
+        try inputJog(pausedTop, "begin"); tick(128); flx4.service()
+        try inputJog(pausedTop, "turn", -1)
+        tick(128); now = try observe(); try verify(1, -1)
+        try inputJog(pausedTop, "cancel", 0, "released")
+        tick(256); now = try observe()
+        let still = now.slots.1.transport.source_frame
+        tick(128); let settled = try observe()
+        need(settled.slots.1.transport.source_frame == still && settled.slots.1.transport.playing == 0 &&
+          settled.slots.1.transport.top_gesture == 0, "paused scratch stays paused")
+        for i in 0..<128 { for ch in 0..<2 {
+          need(sample(UInt32(2*i+ch)) == apcm.sample(now.slots.0.transport.source_frame + Double(i), ch), "silent B after release")
+        } }
+        let idle = pointer("B", 6, top: false, playing: false,
+                           traversal: Int64(settled.slots.1.transport.traversal_revision))
+        try inputJog(idle, "begin")
+        try inputJog(idle, "contact")
+        locked { midiTime += 500_000_000 }
+        try inputJog(paused, "contact", 0, "refused")
+        try inputJog(paused, "end", 0, "refused")
+        locked { midiTime += 242_000_000 }; flx4.service()
+        try inputJog(idle, "contact", 0, "refused")
+        try inputJog(idle, "turn", 1, "refused")
+        print("paused B: 250 ms contact, no early seek, reversal to 960, stale input refused, 750 ms expiry")
+        // Deck B crosses the real worker's early-read threshold twice.
+        // First turn back into page zero, then release behind the window ACK.
+        let resumed = try dispatch("deckBPlay", key(Int64(settled.slots.1.transport.traversal_revision))).get()
+        need(status(resumed) == "submitted", "resume from exact paused scratch traversal")
+        tick(256); now = try observe()
+        let fast = pointer("B", 7, top: true, playing: true, traversal: Int64(now.slots.1.transport.traversal_revision))
+        let fastTraversal = UInt64(number(try inputJog(fast, "begin"), "acceptedTraversal"))
+        tick(128); now = try observe()
+        let gesture = now.slots.1.transport.top_gesture, peer = now.slots.0.transport
+        let page = Double(SQ_TRANSPORT_FILE_PAGE_FRAMES)
+        let replies = finishedRefills()
+        var b = now.slots.1.transport.source_frame, speed = 0.0, checked = 0
+        need(gesture != 0 && b < page && now.slots.1.file.window_end_frame == UInt64(4 * page), "initial B bank")
+        func checkBlock(_ target: Double) throws {
+          let step = (target - speed) / 128
+          for i in 0..<128 {
+            speed += step
+            for ch in 0..<2 {
+              let a = apcm.sample(peer.source_frame + Double(checked), ch)
+              let expected = a + bpcm.sample(b, ch) * Float(min(1, abs(speed)))
+              need(sample(UInt32(i*2+ch)) == expected, "exact fast pointer stereo plus advancing peer at \(checked)")
+            }
+            b += speed; checked += 1
+          }
+          now = try observe()
+          let s = now.slots
+          need(s.0.transport.source_frame == peer.source_frame + Double(checked) &&
+               s.0.transport.traversal_revision == peer.traversal_revision && s.0.file.missing_pcm_frames == 0 &&
+               s.1.transport.source_frame == b && s.1.transport.rate == target && s.1.file.missing_pcm_frames == 0 &&
+               s.1.file.assignment_sequence == UInt64(assignment) && s.1.transport.traversal_revision == fastTraversal,
+               "same pair and traversal through every scratch block")
+        }
+        func turn(_ target: Double) throws {
+          try inputJog(fast, "turn", target)
+          let move = locked { jogCalls.last! }
+          tick(128); try checkBlock(target)
+          need(move.command.gesture == gesture && move.command.operation == SQ_TRANSPORT_TOP_MOVE &&
+               now.slots.1.transport.last_move_sequence == move.sequence, "first block applied exact pointer Move")
+        }
+        for pass in 1...2 {
+          holdRead(2, bID.source, bID.generation)
+          while b < 28_000 { try turn(8) }
+          wait("B worker entered before ordinary slide") { enteredRead() == 2 }
+          let start = b
+          if pass == 2 { while b < 2 * page { try turn(8) } }
+          need(enteredRead() == 2 && finishedRefills() == replies + UInt64(pass-1), "B refill still held")
+          holdRead(0, 0, 0)
+          wait("B worker replied") { finishedRefills() == replies + UInt64(pass) }
+          now = try observe()
+          let t = now.slots.1.transport
+          need(now.slots.1.file.window_first_frame == 0 && t.top_gesture == gesture, "old window until post-block ACK")
+          if pass == 1 {
+            need(t.accepted_structural_sequence == fastTraversal, "early reply does not take shared FIFO")
+            while b >= page { try turn(-8) }
+          }
+          print("B pointer early read by \(start), pass=\(pass) cursor=\(b) frontier=\(t.accepted_structural_sequence)")
+        }
+        let slide = now.slots.1.transport.accepted_structural_sequence
+        need(slide > fastTraversal && holdSigned(128, 3) == 0, "hold slide after snapshot before ACK")
+        var unadmitted = lostUp; unadmitted["contact"] = 6
+        try inputJog(unadmitted, "begin", 0, "pending")
+        try inputJog(unadmitted, "cancel", 0, "refused")
+        let preSlide = try observe().slots.0.transport
+        try wait("passive A reached the held refill block") {
+          number(try primary(), "renderedFrames") == preSlide.rendered_frames
+        }
+        let heldRefill = try primary()
+        need(preSlide.completed_structural_sequence < slide && heldRefill["jogSettled"] as? Bool == false &&
+             heldRefill["settledJogContact"] == nil, "no release receipt from an in-flight refill")
+        try inputJog(fast, "turn", -8, "pending")
+        try inputJog(fast, "end", 0, "released")
+        let busy = locked { jogCalls.last! }
+        need(busy.command.operation == SQ_TRANSPORT_TOP_END && busy.command.gesture == gesture &&
+             busy.result == SQ_TRANSPORT_BUSY && busy.sequence == 0, "release owes exact terminal behind refill")
+        finishSigned(); try checkBlock(8)
+        need(now.slots.1.file.window_first_frame == UInt64(page) && now.slots.1.transport.completed_structural_sequence == slide,
+             "slide acknowledged on return, B window advanced")
+        try waitForRelease(6, at: slide)
+        try inputJog(unadmitted, "begin", 0, "refused")
+        print("A pending Begin cancelled behind refill=\(slide); no late retry")
+        flx4.service()
+        let end = locked { jogCalls.last! }
+        need(end.command.operation == SQ_TRANSPORT_TOP_END && end.command.gesture == gesture && end.sequence > slide &&
+             end.result == SQ_TRANSPORT_OK, "service retries the owed End without a binding")
+        need(holdSigned(128, 3) == 0, "hold terminal snapshot before ACK")
+        let waiting = try dispatch("deckBObserve", bWire).get()
+        let early = locked { pair!.slots.1.transport }
+        // Begin never reached Runner. Only Cancel made it across the channel.
+        var missing = unadmitted; missing["contact"] = 7
+        for field in ["outputEpoch", "sourceId", "generation", "assignmentSequence"] {
+          var stale = missing; stale["contact"] = 99; stale[field] = number(stale, field) + 1
+          try inputJog(stale, "cancel", 0, "refused")
+        }
+        let count = locked { jogCalls.count }
+        try inputJog(missing, "cancel", 0, "refused")
+        let heldA = try observe().slots.0.transport
+        try wait("A sees the terminal snapshot before ACK") {
+          number(try primary(), "renderedFrames") == heldA.rendered_frames
+        }
+        let beforeAck = try primary()
+        need(beforeAck["jogSettled"] as? Bool == false && beforeAck["settledJogContact"] == nil,
+             "unseen Cancel cannot sign a pre-ACK sample")
+        finishSigned()
+        need(early.top_gesture == 0 && early.completed_structural_sequence == slide && early.accepted_structural_sequence == end.sequence,
+             "cleared top is visible ahead of End receipt")
+        need(status(waiting) == "pending" || waiting["inGesture"] as? Bool == true, "passive B cannot retire before End ACK")
+        try checkBlock(1)
+        let released = try dispatch("deckBObserve", bWire).get()
+        need(status(released) == "cursor" && released["inGesture"] as? Bool == false &&
+             number(released, "structuralSequence") == Int64(end.sequence), "passive B settles on exact End ACK")
+        try waitForRelease(7, at: end.sequence)
+        try inputJog(missing, "begin", 0, "refused")
+        need(locked { jogCalls.count == count }, "unseen Cancel and delayed Begin made no native writes")
+        print("A unseen Begin settled only after terminal ACK=\(end.sequence); stale keys and delayed Begin refused")
+        try inputJog(fast, "turn", -8, "refused")
+        try inputJog(fast, "end", 0, "refused")
+        need(now.slots.1.transport.completed_structural_sequence == end.sequence && now.slots.1.transport.top_gesture == 0 &&
+             now.slots.1.transport.playing != 0, "B restored after terminal ACK")
+        try verify(1, 1)
+        print("B pointer refill=\(slide) End=\(end.sequence) stereo frames=\(checked) missing=0/0")
+        let face = pointer("B", 8, top: true, playing: true, traversal: Int64(fastTraversal))
+        func faultBegin(_ key: Wire, _ read: FaceRead, _ expected: String) throws {
+          locked { nextFaceRead = read }
+          try inputJog(key, "begin", 0, expected)
+          need(locked { nextFaceRead == nil && jogCalls.count == count }, "no Begin admitted on second read")
+        }
+        try faultBegin(face, .notReady, "pending")
+        try inputJog(face, "cancel", 0, "refused")
+        try inputJog(face, "begin", 0, "refused")
+        var failed = face; failed["contact"] = 9
+        try faultBegin(failed, .failed, "refused")
+        try inputJog(failed, "begin", 0, "refused")
+        var retired = face; retired["contact"] = 10
+        try faultBegin(retired, .notReady, "pending")
+        _ = try dispatch("flx4RouteAuthority", ["active": false]).get()
+        _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
+        try inputJog(retired, "begin", 0, "refused")
+        var retry = face; retry["contact"] = 11
+        try faultBegin(retry, .notReady, "pending")
+        var wrong = retry; wrong["top"] = false
+        try inputJog(wrong, "cancel", 0, "refused")
+        try inputJog(wrong, "begin", 0, "refused")
+        let admission = try inputJog(retry, "begin")
+        let resumedBegin = locked { jogCalls.last! }
+        need(locked { jogCalls.count == count + 1 } && resumedBegin.slot == bSlot &&
+             resumedBegin.command.operation == SQ_TRANSPORT_TOP_BEGIN && resumedBegin.result == SQ_TRANSPORT_OK &&
+             resumedBegin.sequence == UInt64(number(admission, "acceptedTraversal")), "one exact B Begin after BUSY")
+        tick(128)
+        let grabbed = try observe().slots.1.transport
+        need(grabbed.top_gesture == resumedBegin.command.gesture && grabbed.completed_structural_sequence == resumedBegin.sequence,
+             "retried Begin reached callback ACK")
+        try inputJog(retry, "cancel", 0, "released")
+        tick(256); now = try observe(); try verify(1, 1)
+        need(now.slots.1.transport.top_gesture == 0, "retry released on B")
+        print("B Begin BUSY cancel fenced, failure refused, exact retry ACK=\(resumedBegin.sequence)")
+
+        let endpoints = FLX4Endpoints()
+        let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
+        midi.start(foreground: true)
+        defer { midi.stop() }
+        flx4.service()
+        for id in [8, 9] {
+          let before = locked { primaryRim.count }
+          sendPacket([[0xb0, 0x21, 0x44]], at: nil, to: endpoints.read!)
+          flx4.service()
+          let step = locked { primaryRim.last! }
+          need(locked { primaryRim.count == before + 1 } && step.command.operation == SQ_TRANSPORT_RIM_STEP &&
+               step.result == SQ_TRANSPORT_OK, "physical A rim admitted")
+          need(holdSigned(128, 3) == 0, "freeze physical Step before ACK")
+          var dropped = missing; dropped["contact"] = id
+          if id == 8 { try inputJog(dropped, "cancel", 0, "refused") }
+          locked { midiTime += 81_000_000 }; flx4.service()
+          let owed = locked { primaryRim.last! }
+          need(owed.command.operation == SQ_TRANSPORT_RIM_RETURN && owed.command.gesture == step.command.gesture &&
+               owed.result == SQ_TRANSPORT_BUSY, "physical A Return blocked by Step")
+          if id == 9 { try inputJog(dropped, "cancel", 0, "refused") }
+          try inputJog(missing, "cancel", 0, "refused")
+          try inputJog(foreign, "cancel", 0, "refused")
+          need(locked { primaryRim.count == before + 2 }, "no desktop terminal submitted for physical A")
+          finishSigned(); flx4.service()
+          let returned = locked { primaryRim.last! }
+          need(returned.command.operation == SQ_TRANSPORT_RIM_RETURN && returned.command.gesture == step.command.gesture &&
+               returned.result == SQ_TRANSPORT_OK && returned.sequence > step.sequence, "physical Return retained")
+          need(holdSigned(128, 3) == 0, "hold physical Return after snapshot")
+          let early = try observe().slots.0.transport
+          need(early.rim_gesture == 0 && early.completed_structural_sequence == step.sequence &&
+               early.accepted_structural_sequence == returned.sequence, "idle snapshot precedes physical ACK")
+          try wait("passive physical Return snapshot") { number(try primary(), "renderedFrames") == early.rendered_frames }
+          if id == 9 {
+            var queued = dropped; queued["contact"] = 99
+            try inputJog(queued, "begin", 0, "refused")
+            try inputJog(queued, "cancel", 0, "refused")
+          }
+          let preAck = try primary()
+          need(preAck["jogSettled"] as? Bool == false && preAck["settledJogContact"] == nil, "no early Cancel receipt")
+          finishSigned()
+          try wait("physical A Return ACK") { number(try primary(), "structuralSequence") == returned.sequence }
+          let settled = try primary()
+          need(settled["settledJogContact"] as? Int64 == Int64(id),
+               "expected dropped A contact \(id) after physical Return, got \(String(describing: settled["settledJogContact"]))")
+          try waitForRelease(Int64(id), at: returned.sequence)
+          try inputJog(dropped, "begin", 0, "refused")
+          need(locked { primaryRim.count == before + 3 }, "no replay writes")
+          print("A dropped Begin contact=\(id) physical Step=\(step.sequence) BUSY Return ACK=\(returned.sequence)")
+        }
+        var fresh = missing; fresh["contact"] = 10
+        try inputJog(fresh, "begin"); try inputJog(fresh, "turn", 0.125)
+        tick(256); now = try observe(); try verify(1.125, 1)
+        try inputJog(fresh, "end", 0, "released")
+        tick(256); now = try observe(); try verify(1, 1)
+        try waitForRelease(10, at: now.slots.0.transport.completed_structural_sequence)
+        try finish()
+        print("PASS desktop jog cold/playing, scratch ACK, stale, route, focus, paused and lost release")
+        return
+      }
       if jog {
         let endpoints = FLX4Endpoints()
         let midi = FLX4MIDIInput(control: flx4, ops: endpoints, clock: { locked { midiTime } })
@@ -3769,12 +4343,54 @@ private struct ManualPickPCM {
           return
         }
         let bs = start.slots.1.transport
+        func collision(_ action: String, _ id: Int, _ wanted: String, faceAt: UInt64? = nil) throws {
+          let fields: Wire = ["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment,
+            "contact": id, "top": faceAt != nil, "playing": true, "action": action, "value": 0.0,
+            "traversalRevision": Int64(faceAt ?? bs.traversal_revision)]
+          let outcome = try dispatch("djDeckJog", bWire.merging(fields) { _, v in v }).get()
+          need(status(outcome) == wanted, "hardware arbitration \(action) expected \(wanted), got \(outcome)")
+        }
+        if mode == "keyed-jog-collision" { try collision("begin", 1, "accepted") }
         // Two first detents share the measured tick. The co-reported rim CC
         // must not become either a bend or a second scratch action.
         let touchStamp = packet([0x91, 0x36, 0x7f, 0xb1, 0x22, 0x41, 0xb1, 0x22, 0x41, 0xb1, 0x21, 0x4f])
         flx4.service()
         let acceptedBegin = locked { jogCalls.last! }
         need(acceptedBegin.command.operation == SQ_TRANSPORT_TOP_BEGIN && acceptedBegin.result == SQ_TRANSPORT_OK, "one real B Begin is admitted")
+        if mode == "keyed-jog-collision" {
+          try collision("end", 1, "refused")
+          tick(128)
+          try collision("begin", 2, "refused")
+          let current = try observe().slots.1.transport
+          need(current.top_gesture == acceptedBegin.command.gesture, "desktop terminal cannot release hardware")
+          _ = packet([0x91, 0x36, 0]); flx4.service()
+          let base = try draw(128).slots.1.transport
+          setTime(3_000_000)
+          _ = packet([0xb1, 0x21, 0x44]); flx4.service()
+          let bent = try draw(128).slots.1.transport
+          need(bent.rim_gesture != 0 && bent.traversal_revision == base.traversal_revision, "physical B bend")
+          let count = locked { jogCalls.count }
+          try collision("begin", 3, "refused", faceAt: base.traversal_revision)
+          need(locked { jogCalls.count == count }, "B preflight rejected before submit")
+          setTime(81_000_000); flx4.service()
+          let returned = locked { jogCalls.last! }
+          let idle = try draw(128).slots.1.transport
+          need(returned.command.operation == SQ_TRANSPORT_RIM_RETURN && returned.command.gesture == bent.rim_gesture &&
+               idle.completed_structural_sequence == returned.sequence && idle.rim_gesture == 0 &&
+               idle.traversal_revision == base.traversal_revision, "B physical Return ACK without traversal change")
+          try collision("begin", 3, "refused", faceAt: base.traversal_revision)
+          need(locked { jogCalls.count == count + 1 }, "no submit from refused replay")
+          try collision("begin", 4, "accepted", faceAt: base.traversal_revision)
+          let fresh = locked { jogCalls.last! }
+          let grabbed = try draw(128).slots.1.transport
+          need(fresh.command.operation == SQ_TRANSPORT_TOP_BEGIN && grabbed.top_gesture == fresh.command.gesture &&
+               grabbed.completed_structural_sequence == fresh.sequence, "fresh B Begin ACK on same assignment")
+          try collision("cancel", 4, "released", faceAt: base.traversal_revision); _ = try draw(128)
+          print("B refused replay fenced across Return ACK=\(returned.sequence), fresh Begin ACK=\(fresh.sequence)")
+          try finish()
+          print("PASS keyed-jog-collision")
+          return
+        }
         let jogFrameKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { x, _ in x }
         if jogFrame {
           let frame = try dispatch("djDeckFrame", jogFrameKey).get()
@@ -5040,8 +5656,6 @@ private struct ManualPickPCM {
           "assignmentSequence": number(active, "assignmentSequence")]) { _, right in right }
         let bKey = bWire.merging(["slot": "B", "outputEpoch": epoch, "assignmentSequence": assignment]) { _, right in right }
         func tempo(_ key: Wire) -> Wire { key.merging(["speed": 1.1]) { _, right in right } }
-        flx4.setBinding(nil)
-        _ = try dispatch("flx4RouteAuthority", ["active": true]).get()
         _ = try dispatch("play", leased, pump: true).get()
         let validB = try dispatch("djDeckFrame", bKey).get()
         let validA = try dispatch("djDeckFrame", aKey).get()
@@ -5049,6 +5663,7 @@ private struct ManualPickPCM {
         need(status(validB) == "sample" && status(validA) == "sample" && validB["sourceFrame"] as? Double == 0 &&
              original.slots.1.file.phase == SQ_TRANSPORT_FILE_READY && original.slots.0.transport.playing != 0,
              "both live frames sampled before inducing a refill failure")
+        need((validA["metersV1"] != nil) == (native.readMeters != nil), "healthy pair follows meter capability")
 
         holdRead(2, bID.source, bID.generation)
         let target = Double(SQ_TRANSPORT_FILE_PAGE_FRAMES) * 5 + 0.25
@@ -5130,6 +5745,20 @@ private struct ManualPickPCM {
           jogCalls.count == writeCount + 1 && jogCalls.last?.slot == UInt32(SQ_TRANSPORT_SLOT_A) &&
           jogCalls.last?.command.operation == UInt32(SQ_TRANSPORT_SET_BASE_SPEED)
         }, "exactly one subsequent write, acknowledged only for healthy A")
+        let tempoSequence = locked { Int64(jogCalls.last!.sequence) }
+        need(tempoA["metersV1"] == nil && tempoA["tempoSequence"] as? Int64 == tempoSequence,
+             "failed B suppresses the meter pair, not A's tempo receipt")
+        let top = aKey.merging(["traversalRevision": Int64(a.traversal_revision), "contact": 1,
+          "top": true, "playing": true, "action": "begin", "value": 0.0]) { _, right in right }
+        let begin = try dispatch("djDeckJog", top).get()
+        need(status(begin) == "accepted", "healthy A can still scratch: \(begin)")
+        tick(128)
+        let scratch = try dispatch("djDeckFrame", aKey).get()
+        let traversal = number(begin, "acceptedTraversal")
+        need(status(scratch) == "sample" && scratch["jogMotion"] as? String == "scratch" &&
+             scratch["scratchTraversal"] as? Int64 == traversal && scratch["tempoSequence"] as? Int64 == tempoSequence &&
+             scratch["metersV1"] == nil, "failed B must not strip A's acknowledged scratch or tempo")
+        print("PASS failed B, A tempo=\(tempoSequence) scratch=\(traversal) meters omitted, reader=\(native.readMeters != nil)")
         try finish()
         print("WITNESS real B FAILED/status=\(f.decoder_status) page=\(f.failure_frame) assignment=\(assignment) seek=\(seek) frame=\(show(frame)) tempo=\(show(tempoReply)); healthy A stereo=16 exact; failed/stale writes=0")
         need([frame, tempoReply].allSatisfy { reply in
