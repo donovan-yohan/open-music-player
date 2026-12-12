@@ -616,14 +616,29 @@ import com.soundq.android.product.preferences.*
                             if(playerEntry.get()&&panel=="Player")model.graph.trackDetails.open(infoCapture)?.let {detailsRoute=it;model.loadTrackDetails(it);panel="Details"}
                         }}
                         val speed=rememberFullPlayerSpeed(playback,model.controller::setListeningSpeed)
-                        val playAlong=rememberPlayerPlayAlong(model,playback) {playerEntry.get()&&panel=="Player"}
+                        val playerCurrent={playerEntry.get()&&panel=="Player"}
+                        val playAlong=rememberPlayerPlayAlong(model,playback,playerCurrent)
+                        // A held fallback can release before the authoritative clock is rendered.
+                        fun fallbackScrubScope(p:com.soundq.android.playback.PlaybackProjection)=with(p) {
+                            if(source==com.soundq.android.playback.PlaybackSource.Queue&&clockAuthority!=null)null
+                            else listOf(accountEpoch,arrangementService,sourceQueueIncarnation,selectionIncarnation,selectedOccurrence,sessionIdentity,source,connection,durationMs)
+                        }
+                        val capturedFallbackScope=fallbackScrubScope(playback)
+                        val seekFallback:(Long)->Unit={position->
+                            if(capturedFallbackScope!=null&&playerCurrent()&&fallbackScrubScope(model.playback.value)==capturedFallbackScope)
+                                model.controller.seek(position)
+                        }
                         SoundQFullPlayer(playback.title ?: "No track selected",playback.artist,playback.isPlaying,
                             playback.canPlay,playback.preparing,playback.positionMs,playback.durationMs,playback.selectedOccurrence,
-                            onClose={if(!playAlong.close()){panel=transportReturn;transportReturn=null}},onPrimary=model.controller::toggle,onSeek=model.controller::seek,onQueue={transportReturn="Player";panel="Queue"},
+                            onClose={if(!playAlong.close()){panel=transportReturn;transportReturn=null}},onPrimary=model.controller::toggle,onSeek=seekFallback,onQueue={transportReturn="Player";panel="Queue"},
                             onPrevious=model.controller::previous,onNext=model.controller::next,canPrevious=playback.canPrevious,canNext=playback.canNext,
                             shuffle=playback.shuffle,repeat=playback.repeat,onShuffle=model.controller::shuffle,onRepeat=model.controller::repeat,
                             onDevices=if(auth is AuthState.SignedIn){{panel="Devices"}}else null,onInfo=openInfo,error=playback.error,
-                            clockContent=if(playback.source==com.soundq.android.playback.PlaybackSource.Queue&&playback.clockAuthority!=null){{FullPlayerClock(playback,model.controller::seekClock)}}else null,
+                            clockContent={
+                                if(capturedFallbackScope==null)
+                                    FullPlayerClock(playback,playerCurrent,model.controller::seekClock)
+                                else key(capturedFallbackScope) {SoundQSeek(playback.positionMs,playback.durationMs,playback.selectedOccurrence,seekFallback)}
+                            },
                             speedCell=speed.cell,speedContent=speed.content,onPlayAlong=playAlong.open,alternateContent=playAlong.content,
                             artwork={BoxWithConstraints(Modifier.fillMaxSize()) {
                                 com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,maxWidth,{playerEntry.get()&&panel=="Player"})

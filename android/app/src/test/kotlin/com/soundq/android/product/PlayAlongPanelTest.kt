@@ -5,6 +5,7 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.viewModelScope
@@ -55,7 +56,10 @@ class PlayAlongPanelTest {
         line.performClick()
         waitForPlayer("first seek entered MediaSession") { f.seekReads.size == 1 }
         assertEquals(listOf(f.source), f.seekReads)
-        compose.onNodeWithText("Seeking").assertExists()
+        val rail = compose.onNodeWithTag("player-clock-progress")
+        rail.assertIsNotEnabled()
+        assertEquals(1_000f / 12_000, rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, .00001f)
+        compose.onNodeWithTag("playback-seek-shimmer", useUnmergedTree = true).assertDoesNotExist()
         val initial = f.model.playback.value
         val repeated = f.source.copy(boundary = 2)
         compose.runOnIdle { f.mediaSession.setSessionExtras(f.extras("a", repeated)) }
@@ -65,14 +69,17 @@ class PlayAlongPanelTest {
         line.assertIsDisplayed()
         compose.onNodeWithText("Estimated chords").assertIsDisplayed()
         assertEquals("Repeat One should not read either lane again", 2, f.laneReads.get())
-        compose.onNodeWithText("Seeking").assertDoesNotExist()
+        rail.assertIsEnabled()
+        // The fixture is playing. Media3 can advance beyond its 1,500 ms starting position.
+        assertTrue(rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= 1_500f / 12_000)
         compose.runOnIdle { f.firstSeek.set(SessionResult(SessionResult.RESULT_SUCCESS)) }
         compose.waitForIdle()
         assertEquals(listOf(f.source), f.seekReads)
         line.performClick()
         waitForPlayer("fresh seek entered MediaSession") { f.seekReads.size == 2 }
         assertEquals(listOf(f.source, repeated), f.seekReads)
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Seeking").fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(5_000) { SemanticsProperties.Disabled !in rail.fetchSemanticsNode().config }
+        compose.onNodeWithTag("playback-seek-shimmer", useUnmergedTree = true).assertDoesNotExist()
 
         // Compose's semantics action forwards to the current node. Hold recomposition so this
         // is genuinely the old rendered action, while the controller already has a new boundary.

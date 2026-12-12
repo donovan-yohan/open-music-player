@@ -2,8 +2,6 @@ package com.soundq.android.product
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -17,8 +15,6 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.SpanStyle
@@ -260,26 +256,3 @@ internal class PlayAlongPanel(
 }
 
 @Composable private fun Status(text: String) = Text(text, style = SoundQ.typography.caption, color = SoundQ.colors.muted)
-
-internal class SongScrubContact { var canceled = false }
-
-/** Leave ordinary Slider drag/tap/semantics intact. Observe cancellation before its finish callback. */
-internal fun Modifier.observeSongScrubContact(contact: SongScrubContact, rollback: () -> Unit): Modifier = pointerInput(contact) {
-    awaitEachGesture {
-        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        contact.canceled = false
-        var completed = false
-        try {
-            do {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                if (event.changes.any { it.isConsumed } || event.changes.count { it.pressed || it.previousPressed } > 1) {
-                    contact.canceled = true
-                    rollback()
-                }
-            } while (event.changes.any { it.pressed })
-            completed = true
-        } finally {
-            if (!completed) { contact.canceled = true; rollback() }
-        }
-    }
-}
