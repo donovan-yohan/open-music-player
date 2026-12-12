@@ -8,6 +8,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -23,6 +24,21 @@ import org.robolectric.annotation.Config
 @Config(sdk=[34])
 class SharedSeekRepairTest {
     @get:Rule val compose=createComposeRule()
+
+    @Test fun heldKeyboardSeekPreviewsTheTimeBeforeRelease() {
+        val seeks=mutableListOf<Long>()
+        compose.setContent {SoundQTheme {Column {SoundQSeek(12_345,25_000,"current"){seeks+=it}}}}
+        val rail=compose.onNodeWithContentDescription("Playback position")
+        compose.onNodeWithText("0:12 / 0:25").assertIsDisplayed()
+        rail.performSemanticsAction(SemanticsActions.RequestFocus){assertTrue(it())}
+        rail.assertIsFocused().performKeyInput {keyDown(Key.MoveHome)}
+        compose.onNodeWithText("0:00 / 0:25").assertIsDisplayed()
+        compose.onNodeWithTag("playback-scrub-tooltip",useUnmergedTree=true).assertDoesNotExist()
+        compose.runOnIdle {assertTrue(seeks.isEmpty())}
+        rail.performKeyInput {keyUp(Key.MoveHome)}
+        compose.onNodeWithText("0:12 / 0:25").assertIsDisplayed()
+        compose.runOnIdle {assertEquals(listOf(0L),seeks)}
+    }
 
     @Test fun verticalDragFromOffThumbRailScrollsWithoutSeekingAndFreshTapWorks() {
         val scroll = ScrollState(0)

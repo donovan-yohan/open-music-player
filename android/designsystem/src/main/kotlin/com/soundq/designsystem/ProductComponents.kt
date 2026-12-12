@@ -455,13 +455,14 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
 
 @Composable fun SoundQSeek(position:Long,duration:Long,identity:String?,onSeek:(Long)->Unit) {
     val known=duration>0
+    var draft by remember(identity,duration) {mutableStateOf<Long?>(null)}
     val semantics=if(known)Modifier.semantics {contentDescription="Playback position"}
         else Modifier.clearAndSetSemantics {
             contentDescription="Playback position";stateDescription="Duration unavailable";disabled()
             progressBarRangeInfo=ProgressBarRangeInfo.Indeterminate
         }
-    val elapsed=formatSongTime(position)
-    SoundQScrubSlider(position,duration,known,identity,{},onSeek,"$elapsed / ${if(known)formatSongTime(duration) else "—"}",
+    val elapsed=formatSongTime(draft ?: position)
+    SoundQScrubSlider(position,duration,known,identity,{draft=it},onSeek,"$elapsed / ${if(known)formatSongTime(duration) else "—"}",
         modifier=Modifier.fillMaxWidth().heightIn(min=SoundQ.sizes.target).then(semantics),
         clockModifier=Modifier.fillMaxWidth().then(if(known)Modifier else Modifier.semantics {contentDescription="Elapsed $elapsed, Duration unavailable"}))
 }
