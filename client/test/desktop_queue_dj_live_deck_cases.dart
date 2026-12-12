@@ -180,6 +180,8 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
 
     String bpm(String side) =>
         tester.widget<Text>(_rk('queue_dj_live_bpm_$side')).data!;
+    String clock(String side, String field) =>
+        tester.widget<Text>(_rk('queue_dj_${field}_$side')).data!;
     Future<void> tick() async {
       await tester.pump(const Duration(milliseconds: 32));
       await tester.pump();
@@ -266,9 +268,24 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       final sliderA = _rk('queue_dj_tempo_slider_A');
       final sliderB = _rk('queue_dj_tempo_slider_B');
       final idleSliders = (tester.widget(sliderA), tester.widget(sliderB));
+      final overview = _rk('queue_dj_overview_A');
+      final still = pictureOf(overview);
+      final needle = _rk('queue_dj_overview_cursor_A');
+      final start = pictureOf(needle);
       frame['A'] = 48000;
       frame['B'] = 24000;
       await tick();
+      expect(pictureOf(overview), same(still));
+      expect(pictureOf(needle), isNot(same(start)));
+      if (nativeWire.isEmpty) {
+        final size = tester.getSize(needle);
+        expect(
+            tester.renderObject<RenderBox>(needle),
+            paints
+              ..line(
+                  p1: Offset(size.width / 2, 0),
+                  p2: Offset(size.width / 2, size.height)));
+      }
       expect(tester.widget(sliderA), same(idleSliders.$1),
           reason: 'Deck A cursor-only publication rebuilt its tempo control');
       expect(tester.widget(sliderB), same(idleSliders.$2),
@@ -277,6 +294,13 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(advanced, lessThan(width / 2));
       expect(painter(plotA).centerFrame, frame['A']);
       expect(painter(plotB).centerFrame, frame['B']);
+      // Two different source rates, both exactly one second in.
+      expect(clock('A', 'elapsed'), '0:01.0');
+      expect(clock('B', 'elapsed'), '0:01.0');
+      if (nativeWire.isEmpty) {
+        expect(clock('A', 'remaining'), '-0:01');
+        expect(clock('B', 'remaining'), '-0:05');
+      }
       final scope = [plotA, plotB, jogInk('A'), jogInk('B')];
       List<ui.Picture> pictures() => scope.map(pictureOf).toList();
       final before = pictures();
@@ -322,6 +346,8 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(controls.map(tester.widget), controlWidgets);
       expect(jog('A').phase, lessThan(idlePhaseA!));
       expect(jog('B').phase, idlePhaseB);
+      expect(clock('A', 'elapsed'), '0:00.2');
+      expect(clock('B', 'elapsed'), '0:01.0');
       expect(painter(plotA).xAtFrame(24000, width), greaterThan(advanced));
       expect(painter(plotB).centerFrame, 24000);
       await verifyInk([('A', 10), ('B', 15)]);
@@ -334,6 +360,7 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       effective['A'] = 1.05; // Actual rate changes; base/fader stays at unity.
       await tick();
       expect(bpm('A'), '126.0');
+      expect(clock('A', 'elapsed'), '0:00.2');
       expect(bpm('B'), '100.0');
       expect(tester.widget(sliderA), same(idleSliders.$1));
       expect(pictures(), released);
@@ -367,6 +394,10 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       frame['B'] = 144000;
       await tick();
       expect(painter(plotB).xAtFrame(144000, width), width / 2);
+      if (nativeWire.isEmpty) {
+        expect(clock('B', 'elapsed'), '0:06.0');
+        expect(clock('B', 'remaining'), '-0:00');
+      }
       expect(painter(plotB).xAtFrame(143999, width), lessThan(width / 2));
       if (nativeWire.isNotEmpty) {
         await verifyInk([('A', 10), ('A', 100), ('A', 195), ('B', 590)]);
@@ -483,15 +514,20 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(plotA, findsNothing);
       expect(sliderA, findsNothing);
       expect(bpm('A'), '—');
+      expect(_rk('queue_dj_elapsed_A'), findsNothing);
+      expect(_rk('queue_dj_remaining_A'), findsNothing);
+      expect(_rk('queue_dj_elapsed_B'), findsOneWidget);
       expect(jog('B').phase, atRestB);
       status['A'] = 'pending';
       await tick();
       expect(jog('A').phase, isNull,
           reason: 'Pending does not resurrect a denied cursor');
+      expect(_rk('queue_dj_elapsed_A'), findsNothing);
       status.remove('A');
       await tick();
       expect(painter(plotA).centerFrame, frame['A']);
       expect(jog('A').phase, isNotNull);
+      expect(_rk('queue_dj_elapsed_A'), findsOneWidget);
       expect(sliderA, findsOneWidget);
     } finally {
       tempoAck?.complete();

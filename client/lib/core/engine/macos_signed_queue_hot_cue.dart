@@ -158,6 +158,39 @@ final class MacosSignedQueueHotCues extends ChangeNotifier {
   bool hasCue(int pad) =>
       pad >= 1 && pad <= padCount && isCurrent && _pads[pad - 1].frame != null;
 
+  /// Read the assignment's pad bank, not recall readiness or a particular
+  /// traversal. Unlike the input gate, a plot read must never retire intent.
+  List<({int pad, double frame})> markersFor(DesktopDjSourceSnapshot source) {
+    if (_disposed || _retired || !_stillCurrent()) return const [];
+    final assignment = _assignmentKey;
+    final key = source.key;
+    final (clip, pin, sequence, extent) = switch ((_b, _owner._primary)) {
+      (final b?, _) => (b._queueClip, b._pin, b._assignment, b._extent),
+      (_, final a?) => (a.clip, a._pin, a._assignment, a._extent),
+      _ => (_owner.clip, _owner.original, _owner._assignment, _owner.extent),
+    };
+    if (assignment == null ||
+        key.slot != (_b == null ? DesktopDjSlot.a : DesktopDjSlot.b) ||
+        key.output != _WaveformIdentity(_owner) ||
+        key.outputEpoch != assignment.epoch ||
+        key.sourceId != assignment.source ||
+        key.generation != assignment.generation ||
+        key.assignmentSequence != sequence ||
+        key.occurrenceId != clip?.id ||
+        key.queueItemId != clip?.queueItemId ||
+        pin == null ||
+        key.rendition != _WaveformIdentity(pin) ||
+        source.extent != extent?.wave) {
+      return const [];
+    }
+    return List.unmodifiable([
+      for (final (index, mark) in _pads.indexed)
+        if (mark.frame case final frame?
+            when frame >= 0 && frame < source.extent.frames)
+          (pad: index + 1, frame: frame),
+    ]);
+  }
+
   VoidCallback? action(int pad,
       {required bool Function() inputCurrent,
       bool clear = false,

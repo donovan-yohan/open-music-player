@@ -10,11 +10,22 @@ enum SignedQueueLoopAction {
   final String operation;
 }
 
+enum SignedQueueLoopSize {
+  one(1),
+  two(2),
+  four(4),
+  eight(8),
+  sixteen(16);
+
+  const SignedQueueLoopSize(this.beats);
+  final int beats;
+}
+
 typedef SignedQueueLoopRange = ({double start, double end});
 typedef SignedQueueLoopGrid = ({
   DesktopDjSourceKey key,
   bool Function() current,
-  SignedQueueLoopRange? Function(double) rangeAt
+  SignedQueueLoopRange? Function(double, SignedQueueLoopSize) rangeAt
 });
 
 typedef _LoopMarks = ({_HotCueKey key, int sequence, double start, double end});
@@ -22,17 +33,18 @@ typedef _LoopMarks = ({_HotCueKey key, int sequence, double start, double end});
 // The slot survives modal coverage. A replacement view may observe an exact
 // admitted ticket, never retry an unsent edge belonging to the old view.
 final class _ManualLoopJournal {
-  _HotCueKey? refusedRange;
+  ({_HotCueKey key, SignedQueueLoopSize size})? refusedRange;
   _LoopMarks? marks;
   _LoopIntent? intent;
 }
 
 final class _LoopIntent {
   _LoopIntent(this.key, this.action, this.current, this.physical,
-      this.previousIn, this.range);
+      this.previousIn, this.range, this.size);
   static int _serial = 0;
   final int request = ++_serial;
   final SignedQueueLoopRange? range;
+  final SignedQueueLoopSize size;
   final _HotCueKey key;
   final double? previousIn;
   final SignedQueueLoopAction action;
@@ -53,14 +65,17 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
   }
 
   bool get hasLoopIn => (_marks?.start ?? -1) >= 0;
-  bool get rangeDidNotFit =>
-      _slotCues.loop.refusedRange != null &&
-      _slotCues.loop.refusedRange == _key;
+  SignedQueueLoopSize? get refusedLoopSize {
+    final refused = _slotCues.loop.refusedRange;
+    return refused?.key == _key ? refused?.size : null;
+  }
+
   bool get looping => (_marks?.end ?? -1) >= 0;
 
   VoidCallback? loopAction(SignedQueueLoopAction action,
       {required bool Function() inputCurrent,
       SignedQueueLoopGrid? grid,
+      SignedQueueLoopSize size = SignedQueueLoopSize.four,
       SignedQueueFLX4Command? physical}) {
     final key = _loopReady, journal = _slotCues.loop, marks = journal.marks;
     bool inputValid() =>
@@ -76,11 +91,12 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
                 grid.key.slot ==
                     (_b == null ? DesktopDjSlot.a : DesktopDjSlot.b)));
     SignedQueueLoopRange? bounds() {
+      if (action != SignedQueueLoopAction.range) return null;
       final frame = _setFrame;
-      return frame == null ? null : grid?.rangeAt(frame);
+      return frame == null ? null : grid?.rangeAt(frame, size);
     }
 
-    bool eligible() =>
+    bool eligible(SignedQueueLoopRange? range) =>
         key != null &&
         key == _key &&
         _loopReady == key &&
@@ -93,23 +109,20 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
         _slotCues.transportContact == null &&
         _slotCues.recall == null &&
         switch (action) {
-          SignedQueueLoopAction.range => !hasLoopIn && bounds() != null,
+          SignedQueueLoopAction.range => !hasLoopIn && range != null,
           SignedQueueLoopAction.markIn => !looping,
           SignedQueueLoopAction.markOut => hasLoopIn && !looping,
           SignedQueueLoopAction.exit => physical == null ? hasLoopIn : looping,
         };
-    if (key == null || !eligible()) return null;
+    if (key == null || !eligible(bounds())) return null;
     return () {
-      if (!eligible()) return;
+      // Freeze the accepted cursor's measured bounds before any refresh or veto.
+      final range = bounds();
+      if (!eligible(range)) return;
       _owner._straight?.veto();
       journal.refusedRange = null;
       journal.intent = _LoopIntent(
-          key,
-          action,
-          inputValid,
-          physical,
-          marks?.start,
-          action == SignedQueueLoopAction.range ? bounds() : null);
+          key, action, inputValid, physical, marks?.start, range, size);
       _publish();
       unawaited(_poll());
     };
@@ -222,7 +235,7 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
         if (error.code == 'loop_range_unavailable' &&
             intent.range != null &&
             _key == captured) {
-          journal.refusedRange = captured;
+          journal.refusedRange = (key: captured, size: intent.size);
         }
         journal.intent = null;
         _loopReady = null;

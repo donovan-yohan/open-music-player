@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../../core/engine/macos_signed_queue_transport.dart';
@@ -98,6 +99,7 @@ class DesktopDjSourcePlot extends StatelessWidget {
     required this.placeholder,
     this.measurement,
     this.pcmPeaks,
+    this.hotCues,
     this.beatGrid,
     this.detailSeconds,
     this.liveCursor,
@@ -108,6 +110,7 @@ class DesktopDjSourcePlot extends StatelessWidget {
   final Widget placeholder;
   final DesktopDjMeasuredWaveform? measurement;
   final DesktopDjPeakInk? pcmPeaks;
+  final MacosSignedQueueHotCues? hotCues;
   final DesktopDjBeatGrid? beatGrid;
   final double? detailSeconds;
   final DesktopDjSourceCursor? liveCursor;
@@ -122,6 +125,13 @@ class DesktopDjSourcePlot extends StatelessWidget {
               cursor: cursor,
               builder: (context) => _detail(context, seconds),
             );
+    }
+    final live = liveCursor;
+    if (live != null) {
+      return _DesktopDjCursorPresence(
+        cursor: live,
+        builder: (context) => _overview(context, live),
+      );
     }
     final projection = projectDesktopDjWaveform(slot, source, measurement);
     final waveform = projection.waveform;
@@ -155,6 +165,8 @@ class DesktopDjSourcePlot extends StatelessWidget {
                   ),
                 ),
               ),
+            if (waveform != null && hotCues != null)
+              _markers(hotCues!, source!),
             if (cursor != null)
               CustomPaint(
                 key: ValueKey('queue_dj_source_cursor_$side'),
@@ -162,6 +174,94 @@ class DesktopDjSourcePlot extends StatelessWidget {
               ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _overview(BuildContext context, DesktopDjSourceCursor live) {
+    final ink = pcmPeaks;
+    final captured = live.source;
+    if (live.frame == null ||
+        captured.key.slot != slot ||
+        ink == null ||
+        ink.peaks.key != captured.key ||
+        ink.peaks.extent != captured.extent) {
+      return placeholder;
+    }
+    final side = slot.name.toUpperCase();
+    final colors = Theme.of(context).colorScheme;
+    return IgnorePointer(
+      child: ClipRect(
+        child: Stack(fit: StackFit.expand, children: [
+          RepaintBoundary(
+            child: CustomPaint(
+              key: ValueKey('queue_dj_overview_$side'),
+              painter: _OverviewPeaks(ink, colors.onSurfaceVariant),
+            ),
+          ),
+          if (hotCues != null) _markers(hotCues!, captured),
+          RepaintBoundary(
+            child: CustomPaint(
+              key: ValueKey('queue_dj_overview_cursor_$side'),
+              painter: _DesktopDjCursor.live(live, colors.onSurface),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _markers(
+      MacosSignedQueueHotCues bank, DesktopDjSourceSnapshot captured) {
+    final side = slot.name.toUpperCase();
+    return RepaintBoundary(
+      child: ListenableBuilder(
+        listenable: bank,
+        builder: (context, _) {
+          final marks = bank.markersFor(captured).toList()
+            ..sort((a, b) => a.frame == b.frame
+                ? a.pad.compareTo(b.pad)
+                : a.frame.compareTo(b.frame));
+          if (marks.isEmpty) return const SizedBox.expand();
+          final theme = Theme.of(context);
+          final colors = theme.colorScheme;
+          final detail = detailSeconds != null;
+          return ExcludeSemantics(
+            child: Flow(
+              delegate: _HotCueFlow([for (final mark in marks) mark.frame],
+                  captured, detailSeconds, detail ? liveCursor : null),
+              children: [
+                for (final mark in marks)
+                  SizedBox(
+                    key: ValueKey(detail
+                        ? 'queue_dj_hot_cue_tick_${side}_${mark.pad}'
+                        : 'queue_dj_overview_tick_${side}_${mark.pad}'),
+                    width: detail ? 2 : 4,
+                    height: double.infinity,
+                    child: Padding(
+                      padding: EdgeInsets.only(top: detail ? 11 : 0),
+                      child: ColoredBox(color: colors.primary),
+                    ),
+                  ),
+                if (detail)
+                  for (final mark in marks)
+                    Container(
+                      key:
+                          ValueKey('queue_dj_hot_cue_flag_${side}_${mark.pad}'),
+                      width: _HotCueFlow.flagSize,
+                      height: _HotCueFlow.flagSize,
+                      color: colors.primary,
+                      alignment: Alignment.center,
+                      child: Text('${mark.pad}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                              height: 1,
+                              fontWeight: FontWeight.bold,
+                              color: colors.onPrimary)),
+                    ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -179,15 +279,16 @@ class DesktopDjSourcePlot extends StatelessWidget {
       return placeholder;
     }
     final ink = pcmPeaks;
+    final measured = ink != null &&
+        ink.peaks.key == captured.key &&
+        ink.peaks.extent == captured.extent;
     final beats = beatGrid;
     final colors = Theme.of(context).colorScheme;
     final side = slot.name.toUpperCase();
     return IgnorePointer(
       child: ClipRect(
           child: Stack(fit: StackFit.expand, children: [
-        if (ink == null ||
-            ink.peaks.key != captured.key ||
-            ink.peaks.extent != captured.extent)
+        if (!measured)
           placeholder
         else
           Semantics(
@@ -217,6 +318,7 @@ class DesktopDjSourcePlot extends StatelessWidget {
               ),
             ),
           ),
+        if (measured && hotCues != null) _markers(hotCues!, captured),
         CustomPaint(
           key: ValueKey('queue_dj_source_cursor_$side'),
           painter: _DesktopDjCursor(0.5, colors.onSurface),
@@ -224,6 +326,74 @@ class DesktopDjSourcePlot extends StatelessWidget {
       ])),
     );
   }
+}
+
+/// Move retained ticks and numbers in paint with the same source sample and
+/// time scale as the peaks. No text layout or pad-bank reads on cursor ticks.
+class _HotCueFlow extends FlowDelegate {
+  _HotCueFlow(this.frames, this.source, this.seconds, this.cursor)
+      : super(repaint: cursor?.samples);
+
+  final List<double> frames;
+  final DesktopDjSourceSnapshot source;
+  final double? seconds;
+  final DesktopDjSourceCursor? cursor;
+  static const flagSize = 15.0;
+
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
+      constraints.loosen();
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final size = context.size;
+    if (size.isEmpty) return;
+    final span = seconds;
+    final center = cursor == null ? source.sourceFrame : cursor!.frame;
+    if (span != null && (center == null || !span.isFinite || span <= 0)) return;
+    double xAt(int i) => span == null
+        ? size.width * frames[i] / source.extent.frames
+        : DesktopDjDetailPainter._x(
+            frames[i], center!, size.width, span * source.extent.rateHz);
+    // Paint all stems first so a neighboring tick cannot cut through a digit.
+    var first = 0, end = frames.length;
+    for (var i = 0; i < frames.length; i++) {
+      final x = xAt(i);
+      if (x < 0) {
+        first = i + 1;
+        continue;
+      }
+      if (x > size.width) {
+        end = i;
+        break;
+      }
+      final half = context.getChildSize(i)!.width / 2;
+      context.paintChild(i,
+          transform: Matrix4.translationValues(x - half, 0, 0));
+    }
+    if (span == null || size.height < flagSize + 10) return;
+    final guide = size.width / 2;
+    var left = 0.0;
+    for (var i = first; i < end; i++) {
+      // Ticks never move off their source frame. Pack only the flags, in
+      // source order, reserving space for coincident pads at the right edge.
+      final last = size.width - (end - i) * (flagSize + 1);
+      var start = math.max(left, math.min(xAt(i) + 1, last));
+      if (start < guide + 2 && start + flagSize > guide - 2) start = guide + 2;
+      if (start + flagSize > size.width) continue;
+      context.paintChild(frames.length + i,
+          transform:
+              Matrix4.translationValues(start, size.height - flagSize, 0));
+      left = start + flagSize + 1;
+    }
+  }
+
+  @override
+  bool shouldRepaint(_HotCueFlow old) =>
+      !listEquals(old.frames, frames) ||
+      old.source != source ||
+      old.seconds != seconds ||
+      old.cursor != cursor;
 }
 
 /// Only cursor availability changes mounted structure. Admitted position
@@ -338,15 +508,61 @@ class DesktopDjDetailPainter extends CustomPainter {
       oldDelegate.color != color;
 }
 
-class _DesktopDjCursor extends CustomPainter {
-  const _DesktopDjCursor(this.fraction, this.color);
+/// Reduce the measured bins once per layout, not on every cursor movement.
+class _OverviewPeaks extends CustomPainter {
+  const _OverviewPeaks(this.ink, this.color);
+  final DesktopDjPeakInk ink;
+  final Color color;
 
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final peaks = ink.peaks;
+    final columns = math.min(size.width.ceil(), peaks.count);
+    final y = size.height / 2;
+    final paint = Paint()..isAntiAlias = false;
+    for (var x = 0; x < columns; x++) {
+      final first = x * peaks.count ~/ columns;
+      final end = (x + 1) * peaks.count ~/ columns;
+      var lo = peaks.low(first), hi = peaks.high(first), loudest = first;
+      for (var i = first + 1; i < end; i++) {
+        final low = peaks.low(i), high = peaks.high(i);
+        if (math.max(-low, high) > math.max(-lo, hi)) loudest = i;
+        lo = math.min(lo, low);
+        hi = math.max(hi, high);
+      }
+      paint.color = ink.at(loudest) ?? color;
+      canvas.drawRect(
+          Rect.fromLTRB(x * size.width / columns, y - hi * y - .5,
+              (x + 1) * size.width / columns, y - lo * y + .5),
+          paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_OverviewPeaks old) =>
+      old.ink != ink || old.color != color;
+}
+
+class _DesktopDjCursor extends CustomPainter {
+  const _DesktopDjCursor(this.fraction, this.color) : live = null;
+  _DesktopDjCursor.live(DesktopDjSourceCursor cursor, this.color)
+      : live = cursor,
+        fraction = 0,
+        super(repaint: cursor.samples);
+
+  final DesktopDjSourceCursor? live;
   final double fraction;
   final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final x = fraction * size.width;
+    final cursor = live;
+    final frame = cursor?.frame;
+    if (cursor != null && frame == null) return;
+    final x =
+        (cursor == null ? fraction : frame! / cursor.source.extent.frames) *
+            size.width;
     canvas.drawLine(
         Offset(x, 0),
         Offset(x, size.height),
@@ -357,5 +573,7 @@ class _DesktopDjCursor extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _DesktopDjCursor oldDelegate) =>
-      oldDelegate.fraction != fraction || oldDelegate.color != color;
+      oldDelegate.fraction != fraction ||
+      oldDelegate.live != live ||
+      oldDelegate.color != color;
 }

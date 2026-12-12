@@ -183,7 +183,7 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 		LEFT JOIN track_analysis ta ON ta.track_id = t.id
 		LEFT JOIN track_metadata_overrides tmo ON tmo.track_id = t.id AND tmo.user_id = ul.user_id
 		WHERE ` + baseCondition + `
-		ORDER BY ` + orderBy + `
+		ORDER BY ` + orderBy + `, ul.track_id ASC
 		LIMIT $` + itoa(argIndex) + ` OFFSET $` + itoa(argIndex+1)
 
 	args = append(args, opts.Limit, opts.Offset)

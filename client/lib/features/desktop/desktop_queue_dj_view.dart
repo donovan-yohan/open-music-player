@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -143,6 +143,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
             source: source,
             liveCursor: cursor,
             pcmPeaks: ink,
+            hotCues: widget.visit.hotCuesFor(slot),
             beatGrid: admitted,
             detailSeconds: seconds,
             placeholder: placeholder!,
@@ -159,12 +160,6 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
       source == null
           ? null
           : DesktopDjSourceCursor(source, _flx4Visit, _deckCursors[slot]!);
-
-  Widget _jog(DesktopDjSlot slot) => DesktopDjJogMonitor(
-        side: slot.name.toUpperCase(),
-        cursor: _sourceCursor(slot, widget.visit.waveformSource(slot)),
-        jog: _deckJogs[slot]!,
-      );
 
   Future<void> _readDeck(
     DesktopDjSlot slot,
@@ -583,7 +578,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                         child: _consolePaintRegion(_DeckPanel(
                           side: 'A',
                           cue: a,
-                          jog: _jog(DesktopDjSlot.a),
+                          cursor: _sourceCursor(DesktopDjSlot.a,
+                              visit.waveformSource(DesktopDjSlot.a)),
+                          jog: _deckJogs[DesktopDjSlot.a]!,
+                          peaks: _deckPeaks[DesktopDjSlot.a]!,
                           tempo: _tempo(
                             DesktopDjSlot.a,
                             a?.tempo.nativeBpm ??
@@ -607,7 +605,10 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                         child: _consolePaintRegion(_DeckPanel(
                           side: 'B',
                           cue: b,
-                          jog: _jog(DesktopDjSlot.b),
+                          cursor: _sourceCursor(DesktopDjSlot.b,
+                              visit.waveformSource(DesktopDjSlot.b)),
+                          jog: _deckJogs[DesktopDjSlot.b]!,
+                          peaks: _deckPeaks[DesktopDjSlot.b]!,
                           tempo: _tempo(
                             DesktopDjSlot.b,
                             b?.tempo.nativeBpm ??
@@ -1190,13 +1191,87 @@ class _SourceLane extends StatelessWidget {
   }
 }
 
+class _DeckClock extends StatelessWidget {
+  const _DeckClock(this.side, this.cursor, this.libraryStart);
+
+  final String side;
+  final DesktopDjSourceCursor? cursor;
+  final bool libraryStart;
+
+  @override
+  Widget build(BuildContext context) {
+    final source = cursor;
+    final theme = Theme.of(context).textTheme;
+    final style = theme.titleMedium?.copyWith(fontFamily: 'IBM Plex Mono');
+    final zeroKey = ValueKey('queue_dj_library_${side.toLowerCase()}_zero');
+    final unavailable = Tooltip(
+      message: 'Live source clock unavailable',
+      child: Text('—:—', style: style),
+    );
+    if (source == null) {
+      return libraryStart
+          ? Text('0:00.0', key: zeroKey, style: style)
+          : unavailable;
+    }
+    final (:frames, :rateHz) = source.source.extent;
+    // Source time follows the waveform through tempo changes, loops and jog.
+    // Keep both the layout and paint of each tick inside the header slot.
+    return SizedBox(
+      width: frames >= rateHz * 3600 ? 112 : 82,
+      height: 34,
+      child: DesktopQueueDjControlRegion(
+        child: ListenableBuilder(
+          listenable: source.samples,
+          builder: (context, _) {
+            final frame = source.frame;
+            if (frame == null ||
+                !frame.isFinite ||
+                frame < 0 ||
+                frame > frames ||
+                frames <= 0 ||
+                rateHz <= 0) {
+              return Align(
+                  alignment: Alignment.centerRight, child: unavailable);
+            }
+            final tenths = frame * 10 ~/ rateHz;
+            final left = ((frames - frame) / rateHz).ceil();
+            final elapsed = '${_clockText(tenths ~/ 10)}.${tenths % 10}';
+            final remaining = _clockText(left);
+            return FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Column(
+                key: libraryStart && frame == 0 ? zeroKey : null,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(elapsed,
+                      key: ValueKey('queue_dj_elapsed_$side'),
+                      semanticsLabel: 'Deck $side elapsed $elapsed',
+                      style: style),
+                  Text('-$remaining',
+                      key: ValueKey('queue_dj_remaining_$side'),
+                      semanticsLabel: 'Deck $side remaining $remaining',
+                      style: theme.labelSmall
+                          ?.copyWith(fontFamily: 'IBM Plex Mono')),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
 class _DeckPanel extends StatelessWidget {
   const _DeckPanel({
     required this.side,
     required this.cue,
     this.library,
     required this.tempo,
+    required this.cursor,
     required this.jog,
+    required this.peaks,
     required this.uncertain,
     required this.playing,
     required this.hotCues,
@@ -1211,7 +1286,10 @@ class _DeckPanel extends StatelessWidget {
   final VoidCallback? toggle, mixIn;
   final MacosSignedQueueHotCues? hotCues;
   final bool Function() hotCueInput;
-  final Widget tempo, jog;
+  final Widget tempo;
+  final DesktopDjSourceCursor? cursor;
+  final ValueListenable<DesktopDjRead<DesktopDjJogMotion?>?> jog;
+  final ValueListenable<DesktopDjPeakInk?> peaks;
 
   @override
   Widget build(BuildContext context) {
@@ -1223,22 +1301,12 @@ class _DeckPanel extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.end,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (hotCues case final bank?)
-          DesktopQueueDjControlRegion(
-              child: ListenableBuilder(
-                  listenable: bank,
-                  builder: (_, __) => Semantics(
-                      liveRegion: bank.rangeDidNotFit,
-                      child: Text(
-                          bank.rangeDidNotFit
-                              ? '4 beats won’t fit in the deck buffer.'
-                              : 'Loop',
-                          style: theme.textTheme.labelSmall))))
-        else
-          Text('Loop', style: theme.textTheme.labelSmall),
         DesktopQueueDjControlRegion(
             child: _LoopBank(
-                side: side, cues: hotCues, inputCurrent: hotCueInput)),
+                key: ObjectKey(hotCues),
+                side: side,
+                cues: hotCues,
+                inputCurrent: hotCueInput)),
         DesktopQueueDjControlRegion(
           child: _HotCueBank(
             key: ObjectKey(hotCues),
@@ -1324,26 +1392,7 @@ class _DeckPanel extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (library?.pausedAtStart == true)
-                  Text(
-                    '0:00.0',
-                    key: ValueKey(
-                      'queue_dj_library_${side.toLowerCase()}_zero',
-                    ),
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontFamily: 'IBM Plex Mono',
-                    ),
-                  )
-                else
-                  Tooltip(
-                    message: 'Live source clock unavailable',
-                    child: Text(
-                      '—:—',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontFamily: 'IBM Plex Mono',
-                      ),
-                    ),
-                  ),
+                _DeckClock(side, cursor, library?.pausedAtStart == true),
               ],
             ),
             const SizedBox(height: 6),
@@ -1354,8 +1403,22 @@ class _DeckPanel extends StatelessWidget {
                   color: colors.surface,
                   border: Border.all(color: colors.outlineVariant),
                 ),
-                child: Center(
-                  child: Divider(height: 1, color: colors.outlineVariant),
+                child: ValueListenableBuilder(
+                  valueListenable: peaks,
+                  child: Center(
+                    child: Divider(height: 1, color: colors.outlineVariant),
+                  ),
+                  builder: (_, ink, placeholder) {
+                    if (ink == null || cursor == null) return placeholder!;
+                    return DesktopDjSourcePlot(
+                      slot: left ? DesktopDjSlot.a : DesktopDjSlot.b,
+                      source: cursor?.source,
+                      liveCursor: cursor,
+                      pcmPeaks: ink,
+                      hotCues: hotCues,
+                      placeholder: placeholder!,
+                    );
+                  },
                 ),
               ),
             ),
@@ -1367,7 +1430,8 @@ class _DeckPanel extends StatelessWidget {
                   Expanded(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
-                      child: jog,
+                      child: DesktopDjJogMonitor(
+                          side: side, cursor: cursor, jog: jog),
                     ),
                   ),
                   if (left) SizedBox(width: 176, child: controls),
@@ -1975,27 +2039,122 @@ class _TransportCueCellState extends State<_TransportCueCell> {
   }
 }
 
-class _LoopBank extends StatelessWidget {
+class _LoopBank extends StatefulWidget {
   const _LoopBank(
-      {required this.side, required this.cues, required this.inputCurrent});
+      {super.key,
+      required this.side,
+      required this.cues,
+      required this.inputCurrent});
   final String side;
   final MacosSignedQueueHotCues? cues;
   final bool Function() inputCurrent;
 
   @override
+  State<_LoopBank> createState() => _LoopBankState();
+}
+
+class _LoopBankState extends State<_LoopBank> {
+  // The console can remount inside a scroll view on resize. Retain just the
+  // next choice for that exact deck bank, never a grid or command callback.
+  static final _sizes = Expando<SignedQueueLoopSize>();
+  int _revision = 0;
+  DesktopDjBeatGrid? _grid;
+  SignedQueueLoopSize? _largest;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.cues?.loopCursor.addListener(_onFrame);
+  }
+
+  @override
+  void dispose() {
+    widget.cues?.loopCursor.removeListener(_onFrame);
+    super.dispose();
+  }
+
+  void _onFrame() {
+    final largest = _grid?.largestLoopAt(widget.cues?.loopCursor.value);
+    if (largest != _largest) setState(() => _largest = largest);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final bank = cues;
-    if (bank == null || !bank.supportsManualLoops) {
-      return const _DisabledCells(['IN', 'OUT', '4 BEAT', 'EXIT']);
-    }
     final theme = Theme.of(context);
+    final side = widget.side, bank = widget.cues;
+    if (bank == null || !bank.supportsManualLoops) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('Loop', style: theme.textTheme.labelSmall),
+        const _DisabledCells(['IN', 'OUT', '4 BEAT', 'EXIT']),
+      ]);
+    }
     final slot = side == 'A' ? DesktopDjSlot.a : DesktopDjSlot.b;
     final grid = context.select<DesktopDjBeatGrids?, DesktopDjBeatGrid?>(
         (g) => g?.forSlot(slot));
     final command = grid != null
         ? context.read<DesktopDjBeatGrids?>()?.commandForSlot?.call(slot)
         : null;
+    _grid = command == null ? null : grid;
+    _largest = _grid?.largestLoopAt(bank.loopCursor.value);
+    final size = _sizes[bank] ?? SignedQueueLoopSize.four;
+    final revision = _revision, inputCurrent = widget.inputCurrent;
+    final colors = theme.colorScheme;
+    bool current() => mounted && revision == _revision && inputCurrent();
+
+    VoidCallback? range(SignedQueueLoopSize choice) =>
+        bank.loopAction(SignedQueueLoopAction.range,
+            inputCurrent: inputCurrent, grid: command, size: choice);
+
+    Widget choice(SignedQueueLoopSize option) {
+      final selected = option == size, enabled = range(option) != null;
+      final beats = option.beats;
+      return Expanded(
+          child: Semantics(
+        selected: selected,
+        child: Tooltip(
+          message:
+              'Deck $side next loop: $beats ${beats == 1 ? 'beat' : 'beats'}',
+          child: TextButton(
+            key: ValueKey('queue_dj_loop_${side}_size_$beats'),
+            style: TextButton.styleFrom(
+              padding: EdgeInsets.zero,
+              minimumSize: const Size(0, 22),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: const RoundedRectangleBorder(),
+              textStyle: theme.textTheme.labelSmall,
+              backgroundColor: selected ? colors.secondary : null,
+            ).copyWith(
+              side: WidgetStateProperty.resolveWith((states) =>
+                  states.contains(WidgetState.focused)
+                      ? BorderSide(color: colors.onSurface, width: 2)
+                      : BorderSide.none),
+              foregroundColor: WidgetStateProperty.resolveWith((states) {
+                if (!enabled) return theme.disabledColor;
+                if (selected) return colors.onSecondary;
+                return states.isEmpty ? colors.onSurface : null;
+              }),
+            ),
+            onPressed: !enabled
+                ? null
+                : () {
+                    if (!selected && current() && range(option) != null) {
+                      setState(() {
+                        _sizes[bank] = option;
+                        _revision++;
+                      });
+                    }
+                  },
+            child: Text('$beats'),
+          ),
+        ),
+      ));
+    }
+
     Widget cell(String label, SignedQueueLoopAction action) {
+      final isRange = action == SignedQueueLoopAction.range;
+      final press = isRange
+          ? range(size)
+          : bank.loopAction(action, inputCurrent: inputCurrent);
       final selected = switch (action) {
         SignedQueueLoopAction.markIn => bank.hasLoopIn,
         SignedQueueLoopAction.markOut => bank.looping,
@@ -2011,7 +2170,7 @@ class _LoopBank extends StatelessWidget {
               selected: selected,
               child: OutlinedButton(
                 key: ValueKey(
-                    'queue_dj_loop_${side}_${action == SignedQueueLoopAction.range ? 'four' : action.operation}'),
+                    'queue_dj_loop_${side}_${isRange ? size.name : action.operation}'),
                 style: OutlinedButton.styleFrom(
                     padding: EdgeInsets.zero,
                     minimumSize: Size.zero,
@@ -2020,11 +2179,14 @@ class _LoopBank extends StatelessWidget {
                     textStyle: theme.textTheme.labelSmall,
                     backgroundColor:
                         selected ? theme.colorScheme.primaryContainer : null),
-                onPressed: bank.loopAction(action,
-                    inputCurrent: inputCurrent,
-                    grid:
-                        action == SignedQueueLoopAction.range ? command : null),
-                child: Text(label),
+                onPressed: isRange && press != null
+                    ? () {
+                        if (current()) press();
+                      }
+                    : press,
+                child: Text(label,
+                    textAlign: TextAlign.center,
+                    style: isRange ? const TextStyle(height: 1.08) : null),
               ),
             )),
       ));
@@ -2032,15 +2194,33 @@ class _LoopBank extends StatelessWidget {
 
     return ListenableBuilder(
         listenable: bank,
-        builder: (_, __) => Row(children: [
+        builder: (_, __) {
+          final refused = bank.refusedLoopSize?.beats;
+          return Column(children: [
+            Row(children: [
+              if (refused == null)
+                Text('Loop', style: theme.textTheme.labelSmall)
+              else
+                Semantics(
+                  liveRegion: true,
+                  child: Tooltip(
+                    message:
+                        '$refused ${refused == 1 ? 'beat' : 'beats'} won’t fit in the deck buffer.',
+                    child: Text('$refused won’t fit',
+                        style: theme.textTheme.labelSmall),
+                  ),
+                ),
+              const SizedBox(width: 4),
+              for (final option in SignedQueueLoopSize.values) choice(option),
+            ]),
+            Row(children: [
               cell('IN', SignedQueueLoopAction.markIn),
               cell('OUT', SignedQueueLoopAction.markOut),
-              ValueListenableBuilder<double?>(
-                  valueListenable: bank.loopCursor,
-                  builder: (_, __, ___) =>
-                      cell('4 BEAT', SignedQueueLoopAction.range)),
+              cell('${size.beats} BEAT', SignedQueueLoopAction.range),
               cell('EXIT', SignedQueueLoopAction.exit),
-            ]));
+            ]),
+          ]);
+        });
   }
 }
 
@@ -2149,16 +2329,17 @@ Text? _artist(PlaybackCue cue) => switch (cue.mediaItem.artist) {
       final artist? when artist.isNotEmpty => _label(artist),
       _ => null,
     };
+String _clockText(int seconds) {
+  String pad(int value) => value.toString().padLeft(2, '0');
+  return seconds < 3600
+      ? '${seconds ~/ 60}:${pad(seconds % 60)}'
+      : '${pad(seconds ~/ 3600)}:${pad(seconds ~/ 60 % 60)}:${pad(seconds % 60)}';
+}
+
 Widget _time(BuildContext context, PlaybackCue cue) {
   final seconds = cue.sourceDuration.inSeconds;
-  String pad(int value) => value.toString().padLeft(2, '0');
-  final clock = seconds <= 0
-      ? '—'
-      : seconds < 3600
-          ? '${seconds ~/ 60}:${pad(seconds % 60)}'
-          : '${pad(seconds ~/ 3600)}:${pad(seconds ~/ 60 % 60)}:${pad(seconds % 60)}';
   return Text(
-    clock,
+    seconds <= 0 ? '—' : _clockText(seconds),
     style: Theme.of(
       context,
     ).textTheme.labelSmall?.copyWith(fontFamily: 'IBM Plex Mono'),

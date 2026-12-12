@@ -10,6 +10,8 @@ enum _Mp3Case {
   ordinaryRecencyCorruptRetry,
   timingReceipt,
   timingFourBeat,
+  timingLoopSizes,
+  timingLoopReplacement,
   timingFourBeatPhones,
   timingIrregularDownbeats,
   timingExplicitNonFour,
@@ -144,6 +146,8 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       : null;
   final timingRoute = switch (mode) {
     _Mp3Case.timingFourBeat ||
+    _Mp3Case.timingLoopSizes ||
+    _Mp3Case.timingLoopReplacement ||
     _Mp3Case.timingFourBeatPhones ||
     _Mp3Case.timingReceipt ||
     _Mp3Case.timingIrregularDownbeats ||
@@ -161,17 +165,20 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       true,
     _ => false,
   };
-  final replaceTiming = mode == _Mp3Case.timingReplacement;
+  final replaceLoop = mode == _Mp3Case.timingLoopReplacement;
+  final replaceTiming = mode == _Mp3Case.timingReplacement || replaceLoop;
   final acrossPrompt = mode == _Mp3Case.timingLeaveCancelAcrossPrompt;
   final leaveTiming = mode == _Mp3Case.timingLeaveCancel || acrossPrompt;
   final split = mode == _Mp3Case.timingFourBeatPhones;
-  final fourBeat = split || mode == _Mp3Case.timingFourBeat;
-  final loops = fourBeat ||
+  final sizes = mode == _Mp3Case.timingLoopSizes;
+  final beatLoop = split || sizes || mode == _Mp3Case.timingFourBeat;
+  final loops = beatLoop ||
+          replaceLoop ||
           mode == _Mp3Case.timingWrongRendition ||
           mode == _Mp3Case.timingAccountRetired
       ? _FourBeatReplay()
       : null;
-  final observedTiming = fourBeat ||
+  final observedTiming = beatLoop ||
       mode == _Mp3Case.timingReceipt ||
       mode == _Mp3Case.timingIrregularDownbeats ||
       mode == _Mp3Case.timingExplicitNonFour;
@@ -317,8 +324,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       final observedBar = observedTiming && id == 27;
       final explicitNonFour =
           mode == _Mp3Case.timingExplicitNonFour && id == 27;
-      final markers = List.generate(observedBar ? 19 : 18,
-          (i) => (id == 19 || (explicitBar && !oldB) ? 0 : 101) + i * 105);
+      final markers = sizes
+          ? List.generate(19, (i) => (id == 19 ? 0 : 101) + i * 103 + i % 4 * 4)
+          : List.generate(observedBar ? 19 : 18,
+              (i) => (id == 19 || (explicitBar && !oldB) ? 0 : 101) + i * 105);
       // 375 ms is the fourth measured beat of the successor, the third of
       // retired read, even with the same key. Current MIR uses null meter/phase
       // (the other wire controls).
@@ -369,7 +378,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
               'analyzer': 'omp-mir-analyzer',
               'model_versions': {
                 'tempo': stamp,
-                if (!fourBeat) 'downbeat': stamp
+                if (!beatLoop) 'downbeat': stamp
               },
               if (mode != _Mp3Case.timingMissingReceipt || id == 19)
                 'source_timing_receipt': {
@@ -550,6 +559,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
     activation['reply']['acceptedSourceFrame'] = cursorFrame;
     activation['reply']['sourceFrame'] = cursorFrame;
     wire.rows['2']['reply']['sourceFrame'] = cursorFrame + 2;
+    if (replaceLoop) {
+      // Keep the recorded Pause past the passive sample used for the loop.
+      wire.rows['20']['reply']['sourceFrame'] = cursorFrame + 34;
+    }
     Map? activateRequest;
     final calls = <String>[];
     final attempted = <String>[];
@@ -589,8 +602,12 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         if (answer != null) return answer;
         if (call.method == 'deckBObserve' &&
             wire._peerCursor != null &&
-            (wire._peerCursor!['playing'] == true ||
-                wire.count('deckBPlay') == 0)) {
+            (wire.count('deckBPlay') == 0 ||
+                wire._peerCursor!['playing'] == true &&
+                    wire.count('deckBPause') == 0 ||
+                wire._peerCursor!['playing'] == false &&
+                    wire.count('deckBPause') == 1 &&
+                    (wire.count('deckBDetach') == 0 || loops.replaced))) {
           return _playlistWireGenerations(
               loops.cursor(wire._peerCursor!, 'B'), -generationOffset);
         }
@@ -756,6 +773,13 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         if (call.method == 'activate') activateRequest = args;
         final reply = await wire.handle(MethodCall(
             call.method, _playlistWireGenerations(args, generationOffset)));
+        if (replaceLoop &&
+            call.method == 'deckBObserve' &&
+            (reply as Map)['status'] == 'cursor' &&
+            wire.count('deckBCommit') == 2) {
+          loops!.replaced = true;
+          loops.rev['B'] = reply['traversalRevision'] as int;
+        }
         if (timingRoute && call.method == 'activate') {
           (reply as Map)['djDeckFrameVersion'] = 1;
           if (loops != null) {
@@ -822,6 +846,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       expect(timelineApi.captureRequestAuthSession().isCurrent, isTrue);
     }
     await _mountQueue(tester, state,
+        theme: sizes ? AppTheme.darkTheme : null,
         api: observeTimingRoute ? api : null,
         queueApi: timelineApi,
         location: '/playlists/7');
@@ -1679,6 +1704,15 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         return;
       }
       final deckB = _rk('queue_dj_assignment_B_${b.queueItemId}');
+      if (sizes) {
+        tester.view.physicalSize = const Size(1280, 740);
+        await until(
+            () => loops!.enabled(tester, 'A', 'four'), 'A before loading B');
+        expect(loops!.enabled(tester, 'B', 'four'), false);
+        await _routeCapture(tester, 'loop-empty-1280');
+        tester.view.physicalSize = const Size(1440, 900);
+        await _routeFrames(tester);
+      }
       await tap(_rk('queue_dj_load_B_${b.queueItemId}'));
       if (heldPeer) {
         await until(
@@ -1744,6 +1778,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           await until(
               () => loops.enabled(tester, 'A', 'four'), 'A qualified command');
           expect(loops.enabled(tester, 'B', 'four'), false);
+          expect(loops.choices(tester, 'B'), isEmpty);
           loops.send('B', 'range');
           await until(() => loops.offer == null, 'drop unqualified physical B');
           expect(loops.submits, isEmpty);
@@ -1775,8 +1810,22 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             .value;
         final painterA = paint(a);
         if (replaceTiming) {
+          VoidCallback? retiredPress, retiredChoice;
+          if (replaceLoop) {
+            firstB.complete();
+            await until(
+                () => loops!.enabled(tester, 'B', 'four'), 'Original B loop');
+            await tap(loops!.button('B', 'size_8'));
+            await _routeFrames(tester);
+            retiredPress = tester
+                .widget<OutlinedButton>(loops.button('B', 'eight'))
+                .onPressed!;
+            retiredChoice = tester
+                .widget<TextButton>(loops.button('B', 'size_2'))
+                .onPressed!;
+          }
           // Follow the captured native play/pause/replace ordering. The first
-          // HTTP response is still held for the same track and encoded bytes.
+          // timing read either holds or already granted a loop for these bytes.
           for (final (side, verb, settles) in [
             ('A', 'Pause', 'Play'),
             ('A', 'Play', 'Pause'),
@@ -1790,7 +1839,9 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           }
           expect(analysisRequests, [19, 27]);
           final replacement = siblings.single;
-          await tap(_rk('queue_dj_load_B_${replacement.queueItemId}'));
+          final load = _rk('queue_dj_load_B_${replacement.queueItemId}');
+          expect(tester.widget<OutlinedButton>(load).enabled, true);
+          await tap(load);
           await until(
               () => _rk('queue_dj_assignment_B_${replacement.queueItemId}')
                   .evaluate()
@@ -1804,13 +1855,23 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           expect(successor.extent, bSource.extent);
           expect(paint(b).grid.key, successor.key);
           expect(phaseB(), 'Beat 4 of 4, cycle 4 of 16');
-          expect(firstBReturned.isCompleted, isFalse);
+          expect(firstBReturned.isCompleted, replaceLoop);
           expect(cancelled, [27]);
           final fresh = paint(b).grid;
           // Deliberate A pause/play may legitimately move its center. Capture
           // the settled painter immediately before delivering stale B data.
           final beforeLateA = paint(a);
-          firstB.complete();
+          if (replaceLoop) {
+            await until(
+                () => loops!.enabled(tester, 'B', 'four'), 'Fresh B loop');
+            retiredChoice!();
+            retiredPress!();
+            await _routeFrames(tester);
+            expect(loops!.enabled(tester, 'B', 'four'), true);
+            expect(loops.submits, isEmpty);
+          } else {
+            firstB.complete();
+          }
           await until(
               () => firstBReturned.isCompleted, 'Return old B response');
           await _routeFrames(tester);
@@ -1954,12 +2015,20 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             loops.frames['B'] = 90000.0;
             await until(() => !loops.enabled(tester, 'B', 'four'),
                 'missing fourth successor marker');
+            if (sizes) {
+              expect(loops.choices(tester, 'B'), [1]);
+              await tap(loops.button('B', 'size_2'));
+              await tap(loops.button('B', 'four'));
+              expect(loops.button('B', 'four'), findsOneWidget);
+            }
             held();
             loops.send('B', 'range');
             await until(() => loops.offer == null, 'past-grid contact');
             expect(loops.submits, isEmpty);
             loops.frames['B'] = 18000.0;
-            if (split) {
+            if (sizes) {
+              await loops.exerciseSizes(tester, until, tap);
+            } else if (split) {
               await cue.exercise(tester, loops, until, tap, queueIds.first);
               expect(wire.count('deckBStage'), 1);
               expect(deckB, findsOneWidget);
@@ -1967,26 +2036,23 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             } else {
               loops.refuseRange = true;
               await tap(loops.button('A', 'four'));
-              await until(
-                  () => find
-                      .text('4 beats won’t fit in the deck buffer.')
-                      .evaluate()
-                      .isNotEmpty,
+              await until(() => find.text('4 won’t fit').evaluate().isNotEmpty,
                   'specific range refusal visible');
+              expect(find.byTooltip('4 beats won’t fit in the deck buffer.'),
+                  findsOneWidget);
               expect(loops.submits, isEmpty);
               loops.refuseRange = false;
               for (final physical in [false, true]) {
                 for (final side in ['A', 'B']) {
                   await loops.exercise(tester, side, physical, until, tap);
-                  expect(find.text('4 beats won’t fit in the deck buffer.'),
-                      findsNothing);
+                  expect(find.text('4 won’t fit'), findsNothing);
                 }
               }
             }
             // Optional private replay for the no-HAL dispatch probe. Only the
             // existing two non-rhythmic Queue-cache fixture renditions qualify.
             const bridge = String.fromEnvironment('SOUNDQ_FOUR_BEAT_BRIDGE');
-            if (!split && bridge.isNotEmpty) {
+            if (!split && !sizes && bridge.isNotEmpty) {
               final dir = Directory(bridge);
               expect(dir.listSync(), isEmpty);
               for (final (side, id) in [('A', 19), ('B', 27)]) {
@@ -2027,6 +2093,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             expect(loops.enabled(tester, 'A', 'four'), true);
             expect(loops.enabled(tester, 'B', 'four'), false,
                 reason: 'same-size other signed bytes');
+            expect(loops.choices(tester, 'B'), isEmpty);
             loops.send('B', 'range');
             await until(
                 () => loops.offer == null, 'reject wrong-rendition offer');
@@ -2259,9 +2326,16 @@ final class _FourBeatReplay {
       <String, (int, int)>{}; // (traversal, post-block mark sequence)
   int observed = 0;
   bool wrongEnd = true, turn = false, refuseRange = false;
+  bool replaced = false;
   Map<String, Object>? offer;
-  Map<String, int> ids(String side) =>
-      {'sourceId': side == 'A' ? 19 : 27, 'generation': side == 'A' ? 1 : 2};
+  Map<String, int> ids(String side) => {
+        'sourceId': side == 'A' ? 19 : 27,
+        'generation': side == 'A'
+            ? 1
+            : replaced
+                ? 3
+                : 2
+      };
   void send(String side, String op) => offer = {
         'slot': side,
         'slot$side': ids(side),
@@ -2364,20 +2438,138 @@ final class _FourBeatReplay {
   bool enabled(WidgetTester tester, String side, String name) =>
       button(side, name).evaluate().isNotEmpty &&
       tester.widget<OutlinedButton>(button(side, name)).onPressed != null;
+
+  List<int> choices(WidgetTester tester, String side) => [
+        for (final size in [1, 2, 4, 8, 16])
+          if (tester.widget<TextButton>(button(side, 'size_$size')).enabled)
+            size,
+      ];
+
+  Future<void> exerciseSizes(
+      WidgetTester tester,
+      Future<void> Function(bool Function(), String) until,
+      Future<void> Function(Finder) tap) async {
+    final visit = tester
+        .widget<DesktopQueueDjView>(find.byType(DesktopQueueDjView))
+        .visit;
+    final cursor = visit.hotCuesFor(DesktopDjSlot.a)!.loopCursor;
+    frames['A'] = 12000.0;
+    await until(() => cursor.value == 12000 && enabled(tester, 'B', 'four'),
+        'Both decks within 16 complete intervals');
+    for (final side in ['A', 'B']) {
+      expect(choices(tester, side), [1, 2, 4, 8, 16]);
+    }
+    final old = tester.widget<OutlinedButton>(button('A', 'four'));
+    frames['A'] = 12001.0;
+    await until(() => cursor.value == 12001, 'Accepted cursor moved');
+    expect(tester.widget(button('A', 'four')), same(old),
+        reason: 'ordinary cursor samples must not rebuild the trigger');
+    await tap(button('A', 'size_8'));
+    await _routeFrames(tester);
+    expect(enabled(tester, 'A', 'eight'), true);
+    expect(enabled(tester, 'B', 'four'), true);
+    old.onPressed!();
+    await tap(button('B', 'size_16'));
+    await _routeFrames(tester);
+    expect(submits, isEmpty);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final (size, scale) in [
+      (const Size(1440, 900), 1.0),
+      (const Size(1280, 740), 1.0),
+      (const Size(1280, 740), 1.25)
+    ]) {
+      tester.view.physicalSize = size;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      await _routeFrames(tester);
+      for (final (side, trigger) in [('A', 'eight'), ('B', 'sixteen')]) {
+        for (final name in [
+          'size_1',
+          'size_2',
+          'size_4',
+          'size_8',
+          'size_16',
+          'in',
+          trigger
+        ]) {
+          expect(button(side, name).hitTestable(), findsOneWidget);
+        }
+        expect(enabled(tester, side, trigger), true);
+        final text = tester.renderObject<RenderParagraph>(find.descendant(
+            of: button(side, trigger), matching: find.byType(RichText)));
+        expect(text.getMaxIntrinsicHeight(text.size.width),
+            lessThanOrEqualTo(text.size.height + .01));
+      }
+      expect(tester.takeException(), isNull);
+      await _routeCapture(tester,
+          'loop-sizes-${size.width.toInt()}${scale > 1 ? '-large' : ''}');
+    }
+    tester.platformDispatcher.clearTextScaleFactorTestValue();
+    await _routeFrames(tester);
+
+    refuseRange = true;
+    await tap(button('B', 'sixteen'));
+    await until(() => find.text('16 won’t fit').evaluate().isNotEmpty,
+        'B reports the refused size');
+    expect(find.byTooltip('16 beats won’t fit in the deck buffer.'),
+        findsOneWidget);
+    expect(submits, isEmpty);
+    refuseRange = false;
+
+    // Both cursors are between markers 2 and 3 of distinct irregular grids.
+    for (final (side, name, start, end, four) in [
+      ('A', 'eight', 10272.0, 49824.0, 30048.0),
+      ('B', 'sixteen', 15120.0, 94224.0, 34896.0),
+    ]) {
+      await exercise(tester, side, false, until, tap,
+          trigger: name, bounds: (start, end), moveOnRefresh: side == 'B');
+      await exercise(tester, side, true, until, tap,
+          trigger: name, bounds: (start, four));
+    }
+    await tap(button('A', 'size_1'));
+    await tap(button('B', 'size_2'));
+    await exercise(tester, 'A', false, until, tap,
+        trigger: 'one', bounds: (10272.0, 15408.0));
+    await exercise(tester, 'B', false, until, tap,
+        trigger: 'two', bounds: (15120.0, 24624.0));
+    frames['B'] = 90000.0;
+    await until(
+        () => !enabled(tester, 'B', 'two'), 'Only the last beat remains');
+    await tap(button('B', 'size_1'));
+    await exercise(tester, 'B', false, until, tap,
+        trigger: 'one', bounds: (89088.0, 94224.0));
+    frames['B'] = 94224.0;
+    await until(() => !enabled(tester, 'B', 'one'), 'At last measured marker');
+    expect(choices(tester, 'B'), isEmpty);
+    expect(enabled(tester, 'B', 'in'), true);
+  }
+
   Future<void> exercise(
       WidgetTester tester,
       String side,
       bool physical,
       Future<void> Function(bool Function(), String) until,
-      Future<void> Function(Finder) tap) async {
+      Future<void> Function(Finder) tap,
+      {String trigger = 'four',
+      (double, double)? bounds,
+      bool moveOnRefresh = false}) async {
     for (final op in ['range', 'exit']) {
-      final control = op == 'range' ? 'four' : op;
+      final control = op == 'range' ? trigger : op;
       await until(() => enabled(tester, side, control), '$side $op ready');
+      if (op == 'exit') {
+        expect(choices(tester, side), isEmpty);
+        expect(enabled(tester, side, trigger), false);
+        await tap(button(side, 'size_4'));
+        await tap(button(side, trigger));
+        await _routeFrames(tester);
+        expect(enabled(tester, side, 'exit'), true);
+      }
       final count = submits.length, old = rev[side];
       wrongEnd = true;
       if (physical) {
         send(side, op);
       } else {
+        // The submit preflight sees the following beat. It must not re-snap.
+        if (moveOnRefresh && op == 'range') frames[side] = 21000.0;
         await tap(button(side, control));
       }
       await until(() => submits.length == count + 1 && observed == seq[side],
@@ -2393,11 +2585,18 @@ final class _FourBeatReplay {
         'operation': op,
         if (physical) 'flx4Intent': '$side-$op',
         if (op == 'range') ...{
-          'loopInFrame': side == 'A' ? 15120.0 : 14928.0,
-          'loopOutFrame': side == 'A' ? 35280.0 : 35088.0
+          'loopInFrame': bounds?.$1 ?? (side == 'A' ? 15120.0 : 14928.0),
+          'loopOutFrame': bounds?.$2 ?? (side == 'A' ? 35280.0 : 35088.0)
         }
       });
       if (op == 'range') {
+        if (moveOnRefresh) {
+          final visit = tester
+              .widget<DesktopQueueDjView>(find.byType(DesktopQueueDjView))
+              .visit;
+          expect(visit.hotCuesFor(DesktopDjSlot.b)!.loopCursor.value, 21000.0);
+          frames[side] = 18000.0;
+        }
         rev[side] = seq[side]!;
         await _routeFrames(tester);
         expect(enabled(tester, side, 'exit'), false,
@@ -2405,6 +2604,6 @@ final class _FourBeatReplay {
         wrongEnd = false;
       }
     }
-    await until(() => enabled(tester, side, 'four'), 'exact no-jump Exit');
+    await until(() => enabled(tester, side, trigger), 'exact no-jump Exit');
   }
 }
