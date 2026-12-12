@@ -177,14 +177,15 @@ class LibraryService {
         if (total is! int ||
             total < 0 ||
             rows is! List ||
-            rows.length > limit ||
+            offset < 0 ||
+            limit <= 0 ||
+            rows.length != (total - offset).clamp(0, limit) ||
             ((json.containsKey('offset') ||
                     offset != 0 ||
                     total > rows.length) &&
                 (start is! int || start != offset)) ||
             (json.containsKey('limit') &&
-                (json['limit'] is! int || json['limit'] != limit)) ||
-            (rows.isEmpty ? offset < total : offset + rows.length > total)) {
+                (json['limit'] is! int || json['limit'] != limit))) {
           throw const FormatException('Invalid Library page bounds');
         }
       }
