@@ -250,7 +250,11 @@ class _JogSurfaceState extends State<_JogSurface> with WidgetsBindingObserver {
       _fraction += turns * 90; // 1.8 s per revolution, 20 ms per paused step.
       final steps = _fraction.truncate();
       _fraction -= steps;
-      if (steps != 0) contact.turn(steps.toDouble());
+      if (steps == 0) {
+        contact.continuePausedRim();
+      } else {
+        contact.turn(steps.toDouble());
+      }
     }
   }
 

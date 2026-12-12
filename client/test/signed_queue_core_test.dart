@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' show max;
+import 'dart:math' show max, pi;
 import 'dart:ui' as ui;
 
 import 'package:audio_service/audio_service.dart' show MediaItem;

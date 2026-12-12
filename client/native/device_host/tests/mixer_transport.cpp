@@ -1000,6 +1000,104 @@ void gain_wav(const std::string &path, const Stereo &pcm) {
   assert(fclose(file) == 0);
 }
 
+void meter_hold(const std::array<std::string, 2> &paths) {
+  constexpr auto split = block + 1;
+  for (const auto slot : {a, b}) {
+    const bool phones = slot == b;
+    const Stereo pcm = phones ? Stereo{.25f, -1.25f} : Stereo{-1.25f, .25f};
+    const uint64_t clip_bit = phones ? 2 : 1;
+    gain_wav(paths[slot], pcm);
+    Fixture f(paths, rate, {1, 1}, phones);
+    f.start(); f.stage(slot); f.ready(slot);
+    const auto read = [&] {
+      sq_transport_meters_v1 m{};
+      assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_OK);
+      assert(m.output_stream_epoch == f.epoch && m.structural_sequence == f.last &&
+             m.rendered_frames == f.poll().slots[slot].transport.rendered_frames);
+      return m;
+    };
+    const auto busy = [&] {
+      sq_transport_meters_v1 m{};
+      m.rendered_frames = 1;
+      assert(sq_transport_read_meters_v1(f.host, owner, &m) == SQ_TRANSPORT_BUSY && !m.rendered_frames);
+    };
+    const auto clip = [&] {
+      f.control(slot, SQ_TRANSPORT_PLAY); f.callback(1);
+      const auto m = read();
+      for (auto p : {slot == a ? m.a : m.b, m.master}) {
+        assert(p.left == std::abs(pcm[0]) && p.right == std::abs(pcm[1]));
+        assert(p.clip_mask == clip_bit);
+      }
+      return m.rendered_frames;
+    };
+    const auto quiet = [&](double left, double right, uint64_t mask) {
+      const auto m = read();
+      for (auto p : {slot == a ? m.a : m.b, m.master}) {
+        assert(!p.left && !p.right);
+        if (p.clip_mask != mask)
+          fprintf(stderr, "frame=%" PRIu64 " slot=%u clip=%" PRIu64 " expected=%" PRIu64 " display=%.6f/%.6f\n",
+                  m.rendered_frames, slot, p.clip_mask, mask, p.display_left, p.display_right);
+        assert(p.clip_mask == mask);
+        assert(std::abs(p.display_left - left) < 1e-12 && std::abs(p.display_right - right) < 1e-12);
+      }
+    };
+
+    // A first clip confined to an unmeterable tail cannot light a fresh lamp.
+    assert(sq_ffi_test_hold_signed(split, 1) == 0);
+    f.control(slot, SQ_TRANSPORT_PLAY); sq_ffi_test_finish_block();
+    for (unsigned ch = 0; ch < 2; ++ch)
+      Fixture::exact(sq_ffi_test_raw_sample(f.width * block + ch), pcm[ch]);
+    busy();
+    f.control(slot, SQ_TRANSPORT_PAUSE); f.callback(1); quiet(0, 0, 0);
+
+    const auto start = clip();
+    // A is quiet across the split. B still clips, but a rejected return
+    // must neither refresh the hold nor attack the display envelope.
+    if (!phones) { f.control(slot, SQ_TRANSPORT_PAUSE); f.callback(1); }
+    const auto before = read();
+    assert(sq_ffi_test_hold_signed(split, 3) == 0); // first pull published, before its ACK
+    const auto seq = f.submit(f.strip(fader, slot, 1));
+    assert(sq_ffi_test_step_signed_split() == 0);
+    const auto prefix = f.poll().slots[slot].transport;
+    assert(prefix.rendered_frames == before.rendered_frames + block &&
+           prefix.completed_structural_sequence == before.structural_sequence);
+    sq_ffi_test_finish_block(); f.outcome(seq);
+    for (unsigned i = 0; i < split; ++i) for (unsigned ch = 0; ch < f.width; ++ch)
+      Fixture::exact(sq_ffi_test_raw_sample(f.width * i + ch), phones && ch < 2 ? pcm[ch] : 0);
+    busy();
+    if (phones) f.control(slot, SQ_TRANSPORT_PAUSE);
+    f.callback(1);
+    const auto elapsed = split + (phones ? 1 : 2);
+    assert(read().rendered_frames == start + elapsed);
+    const double decay = elapsed / 14400.; // 300 ms at 48 kHz
+    quiet((phones ? .25 : 1.) - decay, (phones ? 1. : .25) - decay, clip_bit);
+    for (unsigned left = rate / 2 - 1 - elapsed; left;) {
+      const auto n = std::min(left, block);
+      f.callback(n); left -= n;
+    }
+    assert(read().rendered_frames == start + 23999);
+    quiet(0, 0, clip_bit);
+    f.callback(1); assert(read().rendered_frames == start + 24000); quiet(0, 0, 0);
+
+    clip();
+    if (phones) {
+      sq_ffi_test_next_cue_epoch(f.epoch + 1); // only the first pull leaves this output
+      f.callback(split); busy();
+      f.control(slot, SQ_TRANSPORT_PAUSE); f.callback(1);
+    } else {
+      assert(sq_ffi_test_hold_signed(split, 1) == 0);
+      uint64_t detach = 0;
+      const auto result = sq_transport_detach_v2(f.host, owner, slot, ids[slot], f.generations[slot], &detach);
+      f.admit(result, SQ_TRANSPORT_OK, detach);
+      sq_ffi_test_finish_block(); busy(); f.wait(slot, SQ_TRANSPORT_FILE_DRAINED);
+      f.callback(1); quiet(0, 0, 0);
+      ++f.generations[slot]; f.stage(slot); f.ready(slot);
+    }
+    quiet(0, 0, 0);
+  }
+  puts("PASS split mixer ACK, BUSY, release, 500 ms hold, assignment and output reset");
+}
+
 void meters(const std::array<std::string, 2> &paths) {
   for (bool phones : {false, true}) {
     Fixture f(paths, rate, {1, 1}, phones);
@@ -2828,6 +2926,7 @@ int main(int argc, char **argv) {
     }
   } else if (vacant) vacant_status = vacant_continue(paths, vacant_mode, argv[1], compare_predecessor);
   else if (test == "meters") meters(paths);
+  else if (test == "meter_hold") meter_hold(paths);
   else if (test == "crossfader") crossfader(paths);
   else if (test == "headroom") { headroom(paths); headroom_spectrum(paths); }
   else if (test == "signed_stem_windows") signed_stem_windows(paths);

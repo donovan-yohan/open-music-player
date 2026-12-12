@@ -111,7 +111,18 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
           : jsonDecode(
                   await File('$nativeWire/spectral-wire.json').readAsString())
               as Map<String, dynamic>;
-      nativeMeters = wire?['meters'] as Map<String, dynamic>?;
+      // Older spectral captures predate meters. Only omission uses the fixture.
+      if (wire != null && wire.containsKey('meters')) {
+        final recorded = wire['meters'] as Map<String, dynamic>;
+        final b = wire['B'] as Map<String, dynamic>;
+        final peer = [b['sourceId'], b['generation'], b['assignmentSequence']];
+        // Numeric equality alone would let a double become a mounted int.
+        final positiveIds = everyElement(allOf(isA<int>(), greaterThan(0)));
+        expect(peer, positiveIds);
+        expect(recorded['peer'], positiveIds);
+        expect(recorded['peer'], peer);
+        nativeMeters = recorded;
+      }
       for (final (side, file) in [
         ('A', fixture.f.old),
         ('B', fixture.peerFile)
@@ -357,7 +368,10 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
           .properties
           .value!;
       expect(meter('Master'), 'Unavailable');
-      if (nativeWire.isNotEmpty) expect(nativeMeters, isNotNull);
+      if (const bool.fromEnvironment('SOUNDQ_QUEUE_DJ_REQUIRE_NATIVE_METERS')) {
+        expect(nativeMeters, isNotNull,
+            reason: 'Expected a meter-bearing SOUNDQ_QUEUE_DJ_SPECTRAL_WIRE');
+      }
       final activeMeters = <String, dynamic>{
         ...nativeMeters ??
             {
@@ -376,6 +390,27 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       final bars = _rk('queue_dj_meter_ink_Master');
       final size = tester.getSize(bars);
       final colors = Theme.of(tester.element(bars)).colorScheme;
+      // Sample the retained meter layer, not a fresh paint of the delegate.
+      Future<int> rightLamp() async {
+        final bank = find
+            .ancestor(of: bars, matching: find.byType(RepaintBoundary))
+            .first;
+        final boundary = tester.renderObject<RenderRepaintBoundary>(bank);
+        final center = tester.getBottomRight(bars) -
+            tester.getTopLeft(bank) -
+            const Offset(2, 2);
+        return (await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          try {
+            final rgba = (await image.toByteData())!.getUint32(
+                4 * (center.dy.floor() * image.width + center.dx.floor()));
+            return ((rgba & 0xff) << 24) | (rgba >> 8);
+          } finally {
+            image.dispose();
+          }
+        }))!;
+      }
+
       expect(
           tester.renderObject<RenderBox>(bars),
           paints
@@ -751,6 +786,7 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       const buses = ['A', 'Master', 'B'];
       final levels = buses.map(meter).toList();
       final lit = tester.widget<CustomPaint>(bars);
+      expect(await rightLamp(), colors.error.toARGB32());
       await _routeCapture(tester, 'meters-before-overlap');
       meters = null;
       for (var i = 1; i <= 4; i++) {
@@ -762,10 +798,12 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
         if (i < 4) {
           expect(buses.map(meter), levels, reason: 'miss at tick $i');
           expect(tester.widget<CustomPaint>(bars), same(lit));
+          expect(await rightLamp(), colors.error.toARGB32());
           if (i == 1) await _routeCapture(tester, 'meters-overlap');
         }
       }
       expect(buses.map(meter), everyElement('Unavailable'));
+      expect(await rightLamp(), Colors.transparent.toARGB32());
       await _routeCapture(tester, 'meters-expired');
       meters = {...activeMeters, 'end': end};
       await tick();
@@ -866,7 +904,8 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
     var readsA = 0;
     int? settledA;
     var quietA = true;
-    int? playTraversal, pauseTraversal;
+    final playRequests = <Map<String, dynamic>>[];
+    int? pauseTraversal;
     final fixture = (await tester.runAsync(() =>
         _PairFixture.create(binding, 'rate', activate: false,
             wrap: (wire, call) async {
@@ -885,7 +924,7 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
           if (call.method == 'deckBPlay' || call.method == 'deckBPause') {
             final playing = call.method == 'deckBPlay';
             if (playing) {
-              playTraversal = args['traversalRevision'] as int;
+              playRequests.add(args);
             } else {
               pauseTraversal = args['traversalRevision'] as int;
             }
@@ -1032,9 +1071,17 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
       await _routeUntil(tester, () => enabled('A'));
 
       loseEnd = true;
+      beginReply = Completer<void>();
+      final liveStart = commands.length;
       final again = await down(a, .44);
       await again.moveBy(const Offset(0, -5));
+      await again.moveBy(const Offset(0, 5));
+      beginReply.complete();
       await tester.pump();
+      beginReply = null;
+      expect(
+          commands.skip(liveStart).map((c) => c['action']), ['begin', 'turn']);
+      expect(commands.last['value'], lessThan(0));
       await again.up();
       await tester.pump();
       expect(commands.last['action'], 'end');
@@ -1057,6 +1104,83 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await _routeFrames(tester);
       expect(commands.length, count);
+
+      Future<TestGesture> startRim() async {
+        await _routeUntil(tester, () => enabled('B'));
+        final pointer = await tester.startGesture(
+            b.center + Offset(b.width * .44, 0),
+            kind: ui.PointerDeviceKind.mouse);
+        await tester.pump();
+        return pointer;
+      }
+
+      Future<void> rotate(TestGesture pointer, int degrees) => pointer.moveTo(
+          b.center + Offset.fromDirection(degrees * pi / 180, b.width * .44));
+
+      // At frame zero a negative detent clamps before a positive one moves.
+      expect(anchors['B']!['sourceFrame'], 0);
+      for (final (angles, runs) in [
+        ([-5, 0], [-1, 1]),
+        ([5, 10, 5, 0], [2, -2]),
+        ([121, 0, 121], [30, -15]),
+      ]) {
+        final start = commands.length;
+        beginReply = Completer<void>();
+        final pointer = await startRim();
+        for (final angle in angles) {
+          await rotate(pointer, angle);
+        }
+        await pointer.up();
+        await tester.pump();
+        final sent = commands.skip(start);
+        expect(sent.map((c) => c['action']), ['begin']);
+        beginReply.complete();
+        await tester.pump();
+        expect(sent.map((c) => c['action']), ['begin', 'turn', 'turn', 'end']);
+        expect(sent.map((c) => c['value']), [0, ...runs, 0]);
+        expect(sent.map((c) => c['contact']).toSet(), hasLength(1));
+        beginReply = null;
+      }
+
+      // Fractional motion waiting behind Begin collapses to one renewal.
+      // Once Up arrives it must not keep a retired contact alive.
+      for (final upFirst in [false, true]) {
+        final start = commands.length;
+        beginReply = Completer<void>();
+        final pointer = await startRim();
+        for (final angle in [1, 2, 3]) {
+          await rotate(pointer, angle);
+        }
+        if (upFirst) await pointer.up();
+        beginReply.complete();
+        await tester.pump();
+        beginReply = null;
+        if (!upFirst) await pointer.up();
+        await tester.pump();
+        expect(commands.skip(start).map((c) => c['action']),
+            ['begin', if (!upFirst) 'contact', 'end']);
+      }
+
+      final slowStart = commands.length;
+      final slow = await startRim();
+      final slowCalls = commands.skip(slowStart);
+      for (var degree = 1; degree <= 5; degree++) {
+        await tester.pump(const Duration(milliseconds: 250));
+        await rotate(slow, degree);
+        await tester.pump();
+        if (degree < 4) {
+          expect(slowCalls, hasLength(degree + 1));
+          expect(slowCalls.last['action'], 'contact');
+          expect(slowCalls.last['value'], 0);
+          expect(slowCalls.any((c) => c['action'] == 'turn'), false);
+        }
+      }
+      await slow.up();
+      await tester.pump();
+      expect(slowCalls.where((c) => c['action'] == 'turn').single['value'], 1);
+      expect(slowCalls.last['action'], 'end');
+      expect(slowCalls.map((c) => c['contact']).toSet(), hasLength(1));
+
       // A short paused drag can finish before Begin returns. Keep the
       // captured detents, but never apply them after the view loses input.
       for (final exit in ['up', 'inactive', 'watchdog']) {
@@ -1097,8 +1221,30 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
           await _routeFrames(tester);
         }
       }
+      // Begin has already settled. Up must keep the watchdog armed for Turn.
+      final heldStart = commands.length;
+      turnReply = Completer<void>();
+      final held = await startRim();
+      await rotate(held, 5);
+      await tester.pump();
+      final heldCalls = commands.skip(heldStart).map((c) => c['action']);
+      expect(heldCalls, ['begin', 'turn']);
+      await rotate(held, 0);
+      await held.up();
+      await tester.pump();
+      expect(heldCalls, ['begin', 'turn']);
+      await tester.pump(const Duration(milliseconds: 701));
+      expect(heldCalls, ['begin', 'turn', 'cancel']);
+      turnReply.complete();
+      await tester.pump();
+      turnReply = null;
+      expect(heldCalls, ['begin', 'turn', 'cancel']);
+      expect(commands.skip(heldStart).map((c) => c['contact']).toSet(),
+          hasLength(1));
+
       await _routeUntil(tester, () => enabled('B'));
       holdB = true;
+      final preTurn = {...anchors['B']!};
       final nav = await down(b, .44);
       await nav.moveBy(const Offset(0, -12));
       await tester.pump();
@@ -1109,12 +1255,33 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
       expect(commands.last['action'], 'end');
       expect(enabled('B'), false);
       await tester.tap(_rk('queue_dj_play_B'));
-      expect(playTraversal, isNull);
+      expect(playRequests, isEmpty);
+      final current = anchors['B']!;
+      expect(preTurn['traversalRevision'], commands.last['traversalRevision']);
+      expect(preTurn['ready'], true);
+      expect(preTurn['inGesture'], false);
+      anchors['B'] = preTurn;
+      final beforeQuiet = readsHeld;
       release.complete();
+      await _routeUntil(tester, () => readsHeld >= beforeQuiet + 2);
+      expect(enabled('B'), false, reason: 'Quiet cursor predates Turn');
+      await tester.tap(_rk('queue_dj_play_B'));
+      expect(playRequests, isEmpty);
+      anchors['B'] = current;
       await _routeUntil(tester, () => enabled('B'));
       await tester.tap(_rk('queue_dj_play_B'));
-      await _routeUntil(tester, () => playTraversal != null);
-      expect(playTraversal, anchors['B']!['traversalRevision']);
+      await _routeUntil(tester, () => playRequests.isNotEmpty);
+      final playTraversal = playRequests.single['traversalRevision'] as int;
+      expect(playRequests.single, {
+        for (final key in [
+          'token',
+          'sourceId',
+          'generation',
+          'outputEpoch',
+          'traversalRevision'
+        ])
+          key: current[key],
+      });
       expect(playTraversal,
           greaterThan(commands.last['traversalRevision'] as int));
       await _routeUntil(tester, () => enabled('B') && enabled('A'));
@@ -1150,7 +1317,7 @@ void _pointerJogRouteCase(TestWidgetsFlutterBinding binding) {
       await tester.tap(_rk('queue_dj_play_B'));
       await _routeUntil(tester, () => pauseTraversal != null);
       expect(pauseTraversal, anchors['B']!['traversalRevision']);
-      expect(pauseTraversal, greaterThan(playTraversal!));
+      expect(pauseTraversal, greaterThan(playTraversal));
     } finally {
       if (beginReply?.isCompleted == false) beginReply!.complete();
       if (turnReply?.isCompleted == false) turnReply!.complete();

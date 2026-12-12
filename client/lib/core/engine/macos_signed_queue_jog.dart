@@ -48,8 +48,8 @@ extension DesktopDjJogInput on MacosSignedQueueHotCues {
 
 enum _JogPhase { held, draining, ended }
 
-/// Keep one in-flight turn and one unsent target. The signed native lane owns
-/// motion, terminal retries and the lost-contact timeout after view teardown.
+/// Serialize turns behind Begin. Keep the latest velocity, but preserve paused
+/// reversals because native clamps each relative seek at the source bounds.
 final class DesktopDjJogContact {
   DesktopDjJogContact._(
       this._bank, this._current, this._acceptedTraversal, this._wire);
@@ -59,7 +59,8 @@ final class DesktopDjJogContact {
   int _acceptedTraversal;
   var _phase = _JogPhase.held;
   bool _released = false, _sending = false;
-  double? _pending;
+  final _pending = <double>[];
+  bool _renew = false;
   bool get top => _wire['top'] == true;
   bool get playing => _wire['playing'] == true;
   bool get active => _phase == _JogPhase.held && _canSend;
@@ -70,13 +71,35 @@ final class DesktopDjJogContact {
       _bank.isCurrent &&
       identical(_bank._slotCues.jog, this);
 
+  void continuePausedRim() {
+    if (!active || top || playing) return;
+    if (_sending) {
+      // One unsent renewal at most. Any queued detent will renew it instead.
+      _renew = _pending.isEmpty;
+    } else {
+      unawaited(_send('contact', 0));
+    }
+  }
+
   void turn(double value) {
     if (!active) return finish(cancel: true);
-    if (_sending) {
-      _pending =
-          top || playing ? value : ((_pending ?? 0) + value).clamp(-45.0, 45.0);
-    } else {
+    _renew = false;
+    if (!_sending) {
       unawaited(_send('turn', value));
+    } else if (top || playing) {
+      _pending
+        ..clear()
+        ..add(value);
+    } else {
+      // Bound the entire backlog to half a revolution, even when alternating.
+      final remaining = _pending.fold(45.0, (left, run) => left - run.abs());
+      final steps = value.clamp(-remaining, remaining);
+      if (steps == 0) return;
+      if (_pending.isNotEmpty && _pending.last.sign == steps.sign) {
+        _pending.last += steps;
+      } else {
+        _pending.add(steps);
+      }
     }
   }
 
@@ -84,6 +107,7 @@ final class DesktopDjJogContact {
     _sending = true;
     try {
       for (var attempt = 0; attempt < 5 && _canSend; attempt++) {
+        if (action == 'contact' && draining) return _advance();
         final args = {..._wire, 'action': action, 'value': value};
         final result = await _SignedQueue._call('djDeckJog', args);
         if (!args.entries.every((e) => result[e.key] == e.value)) break;
@@ -94,20 +118,12 @@ final class DesktopDjJogContact {
         final traversal = result['acceptedTraversal'];
         if (result['status'] != 'accepted' ||
             traversal is! int ||
-            traversal < _acceptedTraversal) {
+            traversal < _acceptedTraversal ||
+            (action == 'contact' && traversal != _acceptedTraversal)) {
           break;
         }
         _acceptedTraversal = traversal;
-        _sending = false;
-        final next = _pending;
-        _pending = null;
-        if (!_canSend) return finish(cancel: true);
-        if (next != null && next != 0) {
-          unawaited(_send('turn', next));
-        } else if (draining) {
-          finish();
-        }
-        return;
+        return _advance();
       }
     } on Exception {
       // Never retry an uncertain submission as a fresh grab.
@@ -115,6 +131,19 @@ final class DesktopDjJogContact {
       // A malformed receipt cannot authorize more motion.
     }
     finish(cancel: true);
+  }
+
+  void _advance() {
+    _sending = false;
+    if (!_canSend) return finish(cancel: true);
+    if (_pending.isNotEmpty) {
+      unawaited(_send('turn', _pending.removeAt(0)));
+    } else if (draining) {
+      finish();
+    } else if (_renew) {
+      _renew = false;
+      unawaited(_send('contact', 0));
+    }
   }
 
   void finish({bool cancel = false}) {
@@ -126,7 +155,7 @@ final class DesktopDjJogContact {
       return;
     }
     _phase = _JogPhase.ended;
-    _pending = null;
+    _pending.clear();
     unawaited(_release(cancel));
   }
 

@@ -1787,23 +1787,22 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
     return (waveInput, api, extent.rate, extent.frames)
   }
 
+  func ownsDesktopDeck(_ key: SignedQueueTransport.PrimaryKey, slot: UInt32, assignment: UInt64) -> Bool {
+    guard primaryOutputEpoch == key.epoch else { return false }
+    if slot == Self.slotA { return primaryKey == key && primaryAssignment == assignment }
+    guard let b = standby, b.reachedReady, !b.retiring else { return false }
+    return b.source == key.source && b.assignment == assignment
+  }
+
   // One native callback sample on the existing output owner. The source cursor
   // is never derived from the listening clock or from a transport command ACK.
   func desktopDeck(_ key: SignedQueueTransport.PrimaryKey, slot: UInt32, assignment: UInt64,
                    speed: Double?, expectedTempoSequence: UInt64?, canSubmitTempo: () -> Bool,
                    jogInput: ((sq_transport_snapshot_v1) -> [String: Any])? = nil) throws -> [String: Any] {
     guard let host, let v2 = api.twoSlot, !closing, failure == nil,
-      primaryOutputEpoch == key.epoch else { throw SignedQueueError("stale_source") }
+      ownsDesktopDeck(key, slot: slot, assignment: assignment) else { throw SignedQueueError("stale_source") }
     let pending: [String: Any] = ["status": "pending"]
-    let peer: Standby?
-    if slot == Self.slotA {
-      guard primaryKey == key, primaryAssignment == assignment else { throw SignedQueueError("stale_source") }
-      peer = nil
-    } else {
-      guard let b = standby, b.reachedReady, !b.retiring, b.source == key.source,
-        b.assignment == assignment else { throw SignedQueueError("stale_source") }
-      peer = b
-    }
+    let peer = slot == Self.slotA ? nil : standby
     let preflight = try pollBothWithPlay(host, v2)
     // Main can retire the captured route while the owner's native read is in
     // flight. Refuse even a busy result so it cannot offer a stale retry.
@@ -1883,6 +1882,9 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       "sourceRateHz": Int64(f.source_rate_hz), "sourceFrames": Int64(clamping: f.source_frames),
       "baseRate": base, "rate": rate, "jogMotion": jog,
       "minSpeed": SQ_TRANSPORT_MIN_BASE_SPEED, "maxSpeed": SQ_TRANSPORT_MAX_BASE_SPEED]
+    // Zero is the initial base. Never pair an unacknowledged sequence with the prior base.
+    if completed { sample["tempoSequence"] = Int64(exactly: rateSequence) }
+    if t.top_gesture != 0 { sample["scratchTraversal"] = Int64(exactly: t.traversal_revision) }
     // One coherent pair per A cursor read. A skipped or older meter image
     // cannot veto a cursor sample or introduce another command/poll lane.
     var meters = sq_transport_meters_v1()
@@ -1908,9 +1910,6 @@ private final class SignedQueueFileDriver: FLX4SignedTransportDriver {
       }
       sample["metersV1"] = wire
     }
-    // Zero is the initial base. Never pair an unacknowledged sequence with the prior base.
-    if completed { sample["tempoSequence"] = Int64(exactly: rateSequence) }
-    if t.top_gesture != 0 { sample["scratchTraversal"] = Int64(exactly: t.traversal_revision) }
     return sample
   }
 
@@ -4468,18 +4467,29 @@ final class SignedQueueTransport {
                 flx4.desktopJog(capture, right: side == "B", action: action, epoch: input,
                   at: stamp, value: value, sample: sample, beginSequence: { lease.driver.primaryScratchSequence })
               }
-              if side == "A", action == .begin, lease.driver.primaryKey == key,
-                lease.driver.primaryAssignment == assignment {
-                flx4.notePrimaryJogBegin(capture)
-                // Keep the cached cursor, but revoke its release authority
-                // before either snapshot method can serve it again.
-                lease.lastSnapshot?["jogSettled"] = false
-                lease.lastSnapshot?["settledJogContact"] = nil
+              // Only pending leaves the exact reservation retryable. Preflight
+              // can refuse or throw without ever entering desktopJog.
+              var pending = false
+              defer {
+                if action == .begin && !pending { flx4.spendJogAttempt(capture, right: side == "B") }
+              }
+              if action == .begin || (side == "A" && action == .cancel),
+                lease.driver.ownsDesktopDeck(key, slot: slot, assignment: assignment) {
+                let recorded = flx4.recordJogAttempt(capture, right: side == "B", action: action, epoch: input)
+                if !recorded && action == .begin { return ["status": "refused"] }
+                if recorded && side == "A" {
+                  // Keep the cached cursor, but revoke its release authority
+                  // before either snapshot method can serve it again.
+                  lease.lastSnapshot?["jogSettled"] = false
+                  lease.lastSnapshot?["settledJogContact"] = nil
+                }
               }
               if action == .end || action == .cancel { return submit(nil) }
               guard lease.operation == nil else { return ["status": "refused"] }
-              return try lease.driver.desktopDeck(key, slot: slot, assignment: assignment, speed: nil,
+              let result = try lease.driver.desktopDeck(key, slot: slot, assignment: assignment, speed: nil,
                 expectedTempoSequence: nil, canSubmitTempo: { false }, jogInput: { submit($0) })
+              pending = result["status"] as? String == "pending"
+              return result
             }
           }) else { throw SignedQueueError("stale_lease") }
           done(.success(f.merging(try result.get()) { _, next in next }))
@@ -5471,11 +5481,8 @@ final class SignedQueueTransport {
           // quiet sample cannot prove that a later same-traversal rim ended.
           if !flx4.primaryJogIdle || !(sample.ready || sample.eof) {
             wire["jogSettled"] = false
-          } else if wire["jogSettled"] as? Bool == true, let key = flx4.retiredPrimaryJog,
-            key.assignment == sample.file.assignment_sequence,
-            key.start.outputEpoch == sample.transport.output_stream_epoch,
-            key.start.source == sample.transport.source_id, key.start.generation == sample.transport.generation {
-            wire["settledJogContact"] = Int64(key.contact)
+          } else if wire["jogSettled"] as? Bool == true {
+            wire["settledJogContact"] = flx4.publishRetiredPrimaryJog(sample.transport, assignment: sample.file.assignment_sequence)
           }
           return (wire, wasPlaying && !lease.driver.playing)
         }

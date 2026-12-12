@@ -115,7 +115,7 @@ if(SQ_DEVICE_FFI_FAKE_ONLY OR (APPLE AND NOT ANDROID AND SQ_DEVICE_TESTS))
       target_include_directories(device_mixer_transport PRIVATE include "${MIX_ROOT}/include" ../transport/include)
       target_compile_options(device_mixer_transport PRIVATE ${SQ_HOST_WARNINGS} -UNDEBUG)
       target_link_libraries(device_mixer_transport PRIVATE soundq_device_ffi_fake Threads::Threads ${CMAKE_DL_LIBS})
-      foreach(case meters crossfader headroom strips strip_gain custody neutral signed_stem_windows close_race close_custody
+      foreach(case meters meter_hold crossfader headroom strips strip_gain custody neutral signed_stem_windows close_race close_custody
           wet_return_current wet_return_fifo wet_return_snapshot wet_return_split wet_return_cas wet_return_selected
           wet_return_fault_stereo wet_return_fault_quad wet_return_pause_stereo wet_return_pause_quad
           wet_return_over_cap wet_return_refill wet_return_refill_split wet_return_peer wet_return_traversal

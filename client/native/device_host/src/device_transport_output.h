@@ -190,13 +190,17 @@ class OutputMeters {
 
 public:
   void publish(const Pull &pull, bool selected, const float *out, uint32_t width,
-               uint32_t frames, uint32_t rate) noexcept {
+               uint32_t frames, uint32_t rate, bool meterable) noexcept {
     Sample sample{};
     if (keys_ != pull.span.slots || !frames) {
       keys_ = pull.span.slots;
       for (auto &lane : lanes_) lane = {};
     }
-    if (frames) {
+    if (frames && !meterable) {
+      // A split frontier hides the whole sample, not elapsed render time.
+      // Release existing lanes without accepting peaks from either pull.
+      for (auto &lane : lanes_) lane.advance(0, frames, rate);
+    } else if (frames) {
       Pull::Peak master{};
       for (uint32_t i = 0; i < frames; ++i, out += width) {
         master.left = std::max(master.left, std::abs(double(out[0])));
