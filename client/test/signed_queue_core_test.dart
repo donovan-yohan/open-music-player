@@ -99,6 +99,7 @@ part 'signed_queue_manual_loop_route_case.dart';
 part 'signed_queue_transport_cue_route_case.dart';
 part 'signed_queue_playlist_journey_case.dart';
 part 'signed_queue_cached_mp3_cases.dart';
+part 'desktop_queue_dj_match_bpm_cases.dart';
 part 'signed_queue_cold_mp3_cases.dart';
 part 'signed_queue_transient_start_cases.dart';
 part 'signed_queue_playlist_availability_cases.dart';

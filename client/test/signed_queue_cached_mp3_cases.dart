@@ -9,7 +9,12 @@ enum _Mp3Case {
   ordinaryRecencyAuthRetired,
   ordinaryRecencyCorruptRetry,
   timingReceipt,
+  timingMatchBpm,
+  timingMatchConflict,
+  timingMatchLow,
+  timingMatchWrongBytes,
   timingFourBeat,
+  timingBeatJump,
   timingLoopSizes,
   timingLoopReplacement,
   timingFourBeatPhones,
@@ -144,8 +149,15 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           mode == _Mp3Case.ordinaryRecencyFailure
       ? _Mp3RecencyFaultStore()
       : null;
+  final matchBpm = mode == _Mp3Case.timingMatchBpm ||
+      mode == _Mp3Case.timingMatchLow ||
+      mode == _Mp3Case.timingMatchConflict ||
+      mode == _Mp3Case.timingMatchWrongBytes;
+  final wrongRendition = mode == _Mp3Case.timingWrongRendition ||
+      mode == _Mp3Case.timingMatchWrongBytes;
   final timingRoute = switch (mode) {
     _Mp3Case.timingFourBeat ||
+    _Mp3Case.timingBeatJump ||
     _Mp3Case.timingLoopSizes ||
     _Mp3Case.timingLoopReplacement ||
     _Mp3Case.timingFourBeatPhones ||
@@ -163,20 +175,29 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
     _Mp3Case.timingUnknownProducer ||
     _Mp3Case.timingHttpRefusal =>
       true,
-    _ => false,
+    _ => matchBpm,
   };
   final replaceLoop = mode == _Mp3Case.timingLoopReplacement;
-  final replaceTiming = mode == _Mp3Case.timingReplacement || replaceLoop;
+  final replaceTiming = mode == _Mp3Case.timingReplacement ||
+      replaceLoop ||
+      mode == _Mp3Case.timingMatchBpm;
   final acrossPrompt = mode == _Mp3Case.timingLeaveCancelAcrossPrompt;
   final leaveTiming = mode == _Mp3Case.timingLeaveCancel || acrossPrompt;
   final split = mode == _Mp3Case.timingFourBeatPhones;
   final sizes = mode == _Mp3Case.timingLoopSizes;
-  final beatLoop = split || sizes || mode == _Mp3Case.timingFourBeat;
+  final jump = mode == _Mp3Case.timingBeatJump;
+  final beatLoop = jump || split || sizes || mode == _Mp3Case.timingFourBeat;
   final loops = beatLoop ||
           replaceLoop ||
           mode == _Mp3Case.timingWrongRendition ||
           mode == _Mp3Case.timingAccountRetired
       ? _FourBeatReplay()
+      : null;
+  final jumps = jump ||
+          replaceLoop ||
+          mode == _Mp3Case.timingAccountRetired ||
+          mode == _Mp3Case.timingWrongRendition
+      ? _BeatJumpReplay(loops!)
       : null;
   final observedTiming = beatLoop ||
       mode == _Mp3Case.timingReceipt ||
@@ -271,7 +292,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                                   : 'prewarmed imported MP3 playlist refuses ${mode.name}',
       (tester) async {
     final previousHttp = HttpOverrides.current;
-    final playlist = _ColdMp3PlaylistHttp(aDuration);
+    final match = matchBpm ? _MatchReplay() : null;
+    final playlist = matchBpm
+        ? _MatchPlaylist(aDuration, mode)
+        : _ColdMp3PlaylistHttp(aDuration);
     if (replaceTiming || split) playlist.ids.add(27);
     HttpOverrides.global = playlist;
     addTearDown(() => HttpOverrides.global = previousHttp);
@@ -324,10 +348,18 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       final observedBar = observedTiming && id == 27;
       final explicitNonFour =
           mode == _Mp3Case.timingExplicitNonFour && id == 27;
+      final interval = id == 19
+          ? 500
+          : mode == _Mp3Case.timingMatchConflict
+              ? 400
+              : 540;
       final markers = sizes
           ? List.generate(19, (i) => (id == 19 ? 0 : 101) + i * 103 + i % 4 * 4)
-          : List.generate(observedBar ? 19 : 18,
-              (i) => (id == 19 || (explicitBar && !oldB) ? 0 : 101) + i * 105);
+          : List.generate(
+              observedBar ? 19 : 18,
+              (i) =>
+                  (id == 19 || (explicitBar && !oldB) ? 0 : 101) +
+                  (jump ? i * 100 + (i == 7 ? 10 : 0) : i * 105));
       // 375 ms is the fourth measured beat of the successor, the third of
       // retired read, even with the same key. Current MIR uses null meter/phase
       // (the other wire controls).
@@ -349,7 +381,8 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                     ? 'unrecognized-producer'
                     : stamp,
                 'confidence': .91,
-                'beats_ms': markers,
+                'beats_ms':
+                    matchBpm ? List.generate(4, (i) => i * interval) : markers,
               },
               'meter': {
                 'provenance': stamp,
@@ -364,7 +397,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
               },
               'downbeats': {
                 'provenance': stamp,
-                'positions_ms': downbeats,
+                'positions_ms': matchBpm ? <int>[] : downbeats,
                 'confidence': .91,
               },
             },
@@ -384,7 +417,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                 'source_timing_receipt': {
                   'version': 1,
                   'source_sha256':
-                      'sha256:${sha256.convert(bytes[mode == _Mp3Case.timingWrongRendition && id == 27 ? 19 : id]!)}',
+                      'sha256:${sha256.convert(bytes[wrongRendition && id == 27 ? 19 : id]!)}',
                   'encoded_bytes': bytes[id]!.length,
                   'source_rate_hz': 48000,
                   'source_frames': 96000,
@@ -598,6 +631,11 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         }
       }
       if (loops != null) {
+        if (jumps != null &&
+            (call.method.startsWith('hotCue') ||
+                call.method.startsWith('transportCue'))) {
+          return jumps.handle(call.method, args);
+        }
         final answer = loops.handle(call.method, args);
         if (answer != null) return answer;
         if (call.method == 'deckBObserve' &&
@@ -612,7 +650,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
               loops.cursor(wire._peerCursor!, 'B'), -generationOffset);
         }
       }
-      if (timingRoute && call.method == 'djDeckFrame') {
+      if (timingRoute &&
+          (call.method == 'djDeckFrame' ||
+              sizes && call.method == 'djDeckPeaks' ||
+              match != null && call.method == 'djDeckTempo')) {
         final accepted = args['slot'] == 'A'
             ? activation['reply'] as Map
             : wire._peerCursor!;
@@ -629,12 +670,28 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                   ? accepted[key] - generationOffset
                   : accepted[key]);
         }
+        if (call.method == 'djDeckPeaks') {
+          final file = derived[args['slot'] == 'A' ? 19 : 27]!;
+          return {
+            ...args,
+            'status': 'measured',
+            'sourceRateHz': 48000,
+            'sourceFrames': 96000,
+            'minMax':
+                _queueWaveBins(ByteData.sublistView(file.readAsBytesSync())),
+          };
+        }
+        if (match != null) return match.handle(call.method, args);
         return {
           ...args,
           'status': 'sample',
           'sourceRateHz': 48000,
           'sourceFrames': 96000,
-          'sourceFrame': args['slot'] == 'B' ? bTimingFrame : cursorFrame,
+          'sourceFrame': jump
+              ? loops!.frames[args['slot']]
+              : args['slot'] == 'B'
+                  ? bTimingFrame
+                  : cursorFrame,
           'baseRate': 1.0,
           'rate': 1.0,
           'minSpeed': .84,
@@ -782,9 +839,12 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
         }
         if (timingRoute && call.method == 'activate') {
           (reply as Map)['djDeckFrameVersion'] = 1;
+          if (sizes) reply['djDeckPeaksVersion'] = 1;
           if (loops != null) {
             reply.addAll(<String, dynamic>{
               if (split) ...{'pflInputVersion': 1, 'flx4BrowseVersion': 1},
+              if (jumps != null) 'hotCueVersion': 1,
+              if (jump) 'transportCueVersion': 1,
               'manualLoopVersion': 1,
               'flx4BasicInput': true
             });
@@ -846,7 +906,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       expect(timelineApi.captureRequestAuthSession().isCurrent, isTrue);
     }
     await _mountQueue(tester, state,
-        theme: sizes ? AppTheme.darkTheme : null,
+        theme: sizes || jump || matchBpm ? AppTheme.darkTheme : null,
         api: observeTimingRoute ? api : null,
         queueApi: timelineApi,
         location: '/playlists/7');
@@ -1779,6 +1839,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
               () => loops.enabled(tester, 'A', 'four'), 'A qualified command');
           expect(loops.enabled(tester, 'B', 'four'), false);
           expect(loops.choices(tester, 'B'), isEmpty);
+          if (jumps != null) {
+            await until(() => jumps.enabled(tester, 'A'), 'Jump A ready');
+            expect(jumps.enabled(tester, 'B'), false);
+          }
           loops.send('B', 'range');
           await until(() => loops.offer == null, 'drop unqualified physical B');
           expect(loops.submits, isEmpty);
@@ -1809,8 +1873,11 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             .properties
             .value;
         final painterA = paint(a);
-        if (replaceTiming) {
-          VoidCallback? retiredPress, retiredChoice;
+        if (match != null) {
+          await match.exercise(tester, mode, firstB, firstBReturned, visit,
+              siblings.singleOrNull?.queueItemId);
+        } else if (replaceTiming) {
+          VoidCallback? retiredPress, retiredChoice, retiredJump;
           if (replaceLoop) {
             firstB.complete();
             await until(
@@ -1823,6 +1890,8 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             retiredChoice = tester
                 .widget<TextButton>(loops.button('B', 'size_2'))
                 .onPressed!;
+            retiredJump =
+                tester.widget<OutlinedButton>(jumps!.button('B')).onPressed!;
           }
           // Follow the captured native play/pause/replace ordering. The first
           // timing read either holds or already granted a loop for these bytes.
@@ -1866,7 +1935,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
                 () => loops!.enabled(tester, 'B', 'four'), 'Fresh B loop');
             retiredChoice!();
             retiredPress!();
+            retiredJump!();
             await _routeFrames(tester);
+            expect(jumps!.submits, isEmpty);
+            expect(jumps.enabled(tester, 'B'), true);
             expect(loops!.enabled(tester, 'B', 'four'), true);
             expect(loops.submits, isEmpty);
           } else {
@@ -1987,13 +2059,17 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           expect(paint(b).grid, same(renewed));
           expect(analysisRequests, [19, 27, 19, 27, 19, 27]);
         } else if (mode == _Mp3Case.timingAccountRetired) {
+          final lateJump =
+              tester.widget<OutlinedButton>(jumps!.button('A')).onPressed!;
           final latePress = tester
               .widget<OutlinedButton>(loops!.button('A', 'four'))
               .onPressed!;
           await tester.runAsync(() => storage.saveTokens(
               accessToken: 'fixture-new', refreshToken: 'fixture-new-refresh'));
           latePress();
+          lateJump();
           await until(() => cancelled.contains(27), 'Cancel on account intent');
+          expect(jumps.submits, isEmpty);
           expect(loops.submits, isEmpty,
               reason: 'captured command may not borrow renewed credentials');
           firstB.complete();
@@ -2026,7 +2102,10 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             await until(() => loops.offer == null, 'past-grid contact');
             expect(loops.submits, isEmpty);
             loops.frames['B'] = 18000.0;
-            if (sizes) {
+            if (jump) {
+              await jumps!.exercise(tester, until, tap, visit,
+                  activation['reply']['token'] as String);
+            } else if (sizes) {
               await loops.exerciseSizes(tester, until, tap);
             } else if (split) {
               await cue.exercise(tester, loops, until, tap, queueIds.first);
@@ -2051,15 +2130,17 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             }
             // Optional private replay for the no-HAL dispatch probe. Only the
             // existing two non-rhythmic Queue-cache fixture renditions qualify.
-            const bridge = String.fromEnvironment('SOUNDQ_FOUR_BEAT_BRIDGE');
+            final bridge = jump
+                ? const String.fromEnvironment('SOUNDQ_BEAT_JUMP_BRIDGE')
+                : const String.fromEnvironment('SOUNDQ_FOUR_BEAT_BRIDGE');
             if (!split && !sizes && bridge.isNotEmpty) {
               final dir = Directory(bridge);
               expect(dir.listSync(), isEmpty);
               for (final (side, id) in [('A', 19), ('B', 27)]) {
                 derived[id]!.copySync('$bridge/$side.wav');
               }
-              File('$bridge/requests.json')
-                  .writeAsStringSync(jsonEncode(loops.submits));
+              File('$bridge/requests.json').writeAsStringSync(
+                  jsonEncode(jumps?.submits ?? loops.submits));
             }
           } else if (mode == _Mp3Case.timingReceipt) {
             expect(phaseB(), 'Beat 2 of 4, cycle 2 of 16',
@@ -2093,6 +2174,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
             expect(loops.enabled(tester, 'A', 'four'), true);
             expect(loops.enabled(tester, 'B', 'four'), false,
                 reason: 'same-size other signed bytes');
+            expect(jumps!.enabled(tester, 'B'), false);
             expect(loops.choices(tester, 'B'), isEmpty);
             loops.send('B', 'range');
             await until(
@@ -2127,6 +2209,7 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       expect(originals.values.every((file) => file.existsSync()), isTrue);
     } finally {
       cleanup = true;
+      match?.release();
       if (!cue.release.isCompleted) cue.release.complete();
       if (!cue.filterAck.release.isCompleted) cue.filterAck.release.complete();
       if (recencyFault != null &&
@@ -2149,6 +2232,194 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
       debugDefaultTargetPlatformOverride = null;
     }
   }, skip: !Platform.isMacOS);
+}
+
+// The real cached-MP3 route drives the signed channel. Advance its ordinary
+// cursors and the per-command post-block receipt independently.
+final class _BeatJumpReplay {
+  _BeatJumpReplay(this.loops);
+  final _FourBeatReplay loops;
+  final submits = <Map<String, dynamic>>[];
+  int reads = 0, presses = 0;
+  bool exact = false, refuse = false;
+  int get sequence => 1000 + submits.length;
+
+  Map handle(String method, Map<String, dynamic> args) {
+    final slot = args['slot'] as String;
+    final envelope = {'token': args['token'], 'slot': slot};
+    final identity = {...envelope, ...loops.ids(slot), 'outputEpoch': 1};
+    if (method == 'hotCueState' || method == 'transportCueState') {
+      return {
+        ...identity,
+        'status': 'ready',
+        'traversalRevision': loops.rev[slot]
+      };
+    }
+    if (method == 'transportCueSubmit') {
+      expectSync(args['operation'], 'press');
+      presses++;
+      return {...envelope, 'status': 'pending'};
+    }
+    final command = {
+      ...identity,
+      'commandTraversalRevision': args['traversalRevision'],
+      'targetFrame': args['targetFrame']
+    };
+    if (method == 'hotCueSubmit') {
+      submits.add(args);
+      return {...command, 'status': 'submitted', 'sequence': sequence};
+    }
+    expectSync(method, 'hotCueObserve');
+    expectSync(args, {...submits.last, 'sequence': sequence});
+    reads++;
+    return {
+      ...command,
+      'status': refuse ? 'refused' : 'applied',
+      'traversalRevision': refuse ? args['traversalRevision'] : sequence,
+      'sequence': exact ? sequence : sequence - 1,
+      'structuralSequence': sequence,
+    };
+  }
+
+  Finder button(String side, [String dir = 'forward']) =>
+      _rk('queue_dj_jump_${side}_$dir');
+  bool enabled(WidgetTester tester, String side, [String dir = 'forward']) =>
+      tester.widget<OutlinedButton>(button(side, dir)).enabled;
+
+  Future<void> exercise(
+      WidgetTester tester,
+      Future<void> Function(bool Function(), String) until,
+      Future<void> Function(Finder) tap,
+      DesktopQueueDjVisit visit,
+      String token) async {
+    final a = visit.hotCuesFor(DesktopDjSlot.a)!;
+    final b = visit.hotCuesFor(DesktopDjSlot.b)!;
+    VoidCallback retained(String side) =>
+        tester.widget<OutlinedButton>(button(side)).onPressed!;
+    await until(
+        () => enabled(tester, 'B') && a.transportCue.ready, 'both banks armed');
+    final prior = retained('A');
+    final hold =
+        await tester.startGesture(tester.getCenter(_rk('queue_dj_cue_A')));
+    await until(() => presses > 0, 'CUE held before admission');
+    prior();
+    expect(enabled(tester, 'A'), false);
+    expect(enabled(tester, 'B'), true);
+    await hold.up();
+    await until(() => enabled(tester, 'A'), 'CUE released');
+
+    loops.wrongEnd = false;
+    await tap(loops.button('A', 'four'));
+    await until(() => loops.observed != 0, 'loop applied');
+    loops.rev['A'] = loops.observed;
+    await until(() => a.looping, 'loop traversal caught up');
+    prior();
+    await tap(button('A'));
+    expect(enabled(tester, 'A'), false);
+    expect(enabled(tester, 'B'), true);
+    await tap(loops.button('A', 'exit'));
+    await until(() => enabled(tester, 'A'), 'loop exited');
+    expect(submits, isEmpty);
+
+    loops.frames.addAll({'A': 18002.5, 'B': 18000.5});
+    await until(
+        () => a.loopCursor.value == 18002.5 && b.loopCursor.value == 18000.5,
+        'distinct fractional samples');
+    for (final side in ['A', 'B']) {
+      await tap(_rk('queue_dj_hot_cue_${side}_8'));
+      expect(enabled(tester, side, 'back'), false);
+    }
+    await _routeFrames(tester);
+    expect(submits, isEmpty);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final (size, scale) in [
+      (const Size(1440, 900), 1.0),
+      (const Size(1280, 740), 1.25),
+      (const Size(1280, 740), 1.0),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      await _routeFrames(tester);
+      for (final side in ['A', 'B']) {
+        expect(button(side).hitTestable(), findsOneWidget);
+        expect(button(side, 'back').hitTestable(), findsOneWidget);
+        expect(_rk('queue_dj_hot_cue_${side}_8').hitTestable(), findsOneWidget);
+      }
+      await _routeCapture(tester,
+          'beat-jump-${size.width.toInt()}${scale > 1 ? '-large' : ''}');
+    }
+
+    // Marker index 7 is 10 ms late. The two jumps stretch and compress
+    // phase in opposite directions, even though the source clocks are close.
+    for (final (side, bank, start, target, peer) in [
+      ('A', a, 18002.5, 37322.25, 'B'),
+      ('B', b, 18000.5, 37555.75, 'A'),
+    ]) {
+      final source = visit
+          .waveformSource(side == 'A' ? DesktopDjSlot.a : DesktopDjSlot.b)!;
+      final stale = retained(side);
+      final peerFrame = loops.frames[peer];
+      for (final (dir, frame) in [('forward', target), ('back', start)]) {
+        final before = submits.length, revision = loops.rev[side];
+        reads = 0;
+        exact = false;
+        if (side == 'B' && dir == 'forward') loops.frames[side] = 21000.0;
+        await tap(button(side, dir));
+        await until(() => reads > 0, 'observe $side $dir');
+        expect(submits.last, {
+          'slot': side,
+          'token': token,
+          ...loops.ids(side),
+          'outputEpoch': 1,
+          'traversalRevision': revision,
+          'targetFrame': frame,
+        });
+        loops.jumpFrontier = sequence;
+        if (dir == 'forward') {
+          loops.rev[side] = sequence;
+          loops.frames[side] = frame;
+          await until(() => bank.loopCursor.value == frame && reads > 1,
+              'cursor before receipt');
+        } else {
+          exact = true;
+          await until(() => reads > 1, 'receipt before cursor');
+        }
+        await _routeFrames(tester);
+        stale();
+        expect(enabled(tester, side), false);
+        expect(enabled(tester, side, 'back'), false);
+        expect(enabled(tester, peer), true);
+        expect(loops.frames[peer], peerFrame);
+        expect(submits.length, before + 1);
+        exact = true;
+        loops.rev[side] = sequence;
+        loops.frames[side] = frame;
+        await until(
+            () => enabled(tester, side) && bank.loopCursor.value == frame,
+            'exact ACK and matching traversal');
+        stale();
+        expect(bank.markersFor(source), [(pad: 8, frame: start)]);
+        expect(submits.length, before + 1);
+      }
+    }
+
+    refuse = true;
+    reads = 0;
+    await tap(button('B'));
+    await until(() => reads > 0 && enabled(tester, 'B'), 'exact refusal');
+    expect(b.loopCursor.value, 18000.5);
+    final expired = retained('B');
+    // Press from the old sample. The preflight sees EOF on the same traversal.
+    loops.frames['B'] = 96000.0;
+    expired();
+    expect(b.blocksTransport, true);
+    await until(() => b.loopCursor.value == null, 'B at decoded EOF');
+    expect(b.blocksTransport, false);
+    expired();
+    await _routeFrames(tester);
+    expect(enabled(tester, 'B', 'back'), false);
+    expect(submits, hasLength(5));
+  }
 }
 
 // Split output on the same mounted duplicate Queue assignment as a beat loop.
@@ -2318,6 +2589,7 @@ final class _RangePhonesReplay {
 
 // Exact typed platform boundary of the existing authenticated MP3 fixture.
 final class _FourBeatReplay {
+  int? jumpFrontier;
   final rev = {'A': 2, 'B': 4};
   final frames = {'A': 18000.0, 'B': 18000.0};
   final submits = <Map<String, dynamic>>[];
@@ -2350,8 +2622,13 @@ final class _FourBeatReplay {
         ...Map<String, dynamic>.from(old),
         if (side == 'A' || old['playing'] == true) 'sourceFrame': frames[side],
         'traversalRevision': rev[side],
-        if (submits.isNotEmpty) ...{
-          'structuralSequence': 1000,
+        if (frames[side] == 96000.0) ...{
+          'playing': false,
+          'eof': true,
+          'naturalEndCount': 1,
+        },
+        if (submits.isNotEmpty || jumpFrontier != null) ...{
+          'structuralSequence': jumpFrontier ?? 1000,
           'renderedFrames': 2000
         }
       };
@@ -2512,6 +2789,7 @@ final class _FourBeatReplay {
         'B reports the refused size');
     expect(find.byTooltip('16 beats won’t fit in the deck buffer.'),
         findsOneWidget);
+    _expectLoopPlots('B', false);
     expect(submits, isEmpty);
     refuseRange = false;
 
@@ -2556,6 +2834,15 @@ final class _FourBeatReplay {
       final control = op == 'range' ? trigger : op;
       await until(() => enabled(tester, side, control), '$side $op ready');
       if (op == 'exit') {
+        if (bounds != null) {
+          await _checkLoopInk(tester, side, bounds.$1, bounds.$2, 18000, 8);
+          if (!physical && trigger == 'sixteen') {
+            tester.view.physicalSize = const Size(1440, 900);
+            await _routeFrames(tester);
+            await _checkLoopInk(tester, side, bounds.$1, bounds.$2, 18000, 8);
+            await _routeCapture(tester, 'loop-16-beats-1440');
+          }
+        }
         expect(choices(tester, side), isEmpty);
         expect(enabled(tester, side, trigger), false);
         await tap(button(side, 'size_4'));
@@ -2601,9 +2888,11 @@ final class _FourBeatReplay {
         await _routeFrames(tester);
         expect(enabled(tester, side, 'exit'), false,
             reason: 'advanced cursor + wrong end is not the receipt');
+        if (bounds != null) _expectLoopPlots(side, false);
         wrongEnd = false;
       }
     }
     await until(() => enabled(tester, side, trigger), 'exact no-jump Exit');
+    if (bounds != null) _expectLoopPlots(side, false);
   }
 }

@@ -10,16 +10,18 @@ typedef DesktopDjTempoControl = ({
   double maxSpeed
 });
 
-/// The fader previews pointer intent immediately, independently of live BPM.
+/// Fader and fine edits preview the same target, independently of live BPM.
 class DesktopDjTempo extends StatefulWidget {
   const DesktopDjTempo(
       {super.key,
       required this.side,
       required this.frame,
+      required this.beginEdit,
       required this.submit});
 
   final String side;
   final DesktopDjTempoControl? frame;
+  final VoidCallback Function() beginEdit;
   final Future<DesktopDjTempoResult> Function(double) submit;
 
   @override
@@ -40,7 +42,20 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
     }
   }
 
+  void _step(double delta) {
+    final frame = widget.frame;
+    if (!mounted || frame == null) return;
+    // Read at activation, not build: successive presses can precede a frame.
+    final current = _requested ?? frame.baseRate;
+    // Remove floating-point drift at unity without snapping a continuous
+    // fader or controller value to the displayed tenth of a percent.
+    final next = ((current + delta) * 1e12).round() / 1e12;
+    final speed = next.clamp(frame.minSpeed, frame.maxSpeed);
+    if (speed != current) _change(speed);
+  }
+
   void _change(double speed) {
+    if (!mounted) return;
     setState(() {
       _requested = _unsent = speed;
       _expiry?.cancel();
@@ -51,12 +66,13 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
   Future<void> _send(
       Future<DesktopDjTempoResult> Function(double) submit) async {
     _sending = true;
+    final finish = widget.beginEdit();
     try {
       while (mounted && _unsent != null) {
         final speed = _unsent!;
         _unsent = null;
         var result = await submit(speed);
-        // Only the current target spends this retry budget. A pointer edit
+        // Only the current target spends this retry budget. A new edit
         // can replace it while either the reply or the backoff is pending.
         for (var retries = 0;
             mounted &&
@@ -81,6 +97,7 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
       }
     } finally {
       _sending = false;
+      finish();
     }
   }
 
@@ -100,26 +117,75 @@ class _DesktopDjTempoState extends State<DesktopDjTempo> {
     final tempo = percent == null
         ? '—'
         : '${percent >= 0 ? '+' : ''}${percent.toStringAsFixed(1)}%';
+    final colors = theme.colorScheme;
+    final style = IconButton.styleFrom(
+      minimumSize: Size.zero,
+      fixedSize: const Size(24, 30),
+      padding: EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      iconSize: 16,
+    ).copyWith(
+      side: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.focused)
+              ? BorderSide(color: colors.secondary, width: 2)
+              : BorderSide(color: colors.outlineVariant)),
+      foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.isEmpty ? colors.onSurface : null),
+    );
+    Widget action(
+            String name, IconData icon, String label, VoidCallback? tap) =>
+        IconButton(
+          key: ValueKey('queue_dj_tempo_${name}_$side'),
+          tooltip: 'Deck $side · $label',
+          style: style,
+          onPressed: tap,
+          icon: Icon(icon),
+        );
+    final rail = frame == null
+        ? VerticalDivider(color: colors.outlineVariant)
+        : Tooltip(
+            message:
+                'Deck $side tempo · ±${((frame.maxSpeed - 1) * 100).round()}%',
+            child: RotatedBox(
+                quarterTurns: 1,
+                child: Slider(
+                  key: ValueKey('queue_dj_tempo_slider_$side'),
+                  min: frame.minSpeed,
+                  max: frame.maxSpeed,
+                  value: speed!.clamp(frame.minSpeed, frame.maxSpeed),
+                  onChanged: _change,
+                  semanticFormatterCallback: (value) =>
+                      'Deck $side tempo ${((value - 1) * 100).toStringAsFixed(1)} percent',
+                )));
     return Column(mainAxisAlignment: MainAxisAlignment.center, children: [
       Text('TEMPO', style: theme.textTheme.labelSmall),
       SizedBox(
-          height: 98,
-          child: frame == null
-              ? VerticalDivider(color: theme.colorScheme.outlineVariant)
-              : Tooltip(
-                  message:
-                      'Deck $side tempo · ±${((frame.maxSpeed - 1) * 100).round()}%',
-                  child: RotatedBox(
-                      quarterTurns: 1,
-                      child: Slider(
-                        key: ValueKey('queue_dj_tempo_slider_$side'),
-                        min: frame.minSpeed,
-                        max: frame.maxSpeed,
-                        value: speed!.clamp(frame.minSpeed, frame.maxSpeed),
-                        onChanged: _change,
-                        semanticFormatterCallback: (value) =>
-                            'Deck $side tempo ${((value - 1) * 100).toStringAsFixed(1)} percent',
-                      )))),
+        height: 98,
+        child: Row(
+          textDirection: side == 'A' ? TextDirection.ltr : TextDirection.rtl,
+          children: [
+            Expanded(child: rail),
+            Column(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+              action(
+                  'decrease',
+                  Icons.remove,
+                  'Decrease tempo by 0.1%',
+                  frame != null && speed! > frame.minSpeed
+                      ? () => _step(-.001)
+                      : null),
+              action('reset', Icons.restart_alt, 'Reset tempo to 0%',
+                  frame != null && speed != 1 ? () => _change(1) : null),
+              action(
+                  'increase',
+                  Icons.add,
+                  'Increase tempo by 0.1%',
+                  frame != null && speed! < frame.maxSpeed
+                      ? () => _step(.001)
+                      : null),
+            ]),
+          ],
+        ),
+      ),
       Text(tempo,
           key: ValueKey('queue_dj_tempo_value_$side'),
           style: theme.textTheme.labelSmall),

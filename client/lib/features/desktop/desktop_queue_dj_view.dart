@@ -28,6 +28,7 @@ import 'desktop_queue_dj_tone.dart';
 import 'desktop_queue_dj_visit.dart';
 import 'desktop_queue_dj_waveform.dart';
 
+part 'desktop_queue_dj_match_bpm.dart';
 part 'desktop_queue_dj_stem_controls.dart';
 
 /// The existing Queue route's DJ presentation. It borrows physical input only
@@ -200,6 +201,12 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     }
   }
 
+  final _matchPending = ValueNotifier<(_MatchPair, Object)?>(null);
+  final _manualTempo = {
+    for (final slot in DesktopDjSlot.values)
+      slot: ValueNotifier<(DesktopDjReadKey, Object)?>(null),
+  };
+
   Widget _tempo(DesktopDjSlot slot, double? bpm) {
     final owner = widget.visit;
     final epoch = _flx4Visit;
@@ -217,6 +224,14 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
               key: ValueKey((capture, frame != null)),
               side: side,
               frame: frame,
+              beginEdit: () {
+                final active = _manualTempo[slot]!;
+                final edit = ((key!, epoch), Object());
+                active.value = edit;
+                return () {
+                  if (mounted && active.value == edit) active.value = null;
+                };
+              },
               submit: (speed) async {
                 final current = _deckTempos[slot]!.value;
                 if (!mounted ||
@@ -229,6 +244,8 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                     owner.waveformSource(slot)?.key != key) {
                   return DesktopDjTempoResult.refused;
                 }
+                // A newer manual edit supersedes any unsent match retry.
+                _matchPending.value = null;
                 return owner.playback.setDesktopDjTempo(key, speed);
               },
             );
@@ -368,9 +385,11 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     widget.visit.detachFLX4View(this);
     WidgetsBinding.instance.removeObserver(this);
     _flx4Timer?.cancel();
+    _matchPending.dispose();
     for (final slot in DesktopDjSlot.values) {
       _deckCursors[slot]!.dispose();
       _deckTempos[slot]!.dispose();
+      _manualTempo[slot]!.dispose();
       _deckRates[slot]!.dispose();
       _deckJogs[slot]!.dispose();
     }
@@ -578,6 +597,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                         child: _consolePaintRegion(_DeckPanel(
                           side: 'A',
                           cue: a,
+                          matchBpm: _matchButton(DesktopDjSlot.a),
                           cursor: _sourceCursor(DesktopDjSlot.a,
                               visit.waveformSource(DesktopDjSlot.a)),
                           jog: _deckJogs[DesktopDjSlot.a]!,
@@ -605,6 +625,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                         child: _consolePaintRegion(_DeckPanel(
                           side: 'B',
                           cue: b,
+                          matchBpm: _matchButton(DesktopDjSlot.b),
                           cursor: _sourceCursor(DesktopDjSlot.b,
                               visit.waveformSource(DesktopDjSlot.b)),
                           jog: _deckJogs[DesktopDjSlot.b]!,
@@ -1269,6 +1290,7 @@ class _DeckPanel extends StatelessWidget {
     required this.cue,
     this.library,
     required this.tempo,
+    required this.matchBpm,
     required this.cursor,
     required this.jog,
     required this.peaks,
@@ -1287,6 +1309,7 @@ class _DeckPanel extends StatelessWidget {
   final MacosSignedQueueHotCues? hotCues;
   final bool Function() hotCueInput;
   final Widget tempo;
+  final Widget matchBpm;
   final DesktopDjSourceCursor? cursor;
   final ValueListenable<DesktopDjRead<DesktopDjJogMotion?>?> jog;
   final ValueListenable<DesktopDjPeakInk?> peaks;
@@ -1392,6 +1415,7 @@ class _DeckPanel extends StatelessWidget {
                     ],
                   ),
                 ),
+                matchBpm,
                 _DeckClock(side, cursor, library?.pausedAtStart == true),
               ],
             ),
@@ -1769,6 +1793,23 @@ class _HotCueBank extends StatefulWidget {
 class _HotCueBankState extends State<_HotCueBank> {
   bool Function()? _clearScope;
   int _modeRevision = 0;
+  DesktopDjBeatGrid? _grid;
+  (bool, bool) _directions = (false, false);
+
+  (bool, bool) _readDirections() {
+    final frame = widget.cues?.loopCursor.value;
+    if (frame == null) return (false, false);
+    return (
+      _grid?.jumpAt(frame, forward: false) != null,
+      _grid?.jumpAt(frame, forward: true) != null,
+    );
+  }
+
+  void _onFrame() {
+    if (_grid == null) return;
+    final next = _readDirections();
+    if (next != _directions) setState(() => _directions = next);
+  }
 
   void _refresh() => setState(() {});
 
@@ -1776,18 +1817,31 @@ class _HotCueBankState extends State<_HotCueBank> {
   void initState() {
     super.initState();
     widget.cues?.addListener(_refresh);
+    widget.cues?.loopCursor.addListener(_onFrame);
   }
 
   @override
   void dispose() {
     // ObjectKey(cues) gives the bank a new state on assignment replacement.
     widget.cues?.removeListener(_refresh);
+    widget.cues?.loopCursor.removeListener(_onFrame);
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context), cues = widget.cues, side = widget.side;
+    final slot = side == 'A' ? DesktopDjSlot.a : DesktopDjSlot.b;
+    final published = context.select<DesktopDjBeatGrids?, DesktopDjBeatGrid?>(
+        (g) => g?.forSlot(slot));
+    final jumps = cues?.supportsBeatJump == true;
+    final command = jumps && published != null
+        ? context.read<DesktopDjBeatGrids?>()?.commandForSlot?.call(slot)
+        : null;
+    final grid =
+        command != null && command.key == published?.key ? published : null;
+    _grid = grid;
+    _directions = _readDirections();
     final viewCurrent = widget.inputCurrent;
     final mode = _modeRevision;
     bool inputCurrent() => mounted && viewCurrent() && mode == _modeRevision;
@@ -1814,6 +1868,37 @@ class _HotCueBankState extends State<_HotCueBank> {
       shape: const RoundedRectangleBorder(),
       textStyle: theme.textTheme.labelSmall,
     );
+    Widget jump(bool forward) {
+      final direction = forward ? 'forward' : 'back';
+      final label = 'Jump $direction 4 beats on Deck $side';
+      final action = grid == null || command == null || clear
+          ? null
+          : cues?.beatJumpAction(
+              inputCurrent: inputCurrent,
+              grid: command,
+              extent: grid.extent,
+              targetAt: (frame) => grid.jumpAt(frame, forward: forward),
+            );
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(3, 1, 0, 1),
+        child: SizedBox(
+          width: 36,
+          height: 34,
+          child: Tooltip(
+            key: ValueKey((grid, cues?.jumpTraversal, mode, forward)),
+            excludeFromSemantics: true,
+            message: label,
+            child: OutlinedButton(
+              key: ValueKey('queue_dj_jump_${side}_$direction'),
+              style: style,
+              onPressed: action,
+              child: Text(forward ? '+4' : '−4', semanticsLabel: label),
+            ),
+          ),
+        ),
+      );
+    }
+
     Widget pad(int number) {
       final marked = cues?.hasCue(number) == true;
       final label =
@@ -1885,11 +1970,18 @@ class _HotCueBankState extends State<_HotCueBank> {
                   child: Text(clear ? 'Cancel clear' : 'Clear…'),
                 ),
               ),
+            if (jumps && !clear) ...[
+              const SizedBox(width: 6),
+              Text('Jump', style: theme.textTheme.labelSmall),
+            ],
           ],
         ),
         for (var row = 0; row < 2; ++row)
           Row(
-            children: [for (var col = 1; col <= 4; ++col) pad(row * 4 + col)],
+            children: [
+              for (var col = 1; col <= 4; ++col) pad(row * 4 + col),
+              if (jumps) jump(row == 1),
+            ],
           ),
       ],
     );

@@ -22,6 +22,7 @@ enum SignedQueueLoopSize {
 }
 
 typedef SignedQueueLoopRange = ({double start, double end});
+typedef SignedQueueLoopMarks = ({double start, double? end});
 typedef SignedQueueLoopGrid = ({
   DesktopDjSourceKey key,
   bool Function() current,
@@ -71,6 +72,21 @@ extension SignedQueueManualLoops on MacosSignedQueueHotCues {
   }
 
   bool get looping => (_marks?.end ?? -1) >= 0;
+
+  /// The last settled renderer marks on this traversal. A null end means IN
+  /// is armed. Plot reads must not use the input gate (_key can retire it).
+  SignedQueueLoopMarks? loopMarksFor(DesktopDjSourceSnapshot source) {
+    final marks = _slotCues.loop.marks;
+    if (marks == null ||
+        marks.start < 0 ||
+        !_matchesSource(source.key, source.extent) ||
+        marks.key != _assignmentKey ||
+        marks.start >= source.extent.frames ||
+        marks.end > source.extent.frames) {
+      return null;
+    }
+    return (start: marks.start, end: marks.end == -1 ? null : marks.end);
+  }
 
   VoidCallback? loopAction(SignedQueueLoopAction action,
       {required bool Function() inputCurrent,

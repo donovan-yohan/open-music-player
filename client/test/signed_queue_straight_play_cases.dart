@@ -368,6 +368,50 @@ void _straightPlayCases(TestWidgetsFlutterBinding binding) {
     }, skip: !_enabled);
   }
 
+  test('strip discovery invalidates an entered straight arm read', () async {
+    final sim = _StraightWire();
+    final entered = Completer<void>(), release = Completer<void>();
+    final p =
+        await _PairFixture.create(binding, 'rate', wrap: (wire, call) async {
+      final reply = await sim.handle(wire, call);
+      if (call.method == 'snapshot' &&
+          sim.initialArmRead &&
+          !entered.isCompleted) {
+        entered.complete();
+        await release.future;
+      }
+      return reply;
+    });
+    final state = p.f.state;
+    final [first, next, _] = state.snapshot.cues;
+    try {
+      await _waitStraight(() => entered.isCompleted, sim.calls);
+      final turn = state.settleSignedStraightPlay();
+      final peer = state.signedStraightPeer!;
+      expect(peer.pausedAtStart, true);
+      await state.discoverSignedQueueTone(DesktopDjSlot.b, null, peer,
+          routeCurrent: _PairFixture.route);
+      expect(
+          state.signedQueueHasTone(
+              DesktopDjSlot.b, SignedQueueToneControl.filter),
+          true);
+      expect(sim.initialArmRead, false);
+      release.complete();
+      await turn;
+      await _waitStraight(() => sim.initialArmRead, sim.calls);
+      await state.settleSignedStraightPlay();
+      expect(state.snapshot.currentCueId, first.cueId);
+      sim.endA = true;
+      await _waitStraight(() => sim.endedAReads > 0, sim.calls);
+      await state.settleSignedStraightPlay();
+      expect(state.snapshot.currentCueId, next.cueId);
+      expect(sim.calls.where((m) => m == 'deckBPlay'), hasLength(1));
+    } finally {
+      if (!release.isCompleted) release.complete();
+      await state.returnToLegacyQueueBackend();
+    }
+  }, skip: !_enabled);
+
   for (final liveAAtPreloadFrontier in [false, true]) {
     test(
         'straight arming uses the raw live A frontier: $liveAAtPreloadFrontier',
@@ -1190,17 +1234,18 @@ final class _StraightWire {
             'straightPlayWithReceipt': true,
         };
       case 'snapshot':
-        final value = Map<Object?, Object?>.of(await wire.handle(call) as Map);
+        final ended = endA;
         final b = wire._peerCursor;
         if (b != null && b['status'] == 'cursor') {
           frontier = max(frontier, b['structuralSequence'] as int);
-          if (!endA) initialArmRead = true;
+          if (!ended) initialArmRead = true;
         }
+        final value = Map<Object?, Object?>.of(await wire.handle(call) as Map);
         if (untaggedA) {
           untaggedReads++;
           return {..._end(value), 'eof': false, 'naturalEndCount': 0};
         }
-        if (!endA) {
+        if (!ended) {
           if (firstStageRelease.isCompleted) afterStageLiveReads++;
           return {
             ...value,
@@ -1216,6 +1261,11 @@ final class _StraightWire {
         endedAReads++;
         return _end(value);
       case 'mixerState':
+        // Mounted strip discovery advances the pair revision. An in-flight
+        // live read from before discovery cannot arm the next crossing.
+        if (!endA) initialArmRead = false;
+        if (!endB) occupiedArmRead = false;
+        if (!endReplacement) reuseArmRead = false;
         return {
           'token': args['token'],
           'status': 'ready',

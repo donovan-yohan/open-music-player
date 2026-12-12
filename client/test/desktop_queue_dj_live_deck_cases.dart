@@ -453,6 +453,142 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(peaksRead, ['A', 'B']);
       await _routeCapture(tester, 'waveform-fixed-center-tempo');
 
+      Finder action(String side, String name) =>
+          _rk('queue_dj_tempo_${name}_$side');
+      String percent(String side) =>
+          tester.widget<Text>(_rk('queue_dj_tempo_value_$side')).data!;
+      Future<void> focusButton(Finder button) async {
+        final icon = find.descendant(of: button, matching: find.byType(Icon));
+        final focus = Focus.of(tester.element(icon), createDependency: false);
+        focus.requestFocus();
+        await tester.pump();
+        expect(focus.hasPrimaryFocus, isTrue);
+      }
+
+      Future<void> press(Finder button) async {
+        await focusButton(button);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+      }
+
+      final moreA = action('A', 'increase'), lessA = action('A', 'decrease');
+      final moreB = action('B', 'increase'), lessB = action('B', 'decrease');
+      final resetA = action('A', 'reset'), resetB = action('B', 'reset');
+      final atLimits = writes.length;
+      for (final (slider, minus, reset, plus, limit) in [
+        (sliderA, lessA, resetA, moreA, moreA),
+        (sliderB, lessB, resetB, moreB, lessB),
+      ]) {
+        final rail = tester.getRect(slider);
+        for (final button in [minus, reset, plus]) {
+          final bounds = tester.getRect(button);
+          expect(bounds.shortestSide, greaterThanOrEqualTo(24));
+          expect(bounds.overlaps(rail), isFalse);
+        }
+        expect(tester.getBottomLeft(minus).dy,
+            lessThanOrEqualTo(tester.getTopLeft(reset).dy));
+        expect(tester.getBottomLeft(reset).dy,
+            lessThanOrEqualTo(tester.getTopLeft(plus).dy));
+        expect(tester.widget<IconButton>(limit).onPressed, isNull);
+        await tester.tap(limit);
+      }
+      await tester.pump();
+      expect(writes.length, atLimits);
+
+      // Settle the previous drag and global keyboard highlight before measuring
+      // the work caused by the actual mouse and keyboard tempo edits.
+      await focusButton(lessA);
+      await tester.sendKeyEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pump(const Duration(seconds: 1));
+      await tick();
+      final peerSlider = tester.widget(sliderB);
+      final work = _ConsoleWork(tester);
+      try {
+        // Key and pointer input share one in-flight target and one latest edit.
+        // A submitted write isn't the rate sample that drives live BPM.
+        tempoAck = Completer<void>();
+        await tester.tap(lessA, kind: ui.PointerDeviceKind.mouse);
+        await tester.pump();
+        expect(percent('A'), '+15.9%');
+        await press(lessA);
+        expect(percent('A'), '+15.8%');
+        await tester.tap(resetA, kind: ui.PointerDeviceKind.mouse);
+        await tester.pump();
+        expect(writes.skip(atLimits), [('A', 1.159)]);
+        expect(percent('A'), '+0.0%');
+        expect(bpm('A'), '139.2');
+        tempoAck.complete();
+        tempoAck = null;
+        await tick();
+        expect(writes.skip(atLimits), [('A', 1.159), ('A', 1.0)]);
+        expect(bpm('A'), '139.2');
+        speed['A'] = 1;
+        await tick();
+        expect(bpm('A'), '120.0');
+        expect(tester.widget(sliderB), same(peerSlider));
+        expect((percent('B'), bpm('B')), ('-16.0%', '84.0'));
+        work.expectRegions('fine tempo and reset', [], ['deck_1']);
+      } finally {
+        work.close();
+      }
+
+      final beforeFine = writes.length;
+      var attempts = 0;
+      tempoStatus = (_) => ++attempts == 1 ? 'pending' : 'submitted';
+      await press(moreA);
+      expect(writes.skip(beforeFine), [('A', 1.001)]);
+      expect((percent('A'), bpm('A')), ('+0.1%', '120.0'));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(writes.skip(beforeFine), List.filled(2, ('A', 1.001)));
+      speed['A'] = 1.001;
+      await tick();
+      expect(bpm('A'), '120.1');
+      tempoStatus = (_) => 'unavailable';
+      await press(resetA);
+      expect(writes.last, ('A', 1.0));
+      expect((percent('A'), bpm('A')), ('+0.1%', '120.1'));
+
+      tempoStatus = null;
+      await tester.tap(lessA);
+      await tester.pump();
+      expect(writes.last, ('A', 1.0));
+      expect(tester.widget<IconButton>(resetA).onPressed, isNull);
+      await tester.tap(moreA);
+      await tester.pump();
+      expect(writes.last, ('A', 1.001));
+      await press(resetB);
+      expect(writes.last, ('B', 1.0));
+      speed['B'] = 1;
+      await tick();
+      await tester.tap(lessB);
+      await tester.pump();
+      expect(writes.last, ('B', .999));
+      speed['B'] = .999;
+      await tick();
+      expect((percent('B'), bpm('B')), ('-0.1%', '99.9'));
+      expect((percent('A'), bpm('A')), ('+0.1%', '120.1'));
+      await _routeCapture(tester, 'fine-tempo');
+      expect(
+          fixture.wire.calls
+              .where((m) => m.endsWith('Play') || m.endsWith('Pause')),
+          commands);
+
+      // A fine edit must preserve a sub-step fader offset, even near the rail.
+      speed['B'] = 0.8404;
+      await tick();
+      await tester.tap(moreB);
+      await tester.pump();
+      expect(writes.last.$2, closeTo(.8414, 1e-12));
+      speed['B'] = writes.last.$2;
+      await tick();
+      await tester.tap(lessB);
+      await tester.tap(lessB);
+      await tester.pump();
+      expect(writes.last, ('B', .84));
+      speed['B'] = .84;
+      speed['A'] = 1.16;
+      await tick();
+
       // Replace the old target during its last 16 ms backoff, not while its
       // reply is in flight. The first pending reply for the new value must
       // still leave it a retry and must not erase its preview.
@@ -513,6 +649,13 @@ void _liveWaveAndTempoRouteCase(TestWidgetsFlutterBinding binding) {
       expect(jog('A').phase, isNull);
       expect(plotA, findsNothing);
       expect(sliderA, findsNothing);
+      final denied = writes.length;
+      for (final button in [moreA, lessA, resetA]) {
+        expect(tester.widget<IconButton>(button).onPressed, isNull);
+        await tester.tap(button);
+      }
+      await tester.pump();
+      expect(writes.length, denied);
       expect(bpm('A'), '—');
       expect(_rk('queue_dj_elapsed_A'), findsNothing);
       expect(_rk('queue_dj_remaining_A'), findsNothing);
