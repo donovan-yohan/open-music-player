@@ -4,6 +4,7 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -884,8 +885,8 @@ void nonresident_cue(const std::string &dir, unsigned slot) {
   std::printf("slot %u worker cancellation, private anchor staging, one FIFO command, exact stereo/peer, playing rewind, EOF return, atomic EOF-race refusal, old-generation refusal and evicted return during entered refill\n", slot);
 }
 
-void hotcue_staged_eof_race(const std::string &dir, unsigned slot) {
-  Fixture f(dir, slot, "hotcue-staged-eof");
+void hotcue_eof_race(const std::string &dir, unsigned slot, bool staged) {
+  Fixture f(dir, slot, staged ? "hotcue-staged-eof" : "hotcue-resident-eof");
   f.seek(long_extent - 2.0);
   wait_for([&] {
     if (f.state().file.phase == SQ_TRANSPORT_FILE_READY) return true;
@@ -893,11 +894,13 @@ void hotcue_staged_eof_race(const std::string &dir, unsigned slot) {
     return false;
   });
   f.play(slot);
-  const auto before = f.state();
-  const auto t = before.transport;
-  assert(t.playing && t.source_frame == long_extent - 1.25 && before.file.window_first_frame > 24000);
+  const auto initial = f.poll();
+  const auto &before = initial.slots[slot];
+  const auto &t = before.transport;
+  assert(t.playing && t.source_frame == long_extent - 1.25 && !t.natural_end_count &&
+      before.file.window_first_frame > 24000 && before.file.window_end_frame == long_extent);
   const sq_transport_hotcue_command_v1 cue{t.output_stream_epoch, t.source_id, t.generation,
-      t.traversal_revision, 23999.75, slot, 0};
+      t.traversal_revision, staged ? 23999.75 : long_extent - 2.0, slot, 0};
   const auto window = [&](uint64_t ticket, uint32_t action, sq_transport_result want) {
     uint64_t seq = UINT64_MAX;
     const auto result = sq_transport_hotcue_window_v1(f.host, owner, &cue, ticket, action, &seq);
@@ -918,36 +921,84 @@ void hotcue_staged_eof_race(const std::string &dir, unsigned slot) {
     assert(sq_transport_hotcue_read_v1(f.host, owner, slot, &r) == SQ_TRANSPORT_OK);
     return r;
   };
-  uint64_t seq = UINT64_MAX;
-  assert(sq_transport_hotcue_submit_v1(f.host, owner, &cue, &seq) == SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE && !seq);
-  prepare(1);
-  assert(f.state().file.window_first_frame == before.file.window_first_frame);
-  assert(f.state().transport.accepted_structural_sequence == t.accepted_structural_sequence);
+  const auto resident = [&](const sq_transport_hotcue_command_v1 &cmd) {
+    uint64_t seq = 0;
+    assert(sq_transport_hotcue_submit_v1(f.host, owner, &cmd, &seq) == SQ_TRANSPORT_OK && seq);
+    return seq;
+  };
+  if (staged) {
+    uint64_t seq = UINT64_MAX;
+    assert(sq_transport_hotcue_submit_v1(f.host, owner, &cue, &seq) == SQ_TRANSPORT_HOTCUE_TARGET_UNAVAILABLE && !seq);
+    prepare(1);
+    assert(f.state().file.window_first_frame == before.file.window_first_frame);
+    assert(f.state().transport.accepted_structural_sequence == t.accepted_structural_sequence);
+  }
   assert(sq_ffi_test_hold_signed(4, 1) == 0); // callback already owns the old FIFO head
-  seq = window(1, SQ_TRANSPORT_HOTCUE_COMMIT, SQ_TRANSPORT_OK);
+  const auto seq = staged ? window(1, SQ_TRANSPORT_HOTCUE_COMMIT, SQ_TRANSPORT_OK) : resident(cue);
   assert(!receipt().sequence);
   sq_ffi_test_finish_block();
   f.samples(4);
-  f.check_clock(1);
-  assert(!receipt().sequence);
-  f.render(11);
+  // No control poll between the natural end and the consuming callback.
+  assert(!f.deck[slot].playing && f.deck[slot].position == long_extent);
+  assert(sq_ffi_test_hold_signed(11, 3) == 0); // snapshot published, ACK still withheld
+  const auto pending = receipt();
+  sq_ffi_test_finish_block();
+  assert(!pending.sequence && pending.completed_structural_sequence < seq);
+  f.samples(11);
+  const auto after = f.poll();
+  const auto &ended = after.slots[slot].transport;
   const auto refused = receipt();
-  assert(refused.sequence == seq && refused.result == SQ_TRANSPORT_HOTCUE_REFUSED &&
-      refused.traversal_revision == t.traversal_revision);
-  assert(f.state().file.window_first_frame == before.file.window_first_frame);
+  std::fprintf(stderr, "slot %u %s EOF race: sequence %" PRIu64 " result %u, traversal %" PRIu64 " -> %" PRIu64
+      ", frame %.2f playing %u, natural ends %" PRIu64 " on traversal %" PRIu64 "\n", slot, staged ? "staged" : "resident",
+      seq, refused.result, t.traversal_revision, ended.traversal_revision, ended.source_frame, ended.playing,
+      ended.natural_end_count, ended.natural_end_traversal_revision);
+  assert(refused.sequence == seq && refused.completed_structural_sequence == seq &&
+      refused.result == SQ_TRANSPORT_HOTCUE_REFUSED && refused.traversal_revision == t.traversal_revision &&
+      refused.command.slot == slot && refused.command.output_stream_epoch == cue.output_stream_epoch &&
+      refused.command.source_id == cue.source_id && refused.command.generation == cue.generation &&
+      refused.command.traversal_revision == cue.traversal_revision && refused.command.target_frame == cue.target_frame);
+  assert(!ended.playing && !(ended.transport_flags & SQ_TRANSPORT_CUE_HELD) && ended.source_frame == long_extent &&
+      ended.natural_end_count == 1 && ended.natural_end_source_id == t.source_id &&
+      ended.natural_end_generation == t.generation && ended.natural_end_output_stream_epoch == t.output_stream_epoch &&
+      ended.natural_end_traversal_revision == t.traversal_revision);
+  for (unsigned i : {slot, f.peer}) {
+    const auto &a = initial.slots[i], &b = after.slots[i];
+    assert(a.transport.source_id == b.transport.source_id && a.transport.generation == b.transport.generation &&
+        a.transport.traversal_revision == b.transport.traversal_revision && a.transport.rate == b.transport.rate &&
+        a.file.assignment_sequence == b.file.assignment_sequence && a.file.window_first_frame == b.file.window_first_frame &&
+        a.file.window_end_frame == b.file.window_end_frame);
+  }
   f.check_clock(1);
   // Same exact cursor key, but an intentionally new pad intent at paused EOF.
-  window(1, SQ_TRANSPORT_HOTCUE_PREPARE, SQ_TRANSPORT_BAD_STATE);
-  prepare(2);
-  seq = window(2, SQ_TRANSPORT_HOTCUE_COMMIT, SQ_TRANSPORT_OK);
+  if (staged) {
+    window(1, SQ_TRANSPORT_HOTCUE_PREPARE, SQ_TRANSPORT_BAD_STATE);
+    prepare(2);
+  }
+  const auto paused = staged ? window(2, SQ_TRANSPORT_HOTCUE_COMMIT, SQ_TRANSPORT_OK) : resident(cue);
   f.deck[slot].position = cue.target_frame;
   f.render(11);
-  assert(receipt().sequence == seq && receipt().result == SQ_TRANSPORT_HOTCUE_APPLIED);
+  assert(receipt().sequence == paused && receipt().result == SQ_TRANSPORT_HOTCUE_APPLIED &&
+      f.state().transport.traversal_revision == paused);
   f.check_clock(1);
   f.play(slot);
+  if (!staged) {
+    // A shorter old-head block leaves a playing sample before EOF.
+    auto jump = cue;
+    jump.traversal_revision = paused;
+    jump.target_frame = long_extent - 100.25;
+    assert(sq_ffi_test_hold_signed(1, 1) == 0);
+    const auto playing = resident(jump);
+    sq_ffi_test_finish_block(); f.samples(1);
+    assert(f.deck[slot].playing && f.deck[slot].position == long_extent - .5);
+    f.deck[slot].position = jump.target_frame;
+    f.render(11);
+    assert(receipt().sequence == playing && receipt().result == SQ_TRANSPORT_HOTCUE_APPLIED &&
+        f.state().transport.traversal_revision == playing);
+  }
   f.render(16); // stereo interpolates across the staged page seam while the peer advances
   f.check_clock(1);
-  std::printf("slot %u EOF won old FIFO: no half-adoption; fresh paused jump and seam PCM verified\n", slot);
+  std::printf("slot %u %s: EOF refusal, intact windows, fresh paused jump and %s with exact stereo peer\n",
+      slot, staged ? "staged" : "resident", staged ? "seam PCM" : "pre-EOF playing jump");
 }
 
 void traversal_play_pause(const std::string &dir) {
@@ -1220,7 +1271,8 @@ int main(int argc, char **argv) {
   if (argc == 4) {
     if (std::strcmp(argv[3], "hotcue") == 0) {
       hotcue(argv[1], slot);
-      hotcue_staged_eof_race(argv[1], slot);
+      hotcue_eof_race(argv[1], slot, true);
+      hotcue_eof_race(argv[1], slot, false);
     }
     else if (!std::strcmp(argv[3], "transport-cue")) transport_cue(argv[1], slot);
     else if (!std::strcmp(argv[3], "nonresident-cue")) { nonresident_cue(argv[1], slot); failed_staged_cue_under_loop(argv[1], slot); }

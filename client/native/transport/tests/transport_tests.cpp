@@ -183,6 +183,18 @@ void resident_hot_cue() {
     engine.render(nullptr, 0);
     check(snapshot(engine).decks[0].sourceFrame == 1.25 && engine.completedStructuralSequence() == 10,
           "fresh generation cue applies after stale refusals");
+
+    // A keyed resident jump must also refuse a changed traversal with identical play intent.
+    check(engine.submit(djCommand(Operation::LoopIn, 11, 0, 2)), "mark the new traversal");
+    auto stale = djCommand(cue, 12, 3.5, 2);
+    stale.gesture = 9;
+    check(engine.submit(stale), "admit captured jump for callback arbitration");
+    engine.render(nullptr, 0);
+    deck = snapshot(engine).decks[0];
+    check(deck.performance.sequence == 12 && deck.performance.result == PerformanceResult::Refused &&
+          deck.performance.loopIn == 1.25 && deck.sourceFrame == 1.25 && !deck.playing &&
+          deck.traversalRevision == 10 && engine.completedStructuralSequence() == 12,
+          "refused resident jump keeps the successor's cursor, mark and traversal");
 }
 void transport_cue_audition() {
     Engine engine(48000);
