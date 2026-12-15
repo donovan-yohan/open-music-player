@@ -36,6 +36,8 @@ Both modes compare energy, valence, danceability, acousticness, and instrumental
 
 ### Optional ReccoBeats catalog
 
+[ReccoBeats](https://reccobeats.com/docs/documentation/terms-of-service) derives the audio features and aggregates its base metadata from Spotify. The importer uses that metadata to check recording identity. The titles and artists shown to listeners still come from their Library.
+
 `RADIO_CATALOG_PATH` points to a local snapshot read at server startup. A missing or invalid file leaves local ranking available. Radio requests never call ReccoBeats or MusicBrainz. Only verified, unedited public recordings qualify for catalog data. Matching uses the canonical title, artist, recording ID, and duration, not per-user display edits. A profile can supply missing BPM or major/minor information but never overwrites local analysis or corrections. It does not create a beat grid or write to `track_analysis`.
 
 The `radio-catalog` command takes an approved list of 1–50 public recordings (up to 100 ISRCs), not a user account or playlist. Example `public.json`:
