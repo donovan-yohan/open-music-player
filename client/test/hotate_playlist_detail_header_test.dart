@@ -89,6 +89,27 @@ void main() {
     expect(playback.inserts, isEmpty);
   }, variant: _macOS);
 
+  testWidgets('Hiding a suggestion is reversible and confined to this browse',
+      (tester) async {
+    final http = await _pump(tester, width: 1200, empty: false);
+    http.radio = _radioReply;
+    await tester.tap(find.text('Song radio'));
+    await tester.pumpAndSettle();
+    final reads = http.requests.length;
+    await tester.tap(find.byTooltip('Hide Night crossing'));
+    await tester.pumpAndSettle();
+    expect(find.text('Night crossing'), findsNothing);
+    expect(find.text('Tide pools'), findsOneWidget);
+    await tester.tap(find.byTooltip('Hide Tide pools'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show hidden (2)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Night crossing'), findsOneWidget);
+    expect(find.text('Tide pools'), findsOneWidget);
+    expect(http.requests.length, reads);
+    expect(http.ids, [101, 102]);
+  }, variant: _macOS);
+
   testWidgets('Mix renders vibe and harmonic reasons from the radio API',
       (tester) async {
     final http = await _pump(tester, empty: false);

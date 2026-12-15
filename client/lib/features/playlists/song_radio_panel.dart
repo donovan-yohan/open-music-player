@@ -28,6 +28,7 @@ class SongRadioPanel extends StatefulWidget {
 class _SongRadioPanelState extends State<SongRadioPanel> {
   var _mode = SongRadioMode.playlist;
   int _request = 0;
+  final _hidden = <int>{};
   late Future<List<RadioSuggestion>> _results;
 
   @override
@@ -40,6 +41,7 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
       mounted && request == _request && widget.stillCurrent();
 
   void _load(SongRadioMode mode) {
+    _hidden.clear();
     final request = ++_request;
     _mode = mode;
     _results = widget.radio.forPlaylist(
@@ -88,6 +90,15 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
                     Text(
                         'Based on ${seed.title}${seed.artist == null ? '' : ' • ${seed.artist}'}',
                         style: theme.textTheme.titleMedium),
+                    if (_hidden.isNotEmpty)
+                      TextButton(
+                        onPressed: widget.adding == null
+                            ? () {
+                                if (_current(request)) setState(_hidden.clear);
+                              }
+                            : null,
+                        child: Text('Show hidden (${_hidden.length})'),
+                      ),
                   ],
                 )),
             FutureBuilder<List<RadioSuggestion>>(
@@ -126,7 +137,8 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
                           : 'No new matches found.'));
                 }
                 return Column(children: [
-                  for (final (index, row) in rows.indexed)
+                  for (final (index, row)
+                      in rows.where((row) => !_hidden.contains(row.id)).indexed)
                     _suggestion(request, index + 1, row),
                 ]);
               },
@@ -151,7 +163,9 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
     final adding = widget.adding == row.id;
     final VoidCallback? add = widget.adding == null
         ? () {
-            if (_current(request)) widget.onAdd(row.id);
+            if (_current(request) && !_hidden.contains(row.id)) {
+              widget.onAdd(row.id);
+            }
           }
         : null;
     return LayoutBuilder(builder: (context, constraints) {
@@ -170,15 +184,28 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
         subtitle: Tooltip(
             message: details,
             child: Text(details, maxLines: 1, overflow: TextOverflow.ellipsis)),
-        trailing: compact
-            ? IconButton(
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(
+              tooltip: 'Hide ${row.title}',
+              onPressed: widget.adding != null
+                  ? null
+                  : () {
+                      if (_current(request) && widget.adding == null) {
+                        setState(() => _hidden.add(row.id));
+                      }
+                    },
+              icon: const Icon(Icons.close)),
+          if (compact)
+            IconButton(
                 tooltip: 'Add ${row.title} to playlist',
                 onPressed: add,
                 icon: Icon(adding ? Icons.hourglass_top : Icons.playlist_add))
-            : TextButton.icon(
+          else
+            TextButton.icon(
                 onPressed: add,
                 icon: const Icon(Icons.playlist_add),
                 label: Text(adding ? 'Adding…' : 'Add to playlist')),
+        ]),
       );
     });
   }
