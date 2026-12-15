@@ -339,6 +339,17 @@ func TestLoadAnalyzerDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestRadioCatalogIsOptIn(t *testing.T) {
+	withUnsetEnv(t, "RADIO_CATALOG_PATH")
+	if Load().RadioCatalogPath != "" {
+		t.Fatal("unexpected default radio catalog")
+	}
+	t.Setenv("RADIO_CATALOG_PATH", "  /catalog/recordings.json ")
+	if got := Load().RadioCatalogPath; got != "/catalog/recordings.json" {
+		t.Fatalf("catalog path = %q", got)
+	}
+}
+
 func TestLoadAnalyzerEnabledWhenBaseURLConfigured(t *testing.T) {
 	withUnsetEnv(t, "ANALYZER_ENABLED")
 	t.Setenv("ANALYZER_BASE_URL", "http://analyzer.local:18190")

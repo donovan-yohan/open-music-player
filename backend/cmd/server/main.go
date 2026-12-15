@@ -37,6 +37,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/preview"
 	"github.com/openmusicplayer/backend/internal/processor"
 	"github.com/openmusicplayer/backend/internal/queue"
+	"github.com/openmusicplayer/backend/internal/reccobeats"
 	"github.com/openmusicplayer/backend/internal/research"
 	"github.com/openmusicplayer/backend/internal/search"
 	"github.com/openmusicplayer/backend/internal/stems"
@@ -802,7 +803,16 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// storage/CDN through short-lived signed URLs; the backend does not register a
 	// byte-proxy streaming route in the normal playback path.
 	playbackHandlers := api.NewPlaybackHandlers(trackRepo, libraryRepo, storageClient)
-	radioHandlers := api.NewRadioHandlers(libraryRepo, storageClient)
+	radioLibrary := libraryRepo
+	if cfg.RadioCatalogPath != "" {
+		catalog, err := reccobeats.Load(cfg.RadioCatalogPath)
+		if err != nil {
+			log.Warn(ctx, "Radio catalog unavailable; using local evidence only", nil)
+		} else {
+			radioLibrary = libraryRepo.WithRadioCatalog(catalog)
+		}
+	}
+	radioHandlers := api.NewRadioHandlers(radioLibrary, storageClient)
 
 	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub()

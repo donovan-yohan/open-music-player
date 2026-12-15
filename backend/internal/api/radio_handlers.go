@@ -50,6 +50,7 @@ func NewRadioHandlers(library radioCandidateReader, objects radioObjectReader) *
 type radioRecommendation struct {
 	Track  TrackResponse `json:"track"`
 	Reason radio.Reason  `json:"reason"`
+	BPM    float64       `json:"bpm,omitempty"`
 }
 
 type radioResponse struct {
@@ -137,12 +138,16 @@ func (h *RadioHandlers) recommend(w http.ResponseWriter, r *http.Request, finish
 		writeRadioUnavailable(w)
 		return
 	}
-	out := radioResponse{AlgorithmVersion: radio.Version, Recommendations: make([]radioRecommendation, 0, len(matches))}
+	out := radioResponse{AlgorithmVersion: request.Version(), Recommendations: make([]radioRecommendation, 0, len(matches))}
 	for _, match := range matches {
 		c := match.Candidate
-		out.Recommendations = append(out.Recommendations, radioRecommendation{Reason: match.Reason, Track: TrackResponse{
+		row := radioRecommendation{Reason: match.Reason, Track: TrackResponse{
 			ID: c.ID, Title: c.Title, Artist: c.Artist, Album: c.Album, DurationMs: c.DurationMs,
-		}})
+		}}
+		if request.Mode() == radio.Mix {
+			row.BPM = c.Features.BPM
+		}
+		out.Recommendations = append(out.Recommendations, row)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
@@ -161,7 +166,7 @@ func (h *RadioHandlers) readMatches(ctx context.Context, user uuid.UUID, request
 	if err != nil {
 		return nil, err
 	}
-	checked, err := h.checkAudio(ctx, radio.MatchCandidates(seeds, candidates))
+	checked, err := h.checkAudio(ctx, request.Matches(seeds, candidates))
 	if err != nil || len(checked) == 0 {
 		return checked, err
 	}
@@ -217,7 +222,8 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 	}
 	var seeds, excludes []int64
 	limit := radio.DefaultLimit
-	seen := make(map[string]bool, 3)
+	var mode radio.Mode
+	seen := make(map[string]bool, 4)
 	for d.More() {
 		token, err := d.Token()
 		name, ok := token.(string)
@@ -226,6 +232,10 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 		}
 		seen[name] = true
 		switch name {
+		case "mode":
+			if err := d.Decode(&mode); err != nil {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
 		case "seedTrackIds":
 			if err := d.Decode(&seeds); err != nil || seeds == nil {
 				return radio.Request{}, radio.ErrInvalidRequest
@@ -248,6 +258,9 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 	}
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return radio.Request{}, radio.ErrInvalidRequest
+	}
+	if seen["mode"] {
+		return radio.NewModeRequest(seeds, excludes, limit, mode)
 	}
 	return radio.NewRequest(seeds, excludes, limit)
 }

@@ -19,6 +19,7 @@ import '../../core/providers/settings_provider.dart';
 import '../../core/services/library_service.dart';
 import '../../core/services/playlist_service.dart';
 import '../../core/api/api_client.dart';
+import '../../core/api/radio_recommendations.dart';
 import '../../models/mix_plan.dart';
 import '../../models/nearby_tracks.dart';
 import '../../models/playback_payload.dart';
@@ -38,6 +39,7 @@ import 'harmonic_discovery_sheet.dart';
 import 'mixed_playlist_view.dart';
 import 'playlist_edit_dialog.dart';
 import 'playlist_selection.dart';
+import 'song_radio_panel.dart';
 
 /// Applies [edit] to [source], keeping the persisted invariant
 /// `fadeOut(i) == fadeIn(i+1) == placement overlap` at every seam.
@@ -123,9 +125,12 @@ class PlaylistDetailScreen extends StatefulWidget {
 }
 
 class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
-  late final PlaylistService _playlistService = widget.playlistService ??
-      PlaylistService(api: ApiClient(storage: SecureStorage()));
-  late final ApiClient _mixPlanApiClient = ApiClient(storage: SecureStorage());
+  late final ApiClient _api = ApiClient(storage: SecureStorage());
+  late final PlaylistService _playlistService =
+      widget.playlistService ?? PlaylistService(api: _api);
+  late AuthSessionScope _detailScope;
+  Playlist? _radioPlaylist;
+  int? _addingRadioTrack;
 
   late final LibraryService _libraryService =
       LibraryService(ApiClient(storage: SecureStorage()));
@@ -390,7 +395,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       saved = await widget.onSaveMixPlan!(plan, clips);
     } else {
       try {
-        saved = await _mixPlanApiClient.updateMixPlan(
+        saved = await _api.updateMixPlan(
           id: plan.id,
           version: plan.version,
           name: plan.name,
@@ -404,7 +409,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         // Someone else updated the plan underneath us. Reload it, reapply
         // this edit against the fresh geometry, and retry once with the new
         // version so "try again" is actually actionable.
-        final fresh = await _mixPlanApiClient.getMixPlan(plan.id);
+        final fresh = await _api.getMixPlan(plan.id);
         final retried = _rebaseSeamEdit(fresh, edit);
         if (retried == null) {
           throw ApiException(
@@ -413,7 +418,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             errorCode: 'VERSION_CONFLICT',
           );
         }
-        saved = await _mixPlanApiClient.updateMixPlan(
+        saved = await _api.updateMixPlan(
           id: fresh.id,
           version: fresh.version,
           name: fresh.name,
@@ -502,14 +507,31 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     return fadeOut == stale.overlapMs;
   }
 
+  @override
+  void didUpdateWidget(PlaylistDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.playlistId != widget.playlistId) {
+      _playlist = null;
+      _isEditMode = _isSelectMode = false;
+      _selection = const PlaylistSelection();
+      _loadPlaylist();
+    }
+  }
+
   Future<void> _loadPlaylist() async {
+    final scope = _detailScope = _api.captureRequestAuthSession();
+    bool current() =>
+        mounted && identical(scope, _detailScope) && scope.isCurrent;
     setState(() {
+      _radioPlaylist = null;
+      _addingRadioTrack = null;
       _isLoading = true;
       _error = null;
     });
 
     try {
       final playlist = await _playlistService.getPlaylist(widget.playlistId);
+      if (!current()) return;
       setState(() {
         _playlist = playlist;
         _mixEnabled = false;
@@ -517,6 +539,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         _isLoading = false;
       });
     } catch (e) {
+      if (!current()) return;
       setState(() {
         _error = e.toString();
         _isLoading = false;
@@ -631,7 +654,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     required double tolerance,
     required bool orderByHistory,
   }) =>
-      _mixPlanApiClient.getNearbyTracks(
+      _api.getNearbyTracks(
         bpm: bpm,
         camelot: camelot,
         tolerance: tolerance,
@@ -707,7 +730,10 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   /// The single "add to this playlist" path for this screen, so a harmonic
   /// match and a library pick surface the backend's added/skipped report —
   /// and reload the list behind it — identically.
-  Future<void> _addTracksToPlaylist(List<int> trackIds) async {
+  Future<void> _addTracksToPlaylist(List<int> trackIds,
+      {bool Function()? stillCurrent}) async {
+    bool current() => mounted && (stillCurrent?.call() ?? true);
+    if (!current()) return;
     final messenger = ScaffoldMessenger.of(context);
     final playlistName = _playlistDisplayName;
     try {
@@ -715,13 +741,13 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         widget.playlistId,
         trackIds,
       );
-      if (!mounted) return;
+      if (!current()) return;
       messenger.showSnackBar(
         AppSnackBar(content: Text(result.feedbackMessage(playlistName))),
       );
       await _loadPlaylist();
     } catch (_) {
-      if (!mounted) return;
+      if (!current()) return;
       messenger.showSnackBar(
         const AppSnackBar(
           content: Text('Could not add to this playlist. Try again.'),
@@ -1131,7 +1157,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     return CustomScrollView(
       slivers: [
         _buildAppBar(),
-        _buildHeader(),
+        ListenableBuilder(
+            listenable: _detailScope.changes,
+            builder: (_, __) => _buildHeader()),
         _mixEnabled ? _buildMixedTracksList() : _buildTracksList(),
       ],
     );
@@ -1335,8 +1363,37 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   }
 
   Widget _buildHeader() {
+    final playlist = _playlist!;
+    final scope = _detailScope;
+    bool ownsPlaylist() =>
+        mounted &&
+        !_isLoading &&
+        scope.isCurrent &&
+        identical(_playlist, playlist) &&
+        playlist.id == widget.playlistId &&
+        identical(scope, _detailScope);
+    bool radioOpen() => ownsPlaylist() && identical(_radioPlaylist, playlist);
     final theme = Theme.of(context);
     final desktop = MediaQuery.sizeOf(context).width >= 960;
+    final utilities = <Widget>[
+      DownloadAllButton.forPlaylist(
+        playlist,
+        buttonKey: const ValueKey('playlist_download_all'),
+      ),
+      if (_hasPlayableTracks && ownsPlaylist())
+        TextButton.icon(
+            key: ObjectKey(playlist),
+            onPressed: _addingRadioTrack != null
+                ? null
+                : () {
+                    if (ownsPlaylist() && _addingRadioTrack == null) {
+                      setState(
+                          () => _radioPlaylist = radioOpen() ? null : playlist);
+                    }
+                  },
+            icon: Icon(radioOpen() ? Icons.close : Icons.sensors),
+            label: const Text('Song radio')),
+    ];
     final content = Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -1401,19 +1458,39 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               children: [
                 SizedBox(width: cellWidth, child: play),
                 SizedBox(width: cellWidth, child: shuffle),
+                ...utilities,
               ],
             );
           }),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: DownloadAllButton.forPlaylist(
-              _playlist!,
-              buttonKey: const ValueKey('playlist_download_all'),
-            ),
-          ),
+          if (!desktop) Wrap(spacing: 12, runSpacing: 8, children: utilities),
         ],
       ),
     );
+    final header =
+        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      content,
+      if (radioOpen())
+        SongRadioPanel(
+            key: ObjectKey(playlist),
+            tracks: playlist.tracks!,
+            radio: RadioRecommendations(_api),
+            stillCurrent: radioOpen,
+            adding: _addingRadioTrack,
+            onAdd: (id) async {
+              if (!radioOpen() || _addingRadioTrack != null) return;
+              setState(() => _addingRadioTrack = id);
+              try {
+                await _api.inAuthSession(
+                    scope,
+                    () =>
+                        _addTracksToPlaylist([id], stillCurrent: ownsPlaylist));
+              } finally {
+                if (mounted && identical(scope, _detailScope)) {
+                  setState(() => _addingRadioTrack = null);
+                }
+              }
+            }),
+    ]);
     return SliverToBoxAdapter(
       child: desktop
           ? DecoratedBox(
@@ -1424,9 +1501,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                     bottom: BorderSide(color: theme.colorScheme.outline)),
               ),
               child:
-                  ColoredBox(color: theme.colorScheme.surface, child: content),
+                  ColoredBox(color: theme.colorScheme.surface, child: header),
             )
-          : content,
+          : header,
     );
   }
 

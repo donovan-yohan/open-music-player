@@ -44,7 +44,12 @@ func TestRadioWireRejectsInvalidInputBeforeRepository(t *testing.T) {
 		"overlong seed array with repeated IDs":      `{` + bounds("seedTrackIds", radio.MaxSeeds+1) + `}`,
 		"overlong exclusion array with repeated IDs": `{"seedTrackIds":[1],` + bounds("excludeTrackIds", radio.MaxExclusions+1) + `}`,
 		"high limit": `{"seedTrackIds":[1],"limit":11}`, "zero limit": `{"seedTrackIds":[1],"limit":0}`, "null limit": `{"seedTrackIds":[1],"limit":null}`,
-		"overlong body": `{"seedTrackIds":[1]}` + strings.Repeat(" ", radioMaxRequestBytes),
+		"overlong body":  `{"seedTrackIds":[1]}` + strings.Repeat(" ", radioMaxRequestBytes),
+		"unknown mode":   `{"seedTrackIds":[1],"mode":"Mix"}`,
+		"empty mode":     `{"seedTrackIds":[1],"mode":""}`,
+		"null mode":      `{"seedTrackIds":[1],"mode":null}`,
+		"numeric mode":   `{"seedTrackIds":[1],"mode":1}`,
+		"duplicate mode": `{"seedTrackIds":[1],"mode":"mix","mode":"playlist"}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -53,6 +58,19 @@ func TestRadioWireRejectsInvalidInputBeforeRepository(t *testing.T) {
 				t.Fatalf("status=%d cache=%q body=%s", status, headers.Get("Cache-Control"), out)
 			}
 		})
+	}
+}
+
+func TestRadioWireModeSelection(t *testing.T) {
+	s := newRadioWireServer(t, NewRadioHandlers(&radioIntakeReader{}, nil), nil)
+	token := signNearbyTestToken(t, uuid.New(), radioFixtureSecret)
+	for _, mode := range []string{"playlist", "mix"} {
+		body := fmt.Sprintf(`{"seedTrackIds":[7],"mode":%q}`, mode)
+		status, _, raw := radioWirePost(t, s, radioRecommendationsPath, token, body)
+		var out radioResponse
+		if status != 200 || json.Unmarshal([]byte(raw), &out) != nil || out.AlgorithmVersion != "owned-radio-"+mode+"-v2" || out.Recommendations == nil || len(out.Recommendations) != 0 {
+			t.Errorf("%s empty response: status=%d body=%s", mode, status, raw)
+		}
 	}
 }
 

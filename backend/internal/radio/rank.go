@@ -25,13 +25,24 @@ type Reason string
 const (
 	HarmonicTempo Reason = "harmonic_tempo"
 	SameArtist    Reason = "same_artist"
+	SimilarVibe   Reason = "similar_vibe"
+	CloseTempo    Reason = "close_tempo"
 )
+
+// Vibe contains five unit-interval measurements. A nil *Vibe means unknown.
+type Vibe struct {
+	Energy, Valence, Danceability, Acousticness, Instrumentalness float64
+}
 
 type Features struct {
 	Artist           string
 	VerifiedArtistID uuid.UUID
 	BPM              float64
 	Camelot          string
+	Vibe             *Vibe
+	Mode             string // major/minor fallback when local Camelot is unavailable
+	Favorite         bool
+	Plays            int // non-skipped plays by this listener
 }
 
 type Seed struct {
@@ -50,10 +61,11 @@ type Candidate struct {
 }
 
 type Match struct {
-	Candidate          Candidate
-	Reason             Reason
-	strength, position int
-	tempoDistance      float64
+	Candidate     Candidate
+	Reason        Reason
+	strength      float64
+	position      int
+	tempoDistance float64
 }
 
 // MatchCandidates keeps the first ProbeLimit positive matches in the repository's
@@ -115,9 +127,19 @@ func sameArtist(a, b Features) bool {
 	return strings.EqualFold(name, strings.TrimSpace(b.Artist))
 }
 
+func sameCamelot(candidate, seed Features) bool {
+	return validCamelot(seed.Camelot) && candidate.Camelot == seed.Camelot
+}
+
 func harmonicTempo(candidate, seed Features) (float64, bool) {
-	if !validCamelot(seed.Camelot) || candidate.Camelot != seed.Camelot ||
-		!validBPM(seed.BPM) || !validBPM(candidate.BPM) {
+	if !sameCamelot(candidate, seed) {
+		return 0, false
+	}
+	return closeTempo(candidate, seed)
+}
+
+func closeTempo(candidate, seed Features) (float64, bool) {
+	if !validBPM(seed.BPM) || !validBPM(candidate.BPM) {
 		return 0, false
 	}
 	delta := math.Abs(candidate.BPM - seed.BPM)
