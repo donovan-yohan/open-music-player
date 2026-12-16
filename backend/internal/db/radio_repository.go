@@ -59,11 +59,12 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 			WHERE (t.private_owner_id IS NULL OR t.private_owner_id = $1) AND `+radioEligibility+`
 			ORDER BY t.id DESC LIMIT $5
 		), plays AS (
-			SELECT track_id, COUNT(*) AS n FROM (
+			SELECT track_id, COUNT(*) FILTER (WHERE NOT skipped) AS n,
+			       COUNT(*) FILTER (WHERE skipped) AS skips FROM (
 				SELECT track_id, skipped FROM play_events
 				WHERE $8 AND user_id = $1 AND played_at <= now()
 				ORDER BY played_at DESC, id DESC LIMIT 512
-			) recent WHERE NOT skipped GROUP BY track_id
+			) recent GROUP BY track_id
 		), picked AS (
 			SELECT position, id, ''::text AS revision FROM seeds
 			UNION ALL
@@ -75,7 +76,11 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		       COALESCE(ta.effective_bpm, 0), COALESCE(ta.effective_camelot, ''),
 		       CASE WHEN $7 AND t.mb_verified AND t.private_owner_id IS NULL AND NOT t.metadata_user_edited
 		            THEN t.mb_recording_id END, t.title,
-		       f.track_id IS NOT NULL, COALESCE(plays.n, 0)
+		       f.track_id IS NOT NULL, COALESCE(plays.n, 0), COALESCE(plays.skips, 0),
+		       $8 AND p.position = 0 AND EXISTS (
+		           SELECT 1 FROM playlist_tracks pt JOIN playlists pl ON pl.id = pt.playlist_id
+		           WHERE pt.track_id = t.id AND pl.user_id = $1
+		       )
 		FROM picked p JOIN tracks t ON t.id = p.id
 		LEFT JOIN track_favorites f ON $8 AND p.position = 0 AND f.user_id = $1 AND f.track_id = t.id
 		LEFT JOIN plays ON p.position = 0 AND plays.track_id = t.id
@@ -97,7 +102,7 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		var title string
 		if err := rows.Scan(&position, &c.ID, &c.Title, &c.Artist, &c.Album, &c.DurationMs, &c.StorageKey,
 			&c.MembershipRevision, &c.SourceRevision, &c.Features.Artist, &artistID, &c.Features.BPM, &c.Features.Camelot,
-			&recordingID, &title, &c.Features.Favorite, &c.Features.Plays); err != nil {
+			&recordingID, &title, &c.Features.Favorite, &c.Features.Plays, &c.Features.Skips, &c.Features.InPlaylist); err != nil {
 			return nil, nil, fmt.Errorf("scan radio candidate window: %w", err)
 		}
 		if artistID.Valid {

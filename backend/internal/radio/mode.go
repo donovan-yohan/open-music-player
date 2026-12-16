@@ -18,7 +18,7 @@ func (r Request) Matches(seeds []Seed, candidates []Candidate) []Match {
 		if slices.Contains(r.seeds, c.ID) || slices.Contains(r.exclusions, c.ID) {
 			continue
 		}
-		score, reason := r.mode.score(seeds, c.Features)
+		score, reason := r.score(seeds, c.Features)
 		if reason != "" {
 			matches = append(matches, Match{Candidate: c, Reason: reason, strength: score})
 		}
@@ -27,7 +27,8 @@ func (r Request) Matches(seeds []Seed, candidates []Candidate) []Match {
 	return matches[:min(len(matches), ProbeLimit)]
 }
 
-func (mode Mode) score(seeds []Seed, c Features) (float64, Reason) {
+func (r Request) score(seeds []Seed, c Features) (float64, Reason) {
+	mode := r.mode
 	var score, strongest float64
 	var reason Reason
 	for _, seed := range seeds {
@@ -46,6 +47,9 @@ func (mode Mode) score(seeds []Seed, c Features) (float64, Reason) {
 		if mode == Mix {
 			if seed.Position != 0 {
 				continue
+			}
+			if r.mixBPM != 0 {
+				s.BPM = r.mixBPM
 			}
 			transition, why := mixTransition(c, s, similar)
 			if why == "" {
@@ -85,6 +89,14 @@ func (mode Mode) score(seeds []Seed, c Features) (float64, Reason) {
 	if mode == Playlist && reason != "" {
 		if c.Favorite {
 			score += 4
+		}
+		// Kept in any playlist counts once. Don't interpret a lone skip
+		// as dislike, or let repeated skips erase a strong sonic match.
+		if c.InPlaylist {
+			score += 2
+		}
+		if c.Skips >= 2 && c.Skips > c.Plays {
+			score -= 2
 		}
 		score += float64(min(3, max(0, c.Plays)))
 	}

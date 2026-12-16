@@ -223,7 +223,8 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 	var seeds, excludes []int64
 	limit := radio.DefaultLimit
 	var mode radio.Mode
-	seen := make(map[string]bool, 4)
+	var mixBPM float64
+	seen := make(map[string]bool, 5)
 	for d.More() {
 		token, err := d.Token()
 		name, ok := token.(string)
@@ -232,6 +233,10 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 		}
 		seen[name] = true
 		switch name {
+		case "mixBpm":
+			if err := d.Decode(&mixBPM); err != nil {
+				return radio.Request{}, radio.ErrInvalidRequest
+			}
 		case "mode":
 			if err := d.Decode(&mode); err != nil {
 				return radio.Request{}, radio.ErrInvalidRequest
@@ -260,7 +265,14 @@ func decodeRadioRequest(body io.Reader) (radio.Request, error) {
 		return radio.Request{}, radio.ErrInvalidRequest
 	}
 	if seen["mode"] {
-		return radio.NewModeRequest(seeds, excludes, limit, mode)
+		r, err := radio.NewModeRequest(seeds, excludes, limit, mode)
+		if err == nil && seen["mixBpm"] {
+			return r.WithMixBPM(mixBPM)
+		}
+		return r, err
+	}
+	if seen["mixBpm"] {
+		return radio.Request{}, radio.ErrInvalidRequest
 	}
 	return radio.NewRequest(seeds, excludes, limit)
 }

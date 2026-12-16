@@ -140,4 +140,33 @@ func TestRadioModesPostgres(t *testing.T) {
 	}
 	// The existing continuation client must not pick up the new evidence.
 	assertRadioWireIDs(t, s, token, fmt.Sprintf(`{"seedTrackIds":[%d]}`, anchor), nil, nil)
+
+	// Equal-profile candidates: edits to existing choices must affect the
+	// next browse without retaining a second, stale model of those choices.
+	write(`DELETE FROM track_favorites WHERE user_id=$1`, owner)
+	write(`DELETE FROM play_events WHERE user_id=$1`, owner)
+	first := func(want int64) {
+		t.Helper()
+		body := fmt.Sprintf(`{"seedTrackIds":[%d],"mode":"playlist","limit":1}`, anchor)
+		status, _, raw := radioWirePost(t, s, radioRecommendationsPath, token, body)
+		var out radioResponse
+		if status != 200 || json.Unmarshal([]byte(raw), &out) != nil || len(out.Recommendations) != 1 || out.Recommendations[0].Track.ID != want {
+			t.Fatalf("want %d, got %d %s", want, status, raw)
+		}
+	}
+	write(`INSERT INTO playlists(user_id,name) VALUES ($1,'Mine'), ($2,'Theirs')`, owner, other)
+	write(`INSERT INTO playlist_tracks(playlist_id,track_id,position) SELECT id,$1,0 FROM playlists WHERE user_id=$2`, liked, other)
+	first(peer)
+	write(`INSERT INTO playlist_tracks(playlist_id,track_id,position) SELECT id,$1,0 FROM playlists WHERE user_id=$2`, liked, owner)
+	first(liked)
+	write(`DELETE FROM playlist_tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE user_id=$1)`, owner)
+	first(peer)
+	skip := `INSERT INTO play_events(user_id,track_id,skipped) VALUES ($1,$2,true)`
+	write(skip, owner, peer)
+	write(skip, other, peer)
+	first(peer)
+	write(skip, owner, peer)
+	first(liked)
+	write(`DELETE FROM play_events WHERE user_id=$1`, owner)
+	first(peer)
 }
