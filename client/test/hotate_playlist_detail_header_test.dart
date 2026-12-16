@@ -195,6 +195,235 @@ void main() {
     expect(http.ids, [101, 102, 105]);
   }, variant: _macOS);
 
+  Future<void> removeFirst(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('Edit mode'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.remove_circle_outline).first);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> replacePlaylist(WidgetTester tester) async {
+    GoRouter.of(tester.element(find.byType(PlaylistDetailScreen)))
+        .go('/playlists/8');
+    await tester.pumpAndSettle();
+    expect(find.text('Morning ferry'), findsOneWidget);
+    expect(find.text('Harbour recording 202'), findsOneWidget);
+  }
+
+  testWidgets('Playlist replacement retires a held track removal',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    http.holdRemove = Completer<void>();
+    await removeFirst(tester);
+    expect(http.ids, [102]);
+    await replacePlaylist(tester);
+    http.holdRemove!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Morning ferry'), findsOneWidget);
+    expect(find.text('Harbour recording 202'), findsOneWidget);
+    expect(find.text('Undo'), findsNothing);
+  }, variant: _macOS);
+
+  testWidgets('Playlist replacement retires the previous Undo action',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    await removeFirst(tester);
+    expect(http.ids, [102]);
+    final undo = tester.widget<SnackBarAction>(find.byType(SnackBarAction));
+    await replacePlaylist(tester);
+    undo.onPressed();
+    await tester.pumpAndSettle();
+    expect(http.requests.map((call) => call.uri.path), [
+      '/api/v1/playlists/7',
+      '/api/v1/playlists/7/tracks/batch-remove',
+      '/api/v1/playlists/8',
+    ]);
+    expect(find.text('Harbour recording 202'), findsOneWidget);
+  }, variant: _macOS);
+
+  testWidgets('Playlist replacement does not reload after a held Undo',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    await removeFirst(tester);
+    http.holdAdd = Completer<void>();
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(http.requests.last.uri.path, '/api/v1/playlists/7/tracks');
+    expect(http.ids, [102, 101]);
+    await replacePlaylist(tester);
+    http.holdAdd!.complete();
+    await tester.pumpAndSettle();
+    expect(http.requests.where((r) => r.uri.path == '/api/v1/playlists/8'),
+        hasLength(1));
+    expect(find.text('Harbour recording 202'), findsOneWidget);
+  }, variant: _macOS);
+
+  testWidgets('Playlist replacement retires a held AutoMix', (tester) async {
+    final http = await _pump(tester, empty: false);
+    http.holdMix = Completer<void>();
+    await tester.tap(find.byKey(const ValueKey('mix_toggle')));
+    await _waitForPost(tester, http, 2, '/api/v1/playlists/7/auto-mix');
+    await replacePlaylist(tester);
+    http.holdMix!.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Blended '), findsNothing);
+    expect(find.byKey(const ValueKey('mix_reorder_button')), findsNothing);
+    expect(find.text('Harbour recording 202'), findsOneWidget);
+  }, variant: _macOS);
+
+  testWidgets('Account replacement retires the previous Undo action',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    await removeFirst(tester);
+    expect(http.ids, [102]);
+    await SecureStorage().saveTokens(
+        accessToken: 'replacement-fixture', refreshToken: 'fixture');
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(http.requests, hasLength(2));
+    expect(http.ids, [102]);
+  }, variant: _macOS);
+
+  Future<PlaylistFixtureHttp> startRadioAdd(WidgetTester tester) async {
+    final http = await _pump(tester, empty: false);
+    http.radio = _radioReply;
+    http.holdAdd = Completer<void>();
+    await tester.tap(find.text('Song radio'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add to playlist').first);
+    await tester.pumpAndSettle();
+    expect(http.ids, [101, 102, 104]);
+    expect(find.text('Adding…'), findsOneWidget);
+    return http;
+  }
+
+  for (final reorderFirst in [true, false]) {
+    testWidgets(
+        'Held radio Add reconciles when reorder finishes ${reorderFirst ? 'first' : 'last'}',
+        (tester) async {
+      final http = await startRadioAdd(tester);
+      if (!reorderFirst) http.deferReorder = Completer<void>();
+      await tester.tap(find.byTooltip('Edit mode'));
+      await tester.pumpAndSettle();
+      tester
+          .widget<SliverReorderableList>(find.byType(SliverReorderableList))
+          .onReorderItem!(0, 1);
+      await tester.pumpAndSettle();
+      expect(http.requests.last.uri.path, '/api/v1/playlists/7/tracks/reorder');
+      if (reorderFirst) expect(http.ids, [102, 101, 104]);
+      http.holdAdd!.complete();
+      await tester.pumpAndSettle();
+      if (!reorderFirst) {
+        expect(http.ids, [101, 102, 104]);
+        expect(find.text('Harbour recording 104'), findsOneWidget);
+        http.deferReorder!.complete();
+        await tester.pumpAndSettle();
+      }
+      expect(http.ids, [102, 101, 104]);
+      expect(http.requests.last.method, 'GET');
+      expect(http.requests.last.uri.path, '/api/v1/playlists/7');
+      expect(find.text('Harbour recording 104'), findsOneWidget);
+      expect(tester.getTopLeft(find.text('Harbour recording 102')).dy,
+          lessThan(tester.getTopLeft(find.text('Harbour recording 101')).dy));
+      await tester.tap(find.text('Song radio'));
+      await tester.pumpAndSettle();
+      expect(
+          jsonDecode(http.requests.last.body)['seedTrackIds'], [104, 101, 102]);
+    }, variant: _macOS);
+  }
+
+  testWidgets('Held radio Add cannot reload a replacement playlist',
+      (tester) async {
+    final http = await startRadioAdd(tester);
+    await replacePlaylist(tester);
+    http.holdAdd!.complete();
+    await tester.pumpAndSettle();
+    expect(http.requests, hasLength(4));
+    expect(find.text('Harbour recording 202'), findsOneWidget);
+    expect(find.text('Harbour recording 104'), findsNothing);
+    expect(find.textContaining('Added to'), findsNothing);
+  }, variant: _macOS);
+
+  testWidgets('Held radio Add cannot reload a replacement account',
+      (tester) async {
+    final http = await startRadioAdd(tester);
+    await SecureStorage().saveTokens(
+        accessToken: 'replacement-fixture', refreshToken: 'fixture');
+    http.holdAdd!.complete();
+    await tester.pumpAndSettle();
+    expect(http.requests, hasLength(3));
+    expect(find.text('Song radio'), findsNothing);
+    expect(find.textContaining('Added to'), findsNothing);
+  }, variant: _macOS);
+
+  testWidgets('An earlier removal response cannot erase a radio Add reload',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    http.holdRemove = Completer<void>();
+    await removeFirst(tester);
+    expect(http.ids, [102]);
+    http.radio = _radioReply;
+    await tester.tap(find.text('Song radio'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add to playlist').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Harbour recording 104'), findsOneWidget);
+    http.holdRemove!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Harbour recording 104'), findsOneWidget);
+    expect(find.text('Harbour recording 101'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Undo'), findsOneWidget);
+  }, variant: _macOS);
+
+  Future<PlaylistFixtureHttp> startFailedRefresh(WidgetTester tester) async {
+    await SecureStorage()
+        .saveTokens(accessToken: 'expired-fixture', refreshToken: 'fixture');
+    final http = await startRadioAdd(tester);
+    http.rejectRefresh = Completer<void>();
+    http.holdAdd!.complete();
+    await _waitForPost(tester, http, 5, '/api/v1/auth/refresh');
+    expect(http.requests[3].method, 'GET');
+    expect(http.requests[3].uri.path, '/api/v1/playlists/7');
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    return http;
+  }
+
+  testWidgets(
+      'Playlist GET failed refresh ends loading and permits a fresh retry',
+      (tester) async {
+    final http = await startFailedRefresh(tester);
+    final scope = SecureStorage().captureSession();
+    http.rejectRefresh!.complete();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump();
+    expect(scope.wasRetiredByFailedRefresh, isTrue);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.textContaining('Sign in'), findsOneWidget);
+    expect(find.text('Harbour recording 104'), findsNothing);
+    http.rejectRefresh = null;
+    await SecureStorage()
+        .saveTokens(accessToken: 'renewed-fixture', refreshToken: 'fixture');
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(http.requests, hasLength(6));
+    expect(http.requests.last.method, 'GET');
+    expect(http.requests.last.uri.path, '/api/v1/playlists/7');
+    expect(find.text('Harbour recording 104'), findsOneWidget);
+  }, variant: _macOS);
+
+  testWidgets('Playlist GET failed refresh does not replace the new route',
+      (tester) async {
+    final http = await startFailedRefresh(tester);
+    await replacePlaylist(tester);
+    http.rejectRefresh!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Morning ferry'), findsOneWidget);
+    expect(find.textContaining('Sign in'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+  }, variant: _macOS);
+
   testWidgets('Song radio retires on a routed playlist replacement',
       (tester) async {
     final http = await _pump(tester, empty: false);
@@ -843,7 +1072,11 @@ class _PlaylistDownloads implements LocalAudioArtifactResolver {
 }
 
 Future<void> _waitForRadio(
-    WidgetTester tester, PlaylistFixtureHttp http, int count) async {
+        WidgetTester tester, PlaylistFixtureHttp http, int count) =>
+    _waitForPost(tester, http, count, '/api/v1/radio/recommendations');
+
+Future<void> _waitForPost(WidgetTester tester, PlaylistFixtureHttp http,
+    int count, String path) async {
   for (var i = 0; i < 20; i++) {
     await tester.pump(const Duration(milliseconds: 16));
     if (http.requests.length == count && http.requests.last.body.isNotEmpty) {
@@ -851,7 +1084,8 @@ Future<void> _waitForRadio(
     }
   }
   expect(http.requests, hasLength(count));
-  expect(http.requests.last.uri.path, '/api/v1/radio/recommendations');
+  expect(http.requests.last.method, 'POST');
+  expect(http.requests.last.uri.path, path);
   expect(http.requests.last.body, isNotEmpty);
 }
 
@@ -883,6 +1117,7 @@ class PlaylistFixtureCall {
   final String method;
   final Uri uri;
   String body = '';
+  int statusCode = 200;
 }
 
 // Controlled transport only: actual route, PlaylistService, ApiClient and JSON
@@ -928,6 +1163,10 @@ class PlaylistFixtureHttp extends HttpOverrides {
 
   Object Function(String mode)? radio;
   Completer<void>? holdAdd;
+  Completer<void>? holdRemove;
+  Completer<void>? deferReorder;
+  Completer<void>? holdMix;
+  Completer<void>? rejectRefresh;
   Object respond(PlaylistFixtureCall call) {
     if (call.method == 'POST' &&
         call.uri.path == '/api/v1/radio/recommendations') {
@@ -942,7 +1181,15 @@ class PlaylistFixtureHttp extends HttpOverrides {
         'track_count': 1
       };
     }
+    if (call.method == 'POST' && call.uri.path == '/api/v1/auth/refresh') {
+      call.statusCode = 401;
+      return rejectRefresh!.future.then((_) => {'code': 'UNAUTHORIZED'});
+    }
     if (call.method == 'GET' && call.uri.path == '/api/v1/playlists/7') {
+      if (rejectRefresh != null) {
+        call.statusCode = 401;
+        return {'code': 'UNAUTHORIZED'};
+      }
       return playlist;
     }
     if (call.method == 'PUT' && call.uri.path == '/api/v1/playlists/7') {
@@ -957,6 +1204,24 @@ class PlaylistFixtureHttp extends HttpOverrides {
         'offset': 0
       };
     }
+    if (call.method == 'PUT' &&
+        call.uri.path == '/api/v1/playlists/7/tracks/reorder') {
+      final body = jsonDecode(call.body) as Map<String, dynamic>;
+      Object reorder() {
+        final track = ids.removeAt(ids.indexOf(body['trackId'] as int));
+        ids.insert(body['newPosition'] as int, track);
+        return playlist;
+      }
+
+      return deferReorder?.future.then((_) => reorder()) ?? reorder();
+    }
+    if (call.method == 'POST' &&
+        call.uri.path == '/api/v1/playlists/7/tracks/batch-remove') {
+      final removed = List<int>.from(jsonDecode(call.body)['trackIds'] as List);
+      ids.removeWhere(removed.contains);
+      final result = playlist;
+      return holdRemove?.future.then((_) => result) ?? result;
+    }
     if (call.method == 'POST' &&
         call.uri.path == '/api/v1/playlists/7/tracks') {
       final added = List<int>.from(jsonDecode(call.body)['trackIds'] as List);
@@ -966,7 +1231,8 @@ class PlaylistFixtureHttp extends HttpOverrides {
     }
     if (call.method == 'POST' &&
         call.uri.path == '/api/v1/playlists/7/auto-mix') {
-      return {'transitions': <Object>[]};
+      final result = {'transitions': <Object>[]};
+      return holdMix?.future.then((_) => result) ?? result;
     }
     if (call.method == 'POST' &&
         call.uri.path == '/api/v1/playlists/7/smart-reorder') {
@@ -1024,13 +1290,15 @@ class _Request extends Fake implements HttpClientRequest {
   }
 
   @override
-  Future<HttpClientResponse> close() async => _Response(await response());
+  Future<HttpClientResponse> close() async =>
+      _Response(await response(), call.statusCode);
   @override
   void abort([Object? exception, StackTrace? stackTrace]) {}
 }
 
 class _Response extends Stream<List<int>> implements HttpClientResponse {
-  _Response(Object body) : bytes = utf8.encode(jsonEncode(body));
+  _Response(Object body, this.statusCode)
+      : bytes = utf8.encode(jsonEncode(body));
   final List<int> bytes;
   @override
   StreamSubscription<List<int>> listen(void Function(List<int>)? onData,
@@ -1040,7 +1308,7 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
   @override
   HttpHeaders get headers => _Headers();
   @override
-  int get statusCode => 200;
+  final int statusCode;
   @override
   bool get isRedirect => false;
   @override
