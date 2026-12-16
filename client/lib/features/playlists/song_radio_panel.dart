@@ -51,6 +51,14 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
   @override
   Widget build(BuildContext context) {
     final seed = widget.tracks.last;
+    final count = widget.tracks.reversed
+        .map((track) => track.id)
+        .toSet()
+        .take(RadioRecommendations.maxSeedTrackIds)
+        .length;
+    final group = _mode == SongRadioMode.playlist && count > 1
+        ? ' and ${count - 1} earlier ${count == 2 ? 'song' : 'songs'}'
+        : '';
     final request = _request;
     final theme = Theme.of(context);
     return ColoredBox(
@@ -86,7 +94,7 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
                             },
                     ),
                     Text(
-                        'Based on ${seed.title}${seed.artist == null ? '' : ' • ${seed.artist}'}',
+                        'Based on ${seed.title}${seed.artist == null ? '' : ' • ${seed.artist}'}$group',
                         style: theme.textTheme.titleMedium),
                   ],
                 )),
