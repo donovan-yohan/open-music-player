@@ -40,6 +40,7 @@ func mbURL(id string) string {
 type fakeProvider struct {
 	calls          []string
 	status         int
+	beforeReturn   func()
 	empty, noCodes bool
 	beforeFeatures func()
 }
@@ -61,10 +62,6 @@ func (f *fakeProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		body = fmt.Sprintf(`{"id":"%s","isrcs":%s}`, strings.TrimPrefix(req.URL.Path, "/ws/2/recording/"), codes)
 	case tracksURL:
-		if f.status != 0 {
-			response.StatusCode = f.status
-			response.Header.Set("Retry-After", "7200")
-		}
 		body = `{"content":[` + release + metadata + `}]}`
 	case featuresURL:
 		if f.beforeFeatures != nil {
@@ -78,6 +75,13 @@ func (f *fakeProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("unexpected provider URL")
 	}
 	response.Body = io.NopCloser(strings.NewReader(body))
+	if f.status != 0 {
+		response.StatusCode = f.status
+		response.Header.Set("Retry-After", "7200")
+	}
+	if f.beforeReturn != nil {
+		f.beforeReturn()
+	}
 	return response, nil
 }
 
@@ -207,6 +211,31 @@ func TestRadioEnrichmentPostgres(t *testing.T) {
 	}
 	check(w, releaseID, true)
 	check(w, firstID, false)
+	checkHold := func() {
+		t.Helper()
+		var now, next time.Time
+		must(database.QueryRowContext(ctx, `SELECT now(), next_at FROM radio_enrichment_gate`).Scan(&now, &next))
+		if hold := next.Sub(now); hold <= 119*time.Minute || hold > 2*time.Hour {
+			t.Fatalf("Retry-After: 7200 lost, persisted hold %v", hold)
+		}
+	}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		jobCtx, cancelJob := context.WithCancel(ctx)
+		f.status, f.beforeReturn = status, cancelJob
+		err := w.refresh(jobCtx)
+		f.status, f.beforeReturn = 0, nil
+		if jobCtx.Err() != context.Canceled {
+			cancelJob()
+			t.Fatal("transport did not cancel the job")
+		}
+		calls(mbURL(firstID))
+		checkHold()
+		var backoff *musicbrainz.ISRCBackoff
+		if !errors.As(err, &backoff) || backoff.RetryAfter != "7200" {
+			t.Fatalf("MusicBrainz HTTP %d lost backoff: %v", status, err)
+		}
+		expire()
+	}
 	f.beforeFeatures = func() { must(worker().refresh(ctx)) } // competing process cannot start a second job
 	must(w.refresh(ctx))
 	f.beforeFeatures = nil
@@ -261,11 +290,7 @@ func TestRadioEnrichmentPostgres(t *testing.T) {
 		t.Fatal("accepted throttle")
 	}
 	calls(tracksURL)
-	var held bool
-	must(database.QueryRowContext(ctx, `SELECT next_at>now()+interval '119 minutes' FROM radio_enrichment_gate`).Scan(&held))
-	if !held {
-		t.Fatal("Retry-After lost")
-	}
+	checkHold()
 	exec(`UPDATE radio_enrichment_cache SET next_attempt=now() WHERE mbid=$1`, firstID)
 	must(worker().refresh(ctx))
 	calls()

@@ -62,11 +62,12 @@ func (c *Client) PlayAlongISRCs(ctx context.Context, recordingID string) ([]stri
 		return nil, errPlayAlongISRCUnavailable
 	}
 	defer res.Body.Close()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	// Background workers must honor throttling even if canceled as headers arrive.
 	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
 		return nil, &ISRCBackoff{RetryAfter: res.Header.Get("Retry-After")}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if res.StatusCode == http.StatusNotFound {
 		return nil, nil
