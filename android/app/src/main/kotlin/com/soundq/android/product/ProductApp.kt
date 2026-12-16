@@ -405,7 +405,13 @@ import com.soundq.android.product.preferences.*
                                         blendForeground && destination == "Playlists" && panel == null && settingsRoutes.isEmpty()
                                     }
                             },
-                            sourceSync={com.soundq.android.product.playlists.PlaylistSourceSyncControls(playlistSourceSync,{model.harmonicWork(model.graph.playlistSync.start())},{model.harmonicWork(model.graph.playlistSync.refresh())},writeReady=model.graph.playlistSync.canStart())},
+                            sourceSync=playlistSourceSync.let { observed ->
+                                val sync=model.graph.playlistSync
+                                val owner=sync.lifetime()
+                                com.soundq.android.product.playlists.PlaylistSourceSyncUi(observed,sync.canStart(),
+                                    onSync={if(sync.lifetime()==owner && sync.state.value==observed)model.harmonicWork(sync.start())},
+                                    onRead={model.harmonicWork(sync.refresh(owner))})
+                            },
                             playback=playback,harmonicFeedback=harmonicFeedback,artwork={track,rowCurrent->com.soundq.android.product.artwork.TrackArtwork(model.graph,artworkCapture?.scope,track.takeIf {it.artwork!=null} ?: model.graph.track(track.id) ?: track,
                                 {rowCurrent()&&artworkCapture?.let {captured->model.graph.playlistDetail.ownsPlayback(captured)&&captured.detail.tracks.any {it===track}}==true},sourceOwner=artworkCapture)})}
                         else playlistActions?.let { actions -> com.soundq.android.product.playlists.PlaylistsScreen(playlists,actions.capture,actions::create,actions::reload,actions::startNew,model::openPlaylist,

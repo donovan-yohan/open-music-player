@@ -116,7 +116,8 @@ fun main() {
     def test_playlist_menu_uses_real_song_action_owner_and_opt_in_sheet(self):
         menu = menus.split('@Composable fun PlaylistManagementMenu', 1)[1].split('@Composable fun PlaylistMemberMenu', 1)[0]
         self.assertIn('presentation=SoundQSheetPresentation.Actions', menu)
-        self.assertEqual(3, menu.count('SongActionRow('))
+        self.assertEqual(4, menu.count('SongActionRow('))
+        self.assertIn('SongActionRow("Sync source"', menu)
         self.assertNotIn('SoundQRow(', menu)
         self.assertIn('actions.askDelete(target)?.let(onDelete)', menu)
         self.assertIn('enabled=enabled', menu)

@@ -42,12 +42,20 @@ import com.soundq.android.product.SongActionRow
     if(undo!=null) SoundQButton("Undo removal",{actions.undo(undo)},variant=SoundQButtonVariant.Secondary)
 }
 
-@Composable fun PlaylistManagementMenu(target: PlaylistManagementTarget, actions: PlaylistManagementActions, onDismiss: () -> Unit, onRename: () -> Unit, onDelete: (PlaylistDeleteConfirmation) -> Unit, onSelect: () -> Unit = {}) {
+@Composable fun PlaylistManagementMenu(target: PlaylistManagementTarget, actions: PlaylistManagementActions, onDismiss: () -> Unit, onRename: () -> Unit, onDelete: (PlaylistDeleteConfirmation) -> Unit, onSelect: () -> Unit = {}, sourceSync: PlaylistSourceSyncUi? = null) {
     val enabled=actions.capture()?.detail===target.detail
     SoundQSheet("Playlist actions",onDismiss,presentation=SoundQSheetPresentation.Actions) {
         val row=Modifier.mediaRowBottomRule()
         SongActionRow("Rename playlist",onRename,SoundQIcon.Info,value=target.playlist.name,opensDestination=true,enabled=enabled,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
         SongActionRow("Select tracks",onSelect,SoundQIcon.List,value="Remove multiple playlist members",opensDestination=true,enabled=enabled,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
+        if (sourceSync?.offersSync(target.playlist.id)==true) {
+            SongActionRow("Sync source", {
+                onDismiss()
+                if (actions.ownsMenu(target)) sourceSync.onSync()
+            }, SoundQIcon.Retry, value="Update tracks and order from the original playlist",
+                enabled=actions.ownsMenu(target) && sourceSync.writeReady && !sourceSync.state.busy,
+                modifier=row, horizontalPadding=SoundQ.spacing.gutter)
+        }
         SongActionRow("Delete playlist",{actions.askDelete(target)?.let(onDelete)},SoundQIcon.Trash,value="Music stays in your Library",enabled=enabled,destructive=true,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
     }
 }
