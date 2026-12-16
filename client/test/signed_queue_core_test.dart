@@ -49,6 +49,7 @@ import 'package:open_music_player/core/download/download_service.dart'
     show DownloadService;
 import 'package:open_music_player/core/storage/offline_database.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
+import 'package:open_music_player/core/network/connectivity_service.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
 import 'package:open_music_player/features/desktop/desktop_play_along_host.dart';

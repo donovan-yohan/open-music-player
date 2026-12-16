@@ -2,6 +2,7 @@ package radioenrichment
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,6 +25,7 @@ import (
 
 const (
 	firstID      = "10000000-1111-4111-8111-111111111111"
+	variantID    = "50000000-1111-4111-8111-111111111111"
 	negativeID   = "40000000-1111-4111-8111-111111111111"
 	secondID     = "20000000-1111-4111-8111-111111111111"
 	releaseID    = "30000000-1111-4111-8111-111111111111"
@@ -43,6 +46,8 @@ type fakeProvider struct {
 	beforeReturn   func()
 	empty, noCodes bool
 	beforeFeatures func()
+	longRelease    bool
+	conflict       bool
 }
 
 func (f *fakeProvider) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -55,7 +60,7 @@ func (f *fakeProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 	var body string
 	const release = `{"id":"` + releaseID + `","isrc":"` + code + `",`
 	switch target {
-	case mbURL(firstID), mbURL(secondID), mbURL(negativeID):
+	case mbURL(firstID), mbURL(secondID), mbURL(negativeID), mbURL(variantID):
 		codes := `["` + code + `"]`
 		if f.noCodes {
 			codes = `[]`
@@ -63,11 +68,22 @@ func (f *fakeProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 		body = fmt.Sprintf(`{"id":"%s","isrcs":%s}`, strings.TrimPrefix(req.URL.Path, "/ws/2/recording/"), codes)
 	case tracksURL:
 		body = `{"content":[` + release + metadata + `}]}`
+		if f.longRelease {
+			body = strings.Replace(body, "180000", "185000", 1)
+		}
+		if f.conflict {
+			other := strings.Replace(release, releaseID, secondID, 1) + strings.Replace(metadata, "180000", "182000", 1)
+			body = strings.TrimSuffix(body, "]}") + "," + other + "}]}"
+		}
 	case featuresURL:
 		if f.beforeFeatures != nil {
 			f.beforeFeatures()
 		}
 		body = `{"content":[` + release + measurements + `}]}`
+		if f.conflict {
+			other := strings.Replace(release, releaseID, secondID, 1) + strings.Replace(measurements, "134", "85", 1)
+			body = strings.TrimSuffix(body, "]}") + "," + other + "}]}"
+		}
 		if f.empty {
 			body = `{"content":[]}`
 		}
@@ -111,7 +127,7 @@ func TestRetryAfter(t *testing.T) {
 func TestCachedLinksCannotChangeProviderQuery(t *testing.T) {
 	f := new(fakeProvider)
 	rows := []reccobeats.Recording{{MBID: firstID, Title: "Fixture", Artist: "Ensemble", DurationMS: 180000}}
-	for _, codes := range [][]string{{code + "&extra=private"}, {"secret"}, {}} {
+	for _, codes := range [][]string{{code + "&extra=private"}, {"secret"}, {code, code}, {}} {
 		result, err := collect(t.Context(), nil, f, rows, map[string][]string{firstID: codes})
 		if len(result) != 0 || (err == nil) != (len(codes) == 0) || len(f.calls) != 0 {
 			t.Fatalf("result %v, err %v, calls %v", result, err, f.calls)
@@ -125,6 +141,69 @@ func TestUnmatchedReleaseSkipsFeatures(t *testing.T) {
 	result, err := collect(t.Context(), nil, f, rows, map[string][]string{firstID: {code}})
 	if err != nil || len(result) != 0 || !slices.Equal(f.calls, []string{tracksURL}) {
 		t.Fatalf("profiles %v, error %v, calls %v", result, err, f.calls)
+	}
+}
+
+func TestPauseAfterClaimCannotRenewProviderBudget(t *testing.T) {
+	for _, tc := range []struct {
+		pause time.Duration
+		calls []string
+	}{
+		// Another process could have persisted a throttle after the gate expired.
+		{16 * time.Minute, nil},
+		// The remaining half second cannot cover the wait for features.
+		{44500 * time.Millisecond, []string{tracksURL}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			f := new(fakeProvider)
+			w := &Worker{transport: f}
+			r := reccobeats.Recording{MBID: firstID, Title: "Fixture", Artist: "Ensemble", DurationMS: 180000}
+			reserved := &job{recording: r, variants: []reccobeats.Recording{r}, isrcs: []string{code}}
+			j, payload, err := w.resolve(t.Context(), func(ctx context.Context) (*job, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) != 45*time.Second {
+					t.Error("claim did not share the provider budget")
+				}
+				time.Sleep(tc.pause)
+				return reserved, nil
+			})
+			if j != reserved || payload != nil || !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(f.calls, tc.calls) {
+				t.Fatalf("pause %s: %v, calls %v", tc.pause, err, f.calls)
+			}
+		})
+	}
+}
+
+// A suspended process can resume before the timer goroutine runs.
+type elapsedDeadline struct{ context.Context }
+
+func (elapsedDeadline) Deadline() (time.Time, bool) { return time.Unix(1, 0), true }
+
+func TestExpiredProviderDispatch(t *testing.T) {
+	f := new(fakeProvider)
+	c := &client{http: &http.Client{Transport: f}}
+	_, err := fetch[trackRow](elapsedDeadline{t.Context()}, c, "track", []string{code})
+	if !errors.Is(err, context.DeadlineExceeded) || len(f.calls) != 0 {
+		t.Fatalf("expired request: %v, calls %v", err, f.calls)
+	}
+}
+
+func TestVariantConsensus(t *testing.T) {
+	// Both local copies match the first release. Only the second also
+	// matches the conflicting release, which must not be silently dropped.
+	rows := []reccobeats.Recording{
+		{MBID: firstID, Title: "Fixture", Artist: "Ensemble", DurationMS: 179000},
+		{MBID: firstID, Title: "Fixture", Artist: "Ensemble", DurationMS: 180000},
+	}
+	for _, conflict := range []bool{true, false} {
+		f := &fakeProvider{conflict: conflict}
+		got, err := collect(t.Context(), musicbrainz.NewClientWithTransport(nil, f), f, rows, make(map[string][]string))
+		if err != nil || !slices.Equal(f.calls, []string{mbURL(firstID), tracksURL, featuresURL}) {
+			t.Fatalf("collect: %v, calls %v", err, f.calls)
+		}
+		if conflict && len(got) != 0 || !conflict && (len(got) != 1 || got[0].Recording != rows[0] || len(got[0].Features) != 1) {
+			t.Errorf("conflict=%t: %+v", conflict, got)
+		}
 	}
 }
 
@@ -150,23 +229,23 @@ func TestRadioEnrichmentPostgres(t *testing.T) {
 	}
 	user, other := uuid.New(), uuid.New()
 	exec(`INSERT INTO users(id,email,username,password_hash) VALUES ($1,'a@fixture.invalid','A','x'),($2,'b@fixture.invalid','B','x')`, user, other)
-	insert := func(id int, mbid string, owner any, verified, edited, member bool) {
+	insert := func(id int, mbid string, duration int, owner any, verified, edited, member bool) {
 		t.Helper()
 		exec(`INSERT INTO tracks(id,identity_hash,title,artist,duration_ms,mb_recording_id,mb_verified,metadata_user_edited,
             storage_key,source_file_hash,file_size_bytes,private_owner_id)
-            VALUES ($1,$2,'Fixture','Ensemble',180000,$3,$4,$5,'private-storage-sentinel','sha256:'||repeat('a',64),10,$6)`, id, uuid.NewString(), mbid, verified, edited, owner)
+            VALUES ($1,$2,'Fixture','Ensemble',$7,$3,$4,$5,'private-storage-sentinel','sha256:'||repeat('a',64),10,$6)`, id, uuid.NewString(), mbid, verified, edited, owner, duration)
 		if member {
 			exec(`INSERT INTO user_library(user_id,track_id) VALUES ($1,$2)`, user, id)
 		}
 	}
-	insert(1, uuid.NewString(), user, true, false, true)
-	insert(2, uuid.NewString(), nil, false, false, true)
-	insert(3, uuid.NewString(), nil, true, true, true)
-	insert(4, uuid.Nil.String(), nil, true, false, true)
-	insert(5, secondID, nil, true, false, false)
-	insert(6, releaseID, nil, true, false, true)
-	insert(7, firstID, nil, true, false, true)
-	insert(8, firstID, nil, true, false, true)
+	insert(1, uuid.NewString(), 180000, user, true, false, true)
+	insert(2, uuid.NewString(), 180000, nil, false, false, true)
+	insert(3, uuid.NewString(), 180000, nil, true, true, true)
+	insert(4, uuid.Nil.String(), 180000, nil, true, false, true)
+	insert(5, secondID, 180000, nil, true, false, false)
+	insert(6, releaseID, 180000, nil, true, false, true)
+	insert(7, firstID, 180000, nil, true, false, true)
+	insert(8, firstID, 180000, nil, true, false, true)
 	exec(`INSERT INTO user_library(user_id,track_id) VALUES ($1,7)`, other)
 	exec(`INSERT INTO track_metadata_overrides(user_id,track_id,title,artist) VALUES ($1,7,'Private title','Private artist')`, user)
 	path := t.TempDir() + "/pinned.json"
@@ -209,6 +288,22 @@ func TestRadioEnrichmentPostgres(t *testing.T) {
 		advance()
 		exec(`UPDATE radio_enrichment_cache SET next_attempt=now()-interval '1 second' WHERE mbid=$1`, firstID)
 	}
+	t.Run("store errors preserve causes without identifiers", func(t *testing.T) {
+		stale := &job{token: uuid.New()}
+		checkError := func(err, cause error, operation string) {
+			t.Helper()
+			if !errors.Is(err, cause) || !strings.Contains(err.Error(), operation) || strings.Contains(err.Error(), stale.token.String()) {
+				t.Errorf("%s: %v", operation, err)
+			}
+		}
+		checkError(w.finish(ctx, stale, nil, true, time.Minute), sql.ErrNoRows, "settle radio gate")
+		stopped, stop := context.WithCancel(ctx)
+		stop()
+		_, err := w.claim(stopped)
+		checkError(err, context.Canceled, "begin radio claim")
+		checkError(w.finish(stopped, stale, nil, true, time.Minute), context.Canceled, "begin radio settlement")
+		checkError(w.reload(stopped), context.Canceled, "read radio cache revision")
+	})
 	check(w, releaseID, true)
 	check(w, firstID, false)
 	checkHold := func() {
@@ -275,7 +370,7 @@ func TestRadioEnrichmentPostgres(t *testing.T) {
 	<-done
 	check(w, secondID, true)
 	calls(mbURL(secondID), tracksURL, featuresURL)
-	insert(9, negativeID, nil, true, false, true)
+	insert(9, negativeID, 180000, nil, true, false, true)
 	advance()
 	f.noCodes = true
 	must(w.refresh(ctx))
@@ -320,6 +415,60 @@ func TestRadioEnrichmentPostgres(t *testing.T) {
 	expire()
 	must(w.refresh(ctx))
 	calls()
+	// Only the newer copy matches. A private copy must not trigger a feature read.
+	insert(10, variantID, 180000, nil, true, false, true)
+	insert(11, variantID, 185000, other, true, false, false)
+	exec(`INSERT INTO user_library(user_id,track_id) VALUES ($1,11)`, other)
+	f.longRelease = true
+	f.beforeFeatures = nil
+	advance()
+	must(w.refresh(ctx))
+	calls(mbURL(variantID), tracksURL)
+	retryVariant := func() {
+		advance()
+		exec(`UPDATE radio_enrichment_cache SET next_attempt=now() WHERE mbid=$1`, variantID)
+	}
+	insert(12, variantID, 185000, nil, true, false, true)
+	// The older variant stays eligible while the matched one is edited.
+	f.beforeFeatures = func() { exec(`UPDATE tracks SET metadata_user_edited=true WHERE id=12`) }
+	retryVariant()
+	must(w.refresh(ctx))
+	calls(tracksURL, featuresURL)
+	var published bool
+	must(database.QueryRowContext(ctx, `SELECT entry IS NOT NULL FROM radio_enrichment_cache WHERE mbid=$1`, variantID).Scan(&published))
+	if published {
+		t.Fatal("older copy authorized publication after the matching copy was edited")
+	}
+	f.beforeFeatures = nil
+	exec(`UPDATE tracks SET metadata_user_edited=false WHERE id=12`)
+	// Duplicate copies and private metadata must not consume the variant budget.
+	insert(13, variantID, 180000, nil, true, false, true)
+	for i := 0; i < maxVariants-2; i++ {
+		insert(100+i, variantID, 200000+i, nil, true, false, true)
+	}
+	retryVariant()
+	must(w.refresh(ctx))
+	calls(tracksURL, featuresURL)
+	restarted := worker()
+	must(restarted.reload(ctx))
+	if p, ok := restarted.Lookup(variantID, "Fixture", "Ensemble", 185000); !ok || p.BPM != 134 {
+		t.Fatalf("newer matching variant missing: %+v", p)
+	}
+	check(restarted, variantID, false)
+	advance()
+	must(restarted.refresh(ctx))
+	calls()
+	// Overflow must not send a truncated job or record a 30-day miss.
+	insert(1000, variantID, 220000, nil, true, false, true)
+	retryVariant()
+	must(restarted.refresh(ctx))
+	calls()
+	var reserved bool
+	must(database.QueryRowContext(ctx, `SELECT entry IS NOT NULL AND next_attempt BETWEEN
+        now()+interval '5 hours' AND now()+interval '6 hours' FROM radio_enrichment_cache WHERE mbid=$1`, variantID).Scan(&reserved))
+	if !reserved {
+		t.Fatal("overflow changed the last profile or its six-hour reservation")
+	}
 	exec(`UPDATE radio_enrichment_cache SET entry='{}' WHERE mbid=$1`, firstID)
 	exec(`UPDATE radio_enrichment_gate SET revision=revision+1`)
 	if err := fresh.reload(ctx); err == nil {

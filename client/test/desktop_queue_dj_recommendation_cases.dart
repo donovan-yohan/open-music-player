@@ -9,6 +9,17 @@ class _RadioDownloads extends FakeOfflineDownloadStore
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _OfflineRadio extends ChangeNotifier implements ConnectivityService {
+  @override
+  bool get isOnline => false;
+  @override
+  bool get isOffline => true;
+  @override
+  bool get isWifi => false;
+  @override
+  Future<bool> checkConnectivity() async => false;
+}
+
 void _recommendationCases(TestWidgetsFlutterBinding binding) {
   testWidgets('desktop Playlists opens Song radio from a saved playlist',
       (tester) async {
@@ -67,6 +78,110 @@ void _recommendationCases(TestWidgetsFlutterBinding binding) {
   });
 
   if (!_enabled) return;
+  for (final (offline, name) in [
+    (true, 'FLX4 Next Tab works offline'),
+    (false, 'only fall back when live tempo is unknown'),
+  ]) {
+    testWidgets('desktop /queue Recommendations $name', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      await loadFlightFonts(tester);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final connection = offline ? _OfflineRadio() : null;
+      if (connection != null) addTearDown(connection.dispose);
+      final radio = RadioRequestFixture(
+          radioReply: () async => http.Response(
+              jsonEncode({
+                'algorithmVersion': 'owned-radio-mix-v2',
+                'recommendations': []
+              }),
+              200));
+      final match = _MatchReplay()..rates['A'] = offline ? 1.0 : 1.16;
+      final physical = _BrowseWire();
+      final f = (await tester.runAsync(() async {
+        final f = await _Fixture.create(binding, djSourceBpm: 270);
+        await f.seedRecordedGeneration();
+        return f;
+      }))!;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(_channel,
+          (call) async {
+        if (call.method == 'activate') {
+          return {
+            ...await f.wire.handle(call) as Map,
+            ...physical.caps,
+            'djDeckFrameVersion': 1
+          };
+        }
+        if (call.method == 'djDeckFrame') {
+          return match.handle(
+              call.method, Map<String, dynamic>.from(call.arguments as Map));
+        }
+        if (call.method == 'flx4Input') {
+          return physical
+              .poll(Map<String, dynamic>.from(call.arguments as Map));
+        }
+        return f.wire.handle(call);
+      });
+      try {
+        await _mountQueue(tester, f.state,
+            api: radio.api,
+            auth: _LibraryRouteAuth(),
+            connectivity: connection,
+            theme: SoundQDesktopTheme.apply(AppTheme.darkTheme));
+        await _routeFrames(tester);
+        await tester.tap(_rk('queue_dj_view_switch'));
+        await _routeFrames(tester);
+        await tester.runAsync(() => tester.tap(_rk('queue_dj_activate')));
+        await _routeUntil(
+            tester, () => _rk('queue_dj_dock').evaluate().isNotEmpty);
+        if (!offline) {
+          await _routeUntil(
+              tester, () => find.text('313.2').evaluate().isNotEmpty);
+          await tester.tap(find.widgetWithText(TextButton, 'Recommendations'));
+          await _routeFrames(tester);
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(radio.radioRequests, isEmpty);
+          expect(find.text('Recommendations unavailable at this tempo.'),
+              findsOneWidget);
+          // No accepted rate: let the server use the seed analysis.
+          match.deny = 'A';
+          final empty = find.text('No tempo matches found.');
+          await _routeUntil(tester, () => empty.evaluate().isNotEmpty);
+          expect(jsonDecode(radio.radioRequests.single.body), {
+            'mode': 'mix',
+            'seedTrackIds': [19],
+            'excludeTrackIds': [19],
+            'limit': 5,
+          });
+          match.deny = null;
+          match.rates['A'] = 1.0;
+          await _routeUntil(tester, () => radio.radioRequests.length == 2);
+          expect(jsonDecode(radio.radioRequests.last.body)['mixBpm'], 270);
+          return;
+        }
+        await physical.send(tester, 'nextTab');
+        final old = physical.lastDeliveredRevision!;
+        final signs = radio.signingRequests.length;
+        await tester.tap(find.widgetWithText(TextButton, 'Recommendations'));
+        await _routeFrames(tester);
+        expect(find.text('Library is offline'), findsOneWidget);
+        await physical.send(tester, 'nextTab', stale: old);
+        await physical.send(tester, 'turn', steps: 1);
+        await physical.send(tester, 'loadB');
+        expect(find.text('Library is offline'), findsOneWidget);
+        await physical.send(tester, 'nextTab');
+        expect(_rk('queue_dj_search'), findsOneWidget);
+        expect(radio.radioRequests, isEmpty);
+        expect(radio.signingRequests, hasLength(signs));
+        expect(f.wire.calls, isNot(contains('deckBStage')));
+      } finally {
+        await tester.runAsync(f.state.returnToLegacyQueueBackend);
+        await tester.pumpWidget(const SizedBox.shrink());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
   _recommendationDeckCase(binding, dragB: true);
   _recommendationDeckCase(binding, dragB: false);
 }
@@ -87,8 +202,7 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
     await loadFlightFonts(tester);
     await _primeDjArtwork();
     binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    final sim = _ManualOccupiedAWire('Library', incomingA: 28)
-      ..holdAJoin = false;
+    final sim = _ManualOccupiedAWire('Library', incomingA: 28);
     final match = _MatchReplay()..rates['A'] = 1.05;
     match.frames['B'] = 0;
     final requests = <Map<String, dynamic>>[];
@@ -116,10 +230,18 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
             requests.add(body);
             final held = !dragB && requests.length == 1;
             if (held) await stale.future;
+            final paired = dragB && (body['seedTrackIds'] as List).length == 2;
+            final ids = held
+                ? [99]
+                : [
+                    27,
+                    28,
+                    if (paired) ...[29, 30]
+                  ];
             return ok({
               'algorithmVersion': 'owned-radio-mix-v2',
               'recommendations': [
-                for (final id in held ? [99] : [27, 28])
+                for (final id in ids)
                   {
                     'track': {
                       'id': id,
@@ -140,7 +262,12 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
               'tracks': [
                 {
                   'id': id,
-                  'title': id == 27 ? 'Afterimage' : 'Last train',
+                  'title': switch (id) {
+                    27 => 'Afterimage',
+                    29 => 'Circles',
+                    30 => 'Blue hour',
+                    _ => 'Last train'
+                  },
                   'artist': 'Mira Vale',
                   'album': 'Night ferry',
                   'artwork_url': _artworkUrl(id == 27 ? 'cyan' : 'rose'),
@@ -398,6 +525,19 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
         await tap(_rk('queue_dj_play_B'));
         await visible(find.byTooltip('Pause Deck B'));
         await visible(second);
+        await tap(find.byTooltip('Hide Circles'));
+        final restore = find.widgetWithText(TextButton, 'Restore hidden');
+        await visible(restore);
+        Finder icon(String tooltip) => find
+            .byWidgetPredicate((w) => w is IconButton && w.tooltip == tooltip);
+        final hide = icon('Hide Blue hour');
+        final refresh = icon('Refresh recommendations');
+        final actions = [
+          tester.widget<IconButton>(hide).onPressed!,
+          tester.widget<TextButton>(restore).onPressed!,
+          tester.widget<IconButton>(refresh).onPressed!,
+        ];
+        final beforeLoad = requests.length;
         match.frames['A'] = 0;
         final held = await drag(second, 'a');
         await _routeCapture(tester, 'recommendations-drop-a');
@@ -405,10 +545,34 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
         await _routeUntil(
             tester,
             () =>
-                sim.committed ||
+                sim.sawAJoinPending ||
                 find.text('Deck A load not confirmed').evaluate().isNotEmpty);
         expect(sim.committed, isTrue,
             reason: 'signs=$signs, calls=${sim.calls}');
+        expect(sim.sawAJoinPending, isTrue);
+        expect(_rk('queue_dj_library_a_zero'), findsNothing);
+        expect(tester.widget<IconButton>(hide).onPressed, isNull);
+        expect(tester.widget<TextButton>(restore).onPressed, isNull);
+        expect(tester.widget<IconButton>(refresh).onPressed, isNull);
+        for (final control in [hide, restore, refresh]) {
+          await tester.tapAt(tester.getCenter(control));
+        }
+        // A callback captured just before the drop must also be inert.
+        for (final action in actions) {
+          action();
+        }
+        await _routeFrames(tester);
+        expect(second, findsOneWidget);
+        final selectedRow = find.ancestor(
+            of: second,
+            matching: find.byWidgetPredicate(
+                (w) => w is Semantics && w.properties.selected == true));
+        expect(selectedRow, findsOneWidget,
+            reason: 'Disabled Hide must not select its enclosing row');
+        expect(song('Blue hour'), findsOneWidget);
+        expect(song('Circles'), findsNothing);
+        expect(requests, hasLength(beforeLoad));
+        sim.holdAJoin = false;
         await visible(_rk('queue_dj_library_a_zero'));
         expect(signs, [27, 28]);
         expect(sim.stage!['sourceId'], 28);
@@ -418,6 +582,14 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
             tester, () => requests.last['seedTrackIds'].first == 27);
         expect(requests.last['seedTrackIds'], [27, 28]);
         expect(requests.last['mixBpm'], 125.5);
+        await visible(song('Blue hour'));
+        expect(song('Circles'), findsNothing);
+        expect(requests, hasLength(beforeLoad + 1));
+        expect(find.text('Deck A load not confirmed'), findsNothing);
+        await tap(restore);
+        await visible(song('Circles'));
+        await tap(refresh);
+        await _routeUntil(tester, () => requests.length == beforeLoad + 2);
       }
       expect(state.snapshot.currentCueId, before.currentCueId);
       expect(state.snapshot.cues.map((cue) => cue.queueItemId),
@@ -425,6 +597,7 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
       expect(pair.f.plays, hasLength(1));
       expect(tester.takeException(), isNull);
     } finally {
+      sim.holdAJoin = false;
       if (!stale.isCompleted) stale.complete();
       await tester.runAsync(state.returnToLegacyQueueBackend);
       await tester.pumpWidget(const SizedBox.shrink());

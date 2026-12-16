@@ -23,6 +23,7 @@ final class RadioRecommendations {
   static const maxSeedTrackIds = 8;
   static const _maxExclusions = 128;
   static const _maxExactWebInteger = 9007199254740991;
+  static bool validMixBpm(num bpm) => bpm.isFinite && bpm >= 30 && bpm <= 300;
   static bool validTrackId(int id) =>
       id > 0 && (!kIsWeb || id <= _maxExactWebInteger);
 
@@ -73,10 +74,7 @@ final class RadioRecommendations {
       method: 'POST',
       data: {
         if (mode != null) 'mode': mode.name,
-        if (mode == SongRadioMode.mix &&
-            mixBpm != null &&
-            mixBpm >= 30 &&
-            mixBpm <= 300)
+        if (mode == SongRadioMode.mix && mixBpm != null && validMixBpm(mixBpm))
           'mixBpm': mixBpm,
         'seedTrackIds': seeds,
         'excludeTrackIds': excluded.take(_maxExclusions).toList(),
@@ -113,8 +111,7 @@ final class RadioRecommendations {
       }
       final id = track['id'];
       final bpm = mode == SongRadioMode.mix ? row['bpm'] : null;
-      if (mode == SongRadioMode.mix &&
-          (bpm is! num || !bpm.isFinite || bpm < 30 || bpm > 300)) {
+      if (mode == SongRadioMode.mix && (bpm is! num || !validMixBpm(bpm))) {
         throw const FormatException('Invalid mix tempo');
       }
       final title = track['title'];

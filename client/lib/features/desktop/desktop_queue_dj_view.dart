@@ -389,8 +389,8 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     final native = cue?.tempo.nativeBpm ?? visit.libraryBpm(slot);
     final read = _deckRates[slot]!.value;
     final rate = read?.$1 == (key, _flx4Visit) ? read?.$2 : null;
-    final live = rate == null || native == null ? null : native * rate;
-    final bpm = live != null && live >= 30 && live <= 300 ? live : null;
+    // Only a missing read permits ranking by the seed's analyzed tempo.
+    final bpm = rate == null || native == null ? null : native * rate;
     final side = slot.name.toUpperCase();
     final title = cue?.mediaItem.title ?? library?.title;
     return (
@@ -490,6 +490,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
           playlists: _browser == _Browser.playlists,
           mix: mix,
           dismissals: mix == null ? null : _dismissals,
+          structureBusy: mix == null ? null : () => visit.structureBusy,
           browser: _browse,
           nextTab: _nextTab,
           active: () =>

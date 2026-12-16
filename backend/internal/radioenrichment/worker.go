@@ -65,33 +65,43 @@ func (w *Worker) run(ctx context.Context, delay time.Duration) {
 }
 
 func (w *Worker) refresh(ctx context.Context) error {
-	j, err := w.claim(ctx)
-	if err != nil || j == nil {
+	j, payload, err := w.resolve(ctx, w.claim)
+	if j == nil {
 		return err
-	}
-	r := j.recording
-	links := make(map[string][]string)
-	if j.isrcs != nil {
-		links[r.MBID] = j.isrcs
-	}
-	var payload []byte
-	if r.ValidMetadata() {
-		jobCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		matched, providerErr := collect(jobCtx, w.mb, w.transport, []reccobeats.Recording{r}, links)
-		err = providerErr
-		if err == nil {
-			err = jobCtx.Err()
-		}
-		cancel()
-		j.isrcs = links[r.MBID]
-		if err == nil && len(matched) == 1 {
-			payload, err = json.Marshal(matched[0])
-		}
 	}
 	// Settlement must survive cancellation after throttling headers arrive.
 	// finish has its own deadline, and the database fences a superseded token.
-	saveErr := w.finish(context.WithoutCancel(ctx), j, payload, err != nil, nextDelay(err))
+	saveErr := w.finish(context.WithoutCancel(ctx), j, payload, err != nil || len(j.variants) == 0, nextDelay(err))
 	return errors.Join(err, saveErr)
+}
+
+func (w *Worker) resolve(ctx context.Context, claim func(context.Context) (*job, error)) (*job, []byte, error) {
+	// A pause after the reservation commits must not start a fresh budget.
+	jobCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	j, err := claim(jobCtx)
+	if err != nil || j == nil || len(j.variants) == 0 {
+		return j, nil, err
+	}
+	id := j.recording.MBID
+	links := make(map[string][]string)
+	if j.isrcs != nil {
+		links[id] = j.isrcs
+	}
+	if err := checkDispatch(jobCtx); err != nil {
+		return j, nil, err
+	}
+	matched, err := collect(jobCtx, w.mb, w.transport, j.variants, links)
+	j.isrcs = links[id]
+	if err == nil {
+		err = jobCtx.Err()
+	}
+	if err != nil || len(matched) != 1 {
+		return j, nil, err
+	}
+	j.recording = matched[0].Recording
+	payload, err := json.Marshal(matched[0])
+	return j, payload, err
 }
 
 func nextDelay(err error) time.Duration {

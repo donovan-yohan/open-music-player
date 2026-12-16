@@ -38,6 +38,7 @@ class DesktopQueueDjLibrary extends StatefulWidget {
     this.playlists = false,
     this.mix,
     this.dismissals,
+    this.structureBusy,
     this.browser,
     this.nextTab,
     required this.loadA,
@@ -50,6 +51,7 @@ class DesktopQueueDjLibrary extends StatefulWidget {
   final bool playlists;
   final DesktopDjMix? mix;
   final DesktopDjDismissals? dismissals;
+  final bool Function()? structureBusy;
   final DesktopDjBrowseInput? browser;
   final VoidCallback? nextTab;
   final ValueChanged<LibraryDeckSource>? loadA, loadB;
@@ -170,6 +172,11 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     _scheduleRead(Duration.zero);
   }
 
+  bool get _unsupportedTempo {
+    final bpm = widget.mix?.bpm;
+    return bpm != null && !RadioRecommendations.validMixBpm(bpm);
+  }
+
   void _scheduleRead(Duration delay) {
     widget.browser?.retire();
     _crateIndex = -1;
@@ -189,7 +196,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     final term = _editor.text.trim();
     final offset = _offset;
     final mix = widget.mix;
-    if (mix != null && mix.anchor == null) {
+    if (mix != null && (mix.anchor == null || _unsupportedTempo)) {
       _loading = false;
       return;
     }
@@ -498,17 +505,31 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
     final mix = widget.mix;
     final rows = _rows, crates = _crates, crateIndex = _crateIndex;
     final api = _api, scope = _scope, auth = _auth, account = _authRevision;
+    bool tabCurrent() => mounted && widget.active();
     bool pageCurrent() =>
-        mounted &&
+        tabCurrent() &&
         (mix == null ||
             (api != null &&
                 scope != null &&
                 auth != null &&
                 _ownerCurrent(api, scope, auth, account) &&
                 _connectivity?.isOnline != false)) &&
-        widget.active() &&
         revision == _queryRevision &&
         identical(rows, _rows);
+
+    // The settled Mix remains visible while a load joins. Disable selection
+    // too: a tap on a disabled Hide button can reach the enclosing row.
+    bool pageEditable() =>
+        pageCurrent() && widget.structureBusy?.call() != true;
+    VoidCallback? pageAction(VoidCallback action) {
+      if (widget.structureBusy?.call() == true) return null;
+      return () {
+        if (pageEditable()) action();
+      };
+    }
+
+    VoidCallback? refresh() =>
+        pageAction(() => setState(() => _scheduleRead(Duration.zero)));
 
     Widget songRow(BuildContext context, int index) {
       final row = rows[index];
@@ -554,25 +575,17 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                     IconButton(
                         tooltip: 'Hide ${row.title}',
                         icon: const Icon(Icons.close, size: 18),
-                        onPressed: () {
-                          if (!pageCurrent()) return;
-                          setState(() {
-                            _hidden.add(row.id);
-                            _filterRecommendations();
-                          });
-                        }),
+                        onPressed: pageAction(() => setState(() {
+                              _hidden.add(row.id);
+                              _filterRecommendations();
+                            }))),
                   ]),
-            onTap: () {
-              if (!pageCurrent()) {
-                return;
-              }
-              _selectRow(index);
-            },
+            onTap: pageAction(() => _selectRow(index)),
           ),
         ),
       );
       if (!draggable) return tile;
-      bool current() => pageCurrent() && selection == _selectionRevision;
+      bool current() => pageEditable() && selection == _selectionRevision;
       void drop(ValueChanged<LibraryDeckSource> load) {
         if (!current()) return;
         _selectRow(index);
@@ -633,7 +646,10 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
       loadA != null,
       loadB != null
     ), (action, steps) {
-      if (!pageCurrent() ||
+      // Tab navigation only needs the current browser, not online row access.
+      final current =
+          action == SignedQueueBrowseAction.nextTab ? tabCurrent : pageEditable;
+      if (!current() ||
           loading != _loading ||
           selection != _selectionRevision) {
         return;
@@ -700,25 +716,17 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                     style: Theme.of(context).textTheme.labelMedium)),
             if (_hidden.isNotEmpty)
               TextButton.icon(
-                onPressed: () {
-                  if (!pageCurrent()) return;
-                  setState(() {
-                    _hidden.clear();
-                    _filterRecommendations();
-                  });
-                },
+                onPressed: pageAction(() => setState(() {
+                      _hidden.clear();
+                      _filterRecommendations();
+                    })),
                 icon: const Icon(Icons.undo, size: 18),
                 label: const Text('Restore hidden'),
               ),
             IconButton(
                 tooltip: 'Refresh recommendations',
                 icon: const Icon(Icons.refresh, size: 18),
-                onPressed: loading
-                    ? null
-                    : () {
-                        if (!pageCurrent()) return;
-                        setState(() => _scheduleRead(Duration.zero));
-                      }),
+                onPressed: loading || _unsupportedTempo ? null : refresh()),
           ] else if (widget.playlists && !_crateList)
             Expanded(
                 child: TextButton.icon(
@@ -777,11 +785,7 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
               : _failed
                   ? Center(
                       child: TextButton(
-                          onPressed: () {
-                            if (pageCurrent()) {
-                              setState(() => _scheduleRead(Duration.zero));
-                            }
-                          },
+                          onPressed: refresh(),
                           child: Text(mix == null
                               ? 'Could not load Library · Retry'
                               : 'Could not load recommendations · Retry')))
@@ -818,11 +822,15 @@ class _DesktopQueueDjLibraryState extends State<DesktopQueueDjLibrary> {
                       : _rows.isEmpty
                           ? Center(
                               child: Text(mix != null
-                                  ? mix.anchor == null
-                                      ? 'Start DJ to get recommendations.'
-                                      : _ranked.isEmpty
-                                          ? 'No tempo matches found.'
-                                          : 'All matches hidden.'
+                                  ? switch (mix.anchor) {
+                                      null =>
+                                        'Start DJ to get recommendations.',
+                                      _ when _unsupportedTempo =>
+                                        'Recommendations unavailable at this tempo.',
+                                      _ when _ranked.isEmpty =>
+                                        'No tempo matches found.',
+                                      _ => 'All matches hidden.',
+                                    }
                                   : widget.playlists
                                       ? 'No playlist tracks'
                                       : _previous

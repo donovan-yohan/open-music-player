@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,9 +18,12 @@ import (
 // A crash leaves the conservative outage delay, never an immediate replay.
 type job struct {
 	token     uuid.UUID
-	recording reccobeats.Recording
+	recording reccobeats.Recording // metadata to recheck at settlement
+	variants  []reccobeats.Recording
 	isrcs     pq.StringArray
 }
+
+const maxVariants = 64
 
 // Only canonical catalog identifiers leave the server. Neither a user override
 // nor source-native metadata can qualify a recording or supply a query term.
@@ -35,7 +39,7 @@ func (w *Worker) claim(ctx context.Context) (*job, error) {
 	defer cancel()
 	tx, err := w.database.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("begin radio claim: %w", err)
 	}
 	defer tx.Rollback()
 	j := &job{token: uuid.New()}
@@ -48,7 +52,7 @@ func (w *Worker) claim(ctx context.Context) (*job, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reserve radio gate: %w", err)
 	}
 
 	r := &j.recording
@@ -62,17 +66,52 @@ func (w *Worker) claim(ctx context.Context) (*job, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("select radio recording: %w", err)
+	}
+	j.variants, err = loadVariants(ctx, tx, r.MBID)
+	if err != nil {
+		return nil, fmt.Errorf("load radio recording variants: %w", err)
 	}
 	// Reserve this MBID too, so a failed or interrupted row cannot starve the backlog.
 	if _, err = tx.ExecContext(ctx, `INSERT INTO radio_enrichment_cache(mbid,next_attempt)
         VALUES ($1, now()+interval '6 hours') ON CONFLICT (mbid) DO UPDATE SET next_attempt=excluded.next_attempt`, r.MBID); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reserve radio recording: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("commit radio claim: %w", err)
 	}
 	return j, nil
+}
+
+// Count distinct metadata, not copies or memberships. A truncated set cannot
+// establish consensus, so leave that recording reserved without sending it.
+func loadVariants(ctx context.Context, tx *sql.Tx, mbid string) ([]reccobeats.Recording, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.title, t.artist, t.duration_ms FROM tracks t
+        WHERE t.mb_recording_id=$1 AND `+eligible+`
+        GROUP BY t.title, t.artist, t.duration_ms ORDER BY min(t.id) LIMIT $2`, mbid, maxVariants+1)
+	if err != nil {
+		return nil, fmt.Errorf("query variants: %w", err)
+	}
+	defer rows.Close()
+	var variants []reccobeats.Recording
+	count := 0
+	for rows.Next() {
+		r := reccobeats.Recording{MBID: mbid}
+		if err := rows.Scan(&r.Title, &r.Artist, &r.DurationMS); err != nil {
+			return nil, fmt.Errorf("scan variant: %w", err)
+		}
+		count++
+		if r.ValidMetadata() {
+			variants = append(variants, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read variants: %w", err)
+	}
+	if count > maxVariants {
+		return nil, nil
+	}
+	return variants, nil
 }
 
 // Resolve and publish are separate transactions. Only the current claim may
@@ -82,14 +121,14 @@ func (w *Worker) finish(ctx context.Context, j *job, entry []byte, failed bool, 
 	defer cancel()
 	tx, err := w.database.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin radio settlement: %w", err)
 	}
 	defer tx.Rollback()
 	var current bool
 	if err = tx.QueryRowContext(ctx, `UPDATE radio_enrichment_gate
         SET next_at=now()+$2*interval '1 second', revision=revision+CASE WHEN $3 THEN 1 ELSE 0 END
         WHERE token=$1 RETURNING singleton`, j.token, int64(delay/time.Second), len(entry) > 0).Scan(&current); err != nil {
-		return err
+		return fmt.Errorf("settle radio gate: %w", err)
 	}
 	r := j.recording
 	var payload any
@@ -104,9 +143,12 @@ func (w *Worker) finish(ctx context.Context, j *job, entry []byte, failed bool, 
           AND t.mb_recording_id=$1 AND t.title=$5 AND t.artist=$6 AND t.duration_ms=$7)`,
 		r.MBID, j.isrcs, failed, payload, r.Title, r.Artist, r.DurationMS)
 	if err != nil {
-		return err
+		return fmt.Errorf("update radio cache: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit radio settlement: %w", err)
+	}
+	return nil
 }
 
 // A bad read leaves the entire previous generation serving. Closed connections
@@ -120,12 +162,12 @@ func (w *Worker) reload(ctx context.Context) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("read radio cache revision: %w", err)
 	}
 	rows, err := w.database.QueryContext(ctx, `SELECT mbid::text, entry FROM radio_enrichment_cache
         WHERE entry IS NOT NULL ORDER BY published_at DESC, mbid LIMIT 10000`)
 	if err != nil {
-		return err
+		return fmt.Errorf("query radio cache: %w", err)
 	}
 	defer rows.Close()
 	// Reduce observations one row at a time, rather than accumulating up
@@ -136,7 +178,8 @@ func (w *Worker) reload(ctx context.Context) error {
 			var id string
 			var raw []byte
 			var e reccobeats.Entry
-			if scanErr = rows.Scan(&id, &raw); scanErr != nil {
+			if err := rows.Scan(&id, &raw); err != nil {
+				scanErr = fmt.Errorf("scan radio cache row: %w", err)
 				return
 			}
 			if json.Unmarshal(raw, &e) != nil || id != e.MBID {
@@ -149,10 +192,10 @@ func (w *Worker) reload(ctx context.Context) error {
 		}
 	})
 	if err := errors.Join(err, scanErr, rows.Err()); err != nil {
-		return err
+		return fmt.Errorf("rebuild radio catalog: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("reload radio cache: %w", err)
 	}
 	w.live.Store(c)
 	w.revision = revision

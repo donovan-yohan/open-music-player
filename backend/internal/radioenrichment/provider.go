@@ -24,6 +24,18 @@ func Import(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, r
 	return collect(ctx, mb, rt, rows, make(map[string][]string))
 }
 
+// On resume the absolute deadline may have passed before the cancellation
+// timer has run. Do not rely on the transport to decline an expired request.
+func checkDispatch(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // links holds public MBID -> ISRC evidence independently of feature availability.
 func collect(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, rows []reccobeats.Recording, links map[string][]string) ([]reccobeats.Entry, error) {
 	var codes []string
@@ -33,6 +45,9 @@ func collect(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, 
 		entries[i].Recording = r
 		isrcs, known := links[r.MBID]
 		if !known {
+			if err := checkDispatch(ctx); err != nil {
+				return nil, err
+			}
 			resolved, err := mb.PlayAlongISRCs(ctx, r.MBID)
 			if err != nil {
 				return nil, fmt.Errorf("MusicBrainz row %d: %w", i+1, err)
@@ -40,8 +55,8 @@ func collect(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, 
 			isrcs = append([]string{}, resolved...)
 			links[r.MBID] = isrcs
 		}
-		for _, code := range isrcs {
-			if !musicbrainz.ValidISRC(code) {
+		for k, code := range isrcs {
+			if !musicbrainz.ValidISRC(code) || slices.Contains(isrcs[:k], code) {
 				return nil, errors.New("invalid cached ISRC")
 			}
 			if owners[code] == nil {
@@ -53,20 +68,29 @@ func collect(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, 
 			return nil, errors.New("more than 100 ISRCs; shorten the list")
 		}
 	}
-	provider := client{http: &http.Client{
-		Transport:     rt,
-		Timeout:       10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	provider := client{
+		releaseCounts: make(map[string]int),
+		http: &http.Client{
+			Transport:     rt,
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 	for batch := range slices.Chunk(codes, 10) {
 		if err := provider.collect(ctx, batch, owners, entries); err != nil {
 			return nil, err
 		}
 	}
 	var matched []reccobeats.Entry
+	// One local variant must cover every joined release for this MBID.
+	// Otherwise a narrower duration window could hide a conflicting mix.
 	for _, e := range entries {
+		if len(e.Features) != provider.releaseCounts[e.MBID] {
+			continue
+		}
 		if _, ok := e.Consensus(); ok {
 			matched = append(matched, e)
+			delete(provider.releaseCounts, e.MBID)
 		}
 	}
 	return matched, nil
@@ -77,8 +101,9 @@ type providerBackoff struct{ retryAfter string }
 func (*providerBackoff) Error() string { return "ReccoBeats throttled or unavailable" }
 
 type client struct {
-	http *http.Client
-	next time.Time
+	http          *http.Client
+	next          time.Time
+	releaseCounts map[string]int
 }
 
 type release struct {
@@ -108,7 +133,7 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 	if err != nil {
 		return fmt.Errorf("collect tracks: %w", err)
 	}
-	byRelease := make(map[release][]int, len(tracks))
+	byRelease := make(map[release]map[string][]int, len(tracks))
 	matched := false
 	for _, t := range tracks {
 		if _, dup := byRelease[t.release]; dup || !t.valid(codes) || len(t.Artists) == 0 || len(t.Artists) > 32 {
@@ -125,10 +150,12 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 		if !metadata.ValidMetadata() {
 			return errors.New("invalid ReccoBeats metadata")
 		}
-		byRelease[t.release] = nil // retain duplicate detection even for unrelated versions
+		variants := make(map[string][]int)
+		byRelease[t.release] = variants // retain duplicate detection even for unrelated versions
 		for _, i := range owners[t.ISRC] {
 			if entries[i].Matches(metadata.Title, metadata.Artist, metadata.DurationMS) {
-				byRelease[t.release] = append(byRelease[t.release], i)
+				id := entries[i].MBID
+				variants[id] = append(variants[id], i)
 				matched = true
 			}
 		}
@@ -146,12 +173,14 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 			return errors.New("invalid or duplicate ReccoBeats features")
 		}
 		seen[f.release] = true
-		for _, i := range byRelease[f.release] {
-			e := &entries[i]
-			if len(e.Features) >= reccobeats.MaxReleases {
+		for id, variants := range byRelease[f.release] {
+			c.releaseCounts[id]++
+			if c.releaseCounts[id] > reccobeats.MaxReleases {
 				return errors.New("too many ReccoBeats releases")
 			}
-			e.Features = append(e.Features, f.Features)
+			for _, i := range variants {
+				entries[i].Features = append(entries[i].Features, f.Features)
+			}
 		}
 	}
 	return nil
@@ -172,6 +201,9 @@ func fetch[T any](ctx context.Context, c *client, endpoint string, codes []strin
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "OpenMusicPlayer/1.0.0 (https://github.com/openmusicplayer)")
+	if err := checkDispatch(ctx); err != nil {
+		return nil, err
+	}
 	res, err := c.http.Do(req)
 	c.next = time.Now().Add(time.Second)
 	if err != nil {
