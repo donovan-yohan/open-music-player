@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -145,11 +147,30 @@ func Load(path string) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Catalog{byID: make(map[string]match, len(rows))}
-	for i, e := range rows {
+	return NewCatalog(slices.Values(rows))
+}
+
+// RecordingIDs lists the operator-pinned IDs that background imports must skip.
+func (c *Catalog) RecordingIDs() []string {
+	ids := []string{}
+	if c != nil {
+		for id := range c.byID {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// NewCatalog builds a read-only index. A database refresh has its own row cap,
+// but must pass the same validation as an operator snapshot.
+func NewCatalog(rows iter.Seq[Entry]) (*Catalog, error) {
+	c := &Catalog{byID: make(map[string]match)}
+	for e := range rows {
 		p, ok := e.Consensus()
-		if !ok {
-			return nil, fmt.Errorf("invalid or conflicting features at row %d", i+1)
+		id, err := uuid.Parse(e.MBID)
+		_, duplicate := c.byID[e.MBID]
+		if !ok || err != nil || id == uuid.Nil || id.String() != e.MBID || duplicate || !e.ValidMetadata() {
+			return nil, fmt.Errorf("invalid or conflicting recording at row %d", len(c.byID)+1)
 		}
 		c.byID[e.MBID] = match{e.Recording, p}
 	}

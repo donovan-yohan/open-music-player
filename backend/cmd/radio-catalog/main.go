@@ -11,10 +11,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
+	"github.com/openmusicplayer/backend/internal/radioenrichment"
 	"github.com/openmusicplayer/backend/internal/reccobeats"
 )
 
@@ -52,40 +52,9 @@ func run(ctx context.Context, in, out string, mb *musicbrainz.Client, rt http.Ro
 	} else if !os.IsNotExist(err) {
 		return 0, err
 	}
-	var codes []string
-	owners := make(map[string][]int)
-	entries := make([]reccobeats.Entry, len(rows))
-	for i, r := range rows {
-		entries[i].Recording = r
-		isrcs, err := mb.PlayAlongISRCs(ctx, r.MBID)
-		if err != nil {
-			return 0, fmt.Errorf("MusicBrainz row %d: %w", i+1, err)
-		}
-		for _, code := range isrcs {
-			if owners[code] == nil {
-				codes = append(codes, code)
-			}
-			owners[code] = append(owners[code], i)
-		}
-		if len(codes) > 100 {
-			return 0, errors.New("more than 100 ISRCs; shorten the list")
-		}
-	}
-	provider := client{http: &http.Client{
-		Transport:     rt,
-		Timeout:       10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
-	for batch := range slices.Chunk(codes, 10) {
-		if err := provider.collect(ctx, batch, owners, entries); err != nil {
-			return 0, err
-		}
-	}
-	var matched []reccobeats.Entry
-	for _, e := range entries {
-		if _, ok := e.Consensus(); ok {
-			matched = append(matched, e)
-		}
+	matched, err := radioenrichment.Import(ctx, mb, rt, rows)
+	if err != nil {
+		return 0, err
 	}
 	if len(matched) == 0 {
 		return 0, errors.New("no unambiguous profiles; snapshot unchanged")

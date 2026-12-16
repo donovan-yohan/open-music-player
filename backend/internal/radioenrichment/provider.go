@@ -1,4 +1,4 @@
-package main
+package radioenrichment
 
 import (
 	"context"
@@ -13,8 +13,68 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/musicbrainz"
 	"github.com/openmusicplayer/backend/internal/reccobeats"
 )
+
+// Import resolves a validated operator list through the same release join
+// as the scheduled single-recording job. No persistent state belongs to the CLI.
+func Import(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, rows []reccobeats.Recording) ([]reccobeats.Entry, error) {
+	return collect(ctx, mb, rt, rows, make(map[string][]string))
+}
+
+// links holds public MBID -> ISRC evidence independently of feature availability.
+func collect(ctx context.Context, mb *musicbrainz.Client, rt http.RoundTripper, rows []reccobeats.Recording, links map[string][]string) ([]reccobeats.Entry, error) {
+	var codes []string
+	owners := make(map[string][]int)
+	entries := make([]reccobeats.Entry, len(rows))
+	for i, r := range rows {
+		entries[i].Recording = r
+		isrcs, known := links[r.MBID]
+		if !known {
+			resolved, err := mb.PlayAlongISRCs(ctx, r.MBID)
+			if err != nil {
+				return nil, fmt.Errorf("MusicBrainz row %d: %w", i+1, err)
+			}
+			isrcs = append([]string{}, resolved...)
+			links[r.MBID] = isrcs
+		}
+		for _, code := range isrcs {
+			if !musicbrainz.ValidISRC(code) {
+				return nil, errors.New("invalid cached ISRC")
+			}
+			if owners[code] == nil {
+				codes = append(codes, code)
+			}
+			owners[code] = append(owners[code], i)
+		}
+		if len(codes) > 100 {
+			return nil, errors.New("more than 100 ISRCs; shorten the list")
+		}
+	}
+	provider := client{http: &http.Client{
+		Transport:     rt,
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	for batch := range slices.Chunk(codes, 10) {
+		if err := provider.collect(ctx, batch, owners, entries); err != nil {
+			return nil, err
+		}
+	}
+	var matched []reccobeats.Entry
+	for _, e := range entries {
+		if _, ok := e.Consensus(); ok {
+			matched = append(matched, e)
+		}
+	}
+	return matched, nil
+}
+
+type providerBackoff struct{ retryAfter string }
+
+func (*providerBackoff) Error() string { return "ReccoBeats throttled or unavailable" }
 
 type client struct {
 	http *http.Client
@@ -48,7 +108,8 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 	if err != nil {
 		return err
 	}
-	byRelease := make(map[release]reccobeats.Recording, len(tracks))
+	byRelease := make(map[release][]int, len(tracks))
+	matched := false
 	for _, t := range tracks {
 		if _, dup := byRelease[t.release]; dup || !t.valid(codes) || len(t.Artists) == 0 || len(t.Artists) > 32 {
 			return errors.New("invalid or duplicate ReccoBeats track")
@@ -64,8 +125,17 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 		if !metadata.ValidMetadata() {
 			return errors.New("invalid ReccoBeats metadata")
 		}
-		byRelease[t.release] = metadata
+		byRelease[t.release] = nil // retain duplicate detection even for unrelated versions
+		for _, i := range owners[t.ISRC] {
+			if entries[i].Matches(metadata.Title, metadata.Artist, metadata.DurationMS) {
+				byRelease[t.release] = append(byRelease[t.release], i)
+				matched = true
+			}
+		}
 	}
+	if !matched {
+		return nil
+	} // do not request features for an unmatched batch
 	features, err := fetch[featureRow](ctx, c, "audio-features", codes)
 	if err != nil {
 		return err
@@ -76,18 +146,12 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 			return errors.New("invalid or duplicate ReccoBeats features")
 		}
 		seen[f.release] = true
-		t, ok := byRelease[f.release]
-		if !ok {
-			continue
-		}
-		for _, i := range owners[f.ISRC] {
+		for _, i := range byRelease[f.release] {
 			e := &entries[i]
-			if e.Matches(t.Title, t.Artist, t.DurationMS) {
-				if len(e.Features) >= reccobeats.MaxReleases {
-					return errors.New("too many ReccoBeats releases")
-				}
-				e.Features = append(e.Features, f.Features)
+			if len(e.Features) >= reccobeats.MaxReleases {
+				return errors.New("too many ReccoBeats releases")
 			}
+			e.Features = append(e.Features, f.Features)
 		}
 	}
 	return nil
@@ -114,6 +178,9 @@ func fetch[T any](ctx context.Context, c *client, endpoint string, codes []strin
 		return nil, fmt.Errorf("ReccoBeats %s unavailable", endpoint)
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
+		return nil, &providerBackoff{res.Header.Get("Retry-After")}
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ReccoBeats %s: HTTP %d", endpoint, res.StatusCode)
 	}

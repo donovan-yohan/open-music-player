@@ -44,7 +44,9 @@ The `radio-catalog` command takes an approved list of 1–50 public recordings (
 [{"mbid":"007cefd7-58f5-434a-b772-6e8365f37cd7","title":"Something Comforting","artist":"Porter Robinson","durationMs":281933}]
 ```
 
-From `backend/`, `go run ./cmd/radio-catalog -in public.json -out radio.json` resolves recording IDs through MusicBrainz and looks up the resulting ISRCs on ReccoBeats. The command joins track metadata and features by release ID and ISRC. It keeps matching titles and artists within two seconds of the supplied duration. Conflicting releases and misses are omitted. A successful run replaces the whole snapshot, not just the listed entries. A failed run or zero matches leaves the previous file intact. Set `RADIO_CATALOG_PATH` to the absolute path of `radio.json` and restart the server after each refresh. No scheduled sync runs.
+From `backend/`, `go run ./cmd/radio-catalog -in public.json -out radio.json` resolves recording IDs through MusicBrainz and looks up the resulting ISRCs on ReccoBeats. The command joins track metadata and features by release ID and ISRC. It keeps matching titles and artists within two seconds of the supplied duration. Conflicting releases and misses are omitted. A successful run replaces the whole snapshot, not just the listed entries. A failed run or zero matches leaves the previous file intact. Set `RADIO_CATALOG_PATH` to the absolute path of `radio.json` and restart the server after each refresh.
+
+[Background enrichment](radio-enrichment.md) is a separate, server-wide opt-in. It can backfill and refresh eligible Library recordings outside the approved list. It is off by default and does not modify the snapshot.
 
 ## Original queue continuation
 

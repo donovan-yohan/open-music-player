@@ -37,6 +37,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/preview"
 	"github.com/openmusicplayer/backend/internal/processor"
 	"github.com/openmusicplayer/backend/internal/queue"
+	"github.com/openmusicplayer/backend/internal/radioenrichment"
 	"github.com/openmusicplayer/backend/internal/reccobeats"
 	"github.com/openmusicplayer/backend/internal/research"
 	"github.com/openmusicplayer/backend/internal/search"
@@ -804,13 +805,19 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// byte-proxy streaming route in the normal playback path.
 	playbackHandlers := api.NewPlaybackHandlers(trackRepo, libraryRepo, storageClient)
 	radioLibrary := libraryRepo
+	var pinned *reccobeats.Catalog
 	if cfg.RadioCatalogPath != "" {
-		catalog, err := reccobeats.Load(cfg.RadioCatalogPath)
+		pinned, err = reccobeats.Load(cfg.RadioCatalogPath)
 		if err != nil {
-			log.Warn(ctx, "Radio catalog unavailable; using local evidence only", nil)
+			log.Warn(ctx, "Radio snapshot unavailable", nil)
 		} else {
-			radioLibrary = libraryRepo.WithRadioCatalog(catalog)
+			radioLibrary = libraryRepo.WithRadioCatalog(pinned)
 		}
+	}
+	var enrichment *radioenrichment.Worker
+	if cfg.RadioEnrichmentEnabled {
+		enrichment = radioenrichment.New(database.DB, mbClient, pinned)
+		radioLibrary = libraryRepo.WithRadioCatalog(enrichment)
 	}
 	radioHandlers := api.NewRadioHandlers(radioLibrary, storageClient)
 
@@ -1153,6 +1160,16 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		Handler: router,
 	}
 
+	stopEnrichment := func() {}
+	if enrichment != nil {
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); enrichment.Run(workerCtx) }()
+		stopEnrichment = func() { cancel(); <-done }
+		defer stopEnrichment()
+		log.Info(ctx, "Background radio enrichment enabled", nil)
+	}
+
 	// Graceful shutdown handling
 	shutdownComplete := make(chan struct{})
 	sigChan := make(chan os.Signal, 1)
@@ -1174,6 +1191,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		})
 		stopAnalyzerMaintenance()
 		stopJamCleanup()
+		stopEnrichment()
 
 		// Stop accepting new requests
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

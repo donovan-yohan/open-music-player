@@ -22,6 +22,16 @@ var (
 	errPlayAlongRecordingID     = errors.New("invalid MusicBrainz recording ID")
 )
 
+// ValidISRC applies the same wire rules to cached recording links.
+func ValidISRC(code string) bool { return playAlongISRC.MatchString(code) }
+
+// ISRCBackoff lets background callers defer their next job without exposing
+// request URLs or provider response bodies in diagnostics.
+type ISRCBackoff struct{ RetryAfter string }
+
+func (*ISRCBackoff) Error() string { return errPlayAlongISRCUnavailable.Error() }
+func (*ISRCBackoff) Unwrap() error { return errPlayAlongISRCUnavailable }
+
 // PlayAlongISRCs obtains the ISRCs of one canonical recording ID. It uses the
 // ordinary shared MusicBrainz pacer, but performs a single exact request with
 // no redirects, lookup cache, or URL-bearing diagnostics. A missing recording
@@ -55,6 +65,9 @@ func (c *Client) PlayAlongISRCs(ctx context.Context, recordingID string) ([]stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
+		return nil, &ISRCBackoff{RetryAfter: res.Header.Get("Retry-After")}
+	}
 	if res.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
@@ -80,7 +93,7 @@ func (c *Client) PlayAlongISRCs(ctx context.Context, recordingID string) ([]stri
 	var out []string
 	seen := make(map[string]bool, len(data.ISRCs))
 	for _, isrc := range data.ISRCs {
-		if !playAlongISRC.MatchString(isrc) {
+		if !ValidISRC(isrc) {
 			return nil, errPlayAlongISRCUnavailable
 		}
 		if !seen[isrc] {

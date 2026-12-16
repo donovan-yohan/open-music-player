@@ -99,7 +99,8 @@ type Config struct {
 	PlayAlongChordVersion  string
 
 	// Optional recording profiles. Radio never fetches them while serving a request.
-	RadioCatalogPath string
+	RadioCatalogPath       string
+	RadioEnrichmentEnabled bool
 
 	// Optional out-of-process stem separation worker. Disabled unless
 	// configured. Concurrency is capped at 2 and defaults to 1: htdemucs peaks
@@ -286,6 +287,7 @@ func Load() *Config {
 		PlayAlongLyricsEnabled: parseBoolEnv("PLAY_ALONG_LYRICS_ENABLED", false),
 		PlayAlongChordVersion:  strings.TrimSpace(os.Getenv("PLAY_ALONG_CHORDS_VERSION")),
 		RadioCatalogPath:       strings.TrimSpace(os.Getenv("RADIO_CATALOG_PATH")),
+		RadioEnrichmentEnabled: parseBoolEnv("RADIO_ENRICHMENT_ENABLED", false),
 
 		// Stem separation worker configuration
 		StemsEnabled:       stemsEnabled,

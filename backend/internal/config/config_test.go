@@ -339,6 +339,20 @@ func TestLoadAnalyzerDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestRadioEnrichmentIsOptIn(t *testing.T) {
+	withUnsetEnv(t, "RADIO_ENRICHMENT_ENABLED")
+	t.Setenv("RADIO_CATALOG_PATH", "/catalog/recordings.json")
+	if Load().RadioEnrichmentEnabled {
+		t.Fatal("a local file does not grant network access")
+	}
+	for _, value := range []string{"", "false", "invalid", "true"} {
+		t.Setenv("RADIO_ENRICHMENT_ENABLED", value)
+		if Load().RadioEnrichmentEnabled != (value == "true") {
+			t.Fatalf("unexpected opt-in for %q", value)
+		}
+	}
+}
+
 func TestRadioCatalogIsOptIn(t *testing.T) {
 	withUnsetEnv(t, "RADIO_CATALOG_PATH")
 	if Load().RadioCatalogPath != "" {
