@@ -35,7 +35,8 @@ type LibraryTrack struct {
 }
 
 type LibraryRepository struct {
-	db *DB
+	db           *DB
+	radioCatalog RadioCatalog
 }
 
 func NewLibraryRepository(db *DB) *LibraryRepository {

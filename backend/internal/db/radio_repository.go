@@ -10,7 +10,18 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/openmusicplayer/backend/internal/radio"
+	"github.com/openmusicplayer/backend/internal/reccobeats"
 )
+
+// RadioCatalog is a read-only in-memory index, never a remote lookup.
+type RadioCatalog interface {
+	Lookup(recordingID, title, artist string, durationMs int) (reccobeats.Profile, bool)
+}
+
+func (r LibraryRepository) WithRadioCatalog(catalog RadioCatalog) *LibraryRepository {
+	r.radioCatalog = catalog
+	return &r
+}
 
 const (
 	radioReadTimeout = 1500 * time.Millisecond
@@ -47,6 +58,12 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 			SELECT t.id, m.revision FROM membership m JOIN tracks t ON t.id = m.track_id
 			WHERE (t.private_owner_id IS NULL OR t.private_owner_id = $1) AND `+radioEligibility+`
 			ORDER BY t.id DESC LIMIT $5
+		), plays AS (
+			SELECT track_id, COUNT(*) AS n FROM (
+				SELECT track_id, skipped FROM play_events
+				WHERE $8 AND user_id = $1 AND played_at <= now()
+				ORDER BY played_at DESC, id DESC LIMIT 512
+			) recent WHERE NOT skipped GROUP BY track_id
 		), picked AS (
 			SELECT position, id, ''::text AS revision FROM seeds
 			UNION ALL
@@ -55,12 +72,21 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		SELECT p.position, t.id, COALESCE(tmo.title, t.title), COALESCE(tmo.artist, t.artist, ''),
 		       COALESCE(tmo.album, t.album, ''), COALESCE(t.duration_ms, 0), COALESCE(t.storage_key, ''),
 		       p.revision, t.xmin::text, COALESCE(t.artist, ''), CASE WHEN t.mb_verified THEN t.mb_artist_id END,
-		       COALESCE(ta.effective_bpm, 0), COALESCE(ta.effective_camelot, '')
+		       COALESCE(CASE WHEN ta.status = $6 THEN ta.effective_bpm
+		                     WHEN $9 AND ta.overrides_json <> '{}'::jsonb THEN omp_effective_analysis_bpm('{}'::jsonb, ta.overrides_json) END, 0),
+		       COALESCE(CASE WHEN ta.status = $6 THEN ta.effective_camelot
+		                     WHEN $9 AND ta.overrides_json <> '{}'::jsonb THEN omp_effective_analysis_camelot('{}'::jsonb, ta.overrides_json) END, ''),
+		       CASE WHEN $7 AND t.mb_verified AND t.private_owner_id IS NULL AND NOT t.metadata_user_edited
+		            THEN t.mb_recording_id END, t.title,
+		       f.track_id IS NOT NULL, COALESCE(plays.n, 0)
 		FROM picked p JOIN tracks t ON t.id = p.id
+		LEFT JOIN track_favorites f ON $8 AND p.position = 0 AND f.user_id = $1 AND f.track_id = t.id
+		LEFT JOIN plays ON p.position = 0 AND plays.track_id = t.id
 		LEFT JOIN track_metadata_overrides tmo ON tmo.user_id = $1 AND tmo.track_id = t.id AND p.position = 0
-		LEFT JOIN track_analysis ta ON ta.track_id = t.id AND ta.status = $6
+		LEFT JOIN track_analysis ta ON ta.track_id = t.id
 		ORDER BY (p.position = 0), p.position, t.id DESC`,
-		userID, pq.Array(seedIDs), pq.Array(request.Exclusions()), radioMembershipWindow, radio.CandidateLimit, AnalysisStatusAnalyzed)
+		userID, pq.Array(seedIDs), pq.Array(request.Exclusions()), radioMembershipWindow, radio.CandidateLimit, AnalysisStatusAnalyzed,
+		r.radioCatalog != nil && request.Mode() != "", request.Mode() == radio.Playlist, request.Mode() != "")
 	if err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate window: %w", err)
 	}
@@ -70,13 +96,20 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 	for rows.Next() {
 		var position int
 		var c radio.Candidate
-		var artistID uuid.NullUUID
+		var artistID, recordingID uuid.NullUUID
+		var title string
 		if err := rows.Scan(&position, &c.ID, &c.Title, &c.Artist, &c.Album, &c.DurationMs, &c.StorageKey,
-			&c.MembershipRevision, &c.SourceRevision, &c.Features.Artist, &artistID, &c.Features.BPM, &c.Features.Camelot); err != nil {
+			&c.MembershipRevision, &c.SourceRevision, &c.Features.Artist, &artistID, &c.Features.BPM, &c.Features.Camelot,
+			&recordingID, &title, &c.Features.Favorite, &c.Features.Plays); err != nil {
 			return nil, nil, fmt.Errorf("scan radio candidate window: %w", err)
 		}
 		if artistID.Valid {
 			c.Features.VerifiedArtistID = artistID.UUID
+		}
+		if recordingID.Valid {
+			if profile, ok := r.radioCatalog.Lookup(recordingID.UUID.String(), title, c.Features.Artist, c.DurationMs); ok {
+				applyRadioProfile(&c.Features, profile)
+			}
 		}
 		if position > 0 {
 			seeds = append(seeds, radio.Seed{Position: position - 1, Features: c.Features})
@@ -88,6 +121,19 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		return nil, nil, fmt.Errorf("read radio candidate rows: %w", err)
 	}
 	return seeds, candidates, nil
+}
+
+func applyRadioProfile(f *radio.Features, p reccobeats.Profile) {
+	f.Vibe = &radio.Vibe{
+		Energy: p.Energy, Valence: p.Valence, Danceability: p.Danceability,
+		Acousticness: p.Acousticness, Instrumentalness: p.Instrumentalness,
+	}
+	if f.BPM == 0 {
+		f.BPM = p.BPM
+	}
+	if f.Camelot == "" {
+		f.Mode = p.Mode
+	}
 }
 
 // CurrentRadioCandidates fences stored-object probes against a committed

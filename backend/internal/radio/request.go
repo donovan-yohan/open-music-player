@@ -7,11 +7,32 @@ import (
 
 var ErrInvalidRequest = errors.New("invalid radio recommendation request")
 
+// Mode is empty only for legacy requests.
+type Mode string
+
+const (
+	Playlist Mode = "playlist"
+	Mix      Mode = "mix"
+)
+
 // Request can only be constructed with positive, bounded IDs and an explicit
 // valid result limit. Its zero value is not a valid request.
 type Request struct {
 	seeds, exclusions []int64
 	limit             int
+	mode              Mode
+}
+
+func NewModeRequest(seeds, exclusions []int64, limit int, mode Mode) (Request, error) {
+	if mode != Playlist && mode != Mix {
+		return Request{}, ErrInvalidRequest
+	}
+	r, err := NewRequest(seeds, exclusions, limit)
+	if err != nil {
+		return Request{}, err
+	}
+	r.mode = mode
+	return r, nil
 }
 
 func NewRequest(seeds, exclusions []int64, limit int) (Request, error) {
@@ -41,3 +62,11 @@ func NewRequest(seeds, exclusions []int64, limit int) (Request, error) {
 func (r Request) Seeds() []int64      { return slices.Clone(r.seeds) }
 func (r Request) Exclusions() []int64 { return slices.Clone(r.exclusions) }
 func (r Request) Limit() int          { return r.limit }
+func (r Request) Mode() Mode          { return r.mode }
+
+func (r Request) Version() string {
+	if r.mode == "" {
+		return Version
+	}
+	return "owned-radio-" + string(r.mode) + "-v2"
+}
