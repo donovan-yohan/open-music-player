@@ -47,7 +47,7 @@ func (r release) valid(codes []string) bool {
 func (c *client) collect(ctx context.Context, codes []string, owners map[string][]int, entries []reccobeats.Entry) error {
 	tracks, err := fetch[trackRow](ctx, c, "track", codes)
 	if err != nil {
-		return err
+		return fmt.Errorf("collect tracks: %w", err)
 	}
 	byRelease := make(map[release]reccobeats.Recording, len(tracks))
 	for _, t := range tracks {
@@ -69,7 +69,7 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 	}
 	features, err := fetch[featureRow](ctx, c, "audio-features", codes)
 	if err != nil {
-		return err
+		return fmt.Errorf("collect audio features: %w", err)
 	}
 	seen := make(map[release]bool)
 	for _, f := range features {
@@ -105,13 +105,17 @@ func fetch[T any](ctx context.Context, c *client, endpoint string, codes []strin
 	url := "https://api.reccobeats.com/v1/" + endpoint + "?ids=" + strings.Join(codes, ",")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("build ReccoBeats %s request: %w", endpoint, err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "OpenMusicPlayer/1.0.0 (https://github.com/openmusicplayer)")
 	res, err := c.http.Do(req)
 	c.next = time.Now().Add(time.Second)
 	if err != nil {
+		// net/http errors contain the full query, including recording IDs.
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("ReccoBeats %s: %w", endpoint, ctx.Err())
+		}
 		return nil, fmt.Errorf("ReccoBeats %s unavailable", endpoint)
 	}
 	defer res.Body.Close()
@@ -120,11 +124,19 @@ func fetch[T any](ctx context.Context, c *client, endpoint string, codes []strin
 	}
 	const limit = 512 << 10
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read ReccoBeats %s: %w", endpoint, err)
+	}
+	if len(data) > limit || !utf8.Valid(data) {
+		return nil, fmt.Errorf("invalid or oversized ReccoBeats %s response", endpoint)
+	}
 	var payload struct {
 		Content []T `json:"content"`
 	}
-	if err != nil || len(data) > limit || !utf8.Valid(data) ||
-		json.Unmarshal(data, &payload) != nil || payload.Content == nil || len(payload.Content) > 256 {
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("decode ReccoBeats %s: %w", endpoint, err)
+	}
+	if payload.Content == nil || len(payload.Content) > 256 {
 		return nil, fmt.Errorf("invalid or oversized ReccoBeats %s response", endpoint)
 	}
 	return payload.Content, nil

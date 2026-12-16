@@ -28,7 +28,7 @@ func (r Request) Matches(seeds []Seed, candidates []Candidate) []Match {
 }
 
 func (mode Mode) score(seeds []Seed, c Features) (float64, Reason) {
-	var score, strongest float64
+	var score, strongest, playlistWeight float64
 	var reason Reason
 	for _, seed := range seeds {
 		if seed.Position < 0 || seed.Position >= MaxSeeds {
@@ -57,7 +57,8 @@ func (mode Mode) score(seeds []Seed, c Features) (float64, Reason) {
 		}
 
 		// Explain the strongest individual playlist signal, but rank by the
-		// sum, including dissimilarity even on otherwise eligible tracks.
+		// weighted mean so extra seeds don't dilute personal preferences.
+		playlistWeight += weight
 		if similar && weight*vibe > strongest {
 			strongest, reason = weight*vibe, SimilarVibe
 		}
@@ -83,6 +84,7 @@ func (mode Mode) score(seeds []Seed, c Features) (float64, Reason) {
 		}
 	}
 	if mode == Playlist && reason != "" {
+		score /= playlistWeight
 		if c.Favorite {
 			score += 4
 		}
