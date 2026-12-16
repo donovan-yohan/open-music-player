@@ -298,7 +298,7 @@ class PlaylistSyncLifecycleTest {
    fun checkReady(expected:Boolean) {
     assertEquals(expected,repo.canStart())
     val controls=SourceSyncControlProbe();controls.render(repo.state.value,{}, {},writeReady=repo.canStart())
-    assertEquals(expected,controls.buttons.containsKey("Sync source"))
+    assertNull("Manual sync belongs only in Playlist actions",controls.buttons["Sync source"])
     if(!expected){assertNull(repo.start());assertNotNull(controls.buttons["Read sync status"])}
    }
    checkReady(true)

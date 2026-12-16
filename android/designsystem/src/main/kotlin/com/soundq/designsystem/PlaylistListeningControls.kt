@@ -8,6 +8,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -16,19 +17,25 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
 /** Intent and callbacks only: playback authority remains with the supplied captures. */
 @Composable fun PlaylistListeningControls(mixed:Boolean,canMix:Boolean,busy:Boolean,onPlain:()->Unit,onMixed:()->Unit,onGenerate:()->Unit,onPlay:()->Unit,onShuffle:()->Unit,canPlay:Boolean,canGenerate:Boolean=true) {
     val textMeasurer=rememberTextMeasurer()
     val density=LocalDensity.current
-    val modeStyle=SoundQ.typography.body.copy(fontWeight=FontWeight.Medium)
+    val modeStyle=LocalTextStyle.current.merge(SoundQ.typography.body).copy(fontWeight=FontWeight.Medium)
     val labelWidth=with(density) {maxOf(textMeasurer.measure("Plain",modeStyle).size.width,textMeasurer.measure("Mixed",modeStyle).size.width).toDp()}
     val intentWidth=labelWidth+24.dp
+    val blendLabel="New Blend"
+    val blendWidth=with(density) {textMeasurer.measure(blendLabel,modeStyle).size.width.toDp()}+24.dp
+    val blendInteractions=remember {MutableInteractionSource()}
+    val blendFocused by blendInteractions.collectIsFocusedAsState()
+    val blendEnabled=canGenerate&&!busy
     val playInteractions=remember {MutableInteractionSource()}
     val playFocused by playInteractions.collectIsFocusedAsState()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val secondBand=maxWidth<SoundQ.sizes.target*3+intentWidth*2
+        val secondBand=maxWidth<SoundQ.sizes.target*2+blendWidth+intentWidth*2
         Box(Modifier.fillMaxWidth()) {
           Column(Modifier.fillMaxWidth().selectableGroup()) {
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically) {
@@ -37,11 +44,18 @@ import androidx.compose.ui.unit.dp
                     .soundQCellFocus(playFocused,onPrimary=canPlay),contentAlignment=Alignment.Center) {
                     SoundQIcon(SoundQIcon.Play,null,tint=if(canPlay)SoundQ.colors.onPrimary else SoundQ.colors.disabled)
                 }
-                if(secondBand) Spacer(Modifier.weight(1f)) else {
+                if(!secondBand) {
                     ListeningIntent("Plain",!mixed,onPlain,Modifier.weight(1f).fillMaxHeight())
                     ListeningIntent("Mixed",mixed,if(canMix)onMixed else onGenerate,Modifier.weight(1f).fillMaxHeight(),enabled=canMix||canGenerate)
                 }
-                SoundQIconButton(SoundQIcon.Retry,"Generate Blend",onGenerate,Modifier.width(SoundQ.sizes.target).fillMaxHeight(),enabled=canGenerate&&!busy,outlined=false)
+                val blendCell=if(secondBand)Modifier.weight(1f) else Modifier.width(IntrinsicSize.Max)
+                Box(blendCell.fillMaxHeight().semantics {contentDescription="Generate Blend"}
+                    .clickable(interactionSource=blendInteractions,indication=androidx.compose.foundation.LocalIndication.current,
+                        enabled=blendEnabled,role=Role.Button,onClick=onGenerate)
+                    .soundQCellFocus(blendFocused),contentAlignment=Alignment.Center) {
+                    Text(blendLabel,Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp),style=modeStyle,textAlign=TextAlign.Center,
+                        color=if(blendEnabled)SoundQ.colors.primary else SoundQ.colors.disabled)
+                }
                 SoundQIconButton(SoundQPlayerIcon.Shuffle,"Shuffle",onShuffle,Modifier.width(SoundQ.sizes.target).fillMaxHeight(),enabled=canPlay,outlined=false)
             }
             if(secondBand) Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),verticalAlignment=Alignment.CenterVertically) {

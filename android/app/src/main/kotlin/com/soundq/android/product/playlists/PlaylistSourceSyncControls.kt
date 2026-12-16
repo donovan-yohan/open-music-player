@@ -6,12 +6,20 @@ import com.soundq.android.data.playlists.PlaylistSourceSyncState
 import com.soundq.android.data.playlists.SourceSyncSaveFailure
 import com.soundq.designsystem.*
 
+class PlaylistSourceSyncUi(
+    val state: PlaylistSourceSyncState,
+    val writeReady: Boolean,
+    val onSync: () -> Unit,
+    val onRead: () -> Unit,
+)
+
 @Composable fun PlaylistSourceSyncControls(state:PlaylistSourceSyncState,onSync:()->Unit,onRead:()->Unit,writeReady:Boolean=false) {
  val source=state.observation
  if(source==null){if(state.error){Text("Could not read source status.",style=SoundQ.typography.caption);SoundQButton("Read sync status",onRead,enabled=!state.busy,variant=SoundQButtonVariant.Secondary)};return}
+ if(source.eligible && source.operation==null && writeReady && !state.error && !state.uncertain && !state.readbackFailed)return
  Column {
-  if(source.eligible)SoundQButton(if(state.uncertain)"Retry sync request"else "Sync source",onSync,enabled=writeReady&&!state.busy&&source.operation?.let {it.active&&!it.accepted}!=true,variant=SoundQButtonVariant.Secondary)
-  else Text("Source unavailable—relink required",style=SoundQ.typography.caption)
+  if(!source.eligible)Text("Source unavailable—relink required",style=SoundQ.typography.caption)
+  else if(state.uncertain)SoundQButton("Retry sync request",onSync,enabled=writeReady&&!state.busy&&source.operation?.let {it.active&&!it.accepted}!=true,variant=SoundQButtonVariant.Secondary)
   source.operation?.let {op->
    val text=when {
     op.status=="superseded"->"A newer manual sync replaced this operation. Read current source status."

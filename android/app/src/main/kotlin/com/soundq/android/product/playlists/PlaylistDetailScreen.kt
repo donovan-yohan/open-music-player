@@ -64,7 +64,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
     artwork:@Composable (com.soundq.android.data.Track,()->Boolean)->Unit={_,_->},
     harmonicFeedback:@Composable ()->Unit={},
     playback:PlaybackProjection=PlaybackProjection(),
-    sourceSync:@Composable ()->Unit={},
+    sourceSync:PlaylistSourceSyncUi?=null,
     songRadio:@Composable (()->Boolean)->Unit={},
 ) {
     // Member rows represent tracks, not the saved mix's global cursor or an editor selection.
@@ -98,7 +98,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
         if(management.outcome==com.soundq.android.data.MutationOutcome.Confirmed || management.reconciled)rename=null
     }
     if(actions!=null) {
-        menu?.let { captured -> PlaylistManagementMenu(captured,actions,{menu=null},{rename=captured;menu=null},{deletion=it;menu=null},{batch=captured;menu=null}) }
+        menu?.let { captured -> PlaylistManagementMenu(captured,actions,{menu=null},{rename=captured;menu=null},{deletion=it;menu=null},{batch=captured;menu=null},sourceSync) }
         rename?.let { captured -> PlaylistRenameSheet(captured,management,actions,{rename=null}) }
         batch?.let { captured -> PlaylistBatchSheet(captured,actions,{batch=null}) }
         deletion?.let { captured -> PlaylistDeleteSheet(captured,actions,{deletion=null}) }
@@ -134,7 +134,9 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
         // Feedback shares the bounded member body; empty slots reserve no padded row.
         val feedback:@Composable ()->Unit={Column {
             harmonicFeedback()
-            sourceSync()
+            sourceSync?.takeIf { it.state.playlist==state.id }?.let {
+                PlaylistSourceSyncControls(it.state,it.onSync,it.onRead,it.writeReady)
+            }
             if(actions!=null && management.playlist!=null) PlaylistDetailHeader { PlaylistManagementFeedback(management,actions) }
             if(orderActions!=null && order.outcome in setOf(com.soundq.android.data.MutationOutcome.Pending,com.soundq.android.data.MutationOutcome.Confirmed,com.soundq.android.data.MutationOutcome.Refused,com.soundq.android.data.MutationOutcome.Uncertain)) PlaylistDetailHeader {PlaylistOrderFeedback(order,orderActions)}
             if (state.loading) PlaylistDetailHeader { SoundQFeedback("Loading playlist", FeedbackKind.Loading) }

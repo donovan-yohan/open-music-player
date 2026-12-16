@@ -117,6 +117,14 @@ class SongRadioJourneyTest {
             waitText("Night route")
             click("Night route")
             compose.waitUntil(12000) { graph.playlistDetail.capturePlayback() != null }
+            compose.waitUntil(12000) { graph.playlistSync.canStart() }
+            compose.onNodeWithText("Sync source").assertDoesNotExist()
+            capture("detail")
+            compose.onNodeWithContentDescription("Playlist actions").performClick()
+            compose.onNode(hasText("Sync source") and hasAnyAncestor(isDialog())).assertIsDisplayed().assertIsEnabled()
+            capture("playlist-menu")
+            compose.onNodeWithContentDescription("Close Playlist actions").performClick()
+            compose.onNodeWithText("Sync source").assertDoesNotExist()
             openRadio()
             waitText("Could not load suggestions")
             assertEquals(listOf("playlist:[1,2]"), queries.toList())

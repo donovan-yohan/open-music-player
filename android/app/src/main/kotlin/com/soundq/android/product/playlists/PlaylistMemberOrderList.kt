@@ -21,6 +21,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -156,14 +157,14 @@ import soundq.design.generated.SoundQComposeTokens as T
                     SoundQSwipeQueue(row.title,reveal,onQueue!=null&&queueEnabled&&active==null,queue,current=row.current) {front,admit->
                         SoundQMediaRow(row.title,row.subtitle,row.current,{if(active==null&&admit())onSelect(row.occurrence)},
                             onMore={if(active==null){reveal.close();menu=row.occurrence}},modifier=front,
-                            artwork=artwork?.let {slot->{SoundQThumbnailItem(list,row.occurrence) {slot(row.occurrence)}}},supporting="${index+1}",enabled=active==null,
+                            artwork=artwork?.let {slot->{SoundQThumbnailItem(list,row.occurrence) {slot(row.occurrence)}}},enabled=active==null,
                             metadata={com.soundq.android.product.LibraryMetadataContent(com.soundq.android.product.memberDurationMetadata(row.durationMs))})
                     }
                 }
                 CompositionLocalProvider(LocalViewConfiguration provides configuration) {
                     Box(Modifier.size(SoundQ.sizes.mediaRow)
                         .onGloballyPositioned {coordinates=it}
-                        .semantics {
+                        .semantics(mergeDescendants=true) {
                             contentDescription="Reorder ${row.title}"
                             stateDescription=if(g?.occurrence==row.occurrence)"${if(settling)"Settling" else "Moving"} to position ${g.target+1}" else "Position ${index+1} of ${rows.size}"
                             customActions=actions
@@ -209,7 +210,11 @@ import soundq.design.generated.SoundQComposeTokens as T
                                 admitted=null
                             }
                         },contentAlignment=Alignment.Center) {
-                        SoundQIcon(SoundQIcon.Drag,null,tint=if(g?.occurrence==row.occurrence)SoundQ.colors.primary else SoundQ.colors.muted)
+                        Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                            Text("#${index+1}",Modifier.fillMaxWidth(),style=SoundQ.typography.caption,
+                                color=SoundQ.colors.muted,textAlign=TextAlign.Center,maxLines=1)
+                            SoundQIcon(SoundQIcon.Drag,null,tint=if(g?.occurrence==row.occurrence)SoundQ.colors.primary else SoundQ.colors.muted)
+                        }
                     }
                 }
                 DropdownMenu(expanded=menu==row.occurrence,onDismissRequest={menu=null},shape=RectangleShape) {
