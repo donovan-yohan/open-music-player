@@ -144,13 +144,58 @@ class RadioRecommendationsWireTest {
         assertEquals(0, fixture.server.requestCount)
     }
 
+    @Test fun modesUseOwnedMetadataAndKeepLocalExclusionsBeyondWireWindow() = HttpsFixture().use { fixture ->
+        val session = account(fixture)
+        val api = SoundQApi(session, fixture.client)
+        val scope = session.capture()!!
+        val query = SongRadioQuery(listOf(TrackId(1)) + (1L..129).map(::TrackId), listOf(TrackId(130)))
+        val row = """{"track":{"id":131,"title":"Night","artist":"Bay","album":"Tide","durationMs":5000},"reason":"similar_vibe"}"""
+        val hidden = row.replace("131", "130")
+        fixture.server.enqueue(response("""{"algorithmVersion":"owned-radio-playlist-v2","recommendations":[$hidden,$row]}""").build())
+        val suggestion = api.songRadio(scope, query, SongRadioMode.Playlist) { true }.single()
+        assertEquals(RadioRecommendation(Track(TrackId(131), "Night", "Bay", "Tide", 5000), RadioReason.SimilarVibe), suggestion)
+        val request = fixture.server.takeRequest(2, SECONDS)!!
+        assertEquals("POST", request.method)
+        assertEquals("/api/v1/radio/recommendations", request.target)
+        assertEquals("Bearer radio-fixture", request.headers["Authorization"])
+        val ids = (1..128).joinToString(",")
+        assertEquals("""{"mode":"playlist","seedTrackIds":[1,2,3,4,5,6,7,8],"excludeTrackIds":[$ids],"limit":5}""", request.body!!.utf8())
+        val mix = row.replace("\"similar_vibe\"", "\"close_tempo\",\"bpm\":122.5")
+        fixture.server.enqueue(response("""{"algorithmVersion":"owned-radio-mix-v2","recommendations":[$mix]}""").build())
+        assertEquals(suggestion.copy(reason = RadioReason.CloseTempo, bpm = 122.5), api.songRadio(scope, query, SongRadioMode.Mix) { true }.single())
+        assertTrue(fixture.server.takeRequest(2, SECONDS)!!.body!!.utf8().contains("\"mode\":\"mix\""))
+    }
+
+    @Test fun modeVersionReasonAndTempoCannotCrossContracts() = HttpsFixture().use { fixture ->
+        val session = account(fixture)
+        val api = SoundQApi(session, fixture.client)
+        val scope = session.capture()!!
+        val query = SongRadioQuery(seeds)
+        val row = """{"track":{"id":7,"title":"Song","durationMs":20000},"reason":"close_tempo","bpm":128}"""
+        fun body(row: String) = """{"algorithmVersion":"owned-radio-mix-v2","recommendations":[$row]}"""
+        val invalid = listOf(empty, body(row).replace("mix-v2", "playlist-v2"), body("$row,$row"),
+            body(row.replace("close_tempo", "same_artist")), body(row.replace("Song", " ")),
+            body(row.replace(",\"bpm\":128", "")), body(row.replace("7,", "1,"))) +
+            listOf("29.99", "300.1", "null", "\"128\"", "1e999").map { body(row.replace("128", it)) }
+        for (reply in invalid) {
+            fixture.server.enqueue(response(reply).build())
+            assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) {
+                api.songRadio(scope, query, SongRadioMode.Mix) { true }
+            }.reason)
+        }
+        fixture.server.enqueue(response(capturedResponse.replace("same_artist", "close_tempo")).build())
+        assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) {
+            api.radioRecommendations(scope, seeds, exclusions) { true }
+        }.reason)
+    }
+
     @Test fun heldReplyCannotEscapeCallerRetirementOrSameAccountReplacement() = HttpsFixture().use { fixture ->
         val session = account(fixture)
         val api = SoundQApi(session, fixture.client)
         val callerIsValid = java.util.concurrent.atomic.AtomicBoolean(true)
         val executor = Executors.newSingleThreadExecutor()
         try {
-            for (replaceAccount in listOf(false, true)) {
+            for (songRadio in listOf(false, true)) for (replaceAccount in listOf(false, true)) {
                 val scope = session.capture()!!
                 val entered = CountDownLatch(1)
                 val release = CountDownLatch(1)
@@ -158,12 +203,13 @@ class RadioRecommendationsWireTest {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         entered.countDown()
                         check(release.await(5, SECONDS))
-                        return response(capturedResponse).build()
+                        return response(if (songRadio) empty.replace("owned-radio-v1", "owned-radio-mix-v2") else capturedResponse).build()
                     }
                 }
                 val result = executor.submit<SafeFailure.Reason> {
                     assertThrows(SafeFailure::class.java) {
-                        api.radioRecommendations(scope, seeds, exclusions, limit = 3, valid = callerIsValid::get)
+                        if (songRadio) api.songRadio(scope, SongRadioQuery(seeds), SongRadioMode.Mix, callerIsValid::get)
+                        else api.radioRecommendations(scope, seeds, exclusions, limit = 3, valid = callerIsValid::get)
                     }.reason
                 }
                 try {
@@ -175,6 +221,6 @@ class RadioRecommendationsWireTest {
                 callerIsValid.set(true)
             }
         } finally { executor.shutdownNow() }
-        assertEquals(2, fixture.server.requestCount)
+        assertEquals(4, fixture.server.requestCount)
     }
 }

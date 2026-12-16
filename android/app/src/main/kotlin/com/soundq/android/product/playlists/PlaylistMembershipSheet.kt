@@ -50,8 +50,10 @@ import com.soundq.designsystem.*
                 SoundQButton("Create and add track",{if(name.text.isNotBlank())actions.create(PlaylistDraft(name.text,description.text,cover.text))},enabled=name.text.isNotBlank()&&!state.loading&&state.error==null)
                 SoundQButton("Cancel new playlist",{creating=false},variant=SoundQButtonVariant.Quiet)
             }
-            if(!state.loading && state.error == null && state.total == 0) SoundQFeedback("No owned playlists", FeedbackKind.Empty)
-            state.rows.forEach { row ->
+            val destinations = actions.destinations(state)
+            if(!state.loading && state.error == null && state.total == state.rows.size && destinations.isEmpty())
+                SoundQFeedback(if(state.rows.isEmpty()) "No owned playlists" else "No private playlists", FeedbackKind.Empty)
+            destinations.forEach { row ->
                 SoundQRow(row.name, "${row.trackCount} tracks", choice?.row === row, { choice = actions.select(row) },
                     enabled = !state.loading && state.error == null && state.excludedTarget != row.id,
                     leading = { SoundQIcon(SoundQIcon.List, null) })

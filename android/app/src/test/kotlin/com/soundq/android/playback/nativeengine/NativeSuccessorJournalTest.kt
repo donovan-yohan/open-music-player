@@ -287,6 +287,51 @@ class NativeSuccessorJournalTest {
         }
     }
 
+    @Test fun ordinaryShuffledPlayNextPrecedesLowerIndexManualWithoutChangingAppendOrder() {
+        for (playNext in listOf(false, true)) Fixture(authoredSuccessor = false, encoded = true, includePlayNextRow = true).use { f ->
+            val (a, b, manual, raw) = f.items
+            val transport = ServiceTransportPlayer(f.player) { true }
+            transport.setMediaItems(listOf(a, b), 1, 1700L)
+            transport.shuffleModeEnabled = true
+            transport.addMediaItem(0, manual)
+            assertEquals(listOf(2, 0, 1), f.player.nativeTraversalForTest())
+            val added = raw.buildUpon().setMediaMetadata(raw.mediaMetadata.buildUpon()
+                .setExtras(Bundle(raw.mediaMetadata.extras!!).apply { putBoolean("playNext", playNext) }).build()).build()
+            transport.addMediaItem(3, added)
+            assertEquals(listOf(manual, a, b, added), f.queue())
+            assertEquals(b, transport.currentMediaItem)
+            assertEquals(if (playNext) listOf(2, 3, 0, 1) else listOf(2, 0, 3, 1), f.player.nativeTraversalForTest())
+            assertEquals(if (playNext) added else manual, transport.getMediaItemAt(transport.nextMediaItemIndex))
+        }
+    }
+
+    @Test fun staleRadioAppendCannotPauseOrRetireReplacementPlayback() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        val stale = f.accountVersion()
+        f.retireAccount()
+        f.drain("prior account removed") { f.player.mediaItemCount == 0 }
+        assertNotEquals(stale, f.accountVersion())
+        f.installReplacement()
+        f.startTail()
+        val service = f.installClockService()
+        val before = f.grants.toMap()
+        val revision = service.transport.revision
+        fun append(epoch: Long) = service.add(MediaItem.Builder().setMediaId("3").setRequestMetadata(
+            MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {
+                putBoolean("manual", true); putBoolean("playNext", true); putString("expectedEpoch", epoch.toString())
+            }).build()).build())
+        val error = runCatching { append(stale).get(1, TimeUnit.SECONDS) }.exceptionOrNull()
+        assertTrue(error?.cause is SafeFailure)
+        f.deliverCurrentNativeAndMainTurns()
+        assertTrue("Stale radio append paused the replacement", f.player.isPlaying)
+        assertTrue(f.player.playWhenReady)
+        assertEquals(revision, service.transport.revision)
+        assertEquals(listOf(f.items[1]), f.queue())
+        assertEquals(before, f.grants)
+        val admitted = append(f.accountVersion()).get(1, TimeUnit.SECONDS).single()
+        assertTrue(admitted.mediaMetadata.extras!!.getBoolean("playNext"))
+        assertTrue(f.grants.containsKey(admitted.localConfiguration!!.uri.toString()))
+    }
+
     @Test fun committedPlayNextResolvesAgainstPromotedSelection() = Fixture(authoredSuccessor = false).use { f ->
         f.armNatural(); f.hardware.publishNaturalReceipt = false
         assertTrue(f.hardware.crossNatural())
@@ -2708,7 +2753,8 @@ class NativeSuccessorJournalTest {
         }
 
         fun retirementSettled() = (field(player, "tail") as Job?)?.isCompleted == true
-        class ClockPort(val incarnation: () -> String, val seek: () -> Deferred<Boolean>)
+        class ClockPort(val incarnation: () -> String, val transport: ServiceTransportPlayer,
+            val add: (MediaItem) -> ListenableFuture<List<MediaItem>>, val seek: () -> Deferred<Boolean>)
         private var closeClock: (() -> Unit)? = null
         fun installClockService(): ClockPort {
             val app = RuntimeEnvironment.getApplication() as Application
@@ -2727,7 +2773,8 @@ class NativeSuccessorJournalTest {
                 app.applicationInfo.uid, 1, 1, true, Bundle.EMPTY, true)
             type.getDeclaredMethod("bindPlaybackListener").apply { isAccessible = true }.invoke(service)
             closeClock = { interrupts.close(); session.release() }
-            return ClockPort({ field(service, "sourceQueueIncarnation") as String }) {
+            return ClockPort({ field(service, "sourceQueueIncarnation") as String }, transport,
+                { item -> callback.onAddMediaItems(session, controller, listOf(item)) }) {
                 val p = type.getDeclaredMethod("clockProjection").apply { isAccessible = true }.invoke(service) as PlaybackProjection
                 val mode = PlayerClockMode.Song
                 val request = ClockSeek(checkNotNull(p.clockAuthority), mode, 1500L, checkNotNull(projectPlayerClock(p, mode).destination(1500L)))
@@ -2905,6 +2952,12 @@ class NativeSuccessorJournalTest {
         fun accountCurrent(grant: MediaGrant) = graph.session.remoteCurrent(grant.scope)
         fun accountVersion() = graph.session.version()
 
+        fun installReplacement() {
+            grants.clear()
+            grants[uris[1]] = MediaGrant(checkNotNull(graph.session.capture()), TrackId(2))
+            graph.rememberTracks(listOf(com.soundq.android.data.Track(TrackId(3), "Suggested")))
+            player.setMediaItems(listOf(items[1]))
+        }
         fun retireAccount() {
             graph.session.revoke()
             check(graph.session.accept(graph.session.beginIntent(), SecretTokens("fixture", "fixture", "fixture")))

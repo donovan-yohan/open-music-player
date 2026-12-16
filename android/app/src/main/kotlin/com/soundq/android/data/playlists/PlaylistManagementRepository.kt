@@ -155,7 +155,7 @@ class PlaylistManagementRepository internal constructor(
         }
     }
     /** Uses the existing operation/uncertainty lane, never a Library picker or second writer. */
-    @Synchronized fun addHarmonic(target:PlaylistManagementTarget,track:TrackId,admit:()->Boolean):(() -> Unit)? {
+    @Synchronized fun addHarmonic(target:PlaylistManagementTarget,track:TrackId,requirePrivateAtWrite:Boolean=false,admit:()->Boolean):(() -> Unit)? {
         if(!admit() || target.playlist.draft.isPublic)return null
         val op=claim(target,PlaylistManagementKind.Add)?:return null
         mutable.value=mutable.value.copy(ack=null)
@@ -167,7 +167,8 @@ class PlaylistManagementRepository internal constructor(
                 } else begin(op)
             }
             if(admitted)try {
-                val ack=api.addQueuePlaylistTracks(target.route.scope,target.playlist.id,listOf(track),{accountOwns(op)},{(dispatchOwns(op)&&admit()).also {if(it)op.dispatched=true}})
+                val ack=api.addQueuePlaylistTracks(target.route.scope,target.playlist.id,listOf(track),{accountOwns(op)},
+                    {(dispatchOwns(op)&&admit()).also {if(it)op.dispatched=true}}, requirePrivate = requirePrivateAtWrite)
                 require(!ack.playlist.draft.isPublic)
                 synchronized(this) {if(accountOwns(op)){op.acknowledged=true;mutable.value=mutable.value.copy(ack=ack,outcome=MutationOutcome.ReadbackFailed)}}
                 if(!dispatchOwns(op)||!admit())throw SafeFailure(SafeFailure.Reason.Retired)

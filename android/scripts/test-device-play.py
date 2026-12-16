@@ -27,7 +27,7 @@ object C {const val LENGTH_UNSET=-1}
 class SafeFailure(val reason:Reason):java.io.IOException(reason.message) {enum class Reason(val message:String){Retired("Session changed. Sign in again."),AudioUnavailable("Audio is unavailable for this track.")}}
 data class TrackId(val value:Long)
 data class Track(val id:TrackId,val title:String,val artist:String="",val album:String="",val artwork:String?=null,val durationMs:Long=0)
-class AccountScope {val accountId="fixture"}
+class AccountScope {val accountId="fixture";val epoch=1L}
 class Session {val scope=AccountScope();var remote=true;fun capture()=scope;fun current(s:AccountScope)=s===scope;fun remoteCurrent(s:AccountScope)=current(s)&&remote;fun checkScope(s:AccountScope){if(!current(s))throw SafeFailure(SafeFailure.Reason.Retired)};fun checkRemote(s:AccountScope){if(!remoteCurrent(s))throw SafeFailure(SafeFailure.Reason.Retired)}}
 class Bundle {fun getString(k:String):String?=fields[k] as? String;private val fields=mutableMapOf<String,Any>();fun putLong(k:String,v:Long){fields[k]=v};fun getLong(k:String)=fields[k] as Long;fun putString(k:String,v:String){fields[k]=v};fun putBoolean(k:String,v:Boolean){fields[k]=v};fun getBoolean(k:String)=fields[k] as? Boolean ?: false}
 class Uri private constructor(val value:String){val scheme get()=value.substringBefore(':');override fun toString()=value;companion object {fun parse(v:String)=Uri(v)}}
@@ -75,6 +75,8 @@ fun main(){
  check(controller.controller!!.resolved.single().mediaMetadata.artwork==null){"OFF-2: explicit device action published remote artwork"}
  check(graph.api.calls==0);check(controller.controller!!.opened!!.local!!.bytes.contentEquals(byteArrayOf(1,2,3,4)))
  println("PASS valid-device-action-no-artwork-or-descriptor")
+ val expired=MediaItem.Builder().setMediaId("7").setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {putString("expectedEpoch","0")}).build()).build()
+ check(runCatching {service.resolve(listOf(expired))}.exceptionOrNull() is IllegalArgumentException)
  graph.downloads.bytes=null
  model.playDownload(graph.session.scope,row){true}
  check(graph.api.calls==0){"OFF-3: displayed Complete row fell back to descriptor after artifact loss"}

@@ -987,6 +987,10 @@ class SoundQLibraryService : MediaLibraryService() {
             require(item.localConfiguration==null) // reject ALL caller URLs, even same-origin
             if(item.mediaId.startsWith("device:"))return@map resolveDevice(item)
             requireNotNull(scope)
+            // A manual Song radio command can cross an account change in MediaController transit.
+            item.requestMetadata.extras?.getString("expectedEpoch")?.let {
+                require(scope.epoch==it.toLong() && graph.session.remoteCurrent(scope))
+            }
             val id=TrackId(item.mediaId.toLongOrNull() ?: throw IllegalArgumentException("Track ID required"))
             val originalOperation=item.requestMetadata.extras?.getString("originalImportOperation")
             val originalTrack=originalOperation?.let {graph.originalImports.playbackTrack(scope,id,it) ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}
@@ -1243,7 +1247,12 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         override fun onAddMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>):ListenableFuture<List<MediaItem>> =
             if (parkedQueue != null) Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable)) else
-                try {Futures.immediateFuture(resolve(browserRequests(controller,mediaItems),compose={next->validateInsertion(next);next}))}catch(_:Exception){transport.rejectSelection();Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))}
+                try {
+                    Futures.immediateFuture(resolve(browserRequests(controller,mediaItems),compose={next->validateInsertion(next);next}))
+                } catch(_:Exception) {
+                    // An append owns no replacement selection. A stale request must not pause the current one.
+                    Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))
+                }
         override fun onSetMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>,startIndex:Int,startPositionMs:Long):ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             transport.pause()
             return try {

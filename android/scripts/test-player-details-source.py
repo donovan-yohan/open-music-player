@@ -170,6 +170,8 @@ class Dp
 object Modifier {fun fillMaxSize()=this}
 class BoxConstraints {val maxWidth=Dp()}
 fun BoxWithConstraints(modifier:Modifier,content:BoxConstraints.()->Unit){BoxConstraints().content()}
+val libraryActions:Any?=null
+fun PlayerRadioEntry(model:DetailCallerModel,playback:PlaybackProjection,capture:PlayerDetailsCapture,actions:Any?,visible:()->Boolean){}
 fun SoundQFullPlayer(
  title:String,artist:String,playing:Boolean,available:Boolean,preparing:Boolean,
  position:Long,duration:Long,selectedOccurrence:String?,
@@ -178,7 +180,7 @@ fun SoundQFullPlayer(
  shuffle:Boolean=false,repeat:Int=0,onShuffle:(()->Unit)?=null,onRepeat:(()->Unit)?=null,
  onDevices:(()->Unit)?=null,onInfo:(()->Unit)?=null,artwork:(()->Unit)?=null,error:String?=null,
  returnFocus:FocusRequester?=null,clockContent:(()->Unit)?=null,
- speedCell:Any?=null,speedContent:(()->Unit)?=null,onPlayAlong:(()->Unit)?=null,alternateContent:(()->Unit)?=null,
+ speedCell:Any?=null,speedContent:(()->Unit)?=null,onPlayAlong:(()->Unit)?=null,alternateContent:(()->Unit)?=null,leadingAction:(()->Unit)?=null,
 ) {
  renderedFallbackSeek=null;renderedClock=null
  if(alternateContent!=null){alternateContent();return}

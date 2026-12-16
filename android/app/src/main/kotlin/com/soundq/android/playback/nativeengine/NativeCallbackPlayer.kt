@@ -2402,11 +2402,10 @@ internal class NativeCallbackPlayer(
     override fun handleAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
         val playNext = mediaItems.isNotEmpty() && mediaItems.all { it.mediaMetadata.extras?.getBoolean("playNext") == true }
         return admitNaturalCommand(NaturalCommand.Edit) { replay ->
-            val playNextReplay = replay?.takeIf { playNext }
-            val at = if (playNextReplay != null) (index + 1).coerceAtMost(items.size) else insertionIndex
-            val prioritizePlayNext = playNextReplay != null && retainedSuccessor?.let {
-                it.natural === playNextReplay.preparation && it.deck == ordinaryDeck && it.identity == ordinaryIdentity
-            } == true
+            val at = if (playNext && replay != null) (index + 1).coerceAtMost(items.size) else insertionIndex
+            val prioritizePlayNext = playNext && (replay == null || retainedSuccessor?.let {
+                it.natural === replay.preparation && it.deck == ordinaryDeck && it.identity == ordinaryIdentity
+            } == true)
             applyAddMediaItems(at, mediaItems, replay, prioritizePlayNext)
         }
     }

@@ -15,6 +15,7 @@ import (
 
 var ErrPlaylistNotFound = errors.New("playlist not found")
 var ErrPlaylistNotOwned = errors.New("playlist not owned by user")
+var ErrPlaylistPublic = errors.New("playlist is public")
 var ErrTrackNotInPlaylist = errors.New("track not in playlist")
 var ErrTrackAlreadyInPlaylist = errors.New("track already in playlist")
 
@@ -442,6 +443,15 @@ type AddTracksResult struct {
 // duplicate rows). It reports the added and skipped IDs rather than erroring on
 // duplicates.
 func (r *PlaylistRepository) AddTracks(ctx context.Context, playlistID int64, trackIDs []int64) (AddTracksResult, error) {
+	return r.addTracks(ctx, playlistID, trackIDs, false)
+}
+
+// AddTracksToPrivatePlaylist requires a private destination even for shared tracks.
+func (r *PlaylistRepository) AddTracksToPrivatePlaylist(ctx context.Context, playlistID int64, trackIDs []int64) (AddTracksResult, error) {
+	return r.addTracks(ctx, playlistID, trackIDs, true)
+}
+
+func (r *PlaylistRepository) addTracks(ctx context.Context, playlistID int64, trackIDs []int64, requirePrivate bool) (AddTracksResult, error) {
 	result := AddTracksResult{Added: []int64{}, Skipped: []int64{}}
 	if len(trackIDs) == 0 {
 		return result, nil
@@ -452,8 +462,12 @@ func (r *PlaylistRepository) AddTracks(ctx context.Context, playlistID int64, tr
 		return result, err
 	}
 	defer tx.Rollback()
-	if err = lockPlaylistMutation(ctx, tx, playlistID); err != nil {
+	isPublic, err := lockPlaylistVisibility(ctx, tx, playlistID)
+	if err != nil {
 		return result, err
+	}
+	if requirePrivate && isPublic {
+		return result, ErrPlaylistPublic
 	}
 
 	if err := checkPlaylistTrackAdmission(ctx, tx, playlistID, trackIDs); err != nil {
