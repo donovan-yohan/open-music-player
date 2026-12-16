@@ -22,6 +22,8 @@ pre=pre[pre.index('class Bundle'):pre.index('interface TransferListener')]+ 'int
 source=block('playback/SignedAudioDataSource.kt','    override fun open(').replace('override fun open','fun open')
 resolve=block('playback/SoundQLibraryService.kt','    private fun resolve(').replace('private fun resolve','fun resolve')
 enqueue=block('playback/ControllerProjection.kt','    fun enqueue(')
+# Let Kotlin apply optional defaults as in Downloads, retaining the two-argument predecessor control.
+device_call='enqueue(track,next,localOnly=true)' if 'localOnly' in enqueue.partition('{')[0] else 'enqueue(track,next)'
 service_text=(b/'playback/SoundQLibraryService.kt').read_text()
 undo_grants=service_text[service_text.index('            saved.forEach {item -> item.localConfiguration?.uri?.let {uri -> grants[uri.toString()]=grantFor(item,scope)}}'):].split('\n',1)[0]
 vm=(b/'product/ProductViewModel.kt').read_text()
@@ -76,8 +78,7 @@ class Facade(val service:Service){
 class Controller(val controller:Facade?){
  var contextIntent=0L
 ENQUEUE
- // Same consuming fixture accepts the predecessor's existing two-argument ABI.
- fun device(track:Track,next:Boolean){val m=javaClass.declaredMethods.single{it.name=="enqueue"};if(m.parameterCount==3)m.invoke(this,track,next,true) else m.invoke(this,track,next)}
+ fun device(track:Track,next:Boolean){DEVICE_CALL}
 }
 class Model(val graph:Graph,val controller:Controller):AutoCloseable {fun grantFor(item:MediaItem,scope:AccountScope?)=MediaGrant(requireNotNull(scope),TrackId(item.mediaMetadata.extras!!.getLong("trackId")),item.mediaMetadata.extras!!.getBoolean("localOnly"));
  val dispatcher=Executors.newSingleThreadExecutor{r->Thread(r,"download-queue-main")}.asCoroutineDispatcher()
@@ -191,7 +192,7 @@ UNDO_GRANTS
 '''
 # Remote control disables temporary cache, while the local-only path still proves no calls.
 code=code.replace('val temporaryAudioEnabled=true','var temporaryAudioEnabled=true').replace('f.file().delete()\n  // Generic','f.file().delete();f.graph.storagePreferences.state.value.temporaryAudioEnabled=false\n  // Generic')
-for key,value in [('SOURCE',source),('RESOLVE',resolve),('ENQUEUE',enqueue),('ACTION',action),('QUICK',quick),('UNDO_GRANTS',undo_grants)]:code=code.replace(key,value)
+for key,value in [('SOURCE',source),('RESOLVE',resolve),('ENQUEUE',enqueue),('DEVICE_CALL',device_call),('ACTION',action),('QUICK',quick),('UNDO_GRANTS',undo_grants)]:code=code.replace(key,value)
 a.generate.mkdir(parents=True,exist_ok=True);(a.generate/'DownloadQueueExtractedTest.kt').write_text(code)
 ui=(b/'product/offline/DownloadsScreen.kt').read_text()
 if '            val lifetime=' in ui:

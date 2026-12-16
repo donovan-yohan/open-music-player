@@ -90,10 +90,11 @@ internal class ServiceQueuePlayer(private val output:ExoPlayer,private val rando
         val retained=oldOrder.map {indices.getValue(it)}.toMutableList()
         var slot=retained.size
         val continuation=items.all {it.mediaMetadata.extras?.getString("origin")=="Continuation"}
-        if(!continuation && items.all {it.mediaMetadata.extras?.getBoolean("manual")==true}) {
+        val playNext=items.all {it.mediaMetadata.extras?.getBoolean("playNext")==true}
+        if(!continuation && (playNext || items.all {it.mediaMetadata.extras?.getBoolean("manual")==true})) {
             val current=old.getOrNull(currentMediaItemIndex)?.mediaId
             slot=oldOrder.indexOf(current)+1
-            while(slot<retained.size && retained[slot]<index && next[retained[slot]].mediaMetadata.extras?.getBoolean("manual")==true)slot++
+            while(!playNext && slot<retained.size && retained[slot]<index && next[retained[slot]].mediaMetadata.extras?.getBoolean("manual")==true)slot++
         } else if(!continuation && index<old.size)slot=retained.indexOf(index+items.size)
         retained.addAll(slot,(index until index+items.size).toList())
         return retained.toIntArray()

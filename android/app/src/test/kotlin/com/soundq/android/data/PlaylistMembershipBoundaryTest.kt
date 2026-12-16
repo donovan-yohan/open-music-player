@@ -20,6 +20,40 @@ class PlaylistMembershipBoundaryTest {
         fun drain() { while(queue.isNotEmpty()) queue.removeFirst().invoke() }
         fun submit(p: MembershipPickerActions): MembershipSubmit = p.select(repository.state.value.rows.single())!!.also(p::submit)
     }
+    @Test fun radioRejectsPublicDestinationsBeforePostAndKeepsServerOffsets() = HttpsFixture().use { f ->
+        val h = Harness(f)
+        val suggestion = RadioRecommendation(Track(TrackId(7), "Suggested"), RadioReason.CloseTempo, 125.5)
+        val picker = h.route.openRadio(h.session.capture()!!, suggestion) { true }!!
+        val publicRows = (1L..20L).joinToString(",") { membershipSummary(it).replace("false", "true") }
+        f.reply("""{"data":[$publicRows],"total":21,"limit":20,"offset":0}""")
+        picker.reload(); h.drain()
+        val first = h.repository.state.value
+        assertTrue(picker.destinations(first).isEmpty())
+        val publicRow = first.rows.first()
+        assertTrue(publicRow.draft.isPublic)
+        val choice = picker.select(publicRow)
+        // Also exercise claim independently of the sheet and select guards.
+        f.reply("{}", 403)
+        picker.submit(MembershipSubmit(picker.owner, publicRow, picker.owner.intent)); h.drain()
+        assertEquals("Public destinations must never receive a POST", 2, f.server.requestCount)
+        assertNull(choice)
+        assertNull(h.repository.state.value.outcome)
+        f.server.dispatcher = QueueDispatcher()
+        f.reply("""{"data":[${membershipSummary(21)}],"total":21,"limit":20,"offset":20}""")
+        picker.more(); h.drain()
+        val second = h.repository.state.value
+        assertSame(second.rows.last(), picker.destinations(second).single())
+        assertEquals(21, second.rows.size)
+        val reads = List(f.server.requestCount) { f.server.takeRequest(2, TimeUnit.SECONDS)!! }
+        assertTrue(reads.all { it.method == "GET" })
+        assertEquals("20", reads.last().url.queryParameter("offset"))
+        f.reply(membershipAck(id = 21)); f.reply(membershipDetail(21)); f.reply("""{"data":[${membershipSummary(21)}],"total":1,"limit":20,"offset":0}""")
+        picker.submit(picker.select(second.rows.last())!!); h.drain()
+        assertEquals(MutationOutcome.Confirmed, h.repository.state.value.outcome)
+        assertEquals(PlaylistId(21), h.repository.state.value.ack!!.playlist.id)
+        assertEquals("POST", f.server.takeRequest(2, TimeUnit.SECONDS)!!.method)
+    }
+
     @Test fun radioPickerCannotBorrowLibraryCaptureOrReplacementSource() = HttpsFixture().use { f ->
         val h = Harness(f)
         val scope = h.session.capture()!!

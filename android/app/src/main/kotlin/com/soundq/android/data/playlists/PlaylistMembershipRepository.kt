@@ -13,7 +13,10 @@ internal sealed class MembershipSource(val scope: AccountScope, val track: Track
         var current: (() -> Boolean)? = current
     }
 }
-class MembershipPicker internal constructor(internal val route: LibraryPlaylistRoute, internal val source: MembershipSource) { internal var intent = 0L }
+class MembershipPicker internal constructor(internal val route: LibraryPlaylistRoute, internal val source: MembershipSource) {
+    internal var intent = 0L
+    internal fun allows(row: PlaylistSummary) = source !is MembershipSource.Radio || !row.draft.isPublic
+}
 sealed class MembershipOperation(internal val picker: MembershipPicker, internal val intent: Long) { internal var consumed = false; internal var entered = false }
 class MembershipSubmit internal constructor(picker: MembershipPicker, val row: PlaylistSummary, intent: Long) : MembershipOperation(picker,intent)
 private class MembershipCreation(picker: MembershipPicker, val draft: PlaylistDraft, intent: Long) : MembershipOperation(picker,intent) {
@@ -71,13 +74,13 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
     @Synchronized fun retire() { route = null; picker = null; operation = null; receipt = PlaylistMembershipState(); readVersion++; mutable.value = PlaylistMembershipState() }
     @Synchronized fun select(owner: MembershipPicker, row: PlaylistSummary): MembershipSubmit? {
         val s = mutable.value
-        if (!owns(owner) || !ownsTrack(owner.source) || s.loading || s.error != null || s.outcome != null || s.excludedTarget == row.id || s.rows.none { it === row }) return null
+        if (!owns(owner) || !ownsTrack(owner.source) || s.loading || s.error != null || s.outcome != null || !owner.allows(row) || s.excludedTarget == row.id || s.rows.none { it === row }) return null
         return MembershipSubmit(owner, row, owner.intent)
     }
     @Synchronized fun claim(submit: MembershipSubmit): Boolean {
         val owner = submit.picker; val s = mutable.value
         if (submit.consumed || submit.intent != owner.intent || !owns(owner) || !ownsTrack(owner.source) || s.loading || s.error != null || s.outcome != null ||
-            s.excludedTarget == submit.row.id || s.rows.none { it === submit.row } || receipt.outcome == MutationOutcome.Pending) return false
+            !owner.allows(submit.row) || s.excludedTarget == submit.row.id || s.rows.none { it === submit.row } || receipt.outcome == MutationOutcome.Pending) return false
         submit.consumed = true; owner.intent++; operation = submit; readVersion++
         mutable.value = s.copy(target = submit.row.id, outcome = MutationOutcome.Pending, ack = null, detail = null, error = null, reconciled = false, created = null, creationDraft = null, creationBlocked = false, canContinueCreated = false)
         receipt = mutable.value
@@ -242,6 +245,8 @@ class MembershipPickerActions internal constructor(private val repository: Playl
     fun reload() { repository.admitRead(owner)?.let { request -> enqueue { repository.read(request) } } }
     fun more() { repository.admitRead(owner, more = true)?.let { request -> enqueue { repository.read(request) } } }
     fun recover() { repository.admitRead(owner, recover = true)?.let { request -> enqueue { repository.read(request) } } }
+    // Keep the full server page for offset and duplicate checks; only project eligible choices.
+    internal fun destinations(state: PlaylistMembershipState) = state.rows.filter(owner::allows)
     fun select(row: PlaylistSummary) = repository.select(owner, row)
     fun submit(submit: MembershipSubmit) { if(repository.claim(submit)) enqueue { repository.add(submit) } }
     fun create(draft: PlaylistDraft) { repository.create(owner,draft)?.let(enqueue) }

@@ -1247,7 +1247,12 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         override fun onAddMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>):ListenableFuture<List<MediaItem>> =
             if (parkedQueue != null) Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable)) else
-                try {Futures.immediateFuture(resolve(browserRequests(controller,mediaItems),compose={next->validateInsertion(next);next}))}catch(_:Exception){transport.rejectSelection();Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))}
+                try {
+                    Futures.immediateFuture(resolve(browserRequests(controller,mediaItems),compose={next->validateInsertion(next);next}))
+                } catch(_:Exception) {
+                    // An append owns no replacement selection. A stale request must not pause the current one.
+                    Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))
+                }
         override fun onSetMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>,startIndex:Int,startPositionMs:Long):ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             transport.pause()
             return try {
