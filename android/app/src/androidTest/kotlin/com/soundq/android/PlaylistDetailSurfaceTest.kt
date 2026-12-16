@@ -34,7 +34,7 @@ class PlaylistDetailSurfaceTest {
     @get:Rule val compose=createComposeRule()
     private enum class Branch { Private, Public, ReadOnly, Mixed }
 
-    private class Fixture(public:Boolean=false) : AutoCloseable {
+    private class Fixture(public:Boolean=false,failRenameReadback:Boolean=false) : AutoCloseable {
         val requests=mutableListOf<String>()
         val jobs=mutableListOf<()->Unit>()
         val session=AccountSession(ApiEndpoint.parse("https://fixture.invalid/api/v1"),object:SessionStore {
@@ -45,16 +45,23 @@ class PlaylistDetailSurfaceTest {
         val tracks=(1L..39L).map {Track(TrackId(it),"Surface song $it","Synthetic artist",durationMs=12000)}
         val client=OkHttpClient.Builder().addInterceptor {chain->
             val request=chain.request()
-            check(request.method=="GET"&&request.url.encodedPath=="/api/v1/playlists/41")
-            requests.add("GET /api/v1/playlists/41")
+            val path=request.url.encodedPath
+            val call="${request.method} $path"
+            val next=failRenameReadback && path=="/api/v1/playlists/42"
+            val status=failRenameReadback && call=="GET /api/v1/playlists/42/source-sync"
+            val rename=failRenameReadback && call=="PUT /api/v1/playlists/41"
+            val failed=failRenameReadback && call=="GET /api/v1/playlists/41" && requests.lastOrNull()=="PUT /api/v1/playlists/41"
+            check(call=="GET /api/v1/playlists/41" || rename || status || (next && request.method=="GET"))
+            requests.add(call)
             val body=buildJsonObject {
-                put("id",41);put("name","Surface playlist");put("description","Playlist description")
+                if(status){put("eligible",true);put("bindingId",1);return@buildJsonObject}
+                put("id",if(next)42 else 41);put("name",if(rename)"Renamed" else "Surface playlist");put("description","Playlist description")
                 put("isPublic",public);put("canManage",true);put("trackCount",39);put("durationMs",468000)
                 put("tracks",buildJsonArray {tracks.forEach {track->add(buildJsonObject {
                     put("id",track.id.value);put("title",track.title);put("artist",track.artist);put("durationMs",track.durationMs)
                 })}})
             }
-            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Synthetic fixture")
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(if(failed)503 else 200).message("Synthetic fixture")
                 .body(body.toString().toResponseBody("application/json".toMediaType())).build()
         }.build()
         val api=SoundQApi(session,client)
@@ -272,6 +279,33 @@ class PlaylistDetailSurfaceTest {
             action("Sync source").assertIsEnabled()
         }
     }
+    @Test fun syncStaysAvailableWhileAnotherPlaylistNeedsReadback() {
+        Fixture(failRenameReadback=true).use { f ->
+            f.actions.rename(requireNotNull(f.actions.capture()),"Renamed")
+            f.jobs.removeAt(0).invoke()
+            assertEquals(MutationOutcome.ReadbackFailed,f.management.state.value.outcome)
+            val id=PlaylistId(42)
+            f.detail.open(id)
+            val sync=PlaylistSourceSyncRepository(f.api,f.detail)
+            requireNotNull(sync.enter(id)).invoke()
+            assertTrue(sync.canStart())
+            assertNull(f.actions.capture())
+            val pending=mutableListOf<()->Unit>()
+            mount(f,Branch.Private,sync=PlaylistSourceSyncUi(sync.state.value,sync.canStart(),
+                {pending.add(requireNotNull(sync.start()))},{error("Unexpected status read")}))
+            compose.onNodeWithContentDescription("Playlist actions").assertIsEnabled().performClick()
+            for(label in listOf("Rename playlist","Select tracks","Delete playlist"))action(label).assertIsNotEnabled()
+            action("Sync source").assertIsEnabled().performClick()
+            compose.runOnIdle {
+                assertEquals(1,pending.size)
+                assertEquals(id,sync.state.value.playlist)
+                assertTrue(sync.state.value.busy)
+                assertEquals(MutationOutcome.ReadbackFailed,f.management.state.value.outcome)
+                assertTrue(f.jobs.isEmpty())
+            }
+            sync.retire()
+        }
+    }
     private fun menu(fontScale:Float) {
         Fixture().use {f->
             var syncs=0
@@ -311,7 +345,8 @@ class PlaylistDetailSurfaceTest {
             open()
             compose.runOnIdle {f.actions.close()}
             // Retiring the owner cannot lend this captured menu another action admission.
-            compose.onNodeWithContentDescription("Close Playlist actions").performClick()
+            action("Sync source").performClick()
+            compose.runOnIdle {assertEquals(1,syncs)}
             compose.onNodeWithContentDescription("Playlist actions").assertIsNotEnabled()
             names.forEach {action(it).assertDoesNotExist()}
             assertTrue(f.jobs.isEmpty())
