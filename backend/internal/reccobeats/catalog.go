@@ -45,18 +45,21 @@ type Features struct {
 
 type Entry struct {
 	Recording
-	Features []Features `json:"features"`
+	Features           []Features `json:"features"`
+	ReleaseDurationsMS []int      `json:"releaseDurationsMs,omitempty"`
 }
 
 type Catalog struct{ byID map[string]match }
 type match struct {
 	Recording
-	profile Profile
+	profile      Profile
+	minMS, maxMS int
 }
 
 const (
-	maxRows     = 50
-	MaxReleases = 64
+	maxRows             = 50
+	MaxReleases         = 64
+	durationToleranceMS = 2000
 )
 
 // As in playalong/lyrics, retain punctuation, script and version markers.
@@ -73,15 +76,39 @@ func (r Recording) ValidMetadata() bool {
 	return validDuration(r.DurationMS) && identity(r.Title) != "" && identity(r.Artist) != ""
 }
 
+func (r Recording) sameCredits(title, artist string) bool {
+	return identity(title) == identity(r.Title) && identity(artist) == identity(r.Artist)
+}
+
 func (r Recording) Matches(title, artist string, ms int) bool {
-	return validDuration(ms) && ms >= r.DurationMS-2000 && ms <= r.DurationMS+2000 &&
-		identity(title) == identity(r.Title) && identity(artist) == identity(r.Artist)
+	return validDuration(ms) && ms >= r.DurationMS-durationToleranceMS && ms <= r.DurationMS+durationToleranceMS && r.sameCredits(title, artist)
+}
+
+// Intersect the provider windows. Centering a second tolerance on a matched
+// local copy would make the result depend on which copy was indexed first.
+func (e Entry) durationWindow() (int, int, bool) {
+	durations := e.ReleaseDurationsMS
+	if durations == nil {
+		// Older operator snapshots only carry the approved list duration.
+		durations = []int{e.DurationMS}
+	} else if len(durations) != len(e.Features) || len(durations) == 0 {
+		return 0, 0, false
+	}
+	for _, ms := range durations {
+		if !validDuration(ms) {
+			return 0, 0, false
+		}
+	}
+	lo := slices.Max(durations) - durationToleranceMS
+	hi := slices.Min(durations) + durationToleranceMS
+	return lo, hi, lo <= e.DurationMS && e.DurationMS <= hi
 }
 
 // Lookup never consults the filesystem or an external service. A nil catalog is a miss.
 func (c *Catalog) Lookup(recordingID, title, artist string, durationMs int) (Profile, bool) {
 	if c != nil && len(recordingID) == 36 {
-		if m, ok := c.byID[recordingID]; ok && m.Matches(title, artist, durationMs) {
+		if m, ok := c.byID[recordingID]; ok && validDuration(durationMs) &&
+			durationMs >= m.minMS && durationMs <= m.maxMS && m.sameCredits(title, artist) {
 			return m.profile, true
 		}
 	}
@@ -172,7 +199,11 @@ func NewCatalog(rows iter.Seq[Entry]) (*Catalog, error) {
 		if !ok || err != nil || id == uuid.Nil || id.String() != e.MBID || duplicate || !e.ValidMetadata() {
 			return nil, fmt.Errorf("invalid or conflicting recording at row %d", len(c.byID)+1)
 		}
-		c.byID[e.MBID] = match{e.Recording, p}
+		lo, hi, valid := e.durationWindow()
+		if !valid {
+			return nil, fmt.Errorf("invalid release durations at row %d", len(c.byID)+1)
+		}
+		c.byID[e.MBID] = match{Recording: e.Recording, profile: p, minMS: lo, maxMS: hi}
 	}
 	return c, nil
 }

@@ -133,7 +133,11 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 	if err != nil {
 		return fmt.Errorf("collect tracks: %w", err)
 	}
-	byRelease := make(map[release]map[string][]int, len(tracks))
+	type joinedTrack struct {
+		durationMS int
+		variants   map[string][]int
+	}
+	byRelease := make(map[release]joinedTrack, len(tracks))
 	matched := false
 	for _, t := range tracks {
 		if _, dup := byRelease[t.release]; dup || !t.valid(codes) || len(t.Artists) == 0 || len(t.Artists) > 32 {
@@ -151,7 +155,7 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 			return errors.New("invalid ReccoBeats metadata")
 		}
 		variants := make(map[string][]int)
-		byRelease[t.release] = variants // retain duplicate detection even for unrelated versions
+		byRelease[t.release] = joinedTrack{t.DurationMS, variants} // retain duplicate detection even for unrelated versions
 		for _, i := range owners[t.ISRC] {
 			if entries[i].Matches(metadata.Title, metadata.Artist, metadata.DurationMS) {
 				id := entries[i].MBID
@@ -173,13 +177,15 @@ func (c *client) collect(ctx context.Context, codes []string, owners map[string]
 			return errors.New("invalid or duplicate ReccoBeats features")
 		}
 		seen[f.release] = true
-		for id, variants := range byRelease[f.release] {
+		track := byRelease[f.release]
+		for id, variants := range track.variants {
 			c.releaseCounts[id]++
 			if c.releaseCounts[id] > reccobeats.MaxReleases {
 				return errors.New("too many ReccoBeats releases")
 			}
 			for _, i := range variants {
 				entries[i].Features = append(entries[i].Features, f.Features)
+				entries[i].ReleaseDurationsMS = append(entries[i].ReleaseDurationsMS, track.durationMS)
 			}
 		}
 	}
