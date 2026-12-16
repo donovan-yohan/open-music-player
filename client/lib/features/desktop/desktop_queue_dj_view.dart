@@ -34,7 +34,7 @@ part 'desktop_queue_dj_meters.dart';
 
 /// The existing Queue route's DJ presentation. It borrows physical input only
 /// from the already active signed output; mounting creates no MIDI port.
-enum _Browser { queue, library, playlists }
+enum _Browser { queue, library, playlists, recommendations }
 
 class DesktopQueueDjView extends StatefulWidget {
   const DesktopQueueDjView({
@@ -353,6 +353,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     super.didUpdateWidget(oldWidget);
     if (!identical(widget.visit, oldWidget.visit)) {
       _flx4Visit = ++_nextFLX4Visit;
+      _settledMix = null;
       oldWidget.visit.detachFLX4View(this);
       widget.visit.attachFLX4View(this);
       _publishFLX4Route();
@@ -364,6 +365,43 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     _flx4Visit = ++_nextFLX4Visit;
     _publishFLX4Route();
     setState(() {});
+  }
+
+  final _dismissals = DesktopDjDismissals();
+  DesktopDjMix? _settledMix;
+
+  DesktopDjMix _mix() {
+    final visit = widget.visit;
+    // A pending replacement can temporarily hide a ticket. Retire the old
+    // picker on settlement, not halfway through its own signed load.
+    if (visit.structureBusy && _settledMix != null) return _settledMix!;
+    final bFirst =
+        visit.bPlaying && (!visit.aPlaying || (visit.appliedMix ?? .5) > .5);
+    final slot = bFirst ? DesktopDjSlot.b : DesktopDjSlot.a;
+    final a = visit.waveformSource(DesktopDjSlot.a)?.key;
+    final b = visit.waveformSource(DesktopDjSlot.b)?.key;
+    final key = bFirst ? b : a;
+    final cue = bFirst ? visit.b : visit.a;
+    final library = bFirst ? visit.libraryB : visit.libraryA;
+    final idA = a?.sourceId ?? visit.libraryA?.trackId;
+    final idB = b?.sourceId ?? visit.libraryB?.trackId;
+    final id = bFirst ? idB : idA;
+    final native = cue?.tempo.nativeBpm ?? visit.libraryBpm(slot);
+    final read = _deckRates[slot]!.value;
+    final rate = read?.$1 == (key, _flx4Visit) ? read?.$2 : null;
+    final live = rate == null || native == null ? null : native * rate;
+    final bpm = live != null && live >= 30 && live <= 300 ? live : null;
+    final side = slot.name.toUpperCase();
+    final title = cue?.mediaItem.title ?? library?.title;
+    return (
+      identity: (_flx4Visit, a, b, slot),
+      anchor: id,
+      peer: bFirst ? idA : idB,
+      label: id == null
+          ? 'Mix'
+          : 'Deck $side${bpm == null ? '' : ' · ${bpm.toStringAsFixed(1)} BPM'} · $title',
+      bpm: bpm,
+    );
   }
 
   final _browse = DesktopDjBrowseInput();
@@ -393,6 +431,7 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
     setState(() {
       _browse.retire();
       _browser = value;
+      _settledMix = null;
       ++_browserRevision;
     });
   }
@@ -446,24 +485,34 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
         _queue &&
         browserRevision == _browserRevision &&
         identical(widget.visit, visit);
-    final libraryBrowser = !_queue
-        ? DesktopQueueDjLibrary(
-            key: ValueKey(_browser),
-            playlists: _browser == _Browser.playlists,
-            browser: _browse,
-            nextTab: _nextTab,
-            active: () =>
-                mounted &&
-                !_queue &&
-                browserRevision == _browserRevision &&
-                identical(widget.visit, visit) &&
-                visit.libraryBrowserActive,
-            loadA: visit.libraryLoadAction(primary: true),
-            loadB: visit.libraryLoadAction(primary: false),
-            replaceA: visit.hasDeckA,
-            replaceB: visit.hasDeckB,
-          )
-        : null;
+    Widget library(DesktopDjMix? mix) => DesktopQueueDjLibrary(
+          key: ValueKey(_browser),
+          playlists: _browser == _Browser.playlists,
+          mix: mix,
+          dismissals: mix == null ? null : _dismissals,
+          browser: _browse,
+          nextTab: _nextTab,
+          active: () =>
+              mounted &&
+              !_queue &&
+              browserRevision == _browserRevision &&
+              identical(widget.visit, visit) &&
+              visit.libraryBrowserActive &&
+              (mix == null || (_ownsFLX4Route && _mix() == mix)),
+          loadA: visit.libraryLoadAction(primary: true),
+          loadB: visit.libraryLoadAction(primary: false),
+          replaceA: visit.hasDeckA,
+          replaceB: visit.hasDeckB,
+        );
+    final libraryBrowser = _queue
+        ? null
+        : _browser == _Browser.recommendations
+            ? ListenableBuilder(
+                listenable: Listenable.merge(
+                    [..._deckRates.values, visit.pairMixChanges]),
+                builder: (context, _) => library(_settledMix = _mix()),
+              )
+            : library(null);
     final current = currentCueFor(snapshot);
     final tracks = snapshot.cues
         .where(
@@ -624,27 +673,29 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
-                        child: _consolePaintRegion(_DeckPanel(
-                          side: 'A',
-                          cue: a,
-                          matchBpm: _matchButton(DesktopDjSlot.a),
-                          cursor: _sourceCursor(DesktopDjSlot.a,
-                              visit.waveformSource(DesktopDjSlot.a)),
-                          jog: _deckJogs[DesktopDjSlot.a]!,
-                          peaks: _deckPeaks[DesktopDjSlot.a]!,
-                          tempo: _tempo(
-                            DesktopDjSlot.a,
-                            a?.tempo.nativeBpm ??
-                                visit.libraryBpm(DesktopDjSlot.a),
-                          ),
-                          library: libraryA,
-                          uncertain: visit.aUncertain,
-                          playing: visit.aPlaying,
-                          hotCues: visit.hotCuesFor(DesktopDjSlot.a),
-                          hotCueInput: hotCueInput,
-                          mixIn: visit.mixInAction(primary: true),
-                          toggle: visit.toggleAction(primary: true),
-                        )),
+                        child: _consolePaintRegion(DesktopDjDeckTarget(
+                            primary: true,
+                            child: _DeckPanel(
+                              side: 'A',
+                              cue: a,
+                              matchBpm: _matchButton(DesktopDjSlot.a),
+                              cursor: _sourceCursor(DesktopDjSlot.a,
+                                  visit.waveformSource(DesktopDjSlot.a)),
+                              jog: _deckJogs[DesktopDjSlot.a]!,
+                              peaks: _deckPeaks[DesktopDjSlot.a]!,
+                              tempo: _tempo(
+                                DesktopDjSlot.a,
+                                a?.tempo.nativeBpm ??
+                                    visit.libraryBpm(DesktopDjSlot.a),
+                              ),
+                              library: libraryA,
+                              uncertain: visit.aUncertain,
+                              playing: visit.aPlaying,
+                              hotCues: visit.hotCuesFor(DesktopDjSlot.a),
+                              hotCueInput: hotCueInput,
+                              mixIn: visit.mixInAction(primary: true),
+                              toggle: visit.toggleAction(primary: true),
+                            ))),
                       ),
                       SizedBox(
                         key: const ValueKey('queue_dj_mixer'),
@@ -656,27 +707,29 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                         ),
                       ),
                       Expanded(
-                        child: _consolePaintRegion(_DeckPanel(
-                          side: 'B',
-                          cue: b,
-                          matchBpm: _matchButton(DesktopDjSlot.b),
-                          cursor: _sourceCursor(DesktopDjSlot.b,
-                              visit.waveformSource(DesktopDjSlot.b)),
-                          jog: _deckJogs[DesktopDjSlot.b]!,
-                          peaks: _deckPeaks[DesktopDjSlot.b]!,
-                          tempo: _tempo(
-                            DesktopDjSlot.b,
-                            b?.tempo.nativeBpm ??
-                                visit.libraryBpm(DesktopDjSlot.b),
-                          ),
-                          library: libraryB,
-                          uncertain: visit.bUncertain,
-                          playing: visit.bPlaying,
-                          hotCues: visit.hotCuesFor(DesktopDjSlot.b),
-                          hotCueInput: hotCueInput,
-                          mixIn: visit.mixInAction(primary: false),
-                          toggle: visit.toggleAction(primary: false),
-                        )),
+                        child: _consolePaintRegion(DesktopDjDeckTarget(
+                            primary: false,
+                            child: _DeckPanel(
+                              side: 'B',
+                              cue: b,
+                              matchBpm: _matchButton(DesktopDjSlot.b),
+                              cursor: _sourceCursor(DesktopDjSlot.b,
+                                  visit.waveformSource(DesktopDjSlot.b)),
+                              jog: _deckJogs[DesktopDjSlot.b]!,
+                              peaks: _deckPeaks[DesktopDjSlot.b]!,
+                              tempo: _tempo(
+                                DesktopDjSlot.b,
+                                b?.tempo.nativeBpm ??
+                                    visit.libraryBpm(DesktopDjSlot.b),
+                              ),
+                              library: libraryB,
+                              uncertain: visit.bUncertain,
+                              playing: visit.bPlaying,
+                              hotCues: visit.hotCuesFor(DesktopDjSlot.b),
+                              hotCueInput: hotCueInput,
+                              mixIn: visit.mixInAction(primary: false),
+                              toggle: visit.toggleAction(primary: false),
+                            ))),
                       ),
                     ],
                   ),
@@ -720,6 +773,11 @@ class _DesktopQueueDjViewState extends State<DesktopQueueDjView>
                                       selected: _browser == _Browser.playlists,
                                       onPressed: () =>
                                           _selectBrowser(_Browser.playlists)),
+                                  _QueuePanelTab('Recommendations',
+                                      selected:
+                                          _browser == _Browser.recommendations,
+                                      onPressed: () => _selectBrowser(
+                                          _Browser.recommendations)),
                                   const Spacer(),
                                   if (_queue)
                                     Flexible(

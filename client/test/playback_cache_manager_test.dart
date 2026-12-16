@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
@@ -468,6 +469,39 @@ void main() {
     });
 
     group('explicit offline downloads are protected', () {
+      for (final match in [true, false]) {
+        test(
+            'exact signed deck pin verifies a private download copy (match=$match)',
+            () async {
+          final dir = await Directory.systemTemp.createTemp('deck_download_');
+          addTearDown(() => dir.delete(recursive: true));
+          final download = File('${dir.path}/1.wav');
+          final expected = List.filled(100, 0x41);
+          final original = match ? expected : List.filled(100, 0x42);
+          await download.writeAsBytes(original);
+          final mgr = manager(
+              explicitDownloads: _FakeLocalResolver({1: download.path}));
+          final pin = (await mgr.acquireExactStored(
+              SignedAudioDescriptor(
+                trackId: 1,
+                url: 'https://fixture.invalid/1.wav',
+                expiresAt: DateTime.now().add(const Duration(minutes: 1)),
+                sizeBytes: 100,
+                sourceSha256: 'sha256:${sha256.convert(expected)}',
+              ),
+              CancelToken()))!;
+          expect(downloadCalls, match ? 0 : 1);
+          expect(pin.localPath, isNot(download.path));
+          expect(await download.readAsBytes(), original);
+          await download.writeAsBytes([1]);
+          expect(await File(pin.localPath).readAsBytes(), expected);
+          await pin.release();
+          expect(await File(pin.localPath).exists(), isFalse);
+          expect(await download.readAsBytes(), [1]);
+          expect(store.entries, isEmpty);
+        });
+      }
+
       test('warm refuses to cache a track that has an explicit download',
           () async {
         final mgr = manager(

@@ -23,6 +23,7 @@ final class DeckStemObservation {
 }
 
 typedef DesktopDjLibraryAssignment = ({
+  int trackId,
   String title,
   String? artist,
   SavedPlaylistLocation? location,
@@ -567,6 +568,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
   bool get aUncertain => _aUncertain;
   bool get bUncertain => _bUncertain;
   ({
+    int trackId,
     String title,
     String? artist,
     SavedPlaylistLocation? location,
@@ -582,6 +584,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     return !_ready || _aUncertain || ticket?.isCurrent != true || track == null
         ? null
         : (
+            trackId: track.trackId,
             title: track.title,
             artist: track.artist,
             location: track.location,
@@ -595,6 +598,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
     return !_ready || _bUncertain || ticket?.isCurrent != true || track == null
         ? null
         : (
+            trackId: track.trackId,
             title: track.title,
             artist: track.artist,
             location: track.location,
@@ -1151,6 +1155,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
         _a = null; // The parked Queue cue is not the Library deck's origin.
         _appliedMix = null;
         _libraryTrackA = (
+          trackId: source.trackId,
           title: source.title,
           artist: source.artist,
           location: source.playlistLocation,
@@ -1171,6 +1176,7 @@ class DesktopQueueDjVisit extends ChangeNotifier {
       }
       _renewB(ticket);
       _libraryTrackB = (
+        trackId: source.trackId,
         title: source.title,
         artist: source.artist,
         location: source.playlistLocation,

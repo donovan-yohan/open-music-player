@@ -45,6 +45,9 @@ import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/core/auth/auth_service.dart';
 import 'package:open_music_player/core/auth/auth_state.dart';
 import 'package:open_music_player/core/download/download_state.dart';
+import 'package:open_music_player/core/download/download_service.dart'
+    show DownloadService;
+import 'package:open_music_player/core/storage/offline_database.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/core/providers/settings_provider.dart';
 import 'package:open_music_player/core/storage/secure_storage.dart';
@@ -83,6 +86,7 @@ import 'connect_auth_scope_test.dart' show MemoryTokens;
 import 'flight_theme_typography_test.dart' show loadFlightFonts;
 import 'hotate_playlist_detail_header_test.dart' show PlaylistFixtureHttp;
 import 'support/fake_playback_cache_store.dart';
+import 'support/fake_offline_download_store.dart';
 import 'support/fake_voice.dart';
 import 'support/mock_dio_client.dart' show mockQueueDio;
 import 'support/radio_request_fixture.dart';
@@ -112,6 +116,7 @@ part 'signed_queue_dry_eq_cases.dart';
 part 'signed_queue_filter_cases.dart';
 part 'signed_queue_channel_fader_cases.dart';
 part 'signed_queue_library_route_cases.dart';
+part 'desktop_queue_dj_recommendation_cases.dart';
 part 'signed_queue_library_contact_cases.dart';
 part 'signed_queue_manual_replace_route_cases.dart';
 part 'signed_queue_manual_occupied_a_cases.dart';
@@ -161,6 +166,7 @@ void main() {
   _transientStartCases(binding);
   _playlistAvailabilityCases(binding);
   _libraryRouteCases(binding);
+  _recommendationCases(binding);
   _libraryContactCases(binding);
   _manualReplaceRouteCases(binding);
   _manualOccupiedACases(binding);
@@ -829,6 +835,7 @@ final class _Fixture {
       {QueuePersistenceStore? persistence,
       SecureStorage? playedAuth,
       double? djSourceBpm,
+      LocalAudioArtifactResolver? explicitDownloads,
       bool startPlaying = true,
       RadioRequestFixture? radio,
       SignedAudioUrlService? signedUrls,
@@ -855,6 +862,7 @@ final class _Fixture {
     final store = cacheStore ?? FakePlaybackCacheStore();
     final cache = PlaybackCacheManager(
         store: store,
+        explicitDownloads: explicitDownloads,
         maxBytes: maxCacheBytes,
         cacheDirectoryProvider: () async => path,
         // Keep Radio on the signed URL path at the Voice boundary: speculative

@@ -78,6 +78,37 @@ void main() {
     expect(fixture.signingRequests, isEmpty);
   });
 
+  test('Only mix requests include a valid live BPM', () async {
+    for (final mode in SongRadioMode.values) {
+      final fixture = RadioRequestFixture(
+          radioReply: () async =>
+              reply([], version: 'owned-radio-${mode.name}-v2'));
+      for (final bpm in [
+        30.0,
+        122.75,
+        300.0,
+        29.9,
+        300.1,
+        double.nan,
+        double.infinity
+      ]) {
+        await RadioRecommendations(fixture.api).forPlaylist(
+            mode: mode,
+            trackIdsNewestFirst: [19, 27, 19],
+            mixBpm: bpm,
+            stillCurrent: () => true);
+        expect(jsonDecode(fixture.radioRequests.last.body), {
+          'mode': mode.name,
+          'seedTrackIds': [19, 27],
+          'excludeTrackIds': [19, 27],
+          'limit': 5,
+          if (mode == SongRadioMode.mix && bpm >= 30 && bpm <= 300)
+            'mixBpm': bpm,
+        });
+      }
+    }
+  });
+
   test('Mix radio admits each tempo-qualified explanation in order', () async {
     final fixture = RadioRequestFixture(
         radioReply: () async => reply([

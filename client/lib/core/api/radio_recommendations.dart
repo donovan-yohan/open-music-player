@@ -29,12 +29,14 @@ final class RadioRecommendations {
   Future<List<RadioSuggestion>> forPlaylist({
     required SongRadioMode mode,
     required Iterable<int> trackIdsNewestFirst,
+    double? mixBpm,
     required bool Function() stillCurrent,
   }) async {
     final members = trackIdsNewestFirst.toSet();
     if (members.isEmpty || !members.every(validTrackId)) return const [];
     return _fetch(
         mode: mode,
+        mixBpm: mixBpm,
         seeds: members.take(maxSeedTrackIds).toList(),
         excluded: members,
         limit: 5,
@@ -56,6 +58,7 @@ final class RadioRecommendations {
 
   Future<List<RadioSuggestion>> _fetch({
     required SongRadioMode? mode,
+    double? mixBpm,
     required List<int> seeds,
     required Set<int> excluded,
     required int limit,
@@ -70,6 +73,11 @@ final class RadioRecommendations {
       method: 'POST',
       data: {
         if (mode != null) 'mode': mode.name,
+        if (mode == SongRadioMode.mix &&
+            mixBpm != null &&
+            mixBpm >= 30 &&
+            mixBpm <= 300)
+          'mixBpm': mixBpm,
         'seedTrackIds': seeds,
         'excludeTrackIds': excluded.take(_maxExclusions).toList(),
         'limit': limit,
