@@ -89,19 +89,19 @@ func (c *Catalog) Lookup(recordingID, title, artist string, durationMs int) (Pro
 func readRows[T any](path string, limit int64, recording func(T) Recording) ([]T, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stat catalog file: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
 		return nil, errors.New("expected bounded regular JSON file")
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open catalog file: %w", err)
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read catalog file: %w", err)
 	}
 	if int64(len(data)) > limit || !utf8.Valid(data) {
 		return nil, errors.New("invalid JSON file size or encoding")
@@ -120,7 +120,7 @@ func readRows[T any](path string, limit int64, recording func(T) Recording) ([]T
 		}
 		var row T
 		if err := dec.Decode(&row); err != nil {
-			return nil, fmt.Errorf("invalid JSON row %d", len(rows)+1)
+			return nil, fmt.Errorf("invalid JSON row %d: %w", len(rows)+1, err)
 		}
 		r := recording(row)
 		id, err := uuid.Parse(r.MBID)
@@ -143,7 +143,7 @@ func ReadList(path string) ([]Recording, error) {
 func Load(path string) (*Catalog, error) {
 	rows, err := readRows(path, 1<<20, func(e Entry) Recording { return e.Recording })
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load radio snapshot: %w", err)
 	}
 	c := &Catalog{byID: make(map[string]match, len(rows))}
 	for i, e := range rows {

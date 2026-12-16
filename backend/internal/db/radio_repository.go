@@ -72,7 +72,10 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		SELECT p.position, t.id, COALESCE(tmo.title, t.title), COALESCE(tmo.artist, t.artist, ''),
 		       COALESCE(tmo.album, t.album, ''), COALESCE(t.duration_ms, 0), COALESCE(t.storage_key, ''),
 		       p.revision, t.xmin::text, COALESCE(t.artist, ''), CASE WHEN t.mb_verified THEN t.mb_artist_id END,
-		       COALESCE(ta.effective_bpm, 0), COALESCE(ta.effective_camelot, ''),
+		       COALESCE(CASE WHEN ta.status = $6 THEN ta.effective_bpm
+		                     WHEN $9 AND ta.overrides_json <> '{}'::jsonb THEN omp_effective_analysis_bpm('{}'::jsonb, ta.overrides_json) END, 0),
+		       COALESCE(CASE WHEN ta.status = $6 THEN ta.effective_camelot
+		                     WHEN $9 AND ta.overrides_json <> '{}'::jsonb THEN omp_effective_analysis_camelot('{}'::jsonb, ta.overrides_json) END, ''),
 		       CASE WHEN $7 AND t.mb_verified AND t.private_owner_id IS NULL AND NOT t.metadata_user_edited
 		            THEN t.mb_recording_id END, t.title,
 		       f.track_id IS NOT NULL, COALESCE(plays.n, 0)
@@ -80,10 +83,10 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		LEFT JOIN track_favorites f ON $8 AND p.position = 0 AND f.user_id = $1 AND f.track_id = t.id
 		LEFT JOIN plays ON p.position = 0 AND plays.track_id = t.id
 		LEFT JOIN track_metadata_overrides tmo ON tmo.user_id = $1 AND tmo.track_id = t.id AND p.position = 0
-		LEFT JOIN track_analysis ta ON ta.track_id = t.id AND ta.status = $6
+		LEFT JOIN track_analysis ta ON ta.track_id = t.id
 		ORDER BY (p.position = 0), p.position, t.id DESC`,
 		userID, pq.Array(seedIDs), pq.Array(request.Exclusions()), radioMembershipWindow, radio.CandidateLimit, AnalysisStatusAnalyzed,
-		r.radioCatalog != nil && request.Mode() != "", request.Mode() == radio.Playlist)
+		r.radioCatalog != nil && request.Mode() != "", request.Mode() == radio.Playlist, request.Mode() != "")
 	if err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate window: %w", err)
 	}

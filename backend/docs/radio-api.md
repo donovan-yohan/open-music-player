@@ -48,6 +48,8 @@ The `radio-catalog` command takes an approved list of 1–50 public recordings (
 
 From `backend/`, `go run ./cmd/radio-catalog -in public.json -out radio.json` resolves recording IDs through MusicBrainz and looks up the resulting ISRCs on ReccoBeats. The command joins track metadata and features by release ID and ISRC. It keeps matching titles and artists within two seconds of the supplied duration. Conflicting releases and misses are omitted. A successful run replaces the whole snapshot, not just the listed entries. A failed run or zero matches leaves the previous file intact. Set `RADIO_CATALOG_PATH` to the absolute path of `radio.json` and restart the server after each refresh. No scheduled sync runs.
 
+The command creates a private file (mode `0600`). If the server runs as another user, grant that account read access after every refresh, before restarting. For example, assign a dedicated server group and set mode `0640`. The server also needs access to the parent directories.
+
 ## Original queue continuation
 
 Requests without `mode` use these reason tokens:
