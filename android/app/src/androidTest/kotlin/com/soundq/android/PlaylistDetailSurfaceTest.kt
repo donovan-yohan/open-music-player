@@ -263,10 +263,11 @@ class PlaylistDetailSurfaceTest {
     @Test fun enlargedPlaylistActionsKeepFullTargetsAndCallbacks()=menu(1.6f)
     @Test fun playlistMenuRespectsSourceEligibilityAndReadiness() {
         Fixture().use { f ->
+            val accepted=f.detail.state.value
             val state=mutableStateOf(SourceSyncObservation(false,1,"relink_required",null))
             val ready=mutableStateOf(false)
             compose.setContent { SoundQTheme {
-                PlaylistDetailScreen(f.detail.state.value,null,{},{},{_,_->},actions=f.actions,
+                PlaylistDetailScreen(accepted,null,{},{},{_,_->},actions=f.actions,
                     sourceSync=PlaylistSourceSyncUi(PlaylistSourceSyncState(PlaylistId(41),state.value),ready.value,
                         {error("Unexpected sync")},{error("Unexpected read")}))
             }}
