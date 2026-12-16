@@ -20,6 +20,32 @@ class PlaylistMembershipBoundaryTest {
         fun drain() { while(queue.isNotEmpty()) queue.removeFirst().invoke() }
         fun submit(p: MembershipPickerActions): MembershipSubmit = p.select(repository.state.value.rows.single())!!.also(p::submit)
     }
+    @Test fun radioPickerCannotBorrowLibraryCaptureOrReplacementSource() = HttpsFixture().use { f ->
+        val h = Harness(f)
+        val scope = h.session.capture()!!
+        val row = RadioRecommendation(Track(TrackId(19), "Outside the visible page"), RadioReason.CloseTempo, 125.5)
+        var current = true
+        val picker = h.route.openRadio(scope, row) { current }!!
+        f.reply(playlistPage())
+        picker.reload(); h.drain()
+        val submit = h.submit(picker)
+        current = false
+        h.drain()
+        assertEquals(MutationOutcome.Refused, h.repository.state.value.outcome)
+        assertEquals(2, f.server.requestCount)
+        picker.close()
+        val fresh = h.route.openRadio(scope, row) { true }!!
+        assertTrue(fresh.startNew())
+        f.reply(playlistPage()); h.drain()
+        picker.submit(submit); h.drain()
+        assertEquals(3, f.server.requestCount)
+        h.submit(fresh)
+        h.session.retire()
+        h.drain()
+        assertEquals(3, f.server.requestCount)
+        assertNull(h.route.openRadio(scope, row) { true })
+    }
+
     @Test fun duplicateAckKeepsSkippedIdentityAndReadsActualMembership() {
         HttpsFixture().use { f ->
             val h=Harness(f);val p=h.ready();val before=h.library.state.value

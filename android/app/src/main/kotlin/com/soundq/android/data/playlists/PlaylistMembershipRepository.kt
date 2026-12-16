@@ -6,7 +6,14 @@ import kotlinx.coroutines.flow.StateFlow
 
 class LibraryTrackCapture internal constructor(internal val scope: AccountScope, val track: Track, internal val lifetime: Long)
 class LibraryPlaylistRoute internal constructor(internal val scope: AccountScope)
-class MembershipPicker internal constructor(internal val route: LibraryPlaylistRoute, val source: LibraryTrackCapture) { internal var intent = 0L }
+internal sealed class MembershipSource(val scope: AccountScope, val track: Track) {
+    class Library(val capture: LibraryTrackCapture) : MembershipSource(capture.scope, capture.track)
+    class Radio(scope: AccountScope, row: RadioRecommendation, current: () -> Boolean) : MembershipSource(scope, row.track) {
+        // An entered receipt can outlive the Compose visit. Do not retain its screen through the receipt.
+        var current: (() -> Boolean)? = current
+    }
+}
+class MembershipPicker internal constructor(internal val route: LibraryPlaylistRoute, internal val source: MembershipSource) { internal var intent = 0L }
 sealed class MembershipOperation(internal val picker: MembershipPicker, internal val intent: Long) { internal var consumed = false; internal var entered = false }
 class MembershipSubmit internal constructor(picker: MembershipPicker, val row: PlaylistSummary, intent: Long) : MembershipOperation(picker,intent)
 private class MembershipCreation(picker: MembershipPicker, val draft: PlaylistDraft, intent: Long) : MembershipOperation(picker,intent) {
@@ -39,9 +46,16 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
         picker = null; readVersion++
         return LibraryPlaylistRoute(scope).also { route = it; mutable.value = PlaylistMembershipState() }
     }
-    @Synchronized private fun owns(owner: MembershipPicker) = picker === owner && route === owner.route && api.session.current(owner.source.scope)
-    @Synchronized fun open(owner: LibraryPlaylistRoute, source: LibraryTrackCapture): MembershipPicker? {
-        if (route !== owner || !api.session.current(owner.scope) || !library.owns(source)) return null
+    private fun ownsTrack(source: MembershipSource) = when (source) {
+        is MembershipSource.Library -> library.owns(source.capture)
+        is MembershipSource.Radio -> source.current?.invoke() == true
+    }
+    @Synchronized private fun owns(owner: MembershipPicker) = picker === owner && route === owner.route && api.session.current(owner.source.scope) &&
+        (owner.source is MembershipSource.Library || ownsTrack(owner.source))
+    fun open(owner: LibraryPlaylistRoute, source: LibraryTrackCapture): MembershipPicker? =
+        open(owner, MembershipSource.Library(source))
+    @Synchronized internal fun open(owner: LibraryPlaylistRoute, source: MembershipSource): MembershipPicker? {
+        if (route !== owner || !api.session.current(owner.scope) || !api.session.current(source.scope) || !ownsTrack(source)) return null
         if (receipt.outcome == MutationOutcome.Pending && operation?.picker?.source?.track?.id != source.track.id) return null
         readVersion++
         val same = operation?.picker?.source?.let { it.track.id == source.track.id && api.session.current(it.scope) } == true
@@ -49,6 +63,7 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
         return MembershipPicker(owner, source).also { picker = it }
     }
     @Synchronized private fun settleQueued(owner: MembershipPicker) {
+        (owner.source as? MembershipSource.Radio)?.current = null
         operation?.takeIf { it.picker === owner && !it.entered && receipt.outcome == MutationOutcome.Pending }?.let { receipt = receipt.copy(outcome = MutationOutcome.Refused) }
     }
     @Synchronized fun close(owner: MembershipPicker) { if (picker === owner) { settleQueued(owner); picker = null; readVersion++; mutable.value = PlaylistMembershipState() } }
@@ -56,12 +71,12 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
     @Synchronized fun retire() { route = null; picker = null; operation = null; receipt = PlaylistMembershipState(); readVersion++; mutable.value = PlaylistMembershipState() }
     @Synchronized fun select(owner: MembershipPicker, row: PlaylistSummary): MembershipSubmit? {
         val s = mutable.value
-        if (!owns(owner) || !library.owns(owner.source) || s.loading || s.error != null || s.outcome != null || s.excludedTarget == row.id || s.rows.none { it === row }) return null
+        if (!owns(owner) || !ownsTrack(owner.source) || s.loading || s.error != null || s.outcome != null || s.excludedTarget == row.id || s.rows.none { it === row }) return null
         return MembershipSubmit(owner, row, owner.intent)
     }
     @Synchronized fun claim(submit: MembershipSubmit): Boolean {
         val owner = submit.picker; val s = mutable.value
-        if (submit.consumed || submit.intent != owner.intent || !owns(owner) || !library.owns(owner.source) || s.loading || s.error != null || s.outcome != null ||
+        if (submit.consumed || submit.intent != owner.intent || !owns(owner) || !ownsTrack(owner.source) || s.loading || s.error != null || s.outcome != null ||
             s.excludedTarget == submit.row.id || s.rows.none { it === submit.row } || receipt.outcome == MutationOutcome.Pending) return false
         submit.consumed = true; owner.intent++; operation = submit; readVersion++
         mutable.value = s.copy(target = submit.row.id, outcome = MutationOutcome.Pending, ack = null, detail = null, error = null, reconciled = false, created = null, creationDraft = null, creationBlocked = false, canContinueCreated = false)
@@ -71,7 +86,7 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
     fun add(submit: MembershipSubmit) {
         // A consumed callback queued before close must never acquire replacement authority.
         synchronized(this) {
-            if (operation !== submit || !owns(submit.picker) || !library.owns(submit.picker.source)) {
+            if (operation !== submit || !owns(submit.picker) || !ownsTrack(submit.picker.source)) {
                 if (operation === submit && api.session.current(submit.picker.source.scope)) {
                     receipt = receipt.copy(outcome = MutationOutcome.Refused)
                     picker?.takeIf { it.source.track.id == submit.picker.source.track.id }?.let { mutable.value = receipt }
@@ -83,7 +98,7 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
         fun current() = synchronized(this) { operation === submit && api.session.current(submit.picker.source.scope) }
         var ack: PlaylistAddAck? = null
         var outcome = MutationOutcome.Confirmed
-        try { ack = api.addQueuePlaylistTracks(submit.picker.source.scope, submit.row.id, listOf(submit.picker.source.track.id), ::current, { current() && owns(submit.picker) && library.owns(submit.picker.source) }) }
+        try { ack = api.addQueuePlaylistTracks(submit.picker.source.scope, submit.row.id, listOf(submit.picker.source.track.id), ::current, { current() && owns(submit.picker) && ownsTrack(submit.picker.source) }) }
         catch (error: Exception) {
             outcome = if (reason(error) == SafeFailure.Reason.Refused) MutationOutcome.Refused else MutationOutcome.Uncertain
         }
@@ -149,7 +164,7 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
 
     @Synchronized fun create(owner: MembershipPicker, draft: PlaylistDraft): (() -> Unit)? {
         val s = mutable.value
-        if (!owns(owner) || !library.owns(owner.source) || s.loading || s.error != null || s.outcome != null ||
+        if (!owns(owner) || !ownsTrack(owner.source) || s.loading || s.error != null || s.outcome != null ||
             s.creationBlocked || receipt.outcome == MutationOutcome.Pending || draft.isPublic) return null
         val op = MembershipCreation(owner,draft,owner.intent)
         op.consumed = true; owner.intent++; operation = op; readVersion++
@@ -174,7 +189,7 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
         }
     }
     @Synchronized private fun creationAccount(op: MembershipCreation) = operation === op && api.session.current(op.picker.source.scope)
-    @Synchronized private fun creationDispatch(op: MembershipCreation, owner: MembershipPicker) = creationAccount(op) && owns(owner) && library.owns(owner.source)
+    @Synchronized private fun creationDispatch(op: MembershipCreation, owner: MembershipPicker) = creationAccount(op) && owns(owner) && ownsTrack(owner.source)
     @Synchronized private fun publishCreation(op: MembershipCreation, value: PlaylistMembershipState) {
         if (!creationAccount(op)) return
         receipt=value
@@ -217,6 +232,9 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
 class LibraryPlaylistActions(private val repository: PlaylistMembershipRepository, private val enqueue: (() -> Unit) -> Unit) {
     private val owner = repository.enter()
     fun open(track: LibraryTrackCapture): MembershipPickerActions? = owner?.let { repository.open(it, track) }?.let { MembershipPickerActions(repository, it, enqueue) }
+    internal fun openRadio(scope: AccountScope, row: RadioRecommendation, current: () -> Boolean): MembershipPickerActions? =
+        owner?.let { repository.open(it, MembershipSource.Radio(scope, row, current)) }
+            ?.let { MembershipPickerActions(repository, it, enqueue) }
     fun close() { owner?.let(repository::leave) }
 }
 class MembershipPickerActions internal constructor(private val repository: PlaylistMembershipRepository, val owner: MembershipPicker, private val enqueue: (() -> Unit) -> Unit) {

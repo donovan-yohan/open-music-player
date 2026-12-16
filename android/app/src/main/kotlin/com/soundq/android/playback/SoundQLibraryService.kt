@@ -987,6 +987,10 @@ class SoundQLibraryService : MediaLibraryService() {
             require(item.localConfiguration==null) // reject ALL caller URLs, even same-origin
             if(item.mediaId.startsWith("device:"))return@map resolveDevice(item)
             requireNotNull(scope)
+            // A manual Song radio command can cross an account change in MediaController transit.
+            item.requestMetadata.extras?.getString("expectedEpoch")?.let {
+                require(scope.epoch==it.toLong() && graph.session.remoteCurrent(scope))
+            }
             val id=TrackId(item.mediaId.toLongOrNull() ?: throw IllegalArgumentException("Track ID required"))
             val originalOperation=item.requestMetadata.extras?.getString("originalImportOperation")
             val originalTrack=originalOperation?.let {graph.originalImports.playbackTrack(scope,id,it) ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}

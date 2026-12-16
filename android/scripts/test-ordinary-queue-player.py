@@ -34,7 +34,7 @@ import com.soundq.android.product.*
 class ListenableFuture<T>
 object Player {const val STATE_IDLE=1}
 object C {const val INDEX_UNSET=-1;const val TIME_UNSET=-9223372036854775807L}
-class Bundle(val track:Long=7) {val values=mutableMapOf<String,Boolean>();fun putBoolean(k:String,v:Boolean){values[k]=v};fun getBoolean(k:String)=values[k]==true;fun getString(k:String):String?=null;fun getLong(k:String)=track}
+class Bundle(val track:Long=7) {val values=mutableMapOf<String,Boolean>();fun putBoolean(k:String,v:Boolean){values[k]=v};fun getBoolean(k:String)=values[k]==true;val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};fun getString(k:String)=strings[k];fun getLong(k:String)=track}
 class Request(val extras:Bundle) {class Builder {var extras=Bundle();fun setExtras(e:Bundle)=apply{extras=e};fun build()=Request(extras)}}
 class Metadata(val extras:Bundle)
 class Uri(val value:String) {val scheme="soundq";override fun toString()=value}

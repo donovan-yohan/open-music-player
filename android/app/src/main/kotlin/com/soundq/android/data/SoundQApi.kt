@@ -1012,14 +1012,22 @@ class SoundQApi internal constructor(
         excludeTrackIds: List<TrackId>,
         limit: Int = 5,
         valid: () -> Boolean,
-    ): List<RadioRecommendation> {
+    ): List<RadioRecommendation> = rankedRadio(scope, seedTrackIds, excludeTrackIds, limit, null, valid)
+
+    internal fun songRadio(scope: AccountScope, query: SongRadioQuery, mode: SongRadioMode,
+        valid: () -> Boolean): List<RadioRecommendation> =
+        rankedRadio(scope, query.seeds, query.wireExclusions, 5, mode, valid)
+            .filterNot { it.track.id in query.excluded }
+
+    private fun rankedRadio(scope: AccountScope, seedTrackIds: List<TrackId>, excludeTrackIds: List<TrackId>,
+        limit: Int, mode: SongRadioMode?, valid: () -> Boolean): List<RadioRecommendation> {
         val seeds = seedTrackIds.toList()
         val exclusions = excludeTrackIds.toList()
-        val request = RadioRecommendationsJson.request(seeds, exclusions, limit)
+        val request = RadioRecommendationsJson.request(seeds, exclusions, limit, mode)
         // This speculative read makes one POST attempt; no credential rotation or replay on failure.
         val body = authorized(scope, RadioRecommendationsJson.PATH, "POST", request,
             readOnly = false, valid = valid, expectedStatus = 200)
-        val ranked = RadioRecommendationsJson.parse(body, (seeds + exclusions).toSet(), limit)
+        val ranked = RadioRecommendationsJson.parse(body, (seeds + exclusions).toSet(), limit, mode)
         session.checkRemote(scope)
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
         return ranked

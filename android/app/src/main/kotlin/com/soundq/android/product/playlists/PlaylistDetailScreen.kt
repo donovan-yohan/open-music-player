@@ -65,6 +65,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
     harmonicFeedback:@Composable ()->Unit={},
     playback:PlaybackProjection=PlaybackProjection(),
     sourceSync:@Composable ()->Unit={},
+    songRadio:@Composable (()->Boolean)->Unit={},
 ) {
     // Member rows represent tracks, not the saved mix's global cursor or an editor selection.
     // Reuse the accepted queue projection, including paused selection, in every list branch.
@@ -118,6 +119,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
                     Text(state.detail?.playlist?.name ?: "Playlist",style=SoundQ.typography.title.copy(fontSize=20.sp,lineHeight=24.sp),modifier=Modifier.semantics {heading()},maxLines=1,overflow=TextOverflow.Ellipsis)
                     state.detail?.let {detail->Text("${detail.playlist.trackCount} tracks",style=SoundQ.typography.caption.copy(fontSize=12.sp,lineHeight=16.sp),color=SoundQ.colors.muted,maxLines=1,softWrap=false)}
                 }
+                songRadio {revealOwner.close();!gesture.cancel()}
                 harmonic {revealOwner.close();!gesture.cancel()}
                 if(actions!=null) SoundQIconButton(SoundQIcon.More,"Playlist actions",{menu=target},Modifier.width(48.dp).fillMaxHeight(),enabled=target!=null,outlined=false)
             }

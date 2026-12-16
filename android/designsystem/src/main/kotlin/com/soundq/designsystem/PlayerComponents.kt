@@ -111,6 +111,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
     speedContent:(@Composable ()->Unit)?=null,
     onPlayAlong:(()->Unit)?=null,
     alternateContent:(@Composable ()->Unit)?=null,
+    leadingAction:(@Composable ()->Unit)?=null,
 ) {
     val latestReturnFocus by rememberUpdatedState(returnFocus)
     val playerState=androidx.compose.runtime.saveable.rememberSaveableStateHolder()
@@ -127,7 +128,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
                 else playerState.SaveableStateProvider("now-playing") {
                     SoundQFullPlayerContent(title,artist,playing,available,preparing,position,duration,selectedOccurrence,
                         onClose,onPrimary,onSeek,onQueue,onPrevious,onNext,canPrevious,canNext,shuffle,repeat,onShuffle,onRepeat,
-                        onDevices,onInfo,artwork,error,Modifier.fillMaxSize(),clockContent,speedCell,speedContent,onPlayAlong)
+                        onDevices,onInfo,artwork,error,Modifier.fillMaxSize(),clockContent,speedCell,speedContent,onPlayAlong,leadingAction)
                 }
             }
         }
@@ -166,11 +167,13 @@ import androidx.compose.ui.window.SecureFlagPolicy
     speedCell:SoundQSpeedCell?=null,
     speedContent:(@Composable ()->Unit)?=null,
     onPlayAlong:(()->Unit)?=null,
+    leadingAction:(@Composable ()->Unit)?=null,
 ) {
     Column(modifier.background(SoundQ.colors.sheet).onPreviewKeyEvent {
         if(it.key==Key.Escape&&it.type==KeyEventType.KeyUp){onClose();true}else false
     }) {
         Box(Modifier.fillMaxWidth().height(56.dp)) {
+            if(leadingAction!=null)Box(Modifier.align(Alignment.CenterStart)) {leadingAction()}
             Text("Now playing",Modifier.align(Alignment.Center).semantics {heading()},style=SoundQ.typography.title,color=SoundQ.colors.text)
             Box(Modifier.align(Alignment.CenterEnd).width(48.dp).fillMaxHeight()
                 .semantics {contentDescription="Close Now playing"}.clickable(role=Role.Button,onClick=onClose),contentAlignment=Alignment.Center) {
