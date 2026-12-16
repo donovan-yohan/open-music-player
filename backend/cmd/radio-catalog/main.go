@@ -39,18 +39,18 @@ func main() {
 func run(ctx context.Context, in, out string, mb *musicbrainz.Client, rt http.RoundTripper) (int, error) {
 	rows, err := reccobeats.ReadList(in)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("read approved list: %w", err)
 	}
 	input, err := os.Stat(in)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("stat approved list: %w", err)
 	}
 	if dest, err := os.Stat(out); err == nil {
 		if !dest.Mode().IsRegular() || os.SameFile(input, dest) {
 			return 0, errors.New("choose a separate snapshot file")
 		}
 	} else if !os.IsNotExist(err) {
-		return 0, err
+		return 0, fmt.Errorf("stat destination: %w", err)
 	}
 	var codes []string
 	owners := make(map[string][]int)
@@ -78,7 +78,7 @@ func run(ctx context.Context, in, out string, mb *musicbrainz.Client, rt http.Ro
 	}}
 	for batch := range slices.Chunk(codes, 10) {
 		if err := provider.collect(ctx, batch, owners, entries); err != nil {
-			return 0, err
+			return 0, fmt.Errorf("collect recording profiles: %w", err)
 		}
 	}
 	var matched []reccobeats.Entry
@@ -91,7 +91,7 @@ func run(ctx context.Context, in, out string, mb *musicbrainz.Client, rt http.Ro
 		return 0, errors.New("no unambiguous profiles; snapshot unchanged")
 	}
 	if err := publish(ctx, out, matched); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("publish snapshot: %w", err)
 	}
 	return len(matched), nil
 }
@@ -99,22 +99,25 @@ func run(ctx context.Context, in, out string, mb *musicbrainz.Client, rt http.Ro
 func publish(ctx context.Context, path string, matched []reccobeats.Entry) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".radio-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("create temporary snapshot: %w", err)
 	}
 	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(matched)
 	closeErr := f.Close()
 	if err != nil {
-		return err
+		return fmt.Errorf("encode snapshot: %w", err)
 	}
 	if closeErr != nil {
-		return closeErr
+		return fmt.Errorf("close snapshot: %w", closeErr)
 	}
 	if _, err := reccobeats.Load(f.Name()); err != nil {
-		return err
+		return fmt.Errorf("verify snapshot: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return fmt.Errorf("replace snapshot: %w", err)
+	}
+	return nil
 }
