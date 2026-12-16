@@ -50,6 +50,8 @@ From `backend/`, `go run ./cmd/radio-catalog -in public.json -out radio.json` re
 
 [Background enrichment](radio-enrichment.md) is a separate, server-wide opt-in. It can backfill and refresh eligible Library recordings outside the approved list. It is off by default and does not modify the snapshot.
 
+The command creates a private file (mode `0600`). If the server runs as another user, grant that account read access after every refresh, before restarting. For example, assign a dedicated server group and set mode `0640`. The server also needs access to the parent directories.
+
 ## Original queue continuation
 
 Requests without `mode` use these reason tokens:
