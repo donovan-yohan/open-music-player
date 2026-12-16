@@ -3,6 +3,7 @@ package radioenrichment
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -99,6 +100,39 @@ func (f *fakeProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 		f.beforeReturn()
 	}
 	return response, nil
+}
+
+func TestCachedReleaseDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, order := range [][]int{{176000, 178000, 182000}, {182000, 178000, 176000}} {
+			var rows []reccobeats.Recording
+			for _, ms := range order {
+				rows = append(rows, reccobeats.Recording{MBID: firstID, Title: "Fixture", Artist: "Ensemble", DurationMS: ms})
+			}
+			entries, err := collect(t.Context(), nil, &fakeProvider{}, rows, map[string][]string{firstID: {code}})
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("collect: %d entries, %v", len(entries), err)
+			}
+			raw, err := json.Marshal(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved []reccobeats.Entry
+			if err := json.Unmarshal(raw, &saved); err != nil {
+				t.Fatal(err)
+			}
+			catalog, err := reccobeats.NewCatalog(slices.Values(saved))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ms := range []int{176000, 177999, 178000, 180000, 182000, 182001} {
+				_, ok := catalog.Lookup(firstID, "Fixture", "Ensemble", ms)
+				if ok != (ms >= 178000 && ms <= 182000) {
+					t.Errorf("copies %v, provider 180000, lookup %d: got %t", order, ms, ok)
+				}
+			}
+		}
+	})
 }
 
 func TestRetryAfter(t *testing.T) {
