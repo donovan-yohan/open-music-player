@@ -323,7 +323,7 @@ class DownloadService implements LocalAudioArtifactResolver {
     final file = File(download.localPath);
     if (!await file.exists()) {
       await _downgrade(
-        download.trackId,
+        download,
         'Downloaded file is missing. Download it again.',
         deleteArtifact: false,
       );
@@ -334,7 +334,7 @@ class DownloadService implements LocalAudioArtifactResolver {
       final actualSize = await file.length();
       if (actualSize != download.fileSizeBytes) {
         await _downgrade(
-          download.trackId,
+          download,
           'Downloaded file looks incomplete. Download it again.',
           deleteArtifact: true,
         );
@@ -369,7 +369,7 @@ class DownloadService implements LocalAudioArtifactResolver {
       sizeBytes: descriptor.sizeBytes,
     )) {
       await _downgrade(
-        trackId,
+        download,
         'A newer version of this track is available. Download it again.',
         deleteArtifact: true,
       );
@@ -391,10 +391,9 @@ class DownloadService implements LocalAudioArtifactResolver {
       inProgress.map((download) async {
         if (!_active.containsKey(download.trackId)) {
           await _downgrade(
-            download.trackId,
+            download,
             'Download was interrupted. Download it again.',
             deleteArtifact: true,
-            localPath: download.localPath,
           );
         }
       }),
@@ -443,28 +442,38 @@ class DownloadService implements LocalAudioArtifactResolver {
   }
 
   /// Downgrades a row out of the completed/in-progress state without deleting
-  /// the library track, optionally removing the on-disk artifact. Passive: no
-  /// progress event is emitted so callers reading fresh state (e.g. a reload)
-  /// do not re-enter.
+  /// the library track. Playback lookups can discover a missing device copy
+  /// independently of the Downloads UI, so publish the persisted downgrade.
   Future<void> _downgrade(
-    int trackId,
+    DownloadedTrack download,
     String error, {
     required bool deleteArtifact,
-    String? localPath,
   }) async {
+    // A retry can replace the row (and reuse its path) during filesystem IO.
+    final trackId = download.trackId;
+    final current = await _db.getDownloadedTrack(trackId);
+    if (_active.containsKey(trackId) ||
+        current == null ||
+        current.status != download.status ||
+        current.downloadedAt != download.downloadedAt ||
+        current.localPath != download.localPath ||
+        current.fileSizeBytes != download.fileSizeBytes) {
+      return;
+    }
     if (deleteArtifact) {
-      final path =
-          localPath ?? (await _db.getDownloadedTrack(trackId))?.localPath;
-      if (path != null) {
-        await _deleteFileQuietly(path);
-        await _deleteFileQuietly('$path.part');
-      }
+      await _deleteFileQuietly(download.localPath);
+      if (_active.containsKey(trackId)) return;
+      await _deleteFileQuietly('${download.localPath}.part');
+      if (_active.containsKey(trackId)) return;
     }
     await _db.updateDownloadStatus(
       trackId,
       DownloadStatus.failed,
       error: error,
     );
+    if (!_active.containsKey(trackId) && !_progressController.isClosed) {
+      _emitProgress(trackId, 0, DownloadStatus.failed, error: error);
+    }
   }
 
   Future<void> _deleteFileQuietly(String path) => deleteFileQuietly(path);

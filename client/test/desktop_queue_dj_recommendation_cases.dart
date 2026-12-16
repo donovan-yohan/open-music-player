@@ -315,6 +315,17 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
                 () => File(db.downloads[27]!.localPath).readAsBytes()),
             bytes);
         expect(transfers, ['https://fixture.invalid/device-27.wav']);
+        await tester.runAsync(() => downloads.deleteDownload(27));
+        await tester.pump();
+        expect(downloads.getProgress(27), isNull);
+        expect(downloads.isDownloading(27), isFalse);
+        expect(find.byTooltip('Downloaded'), findsNothing);
+        expect(find.byTooltip('Download to device'), findsNWidgets(2));
+        await tap(find.byTooltip('Download to device').first);
+        await visible(find.byTooltip('Downloaded'));
+        expect(downloads.downloadedTrackIds, {27});
+        expect(
+            transfers, List.filled(2, 'https://fixture.invalid/device-27.wav'));
         expect(signs, isEmpty);
         expect(sim.calls, isNot(contains('deckBStage')));
         await _routeCapture(tester, 'recommendations-1440');
@@ -367,11 +378,11 @@ void _recommendationDeckCase(TestWidgetsFlutterBinding binding,
       }
       await visible(_rk('queue_dj_library_b_zero'));
       expect(signs, [27]);
-      expect(transfers, [
-        dragB
-            ? 'https://fixture.invalid/device-27.wav'
-            : 'https://fixture.invalid/deck-27.$extension'
-      ]);
+      expect(
+          transfers,
+          dragB
+              ? List.filled(2, 'https://fixture.invalid/device-27.wav')
+              : ['https://fixture.invalid/deck-27.$extension']);
       if (mp3) {
         expect(decoded, hasLength(1));
         expect(decoded.last['sourceSha256'], 'sha256:${sha256.convert(bytes)}');

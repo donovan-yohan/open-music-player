@@ -1,13 +1,30 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/core/cache/playback_cache_manager.dart';
 import 'package:open_music_player/core/download/download_service.dart';
+import 'package:open_music_player/core/download/download_state.dart';
 import 'package:open_music_player/shared/models/models.dart';
 
 import 'support/fake_offline_download_store.dart';
+import 'support/fake_playback_cache_store.dart';
+
+class _DownloadDb extends FakeOfflineDownloadStore {
+  int listReads = 0;
+  Future<void> Function()? afterListRead;
+
+  @override
+  Future<List<DownloadedTrack>> getAllDownloadedTracks() async {
+    listReads++;
+    final rows = await super.getAllDownloadedTracks();
+    await afterListRead?.call();
+    return rows;
+  }
+}
 
 void main() {
   late Directory tempDir;
@@ -526,6 +543,135 @@ void main() {
         ),
       );
       expect(store.downloads, isEmpty);
+    });
+  });
+
+  group('download projection', () {
+    late _DownloadDb db;
+    late DownloadService svc;
+
+    setUp(() {
+      db = _DownloadDb();
+      store = db;
+      svc = service(downloader: writeBytes(100));
+      addTearDown(svc.dispose);
+    });
+
+    Future<void> whenLoaded(DownloadState state) {
+      final loaded = Completer<void>();
+      state.addListener(() {
+        if (!state.isLoading && !loaded.isCompleted) loaded.complete();
+      });
+      return loaded.future.timeout(const Duration(seconds: 5));
+    }
+
+    for (final damage in ['missing', 'truncated']) {
+      test('exact deck lookup retires only the $damage device download',
+          () async {
+        await svc.downloadTracks([makeTrack(1), makeTrack(2)]);
+        final state = DownloadState(downloadService: svc, db: db);
+        addTearDown(state.dispose);
+        await whenLoaded(state);
+        expect(state.downloadedTrackIds, {1, 2});
+        expect(state.totalSizeBytes, 200);
+        final reads = db.listReads;
+        final artifact = File(db.downloads[1]!.localPath);
+        if (damage == 'missing') {
+          await artifact.delete();
+        } else {
+          await artifact.writeAsBytes([0x41]);
+        }
+        final cache = PlaybackCacheManager(
+          store: FakePlaybackCacheStore(),
+          explicitDownloads: svc,
+          cacheDirectoryProvider: () async => '${tempDir.path}/cache',
+          downloader: writeBytes(100),
+        );
+        final bytes = List.filled(100, 0x41);
+        final updates = <Set<int>>[];
+        state.addListener(() => updates.add(state.downloadedTrackIds));
+        final lease = await cache.acquireExactStored(
+          SignedAudioDescriptor(
+            trackId: 1,
+            url: 'https://fixture.invalid/1.mp3',
+            expiresAt: DateTime.now().add(const Duration(minutes: 1)),
+            sizeBytes: 100,
+            sourceSha256: 'sha256:${sha256.convert(bytes)}',
+          ),
+          CancelToken(),
+        );
+        expect(lease, isNotNull);
+        addTearDown(lease!.release);
+        expect(await File(lease.localPath).readAsBytes(), bytes);
+        expect(db.downloads[1]!.status, DownloadStatus.failed);
+        expect(state.downloadedTrackIds, {2});
+        expect(state.totalSizeBytes, 100);
+        expect(state.isDownloading(1), isFalse);
+        expect(updates, [
+          {2}
+        ]);
+        expect(db.listReads, reads, reason: 'no full scan on invalidation');
+        expect(db.libraryTrackIds, {1, 2});
+      });
+    }
+
+    test('stale validation cannot revoke a completed replacement', () async {
+      final track = makeTrack(1);
+      final old = File('${tempDir.path}/1.mp3');
+      await old.writeAsBytes([1, 2]);
+      db.downloads[1] = DownloadedTrack(
+        trackId: 1,
+        localPath: old.path,
+        fileSizeBytes: 2,
+        status: DownloadStatus.completed,
+        downloadedAt: DateTime.utc(2025),
+      );
+      final captured = Completer<void>();
+      final resume = Completer<void>();
+      db.afterListRead = () async {
+        db.afterListRead = null;
+        captured.complete();
+        await resume.future;
+      };
+      final validation = svc.validateStoredArtifacts();
+      try {
+        await captured.future.timeout(const Duration(seconds: 5));
+        await svc.retryDownload(track);
+        expect(db.downloads[1]!.fileSizeBytes, 100);
+      } finally {
+        resume.complete();
+        await validation;
+      }
+      expect(db.downloads[1]!.status, DownloadStatus.completed);
+      expect(await svc.localAudioPath(1), old.path);
+      expect(await old.length(), 100);
+    });
+
+    test('an older list read cannot restore an invalidated download', () async {
+      await svc.downloadTracks([makeTrack(1), makeTrack(2)]);
+      final captured = Completer<void>();
+      final resume = Completer<void>();
+      db.afterListRead = () async {
+        // The first read validates the files; the second publishes the list.
+        if (db.listReads == 2) {
+          captured.complete();
+          await resume.future;
+        }
+      };
+      final state = DownloadState(downloadService: svc, db: db);
+      addTearDown(state.dispose);
+      final loaded = whenLoaded(state);
+      try {
+        await captured.future.timeout(const Duration(seconds: 5));
+        await File(db.downloads[1]!.localPath).delete();
+        expect(await svc.localAudioPath(1), isNull);
+      } finally {
+        resume.complete();
+      }
+      await loaded;
+      expect(state.downloadedTrackIds, {2});
+      expect(state.totalSizeBytes, 100);
+      expect(db.listReads, 2);
     });
   });
 
