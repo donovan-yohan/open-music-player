@@ -1201,6 +1201,12 @@ class PlaylistFixtureHttp extends HttpOverrides {
         call.uri.path == '/api/v1/radio/recommendations') {
       return radio!(jsonDecode(call.body)['mode'] as String);
     }
+    if (call.method == 'GET' && call.uri.path == '/api/v1/playlists') {
+      return {
+        'playlists': [playlist],
+        'total': 1
+      };
+    }
     if (call.method == 'GET' && call.uri.path == '/api/v1/playlists/8') {
       return {
         ...playlist,

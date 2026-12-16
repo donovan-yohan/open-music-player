@@ -379,6 +379,7 @@ final class _PairFixture {
       bool activate = true,
       RadioRequestFixture? radio,
       bool withDjBpm = false,
+      LocalAudioArtifactResolver? explicitDownloads,
       SecureStorage? playedAuth,
       AudioArtifactDownloader? downloader,
       Future<Object?> Function(_PairWire wire, MethodCall call)? wrap}) async {
@@ -387,6 +388,7 @@ final class _PairFixture {
         radio: radio,
         playedAuth: playedAuth,
         djSourceBpm: withDjBpm ? 120 : null,
+        explicitDownloads: explicitDownloads,
         downloader: downloader);
     final peer =
         mode == 'rate' ? f.replacement : File('${f.old.parent.path}/b.wav');

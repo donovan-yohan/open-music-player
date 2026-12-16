@@ -8,11 +8,15 @@ import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../audio/audio_file_extension.dart';
 import '../audio/library_deck_source.dart';
 import '../api/api_client.dart';
 import '../audio/playback_media_item_source.dart';
 import '../audio/signed_audio_url_service.dart'
-    show SignedAudioUrlService, hasIssuedColdQueueMp3Grant;
+    show
+        SignedAudioDescriptor,
+        SignedAudioUrlService,
+        hasIssuedColdQueueMp3Grant;
 import '../cache/playback_cache_manager.dart';
 import '../services/stems_service.dart';
 import 'signed_queue_stem_decoder_stub.dart'
@@ -140,6 +144,50 @@ final class _QueueDeckExtent {
   int get frames => wave.frames;
 }
 
+// Each preparation owns its receipt. Library requires the decoded geometry
+// and the encoded SHA to match before admitting the derived WAV.
+final class _QueueMp3Decoder {
+  _QueueMp3Decoder(this.descriptor, this.durationMs, this.measureFullSource);
+  final SignedAudioDescriptor descriptor;
+  final int durationMs;
+  final bool measureFullSource;
+  DesktopDjTimingSource? timingSource;
+  SignedQueueExtent? preparedExtent;
+  Future<int?> derive(String input, String output, int limit) async {
+    final reply = await MacosSignedQueueTransport._mp3Preparation
+        .invokeMethod<Object>('prepare', {
+      'input': input,
+      'output': output,
+      'encodedBytes': descriptor.sizeBytes,
+      'etag': descriptor.etag,
+      'maxWaveBytes': limit,
+      'durationMs': durationMs,
+      'timingSourceV1': true,
+      if (measureFullSource) 'measureFullSource': true,
+    });
+    if (reply is int) return reply; // Pre-receipt Runner; keep ordinary DJ.
+    if (reply is! Map || reply['waveBytes'] is! int) return null;
+    final sha = reply['sourceSha256'];
+    final rate = reply['sourceRateHz'];
+    final frames = reply['sourceFrames'];
+    final bytes = reply['encodedBytes'];
+    if (bytes is int &&
+        bytes == descriptor.sizeBytes &&
+        bytes > 0 &&
+        sha is String &&
+        DesktopDjTimingSource._sha256.hasMatch(sha) &&
+        (descriptor.sourceSha256 == null || sha == descriptor.sourceSha256) &&
+        rate is int &&
+        rate > 0 &&
+        frames is int &&
+        frames > 0) {
+      timingSource = DesktopDjTimingSource._(descriptor.trackId, sha, bytes);
+      preparedExtent = (rateHz: rate, frames: frames);
+    }
+    return reply['waveBytes'] as int;
+  }
+}
+
 /// One signed Runner output with independently pinned Queue occurrences.
 /// The app still owns ordinary Queue selection and transport.
 final class MacosSignedQueueTransport {
@@ -214,46 +262,15 @@ final class MacosSignedQueueTransport {
       return null;
     }
     final descriptor = grant?.descriptor ?? cold;
-    DesktopDjTimingSource? timingSource;
-    SignedQueueExtent? preparedExtent;
-    Future<int?> derive(String input, String output, int limit) async {
-      final reply = await _mp3Preparation.invokeMethod<Object>('prepare', {
-        'input': input,
-        'output': output,
-        'encodedBytes': descriptor!.sizeBytes,
-        'etag': descriptor.etag,
-        'maxWaveBytes': limit,
-        'durationMs': clip.placement.sourceDurationMs,
-        'timingSourceV1': true,
-        if (measureFullSource) 'measureFullSource': true,
-      });
-      if (reply is int) return reply; // Pre-receipt Runner; keep ordinary DJ.
-      if (reply is! Map || reply['waveBytes'] is! int) return null;
-      final sha = reply['sourceSha256'];
-      final rate = reply['sourceRateHz'];
-      final frames = reply['sourceFrames'];
-      final bytes = reply['encodedBytes'];
-      if (bytes is int &&
-          bytes == descriptor.sizeBytes &&
-          bytes > 0 &&
-          sha is String &&
-          DesktopDjTimingSource._sha256.hasMatch(sha) &&
-          (descriptor.sourceSha256 == null || sha == descriptor.sourceSha256) &&
-          rate is int &&
-          rate > 0 &&
-          frames is int &&
-          frames > 0) {
-        timingSource = DesktopDjTimingSource._(track, sha, bytes);
-        preparedExtent = (rateHz: rate, frames: frames);
-      }
-      return reply['waveBytes'] as int;
-    }
-
+    final decoder = descriptor == null
+        ? null
+        : _QueueMp3Decoder(
+            descriptor, clip.placement.sourceDurationMs, measureFullSource);
     final derived = cold != null
         ? await _cache.prepareColdQueueMp3(
             cold,
             () => current() && identical(coldQueueMp3GrantFor(item), cold),
-            derive,
+            decoder!.derive,
           )
         : grant != null
             ? await _cache.prepareCachedQueueMp3(
@@ -261,7 +278,7 @@ final class MacosSignedQueueTransport {
                 grant.descriptor,
                 () =>
                     current() && identical(cachedQueueMp3GrantFor(item), grant),
-                derive,
+                decoder!.derive,
               )
             : null;
     // No failed MP3 preparation falls back to the legacy WAV parser.
@@ -290,7 +307,8 @@ final class MacosSignedQueueTransport {
           decodedDurationOverrideMs: differs ? decodedMs : null,
           derived: derived != null,
           fractionalMp3: derived != null && scaledFrames % extent.rateHz != 0,
-          timingSource: preparedExtent == extent ? timingSource : null,
+          timingSource:
+              decoder?.preparedExtent == extent ? decoder?.timingSource : null,
         ),
         admissionCurrent: derived?.current,
         ordinaryRollbackAuthorized: cold != null
@@ -618,16 +636,27 @@ final class MacosSignedQueueTransport {
     try {
       final descriptor = await source.resolve(current, cancel);
       if (descriptor == null || !current()) return null;
-      final pin = await _cache.acquireExactStored(descriptor, cancel);
+      final decoder = audioFileExtension(descriptor) == 'mp3'
+          ? _QueueMp3Decoder(descriptor, source.durationMs, true)
+          : null;
+      final prepared = decoder == null
+          ? null
+          : await _cache.prepareExactLibraryMp3(
+              descriptor, cancel, current, decoder.derive);
+      final pin = decoder == null
+          ? await _cache.acquireExactStored(descriptor, cancel,
+              stillCurrent: current)
+          : prepared?.pin;
       if (pin == null) return null;
       var accepted = false;
       try {
         if (!current() || cancel.isCancelled) return null;
-        // The Library revision binds catalog duration, not the stored WAV's
+        // The Library revision binds catalog duration, not the decoded WAV's
         // extent. Match these byte-derived frames/rate against Runner instead.
         final extent = await readSignedQueueWaveExtent(pin);
         if (extent == null ||
-            !current() ||
+            (decoder != null && decoder.preparedExtent != extent) ||
+            !(prepared?.current() ?? current()) ||
             cancel.isCancelled ||
             descriptor.isExpired()) {
           return null;
@@ -637,17 +666,21 @@ final class MacosSignedQueueTransport {
           pin: pin,
           extent: _QueueDeckExtent(
             extent,
+            derived: decoder != null,
+            fractionalMp3:
+                decoder != null && extent.frames * 1000 % extent.rateHz != 0,
             publicationSource: (
               revision: descriptor.sourceRevision!,
               scope: source.scope
             ),
-            timingSource: DesktopDjTimingSource._(
-              source.trackId,
-              descriptor.sourceSha256!,
-              pin.sizeBytes,
-            ),
+            timingSource: decoder?.timingSource ??
+                DesktopDjTimingSource._(
+                  source.trackId,
+                  descriptor.sourceSha256!,
+                  pin.sizeBytes,
+                ),
           ),
-          admissionCurrent: null,
+          admissionCurrent: prepared?.current,
           ordinaryRollbackAuthorized: null,
           ordinaryRollbackRemoteUri: null,
         );

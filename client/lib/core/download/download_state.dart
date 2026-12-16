@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
-import '../storage/offline_database.dart';
+import '../storage/offline_download_store.dart';
 import 'download_service.dart';
 import '../../shared/formatters/byte_formatter.dart';
 import '../../shared/models/models.dart';
@@ -9,26 +9,27 @@ export 'download_service.dart' show DownloadProgress;
 
 class DownloadState extends ChangeNotifier {
   final DownloadService _downloadService;
-  final OfflineDatabase _db;
+  final OfflineDownloadStore _db;
 
   StreamSubscription<DownloadProgress>? _progressSubscription;
 
   List<DownloadedTrack> _downloads = [];
   final Map<int, DownloadProgress> _activeProgress = {};
   int _totalSizeBytes = 0;
-  bool _isLoading = false;
+  // A completed-list snapshot can be in flight when a lookup revokes a row.
+  Set<int>? _removedDuringLoad;
 
   List<DownloadedTrack> get downloads => _downloads;
   Map<int, DownloadProgress> get activeProgress => _activeProgress;
   int get totalSizeBytes => _totalSizeBytes;
-  bool get isLoading => _isLoading;
+  bool get isLoading => _removedDuringLoad != null;
   int get downloadCount => _downloads.length;
 
   String get formattedTotalSize => formatBytes(_totalSizeBytes);
 
   DownloadState({
     required DownloadService downloadService,
-    required OfflineDatabase db,
+    required OfflineDownloadStore db,
   })  : _downloadService = downloadService,
         _db = db {
     _init();
@@ -45,19 +46,30 @@ class DownloadState extends ChangeNotifier {
   }
 
   void _onProgressUpdate(DownloadProgress progress) {
-    _activeProgress[progress.trackId] = progress;
-
-    if (progress.status == DownloadStatus.completed ||
-        progress.status == DownloadStatus.failed) {
-      _activeProgress.remove(progress.trackId);
-      loadDownloads();
+    final id = progress.trackId;
+    switch (progress.status) {
+      case DownloadStatus.downloading:
+        _activeProgress[id] = progress;
+      case DownloadStatus.completed:
+        _activeProgress.remove(id);
+        loadDownloads();
+        return;
+      case DownloadStatus.pending:
+      case DownloadStatus.failed:
+        // A lookup may invalidate a file during loadDownloads itself. Drop
+        // just that device copy rather than starting another validation pass.
+        _activeProgress.remove(id);
+        _removedDuringLoad?.add(id);
+        final index = _downloads.indexWhere((d) => d.trackId == id);
+        if (index != -1) {
+          _totalSizeBytes -= _downloads.removeAt(index).fileSizeBytes;
+        }
     }
-
     notifyListeners();
   }
 
   Future<void> loadDownloads() async {
-    _isLoading = true;
+    final removed = _removedDuringLoad = <int>{};
     notifyListeners();
 
     try {
@@ -65,11 +77,15 @@ class DownloadState extends ChangeNotifier {
       // whose file vanished (or an interrupted download) never surfaces as a
       // usable download.
       await _downloadService.validateStoredArtifacts();
-      _downloads = await _db.getAllDownloadedTracks();
-      _totalSizeBytes = await _db.getTotalDownloadedSize();
+      final rows = await _db.getAllDownloadedTracks();
+      if (!identical(_removedDuringLoad, removed)) return;
+      _downloads = rows.where((d) => !removed.contains(d.trackId)).toList();
+      _totalSizeBytes = _downloads.fold(0, (sum, d) => sum + d.fileSizeBytes);
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (identical(_removedDuringLoad, removed)) {
+        _removedDuringLoad = null;
+        notifyListeners();
+      }
     }
   }
 
@@ -106,15 +122,12 @@ class DownloadState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> deleteDownload(int trackId) async {
-    await _downloadService.deleteDownload(trackId);
-    _downloads.removeWhere((d) => d.trackId == trackId);
-    _totalSizeBytes = await _db.getTotalDownloadedSize();
-    notifyListeners();
-  }
+  Future<void> deleteDownload(int trackId) =>
+      _downloadService.deleteDownload(trackId);
 
   Future<void> deleteAllDownloads() async {
     await _downloadService.deleteAllDownloads();
+    _removedDuringLoad = null;
     _downloads.clear();
     _activeProgress.clear();
     _totalSizeBytes = 0;
@@ -139,6 +152,7 @@ class DownloadState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _removedDuringLoad = null;
     _progressSubscription?.cancel();
     super.dispose();
   }

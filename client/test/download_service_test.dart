@@ -1,13 +1,43 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
+import 'package:open_music_player/core/cache/playback_cache_manager.dart';
 import 'package:open_music_player/core/download/download_service.dart';
+import 'package:open_music_player/core/download/download_state.dart';
 import 'package:open_music_player/shared/models/models.dart';
 
 import 'support/fake_offline_download_store.dart';
+import 'support/fake_playback_cache_store.dart';
+
+class _DownloadDb extends FakeOfflineDownloadStore {
+  int listReads = 0;
+  Future<void> Function()? afterListRead;
+  Future<void> Function()? beforeFailure;
+
+  @override
+  Future<void> updateDownloadStatus(
+    int trackId,
+    DownloadStatus status, {
+    double? progress,
+    String? error,
+  }) async {
+    if (status == DownloadStatus.failed) await beforeFailure?.call();
+    await super.updateDownloadStatus(trackId, status,
+        progress: progress, error: error);
+  }
+
+  @override
+  Future<List<DownloadedTrack>> getAllDownloadedTracks() async {
+    listReads++;
+    final rows = await super.getAllDownloadedTracks();
+    await afterListRead?.call();
+    return rows;
+  }
+}
 
 void main() {
   late Directory tempDir;
@@ -63,13 +93,14 @@ void main() {
     });
   }
 
-  AudioArtifactDownloader writeBytes(int count) {
+  AudioArtifactDownloader writeBytes(int count, {List<String>? transfers}) {
     return (
       String url,
       String destinationPath, {
       CancelToken? cancelToken,
       void Function(int received, int total)? onProgress,
     }) async {
+      transfers?.add(destinationPath);
       await File(destinationPath).writeAsBytes(List.filled(count, 0x41));
       onProgress?.call(count, count);
     };
@@ -526,6 +557,257 @@ void main() {
         ),
       );
       expect(store.downloads, isEmpty);
+    });
+  });
+
+  group('download projection', () {
+    late _DownloadDb db;
+    late DownloadService svc;
+    late List<String> transfers;
+
+    setUp(() {
+      db = _DownloadDb();
+      store = db;
+      transfers = [];
+      svc = service(downloader: writeBytes(100, transfers: transfers));
+      addTearDown(svc.dispose);
+    });
+
+    Future<void> whenLoaded(DownloadState state) {
+      final loaded = Completer<void>();
+      state.addListener(() {
+        if (!state.isLoading && !loaded.isCompleted) loaded.complete();
+      });
+      return loaded.future.timeout(const Duration(seconds: 5));
+    }
+
+    for (final damage in ['missing', 'truncated']) {
+      test('exact deck lookup retires only the $damage device download',
+          () async {
+        await svc.downloadTracks([makeTrack(1), makeTrack(2)]);
+        final state = DownloadState(downloadService: svc, db: db);
+        addTearDown(state.dispose);
+        await whenLoaded(state);
+        expect(state.downloadedTrackIds, {1, 2});
+        expect(state.totalSizeBytes, 200);
+        final reads = db.listReads;
+        final artifact = File(db.downloads[1]!.localPath);
+        if (damage == 'missing') {
+          await artifact.delete();
+        } else {
+          await artifact.writeAsBytes([0x41]);
+        }
+        final cache = PlaybackCacheManager(
+          store: FakePlaybackCacheStore(),
+          explicitDownloads: svc,
+          cacheDirectoryProvider: () async => '${tempDir.path}/cache',
+          downloader: writeBytes(100),
+        );
+        final bytes = List.filled(100, 0x41);
+        final updates = <Set<int>>[];
+        state.addListener(() => updates.add(state.downloadedTrackIds));
+        final lease = await cache.acquireExactStored(
+          SignedAudioDescriptor(
+            trackId: 1,
+            url: 'https://fixture.invalid/1.mp3',
+            expiresAt: DateTime.now().add(const Duration(minutes: 1)),
+            sizeBytes: 100,
+            sourceSha256: 'sha256:${sha256.convert(bytes)}',
+          ),
+          CancelToken(),
+        );
+        expect(lease, isNotNull);
+        addTearDown(lease!.release);
+        expect(await File(lease.localPath).readAsBytes(), bytes);
+        expect(db.downloads[1]!.status, DownloadStatus.failed);
+        expect(state.downloadedTrackIds, {2});
+        expect(state.totalSizeBytes, 100);
+        expect(state.isDownloading(1), isFalse);
+        expect(updates, [
+          {2}
+        ]);
+        expect(db.listReads, reads, reason: 'no full scan on invalidation');
+        expect(db.libraryTrackIds, {1, 2});
+      });
+    }
+
+    test('stale validation cannot revoke a completed replacement', () async {
+      final track = makeTrack(1);
+      final old = File('${tempDir.path}/1.mp3');
+      await old.writeAsBytes([1, 2]);
+      db.downloads[1] = DownloadedTrack(
+        trackId: 1,
+        localPath: old.path,
+        fileSizeBytes: 2,
+        status: DownloadStatus.completed,
+        downloadedAt: DateTime.utc(2025),
+      );
+      final captured = Completer<void>();
+      final resume = Completer<void>();
+      db.afterListRead = () async {
+        db.afterListRead = null;
+        captured.complete();
+        await resume.future;
+      };
+      final validation = svc.validateStoredArtifacts();
+      try {
+        await captured.future.timeout(const Duration(seconds: 5));
+        await svc.retryDownload(track);
+        expect(db.downloads[1]!.fileSizeBytes, 100);
+      } finally {
+        resume.complete();
+        await validation;
+      }
+      expect(db.downloads[1]!.status, DownloadStatus.completed);
+      expect(await svc.localAudioPath(1), old.path);
+      expect(await old.length(), 100);
+    });
+
+    const deadline = Duration(seconds: 5);
+
+    Future<void> holdDowngrade(Future<void> Function() whileHeld,
+        {bool fail = false}) async {
+      await svc.downloadTrack(makeTrack(1));
+      final artifact = File(db.downloads[1]!.localPath);
+      await artifact.writeAsBytes([1, 2]);
+      final entered = Completer<void>();
+      final resume = Completer<void>();
+      db.beforeFailure = () async {
+        db.beforeFailure = null;
+        entered.complete();
+        await resume.future;
+        if (fail) throw StateError('downgrade failed');
+      };
+      final validation = expectLater(
+          svc.localAudioPath(1), fail ? throwsStateError : completion(isNull));
+      try {
+        await entered.future.timeout(deadline);
+        // Cleanup passed the identity check and unlinked the old file, but
+        // the track-ID-only status update has not committed yet.
+        expect(await artifact.exists(), isFalse);
+        transfers.clear();
+        await whileHeld();
+      } finally {
+        resume.complete();
+        await validation.timeout(deadline);
+      }
+    }
+
+    test('retry cannot overtake a held downgrade on the same track', () async {
+      late Future<void> retry;
+      late DownloadedTrack original;
+      late DownloadedTrack observed;
+      await holdDowngrade(() async {
+        original = db.downloads[1]!;
+        retry = svc.retryDownload(makeTrack(1));
+        expect(svc.retryDownload(makeTrack(1)), same(retry));
+        expect(svc.isDownloading(1), isTrue);
+        await svc.downloadTrack(makeTrack(2)).timeout(deadline);
+        expect(await svc.isDownloaded(2), isTrue);
+        observed = db.downloads[1]!;
+        // If a replacement got through, let it finish before the stale write.
+        if (!identical(observed, original)) await retry.timeout(deadline);
+      });
+      await retry.timeout(deadline);
+      expect(db.downloads[1]!.status, DownloadStatus.completed);
+      expect(observed, same(original));
+      expect(transfers,
+          ['${tempDir.path}/2.mp3.part', '${original.localPath}.part']);
+      expect(await svc.localAudioPath(1), original.localPath);
+      expect(
+          await File(original.localPath).readAsBytes(), List.filled(100, 0x41));
+      expect(await File('${original.localPath}.part').exists(), isFalse);
+    });
+
+    test('cancelling a queued retry still reports the invalid copy', () async {
+      late Future<void> retry;
+      late Future<DownloadProgress> invalidation;
+      await holdDowngrade(() async {
+        invalidation = svc.progressStream.first;
+        retry = svc.retryDownload(makeTrack(1));
+        svc.cancelDownload(1);
+      });
+      await retry.timeout(deadline);
+      expect(transfers, isEmpty);
+      expect(svc.isDownloading(1), isFalse);
+      expect(db.downloads[1]!.status, DownloadStatus.failed);
+      expect(
+          (await invalidation.timeout(deadline)).status, DownloadStatus.failed);
+    });
+
+    test('a cancelled queued retry cannot retire its successor', () async {
+      late Future<void> cancelled;
+      late Future<void> replacement;
+      late Future<DownloadProgress> terminal;
+      await holdDowngrade(() async {
+        terminal = svc.progressStream
+            .firstWhere((event) => event.status != DownloadStatus.downloading);
+        cancelled = svc.retryDownload(makeTrack(1));
+        svc.cancelDownload(1);
+        replacement = svc.retryDownload(makeTrack(1));
+      });
+      await cancelled.timeout(deadline);
+      final stillActive = svc.isDownloading(1);
+      await replacement.timeout(deadline);
+      expect(replacement, isNot(same(cancelled)));
+      expect(stillActive, isTrue);
+      expect(transfers, ['${tempDir.path}/1.mp3.part']);
+      expect(svc.isDownloading(1), isFalse);
+      expect(await svc.isDownloaded(1), isTrue);
+      expect(
+          (await terminal.timeout(deadline)).status, DownloadStatus.completed);
+    });
+
+    test('delete cancels a retry waiting behind a downgrade', () async {
+      late Future<void> retry;
+      late Future<void> deletion;
+      await holdDowngrade(() async {
+        retry = svc.retryDownload(makeTrack(1));
+        deletion = svc.deleteDownload(1);
+      });
+      await Future.wait([retry, deletion]).timeout(deadline);
+      expect(transfers, isEmpty);
+      expect(svc.isDownloading(1), isFalse);
+      expect(db.downloads, isEmpty);
+      expect(await tempDir.list().toList(), isEmpty);
+    });
+
+    test('a failed downgrade releases a waiting retry', () async {
+      late Future<void> retry;
+      await holdDowngrade(() async {
+        retry = svc.retryDownload(makeTrack(1));
+      }, fail: true);
+      await retry.timeout(deadline);
+      expect(svc.isDownloading(1), isFalse);
+      expect(await svc.isDownloaded(1), isTrue);
+      expect(db.downloads[1]!.error, isNull);
+    });
+
+    test('an older list read cannot restore an invalidated download', () async {
+      await svc.downloadTracks([makeTrack(1), makeTrack(2)]);
+      final captured = Completer<void>();
+      final resume = Completer<void>();
+      db.afterListRead = () async {
+        // The first read validates the files; the second publishes the list.
+        if (db.listReads == 2) {
+          captured.complete();
+          await resume.future;
+        }
+      };
+      final state = DownloadState(downloadService: svc, db: db);
+      addTearDown(state.dispose);
+      final loaded = whenLoaded(state);
+      try {
+        await captured.future.timeout(const Duration(seconds: 5));
+        await File(db.downloads[1]!.localPath).delete();
+        expect(await svc.localAudioPath(1), isNull);
+      } finally {
+        resume.complete();
+      }
+      await loaded;
+      expect(state.downloadedTrackIds, {2});
+      expect(state.totalSizeBytes, 100);
+      expect(db.listReads, 2);
     });
   });
 
