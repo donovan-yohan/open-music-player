@@ -56,6 +56,7 @@ class DownloadService implements LocalAudioArtifactResolver {
   Stream<DownloadProgress> get progressStream => _progressController.stream;
 
   final Map<int, _ActiveDownload> _active = {};
+  final Map<int, Future<void>> _trackTails = {};
 
   DownloadService({
     required OfflineDownloadStore db,
@@ -77,13 +78,31 @@ class DownloadService implements LocalAudioArtifactResolver {
     return downloadDir.path;
   }
 
+  // The row, final path and .part path are all reused by the next attempt.
+  // Wait for the previous writer to finish, not for it to succeed.
+  Future<void> _mutateTrack(int trackId, Future<void> Function() action) {
+    final previous = _trackTails[trackId];
+    late final Future<void> next;
+    next = _swallow(previous).then((_) => action()).whenComplete(() {
+      if (identical(_trackTails[trackId], next)) _trackTails.remove(trackId);
+    });
+    _trackTails[trackId] = next;
+    return next;
+  }
+
   Future<void> downloadTrack(Track track) {
     final existing = _active[track.id];
-    if (existing != null) {
+    if (existing != null && !existing.token.isCancelled) {
       return existing.done; // Already downloading; share the in-flight future.
     }
     final cancelToken = CancelToken();
-    final future = _runDownload(track, cancelToken);
+    final future = _mutateTrack(track.id, () async {
+      if (!cancelToken.isCancelled) await _runDownload(track, cancelToken);
+    }).whenComplete(() {
+      if (identical(_active[track.id]?.token, cancelToken)) {
+        _active.remove(track.id);
+      }
+    });
     _active[track.id] = _ActiveDownload(cancelToken, future);
     return future;
   }
@@ -189,8 +208,6 @@ class DownloadService implements LocalAudioArtifactResolver {
     } catch (e) {
       await progressPersistence;
       await _failDownload(track.id, partPath, e.toString());
-    } finally {
-      _active.remove(track.id);
     }
   }
 
@@ -272,12 +289,12 @@ class DownloadService implements LocalAudioArtifactResolver {
     _active.clear();
   }
 
-  Future<void> deleteDownload(int trackId) async {
+  Future<void> deleteDownload(int trackId) {
     cancelDownload(trackId);
-    // Wait out any in-flight transfer so a near-complete download cannot rename
-    // its artifact back onto disk after we delete it (orphan file).
-    await _swallow(_active[trackId]?.done);
+    return _mutateTrack(trackId, () => _deleteDownload(trackId));
+  }
 
+  Future<void> _deleteDownload(int trackId) async {
     final download = await _db.getDownloadedTrack(trackId);
     if (download != null) {
       await _deleteFileQuietly(download.localPath);
@@ -437,7 +454,7 @@ class DownloadService implements LocalAudioArtifactResolver {
     try {
       await future;
     } catch (_) {
-      // The in-flight download reports its own outcome; we only need it done.
+      // The previous writer reports its own outcome; we only need it done.
     }
   }
 
@@ -449,31 +466,33 @@ class DownloadService implements LocalAudioArtifactResolver {
     String error, {
     required bool deleteArtifact,
   }) async {
-    // A retry can replace the row (and reuse its path) during filesystem IO.
     final trackId = download.trackId;
-    final current = await _db.getDownloadedTrack(trackId);
-    if (_active.containsKey(trackId) ||
-        current == null ||
-        current.status != download.status ||
-        current.downloadedAt != download.downloadedAt ||
-        current.localPath != download.localPath ||
-        current.fileSizeBytes != download.fileSizeBytes) {
-      return;
-    }
-    if (deleteArtifact) {
-      await _deleteFileQuietly(download.localPath);
-      if (_active.containsKey(trackId)) return;
-      await _deleteFileQuietly('${download.localPath}.part');
-      if (_active.containsKey(trackId)) return;
-    }
-    await _db.updateDownloadStatus(
-      trackId,
-      DownloadStatus.failed,
-      error: error,
-    );
-    if (!_active.containsKey(trackId) && !_progressController.isClosed) {
-      _emitProgress(trackId, 0, DownloadStatus.failed, error: error);
-    }
+    if (_active.containsKey(trackId)) return;
+    await _mutateTrack(trackId, () async {
+      // Recheck the snapshot inside the same turn as cleanup and commit.
+      final current = await _db.getDownloadedTrack(trackId);
+      if (current == null ||
+          current.status != download.status ||
+          current.downloadedAt != download.downloadedAt ||
+          current.localPath != download.localPath ||
+          current.fileSizeBytes != download.fileSizeBytes) {
+        return;
+      }
+      if (deleteArtifact) {
+        await _deleteFileQuietly(download.localPath);
+        await _deleteFileQuietly('${download.localPath}.part');
+      }
+      await _db.updateDownloadStatus(
+        trackId,
+        DownloadStatus.failed,
+        error: error,
+      );
+      final retry = _active[trackId];
+      if ((retry == null || retry.token.isCancelled) &&
+          !_progressController.isClosed) {
+        _emitProgress(trackId, 0, DownloadStatus.failed, error: error);
+      }
+    });
   }
 
   Future<void> _deleteFileQuietly(String path) => deleteFileQuietly(path);
