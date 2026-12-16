@@ -85,7 +85,10 @@ class SharedMediaRowCallersContract(unittest.TestCase):
                       'LocalPinnableContainer.current', 'onDispose {cancel()}',
                       '"Move earlier"', '"Move later"', '"Remove from playlist"']:
             self.assertIn(token, text)
-        self.assertIn('supporting="${index+1}"', text)
+        self.assertNotIn('supporting="${index+1}"', text)
+        grip = between(text, 'contentDescription="Reorder ${row.title}"', 'DropdownMenu(expanded=')
+        self.assertIn('Position ${index+1} of ${rows.size}', grip)
+        self.assertIn('Text("#${index+1}"', grip)
         self.assertLess(text.index('SoundQMediaRow('), text.index('CompositionLocalProvider(LocalViewConfiguration'),
                         'artwork must remain flush to the leading edge, grip follows it')
 
