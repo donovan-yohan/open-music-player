@@ -61,9 +61,13 @@ class PlaylistManagementRepository internal constructor(
         mutable.value = mutable.value.copy(loading = false)
     }
     @Synchronized fun retire() { route = null; operation = null; confirmation = null; batchConfirmation = null; intent++; readVersion++; mutable.value = PlaylistManagementState() }
-    @Synchronized fun capture(owner: PlaylistManagementRoute): PlaylistManagementTarget? {
+    @Synchronized fun capture(owner: PlaylistManagementRoute): PlaylistManagementTarget? =
+        if (available()) captureMenu(owner) else null
+
+    // An unresolved edit blocks management writes, not separately admitted source sync.
+    @Synchronized internal fun captureMenu(owner: PlaylistManagementRoute): PlaylistManagementTarget? {
         val value = detail.managementDetail() ?: return null
-        if (!owns(owner) || !value.canManage || !available()) return null
+        if (!owns(owner) || !value.canManage) return null
         return PlaylistManagementTarget(owner, value, intent, detail.managementVersion())
     }
     private fun available() = !mutable.value.loading && mutable.value.outcome != MutationOutcome.Pending &&
@@ -285,6 +289,8 @@ class PlaylistManagementRepository internal constructor(
 class PlaylistManagementActions(private val repository: PlaylistManagementRepository, private val enqueue: (() -> Unit) -> Unit) {
     private val route = repository.enter()
     fun capture() = route?.let(repository::capture)
+    internal fun captureMenu() = route?.let(repository::captureMenu)
+    internal fun ownsMenu(target: PlaylistManagementTarget) = route === target.route && captureMenu()?.detail === target.detail
     fun askDelete(target: PlaylistManagementTarget) = repository.askDelete(target)
     fun cancelDelete(value: PlaylistDeleteConfirmation) = repository.cancelDelete(value)
     fun confirmDelete(value: PlaylistDeleteConfirmation) { repository.confirmDelete(value)?.let(enqueue) }

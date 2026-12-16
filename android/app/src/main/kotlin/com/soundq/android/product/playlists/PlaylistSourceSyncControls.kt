@@ -2,6 +2,7 @@ package com.soundq.android.product.playlists
 import androidx.compose.runtime.Composable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
+import com.soundq.android.data.playlists.PlaylistId
 import com.soundq.android.data.playlists.PlaylistSourceSyncState
 import com.soundq.android.data.playlists.SourceSyncSaveFailure
 import com.soundq.designsystem.*
@@ -11,7 +12,9 @@ class PlaylistSourceSyncUi(
     val writeReady: Boolean,
     val onSync: () -> Unit,
     val onRead: () -> Unit,
-)
+) {
+    fun offersSync(id: PlaylistId) = state.playlist==id && state.observation?.eligible==true && !state.uncertain
+}
 
 @Composable fun PlaylistSourceSyncControls(state:PlaylistSourceSyncState,onSync:()->Unit,onRead:()->Unit,writeReady:Boolean=false) {
  val source=state.observation

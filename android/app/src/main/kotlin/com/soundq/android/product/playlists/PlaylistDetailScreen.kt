@@ -85,6 +85,9 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
         }
     }}}
     val target = actions?.capture()
+    val menuTarget = target ?: actions?.captureMenu()?.takeIf {
+        it.detail === state.detail && sourceSync?.offersSync(it.playlist.id)==true && sourceSync.writeReady
+    }
     val orderTarget=orderActions?.capture()
     val gesture=remember {PlaylistOrderGesture()}
     androidx.activity.compose.BackHandler {if(!gesture.cancel())onBack()}
@@ -121,7 +124,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
                 }
                 songRadio {revealOwner.close();!gesture.cancel()}
                 harmonic {revealOwner.close();!gesture.cancel()}
-                if(actions!=null) SoundQIconButton(SoundQIcon.More,"Playlist actions",{menu=target},Modifier.width(48.dp).fillMaxHeight(),enabled=target!=null,outlined=false)
+                if(actions!=null) SoundQIconButton(SoundQIcon.More,"Playlist actions",{menu=menuTarget},Modifier.width(48.dp).fillMaxHeight(),enabled=menuTarget!=null,outlined=false)
             }
             SoundQDivider(Modifier.align(androidx.compose.ui.Alignment.BottomCenter))
         }

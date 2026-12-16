@@ -48,13 +48,12 @@ import com.soundq.android.product.SongActionRow
         val row=Modifier.mediaRowBottomRule()
         SongActionRow("Rename playlist",onRename,SoundQIcon.Info,value=target.playlist.name,opensDestination=true,enabled=enabled,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
         SongActionRow("Select tracks",onSelect,SoundQIcon.List,value="Remove multiple playlist members",opensDestination=true,enabled=enabled,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
-        if (sourceSync != null && sourceSync.state.playlist == target.playlist.id &&
-            sourceSync.state.observation?.eligible == true && !sourceSync.state.uncertain) {
+        if (sourceSync?.offersSync(target.playlist.id)==true) {
             SongActionRow("Sync source", {
                 onDismiss()
-                if (actions.capture()?.detail === target.detail) sourceSync.onSync()
+                if (actions.ownsMenu(target)) sourceSync.onSync()
             }, SoundQIcon.Retry, value="Update tracks and order from the original playlist",
-                enabled=enabled && sourceSync.writeReady && !sourceSync.state.busy,
+                enabled=actions.ownsMenu(target) && sourceSync.writeReady && !sourceSync.state.busy,
                 modifier=row, horizontalPadding=SoundQ.spacing.gutter)
         }
         SongActionRow("Delete playlist",{actions.askDelete(target)?.let(onDelete)},SoundQIcon.Trash,value="Music stays in your Library",enabled=enabled,destructive=true,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
