@@ -399,6 +399,12 @@ import com.soundq.android.product.preferences.*
                             model.graph.playlistBlend.acceptedPlan(),model.graph.playlistBlend.capture()?.let(model.graph.playlistBlend::canGenerate)==true,
                             model.graph.playlistBlend.capture()?.let(model.graph.playlistBlend::canRecover)==true,model::playPlaylist,
                             {p,index,track,valid->model.quickQueuePlaylist(p,index,track,valid)},revealOwner,harmonicEntry,
+                            songRadio={admit ->
+                                if (playlistDetail.detail === artworkCapture?.detail && artworkCapture != null)
+                                    PlaylistRadioEntry(model, artworkCapture, managementActions, admit) {
+                                        blendForeground && destination == "Playlists" && panel == null && settingsRoutes.isEmpty()
+                                    }
+                            },
                             sourceSync={com.soundq.android.product.playlists.PlaylistSourceSyncControls(playlistSourceSync,{model.harmonicWork(model.graph.playlistSync.start())},{model.harmonicWork(model.graph.playlistSync.refresh())},writeReady=model.graph.playlistSync.canStart())},
                             playback=playback,harmonicFeedback=harmonicFeedback,artwork={track,rowCurrent->com.soundq.android.product.artwork.TrackArtwork(model.graph,artworkCapture?.scope,track.takeIf {it.artwork!=null} ?: model.graph.track(track.id) ?: track,
                                 {rowCurrent()&&artworkCapture?.let {captured->model.graph.playlistDetail.ownsPlayback(captured)&&captured.detail.tracks.any {it===track}}==true},sourceOwner=artworkCapture)})}
@@ -640,6 +646,7 @@ import com.soundq.android.product.preferences.*
                                 else key(capturedFallbackScope) {SoundQSeek(playback.positionMs,playback.durationMs,playback.selectedOccurrence,seekFallback)}
                             },
                             speedCell=speed.cell,speedContent=speed.content,onPlayAlong=playAlong.open,alternateContent=playAlong.content,
+                            leadingAction={if (infoCapture != null) PlayerRadioEntry(model, playback, infoCapture, libraryActions, playerCurrent)},
                             artwork={BoxWithConstraints(Modifier.fillMaxSize()) {
                                 com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,maxWidth,{playerEntry.get()&&panel=="Player"})
                             }})

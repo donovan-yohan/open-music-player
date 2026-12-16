@@ -128,6 +128,13 @@ func (f *fakePlaylistRepo) AddTracks(_ context.Context, playlistID int64, trackI
 	return f.addResult, nil
 }
 
+func (f *fakePlaylistRepo) AddTracksToPrivatePlaylist(ctx context.Context, playlistID int64, trackIDs []int64) (db.AddTracksResult, error) {
+	if f.playlists[playlistID].IsPublic {
+		return db.AddTracksResult{}, db.ErrPlaylistPublic
+	}
+	return f.AddTracks(ctx, playlistID, trackIDs)
+}
+
 func (f *fakePlaylistRepo) RemoveTrack(_ context.Context, playlistID, trackID int64) error {
 	f.removedOne = append(f.removedOne, [2]int64{playlistID, trackID})
 	return f.removeErr

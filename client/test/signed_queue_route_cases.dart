@@ -1492,6 +1492,8 @@ Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
     {AuthState? auth,
     ApiClient? api,
     ApiClient? queueApi,
+    ConnectivityService? connectivity,
+    DownloadState? deviceDownloads,
     ThemeData? theme,
     ValueListenable<DesktopDjBeatGrids>? beatGrids,
     String location = '/queue'}) async {
@@ -1499,7 +1501,7 @@ Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
   final router = createRouter(session)..go(location);
   final commands = CommandRegistry(playbackState: state);
   final queue = QueueProvider(queueApi ?? _RouteQueueApi());
-  final downloads = _RouteDownloads();
+  final downloads = deviceDownloads ?? _RouteDownloads();
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();
   addTearDown(() {
@@ -1514,6 +1516,9 @@ Future<GoRouter> _mountQueue(WidgetTester tester, PlaybackState state,
       child: MultiProvider(
         providers: [
           if (api != null) Provider<ApiClient>.value(value: api),
+          if (connectivity != null)
+            ChangeNotifierProvider<ConnectivityService>.value(
+                value: connectivity),
           if (beatGrids != null)
             ValueListenableProvider<DesktopDjBeatGrids>.value(value: beatGrids),
           ChangeNotifierProvider<AuthState>.value(value: session),

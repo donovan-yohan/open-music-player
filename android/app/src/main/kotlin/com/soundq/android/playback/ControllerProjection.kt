@@ -266,11 +266,14 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         .setMediaId(binding.track.value.toString()).setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(Bundle().apply {
             putString("originalImportOperation",binding.intent.operation.toString());putBoolean("playNext",next);putBoolean("manual",manual);putBoolean("localOnly",true)
         }).build()).build()
-    fun enqueue(track:Track,next:Boolean,localOnly:Boolean=false) {
+    fun enqueue(track:Track,next:Boolean,localOnly:Boolean=false,expectedEpoch:Long?=null) {
         contextIntent++
         val c=controller ?: return
         if(!QueuePolicy.acceptsAppend(c.mediaItemCount,1))return
-        val extras=Bundle().apply {putBoolean("manual",true);putBoolean("playNext",next);putBoolean("localOnly",localOnly)}
+        val extras=Bundle().apply {
+            putBoolean("manual",true);putBoolean("playNext",next);putBoolean("localOnly",localOnly)
+            expectedEpoch?.let {putString("expectedEpoch",it.toString())}
+        }
         val item=MediaItem.Builder().setMediaId(track.id.value.toString()).setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build()).build()
         val origins=(0 until c.mediaItemCount).map {c.getMediaItemAt(it).mediaMetadata.extras?.getBoolean("manual")==true}
         val index=if(next) (c.currentMediaItemIndex+1).coerceIn(0,c.mediaItemCount) else QueuePolicy.manualInsert(origins,c.currentMediaItemIndex)
@@ -614,7 +617,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
                 val reason=extras?.getString("radioReason").takeIf {origin==QueueOrigin.Continuation && !manual}
                 QueueOccurrence(m.mediaId,extras?.getLong("trackId") ?: 0,m.mediaMetadata.title?.toString().orEmpty(),m.mediaMetadata.artist?.toString().orEmpty(),
                     manual,extras?.getLong("durationMs") ?: 0,origin,PlaybackRef.read(extras?.getString("playbackRef")),
-                    RadioReason.entries.firstOrNull {it.wire==reason}?.wire)
+                    RadioReason.entries.firstOrNull {it.wire==reason && it.supports(null)}?.wire)
             }
             projectedRevision=queueRevision
         }

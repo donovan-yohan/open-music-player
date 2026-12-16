@@ -180,7 +180,8 @@ class PlaybackCacheManager {
   /// Acquire a byte-qualified stored rendition without replacing ordinary
   /// Queue's track-keyed row. A differing rendition lives only as a lease.
   Future<PlaybackCacheLease?> acquireExactStored(
-      SignedAudioDescriptor descriptor, CancelToken cancel) async {
+      SignedAudioDescriptor descriptor, CancelToken cancel,
+      {bool Function()? stillCurrent}) async {
     final size = descriptor.sizeBytes;
     final digest = descriptor.sourceSha256;
     if (size == null ||
@@ -192,7 +193,11 @@ class PlaybackCacheManager {
       return null;
     }
     final epoch = _epoch;
-    bool current() => epoch == _epoch && !cancel.isCancelled;
+    bool current() =>
+        epoch == _epoch &&
+        !cancel.isCancelled &&
+        !descriptor.isExpired() &&
+        (stillCurrent?.call() ?? true);
     Future<bool> verified(File file) async =>
         current() &&
         await file.exists() &&
@@ -227,6 +232,24 @@ class PlaybackCacheManager {
           if (!retained) await cached.release();
         }
       }
+      // The Downloads owner can remove or replace its file independently.
+      // Copy into a private lease, then verify that snapshot against the new
+      // signed digest. Never lend the mutable device path to a deck.
+      final downloads = _explicitDownloads;
+      if (downloads != null && current()) {
+        try {
+          final path = await downloads.localAudioPath(descriptor.trackId);
+          if (path != null && current()) {
+            final copy = await _downloadDetached(
+                descriptor, size, cancel, current, verified,
+                local: File(path));
+            if (copy != null) return copy;
+          }
+        } on Exception {
+          // A failed device lookup or concurrent removal is a cache miss.
+        }
+      }
+      if (!current()) return null;
       return await _downloadDetached(
           descriptor, size, cancel, current, verified);
     } catch (_) {
@@ -243,7 +266,8 @@ class PlaybackCacheManager {
       int size,
       CancelToken cancel,
       bool Function() current,
-      Future<bool> Function(File) verified) async {
+      Future<bool> Function(File) verified,
+      {File? local}) async {
     if (!current()) return null;
     String? part;
     try {
@@ -253,10 +277,18 @@ class PlaybackCacheManager {
       final path = p.join(dir, 'exact-${_nextFileId++}.$extension');
       final staged = File(part = '$path.part');
       if (!current()) return null;
-      await _downloader(descriptor.url, staged.path, cancelToken: cancel,
-          onProgress: (received, _) {
-        if (received > size && !cancel.isCancelled) cancel.cancel();
-      });
+      if (local != null) {
+        if (await local.length() != size || !current()) return null;
+        await local
+            .openRead(0, size)
+            .takeWhile((_) => current())
+            .pipe(staged.openWrite());
+      } else {
+        await _downloader(descriptor.url, staged.path, cancelToken: cancel,
+            onProgress: (received, _) {
+          if (received > size && !cancel.isCancelled) cancel.cancel();
+        });
+      }
       if (!await verified(staged)) return null;
       return await _commit(() async {
         final bytes = await _committedRowBytes() +
@@ -501,6 +533,38 @@ class PlaybackCacheManager {
   bool Function() captureQueueSourceEpoch() {
     final epoch = _epoch;
     return () => epoch == _epoch;
+  }
+
+  /// Use the Library signer's exact-source lease, not an ordinary Queue grant.
+  /// The same bounded worker and two-pin lifetime apply to both routes.
+  Future<({PlaybackCacheLease pin, bool Function() current})?>
+      prepareExactLibraryMp3(
+    SignedAudioDescriptor descriptor,
+    CancelToken cancel,
+    bool Function() stillCurrent,
+    Future<int?> Function(String input, String output, int limit) derive,
+  ) async {
+    final uri = Uri.parse(descriptor.url);
+    if (descriptor.librarySourceRevision == null ||
+        audioFileExtension(descriptor) != 'mp3' ||
+        !_md5Tag.hasMatch(descriptor.etag ?? '') ||
+        (descriptor.sizeBytes ?? 0) > 32 * 1024 * 1024 ||
+        !(uri.isScheme('https') ||
+            uri.isScheme('http') &&
+                const {'127.0.0.1', 'localhost', '::1'}.contains(uri.host))) {
+      return null;
+    }
+    final epochCurrent = captureQueueSourceEpoch();
+    bool current() =>
+        epochCurrent() &&
+        !cancel.isCancelled &&
+        !descriptor.isExpired() &&
+        stillCurrent();
+    final input =
+        await acquireExactStored(descriptor, cancel, stillCurrent: current);
+    return input == null
+        ? null
+        : _preparePinnedQueueMp3(descriptor.trackId, input, current, derive);
   }
 
   /// Qualify the exact installed cache row without fetching or replacing it.

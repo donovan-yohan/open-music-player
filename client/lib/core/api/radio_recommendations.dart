@@ -23,18 +23,21 @@ final class RadioRecommendations {
   static const maxSeedTrackIds = 8;
   static const _maxExclusions = 128;
   static const _maxExactWebInteger = 9007199254740991;
+  static bool validMixBpm(num bpm) => bpm.isFinite && bpm >= 30 && bpm <= 300;
   static bool validTrackId(int id) =>
       id > 0 && (!kIsWeb || id <= _maxExactWebInteger);
 
   Future<List<RadioSuggestion>> forPlaylist({
     required SongRadioMode mode,
     required Iterable<int> trackIdsNewestFirst,
+    double? mixBpm,
     required bool Function() stillCurrent,
   }) async {
     final members = trackIdsNewestFirst.toSet();
     if (members.isEmpty || !members.every(validTrackId)) return const [];
     return _fetch(
         mode: mode,
+        mixBpm: mixBpm,
         seeds: members.take(maxSeedTrackIds).toList(),
         excluded: members,
         limit: 5,
@@ -56,6 +59,7 @@ final class RadioRecommendations {
 
   Future<List<RadioSuggestion>> _fetch({
     required SongRadioMode? mode,
+    double? mixBpm,
     required List<int> seeds,
     required Set<int> excluded,
     required int limit,
@@ -70,6 +74,8 @@ final class RadioRecommendations {
       method: 'POST',
       data: {
         if (mode != null) 'mode': mode.name,
+        if (mode == SongRadioMode.mix && mixBpm != null && validMixBpm(mixBpm))
+          'mixBpm': mixBpm,
         'seedTrackIds': seeds,
         'excludeTrackIds': excluded.take(_maxExclusions).toList(),
         'limit': limit,
@@ -105,8 +111,7 @@ final class RadioRecommendations {
       }
       final id = track['id'];
       final bpm = mode == SongRadioMode.mix ? row['bpm'] : null;
-      if (mode == SongRadioMode.mix &&
-          (bpm is! num || !bpm.isFinite || bpm < 30 || bpm > 300)) {
+      if (mode == SongRadioMode.mix && (bpm is! num || !validMixBpm(bpm))) {
         throw const FormatException('Invalid mix tempo');
       }
       final title = track['title'];

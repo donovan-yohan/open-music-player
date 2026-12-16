@@ -134,6 +134,11 @@ void _cachedMp3Cases(TestWidgetsFlutterBinding binding) {
       expect(build.exitCode, 0, reason: '${build.stderr}');
     });
     tearDownAll(() async => root?.delete(recursive: true));
+    if (Platform.isMacOS) {
+      _recommendationDeckCase(binding, dragB: false, decoder: () => probe!);
+      _recommendationDeckCase(binding,
+          dragB: false, decoder: () => probe!, wrongReceipt: true);
+    }
     for (final mode in _Mp3Case.values) {
       _cachedMp3Case(binding, mode, () => probe!);
     }

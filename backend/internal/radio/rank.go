@@ -43,6 +43,8 @@ type Features struct {
 	Mode             string // major/minor fallback when local Camelot is unavailable
 	Favorite         bool
 	Plays            int // non-skipped plays by this listener
+	Skips            int
+	InPlaylist       bool
 }
 
 type Seed struct {

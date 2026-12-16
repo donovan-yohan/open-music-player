@@ -50,6 +50,13 @@ func TestRadioWireRejectsInvalidInputBeforeRepository(t *testing.T) {
 		"null mode":      `{"seedTrackIds":[1],"mode":null}`,
 		"numeric mode":   `{"seedTrackIds":[1],"mode":1}`,
 		"duplicate mode": `{"seedTrackIds":[1],"mode":"mix","mode":"playlist"}`,
+		"v1 tempo":       `{"seedTrackIds":[1],"mixBpm":120}`,
+		"playlist tempo": `{"seedTrackIds":[1],"mode":"playlist","mixBpm":120}`,
+		"null tempo":     `{"seedTrackIds":[1],"mode":"mix","mixBpm":null}`,
+		"string tempo":   `{"seedTrackIds":[1],"mode":"mix","mixBpm":"120"}`,
+		"low tempo":      `{"seedTrackIds":[1],"mode":"mix","mixBpm":29.99}`,
+		"high tempo":     `{"seedTrackIds":[1],"mode":"mix","mixBpm":300.01}`,
+		"repeated tempo": `{"seedTrackIds":[1],"mode":"mix","mixBpm":120,"mixBpm":130}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -58,6 +65,32 @@ func TestRadioWireRejectsInvalidInputBeforeRepository(t *testing.T) {
 				t.Fatalf("status=%d cache=%q body=%s", status, headers.Get("Cache-Control"), out)
 			}
 		})
+	}
+}
+
+func TestRadioLiveMixTempo(t *testing.T) {
+	seeds := []radio.Seed{{Features: radio.Features{BPM: 120}}}
+	pool := []radio.Candidate{
+		{ID: 2, Features: radio.Features{BPM: 120}},
+		{ID: 3, Features: radio.Features{BPM: 132.5}},
+	}
+	for _, tc := range []struct {
+		body string
+		want int64
+	}{
+		{`{"mixBpm":132.5,"mode":"mix","seedTrackIds":[1,4]}`, 3},
+		{`{"mode":"mix","seedTrackIds":[1,4]}`, 2},
+	} {
+		r, err := decodeRadioRequest(strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if matches := r.Matches(seeds, pool); len(matches) != 1 || matches[0].Candidate.ID != tc.want || seeds[0].Features.BPM != 120 {
+			t.Fatalf("wrong tempo or mutated source: %+v %+v", matches, seeds)
+		}
+		if matches := r.Matches([]radio.Seed{{Position: 1, Features: seeds[0].Features}}, pool); len(matches) != 0 {
+			t.Fatal("live tempo bypassed missing first seed")
+		}
 	}
 }
 

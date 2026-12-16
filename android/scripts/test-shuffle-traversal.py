@@ -37,9 +37,9 @@ import androidx.media3.exoplayer.source.ShuffleOrder
 import kotlin.random.Random
 import org.junit.Test
 import org.junit.Assert.*
-private class Bundle(private val manual:Boolean=false,private val origin:String="Context") {fun getBoolean(k:String)=manual;fun getString(k:String)=origin}
+private class Bundle(private val manual:Boolean,private val origin:String,private val playNext:Boolean) {fun getBoolean(k:String)=when(k){"manual"->manual;"playNext"->playNext;else->false};fun getString(k:String)=origin}
 private class Metadata(val extras:Bundle?)
-private class MediaItem(val mediaId:String,val track:Long=1,val manual:Boolean=false,val origin:String=if(manual)"Manual" else "Context") {val mediaMetadata=Metadata(Bundle(manual,origin));class Local(val uri:Uri);val localConfiguration:Local?=Local(Uri("soundq"))}
+private class MediaItem(val mediaId:String,val track:Long=1,val manual:Boolean=false,val origin:String=if(manual)"Manual" else "Context",val playNext:Boolean=false) {val mediaMetadata=Metadata(Bundle(manual,origin,playNext));class Local(val uri:Uri);val localConfiguration:Local?=Local(Uri("soundq"))}
 private class Uri(val scheme:String)
 private object C {const val INDEX_UNSET=-1;const val TIME_UNSET=-9223372036854775807L;const val USAGE_MEDIA=1;const val AUDIO_CONTENT_TYPE_MUSIC=2}
 private object AudioAttributes {class Builder {fun setUsage(i:Int)=this;fun setContentType(i:Int)=this;fun build()=this}}
@@ -110,6 +110,16 @@ class ShuffleTraversalExtractedTest {
   val (p,e)=fixture();val rows=List(5){MediaItem("occ-$it")};p.setMediaItems(rows,2,1700);val source=p.currentMediaItem;val events=e.traversalOnlyEvents
   p.setShuffleModeEnabled(true)
   assertEquals("selected occurrence must be traversal head",2,e.order().first());assertEquals(events+1,e.traversalOnlyEvents);assertNotEquals(listOf(0,1,3,4),e.order().drop(1));assertSame(source,p.currentMediaItem);assertEquals(rows,e.rows);assertEquals(1700L,p.currentPosition);assertTrue(e.playing);assertEquals(0,e.seeks)
+ }
+ @Test fun explicitPlayNextOvertakesLowerIndexManualAtCloneDispatch() {
+  for(playNext in listOf(false,true)) {
+   val (p,e)=fixture();val current=MediaItem("current")
+   p.setMediaItems(listOf(MediaItem("context"),current),1,1700);p.setShuffleModeEnabled(true)
+   p.addMediaItem(0,MediaItem("manual",7,true));assertEquals(listOf(2,0,1),e.dispatched)
+   p.addMediaItem(3,MediaItem("new",7,true,playNext=playNext))
+   assertEquals(if(playNext)listOf(2,3,0,1) else listOf(2,0,3,1),e.dispatched)
+   assertSame(current,p.currentMediaItem);assertEquals(1700L,p.currentPosition);assertTrue(e.playing)
+  }
  }
  @Test fun manualBatchAndSecondRequestPrecedeContextAtActualCloneDispatch() {
   val (p,e)=fixture();p.setMediaItems(List(5){MediaItem("context-$it")},2,1700);p.setShuffleModeEnabled(true)

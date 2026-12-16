@@ -223,7 +223,8 @@ void _manualOccupiedACases(TestWidgetsFlutterBinding binding) {
 }
 
 final class _ManualOccupiedAWire {
-  _ManualOccupiedAWire(this.mode);
+  _ManualOccupiedAWire(this.mode, {this.incomingA = 27});
+  final int incomingA;
   final String mode;
   final calls = <String>[];
   final toneWrites = <(String, int, int, Object?, Object?)>[];
@@ -242,7 +243,7 @@ final class _ManualOccupiedAWire {
     final withTone = mode == 'Queue with Library B';
     final slotA = assignmentA == 0
         ? {'sourceId': 19, 'generation': 5}
-        : {'sourceId': 27, 'generation': 7};
+        : {'sourceId': incomingA, 'generation': 7};
     final b = wire._peerCursor;
     final slotB = {
       'sourceId': b?['sourceId'] ?? 0,
@@ -324,7 +325,7 @@ final class _ManualOccupiedAWire {
         expectSync(args, containsPair('peerGeneration', 6));
         expectSync(args, containsPair('peerPlaying', true));
         expectSync(args, containsPair('peerRevision', 2));
-        expectSync(args, containsPair('sourceId', 27));
+        expectSync(args, containsPair('sourceId', incomingA));
         expectSync(args, containsPair('generation', 7));
         expectSync(args, isNot(contains('vacancyCallbackGeneration')));
         aPath = args['path'] as String;

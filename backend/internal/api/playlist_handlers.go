@@ -28,6 +28,7 @@ type playlistRepository interface {
 	Update(ctx context.Context, playlist *db.Playlist) error
 	Delete(ctx context.Context, id int64) error
 	AddTracks(ctx context.Context, playlistID int64, trackIDs []int64) (db.AddTracksResult, error)
+	AddTracksToPrivatePlaylist(ctx context.Context, playlistID int64, trackIDs []int64) (db.AddTracksResult, error)
 	RemoveTrack(ctx context.Context, playlistID, trackID int64) error
 	RemoveTracks(ctx context.Context, playlistID int64, trackIDs []int64) error
 	ReorderTrack(ctx context.Context, playlistID, trackID int64, newPosition int) error
@@ -386,6 +387,15 @@ func (h *PlaylistHandlers) DeletePlaylist(w http.ResponseWriter, r *http.Request
 
 // AddTracks handles POST /api/v1/playlists/{id}/tracks
 func (h *PlaylistHandlers) AddTracks(w http.ResponseWriter, r *http.Request) {
+	h.addTracks(w, r, false)
+}
+
+// AddTracksToPrivatePlaylist uses a distinct route so older servers cannot ignore the privacy requirement.
+func (h *PlaylistHandlers) AddTracksToPrivatePlaylist(w http.ResponseWriter, r *http.Request) {
+	h.addTracks(w, r, true)
+}
+
+func (h *PlaylistHandlers) addTracks(w http.ResponseWriter, r *http.Request, requirePrivate bool) {
 	userCtx := auth.GetUserFromContext(r.Context())
 	if userCtx == nil {
 		writePlaylistError(w, http.StatusUnauthorized, "UNAUTHORIZED", "not authenticated")
@@ -409,7 +419,7 @@ func (h *PlaylistHandlers) AddTracks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if playlist.UserID != userCtx.UserID {
+	if playlist.UserID != userCtx.UserID || (requirePrivate && playlist.IsPublic) {
 		writePlaylistError(w, http.StatusForbidden, "FORBIDDEN", "not authorized to modify this playlist")
 		return
 	}
@@ -443,8 +453,16 @@ func (h *PlaylistHandlers) AddTracks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	report, err := h.playlistRepo.AddTracks(r.Context(), playlistID, req.TrackIDs)
+	add := h.playlistRepo.AddTracks
+	if requirePrivate {
+		add = h.playlistRepo.AddTracksToPrivatePlaylist
+	}
+	report, err := add(r.Context(), playlistID, req.TrackIDs)
 	if err != nil {
+		if errors.Is(err, db.ErrPlaylistPublic) {
+			writePlaylistError(w, http.StatusForbidden, "FORBIDDEN", "not authorized to modify this playlist")
+			return
+		}
 		var unavailable db.PlaylistTrackUnavailableError
 		if errors.As(err, &unavailable) {
 			writePlaylistError(w, http.StatusBadRequest, "VALIDATION_ERROR", "track not found: "+strconv.FormatInt(unavailable.TrackID, 10))

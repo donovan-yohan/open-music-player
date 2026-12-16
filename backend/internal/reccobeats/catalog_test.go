@@ -1,8 +1,10 @@
 package reccobeats
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -75,6 +77,33 @@ func TestReleaseConsensus(t *testing.T) {
 	} {
 		if c, err := load(f); err == nil || c != nil {
 			t.Errorf("accepted %s", f)
+		}
+	}
+}
+
+func TestReleaseDurationIntersection(t *testing.T) {
+	var e Entry
+	if err := json.Unmarshal([]byte(row), &e); err != nil {
+		t.Fatal(err)
+	}
+	e.Features = append(e.Features, e.Features[0])
+	for _, durations := range [][]int{{281000, 283000}, {283000, 281000}} {
+		e.ReleaseDurationsMS = durations
+		c, err := NewCatalog(slices.Values([]Entry{e}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ms := range []int{280999, 281000, 283000, 283001} {
+			_, ok := c.Lookup(mbid, e.Title, e.Artist, ms)
+			if ok != (ms >= 281000 && ms <= 283000) {
+				t.Errorf("releases %v, lookup %d: got %t", durations, ms, ok)
+			}
+		}
+	}
+	for _, invalid := range [][]int{{}, {281000}, {281000, 0}, {281000, 283934}} {
+		e.ReleaseDurationsMS = invalid
+		if _, err := NewCatalog(slices.Values([]Entry{e})); err == nil {
+			t.Errorf("accepted invalid durations %v", invalid)
 		}
 	}
 }

@@ -37,7 +37,7 @@ import com.soundq.designsystem.*
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.file.Files
-class Bundle {val fields=mutableMapOf<String,Boolean>();fun putBoolean(k:String,v:Boolean){fields[k]=v};fun getBoolean(k:String)=fields[k]?:false}
+class Bundle {val strings=mutableMapOf<String,String>();fun putString(k:String,v:String){strings[k]=v};val fields=mutableMapOf<String,Boolean>();fun putBoolean(k:String,v:Boolean){fields[k]=v};fun getBoolean(k:String)=fields[k]?:false}
 class MediaMetadata(val extras:Bundle?=null)
 class MediaItem(val mediaId:String,val requestMetadata:RequestMetadata=RequestMetadata(),val mediaMetadata:MediaMetadata=MediaMetadata()) {
  class RequestMetadata(val extras:Bundle?=null) {class Builder {var extras:Bundle?=null;fun setExtras(v:Bundle)=apply{extras=v};fun build()=RequestMetadata(extras)}}
@@ -77,6 +77,8 @@ class QuickQueueEffectsExtractedTest {
     assertEquals(listOf("current","9","manual","7","context"),c.items.map {it.mediaId})
     assertFalse(c.playing);assertEquals(2300L,c.position);assertEquals(0,c.currentMediaItemIndex)
     detail.retire();assertFalse(model.quickQueuePlaylist(capture,0,track){true});assertEquals(5,c.mediaItemCount)
+    model.controller.enqueue(track,true,expectedEpoch=44L)
+    assertEquals("44",c.items[1].requestMetadata.extras!!.strings["expectedEpoch"])
    }finally {dir.deleteRecursively()}
   }
  }

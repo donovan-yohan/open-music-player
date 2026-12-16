@@ -90,6 +90,26 @@ func (db *DB) Migrate() error {
 		PRIMARY KEY (user_id,source)
 	);
 
+	-- Background radio work is shared by recording, never by account. The
+	-- admission row survives restarts, including provider throttling and a
+	-- process lost between claiming a recording and publishing its profile.
+	CREATE TABLE IF NOT EXISTS radio_enrichment_gate (
+		singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+		token UUID NOT NULL,
+		next_at TIMESTAMPTZ NOT NULL,
+		revision BIGINT NOT NULL DEFAULT 0
+	);
+	CREATE TABLE IF NOT EXISTS radio_enrichment_cache (
+		mbid UUID PRIMARY KEY,
+		isrcs TEXT[] CHECK (cardinality(isrcs) <= 32 AND octet_length(isrcs::text) <= 512),
+		next_attempt TIMESTAMPTZ NOT NULL,
+		published_at TIMESTAMPTZ,
+		entry TEXT CHECK (octet_length(entry) <= 32768),
+		CHECK ((entry IS NULL) = (published_at IS NULL))
+	);
+	CREATE INDEX IF NOT EXISTS idx_radio_enrichment_recent ON radio_enrichment_cache(published_at DESC, mbid)
+		WHERE entry IS NOT NULL;
+
 	CREATE TABLE IF NOT EXISTS jams (
 		id UUID PRIMARY KEY,
 		owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

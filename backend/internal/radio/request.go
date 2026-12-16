@@ -21,6 +21,16 @@ type Request struct {
 	seeds, exclusions []int64
 	limit             int
 	mode              Mode
+	mixBPM            float64
+}
+
+// WithMixBPM changes the transition target for this request only.
+func (r Request) WithMixBPM(bpm float64) (Request, error) {
+	if r.mode != Mix || !validBPM(bpm) {
+		return Request{}, ErrInvalidRequest
+	}
+	r.mixBPM = bpm
+	return r, nil
 }
 
 func NewModeRequest(seeds, exclusions []int64, limit int, mode Mode) (Request, error) {
