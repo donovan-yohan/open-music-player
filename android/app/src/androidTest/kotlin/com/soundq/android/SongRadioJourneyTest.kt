@@ -82,7 +82,7 @@ class SongRadioJourneyTest {
                     "/api/v1/playlists" -> return reply("""{"data":[${summary()}],"total":1,"limit":20,"offset":0}""")
                     "/api/v1/playlists/41" -> return reply(summary().dropLast(1) + ",\"tracks\":[${members().joinToString(",", transform = ::track)}]}")
                     "/api/v1/playlists/41/source-sync" -> return reply("""{"eligible":true,"bindingId":64}""")
-                    "/api/v1/playlists/41/tracks" -> {
+                    "/api/v1/playlists/41/private-tracks" -> {
                         writes += request.body!!.utf8()
                         added.set(true)
                         return reply("""{"playlist":${summary()},"added":[3],"skipped":[]}""")

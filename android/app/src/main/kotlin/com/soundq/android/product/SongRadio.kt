@@ -207,7 +207,8 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                     SongActionRow(if (source.playlist == null) "Add to playlist" else "Add to this playlist", {
                         if (active()) {
                             if (target != null) {
-                                val work = graph.playlistManagement.addHarmonic(target, track.id, request::current)
+                                val work = graph.playlistManagement.addHarmonic(target, track.id,
+                                    requirePrivateAtWrite = true, admit = request::current)
                                 if (work != null) model.viewModelScope.launch(Dispatchers.IO) { work() }
                                 else notice = "Could not add this song. Check the playlist."
                             } else {

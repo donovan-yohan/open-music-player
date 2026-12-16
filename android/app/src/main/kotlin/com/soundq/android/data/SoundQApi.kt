@@ -659,9 +659,11 @@ class SoundQApi internal constructor(
             if(it.draft!=draft || it.trackCount!=0 || it.durationMs!=0L)throw SafeFailure(SafeFailure.Reason.InvalidResponse)
         }
     }
-    fun addQueuePlaylistTracks(scope: AccountScope, id: com.soundq.android.data.playlists.PlaylistId, tracks: List<TrackId>, valid: () -> Boolean, admit: () -> Boolean): com.soundq.android.data.playlists.PlaylistAddAck {
+    fun addQueuePlaylistTracks(scope: AccountScope, id: com.soundq.android.data.playlists.PlaylistId, tracks: List<TrackId>, valid: () -> Boolean, admit: () -> Boolean, requirePrivate: Boolean = false): com.soundq.android.data.playlists.PlaylistAddAck {
         require(tracks.isNotEmpty())
-        val body=authorized(scope,"/playlists/${id.value}/tracks","POST",buildJsonObject {put("trackIds",buildJsonArray {tracks.forEach {add(it.value)}})},readOnly=false,valid=valid,expectedStatus=200,dispatchValid=admit)
+        // Older servers must refuse a private-only write, not ignore an unknown JSON field.
+        val resource = if (requirePrivate) "private-tracks" else "tracks"
+        val body=authorized(scope,"/playlists/${id.value}/$resource","POST",buildJsonObject {put("trackIds",buildJsonArray {tracks.forEach {add(it.value)}})},readOnly=false,valid=valid,expectedStatus=200,dispatchValid=admit)
         return com.soundq.android.data.playlists.QueuePlaylistJson.add(body,id,tracks)
     }
     fun addPlaylistTrack(scope: AccountScope, id: com.soundq.android.data.playlists.PlaylistId, track: TrackId, valid: () -> Boolean = { true }): com.soundq.android.data.playlists.PlaylistAddAck {

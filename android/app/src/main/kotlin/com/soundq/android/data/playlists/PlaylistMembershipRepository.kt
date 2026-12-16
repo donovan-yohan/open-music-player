@@ -101,7 +101,12 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
         fun current() = synchronized(this) { operation === submit && api.session.current(submit.picker.source.scope) }
         var ack: PlaylistAddAck? = null
         var outcome = MutationOutcome.Confirmed
-        try { ack = api.addQueuePlaylistTracks(submit.picker.source.scope, submit.row.id, listOf(submit.picker.source.track.id), ::current, { current() && owns(submit.picker) && ownsTrack(submit.picker.source) }) }
+        try {
+            ack = api.addQueuePlaylistTracks(submit.picker.source.scope, submit.row.id,
+                listOf(submit.picker.source.track.id), ::current,
+                { current() && owns(submit.picker) && ownsTrack(submit.picker.source) },
+                requirePrivate = submit.picker.source is MembershipSource.Radio)
+        }
         catch (error: Exception) {
             outcome = if (reason(error) == SafeFailure.Reason.Refused) MutationOutcome.Refused else MutationOutcome.Uncertain
         }
@@ -203,7 +208,8 @@ class PlaylistMembershipRepository(private val api: SoundQApi, private val libra
         if (!creationDispatch(op,owner)) return
         try {
             val ack=api.addQueuePlaylistTracks(owner.source.scope,created.id,listOf(owner.source.track.id),{creationAccount(op)},
-                {synchronized(this) {(creationDispatch(op,owner)&&!op.addDispatched).also {if(it)op.addDispatched=true}}})
+                {synchronized(this) {(creationDispatch(op,owner)&&!op.addDispatched).also {if(it)op.addDispatched=true}}},
+                requirePrivate = op.picker.source is MembershipSource.Radio || owner.source is MembershipSource.Radio)
             synchronized(this) {publishCreation(op,receipt.copy(outcome=MutationOutcome.Confirmed,ack=ack,error=null,canContinueCreated=false))}
             admitRead(owner,recover=true)?.let(::read)
         } catch(error:Exception) {creationFailure(op,error)}

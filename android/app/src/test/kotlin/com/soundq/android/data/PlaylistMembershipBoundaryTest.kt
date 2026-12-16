@@ -51,7 +51,25 @@ class PlaylistMembershipBoundaryTest {
         picker.submit(picker.select(second.rows.last())!!); h.drain()
         assertEquals(MutationOutcome.Confirmed, h.repository.state.value.outcome)
         assertEquals(PlaylistId(21), h.repository.state.value.ack!!.playlist.id)
-        assertEquals("POST", f.server.takeRequest(2, TimeUnit.SECONDS)!!.method)
+        val post = f.server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("POST", post.method)
+        assertEquals("/api/v1/playlists/21/private-tracks", post.url.encodedPath)
+    }
+
+    @Test fun radioNeverFallsBackWhenDestinationTurnsPublicOrServerIsOld() {
+        for (code in listOf(403, 404)) HttpsFixture().use { f ->
+            val h = Harness(f)
+            val row = RadioRecommendation(Track(TrackId(7), "Suggested"), RadioReason.CloseTempo, 125.5)
+            val picker = h.route.openRadio(h.session.capture()!!, row) { true }!!
+            f.reply(membershipPage()); picker.reload(); h.drain()
+            f.reply("{}", code)
+            val submit = h.submit(picker); h.drain()
+            assertEquals(MutationOutcome.Refused, h.repository.state.value.outcome)
+            picker.submit(submit); h.drain()
+            assertEquals(3, f.server.requestCount)
+            val post = List(3) { f.server.takeRequest(2, TimeUnit.SECONDS)!! }.single { it.method == "POST" }
+            assertEquals("/api/v1/playlists/41/private-tracks", post.url.encodedPath)
+        }
     }
 
     @Test fun radioPickerCannotBorrowLibraryCaptureOrReplacementSource() = HttpsFixture().use { f ->
