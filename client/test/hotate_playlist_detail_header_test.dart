@@ -297,6 +297,34 @@ void main() {
     return http;
   }
 
+  testWidgets('Smart reorder recovers the persisted order after a details edit',
+      (tester) async {
+    final http = await _pump(tester, empty: false);
+    await tester.tap(find.byKey(const ValueKey('mix_toggle')));
+    await tester.pumpAndSettle();
+    http.failSmartReorder = Completer<void>();
+    await tester.tap(find.byKey(const ValueKey('mix_reorder_button')));
+    await _waitForPost(tester, http, 3, '/api/v1/playlists/7/smart-reorder');
+    await tester.tap(find.byType(PopupMenuButton<String>));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('Edit details'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.enterText(
+        find.widgetWithText(TextFormField, 'Name'), 'Harbour lights');
+    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(http.name, 'Harbour lights');
+    http.failSmartReorder!.complete();
+    await tester.pumpAndSettle();
+    expect(http.requests.last.method, 'GET');
+    expect(find.text('Harbour lights'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('Harbour recording 102')).dy,
+        lessThan(tester.getTopLeft(find.text('Harbour recording 101')).dy));
+  }, variant: _macOS);
+
   for (final reorderFirst in [true, false]) {
     testWidgets(
         'Held radio Add reconciles when reorder finishes ${reorderFirst ? 'first' : 'last'}',
@@ -1166,6 +1194,7 @@ class PlaylistFixtureHttp extends HttpOverrides {
   Completer<void>? holdRemove;
   Completer<void>? deferReorder;
   Completer<void>? holdMix;
+  Completer<void>? failSmartReorder;
   Completer<void>? rejectRefresh;
   Object respond(PlaylistFixtureCall call) {
     if (call.method == 'POST' &&
@@ -1236,6 +1265,13 @@ class PlaylistFixtureHttp extends HttpOverrides {
     }
     if (call.method == 'POST' &&
         call.uri.path == '/api/v1/playlists/7/smart-reorder') {
+      if (failSmartReorder != null) {
+        call.statusCode = 500;
+        return failSmartReorder!.future.then((_) {
+          ids.setAll(0, ids.reversed.toList());
+          return {'code': 'REORDER_FAILED'};
+        });
+      }
       return {
         'order': ids.reversed.toList(),
         'editedSeamsKept': 0,

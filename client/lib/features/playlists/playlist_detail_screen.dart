@@ -834,7 +834,8 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
   /// in the same request, so what is shown here is what was persisted and what
   /// will play — no client-side display ordering.
   Future<void> _smartReorder() async {
-    if (_isMixLoading || !_hasMixEligibleTracks) return;
+    final scope = _detailScope;
+    if (_isMixLoading || !_hasMixEligibleTracks || !scope.isCurrent) return;
     final playlist = _playlist;
     final tracks = playlist?.tracks;
     if (playlist == null || tracks == null) return;
@@ -846,12 +847,11 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
         playlist.id,
         mixPlanId: _mixPlan?.mixPlan?.id,
       );
-      if (!mounted) return;
+      if (!mounted || !scope.isCurrent) return;
       final reordered = !_isLoading && identical(playlist, _playlist)
           ? _tracksInOrder(tracks, result.order)
           : null;
       setState(() {
-        _isMixLoading = false;
         if (reordered != null) {
           _playlist = playlist.copyWith(tracks: reordered);
         }
@@ -879,13 +879,15 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
       // unlinked plan asks the user to reblend first — so render the server's
       // own message verbatim instead of burying it under a generic retry
       // prompt (review finding P1-c, mirroring the seam editor sheet).
-      await _recoverFromFailedReorder(playlist, messenger, error.message);
+      await _recoverFromFailedReorder(scope, messenger, error.message);
     } catch (_) {
       await _recoverFromFailedReorder(
-        playlist,
+        scope,
         messenger,
         'Could not reorder this playlist. Try again.',
       );
+    } finally {
+      if (mounted) setState(() => _isMixLoading = false);
     }
   }
 
@@ -897,25 +899,33 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
   /// stale in either direction. Reload from the server, preserving the mix
   /// view so a transient failure does not tear down blended mode.
   Future<void> _recoverFromFailedReorder(
-    Playlist playlist,
+    AuthSessionScope scope,
     ScaffoldMessengerState messenger,
     String message,
   ) async {
-    if (!mounted) return;
-    setState(() => _isMixLoading = false);
+    if (!mounted || !scope.isCurrent) return;
+    // The GET includes edits made while the reorder was in flight.
+    final beforeRecovery = _playlist;
+    // Pending manual reorders must reconcile if this GET beats their PUT.
+    // An existing full load already owns its generation and loading state.
+    if (!_isLoading) ++_loadGeneration;
     // The reload is best-effort. When it fails too — the same outage that
     // killed the reorder usually kills this call as well — the screen keeps
     // the state it holds, but the user still has to learn why the reorder did
     // not take, so a failed reload must not swallow [message].
     Playlist? reloaded;
     try {
-      reloaded = await _playlistService.getPlaylist(playlist.id);
+      reloaded = await _api.inAuthSession(
+          scope, () => _playlistService.getPlaylist(_playlistId));
     } catch (_) {
       reloaded = null;
     }
-    if (!mounted) return;
+    if (!mounted || !scope.isCurrent) return;
     final loaded = reloaded;
-    if (loaded != null && !_isLoading && identical(playlist, _playlist)) {
+    if (loaded != null &&
+        (_isLoading || !identical(beforeRecovery, _playlist))) {
+      unawaited(_loadPlaylist());
+    } else if (loaded != null) {
       setState(() {
         _playlist = loaded;
         if (loaded.tracks == null || _mixPlanMissingTracks(loaded.tracks!)) {
