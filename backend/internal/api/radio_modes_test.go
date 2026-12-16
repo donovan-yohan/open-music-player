@@ -169,4 +169,16 @@ func TestRadioModesPostgres(t *testing.T) {
 	first(liked)
 	write(`DELETE FROM play_events WHERE user_id=$1`, owner)
 	first(peer)
+
+	// Pending analysis may retain a stale summary. Only the correction is current.
+	write(`UPDATE track_analysis SET status='pending' WHERE track_id=$1`, anchor)
+	seeds, _, err = library.RadioCandidates(ctx, owner, request)
+	if err != nil || len(seeds) != 1 || seeds[0].Features.BPM != 120 || seeds[0].Features.Camelot != "" || seeds[0].Features.Mode != "major" {
+		t.Fatalf("pending BPM correction or catalog mode lost: %+v, %v", seeds, err)
+	}
+	write(`UPDATE track_analysis SET overrides_json='{"camelot":{"value":"9A"}}' WHERE track_id=$1`, anchor)
+	seeds, _, err = library.RadioCandidates(ctx, owner, request)
+	if err != nil || len(seeds) != 1 || seeds[0].Features.BPM != 121 || seeds[0].Features.Camelot != "9A" || seeds[0].Features.Mode != "" {
+		t.Fatalf("pending key correction or catalog tempo lost: %+v, %v", seeds, err)
+	}
 }

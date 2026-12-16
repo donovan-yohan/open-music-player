@@ -92,7 +92,7 @@ List<MixPlanClip>? clipsWithSeamEdit(
   return clips;
 }
 
-class PlaylistDetailScreen extends StatefulWidget {
+class PlaylistDetailScreen extends StatelessWidget {
   final int playlistId;
   final PlaylistService? playlistService;
 
@@ -121,14 +121,27 @@ class PlaylistDetailScreen extends StatefulWidget {
   });
 
   @override
-  State<PlaylistDetailScreen> createState() => _PlaylistDetailScreenState();
+  Widget build(BuildContext context) => _PlaylistDetail(this);
 }
 
-class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
+// GoRouter reuses the page for /playlists/:id. A fresh State per visit makes
+// mounted a lifetime check for every pending operation, even across A → B → A.
+class _PlaylistDetail extends StatefulWidget {
+  _PlaylistDetail(this.screen) : super(key: ValueKey(screen.playlistId));
+
+  final PlaylistDetailScreen screen;
+
+  @override
+  State<_PlaylistDetail> createState() => _PlaylistDetailScreenState();
+}
+
+class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
+  late final int _playlistId = widget.screen.playlistId;
   late final ApiClient _api = ApiClient(storage: SecureStorage());
   late final PlaylistService _playlistService =
-      widget.playlistService ?? PlaylistService(api: _api);
+      widget.screen.playlistService ?? PlaylistService(api: _api);
   late AuthSessionScope _detailScope;
+  int _loadGeneration = 0;
   Playlist? _radioPlaylist;
   int? _addingRadioTrack;
 
@@ -201,7 +214,6 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   }
 
   bool Function() _captureVisiblePlaylistRoute() {
-    final playlistId = widget.playlistId;
     // A shell's leaf can still be current in its own Navigator while the
     // root covers the shell. Capture the actual routes, not GoRouter's
     // match list, which is replaced even on a round trip back to this page.
@@ -213,7 +225,6 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
     return () =>
         mounted &&
-        widget.playlistId == playlistId &&
         origin.isNotEmpty &&
         origin.every((route) => route.isCurrent);
   }
@@ -278,7 +289,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   /// the returned plan in memory; turning it off only changes the local view
   /// — the server-side plan is preserved for later slices.
   Future<void> _toggleMix() async {
-    if (_isMixLoading || !_hasMixEligibleTracks) return;
+    final scope = _detailScope;
+    final playlist = _playlist;
+    bool current() =>
+        mounted &&
+        scope.isCurrent &&
+        !_isLoading &&
+        identical(playlist, _playlist);
+    if (_isMixLoading || !_hasMixEligibleTracks || !current()) return;
     final messenger = ScaffoldMessenger.of(context);
 
     if (_mixEnabled) {
@@ -288,12 +306,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
     setState(() => _isMixLoading = true);
     try {
-      final result = await _playlistService.autoMix(widget.playlistId);
-      if (!mounted) return;
+      final result = await _playlistService.autoMix(_playlistId);
+      if (!current()) return;
       setState(() {
         _mixEnabled = true;
         _mixPlan = result;
-        _isMixLoading = false;
       });
       messenger.showSnackBar(
         AppSnackBar(
@@ -303,13 +320,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         ),
       );
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _isMixLoading = false);
+      if (!current()) return;
       messenger.showSnackBar(
         const AppSnackBar(
           content: Text('Could not blend this playlist. Try again.'),
         ),
       );
+    } finally {
+      if (mounted) setState(() => _isMixLoading = false);
     }
   }
 
@@ -391,8 +409,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
 
     MixPlan saved;
-    if (widget.onSaveMixPlan != null) {
-      saved = await widget.onSaveMixPlan!(plan, clips);
+    if (widget.screen.onSaveMixPlan != null) {
+      saved = await widget.screen.onSaveMixPlan!(plan, clips);
     } else {
       try {
         saved = await _api.updateMixPlan(
@@ -507,50 +525,67 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     return fadeOut == stale.overlapMs;
   }
 
-  @override
-  void didUpdateWidget(PlaylistDetailScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.playlistId != widget.playlistId) {
-      _playlist = null;
-      _isEditMode = _isSelectMode = false;
-      _selection = const PlaylistSelection();
-      _loadPlaylist();
-    }
-  }
-
   Future<void> _loadPlaylist() async {
+    final generation = ++_loadGeneration;
     final scope = _detailScope = _api.captureRequestAuthSession();
-    bool current() =>
-        mounted && identical(scope, _detailScope) && scope.isCurrent;
     setState(() {
       _radioPlaylist = null;
-      _addingRadioTrack = null;
       _isLoading = true;
       _error = null;
     });
 
+    Playlist? playlist;
+    String? error;
     try {
-      final playlist = await _playlistService.getPlaylist(widget.playlistId);
-      if (!current()) return;
-      setState(() {
+      playlist = await _api.inAuthSession(
+          scope, () => _playlistService.getPlaylist(_playlistId));
+    } catch (e) {
+      error = e.toString();
+    }
+    if (!mounted || generation != _loadGeneration) return;
+    // A failed refresh retires this account but still owes the current load
+    // an exit. A different sign-in or sign-out owns its own presentation.
+    if (!scope.isCurrent) {
+      if (!scope.wasRetiredByFailedRefresh) return;
+      playlist = null;
+      error = 'Sign in again to load this playlist.';
+    }
+    setState(() {
+      if (playlist != null || !scope.isCurrent) {
         _playlist = playlist;
         _mixEnabled = false;
         _mixPlan = null;
-        _isLoading = false;
-      });
-    } catch (e) {
-      if (!current()) return;
-      setState(() {
-        _error = e.toString();
-        _isLoading = false;
-      });
+      }
+      _isLoading = false;
+      _error = error;
+    });
+  }
+
+  // A removal returns the whole playlist. A concurrent Add or reorder may
+  // already have replaced it, so reconcile instead of rolling that edit back.
+  void _applyRemoval(Playlist original, Playlist updated) {
+    if (_isLoading ||
+        !identical(original, _playlist) ||
+        updated.id != _playlistId) {
+      unawaited(_loadPlaylist());
+      return;
     }
+    setState(() {
+      _playlist = updated;
+      _mixEnabled = false;
+      _mixPlan = null;
+    });
   }
 
   Future<void> _removeTrack(Track track) async {
-    if (_playlist == null) return;
-
-    final playlist = _playlist!;
+    final playlist = _playlist;
+    final scope = _detailScope;
+    if (!mounted ||
+        playlist == null ||
+        playlist.id != _playlistId ||
+        !scope.isCurrent) {
+      return;
+    }
     final messenger = ScaffoldMessenger.of(context);
 
     try {
@@ -558,36 +593,22 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         playlist.id,
         [track.id],
       );
-      if (mounted) {
-        setState(() {
-          _playlist = updated;
-          _mixEnabled = false;
-          _mixPlan = null;
-        });
-        messenger.showSnackBar(
-          AppSnackBar(
-            content: Text('Removed "${track.title}"'),
-            action: SnackBarAction(
-              label: 'Undo',
-              onPressed: () async {
-                final messenger = ScaffoldMessenger.of(context);
-                final result =
-                    await _playlistService.addTracks(_playlist!.id, [track.id]);
-                if (mounted && result.hasSkipped && !result.hasAdded) {
-                  messenger.showSnackBar(
-                    AppSnackBar(
-                      content: Text(result.feedbackMessage(playlist.name)),
-                    ),
-                  );
-                }
-                _loadPlaylist();
-              },
-            ),
+      if (!mounted || !scope.isCurrent) return;
+      _applyRemoval(playlist, updated);
+      messenger.showSnackBar(
+        AppSnackBar(
+          content: Text('Removed "${track.title}"'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () async {
+              if (!mounted || !scope.isCurrent) return;
+              await _addTracksToPlaylist([track.id], undo: true);
+            },
           ),
-        );
-      }
+        ),
+      );
     } catch (e) {
-      if (mounted) {
+      if (mounted && scope.isCurrent) {
         messenger.showSnackBar(
           AppSnackBar(content: Text('Failed to remove "${track.title}"')),
         );
@@ -637,7 +658,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     final seeded = seed.bpm != null && seed.camelot != null;
     await HarmonicDiscoverySheet.show(
       context,
-      search: widget.harmonicSearch ?? _searchNearbyTracks,
+      search: widget.screen.harmonicSearch ?? _searchNearbyTracks,
       playlistName: _playlistDisplayName,
       seedBpm: seed.bpm,
       seedCamelot: seed.camelot,
@@ -708,7 +729,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     final picked = await AddTracksSheet.show(
       context,
       playlistName: _playlistDisplayName,
-      loadPage: widget.libraryTrackLoader ?? _loadLibraryPage,
+      loadPage: widget.screen.libraryTrackLoader ?? _loadLibraryPage,
       alreadyInPlaylist: existing,
     );
     if (!mounted || picked == null || picked.isEmpty) return;
@@ -731,20 +752,24 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   /// match and a library pick surface the backend's added/skipped report —
   /// and reload the list behind it — identically.
   Future<void> _addTracksToPlaylist(List<int> trackIds,
-      {bool Function()? stillCurrent}) async {
-    bool current() => mounted && (stillCurrent?.call() ?? true);
+      {bool undo = false}) async {
+    final scope = _detailScope;
+    // Radio admission requires the exact snapshot. Once sent, the write still
+    // needs a readback after a reorder or edit replaces that snapshot.
+    bool current() =>
+        mounted && scope.isCurrent && _playlist?.id == _playlistId;
     if (!current()) return;
     final messenger = ScaffoldMessenger.of(context);
     final playlistName = _playlistDisplayName;
     try {
-      final result = await _playlistService.addTracks(
-        widget.playlistId,
-        trackIds,
-      );
+      final result = await _api.inAuthSession(
+          scope, () => _playlistService.addTracks(_playlistId, trackIds));
       if (!current()) return;
-      messenger.showSnackBar(
-        AppSnackBar(content: Text(result.feedbackMessage(playlistName))),
-      );
+      if (!undo || (result.hasSkipped && !result.hasAdded)) {
+        messenger.showSnackBar(
+          AppSnackBar(content: Text(result.feedbackMessage(playlistName))),
+        );
+      }
       await _loadPlaylist();
     } catch (_) {
       if (!current()) return;
@@ -770,7 +795,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
   /// Removes every selected track in a single batch-remove request.
   Future<void> _removeSelectedTracks() async {
-    if (_playlist == null || _selection.isEmpty) return;
+    final playlist = _playlist;
+    final scope = _detailScope;
+    if (!mounted ||
+        playlist == null ||
+        _selection.isEmpty ||
+        !scope.isCurrent) {
+      return;
+    }
 
     final ids = _selection.selectedIds.toList();
     final messenger = ScaffoldMessenger.of(context);
@@ -778,12 +810,10 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
     try {
       final updated =
-          await _playlistService.batchRemoveTracks(_playlist!.id, ids);
-      if (!mounted) return;
+          await _playlistService.batchRemoveTracks(_playlistId, ids);
+      if (!mounted || !scope.isCurrent) return;
+      _applyRemoval(playlist, updated);
       setState(() {
-        _playlist = updated;
-        _mixEnabled = false;
-        _mixPlan = null;
         _isSelectMode = false;
         _selection = const PlaylistSelection();
       });
@@ -791,7 +821,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         AppSnackBar(content: Text('Removed ${ids.length} tracks')),
       );
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !scope.isCurrent) return;
       messenger.showSnackBar(
         AppSnackBar(content: Text('Failed to $label: $e')),
       );
@@ -804,7 +834,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   /// in the same request, so what is shown here is what was persisted and what
   /// will play — no client-side display ordering.
   Future<void> _smartReorder() async {
-    if (_isMixLoading || !_hasMixEligibleTracks) return;
+    final scope = _detailScope;
+    if (_isMixLoading || !_hasMixEligibleTracks || !scope.isCurrent) return;
     final playlist = _playlist;
     final tracks = playlist?.tracks;
     if (playlist == null || tracks == null) return;
@@ -816,10 +847,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         playlist.id,
         mixPlanId: _mixPlan?.mixPlan?.id,
       );
-      if (!mounted) return;
-      final reordered = _tracksInOrder(tracks, result.order);
+      if (!mounted || !scope.isCurrent) return;
+      final reordered = !_isLoading && identical(playlist, _playlist)
+          ? _tracksInOrder(tracks, result.order)
+          : null;
       setState(() {
-        _isMixLoading = false;
         if (reordered != null) {
           _playlist = playlist.copyWith(tracks: reordered);
         }
@@ -847,13 +879,15 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       // unlinked plan asks the user to reblend first — so render the server's
       // own message verbatim instead of burying it under a generic retry
       // prompt (review finding P1-c, mirroring the seam editor sheet).
-      await _recoverFromFailedReorder(playlist, messenger, error.message);
+      await _recoverFromFailedReorder(scope, messenger, error.message);
     } catch (_) {
       await _recoverFromFailedReorder(
-        playlist,
+        scope,
         messenger,
         'Could not reorder this playlist. Try again.',
       );
+    } finally {
+      if (mounted) setState(() => _isMixLoading = false);
     }
   }
 
@@ -865,25 +899,33 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   /// stale in either direction. Reload from the server, preserving the mix
   /// view so a transient failure does not tear down blended mode.
   Future<void> _recoverFromFailedReorder(
-    Playlist playlist,
+    AuthSessionScope scope,
     ScaffoldMessengerState messenger,
     String message,
   ) async {
-    if (!mounted) return;
-    setState(() => _isMixLoading = false);
+    if (!mounted || !scope.isCurrent) return;
+    // The GET includes edits made while the reorder was in flight.
+    final beforeRecovery = _playlist;
+    // Pending manual reorders must reconcile if this GET beats their PUT.
+    // An existing full load already owns its generation and loading state.
+    if (!_isLoading) ++_loadGeneration;
     // The reload is best-effort. When it fails too — the same outage that
     // killed the reorder usually kills this call as well — the screen keeps
     // the state it holds, but the user still has to learn why the reorder did
     // not take, so a failed reload must not swallow [message].
     Playlist? reloaded;
     try {
-      reloaded = await _playlistService.getPlaylist(playlist.id);
+      reloaded = await _api.inAuthSession(
+          scope, () => _playlistService.getPlaylist(_playlistId));
     } catch (_) {
       reloaded = null;
     }
-    if (!mounted) return;
+    if (!mounted || !scope.isCurrent) return;
     final loaded = reloaded;
-    if (loaded != null) {
+    if (loaded != null &&
+        (_isLoading || !identical(beforeRecovery, _playlist))) {
+      unawaited(_loadPlaylist());
+    } else if (loaded != null) {
       setState(() {
         _playlist = loaded;
         if (loaded.tracks == null || _mixPlanMissingTracks(loaded.tracks!)) {
@@ -919,7 +961,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   }
 
   Future<void> _reorderTrack(int oldIndex, int newIndex) async {
-    if (_playlist == null || _playlist!.tracks == null) return;
+    final scope = _detailScope;
+    final generation = _loadGeneration;
+    if (!mounted || !scope.isCurrent || _playlist?.tracks == null) return;
 
     final tracks = List<Track>.from(_playlist!.tracks!);
     final track = tracks.removeAt(oldIndex);
@@ -933,13 +977,17 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
     try {
       await _playlistService.reorderTrack(
-        _playlist!.id,
+        _playlistId,
         trackId: track.id,
         newPosition: newIndex,
       );
+      // An overlapping reload may have read the order before the PUT landed.
+      if (mounted && scope.isCurrent && generation != _loadGeneration) {
+        await _loadPlaylist();
+      }
     } catch (e) {
-      _loadPlaylist();
-      if (mounted) {
+      if (mounted && scope.isCurrent) {
+        _loadPlaylist();
         ScaffoldMessenger.of(context).showSnackBar(
           AppSnackBar(content: Text('Failed to reorder: $e')),
         );
@@ -1370,7 +1418,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         !_isLoading &&
         scope.isCurrent &&
         identical(_playlist, playlist) &&
-        playlist.id == widget.playlistId &&
+        playlist.id == _playlistId &&
         identical(scope, _detailScope);
     bool radioOpen() => ownsPlaylist() && identical(_radioPlaylist, playlist);
     final theme = Theme.of(context);
@@ -1480,14 +1528,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               if (!radioOpen() || _addingRadioTrack != null) return;
               setState(() => _addingRadioTrack = id);
               try {
-                await _api.inAuthSession(
-                    scope,
-                    () =>
-                        _addTracksToPlaylist([id], stillCurrent: ownsPlaylist));
+                await _addTracksToPlaylist([id]);
               } finally {
-                if (mounted && identical(scope, _detailScope)) {
-                  setState(() => _addingRadioTrack = null);
-                }
+                if (mounted) setState(() => _addingRadioTrack = null);
               }
             }),
     ]);
@@ -1588,8 +1631,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         (context, index) {
           final track = tracks[index];
           return QueueSwipeAction(
-            actionKey:
-                Key('playlist_queue_${widget.playlistId}_${track.id}_$index'),
+            actionKey: Key('playlist_queue_${_playlistId}_${track.id}_$index'),
             onAddToQueue: () => _enqueueTrack(track),
             child: TrackTile.fromTrack(
               track,

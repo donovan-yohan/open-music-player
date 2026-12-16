@@ -127,7 +127,11 @@ func TestPlaylistTasteOutweighsTempoForEqualVibe(t *testing.T) {
 	anchor := Features{Vibe: &Vibe{Energy: .6}, BPM: 120}
 	liked := Features{Vibe: anchor.Vibe, Favorite: true, Plays: 1, BPM: 90}
 	pool := []Candidate{{ID: 1, Features: anchor}, {ID: 2, Features: liked}}
-	checkMatches(t, Playlist, []Seed{{Features: anchor}}, pool, []int64{2, 1}, SimilarVibe, SimilarVibe)
+	var seeds []Seed
+	for i := range MaxSeeds {
+		seeds = append(seeds, Seed{Position: i, Features: anchor})
+		checkMatches(t, Playlist, seeds, pool, []int64{2, 1}, SimilarVibe, SimilarVibe)
+	}
 }
 
 func TestBothModesUseRecentHistoryBeyondAnchor(t *testing.T) {
