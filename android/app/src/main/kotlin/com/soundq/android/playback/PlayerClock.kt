@@ -51,6 +51,7 @@ internal class ClockSeekCustody(origin:PlaybackProjection,private val destinatio
 /** Immutable presentation and inverse map. A null clock is deliberately not zero. */
 class PlayerClock internal constructor(
     val elapsedMs:Long?,val totalMs:Long?,val authority:PlaybackClockAuthority?,
+    val songStartsMs:List<Long> = emptyList(),
     private val inverse:(Long)->ClockDestination?={null},
 ) {
     val fraction:Float? get()=totalMs?.takeIf {it>0}?.let {total->elapsedMs?.let {(it.toDouble()/total).coerceIn(0.0,1.0).toFloat()}}
@@ -69,23 +70,27 @@ fun projectPlayerClock(p:PlaybackProjection,mode:PlayerClockMode):PlayerClock {
         return PlayerClock(p.positionMs.coerceAtLeast(0).let {if(total==null)it else minOf(it,total)},total,authority) {target->authority?.let {ClockDestination(it.owner.selected,target)}}
     }
     val spans=authority?.spans ?: return missing()
-    if(spans.isEmpty()||spans.map {it.occurrence}.distinct().size!=spans.size)return missing()
-    val index=spans.indexOfFirst {it.occurrence==p.selectedOccurrence}.takeIf {it>=0} ?: return missing()
-    fun sum(rows:List<ClockSpan>):Long? {
-        var value=0L
-        for(row in rows){val duration=row.durationMs?.takeIf {it>0} ?: return null;if(duration>Long.MAX_VALUE-value)return null;value+=duration}
-        return value
-    }
-    val prefix=sum(spans.take(index))
-    val local=p.positionMs.coerceAtLeast(0).let {cursor->spans[index].durationMs?.takeIf {it>0}?.let {minOf(cursor,it)} ?: cursor}
-    val elapsed=prefix?.let {start->if(local>Long.MAX_VALUE-start)null else start+local}
-    val total=sum(spans)
-    return PlayerClock(elapsed?.let {if(total==null)it else minOf(it,total)},total,authority) {target->
-        if(total==null)null else {
-            var offset=0L
-            val span=spans.firstOrNull {row->val end=offset+requireNotNull(row.durationMs);if(target<end)true else {offset=end;false}}
-            if(span!=null)ClockDestination(span.occurrence,target-offset)
-            else ClockDestination(spans.last().occurrence,requireNotNull(spans.last().durationMs))
+    // One set of half-open intervals drives both the visible cuts and the eventual seek.
+    val seen=HashSet<String>()
+    val starts=ArrayList<Long>(spans.size)
+    var offset:Long?=0L
+    var elapsed:Long?=null
+    for(span in spans) {
+        if(!seen.add(span.occurrence))return missing()
+        val start=offset ?: continue
+        val duration=span.durationMs?.takeIf {it>0}
+        if(span.occurrence==p.selectedOccurrence) {
+            val local=p.positionMs.coerceAtLeast(0).let {if(duration==null)it else minOf(it,duration)}
+            if(local<=Long.MAX_VALUE-start)elapsed=start+local
         }
+        starts+=start
+        offset=duration?.takeIf {it<=Long.MAX_VALUE-start}?.let {start+it}
+    }
+    if(p.selectedOccurrence !in seen)return missing()
+    val total=offset ?: return PlayerClock(elapsed,null,authority)
+    return PlayerClock(elapsed,total,authority,starts) {target->
+        val hit=starts.binarySearch(target)
+        val index=if(hit>=0)hit else -hit-2
+        ClockDestination(spans[index].occurrence,target-starts[index])
     }
 }
