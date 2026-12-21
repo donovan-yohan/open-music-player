@@ -80,6 +80,7 @@ internal class ServerAudioTransfer(
 ) : NativePlaybackSource.Growing(spool.descriptor, length) {
     private val monitor = Object()
     private var available = 0L
+    private var requested = 0L
     @Volatile private var retired = false
     @Volatile private var receipt: EncodedReceipt? = null
     @Volatile var failed = false
@@ -129,20 +130,19 @@ internal class ServerAudioTransfer(
         }
     }
 
-    @Volatile private var needsEnd = false
-    override val waitingForFile get() = needsEnd && !failed && !retired && receipt == null
+    override val waitingForFile get() = synchronized(monitor) {
+        !failed && !retired && requested > available
+    }
 
     override fun awaitBytes(minimum: Long): Long {
         if (minimum !in 0..length) return -1
         return try {
             requireCurrent()
             val result = synchronized(monitor) {
-                // A Seek can supersede this fill without revoking the assignment.
-                // Let the worker sample its own job token even on a stalled socket.
-                if (!failed && !retired && available < minimum) {
-                    if (minimum == length) needsEnd = true
-                    monitor.wait(25)
-                }
+                // Record the current demand, not a high-water mark: a new Seek can
+                // supersede a blocked fill with one already inside the prefix.
+                requested = minimum
+                if (!failed && !retired && available < minimum) monitor.wait(25)
                 available
             }
             requireCurrent()

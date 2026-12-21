@@ -86,7 +86,11 @@ internal class SignedAudioDataSource @JvmOverloads constructor(
         val permit=grants[uri.toString()] ?: throw SafeFailure(SafeFailure.Reason.Retired)
         if(permit.originalOnly)throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
         grant=permit;internalUri=uri
-        graph.session.checkScope(permit.scope)
+        // Remember which opens may fall back, not permission to dispatch after local IO.
+        val online = synchronized(graph.session) {
+            graph.session.checkScope(permit.scope)
+            !permit.localOnly && graph.session.remoteCurrent(permit.scope)
+        }
         graph.downloads.acquireForPlayback(permit.scope,permit.track)?.let {lease ->
             try {
                 if(grants[uri.toString()]!==permit)throw SafeFailure(SafeFailure.Reason.Retired)
@@ -97,19 +101,20 @@ internal class SignedAudioDataSource @JvmOverloads constructor(
             } catch(error:Exception){lease.close();throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}
         }
         // Explicit device copies retain precedence. Temporary bytes never satisfy explicit local-only intent.
-        if(!permit.localOnly&&graph.session.remoteCurrent(permit.scope)&&graph.storagePreferences.state.value.temporaryAudioEnabled)graph.temporaryAudio.acquire(permit.scope,permit.track)?.let {lease ->
+        if(online&&graph.session.remoteCurrent(permit.scope)&&graph.storagePreferences.state.value.temporaryAudioEnabled)graph.temporaryAudio.acquire(permit.scope,permit.track)?.let {lease ->
             try {lease.seek(dataSpec.position);remaining=if(dataSpec.length==C.LENGTH_UNSET.toLong())lease.size-dataSpec.position else minOf(dataSpec.length,lease.size-dataSpec.position);local=lease;return remaining}
             catch(_:Exception){lease.close()}
         }
-        // A local miss is terminal in device-only scope, never descriptor/network fallback.
-        if(permit.localOnly||!graph.session.remoteCurrent(permit.scope))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+        // Only a cancellable playback open can wait for credentials after a miss.
+        if (!online || (calls == null && !graph.session.remoteCurrent(permit.scope)))
+            throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
         val started = System.nanoTime()
         fun active() = current() && grants[uri.toString()] === permit && graph.session.remoteCurrent(permit.scope)
         // Renew at most once, and only before receiving a body. Never double a
         // slow timeout, retry a denied descriptor, or splice two renditions.
         fun retryable() = calls != null && System.nanoTime() - started < 2_000_000_000L && active()
         for(attempt in 0..1) {
-            if (!active()) throw SafeFailure(SafeFailure.Reason.Retired)
+            if (attempt != 0 && !active()) throw SafeFailure(SafeFailure.Reason.Retired)
             val descriptor = try { graph.api.descriptor(permit.scope, permit.track, calls, ::active) }
             catch (e: SafeFailure) {
                 if (attempt == 0 && e.reason in listOf(SafeFailure.Reason.ServiceUnavailable, SafeFailure.Reason.Network) && retryable()) continue

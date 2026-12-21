@@ -172,6 +172,10 @@ class ProductViewModel internal constructor(app:Application,
     }
     internal val controller=graph.controller
     val playback=controller.state
+    // Keep only the signed-out session revision, never account or file details.
+    private val failedLogoutClear=kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+    internal val logoutClearFailure:kotlinx.coroutines.flow.StateFlow<Long?> = failedLogoutClear
+    internal fun dismissLogoutClearFailure(revision:Long) {failedLogoutClear.compareAndSet(revision,null)}
     private var loadedAccount:Pair<String,Long>?=null
     private val mainObserverDispatcher:CoroutineDispatcher=Dispatchers.Main
     private var submitting=false
@@ -187,6 +191,7 @@ class ProductViewModel internal constructor(app:Application,
         }
         viewModelScope.observeAccountState(graph.session) {observation ->
                 val state=observation.state
+                if(observation.revision!=failedLogoutClear.value)failedLogoutClear.value=null
                 mixExchange.retireObsolete()
                 if(state is AuthState.SignedIn) {
                     val owner=state.accountId to observation.revision
@@ -220,9 +225,15 @@ class ProductViewModel internal constructor(app:Application,
         val retired=graph.api.revokeLogout()
         graph.presence.retire();graph.jam.retire()
         graph.localUnlock.retire(graph.session.version())
-        if(cacheClear!=null)viewModelScope.launch(Dispatchers.IO){graph.temporaryAudio.clear(cacheClear)}
         controller.pause()
         viewModelScope.launch(Dispatchers.IO){graph.api.finishLogout(retired)}
+        if(cacheClear!=null) {
+            val revision=retired.intent
+            viewModelScope.launch {
+                val result=withContext(Dispatchers.IO){graph.temporaryAudio.clear(cacheClear)}
+                if(result.failedFiles>0&&graph.session.owns(revision))failedLogoutClear.value=revision
+            }
+        }
     }
     fun submitImport(view:ImportView,draft:ImportDraft) {
         val receipt=graph.imports.claim(view,draft) ?: return
@@ -333,14 +344,25 @@ class ProductViewModel internal constructor(app:Application,
         if(library.value!==expected || expected.loading || expected.error!=null || expected.completeProjection || expected.projectionError)return
         val shared=if(expected.query.liked || expected.query.collection!=null)null else
             graph.library.capturePlayback(expected.rows,0)?.takeIf {it.validPages}
-        if(shared!=null && graph.library.preparedPlayback(shared)==null)viewModelScope.scanLibrary(shared,null).await()
+        if(shared!=null && graph.library.preparedPlayback(shared)==null) {
+            val scan=viewModelScope.scanLibrary(shared,null,projection=true)
+            try {scan.result.await()} finally {scan.leaveProjection()}
+        }
         withContext(Dispatchers.IO){graph.library.completeProjection(expected,shared)}
     }
     // Main owns the in-flight read only. The repository owns the verified metadata;
     // neither a warm read nor a completed Deferred is permission to start playback.
-    private class LibraryScan(val source:Any, private var command:(()->Boolean)?) {
+    private class LibraryScan(val source:Any, private var command:(()->Boolean)?,projection:Boolean) {
         val result=CompletableDeferred<List<Track>?>()
-        @Synchronized fun current()=!result.isCompleted && command?.invoke()!=false
+        // Pause retires a tap, not a mixed browse waiting for the same metadata.
+        private var projections=if(projection)1 else 0
+        @Synchronized fun current()=!result.isCompleted && (projections>0 || command?.invoke()!=false)
+        @Synchronized fun join(projection:Boolean):Boolean {
+            if(!current())return false
+            if(projection)projections++
+            return true
+        }
+        @Synchronized fun leaveProjection(){projections--}
         // captureContextRead retires the previous command. IO must see either the
         // old live command or its replacement, never the gap between the two.
         @Synchronized fun select(controller:ControllerProjection):()->Boolean {
@@ -374,10 +396,10 @@ class ProductViewModel internal constructor(app:Application,
         }
     }
 
-    private fun CoroutineScope.scanLibrary(capture:LibraryRepository.PlaybackCapture,command:(()->Boolean)?):Deferred<List<Track>?> {
+    private fun CoroutineScope.scanLibrary(capture:LibraryRepository.PlaybackCapture,command:(()->Boolean)?,projection:Boolean=false):LibraryScan {
         val pending=libraryScan
-        if(pending!=null && pending.source===capture.source && pending.current())return pending.result
-        val scan=LibraryScan(capture.source,command)
+        if(pending!=null && pending.source===capture.source && pending.join(projection))return pending
+        val scan=LibraryScan(capture.source,command,projection)
         libraryScan=scan
         launch(start=CoroutineStart.UNDISPATCHED) {
             var rows:List<Track>?=null
@@ -392,7 +414,7 @@ class ProductViewModel internal constructor(app:Application,
                 scan.result.complete(rows ?: graph.library.preparedPlayback(capture))
             }
         }
-        return scan.result
+        return scan
     }
 
     fun play(index:Int, expectedRows:List<Track> = library.value.rows){
@@ -405,7 +427,7 @@ class ProductViewModel internal constructor(app:Application,
         rowStart=request
         viewModelScope.launch {
             try {
-                val rows=if(!capture.validPages)null else graph.library.preparedPlayback(capture) ?: scanLibrary(capture,intent).await()
+                val rows=if(!capture.validPages)null else graph.library.preparedPlayback(capture) ?: scanLibrary(capture,intent).result.await()
                 if(!intent()||!graph.library.ownsPlayback(capture))return@launch
                 if(rows==null){controller.contextReadRefused {intent()&&graph.library.ownsPlayback(capture)};return@launch}
                 if(controller.playingLibraryContext(capture,rows))return@launch

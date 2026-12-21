@@ -74,7 +74,7 @@ internal class NativeCallbackPlayer(
     private var acknowledgedPlaying = false
     private var eofCount = 0L
     private var ordinaryDeck = 0
-    private var ordinaryIdentity = 0L
+    @Volatile private var ordinaryIdentity = 0L
     private var ordinaryPlayAlongRevision: String? = null
     private var growingSource: NativePlaybackSource.Growing? = null
     private var playAlongBoundary = 0L
@@ -2213,24 +2213,28 @@ internal class NativeCallbackPlayer(
                 ensureActive()
                 awaitAccess()
                 val original=file as? NativePlaybackSource.BorrowedOriginal
-                val allowResume = allowSavedResume && fromPark == null && position == 0L && explicitSeek == seekAtPreparation && pendingClockSeek() == null
+                val seekAtLoad = explicitSeek
+                val allowResume = allowSavedResume && fromPark == null && position == 0L && seekAtLoad == seekAtPreparation && pendingClockSeek() == null
                 val initialPosition = if(allowResume && original!=null)journal.initialResume(original,grant,ordinaryDeck) else position
                 if(initialPosition!=position){position=initialPosition;acknowledgedSeekPosition=initialPosition}
                 transferred = true
                 val accepted = withContext(NonCancellable) { owner.load(requireNotNull(file), generation, generation, initialPosition, ::current, loadSpeed(item)) }
                 check(current())
                 check(accepted)
-                bindJournal(item,grant,requireNotNull(file),ordinaryDeck,generation,allowResume&&explicitSeek==seekAtPreparation,::current)
+                val resumeStarted = bindJournal(item,grant,requireNotNull(file),ordinaryDeck,generation,allowResume&&explicitSeek==seekAtPreparation,::current)
                 awaitAccess()
                 if (restoredPark === fromPark) restoredPark = null
                 selectedLoaded = true
                 ordinaryPlayAlongRevision = (file as? NativePlaybackSource.OwnedTemporary)?.playAlongRevision
                 growingSource = file as? NativePlaybackSource.Growing
+                // A seek back to the load cursor is already satisfied unless bookmark
+                // restoration started a new traversal while the deck was loading.
+                val stillAtLoad = !resumeStarted && position == initialPosition
                 val clockSeek = pendingClockSeek()
                 if (clockSeek != null) {
-                    clockSeek.loadedAtTarget = initialPosition == clockSeek.target && position == initialPosition
+                    clockSeek.loadedAtTarget = stillAtLoad && initialPosition == clockSeek.target
                     desiredSeek = clockSeek.target.takeUnless { clockSeek.loadedAtTarget }
-                } else desiredSeek = if (position != initialPosition && acknowledgedSeekPosition == null) position else null
+                } else if (explicitSeek == seekAtLoad || stillAtLoad) desiredSeek = null
                 withContext(NonCancellable) { owner.control(7, volume.toDouble(), ::current) }
                 // Play is deferred one main turn so existing focus listener can reject it first.
                 dispatchIntent(generation)
@@ -2272,64 +2276,80 @@ internal class NativeCallbackPlayer(
         slot: Int, identity: Long, current: () -> Boolean, nativeCurrent: () -> Boolean = current,
         source: NativePlaybackSource? = null,
     ): NativeCallbackDeck {
-        var input = source as? NativePlaybackSource.Growing
+        val input = source as? NativePlaybackSource.Growing
         var ready: NativeCallbackDeck? = null
-        while (ready == null) {
-            withTimeoutOrNull(15_000) {
-                while (true) {
-                    check(current())
-                    val snapshot = checkNotNull(owner.snapshot(nativeCurrent))
-                    check(snapshot.error == 0)
-                    val d = snapshot.decks.getOrNull(slot)
-                    if (d != null && d.identity == identity && d.generation == identity) {
-                        check(d.error == 0)
-                        if (d.ready && !d.preparing && d.sourceRate > 0) {
-                            ready = d
-                            break
-                        }
-                    }
-                    if (input?.waitingForFile == true) break
-                    delay(20)
-                }
-            } ?: throw DeckReadinessExpired()
-            if (ready != null) break
-            // A reader that needs the entire file is still acquiring input, not
-            // stuck decoding. Separate that one wait from native readiness. The
-            // transport's per-read timeout and source retirement still apply.
-            val transfer = checkNotNull(input)
-            input = null
-            withTimeoutOrNull(300_000) {
-                while (transfer.waitingForFile) { check(current()); delay(50) }
-            } ?: throw DeckReadinessExpired()
+        suspend fun observe() {
+            check(current())
+            val snapshot = checkNotNull(owner.snapshot(nativeCurrent))
+            check(snapshot.error == 0)
+            val d = snapshot.decks.getOrNull(slot)
+            if (d != null && d.identity == identity && d.generation == identity) {
+                check(d.error == 0)
+                if (d.ready && !d.preparing && d.sourceRate > 0) ready = d
+            }
+            if (ready == null) delay(20)
         }
+        // A large ID3 tag can require several distinct prefix reads before the
+        // first frame. Bound them together, not as a fresh timeout per read.
+        withTimeoutOrNull(300_000) {
+            while (ready == null) {
+                if (input?.waitingForFile == true) {
+                    // The worker may already be fetching ahead of playable PCM.
+                    observe()
+                } else {
+                    withTimeoutOrNull(15_000) {
+                        do { observe() } while (ready == null && input?.waitingForFile != true)
+                    } ?: throw DeckReadinessExpired()
+                }
+            }
+        } ?: throw DeckReadinessExpired()
         return checkNotNull(ready)
     }
 
-    private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,file:NativePlaybackSource,slot:Int,identity:Long,allowResume:Boolean,current:()->Boolean,journalCurrent:()->Boolean=current) {
+    /** True once a bookmark traversal started, even if a newer seek superseded it before acknowledgement. */
+    private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,file:NativePlaybackSource,slot:Int,identity:Long,allowResume:Boolean,current:()->Boolean,journalCurrent:()->Boolean=current): Boolean {
+        val resumeRevision = seekRevision
         val ready=awaitDeckReady(slot,identity,current,source=file)
         while (grant.saving(graph)) { check(current()); delay(20) }
         check(current())
-        val resume=try {journal.bind(item,grant,file,ready,slot,journalCurrent)}catch(failure:Exception){if(grant.device!=null||file is NativePlaybackSource.BorrowedOriginal)throw failure else {check(current());return}}
-        if(allowResume&&resume>0 && file !is NativePlaybackSource.BorrowedOriginal) {
+        val resume=try {journal.bind(item,grant,file,ready,slot,journalCurrent)}catch(failure:Exception){if(grant.device!=null||file is NativePlaybackSource.BorrowedOriginal)throw failure else {check(current());return false}}
+        if(allowResume && resumeRevision == seekRevision && resume > 0 && file !is NativePlaybackSource.BorrowedOriginal) {
             journal.fenceSeek(slot)
             check(journal.beginSeek(slot,2,ready.naturalEnd?.count ?: 0))
-            check(current()&&owner.controlDeck(slot,3,resume.toDouble(),current))
-            val acknowledged=withTimeout(8000) {
-                var d:NativeCallbackDeck?=null
-                while(d==null) {
-                    check(current());val next=owner.snapshot(current)?.decks?.getOrNull(slot)
-                    if(next!=null&&next.identity==identity&&next.generation==identity&&next.ready&&next.traversalRevision>ready.traversalRevision&&kotlin.math.abs(next.positionMs-resume)<=250)d=next
-                    else delay(20)
-                };requireNotNull(d)
-            }
+            val accepted = owner.controlDeck(slot, 3, resume.toDouble()) { resumeRevision == seekRevision && current() }
+            if (resumeRevision != seekRevision) return true
+            check(current() && accepted)
+            val acknowledged = withTimeout(8000) {
+                while (resumeRevision == seekRevision) {
+                    check(current())
+                    val next = owner.snapshot(current)?.decks?.getOrNull(slot)
+                    if (next != null && next.identity == identity && next.generation == identity && next.ready &&
+                        next.traversalRevision > ready.traversalRevision && kotlin.math.abs(next.positionMs - resume) <= 250)
+                        return@withTimeout next
+                    delay(20)
+                }
+                null
+            } ?: return true
+            if (resumeRevision != seekRevision || !current()) return true
             journal.acknowledgeSeek(slot,acknowledged.traversalRevision,acknowledged.positionMs)
             if(slot==ordinaryDeck){position=acknowledged.positionMs;acknowledgedSeekPosition=position}
+            return true
         }
+        return false
     }
 
-    private fun recoveryCurrent(batch: OutputRecoveryBatch): Boolean =
-        !released && batch.generation == epoch && selectedLoaded && assignmentCurrent() &&
-            outputRecovery === batch && error === batch.error
+    private fun recoveryCurrent(batch: OutputRecoveryBatch): Boolean {
+        if (released || batch.generation != epoch || !selectedLoaded || outputRecovery !== batch || error !== batch.error) return false
+        val scope = queueScope
+        val grant = activeGrant
+        if (preview != null || arrangement != null || scope == null || grant == null || grant.device != null) return assignmentCurrent()
+        // Reopening the existing route does not authorize Play. Preserve the actual
+        // recovery result during a same-account save; admitPlay waits for access.
+        return synchronized(graph.session) {
+            assignmentCurrent() || (grants[activeUri] === grant && grant.saving(graph) &&
+                graph.session.discoveryReadState(scope) is DiscoveryReadState.Saving)
+        }
+    }
 
     private fun settleRecovery(batch: OutputRecoveryBatch): Boolean {
         if (--batch.pending != 0 || outputRecovery !== batch) return false
@@ -2362,12 +2382,32 @@ internal class NativeCallbackPlayer(
         lifetime.launch(start = CoroutineStart.UNDISPATCHED) {
             var recovered = false
             val playing: Boolean
+            val ordinary = preview == null && arrangement == null
+            val identity = ordinaryIdentity
+            val traversal = seekRevision
+            val grant = activeGrant
+            val uri = activeUri
+            fun live() = !released && generation == epoch && revision == transportRevision && selectedLoaded
+            // Saving can start after Main dispatch. Suspend only before the owner
+            // enters JNI, then revalidate the same assignment and transport intent.
+            suspend fun admitPlay(): Boolean {
+                if (grant == null || uri == null) return false
+                fun ownsPlay() = live() && intent && !naturalPauseOwed(generation) && identity == ordinaryIdentity &&
+                    traversal == seekRevision && activeGrant === grant && grants[uri] === grant
+                if (grant.device != null) return ownsPlay() && assignmentCurrent()
+                while (true) {
+                    synchronized(graph.session) {
+                        if (!ownsPlay()) return false
+                        if (!grant.saving(graph)) return assignmentCurrent()
+                    }
+                    delay(20)
+                }
+            }
             try {
                 yield()
-                while (!released && generation == epoch && revision == transportRevision && selectedLoaded &&
-                    intent && preview == null && arrangement == null && activeGrant?.saving(graph) == true) delay(20)
-                if (released || generation != epoch || revision != transportRevision || !selectedLoaded) return@launch
-                playing = intent && assignmentCurrent()
+                if (!live()) return@launch
+                playing = intent && (ordinary || assignmentCurrent())
+                if (batch != null && playing && ordinary && !admitPlay()) return@launch
                 if (playing && preview != null && previewStartFence?.await() == false) {
                     if (!released && generation == epoch && revision == transportRevision) fail("Preview audio output could not be prepared")
                     return@launch
@@ -2386,13 +2426,15 @@ internal class NativeCallbackPlayer(
                 !released && generation == epoch && revision == transportRevision && (!playing ||
                     intent && assignmentCurrent() && !naturalPauseOwed(generation))
             }
-            if (!current()) return@launch
+            if (playing && ordinary) {
+                if (!admitPlay()) return@launch
+            } else if (!current()) return@launch
             if (desiredSeek != null) { seekNative(requireNotNull(desiredSeek)); return@launch }
             if (playing) cueApplication?.let { it.resumeRevision = revision; return@launch }
             if (arrangement != null && intent && playback != Player.STATE_READY) return@launch
             val accepted = when {
                 arrangement != null -> owner.arrangement(if (playing) 1 else 2, current = current)
-                playing && preview == null -> owner.playOrdinary(ordinaryDeck, ordinaryIdentity, revision, seekRevision, current)
+                playing && ordinary -> owner.playOrdinary(ordinaryDeck, identity, revision, traversal, ::admitPlay) ?: return@launch
                 else -> owner.controlDeck(ordinaryDeck, if (playing) 1 else 2, current = current)
             }
             if (!accepted && generation == epoch && revision == transportRevision && !naturalPauseOwed(generation)) {

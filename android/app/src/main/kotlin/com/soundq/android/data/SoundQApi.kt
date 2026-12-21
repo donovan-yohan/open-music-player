@@ -1071,6 +1071,9 @@ class SoundQApi internal constructor(
         descriptor(scope, track, null, valid)
 
     internal fun descriptor(scope: AccountScope, track: TrackId, calls: DiscoveryCalls?, valid: () -> Boolean): AudioDescriptor {
+        // A sibling rotation may have withdrawn the bearer during local lookup.
+        // Join its save before selecting credentials, never retry an entered call here.
+        if (calls != null && !calls.awaitPlaybackRead(scope, valid)) throw SafeFailure(SafeFailure.Reason.Retired)
         val body = authorized(scope,"/playback/urls","POST",buildJsonObject { put("trackIds",buildJsonArray { add(track.value) }); put("ttlSeconds",900) },readOnly=true,calls=calls,valid=valid)
         session.checkScope(scope)
         return try {

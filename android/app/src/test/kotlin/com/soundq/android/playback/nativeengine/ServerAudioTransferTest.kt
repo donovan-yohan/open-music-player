@@ -191,6 +191,40 @@ class ServerAudioTransferTest {
         }
     }
 
+    @Test fun readinessWaitsOnlyForTheRequestedPrefixAndNotForTheRemainingBody() {
+        val first = CountDownLatch(1); val next = CountDownLatch(1)
+        val second = CountDownLatch(1); val finish = CountDownLatch(1)
+        val input = Input(audio)
+        input.beforeRead = {
+            when (input.offset) {
+                32_000 -> { first.countDown(); check(next.await(5, TimeUnit.SECONDS)) }
+                64_000 -> { second.countDown(); check(finish.await(5, TimeUnit.SECONDS)) }
+            }
+        }
+        val transfer = ServerAudioTransfer(spool(folder.newFile()), audio.size.toLong(), input, DiscoveryCalls()) {}
+        transfer.start()
+        try {
+            assertTrue(first.await(5, TimeUnit.SECONDS))
+            assertFalse(transfer.waitingForFile)
+            assertEquals(32_000L, transfer.awaitBytes(48_000))
+            assertTrue("The worker needs the next prefix, not EOF", transfer.waitingForFile)
+            next.countDown()
+            assertTrue(second.await(5, TimeUnit.SECONDS))
+            assertFalse(transfer.waitingForFile)
+            assertNull(transfer.contentSha256)
+            assertEquals(64_000L, transfer.awaitBytes(96_000))
+            assertTrue(transfer.waitingForFile)
+            assertEquals(64_000L, transfer.awaitBytes(1))
+            assertFalse(transfer.waitingForFile)
+            transfer.awaitBytes(audio.size.toLong())
+            assertTrue(transfer.waitingForFile)
+            transfer.revoke()
+            assertFalse(transfer.waitingForFile)
+        } finally {
+            next.countDown(); finish.countDown(); assertTrue(transfer.release())
+        }
+    }
+
     @Test fun fullLengthAndHashWaitForCloseAndRetireBeforeUnlink() {
         val closing = CountDownLatch(1); val finish = CountDownLatch(1)
         val input = Input(audio)

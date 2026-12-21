@@ -57,7 +57,7 @@ class OrdinaryTransferJourneyTest {
     @After fun finish() {
         release.countDown()
         if (::original.isInitialized) server.dispatcher = original
-        if (::model.isInitialized) compose.runOnIdle { model.controller.pause() }
+        compose.retireOrdinarySession(app)
     }
 
     private fun tap(id: Int) {
@@ -70,7 +70,7 @@ class OrdinaryTransferJourneyTest {
         var observed: JSONObject? = null
         compose.waitUntil(5000) {
             val sample = JSONObject(diagnostics.invoke(app.callbackPlayer) as String)
-            if (!sample.getBoolean("coherent")) return@waitUntil false
+            if (!sample.optBoolean("coherent")) return@waitUntil false
             observed = sample.getJSONArray("decks").getJSONObject(slot)
             condition(requireNotNull(observed))
         }
@@ -129,7 +129,9 @@ class OrdinaryTransferJourneyTest {
 
     @Test fun finiteFallbackDoesNotSpendTheDecoderDeadlineOnNetworkInput() = slowTransfer(Encoding.Finite)
 
-    private enum class Encoding { Gapless, Untagged, Finite }
+    @Test fun slowId3PrefixDoesNotSpendTheDecoderDeadlineBeforeTheFirstFrame() = slowTransfer(Encoding.Padded)
+
+    private enum class Encoding { Gapless, Untagged, Finite, Padded }
 
     private fun slowTransfer(encoding: Encoding) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -137,6 +139,15 @@ class OrdinaryTransferJourneyTest {
         check(String(fixture, 80, 4, Charsets.US_ASCII) == "Info" && String(fixture, 200, 4, Charsets.US_ASCII) == "Lavc")
         val long = when (encoding) {
             Encoding.Gapless -> fixture
+            Encoding.Padded -> {
+                // Add 1 MiB of legal ID3v2.4 padding, preserving the original MPEG bytes.
+                check(fixture.copyOfRange(6, 10).contentEquals(byteArrayOf(0, 0, 0, 34)))
+                ByteArray(fixture.size + 1_048_576).also {
+                    fixture.copyInto(it, endIndex = 44)
+                    it[7] = 64 // Synchsafe size: 1 MiB + 34.
+                    fixture.copyInto(it, destinationOffset = 44 + 1_048_576, startIndex = 44)
+                }
+            }
             // Strip the ID3 and metadata frame. The remaining 767 frames are untrimmed.
             Encoding.Untagged -> fixture.copyOfRange(1088, fixture.size)
             // A valid Info frame from an unrecognized encoder goes to the full-file reader.
@@ -161,11 +172,17 @@ class OrdinaryTransferJourneyTest {
                 return MockResponse.Builder().addHeader("Content-Type", "audio/mpeg").body(object : MockResponseBody {
                     override val contentLength = long.size.toLong()
                     override fun writeTo(sink: BufferedSink) {
-                        var at = 96 * 1024
-                        sink.write(long, 0, at).flush()
+                        var at = 0
+                        if (encoding == Encoding.Padded) repeat(16) {
+                            sink.write(long, at, 64 * 1024).flush()
+                            at += 64 * 1024
+                            TimeUnit.MILLISECONDS.sleep(1100)
+                        }
+                        sink.write(long, at, 96 * 1024).flush()
+                        at += 96 * 1024
                         prefix.set(System.nanoTime())
                         while (at < long.size) {
-                            TimeUnit.MILLISECONDS.sleep(if (encoding == Encoding.Gapless) 1100 else 1500)
+                            TimeUnit.MILLISECONDS.sleep(if (encoding == Encoding.Gapless || encoding == Encoding.Padded) 1100 else 1500)
                             val count = minOf(64 * 1024, long.size - at)
                             if (at + count == long.size) tail.set(System.nanoTime())
                             sink.write(long, at, count).flush()
@@ -186,8 +203,11 @@ class OrdinaryTransferJourneyTest {
         var queue = emptyList<String>()
         for (index in 0..2) {
             compose.waitUntil(27000) {
+                if (encoding == Encoding.Padded && index == 0) {
+                    assertNull("A healthy, incomplete ID3 prefix must not fail preparation", model.playback.value.error)
+                }
                 val snapshot = JSONObject(diagnostics.invoke(app.callbackPlayer) as String)
-                if (!snapshot.getBoolean("coherent")) return@waitUntil false
+                if (!snapshot.optBoolean("coherent")) return@waitUntil false
                 val decks = snapshot.getJSONArray("decks")
                 val pair = listOf(decks.getJSONObject(0), decks.getJSONObject(1))
                 val active = pair.singleOrNull { it.getBoolean("playing") && it.getBoolean("ready") &&
@@ -227,7 +247,10 @@ class OrdinaryTransferJourneyTest {
         assertTrue(finished.all { it.getLong("sourceRate") == 44100L })
         assertTrue((0..2).all { requests[it] == 1 })
         assertTrue(tail.get() - prefix.get() >= TimeUnit.SECONDS.toNanos(12))
-        if (encoding != Encoding.Gapless) assertTrue(tail.get() - prefix.get() > TimeUnit.SECONDS.toNanos(15))
+        if (encoding == Encoding.Padded) {
+            assertTrue(prefix.get() - tap > TimeUnit.SECONDS.toNanos(15))
+            assertTrue(start[0] >= prefix.get())
+        } else if (encoding != Encoding.Gapless) assertTrue(tail.get() - prefix.get() > TimeUnit.SECONDS.toNanos(15))
         if (encoding == Encoding.Finite) assertTrue(start[0] >= tail.get())
         else assertTrue("First sound waited for the MP3 tail: $report", start[0] < tail.get())
         assertTrue("Both transitions must use the observed standby: $report", report.getBoolean("standbyUsed"))
@@ -644,7 +667,7 @@ class OrdinaryTransferJourneyTest {
             compose.waitUntil(3000) {
                 val raw = diagnostics.invoke(app.callbackPlayer) as String
                 val snapshot = JSONObject(raw)
-                if (!snapshot.getBoolean("coherent")) return@waitUntil false
+                if (!snapshot.optBoolean("coherent")) return@waitUntil false
                 val d = snapshot.getJSONArray("decks").getJSONObject(0)
                 assertEquals(first.getLong("identity"), d.getLong("identity"))
                 assertFalse(d.getBoolean("playing"))
