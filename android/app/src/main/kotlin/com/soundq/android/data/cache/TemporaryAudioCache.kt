@@ -184,11 +184,12 @@ class TemporaryAudioCache(private val root:File,private val session:AccountSessi
         try {
             unchanged()
             val targets=(capture.names+capture.stages.mapNotNull {it.promotedName}).mapNotNull(entries::get)
-            // Index admission alone no longer verifies every payload. Refuse a damaged selection before retiring any of it.
-            val invalid=targets.count {!valid(it)}
-            if(invalid>0)return CacheClearResult(0,0,invalid)
-            targets.forEach {it.retired=true};persist()
-            targets.forEach {e ->
+            // The index is admitted as a whole, but a damaged payload only disqualifies its own entry.
+            val verified=targets.filter(::valid)
+            failed=targets.size-verified.size
+            if(verified.isEmpty()&&failed>0)return CacheClearResult(0,0,failed)
+            verified.forEach {it.retired=true};persist()
+            verified.forEach {e ->
                 if(e.leases>0)deferred++ else if(deleteEntry(e)){entries.remove(e.owned.file.name);removed++}else failed++
             }
             persist()

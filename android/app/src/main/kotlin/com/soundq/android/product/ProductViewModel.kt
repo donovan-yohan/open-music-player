@@ -172,6 +172,10 @@ class ProductViewModel internal constructor(app:Application,
     }
     internal val controller=graph.controller
     val playback=controller.state
+    // Keep only the signed-out session revision, never account or file details.
+    private val failedLogoutClear=kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+    internal val logoutClearFailure:kotlinx.coroutines.flow.StateFlow<Long?> = failedLogoutClear
+    internal fun dismissLogoutClearFailure(revision:Long) {failedLogoutClear.compareAndSet(revision,null)}
     private var loadedAccount:Pair<String,Long>?=null
     private val mainObserverDispatcher:CoroutineDispatcher=Dispatchers.Main
     private var submitting=false
@@ -187,6 +191,7 @@ class ProductViewModel internal constructor(app:Application,
         }
         viewModelScope.observeAccountState(graph.session) {observation ->
                 val state=observation.state
+                if(observation.revision!=failedLogoutClear.value)failedLogoutClear.value=null
                 mixExchange.retireObsolete()
                 if(state is AuthState.SignedIn) {
                     val owner=state.accountId to observation.revision
@@ -220,9 +225,15 @@ class ProductViewModel internal constructor(app:Application,
         val retired=graph.api.revokeLogout()
         graph.presence.retire();graph.jam.retire()
         graph.localUnlock.retire(graph.session.version())
-        if(cacheClear!=null)viewModelScope.launch(Dispatchers.IO){graph.temporaryAudio.clear(cacheClear)}
         controller.pause()
         viewModelScope.launch(Dispatchers.IO){graph.api.finishLogout(retired)}
+        if(cacheClear!=null) {
+            val revision=retired.intent
+            viewModelScope.launch {
+                val result=withContext(Dispatchers.IO){graph.temporaryAudio.clear(cacheClear)}
+                if(result.failedFiles>0&&graph.session.owns(revision))failedLogoutClear.value=revision
+            }
+        }
     }
     fun submitImport(view:ImportView,draft:ImportDraft) {
         val receipt=graph.imports.claim(view,draft) ?: return

@@ -123,6 +123,11 @@ internal class SettingsMemory {
     // Account is a single row; a section label above it would only repeat its title.
     Spacer(Modifier.height(SoundQSettingsMetrics.firstSectionTop))
     SoundQSettingsRow("Account",value=accountStatus(auth),onClick={open(SettingsRoute.Account)},modifier=opener("Account"))
+    val clearFailure by model.logoutClearFailure.collectAsStateWithLifecycle()
+    clearFailure?.takeIf {auth is AuthState.SignedOut&&graph.session.owns(it)}?.let {revision ->
+        SoundQSettingsBlock {SoundQFeedback("Couldn’t clear some temporary audio",FeedbackKind.Error,
+            action="Dismiss",onAction={model.dismissLogoutClearFailure(revision)})}
+    }
     SoundQSettingsSectionLabel("Library")
     SoundQSettingsRow("Local audio",value=localAudioSummary(phone),onClick={open(SettingsRoute.LocalAudio)},modifier=opener("LocalAudio"))
     SoundQSettingsRow("Downloads",onClick=exits.onDownloads,modifier=opener("Downloads"))

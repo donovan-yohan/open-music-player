@@ -132,6 +132,7 @@ internal class NativeCallbackOwner(
     private val ordinaryFiles = mutableMapOf<Int, File>()
     private val borrowedOriginals = mutableSetOf<NativePlaybackSource.Windowed>()
     private val ordinaryOriginals = mutableMapOf<Int, NativePlaybackSource.Windowed>()
+    private val failedReleases = java.util.concurrent.ConcurrentHashMap.newKeySet<NativePlaybackSource.Windowed>()
     private val previews = mutableMapOf<Int, DiscoveryPreviewInput>()
     private var arrangementBorrowed = false
     @Volatile private var observationRevision = 0L
@@ -276,7 +277,7 @@ internal class NativeCallbackOwner(
         if (retired) {
             previews.remove(deck)
             if(original!=null) {
-                if(!withContext(Dispatchers.IO){original.release()})return@withContext false
+                if (!releaseSource(original)) return@withContext false
                 ordinaryOriginals.remove(deck);borrowedOriginals.remove(original)
             }
             if(file!=null) {
@@ -417,8 +418,22 @@ internal class NativeCallbackOwner(
         val tag = ++tempoSequence
         if (try { calls.liveTempo(handle, revision, instance, tag, sourceBpm, targetBpm, glideMs * rate / 1000, reservation.token) } catch (_: Throwable) { false }) tag else null
     }
+    private suspend fun releaseSource(source: NativePlaybackSource): Boolean = withContext(Dispatchers.IO) {
+        if (source !is NativePlaybackSource.Windowed) return@withContext source.release()
+        // Close may throw after marking a descriptor closed. Record that uncertainty on IO,
+        // before cancellation can discard the result or another close can return a no-op success.
+        synchronized(source) {
+            if (source in failedReleases) return@synchronized false
+            try { source.release() } catch (failure: Throwable) {
+                failedReleases.add(source)
+                if (failure is CancellationException) throw failure
+                false
+            }
+        }
+    }
+
     suspend fun releaseUnborrowed(source:NativePlaybackSource):Boolean {
-        if(try {withContext(Dispatchers.IO){source.release()}}catch(_:Throwable){false})return true
+        if(try {releaseSource(source)}catch(_:Throwable){false})return true
         // A failed pre-transfer descriptor close also belongs to the deletion
         // drain. Native identity zero alone cannot prove this source released.
         withContext(dispatcher) {when(source) {
@@ -503,7 +518,7 @@ internal class NativeCallbackOwner(
     private suspend fun deleteBorrowed():Boolean {
         val originals=withContext(dispatcher){borrowedOriginals.toList()}
         for(original in originals) {
-            if(!withContext(Dispatchers.IO){original.release()})return false
+            if (!releaseSource(original)) return false
             withContext(dispatcher){borrowedOriginals.remove(original);ordinaryOriginals.entries.removeAll {it.value===original}}
         }
         val files = withContext(dispatcher) { borrowed.toList().also { borrowed.clear(); ordinaryFiles.clear() } }
@@ -513,7 +528,7 @@ internal class NativeCallbackOwner(
 
     suspend fun close() {
         withContext(dispatcher) { previews.values.forEach { it.cancel() } }
-        var success = withContext(dispatcher) {
+        val nativeClosed = withContext(dispatcher) {
             closing = true
             borrowedOriginals.forEach {it.revoke()}
             handler.removeCallbacks(poll)
@@ -521,10 +536,14 @@ internal class NativeCallbackOwner(
                 if (handle == 0L) !openingFailed else calls.close(handle).also { if (it) handle = 0 }
             } catch (_: Throwable) { false }
         }
-        if (success) success=deleteBorrowed()
-        released.complete(success)
-        // Failed close deliberately retains both owner and encoded files, never certifies release.
-        if (success) thread.quitSafely() else failedOwners.add(this)
+        var success = false
+        try {
+            success = nativeClosed && deleteBorrowed()
+        } finally {
+            // Even a cancelled release must settle without certifying the retained sources.
+            released.complete(success)
+            if (success) thread.quitSafely() else failedOwners.addIfAbsent(this)
+        }
     }
 
     companion object {
