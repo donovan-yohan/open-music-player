@@ -126,6 +126,31 @@ class PlaybackScrubMathTest {
         assertEquals(100_259L, lift(7))
     }
 
+    @Test fun diagonalLiftCanCatchADividerBeforePrecisionEvenWithoutAnIntermediateMove() {
+        for (rtl in listOf(false, true)) {
+            val rail = PlaybackScrubRail(304.0, 4.0, rtl, 300_000)
+            fun x(ltr: Double) = if (rtl) 304.0 - ltr else ltr
+            fun lift(start: Double, end: Double, split: Boolean): Long? {
+                val motion = PlaybackScrubMotion(rail, x(2.0), 0.0, 0, 8.0, 160.0, listOf(0L, 100_123L, 200_246L))
+                if (start != 2.0) motion.moveTo(x(start), 0.0)
+                assertNull(motion.snappedStartMs)
+                if (split) {
+                    motion.moveTo(x(104.2), -8.0)
+                    assertEquals(100_123L, motion.snappedStartMs)
+                }
+                motion.moveTo(x(end), -10.0)
+                assertNull(motion.snappedStartMs)
+                assertEquals(motion.positionMs, motion.releasePositionMs)
+                return motion.releasePositionMs
+            }
+            // Both diagonals cross the lift threshold at x=104.2, one on the first move.
+            for (split in listOf(true, false)) {
+                assertEquals(101_826L, lift(97.0, 106.0, split))
+                assertEquals(124_301L, lift(2.0, 129.75, split))
+            }
+        }
+    }
+
     @Test fun queueContactDrivesPaintedStartsWithoutAnInvisibleOffsetOnEitherSide() {
         for (rtl in listOf(true, false)) {
             val rail = PlaybackScrubRail(396.0, 4.0, rtl, 240_000)

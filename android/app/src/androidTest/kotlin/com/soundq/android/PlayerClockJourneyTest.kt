@@ -123,7 +123,8 @@ class PlayerClockJourneyTest {
                 assertEquals(side,queue[x+queue.width/18,y])
                 assertTrue("$theme missing start $i",(x-queue.width/40..x+queue.width/40).any {queue[it,y]!=side})
             }
-            assertEquals(played,song[song.width/4,y]);assertEquals(unplayed,song[3*song.width/4,y])
+            assertEquals(played,queue[queue.width/6,y])
+            assertEquals(unplayed,queue[5*queue.width/6,y])
             captureScrub("queue-${theme.name.lowercase()}")
         }
     }
