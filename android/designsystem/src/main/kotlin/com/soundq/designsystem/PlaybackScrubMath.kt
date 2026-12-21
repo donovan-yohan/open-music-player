@@ -124,8 +124,9 @@ internal class PlaybackScrubMotion(
     private var snappedIndex = -1
     private var followDividers = false
 
-    private val rawPositionMs: Long
-        get() = anchorMs + deltaMs.roundToLong().coerceIn(-anchorMs, rail.durationMs - anchorMs)
+    private fun positionForDelta(delta: Double): Long =
+        anchorMs + delta.roundToLong().coerceIn(-anchorMs, rail.durationMs - anchorMs)
+    private val rawPositionMs: Long get() = positionForDelta(deltaMs)
     val snappedStartMs: Long? get() = starts.getOrNull(snappedIndex)
     val positionMs: Long get() = snappedStartMs ?: rawPositionMs
     val fractionalDigits: Int get() = gain.digits(downY - y)
@@ -193,11 +194,7 @@ internal class PlaybackScrubMotion(
             val fromUp = downY - y
             val toUp = downY - nextY
             if (toUp > slop) followDividers = false
-            // Outside the rail discard overshoot. On re-entry restore the actual queue
-            // coordinates, never an accumulated offset. A lifted gesture stays relative.
-            val dx = if (followDividers && rail.contains(nextX)) {
-                rail.forward(nextX - rail.xAt(anchorMs)) - deltaMs / rail.coarseGain
-            } else rail.forward(nextX - x)
+            val dx = if (followDividers) queueTravel(nextX) else rail.forward(nextX - x)
             if (snappedIndex >= 0 && toUp > slop) {
                 // Finish the coarse part of a diagonal before releasing what is still held.
                 val coarseDx = dx * ((slop - fromUp) / (toUp - fromUp))
@@ -215,6 +212,33 @@ internal class PlaybackScrubMotion(
         }
         x = nextX
         y = nextY
+    }
+
+    private fun queueTravel(nextX: Double): Double {
+        val aligned = rail.forward(nextX - rail.xAt(anchorMs)) - deltaMs / rail.coarseGain
+        if (!movedHorizontally) return aligned
+        val travel = rail.forward(nextX - x)
+        if (!rail.contains(nextX)) return travel
+
+        // Keep the full reverse travel up to the edge. Inside, spend half each step
+        // closing the offset left by clamping, never jumping back to the finger.
+        val offset = aligned - travel
+        val fromX = if (rail.contains(x)) x else rail.xAt(if (travel > 0) 0L else rail.durationMs)
+        val inside = abs(nextX - fromX)
+        if (abs(offset) <= inside / 2) return aligned
+        if (offset * travel >= 0) return travel + offset.coerceIn(-inside / 2, inside / 2)
+
+        // If that would pass the next song start too early, meet it at its painted x.
+        val fromMs = positionForDelta(deltaMs + rail.forward(fromX - x) * rail.coarseGain)
+        val match = starts.binarySearch(fromMs)
+        val index = when {
+            match >= 0 -> match
+            travel > 0 -> -match - 1
+            else -> -match - 2
+        }
+        val target = starts.getOrNull(index) ?: if (travel > 0) rail.durationMs else 0L
+        val distance = abs(rail.xAt(target) - fromX).coerceIn(abs(offset), 2 * abs(offset))
+        return travel + offset * minOf(1.0, inside / distance)
     }
 
     private fun advance(dx: Double, fromUp: Double, toUp: Double) {

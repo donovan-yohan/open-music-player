@@ -182,6 +182,56 @@ class PlaybackScrubMathTest {
         assertEquals(100_123L, motion.releasePositionMs)
     }
 
+    @Test fun reversingIntoTheQueueFromTheEndKeepsMovingBackward() =
+        checkQueueReentry(252.0, 332.0, 302 downTo 103, 270_000L)
+
+    @Test fun reversingIntoTheQueueFromTheStartKeepsMovingForward() =
+        checkQueueReentry(52.0, -28.0, 2..101, 30_000L)
+
+    @Test fun reentryCanStillSnapWhenTheNextDividerIsCloserThanTheOvershoot() {
+        checkQueueReentry(252.0, 427.0, 302 downTo 103, 175_000L)
+        checkQueueReentry(52.0, -73.0, 2..101, 75_000L)
+    }
+
+    private fun checkQueueReentry(inside: Double, outside: Double, reentry: IntProgression, atEdge: Long) {
+        for (rtl in listOf(false, true)) {
+            val rail = PlaybackScrubRail(304.0, 4.0, rtl, 300_000)
+            val motion = PlaybackScrubMotion(rail, 152.0, 0.0, 150_000, 8.0, 160.0, listOf(0L, 100_123L))
+            fun drag(x: Double, y: Double = 0.0): Long {
+                motion.moveTo(if (rtl) 304.0 - x else x, y)
+                assertEquals(motion.positionMs, motion.releasePositionMs)
+                return motion.positionMs
+            }
+            drag(inside)
+            assertEquals(if (outside < 0) 0L else 300_000L, drag(outside))
+            assertEquals(atEdge - reentry.step * 1_000L, drag((reentry.first - reentry.step).toDouble()))
+            for (x in reentry) {
+                val previous = motion.positionMs
+                val next = drag(x.toDouble())
+                if (x == reentry.first) assertEquals(atEdge, next)
+                val travel = (next - previous) * reentry.step
+                val continuous = if (motion.snappedStartMs == null) travel in 1L..1_000L else travel >= 0
+                assertTrue("x=$x: $previous -> $next", continuous)
+            }
+            assertEquals(100_123L, motion.snappedStartMs)
+            assertEquals(100_123L, drag(reentry.last.toDouble(), -132.0))
+            assertNull(motion.snappedStartMs)
+            assertEquals(100_124L, drag(reentry.last + 1.0, -132.0))
+        }
+    }
+
+    @Test fun firstCoarseQueueMoveJustPastEitherEdgeReachesTheEndpoint() {
+        for (rtl in listOf(false, true)) {
+            val rail = PlaybackScrubRail(304.0, 4.0, rtl, 300_000)
+            for (end in listOf(0L, 300_000L)) {
+                val motion = PlaybackScrubMotion(rail, 152.0, 0.0, 150_000, 8.0, 160.0, listOf(0L, 100_123L))
+                val edge = rail.xAt(end)
+                motion.moveTo(if (edge < 152.0) 1.0 else 303.0, 0.0)
+                assertEquals(end, motion.releasePositionMs)
+            }
+        }
+    }
+
     @Test fun coarseMovesDoNotScanTheQueue() {
         val starts = object : AbstractList<Long>(), RandomAccess {
             override val size = 30_000
