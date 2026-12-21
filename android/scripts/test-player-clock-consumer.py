@@ -21,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.soundq.android.playback.*
 import com.soundq.designsystem.formatSongTime
+import com.soundq.designsystem.PlaybackScrubTrack
 import kotlinx.coroutines.delay
 '''
 a.generate.mkdir(parents=True, exist_ok=True)

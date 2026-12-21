@@ -8,15 +8,7 @@ import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.pow
-import kotlin.math.roundToInt
 import kotlin.math.roundToLong
-
-internal fun playbackScrubPlayheadX(widthPx: Int, thumbWidthPx: Int, fraction: Float, reversed: Boolean): Int {
-    // Pinned Material Slider places the thumb center on its half-thumb endpoints.
-    val span = (widthPx - thumbWidthPx).coerceAtLeast(0)
-    val center = (span * fraction).roundToInt() + thumbWidthPx / 2
-    return if (reversed) widthPx - center else center
-}
 
 internal data class PlaybackScrubZoom(val liftFraction: Float, val msPerDp: Double) {
     fun forEachTick(positionMs: Long, durationMs: Long, fromDp: Double, toDp: Double, tick: (Double, Boolean) -> Unit) {
@@ -61,6 +53,7 @@ internal class PlaybackScrubRail(
         return if (reversed) width - x else x
     }
 
+    fun contains(x: Double): Boolean = x in thumbWidth / 2..width - thumbWidth / 2
     fun forward(delta: Double): Double = if (reversed) -delta else delta
 }
 
@@ -114,27 +107,67 @@ internal class PlaybackScrubMotion(
     currentMs: Long,
     private val slop: Double,
     spaceAboveRail: Double,
+    songStartsMs: List<Long> = emptyList(),
 ) {
     private enum class Claim { Pending, Scrubbing, HandedOff }
 
+    // The queue provides strictly ascending starts, never the end of the rail.
+    private val starts = if (songStartsMs is RandomAccess) songStartsMs else songStartsMs.toList()
     private val nearThumb = abs(downX - rail.xAt(currentMs)) <= maxOf(slop, 12.0)
-    private val anchorMs = if (nearThumb) currentMs else rail.positionAt(downX)
     private val gain = PlaybackScrubGain(rail.coarseGain, slop, maxOf(slop + 1, playbackScrubLift(spaceAboveRail)))
+    private var anchorMs = if (nearThumb) currentMs else rail.positionAt(downX)
     private var x = downX
     private var y = downY
     private var deltaMs = 0.0
     private var claim = Claim.Pending
     private var movedHorizontally = false
+    private var snappedIndex = -1
+    private var followDividers = false
 
-    val positionMs: Long
+    private val rawPositionMs: Long
         get() = anchorMs + deltaMs.roundToLong().coerceIn(-anchorMs, rail.durationMs - anchorMs)
+    val snappedStartMs: Long? get() = starts.getOrNull(snappedIndex)
+    val positionMs: Long get() = snappedStartMs ?: rawPositionMs
     val fractionalDigits: Int get() = gain.digits(downY - y)
     val zoom: PlaybackScrubZoom? get() = gain.zoom(downY - y)
     val ownsDrag: Boolean get() = claim == Claim.Scrubbing
     val releasePositionMs: Long? get() = when {
         movedHorizontally -> positionMs
-        claim == Claim.Pending -> rail.positionAt(downX)
+        claim == Claim.Pending -> rail.positionAt(downX).let { starts.getOrNull(snapIndex(it)) ?: it }
         else -> null
+    }
+
+    private fun snapIndex(targetMs: Long, fromMs: Long? = null): Int {
+        if (starts.isEmpty()) return -1
+        val tap = fromMs == null
+        val match = starts.binarySearch(targetMs)
+        if (match >= 0 && !tap) return match
+        // A tap's floored millisecond locates the interval, not its distance to either edge.
+        val next = if (match >= 0) match + 1 else -match - 1
+        val left = starts.getOrNull(next - 1) ?: 0L
+        val right = starts.getOrNull(next) ?: rail.durationMs
+        fun distanceMs(edge: Long) = if (tap) {
+            abs(downX - rail.xAt(edge)) * rail.coarseGain
+        } else {
+            abs(targetMs - edge).toDouble()
+        }
+        val toLeft = distanceMs(left)
+        val toRight = distanceMs(right)
+        val index = if (toLeft < toRight) next - 1 else next
+        val start = starts.getOrNull(index) ?: return -1
+        val distance = minOf(toLeft, toRight)
+        val held = index == snappedIndex && fromMs != 0L
+        // Don't pull a departing thumb back after fine positioning or an endpoint clamp.
+        if (!held && fromMs != null && distance >= abs(fromMs - start)) return -1
+        // Hold slightly wider than capture, but leave the middle of even a short song free.
+        val radiusDp = when {
+            tap -> 2.0
+            held -> 5.0
+            else -> 3.0
+        }
+        val gapLimit = (right - left) * if (held) 0.35 else 0.2
+        val radiusMs = minOf(rail.coarseGain * radiusDp, gapLimit)
+        return if (distance <= radiusMs) index else -1
     }
 
     fun moveTo(nextX: Double, nextY: Double) {
@@ -151,15 +184,46 @@ internal class PlaybackScrubMotion(
                 claim = Claim.Scrubbing
                 x += (nextX - x) * crossing
                 y += (nextY - y) * crossing
+                // Coarse queue travel follows the physical dividers. Slop decides ownership,
+                // but must not leave every target a thumb-width behind the finger.
+                followDividers = starts.isNotEmpty() && horizontal < vertical
             }
         }
-        if (ownsDrag && nextX != x) {
-            movedHorizontally = true
-            deltaMs = (deltaMs + rail.forward(nextX - x) * gain.average(downY - y, downY - nextY))
-                .coerceIn(-anchorMs.toDouble(), (rail.durationMs - anchorMs).toDouble())
+        if (ownsDrag) {
+            val fromUp = downY - y
+            val toUp = downY - nextY
+            if (toUp > slop) followDividers = false
+            // Outside the rail discard overshoot. On re-entry restore the actual queue
+            // coordinates, never an accumulated offset. A lifted gesture stays relative.
+            val dx = if (followDividers && rail.contains(nextX)) {
+                rail.forward(nextX - rail.xAt(anchorMs)) - deltaMs / rail.coarseGain
+            } else rail.forward(nextX - x)
+            if (snappedIndex >= 0 && toUp > slop) {
+                // Finish the coarse part of a diagonal before releasing what is still held.
+                val coarseDx = dx * ((slop - fromUp) / (toUp - fromUp))
+                advance(coarseDx, fromUp, slop)
+                snappedStartMs?.let { held ->
+                    // Fine travel starts at the preview, not the finger's unsnapped position.
+                    anchorMs = held
+                    deltaMs = 0.0
+                    snappedIndex = -1
+                }
+                advance(dx - coarseDx, slop, toUp)
+            } else {
+                advance(dx, fromUp, toUp)
+            }
         }
         x = nextX
         y = nextY
+    }
+
+    private fun advance(dx: Double, fromUp: Double, toUp: Double) {
+        if (dx == 0.0) return
+        movedHorizontally = true
+        val fromMs = if (starts.isNotEmpty() && fromUp <= slop && toUp <= slop) rawPositionMs else null
+        deltaMs = (deltaMs + dx * gain.average(fromUp, toUp))
+            .coerceIn(-anchorMs.toDouble(), (rail.durationMs - anchorMs).toDouble())
+        if (fromMs != null) snappedIndex = snapIndex(rawPositionMs, fromMs)
     }
 
     private fun slopCrossing(down: Double, previous: Double, next: Double): Double {

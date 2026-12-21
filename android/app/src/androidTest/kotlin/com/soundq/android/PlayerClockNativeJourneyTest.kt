@@ -2,6 +2,7 @@ package com.soundq.android
 
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -18,7 +19,10 @@ import org.junit.Test
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlayerClockNativeJourneyTest {
     @get:Rule val compose=createAndroidComposeRule<MainActivity>()
-    @Test fun pausedDuplicateQueueClockSeeksOneAcceptedOccurrenceAndRejectsHeldOldOwner() {
+    @Test fun pausedDuplicateQueueClockSeeksOneAcceptedOccurrenceAndRejectsHeldOldOwner()=duplicateQueue(false)
+    @Test fun touchingThePaintedStartSelectsTheSecondCopyAtZeroWithoutPlaying()=duplicateQueue(true)
+
+    private fun duplicateQueue(tapDivider:Boolean) {
         val app=InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as CallbackFrontendFixtureApplication
         val graph=app.graph
         compose.runOnIdle {graph.session.retire()}
@@ -40,13 +44,25 @@ class PlayerClockNativeJourneyTest {
         compose.onNodeWithContentDescription("Whole queue clock").performClick()
         compose.onNodeWithTag("player-clock-time").assertTextEquals("0:15 / 0:36")
         compose.runOnIdle {assertEquals("clock-b",native.currentMediaItem!!.mediaId);assertEquals(3000L,native.currentPosition);assertFalse(native.playWhenReady)}
-        compose.onNodeWithTag("player-clock-progress").performSemanticsAction(SemanticsActions.SetProgress){it(.75f)}
+        val rail=compose.onNodeWithTag("player-clock-progress")
+        if(tapDivider) {
+            val cut=rail.songCut(2f/3)
+            rail.performTouchInput {click(androidx.compose.ui.geometry.Offset(cut-1.dp.toPx(),center.y))}
+            compose.waitUntil(20000){compose.runOnIdle {
+                val observed=acknowledgedQueueObservation(model)
+                observed.readback.acknowledged(3,"clock-a2")&&observed.projection.positionMs==0L&&
+                    native.currentMediaItem?.mediaId=="clock-a2"&&native.currentPosition==0L&&!observed.projection.preparing
+            }}
+            compose.waitUntil(5000){SemanticsProperties.Disabled !in rail.fetchSemanticsNode().config}
+            compose.onNodeWithTag("player-clock-time").assertTextEquals("0:24 / 0:36")
+            compose.runOnIdle {assertFalse(native.playWhenReady);assertFalse(native.isPlaying)}
+        }
+        rail.performSemanticsAction(SemanticsActions.SetProgress){it(.75f)}
         compose.waitUntil(20000){compose.runOnIdle {
             val observed=acknowledgedQueueObservation(model)
             observed.readback.acknowledged(3,"clock-a2")&&kotlin.math.abs(observed.projection.positionMs-3000)<=250&&
                 kotlin.math.abs(native.currentPosition-3000)<=250&&!observed.projection.preparing
         }}
-        val rail=compose.onNodeWithTag("player-clock-progress")
         compose.waitUntil(5000){SemanticsProperties.Disabled !in rail.fetchSemanticsNode().config}
         rail.assert(!SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,"Seeking"))
         compose.onNodeWithTag("playback-seek-shimmer",useUnmergedTree=true).assertDoesNotExist()

@@ -7,6 +7,200 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackScrubMathTest {
+    @Test fun queueTapsPickTheExactOccurrenceNearEachDividerButNotFartherIntoASong() {
+        // The same song can occur twice. Each start is a distinct queue time.
+        val starts = listOf(0L, 100_123L, 200_246L)
+        for (rtl in listOf(false, true)) {
+            val rail = PlaybackScrubRail(304.0, 4.0, rtl, 300_000)
+            fun tap(x: Double): Long? {
+                val down = if (rtl) 304.0 - x else x
+                val motion = PlaybackScrubMotion(rail, down, 0.0, 12_000, 8.0, 160.0, songStartsMs = starts)
+                motion.moveTo(down + 5.0, -2.0)
+                assertFalse(motion.ownsDrag)
+                return motion.releasePositionMs
+            }
+            assertEquals(0L, tap(3.0))
+            assertEquals(100_123L, tap(101.0))
+            assertEquals(200_246L, tap(203.5))
+            assertEquals(104_000L, tap(106.0))
+            assertEquals(300_000L, tap(302.0))
+        }
+    }
+
+    @Test fun tapDistanceUsesTheActualDividerRatherThanAMillisecondFloor() {
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 90)
+        fun tap(x: Double) = PlaybackScrubMotion(
+            rail, x, 0.0, 40, 8.0, 160.0, listOf(0L, 5L, 6L),
+        ).releasePositionMs
+        assertEquals(5L, tap(rail.xAt(5)))
+        assertEquals(6L, tap(rail.xAt(6) - 0.25))
+        assertEquals(5L, tap(rail.xAt(6) - 1.5))
+    }
+
+    @Test fun coarseDragHoldsThroughJitterThenPassesThroughToTheNextOccurrenceInEitherDirection() {
+        val starts = listOf(100_123L, 200_246L)
+        for (rtl in listOf(false, true)) {
+            val rail = PlaybackScrubRail(304.0, 4.0, rtl, 300_000)
+            fun x(ltr: Double) = if (rtl) 304.0 - ltr else ltr
+            val queue = PlaybackScrubMotion(rail, x(2.0), 0.0, 0, 8.0, 160.0, starts)
+            val song = PlaybackScrubMotion(rail, x(2.0), 0.0, 0, 8.0, 160.0)
+            fun drag(to: Double, raw: Long, snapped: Long?) {
+                queue.moveTo(x(to), 0.0)
+                // Song mode has no dividers and still integrates only beyond touch slop.
+                song.moveTo(x(to + 8.0), 0.0)
+                assertEquals(raw, song.positionMs)
+                assertNull(song.snappedStartMs)
+                assertEquals(snapped, queue.snappedStartMs)
+                assertEquals(snapped ?: raw, queue.positionMs)
+                assertEquals(queue.positionMs, queue.releasePositionMs)
+            }
+            drag(98.0, 96_000, null)
+            drag(100.0, 98_000, 100_123)
+            drag(98.0, 96_000, 100_123)
+            drag(106.0, 104_000, 100_123)
+            drag(108.0, 106_000, null)
+            drag(203.0, 201_000, 200_246)
+            drag(172.0, 170_000, null)
+            drag(103.0, 101_000, 100_123)
+        }
+    }
+
+    @Test fun evenOneDpSongsHaveSelectableInteriorsBetweenStickyStarts() {
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 300_000)
+        val starts = List(300) { it * 1_000L }
+        val motion = PlaybackScrubMotion(rail, 2.0, 0.0, 0, 8.0, 160.0, starts)
+        motion.moveTo(102.05, 0.0)
+        assertEquals(100_000L, motion.snappedStartMs)
+        motion.moveTo(102.5, 0.0)
+        assertNull(motion.snappedStartMs)
+        assertEquals(100_500L, motion.releasePositionMs)
+        motion.moveTo(102.95, 0.0)
+        assertEquals(101_000L, motion.snappedStartMs)
+        motion.moveTo(301.7, 0.0)
+        assertNull(motion.snappedStartMs)
+        assertEquals(299_700L, motion.releasePositionMs)
+    }
+
+    @Test fun liftDropsTheSnapAtVerticalSlopAndFineTravelStartsAtTheExactHeldMillisecond() {
+        for (rtl in listOf(false, true)) {
+            val rail = PlaybackScrubRail(304.0, 4.0, rtl, 300_000)
+            fun x(ltr: Double) = if (rtl) 304.0 - ltr else ltr
+            val motion = PlaybackScrubMotion(rail, x(2.0), 20.0, 0, 8.0, 160.0, listOf(100_123L))
+            fun hold(to: Double, y: Double, expected: Long, snapped: Long? = null) {
+                motion.moveTo(x(to), y)
+                assertEquals(snapped, motion.snappedStartMs)
+                assertEquals(expected, motion.positionMs)
+                assertEquals(expected, motion.releasePositionMs)
+            }
+            hold(101.0, 20.0, 100_123, 100_123)
+            hold(106.0, 12.0, 100_123, 100_123)
+            hold(106.0, 11.9, 100_123)
+            assertEquals(0, motion.fractionalDigits)
+            hold(106.0, -112.0, 100_123)
+            hold(106.25, -112.0, 100_123)
+            hold(107.0, -112.0, 100_124)
+            hold(107.0, 12.0, 100_124)
+            hold(107.0, 20.0, 100_124)
+            hold(107.5, 20.0, 100_624)
+            hold(115.0, 20.0, 108_124)
+            hold(107.0, 20.0, 100_123, 100_123)
+        }
+    }
+
+    @Test fun diagonalLiftLeavesTheHeldBoundaryAtTheSameSlopCrossingRegardlessOfEventRate() {
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 300_000)
+        fun lift(steps: Int): Long {
+            val motion = PlaybackScrubMotion(rail, 2.0, 0.0, 0, 8.0, 160.0, listOf(100_123L))
+            motion.moveTo(101.0, 0.0)
+            assertEquals(100_123L, motion.snappedStartMs)
+            for (step in 1..steps) {
+                val t = step.toDouble() / steps
+                motion.moveTo(101.0 + t, -132.0 * t)
+            }
+            assertNull(motion.snappedStartMs)
+            return requireNotNull(motion.releasePositionMs)
+        }
+        // The first 8/132 dp of horizontal travel is still held inside slop.
+        assertEquals(100_259L, lift(132))
+        assertEquals(100_259L, lift(1))
+        assertEquals(100_259L, lift(7))
+    }
+
+    @Test fun queueContactDrivesPaintedStartsWithoutAnInvisibleOffsetOnEitherSide() {
+        for (rtl in listOf(true, false)) {
+            val rail = PlaybackScrubRail(396.0, 4.0, rtl, 240_000)
+            val starts = listOf(0L, 60_000L, 120_000L, 180_000L)
+            for (sign in listOf(-1, 1)) {
+                val start = 120_000L - sign * 30_000L
+                val down = rail.xAt(start) + sign * 6.0
+                val motion = PlaybackScrubMotion(rail, down, 20.0, start, 8.0, 160.0, starts)
+                motion.moveTo(rail.xAt(120_000L) + sign * 2.0, 20.0)
+                assertEquals(120_000L, motion.snappedStartMs)
+                motion.moveTo(rail.xAt(120_000L) + sign * 4.0, 20.0)
+                assertEquals(120_000L, motion.releasePositionMs)
+                motion.moveTo(rail.xAt(120_000L) + sign * 8.0, 20.0)
+                assertNull(motion.snappedStartMs)
+            }
+        }
+    }
+
+    @Test fun proximityToADividerCannotTurnVerticalMotionIntoASeek() {
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 300_000)
+        val starts = listOf(100_123L)
+        val thumb = PlaybackScrubMotion(rail, 102.0, 0.0, 100_389, 8.0, 160.0, starts)
+        thumb.moveTo(102.0, -132.0)
+        assertTrue(thumb.ownsDrag)
+        assertNull(thumb.snappedStartMs)
+        assertEquals(100_389L, thumb.positionMs)
+        assertNull(thumb.releasePositionMs)
+        thumb.moveTo(101.0, -132.0)
+        assertEquals(100_388L, thumb.releasePositionMs)
+        val offThumb = PlaybackScrubMotion(rail, 102.0, 0.0, 10_000, 8.0, 160.0, starts)
+        offThumb.moveTo(102.0, -32.0)
+        offThumb.moveTo(180.0, 0.0)
+        assertFalse(offThumb.ownsDrag)
+        assertNull(offThumb.snappedStartMs)
+        assertNull(offThumb.releasePositionMs)
+    }
+
+    @Test fun overshootingEitherQueueEndpointDoesNotConsumeReverseTravel() {
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 300_000)
+        val motion = PlaybackScrubMotion(rail, 152.0, 0.0, 150_000, 8.0, 160.0, listOf(0L, 100_123L))
+        motion.moveTo(-500.0, 0.0)
+        assertEquals(0L, motion.positionMs)
+        motion.moveTo(-499.0, 0.0)
+        assertEquals(1_000L, motion.releasePositionMs)
+        motion.moveTo(500.0, 0.0)
+        assertEquals(300_000L, motion.positionMs)
+        assertNull(motion.snappedStartMs)
+        motion.moveTo(499.0, 0.0)
+        assertEquals(299_000L, motion.releasePositionMs)
+        motion.moveTo(rail.xAt(100_123L), 0.0)
+        assertEquals(100_123L, motion.snappedStartMs)
+        motion.moveTo(-50.0, 0.0)
+        motion.moveTo(rail.xAt(100_123L), 0.0)
+        assertEquals(100_123L, motion.releasePositionMs)
+    }
+
+    @Test fun coarseMovesDoNotScanTheQueue() {
+        val starts = object : AbstractList<Long>(), RandomAccess {
+            override val size = 30_000
+            var reads = 0
+            override fun get(index: Int): Long {
+                reads++
+                return index * 1_000L
+            }
+        }
+        val rail = PlaybackScrubRail(304.0, 4.0, false, 30_000_000)
+        val motion = PlaybackScrubMotion(rail, 2.0, 0.0, 0, 8.0, 160.0, starts)
+        for (i in 1..20) {
+            val before = starts.reads
+            motion.moveTo(2.001 + 10 * i, 0.0)
+            assertEquals(i * 1_000_000L, motion.releasePositionMs)
+            assertTrue(starts.reads - before < 64)
+        }
+    }
+
     @Test fun aTapUsesHalfThumbEndpointsAndMirrorsInRtl() {
         val ltr = PlaybackScrubRail(304.0, 4.0, false, 9_000)
         val rtl = PlaybackScrubRail(304.0, 4.0, true, 9_000)

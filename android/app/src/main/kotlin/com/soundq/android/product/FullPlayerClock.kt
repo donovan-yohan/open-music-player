@@ -17,7 +17,7 @@ import kotlinx.coroutines.delay
 
 /** The captured target is visual only; transport and cue timing still use accepted playback. */
 private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:PlayerClockMode,destination:ClockDestination,appendRequest:String?,
-    val positionMs:Long,val totalMs:Long) {
+    val positionMs:Long,val totalMs:Long,val songStartsMs:List<Long>) {
     private val custody=ClockSeekCustody(origin,destination,appendRequest)
     private var active=true
     var pending by mutableStateOf(true)
@@ -50,7 +50,7 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
     val latestMode by rememberUpdatedState(mode)
     val live=remember {java.util.concurrent.atomic.AtomicBoolean(true)}
     DisposableEffect(live){onDispose {live.set(false)}}
-    val clock=projectPlayerClock(p,mode)
+    val clock=remember(p,mode) {projectPlayerClock(p,mode)}
     // Source/choice changes retire an in-progress gesture. Harmless clock ticks do not.
     val seekSource=p.playAlongSource.takeIf {songContent!=null}
     val identity=listOf(mode,p.accountEpoch,p.arrangementService,p.sourceQueueIncarnation,p.selectionIncarnation,p.selectedOccurrence,p.sessionIdentity,p.source,p.connection,p.localOnly,seekSource)
@@ -87,7 +87,7 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
         draft=null
         if(fromCue)scrubGeneration++
         val request=java.util.UUID.randomUUID().toString()
-        val admitted=ClockSeekReceipt(p,mode,destination,request.takeIf {songContent==null},position,checkNotNull(clock.totalMs))
+        val admitted=ClockSeekReceipt(p,mode,destination,request.takeIf {songContent==null},position,checkNotNull(clock.totalMs),clock.songStartsMs)
         receipt=admitted
         val valid={live.get()&&routeCurrent()&&(songContent==null||currentIdentity==identity)&&receipt===admitted&&admitted.accepts(currentProjection,latestMode)}
         // The controller publishes the acknowledged position before delivering success.
@@ -110,12 +110,23 @@ private class ClockSeekReceipt(origin:PlaybackProjection,private val mode:Player
         else Modifier.clearAndSetSemantics {contentDescription=progressLabel;stateDescription="Duration unavailable";disabled();progressBarRangeInfo=ProgressBarRangeInfo.Indeterminate}
     songContent?.invoke(draft ?: clock.elapsedMs,if(scrubEnabled){{position->commit(position,fromCue=true)}} else null)
     val elapsed=pendingReceipt?.positionMs ?: draft ?: clock.elapsedMs
+    val preview=draft?.let {position->
+        val occurrence=clock.destination(position)?.occurrence ?: return@let null
+        val rows=remember(p.queue) {p.queue.associateBy {it.occurrenceId}}
+        val row=rows[occurrence]
+        when {
+            row!=null->PlaybackScrubTrack(occurrence,row.title,row.artist)
+            occurrence==p.selectedOccurrence&&p.title!=null->PlaybackScrubTrack(occurrence,p.title,p.artist)
+            else->null
+        }
+    }
     val slider=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("player-clock-progress").then(progressSemantics)
     SoundQScrubSlider(pendingReceipt?.positionMs ?: clock.elapsedMs,total,seekable||pending,owner,
         onPreview={if(it==null||canScrub())draft=it},onSeek={commit(it)},
         clockLabel="${elapsed?.let(::formatSongTime) ?: "—"} / ${total?.let(::formatSongTime) ?: "—"}",
         modifier=slider,clockModifier=Modifier.fillMaxWidth().testTag("player-clock-time"),canScrub=canScrub,
-        seekPending=pending,seekLoading=loading)
+        seekPending=pending,seekLoading=loading,previewTrack=preview,
+        songStartsMs=pendingReceipt?.songStartsMs ?: clock.songStartsMs)
     val status=when {pending->null;failure->"Seek not confirmed. Try again.";clock.elapsedMs==null->if(mode==PlayerClockMode.Queue)"Queue clock unavailable" else "Song clock unavailable";total==null->"Duration unavailable";else->null}
     if(status!=null)Text(status,Modifier.semantics {liveRegion=LiveRegionMode.Polite},style=SoundQ.typography.caption,color=if(failure)SoundQ.colors.error else SoundQ.colors.muted)
 }

@@ -21,6 +21,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.graphics.luminance
@@ -181,7 +185,9 @@ import androidx.compose.ui.window.SecureFlagPolicy
             }
             SoundQDivider(Modifier.align(Alignment.BottomCenter))
         }
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().testTag("player-body")) {
+        var viewport by remember {mutableStateOf(Rect.Zero)}
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().testTag("player-body")
+            .onGloballyPositioned {viewport=it.boundsInRoot()}) {
             val viewportHeight=maxHeight
             val landscape=maxWidth>=560.dp&&maxWidth>maxHeight
             val short=maxHeight<=664.dp
@@ -192,15 +198,20 @@ import androidx.compose.ui.window.SecureFlagPolicy
             val scroll=rememberScrollState()
             val controls:@Composable ()->Unit = {
                 Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(gap)) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal=8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                        Text(title,Modifier.fillMaxWidth(),style=SoundQ.typography.heading,color=SoundQ.colors.text,
-                            textAlign=TextAlign.Center,maxLines=2,overflow=TextOverflow.Ellipsis)
-                        Text(artist,Modifier.fillMaxWidth(),style=SoundQ.typography.body,color=SoundQ.colors.muted,
-                            textAlign=TextAlign.Center,maxLines=1,softWrap=false,overflow=TextOverflow.Ellipsis)
+                    val host=remember(viewport,selectedOccurrence,title,artist) {
+                        ScrubHost(viewport,PlaybackScrubTrack(selectedOccurrence,title,artist))
                     }
-                    // Preparation is transport state, not a layout row. Product owns failure toasts.
-                    Column(Modifier.fillMaxWidth().padding(horizontal=8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                        if(clockContent!=null)clockContent() else SoundQSeek(position,duration,selectedOccurrence,onSeek)
+                    CompositionLocalProvider(LocalScrubHost provides host) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal=8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                            Text(title,Modifier.fillMaxWidth(),style=SoundQ.typography.heading,color=SoundQ.colors.text,
+                                textAlign=TextAlign.Center,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            Text(artist,Modifier.fillMaxWidth(),style=SoundQ.typography.body,color=SoundQ.colors.muted,
+                                textAlign=TextAlign.Center,maxLines=1,softWrap=false,overflow=TextOverflow.Ellipsis)
+                        }
+                        // Preparation is transport state, not a layout row. Product owns failure toasts.
+                        Column(Modifier.fillMaxWidth().padding(horizontal=8.dp).zIndex(1f),horizontalAlignment=Alignment.CenterHorizontally) {
+                            if(clockContent!=null)clockContent() else SoundQSeek(position,duration,selectedOccurrence,onSeek)
+                        }
                     }
                     SoundQTransport(playing,available,preparing,onPrimary,onPrevious,onNext,canPrevious,canNext,
                         shuffle,repeat,onShuffle,onRepeat)

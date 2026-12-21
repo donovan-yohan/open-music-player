@@ -86,6 +86,22 @@ class PlayerClockConsumerTest {
         }
         override fun close(){composition.dispose();recomposer.cancel();scheduler.runCurrent()}
     }
+    @Test fun previewUsesTraversalOccurrenceAndPendingMarkersKeepTheAdmittedClock()=Harness().use {h->
+        val first=QueueOccurrence("a1",1,"First","One",false)
+        val now=QueueOccurrence("b",2,"Current","Two",false)
+        h.state.value=h.state.value.copy(queue=listOf(first.copy(occurrenceId="a2",title="Reprise"),now,first))
+        h.render();assertTrue(h.r.songStartsMs.isEmpty())
+        h.r.choices[1]();h.render()
+        val starts=listOf(0L,10000L,30000L)
+        assertEquals(starts,h.r.songStartsMs)
+        h.r.change(.75f);h.render()
+        assertEquals("a2",h.r.previewTrack?.occurrence);assertEquals("Reprise",h.r.previewTrack?.title)
+        assertEquals("One",h.r.previewTrack?.artist);assertEquals(0,h.commands)
+        h.r.finish();h.render();assertNull(h.r.previewTrack)
+        assertEquals(ClockDestination("a2",0),h.destination)
+        h.append();h.assertPending(30000);assertEquals(starts,h.r.songStartsMs)
+        h.completion!!(true);h.render();assertEquals(starts+40000L,h.r.songStartsMs)
+    }
     @Test fun songSlotSharesScrubAndCueCommitWithTheAcceptedCursor()=Harness(songOnly=true).use {h->
         assertTrue(h.r.choices.isEmpty());assertEquals(5000L,h.sourceTime)
         h.r.change(.625f);h.render();assertEquals(12500L,h.sourceTime);assertEquals(0,h.commands)

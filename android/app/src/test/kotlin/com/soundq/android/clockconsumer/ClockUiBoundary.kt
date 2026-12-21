@@ -1,6 +1,7 @@
 package com.soundq.android.clockconsumer
 
 import androidx.compose.runtime.*
+import com.soundq.designsystem.PlaybackScrubTrack
 
 // UI collaborator recorders, NOT Material, semantics/layout or Android-node implementations.
 internal open class Modifier(val choice:(()->Unit)?=null) {companion object:Modifier()}
@@ -29,6 +30,8 @@ internal class Recording {
     var positionMs:Long?=null
     var seekPending=false
     var seekLoading=false
+    var songStartsMs:List<Long> = emptyList()
+    var previewTrack:PlaybackScrubTrack?=null
 }
 internal val LocalRecording=staticCompositionLocalOf<Recording>{error("No recording")}
 @Composable @NonRestartableComposable internal fun Row(modifier:Modifier,verticalAlignment:Int,content:@Composable ()->Unit)=content()
@@ -43,7 +46,7 @@ internal val LocalRecording=staticCompositionLocalOf<Recording>{error("No record
 }
 @Composable @NonRestartableComposable internal fun SoundQScrubSlider(positionMs:Long?,durationMs:Long?,enabled:Boolean,gestureOwner:Any?,
     onPreview:(Long?)->Unit,onSeek:(Long)->Unit,clockLabel:String,modifier:Modifier,clockModifier:Modifier,canScrub:()->Boolean,
-    seekPending:Boolean=false,seekLoading:Boolean=false) {
+    seekPending:Boolean=false,seekLoading:Boolean=false,previewTrack:PlaybackScrubTrack?=null,songStartsMs:List<Long> = emptyList()) {
     val r=LocalRecording.current
     var draft by remember(gestureOwner) {mutableStateOf<Long?>(null)}
     SideEffect {
@@ -53,6 +56,8 @@ internal val LocalRecording=staticCompositionLocalOf<Recording>{error("No record
         r.positionMs=positionMs
         r.seekPending=seekPending
         r.seekLoading=seekLoading
+        r.songStartsMs=songStartsMs
+        r.previewTrack=previewTrack
         r.texts+=clockLabel
     }
 }
