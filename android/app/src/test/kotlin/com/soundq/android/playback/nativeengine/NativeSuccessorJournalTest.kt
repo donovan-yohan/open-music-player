@@ -1128,6 +1128,49 @@ class NativeSuccessorJournalTest {
         assertTrue(f.accepted.isEmpty())
     }
 
+    @Test fun ordinaryManualPlaySurvivesRotationBeforeRecoveryAdmission() = manualPlayAcrossSave(afterRecovery = false)
+
+    @Test fun ordinaryManualPlaySurvivesRotationBeforeRecoverySettlement() = manualPlayAcrossSave(afterRecovery = true)
+
+    private fun manualPlayAcrossSave(afterRecovery: Boolean) = Fixture(encoded = true).use { f ->
+        f.preparePaused()
+        val assignment = f.hardware.assignment(0)
+        val calls = f.hardware.recoveries.get()
+        f.rotateDuringRecovery(afterRecovery) { }
+        f.drain("retained Play after output recovery") { f.player.isPlaying || f.player.playerError != null }
+        f.drainJournalPoll()
+        assertNull(f.player.playerError)
+        assertTrue(f.player.isPlaying)
+        assertEquals(assignment, f.hardware.assignment(0))
+        assertEquals(1, f.hardware.loads.size)
+        assertEquals(calls + 1, f.hardware.recoveries.get())
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun ordinaryManualPlayAfterRecoveryStillRequiresTheRetainedIntent() {
+        for (afterRecovery in listOf(false, true)) {
+            for (action in listOf("pause", "replace", "account")) Fixture(encoded = true).use { f ->
+                f.preparePaused()
+                val previousPauses = f.hardware.pauses.size
+                f.rotateDuringRecovery(afterRecovery) { if (action == "pause") f.player.pause() }
+                when (action) {
+                    "replace" -> { f.player.setMediaItem(f.items.last()); f.player.prepare() }
+                    "account" -> f.retireAccount()
+                }
+                f.drain("$action supersedes held manual Play") {
+                    when (action) {
+                        "pause" -> f.hardware.pauses.size > previousPauses && !f.player.playWhenReady
+                        "replace" -> f.player.currentMediaItem == f.items.last() && f.player.isPlaying
+                        else -> f.player.mediaItemCount == 0 && f.retirementSettled()
+                    }
+                }
+                f.drainJournalPoll()
+                assertNull(f.player.playerError)
+                assertEquals(if (action == "replace") listOf(0) else emptyList(), f.hardware.plays)
+            }
+        }
+    }
+
     @Test fun ordinaryNextWarmPlayWaitsForRotationAtOwnerAdmission() = Fixture(encoded = true).use { f ->
         f.useDefaultAdvance()
         f.armOrdinaryNext()
@@ -3459,6 +3502,35 @@ class NativeSuccessorJournalTest {
             return (field.get(player) as Set<*>).filterIsInstance<ListenableFuture<*>>()
         }
         fun startTail() { player.prepare(); player.play(); drain("active outgoing tail") { player.isPlaying } }
+        fun preparePaused() {
+            useDefaultAdvance()
+            player.prepare()
+            drain("initial Pause") { player.preparationSettled && player.playbackState == Player.STATE_READY && hardware.pauses.isNotEmpty() }
+            assertTrue(hardware.plays.isEmpty())
+        }
+        fun rotateDuringRecovery(afterRecovery: Boolean, duringSave: () -> Unit) {
+            val owner = shadowOf(ownerThread.looper)
+            val calls = hardware.recoveries.get()
+            owner.pause()
+            try {
+                player.play()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNotNull(field(player, "outputRecovery"))
+                assertEquals(calls, hardware.recoveries.get())
+                if (afterRecovery) {
+                    owner.idle() // Native recovery returned. Main has not settled it yet.
+                    assertEquals(calls + 1, hardware.recoveries.get())
+                    assertNotNull(field(player, "outputRecovery"))
+                }
+                whileRotationSaving {
+                    repeat(3) { deliverCurrentNativeAndMainTurns() }
+                    assertTrue(hardware.plays.isEmpty())
+                    assertTrue(player.playWhenReady)
+                    assertNull(player.playerError)
+                    duringSave()
+                }
+            } finally { owner.unPause() }
+        }
         fun queue() = (0 until player.mediaItemCount).map(player::getMediaItemAt)
         fun armOrdinaryNext() {
             hardware.incomingReady = true

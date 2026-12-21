@@ -2221,19 +2221,20 @@ internal class NativeCallbackPlayer(
                 val accepted = withContext(NonCancellable) { owner.load(requireNotNull(file), generation, generation, initialPosition, ::current, loadSpeed(item)) }
                 check(current())
                 check(accepted)
-                bindJournal(item,grant,requireNotNull(file),ordinaryDeck,generation,allowResume&&explicitSeek==seekAtPreparation,::current)
+                val resumeStarted = bindJournal(item,grant,requireNotNull(file),ordinaryDeck,generation,allowResume&&explicitSeek==seekAtPreparation,::current)
                 awaitAccess()
                 if (restoredPark === fromPark) restoredPark = null
                 selectedLoaded = true
                 ordinaryPlayAlongRevision = (file as? NativePlaybackSource.OwnedTemporary)?.playAlongRevision
                 growingSource = file as? NativePlaybackSource.Growing
-                // An intervening explicit Seek owns its own receipt, even back to the
-                // load position if an automatic resume already entered the FIFO.
+                // A seek back to the load cursor is already satisfied unless bookmark
+                // restoration started a new traversal while the deck was loading.
+                val stillAtLoad = !resumeStarted && position == initialPosition
                 val clockSeek = pendingClockSeek()
                 if (clockSeek != null) {
-                    clockSeek.loadedAtTarget = explicitSeek == seekAtLoad && initialPosition == clockSeek.target && position == initialPosition
+                    clockSeek.loadedAtTarget = stillAtLoad && initialPosition == clockSeek.target
                     desiredSeek = clockSeek.target.takeUnless { clockSeek.loadedAtTarget }
-                } else if (explicitSeek == seekAtLoad) desiredSeek = null
+                } else if (explicitSeek == seekAtLoad || stillAtLoad) desiredSeek = null
                 withContext(NonCancellable) { owner.control(7, volume.toDouble(), ::current) }
                 // Play is deferred one main turn so existing focus listener can reject it first.
                 dispatchIntent(generation)
@@ -2305,17 +2306,18 @@ internal class NativeCallbackPlayer(
         return checkNotNull(ready)
     }
 
-    private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,file:NativePlaybackSource,slot:Int,identity:Long,allowResume:Boolean,current:()->Boolean,journalCurrent:()->Boolean=current) {
+    /** True once a bookmark traversal started, even if a newer seek superseded it before acknowledgement. */
+    private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,file:NativePlaybackSource,slot:Int,identity:Long,allowResume:Boolean,current:()->Boolean,journalCurrent:()->Boolean=current): Boolean {
         val resumeRevision = seekRevision
         val ready=awaitDeckReady(slot,identity,current,source=file)
         while (grant.saving(graph)) { check(current()); delay(20) }
         check(current())
-        val resume=try {journal.bind(item,grant,file,ready,slot,journalCurrent)}catch(failure:Exception){if(grant.device!=null||file is NativePlaybackSource.BorrowedOriginal)throw failure else {check(current());return}}
+        val resume=try {journal.bind(item,grant,file,ready,slot,journalCurrent)}catch(failure:Exception){if(grant.device!=null||file is NativePlaybackSource.BorrowedOriginal)throw failure else {check(current());return false}}
         if(allowResume && resumeRevision == seekRevision && resume > 0 && file !is NativePlaybackSource.BorrowedOriginal) {
             journal.fenceSeek(slot)
             check(journal.beginSeek(slot,2,ready.naturalEnd?.count ?: 0))
             val accepted = owner.controlDeck(slot, 3, resume.toDouble()) { resumeRevision == seekRevision && current() }
-            if (resumeRevision != seekRevision) return
+            if (resumeRevision != seekRevision) return true
             check(current() && accepted)
             val acknowledged = withTimeout(8000) {
                 while (resumeRevision == seekRevision) {
@@ -2327,16 +2329,27 @@ internal class NativeCallbackPlayer(
                     delay(20)
                 }
                 null
-            } ?: return
-            if (resumeRevision != seekRevision || !current()) return
+            } ?: return true
+            if (resumeRevision != seekRevision || !current()) return true
             journal.acknowledgeSeek(slot,acknowledged.traversalRevision,acknowledged.positionMs)
             if(slot==ordinaryDeck){position=acknowledged.positionMs;acknowledgedSeekPosition=position}
+            return true
         }
+        return false
     }
 
-    private fun recoveryCurrent(batch: OutputRecoveryBatch): Boolean =
-        !released && batch.generation == epoch && selectedLoaded && assignmentCurrent() &&
-            outputRecovery === batch && error === batch.error
+    private fun recoveryCurrent(batch: OutputRecoveryBatch): Boolean {
+        if (released || batch.generation != epoch || !selectedLoaded || outputRecovery !== batch || error !== batch.error) return false
+        val scope = queueScope
+        val grant = activeGrant
+        if (preview != null || arrangement != null || scope == null || grant == null || grant.device != null) return assignmentCurrent()
+        // Reopening the existing route does not authorize Play. Preserve the actual
+        // recovery result during a same-account save; admitPlay waits for access.
+        return synchronized(graph.session) {
+            assignmentCurrent() || (grants[activeUri] === grant && grant.saving(graph) &&
+                graph.session.discoveryReadState(scope) is DiscoveryReadState.Saving)
+        }
+    }
 
     private fun settleRecovery(batch: OutputRecoveryBatch): Boolean {
         if (--batch.pending != 0 || outputRecovery !== batch) return false

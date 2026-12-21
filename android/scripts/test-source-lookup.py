@@ -246,7 +246,7 @@ internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<
  fun selected()=items.firstOrNull();fun validate(rows:List<MediaItem>){check(rows.all {grants[it.localConfiguration.uri.toString()]?.current(graph)==true})}
  fun dispatchIntent(generation:Long=epoch,recoverOutput:Boolean=false){}
  fun retireSelection(){epoch++;selectedLoaded=false};fun fail(m:String){error=m};fun currentScope()=graph.phoneAudio.current(graph.session.version());fun invalidateState(){};private fun done()=ListenableFuture<Any>()
- private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,source:NativePlaybackSource,deck:Int,generation:Long,resume:Boolean,current:()->Boolean){check(current())}
+ private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,source:NativePlaybackSource,deck:Int,generation:Long,resume:Boolean,current:()->Boolean):Boolean{check(current());return false}
 '''+block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun applyPrepare(')+'''
  suspend fun prepare(){applyPrepare(null);tail?.join()}
 }
