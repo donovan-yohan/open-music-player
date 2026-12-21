@@ -1037,6 +1037,48 @@ class NativeSuccessorJournalTest {
         assertNull(f.player.playerError)
     }
 
+    @Test fun ordinaryPreparationExplicitSeekBeforeReadinessPreventsBookmarkSubmission() =
+        supersedeBookmark(beforeReady = true, target = 32_000L)
+
+    @Test fun ordinaryPreparationExplicitZeroWinsWhileBookmarkAcknowledgementIsPending() =
+        supersedeBookmark(beforeReady = false, target = 0L)
+
+    private fun supersedeBookmark(beforeReady: Boolean, target: Long) = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        f.seedManualBookmark(14_000L)
+        f.player.setMediaItem(f.items[2])
+        f.hardware.coherent = !beforeReady
+        f.hardware.holdResumeAck = !beforeReady
+        f.hardware.acceptPublicSeek = true
+        f.hardware.holdInitialSeekAck = true
+        f.player.prepare()
+        f.player.play()
+        f.drain("bookmark ${if (beforeReady) "waiting for decoder" else "submitted"}") {
+            if (beforeReady) f.hardware.sawInitialReadinessWait else f.hardware.seeks.isNotEmpty()
+        }
+        assertFalse(f.player.preparationSettled)
+        val prior = if (beforeReady) emptyList() else listOf(0 to 14_000L)
+        assertEquals(prior, f.hardware.seeks)
+        f.player.seekTo(target)
+        f.hardware.coherent = true
+        f.hardware.holdResumeAck = false
+        f.drain("native positioning decision") {
+            f.hardware.seeks.lastOrNull() == (0 to target) || f.hardware.plays.isNotEmpty() || f.player.playerError != null
+        }
+        val held = f.captureOwnerPoll().deck
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(prior + (0 to target), f.hardware.seeks)
+        assertEquals(target, held.positionMs)
+        assertEquals(0L, held.appliedSeekSequence)
+        assertTrue("Play before the explicit Seek receipt", f.hardware.plays.isEmpty())
+        f.hardware.holdInitialSeekAck = false
+        f.drain("explicit seek acknowledged and playing") { f.player.isPlaying }
+        assertEquals(target, f.player.currentPosition)
+        assertEquals(target, f.captureOwnerPoll().deck.positionMs)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(1, f.hardware.loads.size)
+        assertNull(f.player.playerError)
+    }
+
     @Test fun ordinaryNextDoesNotRetryOrPlayAcrossNewerIntentOrRevokedSource() {
         for (action in listOf("pause", "stop", "select", "account", "grant"))
             Fixture(authoredSuccessor = false, encoded = true).use { f ->
@@ -1084,6 +1126,50 @@ class NativeSuccessorJournalTest {
         assertEquals(f.items.map { it.mediaId }, f.acquired)
         assertEquals(listOf(0, 1), f.hardware.plays)
         assertTrue(f.accepted.isEmpty())
+    }
+
+    @Test fun ordinaryNextWarmPlayWaitsForRotationAtOwnerAdmission() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.armOrdinaryNext()
+        val standby = checkNotNull(f.hardware.assignment(1))
+        f.rotateBeforeWarmPlay { }
+        f.drain("warm Play settled after save") { f.player.isPlaying || f.player.playerError != null }
+        f.drainJournalPoll()
+        assertNull(f.player.playerError)
+        assertTrue(f.player.isPlaying)
+        assertEquals(standby, f.hardware.assignment(1))
+        assertEquals(listOf(0, 1), f.hardware.plays)
+        assertEquals(listOf(0, 1), f.hardware.loads.map { it.first })
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+    }
+
+    @Test fun ordinaryNextWarmPlayAfterRotationStillRequiresItsOriginalIntent() {
+        for (action in listOf("pause", "select", "account", "lost reply")) Fixture(encoded = true).use { f ->
+            f.useDefaultAdvance()
+            f.armOrdinaryNext()
+            f.rotateBeforeWarmPlay { if (action == "pause") f.player.pause() }
+            when (action) {
+                "select" -> { f.player.setMediaItem(f.items.first()); f.player.prepare() }
+                "account" -> f.retireAccount()
+                "lost reply" -> f.hardware.losePlayReply = true
+            }
+            f.drain("$action after withheld warm Play") {
+                when (action) {
+                    "pause" -> 1 in f.hardware.pauses
+                    "select" -> f.player.currentMediaItem == f.items.first() && f.player.isPlaying
+                    "account" -> f.player.mediaItemCount == 0 && f.retirementSettled()
+                    else -> f.player.playerError != null && f.retirementSettled()
+                }
+            }
+            f.drainJournalPoll()
+            assertEquals(when (action) {
+                "select" -> listOf(0, 0)
+                "lost reply" -> listOf(0, 1)
+                else -> listOf(0)
+            }, f.hardware.plays)
+            assertFalse(f.hardware.bufferedOutput(1))
+            if (action != "lost reply") assertNull(f.player.playerError)
+        }
     }
 
     @Test fun ordinaryNextMayWarmFromDurationHintButCannotArmUntilDecodedEnd() = Fixture(encoded = true).use { f ->
@@ -2892,9 +2978,14 @@ class NativeSuccessorJournalTest {
 
     /** Only the JNI boundary is modeled; Player, handler owner, wire parser and journal are real. */
     private class Hardware : NativeCallbackCalls {
-        private data class Deck(val id: Long, val reader: NativePcmReader?, var position: Long = 0, val initialSeekSequence: Long = if (position > 0) id else 0, var playing: Boolean = false, var eof: Long = 0, var traversal: Long = 1, var speed: Double = 1.0, var configuredSpeed: Double = speed, var appliedSpeedRequest: Long = 0)
+        private data class Deck(val id: Long, val reader: NativePcmReader?, var position: Long = 0, val initialSeekSequence: Long = if (position > 0) id else 0, var playing: Boolean = false, var eof: Long = 0, var traversal: Long = 1, var speed: Double = 1.0, var configuredSpeed: Double = speed, var appliedSpeedRequest: Long = 0) {
+            var appliedSeekSequence = initialSeekSequence
+        }
         private val decks = arrayOfNulls<Deck>(2)
         @Volatile var holdInitialSeekAck = false
+        @Volatile var acceptPublicSeek = false
+        @Volatile var holdResumeAck = false
+        @Volatile var sawInitialReadinessWait = false
         @Volatile var coherent = true
         @Volatile var incomingReady = false
         @Volatile var unsealedOutgoing = false
@@ -3018,7 +3109,12 @@ class NativeSuccessorJournalTest {
         @Synchronized override fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long {
             check(decks[deck]?.id == generation)
             seeks += deck to positionMs.toLong()
-            return 0 // This fixture does not apply public asynchronous seeks.
+            if (!acceptPublicSeek) return 0
+            val d = checkNotNull(decks[deck])
+            d.position = positionMs.toLong()
+            d.traversal++
+            d.appliedSeekSequence = generation + d.traversal
+            return d.appliedSeekSequence
         }
         @Synchronized override fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean {
             check(decks[outgoing]?.id == outgoingGeneration && decks[incoming]?.id == incomingGeneration)
@@ -3084,9 +3180,12 @@ class NativeSuccessorJournalTest {
         }
         @Synchronized override fun state(handle: Long): String {
             // Distinguish the real readiness snapshot from periodic owner polls.
-            if (decks[1] != null && Thread.currentThread().stackTrace.any {
+            if ((decks[1] != null || !coherent && decks[0] != null) && Thread.currentThread().stackTrace.any {
                 it.className.startsWith(NativeCallbackOwner::class.java.name + "\$snapshot\$")
-            }) { if (incomingReady) sawIncomingReadySnapshot = true else sawIncomingReadinessWait = true }
+            }) {
+                if (!coherent && decks[0] != null) sawInitialReadinessWait = true
+                if (decks[1] != null) { if (incomingReady) sawIncomingReadySnapshot = true else sawIncomingReadinessWait = true }
+            }
             pendingCutPause?.takeUnless { holdCutPause }?.let { (slot, generation) ->
                 decks[slot]?.takeIf { it.id == generation }?.let {
                     it.playing = false
@@ -3108,11 +3207,12 @@ class NativeSuccessorJournalTest {
                     put(JSONObject().put("identity", id).put("generation", id).put("positionMs", d?.position ?: 0)
                         .put("sourceFrame", (d?.position ?: 0L) * 48.0)
                         .put("durationMs", duration).put("sourceRate", 48_000).put("sourceFrames", duration * 48)
-                        .put("ready", coherent && fault == 0 && d != null && (slot == 0 || incomingReady)).put("preparing", false)
+                        .put("ready", coherent && fault == 0 && d != null && (slot == 0 || incomingReady) &&
+                            (!holdResumeAck || d.traversal == 1L)).put("preparing", false)
                         .put("playing", d?.playing == true).put("rate", d?.speed ?: 1.0).put("speed", d?.configuredSpeed ?: 1.0).put("eofCount", d?.eof ?: 0)
                         .put("appliedSpeedRequest", d?.appliedSpeedRequest ?: 0)
                         .put("initialSeekSequence", d?.initialSeekSequence ?: 0L)
-                        .put("appliedSeekSequence", if (holdInitialSeekAck) 0L else d?.initialSeekSequence ?: 0L)
+                        .put("appliedSeekSequence", if (holdInitialSeekAck) 0L else d?.appliedSeekSequence ?: 0L)
                         .put("handoffPaused", acknowledgedCutPause == (slot to id))
                         .put("error", if (slot == 1 && d != null) incomingError else 0)
                         .put("openDecoders", if (d == null) 0 else 1).put("traversalRevision", if (fault == 0) d?.traversal ?: 0 else 0)
@@ -3365,6 +3465,24 @@ class NativeSuccessorJournalTest {
             startTail()
             hardware.advance(0, DURATION - 5_000)
             drain("queued successor armed before EOF") { hardware.naturalArm > 0 }
+        }
+        fun rotateBeforeWarmPlay(duringSave: () -> Unit) {
+            hardware.eof(0)
+            captureOwnerPoll()
+            val owner = shadowOf(ownerThread.looper)
+            owner.pause()
+            try {
+                // Run the EOF publication and deferred dispatch, but not owner admission.
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(items.last(), player.currentMediaItem)
+                assertTrue(player.playWhenReady)
+                whileRotationSaving {
+                    repeat(3) { deliverCurrentNativeAndMainTurns() }
+                    assertEquals(listOf(0), hardware.plays)
+                    assertNull(player.playerError)
+                    duringSave()
+                }
+            } finally { owner.unPause() }
         }
         fun useDefaultAdvance() {
             setCrossfade(0)

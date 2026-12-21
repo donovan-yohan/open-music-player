@@ -706,11 +706,15 @@ class DiscoveryPreviewHandoffTest {
 
     @Test fun libraryRowSupersededByNewManualEditCannotOverwriteTheAcceptedChange() = heldLibraryRow("manual")
     @Test fun libraryRowSupersededBySecondControllerPauseCannotResumeTheOldQueue() = heldLibraryRow("pause")
+    @Test fun libraryRowMixedBrowseKeepsOneScanAfterSecondControllerPause() = heldLibraryRow("pause", mixed = true)
+    @Test fun libraryRowCancelledMixedBrowseCannotKeepAPausedScanAlive() = heldLibraryRow("leave", mixed = true)
+    @Test fun libraryRowMixedBrowseCannotOutliveTheAccount() = heldLibraryRow("account", mixed = true)
+    @Test fun libraryRowMixedBrowseCannotReplaceANewerQuery() = heldLibraryRow("selection", mixed = true)
     @Test fun libraryRowRetiredAccountCannotInstallTheHeldRead() = heldLibraryRow("account")
     @Test fun libraryRowInvalidTailIsRefusedAndExplicitRetryCanStart() = heldLibraryRow("invalid")
     @Test fun libraryRowNewerSelectionWinsBeforeTheOlderPageIsReleased() = heldLibraryRow("selection")
 
-    private fun heldLibraryRow(action: String) = Fixture().use { f ->
+    private fun heldLibraryRow(action: String, mixed: Boolean = false) = Fixture().use { f ->
         val store = ViewModelStore()
         val held = LibraryPageGate("", 100, 100)
         f.app.libraryGates += held
@@ -725,6 +729,9 @@ class DiscoveryPreviewHandoffTest {
             f.projection.pause(); f.drain("old paused") { !f.player.playWhenReady && !f.player.isPlaying }
             f.projection.seek(1300); f.drain("old seek") { f.player.currentPosition == 1300L }
             val old = f.topology()
+            val browse = if (mixed) f.jobs.launch(start = CoroutineStart.UNDISPATCHED) {
+                model.completeLibraryProjection(shown)
+            }.also { assertFalse(it.isCompleted) } else null
             val jobs = model.viewModelScope.coroutineContext.job
             val before = jobs.children.toSet()
             model.play(8, shown.rows)
@@ -738,7 +745,11 @@ class DiscoveryPreviewHandoffTest {
                     f.projection.enqueue(shown.rows.last(), next = true)
                     f.drain("manual occurrence acknowledged") { model.playback.value.queue.getOrNull(2)?.manual == true }
                 }
-                "pause" -> {
+                "pause", "leave" -> {
+                    if (action == "leave") {
+                        checkNotNull(browse).cancel()
+                        f.drain("mixed browse cancelled before Pause") { browse.isCompleted }
+                    }
                     remote.get().pause()
                     f.drain("remote Pause admitted and executed") { (f.field("selectionEpoch") as Long) > epoch && transport.revision > revision }
                 }
@@ -769,12 +780,24 @@ class DiscoveryPreviewHandoffTest {
             val requests = f.app.libraryPages.toList()
             assertFalse(read.isCompleted); assertEquals(1L, held.release.count)
             held.release.countDown()
-            f.drain("retired or refused read settled") { read.isCompleted }
+            f.drain("retired or refused read settled") { read.isCompleted && browse?.isCompleted != false }
             f.settled()
             assertEquals(accepted, f.topology()); assertEquals(grants, (f.field("grants") as Map<*, *>).toMap())
-            assertEquals(loads, f.hw.acceptedLoads.toList()); assertEquals(requests, f.app.libraryPages.toList())
+            assertEquals(loads, f.hw.acceptedLoads.toList())
+            if (mixed && action == "pause") {
+                val ready = model.library.value
+                assertFalse("Pause retired playback, not the active mixed browse", ready.projectionError)
+                assertTrue(ready.completeProjection); assertSame(shown.rows[8], ready.rows[8])
+                assertEquals((0 until 501).map { if (it == 120) 1L else it + 10L }, ready.rows.map { it.id.value })
+                assertEquals(501, ready.analysis.size)
+                assertEquals(listOf(LibraryWirePage("", 0)) + (0..500 step 100).map { LibraryWirePage("", it, 100) },
+                    f.app.libraryPages.toList())
+            } else assertEquals(requests, f.app.libraryPages.toList())
             if (action != "selection")assertEquals(loadsBefore, loads)
-            if (action == "invalid" || action == "pause")assertEquals(old, accepted)
+            if (action == "invalid" || action == "pause" || action == "leave")assertEquals(old, accepted)
+            if (action == "leave") assertSame(shown, model.library.value)
+            if (mixed && action == "account") assertTrue(model.library.value.rows.isEmpty())
+            if (mixed && action == "selection") assertEquals("Library", model.library.value.query.text)
             if (action == "invalid") {
                 assertEquals("Playback context could not be loaded. The existing queue is unchanged.", model.playback.value.error)
                 assertSame(shown, model.library.value)

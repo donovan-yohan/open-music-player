@@ -290,9 +290,11 @@ internal class NativeCallbackOwner(
     private data class OrdinaryPlay(val identity: Long, val transport: Long, val traversal: Long)
     private var submittedOrdinaryPlay: OrdinaryPlay? = null // owner lane only
 
-    suspend fun playOrdinary(deck: Int, identity: Long, transport: Long, traversal: Long, current: () -> Boolean): Boolean =
+    /** Null means the intent expired before submission. A false or lost JNI reply is never retried. */
+    suspend fun playOrdinary(deck: Int, identity: Long, transport: Long, traversal: Long, admit: suspend () -> Boolean): Boolean? =
         withContext(dispatcher) {
-            if (closing || handle == 0L || !current()) return@withContext false
+            if (!admit()) return@withContext null
+            if (closing || handle == 0L) return@withContext false
             val play = OrdinaryPlay(identity, transport, traversal)
             if (submittedOrdinaryPlay == play) return@withContext true
             val accepted = try { calls.control(handle, 1, deck, 0.0, System.nanoTime()) } catch (_: Throwable) { false }

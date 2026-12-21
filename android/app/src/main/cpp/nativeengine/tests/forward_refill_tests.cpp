@@ -44,6 +44,7 @@ float sample(uint64_t frame, unsigned channel, unsigned salt = 0) {
     return static_cast<float>(static_cast<int>((frame * (channel ? 7 : 1) + salt * 31) % 1009) - 504) / 2048;
 }
 struct Read { uint64_t first; uint32_t count; };
+enum class EndReport { Exact, Missing, PcmPastEnd };
 struct Shared {
     std::mutex mutex;
     std::condition_variable cv;
@@ -55,7 +56,9 @@ struct Shared {
     std::atomic<bool> sourceRetired{false};
     std::atomic<uint64_t> end{0};
     uint64_t length = 44100ULL * 10000;
-    bool known = false, lateEnd = false;
+    uint32_t rate = 44100;
+    bool known = false, lateEnd = false, growing = false;
+    EndReport report = EndReport::Exact;
     unsigned salt = 0;
     void arm() { std::lock_guard<std::mutex> lock(mutex); hold = true; entered = false; }
     void release() { { std::lock_guard<std::mutex> lock(mutex); hold = false; blockedFrom = UINT64_MAX; } cv.notify_all(); }
@@ -71,7 +74,8 @@ struct Reader final : PcmReader {
     std::shared_ptr<Shared> s;
     explicit Reader(std::shared_ptr<Shared> state):s(std::move(state)) { ++s->opens; }
     ~Reader() override { ++s->closes; }
-    uint32_t sampleRate() const override { return 44100; }
+    uint32_t sampleRate() const override { return s->rate; }
+    bool growing() const override { return s->growing && !endFrames(); }
     uint64_t endFrames() const override { return s->known ? s->length : s->end.load(); }
     int read(uint64_t first, uint32_t count, float* out, size_t bytes, uint32_t& n) override {
         require(bytes >= size_t{count} * 8, "read byte budget");
@@ -87,9 +91,10 @@ struct Reader final : PcmReader {
         if (s->error.load()) return s->error.load();
         if (endFrames() && first >= endFrames()) return SQ_FILE_INVALID_ARGUMENT;
         n = first >= s->length ? 0 : static_cast<uint32_t>(std::min<uint64_t>(count, s->length-first));
+        if (!n && s->report==EndReport::PcmPastEnd) n=1;
         if (s->shortRead.load() && n) --n;
         for (uint32_t i=0;i<n;++i) for (unsigned c=0;c<2;++c) out[2*i+c]=sample(first+i,c,s->salt);
-        if (s->lateEnd ? first >= s->length : first+n >= s->length) s->end.store(s->length);
+        if (s->report!=EndReport::Missing && (s->lateEnd ? first >= s->length : first+n >= s->length)) s->end.store(s->length);
         return SQ_FILE_OK; // facade return fence; real original validation is not mocked as a claim
     }
 };
@@ -118,6 +123,15 @@ struct Fixture {
         Command c{};c.operation=op;c.deck=0;c.sequence=++sequence;c.generation=worker->generation();c.value=value;
         require(engine.submit(c),"command admitted");engine.render(nullptr,0);snapshot();
     }
+    void holdEndSeek(uint64_t length, uint64_t target, bool playing=false) {
+        s->rate=48000;s->length=length;s->growing=true;
+        prime(false,0);
+        require(!worker->sourceFrames() && !snap.decks[0].playing,"paused prefix with no known end");
+        if (playing) command(Operation::Play);
+        s->arm();command(Operation::Seek,static_cast<double>(target));worker->fenceSeek();
+        until([&]{worker->pump(snap);return s->requested(target);});
+        require(!worker->ready(snap),"uncovered target read is held");
+    }
     void renderExact(uint32_t n) {
         snapshot(); double position=snap.decks[0].sourceFrame;
         const auto traversal=snap.decks[0].traversalRevision, missing=snap.decks[0].missingPcmFrames;
@@ -132,7 +146,7 @@ struct Fixture {
                 const float expected=playing?static_cast<float>(sample(index,c,s->salt)*(1-fraction)+sample(next,c,s->salt)*fraction):0;
                 require(out[2*i+c]==expected,"exact source-position stereo samples");
             }
-            if(playing) position=end?std::min<double>(end,position+44100.0/48000):position+44100.0/48000;
+            if(playing) position=end?std::min<double>(end,position+s->rate/48000.0):position+s->rate/48000.0;
         }
         require(snap.decks[0].sourceFrame==position,"exact cursor advancement");
         require(snap.decks[0].traversalRevision==traversal && snap.decks[0].generation==generation && snap.decks[0].identity==identity,"same assignment and traversal");
@@ -347,6 +361,70 @@ void seekAwayBack(bool known) {
         f.publish(pubs);f.ack();require(f.worker->stats().decodeCalls-calls==4,"nonoverlap/backward seek decodes actual four pages");f.renderExact(1024);
     }
 }
+void seekUnknownEnd(uint64_t length, uint64_t target, bool playing=false) {
+    Fixture f;
+    f.holdEndSeek(length,target,playing);
+    const auto pubs=f.worker->stats().publishedWindows;
+    const auto reads=f.s->count(); // includes the held discovery read
+    const auto seek=f.sequence;
+    float out[2]={1,1};f.engine.render(out,1);f.snapshot();f.worker->pump(f.snap);
+    require(out[0]==0 && out[1]==0 && !f.worker->sourceFrames() && f.snap.decks[0].playing==playing,
+        "callback and pump remain live and silent during end discovery");
+    f.s->release();
+    until([&]{f.worker->pump(f.snap);return f.worker->stats().error || f.worker->stats().publishedWindows>pubs;});
+    std::cout<<"SEEK_END target="<<target<<" learned="<<f.s->end.load()<<" error="<<f.worker->stats().error
+        <<" playing="<<playing<<" tailReads="<<f.s->count()-reads<<'\n';
+    require(!f.worker->stats().error && f.worker->sourceFrames()==length && f.s->count()-reads==2,
+        "successful empty EOF read must recover the actual last neighborhood once");
+    require(!f.worker->ready(f.snap),"queued end does not authorize readiness before the callback ACK");
+    f.engine.render(out,1);f.snapshot();
+    const auto& d=f.snap.decks[0];
+    // WindowEnd seals the decoded length. It need not rewrite an already
+    // applied overshoot, and the worker must not submit a corrective Seek.
+    require(f.worker->ready(f.snap) && (d.sourceFrame==length || d.sourceFrame==target) &&
+        d.appliedSeekSequence==seek && !d.playing && !d.naturalEndCount && out[0]==0 && out[1]==0,
+        "stopped endpoint, not a new seek or natural consumption");
+    f.worker->pump(f.snap);
+    f.command(Operation::Seek,static_cast<double>(length-256));f.worker->fenceSeek();
+    require(f.worker->ready(f.snap) && !d.playing,"actual last page already resident without autoplay");
+    f.command(Operation::Play);f.renderExact(128);f.command(Operation::Pause);
+    f.command(Operation::Seek,page+123);f.worker->fenceSeek();
+    require(!f.worker->ready(f.snap),"earlier nonresident seek needs its own refill");
+    f.publish(pubs+1);f.ack();
+    require(f.worker->ready(f.snap) && !d.playing && d.sourceFrame==page+123 && !d.naturalEndCount,
+        "earlier audio ready on the same paused assignment");
+    f.command(Operation::Play);f.renderExact(1024);
+}
+void invalidEndSeek(EndReport report) {
+    Fixture f;
+    f.s->report=report;
+    f.holdEndSeek(12*page,12*page);
+    const auto pubs=f.worker->stats().publishedWindows;
+    const auto reads=f.s->count();
+    // For a legitimate end report, fail the first in-range read instead.
+    if (report==EndReport::Exact) f.s->shortRead.store(true);
+    f.s->release();
+    until([&]{f.worker->pump(f.snap);return f.worker->stats().error || f.worker->stats().publishedWindows>pubs;});
+    require(f.worker->stats().error==SQ_FILE_DECODE && f.s->count()==reads+(report==EndReport::Exact?1:0) &&
+        f.worker->stats().publishedWindows==pubs && !f.worker->ready(f.snap),"no retry or publication after invalid PCM");
+}
+void supersededEndSeek() {
+    Fixture f;
+    f.holdEndSeek(12*page,12*page);
+    const auto pubs=f.worker->stats().publishedWindows;
+    const auto reads=f.s->count();
+    f.command(Operation::Seek,5*page);f.worker->fenceSeek();
+    f.s->release();
+    until([&]{return !f.worker->stats().fillsInFlight;});
+    require(f.s->end.load()==12*page && !f.worker->sourceFrames(),"unpublished end discovery");
+    require(f.s->count()==reads,"obsolete discovery must not start a tail rebuild");
+    const auto seek=f.sequence;
+    f.publish(pubs);f.ack();
+    require(f.worker->ready(f.snap) && f.snap.decks[0].appliedSeekSequence==seek &&
+        f.snap.decks[0].sourceFrame==5*page && !f.snap.decks[0].playing && f.worker->sourceFrames()==12*page,
+        "only the newer paused seek may publish after cancellation");
+    f.command(Operation::Play);f.renderExact(256);
+}
 void endControl(bool known, bool shortTail) {
     Fixture f;
     const auto first=resumeFrame/page*page;
@@ -451,7 +529,16 @@ int main(int argc,char** argv) {
         else if(mode=="tight_catchup")tightCatchup();
         else if(mode=="uncovered")uncovered();
         else if(mode=="seek")seekAwayBack(true);
-        else if(mode=="seek_unknown_forward")seekAwayBack(false);
+        else if(mode=="seek_unknown_forward") {
+            seekAwayBack(false);
+            seekUnknownEnd(12*page,12*page);
+            seekUnknownEnd(12*page,12*page,true);
+            seekUnknownEnd(12*page-137,14*page);
+            invalidEndSeek(EndReport::Missing);
+            invalidEndSeek(EndReport::Exact);
+            invalidEndSeek(EndReport::PcmPastEnd);
+            supersededEndSeek();
+        }
         else if(mode=="eos_known")endControl(true,false);
         else if(mode=="eos_unknown")endControl(false,false);
         else if(mode=="short_tail")endControl(false,true);

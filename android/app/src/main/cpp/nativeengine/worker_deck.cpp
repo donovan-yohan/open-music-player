@@ -166,7 +166,7 @@ struct WorkerDeck::Impl {
     double pendingSpeed = 1, submittedSpeed = 1;
     uint64_t submittedRateReceipt = 0;
     bool unloading = false;
-    uint64_t extent = 0, submittedExtent = 0, pendingReceipt = 0, retirementReceipt = 0, seekReceipt = 0;
+    uint64_t extent = 0, acknowledgedExtent = 0, pendingReceipt = 0, retirementReceipt = 0, seekReceipt = 0;
     WorkerStats controlStats{};
 
     // Single-task/single-reply mailbox. No mutex is held during open/read/close.
@@ -335,7 +335,6 @@ struct WorkerDeck::Impl {
                 {extent, rate, intended.identity, pendingSpeed}, window(pending))) return false;
         submittedSpeed = pendingSpeed;
         submittedRateReceipt = seq;
-        submittedExtent = extent;
         pendingReceipt = seq;
         pendingState = Pending::Submitted;
         phase = Phase::Assigning;
@@ -381,6 +380,7 @@ struct WorkerDeck::Impl {
         if (pendingState == Pending::Submitted && completed >= pendingReceipt) {
             release(current);
             current = pending;
+            acknowledgedExtent = extent;
             pending = {};
             pendingState = Pending::None;
         }
@@ -407,12 +407,11 @@ struct WorkerDeck::Impl {
         if (pendingState == Pending::Ready) {
             const auto seq = nextSequence();
             const bool retimed = pendingSpeed != submittedSpeed;
-            const bool sealing = extent && !submittedExtent;
+            const bool sealing = extent && !acknowledgedExtent;
             if (seq != 0 && (sealing ? engine.publishWindowEnd(deck, seq, intended.generation, window(pending), extent, pendingSpeed) : retimed ? engine.publishWindowRate(deck, seq, intended.generation, window(pending), pendingSpeed)
                                      : engine.publishWindow(deck, seq, intended.generation, window(pending)))) {
                 submittedSpeed = pendingSpeed;
                 if (retimed) submittedRateReceipt = seq;
-                submittedExtent = extent;
                 pendingReceipt = seq;
                 pendingState = Pending::Submitted;
                 ++controlStats.publishedWindows;
@@ -483,7 +482,7 @@ struct WorkerDeck::Impl {
             }
             if (result.error == 0 && !obsolete(job.token)) {
                 if (!decoder) result.error = SQ_FILE_DECODE;
-                else {
+                else for (unsigned attempt = 0; attempt < 2 && !obsolete(job.token); ++attempt) {
                     // A cancelled read can learn EOS without updating control extent.
                     // Its newer endpoint could skip every uncopied page; fall back
                     // to real in-range reads and their final source-validation fence.
@@ -574,17 +573,19 @@ struct WorkerDeck::Impl {
                                 break;
                             }
                             if (copied) continue;
+                            const auto first = result.batch.first[i];
                             const auto knownEnd=decoder->endFrames();
-                            if(knownEnd && result.batch.first[i]>=knownEnd) {
+                            if(knownEnd && first>=knownEnd) {
                                 result.extent=knownEnd;result.batch.frames[i]=0;continue;
                             }
                             uint32_t read = 0;
                             decodeCalls.fetch_add(1, std::memory_order_relaxed);
-                            const int error = decoder->read(result.batch.first[i], result.batch.frames[i],
+                            const int error = decoder->read(first, result.batch.frames[i],
                                 pages[result.batch.slots[i]].get(), size_t{pageSamples} * sizeof(float), read);
                             const auto end=decoder->endFrames();
                             if(end)result.extent=end;
-                            if (error != SQ_FILE_OK || (read != result.batch.frames[i] && (!end || result.batch.first[i]+read<end))) {
+                            if (error != SQ_FILE_OK || (end && first >= end && read) ||
+                                (read != result.batch.frames[i] && (!end || first + read < end))) {
                                 result.error = error == SQ_FILE_OK ? SQ_FILE_DECODE : error;
                                 break;
                             }
@@ -593,17 +594,25 @@ struct WorkerDeck::Impl {
                         }
                         if (result.error != 0 || obsolete(job.token)) break;
                     }
+                    if (result.error || obsolete(job.token)) break;
+                    const auto end = decoder->endFrames();
+                    if (!end) break;
+                    result.extent = end;
+                    for (uint32_t i = 0; i < result.batch.count; ++i) {
+                        const auto first = result.batch.first[i];
+                        auto& frames = result.batch.frames[i];
+                        frames = first < end ? static_cast<uint32_t>(std::min<uint64_t>(frames, end - first)) : 0;
+                    }
+                    while (result.batch.count && !result.batch.frames[result.batch.count - 1]) --result.batch.count;
+                    if (result.batch.count) break;
+                    // A forward-only seek can learn EOF without a single in-range
+                    // page. Rebuild once from the sealed end in the same reserved
+                    // slots, with fresh reads and the original cancellation token.
+                    if (!attempt && !job.progressive && !job.extent && job.cursor >= end) continue;
+                    result.error = SQ_FILE_INVALID_ARGUMENT;
+                    break;
                 }
             }
-                if(decoder && decoder->endFrames()) {
-                    result.extent=decoder->endFrames();
-                    for(uint32_t i=0;i<result.batch.count;++i) {
-                        const auto first=result.batch.first[i];
-                        result.batch.frames[i]=first<result.extent?static_cast<uint32_t>(std::min<uint64_t>(result.batch.frames[i],result.extent-first)):0;
-                    }
-                    while(result.batch.count && !result.batch.frames[result.batch.count-1])--result.batch.count;
-                    if(!result.batch.count) result.error=SQ_FILE_INVALID_ARGUMENT;
-                }
             } catch (...) { result.error = SQ_FILE_DECODE; }
             if (result.error != 0 && decoder && !obsolete(job.token)) {
                 speedPages.reset();
@@ -645,7 +654,7 @@ bool WorkerDeck::replace(const std::string& path, uint64_t identity, uint64_t ge
     p.token.fetch_add(1, std::memory_order_acq_rel); // revoke before accepting late completion
     p.intended = std::move(next);
     p.unloading = false;
-    p.extent = p.submittedExtent = 0;
+    p.extent = p.acknowledgedExtent = 0;
     p.rate = 0;
     p.seekReceipt = 0;
     p.retirementReceipt = retirement;
@@ -721,9 +730,11 @@ bool WorkerDeck::ready(const transport::Snapshot& snapshot) const noexcept {
     if(!p.controlStats.ready || p.controlStats.error || p.unloading ||
        d.generation!=p.intended.generation || d.identity!=p.intended.identity ||
        !std::isfinite(d.sourceFrame) || d.sourceFrame<0)return false;
-    if(p.extent && d.sourceFrame>=static_cast<double>(p.extent))return true;
-    const auto& bank=p.pendingState==Impl::Pending::Submitted && p.engine.completedStructuralSequence()>=p.pendingReceipt ? p.pending : p.current;
-    const auto first=static_cast<uint64_t>(d.sourceFrame),second=p.extent?std::min(first+1,p.extent-1):first+1;
+    const bool acknowledged=p.pendingState==Impl::Pending::Submitted && p.engine.completedStructuralSequence()>=p.pendingReceipt;
+    const auto& bank=acknowledged ? p.pending : p.current;
+    const auto end=acknowledged ? p.extent : p.acknowledgedExtent;
+    if(end && d.sourceFrame>=static_cast<double>(end))return true;
+    const auto first=static_cast<uint64_t>(d.sourceFrame),second=end?std::min(first+1,end-1):first+1;
     const auto covered=[&](uint64_t f){for(uint32_t i=0;i<bank.count;++i)if(f>=bank.first[i] && f-bank.first[i]<bank.frames[i])return true;return false;};
     return covered(first)&&covered(second);
 }

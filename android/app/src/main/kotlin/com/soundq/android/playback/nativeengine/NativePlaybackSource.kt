@@ -38,7 +38,7 @@ internal sealed interface NativePlaybackSource {
     abstract class Growing(val descriptor: Int, val length: Long) : Windowed {
         /** A full length is published only after clean EOF and close. Negative means retired or failed. */
         abstract fun awaitBytes(minimum: Long): Long
-        /** True only while the decoder has requested the complete body before readiness. */
+        /** True while the worker needs an unpublished prefix or a verified EOF. */
         open val waitingForFile: Boolean get() = false
         abstract val contentSha256: String?
         abstract val playAlongRevision: String?
