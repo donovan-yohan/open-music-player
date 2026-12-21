@@ -4,11 +4,17 @@
 #include <cstring>
 #include <cmath>
 #include <thread>
+#include <unistd.h>
 struct sq_file_decoder { uint32_t rate; int64_t frames; bool tone; };
 std::atomic<int> testDecoders{0};
 std::atomic<bool> testHoldOpen{false}, testOpenEntered{false};
 std::atomic<bool> testHoldRead{false}, testReadEntered{false};
 std::atomic<int> testReadError{0};
+extern "C" int sq_file_decoder_open_fd(int fd, uint64_t, sq_file_decoder** out) {
+    if (fd >= 0) ::close(fd);
+    *out = nullptr;
+    return SQ_FILE_UNSUPPORTED; // descriptor coverage requires the real codec target
+}
 extern "C" int sq_file_decoder_open(const char* path, uint64_t, sq_file_decoder** out) {
     *out = nullptr;
     if (testHoldOpen.load()) {

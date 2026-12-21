@@ -64,7 +64,7 @@ if not a.pure_only:
     witness.write_text(observed)
     (a.build/'entry-witness.json').write_text(json.dumps({'original_sha256': hashlib.sha256(original.encode()).hexdigest(), 'observed_sha256': hashlib.sha256(observed.encode()).hexdigest(), 'original_body_reconstruction_exact': True, 'insertions': probes}, indent=2)+'\n')
     insert += '\nsources=[Path('+repr(str(witness))+') if str(x)=='+repr(str(native))+' else x for x in sources]\n'
-    # Record the actual Job identity at the editor/import coroutine entry and
+    # Record the actual Job identity at editor/import/Library observer entry and
     # at the auth helper's returned Job. Do not change scheduling or callbacks.
     model = root/'app/src/main/kotlin/com/soundq/android/product/ProductViewModel.kt'
     original_model = model.read_text()
@@ -73,7 +73,9 @@ if not a.pure_only:
     progress = '            graph.imports.progressObservation.observe(merge(imports.map {Unit},graph.acquisition.state.map {Unit}))'
     editor = '        viewModelScope.launch(mainObserverDispatcher) {'
     auth = '                else {loadedAccount=null;graph.retireCatalog()}\n        }'
+    playback = '            var attempted:Any?=null\n            library.collect {shown->'
     startup = {
+        playback: f'            {probe}({owner},"library-playback",coroutineContext.job)\n'+playback,
         progress: f'            {probe}({owner},"import-progress",coroutineContext.job)\n'+progress,
         editor: editor+f'\n            {probe}({owner},"editor",coroutineContext.job)',
         auth: auth+f'.also {{ {probe}({owner},"auth",it) }}',

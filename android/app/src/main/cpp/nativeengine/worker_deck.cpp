@@ -1,5 +1,5 @@
 #include "worker_deck.hpp"
-#include "sq_file_decoder.h"
+#include "portable_pcm_reader.hpp"
 #include "decoder_budget.hpp"
 #include "tempo_processor.hpp"
 #include <algorithm>
@@ -73,19 +73,6 @@ Batch previewWindow(Batch batch, uint64_t extent, uint64_t cursor, bool open) {
     }
     return batch;
 }
-// Keeps the released portable decoder and all exact file validation unchanged.
-class PortablePcmReader final : public PcmReader {
-    sq_file_decoder* decoder;
-    bool owned;
-public:
-    explicit PortablePcmReader(sq_file_decoder* d, bool own=false):decoder(d),owned(own){}
-    ~PortablePcmReader() override { if(owned) sq_file_decoder_destroy(decoder); }
-    uint32_t sampleRate() const override {return sq_file_decoder_sample_rate(decoder);}
-    uint64_t endFrames() const override {const auto n=sq_file_decoder_frame_count(decoder);return n>0?static_cast<uint64_t>(n):0;}
-    int read(uint64_t first,uint32_t count,float* out,size_t bytes,uint32_t& n) override {
-        return sq_file_decoder_read_window(decoder,static_cast<int64_t>(first),count,out,bytes,&n);
-    }
-};
 // Worker-thread only. Pitch-compensated ordinary listening pages: one continuous
 // stretch stream at transpose 1/speed with an identity source-time map, plus a
 // private processed-page cache so neighborhood refills republish identical
@@ -283,7 +270,7 @@ struct WorkerDeck::Impl {
         // No processed SpeedPages enter here.
         if (!open && job.progressive) job.reuse = current;
         else if (!open && job.speed == 1 && submittedSpeed == 1 && current.count &&
-            job.batch.first[0] > current.first[0] &&
+            job.batch.first[0] >= current.first[0] &&
             job.batch.first[job.batch.count - 1] > current.first[current.count - 1])
             job.reuse = current;
         uint32_t found = 0;
@@ -477,7 +464,7 @@ struct WorkerDeck::Impl {
                     result.error=sq_file_decoder_open(job.path.c_str(),SQ_FILE_MAX_FILE_BYTES,&portable);
                     if(portable) {
                         if(sq_file_decoder_channels(portable)!=2 || sq_file_decoder_frame_count(portable)<=0) result.error=SQ_FILE_INVALID_STREAM;
-                        decoder=std::make_unique<PortablePcmReader>(portable,true);
+                        decoder=std::make_unique<PortablePcmReader>(PortablePcmReader::Decoder(portable, sq_file_decoder_destroy));
                     }
                 }
                 if (decoder) openDecoders.store(1, std::memory_order_release);
@@ -503,6 +490,20 @@ struct WorkerDeck::Impl {
                     if (!job.progressive && decoder->endFrames() != job.extent) job.reuse = {};
                     result.batch = job.progressive ? previewWindow(job.batch, result.extent, job.cursor, job.open)
                                                    : neighborhood(job.batch, result.extent, job.cursor);
+                    if (decoder->growing()) {
+                        decoder->beginFill([this, token = job.token] { return obsolete(token); });
+                        if (job.speed == 1 && !job.progressive) {
+                            // Publish the first useful page immediately. Grow the
+                            // acknowledged bank one forward page at a time; a slow
+                            // later packet must not hold up an earlier refill.
+                            const auto covered = job.reuse.count ?
+                                job.reuse.first[job.reuse.count - 1] + job.reuse.frames[job.reuse.count - 1] : 0;
+                            const auto needed = job.cursor / pageFrames * pageFrames;
+                            const auto next = covered > needed && job.reuse.first[0] <= needed ? covered : needed;
+                            while (result.batch.count > 1 && result.batch.first[result.batch.count - 1] > next)
+                                --result.batch.count;
+                        }
+                    }
                     const auto center = (result.extent ? std::min(job.cursor, result.extent - 1) : job.cursor) / pageFrames;
                     // Decode the cursor/interpolation-neighbor pair first.
                     // Known ends add backward/forward safety; unknown ends use

@@ -201,8 +201,9 @@ fun Modifier.closeRowRevealOutside(owner:RowRevealOwner):Modifier=pointerInput(o
     title:String,subtitle:String,current:Boolean,state:RowRevealState,enabled:Boolean,
     liked:Boolean?,likeEnabled:Boolean,onLike:()->Unit,onQueue:()->Unit,
     onActivate:()->Unit,onMore:()->Unit,modifier:Modifier=Modifier,supporting:String?=null,onQuickQueue:()->Unit=onQueue,artwork:(@Composable ()->Unit)?=null,metadata:(@Composable ()->Unit)?=null,
+    activationEnabled:Boolean=enabled,
 ) {
     SoundQSwipeQueue(title,state,enabled,onQuickQueue,modifier,liked,likeEnabled,onLike,explicitQueue=onQueue,current=current) {front,admit->
-        SoundQMediaRow(title,subtitle,current,{if(enabled&&admit())onActivate()},{state.close();onMore()},modifier=front,supporting=supporting,artwork=artwork,metadata=metadata,enabled=enabled)
+        SoundQMediaRow(title,subtitle,current,{if(activationEnabled&&admit())onActivate()},{state.close();onMore()},modifier=front,supporting=supporting,artwork=artwork,metadata=metadata,enabled=activationEnabled)
     }
 }

@@ -227,7 +227,8 @@ class DiscoveryPreviewHandoffTest {
             assertFalse(contextDone())
             f.hw.holdRendererSnapshot = releaseSnapshot
             try {
-                f.hw.startPreMidpointOverlap()
+                // A poll already past the latch must still see the pre-overlap sample.
+                f.hw.startPreMidpointOverlap(holdPublication = true)
                 assertTrue(f.hw.isPlaying(1))
                 assertEquals(source, f.player.selectedPlayAlongSource())
                 var projectedReply: Boolean? = null
@@ -252,6 +253,7 @@ class DiscoveryPreviewHandoffTest {
                 assertTrue(f.hw.isPlaying(1))
                 assertTrue(f.hw.transport.none { it.operation == 3 })
             } finally {
+                f.hw.releaseHeldOverlapPublication()
                 f.hw.holdRendererSnapshot = null
                 releaseSnapshot.countDown()
             }
@@ -451,15 +453,492 @@ class DiscoveryPreviewHandoffTest {
         override fun close() { release.countDown() }
     }
 
+    /** Production startup observers, Library parser and Media3 service. Only audio acquisition/output are controlled. */
+    private fun Fixture.libraryModel(store: ViewModelStore, count: Int): ProductViewModel {
+        app.libraryFixtureRows = count
+        graph.javaClass.getDeclaredField("controllerOwner").apply { isAccessible = true }.set(graph, lazyOf(projection))
+        val model = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory(app))[ProductViewModel::class.java]
+        drain("initial Library acknowledgement") { model.library.value.let { it.rows.size == minOf(count, 20) && !it.loading } }
+        return model
+    }
+
+    @Test fun libraryRowCompleteTapNeedsNoMetadataAndRetapKeepsThePlayingOccurrence() = Fixture().use { f ->
+        val store = ViewModelStore()
+        try {
+            val model = f.libraryModel(store, 12)
+            val shown = model.library.value
+            val before = f.app.libraryPages.toList()
+            model.play(8, shown.rows)
+            f.drain("accepted Library row playing") { f.player.isPlaying && model.playback.value.queue.size == 12 }
+            f.settled()
+            val initial = f.topology()
+            assertEquals(8, initial.index)
+            assertEquals((10L..21L).toList(), model.playback.value.queue.map { it.trackId })
+            assertEquals("No post-tap Library request", before, f.app.libraryPages.toList())
+            f.hw.cursor(0, 321)
+            f.drain("session cursor advanced") { f.player.currentPosition == 321L }
+            val playing = f.topology()
+            val loads = f.hw.acceptedLoads.toList()
+            val parent = model.viewModelScope.coroutineContext.job
+            val beforeTap = parent.children.toSet()
+            repeat(3) { model.play(8, shown.rows) }
+            f.drain("retaps settled") { parent.children.all { it in beforeTap } }
+            f.settled()
+            assertEquals(playing, f.topology()); assertEquals(loads, f.hw.acceptedLoads.toList())
+            assertSame(shown, model.library.value)
+            assertEquals(before, f.app.libraryPages.toList())
+            model.play(4, shown.rows)
+            f.drain("a distinct Library selection still starts") { f.player.currentMediaItemIndex == 4 && f.player.isPlaying }
+            assertEquals("Library 4", f.player.currentMediaItem!!.mediaMetadata.title)
+        } finally { store.clear() }
+    }
+
+    @Test fun libraryRowPartialWarmSharesTheHeldScanAndPreservesManualOrderAndUndo() = Fixture().use { f ->
+        val store = ViewModelStore()
+        val page = LibraryPageGate("", 100, 100)
+        f.app.libraryGates += page
+        try {
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value
+            f.drain("warm read reached page 100 before the first tap") { page.entered.count == 0L }
+            assertEquals(0, f.player.mediaItemCount); assertFalse(f.player.playWhenReady)
+            f.projection.playContext(shown.rows.take(3), 1)
+            f.drain("old queue") { f.player.mediaItemCount == 3 && f.player.isPlaying }
+            f.projection.pause()
+            f.drain("paused old queue") { !f.player.playWhenReady && !f.player.isPlaying }
+            f.projection.enqueue(shown.rows[8], next = true)
+            f.drain("manual row acknowledged") { model.playback.value.queue.getOrNull(2)?.manual == true }
+            f.projection.seek(1300)
+            f.drain("old cursor") { f.player.currentPosition == 1300L }
+            val old = f.topology()
+            val loads = f.hw.acceptedLoads.toList()
+            val parent = model.viewModelScope.coroutineContext.job
+            val before = parent.children.toSet()
+            repeat(3) { model.play(8, shown.rows) }
+            val read = parent.children.single { it !in before }
+            assertEquals(old, f.topology()); assertEquals(loads, f.hw.acceptedLoads.toList())
+            assertEquals(1L, page.release.count); assertFalse(read.isCompleted)
+            page.release.countDown()
+            f.drain("complete context and selected source acknowledged") {
+                read.isCompleted && f.player.isPlaying && model.playback.value.queue.size == 502 && !model.timeline.value.writable
+            }
+            val queue = model.playback.value.queue
+            val ids = (0 until 501).map { if (it == 120) 1L else it + 10L }.toMutableList().apply { add(9, 18L) }
+            assertEquals(ids, queue.map { it.trackId })
+            assertEquals(502, queue.map { it.occurrenceId }.distinct().size)
+            assertEquals(8, f.player.currentMediaItemIndex); assertEquals(queue[8].occurrenceId, f.player.currentMediaItem!!.mediaId)
+            assertSame(old.rows[2], f.player.getMediaItemAt(9)); assertTrue(queue[9].manual)
+            assertEquals(loads.size + 1, f.hw.acceptedLoads.size)
+            assertSame(shown, model.library.value)
+            assertEquals(listOf(0, 0, 100, 200, 300, 400, 500), f.app.libraryPages.map { it.offset })
+            f.projection.undo()
+            f.drain("Undo to the exact paused queue") { f.player.mediaItemCount == old.rows.size && !f.player.playWhenReady }
+            assertEquals(old.rows, f.topology().rows); assertEquals(old.index, f.player.currentMediaItemIndex)
+            assertEquals(old.cursor, f.player.currentPosition); assertFalse(f.player.isPlaying)
+        } finally { page.release.countDown(); store.clear() }
+    }
+
+    @Test fun libraryRowImmediateRetapsInstallOnceEvenBeforeControllerAcknowledgement() = Fixture().use { f ->
+        val store = ViewModelStore()
+        try {
+            val model = f.libraryModel(store, 12)
+            val shown = model.library.value
+            // A same-ID selection in another order is not the requested context.
+            val other = shown.rows.toMutableList().apply { add(0, removeAt(1)) }
+            f.projection.playContext(other, 8)
+            f.drain("different queue playing the same song") { f.player.isPlaying && model.playback.value.queue.size == 12 }
+            val old = f.topology()
+            val changes = mutableListOf<String>()
+            f.player.addListener(object : Player.Listener {
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { mediaItem?.let { changes += it.mediaId } }
+            })
+            repeat(3) { model.play(8, shown.rows) }
+            assertEquals("guard the account even while the eager request is masked", f.scope.epoch.toString(),
+                f.controller.currentMediaItem?.requestMetadata?.extras?.getString("expectedEpoch"))
+            f.drain("new order acknowledged") { f.player.isPlaying && model.playback.value.queue.firstOrNull()?.trackId == 10L }
+            f.settled()
+            assertEquals((10L..21L).toList(), model.playback.value.queue.map { it.trackId })
+            assertEquals(listOf(f.player.currentMediaItem!!.mediaId), changes)
+            assertEquals(8, f.player.currentMediaItemIndex)
+            f.projection.undo()
+            f.drain("exact prior order recovered") { !f.player.playWhenReady && f.player.currentMediaItem?.mediaId == old.rows[8].mediaId }
+            assertEquals(old.rows, f.topology().rows)
+        } finally { store.clear() }
+    }
+
+    @Test fun libraryRowPreparedPartialStartsBeforeAnUnrelatedLaterReadAndSelectsBeyondTheFirstPage() = Fixture().use { f ->
+        val store = ViewModelStore()
+        val unrelated = LibraryPageGate("", 0, 100)
+        try {
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value
+            val capture = checkNotNull(f.graph.library.capturePlayback(shown.rows, 17))
+            f.drain("complete metadata receipt while browse remains a prefix") { f.graph.library.preparedPlayback(capture)?.size == 501 }
+            assertSame(shown, model.library.value); assertEquals(20, shown.rows.size)
+            assertEquals(0, f.player.mediaItemCount); assertTrue(f.hw.acceptedLoads.isEmpty())
+            val wire = f.app.libraryPages.toList()
+            f.app.libraryGates += unrelated
+            model.play(17, shown.rows)
+            f.drain("prepared partial context started") { f.player.isPlaying && model.playback.value.queue.size == 501 }
+            assertEquals(wire, f.app.libraryPages.toList()); assertEquals(1L, unrelated.entered.count)
+            assertEquals(17, f.player.currentMediaItemIndex); assertEquals("Library 17", f.player.currentMediaItem!!.mediaMetadata.title)
+            val selected = f.topology()
+            repeat(2) { model.play(17, shown.rows) }
+            f.settled()
+            assertEquals(selected, f.topology())
+            val last = model.playback.value.queue.last()
+            f.projection.select(last.occurrenceId)
+            f.drain("later occurrence selected") { f.player.currentMediaItemIndex == 500 && !f.player.playWhenReady }
+            assertEquals(510L, last.trackId); assertEquals(last.occurrenceId, f.player.currentMediaItem!!.mediaId)
+            f.projection.toggle()
+            f.drain("later occurrence plays") { f.player.isPlaying && f.hw.acceptedLoads.last().occurrence == last.occurrenceId }
+            assertEquals("Library 500", f.player.currentMediaItem!!.mediaMetadata.title)
+        } finally { unrelated.release.countDown(); store.clear() }
+    }
+
+    @Test fun libraryRowSameSourceNewSelectionSharesOneHeldRead() = sharedRowRead(returnToFirst = false)
+    @Test fun libraryRowSameSourceAbaSharesOneHeldRead() = sharedRowRead(returnToFirst = true)
+    @Test fun libraryRowSameSourceColdRetrySharesOneHeldRead() = sharedRowRead(returnToFirst = true, cold = true)
+
+    private fun sharedRowRead(returnToFirst: Boolean, cold: Boolean = false) = Fixture().use { f ->
+        val store = ViewModelStore()
+        val held = LibraryPageGate("", 100, 100)
+        val failed = LibraryPageGate("", 0, 100, fail = true).apply { release.countDown() }
+        if (cold) f.app.libraryGates += failed
+        f.app.libraryGates += held
+        try {
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value
+            if (cold) {
+                val scan = ProductViewModel::class.java.getDeclaredField("libraryScan").apply { isAccessible = true }
+                f.drain("failed prewarm settled silently") { failed.entered.count == 0L && scan.get(model) == null }
+                assertNull(model.playback.value.error)
+            } else f.drain("prewarm reached second page") { held.entered.count == 0L }
+            fun tap(index: Int): Job {
+                val parent = model.viewModelScope.coroutineContext.job
+                val before = parent.children.toSet()
+                model.play(index, shown.rows)
+                return parent.children.single { it !in before }
+            }
+            val starts = mutableListOf(tap(8))
+            if (cold) f.drain("explicit retry reached second page") { held.entered.count == 0L }
+            starts += tap(12)
+            if (returnToFirst) starts += tap(8)
+            assertTrue(starts.none { it.isCompleted })
+            assertEquals(0, f.player.mediaItemCount); assertTrue(f.hw.acceptedLoads.isEmpty())
+            held.release.countDown()
+            f.drain("row requests and selected native playback acknowledged") { starts.all { it.isCompleted } && f.player.isPlaying }
+            f.settled()
+            val initial = listOf(LibraryWirePage("", 0)) + if (cold) listOf(LibraryWirePage("", 0, 100)) else emptyList()
+            assertEquals(initial + (0..500 step 100).map { LibraryWirePage("", it, 100) }, f.app.libraryPages.toList())
+            assertNull(model.playback.value.error)
+            assertEquals(501, model.playback.value.queue.size)
+            assertEquals(if (returnToFirst) 8 else 12, f.player.currentMediaItemIndex)
+            assertEquals(listOf(f.player.currentMediaItem!!.mediaId), f.hw.acceptedLoads.map { it.occurrence })
+            assertTrue(f.player.isPlaying); assertSame(shown, model.library.value)
+        } finally { held.release.countDown(); store.clear() }
+    }
+
+    @Test fun libraryRowRejectedTapCannotRetireMixedMetadata() = Fixture().use { f ->
+        val store = ViewModelStore()
+        val held = LibraryPageGate("", 100, 100)
+        f.app.libraryGates += held
+        try {
+            val model = f.libraryModel(store, 221)
+            val shown = model.library.value
+            f.drain("prewarm held") { held.entered.count == 0L }
+            val mixed = f.jobs.launch(start = CoroutineStart.UNDISPATCHED) { model.completeLibraryProjection(shown) }
+            f.projection.close()
+            model.play(8, shown.rows)
+            held.release.countDown()
+            f.drain("mixed metadata settled without a controller") { mixed.isCompleted }
+            assertEquals(listOf(LibraryWirePage("", 0)) + (0..200 step 100).map { LibraryWirePage("", it, 100) },
+                f.app.libraryPages.toList())
+            assertTrue(model.library.value.completeProjection); assertEquals(221, model.library.value.analysis.size)
+            assertTrue(f.hw.acceptedLoads.isEmpty()); assertEquals(0, f.player.mediaItemCount)
+        } finally { held.release.countDown(); store.clear() }
+    }
+
+    @Test fun libraryRowMixedProjectionJoinsHeldWarmReadWithAnalysis() = sharedProjection(failure = false)
+    @Test fun libraryRowMixedProjectionCannotReplayFailedTailOrStartFromPrefix() = sharedProjection(failure = true)
+
+    private fun sharedProjection(failure: Boolean) = Fixture().use { f ->
+        val store = ViewModelStore()
+        val held = LibraryPageGate("", 100, 100, fail = failure)
+        f.app.libraryGates += held
+        try {
+            val model = f.libraryModel(store, 221)
+            val shown = model.library.value
+            f.drain("prewarm held at second page") { held.entered.count == 0L }
+            val mixed = f.jobs.launch(start = CoroutineStart.UNDISPATCHED) { model.completeLibraryProjection(shown) }
+            assertFalse(mixed.isCompleted)
+            val parent = model.viewModelScope.coroutineContext.job
+            val before = parent.children.toSet()
+            model.play(8, shown.rows)
+            val start = parent.children.single { it !in before }
+            assertSame(shown, model.library.value); assertEquals(0, f.player.mediaItemCount)
+            held.release.countDown()
+            if (failure) {
+                f.drain("both failed read consumers settled") { mixed.isCompleted && start.isCompleted }
+                assertEquals(listOf(LibraryWirePage("", 0), LibraryWirePage("", 0, 100), LibraryWirePage("", 100, 100)),
+                    f.app.libraryPages.toList())
+                assertEquals("Playback context could not be loaded. The existing queue is unchanged.", model.playback.value.error)
+                assertTrue(model.library.value.projectionError); assertFalse(model.library.value.completeProjection)
+                assertSame(shown.rows, model.library.value.rows); assertEquals(0, f.player.mediaItemCount)
+                assertTrue(f.hw.acceptedLoads.isEmpty())
+                return@use
+            }
+            f.drain("projection and full playback both received the shared read") {
+                mixed.isCompleted && start.isCompleted && f.player.isPlaying && model.playback.value.queue.size == 221
+            }
+            f.settled()
+            assertEquals(listOf(LibraryWirePage("", 0)) + (0..200 step 100).map { LibraryWirePage("", it, 100) },
+                f.app.libraryPages.toList())
+            val ready = model.library.value
+            assertTrue(ready.completeProjection); assertFalse(ready.projectionError)
+            assertSame(shown.rows[8], ready.rows[8]); assertEquals(8, f.player.currentMediaItemIndex)
+            assertEquals(ready.rows.map { it.id.value }, model.playback.value.queue.map { it.trackId })
+            assertEquals(221, ready.analysis.size)
+            assertEquals(120.0, ready.analysis[TrackId(10)]?.bpm)
+            assertEquals(140.0, ready.analysis[TrackId(230)]?.bpm)
+        } finally { held.release.countDown(); store.clear() }
+    }
+
+    @Test fun libraryRowSupersededByNewManualEditCannotOverwriteTheAcceptedChange() = heldLibraryRow("manual")
+    @Test fun libraryRowSupersededBySecondControllerPauseCannotResumeTheOldQueue() = heldLibraryRow("pause")
+    @Test fun libraryRowRetiredAccountCannotInstallTheHeldRead() = heldLibraryRow("account")
+    @Test fun libraryRowInvalidTailIsRefusedAndExplicitRetryCanStart() = heldLibraryRow("invalid")
+    @Test fun libraryRowNewerSelectionWinsBeforeTheOlderPageIsReleased() = heldLibraryRow("selection")
+
+    private fun heldLibraryRow(action: String) = Fixture().use { f ->
+        val store = ViewModelStore()
+        val held = LibraryPageGate("", 100, 100)
+        f.app.libraryGates += held
+        val remote = MediaController.Builder(f.app, (f.field("session") as MediaSession).token).buildAsync()
+        try {
+            f.drain("second controller") { remote.isDone }
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value
+            f.drain("warm scan held") { held.entered.count == 0L }
+            f.projection.playContext(shown.rows.take(3), 1)
+            f.drain("old playing") { f.player.isPlaying && model.playback.value.queue.size == 3 }
+            f.projection.pause(); f.drain("old paused") { !f.player.playWhenReady && !f.player.isPlaying }
+            f.projection.seek(1300); f.drain("old seek") { f.player.currentPosition == 1300L }
+            val old = f.topology()
+            val jobs = model.viewModelScope.coroutineContext.job
+            val before = jobs.children.toSet()
+            model.play(8, shown.rows)
+            val read = jobs.children.single { it !in before }
+            val epoch = f.field("selectionEpoch") as Long
+            val transport = f.field("transport") as com.soundq.android.playback.system.ServiceTransportPlayer
+            val revision = transport.revision
+            val loadsBefore = f.hw.acceptedLoads.toList()
+            when(action) {
+                "manual" -> {
+                    f.projection.enqueue(shown.rows.last(), next = true)
+                    f.drain("manual occurrence acknowledged") { model.playback.value.queue.getOrNull(2)?.manual == true }
+                }
+                "pause" -> {
+                    remote.get().pause()
+                    f.drain("remote Pause admitted and executed") { (f.field("selectionEpoch") as Long) > epoch && transport.revision > revision }
+                }
+                "account" -> {
+                    assertTrue(old.generation > 0L)
+                    f.graph.session.retire()
+                    f.drain("account and output retirement acknowledged") {
+                        f.field("account") == null && f.player.mediaItemCount == 0 && model.library.value.rows.isEmpty() && f.hw.empty()
+                    }
+                }
+                "invalid" -> f.app.libraryFixtureRows = 502
+                "selection" -> {
+                    model.refine(LibraryQuery(text = "Library"))
+                    f.drain("distinct query accepted while older page held") {
+                        model.library.value.let { it.query.text == "Library" && !it.loading && it.rows.size == 20 }
+                    }
+                    model.play(12, model.library.value.rows)
+                    f.drain("newer selection plays independently") { f.player.isPlaying && f.player.currentMediaItemIndex == 12 && model.playback.value.queue.size == 501 }
+                    assertEquals((10L..510L).toList(), model.playback.value.queue.map { it.trackId })
+                    assertEquals(listOf(LibraryWirePage("Library", 0)) + (0..500 step 100).map { LibraryWirePage("Library", it, 100) },
+                        f.app.libraryPages.filter { it.query == "Library" })
+                }
+                else -> error(action)
+            }
+            val accepted = f.topology()
+            val grants = (f.field("grants") as Map<*, *>).toMap()
+            val loads = f.hw.acceptedLoads.toList()
+            val requests = f.app.libraryPages.toList()
+            assertFalse(read.isCompleted); assertEquals(1L, held.release.count)
+            held.release.countDown()
+            f.drain("retired or refused read settled") { read.isCompleted }
+            f.settled()
+            assertEquals(accepted, f.topology()); assertEquals(grants, (f.field("grants") as Map<*, *>).toMap())
+            assertEquals(loads, f.hw.acceptedLoads.toList()); assertEquals(requests, f.app.libraryPages.toList())
+            if (action != "selection")assertEquals(loadsBefore, loads)
+            if (action == "invalid" || action == "pause")assertEquals(old, accepted)
+            if (action == "invalid") {
+                assertEquals("Playback context could not be loaded. The existing queue is unchanged.", model.playback.value.error)
+                assertSame(shown, model.library.value)
+                f.app.libraryFixtureRows = 501
+                model.play(8, shown.rows)
+                f.drain("valid explicit retry") { f.player.isPlaying && f.player.currentMediaItemIndex == 8 && model.playback.value.queue.size == 501 }
+                assertNull(model.playback.value.error)
+            } else assertNull(model.playback.value.error)
+        } finally { held.release.countDown(); store.clear(); MediaController.releaseFuture(remote) }
+    }
+
+    @Test fun libraryRowUnsupportedCountRefusesWithoutTouchingThePausedQueue() = Fixture().use { f ->
+        val store = ViewModelStore()
+        try {
+            val model = f.libraryModel(store, QueuePolicy.MAX_LOGICAL_TRACKS + 1)
+            val shown = model.library.value
+            f.projection.playContext(shown.rows.take(3), 1)
+            f.drain("old playing") { f.player.isPlaying && model.playback.value.queue.size == 3 }
+            f.projection.pause(); f.drain("old paused") { !f.player.playWhenReady && !f.player.isPlaying }
+            f.projection.seek(1300); f.drain("old seek") { f.player.currentPosition == 1300L }
+            val old = f.topology()
+            val loads = f.hw.acceptedLoads.toList()
+            val revision = model.playback.value.failureRevision
+            model.play(5, shown.rows)
+            f.drain("visible context refusal") { model.playback.value.failureRevision > revision }
+            assertTrue(model.playback.value.error.orEmpty().contains("existing queue is unchanged"))
+            assertEquals(old, f.topology()); assertEquals(loads, f.hw.acceptedLoads.toList())
+            assertEquals(listOf(LibraryWirePage("", 0)), f.app.libraryPages.toList())
+        } finally { store.clear() }
+    }
+
+    @Test fun libraryRowHeldTicketRetapJoinsAndRemotePauseCannotReportASpuriousCapacityError() = Fixture().use { f ->
+        val store = ViewModelStore()
+        val remote = MediaController.Builder(f.app, (f.field("session") as MediaSession).token).buildAsync()
+        try {
+            f.drain("second controller") { remote.isDone }
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value
+            val source = checkNotNull(f.graph.library.capturePlayback(shown.rows, 3))
+            f.drain("ready large context") { f.graph.library.preparedPlayback(source) != null }
+            f.projection.playContext(shown.rows.take(2), 1)
+            f.drain("old playing") { f.player.isPlaying && model.playback.value.queue.size == 2 }
+            f.projection.pause(); f.drain("old paused") { !f.player.playWhenReady && !f.player.isPlaying }
+            val old = f.topology()
+            val errorRevision = model.playback.value.failureRevision
+            val admission = f.graph.contextStarts
+            val active = ContextStartAdmission::class.java.getDeclaredField("active").apply { isAccessible = true }
+            val jobs = model.viewModelScope.coroutineContext.job
+            val before = jobs.children.toSet()
+            val lock = checkNotNull(QueueSnapshotStore::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(null))
+            val delivery = synchronized(lock) {
+                model.play(3, shown.rows)
+                f.drain("staging held") { active.get(admission) != null }
+                val ticket = active.get(admission) as ContextStartAdmission.Capture
+                assertTrue(admission.current(ticket))
+                repeat(3) { model.play(3, shown.rows) }
+                assertSame(ticket, active.get(admission))
+                val task = jobs.children.single { it !in before }
+                val epoch = f.field("selectionEpoch") as Long
+                val transport = f.field("transport") as com.soundq.android.playback.system.ServiceTransportPlayer
+                val revision = transport.revision
+                remote.get().pause()
+                f.drain("remote Pause executed") { (f.field("selectionEpoch") as Long) > epoch && transport.revision > revision }
+                assertFalse(admission.current(ticket)); assertFalse(task.isCompleted)
+                task
+            }
+            f.drain("retired ticket settled") { delivery.isCompleted }
+            assertEquals(old, f.topology()); assertEquals(errorRevision, model.playback.value.failureRevision)
+            assertNull(model.playback.value.error)
+        } finally { store.clear(); MediaController.releaseFuture(remote) }
+    }
+
+    @Test fun libraryRowHeldServiceReadCannotRemoveANewerManualGrant() = Fixture().use { f ->
+        val store = ViewModelStore()
+        val remote = MediaController.Builder(f.app, (f.field("session") as MediaSession).token).buildAsync()
+        try {
+            f.drain("second controller") { remote.isDone }
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value
+            val source = checkNotNull(f.graph.library.capturePlayback(shown.rows, 3))
+            f.drain("accepted metadata before staging") { f.graph.library.preparedPlayback(source) != null }
+            f.projection.playContext(shown.rows.take(2), 1)
+            f.drain("old playing") { f.player.isPlaying && model.playback.value.queue.size == 2 }
+            f.projection.pause(); f.drain("old paused") { !f.player.playWhenReady && !f.player.isPlaying }
+            val admission = f.graph.contextStarts
+            val ticket = admission.capture(f.graph.endpoint.identity, f.scope.accountId) { f.graph.library.ownsPlayback(source) }
+            val saved = checkNotNull(f.graph.library.preparedPlayback(source)).map { track ->
+                SavedOccurrence(java.util.UUID.randomUUID().toString(), track.id.value, track.title, track.artist, false, false, track.durationMs)
+            }
+            admission.stage(ticket, QueueSnapshot(ticket.endpoint, ticket.account, saved, 3, 0))
+            val epoch = f.field("selectionEpoch") as Long
+            val lock = checkNotNull(QueueSnapshotStore::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(null))
+            val (result, accepted, grants) = synchronized(lock) {
+                val reply = remote.get().sendCustomCommand(SessionCommand(SoundQLibraryService.START_CONTEXT, Bundle.EMPTY),
+                    Bundle().apply { putString("ticket", ticket.ticket) })
+                f.drain("service claimed the staged metadata") { (f.field("selectionEpoch") as Long) > epoch }
+                assertTrue(admission.current(ticket)); assertFalse(reply.isDone)
+                f.projection.enqueue(shown.rows[7], next = true)
+                f.drain("newer manual mutation acknowledged") { model.playback.value.queue.getOrNull(2)?.manual == true }
+                assertFalse(admission.current(ticket)); assertFalse(reply.isDone)
+                val grants = (f.field("grants") as Map<*, *>).toMap()
+                assertTrue(grants.containsKey(f.player.getMediaItemAt(2).localConfiguration!!.uri.toString()))
+                Triple(reply, f.topology(), grants)
+            }
+            f.drain("superseded service read refused") { result.isDone }
+            assertNotEquals(SessionResult.RESULT_SUCCESS, result.get().resultCode)
+            assertEquals(accepted, f.topology()); assertEquals(grants, (f.field("grants") as Map<*, *>).toMap())
+            f.projection.select(accepted.rows[2].mediaId)
+            f.drain("retained manual selected") { f.player.currentMediaItemIndex == 2 }
+            f.projection.toggle()
+            f.drain("retained manual plays") { f.player.isPlaying && f.hw.acceptedLoads.last().occurrence == accepted.rows[2].mediaId }
+        } finally { store.clear(); MediaController.releaseFuture(remote) }
+    }
+
+    @Test fun libraryRowAcceptedBrowseCompletionUnblocksATapWhileTheSpeculativePageIsStillHeld() = browseWinsScan(false)
+
+    @Test fun libraryRowAcceptedMixedProjectionUnblocksTheSameTapWithoutReplacingItsPrefix() = browseWinsScan(true)
+
+    private fun browseWinsScan(mixed: Boolean) = Fixture().use { f ->
+        val store = ViewModelStore()
+        val held = LibraryPageGate("", 0, 100)
+        f.app.libraryGates += held
+        try {
+            val model = f.libraryModel(store, 41)
+            f.drain("speculative read is held") { held.entered.count == 0L }
+            val shown = model.library.value
+            model.play(12, shown.rows)
+            if (mixed) {
+                val projection = f.jobs.launch(Dispatchers.IO) { f.graph.library.completeProjection(shown) }
+                f.drain("mixed server projection accepted") { projection.isCompleted && model.library.value.completeProjection }
+            } else for (count in listOf(40, 41)) {
+                model.loadMore(model.library.value) { true }
+                f.drain("the ordinary append was accepted") { model.library.value.let { it.rows.size == count && !it.loading } }
+            }
+            f.drain("the complete accepted browse must win without the outstanding speculative response") {
+                f.player.isPlaying && f.player.currentMediaItemIndex == 12 && model.playback.value.queue.size == 41
+            }
+            assertEquals(1L, held.release.count)
+            assertEquals((10L..50L).toList(), model.playback.value.queue.map { it.trackId })
+            val installed = f.topology()
+            f.app.libraryFixtureRows = 42 // obsolete response must not replace the accepted order
+            held.release.countDown()
+            val scan = ProductViewModel::class.java.getDeclaredField("libraryScan").apply { isAccessible = true }
+            f.drain("obsolete read settled") { scan.get(model) == null }
+            f.settled(); assertEquals(installed, f.topology()); assertNull(model.playback.value.error)
+            val browse = if (mixed) listOf(0, 20, 40) else listOf(20, 40)
+            assertEquals(listOf(LibraryWirePage("", 0), LibraryWirePage("", 0, 100)) + browse.map { LibraryWirePage("", it) }, f.app.libraryPages.toList())
+            assertSame(shown.rows[12], model.library.value.rows[12])
+        } finally { held.release.countDown(); store.clear() }
+    }
+
     @Test fun libraryReadCapturedAfterCueFifoSurvivesLateCueSettlement() = playLibraryAcrossCueReturn(newerRead = true)
 
     @Test fun admittedCueStillRetiresOlderLibraryRead() = playLibraryAcrossCueReturn(newerRead = false)
 
-    private fun playLibraryAcrossCueReturn(newerRead: Boolean) = Fixture(playAlong = true).use { f ->
+    @Test fun coldLibraryReadCapturedAfterCueFifoSurvivesLateCueSettlement() = playLibraryAcrossCueReturn(newerRead = true, cold = true)
+
+    @Test fun admittedCueStillRetiresOlderColdLibraryRead() = playLibraryAcrossCueReturn(newerRead = false, cold = true)
+
+    private fun playLibraryAcrossCueReturn(newerRead: Boolean, cold: Boolean = false) = Fixture(playAlong = true).use { f ->
         f.app.libraryFixtureRows = QueuePolicy.MAX_CONTEXT_TRACKS + 1 // use the production ticket path after paging
         val query = "Library"
         val like = LibraryPageGate("", 100)
-        val readPage = LibraryPageGate(query, 0)
+        val readPage = LibraryPageGate(query, 0, 100)
         f.app.libraryGates += like
         val models = ViewModelStore()
         try {
@@ -474,16 +953,30 @@ class DiscoveryPreviewHandoffTest {
             f.graph.javaClass.getDeclaredField("controllerOwner").apply { isAccessible = true }.set(f.graph, lazyOf(f.projection))
             val model = ViewModelProvider(models, ViewModelProvider.AndroidViewModelFactory(f.app))[ProductViewModel::class.java]
             f.drain("Library ViewModel accepted initial TLS rows") { model.library.value.rows.size == 20 && !model.library.value.loading }
+            val initial = checkNotNull(f.graph.library.capturePlayback(model.library.value.rows, 0))
+            f.drain("unfiltered warm read accepted before refinement") { f.graph.library.preparedPlayback(initial)?.size == f.app.libraryFixtureRows }
+            assertEquals((0..100 step 20).map { LibraryWirePage("", it) } + LibraryWirePage("", 0) +
+                (0 until f.app.libraryFixtureRows step 100).map { LibraryWirePage("", it, 100) }, f.app.libraryPages.toList())
+            val pagesBefore = f.app.libraryPages.size
+            // In the cold control the passive request fails before the tap. The original
+            // command-timed GET then enters on either side of the actual cue admission.
+            val warm = if (cold) LibraryPageGate(query, 0, 100, fail = true).apply { release.countDown() } else readPage
+            f.app.libraryGates += warm // distinct from the visible 20-row request
             model.refine(LibraryQuery(text = query))
             f.drain("Library ViewModel accepted the context's distinct query") {
                 model.library.value.let { it.rows.size == 20 && !it.loading && it.query.text == query }
             }
+            f.drain("passive metadata request entered") { warm.entered.count == 0L }
+            if (cold) {
+                val scan = ProductViewModel::class.java.getDeclaredField("libraryScan").apply { isAccessible = true }
+                f.drain("failed passive read settled") { scan.get(model) == null }
+                assertNull(model.playback.value.error)
+                f.app.libraryGates += readPage
+            }
             val selectionEpoch = f.field("selectionEpoch")
-            val pagesBefore = f.app.libraryPages.size
             fun startRead(): Job {
                 val scope = model.viewModelScope.coroutineContext.job
                 val before = scope.children.toSet()
-                f.app.libraryGates += readPage
                 model.play(0, model.library.value.rows)
                 val task = scope.children.single { it !in before }
                 f.drain("owned Library metadata read entered TLS before START_CONTEXT", advanceOwner = false) { readPage.entered.count == 0L }
@@ -511,9 +1004,10 @@ class DiscoveryPreviewHandoffTest {
             assertFalse(checkNotNull(read).isCompleted)
             readPage.release.countDown()
             f.drain("Library paging continuation completed") { checkNotNull(read).isCompleted }
-            val interleaving = listOf(LibraryWirePage(query, 0), LibraryWirePage("", 120))
+            val interleaving = listOf(LibraryWirePage(query, 0)) +
+                List(if (cold) 2 else 1) { LibraryWirePage(query, 0, 100) } + LibraryWirePage("", 120)
             if (newerRead) {
-                val remainder = (20 until f.app.libraryFixtureRows step 20).map { LibraryWirePage(query, it) }
+                val remainder = (100 until f.app.libraryFixtureRows step 100).map { LibraryWirePage(query, it, 100) }
                 assertEquals("late cue retired a newer Library metadata read", interleaving + remainder,
                     f.app.libraryPages.drop(pagesBefore))
                 f.drain("newer Library START_CONTEXT installs its complete metadata") { f.player.mediaItemCount == f.app.libraryFixtureRows }
@@ -2470,8 +2964,8 @@ internal class HeldAccountCollector : MainCoroutineDispatcher() {
 
 private fun previewUrl(name: String) = "https://www.youtube.com/watch?v=SQPreview0$name"
 internal data class PreviewRequest(val target: String, val method: String?, val body: String, val bearer: String?)
-internal data class LibraryWirePage(val query: String, val offset: Int)
-internal class LibraryPageGate(val query: String, val offset: Int) {
+internal data class LibraryWirePage(val query: String, val offset: Int, val limit: Int = 20)
+internal class LibraryPageGate(val query: String, val offset: Int, val limit: Int = 20, val fail: Boolean = false) {
     val entered = CountDownLatch(1)
     val release = CountDownLatch(1)
 }
@@ -2511,13 +3005,14 @@ class PreviewHandoffApplication : SoundQApplication() {
                         val offset = checkNotNull(request.url.queryParameter("offset")).toInt()
                         val limit = checkNotNull(request.url.queryParameter("limit")).toInt()
                         val query = request.url.queryParameter("q").orEmpty()
-                        libraryPages += LibraryWirePage(query, offset)
-                        libraryGates.firstOrNull { it.offset == offset && it.query == query }?.let { gate ->
+                        libraryPages += LibraryWirePage(query, offset, limit)
+                        libraryGates.firstOrNull { it.offset == offset && it.query == query && it.limit == limit }?.let { gate ->
                             check(libraryGates.remove(gate)); gate.entered.countDown(); check(gate.release.await(10, TimeUnit.SECONDS))
+                            if (gate.fail) return MockResponse.Builder().code(500).body("{}").build()
                         }
                         val page = (offset until minOf(offset + limit, libraryFixtureRows)).map { row ->
                             val (id, title) = if (query.isEmpty() && row == 120) 1 to "Ordinary" else (row + 10) to "Library $row"
-                            """{"id":$id,"title":"$title","artist":"Fixture","duration_ms":6000,"is_liked":false}"""
+                            """{"id":$id,"title":"$title","artist":"Fixture","duration_ms":6000,"is_liked":false,"analysis_summary":{"bpm":{"value":${120 + row % 100}}}}"""
                         }.joinToString(",")
                         MockResponse.Builder().body("""{"tracks":[$page],"total":$libraryFixtureRows,"limit":$limit,"offset":$offset}""").build()
                     } else if (accountCollector != null && request.method == "GET") {

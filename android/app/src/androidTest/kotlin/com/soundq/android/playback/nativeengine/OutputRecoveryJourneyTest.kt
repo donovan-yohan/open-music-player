@@ -39,6 +39,9 @@ class OutputRecoveryJourneyTest {
         @Volatile var position = 0L
         @Volatile var playing = false
         @Volatile var holdRecovery = false
+        @Volatile var holdUnload = false
+        @Volatile var disconnectedDrainReads = 0
+        private var unloading = false
         val recoveryEntered = CountDownLatch(1)
         val recoveryPermit = CountDownLatch(1)
         private var identity = 0L
@@ -59,7 +62,7 @@ class OutputRecoveryJourneyTest {
         }
         override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
             check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper())
-            if (operation == 8) { identity = 0; playing = false; return true }
+            if (operation == 8) { unloading = true; playing = false; return true }
             if (outputError != 0) return false
             when (operation) {
                 1 -> { plays++; playing = true }
@@ -69,6 +72,10 @@ class OutputRecoveryJourneyTest {
             return true
         }
         override fun state(handle: Long): String {
+            if (unloading) {
+                if (!holdUnload) { identity = 0; unloading = false }
+                else if (outputError != 0) disconnectedDrainReads++
+            }
             val d = JSONObject().put("identity", identity).put("generation", generation)
                 .put("positionMs", position).put("durationMs", 9000).put("sourceRate", 48000)
                 .put("sourceFrames", 432000).put("ready", identity != 0L).put("preparing", false)
@@ -123,10 +130,47 @@ class OutputRecoveryJourneyTest {
             await { player.playerError != null }
         }
         override fun close() {
+            hardware.holdUnload = false
             hardware.recoveryPermit.countDown()
             main { player.release() }
             assertTrue(player.nativeReleased.get(15, TimeUnit.SECONDS))
             jobs.cancel(); graph.close(); root.deleteRecursively()
+        }
+    }
+
+    @Test fun explicitSelectionWhileDisconnectedKeepsPlayThroughOldDeckDrain() = replaceAfterDisconnect(pause = false)
+
+    @Test fun pauseDuringDisconnectedReplacementStillWins() = replaceAfterDisconnect(pause = true)
+
+    private fun replaceAfterDisconnect(pause: Boolean) {
+        Fixture().use { f ->
+            f.disconnect()
+            val plays = f.hardware.plays
+            f.hardware.holdUnload = true
+            try {
+                main {
+                    val item = requireNotNull(f.player.currentMediaItem)
+                    f.player.setMediaItem(item)
+                    f.player.prepare()
+                    f.player.play()
+                }
+                // Let the owner's old-route polls arrive while Prepare still owes the previous drain.
+                f.await { f.hardware.disconnectedDrainReads >= 12 }
+                main {
+                    assertTrue("An old disconnected output canceled the fresh Play", f.player.playWhenReady)
+                    if (pause) f.player.pause()
+                }
+                assertEquals(0, f.hardware.recoveries)
+            } finally { f.hardware.holdUnload = false }
+            f.await { f.hardware.recoveries == 1 && f.player.preparationSettled && f.player.playbackState == Player.STATE_READY }
+            if (pause) {
+                main { assertFalse(f.player.playWhenReady); assertFalse(f.player.isPlaying) }
+                assertEquals(plays, f.hardware.plays)
+                main { f.player.play() }
+            }
+            f.await { f.player.isPlaying }
+            assertEquals(plays + 1, f.hardware.plays)
+            main { assertNull(f.player.playerError) }
         }
     }
 

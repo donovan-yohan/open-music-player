@@ -55,7 +55,7 @@ class OkHttpDataSource(private val client:okhttp3.OkHttpClient):DataSource {
  override fun open(s:DataSpec):Long=client.newCall(okhttp3.Request.Builder().url(s.uri.toString()).build()).execute().use {check(it.code==200);it.body.bytes().size.toLong()}
  override fun close(){}
 }
-object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int):Exception()}
+object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int,val headerFields:Map<String,List<String>> = emptyMap()):Exception()}
 class OriginalImportBoundary {fun playbackTrack(s:AccountScope,t:TrackId,operation:String):Track=error("Verified originals outside managed-download fixture")}
 class Graph(val session:AccountSession,val downloads:DeviceDownloads,val api:SoundQApi,val mediaClient:okhttp3.OkHttpClient,val swipeQueuePreferences:SwipeQueuePreferences){val originalImports=OriginalImportBoundary();val endpoint=session.endpoint;
  val temporaryAudio=TemporaryCache();val storagePreferences=StoragePreferences();val known=mutableMapOf<TrackId,Track>()
@@ -63,6 +63,9 @@ class Graph(val session:AccountSession,val downloads:DeviceDownloads,val api:Sou
 }
 class MediaGrant(val scope:AccountScope,val track:TrackId,val localOnly:Boolean=false,val originalOnly:Boolean=false)
 class Source(val graph:Graph,val grants:ConcurrentHashMap<String,MediaGrant>){var grant:MediaGrant?=null;var internalUri:Uri?=null;var upstream:DataSource?=null;var local:LocalAudioLease?=null;var remaining=0L;var writing:CacheWrite?=null;var expectedCacheBytes=0L;var readCacheBytes=0L;var playAlongReceipt:Pair<String,Long>?=null;val listeners=mutableListOf<TransferListener>()
+private val calls:com.soundq.android.data.discovery.DiscoveryCalls?=null
+private val current={true};private var cancelMedia:(()->Unit)?=null
+private var remote:AudioDescriptor?=null;private fun cancellable(client:okhttp3.OkHttpClient)=client
 SOURCE
 }
 private fun grantFor(item:MediaItem,scope:AccountScope?)=MediaGrant(requireNotNull(scope),TrackId(item.mediaMetadata.extras!!.getLong("trackId")),item.mediaMetadata.extras!!.getBoolean("localOnly"))

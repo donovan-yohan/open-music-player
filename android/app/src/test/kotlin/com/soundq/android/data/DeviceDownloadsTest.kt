@@ -103,12 +103,75 @@ class DeviceDownloadsTest {
             assertEquals(2,f.tls.server.requestCount)
         }
     }
+    @Test fun coldPlaybackPublishesNothingUntilRefreshAndCountsAllLeasesAcrossIt() {
+        Fixture().use {f ->
+            f.complete()
+            val audio=f.dir.walkTopDown().single {it.extension=="audio"}
+            val cold=DeviceDownloads(f.dir,f.session,f.api,f.tls.client)
+            assertNull(cold.acquireForPlayback(f.scope,TrackId(8)))
+            val first=cold.acquireForPlayback(f.scope,f.track.id)!!
+            first.use {
+                assertEquals("471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5",first.contentSha256)
+                assertEquals(DownloadsState(),cold.state.value)
+                assertNull(cold.claim(f.scope,Track(TrackId(8),"Other")){true})
+                cold.load(f.scope)
+                val row=cold.state.value.rows.single()
+                assertTrue(cold.ownsComplete(f.scope,row))
+                cold.acquireForPlayback(f.scope,f.track.id)!!.use {second ->
+                    assertSame(row,cold.state.value.rows.single())
+                    assertEquals(first.contentSha256,second.contentSha256)
+                    assertTrue(cold.remove(f.scope,listOf(row)))
+                    assertNull(cold.acquireForPlayback(f.scope,f.track.id))
+                }
+                assertTrue(audio.exists())
+                val sample=ByteArray(4);assertEquals(4,first.read(sample,0,4));assertArrayEquals(byteArrayOf(0,1,2,3),sample)
+            }
+            assertFalse(audio.exists());assertEquals(2,f.tls.server.requestCount)
+        }
+    }
+    @Test fun nonMatchingPlaybackDoesNotCertifyAnUnrelatedCorruptRowAndRefreshStillFindsIt() {
+        Fixture().use {f ->
+            f.complete();val index=f.index();val saved=index.readBytes()
+            val audio=f.dir.walkTopDown().single {it.extension=="audio"}
+            val corrupt=ByteArray(128){42};audio.writeBytes(corrupt)
+            val cold=DeviceDownloads(f.dir,f.session,f.api,f.tls.client)
+            val previous=f.store.state.value.rows.single()
+            for(store in listOf(cold,f.store)) {
+                assertNull(store.acquireForPlayback(f.scope,TrackId(8)))
+                if(store===cold)assertEquals(DownloadsState(),store.state.value)
+                else assertSame(previous,store.state.value.rows.single())
+                store.load(f.scope)
+                assertEquals(DownloadStatus.Failed,store.state.value.rows.single().status)
+                assertNull(store.acquireForPlayback(f.scope,f.track.id))
+                assertArrayEquals(saved,index.readBytes());assertArrayEquals(corrupt,audio.readBytes())
+            }
+        }
+    }
+    @Test fun playbackRejectsEvenWellFormedIndexChangesWithoutAdoptingThemOnRetry() {
+        Fixture().use {f ->
+            f.complete();val index=f.index();val before=index.readBytes()
+            val cold=DeviceDownloads(f.dir,f.session,f.api,f.tls.client)
+            cold.acquireForPlayback(f.scope,f.track.id)!!.close()
+            index.appendText(" ");val changed=index.readBytes()
+            for(store in listOf(cold,f.store)) {
+                repeat(2){assertNull(store.acquireForPlayback(f.scope,f.track.id))}
+                assertTrue(store.state.value.rejected)
+                assertNull(store.claim(f.scope,Track(TrackId(8),"Other")){true})
+                assertArrayEquals(changed,index.readBytes())
+            }
+            index.writeBytes(before);cold.load(f.scope)
+            cold.acquireForPlayback(f.scope,f.track.id)!!.close()
+        }
+    }
     @Test fun sameSizeCorruptionMissingArtifactTraversalAndSymlinkAreNeverPlayableOrDeleted() {
         listOf("corrupt","missing","traversal","symlink").forEach {kind ->Fixture().use {f ->
             f.complete();val index=f.index();val file=f.dir.walkTopDown().single {it.extension=="audio"}
             val foreign=File(f.dir,"foreign.audio").apply {writeBytes(ByteArray(128){it.toByte()})}
             when(kind){"corrupt"->file.writeBytes(ByteArray(128){42});"missing"->file.delete();"traversal"->index.writeText(index.readText().replace(file.name,"../foreign.audio"));else->{file.delete();Files.createSymbolicLink(file.toPath(),foreign.toPath())}}
-            val saved=index.readBytes();val target=DeviceDownloads(f.dir,f.session,f.api,f.tls.client);target.load(f.scope)
+            val saved=index.readBytes();val target=DeviceDownloads(f.dir,f.session,f.api,f.tls.client)
+            assertNull(target.acquireForPlayback(f.scope,f.track.id))
+            assertNull(f.store.acquireForPlayback(f.scope,f.track.id))
+            target.load(f.scope)
             assertNull(target.acquire(f.scope,f.track.id));assertFalse(target.state.value.rows.any {it.status==DownloadStatus.Complete})
             assertArrayEquals(saved,index.readBytes());assertArrayEquals(ByteArray(128){it.toByte()},foreign.readBytes())
         }}
@@ -187,7 +250,8 @@ class DeviceDownloadsTest {
             f.complete();val index=f.index();val original=f.dir.walkTopDown().single {it.extension=="audio"}
             val foreign=File(original.parentFile,"00000000-0000-0000-0000-000000000001.audio").apply {writeBytes(original.readBytes())}
             index.writeText(index.readText().replace(original.name,foreign.name))
-            val rebuilt=DeviceDownloads(f.dir,f.session,f.api,f.tls.client);rebuilt.load(f.scope)
+            val rebuilt=DeviceDownloads(f.dir,f.session,f.api,f.tls.client)
+            assertNull(rebuilt.acquireForPlayback(f.scope,f.track.id));rebuilt.load(f.scope)
             assertNull(rebuilt.acquire(f.scope,f.track.id))
             assertFalse(rebuilt.state.value.rows.any {it.status==DownloadStatus.Complete})
             rebuilt.remove(f.scope,rebuilt.state.value.rows)

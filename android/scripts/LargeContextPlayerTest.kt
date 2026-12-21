@@ -29,7 +29,7 @@ internal object LargeContextCallProbe {
     val plays=java.util.concurrent.atomic.AtomicInteger()
 }
 
-/** Passive witnesses inserted by the host runner at the three actual startup sites. */
+/** Passive witnesses inserted by the host runner at the actual startup sites. */
 internal object LargeContextStartupProbe {
     private val byOwner=mutableMapOf<Job,MutableMap<String,Job>>()
     @Synchronized fun record(owner:Job,role:String,job:Job) {
@@ -115,9 +115,15 @@ internal class LargeContextPlayerTest {
             controller.seek(1300);drain {player.currentPosition==1300L}
             return (0 until player.mediaItemCount).map(player::getMediaItemAt)
         }
+        fun model(fetch:(AccountScope,LibraryQuery,Int)->LibraryPage,
+                  playback:(AccountScope,LibraryQuery,Int)->LibraryPage=fetch):ProductViewModel {
+            LibraryRepository::class.java.getDeclaredField("fetch").apply {isAccessible=true}.set(app.graph.library,fetch)
+            AppGraph::class.java.getDeclaredField("controllerOwner").apply {isAccessible=true}.set(app.graph,lazyOf(controller))
+            return ProductViewModel(app) {scope,query,offset,valid->check(valid());playback(scope,query,offset)}
+        }
         fun startupObservers(model:ProductViewModel):StartupObservers {
             val owner=model.viewModelScope.coroutineContext.job
-            val required=setOf("editor","auth","import-progress")
+            val required=setOf("editor","auth","import-progress","library-playback")
             // The caller already observed the auth-owned default Library restore.
             // Require the real editor to have consumed this fixture's current queue.
             val occurrences=(0 until player.mediaItemCount).map {player.getMediaItemAt(it).mediaId}
@@ -164,9 +170,7 @@ internal class LargeContextPlayerTest {
             val old=f.pausedOld()
             val corpus=List(n){i->Track(TrackId(i+100L),"Library $i","Fixture",durationMs=3000)}
             val fetch:(AccountScope,LibraryQuery,Int)->LibraryPage={_,_,offset->LibraryPage(corpus.drop(offset).take(500),total=n,limit=500,offset=offset)}
-            LibraryRepository::class.java.getDeclaredField("fetch").apply {isAccessible=true}.set(f.app.graph.library,fetch)
-            AppGraph::class.java.getDeclaredField("controllerOwner").apply {isAccessible=true}.set(f.app.graph,lazyOf(f.controller))
-            val model=ProductViewModel(f.app)
+            val model=f.model(fetch)
             try {
                 f.drain {model.library.value.rows.size==minOf(n,500)&&!model.library.value.loading&&model.timeline.value.document.clips.size==3}
                 while(model.library.value.rows.size<n) {
@@ -226,14 +230,17 @@ internal class LargeContextPlayerTest {
             val held=AtomicBoolean(false)
             val corpus=List(1001){i->Track(TrackId(i+100L),"Library $i","Fixture",durationMs=3000)}
             val fetch:(AccountScope,LibraryQuery,Int)->LibraryPage={_,_,offset->
-                if(offset==500&&held.get()){entered.countDown();check(permit.await(10,TimeUnit.SECONDS))}
+                if(collection&&offset==500&&held.get()){entered.countDown();check(permit.await(10,TimeUnit.SECONDS))}
                 LibraryPage(corpus.drop(offset).take(500),total=1001,limit=500,offset=offset)
             }
             // Replace only the external catalog boundary. Repository, ViewModel,
             // controllers, callback admission, transport and canonical player are real.
-            LibraryRepository::class.java.getDeclaredField("fetch").apply {isAccessible=true}.set(f.app.graph.library,fetch)
-            AppGraph::class.java.getDeclaredField("controllerOwner").apply {isAccessible=true}.set(f.app.graph,lazyOf(f.controller))
-            val model=ProductViewModel(f.app)
+            val model=f.model(fetch) {scope,query,offset->
+                // Arm before startup: an ordinary tap can join the real warm read.
+                // A concurrent Like lookup or collection scan cannot satisfy this gate.
+                if(!collection&&offset==500){entered.countDown();check(permit.await(10,TimeUnit.SECONDS))}
+                LibraryPage(corpus.drop(offset).take(500),total=1001,limit=500,offset=offset)
+            }
             try {
                 f.drain {model.library.value.rows.size==500&&!model.library.value.loading}
                 val observers=f.startupObservers(model)
@@ -437,9 +444,7 @@ internal class LargeContextPlayerTest {
             // Every wire page is bounded. Excluded rows have distinct raw identities.
             val corpus=eligible.flatMapIndexed {i,t->listOf(t,Track(TrackId(i+100000L),"Same title",artist+" ",album,6000,false))}
             val fetch:(AccountScope,LibraryQuery,Int)->LibraryPage={_,_,offset->LibraryPage(corpus.drop(offset).take(500),total=corpus.size,limit=500,offset=offset)}
-            LibraryRepository::class.java.getDeclaredField("fetch").apply {isAccessible=true}.set(f.app.graph.library,fetch)
-            AppGraph::class.java.getDeclaredField("controllerOwner").apply {isAccessible=true}.set(f.app.graph,lazyOf(f.controller))
-            val model=ProductViewModel(f.app)
+            val model=f.model(fetch)
             try {
                 f.drain {!model.library.value.loading&&model.library.value.rows.isNotEmpty()}
                 val observers=f.startupObservers(model)
@@ -501,9 +506,7 @@ internal class LargeContextPlayerTest {
         Fixture().use {f->
             val old=f.pausedOld();val corpus=List(501){i->Track(TrackId(i+100L),"Same title","Fixture",durationMs=3000)}
             val fetch:(AccountScope,LibraryQuery,Int)->LibraryPage={_,_,offset->LibraryPage(corpus.drop(offset).take(500),corpus.size,500,offset)}
-            LibraryRepository::class.java.getDeclaredField("fetch").apply {isAccessible=true}.set(f.app.graph.library,fetch)
-            AppGraph::class.java.getDeclaredField("controllerOwner").apply {isAccessible=true}.set(f.app.graph,lazyOf(f.controller))
-            val model=ProductViewModel(f.app);val entered=CountDownLatch(1);val release=CountDownLatch(1)
+            val model=f.model(fetch);val entered=CountDownLatch(1);val release=CountDownLatch(1)
             val lock=QueueSnapshotStore::class.java.getDeclaredField("lock").apply {isAccessible=true}.get(null)
             val executor=Executors.newSingleThreadExecutor();val route=AtomicBoolean(true)
             try {

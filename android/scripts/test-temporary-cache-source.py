@@ -28,27 +28,28 @@ class DataSpec(val uri:Uri,val position:Long=0,val length:Long=-1,val httpReques
 }
 interface TransferListener
 interface DataSource {fun addTransferListener(l:TransferListener);fun open(s:DataSpec):Long;fun read(b:ByteArray,o:Int,n:Int):Int;fun getUri():Uri?;fun close()}
-object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int):java.io.IOException()}
+object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int,val headerFields:Map<String,List<String>>):java.io.IOException()}
 class OkHttpDataSource(private val client:OkHttpClient):DataSource {
  class Factory(private val client:OkHttpClient){fun createDataSource()=OkHttpDataSource(client)}
  private var response:Response?=null
+ val responseCode get()=response!!.code
+ val responseHeaders get()=response!!.headers.toMultimap()
  override fun addTransferListener(l:TransferListener){}
  override fun open(s:DataSpec):Long {
   val b=Request.Builder().url(s.uri.toString());if(s.position>0)b.header("Range","bytes=${s.position}-")
   val r=client.newCall(b.build()).execute();response=r
-  if(!r.isSuccessful)throw HttpDataSource.InvalidResponseCodeException(r.code)
+  if(!r.isSuccessful)throw HttpDataSource.InvalidResponseCodeException(r.code,r.headers.toMultimap())
   return r.body.contentLength()
  }
  override fun read(b:ByteArray,o:Int,n:Int)=response!!.body.byteStream().read(b,o,n)
  override fun getUri():Uri?=null
  override fun close(){response?.close();response=null}
 }
-class Downloads {fun load(s:AccountScope){};fun acquire(s:AccountScope,t:TrackId):LocalAudioLease?=null}
 class CachePhone {val authorityVersion=0L;fun sourceAuthority(ref:com.soundq.android.playback.PlaybackRef.Device)=authorityVersion;fun current(version:Long)=false;internal fun observed(ref:com.soundq.android.playback.PlaybackRef.Device):com.soundq.android.data.deviceaudio.DeviceAudio?=null}
 class CacheGraph(val directory:File,val session:AccountSession,val mediaClient:OkHttpClient) {val phoneAudio=CachePhone();
- val api=SoundQApi(session,mediaClient);val downloads=Downloads()
+ val api=SoundQApi(session,mediaClient);val downloads=com.soundq.android.data.offline.DeviceDownloads(File(directory,"device-downloads"),session,api,mediaClient)
  val storagePreferences=StoragePreferences(File(directory,"storage")).also {it.load()}
- val temporaryAudio=TemporaryAudioCache(File(directory,"cache"),session)
+ val temporaryAudio by lazy {TemporaryAudioCache(File(directory,"temporary-audio"),session)}
 }
 '''
 test=r'''

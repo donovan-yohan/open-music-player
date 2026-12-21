@@ -40,6 +40,9 @@ internal class NativeArrangementPlayerTest {
         @Volatile var scheduleDurationMs=3000L
         private var retiringOrdinary=false
         private var pendingSeek:Long?=null
+        private var seekSequence=0L
+        private var pendingOrdinarySequence=0L
+        private var appliedOrdinarySequence=0L
         @Volatile var holdProbe=false
         val probeEntered=java.util.concurrent.CountDownLatch(1)
         val probePermit=java.util.concurrent.CountDownLatch(1)
@@ -55,7 +58,12 @@ internal class NativeArrangementPlayerTest {
             ops.add(109)
             return NativeOutputRecovery.Healthy
         }
-        override fun load(handle:Long,deck:Int,path:String,identity:Long,generation:Long,positionMs:Long):Boolean {this.identity=identity;this.generation=generation;position=positionMs;retiringOrdinary=false;return true}
+        override fun load(handle:Long,deck:Int,path:String,identity:Long,generation:Long,positionMs:Long):Boolean {this.identity=identity;this.generation=generation;position=positionMs;retiringOrdinary=false;pendingSeek=null;pendingOrdinarySequence=0;appliedOrdinarySequence=0;return true}
+        override fun seek(handle:Long,deck:Int,generation:Long,positionMs:Double):Long {
+            if(deck!=0||revision!=0L||identity==0L||retiringOrdinary||generation!=this.generation)return 0L
+            if(!control(handle,3,deck,positionMs,0L))return 0L
+            return (++seekSequence).also {pendingOrdinarySequence=it}
+        }
         override fun control(handle:Long,operation:Int,deck:Int,value:Double,eventNanos:Long):Boolean {ops.add(100+operation);if(operation==8){retiringOrdinary=true;if(allowOrdinaryRetire)identity=0};if(operation==1){playing=true;pausePending=false};if(operation==3)pendingSeek=value.toLong();if(operation==2){pausePending=true;if(!holdPauseAck)playing=false};return true}
         override fun prepareSchedule(handle:Long,revision:Long,paths:Array<String>,values:LongArray):Boolean {candidate=revision;check(paths.size==expectedClips&&values.size==expectedClips*6);if(holdProbe){probeEntered.countDown();check(probePermit.await(5,TimeUnit.SECONDS))};return true}
         override fun arrangement(handle:Long,operation:Int,value:Long):Boolean {
@@ -71,7 +79,10 @@ internal class NativeArrangementPlayerTest {
             if(pausePending&&!holdPauseAck){playing=false;pausePending=false}
             globalOverride?.let {position=it}
             if(retiringOrdinary && allowOrdinaryRetire)identity=0
-            if(!holdSeekAck)pendingSeek?.let{position=it;pendingSeek=null}
+            if(!holdSeekAck)pendingSeek?.let {
+                position=it;pendingSeek=null
+                if(revision==0L)appliedOrdinarySequence=pendingOrdinarySequence
+            }
             if(allowRetire && revision!=0L && retiringGraph){revision=0;playing=false}
             val decks=JSONArray()
             repeat(4){i->val instance=if(slotSwap&&i<2)2-i else i+1;decks.put(JSONObject().put("identity",if(revision!=0L&&i<expectedClips)instance else if(i==0)identity else 0)
@@ -82,9 +93,10 @@ internal class NativeArrangementPlayerTest {
                 .put("heldZero",actualRate==0.0).put("syncReference",if(instance==2)syncReference else 0)
                 .put("syncBeats",if(instance==2)syncBeats else 0).put("syncState",if(instance==2)syncState else 0).put("syncPhaseErrorFrames",0.25)
                 .put("generation",if(revision!=0L)revision else generation).put("positionMs",position).put("durationMs",3000)
+                .put("appliedSeekSequence",if(revision==0L&&i==0&&identity!=0L)appliedOrdinarySequence else 0L)
                 .put("sourceRate",48000).put("sourceFrames",144000).put("ready",if(revision!=0L)ready else identity!=0L)
                 .put("preparing",false).put("playing",playing&&(revision!=0L&&i<expectedClips||identity!=0L&&i==0)).put("eofCount",0).put("openDecoders",0).put("error",0))}
-            return JSONObject().put("error",0).put("tempoApplied",tempoApplied).put("tempoRefused",tempoRefused).put("decks",decks).put("sampleRate",48000).put("scheduleRevision",revision)
+            return JSONObject().put("coherent",true).put("error",0).put("tempoApplied",tempoApplied).put("tempoRefused",tempoRefused).put("decks",decks).put("sampleRate",48000).put("scheduleRevision",revision)
                 .put("globalFrame",position*48).put("durationFrames",scheduleDurationMs*48).put("scheduleReady",ready&&revision!=0L&&pendingSeek==null)
                 .put("schedulePlaying",playing&&revision!=0L).put("scheduleRetiring",revision!=0L&&retiringGraph).toString()
         }

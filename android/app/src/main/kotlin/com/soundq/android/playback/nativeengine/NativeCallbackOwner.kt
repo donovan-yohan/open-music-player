@@ -130,8 +130,8 @@ internal class NativeCallbackOwner(
     private var closing = false
     private val borrowed = mutableSetOf<File>()
     private val ordinaryFiles = mutableMapOf<Int, File>()
-    private val borrowedOriginals = mutableSetOf<NativePlaybackSource.BorrowedOriginal>()
-    private val ordinaryOriginals = mutableMapOf<Int, NativePlaybackSource.BorrowedOriginal>()
+    private val borrowedOriginals = mutableSetOf<NativePlaybackSource.Windowed>()
+    private val ordinaryOriginals = mutableMapOf<Int, NativePlaybackSource.Windowed>()
     private val previews = mutableMapOf<Int, DiscoveryPreviewInput>()
     private var arrangementBorrowed = false
     @Volatile private var observationRevision = 0L
@@ -180,13 +180,21 @@ internal class NativeCallbackOwner(
     suspend fun load(source: NativePlaybackSource, identity: Long, generation: Long, position: Long, current: () -> Boolean, speed: Double = 1.0): Boolean = loadDeck(0, source, identity, generation, position, current, speed)
     suspend fun loadDeck(deck: Int, source: NativePlaybackSource, identity: Long, generation: Long, position: Long, current: () -> Boolean, speed: Double = 1.0): Boolean = when(source) {
         is NativePlaybackSource.OwnedTemporary -> loadDeck(deck,source.file,identity,generation,position,current,speed)
-        is NativePlaybackSource.BorrowedOriginal -> withContext(dispatcher) {
+        is NativePlaybackSource.Windowed -> withContext(dispatcher) {
             // Custody precedes any throwing JNI. Original leases have no unlink capability.
             borrowedOriginals.add(source)
             if(deck !in 0..1 || arrangementBorrowed || ordinaryFiles.containsKey(deck) || ordinaryOriginals.containsKey(deck))return@withContext false
             ordinaryOriginals[deck]=source
-            if(closing || openingFailed || handle==0L || !current() || !source.versionCurrent())return@withContext false
-            try {calls.loadReader(handle,deck,source.reader,identity,generation,position,speed)}catch(_:Throwable){false}
+            if(closing || openingFailed || handle==0L || !current())return@withContext false
+            try {
+                when (source) {
+                    is NativePlaybackSource.BorrowedOriginal -> source.versionCurrent() &&
+                        calls.loadReader(handle,deck,source.reader,identity,generation,position,speed)
+                    is NativePlaybackSource.VerifiedFile ->
+                        calls.loadVerified(handle,deck,source.descriptor,source.length,identity,generation,position,speed)
+                    is NativePlaybackSource.Growing -> calls.loadGrowing(handle,deck,source,identity,generation,position,speed)
+                }
+            } catch(_:Throwable){false}
         }
     }
 
@@ -254,7 +262,7 @@ internal class NativeCallbackOwner(
         val preview = previews[deck]
         if(file==null && original==null && preview==null)return@withContext true
         preview?.cancel()
-        original?.reader?.revoke()
+        original?.revoke()
         if (closing || handle == 0L) return@withContext false
         val retired = try {
             calls.control(handle, 8, deck, 0.0, System.nanoTime()) && withTimeoutOrNull(15_000) {
@@ -413,16 +421,26 @@ internal class NativeCallbackOwner(
         // drain. Native identity zero alone cannot prove this source released.
         withContext(dispatcher) {when(source) {
             is NativePlaybackSource.OwnedTemporary -> borrowed.add(source.file)
-            is NativePlaybackSource.BorrowedOriginal -> borrowedOriginals.add(source)
+            is NativePlaybackSource.Windowed -> borrowedOriginals.add(source)
         }}
         return false
     }
     suspend fun sourcesDrained(fileId:String?=null):Boolean = withContext(dispatcher) {
         if(!descriptorsDrained(fileId))false
         else if(fileId==null)borrowed.isEmpty() && borrowedOriginals.isEmpty() && ordinaryFiles.isEmpty() && ordinaryOriginals.isEmpty() && previews.isEmpty()
-        else (borrowedOriginals+ordinaryOriginals.values).none {it.physicalFileId==null || it.physicalFileId==fileId}
+        else (borrowedOriginals+ordinaryOriginals.values).none {
+            it is NativePlaybackSource.BorrowedOriginal && (it.physicalFileId==null || it.physicalFileId==fileId)
+        }
     }
-    suspend fun retainedBytes(): Long = withContext(dispatcher) { borrowed.sumOf { it.length() } }
+    suspend fun retainedBytes(): Long = withContext(dispatcher) {
+        borrowed.sumOf { it.length() } + borrowedOriginals.sumOf {
+            when (it) {
+                is NativePlaybackSource.Growing -> it.length
+                is NativePlaybackSource.VerifiedFile -> it.length
+                is NativePlaybackSource.BorrowedOriginal -> 0L
+            }
+        }
+    }
     suspend fun prepareSchedule(candidate: NativeCallbackArrangement, revision: Long, current: () -> Boolean): Boolean = withContext(dispatcher) {
         if (closing || handle == 0L || !current()) return@withContext false
         try {
@@ -495,7 +513,7 @@ internal class NativeCallbackOwner(
         withContext(dispatcher) { previews.values.forEach { it.cancel() } }
         var success = withContext(dispatcher) {
             closing = true
-            borrowedOriginals.forEach {it.reader.revoke()}
+            borrowedOriginals.forEach {it.revoke()}
             handler.removeCallbacks(poll)
             try {
                 if (handle == 0L) !openingFailed else calls.close(handle).also { if (it) handle = 0 }

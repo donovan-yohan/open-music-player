@@ -78,6 +78,7 @@ SERVICE
 }
 GRANT
 private class Source(val graph:Graph,val grants:ConcurrentHashMap<String,MediaGrant>) {fun acquire(item:MediaItem,current:()->Boolean):NativePlaybackSource=NativePlaybackSource.OwnedTemporary(prepare(item,current));fun prepareBounded(item:MediaItem,max:Long,current:()->Boolean):File=error("Server source hardware outside phone fixture");val MAX_BYTES=128L*1024*1024
+ suspend fun receive(item:MediaItem,progressive:Boolean,current:()->Boolean,publish:(NativePlaybackSource)->Unit)=withContext(Dispatchers.IO){publish(acquire(item,current))}
 SOURCE
 }
 JOURNAL
@@ -102,6 +103,9 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  private fun finishDiscoveryPreview(message:String):Unit=error("Discovery preview outside the ordinary Phone fixture")
  // This source-acquisition fixture has no prior native retirement debt.
  val ordinaryRetirementDrained=true
+ private var disconnectedPrepare:Long?=null
+ private fun failOutput():Nothing=error("Output failure outside the source-acquisition fixture")
+ val transportRevision=1L;val successorRevision=0L;private val previewPreparation:Any?=null // no automatic advance in this fixture
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var seekRevision=0L;var submittedSeek:Long?=null;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  var submittedSeekSequence=0L
@@ -112,6 +116,7 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  fun handlePrepare()=applyPrepare(null)
  var restoredPark:Any?=null // no Discovery transition in the original-device fixture
  var ordinaryPlayAlongRevision:String?=null;var playAlongBoundary=0L
+ var growingSource:NativePlaybackSource.Growing?=null
  val source=Source(graph,grants);val owner=Hardware();val journal=NativeListeningJournal(graph,lifetime)
  fun loadSpeed(item:MediaItem)=1.0
  fun selected()=items.firstOrNull();fun validate(rows:List<MediaItem>){check(rows.all {grants[it.localConfiguration!!.uri.toString()]?.current(graph)==true})}

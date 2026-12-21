@@ -25,6 +25,28 @@ import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** A response or an already open body can outlive the brief withdrawal of the
+ * bearer during rotation. Wait off Main, without authorizing a new dispatch.
+ * Retiring this selection cancels only its waiter, never the shared save. */
+internal fun DiscoveryCalls.awaitPlaybackRead(scope: AccountScope, current: () -> Boolean): Boolean {
+    while (true) {
+        val pending = synchronized(scope.owner) {
+            when (val state = scope.owner.discoveryReadState(scope)) {
+                DiscoveryReadState.Current -> return current()
+                DiscoveryReadState.Retired -> return false
+                is DiscoveryReadState.Saving -> state.completion
+            }
+        }
+        val waiter = pending.thenApply { it }
+        val cancel = { waiter.cancel(false); Unit }
+        if (!track(cancel)) return false
+        try {
+            if (!waiter.get()) return false
+        } catch (_: java.util.concurrent.CancellationException) { return false }
+        finally { untrack(cancel) }
+    }
+}
+
 /** Only authenticated HTTP path. Response bodies/credentials/signed URLs never enter errors or logs. */
 class SoundQApi internal constructor(
     val session: AccountSession,
@@ -121,7 +143,8 @@ class SoundQApi internal constructor(
         val discoverBrowse=method=="GET"&&isDiscoverBrowsePath(pathOnly)
         val playAlong=PLAY_ALONG_PATH.matches(pathOnly)
         val radio=method=="POST"&&path==RadioRecommendationsJson.PATH
-        val singleExchange=discoverBrowse||playAlong||radio||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
+        val playbackOpen = calls != null && method == "POST" && path == "/playback/urls"
+        val singleExchange=playbackOpen||discoverBrowse||playAlong||radio||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
         val guard: () -> Boolean = if (dispatchValid is LibraryMutationAdmission) {
             LibraryMutationAdmission { isCanceled -> valid() && dispatchValid.admit(isCanceled) }
         } else {
@@ -141,7 +164,7 @@ class SoundQApi internal constructor(
         val content = if (method in listOf("GET","HEAD")) null else originalBody ?: (rawJson ?: if(emptyBody)"" else body?.toString() ?: "{}").toRequestBody("application/json".toMediaType())
         // OkHttp can follow up a 503 Retry-After: 0 even with connection retries disabled.
         // A reviewed Enrich lookup authorizes one request body, including under that response.
-        request.method(method, if (enrichment || playAlong && method=="POST") object : RequestBody() {
+        request.method(method, if (playbackOpen || enrichment || playAlong && method=="POST") object : RequestBody() {
             private val delegate = requireNotNull(content)
             override fun contentType() = delegate.contentType()
             override fun contentLength() = delegate.contentLength()
@@ -216,6 +239,9 @@ class SoundQApi internal constructor(
                 }
                 // Never parse/display server error text, which can echo sensitive input.
                 if (response.code !in 200..299) {
+                    if (playbackOpen && response.code in listOf(502, 503, 504) &&
+                        (response.headers("Retry-After").isEmpty() || response.headers("Retry-After") == listOf("0")))
+                        throw SafeFailure(SafeFailure.Reason.ServiceUnavailable)
                     // Only this collection GET recognizes the bounded Go ServeMux route-miss
                     // marker. Entity 404s and other error bodies never grant fallback.
                     if(method=="GET"&&pathOnly=="/discovery/catalog"&&response.code==404) {
@@ -266,6 +292,8 @@ class SoundQApi internal constructor(
         } catch (e: java.io.IOException) {
             if (uploadNotEntered()) throw OriginalUploadNotAdmitted()
             if (e is SafeFailure || e is ImportRefreshRead.NotSent) throw e
+            if (playbackOpen && !call.isCanceled() && (e is java.io.EOFException || e is java.net.SocketException))
+                throw SafeFailure(SafeFailure.Reason.Network)
             throw SafeFailure(if (method == "GET" || radio || e is java.net.UnknownHostException) SafeFailure.Reason.Network else SafeFailure.Reason.Uncertain)
         } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
         finally {calls?.untrack(cancel)}
@@ -301,12 +329,16 @@ class SoundQApi internal constructor(
         val access = importRead?.access(session,scope) ?: session.access(scope)
         val discoveryRead=method=="GET"&&(path.startsWith("/discovery/search?")||path.startsWith("/discovery/catalog?")||isDiscoverBrowsePath(path.substringBefore('?'))||
             (previewRecording!=null&&path=="/catalog/recordings/$previewRecording/source"))
+        val playback = calls?.takeIf { method == "POST" && path == "/playback/urls" }
         fun exchange(bearer:String, admit:(()->Boolean)?):Reply = if(discoveryRead) {
             // Search and typed browse GETs, plus the pending Radar preview's exact
             // recording GET, may finish after a sibling saves its rotated bearer.
             // Ordinary Add lookup and resolve POST do not borrow this custody.
             wire(path,access=bearer,calls=calls,dispatchValid={session.discoveryDispatchCurrent(scope,bearer)},
                 responseValid={valid()&&session.awaitDiscoveryRead(scope)&&valid()},valid=valid)
+        } else if (playback != null) {
+            wire(path,method,body,bearer,calls=playback,dispatchValid={session.discoveryDispatchCurrent(scope,bearer)},
+                responseValid={playback.awaitPlaybackRead(scope,valid)},valid=valid)
         } else if(importRead!=null) {
             // Only this GET can retain proof of a credential refusal before the first
             // network-chain admission. Response retirement never supplies that proof.
@@ -1035,8 +1067,11 @@ class SoundQApi internal constructor(
         return ranked
     }
 
-    fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor {
-        val body = authorized(scope,"/playback/urls","POST",buildJsonObject { put("trackIds",buildJsonArray { add(track.value) }); put("ttlSeconds",900) },readOnly=true,valid=valid)
+    fun descriptor(scope: AccountScope, track: TrackId, valid: () -> Boolean = { true }): AudioDescriptor =
+        descriptor(scope, track, null, valid)
+
+    internal fun descriptor(scope: AccountScope, track: TrackId, calls: DiscoveryCalls?, valid: () -> Boolean): AudioDescriptor {
+        val body = authorized(scope,"/playback/urls","POST",buildJsonObject { put("trackIds",buildJsonArray { add(track.value) }); put("ttlSeconds",900) },readOnly=true,calls=calls,valid=valid)
         session.checkScope(scope)
         return try {
             val rows=body.getValue("urls").jsonArray.map {it.jsonObject}

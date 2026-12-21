@@ -13,7 +13,7 @@ import java.util.UUID
  * assignment and synchronous seek stamp. Both ordinary decks are observed during overlap.
  */
 internal class NativeListeningJournal(private val graph:AppGraph,private val jobs:CoroutineScope) {
-    private data class Bound(val binding:NativeListeningBinding,val owner:ContentOwner,val current:()->Boolean)
+    private data class Bound(val binding:NativeListeningBinding,val owner:ContentOwner?,val current:()->Boolean)
     private val bindings=mutableMapOf<Int,Bound>()
     private var tail:Job?=null
     private var lastPublication=0L
@@ -26,25 +26,34 @@ internal class NativeListeningJournal(private val graph:AppGraph,private val job
     }
     suspend fun bind(item:MediaItem,grant:MediaGrant,lease:NativePlaybackSource,deck:NativeCallbackDeck,slot:Int,current:()->Boolean):Long {
         val original=lease as? NativePlaybackSource.BorrowedOriginal
-        val file=(lease as? NativePlaybackSource.OwnedTemporary)?.file
+        val file=lease as? NativePlaybackSource.OwnedTemporary
+        val growing=lease as? NativePlaybackSource.Growing
         val phoneSource=if(original!=null||grant.device!=null)requireNotNull(grant.phoneAdmission).source else null
-        val revision=if(phoneSource!=null)null else withContext(Dispatchers.IO) {
+        val revision=if(phoneSource!=null || growing!=null)null
+        else if(lease is NativePlaybackSource.VerifiedFile)ContentRevision(lease.contentSha256,lease.length)
+        else file?.contentSha256?.let {
+            ContentRevision(it, file.file.length())
+        } ?: withContext(Dispatchers.IO) {
             val digest=MessageDigest.getInstance("SHA-256")
-            requireNotNull(file).inputStream().use {input->val buffer=ByteArray(65536);while(true){check(current());val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)}}
-            ContentRevision(digest.digest().joinToString(""){"%02x".format(it)},file.length())
+            requireNotNull(file).file.inputStream().use {input->val buffer=ByteArray(65536);while(true){check(current());val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)}}
+            ContentRevision(digest.digest().joinToString(""){"%02x".format(it)},file.file.length())
         }
         check(current())
         val peers=bindings.filterKeys {it!=slot}.values.filter {it.current()}.map {it.owner}
         val bound=graph.phoneAudio.journal {store,access->
             check(current())
-            val source=phoneSource ?: run {
-                val key=HistoryKey.Server(ServerAccount(graph.endpoint.identity,grant.scope.accountId),ServerAudioId(grant.track.value))
-                requireNotNull(store.bindServerContent(access,key,requireNotNull(revision),deck.durationMs))
+            fun serverKey() = HistoryKey.Server(ServerAccount(graph.endpoint.identity,grant.scope.accountId),ServerAudioId(grant.track.value))
+            fun received() = growing?.contentSha256?.let { ContentRevision(it, growing.length) }
+            if (growing != null && deck.sourceFrames == 0L) {
+                val pending = NativeListeningBinding.PendingServer(access, serverKey(), ::received)
+                return@journal Bound(NativeListeningBinding(store, null, UUID.fromString(item.mediaId), deck.generation,
+                    slot, 0, 0, pending = pending) { grant.current(graph) }, null, current)
             }
+            val source=phoneSource ?: requireNotNull(store.bindServerContent(access,serverKey(),requireNotNull(revision ?: received()),deck.durationMs))
             // A simultaneous duplicate is a replay, not a paused-source restoration. Never cache
             // the outgoing cursor in a prepared deck: its completion may reset the source meanwhile.
             val saved=if((deck.durationMs>600000 || original?.reader?.longFormConfirmed()==true)&&source.owner !in peers)store.bookmark(source)?.positionMs ?: 0 else 0
-            Bound(NativeListeningBinding(store,source,UUID.fromString(item.mediaId),deck.generation,slot,saved,deck.durationMs,original?.reader?.longFormConfirmed(),{grant.current(graph) && (original?.versionCurrent?.invoke()!=false)}),source.owner,{current() && original?.versionCurrent?.invoke()!=false})
+            Bound(NativeListeningBinding(store,source,UUID.fromString(item.mediaId),deck.generation,slot,saved,deck.durationMs,original?.reader?.longFormConfirmed()) {grant.current(graph) && (original?.versionCurrent?.invoke()!=false)},source.owner,{current() && original?.versionCurrent?.invoke()!=false})
         } ?: error("Listening journal unavailable")
         check(current());bindings[slot]=bound
         return bound.binding.resumeMs

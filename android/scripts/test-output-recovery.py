@@ -94,7 +94,8 @@ class PlaybackException(s:String,c:Throwable?,v:Int):Exception(s){companion obje
 class ListenableFuture<T>
 val String.mediaId:String get()=this
 // This output-recovery fixture has a server grant and no pending Discover preview/save.
-class Grant(val scope:Int) { val device:Any?=null;fun current(graph:Graph)=graph.session.current(scope) }
+class ServerAudioTransfer {val failed=false;val playAlongRevision:String?=null}
+class Grant(val scope:Int) { val device:Any?=null;val localOnly=false;val originalOnly=false;fun current(graph:Graph)=graph.session.current(scope);fun saving(graph:Graph)=false }
 sealed interface DiscoveryReadState { object Saving:DiscoveryReadState }
 enum class RemoteReadiness { Retired, Saving }
 interface RadioFrame
@@ -181,8 +182,10 @@ class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  fun observeSpeed(deck:NativeCallbackDeck) {}
  fun observeSuccessor(snapshot:NativeCallbackSnapshot)=false
  fun prepareSuccessor() {} // no spare deck in this recovery fixture
+ fun takeQueuedAtEnd(nextIndex:Int,snapshot:NativeCallbackSnapshot)=false
  fun finishDiscoveryPreview(message:String?=null,keepPending:Boolean=false):Unit=error("unexpected preview")
  var index=0;val items=listOf("a","b");var position=1200L;var retired=0;var performanceRevoked=0
+ var growingSource:ServerAudioTransfer?=null;var ordinaryPlayAlongRevision:String?=null
  val graph=Graph();var queueScope:Int?=1;var activeUri:String?="source";var activeGrant:Grant?=Grant(1)
  val grants=mutableMapOf("source" to activeGrant!!);var arrangementGrants=grants.toMap()
  val durations=mutableMapOf<String,Long>();var eofCount=0L;var repeat=0;val completions=mutableListOf<(String)->Unit>()
@@ -212,7 +215,7 @@ class Probe(val owner:Owner,val lifetime:CoroutineScope) {
  fun cancelNaturalSuccessor() {}
  fun revokeNaturalSuccessor()=false
  fun observeNaturalReceipt(snapshot:NativeCallbackSnapshot?)=false
- fun applyPrepare(replay:NaturalCommands?){check(replay==null);handlePrepare()}
+ fun applyPrepare(replay:NaturalCommands?,naturalAdvance:Boolean=false){check(replay==null);handlePrepare()}
  fun applySeek(i:Int,p:Long,c:Int,replay:NaturalCommands?){check(replay==null);handleSeek(i,p,c)}
  fun handleSeek(i:Int,p:Long,c:Int){error("unexpected seek")}
  fun done()=ListenableFuture<Unit>()

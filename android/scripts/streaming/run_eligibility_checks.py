@@ -24,7 +24,7 @@ results = []
 inputs = [probes / n for n in ('KeepFacade.kt', 'MediaFacade.kt', 'LeaseFacade.kt', 'PlatformWindowProbe.kt', 'EligibilityEosProbe.kt')]
 inputs += [native / 'NativePlaybackSource.kt', native / 'OriginalMetadataReader.kt', native / 'Mp3OriginalFrames.kt', reader]
 if a.jni_dir:
-    inputs += [probes / 'StartupJniProbe.kt', probes / 'StreamingJniProbe.kt', native / 'NativeCallbackBridge.kt']
+    inputs += [probes / 'StartupJniProbe.kt', probes / 'StreamingJniProbe.kt', probes / 'PreviewInputFacade.kt', native / 'NativeCallbackBridge.kt']
 (out / 'inputs.json').write_text(json.dumps({str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in inputs}, indent=2)+'\n')
 
 def run(name, command):

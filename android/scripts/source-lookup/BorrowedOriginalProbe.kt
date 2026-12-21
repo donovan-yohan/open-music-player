@@ -89,6 +89,7 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     var items=itemsAtStart;var index=0;var released=false;var epoch=2L;var transportRevision=0L
     private var sourceSequence=2L;private var ordinaryDeck=0;private var ordinaryIdentity=2L
     private var ordinaryPlayAlongRevision:String?=null
+    private val growingSource:NativePlaybackSource.Growing?=null
     private var playAlongOverlap=false;private var playAlongBoundary=0L
     private fun publishPlayAlongSource() {} // both fixture assignments borrow local originals, never descriptor bytes
     var activeUri:String?=items.firstOrNull()?.localConfiguration?.uri?.toString()
@@ -118,7 +119,7 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private fun rebuilt(rows:List<MediaItem>,fallback:Int)=rows.indices.toList()
     private fun mutate(rows:List<MediaItem>,order:List<Int>,fallback:Int,replay:Nothing?,preserve:Boolean){items=rows;index=fallback}
     // These fixtures use a finite non-zero ordinary crossfade; no radio handoff is staged.
-    private enum class NaturalDestination { HiddenRecommendation, QueuedManual }
+    private enum class NaturalDestination { HiddenRecommendation, Queued }
     private interface NaturalPreparation {
         val handoff:AccountSession.RadioFrameAdmission?; val committed:Boolean; val published:Boolean
         val destination:NaturalDestination; val owner:OwnerStamp; var source:NativePlaybackSource?
@@ -130,8 +131,7 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private var retiringSuccessors=0
     private val cueReserved=false
     private fun seekAwaitingObservation()=false
-    private fun queuedManualMode():Long?=error("zero-crossfade mode outside fixture")
-    private fun prepareQueuedManual(mode:Long,revision:Long):Unit=error("unexpected manual cut")
+    private fun prepareQueuedSuccessor(revision:Long):Unit=error("zero-crossfade mode outside fixture")
     private fun finishNaturalAdmission(n:NaturalPreparation):Unit=error("unexpected radio admission")
     private fun settleNaturalGrantSlot(record:AcceptedNaturalGrants?,deck:Int) {
         check(record==null) { "Unexpected radio grant debt on deck $deck" }
@@ -139,7 +139,7 @@ private class PairDriver(val graph:AppGraph,val lifetime:CoroutineScope,val item
     private fun cancelNaturalSuccessor():Unit=error("unexpected radio successor")
     private fun observeNaturalReceipt(s:NativeCallbackSnapshot):Boolean=error("unexpected radio receipt")
     private fun observeNaturalPreparation(c:Successor,n:NaturalPreparation,s:NativeCallbackSnapshot):Boolean=error("unexpected radio preparation")
-    private fun awaitDeckReady(deck:Int,id:Long,current:()->Boolean):NativeCallbackDeck=error("unexpected radio preparation")
+    private fun awaitDeckReady(deck:Int,id:Long,current:()->Boolean,source:NativePlaybackSource):NativeCallbackDeck=error("unexpected radio preparation")
     // INSERT_CROSSFADE
     // INSERT_RETIRE_FILE
     suspend fun arm():OriginalAudioReadLease {

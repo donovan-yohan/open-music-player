@@ -1,10 +1,32 @@
 #include "callback_host.hpp"
 #include "platform_pcm_reader.hpp"
 #include "preview_pcm_reader.hpp"
+#include "progressive_mp3.hpp"
+#include "portable_pcm_reader.hpp"
 #include <jni.h>
 #include <cstdint>
 #include <string>
 namespace {
+// The peer owns only progress and cancellation. The file descriptor and
+// decoder stay on WorkerDeck, and no callback thread ever enters the JVM.
+struct EncodedPeer {
+    JavaVM* vm = nullptr;
+    jobject object;
+    jmethodID await;
+    EncodedPeer(JNIEnv* env, jobject input) {
+        if (env->GetJavaVM(&vm) != JNI_OK) throw std::runtime_error("No JVM");
+        const auto cls = env->GetObjectClass(input);
+        if (!cls) throw std::runtime_error("No input class");
+        await = env->GetMethodID(cls, "awaitBytes", "(J)J");
+        env->DeleteLocalRef(cls);
+        if (!await) throw std::runtime_error("Missing byte admission");
+        object = env->NewGlobalRef(input);
+        if (!object) throw std::bad_alloc();
+    }
+    ~EncodedPeer() {
+        try { soundq::nativeengine::AttachedJvm thread(vm); thread.env->DeleteGlobalRef(object); } catch (...) {}
+    }
+};
 soundq::nativeengine::Registry& registry() {
     // Process lifetime; a failed close must retain the last audible owner, not
     // run an unsafe static destructor as the VM unloads unrelated Java state.
@@ -179,6 +201,39 @@ Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadReader(
         auto factory=std::make_shared<const soundq::nativeengine::PcmReaderFactory>([peer]{return std::make_unique<soundq::nativeengine::PlatformPcmReader>(peer);});
         return registry().loadReader(handle,deck,std::move(factory),identity,generation,position,speed)?JNI_TRUE:JNI_FALSE;
     } catch(...) {if(env->ExceptionCheck())env->ExceptionClear();return JNI_FALSE;}
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadVerified(
+    JNIEnv*, jclass, jlong handle, jint deck, jint borrowed, jlong length,
+    jlong identity, jlong generation, jlong position, jdouble speed) {
+    try {
+        using namespace soundq::nativeengine;
+        if (handle <= 0 || deck < 0 || deck > 1 || identity <= 0 || generation <= 0 || position < 0 ||
+            borrowed < 0 || length <= 0 || uint64_t(length) > SQ_FILE_MAX_ENCODED_BYTES) return JNI_FALSE;
+        auto factory = std::make_shared<const PcmReaderFactory>([borrowed, length] { return openVerifiedPcm(borrowed, length); });
+        return registry().loadReader(handle, deck, std::move(factory), identity, generation, position, speed) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) { return JNI_FALSE; }
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadGrowing(
+    JNIEnv* env, jclass, jlong handle, jint deck, jint borrowed, jlong size, jobject bytes,
+    jlong identity, jlong generation, jlong position, jdouble speed) {
+    try {
+        using namespace soundq::nativeengine;
+        if (handle <= 0 || deck < 0 || deck > 1 || identity <= 0 || generation <= 0 || position < 0 ||
+            size <= 0 || uint64_t(size) > SQ_FILE_MAX_ENCODED_BYTES || !bytes || borrowed < 0) return JNI_FALSE;
+        auto peer = std::make_shared<EncodedPeer>(env, bytes);
+        auto factory = std::make_shared<const PcmReaderFactory>([peer, borrowed, size] {
+            auto worker = std::make_shared<AttachedJvm>(peer->vm);
+            return std::make_unique<ProgressiveMp3Reader>(borrowed, size, [peer, worker](uint64_t minimum) -> int64_t {
+                auto* jvm = worker->env;
+                const auto n = jvm->CallLongMethod(peer->object, peer->await, static_cast<jlong>(minimum));
+                if (jvm->ExceptionCheck()) { jvm->ExceptionClear(); return -1; }
+                return n;
+            });
+        });
+        return registry().loadReader(handle, deck, std::move(factory), identity, generation, position, speed) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) { if (env->ExceptionCheck()) env->ExceptionClear(); return JNI_FALSE; }
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadPreview(

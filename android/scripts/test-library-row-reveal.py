@@ -83,12 +83,12 @@ class Driver {
 }
 internal fun LibraryMetadataContent(fields:List<LibraryMetadataField>){driver.metadata=fields}
 fun SoundQMediaRow(title:String,artist:String,current:Boolean,onActivate:()->Unit,onMore:()->Unit,supporting:String?=null){driver.activate=onActivate}
-fun SoundQRevealMediaRow(title:String,subtitle:String,current:Boolean,state:RowRevealState,enabled:Boolean,liked:Boolean?,likeEnabled:Boolean,onLike:()->Unit,onQueue:()->Unit,onActivate:()->Unit,onMore:()->Unit,supporting:String?=null,onQuickQueue:()->Unit=onQueue,artwork:(()->Unit)?=null,metadata:(()->Unit)?=null) {
+fun SoundQRevealMediaRow(title:String,subtitle:String,current:Boolean,state:RowRevealState,enabled:Boolean,liked:Boolean?,likeEnabled:Boolean,onLike:()->Unit,onQueue:()->Unit,onActivate:()->Unit,onMore:()->Unit,supporting:String?=null,onQuickQueue:()->Unit=onQueue,artwork:(()->Unit)?=null,metadata:(()->Unit)?=null,activationEnabled:Boolean=enabled) {
  driver.artwork=artwork
  metadata?.invoke()
  driver.state=state
  driver.quick=onQuickQueue
- driver.activate={if(enabled&&state.frontTap())onActivate()}
+ driver.activate={if(activationEnabled&&state.frontTap())onActivate()}
  val ticket=state.revision
  driver.like={if(enabled&&likeEnabled&&state.admit(ticket))onLike()}
  driver.queue={if(enabled&&state.admit(ticket))onQueue()}

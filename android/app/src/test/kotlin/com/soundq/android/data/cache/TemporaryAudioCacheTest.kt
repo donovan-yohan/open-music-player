@@ -8,11 +8,8 @@ import java.nio.file.Files
 class TemporaryAudioCacheTest {
     private class Fixture:AutoCloseable {
         val dir=Files.createTempDirectory(java.io.File(System.getenv("TMPDIR")).toPath(),"temporary-cache").toFile().canonicalFile
-        val session=AccountSession(ApiEndpoint.parse("https://cache.example.test/api/v1"),object:SessionStore {
-            override fun load(endpoint:ApiEndpoint):SecretTokens?=null
-            override fun save(endpoint:ApiEndpoint,tokens:SecretTokens){}
-            override fun clear(){}
-        }).also {it.accept(it.beginIntent(),SecretTokens("a","r","A"))}
+        val session=AccountSession(ApiEndpoint.parse("https://cache.example.test/api/v1"),MemoryStore())
+            .also {it.accept(it.beginIntent(),SecretTokens("a","r","A"))}
         val scope=session.capture()!!
         val cache=TemporaryAudioCache(dir,session)
         fun complete(id:Long=7):Boolean {val w=cache.begin(scope,TrackId(id),4)!!;w.append(byteArrayOf(1,2,3,4),0,4);return w.finish()}
@@ -37,6 +34,41 @@ class TemporaryAudioCacheTest {
             val foreign=f.dir.resolve("foreign.audio").apply {writeText("keep")}
             assertNull(restored.status().bytes)
             assertEquals(1,restored.clear().removedFiles);assertEquals("keep",foreign.readText())
+        }
+    }
+    @Test fun reconstructedCorruptionCannotAuthorizeAudioOrPartialClear() {
+        Fixture().use {f ->
+            assertTrue(f.complete())
+            val bad=f.dir.listFiles()!!.single {it.extension=="audio"}
+            assertTrue(f.complete(8))
+            val index=f.dir.resolve("temporary-audio.v1.json");val saved=index.readBytes()
+            val corrupt=byteArrayOf(4,3,2,1);bad.writeBytes(corrupt)
+            val cold=TemporaryAudioCache(f.dir,f.session)
+            for(store in listOf(f.cache,cold)) {
+                assertNull(store.acquire(f.scope,TrackId(7)))
+                assertNull(store.acquire(f.scope,TrackId(9)))
+                store.acquire(f.scope,TrackId(8))!!.use {lease ->
+                    assertEquals("9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a",lease.contentSha256)
+                    val sample=ByteArray(4);assertEquals(4,lease.read(sample,0,4));assertArrayEquals(byteArrayOf(1,2,3,4),sample)
+                }
+                assertNull(store.status().bytes);assertEquals(1,store.status().failedFiles)
+            }
+            assertEquals(CacheClearResult(0,0,1),cold.clear())
+            assertArrayEquals(saved,index.readBytes());assertArrayEquals(corrupt,bad.readBytes())
+            assertEquals(2,f.dir.listFiles()!!.count {it.extension=="audio"})
+        }
+    }
+    @Test fun changedCacheIndexOrRetiredSessionCannotReusePreviouslyVerifiedBytes() {
+        Fixture().use {f ->
+            assertTrue(f.complete());val id=TrackId(7)
+            f.cache.acquire(f.scope,id)!!.use {held ->
+                val index=f.dir.resolve("temporary-audio.v1.json");val original=index.readBytes()
+                index.appendText(" ");assertNull(f.cache.acquire(f.scope,id));index.writeBytes(original)
+                f.session.failure(f.session.beginIntent(),SafeFailure.Reason.Network)
+                assertTrue(f.session.useDeviceDownloads());val local=f.session.capture()!!
+                assertFalse(f.session.remoteCurrent(local));assertNull(f.cache.acquire(local,id))
+                assertNull(f.cache.acquire(f.scope,id));assertTrue(runCatching {held.read(ByteArray(1),0,1)}.isFailure)
+            }
         }
     }
     @Test fun replacementDirectoryAndSameByteFileAreNeverDeletedOrPromoted() {
