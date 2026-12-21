@@ -193,28 +193,28 @@ internal class PlaybackScrubMotion(
         if (ownsDrag) {
             val fromUp = downY - y
             val toUp = downY - nextY
-            if (toUp > slop) followDividers = false
-            val dx = if (followDividers) queueTravel(nextX) else rail.forward(nextX - x)
-            if (snappedIndex >= 0 && toUp > slop) {
-                // Finish the coarse part of a diagonal before releasing what is still held.
-                val coarseDx = dx * ((slop - fromUp) / (toUp - fromUp))
-                advance(coarseDx, fromUp, slop)
+            if (starts.isNotEmpty() && fromUp <= slop && toUp > slop) {
+                // A single move can both catch a divider and lift away from it.
+                val crossingX = x + (nextX - x) * ((slop - fromUp) / (toUp - fromUp))
+                if (fromUp < slop) advance(horizontalTravel(crossingX), fromUp, slop)
+                followDividers = false
                 snappedStartMs?.let { held ->
                     // Fine travel starts at the preview, not the finger's unsnapped position.
                     anchorMs = held
                     deltaMs = 0.0
                     snappedIndex = -1
                 }
-                advance(dx - coarseDx, slop, toUp)
+                advance(rail.forward(nextX - crossingX), slop, toUp)
             } else {
-                advance(dx, fromUp, toUp)
+                advance(horizontalTravel(nextX), fromUp, toUp)
             }
         }
         x = nextX
         y = nextY
     }
 
-    private fun queueTravel(nextX: Double): Double {
+    private fun horizontalTravel(nextX: Double): Double {
+        if (!followDividers) return rail.forward(nextX - x)
         val aligned = rail.forward(nextX - rail.xAt(anchorMs)) - deltaMs / rail.coarseGain
         if (!movedHorizontally) return aligned
         val travel = rail.forward(nextX - x)
