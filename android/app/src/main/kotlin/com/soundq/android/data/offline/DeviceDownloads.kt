@@ -30,11 +30,42 @@ class DownloadTicket internal constructor(internal val scope:AccountScope,intern
     @Volatile internal var call:Call?=null
 }
 /** Private read handle, never a file URI or a path in a controller snapshot. */
-class LocalAudioLease internal constructor(private val file:RandomAccessFile,val size:Long,private val valid:()->Boolean,private val release:()->Unit):AutoCloseable {
+class LocalAudioLease internal constructor(
+    private val file:RandomAccessFile,val size:Long,private val valid:()->Boolean,
+    internal val contentSha256:String?=null,private val release:()->Unit,
+):AutoCloseable {
     private var closed=false
+    // Only a verified, complete read at byte zero may lend its open handle. The
+    // caller must keep the lease alive and must not read another alias meanwhile.
+    @Synchronized internal fun verifiedDescriptor():java.io.FileDescriptor {
+        check(!closed && contentSha256!=null && file.filePointer==0L && file.length()==size && valid())
+        return file.fd
+    }
     @Synchronized fun seek(position:Long) {check(!closed && valid());require(position in 0..size);file.seek(position)}
     @Synchronized fun read(bytes:ByteArray,offset:Int,length:Int):Int {check(!closed && valid());return file.read(bytes,offset,length)}
     @Synchronized override fun close() {if(!closed){closed=true;try {file.close()} finally {release()}}}
+
+    internal companion object {
+        private fun hash(input:RandomAccessFile):String {
+            val digest=MessageDigest.getInstance("SHA-256")
+            val buffer=ByteArray(64*1024)
+            while(true){val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)}
+            return digest.digest().joinToString(""){"%02x".format(it)}
+        }
+        fun hashFile(file:File)=RandomAccessFile(file,"r").use {hash(it)}
+
+        /** The store has checked ownership. Hash the very handle the reader will use, then rewind. */
+        fun verified(file:File,size:Long,sha256:String,valid:()->Boolean,release:()->Unit):LocalAudioLease? {
+            val input=RandomAccessFile(file,"r")
+            var admitted=false
+            try {
+                if(input.length()!=size||hash(input)!=sha256||input.filePointer!=size)return null
+                input.seek(0)
+                if(!valid())return null
+                return LocalAudioLease(input,size,valid,sha256,release).also {admitted=true}
+            } finally {if(!admitted)input.close()}
+        }
+    }
 }
 private data class Artifact(val name:String,val size:Long,val digest:String,val type:String,val etag:String?,val version:String?)
 private data class Stored(val row:DeviceDownload,val artifact:Artifact?=null)
@@ -71,31 +102,37 @@ class DeviceDownloads(private val root:File,private val session:AccountSession,p
         require(Files.isRegularFile(file.toPath(),NOFOLLOW_LINKS)&&file.length() in 1..MAX_INDEX)
         return file.readBytes().also {require(it.size.toLong() in 1..MAX_INDEX)}
     }
-    private fun unchanged() {
-        check(writable);safeDirectory(directory!!)
+    private fun unchanged() {check(writable);checkIndex()}
+    private fun checkIndex() {
+        safeDirectory(directory!!)
         val now=bytes(index());check(if(now==null)accepted==null else accepted?.contentEquals(now)==true)
     }
-    @Synchronized fun load(scope:AccountScope) {
-        if(!session.current(scope))return
-        if(same(scope)&&mutable.value.ready&&!mutable.value.rejected) {
-            try {
-                unchanged()
-                entries.toMap().forEach {(id,entry)->entry.artifact?.let {a ->
-                    if(!validArtifact(directory!!,a))entries[id]=Stored(entry.row.copy(status=DownloadStatus.Failed))
-                }}
-                publish()
-            }catch(_:Exception){writable=false;publish()}
-            return
+    /** A cold playback lookup indexes metadata only. No rows or write authority until explicit load. */
+    private fun ensureIndex(scope:AccountScope,retryRejected:Boolean=false):Boolean {
+        if(!session.current(scope))return false
+        return try {
+            if(same(scope)&&!mutable.value.rejected)checkIndex()
+            else {
+                if(same(scope)&&!retryRejected)return false
+                retire();owner=scope
+                directory=File(root,key(scope))
+                safeDirectory(root);safeDirectory(directory!!)
+                accepted=bytes(index())
+                if(accepted==null)require(directory!!.listFiles().isNullOrEmpty())
+                else decode(accepted!!,scope).forEach {entries[it.row.track.id]=it}
+            }
+            true
+        } catch(_:Exception) {
+            writable=false;mutable.value=mutable.value.copy(ready=true,rejected=true);false
         }
-        retire();owner=scope
-        directory=File(root,key(scope))
-        try {
-            safeDirectory(root);safeDirectory(directory!!)
-            accepted=bytes(index())
-            if(accepted==null)require(directory!!.listFiles().isNullOrEmpty())
-            else decode(accepted!!,scope).forEach {entries[it.row.track.id]=it}
-            writable=true;publish()
-        } catch(_:Exception) {writable=false;entries.clear();mutable.value=DownloadsState(ready=true,rejected=true)}
+    }
+    @Synchronized fun load(scope:AccountScope) {
+        if(!ensureIndex(scope,retryRejected=true))return
+        entries.toMap().forEach {(id,entry)->entry.artifact?.let {a ->
+            if(!validArtifact(directory!!,a))entries[id]=Stored(entry.row.copy(status=DownloadStatus.Failed))
+        }}
+        if(!session.current(scope)){retire();return}
+        writable=true;publish()
     }
     @Synchronized fun retire() {
         generation++;flights.values.forEach {it.cancelled=true;it.call?.cancel()};flights.clear()
@@ -140,8 +177,7 @@ class DeviceDownloads(private val root:File,private val session:AccountSession,p
             }
             require((status==DownloadStatus.Complete)==(artifact!=null))
             if(artifact!=null)require(count==artifact.size&&(expected==null||expected==artifact.size))
-            val available=artifact==null||validArtifact(directory!!,artifact)
-            Stored(DeviceDownload(track,if(status==DownloadStatus.Downloading)DownloadStatus.Interrupted else if(!available)DownloadStatus.Failed else status,count,expected),if(available)artifact else null)
+            Stored(DeviceDownload(track,if(status==DownloadStatus.Downloading)DownloadStatus.Interrupted else status,count,expected),artifact)
         }
         require(result.map {it.row.track.id}.distinct().size==result.size)
         require(result.mapNotNull {it.artifact?.name}.distinct().size==result.count {it.artifact!=null})
@@ -189,7 +225,7 @@ class DeviceDownloads(private val root:File,private val session:AccountSession,p
             require(total==expected&&stage.file.length()==expected)
             beforePromotion?.invoke();check(ticket)
             check(ownsTemp(stage))
-            val a=Artifact(UUID.randomUUID().toString()+".audio",total,hashFile(stage.file),descriptor.contentType!!,descriptor.etag,descriptor.storageKeyVersion)
+            val a=Artifact(UUID.randomUUID().toString()+".audio",total,LocalAudioLease.hashFile(stage.file),descriptor.contentType!!,descriptor.etag,descriptor.storageKeyVersion)
             synchronized(this) {
                 check(current(ticket));unchanged();check(ownsTemp(stage))
                 val destination=File(dir,a.name);require(!Files.exists(destination.toPath(),NOFOLLOW_LINKS))
@@ -236,17 +272,25 @@ class DeviceDownloads(private val root:File,private val session:AccountSession,p
         }catch(_:Exception){false}
     }
     @Synchronized fun acquire(scope:AccountScope,track:TrackId):LocalAudioLease? {
-        if(!session.current(scope)||!same(scope)||!writable)return null
-        return try {
-            unchanged();val a=entries[track]?.artifact ?: return null;val dir=directory!!
-            if(!validArtifact(dir,a))return null
-            val file=RandomAccessFile(File(dir,a.name),"r");val leaseKey=dir.name+"/"+a.name
-            leases[leaseKey]=(leases[leaseKey] ?: 0)+1
-            LocalAudioLease(file,a.size,{session.current(scope)}) {synchronized(this){
+        if(!same(scope)||!writable)return null
+        return acquireForPlayback(scope,track)
+    }
+    @Synchronized internal fun acquireForPlayback(scope:AccountScope,track:TrackId):LocalAudioLease? {
+        if(!ensureIndex(scope))return null
+        val entry=entries[track] ?: return null
+        val a=entry.artifact ?: return null
+        val dir=directory!!;val leaseKey=dir.name+"/"+a.name
+        val lease=try {
+            if(!ownedArtifact(dir,a))null else LocalAudioLease.verified(File(dir,a.name),a.size,a.digest,{session.current(scope)}) {synchronized(this){
                 val count=(leases[leaseKey] ?: 1)-1
                 if(count==0){leases.remove(leaseKey);deferred.remove(leaseKey)?.let {(d,artifact)->deleteOwned(d,artifact)}}else leases[leaseKey]=count
             }}
         } catch(_:Exception){null}
+        if(lease!=null)leases[leaseKey]=(leases[leaseKey] ?: 0)+1
+        else if(writable&&session.current(scope)) {
+            entries[track]=Stored(entry.row.copy(status=DownloadStatus.Failed));publish()
+        }
+        return lease
     }
     /** Caller must capture the exact displayed rows before opening confirmation. */
     @Synchronized fun remove(scope:AccountScope,rows:List<DeviceDownload>):Boolean {
@@ -280,10 +324,13 @@ class DeviceDownloads(private val root:File,private val session:AccountSession,p
     }
     private fun ownershipBytes(dir:File,a:Artifact)=("soundq-device-artifact-v1\n"+dir.name+"\n"+a.name+"\n"+a.size+"\n"+a.digest).toByteArray()
     private fun deleteOwned(dir:File,a:Artifact){if(validArtifact(dir,a)&&File(dir,a.name).delete())File(dir,a.name+".owner").delete()}
-    private fun validArtifact(dir:File,a:Artifact):Boolean=try {
+    private fun ownedArtifact(dir:File,a:Artifact):Boolean {
         safeDirectory(dir);val f=File(dir,a.name)
         val receipt=File(dir,a.name+".owner")
-        NAME.matches(a.name)&&Files.isRegularFile(receipt.toPath(),NOFOLLOW_LINKS)&&receipt.length()<512&&receipt.readBytes().contentEquals(ownershipBytes(dir,a))&&Files.isRegularFile(f.toPath(),NOFOLLOW_LINKS)&&f.length()==a.size&&hashFile(f)==a.digest
+        return NAME.matches(a.name)&&Files.isRegularFile(receipt.toPath(),NOFOLLOW_LINKS)&&receipt.length()<512&&receipt.readBytes().contentEquals(ownershipBytes(dir,a))&&Files.isRegularFile(f.toPath(),NOFOLLOW_LINKS)&&f.length()==a.size
+    }
+    private fun validArtifact(dir:File,a:Artifact):Boolean=try {
+        ownedArtifact(dir,a)&&LocalAudioLease.hashFile(File(dir,a.name))==a.digest
     }catch(_:Exception){false}
     companion object {
         private const val MAX_INDEX=2_000_000L
@@ -292,7 +339,6 @@ class DeviceDownloads(private val root:File,private val session:AccountSession,p
         private val NAME=Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.audio")
         private val TYPES=setOf("audio/mpeg","audio/mp4","audio/aac","audio/ogg","audio/opus","audio/flac","audio/wav","audio/x-wav","audio/webm","video/webm")
         private fun digest(data:ByteArray)=MessageDigest.getInstance("SHA-256").digest(data).joinToString(""){"%02x".format(it)}
-        private fun hashFile(file:File):String {val d=MessageDigest.getInstance("SHA-256");file.inputStream().use {input ->val b=ByteArray(64*1024);while(true){val n=input.read(b);if(n<0)break;d.update(b,0,n)}};return d.digest().joinToString(""){"%02x".format(it)}}
         private fun text(o:JsonObject,k:String):String=o.getValue(k).jsonPrimitive.let {require(it.isString&&it.content.length<=4096);it.content}
         private fun number(o:JsonObject,k:String):Long=o.getValue(k).jsonPrimitive.let {require(!it.isString);it.long}
     }

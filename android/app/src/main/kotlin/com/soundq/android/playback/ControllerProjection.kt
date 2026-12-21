@@ -155,6 +155,37 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             (if(preview) graph.session.previewOwnerCurrent(scope) else selectionIncarnation==selection&&graph.session.current(scope))}
     }
     internal fun contextReadRefused(current:()->Boolean) {if(current())refuseContext("Playback context could not be loaded. The existing queue is unchanged.")}
+    /** A track ID alone is not an occurrence. Another order, a manual selection,
+     * or the same song in a different context must still accept a fresh start. */
+    internal fun playingLibraryContext(capture:LibraryRepository.PlaybackCapture,tracks:List<Track>):Boolean {
+        val c=controller ?: return false
+        val p=state.value
+        if(!connection.accepts(c) || !c.playWhenReady || c.playerError!=null || c.playbackState==Player.STATE_ENDED ||
+            p.accountEpoch!=capture.scope.epoch || c.currentMediaItemIndex!=capture.selected)return false
+        // Before the service ACK, Media3 masks the timeline with our numeric request IDs.
+        // Coalesce only the exact eager request. Never treat it as an installed occurrence.
+        if(c.currentMediaItem?.mediaId==tracks[capture.selected].id.value.toString()) {
+            val epoch=capture.scope.epoch.toString()
+            return c.mediaItemCount==tracks.size && tracks.indices.all {i->
+                val item=c.getMediaItemAt(i)
+                val extras=item.requestMetadata.extras
+                item.mediaId==tracks[i].id.value.toString() && extras?.getString("expectedEpoch")==epoch &&
+                    !extras.getBoolean("manual") && !extras.getBoolean("localOnly")
+            }
+        }
+        if(p.source!=PlaybackSource.Queue || p.localOnly || p.selectedOccurrence!=c.currentMediaItem?.mediaId)return false
+        var index=0
+        for(row in p.queue) {
+            if(row.manual) {
+                if(index!=capture.selected+1)return false
+                continue
+            }
+            val track=tracks.getOrNull(index++) ?: return false
+            if(row.origin!=QueueOrigin.Context || row.trackId!=track.id.value || row.title!=track.title ||
+                row.artist!=track.artist || row.durationMs!=track.durationMs)return false
+        }
+        return index==tracks.size && p.queue[capture.selected].occurrenceId==p.selectedOccurrence
+    }
     /** Main only. Waits for acknowledged native window admission, not just an HTTP response. */
     @androidx.annotation.MainThread
     internal suspend fun startDiscoveryPreview(scope:com.soundq.android.data.AccountScope,
@@ -170,7 +201,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             !closed && connection.accepts(c) && graph.session.previewOwnerCurrent(scope) && valid()
         }, wireValid = { contextIntent == revision && wireValid() })
     }
-    fun playContext(tracks:List<Track>,index:Int,localOnly:Boolean=false,valid:(()->Boolean)?=null,delivery:CompletableDeferred<Unit>?=null) {
+    fun playContext(tracks:List<Track>,index:Int,localOnly:Boolean=false,valid:(()->Boolean)?=null,
+                    delivery:CompletableDeferred<Unit>?=null,expectedEpoch:Long?=null) {
         var asynchronous=false
         try {
             contextIntent++;contextError=null
@@ -178,7 +210,10 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             if(valid?.invoke()==false)return
             if(index !in tracks.indices || !QueuePolicy.acceptsContext(tracks.size)){refuseContext(QueuePolicy.CONTEXT_LIMIT_MESSAGE);return}
             if(tracks.size>QueuePolicy.MAX_CONTEXT_TRACKS){asynchronous=startLargeContext(tracks,index,localOnly,valid ?: {true},delivery);return}
-            val extras=Bundle().apply {putBoolean("localOnly",localOnly)}
+            val extras=Bundle().apply {
+                putBoolean("localOnly",localOnly)
+                expectedEpoch?.let {putString("expectedEpoch",it.toString())}
+            }
             c.setMediaItems(tracks.map {MediaItem.Builder().setMediaId(it.id.value.toString()).setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(extras).build()).build()},index,0)
             c.prepare();c.play()
         }finally {if(!asynchronous)delivery?.complete(Unit)}
@@ -195,11 +230,14 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         val capture=graph.contextStarts.capture(graph.endpoint.identity,scope.accountId) {
             currentIntent() && graph.session.current(scope) && valid()
         }
-        val saved=QueueSnapshot(graph.endpoint.identity,scope.accountId,tracks.map {track->
-            SavedOccurrence(java.util.UUID.randomUUID().toString(),track.id.value,track.title,track.artist,false,localOnly,track.durationMs)
-        },index,0)
+        fun reportable()=graph.contextStarts.ownsResult(capture) && currentIntent() && valid()
+        val frozen=tracks.toList()
         graph.io.launch {
             try {
+                check(graph.contextStarts.current(capture))
+                val saved=QueueSnapshot(graph.endpoint.identity,scope.accountId,frozen.map {track->
+                    SavedOccurrence(java.util.UUID.randomUUID().toString(),track.id.value,track.title,track.artist,false,localOnly,track.durationMs)
+                },index,0)
                 graph.contextStarts.stage(capture,saved)
                 if(!handler.post {
                     try {
@@ -212,13 +250,13 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
                         result.addListener({
                             try {
                                 if(runCatching {result.get().resultCode==SessionResult.RESULT_SUCCESS}.getOrDefault(false))return@addListener
-                                if(currentIntent()&&valid())refuseContext("Playback context was refused. The existing queue is unchanged.")
+                                if(reportable())refuseContext("Playback context was refused. The existing queue is unchanged.")
                                 graph.io.launch {graph.contextStarts.finish(capture)}
                             }finally {delivery?.complete(Unit)}
                         },Executor {if(!handler.post(it))delivery?.complete(Unit)})
                     }catch(_:Exception) {
                         graph.io.launch {graph.contextStarts.finish(capture)}
-                        if(currentIntent()&&valid())refuseContext("Playback context was refused. The existing queue is unchanged.")
+                        if(reportable())refuseContext("Playback context was refused. The existing queue is unchanged.")
                         delivery?.complete(Unit)
                     }
                 }) {
@@ -228,7 +266,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             }catch(_:Exception){
                 graph.contextStarts.finish(capture)
                 if(!handler.post {
-                    try {if(currentIntent()&&valid())refuseContext(QueuePolicy.CONTEXT_LIMIT_MESSAGE)}
+                    try {if(reportable())refuseContext(QueuePolicy.CONTEXT_LIMIT_MESSAGE)}
                     finally {delivery?.complete(Unit)}
                 })delivery?.complete(Unit)
             }

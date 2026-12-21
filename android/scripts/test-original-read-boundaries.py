@@ -243,6 +243,7 @@ proof=method('data/device/AndroidAudioAccess.kt','    fun proof(')
 copy=method('data/device/AndroidAudioAccess.kt','    private fun copyOrHash(')
 acquire=method('data/device/PhoneAudioRepository.kt','    suspend fun openOriginal(')
 owner=(src/'playback/nativeengine/NativeCallbackOwner.kt').read_text();drain=owner[owner.index('    suspend fun sourcesDrained('):owner.index('    suspend fun retainedBytes(')]
+drain=drain.replace('NativePlaybackSource.BorrowedOriginal','RetainedSource')
 ledger=src/'playback/nativeengine/OriginalDescriptorCustody.kt'
 if ledger.exists():
  files['Platform.kt']=files['Platform.kt'].replace('OriginalAudioReadLease.open(resolver,locator,current,changed)','OriginalAudioReadLease.open(resolver,locator,current,changed,sourceKey)')

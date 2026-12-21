@@ -1,5 +1,5 @@
 #include "worker_deck.hpp"
-#include "sq_file_decoder.h"
+#include "portable_pcm_reader.hpp"
 #include "decoder_budget.hpp"
 #include "tempo_processor.hpp"
 #include <algorithm>
@@ -73,19 +73,6 @@ Batch previewWindow(Batch batch, uint64_t extent, uint64_t cursor, bool open) {
     }
     return batch;
 }
-// Keeps the released portable decoder and all exact file validation unchanged.
-class PortablePcmReader final : public PcmReader {
-    sq_file_decoder* decoder;
-    bool owned;
-public:
-    explicit PortablePcmReader(sq_file_decoder* d, bool own=false):decoder(d),owned(own){}
-    ~PortablePcmReader() override { if(owned) sq_file_decoder_destroy(decoder); }
-    uint32_t sampleRate() const override {return sq_file_decoder_sample_rate(decoder);}
-    uint64_t endFrames() const override {const auto n=sq_file_decoder_frame_count(decoder);return n>0?static_cast<uint64_t>(n):0;}
-    int read(uint64_t first,uint32_t count,float* out,size_t bytes,uint32_t& n) override {
-        return sq_file_decoder_read_window(decoder,static_cast<int64_t>(first),count,out,bytes,&n);
-    }
-};
 // Worker-thread only. Pitch-compensated ordinary listening pages: one continuous
 // stretch stream at transpose 1/speed with an identity source-time map, plus a
 // private processed-page cache so neighborhood refills republish identical
@@ -179,7 +166,7 @@ struct WorkerDeck::Impl {
     double pendingSpeed = 1, submittedSpeed = 1;
     uint64_t submittedRateReceipt = 0;
     bool unloading = false;
-    uint64_t extent = 0, submittedExtent = 0, pendingReceipt = 0, retirementReceipt = 0, seekReceipt = 0;
+    uint64_t extent = 0, acknowledgedExtent = 0, pendingReceipt = 0, retirementReceipt = 0, seekReceipt = 0;
     WorkerStats controlStats{};
 
     // Single-task/single-reply mailbox. No mutex is held during open/read/close.
@@ -283,7 +270,7 @@ struct WorkerDeck::Impl {
         // No processed SpeedPages enter here.
         if (!open && job.progressive) job.reuse = current;
         else if (!open && job.speed == 1 && submittedSpeed == 1 && current.count &&
-            job.batch.first[0] > current.first[0] &&
+            job.batch.first[0] >= current.first[0] &&
             job.batch.first[job.batch.count - 1] > current.first[current.count - 1])
             job.reuse = current;
         uint32_t found = 0;
@@ -348,7 +335,6 @@ struct WorkerDeck::Impl {
                 {extent, rate, intended.identity, pendingSpeed}, window(pending))) return false;
         submittedSpeed = pendingSpeed;
         submittedRateReceipt = seq;
-        submittedExtent = extent;
         pendingReceipt = seq;
         pendingState = Pending::Submitted;
         phase = Phase::Assigning;
@@ -394,6 +380,7 @@ struct WorkerDeck::Impl {
         if (pendingState == Pending::Submitted && completed >= pendingReceipt) {
             release(current);
             current = pending;
+            acknowledgedExtent = extent;
             pending = {};
             pendingState = Pending::None;
         }
@@ -420,12 +407,11 @@ struct WorkerDeck::Impl {
         if (pendingState == Pending::Ready) {
             const auto seq = nextSequence();
             const bool retimed = pendingSpeed != submittedSpeed;
-            const bool sealing = extent && !submittedExtent;
+            const bool sealing = extent && !acknowledgedExtent;
             if (seq != 0 && (sealing ? engine.publishWindowEnd(deck, seq, intended.generation, window(pending), extent, pendingSpeed) : retimed ? engine.publishWindowRate(deck, seq, intended.generation, window(pending), pendingSpeed)
                                      : engine.publishWindow(deck, seq, intended.generation, window(pending)))) {
                 submittedSpeed = pendingSpeed;
                 if (retimed) submittedRateReceipt = seq;
-                submittedExtent = extent;
                 pendingReceipt = seq;
                 pendingState = Pending::Submitted;
                 ++controlStats.publishedWindows;
@@ -477,7 +463,7 @@ struct WorkerDeck::Impl {
                     result.error=sq_file_decoder_open(job.path.c_str(),SQ_FILE_MAX_FILE_BYTES,&portable);
                     if(portable) {
                         if(sq_file_decoder_channels(portable)!=2 || sq_file_decoder_frame_count(portable)<=0) result.error=SQ_FILE_INVALID_STREAM;
-                        decoder=std::make_unique<PortablePcmReader>(portable,true);
+                        decoder=std::make_unique<PortablePcmReader>(PortablePcmReader::Decoder(portable, sq_file_decoder_destroy));
                     }
                 }
                 if (decoder) openDecoders.store(1, std::memory_order_release);
@@ -496,13 +482,27 @@ struct WorkerDeck::Impl {
             }
             if (result.error == 0 && !obsolete(job.token)) {
                 if (!decoder) result.error = SQ_FILE_DECODE;
-                else {
+                else for (unsigned attempt = 0; attempt < 2 && !obsolete(job.token); ++attempt) {
                     // A cancelled read can learn EOS without updating control extent.
                     // Its newer endpoint could skip every uncopied page; fall back
                     // to real in-range reads and their final source-validation fence.
                     if (!job.progressive && decoder->endFrames() != job.extent) job.reuse = {};
                     result.batch = job.progressive ? previewWindow(job.batch, result.extent, job.cursor, job.open)
                                                    : neighborhood(job.batch, result.extent, job.cursor);
+                    if (decoder->growing()) {
+                        decoder->beginFill([this, token = job.token] { return obsolete(token); });
+                        if (job.speed == 1 && !job.progressive) {
+                            // Publish the first useful page immediately. Grow the
+                            // acknowledged bank one forward page at a time; a slow
+                            // later packet must not hold up an earlier refill.
+                            const auto covered = job.reuse.count ?
+                                job.reuse.first[job.reuse.count - 1] + job.reuse.frames[job.reuse.count - 1] : 0;
+                            const auto needed = job.cursor / pageFrames * pageFrames;
+                            const auto next = covered > needed && job.reuse.first[0] <= needed ? covered : needed;
+                            while (result.batch.count > 1 && result.batch.first[result.batch.count - 1] > next)
+                                --result.batch.count;
+                        }
+                    }
                     const auto center = (result.extent ? std::min(job.cursor, result.extent - 1) : job.cursor) / pageFrames;
                     // Decode the cursor/interpolation-neighbor pair first.
                     // Known ends add backward/forward safety; unknown ends use
@@ -573,17 +573,19 @@ struct WorkerDeck::Impl {
                                 break;
                             }
                             if (copied) continue;
+                            const auto first = result.batch.first[i];
                             const auto knownEnd=decoder->endFrames();
-                            if(knownEnd && result.batch.first[i]>=knownEnd) {
+                            if(knownEnd && first>=knownEnd) {
                                 result.extent=knownEnd;result.batch.frames[i]=0;continue;
                             }
                             uint32_t read = 0;
                             decodeCalls.fetch_add(1, std::memory_order_relaxed);
-                            const int error = decoder->read(result.batch.first[i], result.batch.frames[i],
+                            const int error = decoder->read(first, result.batch.frames[i],
                                 pages[result.batch.slots[i]].get(), size_t{pageSamples} * sizeof(float), read);
                             const auto end=decoder->endFrames();
                             if(end)result.extent=end;
-                            if (error != SQ_FILE_OK || (read != result.batch.frames[i] && (!end || result.batch.first[i]+read<end))) {
+                            if (error != SQ_FILE_OK || (end && first >= end && read) ||
+                                (read != result.batch.frames[i] && (!end || first + read < end))) {
                                 result.error = error == SQ_FILE_OK ? SQ_FILE_DECODE : error;
                                 break;
                             }
@@ -592,17 +594,25 @@ struct WorkerDeck::Impl {
                         }
                         if (result.error != 0 || obsolete(job.token)) break;
                     }
+                    if (result.error || obsolete(job.token)) break;
+                    const auto end = decoder->endFrames();
+                    if (!end) break;
+                    result.extent = end;
+                    for (uint32_t i = 0; i < result.batch.count; ++i) {
+                        const auto first = result.batch.first[i];
+                        auto& frames = result.batch.frames[i];
+                        frames = first < end ? static_cast<uint32_t>(std::min<uint64_t>(frames, end - first)) : 0;
+                    }
+                    while (result.batch.count && !result.batch.frames[result.batch.count - 1]) --result.batch.count;
+                    if (result.batch.count) break;
+                    // A forward-only seek can learn EOF without a single in-range
+                    // page. Rebuild once from the sealed end in the same reserved
+                    // slots, with fresh reads and the original cancellation token.
+                    if (!attempt && !job.progressive && !job.extent && job.cursor >= end) continue;
+                    result.error = SQ_FILE_INVALID_ARGUMENT;
+                    break;
                 }
             }
-                if(decoder && decoder->endFrames()) {
-                    result.extent=decoder->endFrames();
-                    for(uint32_t i=0;i<result.batch.count;++i) {
-                        const auto first=result.batch.first[i];
-                        result.batch.frames[i]=first<result.extent?static_cast<uint32_t>(std::min<uint64_t>(result.batch.frames[i],result.extent-first)):0;
-                    }
-                    while(result.batch.count && !result.batch.frames[result.batch.count-1])--result.batch.count;
-                    if(!result.batch.count) result.error=SQ_FILE_INVALID_ARGUMENT;
-                }
             } catch (...) { result.error = SQ_FILE_DECODE; }
             if (result.error != 0 && decoder && !obsolete(job.token)) {
                 speedPages.reset();
@@ -644,7 +654,7 @@ bool WorkerDeck::replace(const std::string& path, uint64_t identity, uint64_t ge
     p.token.fetch_add(1, std::memory_order_acq_rel); // revoke before accepting late completion
     p.intended = std::move(next);
     p.unloading = false;
-    p.extent = p.submittedExtent = 0;
+    p.extent = p.acknowledgedExtent = 0;
     p.rate = 0;
     p.seekReceipt = 0;
     p.retirementReceipt = retirement;
@@ -720,9 +730,11 @@ bool WorkerDeck::ready(const transport::Snapshot& snapshot) const noexcept {
     if(!p.controlStats.ready || p.controlStats.error || p.unloading ||
        d.generation!=p.intended.generation || d.identity!=p.intended.identity ||
        !std::isfinite(d.sourceFrame) || d.sourceFrame<0)return false;
-    if(p.extent && d.sourceFrame>=static_cast<double>(p.extent))return true;
-    const auto& bank=p.pendingState==Impl::Pending::Submitted && p.engine.completedStructuralSequence()>=p.pendingReceipt ? p.pending : p.current;
-    const auto first=static_cast<uint64_t>(d.sourceFrame),second=p.extent?std::min(first+1,p.extent-1):first+1;
+    const bool acknowledged=p.pendingState==Impl::Pending::Submitted && p.engine.completedStructuralSequence()>=p.pendingReceipt;
+    const auto& bank=acknowledged ? p.pending : p.current;
+    const auto end=acknowledged ? p.extent : p.acknowledgedExtent;
+    if(end && d.sourceFrame>=static_cast<double>(end))return true;
+    const auto first=static_cast<uint64_t>(d.sourceFrame),second=end?std::min(first+1,end-1):first+1;
     const auto covered=[&](uint64_t f){for(uint32_t i=0;i<bank.count;++i)if(f>=bank.first[i] && f-bank.first[i]<bank.frames[i])return true;return false;};
     return covered(first)&&covered(second);
 }

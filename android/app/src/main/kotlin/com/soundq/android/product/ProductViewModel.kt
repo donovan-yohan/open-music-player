@@ -27,7 +27,12 @@ internal fun scheduleOnlineRestore(session:AccountSession,api:SoundQApi,scope:Ac
     }
 }
 
-class ProductViewModel(app:Application):AndroidViewModel(app) {
+class ProductViewModel internal constructor(app:Application,
+    private val playbackPage:(AccountScope,LibraryQuery,Int,()->Boolean)->LibraryPage,
+):AndroidViewModel(app) {
+    constructor(app:Application):this(app,{scope,query,offset,valid->
+        (app as SoundQApplication).graph.api.ownedLibraryPage(scope,query,offset,100,valid)
+    })
     val graph=(app as SoundQApplication).graph
     val auth=graph.session.state
     internal val mixExchange=com.soundq.android.product.mix.MixExchangeRetained(graph.api)
@@ -167,6 +172,10 @@ class ProductViewModel(app:Application):AndroidViewModel(app) {
     }
     internal val controller=graph.controller
     val playback=controller.state
+    // Keep only the signed-out session revision, never account or file details.
+    private val failedLogoutClear=kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+    internal val logoutClearFailure:kotlinx.coroutines.flow.StateFlow<Long?> = failedLogoutClear
+    internal fun dismissLogoutClearFailure(revision:Long) {failedLogoutClear.compareAndSet(revision,null)}
     private var loadedAccount:Pair<String,Long>?=null
     private val mainObserverDispatcher:CoroutineDispatcher=Dispatchers.Main
     private var submitting=false
@@ -182,6 +191,7 @@ class ProductViewModel(app:Application):AndroidViewModel(app) {
         }
         viewModelScope.observeAccountState(graph.session) {observation ->
                 val state=observation.state
+                if(observation.revision!=failedLogoutClear.value)failedLogoutClear.value=null
                 mixExchange.retireObsolete()
                 if(state is AuthState.SignedIn) {
                     val owner=state.accountId to observation.revision
@@ -215,9 +225,15 @@ class ProductViewModel(app:Application):AndroidViewModel(app) {
         val retired=graph.api.revokeLogout()
         graph.presence.retire();graph.jam.retire()
         graph.localUnlock.retire(graph.session.version())
-        if(cacheClear!=null)viewModelScope.launch(Dispatchers.IO){graph.temporaryAudio.clear(cacheClear)}
         controller.pause()
         viewModelScope.launch(Dispatchers.IO){graph.api.finishLogout(retired)}
+        if(cacheClear!=null) {
+            val revision=retired.intent
+            viewModelScope.launch {
+                val result=withContext(Dispatchers.IO){graph.temporaryAudio.clear(cacheClear)}
+                if(result.failedFiles>0&&graph.session.owns(revision))failedLogoutClear.value=revision
+            }
+        }
     }
     fun submitImport(view:ImportView,draft:ImportDraft) {
         val receipt=graph.imports.claim(view,draft) ?: return
@@ -324,15 +340,111 @@ class ProductViewModel(app:Application):AndroidViewModel(app) {
         }.invokeOnCompletion {graph.library.abandonNextPage(request)}
     }
     fun like(track:Track){viewModelScope.launch(Dispatchers.IO){graph.library.like(track)}}
+    internal suspend fun completeLibraryProjection(expected:LibraryState) {
+        if(library.value!==expected || expected.loading || expected.error!=null || expected.completeProjection || expected.projectionError)return
+        val shared=if(expected.query.liked || expected.query.collection!=null)null else
+            graph.library.capturePlayback(expected.rows,0)?.takeIf {it.validPages}
+        if(shared!=null && graph.library.preparedPlayback(shared)==null) {
+            val scan=viewModelScope.scanLibrary(shared,null,projection=true)
+            try {scan.result.await()} finally {scan.leaveProjection()}
+        }
+        withContext(Dispatchers.IO){graph.library.completeProjection(expected,shared)}
+    }
+    // Main owns the in-flight read only. The repository owns the verified metadata;
+    // neither a warm read nor a completed Deferred is permission to start playback.
+    private class LibraryScan(val source:Any, private var command:(()->Boolean)?,projection:Boolean) {
+        val result=CompletableDeferred<List<Track>?>()
+        // Pause retires a tap, not a mixed browse waiting for the same metadata.
+        private var projections=if(projection)1 else 0
+        @Synchronized fun current()=!result.isCompleted && (projections>0 || command?.invoke()!=false)
+        @Synchronized fun join(projection:Boolean):Boolean {
+            if(!current())return false
+            if(projection)projections++
+            return true
+        }
+        @Synchronized fun leaveProjection(){projections--}
+        // captureContextRead retires the previous command. IO must see either the
+        // old live command or its replacement, never the gap between the two.
+        @Synchronized fun select(controller:ControllerProjection):()->Boolean {
+            val join=current()
+            val next=controller.captureContextRead()
+            if(join && next())command=next // A rejected tap cannot cancel passive browsing.
+            return next
+        }
+    }
+    private var libraryScan:LibraryScan?=null
+    private class RowStart(val source:Any,val index:Int,var current:()->Boolean)
+    private var rowStart:RowStart?=null
+
+    init {
+        viewModelScope.launch(Dispatchers.Main) {
+            var attempted:Any?=null
+            library.collect {shown->
+                if(shown.loading || shown.error!=null || shown.query.liked || shown.query.collection!=null)return@collect
+                val capture=graph.library.capturePlayback(shown.rows,0) ?: return@collect
+                if(!capture.validPages)return@collect
+                val ready=graph.library.preparedPlayback(capture)
+                if(ready!=null) {
+                    // Pagination can finish before a speculative GET. Wake the tap only
+                    // for this same, now fully validated contiguous source.
+                    libraryScan?.takeIf {it.source===capture.source}?.result?.complete(ready)
+                } else if(attempted!==capture.source) {
+                    attempted=capture.source
+                    scanLibrary(capture,null)
+                }
+            }
+        }
+    }
+
+    private fun CoroutineScope.scanLibrary(capture:LibraryRepository.PlaybackCapture,command:(()->Boolean)?,projection:Boolean=false):LibraryScan {
+        val pending=libraryScan
+        if(pending!=null && pending.source===capture.source && pending.join(projection))return pending
+        val scan=LibraryScan(capture.source,command,projection)
+        libraryScan=scan
+        launch(start=CoroutineStart.UNDISPATCHED) {
+            var rows:List<Track>?=null
+            try {
+                rows=withContext(Dispatchers.IO) {
+                    graph.library.playbackRows(capture,playbackPage) {isActive && scan.current()}
+                }
+            } catch(failure:CancellationException) {throw failure}
+            catch(_:Exception) { /* Speculation is silent. Only a current tap reports a refusal. */ }
+            finally {
+                if(libraryScan===scan)libraryScan=null
+                scan.result.complete(rows ?: graph.library.preparedPlayback(capture))
+            }
+        }
+        return scan
+    }
+
     fun play(index:Int, expectedRows:List<Track> = library.value.rows){
+        if(!viewModelScope.isActive)return
         val capture=graph.library.capturePlayback(expectedRows,index) ?: return
-        val intent=controller.captureContextRead()
+        rowStart?.let {if(it.source===capture.source && it.index==index && it.current())return}
+        val intent=libraryScan?.takeIf {it.source===capture.source}?.select(controller) ?: controller.captureContextRead()
+        if(!intent())return
+        val request=RowStart(capture.source,index,intent)
+        rowStart=request
         viewModelScope.launch {
-            val complete=try {withContext(Dispatchers.IO){graph.library.playback(capture,intent)}}catch(_:Exception){null}
-            if(complete==null){controller.contextReadRefused {intent()&&graph.library.ownsPlayback(capture)};return@launch}
-            if(!intent()||!graph.library.ownsPlayback(capture))return@launch
-            graph.rememberTracks(complete.first)
-            controller.playContext(complete.first,complete.second,valid={graph.library.ownsPlayback(capture)})
+            try {
+                val rows=if(!capture.validPages)null else graph.library.preparedPlayback(capture) ?: scanLibrary(capture,intent).result.await()
+                if(!intent()||!graph.library.ownsPlayback(capture))return@launch
+                if(rows==null){controller.contextReadRefused {intent()&&graph.library.ownsPlayback(capture)};return@launch}
+                if(controller.playingLibraryContext(capture,rows))return@launch
+                val consumer=coroutineContext.job
+                val delivery=CompletableDeferred<Unit>()
+                synchronized(graph.session) {
+                    if(!graph.session.remoteCurrent(capture.scope))return@launch
+                    graph.rememberTracks(rows)
+                }
+                if(!intent())return@launch
+                controller.playContext(rows,index,valid={consumer.isActive&&graph.library.ownsPlayback(capture)},
+                    delivery=delivery,expectedEpoch=capture.scope.epoch)
+                if(!delivery.isCompleted) {
+                    request.current=graph.contextStarts.captureDelivery()
+                    delivery.await()
+                }
+            } finally {if(rowStart===request)rowStart=null}
         }
     }
     /** Library row intent uses its original acknowledged account/query, never a fresh session. */

@@ -1140,7 +1140,7 @@ class SoundQLibraryService : MediaLibraryService() {
         fun current()=selectionEpoch==epoch && transport.revision==revision && graph.session.current(scope) &&
             graph.contextStarts.current(capture) && capture.endpoint==graph.endpoint.identity && capture.account==scope.accountId
         return future {
-            val prior=grants.keys.toSet()
+            var prior:Set<String>?=null
             var installed=false
             try {
                 require(current())
@@ -1149,6 +1149,9 @@ class SoundQLibraryService : MediaLibraryService() {
                 val old=ordinaryItems()
                 val manual=QueuePolicy.carriedManual(old.map {it.mediaMetadata.extras?.getBoolean("manual")==true},ordinaryIndex(),graph.queueSettings.state.value.keepQueued).map(old::get)
                 require(QueuePolicy.acceptsAppend(saved.items.size,manual.size))
+                // No grants belong to this ticket during the suspended read. Begin rollback
+                // custody only at synchronous staging, after rechecking command ownership.
+                prior=grants.keys.toSet()
                 val items=savedItems(scope,saved).toMutableList().apply {addAll(saved.selected+1,manual)}
                 native.validateQueueMetadata(items)
                 require(current())
@@ -1163,7 +1166,7 @@ class SoundQLibraryService : MediaLibraryService() {
                 player.prepare();player.play()
                 SessionResult(SessionResult.RESULT_SUCCESS)
             }catch(_:Exception){
-                if(!installed)grants.keys.filter {it !in prior}.forEach(grants::remove)
+                if(!installed)prior?.let {before->grants.keys.filter {it !in before}.forEach(grants::remove)}
                 SessionResult(SessionError.ERROR_BAD_VALUE)
             }finally {withContext(NonCancellable+Dispatchers.IO){graph.contextStarts.finish(capture)}}
         }

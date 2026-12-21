@@ -11,6 +11,8 @@ internal object NativeCallbackBridge {
     // Same assignment prepared and applied at an ordinary listening speed from its first window.
     @JvmStatic external fun loadSpeed(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
+    @JvmStatic external fun loadVerified(handle: Long, deck: Int, fd: Int, length: Long, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
+    @JvmStatic external fun loadGrowing(handle: Long, deck: Int, fd: Int, length: Long, input: NativePlaybackSource.Growing, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean
     // Explicit paused recovery, independent of diagnostic state JSON.
     @JvmStatic external fun recoverOutput(handle: Long): Int
@@ -48,6 +50,8 @@ internal interface NativeCallbackCalls {
     fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long): Boolean
     fun loadSpeed(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
     fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
+    fun loadVerified(handle: Long, deck: Int, fd: Int, length: Long, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
+    fun loadGrowing(handle: Long, deck: Int, input: NativePlaybackSource.Growing, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
     fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean = false
     fun recoverOutput(handle: Long): NativeOutputRecovery
     fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean
@@ -77,6 +81,10 @@ internal object JniNativeCallbackCalls : NativeCallbackCalls {
         NativeCallbackBridge.loadSpeed(handle, deck, path, identity, generation, positionMs, speed)
     override fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double) =
         NativeCallbackBridge.loadReader(handle, deck, reader, identity, generation, positionMs, speed)
+    override fun loadVerified(handle: Long, deck: Int, fd: Int, length: Long, identity: Long, generation: Long, positionMs: Long, speed: Double) =
+        NativeCallbackBridge.loadVerified(handle, deck, fd, length, identity, generation, positionMs, speed)
+    override fun loadGrowing(handle: Long, deck: Int, input: NativePlaybackSource.Growing, identity: Long, generation: Long, positionMs: Long, speed: Double) =
+        NativeCallbackBridge.loadGrowing(handle, deck, input.descriptor, input.length, input, identity, generation, positionMs, speed)
     override fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long) =
         NativeCallbackBridge.loadPreview(handle, deck, input, generation)
     override fun recoverOutput(handle: Long) = when (NativeCallbackBridge.recoverOutput(handle)) {

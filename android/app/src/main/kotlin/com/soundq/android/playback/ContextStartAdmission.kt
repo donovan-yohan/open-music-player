@@ -23,7 +23,7 @@ internal class ContextStartAdmission(private val directory:File) {
         // Reclaim only this feature's abandoned staging, not the durable queue.
         directory.listFiles()?.forEach {it.deleteRecursively()}
     }
-    internal class Capture internal constructor(val ticket:String,val endpoint:String,val account:String,private val source:()->Boolean) {
+    internal class Capture internal constructor(val ticket:String,val endpoint:String,val account:String,internal val generation:Long,private val source:()->Boolean) {
         @Volatile private var live=true
         @Volatile private var claimed=false
         fun current():Boolean {if(live && !source())live=false;return live}
@@ -54,9 +54,18 @@ internal class ContextStartAdmission(private val directory:File) {
     }
     @Synchronized fun capture(endpoint:String,account:String,current:()->Boolean):Capture {
         retire()
-        return Capture(UUID.randomUUID().toString(),endpoint,account,current).also {active=it}
+        return Capture(UUID.randomUUID().toString(),endpoint,account,generation,current).also {active=it}
     }
     fun current(c:Capture)=active===c && c.current()
+    /** Completion retires the ticket, not the right to report its own failure.
+     * A newer command retires both, even on an already-paused timeline. */
+    fun ownsResult(c:Capture)=generation==c.generation
+    /** Only identical re-taps may join the still-live handoff. A later command
+     * retires this ticket even before the original observer receives its result. */
+    fun captureDelivery():()->Boolean {
+        val ticket=active ?: return {false}
+        return {current(ticket)}
+    }
     private fun store(c:Capture)=QueueSnapshotStore(File(directory,c.ticket+".json"))
     fun stage(c:Capture,saved:QueueSnapshot) {
         require(saved.endpoint==c.endpoint && saved.account==c.account)

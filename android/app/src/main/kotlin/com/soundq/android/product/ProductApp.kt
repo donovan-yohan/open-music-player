@@ -420,9 +420,12 @@ import com.soundq.android.product.preferences.*
                         val mixedQuery=if(auth is AuthState.SignedIn)library.query else localQuery
                         val account=(auth as? AuthState.SignedIn)?.accountId ?: (auth as? AuthState.DeviceOnly)?.accountId
                         val projectionOwner=model.graph.library.projectionScope(library)
+                        // Like settlement and same-account credential saves can reopen playback without a new page.
+                        val likeRevision by model.graph.library.likeRevision.collectAsStateWithLifecycle()
+                        val savedRevision by model.graph.session.credentialSaveRevision.collectAsStateWithLifecycle()
                         val downloadTracks=downloads.rows.filter {row->paginationScope?.let {model.graph.downloads.ownsComplete(it,row)}==true}.map {it.track}
                         val mixedNeeded=phone.snapshot?.files?.isNotEmpty()==true||downloadTracks.isNotEmpty()||librarySource!=LibrarySource.All||recentOrder||auth !is AuthState.SignedIn
-                        LaunchedEffect(accountVersion,library,mixedNeeded) {if(mixedNeeded&&auth is AuthState.SignedIn)kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){model.graph.library.completeProjection(library)}}
+                        LaunchedEffect(accountVersion,library,mixedNeeded) {if(mixedNeeded&&auth is AuthState.SignedIn)model.completeLibraryProjection(library)}
                         val originalScope=remember(accountVersion,auth){model.graph.session.capture()}
                         val mixedRows=remember(library,phone.snapshot,downloads,account,projectionOwner,accountVersion,librarySource,recentOrder,mixedQuery,originalMembershipRevision,auth) {unifiedLibraryRows(model.graph.endpoint.identity,account,if(auth is AuthState.SignedIn&&projectionOwner!=null)library.rows else emptyList(),downloadTracks,phone.snapshot,mixedQuery,librarySource,recentOrder,
                             originalScope?.let(model.graph.originalImports::associations).orEmpty(),auth is AuthState.DeviceOnly)}
@@ -445,7 +448,6 @@ import com.soundq.android.product.preferences.*
                         LibraryFilters(mixedQuery.liked,if(mixedNeeded)mixedRows.size else library.total,{if(auth is AuthState.SignedIn)model.refine(library.query.copy(liked=it))else localQuery=localQuery.copy(liked=it)},{panel="Refine"})
                         if(panel!="PhoneTrack") {
                             val recoveryVersion by model.graph.session.scopeRevision.collectAsStateWithLifecycle()
-                            val savedRevision by model.graph.session.credentialSaveRevision.collectAsStateWithLifecycle()
                             val recoveryScope=remember(recoveryVersion,auth,savedRevision){model.graph.session.capture()}
                             OriginalImportRecovery(model,recoveryScope,localRefusalVisit=recoveryVisit) {
                                 localAudioVisit.get()&&destination=="Library"&&rowLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
@@ -497,10 +499,17 @@ import com.soundq.android.product.preferences.*
                             val valid={mounted.get()&&rowLifetime.current()&&capturedRow?.let(model.graph.library::owns)==true}
                             val explicitOriginal=original?.takeIf {originalPhone!=null&&librarySource==LibrarySource.Local}
                             val canPlayOriginal={valid()&&capturedRow?.let {capture->explicitOriginal?.let {model.graph.originalImports.canPlay(capture.scope,it)} }==true}
+                            val ordinary=explicitOriginal==null&&!library.query.liked&&library.query.collection==null
+                            val displayedRows=library.rows
+                            val activation=if(ordinary)remember(rowLifetime,RowIdentity(displayedRows),index,likeRevision,savedRevision) {
+                                model.graph.library.capturePlayback(displayedRows,index)
+                            } else null
+                            val canActivate={if(ordinary)mounted.get()&&rowLifetime.current()&&activation?.let(model.graph.library::ownsPlayback)==true else valid()}
                             SoundQRevealMediaRow(track.title,track.artist,playback.queue.firstOrNull {it.occurrenceId==playback.selectedOccurrence}?.trackId==track.id.value,
                                 reveal,valid(),track.liked,capturedRow?.let {model.graph.library.offerLike(it.scope,track.id)}!=null,
                                 {capturedRow?.let {model.likeLibrary(it,valid)}},{if(explicitOriginal!=null)model.controller.enqueueOriginal(explicitOriginal,false,canPlayOriginal)else capturedRow?.let {model.enqueueLibrary(it,valid)}},
-                                {if(valid()){if(explicitOriginal!=null)model.controller.playOriginal(explicitOriginal,canPlayOriginal)else if(library.query.liked||library.query.collection!=null)model.playLibraryCollection(library,selected=track.id,current=collectionCurrent)else model.play(index,library.rows)}},{if(valid()){revealOwner.close();trackCapture=capturedRow;trackPlaylistActions=capturedRoute;selected=track;panel="Track"}},
+                                {if(canActivate()){if(explicitOriginal!=null)model.controller.playOriginal(explicitOriginal,canPlayOriginal)else if(ordinary)model.play(index,displayedRows)else model.playLibraryCollection(library,selected=track.id,current=collectionCurrent)}},{if(valid()){revealOwner.close();trackCapture=capturedRow;trackPlaylistActions=capturedRoute;selected=track;panel="Track"}},
+                                activationEnabled=canActivate(),
                                 artwork={SoundQThumbnailItem(libraryScroll,mixedRow.stable) {
                                     if(originalPhone!=null)com.soundq.android.product.artwork.PhoneArtwork(model.graph,model.graph.phoneAudio.reference(originalPhone),72.dp,valid)
                                     else com.soundq.android.product.artwork.LibraryRowArtwork(model.graph.libraryArtwork,capturedRow,valid)

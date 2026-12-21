@@ -18,13 +18,17 @@ action=block('product/ProductViewModel.kt','    fun playDownload(')
 controller=block('playback/ControllerProjection.kt','    fun playContext(')
 resolve=block('playback/SoundQLibraryService.kt','    private fun resolve(').replace('private fun resolve','fun resolve')
 source=block('playback/SignedAudioDataSource.kt','    override fun open(').replace('override fun open','fun open')
+source='''private val calls:com.soundq.android.data.discovery.DiscoveryCalls?=null
+private val current={true};private var cancelMedia:(()->Unit)?=null
+private var remote:Descriptor?=null;private fun cancellable(client:Client)=client
+'''+source
 grant = '(val scope:AccountScope,val track:TrackId,val localOnly:Boolean=false,val originalOnly:Boolean=false)' # Server-only legacy boundary declaration; phone consumer is tested separately.
 prelude=r'''
 import com.soundq.android.playback.PlaybackRef
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 object C {const val LENGTH_UNSET=-1}
-class SafeFailure(val reason:Reason):java.io.IOException(reason.message) {enum class Reason(val message:String){Retired("Session changed. Sign in again."),AudioUnavailable("Audio is unavailable for this track.")}}
+class SafeFailure(val reason:Reason):java.io.IOException(reason.message) {enum class Reason(val message:String){Retired("Session changed. Sign in again."),Network("Network"),ServiceUnavailable("Service unavailable"),AudioUnavailable("Audio is unavailable for this track.")}}
 data class TrackId(val value:Long)
 data class Track(val id:TrackId,val title:String,val artist:String="",val album:String="",val artwork:String?=null,val durationMs:Long=0)
 class AccountScope {val accountId="fixture";val epoch=1L}
@@ -44,14 +48,14 @@ class Lease(val bytes:ByteArray){val size get()=bytes.size.toLong();var offset=0
 class DeviceDownload(val track:Track,val status:com.soundq.android.data.offline.DownloadStatus)
 class State(var rows:List<DeviceDownload> = emptyList())
 class Value(val value:State)
-class Downloads {val state=Value(State());var bytes:ByteArray?=byteArrayOf(1,2,3,4);fun load(s:AccountScope){};fun acquire(s:AccountScope,id:TrackId)=if(id.value==7L)bytes?.let(::Lease) else null}
+class Downloads {val state=Value(State());var bytes:ByteArray?=byteArrayOf(1,2,3,4);fun acquireForPlayback(s:AccountScope,id:TrackId)=if(id.value==7L)bytes?.let(::Lease) else null}
 class Descriptor(val url:String,val sizeBytes:Long?=null,val sourceRevision:String?=null)
-class Api {var calls=0;fun descriptor(s:AccountScope,id:TrackId):Descriptor{calls++;return Descriptor("https://media.invalid/audio")}}
+class Api {var calls=0;internal fun descriptor(s:AccountScope,id:TrackId,owner:com.soundq.android.data.discovery.DiscoveryCalls?,current:()->Boolean):Descriptor{check(current());calls++;return Descriptor("https://media.invalid/audio")}}
 class Request {fun header(v:String):String?=null}
 class Chain {fun request()=Request();fun proceed(r:Request)=r}
 class Client {fun newBuilder()=this;fun addNetworkInterceptor(f:(Chain)->Request)=this;fun build()=this}
 class OkHttpDataSource:DataSource {class Factory(c:Client){fun createDataSource()=OkHttpDataSource()};fun addTransferListener(l:TransferListener){};override fun open(s:DataSpec)=4L;override fun close(){}}
-object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int):Exception()}
+object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int,val headerFields:Map<String,List<String>> = emptyMap()):Exception()}
 class TemporaryCache {fun acquire(s:AccountScope,t:TrackId):Lease?=null;fun begin(s:AccountScope,t:TrackId,n:Long):CacheWrite?=null}
 class CacheWrite
 class CompletableDeferred<T> {fun complete(value:T):Boolean=error("Collection delivery is outside this fixture")}

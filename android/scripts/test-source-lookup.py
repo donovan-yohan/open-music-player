@@ -181,7 +181,9 @@ internal class OriginalImportsFixture(private val session:AccountSession) {
 ''')
 grant=block('playback/SignedAudioDataSource.kt','internal class MediaGrant')
 grant=grant.replace('fun current(graph:AppGraph):Boolean=', 'fun current(graph:AppGraph):Boolean {com.soundq.android.lookupprobe.Work.grantChecks++;return ')
-grant=grant.replace('graph.phoneAudio.observed(device)!=null\n}', 'graph.phoneAudio.observed(device)!=null}\n}')
+end_current='graph.phoneAudio.observed(device)!=null'
+assert grant.count(end_current)==1
+grant=grant.replace(end_current,end_current+'}')
 put('Grant.kt','package com.soundq.android.playback\nimport com.soundq.android.AppGraph\nimport com.soundq.android.data.*\n'+grant)
 put('MediaItem.kt','''package androidx.media3.common
 class MediaItem(val uri:android.net.Uri,val mediaId:String="fixture",val metadata:Map<String,String> = emptyMap()) {
@@ -195,10 +197,13 @@ import androidx.media3.common.MediaItem
 import com.soundq.android.AppGraph
 import com.soundq.android.playback.MediaGrant
 import java.util.concurrent.ConcurrentHashMap
+internal class NativeSourceRequest(val progressive:Boolean)
 internal open class GrantedNativeCallbackSource(private val graph:AppGraph,private val grants:ConcurrentHashMap<String,MediaGrant>) {
- fun acquireServer(item:MediaItem,max:Long,current:()->Boolean):NativePlaybackSource.OwnedTemporary=error("server out of scope")
+ fun acquireServer(item:MediaItem,max:Long,request:NativeSourceRequest,current:()->Boolean):NativePlaybackSource.OwnedTemporary=error("server out of scope")
+ suspend fun receive(item:MediaItem,progressive:Boolean,current:()->Boolean,publish:(NativePlaybackSource)->Unit)=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){publish(acquire(item,NativeSourceRequest(progressive),current))}
+ fun acquire(item:MediaItem,current:()->Boolean)=acquire(item,NativeSourceRequest(false),current)
  companion object {const val MAX_BYTES=128L*1024*1024}
-'''+block('playback/nativeengine/NativeCallbackSource.kt','    override fun acquire(').replace('override fun','open fun',1)+'\n}')
+'''+block('playback/nativeengine/NativeCallbackSource.kt','    override fun acquire(item: MediaItem, request:').replace('override fun','open fun',1)+'\n}')
 # Full ordinary player method, with output/journal declarations only.
 put('Player.kt','''package com.soundq.android.lookupprobe
 import com.soundq.android.AppGraph
@@ -229,15 +234,19 @@ internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<
  private fun advanceSelectionEpoch(next:Long,replay:NaturalCommands?){check(replay==null);epoch=next}
  // This source-acquisition fixture has no prior native retirement debt.
  val ordinaryRetirementDrained=true
+ private var disconnectedPrepare:Long?=null
+ private fun failOutput():Nothing=error("Output failure outside the source-acquisition fixture")
+ val transportRevision=1L;val successorRevision=0L;private val previewPreparation:Any?=null // no automatic advance in this fixture
  var intent=true;var released=false;var pending:Job?=null;var tail:Job?=null;var selectedLoaded=false;var arrangement:Any?=null;var activeGrant:MediaGrant?=null;var activeUri:String?=null;var queueScope:AccountScope?=null
  var epoch=1L;var sourceSequence=0L;var ordinaryDeck=0;var ordinaryIdentity=0L;var playback=Player.STATE_IDLE;var error:Any?=null;var eofCount=0L;var position=0L;val preparing=AtomicInteger();var explicitSeek=0L;var desiredSeek:Long?=null;var acknowledgedSeekPosition:Long?=null;var outputUnavailable=false;val volume=1f
  val source=GrantedNativeCallbackSource(graph,grants);val owner=Hardware();private val journal=Journal()
  var ordinaryPlayAlongRevision:String?=null
+ var growingSource:NativePlaybackSource.Growing?=null
  fun loadSpeed(item:MediaItem)=1.0
  fun selected()=items.firstOrNull();fun validate(rows:List<MediaItem>){check(rows.all {grants[it.localConfiguration.uri.toString()]?.current(graph)==true})}
  fun dispatchIntent(generation:Long=epoch,recoverOutput:Boolean=false){}
  fun retireSelection(){epoch++;selectedLoaded=false};fun fail(m:String){error=m};fun currentScope()=graph.phoneAudio.current(graph.session.version());fun invalidateState(){};private fun done()=ListenableFuture<Any>()
- private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,source:NativePlaybackSource,deck:Int,generation:Long,resume:Boolean,current:()->Boolean){check(current())}
+ private suspend fun bindJournal(item:MediaItem,grant:MediaGrant,source:NativePlaybackSource,deck:Int,generation:Long,resume:Boolean,current:()->Boolean):Boolean{check(current());return false}
 '''+block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun applyPrepare(')+'''
  suspend fun prepare(){applyPrepare(null);tail?.join()}
 }

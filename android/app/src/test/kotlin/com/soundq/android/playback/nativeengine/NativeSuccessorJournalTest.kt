@@ -705,6 +705,602 @@ class NativeSuccessorJournalTest {
         assertFalse(f.grants.containsKey(f.uris[1]))
     }
 
+    @Test fun ordinaryNextPreparesOnlyNearEofAndNativeCutReusesTheExactAssignment() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.hardware.incomingReady = true
+        f.startTail()
+        f.hardware.advance(0, 20_000)
+        f.drain("early acknowledged cursor") { f.player.currentPosition == 20_000L }
+        assertEquals(listOf(f.items.first().mediaId), f.acquired)
+        assertNull(f.hardware.assignment(1))
+        f.hardware.advance(0, DURATION - 10_000)
+        f.drain("settled near-end observation") { f.player.currentPosition == DURATION - 10_000 && f.player.preparationSettled }
+        f.drainJournalPoll()
+        val before = f.captureOwnerPoll()
+        f.deliverCurrentNativeAndMainTurns()
+        val standby = f.hardware.assignment(1)
+        val acquisitionCount = f.acquired.size
+        val loads = f.hardware.loads.toList()
+        val arm = f.hardware.naturalArm
+        assertEquals(f.items[0], f.player.currentMediaItem)
+        assertEquals(f.items, f.queue())
+        assertTrue(f.completed.isEmpty())
+        assertTrue(f.accepted.isEmpty())
+        assertTrue(before.decks[0].playing)
+        assertFalse(f.hardware.armed)
+        val cut = f.hardware.crossNatural()
+        f.drain("selected and playing next occurrence") { f.player.currentMediaItem == f.items[1] && f.player.isPlaying }
+        f.drainJournalPoll()
+        println("ordinary EOF: pre-acquisitions=$acquisitionCount loads=$loads arm=$arm cut=$cut; " +
+            "settled acquisitions=${f.acquired.size} loads=${f.hardware.loads} plays=${f.hardware.plays}")
+        assertEquals(2, acquisitionCount)
+        assertNotNull(standby)
+        assertEquals(standby, before.decks[1].generation)
+        assertTrue(before.decks[1].ready && !before.decks[1].playing && before.decks[1].sourceFrame == 0.0)
+        assertTrue(cut)
+        assertEquals(arm, f.accepted.single().receipt.token)
+        assertEquals(standby, f.accepted.single().receipt.incomingAssignment)
+        assertEquals(standby, f.hardware.assignment(1))
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+        assertEquals(loads, f.hardware.loads)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(listOf(f.items[0].mediaId), f.completed)
+        assertEquals(f.items, f.queue())
+    }
+
+    @Test fun ordinaryNextKeepsEnteredAcquisitionAcrossEof() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        f.onAcquire = { i ->
+            if (i == 1) { entered.countDown(); check(release.await(8, TimeUnit.SECONDS)) }
+        }
+        f.hardware.incomingReady = true
+        f.startTail()
+        try {
+            f.hardware.advance(0, DURATION - 5_000)
+            f.drain("next source acquisition entered before EOF") { entered.count == 0L }
+            assertTrue(f.player.isPlaying)
+            f.hardware.eof(0)
+            f.drain("waiting at EOF for the entered acquisition") { f.player.playbackState == Player.STATE_BUFFERING }
+            assertFalse(f.player.isPlaying)
+            assertTrue(f.player.playWhenReady)
+            assertEquals(listOf(0), f.hardware.plays)
+        } finally { release.countDown() }
+        f.drain("next plays once after the late source arrives") { f.player.currentMediaItem == f.items[1] && f.player.isPlaying }
+        f.drainJournalPoll()
+        println("entered at EOF: acquisitions=${f.acquired.size} loads=${f.hardware.loads} plays=${f.hardware.plays}")
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+        assertEquals(listOf(0, 1), f.hardware.loads.map { it.first })
+        assertEquals(listOf(0, 1), f.hardware.plays)
+        assertEquals(listOf(f.items[0].mediaId), f.completed)
+        assertTrue(f.accepted.isEmpty()) // No native frame-zero receipt was earned.
+        assertEquals(0L, f.hardware.naturalArm)
+    }
+
+    @Test fun ordinaryNextRetriesOnlyTransientColdAcquisitionOnce() {
+        for (failure in listOf(SafeFailure.Reason.Network, SafeFailure.Reason.AudioUnavailable,
+                SafeFailure.Reason.Uncertain, SafeFailure.Reason.Retired)) Fixture(encoded = true).use { f ->
+            f.useDefaultAdvance()
+            val attempts = AtomicInteger()
+            f.onAcquire = { i -> if (i == 1 && attempts.incrementAndGet() == 1) throw SafeFailure(failure) }
+            f.startTail()
+            f.hardware.eof(0) // No poll in the lead window: the next occurrence is now demanded.
+            f.drain("demanded source settled for $failure") {
+                f.player.currentMediaItem == f.items[1] && f.player.preparationSettled && (f.player.isPlaying || f.player.playerError != null)
+            }
+            f.drainJournalPoll()
+            println("cold advance: failure=$failure attempts=${attempts.get()} loads=${f.hardware.loads} plays=${f.hardware.plays}")
+            val recoverable = failure == SafeFailure.Reason.Network
+            assertEquals(if (recoverable) 2 else 1, attempts.get())
+            assertEquals(recoverable, f.player.isPlaying)
+            assertEquals(recoverable, f.player.playerError == null)
+            assertEquals(if (recoverable) listOf(0, 0) else listOf(0), f.hardware.plays)
+            assertEquals(if (recoverable) 2 else 1, f.hardware.loads.size)
+            assertEquals(listOf(f.items[0].mediaId), f.completed)
+        }
+    }
+
+    @Test fun ordinaryNextUsesShuffledOccurrenceAndRearmsAfterPlayNext() =
+        Fixture(authoredSuccessor = false, encoded = true, includePlayNextRow = true).use { f ->
+            f.useDefaultAdvance()
+            val (a, b, c, raw) = f.items
+            val d = raw.buildUpon().setMediaMetadata(raw.mediaMetadata.buildUpon().setExtras(
+                Bundle(raw.mediaMetadata.extras!!).apply { putBoolean("playNext", true) }).build()).build()
+            val transport = ServiceTransportPlayer(f.player) { true }
+            transport.setMediaItems(listOf(a, b, c))
+            transport.shuffleModeEnabled = true // The three-row permutation must differ from canonical order.
+            assertEquals(listOf(0, 2, 1), f.player.nativeTraversalForTest())
+            f.armOrdinaryNext()
+            val token = f.hardware.naturalArm
+            assertEquals(listOf(a.mediaId, c.mediaId), f.acquired)
+            f.hardware.heldUnloadDeck = 1
+            try {
+                transport.addMediaItem(1, d)
+                f.drain("overridden standby held through unassign") { f.hardware.unassignPending() == 1 }
+                assertEquals(token, f.hardware.lastRevokedToken)
+                assertEquals(listOf(a.mediaId, c.mediaId), f.acquired)
+                assertTrue(f.player.isPlaying)
+            } finally { f.hardware.heldUnloadDeck = -1 }
+            f.drain("manual override armed") { f.hardware.naturalArm > token }
+            val assignment = checkNotNull(f.hardware.assignment(1))
+            assertTrue(f.hardware.crossNatural())
+            f.drain("manual occurrence selected without replacing the queue") { f.accepted.size == 1 }
+            assertEquals(assignment, f.accepted.single().receipt.incomingAssignment)
+            assertEquals(d, f.player.currentMediaItem)
+            assertEquals(listOf(a, d, b, c), f.queue())
+            assertEquals(listOf(0, 1, 3, 2), f.player.nativeTraversalForTest())
+            assertEquals(c, f.player.getMediaItemAt(f.player.nextMediaItemIndex))
+            assertEquals(listOf(a.mediaId, c.mediaId, d.mediaId), f.acquired)
+            assertEquals(listOf(0), f.hardware.plays)
+        }
+
+    @Test fun ordinaryNextRespectsPausedPreparationRepeatOneAndRepeatAllWrap() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.hardware.incomingReady = true
+        f.player.setMediaItems(f.items, 1, DURATION - 5_000)
+        f.player.repeatMode = Player.REPEAT_MODE_ALL
+        f.player.prepare()
+        f.drain("paused near-end prepare") { f.player.playbackState == Player.STATE_READY && f.player.preparationSettled }
+        f.drainJournalPoll()
+        assertFalse(f.player.playWhenReady)
+        assertEquals(listOf(f.items.last().mediaId), f.acquired)
+        f.player.repeatMode = Player.REPEAT_MODE_ONE
+        f.player.play()
+        f.drain("Repeat One playing") { f.player.isPlaying }
+        f.drainJournalPoll()
+        assertEquals(listOf(f.items.last().mediaId), f.acquired)
+        f.player.repeatMode = Player.REPEAT_MODE_ALL
+        f.drain("Repeat All wraps to first occurrence") { f.hardware.naturalArm > 0 }
+        assertEquals(f.items.reversed().map { it.mediaId }, f.acquired)
+        assertTrue(f.hardware.crossNatural())
+        f.drain("traversal head promoted") { f.player.currentMediaItemIndex == 0 && f.player.isPlaying }
+        assertEquals(listOf(f.items.last().mediaId), f.completed)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(f.items, f.queue())
+    }
+
+    @Test fun ordinaryNextKeepsPublishedShuffleBatchSeparateFromTheEndOfQueue() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        val published = f.items.map { row -> row.buildUpon().setMediaMetadata(row.mediaMetadata.buildUpon()
+            .setExtras(Bundle(row.mediaMetadata.extras!!).apply { putString("origin", "Continuation") }).build()).build() }
+        f.player.setMediaItems(published)
+        f.armOrdinaryNext()
+        assertNull(f.player.captureNaturalSuccessorOwner())
+        assertTrue(f.hardware.crossNatural())
+        f.drain("playing last published shuffle occurrence") { f.player.currentMediaItem == published[1] && f.player.isPlaying }
+        f.hardware.advance(1, DURATION - 5_000)
+        f.drain("real tail remains eligible for separate continuation") { f.player.captureNaturalSuccessorOwner() != null }
+        f.hardware.eof(1)
+        f.drain("ordinary final EOF") { f.player.playbackState == Player.STATE_ENDED }
+        assertEquals(published, f.queue())
+        assertEquals(published.map { it.mediaId }, f.acquired)
+        assertEquals(f.acquired, f.completed)
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun ordinaryNextWithdrawsArmedDeckForPauseStopRemovalOrRevocation() {
+        for (action in listOf("pause", "stop", "remove", "grant", "account")) Fixture(encoded = true).use { f ->
+            f.useDefaultAdvance()
+            f.armOrdinaryNext()
+            val token = f.hardware.naturalArm
+            when (action) {
+                "pause" -> f.player.pause()
+                "stop" -> f.player.stop()
+                "remove" -> f.player.removeMediaItem(1)
+                "grant" -> f.grants.remove(f.uris[1])
+                "account" -> f.retireAccount()
+            }
+            f.drain("$action revoked the exact arm and drained standby") {
+                f.hardware.lastRevokedToken == token && f.retirementSettled() && f.hardware.assignment(1) == null
+            }
+            assertFalse(f.encodedFiles[1].single().exists())
+            assertTrue(f.accepted.isEmpty())
+            assertEquals(listOf(0), f.hardware.plays)
+            if (action == "remove" || action == "grant") {
+                assertTrue(f.player.isPlaying)
+                assertFalse(f.hardware.crossNatural())
+                f.drain("$action settled without adopting stale audio") {
+                    if (action == "remove") f.player.playbackState == Player.STATE_ENDED else f.player.playerError != null
+                }
+                assertEquals(listOf(0), f.hardware.plays)
+            } else assertFalse(f.player.playWhenReady)
+        }
+    }
+
+    @Test fun ordinaryNextDoesNotSpeculateOnAnotherOccurrenceOfTheSameSource() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        val uri = "soundq://track/1/replay"
+        f.grants[uri] = MediaGrant(f.grants.getValue(f.uris.first()).scope, TrackId(1))
+        val replay = f.items.first().buildUpon().setUri(uri).setMediaId(f.items.last().mediaId).build()
+        f.player.setMediaItems(listOf(f.items.first(), replay))
+        f.startTail()
+        f.hardware.advance(0, DURATION - 5_000)
+        f.drain("near-end current occurrence checkpoint") { f.firstServerHistory()?.bookmark?.positionMs == DURATION - 5_000 }
+        f.drainJournalPoll()
+        assertEquals(listOf(f.items.first().mediaId), f.acquired)
+        assertEquals(0L, f.hardware.naturalArm)
+        f.hardware.eof(0)
+        f.drain("fresh replay through normal Prepare") { f.player.currentMediaItem == replay && f.player.isPlaying }
+        assertNotNull(f.firstServerHistory())
+        assertNull(f.firstServerHistory()?.bookmark)
+        assertEquals(0L, f.player.currentPosition)
+        assertEquals(listOf(f.items.first().mediaId), f.completed)
+        assertEquals(listOf(0, 0), f.hardware.plays)
+    }
+
+    @Test fun ordinaryNextLatchesFailedStandbyUntilDemandedAtEof() {
+        for (stage in listOf("acquire", "decoder", "deadline")) Fixture(encoded = true).use { f ->
+            f.useDefaultAdvance()
+            val attempts = AtomicInteger()
+            f.onAcquire = { i -> if (i == 1 && attempts.incrementAndGet() == 1 && stage == "acquire")
+                throw SafeFailure(SafeFailure.Reason.Network) }
+            f.startTail()
+            f.hardware.advance(0, DURATION - 10_000)
+            if (stage != "acquire") {
+                f.drain("assigned but unready spare") { f.hardware.assignment(1) != null }
+                if (stage == "decoder") f.hardware.incomingError = 7
+                else {
+                    f.drain("native readiness wait entered") { f.hardware.sawIncomingReadinessWait }
+                    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(15_001))
+                    f.drain("existing readiness deadline releases the spare") { f.hardware.assignment(1) == null }
+                }
+            }
+            f.drain("$stage failed standby released") { attempts.get() > 0 && f.player.preparationSettled && f.retirementSettled() }
+            f.hardware.incomingError = 0
+            f.hardware.incomingReady = true
+            f.player.pause()
+            f.drain("paused current") { !f.hardware.bufferedOutput(0) }
+            f.player.play()
+            f.drain("resumed current") { f.player.isPlaying && f.hardware.bufferedOutput(0) }
+            f.hardware.advance(0, DURATION - 1_000)
+            f.drain("post-failure cursor") { f.player.currentPosition == DURATION - 1_000 }
+            repeat(5) { f.drainJournalPoll() }
+            assertEquals(1, attempts.get())
+            assertNull(f.hardware.assignment(1))
+            assertEquals(0L, f.hardware.naturalArm)
+            assertNull(f.player.playerError)
+            f.hardware.eof(0)
+            f.drain("only foreground demand can try the failed row again") { f.player.currentMediaItemIndex == 1 && f.player.isPlaying }
+            assertEquals(2, attempts.get())
+            assertEquals(listOf(f.items.first().mediaId), f.completed)
+            assertEquals(listOf(0, 0, 0), f.hardware.plays)
+        }
+    }
+
+    @Test fun ordinaryNextExhaustedRetryStopsOnTheFailedRowInsteadOfSkipping() =
+        Fixture(authoredSuccessor = false, encoded = true).use { f ->
+            f.useDefaultAdvance()
+            f.player.setMediaItems(f.items)
+            f.onAcquire = { i -> if (i == 1) throw SafeFailure(SafeFailure.Reason.Network) }
+            f.startTail()
+            f.hardware.eof(0)
+            f.drain("bounded failure") { f.player.playerError != null && f.player.preparationSettled && f.retirementSettled() }
+            repeat(3) { f.drainJournalPoll() }
+            assertEquals(f.items[1], f.player.currentMediaItem)
+            assertEquals(listOf(0, 1, 1).map { f.items[it].mediaId }, f.acquired)
+            assertEquals(listOf(0), f.hardware.plays)
+            assertFalse(f.player.playWhenReady)
+            assertEquals(f.items, f.queue())
+        }
+
+    @Test fun ordinaryNextRetainedSelectionKeepsItsRetryWhenTheRestOfTheQueueChanges() {
+        for (shuffle in listOf(false, true))
+            Fixture(authoredSuccessor = false, encoded = true, includePlayNextRow = true).use { f ->
+                f.useDefaultAdvance()
+                f.player.setMediaItems(f.items)
+                val release = CountDownLatch(1)
+                val entered = CountDownLatch(1)
+                val attempts = AtomicInteger()
+                f.onAcquire = { i -> if (i == 1 && attempts.incrementAndGet() == 1) {
+                    entered.countDown()
+                    check(release.await(8, TimeUnit.SECONDS))
+                    throw SafeFailure(SafeFailure.Reason.Network)
+                } }
+                f.startTail()
+                try {
+                    f.hardware.eof(0)
+                    f.drain("B is demanded") { entered.count == 0L && f.player.currentMediaItem == f.items[1] }
+                    if (shuffle) f.player.shuffleModeEnabled = true else f.player.moveMediaItem(3, 2)
+                    assertEquals(f.items[1], f.player.currentMediaItem)
+                } finally { release.countDown() }
+                f.drain("demanded retry settled") { f.player.preparationSettled }
+                assertEquals(2, attempts.get())
+                f.drain("retained B plays") { f.player.isPlaying }
+                assertEquals(f.items[1], f.player.currentMediaItem)
+                assertEquals(listOf(0, 0), f.hardware.plays)
+                assertEquals(listOf(f.items.first().mediaId), f.completed)
+                assertNull(f.player.playerError)
+            }
+    }
+
+    @Test fun ordinaryPreparationWaitsAcrossASaveAfterNativeLoadAndPlaysOnce() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.hardware.coherent = false
+        f.player.prepare()
+        f.player.play()
+        f.drain("native load entered before credential save") { f.hardware.loads.size == 1 }
+        val loaded = f.hardware.assignment(0)
+        assertNotNull(loaded)
+        f.whileRotationSaving {
+            f.hardware.coherent = true
+            repeat(4) { f.captureOwnerPoll(); shadowOf(Looper.getMainLooper()).idle() }
+            assertEquals(loaded, f.hardware.assignment(0))
+            assertTrue(f.hardware.plays.isEmpty())
+            assertTrue(f.player.playWhenReady)
+            assertNull(f.player.playerError)
+        }
+        f.drain("same native load becomes audible") { f.player.isPlaying && f.player.preparationSettled }
+        assertEquals(loaded, f.hardware.assignment(0))
+        assertEquals(1, f.hardware.loads.size)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertNull(f.player.playerError)
+    }
+
+    @Test fun ordinaryPreparationExplicitSeekBeforeReadinessPreventsBookmarkSubmission() =
+        supersedeBookmark(beforeReady = true, target = 32_000L)
+
+    @Test fun ordinaryPreparationExplicitZeroWinsWhileBookmarkAcknowledgementIsPending() =
+        supersedeBookmark(beforeReady = false, target = 0L)
+
+    private fun supersedeBookmark(beforeReady: Boolean, target: Long) = Fixture(authoredSuccessor = false, encoded = true).use { f ->
+        f.seedManualBookmark(14_000L)
+        f.player.setMediaItem(f.items[2])
+        f.hardware.coherent = !beforeReady
+        f.hardware.holdResumeAck = !beforeReady
+        f.hardware.acceptPublicSeek = true
+        f.hardware.holdInitialSeekAck = true
+        f.player.prepare()
+        f.player.play()
+        f.drain("bookmark ${if (beforeReady) "waiting for decoder" else "submitted"}") {
+            if (beforeReady) f.hardware.sawInitialReadinessWait else f.hardware.seeks.isNotEmpty()
+        }
+        assertFalse(f.player.preparationSettled)
+        val prior = if (beforeReady) emptyList() else listOf(0 to 14_000L)
+        assertEquals(prior, f.hardware.seeks)
+        f.player.seekTo(target)
+        f.hardware.coherent = true
+        f.hardware.holdResumeAck = false
+        f.drain("native positioning decision") {
+            f.hardware.seeks.lastOrNull() == (0 to target) || f.hardware.plays.isNotEmpty() || f.player.playerError != null
+        }
+        val held = f.captureOwnerPoll().deck
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(prior + (0 to target), f.hardware.seeks)
+        assertEquals(target, held.positionMs)
+        assertEquals(0L, held.appliedSeekSequence)
+        assertTrue("Play before the explicit Seek receipt", f.hardware.plays.isEmpty())
+        f.hardware.holdInitialSeekAck = false
+        f.drain("explicit seek acknowledged and playing") { f.player.isPlaying }
+        assertEquals(target, f.player.currentPosition)
+        assertEquals(target, f.captureOwnerPoll().deck.positionMs)
+        assertEquals(listOf(0), f.hardware.plays)
+        assertEquals(1, f.hardware.loads.size)
+        assertNull(f.player.playerError)
+    }
+
+    @Test fun ordinaryNextDoesNotRetryOrPlayAcrossNewerIntentOrRevokedSource() {
+        for (action in listOf("pause", "stop", "select", "account", "grant"))
+            Fixture(authoredSuccessor = false, encoded = true).use { f ->
+                f.useDefaultAdvance()
+                f.player.setMediaItems(f.items)
+                val release = CountDownLatch(1)
+                val entered = CountDownLatch(1)
+                f.onAcquire = { i -> if (i == 1) {
+                    entered.countDown()
+                    check(release.await(8, TimeUnit.SECONDS))
+                    throw SafeFailure(SafeFailure.Reason.Network)
+                } }
+                f.startTail()
+                try {
+                    f.hardware.eof(0)
+                    f.drain("next acquisition entered") { entered.count == 0L && f.player.currentMediaItemIndex == 1 }
+                    when (action) {
+                        "pause" -> f.player.pause()
+                        "stop" -> f.player.stop()
+                        "select" -> f.player.seekToNextMediaItem()
+                        "account" -> f.retireAccount()
+                        "grant" -> f.grants.remove(f.uris[1])
+                    }
+                } finally { release.countDown() }
+                f.drain("$action settles revocation") { f.player.preparationSettled && f.retirementSettled() &&
+                    if (action == "select") f.player.currentMediaItem == f.items[2] && f.player.isPlaying else !f.player.playWhenReady }
+                assertEquals(1, f.acquired.count { it == f.items[1].mediaId })
+                assertEquals(if (action == "select") listOf(0, 0) else listOf(0), f.hardware.plays)
+                assertNull(f.player.playerError)
+            }
+    }
+
+    @Test fun ordinaryNextAllowsOnlyAConfirmedEndToUseAnUnarmedReadyDeck() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.hardware.incomingReady = true
+        f.startTail()
+        f.hardware.advance(0, DURATION - 5_000)
+        f.drain("standby armed") { f.hardware.naturalArm > 0 }
+        val standby = checkNotNull(f.hardware.assignment(1))
+        f.hardware.eof(0) // No renderer cut: the reservation must lose to withdrawal before Play.
+        f.drain("ready spare starts once via ordinary intent") { f.player.currentMediaItemIndex == 1 && f.player.isPlaying }
+        f.drainJournalPoll()
+        assertEquals(f.hardware.naturalArm, f.hardware.lastRevokedToken)
+        assertEquals(standby, f.hardware.assignment(1))
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+        assertEquals(listOf(0, 1), f.hardware.plays)
+        assertTrue(f.accepted.isEmpty())
+    }
+
+    @Test fun ordinaryManualPlaySurvivesRotationBeforeRecoveryAdmission() = manualPlayAcrossSave(afterRecovery = false)
+
+    @Test fun ordinaryManualPlaySurvivesRotationBeforeRecoverySettlement() = manualPlayAcrossSave(afterRecovery = true)
+
+    private fun manualPlayAcrossSave(afterRecovery: Boolean) = Fixture(encoded = true).use { f ->
+        f.preparePaused()
+        val assignment = f.hardware.assignment(0)
+        val calls = f.hardware.recoveries.get()
+        f.rotateDuringRecovery(afterRecovery) { }
+        f.drain("retained Play after output recovery") { f.player.isPlaying || f.player.playerError != null }
+        f.drainJournalPoll()
+        assertNull(f.player.playerError)
+        assertTrue(f.player.isPlaying)
+        assertEquals(assignment, f.hardware.assignment(0))
+        assertEquals(1, f.hardware.loads.size)
+        assertEquals(calls + 1, f.hardware.recoveries.get())
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun ordinaryManualPlayAfterRecoveryStillRequiresTheRetainedIntent() {
+        for (afterRecovery in listOf(false, true)) {
+            for (action in listOf("pause", "replace", "account")) Fixture(encoded = true).use { f ->
+                f.preparePaused()
+                val previousPauses = f.hardware.pauses.size
+                f.rotateDuringRecovery(afterRecovery) { if (action == "pause") f.player.pause() }
+                when (action) {
+                    "replace" -> { f.player.setMediaItem(f.items.last()); f.player.prepare() }
+                    "account" -> f.retireAccount()
+                }
+                f.drain("$action supersedes held manual Play") {
+                    when (action) {
+                        "pause" -> f.hardware.pauses.size > previousPauses && !f.player.playWhenReady
+                        "replace" -> f.player.currentMediaItem == f.items.last() && f.player.isPlaying
+                        else -> f.player.mediaItemCount == 0 && f.retirementSettled()
+                    }
+                }
+                f.drainJournalPoll()
+                assertNull(f.player.playerError)
+                assertEquals(if (action == "replace") listOf(0) else emptyList(), f.hardware.plays)
+            }
+        }
+    }
+
+    @Test fun ordinaryNextWarmPlayWaitsForRotationAtOwnerAdmission() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.armOrdinaryNext()
+        val standby = checkNotNull(f.hardware.assignment(1))
+        f.rotateBeforeWarmPlay { }
+        f.drain("warm Play settled after save") { f.player.isPlaying || f.player.playerError != null }
+        f.drainJournalPoll()
+        assertNull(f.player.playerError)
+        assertTrue(f.player.isPlaying)
+        assertEquals(standby, f.hardware.assignment(1))
+        assertEquals(listOf(0, 1), f.hardware.plays)
+        assertEquals(listOf(0, 1), f.hardware.loads.map { it.first })
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+    }
+
+    @Test fun ordinaryNextWarmPlayAfterRotationStillRequiresItsOriginalIntent() {
+        for (action in listOf("pause", "select", "account", "lost reply")) Fixture(encoded = true).use { f ->
+            f.useDefaultAdvance()
+            f.armOrdinaryNext()
+            f.rotateBeforeWarmPlay { if (action == "pause") f.player.pause() }
+            when (action) {
+                "select" -> { f.player.setMediaItem(f.items.first()); f.player.prepare() }
+                "account" -> f.retireAccount()
+                "lost reply" -> f.hardware.losePlayReply = true
+            }
+            f.drain("$action after withheld warm Play") {
+                when (action) {
+                    "pause" -> 1 in f.hardware.pauses
+                    "select" -> f.player.currentMediaItem == f.items.first() && f.player.isPlaying
+                    "account" -> f.player.mediaItemCount == 0 && f.retirementSettled()
+                    else -> f.player.playerError != null && f.retirementSettled()
+                }
+            }
+            f.drainJournalPoll()
+            assertEquals(when (action) {
+                "select" -> listOf(0, 0)
+                "lost reply" -> listOf(0, 1)
+                else -> listOf(0)
+            }, f.hardware.plays)
+            assertFalse(f.hardware.bufferedOutput(1))
+            if (action != "lost reply") assertNull(f.player.playerError)
+        }
+    }
+
+    @Test fun ordinaryNextMayWarmFromDurationHintButCannotArmUntilDecodedEnd() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        val a = f.items.first()
+        val withHint = a.buildUpon().setMediaMetadata(a.mediaMetadata.buildUpon().setExtras(
+            Bundle(a.mediaMetadata.extras!!).apply { putLong("durationMs", DURATION) }).build()).build()
+        f.player.setMediaItems(listOf(withHint, f.items.last()))
+        f.hardware.unsealedOutgoing = true
+        f.hardware.incomingReady = true
+        f.startTail()
+        f.hardware.advance(0, DURATION - 5_000)
+        f.drain("standby ready from hint") { f.hardware.assignment(1) != null && f.player.preparationSettled }
+        f.drainJournalPoll()
+        assertEquals(0L, f.captureOwnerPoll().deck.sourceFrames)
+        assertEquals(0L, f.hardware.naturalArm)
+        assertTrue(f.hardware.armTraversals.isEmpty())
+        val standby = checkNotNull(f.hardware.assignment(1))
+        f.hardware.unsealedOutgoing = false
+        f.drain("sealed outgoing end allows arm") { f.hardware.naturalArm > 0 }
+        assertTrue(f.hardware.crossNatural())
+        f.drain("incoming assignment promoted") { f.accepted.size == 1 }
+        assertEquals(standby, f.accepted.single().receipt.incomingAssignment)
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+        assertEquals(listOf(0), f.hardware.plays)
+    }
+
+    @Test fun ordinaryNextDeclinesWarmPlayWhenTheStoppedTraversalChangedAtZero() = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.armOrdinaryNext()
+        val stale = f.hardware.assignment(1)
+        assertTrue(f.hardware.control(1L, 3, 1, 0.0, 0L)) // Same frame and generation, different traversal.
+        f.hardware.eof(0)
+        f.drain("fresh authorized load, not the changed traversal") { f.player.currentMediaItemIndex == 1 && f.player.isPlaying }
+        assertNotEquals(stale, f.hardware.assignment(0))
+        assertNull(f.hardware.assignment(1))
+        assertEquals(listOf(0, 0), f.hardware.plays)
+        assertEquals(listOf(0, 1, 0), f.hardware.loads.map { it.first })
+        assertTrue(f.accepted.isEmpty())
+    }
+
+    @Test fun ordinaryNextWarmPlayCannotOvertakePauseOrRepeatAnUncertainCommand() {
+        for (pause in listOf(true, false)) Fixture(encoded = true).use { f ->
+            f.useDefaultAdvance()
+            f.armOrdinaryNext()
+            if (pause) f.player.addListener(object : Player.Listener {
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    if (mediaItem == f.items.last()) f.player.pause()
+                }
+            }) else f.hardware.losePlayReply = true
+            f.hardware.eof(0)
+            f.drain("warm Play superseded or uncertain, no automatic replay") {
+                f.player.currentMediaItemIndex == 1 && !f.player.playWhenReady && f.retirementSettled() &&
+                    if (pause) 1 in f.hardware.pauses else f.player.playerError != null && f.hardware.assignment(1) == null
+            }
+            repeat(3) { f.drainJournalPoll() }
+            assertEquals(if (pause) listOf(0) else listOf(0, 1), f.hardware.plays)
+            assertFalse(f.hardware.bufferedOutput(1))
+            assertEquals(f.items.map { it.mediaId }, f.acquired)
+            assertEquals(listOf(f.items[0].mediaId), f.completed)
+        }
+    }
+
+    @Test fun ordinaryNextReusesPrimedDecoderWhenEofBeatsArm() = unarmedStandby(unavailable = false)
+    @Test fun ordinaryNextDoesNotPollForANewReservation() = unarmedStandby(unavailable = true)
+
+    private fun unarmedStandby(unavailable: Boolean) = Fixture(encoded = true).use { f ->
+        f.useDefaultAdvance()
+        f.hardware.incomingReady = true
+        f.hardware.reserveUnavailable = unavailable
+        if (!unavailable) f.hardware.afterReserve = { f.hardware.eof(0) }
+        f.startTail()
+        f.hardware.advance(0, DURATION - 5_000)
+        f.drain("one attempt to arm the primed decoder") { f.hardware.reservations.get() > 0 }
+        if (unavailable) {
+            repeat(3) { f.drainJournalPoll() }
+            assertTrue(f.player.isPlaying)
+            f.hardware.eof(0)
+        }
+        f.drain("uncommitted standby reused after natural EOF") { f.player.currentMediaItemIndex == 1 && f.player.isPlaying }
+        assertEquals(1, f.hardware.reservations.get())
+        assertEquals(0L, f.hardware.naturalArm)
+        assertEquals(if (unavailable) 0 else 1, f.hardware.armTraversals.size)
+        assertEquals(f.items.map { it.mediaId }, f.acquired)
+        assertEquals(listOf(0, 1), f.hardware.plays)
+        assertTrue(f.accepted.isEmpty())
+    }
+
     @Test fun radioPlayNextArmsExactQueuedOccurrenceBeforeOutgoingEof() = Fixture(authoredSuccessor = false, encoded = true).use { f ->
         f.setEndOfQueue(EndOfQueue.SimilarTrackRadio)
         f.armNatural()
@@ -1143,6 +1739,7 @@ class NativeSuccessorJournalTest {
             f.drain("D assigned on drained spare before EOF with readiness held") {
                 f.hardware.assignment(1)?.let { it != hiddenAssignment } == true
             }
+            val manualAssignment = checkNotNull(f.hardware.assignment(1))
             if (failDecoder) {
                 f.hardware.incomingError = 7
                 f.drain("failed optional D fully drained before ordinary fallback") { f.hardware.assignment(1) == null && f.retirementSettled() }
@@ -1156,8 +1753,10 @@ class NativeSuccessorJournalTest {
             }
             f.drain("ordinary D starts after EOF, with no speculative commit") { f.player.currentMediaItem == f.items[2] && f.player.isPlaying }
             assertEquals(hiddenToken, f.hardware.naturalArm)
-            assertEquals(listOf(0, 0), f.hardware.plays)
-            assertEquals(2, f.acquired.count { it == f.items[2].mediaId })
+            assertEquals(if (failDecoder) listOf(0, 0) else listOf(0, 1), f.hardware.plays)
+            assertEquals(if (failDecoder) 2 else 1, f.acquired.count { it == f.items[2].mediaId })
+            if (!failDecoder) assertEquals(manualAssignment, f.hardware.assignment(1))
+            assertEquals(listOf(f.items[0].mediaId), f.completed)
             assertTrue(f.accepted.isEmpty())
             assertEquals(listOf(f.items[0], f.items[2]), f.queue())
             assertFalse(f.grants.containsKey(f.uris[1]))
@@ -2422,13 +3021,21 @@ class NativeSuccessorJournalTest {
 
     /** Only the JNI boundary is modeled; Player, handler owner, wire parser and journal are real. */
     private class Hardware : NativeCallbackCalls {
-        private data class Deck(val id: Long, val reader: NativePcmReader?, var position: Long = 0, val initialSeekSequence: Long = if (position > 0) id else 0, var playing: Boolean = false, var eof: Long = 0, var traversal: Long = 1, var speed: Double = 1.0, var configuredSpeed: Double = speed, var appliedSpeedRequest: Long = 0)
+        private data class Deck(val id: Long, val reader: NativePcmReader?, var position: Long = 0, val initialSeekSequence: Long = if (position > 0) id else 0, var playing: Boolean = false, var eof: Long = 0, var traversal: Long = 1, var speed: Double = 1.0, var configuredSpeed: Double = speed, var appliedSpeedRequest: Long = 0) {
+            var appliedSeekSequence = initialSeekSequence
+        }
         private val decks = arrayOfNulls<Deck>(2)
         @Volatile var holdInitialSeekAck = false
+        @Volatile var acceptPublicSeek = false
+        @Volatile var holdResumeAck = false
+        @Volatile var sawInitialReadinessWait = false
         @Volatile var coherent = true
         @Volatile var incomingReady = false
+        @Volatile var unsealedOutgoing = false
         @Volatile var incomingError = 0
         @Volatile var naturalArm = 0L
+        val reservations = AtomicInteger()
+        @Volatile var reserveUnavailable = false
         @Volatile var publishNaturalReceipt = true
         @Volatile var outputError = 0
         @Volatile var sawCommittedRevoke = false
@@ -2456,6 +3063,8 @@ class NativeSuccessorJournalTest {
         private var naturalLive = false
         private var cut: NativeNaturalHandoffReceipt? = null
         @Volatile var sawIncomingReadySnapshot = false
+        @Volatile var sawIncomingReadinessWait = false
+        @Volatile var losePlayReply = false
         @Volatile var armed = false
         val loads = CopyOnWriteArrayList<Pair<Int, Long>>()
         val plays = CopyOnWriteArrayList<Int>()
@@ -2498,7 +3107,11 @@ class NativeSuccessorJournalTest {
         }
         @Synchronized override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
             when (operation) {
-                1 -> { decks[deck]!!.playing = true; plays += deck }
+                1 -> {
+                    decks[deck]!!.playing = true
+                    plays += deck
+                    if (losePlayReply) { losePlayReply = false; error("Play reply lost after submission") }
+                }
                 2 -> {
                     if (deck == refuseOrdinaryPauseDeck) return false
                     pauses += deck; decks[deck]?.playing = false
@@ -2539,7 +3152,12 @@ class NativeSuccessorJournalTest {
         @Synchronized override fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long {
             check(decks[deck]?.id == generation)
             seeks += deck to positionMs.toLong()
-            return 0 // This fixture does not apply public asynchronous seeks.
+            if (!acceptPublicSeek) return 0
+            val d = checkNotNull(decks[deck])
+            d.position = positionMs.toLong()
+            d.traversal++
+            d.appliedSeekSequence = generation + d.traversal
+            return d.appliedSeekSequence
         }
         @Synchronized override fun crossfade(handle: Long, outgoing: Int, outgoingGeneration: Long, incoming: Int, incomingGeneration: Long, milliseconds: Long): Boolean {
             check(decks[outgoing]?.id == outgoingGeneration && decks[incoming]?.id == incomingGeneration)
@@ -2547,6 +3165,8 @@ class NativeSuccessorJournalTest {
             return true
         }
         override fun reserveNaturalHandoff(handle: Long): Long {
+            reservations.incrementAndGet()
+            if (reserveUnavailable) return 0
             val token = synchronized(this) { (++naturalToken).also { naturalLive = true } }
             afterReserve?.invoke()
             return token
@@ -2560,7 +3180,7 @@ class NativeSuccessorJournalTest {
         }
         @Synchronized override fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long, incoming: Int, ig: Long, it: Long): Boolean {
             val accepted = naturalLive && token == naturalToken && incomingReady &&
-                decks[out]?.let { deck -> deck.id == og && deck.traversal == ot } == true &&
+                decks[out]?.let { deck -> deck.id == og && deck.traversal == ot && deck.playing } == true &&
                 decks[incoming]?.let { deck -> deck.id == ig && deck.traversal == it } == true
             if (accepted) naturalArm = token
             armTraversals += (ot to it) to (decks[out]?.traversal to decks[incoming]?.traversal)
@@ -2603,9 +3223,12 @@ class NativeSuccessorJournalTest {
         }
         @Synchronized override fun state(handle: Long): String {
             // Distinguish the real readiness snapshot from periodic owner polls.
-            if (incomingReady && decks[1] != null && Thread.currentThread().stackTrace.any {
+            if ((decks[1] != null || !coherent && decks[0] != null) && Thread.currentThread().stackTrace.any {
                 it.className.startsWith(NativeCallbackOwner::class.java.name + "\$snapshot\$")
-            }) sawIncomingReadySnapshot = true
+            }) {
+                if (!coherent && decks[0] != null) sawInitialReadinessWait = true
+                if (decks[1] != null) { if (incomingReady) sawIncomingReadySnapshot = true else sawIncomingReadinessWait = true }
+            }
             pendingCutPause?.takeUnless { holdCutPause }?.let { (slot, generation) ->
                 decks[slot]?.takeIf { it.id == generation }?.let {
                     it.playing = false
@@ -2623,14 +3246,16 @@ class NativeSuccessorJournalTest {
             if (variableSpeed) root.put("speedMin", 0.5).put("speedMax", 2.0)
             root.put("naturalEndVersion", 1).put("decks", JSONArray().apply { decks.forEachIndexed { slot, d ->
                     val id = d?.id ?: 0L
+                    val duration = if (slot == 0 && unsealedOutgoing) 0L else DURATION
                     put(JSONObject().put("identity", id).put("generation", id).put("positionMs", d?.position ?: 0)
                         .put("sourceFrame", (d?.position ?: 0L) * 48.0)
-                        .put("durationMs", DURATION).put("sourceRate", 48_000).put("sourceFrames", DURATION * 48)
-                        .put("ready", coherent && fault == 0 && d != null && (slot == 0 || incomingReady)).put("preparing", false)
+                        .put("durationMs", duration).put("sourceRate", 48_000).put("sourceFrames", duration * 48)
+                        .put("ready", coherent && fault == 0 && d != null && (slot == 0 || incomingReady) &&
+                            (!holdResumeAck || d.traversal == 1L)).put("preparing", false)
                         .put("playing", d?.playing == true).put("rate", d?.speed ?: 1.0).put("speed", d?.configuredSpeed ?: 1.0).put("eofCount", d?.eof ?: 0)
                         .put("appliedSpeedRequest", d?.appliedSpeedRequest ?: 0)
                         .put("initialSeekSequence", d?.initialSeekSequence ?: 0L)
-                        .put("appliedSeekSequence", if (holdInitialSeekAck) 0L else d?.initialSeekSequence ?: 0L)
+                        .put("appliedSeekSequence", if (holdInitialSeekAck) 0L else d?.appliedSeekSequence ?: 0L)
                         .put("handoffPaused", acknowledgedCutPause == (slot to id))
                         .put("error", if (slot == 1 && d != null) incomingError else 0)
                         .put("openDecoders", if (d == null) 0 else 1).put("traversalRevision", if (fault == 0) d?.traversal ?: 0 else 0)
@@ -2675,6 +3300,7 @@ class NativeSuccessorJournalTest {
         }
         val readers = CopyOnWriteArrayList<Reader>()
         val acquired = CopyOnWriteArrayList<String>()
+        @Volatile var onAcquire: ((Int) -> Unit)? = null
         @Volatile var borrowedResume: Pair<String, Long>? = null
         val encodedFiles = List(uris.size) { CopyOnWriteArrayList<File>() }
         val completed = mutableListOf<String>()
@@ -2710,8 +3336,10 @@ class NativeSuccessorJournalTest {
                 override fun acquire(item: MediaItem, current: () -> Boolean): NativePlaybackSource {
                     val i = items.indexOfFirst { it.mediaId == item.mediaId }
                     acquired += item.mediaId
+                    onAcquire?.invoke(i)
                     if (encoded) return NativePlaybackSource.OwnedTemporary(File.createTempFile("source-$i-", ".encoded", root).also {
-                        it.writeBytes(byteArrayOf(i.toByte())); encodedFiles[i] += it
+                        val content = item.mediaMetadata.extras!!.getLong("trackId") - 1
+                        it.writeBytes(byteArrayOf(content.toByte())); encodedFiles[i] += it
                     })
                     checkNotNull(grants[uris[i]]).phoneAdmission = admissions[i]
                     val reader = Reader(current).also { readers += it }
@@ -2874,7 +3502,65 @@ class NativeSuccessorJournalTest {
             return (field.get(player) as Set<*>).filterIsInstance<ListenableFuture<*>>()
         }
         fun startTail() { player.prepare(); player.play(); drain("active outgoing tail") { player.isPlaying } }
+        fun preparePaused() {
+            useDefaultAdvance()
+            player.prepare()
+            drain("initial Pause") { player.preparationSettled && player.playbackState == Player.STATE_READY && hardware.pauses.isNotEmpty() }
+            assertTrue(hardware.plays.isEmpty())
+        }
+        fun rotateDuringRecovery(afterRecovery: Boolean, duringSave: () -> Unit) {
+            val owner = shadowOf(ownerThread.looper)
+            val calls = hardware.recoveries.get()
+            owner.pause()
+            try {
+                player.play()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNotNull(field(player, "outputRecovery"))
+                assertEquals(calls, hardware.recoveries.get())
+                if (afterRecovery) {
+                    owner.idle() // Native recovery returned. Main has not settled it yet.
+                    assertEquals(calls + 1, hardware.recoveries.get())
+                    assertNotNull(field(player, "outputRecovery"))
+                }
+                whileRotationSaving {
+                    repeat(3) { deliverCurrentNativeAndMainTurns() }
+                    assertTrue(hardware.plays.isEmpty())
+                    assertTrue(player.playWhenReady)
+                    assertNull(player.playerError)
+                    duringSave()
+                }
+            } finally { owner.unPause() }
+        }
         fun queue() = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+        fun armOrdinaryNext() {
+            hardware.incomingReady = true
+            startTail()
+            hardware.advance(0, DURATION - 5_000)
+            drain("queued successor armed before EOF") { hardware.naturalArm > 0 }
+        }
+        fun rotateBeforeWarmPlay(duringSave: () -> Unit) {
+            hardware.eof(0)
+            captureOwnerPoll()
+            val owner = shadowOf(ownerThread.looper)
+            owner.pause()
+            try {
+                // Run the EOF publication and deferred dispatch, but not owner admission.
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(items.last(), player.currentMediaItem)
+                assertTrue(player.playWhenReady)
+                whileRotationSaving {
+                    repeat(3) { deliverCurrentNativeAndMainTurns() }
+                    assertEquals(listOf(0), hardware.plays)
+                    assertNull(player.playerError)
+                    duringSave()
+                }
+            } finally { owner.unPause() }
+        }
+        fun useDefaultAdvance() {
+            setCrossfade(0)
+            graph.listeningPreferences.load()
+            assertEquals(EndOfQueue.ShuffleLibrary, graph.listeningPreferences.state.value.mode)
+        }
         fun setEndOfQueue(mode: EndOfQueue) = graph.listeningPreferences.run {
             load()
             check(setMode(checkNotNull(capture()), mode) { true })
@@ -2895,6 +3581,9 @@ class NativeSuccessorJournalTest {
                 true
             })
         }
+        fun firstServerHistory() = runBlocking { graph.phoneAudio.journal { store, access -> store.snapshot(access)?.history?.singleOrNull {
+            (it.key as? HistoryKey.Server)?.id == ServerAudioId(1)
+        } } }
         fun seedManualBookmark(positionMs: Long) = runBlocking {
             val key = HistoryKey.Server(ServerAccount(graph.endpoint.identity, "fixture"), ServerAudioId(3))
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest(byteArrayOf(2)).joinToString("") { "%02x".format(it) }

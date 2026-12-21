@@ -20,22 +20,22 @@ internal class OriginalAwareNativeSource(
     private val graph: AppGraph,
     private val grants: ConcurrentHashMap<String, MediaGrant>,
 ) : GrantedNativeCallbackSource(graph, grants) {
-    override fun acquire(item: MediaItem, current: () -> Boolean): NativePlaybackSource {
+    override fun acquire(item: MediaItem, request: NativeSourceRequest, current: () -> Boolean): NativePlaybackSource {
         val uri = item.localConfiguration?.uri.toString()
         val permit = grants[uri] ?: throw SafeFailure(SafeFailure.Reason.Retired)
         val explicit = item.mediaMetadata.extras?.getString("originalImportOperation")
         if ((explicit != null || permit.originalOnly) && (!graph.originalImports.enabled || explicit == null || permit.device != null))
             throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
-        if (permit.device != null) return super.acquire(item, current)
+        if (permit.device != null) return super.acquire(item, request, current)
         permit.phoneAdmission = null // Numeric queue identity can acquire different playback custody on a new admission.
-        if (!graph.originalImports.enabled) return super.acquire(item, current)
+        if (!graph.originalImports.enabled) return super.acquire(item, request, current)
         check(current() && permit.current(graph))
         val scope = permit.scope
         return originalPlayback(ServerAccount(graph.endpoint.identity, scope.accountId), permit.track, explicit, permit.localOnly,
             { if (explicit != null) graph.originalImports.admitExplicitOriginal(scope, permit.track, explicit)
                 else graph.originalImports.admitOnlinePlayback(scope, permit.track) },
             { graph.phoneAudio.importSourceStamp(it.intent.original.originalRef(), permit.version) != null },
-            { openOriginal(it, uri, permit, current) }, { super.acquire(item, current) })
+            { openOriginal(it, uri, permit, current) }, { super.acquire(item, request, current) })
     }
 
     private fun openOriginal(binding: OriginalAssociation, uri: String, permit: MediaGrant, current: () -> Boolean): NativePlaybackSource {

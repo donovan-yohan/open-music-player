@@ -11,6 +11,7 @@ import kotlinx.coroutines.future.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import com.soundq.android.data.playlists.LibraryTrackCapture
+import com.soundq.android.playback.QueuePolicy
 
 data class LibraryState(val query: LibraryQuery = LibraryQuery(), val rows: List<Track> = emptyList(), val total: Int? = null, val loading: Boolean = false, val error: SafeFailure.Reason? = null, val mutations: Map<TrackId,MutationOutcome> = emptyMap(), val analysis:Map<TrackId,LibraryAnalysisFacts> = emptyMap(), val nextOffset:Int=0, val endReached:Boolean=false, val pageRevision:Long=0, val failedAppend:Boolean=false, val sortError:Boolean=false, val collectionLoading:Boolean=false, val collectionError:String?=null,val completeProjection:Boolean=false,val projectionError:Boolean=false)
 /** One account-bound acknowledgement and mutation owner for rows and system controls. */
@@ -57,59 +58,134 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
             }
         }
     }
-    class PlaybackCapture internal constructor(val scope:AccountScope,val query:LibraryQuery,val selected:Int,internal val prefix:List<Track>,internal val lifetime:Long,internal val mutation:Long)
+    class PlaybackCapture internal constructor(
+        val scope:AccountScope, val query:LibraryQuery, val selected:Int, internal val prefix:List<Track>,
+        internal val lifetime:Long, internal val mutation:Long, internal val source:Any, internal val total:Int,
+        internal val validPages:Boolean,
+    )
+    // One metadata receipt, never a queue. Only an exact, contiguous browse append can
+    // extend the same source. A same-value refresh still retires the previous receipt.
+    private var playbackSource=Any()
+    private var playbackBytes:Long?=null
+    private class Prepared(val rows:List<Track>,val analysis:Map<TrackId,LibraryAnalysisFacts>)
+    private var prepared:Prepared?=null
+    private fun retirePlayback() {playbackSource=Any();prepared=null}
+
+    // Every installed row has a UUID, even before title/artist add any bytes.
+    private val occurrenceTemplate="00000000-0000-0000-0000-000000000000"
+    private val minimumBytes=QueuePolicy.metadataBytes(occurrenceTemplate,"","")
+    private fun metadataBytes(rows:List<Track>,initial:Long=0):Long? {
+        var bytes=initial
+        for(track in rows) {
+            val row=QueuePolicy.metadataBytes(occurrenceTemplate,track.title,track.artist)
+            if(row>500_000 || track.durationMs !in 0..604800000L)return null
+            bytes+=row
+            if(bytes>QueuePolicy.MAX_METADATA_BYTES)return null
+        }
+        return bytes
+    }
+
+    /** Browse may hide raw duplicates or omissions. Neither endReached nor a displayed
+     * count alone certifies that every raw member was admitted in the original order. */
+    private fun publishPage(next:LibraryState,page:LibraryPage,offset:Int=0,extendsBrowse:Boolean=offset>0) {
+        val prior=mutable.value
+        val valid=QueuePolicy.acceptsContext(page.total) && page.total*minimumBytes<=QueuePolicy.MAX_METADATA_BYTES && page.offset==offset &&
+            (offset==0 || prior.rows.size==offset && prior.total==page.total && playbackBytes!=null) &&
+            (next.completeProjection || page.limit in 1..500 && page.tracks.size<=page.limit) &&
+            page.scannedIds==page.tracks.map {it.id.value} && page.scannedIds.toSet().size==page.tracks.size &&
+            next.rows.size==offset+page.tracks.size && next.rows.size<=page.total &&
+            (!next.endReached || next.rows.size==page.total)
+        playbackBytes=if(valid)metadataBytes(page.tracks,if(offset==0)0 else checkNotNull(playbackBytes)) else null
+        val priorRows=prepared?.rows
+        if(!extendsBrowse || playbackBytes==null || priorRows!=null && priorRows.subList(offset,next.rows.size)!=page.tracks)retirePlayback()
+        if(playbackBytes!=null && next.rows.size==page.total)prepared=Prepared(next.rows,next.analysis)
+        mutable.value=next
+    }
+
+    /** An append fetch does not withdraw the acknowledged prefix. This is a
+     * playback-only right. Edits and collection actions still need settled rows. */
+    private fun rowPlaybackAllowed(state:LibraryState):Boolean {
+        if(state.error!=null && !state.failedAppend)return false
+        if(!state.loading)return true
+        val append=pendingPage ?: return false
+        return ownsPage(append) && append.expected.rows===state.rows && append.expected.query==state.query
+    }
     @Synchronized fun capturePlayback(rows:List<Track>,index:Int):PlaybackCapture? {
         val scope=acceptedScope ?: return null
         val state=mutable.value
-        if(!session.remoteCurrent(scope)||state.loading||state.error!=null||state.rows!==rows||index !in rows.indices)return null
-        return PlaybackCapture(scope,state.query,index,rows,queryLifetime,mutationRevision)
+        if(!session.remoteCurrent(scope)||!rowPlaybackAllowed(state)||state.rows!==rows||index !in rows.indices||
+            mutations.values.any {same(it.offer.view.scope,scope)})return null
+        return PlaybackCapture(scope,state.query,index,rows,queryLifetime,mutationRevision,playbackSource,state.total ?: return null,playbackBytes!=null)
     }
-    @Synchronized fun ownsPlayback(c:PlaybackCapture)=session.remoteCurrent(c.scope)&&queryLifetime==c.lifetime&&mutationRevision==c.mutation
-    /** Resolve the complete captured server query, not the lazy view's loaded prefix.
-     * Each page is bounded; changing query/account/source permanently retires this read. */
-    fun playback(c:PlaybackCapture,current:()->Boolean={true}):Pair<List<Track>,Int>? {
-        val tracks=ArrayList<Track>();var offset=0;var total:Int?=null
-        var metadataBytes=0L
+    @Synchronized fun ownsPlayback(c:PlaybackCapture)=playbackSource===c.source && session.remoteCurrent(c.scope) &&
+        queryLifetime==c.lifetime && mutationRevision==c.mutation && rowPlaybackAllowed(mutable.value)
+
+    @Synchronized internal fun preparedPlayback(c:PlaybackCapture):List<Track>? =
+        if(ownsPlayback(c) && c.validPages)prepared?.rows ?: c.prefix.takeIf {it.size==c.total} else null
+
+    fun playback(c:PlaybackCapture,current:()->Boolean={true}):Pair<List<Track>,Int>? =
+        playbackRows(c,{scope,query,offset,_->fetch(scope,query,offset)},current)?.let {it to c.selected}
+
+    /** An offset API has no snapshot token. A partial browse needs an independent
+     * complete scan, including the overlap proving that the chosen prefix still agrees. */
+    internal fun playbackRows(c:PlaybackCapture,read:(AccountScope,LibraryQuery,Int,()->Boolean)->LibraryPage,
+        current:()->Boolean):List<Track>? {
+        fun live()=current() && ownsPlayback(c)
+        if(!live())return null
+        require(c.validPages && QueuePolicy.acceptsContext(c.total))
+        preparedPlayback(c)?.let {return it}
+        val tracks=ArrayList<Track>()
+        val facts=mutableMapOf<TrackId,LibraryAnalysisFacts>()
         val scanned=HashSet<Long>()
-        while(true) {
-            if(!current()||!ownsPlayback(c))return null
-            val page=fetch(c.scope,c.query,offset)
-            if(!current()||!ownsPlayback(c))return null
-            require(page.offset==offset && page.total in 0..com.soundq.android.playback.QueuePolicy.MAX_LOGICAL_TRACKS)
-            if(total==null)total=page.total else require(total==page.total)
-            require(page.limit in 1..500 && page.tracks.size<=page.limit)
-            require(page.scannedIds==page.tracks.map {it.id.value}) // Never drop an unplayable member.
-            require(page.scannedIds.all {scanned.add(it)}) // Refuse changing raw membership, never dedupe it.
-            page.tracks.forEach {track->
-                metadataBytes+=com.soundq.android.playback.QueuePolicy.metadataBytes("00000000-0000-0000-0000-000000000000",track.title,track.artist)
-                require(metadataBytes<=com.soundq.android.playback.QueuePolicy.MAX_METADATA_BYTES)
-            }
+        var bytes=0L
+        while(tracks.size<c.total) {
+            if(!live())return null
+            val offset=tracks.size
+            val page=read(c.scope,c.query,offset,::live)
+            if(!live())return null
+            require(page.offset==offset && page.total==c.total && page.limit in 1..500)
+            require(page.tracks.size in 1..minOf(page.limit,c.total-offset))
+            require(page.scannedIds==page.tracks.map {it.id.value} && page.scannedIds.all {scanned.add(it)})
+            bytes=requireNotNull(metadataBytes(page.tracks,bytes))
+            page.tracks.forEach {track->page.analysis[track.id]?.let {facts[track.id]=it}}
             tracks.addAll(page.tracks)
-            require(tracks.size<=com.soundq.android.playback.QueuePolicy.MAX_LOGICAL_TRACKS)
-            val next=Math.addExact(offset,page.scannedIds.size)
-            require(next<=total)
-            if(next==total)break
-            require(next>offset);offset=next
         }
-        require(tracks.take(c.prefix.size).map {it.id}==c.prefix.map {it.id})
-        if(c.selected !in tracks.indices||!current()||!ownsPlayback(c))return null
-        return tracks.toList() to c.selected
+        require(tracks.subList(0,c.prefix.size)==c.prefix)
+        return synchronized(this) {
+            if(!live())return null
+            val shown=mutable.value.rows
+            if(tracks.subList(0,shown.size)!=shown)return null // conflicting append during this scan
+            prepared?.rows ?: tracks.toList().also {prepared=Prepared(it,facts)}
+        }
     }
     /** Read-only presentation ownership. A new account must not relabel a retired row set. */
     @Synchronized fun projectionScope(expected:LibraryState):AccountScope? = acceptedScope?.takeIf {mutable.value===expected&&session.current(it)}
     /** Complete bounded acknowledged corpus for mixed client-side ordering; never bless a prefix. */
-    fun completeProjection(expected:LibraryState) {
+    fun completeProjection(expected:LibraryState,shared:PlaybackCapture?=null) {
         val capture=synchronized(this) {
             val scope=acceptedScope ?: return
             if(mutable.value!==expected||expected.loading||expected.error!=null||expected.completeProjection||expected.projectionError||!session.remoteCurrent(scope))return
             Triple(scope,queryLifetime,mutationRevision)
         }
-        fun valid()=synchronized(this){mutable.value===expected&&queryLifetime==capture.second&&mutationRevision==capture.third&&session.remoteCurrent(capture.first)}
+        fun valid()=synchronized(this){mutable.value===expected&&queryLifetime==capture.second&&mutationRevision==capture.third&&session.remoteCurrent(capture.first)&&
+            (shared==null || ownsPlayback(shared))}
         try {
-            val page=readBoundedLibraryCorpus(capture.first,expected.query,fetch,::valid)
+            // Ordinary mixed browsing joins the validated read. A failed read is not
+            // permission to replay the whole query through the smaller browse pages.
+            val page=if(shared==null)readBoundedLibraryCorpus(capture.first,expected.query,fetch,::valid) else synchronized(this) {
+                if(!valid() || expected.query.liked || expected.query.collection!=null)return
+                val rows=checkNotNull(preparedPlayback(shared))
+                LibraryPage(rows,rows.size,rows.size,0,analysis=prepared?.analysis ?: expected.analysis)
+            }
             synchronized(this) {if(valid()) {
-                observe(capture.first,page.tracks,true)
-                mutable.value=expected.copy(rows=page.tracks,total=page.total,analysis=page.analysis,nextOffset=page.total,endReached=true,completeProjection=true,pageRevision=++paginationSerial)
+                // A complete mixed projection may finish ahead of the playback scan.
+                // Keep the original row objects only when it proves the entire prefix.
+                val extendsBrowse=playbackBytes!=null && !expected.query.liked && expected.query.collection==null &&
+                    page.total==expected.total && page.tracks.subList(0,expected.rows.size)==expected.rows
+                val rows=if(extendsBrowse)expected.rows+page.tracks.subList(expected.rows.size,page.total) else page.tracks
+                observe(capture.first,rows,true)
+                publishPage(expected.copy(rows=rows,total=page.total,analysis=page.analysis,nextOffset=page.total,endReached=true,
+                    completeProjection=true,pageRevision=++paginationSerial),page,extendsBrowse=extendsBrowse)
             }}
         }catch(_:Exception){synchronized(this){if(valid())mutable.value=expected.copy(projectionError=true)}}
     }
@@ -131,7 +207,7 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
         val v=offer.view;val id=v.track.id
         if(!session.remoteCurrent(v.scope)||acknowledged[id]!==v||v.track.liked==null||v.outcome in setOf(MutationOutcome.Pending,MutationOutcome.Uncertain,MutationOutcome.ReadbackFailed)||mutations[id]?.let {session.current(it.offer.view.scope)}==true)return null
         val receipt=LikeReceipt(offer,queryLifetime,mutable.value.query)
-        mutations[id]=receipt;generation++
+        mutations[id]=receipt;generation++;retirePlayback()
         acknowledged[id]=LikeView(v.scope,v.track,++likeChanges.value,MutationOutcome.Pending)
         mutable.value=mutable.value.copy(loading=false,mutations=mutable.value.mutations+(id to MutationOutcome.Pending))
         return receipt
@@ -162,7 +238,7 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
     /** Claim before dispatch so an old scheduled refinement cannot capture a replacement account. */
     @Synchronized fun claimRefinement(query:LibraryQuery,restore:Boolean=false):RefinementRequest? {
         val scope=session.capture() ?: run {retire();return null}
-        generation++;queryLifetime++;pendingPage=null;pendingCollection=null
+        generation++;queryLifetime++;pendingPage=null;pendingCollection=null;retirePlayback()
         mutable.value=LibraryState(query=mutable.value.query,loading=true)
         return RefinementRequest(this,scope,query,generation,restore).also {pendingRefinement=it}
     }
@@ -242,7 +318,7 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
     fun revealImported(track:TrackId,current:()->Boolean):Boolean {
         val scope=session.capture() ?: return false
         val query=LibraryQuery()
-        val version=synchronized(this){if(!current())return false;generation++;queryLifetime++;pendingPage=null;mutable.value=LibraryState(query=query,loading=true);generation}
+        val version=synchronized(this){if(!current())return false;generation++;queryLifetime++;retirePlayback();pendingPage=null;mutable.value=LibraryState(query=query,loading=true);generation}
         try {
             var offset=0;beforeImportPage?.invoke(offset)
             while(current()&&session.current(scope)) {
@@ -314,10 +390,13 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
                 acceptedScope=scope;observe(scope,added,explicit=true)
                 val next=(offset.toLong()+page.scannedIds.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 val analysis=pageAnalysis(page).filterKeys {id->added.any {it.id==id}}
-                mutable.value=mutable.value.copy(completeProjection=false,projectionError=false,rows=if(added.isEmpty()&&offset>0)prior else prior+added,total=page.total,loading=false,error=null,nextOffset=next,endReached=added.isEmpty()||next<=offset||next>=page.total,pageRevision=++paginationSerial,
-                    analysis=if(offset==0)analysis else mutable.value.analysis+analysis)
+                publishPage(mutable.value.copy(completeProjection=false,projectionError=false,rows=if(added.isEmpty()&&offset>0)prior else prior+added,total=page.total,loading=false,error=null,nextOffset=next,endReached=added.isEmpty()||next<=offset||next>=page.total,pageRevision=++paginationSerial,
+                    analysis=if(offset==0)analysis else mutable.value.analysis+analysis),page,offset)
             }
-        } catch(e:Exception) {synchronized(this){if(session.current(scope)&&generation==version&&current())mutable.value=mutable.value.copy(loading=false,error=(e as? SafeFailure)?.reason?:SafeFailure.Reason.Network,failedAppend=offset>0)}}
+        } catch(e:Exception) {synchronized(this){if(session.current(scope)&&generation==version&&current()) {
+            if(offset==0)retirePlayback()
+            mutable.value=mutable.value.copy(loading=false,error=(e as? SafeFailure)?.reason?:SafeFailure.Reason.Network,failedAppend=offset>0)
+        }}}
     }
     fun like(track:Track) {
         val offer=synchronized(this) {
@@ -360,10 +439,13 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
                         if(pageCurrent) {
                             val acceptedTarget=acknowledged[id]?.track
                             val rows=page.tracks.map {if(it.id==id&&acceptedTarget!=null)it.copy(liked=acceptedTarget.liked) else it}
-                            mutable.value=mutable.value.copy(completeProjection=false,projectionError=false,rows=rows,total=page.total,error=null,loading=false,analysis=pageAnalysis(page),nextOffset=page.scannedIds.size,endReached=page.tracks.isEmpty()||page.scannedIds.size>=page.total,pageRevision=++paginationSerial)
+                            publishPage(mutable.value.copy(completeProjection=false,projectionError=false,rows=rows,total=page.total,error=null,loading=false,analysis=pageAnalysis(page),nextOffset=page.scannedIds.size,endReached=page.tracks.isEmpty()||page.scannedIds.size>=page.total,pageRevision=++paginationSerial),page)
                         } else if(targetCurrent&&target!=null) {
                             val rows=mutable.value.rows
-                            if(rows.any {it.id==id&&it.liked!=target.liked})mutable.value=mutable.value.copy(completeProjection=false,projectionError=false,rows=rows.map {if(it.id==id)it.copy(liked=target.liked) else it})
+                            if(rows.any {it.id==id&&it.liked!=target.liked}) {
+                                retirePlayback()
+                                mutable.value=mutable.value.copy(completeProjection=false,projectionError=false,rows=rows.map {if(it.id==id)it.copy(liked=target.liked) else it})
+                            }
                         }
                         changed()
                     }
@@ -401,7 +483,10 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
         synchronized(this) {
             if(!session.remoteCurrent(scope)||mutationRevision!=revision||mutations[id]?.let {accepts(it)}==true)return
             if(track==null)acknowledged.remove(id) else observe(scope,listOf(track),explicit=true)
-            mutable.value=mutable.value.copy(completeProjection=false,projectionError=false,rows=mutable.value.rows.map {if(it.id==id&&track!=null)it.copy(liked=track.liked) else it},mutations=mutable.value.mutations-id)
+            val shown=mutable.value
+            val updated=shown.rows.map {if(it.id==id&&track!=null)it.copy(liked=track.liked) else it}
+            if(updated!=shown.rows)retirePlayback()
+            mutable.value=shown.copy(completeProjection=false,projectionError=false,rows=updated,mutations=shown.mutations-id)
             changed()
         }
     }
@@ -492,7 +577,7 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
             if(!snapshotCurrent())return false
             generation++
             observe(scope,page.tracks,true)
-            mutable.value=expected.copy(completeProjection=false,projectionError=false,rows=page.tracks,total=page.total,error=null,analysis=pageAnalysis(page),nextOffset=page.scannedIds.size,endReached=page.tracks.isEmpty()||page.scannedIds.size>=page.total,pageRevision=++paginationSerial)
+            publishPage(expected.copy(completeProjection=false,projectionError=false,rows=page.tracks,total=page.total,error=null,analysis=pageAnalysis(page),nextOffset=page.scannedIds.size,endReached=page.tracks.isEmpty()||page.scannedIds.size>=page.total,pageRevision=++paginationSerial),page)
             true
         }
     }
@@ -506,5 +591,5 @@ class LibraryRepository(val session: AccountSession, private val fetch: (Account
         }
         retire()
     }
-    @Synchronized fun retire(){generation++;queryLifetime++;pendingPage=null;pendingCollection=null;mutations.clear();acknowledged.clear();acceptedScope=null;mutable.value=LibraryState();changed()}
+    @Synchronized fun retire(){generation++;queryLifetime++;retirePlayback();pendingPage=null;pendingCollection=null;mutations.clear();acknowledged.clear();acceptedScope=null;mutable.value=LibraryState();changed()}
 }

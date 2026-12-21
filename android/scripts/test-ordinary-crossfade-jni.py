@@ -26,14 +26,16 @@ for voice,rate in [('a',48000),('b',44100)]:
     references.append((hz,pcm));paths.append(path);hashes[path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
 if a.reverse:paths.reverse();references.reverse()
 lib=a.build/'libsoundq_callback_android.dylib'
-includes=[h,r/'client/native/transport/include',r/'client/native/file_decoder/include',a.jdk_headers,a.jdk_headers/'darwin']
+includes=[h,r/'client/native/transport/include',r/'client/native/file_decoder/include',r/'client/native/file_decoder/third_party',a.jdk_headers,a.jdk_headers/'darwin']
 cmd=['c++','-std=c++17','-O1','-g','-dynamiclib','-Wall','-Wextra','-Werror']+[f'-I{x}' for x in includes]
 for pattern in ['signalsmith-deps/signalsmith-stretch-*','signalsmith-deps/linear-*/include']:cmd+=['-isystem',next(a.host_build.glob(pattern))]
-cmd += [h/'jni_bridge.cpp',h/'tests/crossfade_jni_output.cpp',h/'callback_host.cpp',h/'worker_deck.cpp',h/'tempo_processor.cpp',r/'client/native/transport/src/soundq_transport.cpp',a.decoder,f'-Wl,-rpath,{a.decoder.resolve().parent}','-o',lib]
+cmd += [h/'jni_bridge.cpp',h/'preview_mp3.cpp',h/'tests/crossfade_jni_output.cpp',h/'callback_host.cpp',h/'worker_deck.cpp',h/'tempo_processor.cpp',r/'client/native/transport/src/soundq_transport.cpp',a.decoder,f'-Wl,-rpath,{a.decoder.resolve().parent}','-o',lib]
 run(cmd)
 compiler=[jar('org.jetbrains.kotlin',n,'2.4.21') for n in ['kotlin-compiler-embeddable','kotlin-stdlib','kotlin-script-runtime','kotlin-daemon-embeddable']]+[jar('org.jetbrains.kotlin','kotlin-reflect','1.6.10'),jar('org.jetbrains.kotlinx','kotlinx-coroutines-core-jvm','1.8.0')]+list((cache/'org.jetbrains/annotations').glob('*/*/*.jar'))
 std=jar('org.jetbrains.kotlin','kotlin-stdlib','2.4.21');cp=os.pathsep.join(map(str,[std]+[jar('org.jetbrains.kotlinx',n,'1.12.0') for n in ['kotlinx-serialization-core-jvm','kotlinx-serialization-json-jvm']]));java=Path(os.environ['JAVA_HOME'])/'bin/java'
-run([java,'-Xmx768m','-XX:ActiveProcessorCount=1','-cp',os.pathsep.join(map(str,compiler)),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-classpath',cp,'-d',a.build/'classes',r/'android/app/src/main/kotlin/com/soundq/android/playback/nativeengine/NativeCallbackBridge.kt',r/'android/scripts/OrdinaryCrossfadeJni.kt'])
+engine=r/'android/app/src/main/kotlin/com/soundq/android/playback/nativeengine'
+facades=r/'android/scripts/streaming'
+run([java,'-Xmx768m','-XX:ActiveProcessorCount=1','-cp',os.pathsep.join(map(str,compiler)),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-classpath',cp,'-d',a.build/'classes',engine/'NativeCallbackBridge.kt',engine/'NativePlaybackSource.kt',facades/'KeepFacade.kt',facades/'PreviewInputFacade.kt',r/'android/scripts/OrdinaryCrossfadeJni.kt'])
 run([java,'-Xcheck:jni','-XX:ActiveProcessorCount=1',f'-Djava.library.path={a.build}','-cp',str(a.build/'classes')+os.pathsep+cp,'com.soundq.android.playback.nativeengine.OrdinaryCrossfadeJniKt',*paths,a.build])
 def tap(source,frame,ch):
     hz,pcm=source;pos=frame*hz/48000;first=int(pos);fraction=pos-first

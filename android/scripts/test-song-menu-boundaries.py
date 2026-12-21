@@ -266,7 +266,7 @@ DRAIN
  suspend fun snapshot(current:()->Boolean)=if(current())Snapshot(decks.values.map(::Deck))else null
  data class Snapshot(val decks:List<Deck>)
 }
-private enum class NaturalDestination { HiddenRecommendation, QueuedManual }
+private enum class NaturalDestination { HiddenRecommendation, Queued }
 private class RetirementCandidate(val item:Item,val outgoing:Item,val deck:Int=1,val identity:Long=222,val outgoingDeck:Int=0,val outgoingIdentity:Long=111,val armed:Boolean=true,val arming:Boolean=false) {
  // This legacy extracted cohort has no numeric borrowed grants; the real player cohort covers those.
  val bindingFollowsSource=false
@@ -350,7 +350,7 @@ class SongFileRetirementBoundaryTest {
 '''
 ownerText=(src/'playback/nativeengine/NativeCallbackOwner.kt').read_text()
 drain=ownerText[ownerText.index('    suspend fun sourcesDrained('):ownerText.index('    suspend fun retainedBytes(')]
-retirement=retirement.replace('DRAIN',drain)
+retirement=retirement.replace('DRAIN',drain.replace('NativePlaybackSource.BorrowedOriginal','RetainedSource'))
 retirement=retirement.replace('RETIRE',method('    internal suspend fun retirePhoneFile(').replace('grant: MediaGrant?', 'grant: Grant?')).replace('CANCEL',method('    private fun cancelSuccessor(')).replace('MUTATE',method('    private fun mutate('))
 text=header+retirement
 for name,value in [('AUTHORITY',authority),('PUBLISH',publish),('FAILURE',failure),('MUTATIONS',mutations),('REPORT',report),('GRANT',grant),('POLL',poll),('SPEED_CHANGED',speedChanged),('COMMAND',command)]:text=text.replace(name,value)
