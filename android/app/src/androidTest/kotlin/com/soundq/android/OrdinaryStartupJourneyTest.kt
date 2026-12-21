@@ -1,6 +1,7 @@
 package com.soundq.android
 
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -12,6 +13,7 @@ import mockwebserver3.MockResponseBody
 import mockwebserver3.RecordedRequest
 import okio.BufferedSink
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -19,14 +21,31 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+// AndroidJUnitRunner can reuse the application and service across test methods.
+internal fun ComposeTestRule.retireOrdinarySession(app: IsolatedCallbackFixtureApplication) {
+    val graph = app.graph
+    val retired = runOnIdle {
+        graph.controller.pause()
+        graph.controller.clear()
+        graph.session.revoke()
+    }
+    graph.session.clearRetired(retired)
+    waitUntil(5000) {
+        graph.session.state.value is AuthState.SignedOut &&
+            graph.controller.state.value.let { !it.isPlaying && it.queue.isEmpty() }
+    }
+}
+
 /** IsolatedCallbackFixtureRunner only. Keep the actual Library tap, signed media,
  * callback engine, MediaSession and natural end in the measurement. */
 class OrdinaryStartupJourneyTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as IsolatedCallbackFixtureApplication
+
+    @After fun finish() = compose.retireOrdinarySession(app)
 
     @Test fun firstTapRendersBeforeBodyCompletionAndNextIsReadyBeforeEnd() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val app = instrumentation.targetContext.applicationContext as IsolatedCallbackFixtureApplication
         val graph = app.graph
         compose.signInThroughSettings("ordinary@example.test", "test-only-password") {
             graph.session.state.value is AuthState.SignedIn
@@ -97,8 +116,9 @@ class OrdinaryStartupJourneyTest {
             var outgoing = 0L
             compose.waitUntil(15000) {
                 val snapshot = native()
+                if (!snapshot.optBoolean("coherent")) return@waitUntil false
                 val a = snapshot.deck(0)
-                if (snapshot.getBoolean("coherent") && a.getBoolean("ready") && a.getBoolean("playing") &&
+                if (a.getBoolean("ready") && a.getBoolean("playing") &&
                     a.getLong("positionMs") > 0 && a.getLong("firstNonSilentRenderNanos") > tap &&
                     model.playback.value.let { it.isPlaying && it.title == "Fixture 1" && it.queue.size == 3 }) {
                     start = a.getLong("firstNonSilentRenderNanos")
@@ -115,7 +135,7 @@ class OrdinaryStartupJourneyTest {
             var missing = 0L
             compose.waitUntil(24000) {
                 val snapshot = native()
-                if (!snapshot.getBoolean("coherent")) return@waitUntil false
+                if (!snapshot.optBoolean("coherent")) return@waitUntil false
                 val a = snapshot.deck(0)
                 val b = snapshot.deck(1)
                 if (a.getLong("identity") == outgoing && a.getBoolean("playing")) {
@@ -155,7 +175,6 @@ class OrdinaryStartupJourneyTest {
             assertEquals(0L, terminal.getLong("missingPcmFrames"))
         } finally {
             server.dispatcher = original
-            compose.runOnIdle { model.controller.pause() }
         }
     }
 }

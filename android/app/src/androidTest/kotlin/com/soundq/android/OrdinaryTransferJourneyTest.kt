@@ -57,7 +57,7 @@ class OrdinaryTransferJourneyTest {
     @After fun finish() {
         release.countDown()
         if (::original.isInitialized) server.dispatcher = original
-        if (::model.isInitialized) compose.runOnIdle { model.controller.pause() }
+        compose.retireOrdinarySession(app)
     }
 
     private fun tap(id: Int) {
@@ -70,7 +70,7 @@ class OrdinaryTransferJourneyTest {
         var observed: JSONObject? = null
         compose.waitUntil(5000) {
             val sample = JSONObject(diagnostics.invoke(app.callbackPlayer) as String)
-            if (!sample.getBoolean("coherent")) return@waitUntil false
+            if (!sample.optBoolean("coherent")) return@waitUntil false
             observed = sample.getJSONArray("decks").getJSONObject(slot)
             condition(requireNotNull(observed))
         }
@@ -207,7 +207,7 @@ class OrdinaryTransferJourneyTest {
                     assertNull("A healthy, incomplete ID3 prefix must not fail preparation", model.playback.value.error)
                 }
                 val snapshot = JSONObject(diagnostics.invoke(app.callbackPlayer) as String)
-                if (!snapshot.getBoolean("coherent")) return@waitUntil false
+                if (!snapshot.optBoolean("coherent")) return@waitUntil false
                 val decks = snapshot.getJSONArray("decks")
                 val pair = listOf(decks.getJSONObject(0), decks.getJSONObject(1))
                 val active = pair.singleOrNull { it.getBoolean("playing") && it.getBoolean("ready") &&
@@ -667,7 +667,7 @@ class OrdinaryTransferJourneyTest {
             compose.waitUntil(3000) {
                 val raw = diagnostics.invoke(app.callbackPlayer) as String
                 val snapshot = JSONObject(raw)
-                if (!snapshot.getBoolean("coherent")) return@waitUntil false
+                if (!snapshot.optBoolean("coherent")) return@waitUntil false
                 val d = snapshot.getJSONArray("decks").getJSONObject(0)
                 assertEquals(first.getLong("identity"), d.getLong("identity"))
                 assertFalse(d.getBoolean("playing"))
