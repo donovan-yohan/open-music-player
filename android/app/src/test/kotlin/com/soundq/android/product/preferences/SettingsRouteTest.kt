@@ -1,12 +1,35 @@
 package com.soundq.android.product.preferences
 
-import com.soundq.android.data.AuthState
+import android.content.ComponentName
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.lifecycle.viewModelScope
+import com.soundq.android.AppGraph
+import com.soundq.android.SoundQApplication
+import com.soundq.android.data.*
 import com.soundq.android.data.device.PhoneAudioState
 import com.soundq.android.data.device.PhoneScanObservation
 import com.soundq.android.data.deviceaudio.DeviceListeningSnapshot
 import com.soundq.android.data.preferences.*
+import com.soundq.android.playback.SoundQLibraryService
+import com.soundq.android.product.ProductApp
+import com.soundq.android.product.ProductViewModel
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.RecordedRequest
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 
 class SettingsRouteTest {
     private val root=listOf(SettingsRoute.Root)
@@ -100,5 +123,133 @@ class SettingsRouteTest {
         val routes=SettingsRoute.entries.map {it.title}.toSet()
         for(page in listOf("Account","Sign in","Create account","Local audio","Storage","Storage details","Theme","End of queue","Swipe to queue","Crossfade","Key notation","Music tools","About","Open-source notices"))
             assertTrue("Missing route $page",page in routes)
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[34],application=SettingsLogoutCleanupTest.TestApp::class,qualifiers="w412dp-h915dp")
+class SettingsLogoutCleanupTest {
+    class TestApp:SoundQApplication() { override fun onCreate() = Unit }
+    @get:Rule val compose=createAndroidComposeRule<ComponentActivity>()
+    private val failure get()=compose.onNodeWithText("Couldn’t clear some temporary audio")
+
+    @Test fun requestedFailureIsDismissibleOnTheSignedOutSettingsPage() = withSettings {model ->
+        val file=seed(model);file.writeText("oops")
+        val cache=model.graph.temporaryAudio
+        cache.begin(model.graph.session.capture()!!,TrackId(8),4)!!.use {
+            failure.assertDoesNotExist()
+            confirmLogout(model,clear=true)
+            assertEquals(0,cache.status().writingFiles)
+            assertEquals("oops",file.readText())
+            failure.assertIsDisplayed()
+            compose.onNodeWithText("Dismiss").performClick()
+            failure.assertDoesNotExist()
+        }
+    }
+
+    @Test fun optingOutAndDeferringAnIntactLeaseDoNotReportFailure() = withSettings {model ->
+        val file=seed(model)
+        confirmLogout(model,clear=false)
+        assertTrue(file.exists());failure.assertDoesNotExist()
+        val session=model.graph.session
+        assertTrue(session.accept(session.beginIntent(),SecretTokens("a2","r2","A")))
+        val cache=model.graph.temporaryAudio
+        cache.acquire(session.capture()!!,TrackId(7))!!.use {
+            confirmLogout(model,clear=true)
+            assertTrue(file.exists());assertEquals(1,cache.status().deferredFiles)
+            failure.assertDoesNotExist()
+        }
+        assertFalse(file.exists())
+    }
+
+    @Test fun undismissedFailureRetiresOnAccountChangeAndDoesNotReplay() = withSettings {model ->
+        seed(model).writeText("oops")
+        confirmLogout(model,clear=true)
+        failure.assertIsDisplayed()
+        val session=model.graph.session
+        assertTrue(session.accept(session.beginIntent(),SecretTokens("b","br","B")))
+        compose.onNode(hasText("Account") and hasText("Signed in")).assertIsDisplayed()
+        failure.assertDoesNotExist()
+        confirmLogout(model,clear=false)
+        failure.assertDoesNotExist()
+    }
+
+    @Test fun heldCleanupCannotWarnAReplacementOrItsLaterSignedOutSession() = withSettings {model ->
+        seed(model).writeText("oops")
+        val cache=model.graph.temporaryAudio
+        val session=model.graph.session
+        cache.begin(session.capture()!!,TrackId(8),4)!!.use {
+            settle(model) {
+                compose.runOnIdle {
+                    // Capture is reentrant; the IO clear cannot start until this turn releases the cache.
+                    synchronized(cache) {
+                        model.logout(clearTemporary=true)
+                        assertTrue(model.auth.value is AuthState.SignedOut)
+                        assertEquals(1,cache.status().writingFiles)
+                        assertTrue(session.accept(session.beginIntent(),SecretTokens("b","br","B")))
+                    }
+                }
+            }
+            assertEquals(0,cache.status().writingFiles)
+            assertEquals("B",session.capture()!!.accountId)
+            failure.assertDoesNotExist()
+            confirmLogout(model,clear=false)
+            failure.assertDoesNotExist()
+        }
+    }
+
+    private fun seed(model:ProductViewModel):java.io.File {
+        val graph=model.graph
+        val stage=graph.temporaryAudio.begin(graph.session.capture()!!,TrackId(7),4)!!
+        stage.append(byteArrayOf(1,2,3,4),0,4);assertTrue(stage.finish())
+        return graph.directory.resolve("temporary-audio").listFiles()!!.single {it.extension=="audio"}
+    }
+
+    private fun confirmLogout(model:ProductViewModel,clear:Boolean) {
+        compose.onNode(hasText("Account") and hasText("Signed in")).performClick()
+        compose.onNodeWithText("Sign out").performClick()
+        val dialog=hasAnyAncestor(isDialog())
+        val checkbox=compose.onNode(isToggleable() and dialog).assertIsOff()
+        if(clear)checkbox.performClick().assertIsOn()
+        settle(model) {compose.onNode(hasText("Sign out") and dialog).performClick()}
+        assertTrue(model.auth.value is AuthState.SignedOut);assertNull(model.graph.session.capture())
+        compose.onNode(hasText("Account") and hasText("Signed out")).assertIsDisplayed()
+    }
+
+    private fun settle(model:ProductViewModel,action:()->Unit) {
+        val parent=model.viewModelScope.coroutineContext.job
+        val previous=parent.children.toSet()
+        action()
+        compose.waitUntil(5_000) {
+            // IO completion can post the ViewModel continuation back to Android Main.
+            shadowOf(Looper.getMainLooper()).idle()
+            parent.children.none {it !in previous}
+        }
+        compose.waitForIdle()
+    }
+
+    private fun withSettings(test:(ProductViewModel)->Unit) = HttpsFixture().use {peer ->
+        val app=RuntimeEnvironment.getApplication() as TestApp
+        shadowOf(app).declareComponentUnbindable(ComponentName(app,SoundQLibraryService::class.java))
+        peer.server.dispatcher=object:Dispatcher() {
+            override fun dispatch(request:RecordedRequest)=when(request.url.encodedPath) {
+                "/api/v1/library"->MockResponse.Builder().body("""{"tracks":[],"total":0,"limit":${request.url.queryParameter("limit")},"offset":0}""").build()
+                "/api/v1/auth/logout"->MockResponse.Builder().code(204).build()
+                else->MockResponse.Builder().code(404).build()
+            }
+        }
+        AppGraph(app,peer.endpoint,peer.client,MemoryStore()).use {graph ->
+            app.graph=graph
+            assertTrue(graph.session.accept(graph.session.beginIntent(),SecretTokens("a","r","A")))
+            val model=compose.runOnIdle {ProductViewModel(app)}
+            val mounted=mutableStateOf(true)
+            try {
+                compose.setContent {if(mounted.value)ProductApp(model)}
+                compose.onNodeWithContentDescription("Settings").performClick()
+                test(model)
+            } finally {
+                compose.runOnIdle {mounted.value=false};compose.waitForIdle();model.viewModelScope.cancel()
+            }
+        }
     }
 }
