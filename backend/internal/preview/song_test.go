@@ -147,13 +147,32 @@ func TestSongResponses(t *testing.T) {
 	})
 	t.Run("failed encoder is not a complete song", func(t *testing.T) {
 		song := func(ctx context.Context, key string, out *songWriter) error {
-			_ = write(10.5, audio)(ctx, key, out)
+			// Close enough to the end that a successful encoder would be padded.
+			_ = write(10.5, audio[:len(audio)-10*songPacketBytes])(ctx, key, out)
 			return errPreviewAcquisition
 		}
-		shape := full.bytes()
-		reply := postSong(t, serve(song).URL, songKey, lengthFull)
-		if got, err := body(reply); err == nil && len(got) != shape {
-			t.Fatalf("short body accepted: %d of %d", len(got), shape)
+		if got, err := body(postSong(t, serve(song).URL, songKey, lengthFull)); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("got %d bytes, %v", len(got), err)
+		}
+	})
+	t.Run("a skipped segment stops the encoder", func(t *testing.T) {
+		for _, log := range [][]string{
+			{"[hls] Segment 7 of playlist 0 failed too many ", "times, skipping\n"},
+			{"[https] Stream ends prematurely at 26038, should be 52076\n"},
+		} {
+			ctx, cancel := context.WithCancel(context.Background())
+			gaps := songGaps{cancel: cancel}
+			// Recovered on a second try, so nothing is missing.
+			_, _ = gaps.Write([]byte("[hls] keepalive request failed, retrying with new connection\n[hls] Failed to open segment 7 of playlist 0\n"))
+			if ctx.Err() != nil {
+				t.Fatal("a retried segment ended the song")
+			}
+			for _, part := range log {
+				_, _ = gaps.Write([]byte(part))
+			}
+			if ctx.Err() == nil {
+				t.Fatalf("missed %q", log)
+			}
 		}
 	})
 	t.Run("nothing playable", func(t *testing.T) {

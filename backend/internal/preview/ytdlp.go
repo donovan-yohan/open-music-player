@@ -94,7 +94,7 @@ func (p ytdlpPreview) fetch(ctx context.Context, key string) ([]byte, error) {
 	}
 	defer closeEgress()
 	receipt := previewReceipt{cancel: cancel}
-	ran := p.runSupervised(ctx, dir, previewComplete, p.executable, p.args(selection, source, key, proxy), &receipt, "")
+	ran := p.runSupervised(ctx, dir, previewComplete, p.executable, p.args(selection, source, key, proxy), &receipt, nil, "")
 	if receipt.overflow || egress.refused.Load() {
 		return nil, errPreviewAcquisition
 	}

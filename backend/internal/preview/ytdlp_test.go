@@ -455,6 +455,7 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 	var mu sync.Mutex
 	var transferred int64
 	var holdTail <-chan struct{}
+	var missing string // One path the origin no longer has.
 	var tailReached chan<- struct{}
 	hits := map[string]int{}
 	fileServer := http.FileServer(http.Dir(hls))
@@ -485,7 +486,12 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 		}
 		mu.Lock()
 		release, reached := holdTail, tailReached
+		gone := missing == r.URL.Path
 		mu.Unlock()
+		if gone {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.URL.Path == "/audio4.m4s" && release != nil {
 			select {
 			case reached <- struct{}{}:
@@ -648,6 +654,44 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 		if got := decodedFrames(t, ffmpeg, body); got != shape.frames {
 			t.Fatalf("decoded %d frames, want %d", got, shape.frames)
 		}
+		assertNoPreviewWork(t, root)
+	})
+	t.Run("SongWithAMissingSegmentIsNotComplete", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("TMPDIR", root)
+		// Unlike the shim above, this one leaves stderr to the adapter.
+		songFF := previewPythonShim(t, python, "gap-ffmpeg", `
+import os, sys
+args=sys.argv[1:]
+i=args.index('-i')
+args[i:i]=['-ca_file',`+strconv.Quote(cert)+`]
+os.environ['SSL_CERT_FILE']=`+strconv.Quote(cert)+`
+os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
+`)
+		adapter := ytdlpPreview{executable: tool, ffmpeg: songFF, dial: func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", local.Listener.Addr().String())
+		}}
+		s := httptest.NewServer(&Catalog{active: make(chan struct{}, maxConcurrent), fetch: adapter.fetch, song: adapter.streamSong})
+		defer s.Close()
+		shape, _ := newSongShape(60)
+		// Two seconds is inside the shortfall that finish would fill with silence.
+		for _, path := range []string{"", "/audio14.m4s"} {
+			mu.Lock()
+			missing = path
+			mu.Unlock()
+			reply := postSong(t, s.URL, "https://www.youtube.com/watch?v=abcdefghijk", lengthFull)
+			body, err := io.ReadAll(reply.Body)
+			reply.Body.Close()
+			if reply.StatusCode != 200 || reply.ContentLength != int64(shape.bytes()) {
+				t.Fatalf("missing %q: HTTP %d, length %d", path, reply.StatusCode, reply.ContentLength)
+			}
+			if path == "" && (err != nil || len(body) != shape.bytes()) || path != "" && !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("missing %q: %d of %d bytes, %v", path, len(body), shape.bytes(), err)
+			}
+		}
+		mu.Lock()
+		missing = ""
+		mu.Unlock()
 		assertNoPreviewWork(t, root)
 	})
 	t.Run("ShortMuxedStereoFallbackWithoutPadding", func(t *testing.T) {

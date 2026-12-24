@@ -267,7 +267,7 @@ func (p ytdlpPreview) streamSong(ctx context.Context, key string, out *songWrite
 	selection := previewSelection(u, source)
 	args := append(p.selectionArgs(selection, source, proxy, "abr~128"), "--simulate", "--print", "%(.{extractor_key,id,webpage_url,duration,url,protocol})j", "--", key)
 	receipt := songReceipt{cancel: cancel}
-	if !p.runSupervised(ctx, dir, ".song-probed", p.executable, args, &receipt, "") || egress.refused.Load() {
+	if !p.runSupervised(ctx, dir, ".song-probed", p.executable, args, &receipt, nil, "") || egress.refused.Load() {
 		return errPreviewAcquisition
 	}
 	target, err := selection.songTarget(receipt.buf.Bytes(), source)
@@ -280,7 +280,7 @@ func (p ytdlpPreview) streamSong(ctx context.Context, key string, out *songWrite
 	}
 	out.begin(shape)
 	// Nested HTTPS requests (HLS) still use the same guarded CONNECT.
-	ff := []string{"-nostdin", "-xerror", "-protocol_whitelist", "https,tls,tcp,crypto,httpproxy", "-tls_verify", "1", "-rw_timeout", "4000000", "-probesize", "131072", "-analyzeduration", "1000000", "-threads", "1", "-format_whitelist", "mov,matroska,mp3,aac,ogg,flac,hls,mpegts"}
+	ff := []string{"-nostdin", "-loglevel", "warning", "-xerror", "-protocol_whitelist", "https,tls,tcp,crypto,httpproxy", "-tls_verify", "1", "-rw_timeout", "4000000", "-probesize", "131072", "-analyzeduration", "1000000", "-threads", "1", "-format_whitelist", "mov,matroska,mp3,aac,ogg,flac,hls,mpegts"}
 	if strings.HasPrefix(target.Protocol, "m3u8") {
 		ff = append(ff, "-f", "hls")
 	}
@@ -288,7 +288,7 @@ func (p ytdlpPreview) streamSong(ctx context.Context, key string, out *songWrite
 		"-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-threads", "1", "-filter_threads", "1",
 		"-ar", strconv.Itoa(onDemandRate), "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k",
 		"-write_xing", "0", "-id3v2_version", "0", "-write_id3v1", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1")
-	if !p.runSupervised(ctx, dir, ".song-complete", p.ffmpeg, ff, out, proxy) || egress.refused.Load() {
+	if !p.runSupervised(ctx, dir, ".song-complete", p.ffmpeg, ff, out, &songGaps{cancel: cancel}, proxy) || egress.refused.Load() {
 		return errPreviewAcquisition
 	}
 	return nil
@@ -307,10 +307,32 @@ func (s *songReceipt) Write(data []byte) (int, error) {
 	return s.buf.Write(data)
 }
 
+// songGaps stops the encoder when it leaves out part of the source. FFmpeg skips
+// an HLS segment it cannot open and still exits successfully, so its log is the
+// only sign that the song has a hole.
+type songGaps struct {
+	tail   []byte
+	cancel context.CancelFunc
+}
+
+var songGapMessages = [][]byte{[]byte("failed too many times, skipping"), []byte("Stream ends prematurely")}
+
+func (s *songGaps) Write(data []byte) (int, error) {
+	s.tail = append(s.tail, data...)
+	for _, message := range songGapMessages {
+		if bytes.Contains(s.tail, message) {
+			s.cancel()
+		}
+	}
+	// A message can arrive in two writes.
+	s.tail = append(s.tail[:0], s.tail[max(0, len(s.tail)-64):]...)
+	return len(data), nil
+}
+
 // runSupervised keeps a shell as the process-group leader until the group has
 // been signaled, so a numeric group ID is never signaled after its leader is
 // reaped. The program and its arguments are positional, not shell source.
-func (p ytdlpPreview) runSupervised(ctx context.Context, dir, receipt, executable string, args []string, stdout io.Writer, proxy string) bool {
+func (p ytdlpPreview) runSupervised(ctx context.Context, dir, receipt, executable string, args []string, stdout, stderr io.Writer, proxy string) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -335,7 +357,8 @@ wait "$!" && : > "$receipt"`
 		// exits. The response write deadline bounds that wait.
 		cmd.WaitDelay = songTransferTimeout
 	}
-	cmd.Stdout = stdout // stderr goes to the null device; never surface diagnostics.
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr // Nil is the null device. Never surface diagnostics.
 	runErr := cmd.Run()
 	return ctx.Err() == nil && completedPreview(runErr, filepath.Join(dir, receipt))
 }
