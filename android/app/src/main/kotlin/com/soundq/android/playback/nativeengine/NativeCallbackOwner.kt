@@ -54,6 +54,8 @@ internal data class NativeCallbackSnapshot(
     val naturalEndVersion: Int = 0,
     val speedMin: Double = 1.0, val speedMax: Double = 1.0,
     val naturalHandoff: NativeNaturalHandoffReceipt? = null, val naturalHandoffPending: Long = 0,
+    /** False when a poll missed the renderer. Its decks then read as not ready while audio plays on. */
+    val coherent: Boolean = true,
 ) {
     companion object {
         private fun naturalEnd(root: JSONObject, deck: JSONObject): NativeNaturalEndReceipt? {
@@ -104,7 +106,7 @@ internal data class NativeCallbackSnapshot(
                 root.optLong("naturalHandoffToken").takeIf { ordinarySample && it > 0 }?.let {
                     NativeNaturalHandoffReceipt(it, root.optLong("naturalHandoffFrom"), root.optLong("naturalHandoffTo"),
                         root.optLong("naturalHandoffEndCount"), root.optLong("naturalHandoffFirstFrame"))
-                }, if (ordinarySample) root.optLong("naturalHandoffPending") else 0)
+                }, if (ordinarySample) root.optLong("naturalHandoffPending") else 0, root.optBoolean("coherent", true))
         }
     }
 }

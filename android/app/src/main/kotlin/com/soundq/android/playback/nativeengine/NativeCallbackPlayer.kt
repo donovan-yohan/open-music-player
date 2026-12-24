@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 private const val QUEUED_LEAD_MS = 15_000L
+private const val UNKNOWN_BYTES_PER_SECOND = 24_000.0
 
 internal class DeckReadinessExpired : IllegalStateException("Audio deck did not become ready")
 
@@ -3043,6 +3044,10 @@ internal class NativeCallbackPlayer(
         if (deck.ready && desiredSeek != null) seekNative(requireNotNull(desiredSeek))
         if (playback != Player.STATE_ENDED) playback = if (deck.ready) Player.STATE_READY else Player.STATE_BUFFERING
         val awaitingSeek = seekAwaitingObservation()
+        if (snapshot.coherent) (growingSource as? ServerAudioTransfer)?.let { transfer ->
+            val seconds = selected()?.let(::duration)?.takeIf { it > 0 }?.div(1000.0) ?: (transfer.length / UNKNOWN_BYTES_PER_SECOND)
+            transfer.observeDeck(deck.ready, awaitingSeek, intent, transfer.length / seconds * deck.speed)
+        }
         val eof = !awaitingSeek && (seekEnd || deck.eofCount > eofCount)
         // The renderer's generic EOF can arrive ahead of the structural ACK.
         // Defer spending it until we can attribute it, but keep legacy behavior

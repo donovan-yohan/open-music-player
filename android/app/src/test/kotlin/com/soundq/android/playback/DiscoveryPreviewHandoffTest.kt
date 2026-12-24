@@ -1785,6 +1785,40 @@ class DiscoveryPreviewHandoffTest {
         }
     }
 
+    @Test fun aSongThatRunsDryWaitsForACushionAndShowsThatItIsWaiting() = songRunsDry(silent = true)
+    @Test fun aPollThatMissedTheRendererStartsNoWait() = songRunsDry(silent = false)
+
+    private fun songRunsDry(silent: Boolean) {
+        Fixture().use { f ->
+            f.ordinary()
+            f.app.previewFrames = 240L * 44_100 // 8,192 bytes last 240 seconds, so 60 bytes are under two seconds.
+            f.hw.previewStillGrowing = true
+            f.hw.previewStarved = true
+            val body = SteppedPreviewBody(60, 600)
+            f.app.previewBody = body
+            try {
+                assertTrue(f.await(f.preview("A")))
+                f.drain("A plays and wants more") { f.player.isPlaying && f.hw.fillsWaiting == 1 }
+                val transfer = f.hw.previewLoads.single().source
+                fun received() = transfer.javaClass.getDeclaredField("available").apply { isAccessible = true }.getLong(transfer)
+                synchronized(f.hw) { // one poll must see both
+                    f.hw.coherent = silent
+                    f.hw.holdPreview = true // its audio is used up, if the poll can tell
+                }
+                f.drain("the wait is shown") { f.projection.state.value.let { it.preparing && !it.isPlaying && it.error == null } }
+                body.steps[0].countDown()
+                f.drain("a little more audio arrived") { received() == 4_156L }
+                if (!silent) { assertEquals(4_156L, transfer.awaitBytes(4_100)); return }
+                assertEquals("one more second must not start playback", 4_096L, transfer.awaitBytes(4_100))
+                assertTrue(transfer.waitingForFile)
+                body.steps[1].countDown()
+                f.drain("the cushion arrived") { transfer.awaitBytes(4_100) == 4_756L }
+                f.hw.holdPreview = false
+                f.drain("A plays on") { f.projection.state.value.let { it.title == "A" && it.isPlaying && !it.preparing } }
+            } finally { body.steps.forEach { it.countDown() } }
+        }
+    }
+
     @Test fun brokenSongDownloadRestoresTheQueueWithAnError() {
         Fixture().use { f ->
             val rows = f.ordinary()
@@ -3114,6 +3148,7 @@ class PreviewHandoffApplication : SoundQApplication() {
     @Volatile internal var rotate = false
     @Volatile internal var previewFrames = 1000L
     @Volatile internal var holdPreviewTail: CountDownLatch? = null
+    @Volatile internal var previewBody: mockwebserver3.MockResponseBody? = null
     @Volatile internal var failSave = false
     override fun onCreate() {
         graph = AppGraph(this, fixture.endpoint, fixture.client, store = object : SessionStore {
@@ -3157,7 +3192,7 @@ class PreviewHandoffApplication : SoundQApplication() {
                         if (rotate && bearer == "Bearer a") MockResponse.Builder().code(401).build()
                         else MockResponse.Builder().addHeader("Content-Type", "audio/mpeg").addHeader("X-SoundQ-Preview-Sample-Rate", 44100)
                             .addHeader("X-SoundQ-Preview-Frames", previewFrames).run {
-                                holdPreviewTail?.let { body(HeldPreviewBody(it)) } ?: body("fixture")
+                                (previewBody ?: holdPreviewTail?.let(::HeldPreviewBody))?.let { body(it) } ?: body("fixture")
                             }.build()
                     }
                     else -> MockResponse.Builder().code(404).build()
@@ -3182,6 +3217,19 @@ private class HeldPreviewBody(private val release: CountDownLatch) : mockwebserv
         sink.write(ByteArray(4_096)).flush()
         release.await(20, TimeUnit.SECONDS)
         sink.write(ByteArray(4_096)).flush()
+    }
+}
+
+/** Half of an 8,192-byte song, then each step when released, then the rest with the last one. */
+private class SteppedPreviewBody(vararg private val sizes: Int) : mockwebserver3.MockResponseBody {
+    val steps = List(sizes.size + 1) { CountDownLatch(1) }
+    override val contentLength = 8_192L
+    override fun writeTo(sink: okio.BufferedSink) {
+        sink.write(ByteArray(4_096)).flush()
+        (sizes.toList() + (4_096 - sizes.sum())).forEachIndexed { index, size ->
+            steps[index].await(20, TimeUnit.SECONDS)
+            sink.write(ByteArray(size)).flush()
+        }
     }
 }
 
@@ -3264,7 +3312,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     @Volatile var beforeRecovery: (() -> Unit)? = null
     @Synchronized fun publishHealthyOutput() { outputError = 0 }
     @Synchronized fun breakOutput() { outputError = 1; decks[0].playing = false }
-    private var coherent = true
+    @Volatile internal var coherent = true
     private var generationOffset = 0L
     override fun open() = 1L
     @Synchronized override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long): Boolean {

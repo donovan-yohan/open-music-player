@@ -105,7 +105,7 @@ internal fun openPreviewTransfer(input: DiscoveryPreviewInput, directory: File):
         val spool = EncodedSpool.anonymous(directory)
         try {
             val calls = DiscoveryCalls().apply { track(input::cancel) }
-            return ServerAudioTransfer(spool, length, PreviewBytes(input), calls, input::checkCurrent)
+            return ServerAudioTransfer(spool, length, PreviewBytes(input), calls, checkCurrent = input::checkCurrent)
                 .also { it.start(); handedOff = true }
         } finally { if (!handedOff) spool.close() }
     } finally { if (!handedOff) input.close() }
@@ -125,11 +125,16 @@ private class PreviewBytes(private val input: DiscoveryPreviewInput) : DataSourc
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class ServerAudioTransfer(
     private val spool: EncodedSpool, length: Long, private val source: DataSource,
-    private val calls: DiscoveryCalls, private val checkCurrent: () -> Unit,
+    private val calls: DiscoveryCalls, private val clock: () -> Long = System::nanoTime, private val checkCurrent: () -> Unit,
 ) : NativePlaybackSource.Growing(spool.descriptor, length) {
     private val monitor = Object()
     private var available = 0L
     private var requested = 0L
+    private var reported = 0L // what the reader was last told; it must never shrink
+    private var starved = false // its last request had to wait for the network
+    private var hold: Hold? = null
+    private var mayHold = true
+    private var cushionSeconds = FIRST_CUSHION_SECONDS
     @Volatile private var retired = false
     @Volatile private var receipt: EncodedReceipt? = null
     @Volatile var failed = false
@@ -180,7 +185,36 @@ internal class ServerAudioTransfer(
     }
 
     override val waitingForFile get() = synchronized(monitor) {
-        !failed && !retired && requested > available
+        !failed && !retired && (requested > available || holding())
+    }
+
+    /** Playback ran dry at [from]. New bytes stay unreported until enough have arrived to play on. */
+    private class Hold(val from: Long, val since: Long, val bytesPerSecond: Double, val cushion: Double)
+
+    /** Under the monitor. */
+    private fun holding(): Boolean {
+        val h = hold ?: return false
+        val gained = available - h.from
+        val seconds = (clock() - h.since) / 1e9
+        // Is the rest due, at the speed measured since playback stopped, before it would be played?
+        val inTime = (length - available) * seconds <= gained * ((length - h.from) / h.bytesPerSecond)
+        if (available == length || gained >= h.cushion ||
+            gained >= h.bytesPerSecond * SMALLEST_CUSHION_SECONDS && (inTime || seconds >= LONGEST_HOLD_SECONDS)) hold = null
+        return hold != null
+    }
+
+    /** Main, for each poll of the audible deck. The first sound and a seek start on their first page.
+     * Only running dry after that waits for a cushion, and each time for a larger one. */
+    fun observeDeck(ready: Boolean, seeking: Boolean, playing: Boolean, bytesPerSecond: Double) = synchronized(monitor) {
+        when {
+            seeking -> { hold = null; mayHold = true; cushionSeconds = FIRST_CUSHION_SECONDS }
+            ready -> if (hold == null) mayHold = true
+            playing && mayHold && starved -> {
+                mayHold = false
+                hold = Hold(available, clock(), bytesPerSecond, cushionSeconds * bytesPerSecond)
+                cushionSeconds = minOf(cushionSeconds * 2, LARGEST_CUSHION_SECONDS)
+            }
+        }
     }
 
     override fun awaitBytes(minimum: Long): Long {
@@ -191,8 +225,10 @@ internal class ServerAudioTransfer(
                 // Record the current demand, not a high-water mark: a new Seek can
                 // supersede a blocked fill with one already inside the prefix.
                 requested = minimum
-                if (!failed && !retired && available < minimum) monitor.wait(25)
-                available
+                starved = available < minimum
+                if (!failed && !retired && (available < minimum || holding())) monitor.wait(25)
+                if (!holding()) reported = available
+                reported
             }
             requireCurrent()
             if (failed) -1 else result
@@ -212,5 +248,12 @@ internal class ServerAudioTransfer(
         writer.join()
         spool.close()
         return true
+    }
+
+    private companion object {
+        const val SMALLEST_CUSHION_SECONDS = 2.0
+        const val FIRST_CUSHION_SECONDS = 8.0
+        const val LARGEST_CUSHION_SECONDS = 32.0
+        const val LONGEST_HOLD_SECONDS = 30.0
     }
 }

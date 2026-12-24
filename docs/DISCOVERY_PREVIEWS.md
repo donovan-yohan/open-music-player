@@ -42,6 +42,13 @@ direct server deployment, unset both variables and restart to disable previews.
 Set the on-demand mode only on a deployment permitted to fetch and serve those
 songs in full.
 
+### Slow links in the Android app
+
+A streamed song or preview starts on its first second of audio. If it later runs
+out, the app shows buffering and waits until the rest should arrive in time, or
+until eight seconds are ready (then 16, then 32 on later waits). After 30 seconds
+of waiting it settles for two seconds of audio. A seek starts on the first second again.
+
 ## Source keys
 
 `GET /api/v1/discovery/search` may include `previewSourceUrl` on a `results[]`
