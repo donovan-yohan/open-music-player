@@ -195,6 +195,37 @@ val LocalMediaRowCompactMetadata=staticCompositionLocalOf {false}
     }
 }
 
+/** Names the rows beneath it. With [onClick] it also opens the full list and shows an arrow in the row action column. */
+@Composable fun SoundQSectionHeading(label:String,modifier:Modifier=Modifier,detail:String?=null,onClick:(()->Unit)?=null,
+    trailing:(@Composable ()->Unit)?=null) {
+    val interactions=remember {androidx.compose.foundation.interaction.MutableInteractionSource()}
+    val focused by interactions.collectIsFocusedAsState()
+    Row(modifier.fillMaxWidth().heightIn(min=SoundQ.sizes.target).background(SoundQ.colors.surface).mediaRowBottomRule()
+        .then(if(onClick==null)Modifier else Modifier.soundQCellFocus(focused)
+            .clickable(interactions,LocalIndication.current,role=Role.Button,onClick=onClick)),
+        verticalAlignment=Alignment.CenterVertically) {
+        Text(label,Modifier.weight(1f).padding(start=SoundQ.spacing.gutter,end=SoundQ.spacing.medium,top=SoundQ.spacing.small,bottom=SoundQ.spacing.small)
+            .semantics {heading()},style=SoundQ.typography.section,color=SoundQ.colors.muted)
+        detail?.let {Text(it,Modifier.padding(end=if(onClick==null&&trailing==null)SoundQ.spacing.gutter else 0.dp),
+            style=SoundQ.typography.caption,color=SoundQ.colors.muted)}
+        if(onClick!=null)Box(Modifier.size(SoundQ.sizes.target),contentAlignment=Alignment.Center) {
+            SoundQIcon(SoundQIcon.Arrow,null,mirrored(),tint=SoundQ.colors.primary)
+        }
+        trailing?.invoke()
+    }
+}
+
+/** One tappable line of plain text, such as a past search. Rows touch; the rule belongs to the target. */
+@Composable fun SoundQTextRow(text:String,onClick:()->Unit,modifier:Modifier=Modifier) {
+    val interactions=remember {androidx.compose.foundation.interaction.MutableInteractionSource()}
+    val focused by interactions.collectIsFocusedAsState()
+    Box(modifier.fillMaxWidth().heightIn(min=56.dp).background(SoundQ.colors.background).mediaRowBottomRule().soundQCellFocus(focused)
+        .clickable(interactions,LocalIndication.current,role=Role.Button,onClick=onClick)
+        .padding(horizontal=SoundQ.spacing.gutter,vertical=SoundQ.spacing.medium),contentAlignment=Alignment.CenterStart) {
+        Text(text,style=SoundQ.typography.body,color=SoundQ.colors.text)
+    }
+}
+
 /** The import this row started. Idle and Failed offer Add; Unknown offers the caller's check. */
 enum class SoundQRowImport(val label:String?) {
     Idle(null),Active("Adding to Library"),Complete("Added to Library"),Failed("Import failed"),Unknown("Import status unknown")

@@ -20,18 +20,18 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.tooling.preview.Preview
 
-@Composable fun SoundQIconButton(icon: SoundQIcon, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, selected: Boolean = false, outlined: Boolean = true) {
-    SoundQIconButtonContent(label,onClick,modifier,enabled,selected,outlined) {tint->SoundQIcon(icon,null,tint=tint)}
+@Composable fun SoundQIconButton(icon: SoundQIcon, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, selected: Boolean = false, outlined: Boolean = true, container: Color = SoundQ.colors.background) {
+    SoundQIconButtonContent(label,onClick,modifier,enabled,selected,outlined,container) {tint->SoundQIcon(icon,null,tint=tint)}
 }
 @Composable fun SoundQIconButton(icon: SoundQPlayerIcon, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, selected: Boolean = false, outlined: Boolean = true) {
     SoundQIconButtonContent(label,onClick,modifier,enabled,selected,outlined) {tint->SoundQIcon(icon,null,tint=tint)}
 }
-@Composable private fun SoundQIconButtonContent(label:String,onClick:()->Unit,modifier:Modifier,enabled:Boolean,selected:Boolean,outlined:Boolean,content:@Composable (Color)->Unit) {
+@Composable private fun SoundQIconButtonContent(label:String,onClick:()->Unit,modifier:Modifier,enabled:Boolean,selected:Boolean,outlined:Boolean,container:Color=SoundQ.colors.background,content:@Composable (Color)->Unit) {
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
     val colors = SoundQ.colors
     val motion=SoundQ.motion.selection
-    val background by key(colors) { animateColorAsState(if (selected) colors.raised else colors.background, tween(motion.durationMillis, easing = motion.easing), label = "selection") }
+    val background by key(colors) { animateColorAsState(if (selected) colors.raised else container, tween(motion.durationMillis, easing = motion.easing), label = "selection") }
     val chrome=if(outlined)Modifier.border(SoundQ.sizes.border,if(focused)colors.focus else if(selected)colors.primary else colors.border)
         else Modifier.soundQCellFocus(focused)
     Box(modifier.sizeIn(minWidth = SoundQ.sizes.target, minHeight = SoundQ.sizes.target)

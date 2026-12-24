@@ -1,7 +1,9 @@
 package com.soundq.android
 
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import mockwebserver3.*
 import org.junit.Assert.*
@@ -84,13 +86,16 @@ class DiscoverRowImportJourneyTest {
             compose.waitUntil(10000){compose.onAllNodesWithText("Recent searches").fetchSemanticsNodes().isNotEmpty()}
             captureListeningStage("row-import-headings")
             val root=compose.onRoot().fetchSemanticsNode().boundsInRoot
-            val heading=compose.onNodeWithText("Recent searches").fetchSemanticsNode().boundsInRoot
-            val recent=compose.onNode(hasText(query) and !hasSetTextAction(),useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+            fun text(value:String)=compose.onNode(hasText(value) and !hasSetTextAction() and
+                SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult),useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+            val heading=text("Recent searches");val recent=text(query);val releases=text("New releases")
             val clear=compose.onNodeWithContentDescription("Clear search history").fetchSemanticsNode().boundsInRoot
-            val releases=compose.onNodeWithText("New releases").fetchSemanticsNode().boundsInRoot
+            val field=compose.onNodeWithContentDescription("Clear search").fetchSemanticsNode().boundsInRoot
+            assertEquals("text starts at the page gutter",with(compose.density){20.dp.toPx()},heading.left-root.left,1f)
             assertEquals("heading and recent row",recent.left,heading.left,1f)
             assertEquals("both headings",heading.left,releases.left,1f)
             assertEquals("clear reaches the edge",root.right,clear.right,1f)
+            assertEquals("both X buttons share a column",field.center.x,clear.center.x,1f)
         } finally {server.dispatcher=fallback;app.graph.session.retire()}
     }
 }
