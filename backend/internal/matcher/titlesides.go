@@ -14,15 +14,17 @@ var (
 	divider = regexp.MustCompile(`\s+[-–—]+\s*|\s*[-–—]+\s+|\s*(?:\||//)\s*`)
 
 	// Text that opens a quote or bracket and has not closed it yet.
-	unclosed = regexp.MustCompile(`(?:^|[\s)\]】])["“\'‘’][^"”\'’]*$|[(\[{【「『][^)\]}】」』]*$`)
+	unclosed = regexp.MustCompile(`(?:^|[\s)\]】])["“\'‘’][^"”\'’]*$|[(（\[{【「『][^)）\]}】」』]*$`)
 
-	bracketed = regexp.MustCompile(`\s*[(\[{【][^)\]}】]*[)\]}】]`)
+	bracketed = regexp.MustCompile(`\s*[(（\[{【][^)）\]}】]*[)）\]}】]`)
 	// A side that only describes the upload, as in "Song by Artist - Lyrics".
-	uploadLabel    = regexp.MustCompile(`^(?:official |full |with |eng(?:lish)? )*(?:lyrics?|lyric video|music video|video|audio|karaoke)$`)
+	uploadLabel = regexp.MustCompile(`^(?:official |full |with |eng(?:lish)? )*(?:lyrics?|lyric video|music video|video|mv|m v|audio|karaoke)$`)
+	// A video label after a name, as in "Song - Artist MV".
+	videoLabel     = regexp.MustCompile(`(?i)\s+(?:official\s+)?(?:mv|m/v|music\s+video)\s*$`)
 	trailingCredit = regexp.MustCompile(`(?i)\s+(?:feat\.?|ft\.?|featuring)\s.*$`)
 	uploaderNoise  = regexp.MustCompile(`(?i)\s*(?:-\s*topic|vevo|official(?:\s+(?:channel|youtube(?:\s+channel)?))?)\s*$`)
 	quoted         = regexp.MustCompile("^[\"“「『]([^\"”」』]+)[\"”」』]$")
-	versionLabel   = regexp.MustCompile(`(?i)\b(?:remix|edit|mix|version|ver|cover|live|acoustic|instrumental|karaoke|slowed|reverb|sped|speed|nightcore|bootleg|flip|rework|mashup|vip|demo|extended|clean|explicit|remaster(?:ed)?|feat|ft|lyrics?)\b`)
+	versionLabel   = regexp.MustCompile(`(?i)\b(?:remix|edit|mix|version|ver|cover|live|acoustic|instrumental|karaoke|slowed|reverb|sped|speed|nightcore|bootleg|flip|rework|mashup|vip|demo|extended|clean|explicit|remaster(?:ed)?|feat|ft|lyrics?|letra)\b|フル|歌詞`)
 )
 
 // TitleSides holds the text before and after the divider in an upload title.
@@ -68,6 +70,7 @@ func (s TitleSides) Names(artistSecond bool) (artist, song string) {
 		song += " " + strings.TrimSpace(label)
 		return ""
 	})
+	artist = videoLabel.ReplaceAllString(artist, "")
 	if credit := trailingCredit.FindString(artist); credit != "" {
 		artist = strings.TrimSuffix(artist, credit)
 		song += " " + strings.TrimSpace(credit)
@@ -87,7 +90,8 @@ func NameKey(value string) string {
 		value = name
 	}
 	value = uploaderNoise.ReplaceAllString(value, "")
-	if bare := textfold.Words(trailingCredit.ReplaceAllString(bracketed.ReplaceAllString(value, ""), "")); bare != "" {
+	bare := videoLabel.ReplaceAllString(bracketed.ReplaceAllString(value, ""), "")
+	if bare = textfold.Words(trailingCredit.ReplaceAllString(bare, "")); bare != "" {
 		return bare
 	}
 	return textfold.Words(value)

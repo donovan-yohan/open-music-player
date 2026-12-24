@@ -27,6 +27,11 @@ func TestParseTitleArtistOrder(t *testing.T) {
 		{"ROSALÍA (Cap.1 - Augurio) - Malamente", "", "ROSALÍA (Cap.1 - Augurio)", "Malamente"},
 		{"Lemon/ Kenshi Yonezu - lyrics [Kanji, Romaji, ENG]", "", "", "Lemon/ Kenshi Yonezu - lyrics [Kanji, Romaji, ENG]"},
 		{"Oasis | Wonderwall - Live at Wembley", "Oasis", "Oasis", "Wonderwall - Live at Wembley"},
+		{"廻廻奇譚 - Eve MV", "Eve", "Eve", "廻廻奇譚"},
+		{"廻廻奇譚 - Eve MV(Live Film ver)", "Eve", "Eve", "廻廻奇譚 (Live Film ver)"},
+		{"涙そうそう - 夏川りみ（フル）", "夏川りみ", "夏川りみ", "涙そうそう （フル）"},
+		{"Canción del mariachi- Antonio Banderas (letra)", "Antonio Banderas", "Antonio Banderas", "Canción del mariachi (letra)"},
+		{"Eve - 廻廻奇譚 MV", "Eve", "Eve", "廻廻奇譚 MV"},
 		{"TANUKI - 腕の中でDancin'", "Artzie Music", "TANUKI", "腕の中でDancin'"},
 	} {
 		got := ParseTitle(tc.title, tc.known)
