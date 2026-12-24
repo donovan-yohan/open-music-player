@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+
+	"github.com/openmusicplayer/backend/internal/romaji"
 )
 
 var ErrTrackAlreadyInLibrary = errors.New("track already in library")
@@ -63,6 +65,7 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 		argIndex++
 	}
 	// Use full-text search for search queries (sanitized; see buildPrefixTSQuery).
+	searchJoin, directFirst := "", ""
 	if opts.Search != "" {
 		tsQuery := buildPrefixTSQuery(opts.Search)
 		if tsQuery == "" {
@@ -74,10 +77,31 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 		// Search covers both the canonical track text and the caller's per-user
 		// metadata override (issue #344), so a renamed track is findable by either
 		// its edited name or the original noisy one.
-		baseCondition += " AND to_tsvector('english', COALESCE(t.title, '') || ' ' || COALESCE(t.artist, '') || ' ' || COALESCE(t.album, '')" +
-			" || ' ' || COALESCE(tmo.title, '') || ' ' || COALESCE(tmo.artist, '') || ' ' || COALESCE(tmo.album, '')) @@ to_tsquery('english', $" + itoa(argIndex) + ")"
+		// Matching in subqueries lets each part use its index.
+		query := " @@ to_tsquery('english', $" + itoa(argIndex) + ")"
+		matches := `
+			SELECT id AS track_id, TRUE AS direct FROM tracks WHERE ` + searchVector(trackSearchText) + query + `
+			UNION ALL
+			SELECT o.track_id, TRUE FROM track_metadata_overrides o JOIN tracks t ON t.id = o.track_id
+			WHERE o.user_id = $1 AND ` + searchVector("COALESCE(t.title, '') || ' ' || COALESCE(t.artist, '') || ' ' || COALESCE(t.album, '')"+
+			" || ' ' || COALESCE(o.title, '') || ' ' || COALESCE(o.artist, '') || ' ' || COALESCE(o.album, '')") + query
 		args = append(args, tsQuery)
 		argIndex++
+		if romajiQuery := romaji.Query(opts.Search, ""); romajiQuery != "" {
+			param := "$" + itoa(argIndex)
+			matches += `
+			UNION ALL
+			SELECT m.track_id, FALSE FROM (` + trackRomajiMatches(param) + `) m
+			UNION ALL
+			SELECT r.track_id, FALSE FROM track_romaji r
+			JOIN tracks t ON t.id = r.track_id
+			JOIN track_metadata_overrides o ON o.track_id = r.track_id AND o.user_id = r.user_id
+			WHERE r.user_id = $1 AND r.keys @@ ` + param + `::tsquery AND r.source = ` + overrideRomajiText
+			args = append(args, romajiQuery)
+			argIndex++
+			directFirst = "matched.direct DESC, "
+		}
+		searchJoin = "JOIN (SELECT track_id, bool_or(direct) AS direct FROM (" + matches + ") hits GROUP BY track_id) matched ON matched.track_id = ul.track_id"
 	}
 
 	if opts.MBVerified != nil {
@@ -183,8 +207,9 @@ func (r *LibraryRepository) GetUserLibrary(ctx context.Context, userID uuid.UUID
 		JOIN tracks t ON ul.track_id = t.id
 		LEFT JOIN track_analysis ta ON ta.track_id = t.id
 		LEFT JOIN track_metadata_overrides tmo ON tmo.track_id = t.id AND tmo.user_id = ul.user_id
+		` + searchJoin + `
 		WHERE ` + baseCondition + `
-		ORDER BY ` + orderBy + `, ul.track_id ASC
+		ORDER BY ` + directFirst + orderBy + `, ul.track_id ASC
 		LIMIT $` + itoa(argIndex) + ` OFFSET $` + itoa(argIndex+1)
 
 	args = append(args, opts.Limit, opts.Offset)

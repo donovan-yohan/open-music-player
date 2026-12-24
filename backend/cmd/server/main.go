@@ -40,6 +40,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/radioenrichment"
 	"github.com/openmusicplayer/backend/internal/reccobeats"
 	"github.com/openmusicplayer/backend/internal/research"
+	"github.com/openmusicplayer/backend/internal/romaji/indexer"
 	"github.com/openmusicplayer/backend/internal/search"
 	"github.com/openmusicplayer/backend/internal/stems"
 	"github.com/openmusicplayer/backend/internal/storage"
@@ -553,7 +554,12 @@ func queueAnalyzerRepairBatch(ctx context.Context, repairs analyzerMaintenancePr
 	return queued, skipped, failures
 }
 
-func main() { os.Exit(runServer()) }
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == indexer.ChildFlag {
+		os.Exit(indexer.Child(os.Stdin, os.Stdout))
+	}
+	os.Exit(runServer())
+}
 
 func runServer() int { return runServerWithPrivateLibraryFixture(nil) }
 
@@ -1170,6 +1176,10 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		defer stopEnrichment()
 		log.Info(ctx, "Background radio enrichment enabled", nil)
 	}
+
+	romajiCtx, stopRomaji := context.WithCancel(ctx)
+	defer stopRomaji()
+	go indexer.Run(romajiCtx, db.NewRomajiRepository(database), log)
 
 	// Graceful shutdown handling
 	shutdownComplete := make(chan struct{})

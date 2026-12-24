@@ -568,8 +568,6 @@ func (db *DB) Migrate() error {
 		WHERE is_source_sync AND status IN ('resolving', 'importing');
 
 
-	CREATE INDEX IF NOT EXISTS idx_tracks_fulltext ON tracks USING GIN (to_tsvector('english', COALESCE(title, '') || ' ' || COALESCE(artist, '') || ' ' || COALESCE(album, '')));
-
 	ALTER TABLE tracks ADD COLUMN IF NOT EXISTS source_url TEXT;
 	ALTER TABLE tracks ADD COLUMN IF NOT EXISTS source_type VARCHAR(50);
 	ALTER TABLE tracks ADD COLUMN IF NOT EXISTS storage_key VARCHAR(500);
@@ -1354,6 +1352,39 @@ func (db *DB) Migrate() error {
 		updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
 		CONSTRAINT chk_research_user_runtime_slots_active_runs CHECK (active_run_count >= 0)
 	);
+
+	-- Search text without accents, so "beyonce" finds "Beyoncé". It must agree with
+	-- textfold.Fold, which folds what people type. Frozen like the functions above:
+	-- idx_tracks_search is built from its results, so a change needs a new function
+	-- and a new index.
+	CREATE OR REPLACE FUNCTION omp_search_fold(value TEXT)
+	RETURNS TEXT
+	LANGUAGE SQL
+	IMMUTABLE
+	PARALLEL SAFE
+	AS $$
+		SELECT CASE WHEN octet_length(value) = char_length(value) THEN lower(value)
+			ELSE replace(replace(replace(replace(translate(
+				normalize(regexp_replace(normalize(lower(value), NFKD), '[\u0300-\u036f]', '', 'g'), NFC),
+				'øłđðı', 'olddi'), 'ß', 'ss'), 'æ', 'ae'), 'œ', 'oe'), 'þ', 'th')
+		END
+	$$;
+	CREATE INDEX IF NOT EXISTS idx_tracks_search ON tracks USING GIN (to_tsvector('english', omp_search_fold(COALESCE(title, '') || ' ' || COALESCE(artist, '') || ' ' || COALESCE(album, ''))));
+	DROP INDEX IF EXISTS idx_tracks_fulltext; -- the same index before folding
+
+	-- Romaji search keys, written in the background by internal/romaji/indexer. A
+	-- NULL user_id is the track's own names; otherwise it is that user's override.
+	-- source is the text the keys came from, so keys for old names never match.
+	CREATE TABLE IF NOT EXISTS track_romaji (
+		track_id BIGINT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+		user_id UUID,
+		source TEXT NOT NULL,
+		version INTEGER NOT NULL,
+		keys TSVECTOR NOT NULL,
+		UNIQUE NULLS NOT DISTINCT (track_id, user_id),
+		FOREIGN KEY (user_id, track_id) REFERENCES track_metadata_overrides(user_id, track_id) ON DELETE CASCADE
+	);
+	CREATE INDEX IF NOT EXISTS idx_track_romaji_keys ON track_romaji USING GIN (keys);
 
 	-- Single-row environment marker (issue #407). protected = TRUE means "this
 	-- database holds human-owned data": automated test helpers and teardown
