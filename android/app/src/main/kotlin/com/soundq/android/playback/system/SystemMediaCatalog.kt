@@ -23,7 +23,8 @@ internal class SystemMediaCatalog(private val session:AccountSession,
         session.checkScope(scope)
         val offset=page*size
         if(device || !session.remoteCurrent(scope)) {
-            val rows=local(scope).filter {query.isBlank() || it.title.contains(query,true) || it.artist.contains(query,true) || it.album.contains(query,true)}
+            val text=foldSearchText(query)
+            val rows=local(scope).filter {query.isBlank() || listOf(it.title,it.artist,it.album).any {field->foldSearchText(field).contains(text)}}
             val selected=rows.drop(offset).take(size).map {SystemTrack(it,true)}
             accept(scope,selected);return SystemPage(selected,rows.size)
         }

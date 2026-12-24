@@ -242,7 +242,7 @@ func (r *PlaylistRepository) GetByUserID(ctx context.Context, userID uuid.UUID, 
 	}
 
 	// Single query with window function for total count (eliminates separate COUNT query).
-	// $2 is the case-insensitive name filter ("" => match all).
+	// $2 is the case- and accent-insensitive name filter ("" => match all).
 	selectQuery := `
 		SELECT p.id, p.user_id, p.name, p.description, p.cover_url, p.is_public, p.created_at, p.updated_at,
 			   COALESCE(COUNT(t.id), 0) as track_count,
@@ -253,7 +253,7 @@ func (r *PlaylistRepository) GetByUserID(ctx context.Context, userID uuid.UUID, 
 		LEFT JOIN tracks t ON pt.track_id = t.id
 		  AND (t.private_owner_id IS NULL OR (NOT p.is_public AND t.private_owner_id = p.user_id))
 		WHERE p.user_id = $1
-		  AND ($2 = '' OR p.name ILIKE '%' || $2 || '%')
+		  AND ($2 = '' OR omp_search_fold(p.name) LIKE '%' || omp_search_fold($2) || '%')
 		GROUP BY p.id
 		ORDER BY ` + orderColumn + ` ` + direction + `, p.id ASC
 		LIMIT $3 OFFSET $4

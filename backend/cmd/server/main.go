@@ -40,6 +40,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/radioenrichment"
 	"github.com/openmusicplayer/backend/internal/reccobeats"
 	"github.com/openmusicplayer/backend/internal/research"
+	"github.com/openmusicplayer/backend/internal/romaji/indexer"
 	"github.com/openmusicplayer/backend/internal/search"
 	"github.com/openmusicplayer/backend/internal/stems"
 	"github.com/openmusicplayer/backend/internal/storage"
@@ -553,7 +554,12 @@ func queueAnalyzerRepairBatch(ctx context.Context, repairs analyzerMaintenancePr
 	return queued, skipped, failures
 }
 
-func main() { os.Exit(runServer()) }
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == indexer.ChildFlag {
+		os.Exit(indexer.Child(os.Stdin, os.Stdout))
+	}
+	os.Exit(runServer())
+}
 
 func runServer() int { return runServerWithPrivateLibraryFixture(nil) }
 
@@ -698,6 +704,22 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// candidates. Hint-only — it never blocks, rejects, reorders, or delays a
 	// download, and a nil source is the documented off state.
 	discoveryConfig.AcousticBrainzHints = analysisRepo
+	discoveryConfig.TitleJudgeTimeout = cfg.SearchTitleModelTimeout
+	if judge := discovery.NewDecisionTitleJudge(discovery.DecisionTitleJudgeConfig{
+		Enabled: cfg.SearchTitleModelEnabled,
+		BaseURL: cfg.SearchTitleModelBaseURL,
+		Model:   cfg.SearchTitleModel,
+		APIKey:  cfg.SearchTitleModelAPIKey,
+	}); judge != nil {
+		discoveryConfig.TitleJudge = judge
+	}
+	if redisCache != nil {
+		discoveryConfig.TitleCache = redisCache.Interactive()
+	}
+	log.Info(ctx, "Initialized search title model", map[string]interface{}{
+		"enabled": discoveryConfig.TitleJudge != nil,
+		"model":   cfg.SearchTitleModel,
+	})
 	discoveryService := discovery.NewDefaultServiceWithConfig(discoveryConfig)
 	researchRuntime, err := newResearchRuntime(cfg, database, discoveryService, appMetrics)
 	if err != nil {
@@ -1170,6 +1192,10 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		defer stopEnrichment()
 		log.Info(ctx, "Background radio enrichment enabled", nil)
 	}
+
+	romajiCtx, stopRomaji := context.WithCancel(ctx)
+	defer stopRomaji()
+	go indexer.Run(romajiCtx, db.NewRomajiRepository(database), log)
 
 	// Graceful shutdown handling
 	shutdownComplete := make(chan struct{})

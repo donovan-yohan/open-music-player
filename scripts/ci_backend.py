@@ -64,6 +64,7 @@ REQUIRED = {
     "internal/playlistimport": {"TestAssociateItemSourceEntriesBatchesBackfillAndRollsBackConflicts"},
     "internal/queue": {"TestRedisQueueAtomicMutations"},
     "internal/research": {"TestPostgresVariantAssignmentPersistsAcrossRetryAndRecovery"},
+    "internal/romaji/indexer": {"TestRomajiSearch"},
     "internal/search": {"TestUnifiedSearchReturnsSectionedBody"},
     "internal/stems": {"TestQueueAgainstRedisEnqueuesDedupesAndBackpressures"},
 }

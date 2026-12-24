@@ -32,6 +32,7 @@ RUN uv sync --frozen --extra live --no-dev \
     && chown -R appuser:appuser /opt/candidate-assembly
 
 COPY --from=server-builder /server /app/server
+COPY --from=server-builder /src/backend/THIRD_PARTY_NOTICES.txt /usr/share/licenses/soundq/THIRD_PARTY_NOTICES.txt
 RUN chown appuser:appuser /app/server
 
 ENV PATH=/opt/candidate-assembly/.venv/bin:$PATH \

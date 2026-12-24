@@ -248,6 +248,25 @@ func TestLoadMetadataLLMExplicitEnable(t *testing.T) {
 	}
 }
 
+func TestLoadSearchTitleModel(t *testing.T) {
+	for _, name := range []string{"ENABLED", "BASE_URL", "API_KEY", "TIMEOUT_MS"} {
+		t.Setenv("SEARCH_TITLE_MODEL_"+name, "")
+	}
+	t.Setenv("SEARCH_TITLE_MODEL", "")
+	cfg := Load()
+	if cfg.SearchTitleModelEnabled || cfg.SearchTitleModelBaseURL != "https://api.commandcode.ai/provider/v1" ||
+		cfg.SearchTitleModel != "typesafe/jev" || cfg.SearchTitleModelTimeout != 900*time.Millisecond {
+		t.Fatalf("unexpected defaults: enabled=%v base=%q model=%q timeout=%s", cfg.SearchTitleModelEnabled, cfg.SearchTitleModelBaseURL, cfg.SearchTitleModel, cfg.SearchTitleModelTimeout)
+	}
+	t.Setenv("SEARCH_TITLE_MODEL_ENABLED", "true")
+	t.Setenv("SEARCH_TITLE_MODEL", "subquadratic/subq-snap-1.3")
+	t.Setenv("SEARCH_TITLE_MODEL_API_KEY", " fixture ")
+	cfg = Load()
+	if !cfg.SearchTitleModelEnabled || cfg.SearchTitleModel != "subquadratic/subq-snap-1.3" || cfg.SearchTitleModelAPIKey != "fixture" {
+		t.Fatal("explicit search title model settings were not loaded")
+	}
+}
+
 func TestLoadSourceQualityLLMDisabledByDefault(t *testing.T) {
 	withUnsetSourceQualityLLMEnv(t)
 
