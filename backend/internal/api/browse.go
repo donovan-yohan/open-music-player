@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -24,6 +26,9 @@ type BrowseHandlers struct {
 	popularity *listenbrainz.PopularityService
 	sources    recordingSourceFinder
 }
+
+// Installed apps stop waiting for response headers after ten seconds.
+const recordingSourceBudget = 8 * time.Second
 
 // recordingSourceFinder looks for a recording its catalog entry does not link.
 type recordingSourceFinder interface {
@@ -145,15 +150,19 @@ func (h *BrowseHandlers) GetRecordingSource(w http.ResponseWriter, r *http.Reque
 		writeErrorResponse(w, http.StatusServiceUnavailable, "RECORDING_SOURCE_UNAVAILABLE", "recording source lookup is unavailable")
 		return
 	}
-	source, err := h.mbClient.GetRecordingSource(r.Context(), id)
+	ctx, cancel := context.WithTimeout(r.Context(), recordingSourceBudget)
+	defer cancel()
+	source, err := h.mbClient.GetRecordingSource(ctx, id)
 	if err != nil {
 		writeErrorResponse(w, http.StatusServiceUnavailable, "RECORDING_SOURCE_UNAVAILABLE", "recording source lookup is unavailable")
 		return
 	}
 	sourceURL := source.URL
-	// Most new recordings have no source link in the catalog yet.
-	if sourceURL == nil && source.Audio && h.sources != nil {
-		if found := h.sources.FindRecordingSource(r.Context(), discovery.RecordingFacts{Title: source.Title, Artists: source.Artists, LengthMs: source.LengthMs}); found != "" {
+	// Most new recordings have no source link in the catalog yet. A versioned
+	// one is not searched for: providers cannot confirm which take they hold.
+	searchable := source.Audio && (source.Version == "" || strings.EqualFold(source.Version, "explicit"))
+	if sourceURL == nil && searchable && h.sources != nil {
+		if found := h.sources.FindRecordingSource(ctx, discovery.RecordingFacts{Title: source.Title, Artists: source.Artists, LengthMs: source.LengthMs}); found != "" {
 			sourceURL = &found
 		}
 	}

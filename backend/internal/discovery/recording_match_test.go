@@ -1,6 +1,11 @@
 package discovery
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+)
 
 func TestSelectRecordingMatch(t *testing.T) {
 	facts := RecordingFacts{Title: "Moony Eyes (feat. Such)", Artists: []string{"rejection"}, LengthMs: 246000}
@@ -26,6 +31,16 @@ func TestSelectRecordingMatch(t *testing.T) {
 		{"same title by another artist", []Candidate{row(a, "Moony eyes", "Ionela Luntrasu", "", 246000)}, ""},
 		{"artist name inside a longer name", []Candidate{row(a, "Moony eyes", "rejections club", "", 246000)}, ""},
 		{"different length", []Candidate{row(a, "Moony Eyes", "rejection", "", 163000)}, ""},
+		{"length at the tolerance", []Candidate{row(a, "Moony Eyes", "rejection", "", 249000)}, url(a)},
+		{"length past the tolerance", []Candidate{row(a, "Moony Eyes", "rejection", "", 249001)}, ""},
+		{"artist upload without a length", []Candidate{row(a, "Moony Eyes", "rejection", "", 0)}, ""},
+		{"instrumental after a bare credit", []Candidate{row(a, "rejection - Moony Eyes ft. Such (Instrumental)", "rejection", "", 246000)}, ""},
+		{"karaoke after a bare credit", []Candidate{row(a, "rejection - Moony Eyes ft. Such (Karaoke Version)", "", "Sing King", 246000)}, ""},
+		{"remix after a bare credit", []Candidate{row(a, "Moony Eyes feat. Such (Dyako Remix)", "rejection", "", 245000)}, ""},
+		{"instrumental inside the credit", []Candidate{row(a, "Moony Eyes (feat. Such - Instrumental)", "rejection", "", 246000)}, ""},
+		{"live after a bare credit", []Candidate{row(a, "Moony Eyes ft. Such - Live", "rejection", "", 246000)}, ""},
+		{"cover that names the original", []Candidate{row(a, "rejection - Moony Eyes", "Vitamin String Quartet", "", 246000)}, ""},
+		{"not downloadable", []Candidate{{Provider: "youtube", SourceURL: url(a), Title: "Moony Eyes", Artist: "rejection", DurationMs: 246000}}, ""},
 		{"no results", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,8 +53,60 @@ func TestSelectRecordingMatch(t *testing.T) {
 	if got := selectRecordingMatch(remix, []Candidate{row(a, "rejection feat.Such - Moony Eyes (Dyako Remix)", "", "Ryuu Music", 236000)}); got != url(a) {
 		t.Fatalf("requested remix: %q", got)
 	}
-	unmeasured := RecordingFacts{Title: "海", Artists: []string{"夜"}}
-	if got := selectRecordingMatch(unmeasured, []Candidate{row(a, "夜 - 海", "", "Reuploads", 1000), row(b, "海", "夜", "", 200000)}); got != url(b) {
-		t.Fatalf("recording without a length: %q", got)
+	for _, tc := range []struct{ wanted, offered string }{
+		{"Moony Eyes feat. Such (Dyako Remix)", "Moony Eyes feat. Such"},
+		{"Prelude in C minor", "Prelude in C♯ minor"},
+		{"❤️", "☀️"},
+	} {
+		facts := RecordingFacts{Title: tc.wanted, Artists: []string{"rejection"}, LengthMs: 246000}
+		if got := selectRecordingMatch(facts, []Candidate{row(a, tc.offered, "rejection", "", 246000)}); got != "" {
+			t.Fatalf("%q matched %q", tc.wanted, tc.offered)
+		}
+		if got := selectRecordingMatch(facts, []Candidate{row(a, tc.wanted, "rejection", "", 246000)}); got != url(a) {
+			t.Fatalf("%q did not match itself", tc.wanted)
+		}
 	}
+	if got := selectRecordingMatch(RecordingFacts{Title: "海", Artists: []string{"夜"}, LengthMs: 200000}, []Candidate{row(a, "海", "夜", "", 200000)}); got != url(a) {
+		t.Fatalf("title without case: %q", got)
+	}
+}
+
+type recordingSearchProvider struct {
+	name   string
+	search func(context.Context, string, int) ([]Candidate, error)
+}
+
+func (p recordingSearchProvider) Name() string { return p.name }
+func (p recordingSearchProvider) Search(ctx context.Context, query string, limit int) ([]Candidate, error) {
+	return p.search(ctx, query, limit)
+}
+
+func TestFindRecordingSourceKeepsAMatchWhenAnotherProviderStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		searches := 0
+		service := NewService(ServiceConfig{DefaultProviders: []string{"youtube", "soundcloud"}, Providers: []Provider{
+			recordingSearchProvider{"youtube", func(_ context.Context, query string, limit int) ([]Candidate, error) {
+				searches++
+				if query != "rejection Moony Eyes" || limit != recordingMatchLimit {
+					t.Errorf("query=%q limit=%d", query, limit)
+				}
+				return []Candidate{{Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=aaaaaaaaaaa", Title: "Moony Eyes", Artist: "rejection", DurationMs: 246000, Downloadable: true}}, nil
+			}},
+			recordingSearchProvider{"soundcloud", func(ctx context.Context, _ string, _ int) ([]Candidate, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}},
+		}})
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		started := time.Now()
+		facts := RecordingFacts{Title: "Moony Eyes", Artists: []string{"rejection"}, LengthMs: 246000}
+		if got := service.FindRecordingSource(ctx, facts); got != "https://www.youtube.com/watch?v=aaaaaaaaaaa" || time.Since(started) > 3*time.Second {
+			t.Fatalf("got %q after %s", got, time.Since(started))
+		}
+		facts.LengthMs = 0
+		if got := service.FindRecordingSource(ctx, facts); got != "" || searches != 1 {
+			t.Fatalf("unmeasured recording: %q after %d searches", got, searches)
+		}
+	})
 }

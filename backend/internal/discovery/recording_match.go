@@ -4,7 +4,6 @@ import (
 	"context"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
@@ -13,7 +12,6 @@ import (
 )
 
 const (
-	recordingMatchTimeout = 12 * time.Second
 	// Each YouTube Music row costs a detail read. Stay under its shared slots so
 	// one tap reads them together instead of queueing a second round.
 	recordingMatchLimit     = 4
@@ -23,8 +21,9 @@ const (
 var (
 	// These describe the upload, not the performance. Any other suffix, such as
 	// Live, Sped Up or a remix credit, stays in the title and prevents a match.
-	uploadSuffix  = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:official\s+)?(?:music\s+video|lyrics?\s+video|video|audio|visuali[sz]er|lyrics?|m/?v|hd|hq|4k)\s*[)\]]`)
-	featureCredit = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:feat|ft|featuring)\b\.?[^)\]]*[)\]]|\s+(?:feat|ft|featuring)\b\.?\s.*$`)
+	uploadSuffix = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:official\s+)?(?:music\s+video|lyrics?\s+video|video|audio|visuali[sz]er|lyrics?|m/?v|hd|hq|4k)\s*[)\]]`)
+	// A guest credit ends at a bracket or dash, so a version label after it stays.
+	featureCredit = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:feat|ft|featuring)\b\.?[^()\[\]–—|-]*[)\]]|\s+(?:feat|ft|featuring)\b\.?\s[^()\[\]–—|-]*`)
 	channelSuffix = regexp.MustCompile(`(?i)(?:\s+-\s+topic|vevo)$`)
 	titleDivider  = regexp.MustCompile(`\s+[-–—|]\s+`)
 	artistDivider = regexp.MustCompile(`(?i)\s*(?:,|&|;|/|\s+x\s+|\s+and\s+|\s+(?:feat|ft|featuring)\b\.?)\s*`)
@@ -40,12 +39,11 @@ type RecordingFacts struct {
 // FindRecordingSource searches providers for one catalog recording and returns
 // its canonical source key, or "" when no result carries the same artist, title
 // and length. A near miss is not returned: it may be a cover or another version.
+// The search returns what it has when ctx ends.
 func (s *Service) FindRecordingSource(ctx context.Context, facts RecordingFacts) string {
-	if matchText(facts.Title) == "" || len(facts.Artists) == 0 || matchText(facts.Artists[0]) == "" {
+	if matchText(facts.Title) == "" || facts.LengthMs <= 0 || len(facts.Artists) == 0 || matchText(facts.Artists[0]) == "" {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, recordingMatchTimeout)
-	defer cancel()
 	found := s.SearchSources(ctx, facts.Artists[0]+" "+facts.Title, nil, recordingMatchLimit)
 	return selectRecordingMatch(facts, found.Results)
 }
@@ -67,14 +65,13 @@ func selectRecordingMatch(facts RecordingFacts, candidates []Candidate) string {
 // recordingMatchRank is zero for any result that is not the same recording.
 // The artist's own upload outranks a reupload; provider order settles ties.
 func recordingMatchRank(facts RecordingFacts, candidate Candidate) int {
-	if !candidate.Downloadable {
+	// Titles often omit that a take is live or instrumental. Length is the only
+	// fact that separates them, so an unmeasured recording never matches.
+	if !candidate.Downloadable || facts.LengthMs <= 0 || candidate.DurationMs <= 0 {
 		return 0
 	}
-	measured := facts.LengthMs > 0 && candidate.DurationMs > 0
-	if measured {
-		if delta := facts.LengthMs - candidate.DurationMs; delta > recordingMatchTolerance || delta < -recordingMatchTolerance {
-			return 0
-		}
+	if delta := facts.LengthMs - candidate.DurationMs; delta > recordingMatchTolerance || delta < -recordingMatchTolerance {
+		return 0
 	}
 	want := recordingTitle(facts.Title)
 	title := recordingTitle(candidate.Title)
@@ -87,13 +84,10 @@ func recordingMatchRank(facts RecordingFacts, candidate Candidate) int {
 		return 0
 	}
 	if creditsArtist(candidate.Artist, artist) || creditsArtist(candidate.Uploader, artist) {
-		if measured {
-			return 3
-		}
 		return 2
 	}
-	// Someone else's upload needs both the artist in its title and a matching length.
-	if prefixed && measured {
+	// Someone else's upload must name this artist in its title and no other in its credit.
+	if prefixed && strings.TrimSpace(candidate.Artist) == "" {
 		return 1
 	}
 	return 0
@@ -116,12 +110,15 @@ func recordingTitle(title string) string {
 	return matchText(featureCredit.ReplaceAllString(uploadSuffix.ReplaceAllString(title, ""), ""))
 }
 
-// matchText keeps letters, digits and combining marks so scripts without case
-// still compare exactly; punctuation and spacing vary between catalogs.
+// matchText keeps letters, digits, combining marks, accidentals and pictographs,
+// so C♯ is not C; other punctuation and spacing vary between catalogs.
 func matchText(value string) string {
 	var out strings.Builder
 	for _, r := range norm.NFKC.String(strings.ToLower(value)) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) {
+		if r == '♯' {
+			r = '#'
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || unicode.Is(unicode.So, r) || r == '#' {
 			out.WriteRune(r)
 		}
 	}

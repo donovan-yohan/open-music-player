@@ -140,6 +140,9 @@ func TestRecordingSourceSearchesOnlyWhenTheCatalogHasNoLink(t *testing.T) {
 		{"found", `{"id":"` + sourceTestMBID + `","video":false,"relations":[]` + facts, found, `"` + found + `"`, 1},
 		{"not found", `{"id":"` + sourceTestMBID + `","video":false,"relations":[]` + facts, "", "null", 1},
 		{"video", `{"id":"` + sourceTestMBID + `","video":true,"relations":[]` + facts, found, "null", 0},
+		{"live take", `{"id":"` + sourceTestMBID + `","disambiguation":"live, 2024-05-01","video":false,"relations":[]` + facts, found, "null", 0},
+		{"linked live take", `{"id":"` + sourceTestMBID + `","disambiguation":"live, 2024-05-01","video":false,"relations":` + linked + facts, found, `"https://soundcloud.com/fixture/exact-track"`, 0},
+		{"explicit", `{"id":"` + sourceTestMBID + `","disambiguation":"explicit","video":false,"relations":[]` + facts, found, `"` + found + `"`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			searches := 0

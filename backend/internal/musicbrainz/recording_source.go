@@ -37,6 +37,9 @@ type RecordingSource struct {
 	Title    string
 	Artists  []string // Credited names in order.
 	LengthMs int
+	// Version is the catalog's note on which take this is, such as "live" or
+	// "remix". Style guidance keeps it out of the title.
+	Version string
 }
 
 // GetRecordingSource returns a canonical audio source only when the exact
@@ -70,6 +73,7 @@ func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*Recordi
 	var facts struct {
 		Title        string `json:"title"`
 		Length       int    `json:"length"`
+		Version      string `json:"disambiguation"`
 		Video        *bool  `json:"video"`
 		ArtistCredit []struct {
 			Name string `json:"name"`
@@ -79,6 +83,7 @@ func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*Recordi
 		return nil, fmt.Errorf("invalid recording facts: %w", err)
 	}
 	result.Title, result.LengthMs = facts.Title, facts.Length
+	result.Version = strings.TrimSpace(facts.Version)
 	result.Audio = facts.Video != nil && !*facts.Video
 	for _, credit := range facts.ArtistCredit {
 		result.Artists = append(result.Artists, credit.Name)
