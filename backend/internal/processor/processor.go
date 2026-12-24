@@ -268,6 +268,7 @@ type TrackMetadata struct {
 	PreselectedMBID  string
 	Raw              map[string]interface{}
 	Cleanup          deterministicCleanup
+	candidateArtist  string              // artist the search result showed, before provider info replaces it
 	publicLyricProof *providerLyricProof // set only from the successful yt-dlp info file
 }
 
@@ -284,6 +285,8 @@ func (p *Processor) downloadAndStore(ctx context.Context, job *download.Download
 		DurationMs: job.DurationMs,
 		SourceURL:  job.URL,
 		SourceType: job.SourceType,
+
+		candidateArtist: job.Artist,
 		Raw: map[string]interface{}{
 			"candidate_id":   job.CandidateID,
 			"source_id":      job.SourceID,
@@ -707,7 +710,7 @@ func applyDeterministicCleanup(metadata *TrackMetadata) deterministicCleanup {
 		RawTitle:  metadata.Title,
 		RawArtist: metadata.Artist,
 	}
-	parsed := matcher.ParseTitle(metadata.Title)
+	parsed := matcher.ParseTitle(metadata.Title, metadata.candidateArtist, metadata.Uploader)
 	cleanup.Method = parsed.Method
 	cleanup.Title = firstNonEmpty(parsed.DisplayTrack, parsed.Track)
 	cleanup.Artist = parsed.Artist

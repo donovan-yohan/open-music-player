@@ -151,6 +151,18 @@ domain concept moves or a new production harness becomes canonical.
   Linux host gateway. Set `SOURCE_QUALITY_LLM_BASE_URL` explicitly for a
   tailnet or other remote provider; never commit a remote endpoint or secret.
 
+### Search Title Cleanup
+
+- Title splitting shared with imports: `backend/internal/matcher/titlesides.go`.
+- Search cleanup, optional model and ordering:
+  `backend/internal/discovery/title_cleanup.go`, `title_judge.go`,
+  `query_rank.go`.
+- Guardrail: the provider's title stays in `metadata.originalTitle`. A title
+  that nothing can settle is shown as uploaded.
+- Guardrail: the model is off by default and only sees titles the uploader name
+  and the rest of the page cannot settle. Failures and timeouts never fail a
+  search. Do not put several titles in one model request; accuracy drops.
+
 ### Private Agent Research Gateway
 
 - Handler and bounded capability state: `backend/internal/discovery/agent_tools.go`.

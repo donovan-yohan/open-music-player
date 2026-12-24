@@ -79,6 +79,15 @@ type Config struct {
 	SourceQualityLLMTimeout time.Duration
 	SourceQualityLLMAPIKey  string
 
+	// Search title model. It settles artist and song order for the few search
+	// results that free evidence cannot. Off unless enabled with a key. APIKey is
+	// a secret and must never be logged or returned to callers.
+	SearchTitleModelEnabled bool
+	SearchTitleModelBaseURL string
+	SearchTitleModel        string
+	SearchTitleModelTimeout time.Duration
+	SearchTitleModelAPIKey  string
+
 	// Private agent research gateway. The route is registered only with a
 	// service token. Firecrawl remains optional and is never needed by normal
 	// deterministic discovery.
@@ -272,6 +281,12 @@ func Load() *Config {
 		SourceQualityLLMModel:   sourceQualityLLMModel,
 		SourceQualityLLMTimeout: parseDurationMsEnv("SOURCE_QUALITY_LLM_TIMEOUT_MS", 1500*time.Millisecond),
 		SourceQualityLLMAPIKey:  strings.TrimSpace(os.Getenv("OLLAMA_API_KEY")),
+
+		SearchTitleModelEnabled: parseBoolEnv("SEARCH_TITLE_MODEL_ENABLED", false),
+		SearchTitleModelBaseURL: strings.TrimSpace(getEnvOrDefault("SEARCH_TITLE_MODEL_BASE_URL", "https://api.commandcode.ai/provider/v1")),
+		SearchTitleModel:        strings.TrimSpace(getEnvOrDefault("SEARCH_TITLE_MODEL", "typesafe/jev")),
+		SearchTitleModelTimeout: parseDurationMsEnv("SEARCH_TITLE_MODEL_TIMEOUT_MS", 900*time.Millisecond),
+		SearchTitleModelAPIKey:  strings.TrimSpace(os.Getenv("SEARCH_TITLE_MODEL_API_KEY")),
 
 		AgentServiceToken: strings.TrimSpace(os.Getenv("OMP_AGENT_SERVICE_TOKEN")),
 		FirecrawlAPIKey:   strings.TrimSpace(os.Getenv("FIRECRAWL_API_KEY")),
