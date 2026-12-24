@@ -12,6 +12,9 @@ import (
 var (
 	alteredUpload = regexp.MustCompile(`\b(?:slowed|reverb|sped up|speed up|nightcore|8d|bass boosted|karaoke|instrumental|cover|covered|reaction|reacts?|tutorial|lesson|how to play|mashup|remix|bootleg|live|loop|\d+ hours?|teaser|trailer)\b`)
 
+	// A word that can be read as Japanese syllables, such as "kakeru".
+	romajiWord = regexp.MustCompile(`^(?:(?:[kgstdnhbpmr]y|sh|ch|ts|kk|tt|pp|ss|[kgsztdnhbpmyrwjf])?[aeiou]|n)+$`)
+
 	queryFiller = map[string]bool{
 		"a": true, "an": true, "and": true, "audio": true, "by": true, "feat": true, "featuring": true, "ft": true,
 		"of": true, "official": true, "song": true, "the": true, "video": true,
@@ -25,7 +28,8 @@ func rankByQuery(query string, items []Candidate) []Candidate {
 	if len(items) < 2 || len(words) == 0 {
 		return items
 	}
-	queryText := textfold.Words(query)
+	queryText := " " + textfold.Words(query) + " "
+	romaji := looksRomaji(words)
 	type ranked struct {
 		item    Candidate
 		match   int
@@ -36,13 +40,13 @@ func rankByQuery(query string, items []Candidate) []Candidate {
 		text := textfold.Words(item.Title + " " + item.Artist + " " + item.Uploader)
 		rows[i] = ranked{item: item, match: wordMatch(words, text)}
 		// Romaji cannot be compared with Japanese script, so trust the provider.
-		if isLatin(queryText) && !isLatin(textfold.Words(item.Title)) {
-			rows[i].match = 2
-		} else if isLatin(queryText) && !isLatin(textfold.Words(item.Artist)) {
-			rows[i].match = min(2, rows[i].match+1)
+		if romaji && !isLatin(textfold.Words(item.Title)) {
+			rows[i].match = len(words)
+		} else if romaji && !isLatin(textfold.Words(item.Artist)) {
+			rows[i].match = min(len(words), rows[i].match+1)
 		}
 		for _, label := range alteredUpload.FindAllString(textfold.Words(item.Title), -1) {
-			if !strings.Contains(queryText, label) {
+			if !strings.Contains(queryText, " "+label+" ") {
 				rows[i].altered = true
 			}
 		}
@@ -75,7 +79,7 @@ func queryWords(query string) []string {
 	return words
 }
 
-// wordMatch is 2 when every word appears, 1 when at least half do, else 0.
+// wordMatch counts the words that appear in text.
 func wordMatch(words []string, text string) int {
 	found := 0
 	padded := " " + text
@@ -85,13 +89,20 @@ func wordMatch(words []string, text string) int {
 			found++
 		}
 	}
-	switch {
-	case found == len(words):
-		return 2
-	case found*2 >= len(words):
-		return 1
+	return found
+}
+
+// looksRomaji reports whether most of the query can be read as Japanese. One
+// longer word is required, because short English words such as "me" also fit.
+func looksRomaji(words []string) bool {
+	fit, long := 0, false
+	for _, word := range words {
+		if romajiWord.MatchString(word) {
+			fit++
+			long = long || len(word) >= 5
+		}
 	}
-	return 0
+	return long && fit*2 > len(words)
 }
 
 func isLatin(text string) bool {

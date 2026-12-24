@@ -115,7 +115,7 @@ func (m *Matcher) MBClient() *musicbrainz.Client {
 // Match attempts to find a MusicBrainz match for the given track metadata
 func (m *Matcher) Match(ctx context.Context, metadata TrackMetadata) (*MatchOutput, error) {
 	// Parse the title to extract artist and track info
-	parsed := ParseTitle(metadata.Title)
+	parsed := ParseTitle(metadata.Title, metadata.Artist, metadata.Uploader)
 
 	// If no artist was parsed from title, prefer the provider/deterministic artist
 	// and then fall back to the channel/uploader name.

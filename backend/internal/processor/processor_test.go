@@ -1554,6 +1554,14 @@ func TestApplyDeterministicCleanupKeepsSearchArtistForSongFirstTitle(t *testing.
 	}
 }
 
+func TestApplyDeterministicCleanupUsesProviderArtistForSongFirstTitle(t *testing.T) {
+	metadata := &TrackMetadata{Title: "Live Forever - Oasis", Artist: "Oasis", Uploader: "Music Archive"}
+	applyDeterministicCleanup(metadata)
+	if metadata.Artist != "Oasis" || metadata.Title != "Live Forever" {
+		t.Fatalf("got %q / %q", metadata.Artist, metadata.Title)
+	}
+}
+
 func TestApplyDeterministicCleanupDoesNotUseUploaderWhenTitleIsWeak(t *testing.T) {
 	metadata := &TrackMetadata{
 		Title:    "Cheerleader (Official Music Video)",

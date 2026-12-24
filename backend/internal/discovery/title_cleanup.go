@@ -61,7 +61,7 @@ func tidyTitle(title, uploader string) string {
 	}
 	tidy := titleNoise.ReplaceAllString(title, "")
 	tidy = labelBrackets.ReplaceAllStringFunc(tidy, func(label string) string {
-		if slices.ContainsFunc(strings.Split(strings.Trim(label, " []"), "|"), packaging) {
+		if !matcher.IsVersionLabel(label) && slices.ContainsFunc(strings.Split(strings.Trim(label, " []"), "|"), packaging) {
 			return ""
 		}
 		return label
@@ -69,7 +69,8 @@ func tidyTitle(title, uploader string) string {
 	sections := strings.Split(tidy, "|")
 	kept := sections[:1]
 	for _, section := range sections[1:] {
-		if !packaging(section) {
+		inBracket := strings.LastIndex(kept[len(kept)-1], "[") > strings.LastIndex(kept[len(kept)-1], "]")
+		if inBracket || !packaging(section) {
 			kept = append(kept, section)
 		}
 	}
@@ -91,50 +92,46 @@ func (s *Service) cleanTitles(ctx context.Context, candidates []Candidate) []Can
 	cleaned := make([]Candidate, len(candidates))
 	copy(cleaned, candidates)
 
+	// Rows with their own evidence settle first, so that they vote for the order
+	// they proved and not for the usual one.
 	votes := make(map[string]int) // positive: seen as an artist; negative: seen as a song
-	var open []splitTitle
+	vote := func(artist, song string, weight int) {
+		votes[matcher.NameKey(artist)] += weight
+		votes[matcher.NameKey(song)] -= weight
+	}
+	var open, unsettled []splitTitle
 	for i := range cleaned {
 		candidate := &cleaned[i]
-		if candidate.Artist != "" {
-			votes[matcher.NameKey(candidate.Artist)] += 2
-			votes[matcher.NameKey(candidate.Title)] -= 2
-		}
-		if sides, ok := matcher.SplitTitle(tidyTitle(candidate.Title, candidate.Uploader)); ok {
-			if candidate.Artist == "" {
-				votes[matcher.NameKey(sides.First)]++
-				votes[matcher.NameKey(sides.Second)]--
+		sides, ok := matcher.SplitTitle(tidyTitle(candidate.Title, candidate.Uploader))
+		switch {
+		case candidate.Artist != "":
+			// The provider already named the artist, so only remove a repeat of it.
+			artist := candidate.Artist
+			first, second := matcher.SameName(artist, sides.First), matcher.SameName(artist, sides.Second)
+			if ok && first != second {
+				applyTitle(candidate, sides, second)
+				candidate.Artist = artist
 			}
+			vote(candidate.Artist, candidate.Title, 2)
+		case !ok || metadataStringValue(candidate.Metadata, "discoverySurface") == "youtube_music_songs":
+			// YouTube Music titles never name the artist. A dash there joins the
+			// same title in two languages.
+		default:
+			first, second := matcher.SameName(candidate.Uploader, sides.First), matcher.SameName(candidate.Uploader, sides.Second)
+			if first != second {
+				applyTitle(candidate, sides, second)
+				vote(candidate.Artist, candidate.Title, 2)
+				continue
+			}
+			vote(sides.First, sides.Second, 1)
 			open = append(open, splitTitle{i, sides})
 		}
 	}
-
-	var unsettled []splitTitle
 	for _, item := range open {
-		candidate := &cleaned[item.index]
-		if candidate.Artist != "" {
-			// The provider already named the artist, so only remove a repeat of it.
-			first, second := matcher.SameName(candidate.Artist, item.sides.First), matcher.SameName(candidate.Artist, item.sides.Second)
-			if first != second {
-				artist := candidate.Artist
-				applyTitle(candidate, item.sides, second)
-				candidate.Artist = artist
-			}
-			continue
-		}
-		if metadataStringValue(candidate.Metadata, "discoverySurface") == "youtube_music_songs" {
-			// YouTube Music titles never name the artist. A dash there joins the
-			// same title in two languages.
-			continue
-		}
-		first, second := matcher.SameName(candidate.Uploader, item.sides.First), matcher.SameName(candidate.Uploader, item.sides.Second)
-		if first != second {
-			applyTitle(candidate, item.sides, second)
-			continue
-		}
 		// Compare how the rest of the page uses each side, without this row's own vote.
 		lead := (votes[matcher.NameKey(item.sides.First)] - 1) - (votes[matcher.NameKey(item.sides.Second)] + 1)
 		if lead >= 2 || lead <= -2 {
-			applyTitle(candidate, item.sides, lead < 0)
+			applyTitle(&cleaned[item.index], item.sides, lead < 0)
 			continue
 		}
 		unsettled = append(unsettled, item)

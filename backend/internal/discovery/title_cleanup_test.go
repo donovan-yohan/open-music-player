@@ -93,6 +93,17 @@ func TestCleanTitlesUsesFreeEvidenceFirst(t *testing.T) {
 	}
 }
 
+func TestCleanTitlesVotesForProvenOrder(t *testing.T) {
+	service := NewService(ServiceConfig{})
+	for _, row := range service.cleanTitles(t.Context(), []Candidate{
+		upload("Runner - Alex G", "Alex G"), upload("Runner - Alex G", "someone"),
+	}) {
+		if row.Artist != "Alex G" || row.Title != "Runner" {
+			t.Errorf("got %q / %q", row.Artist, row.Title)
+		}
+	}
+}
+
 func TestCleanTitlesKeepsProviderArtist(t *testing.T) {
 	service := NewService(ServiceConfig{})
 	got := service.cleanTitles(t.Context(), []Candidate{
@@ -210,6 +221,7 @@ func TestTidyTitle(t *testing.T) {
 		{"ROSALÍA Sings Shakira and \"Malamente\" | ELLE", "ELLE", "ROSALÍA Sings Shakira and \"Malamente\""},
 		{"Four Tet - Baby (Official Music Video)", "Four Tet", "Four Tet - Baby (Official Music Video)"},
 		{"Boxplot - Song (Official Audio)", "UKF", "Boxplot - Song"},
+		{"Artist - Song [Live | Artist]", "Artist", "Artist - Song [Live | Artist]"},
 		{"[HD]", "someone", "[HD]"},
 	} {
 		if got := tidyTitle(tc[0], tc[1]); got != tc[2] {
@@ -240,6 +252,10 @@ func TestRankByQuery(t *testing.T) {
 		{"rosalía malamente", []string{"Bizcochito", "ROSALIA MALAMENTE"}, []string{"ROSALIA MALAMENTE", "Bizcochito"}},
 		{"yoru ni kakeru", []string{"夜に駆ける", "Yoru ni Kakeru piano"}, []string{"夜に駆ける", "Yoru ni Kakeru piano"}},
 		{"夜に駆ける", []string{"群青", "YOASOBI「夜に駆ける」"}, []string{"YOASOBI「夜に駆ける」", "群青"}},
+		{"tanuki radiant memories", []string{"Radiant Memories", "群青"}, []string{"Radiant Memories", "群青"}},
+		{"oliver anthony rich men", []string{"Oliver Anthony Rich Men (Live)", "Oliver Anthony Rich Men"}, []string{"Oliver Anthony Rich Men", "Oliver Anthony Rich Men (Live)"}},
+		{"pink floyd comfortably numb", []string{"Pink Floyd", "Pink Floyd Comfortably"}, []string{"Pink Floyd Comfortably", "Pink Floyd"}},
+		{"aimyon kimi wa rock wo kikanai", []string{"Aimyon rock reaction", "君はロックを聴かない"}, []string{"君はロックを聴かない", "Aimyon rock reaction"}},
 		{"live forever", []string{"Live Forever", "Forever"}, []string{"Live Forever", "Forever"}},
 	} {
 		if got := rank(tc.query, tc.in...); !slices.Equal(got, tc.want) {

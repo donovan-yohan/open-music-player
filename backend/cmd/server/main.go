@@ -708,7 +708,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		discoveryConfig.TitleJudge = judge
 	}
 	if redisCache != nil {
-		discoveryConfig.TitleCache = redisCache
+		discoveryConfig.TitleCache = redisCache.Interactive()
 	}
 	log.Info(ctx, "Initialized search title model", map[string]interface{}{
 		"enabled": discoveryConfig.TitleJudge != nil,

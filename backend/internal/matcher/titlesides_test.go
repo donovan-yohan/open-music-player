@@ -1,6 +1,9 @@
 package matcher
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseTitleArtistOrder(t *testing.T) {
 	for _, tc := range []struct {
@@ -23,11 +26,18 @@ func TestParseTitleArtistOrder(t *testing.T) {
 		{"Artist 'Song -stay with me' - Live", "", "Artist 'Song -stay with me'", "Live"},
 		{"ROSALÍA (Cap.1 - Augurio) - Malamente", "", "ROSALÍA (Cap.1 - Augurio)", "Malamente"},
 		{"Lemon/ Kenshi Yonezu - lyrics [Kanji, Romaji, ENG]", "", "", "Lemon/ Kenshi Yonezu - lyrics [Kanji, Romaji, ENG]"},
+		{"Oasis | Wonderwall - Live at Wembley", "Oasis", "Oasis", "Wonderwall - Live at Wembley"},
 		{"TANUKI - 腕の中でDancin'", "Artzie Music", "TANUKI", "腕の中でDancin'"},
 	} {
 		got := ParseTitle(tc.title, tc.known)
 		if got.Artist != tc.artist || got.Track != tc.track {
 			t.Errorf("ParseTitle(%q, %q) = %q / %q, want %q / %q", tc.title, tc.known, got.Artist, got.Track, tc.artist, tc.track)
 		}
+	}
+}
+
+func TestSplitTitleRefusesOversizedInput(t *testing.T) {
+	if _, ok := SplitTitle("[" + strings.Repeat("x - ", 100_000)); ok {
+		t.Fatal("an oversized title was split")
 	}
 }

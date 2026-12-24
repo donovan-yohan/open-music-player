@@ -710,7 +710,7 @@ func applyDeterministicCleanup(metadata *TrackMetadata) deterministicCleanup {
 		RawTitle:  metadata.Title,
 		RawArtist: metadata.Artist,
 	}
-	parsed := matcher.ParseTitle(metadata.Title, metadata.candidateArtist, metadata.Uploader)
+	parsed := matcher.ParseTitle(metadata.Title, metadata.candidateArtist, metadata.Artist, metadata.Uploader)
 	cleanup.Method = parsed.Method
 	cleanup.Title = firstNonEmpty(parsed.DisplayTrack, parsed.Track)
 	cleanup.Artist = parsed.Artist

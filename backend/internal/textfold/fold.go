@@ -19,7 +19,8 @@ var letters = strings.NewReplacer(
 // Fold lowercases value, removes accents and unifies width variants. It keeps
 // kana voicing marks, so が and か stay different.
 func Fold(value string) string {
-	decomposed := norm.NFKD.String(strings.ToLower(value))
+	// Lowercase last: styled capitals only become letters once decomposed.
+	decomposed := strings.ToLower(norm.NFKD.String(value))
 	stripped := strings.Map(func(r rune) rune {
 		if r >= 0x0300 && r <= 0x036f {
 			return -1

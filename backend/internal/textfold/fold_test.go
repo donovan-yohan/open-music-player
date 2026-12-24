@@ -14,6 +14,7 @@ func TestFold(t *testing.T) {
 		"MØ":                "mo",
 		"Cœur de pirate":    "coeur de pirate",
 		"ＴＡＮＵＫＩ":            "tanuki",
+		"𝙏𝘼𝙉𝙐𝙆𝙄":            "tanuki",
 		"ガラス":               "ガラス",
 		"ｶﾞﾗｽ":              "ガラス",
 		"뉴진스":               "뉴진스",

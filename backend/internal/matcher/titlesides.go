@@ -11,8 +11,7 @@ import (
 var (
 	// A dash only divides a title when it has a space beside it. Otherwise it
 	// belongs to a name, as in Jay-Z or MACROSS 82-99.
-	dashDivider = regexp.MustCompile(`\s+[-–—]+\s*|\s*[-–—]+\s+`)
-	pipeDivider = regexp.MustCompile(`\s*(?:\||//)\s*`)
+	divider = regexp.MustCompile(`\s+[-–—]+\s*|\s*[-–—]+\s+|\s*(?:\||//)\s*`)
 
 	// Text that opens a quote or bracket and has not closed it yet.
 	unclosed = regexp.MustCompile(`(?:^|[\s)\]】])["“\'‘’][^"”\'’]*$|[(\[{【「『][^)\]}】」』]*$`)
@@ -33,19 +32,23 @@ type TitleSides struct {
 	Second string
 }
 
-// SplitTitle divides a title at its first dash, or at its first pipe or double
-// slash when it has no dash.
+// maxTitleBytes bounds the divider scan. Real upload titles are far shorter.
+const maxTitleBytes = 1024
+
+// SplitTitle divides a title at its first dash, pipe or double slash that has a
+// name on both sides.
 func SplitTitle(title string) (TitleSides, bool) {
-	for _, divider := range []*regexp.Regexp{dashDivider, pipeDivider} {
-		for _, at := range divider.FindAllStringIndex(title, -1) {
-			sides := TitleSides{First: strings.TrimSpace(title[:at[0]]), Second: strings.TrimSpace(title[at[1]:])}
-			if unclosed.MatchString(sides.First) || uploadLabel.MatchString(NameKey(sides.First)) || uploadLabel.MatchString(NameKey(sides.Second)) {
-				continue
-			}
-			if textfold.Words(sides.First) != "" && textfold.Words(sides.Second) != "" {
-				return sides, true
-			}
+	if len(title) > maxTitleBytes {
+		return TitleSides{}, false
+	}
+	for _, at := range divider.FindAllStringIndex(title, -1) {
+		sides := TitleSides{First: strings.TrimSpace(title[:at[0]]), Second: strings.TrimSpace(title[at[1]:])}
+		first, second := NameKey(sides.First), NameKey(sides.Second)
+		if first == "" || second == "" || unclosed.MatchString(sides.First) ||
+			uploadLabel.MatchString(first) || uploadLabel.MatchString(second) {
+			continue
 		}
+		return sides, true
 	}
 	return TitleSides{}, false
 }
