@@ -269,11 +269,14 @@ paths:
       operationId: getCatalogRecordingSource
       summary: Look up a source URL for exactly one MusicBrainz recording
       description: |
-        Read-only metadata for temporary preview. No query parameters. Returns a
-        URL only when the exact non-video recording has one distinct supported
-        audio source in its direct free-streaming URL relationships. No related
-        recording or search fallback. The server does not open the source URL,
-        acquire media, change the Library, or verify playback availability.
+        Read-only metadata for temporary preview. No query parameters. Returns
+        the exact non-video recording's one distinct supported audio source from
+        its direct free-streaming URL relationships. When it has none, searches
+        the configured providers and returns a result only if its artist, title
+        and length match the recording. A recording MusicBrainz marks as a
+        specific version, other than explicit, is not searched for. The whole
+        lookup is limited to eight seconds. The server does not acquire media,
+        change the Library, or verify playback availability.
       parameters:
         - in: path
           name: mb_id
@@ -285,7 +288,7 @@ paths:
             pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
       responses:
         '200':
-          description: Exact recording lookup succeeded; missing or ambiguous qualified URLs return null.
+          description: Recording lookup succeeded; null when no single linked source or matching search result exists.
           headers:
             Cache-Control:
               schema:
