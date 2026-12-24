@@ -118,6 +118,10 @@ class DiscoverTypographyJourneyTest {
             captureListeningStage("discover-$name-both")
             compose.onNode(hasText("New releases") and isHeading()).assert(hasClickAction()).performClick()
             compose.onNodeWithContentDescription("Back to Discover").assertIsDisplayed()
-        } finally {server.dispatcher=fallback;app.graph.session.retire()}
+        } finally {
+            server.dispatcher=fallback
+            compose.runOnIdle {app.graph.appearancePreferences.let {owner->owner.capture()?.let {owner.setChoice(it,Appearance.System){true}}}}
+            app.graph.session.retire()
+        }
     }
 }

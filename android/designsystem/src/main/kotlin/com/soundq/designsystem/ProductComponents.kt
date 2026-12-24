@@ -209,7 +209,7 @@ val LocalMediaRowCompactMetadata=staticCompositionLocalOf {false}
         detail?.let {Text(it,Modifier.padding(end=if(onClick==null&&trailing==null)SoundQ.spacing.gutter else 0.dp),
             style=SoundQ.typography.caption,color=SoundQ.colors.muted)}
         if(onClick!=null)Box(Modifier.size(SoundQ.sizes.target),contentAlignment=Alignment.Center) {
-            SoundQIcon(SoundQIcon.Arrow,null,tint=SoundQ.colors.primary)
+            SoundQIcon(SoundQIcon.Arrow,null,mirrored(),tint=SoundQ.colors.primary)
         }
         trailing?.invoke()
     }

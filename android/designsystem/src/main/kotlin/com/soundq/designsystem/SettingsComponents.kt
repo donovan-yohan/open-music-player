@@ -36,7 +36,7 @@ object SoundQSettingsMetrics {
     const val stackedFontScale = 1.3f
 }
 
-@Composable private fun mirrored(): Modifier = if (LocalLayoutDirection.current == LayoutDirection.Rtl) Modifier.scale(-1f, 1f) else Modifier
+@Composable internal fun mirrored(): Modifier = if (LocalLayoutDirection.current == LayoutDirection.Rtl) Modifier.scale(-1f, 1f) else Modifier
 
 /** Full-screen settings page: pinned Back app bar, one scrolling column with zero horizontal padding. */
 @Composable fun SoundQSettingsScaffold(
