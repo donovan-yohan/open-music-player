@@ -8,6 +8,7 @@ import com.soundq.android.data.catalog.ArtistMbid
 import com.soundq.android.data.catalog.RecordingMbid
 import com.soundq.android.data.catalog.ReleaseGroupMbid
 import com.soundq.android.data.catalog.ReleaseMbid
+import com.soundq.android.data.discovery.CaaArtworkRef
 import com.soundq.android.data.discovery.DiscoverBrowseRoute
 import com.soundq.android.product.discovery.*
 import com.soundq.designsystem.SoundQTheme
@@ -30,13 +31,14 @@ class DiscoverEntityJourneyTest {
     private val recording = RecordingMbid("7c50feaa-cd49-4887-9904-309e67c27870")
     private val calls = CopyOnWriteArrayList<DiscoverBrowseRoute>()
     private val previews = CopyOnWriteArrayList<Pair<Any, RecordingMbid>>()
+    private val previewCovers = CopyOnWriteArrayList<CaaArtworkRef?>()
     private val adds = CopyOnWriteArrayList<Pair<Any, RecordingMbid>>()
     private val actions = object : EntityBrowseActions {
         override val canActivate = true
         override val canAdd = true
         override fun pending(row: Any) = false
-        override fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, current: () -> Boolean) {
-            if (current()) previews.add(row to recording)
+        override fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, artwork: CaaArtworkRef?, current: () -> Boolean) {
+            if (current()) { previews.add(row to recording); previewCovers.add(artwork) }
         }
         override fun add(row: Any, recording: RecordingMbid, current: () -> Boolean) {
             if (current()) adds.add(row to recording)
@@ -178,6 +180,7 @@ class DiscoverEntityJourneyTest {
         scroll("discover-album-list", hasText("Second appearance")).performClick()
         scroll("discover-album-list", hasContentDescription("Add to Library: Second appearance")).performClick()
         assertEquals(recording, previews.single().second)
+        assertEquals("the cover of the edition on the page", CaaArtworkRef.Edition(alternate), previewCovers.single())
         assertEquals(trackId(4), (previews.single().first as com.soundq.android.data.discovery.DiscoverBrowseTrack).id)
         assertSame(previews.single().first, adds.single().first)
         assertEquals(recording, adds.single().second)

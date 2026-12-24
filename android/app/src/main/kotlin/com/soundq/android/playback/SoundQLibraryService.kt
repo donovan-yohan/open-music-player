@@ -90,7 +90,7 @@ class SoundQLibraryService : MediaLibraryService() {
     private fun ordinaryPosition() = parkedQueue?.position ?: player.currentPosition
 
     private suspend fun startDiscoveryPreview(scope: AccountScope, source: com.soundq.android.data.imports.ImportSource,
-        title: String, artist: String, current: PreviewLifetime): Boolean {
+        title: String, artist: String, artwork: String?, current: PreviewLifetime): Boolean {
         val native = player as? NativeCallbackPlayer ?: return false
         fun admitted() = current() && account?.let(graph.session::previewOwnerCurrent) == true && graph.session.previewOwnerCurrent(scope) && !transport.resolving &&
             acceptedArrangement == null && player.currentMediaItem?.localConfiguration?.uri?.scheme !in setOf("soundqmix", "soundqarrangement") &&
@@ -99,6 +99,7 @@ class SoundQLibraryService : MediaLibraryService() {
         val id = DISCOVERY_PREVIEW_PREFIX + UUID.randomUUID()
         val item = MediaItem.Builder().setMediaId(id).setUri(Uri.parse("soundqpreview://play/" + id.substringAfter(':')))
             .setMimeType("audio/mpeg").setMediaMetadata(MediaMetadata.Builder().setTitle(title.take(512)).setArtist(artist.take(512))
+                .setArtworkUri(artwork?.takeIf { it.length <= 4096 && SoundQApi.safeMediaUrl(it) }?.let(Uri::parse))
                 .setIsBrowsable(false).setIsPlayable(true).build()).build()
         radio?.retire()
         val input = graph.api.discoveryPreview(scope, source, current.wireCurrent)

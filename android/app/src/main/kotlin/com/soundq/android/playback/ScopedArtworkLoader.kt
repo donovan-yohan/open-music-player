@@ -7,6 +7,8 @@ import androidx.media3.common.util.BitmapLoader
 import com.google.common.util.concurrent.*
 import com.soundq.android.AppGraph
 import com.soundq.android.data.*
+import com.soundq.android.data.discovery.CaaArtworkRead
+import com.soundq.android.data.discovery.CaaArtworkRef
 import okhttp3.Request
 import java.util.concurrent.Executors
 
@@ -21,6 +23,12 @@ internal class ScopedArtworkLoader(private val graph:AppGraph):BitmapLoader,Auto
         return executor.submit<Bitmap> {
             graph.session.checkRemote(scope)
             if(!SoundQApi.safeMediaUrl(uri.toString()))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+            val archived=CaaArtworkRef.of(uri.toString())
+            if(archived!=null) {
+                val data=CaaArtworkRead(graph.mediaClient).use {it.load(archived) {graph.session.remoteCurrent(scope)}}
+                    ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+                return@submit decode(data)
+            }
             try {
                 graph.mediaClient.newBuilder().addNetworkInterceptor {chain ->graph.session.checkRemote(scope);require(chain.request().header("Authorization")==null);chain.proceed(chain.request())}.build().newCall(Request.Builder().url(uri.toString()).build()).execute().use {response ->
                     if(!response.isSuccessful||response.body.source().request(4_000_001))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)

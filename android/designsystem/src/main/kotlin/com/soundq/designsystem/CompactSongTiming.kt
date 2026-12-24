@@ -3,6 +3,8 @@ package com.soundq.designsystem
 /** A read-only visual snapshot. No transport, clock or media dependency. */
 sealed interface CompactSongSource {
     data class Server(val track:Long):CompactSongSource
+    /** One Discover song playing outside the queue; its occurrence is unique to that play. */
+    data object Preview:CompactSongSource
     data class Device(val id:String,val sha256:String,val bytes:Long,val incarnation:Long):CompactSongSource
 }
 data class CompactSongIdentity(val account:Long,val session:String,val queue:String,val incarnation:Long,val occurrence:String,val source:CompactSongSource)

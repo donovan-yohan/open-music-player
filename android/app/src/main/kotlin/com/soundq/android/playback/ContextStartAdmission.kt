@@ -12,7 +12,7 @@ internal class PreviewLifetime(private val mainCurrent: () -> Boolean, val wireC
 /** In-process only: no preview capability crosses MediaSession IPC. */
 internal fun interface DiscoveryPreviewHandoff {
     suspend fun prepare(scope: com.soundq.android.data.AccountScope, source: com.soundq.android.data.imports.ImportSource,
-        title: String, artist: String, current: PreviewLifetime): Boolean
+        title: String, artist: String, artwork: String?, current: PreviewLifetime): Boolean
 }
 
 /** A one-shot local command capability. The frozen source guard is revoked monotonically.
@@ -36,13 +36,13 @@ internal class ContextStartAdmission(private val directory:File) {
     @Volatile internal var discoveryPreview: DiscoveryPreviewHandoff? = null
     internal suspend fun startDiscoveryPreview(scope: com.soundq.android.data.AccountScope,
         source: com.soundq.android.data.imports.ImportSource, title: String, artist: String, valid: () -> Boolean,
-        wireValid: () -> Boolean = { true }): Boolean {
+        wireValid: () -> Boolean = { true }, artwork: String? = null): Boolean {
         val target = discoveryPreview ?: return false
         val revision = generation
         fun wireCurrent() = discoveryPreview === target && generation == revision && wireValid()
         fun current() = wireCurrent() && valid()
         if (!current()) return false
-        return target.prepare(scope, source, title, artist, PreviewLifetime(::current, ::wireCurrent)).also { if (it && current()) retire() }
+        return target.prepare(scope, source, title, artist, artwork, PreviewLifetime(::current, ::wireCurrent)).also { if (it && current()) retire() }
     }
     /** Reserve before asynchronous metadata IO. Retirement is remembered even
      * without a staged ticket. This guard ends at the synchronous ticket handoff;
