@@ -1,10 +1,15 @@
 package com.soundq.android.playback.nativeengine
 
 import androidx.media3.common.C
+import android.os.ParcelFileDescriptor
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import com.soundq.android.data.DiscoveryPreviewInput
 import com.soundq.android.data.discovery.DiscoveryCalls
 import com.soundq.android.playback.SignedAudioDataSource
 import com.soundq.android.data.cache.TemporaryAudioCache
+import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 
@@ -69,6 +74,50 @@ internal class EncodedSpool(
     override fun close() {
         try { closeWriter() } finally { try { closeReader() } finally { pin?.close() } }
     }
+
+    companion object {
+        /** An unlinked file that lives only as long as its descriptors. Even
+         * process death leaves no playback copy. */
+        fun anonymous(directory: File): EncodedSpool {
+            val file = File.createTempFile("callback-", ".encoded", directory)
+            return try { open(file, null) { false } } catch (failure: Throwable) { file.delete(); throw failure }
+        }
+
+        fun open(file: File, stage: TemporaryAudioCache.Write?, cacheCurrent: () -> Boolean): EncodedSpool {
+            val reader = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            try {
+                val out = FileOutputStream(file, true)
+                try {
+                    if (stage == null) check(file.delete())
+                    return EncodedSpool(out, reader.fd, stage, cacheCurrent, reader::close)
+                } catch (failure: Throwable) { out.close(); throw failure }
+            } catch (failure: Throwable) { reader.close(); throw failure }
+        }
+    }
+}
+
+/** A Discover song shares the ordinary growing reader, but never the cache. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun openPreviewTransfer(input: DiscoveryPreviewInput, directory: File): ServerAudioTransfer {
+    var handedOff = false
+    try {
+        val length = input.open()[0]
+        val spool = EncodedSpool.anonymous(directory)
+        try {
+            val calls = DiscoveryCalls().apply { track(input::cancel) }
+            return ServerAudioTransfer(spool, length, PreviewBytes(input), calls, input::checkCurrent)
+                .also { it.start(); handedOff = true }
+        } finally { if (!handedOff) spool.close() }
+    } finally { if (!handedOff) input.close() }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private class PreviewBytes(private val input: DiscoveryPreviewInput) : DataSource {
+    override fun addTransferListener(transferListener: TransferListener) = Unit
+    override fun open(dataSpec: DataSpec): Long = error("A preview body is already open")
+    override fun getUri() = null
+    override fun read(buffer: ByteArray, offset: Int, length: Int) = input.readEncoded(buffer, offset, length)
+    override fun close() = input.close()
 }
 
 /** The sole writer owns the open media call until EOF or revocation. Only

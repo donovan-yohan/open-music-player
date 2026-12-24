@@ -48,7 +48,7 @@ public:
     bool loadSpeed(uint64_t handle, int deck, const std::string& path,
                    uint64_t identity, uint64_t generation, uint64_t positionMs, double speed);
     bool loadReader(uint64_t handle, int deck, std::shared_ptr<const PcmReaderFactory> factory,
-                    uint64_t identity, uint64_t generation, uint64_t positionMs, double speed, bool progressive = false);
+                    uint64_t identity, uint64_t generation, uint64_t positionMs, double speed);
     // Explicit intent only: reopen paused, preserving engine/cursor/custody.
     // A changed actual output rate is refused.
     OutputRecovery recoverOutput(uint64_t handle);

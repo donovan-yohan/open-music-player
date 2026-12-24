@@ -1,14 +1,12 @@
 package com.soundq.android.data
 
-import androidx.annotation.Keep
 import okhttp3.Call
 import okhttp3.Response
 import okio.AsyncTimeout
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
-/** Single-use HTTP body, read and closed by the native page worker. Only cancel crosses threads. */
-@Keep
+/** Single-use HTTP body, opened, read and closed by one thread at a time. Only cancel crosses threads. */
 internal class DiscoveryPreviewInput(private val createCall: () -> Call, private val refresh: (() -> Boolean)->Boolean, private val current: () -> Boolean) {
     private val ownership = Any()
     private var activeCall: Call? = null
@@ -19,8 +17,11 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
     private var response: Response? = null
     private var input: InputStream? = null
     private var remaining = 0
+    /** The declared song length, known before the audio arrives. */
+    @Volatile var durationMs = 0L
+        private set
 
-    private fun checkCurrent() {
+    fun checkCurrent() {
         if (retired || !current()) throw SafeFailure(SafeFailure.Reason.Retired)
     }
     private inline fun <T> guarded(block: () -> T): T = try {
@@ -36,9 +37,9 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
     private fun execute(): Response {
         checkCurrent()
         val call=createCall()
-        // OkHttp's call timer runs until the body closes. Budget for up to 20 s
-        // to open, the 30 s demand-driven clip, and 10 s of headroom.
-        call.timeout().timeout(60, TimeUnit.SECONDS)
+        // OkHttp's call timer runs until the body closes. Allow 20 s to open
+        // and the server's five-minute bound on sending a whole song.
+        call.timeout().timeout(320, TimeUnit.SECONDS)
         synchronized(ownership) {
             if(retired)throw SafeFailure(SafeFailure.Reason.Retired)
             check(activeCall==null)
@@ -81,26 +82,27 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
         val frames = number("X-SoundQ-Preview-Frames") ?: 0
         val encodings = reply.headers.values("Content-Encoding")
         if (type?.type != "audio" || type.subtype != "mpeg" || reply.headers.values("Content-Type").size != 1 ||
-            length !in 1L..2_097_152L || reply.body.contentLength() != length ||
-            (rate != 44_100L && rate != 48_000L) || frames !in 1L..(30 * rate) ||
+            length !in 1L..MAX_BYTES || reply.body.contentLength() != length ||
+            (rate != 44_100L && rate != 48_000L) || frames !in 1L..(MAX_SECONDS * rate) ||
             (encodings.isNotEmpty() && !encodings.singleOrNull().equals("identity", ignoreCase = true)) ||
             reply.header("Transfer-Encoding") != null || reply.header("Content-Range") != null
         ) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
         input = reply.body.byteStream()
         remaining = length.toInt()
+        durationMs = frames * 1000 / rate
         longArrayOf(length, rate, frames)
     }
 
-    fun readEncoded(bytes: ByteArray): Int = guarded {
+    fun readEncoded(bytes: ByteArray, offset: Int = 0, count: Int = bytes.size): Int = guarded {
         val stream = checkNotNull(input)
         if (remaining == 0) {
             if (stream.read() != -1) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
             -1
         } else {
-            val count = stream.read(bytes, 0, minOf(remaining, bytes.size))
-            if (count <= 0) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
-            remaining -= count
-            count
+            val read = stream.read(bytes, offset, minOf(remaining, count))
+            if (read <= 0) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+            remaining -= read
+            read
         }
     }
 
@@ -117,5 +119,10 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
         response = null
         input = null
         try {retiring?.close()} finally {synchronized(ownership) {activeCall=null}}
+    }
+
+    private companion object {
+        const val MAX_SECONDS = 600L // The early-start limit of the native MP3 reader.
+        const val MAX_BYTES = 10_000_000L // Ten minutes at the server's 128 kbps, with headroom.
     }
 }

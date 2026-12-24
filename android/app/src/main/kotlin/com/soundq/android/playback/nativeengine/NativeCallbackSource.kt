@@ -139,25 +139,12 @@ internal open class GrantedNativeCallbackSource(
 
     private fun openSpool(source: SignedAudioDataSource, cacheCurrent: () -> Boolean): EncodedSpool {
         val stage = source.takeCacheWrite()
-        fun open(file: File, cache: Boolean): EncodedSpool {
-            val reader = android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
-            try {
-                val out = java.io.FileOutputStream(file, true)
-                try {
-                    // With caching disabled the inode lives only as long as these
-                    // descriptors. Even process death leaves no playback copy.
-                    if (!cache) check(file.delete())
-                    return EncodedSpool(out, reader.fd, if (cache) stage else null, cacheCurrent, reader::close)
-                } catch (failure: Throwable) { out.close(); throw failure }
-            } catch (failure: Throwable) { reader.close(); throw failure }
-        }
         if (stage != null) {
-            try { stage.openPlayback { open(it, true) }?.let { return it } }
+            try { stage.openPlayback { EncodedSpool.open(it, stage, cacheCurrent) }?.let { return it } }
             catch (_: java.io.IOException) { /* Fall back to an anonymous spool. */ }
             stage.close()
         }
-        val file = File.createTempFile("callback-", ".encoded", graph.directory)
-        return try { open(file, false) } catch (failure: Throwable) { file.delete(); throw failure }
+        return EncodedSpool.anonymous(graph.directory)
     }
 
     companion object { const val MAX_BYTES = 128L * 1024 * 1024 }

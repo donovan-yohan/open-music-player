@@ -149,6 +149,7 @@ internal class NativeCallbackPlayer(
         sourceSequence = generation
         var committed = false
         var borrowed = false
+        var opening: Deferred<ServerAudioTransfer>? = null
         fun valid() = !released && previewPreparation === request && !input.canceled && current() && graph.session.previewOwnerCurrent(scope)
         // Only thread-safe fields reach the owner. UI eligibility is checked on Main at each suspension.
         fun nativeCurrent() = graph.session.previewOwnerCurrent(scope) && !released && !input.canceled
@@ -156,9 +157,15 @@ internal class NativeCallbackPlayer(
             tail?.join() // a previous accepted preview may still be retiring its old deck
             if (!valid() || !ordinaryRetirementDrained) return false
             if (!owner.recoverOutput(::nativeCurrent) || !valid()) return false
+            // Not a child of this request: a blocked open must stay reachable by cancel.
+            val open = lifetime.async(Dispatchers.IO) { openPreviewTransfer(input, graph.directory) }
+            opening = open
+            while (!open.isCompleted) { if (!valid()) return false; delay(20) }
+            val source = open.await()
+            if (!valid()) return false
             borrowed = true
-            if (!withContext(NonCancellable) { owner.loadPreview(deck, input, generation, ::nativeCurrent) }) return false
-            val ready = awaitDeckReady(deck, generation, ::valid, ::nativeCurrent)
+            if (!withContext(NonCancellable) { owner.loadPreview(deck, source, generation, ::nativeCurrent) }) return false
+            val ready = awaitDeckReady(deck, generation, ::valid, ::nativeCurrent, source)
             if (!owner.controlDeck(deck, 7, volume.toDouble(), ::nativeCurrent) || !valid()) return false
             val previous = preview
             val parked = previous?.queue ?: ParkedQueue(items, index, restoredPark ?: ParkedCursor(position))
@@ -168,7 +175,8 @@ internal class NativeCallbackPlayer(
             previewQueueTransient = true
             preview = next
             items = listOf(item); index = 0; position = 0; order = listOf(0)
-            durations.clear(); error = null; outputUnavailable = false
+            durations.clear(); durations[item.mediaId] = input.durationMs; error = null; outputUnavailable = false
+            growingSource = source
             epoch = maxOf(epoch, generation); ordinaryDeck = deck; ordinaryIdentity = generation; eofCount = ready.eofCount
             selectedLoaded = true; intent = false; playback = Player.STATE_READY
             committed = true
@@ -185,7 +193,8 @@ internal class NativeCallbackPlayer(
         } finally {
             if (!committed) input.cancel()
             withContext(NonCancellable) {
-                val drained = committed || !borrowed || owner.unloadDeck(deck)
+                val drained = committed || if (borrowed) owner.unloadDeck(deck)
+                    else opening?.let { runCatching { it.await() }.getOrNull() }?.let { owner.releaseUnborrowed(it) } != false
                 // Failed drain stays latched and refuses successors. Owner retains JNI custody.
                 if ((committed || drained) && previewPreparation === request) previewPreparation = null
                 request.drained.complete(drained)
@@ -1825,7 +1834,7 @@ internal class NativeCallbackPlayer(
             Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
             Player.COMMAND_GET_VOLUME, Player.COMMAND_SET_VOLUME, Player.COMMAND_GET_AUDIO_ATTRIBUTES,
         )
-        if (preview != null) commandBuilder.removeAll(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+        if (preview != null) commandBuilder.removeAll(
             Player.COMMAND_SEEK_TO_MEDIA_ITEM, Player.COMMAND_SEEK_TO_DEFAULT_POSITION, Player.COMMAND_SEEK_TO_NEXT,
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         val commands = commandBuilder.build()
@@ -1840,7 +1849,7 @@ internal class NativeCallbackPlayer(
         }
         val rows = items.map { item ->
             val duration = duration(item)
-            MediaItemData.Builder(item.mediaId).setMediaItem(item).setIsSeekable(preview == null)
+            MediaItemData.Builder(item.mediaId).setMediaItem(item).setIsSeekable(true)
                 .setDurationUs(if (duration == C.TIME_UNSET) C.TIME_UNSET else Math.multiplyExact(duration, 1000)).build()
         }
         val base = State.Builder().setAvailableCommands(commands).setPlaylist(rows)
@@ -2076,7 +2085,8 @@ internal class NativeCallbackPlayer(
                         if (snap != null && snap.error != 0) break
                         val d = snap?.decks?.getOrNull(retiringDeck)
                         if (d != null && d.identity == retiringIdentity && d.generation == retiringIdentity &&
-                            d.error == 0 && !d.playing && d.handoffPaused && d.sourceRate > 0 && d.positionMs >= 0) {
+                            // Revoking a preview's download can fail its last fill. Its Pause still counts.
+                            (d.error == 0 || retiringPreview != null) && !d.playing && d.handoffPaused && d.sourceRate > 0 && d.positionMs >= 0) {
                             acknowledged = d.positionMs
                         } else delay(10)
                     }
@@ -2656,7 +2666,16 @@ internal class NativeCallbackPlayer(
 
     private fun applySeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int, replay: NaturalCommands?): ListenableFuture<*> {
         if (items.isEmpty()) return done()
-        if (preview != null) return done()
+        if (preview != null) {
+            // Only within the song. The parked queue keeps its own cursor and history.
+            if (seekCommand == Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM && positionMs != C.TIME_UNSET) {
+                transportRevision++
+                submittedSeek = null
+                bounded(items[index], positionMs).let { desiredSeek = it; seekNative(it) }
+                dispatchIntent()
+            }
+            return done()
+        }
         cancelNaturalSuccessor() // Includes a manual Next that finds no visible successor.
         previewPreparation?.input?.cancel()
         restoredPark = null
@@ -2977,7 +2996,7 @@ internal class NativeCallbackPlayer(
             intent = false; retireSelection(); playback = Player.STATE_IDLE; invalidateState(); return
         }
         if ((growingSource as? ServerAudioTransfer)?.failed == true) {
-            fail("Audio transfer stopped. Press Play to retry.")
+            fail(if (preview != null) "Preview stopped. Tap the song to try again." else "Audio transfer stopped. Press Play to retry.")
             return
         }
         if (deck.error != 0) { fail("Audio format could not be decoded"); return }

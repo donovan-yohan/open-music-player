@@ -37,7 +37,7 @@ class DiscoveryPreviewTransportTest {
         }).build())
         val input = preview(f)
         val started = System.nanoTime()
-        val bytes = ByteArray(256) // The forward-only native reader requests this much at a time.
+        val bytes = ByteArray(256)
         val received = Buffer()
         try {
             assertArrayEquals(longArrayOf(payload.size.toLong(), 48_000, frames), input.open())
@@ -47,6 +47,8 @@ class DiscoveryPreviewTransportTest {
             assertEquals("""{"url":"$source"}""", request.body!!.utf8())
             assertEquals("Bearer fixture", request.headers["Authorization"])
             assertEquals("identity", request.headers["Accept-Encoding"])
+            assertEquals("full", request.headers["X-SoundQ-Preview-Length"])
+            assertEquals(30_000L, input.durationMs)
             val first = input.readEncoded(bytes)
             assertTrue(first > 0)
             received.write(bytes, 0, first)
@@ -111,10 +113,10 @@ class DiscoveryPreviewTransportTest {
         }
     }
 
-    @Test fun rejectsBeyondClipBoundsWithoutConsumingBody() = HttpsFixture().use { f ->
+    @Test fun rejectsBeyondSongBoundsWithoutConsumingBody() = HttpsFixture().use { f ->
         for (response in listOf(
-            audio().body("x").setHeader("X-SoundQ-Preview-Frames", frames + 1).build(),
-            audio().body("x").setHeader("Content-Length", 2_097_153).build(),
+            audio().body("x").setHeader("X-SoundQ-Preview-Frames", 600L * 48_000 + 1).build(),
+            audio().body("x").setHeader("Content-Length", 10_000_001).build(),
         )) {
             f.server.enqueue(response)
             val input = preview(f)

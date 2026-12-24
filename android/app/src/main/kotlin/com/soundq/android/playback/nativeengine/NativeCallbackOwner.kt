@@ -4,7 +4,6 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import com.soundq.android.data.AccountSession
-import com.soundq.android.data.DiscoveryPreviewInput
 import kotlinx.coroutines.*
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import org.json.JSONObject
@@ -133,7 +132,7 @@ internal class NativeCallbackOwner(
     private val borrowedOriginals = mutableSetOf<NativePlaybackSource.Windowed>()
     private val ordinaryOriginals = mutableMapOf<Int, NativePlaybackSource.Windowed>()
     private val failedReleases = java.util.concurrent.ConcurrentHashMap.newKeySet<NativePlaybackSource.Windowed>()
-    private val previews = mutableMapOf<Int, DiscoveryPreviewInput>()
+    private val previews = mutableMapOf<Int, NativePlaybackSource.Growing>()
     private var arrangementBorrowed = false
     @Volatile private var observationRevision = 0L
     @Volatile var diagnostics: String = "{}"
@@ -199,11 +198,15 @@ internal class NativeCallbackOwner(
         }
     }
 
-    suspend fun loadPreview(deck: Int, input: DiscoveryPreviewInput, generation: Long, current: () -> Boolean): Boolean =
+    /** Always takes the source: a refusal releases it, an admission holds it until the worker drains. */
+    suspend fun loadPreview(deck: Int, source: NativePlaybackSource.Growing, generation: Long, current: () -> Boolean): Boolean =
         withContext(dispatcher) {
-            if (deck !in 2..3 || deck in previews || arrangementBorrowed || closing || handle == 0L || !current()) return@withContext false
-            previews[deck] = input // custody precedes JNI; retained until worker/unassign drain
-            try { calls.loadPreview(handle, deck, input, generation) } catch (_: Throwable) { false }
+            if (deck !in 2..3 || deck in previews || arrangementBorrowed || closing || handle == 0L || !current()) {
+                releaseUnborrowed(source)
+                return@withContext false
+            }
+            previews[deck] = source // custody precedes JNI; retained until worker/unassign drain
+            try { calls.loadGrowing(handle, deck, source, generation, generation, 0, 1.0) } catch (_: Throwable) { false }
         }
 
     suspend fun control(operation: Int, value: Double = 0.0, current: () -> Boolean = { true }): Boolean = controlDeck(0, operation, value, current)
@@ -262,7 +265,7 @@ internal class NativeCallbackOwner(
         val original=ordinaryOriginals[deck]
         val preview = previews[deck]
         if(file==null && original==null && preview==null)return@withContext true
-        preview?.cancel()
+        preview?.revoke()
         original?.revoke()
         if (closing || handle == 0L) return@withContext false
         val retired = try {
@@ -275,7 +278,10 @@ internal class NativeCallbackOwner(
             } == true
         } catch (_: Throwable) { false }
         if (retired) {
-            previews.remove(deck)
+            if (preview != null) {
+                if (!releaseSource(preview)) return@withContext false
+                previews.remove(deck)
+            }
             if(original!=null) {
                 if (!releaseSource(original)) return@withContext false
                 ordinaryOriginals.remove(deck);borrowedOriginals.remove(original)
@@ -450,7 +456,7 @@ internal class NativeCallbackOwner(
         }
     }
     suspend fun retainedBytes(): Long = withContext(dispatcher) {
-        borrowed.sumOf { it.length() } + borrowedOriginals.sumOf {
+        borrowed.sumOf { it.length() } + previews.values.sumOf { it.length } + borrowedOriginals.sumOf {
             when (it) {
                 is NativePlaybackSource.Growing -> it.length
                 is NativePlaybackSource.VerifiedFile -> it.length
@@ -515,6 +521,14 @@ internal class NativeCallbackOwner(
         return UnloadReceipt(drained, releasedOrdinaryDecks)
     }
 
+    private suspend fun releasePreviews(): Boolean {
+        for ((deck, source) in withContext(dispatcher) { previews.toList() }) {
+            if (!releaseSource(source)) return false
+            withContext(dispatcher) { previews.remove(deck) }
+        }
+        return true
+    }
+
     private suspend fun deleteBorrowed():Boolean {
         val originals=withContext(dispatcher){borrowedOriginals.toList()}
         for(original in originals) {
@@ -527,7 +541,7 @@ internal class NativeCallbackOwner(
     }
 
     suspend fun close() {
-        withContext(dispatcher) { previews.values.forEach { it.cancel() } }
+        withContext(dispatcher) { previews.values.forEach { it.revoke() } }
         val nativeClosed = withContext(dispatcher) {
             closing = true
             borrowedOriginals.forEach {it.revoke()}
@@ -538,7 +552,7 @@ internal class NativeCallbackOwner(
         }
         var success = false
         try {
-            success = nativeClosed && deleteBorrowed()
+            success = nativeClosed && releasePreviews() && deleteBorrowed()
         } finally {
             // Even a cancelled release must settle without certifying the retained sources.
             released.complete(success)
