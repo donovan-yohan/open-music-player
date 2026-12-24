@@ -103,4 +103,12 @@ class CaaArtworkReadTest {
    }finally {release.countDown();executor.shutdownNow();assertTrue(executor.awaitTermination(5,TimeUnit.SECONDS))}}
   }
  }
+
+    @Test fun coverAddressesReadBackToTheSameReference() {
+        val id="123e4567-e89b-12d3-a456-426614174010"
+        for(ref in listOf(CaaArtworkRef.Group(com.soundq.android.data.catalog.ReleaseGroupMbid(id)),CaaArtworkRef.Edition(com.soundq.android.data.catalog.ReleaseMbid(id))))
+            assertEquals(ref,CaaArtworkRef.of(ref.entryUrl))
+        for(other in listOf("https://coverartarchive.org/release/$id/back","https://coverartarchive.org/release/nope/front-250","https://coverartarchive.org.example/release/$id/front-250","https://i.ytimg.com/vi/a/hq720.jpg"))
+            assertNull(other,CaaArtworkRef.of(other))
+    }
 }

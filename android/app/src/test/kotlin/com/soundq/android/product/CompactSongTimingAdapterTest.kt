@@ -1,6 +1,7 @@
 package com.soundq.android.product
 
 import com.soundq.android.playback.*
+import com.soundq.designsystem.CompactPlaybackState
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -26,6 +27,16 @@ class CompactSongTimingAdapterTest {
         assertEquals("0:42 / 10:01",t.clockText)
         for(next in listOf(p.copy(accountEpoch=8),p.copy(sessionIdentity="new"),p.copy(sourceQueueIncarnation="new"),p.copy(selectionIncarnation=4)))
             assertNotEquals(t.identity,projectCompactSongTiming(next,row).identity)
+    }
+    @Test fun aDiscoverPreviewShowsItsOwnTimeOutsideTheQueue() {
+        val p=PlaybackProjection(connection=PlaybackProjection.Connection.Connected,title="Song",artist="Artist",isPlaying=true,
+            source=PlaybackSource.DiscoveryPreview,selectedOccurrence="discovery-preview:a",positionMs=39000,durationMs=182000,
+            accountEpoch=7,sessionIdentity="session",sourceQueueIncarnation="queue",selectionIncarnation=3)
+        val t=projectCompactSongTiming(p,null)
+        assertEquals("0:39 / 3:02",t.clockText);assertEquals(CompactPlaybackState.Playing,t.state)
+        assertNotEquals(t.identity,projectCompactSongTiming(p.copy(selectedOccurrence="discovery-preview:b"),null).identity)
+        assertEquals("0:39 / —:—",projectCompactSongTiming(p.copy(durationMs=0),null).clockText)
+        assertNull(projectCompactSongTiming(p.copy(connection=PlaybackProjection.Connection.Disconnected),null).identity)
     }
     @Test fun globalArrangementAndUnmatchedOrDisconnectedRowsNeverSupplySongTime() {
         val row=row();val p=projection(row)
