@@ -177,7 +177,7 @@ class NativeCallbackJourneyTest {
                 val scope=checkNotNull(f.graph.session.capture())
                 val client=okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
                     okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
-                        .header("Content-Length","3").header("X-SoundQ-Preview-Sample-Rate","48000").header("X-SoundQ-Preview-Frames","144000")
+                        .header("Content-Type","audio/mpeg").header("Content-Length","3").header("X-SoundQ-Preview-Sample-Rate","48000").header("X-SoundQ-Preview-Frames","144000")
                         .body(byteArrayOf(1,2,3).toResponseBody("audio/mpeg".toMediaType())).build()
                 }.build()
                 val input=com.soundq.android.data.DiscoveryPreviewInput(
