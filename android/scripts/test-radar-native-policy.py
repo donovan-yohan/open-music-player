@@ -234,13 +234,22 @@ fun SoundQFeedback(value:String,kind:FeedbackKind){UI.messages+=value}
 fun discoverHeader(block:()->Unit)=block()
 fun item(block:()->Unit)=block()
 fun <T> items(rows:List<T>,key:(T)->Any,block:(T)->Unit){rows.forEach {key(it);block(it)}}
-class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val onAdd:()->Unit)
+// Import outcomes are covered by DiscoverRowImportTest. Radar rows only need the idle wiring here.
+enum class SoundQRowImport {Idle}
+class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val importing:SoundQRowImport,val onCheckImport:()->Unit,val onAdd:()->Unit)
+val importRows=emptyMap<String,Any>()
+val importJobs=emptyMap<String,Any>()
+val onImports:()->Unit={}
+fun rowImport(origin:Any?,jobs:Map<String,Any>)=SoundQRowImport.Idle
+fun recordingImportRow(recording:com.soundq.android.data.catalog.RecordingMbid)="recording:${recording.value}"
+fun withImport(fact:String,importing:SoundQRowImport)=fact
 class HostImports(val pending:Boolean)
 class HostRows {
  var selected:RadarSong?=null
  fun renew(){}
  fun pending(song:RadarSong)=false
  val adding=false
+ fun importing(song:RadarSong,import:SoundQRowImport)=import
  fun preview(view:DiscoveryView,song:RadarSong,title:String,artist:String,current:()->Boolean,source:(()->Boolean)->com.soundq.android.data.imports.ImportSource?) {
   if(current())selected=song
  }

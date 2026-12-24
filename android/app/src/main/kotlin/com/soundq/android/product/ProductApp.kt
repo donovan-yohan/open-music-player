@@ -361,6 +361,13 @@ import com.soundq.android.product.preferences.*
                     if(activeImport!=null) {
                         fun closeImports(){model.graph.imports.close(activeImport);importView=null}
                         androidx.activity.compose.BackHandler {closeImports();returnToSettings()}
+                        // The batch observer already reads this job. Its news refreshes the open screen without another poll.
+                        val importJobs by model.graph.imports.jobs.collectAsStateWithLifecycle()
+                        val shownImport=imports.selected?.id ?: imports.acknowledgement?.id
+                        val observedImport=shownImport?.let {importJobs[it.value]}
+                        LaunchedEffect(activeImport,shownImport,observedImport) {
+                            if(observedImport!=null&&observedImport!=imports.selected?.status)model.checkImport(activeImport)
+                        }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             ImportsScreen(imports,{model.graph.imports.edit(activeImport,it)},
                                 {model.submitImport(activeImport,importDraft)},

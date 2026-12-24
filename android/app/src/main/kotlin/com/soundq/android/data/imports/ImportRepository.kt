@@ -18,11 +18,36 @@ class ImportSourcePlan internal constructor(internal val view:ImportView,val cho
 enum class ImportPlaylistPhase { AwaitingImport, AwaitingLibrary, AwaitingMembership, Confirmed }
 data class ImportPlaylistConfirmation(val playlist:PlaylistId,val job:ImportJobId,val track:TrackId?,val phase:ImportPlaylistPhase)
 data class ImportsState(val draft:ImportDraft=ImportDraft(""),val pending:Boolean=false,val consumed:Boolean=false,val acknowledgement:ImportAcknowledgement?=null,val selected:ImportJob?=null,val recent:List<ImportJob> = emptyList(),val loading:Boolean=false,val error:SafeFailure.Reason?=null,val invalidLink:Boolean=false,val sourceReceipt:SourceImportReceipt?=null,val durableReceipt:com.soundq.android.data.acquisition.IntakeReceipt?=null,val sourcePlan:ImportSourcePlan?=null,val playlistChoices:List<PlaylistSummary> = emptyList(),val playlistTotal:Int?=null,val chosenPlaylist:PlaylistSummary?=null,val playlistConfirmation:ImportPlaylistConfirmation?=null)
+/** What one Discover row can truthfully say about the import it started this session. */
+enum class RowImport { Idle, Active, Complete, Failed, Unknown }
+/** A row's submission until it settles: an exact job, or an outcome without one. */
+data class RowImportOrigin internal constructor(internal val submission:ImportSubmission,val job:ImportJobId?=null,val settled:RowImport?=null)
+internal fun rowImport(origin:RowImportOrigin?,jobs:Map<String,ImportStatus?>):RowImport = when {
+    origin==null->RowImport.Idle
+    origin.job==null->origin.settled ?: RowImport.Active
+    origin.job.value !in jobs->RowImport.Active
+    else->when(jobs[origin.job.value]) {
+        null->RowImport.Unknown
+        ImportStatus.Complete->RowImport.Complete
+        ImportStatus.Failed->RowImport.Failed
+        else->RowImport.Active
+    }
+}
 /** Account-owned evidence, separate from route/draft/read lifetimes. Never owns playback. */
 class ImportRepository(private val session:AccountSession,private val api:SoundQApi,private val library:LibraryRepository) {
     internal val progressObservation=ImportProgressObservation(session,api)
     val progress:StateFlow<ImportBatchProgress?> = progressObservation.state
     private val mutable=MutableStateFlow(ImportsState())
+    private val rowOrigins=MutableStateFlow<Map<String,RowImportOrigin>>(emptyMap())
+    internal val rows:StateFlow<Map<String,RowImportOrigin>> = rowOrigins
+    internal val jobs:StateFlow<Map<String,ImportStatus?>> = progressObservation.jobs
+    private fun begin(row:String,post:ImportSubmission) {rowOrigins.value=rowOrigins.value+(row to RowImportOrigin(post))}
+    /** Only the submission that still owns a row may settle it. */
+    private fun settle(post:ImportSubmission?,job:ImportJobId?=null,outcome:RowImport?=null) {
+        if(job!=null)progressObservation.follow(job)
+        val (row,origin)=rowOrigins.value.entries.firstOrNull {it.value.submission===post} ?: return
+        rowOrigins.value=if(job==null&&outcome==RowImport.Idle)rowOrigins.value-row else rowOrigins.value+(row to origin.copy(job=job ?: origin.job,settled=outcome))
+    }
     val state:StateFlow<ImportsState> = mutable
     private var owner:AccountScope?=null
     private var hydrated=false
@@ -48,7 +73,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
     @Synchronized fun close(candidate:ImportView) {if(view===candidate){
         val post=submission
         if(post!=null&&!post.wireEntered&&mutable.value.pending) {
-            post.canceled=true;post.dispatched=true
+            post.canceled=true;post.dispatched=true;settle(post,outcome=RowImport.Idle)
             mutable.value=mutable.value.copy(pending=false,sourceReceipt=mutable.value.sourceReceipt?.copy(phase=SourceImportPhase.DecisionRefused),error=SafeFailure.Reason.Retired)
         }
         view=null;read=null;mutable.value=mutable.value.copy(loading=false,sourcePlan=null,playlistChoices=emptyList(),playlistTotal=null,chosenPlaylist=null)
@@ -115,15 +140,16 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
         !state.pending&&state.sourcePlan===plan&&(!state.consumed||state.acknowledgement!=null||state.sourceReceipt?.phase==SourceImportPhase.DecisionRefused||
             state.sourceReceipt==null&&state.durableReceipt==null&&submission?.let {it.choice==null&&(it.canceled||it.linkRefused)}==true)
     }
-    @Synchronized internal fun claimDiscoveryLink(candidate:ImportView,source:ImportSource,valid:()->Boolean):ImportSubmission? {
-        if(!current(candidate)||!canClaimDiscovery()||!valid()||submission?.source?.url==source.url&&mutable.value.acknowledgement!=null)return null
+    @Synchronized internal fun claimDiscoveryLink(candidate:ImportView,source:ImportSource,row:String=source.url,valid:()->Boolean):ImportSubmission? {
+        val retry=rowImport(rowOrigins.value[row],jobs.value)==RowImport.Failed
+        if(!current(candidate)||!canClaimDiscovery()||!valid()||!retry&&submission?.source?.url==source.url&&mutable.value.acknowledgement!=null)return null
         identityVersion++;read=null
         mutable.value=ImportsState(draft=ImportDraft(source.url),pending=true,consumed=true,recent=mutable.value.recent)
-        return ImportSubmission(candidate.scope,source,routeValid=valid).also {submission=it}
+        return ImportSubmission(candidate.scope,source,routeValid=valid).also {submission=it;begin(row,it)}
     }
     @Synchronized internal fun abandonDiscoverySubmission(post:ImportSubmission) {
         if(submission!==post||post.dispatched||post.wireEntered||!session.current(post.scope))return
-        post.dispatched=true;post.canceled=true
+        post.dispatched=true;post.canceled=true;settle(post,outcome=RowImport.Idle)
         mutable.value=mutable.value.copy(pending=false,sourceReceipt=mutable.value.sourceReceipt?.copy(phase=SourceImportPhase.DecisionRefused),error=SafeFailure.Reason.Retired)
     }
     private fun claimSource(candidate:ImportView,choice:SourceChoice,playlist:PlaylistId?,mayReplaceTerminal:Boolean,plan:ImportSourcePlan?=null):ImportSubmission? {
@@ -131,7 +157,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
         try {if(api.intakeReceipts.entries(session.endpoint.identity,candidate.scope.accountId).any {it.sessionId==choice.selection.id&&it.phase!="refused"})return null}catch(_:Exception){mutable.value=mutable.value.copy(error=SafeFailure.Reason.StoreRejected);return null}
         choice.consumed=true;consumedSourceSessions.add(choice.selection.id);identityVersion++;read=null
         mutable.value=ImportsState(draft=ImportDraft(choice.candidate.source.url),pending=true,consumed=true,recent=mutable.value.recent,sourceReceipt=SourceImportReceipt(choice))
-        return ImportSubmission(candidate.scope,choice.candidate.source,choice,playlist).also {submission=it}
+        return ImportSubmission(candidate.scope,choice.candidate.source,choice,playlist).also {submission=it;begin(choice.row,it)}
     }
     private fun beginRead(candidate:ImportView,identity:Long?=null):Any? = synchronized(this) {
         if(!current(candidate)||mutable.value.loading||mutable.value.pending||(identity!=null&&identity!=identityVersion))return null
@@ -191,7 +217,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
     }
     @Synchronized fun retire() {progressObservation.retire();clearImportState()}
     // A late route open may still hold the old account while the observer already owns the new one.
-    private fun clearImportState() {identityVersion++;hydrated=false;consumedSourceSessions.clear();owner=null;view=null;submission=null;read=null;mutable.value=ImportsState()}
+    private fun clearImportState() {identityVersion++;hydrated=false;consumedSourceSessions.clear();rowOrigins.value=emptyMap();owner=null;view=null;submission=null;read=null;mutable.value=ImportsState()}
     /** The backend attaches the captured target. Completion never issues a second playlist write. */
     private fun confirmPlaylist(candidate:ImportView,job:ImportJob,valid:()->Boolean):ImportPlaylistConfirmation? {
         val target=try {api.intakeReceipts.entries(session.endpoint.identity,candidate.scope.accountId).lastOrNull {it.kind=="source"&&it.job==job.id.value}?.playlistId?.let(::PlaylistId)}catch(_:Exception){throw SafeFailure(SafeFailure.Reason.StoreRejected)} ?: return null
@@ -205,6 +231,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
     private fun publishSource(candidate:ImportSubmission,receipt:SourceImportReceipt,error:SafeFailure.Reason?=null,ack:ImportAcknowledgement?=null) = synchronized(this) {
         if(owns(candidate)) {
             if(ack!=null)identityVersion++
+            settle(candidate,ack?.id,if(receipt.phase==SourceImportPhase.DecisionRefused)RowImport.Failed else RowImport.Unknown)
             mutable.value=mutable.value.copy(pending=false,sourceReceipt=receipt,error=error,acknowledgement=ack ?: mutable.value.acknowledgement,selected=if(ack!=null)null else mutable.value.selected,playlistConfirmation=if(ack!=null)null else mutable.value.playlistConfirmation)
         }
     }
@@ -257,6 +284,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
                 // Absence cannot prove an uncertain POST never committed. Keep original locked,
                 // including the exact recovered decision needed for explicit publication retry.
                 if(ack!=null || (decision!=null && mutable.value.selected!=null))identityVersion++
+                if(ack!=null)settle(post,ack.id)
                 mutable.value=mutable.value.copy(selected=if(decision!=null)null else mutable.value.selected,playlistConfirmation=if(decision!=null)null else mutable.value.playlistConfirmation,sourceReceipt=expected.copy(decision=decision ?: expected.decision,phase=if(ack!=null)SourceImportPhase.Accepted else if(decision!=null)SourceImportPhase.QueueRefused else SourceImportPhase.DecisionUncertain),acknowledgement=ack ?: mutable.value.acknowledgement,error=null)
             }}
             finishRead(candidate,token,publication?.exceptionOrNull()?.let {(it as? SafeFailure)?.reason ?: SafeFailure.Reason.Network})
@@ -309,11 +337,12 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
             val ack=api.createImport(candidate.scope,candidate.source,admit={synchronized(this){
                 (owns(candidate)&&view?.let(::current)==true&&candidate.routeValid()).also {if(it)candidate.wireEntered=true}
             }},current={owns(candidate)})
-            synchronized(this){if(submission===candidate && session.current(candidate.scope))mutable.value=mutable.value.copy(pending=false,acknowledgement=ack,error=null)}
+            synchronized(this){if(submission===candidate && session.current(candidate.scope)){settle(candidate,ack.id);mutable.value=mutable.value.copy(pending=false,acknowledgement=ack,error=null)}}
         } catch(e:Exception) {
             synchronized(this){if(owns(candidate)) {
                 val reason=(e as? SafeFailure)?.reason ?: SafeFailure.Reason.Uncertain
                 candidate.linkRefused=reason==SafeFailure.Reason.Refused||reason==SafeFailure.Reason.Retired&&!candidate.wireEntered
+                settle(candidate,outcome=if(candidate.linkRefused)RowImport.Failed else RowImport.Unknown)
                 mutable.value=mutable.value.copy(pending=false,error=reason)
             }}
         }

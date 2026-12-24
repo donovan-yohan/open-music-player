@@ -239,8 +239,8 @@ class ProductViewModel internal constructor(app:Application,
         val receipt=graph.imports.claim(view,draft) ?: return
         viewModelScope.launch(Dispatchers.IO){graph.imports.submit(receipt)}
     }
-    internal fun addDiscoveryLink(view:ImportView,source:ImportSource,valid:()->Boolean):Boolean =
-        submitDiscoveryImport(graph.imports.claimDiscoveryLink(view,source,valid))
+    internal fun addDiscoveryLink(view:ImportView,source:ImportSource,row:String=source.url,valid:()->Boolean):Boolean =
+        submitDiscoveryImport(graph.imports.claimDiscoveryLink(view,source,row,valid))
     private fun submitDiscoveryImport(receipt:ImportSubmission?):Boolean {
         if(receipt==null)return false
         viewModelScope.launch(Dispatchers.IO){graph.imports.submit(receipt)}

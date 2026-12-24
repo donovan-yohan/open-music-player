@@ -195,7 +195,12 @@ val LocalMediaRowCompactMetadata=staticCompositionLocalOf {false}
     }
 }
 
-class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val onAdd:()->Unit)
+/** The import this row started. Idle and Failed offer Add; Unknown offers the caller's check. */
+enum class SoundQRowImport(val label:String?) {
+    Idle(null),Active("Adding to Library"),Complete("Added to Library"),Failed("Import failed"),Unknown("Import status unknown")
+}
+class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val importing:SoundQRowImport=SoundQRowImport.Idle,
+    val onCheckImport:()->Unit={},val onAdd:()->Unit)
 
 /** compactSupporting retains dense facts; supportingMaxLines > 1 opts into natural-height event facts. */
 @Composable fun SoundQMediaRow(title:String,subtitle:String,current:Boolean,onActivate:()->Unit,onMore:(()->Unit)?,modifier:Modifier=Modifier,artwork:(@Composable ()->Unit)?=null,supporting:String?=null,metadata:(@Composable ()->Unit)?=null,enabled:Boolean=true,compactSupporting:String?=supporting,supportingMaxLines:Int=1,preview:SoundQMediaPreviewActions?=null) {
@@ -263,7 +268,7 @@ class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val o
                         liveRegion=LiveRegionMode.Polite
                     },color=colors.primary,strokeWidth=2.dp)
                 } else CellIcon(SoundQIcon.Play,"Play preview for $title",onActivate,Modifier.width(48.dp).fillMaxHeight(),enabled=enabled)
-                CellIcon(SoundQIcon.Plus,"Add to Library: $title",preview.onAdd,Modifier.width(48.dp).fillMaxHeight(),enabled=preview.addEnabled)
+                SoundQRowImportCell(title,preview,Modifier.width(48.dp).fillMaxHeight())
             } else if(onMore!=null)CellIcon(SoundQIcon.More,"More for $title",onMore,Modifier.width(48.dp).fillMaxHeight())
         }
     }
@@ -395,6 +400,24 @@ class CompactPlayerSwipe(val owner:Any,val canNext:Boolean,val canPrevious:Boole
 }
 
 /** Border-free target for cells whose container owns the shared boundaries. */
+@Composable fun SoundQRowImportCell(title:String,actions:SoundQMediaPreviewActions,modifier:Modifier=Modifier) {
+    val cell=modifier.sizeIn(minWidth=SoundQ.sizes.target,minHeight=SoundQ.sizes.target)
+    when(actions.importing) {
+        SoundQRowImport.Idle->CellIcon(SoundQIcon.Plus,"Add to Library: $title",actions.onAdd,cell,enabled=actions.addEnabled)
+        SoundQRowImport.Failed->CellIcon(SoundQIcon.Retry,"Try adding again: $title",actions.onAdd,cell,enabled=actions.addEnabled)
+        SoundQRowImport.Unknown->CellIcon(SoundQIcon.Info,"Check import: $title",actions.onCheckImport,cell)
+        SoundQRowImport.Active->Box(cell,contentAlignment=Alignment.Center) {
+            CircularProgressIndicator(Modifier.size(20.dp).semantics {
+                contentDescription="Adding to Library: $title"
+                liveRegion=LiveRegionMode.Polite
+            },color=SoundQ.colors.primary,strokeWidth=2.dp)
+        }
+        SoundQRowImport.Complete->Box(cell.semantics {
+            contentDescription="Added to Library: $title"
+            liveRegion=LiveRegionMode.Polite
+        },contentAlignment=Alignment.Center) {SoundQIcon(SoundQIcon.Check,null,tint=SoundQ.colors.primary)}
+    }
+}
 @Composable private fun CellIcon(icon:SoundQIcon,label:String,onClick:()->Unit,modifier:Modifier=Modifier,enabled:Boolean=true) {
     Box(modifier.sizeIn(minWidth=SoundQ.sizes.target,minHeight=SoundQ.sizes.target)
         .semantics {contentDescription=label}

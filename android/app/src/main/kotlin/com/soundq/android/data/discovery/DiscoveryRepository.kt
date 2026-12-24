@@ -417,6 +417,19 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         if(!selection.expires.isAfter(now())) {mutable.value=mutable.value.copy(expired=true);return null}
         return SourceChoice(candidate.scope,row,selection) {exact()&&valid()&&selection.expires.isAfter(now())}
     }
+    // The resolver canonicalizes hosts and tracking parameters, so match the row's exact link, preview key or provider ID.
+    private fun sameSource(row:SourceCandidate,resolved:SourceCandidate)=resolved.source.url==row.source.url||
+        resolved.source.url==row.previewSource?.url||row.sourceId.isNotBlank()&&resolved.sourceId==row.sourceId
+    /** A search session records one choice. Another row from that search needs its own exact-link session. */
+    internal fun freshRowChoice(candidate:DiscoveryView,results:SourceResults,row:SourceCandidate,valid:()->Boolean):SourceChoice? {
+        val exact=sourceRowGuard(candidate,results,row)
+        fun current()=exact()&&valid()
+        if(!current()||!row.downloadable)return null
+        val fresh=api.resolveSource(candidate.scope,row.source,valid=::current)
+        val resolved=fresh.rows.single();val selection=fresh.selection ?: return null
+        if(!current()||resolved.provider!=row.provider||!sameSource(row,resolved)||!resolved.downloadable||!selection.expires.isAfter(now()))return null
+        return SourceChoice(candidate.scope,row.withId(resolved.id),selection,row.source.url) {current()&&selection.expires.isAfter(now())}
+    }
     /** Only display grows. Canonical page/song identity remains the action context. */
     @Synchronized fun moreRadar(candidate:DiscoveryView,page:RadarPage,draft:DiscoveryDraft) {
         if(page.songs.firstOrNull()?.let {radarCurrent(candidate,page,it,draft)}!=true)return

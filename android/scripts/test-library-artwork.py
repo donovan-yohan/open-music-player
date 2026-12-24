@@ -232,6 +232,7 @@ fun SoundQMediaIdentityText(text:String,selected:Boolean,identity:Any?,style:Tex
 fun SoundQDivider(modifier:Modifier=Modifier){}
 fun CellIcon(icon:Int,label:String,action:()->Unit,modifier:Modifier=Modifier,enabled:Boolean=true){}
 class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val onAdd:()->Unit)
+fun SoundQRowImportCell(title:String,actions:SoundQMediaPreviewActions,modifier:Modifier=Modifier):Unit=error("Row import outside artwork fixture")
 enum class LiveRegionMode {Polite}
 var Semantics.liveRegion:LiveRegionMode
  get()=error("Preview progress outside artwork fixture")

@@ -16,15 +16,23 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     internal var clock:()->Long={System.nanoTime()/1_000_000}
     private val mutable=MutableStateFlow<ImportBatchProgress?>(null)
     val state:StateFlow<ImportBatchProgress?> = mutable
+    // Last exact read per job. Rows keep their outcome after the batch strip is dismissed or dwells out.
+    private val jobFacts=MutableStateFlow<Map<String,ImportStatus?>>(emptyMap())
+    val jobs:StateFlow<Map<String,ImportStatus?>> = jobFacts
     internal class Lease(val scope:AccountScope,val floor:Long) {
         val handled=mutableSetOf<Long>()
         val seenJobs=mutableSetOf<java.util.UUID>()
     }
-    private data class Fact(val id:ImportJobId,var status:ImportStatus?=null,var attempted:Boolean=false,var readAt:Long=0L)
+    private data class Fact(val id:ImportJobId,var status:ImportStatus?=null,var attempted:Boolean=false,var readAt:Long=0L,var reads:Int=0)
     private var owner:AccountScope?=null
     private var lease:Lease?=null
     private val facts=linkedMapOf<java.util.UUID,Fact>()
     private val uncertain=mutableSetOf<Long>()
+    // Dismissing the strip hides a batch. Its rows still need each running job's outcome.
+    private val quiet=linkedMapOf<java.util.UUID,Fact>()
+    // Exact jobs the repository acknowledged. A source receipt is accepted once for its decision and
+    // again for its job, so a journal pass between the two cannot be the only way to learn of the job.
+    private val expected=MutableStateFlow<Set<java.util.UUID>>(emptySet())
     private var checking=false
     private var identity=0L
     private var started:Long?=null
@@ -40,6 +48,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         if(!value)pause() // Fence blocking work immediately, before the worker can collect a restart.
         if(previous.foreground!=value)visibility.value=Visibility(value,previous.generation+1)
     }
+    @Synchronized fun follow(id:ImportJobId) {expected.value+=java.util.UUID.fromString(id.value)}
+    private fun forget() {clear();quiet.clear();expected.value=emptySet();jobFacts.value=emptyMap()}
     /** Worker-only journal snapshot. Old receipts are a boundary, never lifetime totals. */
     fun open():Lease? {
         val admission=synchronized(this){visibility.value.takeIf {it.foreground}} ?: return null
@@ -48,19 +58,19 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
             catch(_:Exception){return null} // Existing Imports retains rejected-store recovery.
         return synchronized(this) {
             if(visibility.value!=admission||!session.remoteCurrent(scope))return null
-            if(owner?.let(session::remoteCurrent)!=true)clear()
+            if(owner?.let(session::remoteCurrent)!=true&&owner!=null)forget()
             owner=scope
             Lease(scope,floor).also {next->
-                next.seenJobs.addAll(facts.keys);lease=next
+                next.seenJobs.addAll(facts.keys+quiet.keys);lease=next
                 // A new foreground lease revalidates active or previously unavailable facts once.
-                facts.values.filter {it.status in active||it.status==null}.forEach {it.attempted=false;it.readAt=clock()-POLL_MS}
+                (facts.values+quiet.values).filter {it.status in active||it.status==null}.forEach {it.attempted=false;it.readAt=clock()-POLL_MS}
                 publish(next)
             }
         }
     }
     @Synchronized fun current(candidate:Lease)=foreground&&lease===candidate&&session.remoteCurrent(candidate.scope)
     @Synchronized fun pause(candidate:Lease?=lease) {if(lease===candidate){lease=null;mutable.value=null}}
-    @Synchronized fun retire() {lease=null;owner=null;clear()}
+    @Synchronized fun retire() {lease=null;owner=null;forget()}
     private fun clear() {facts.clear();uncertain.clear();checking=false;started=null;terminal=null;reads=0;mutable.value=null}
 
     fun receipts(candidate:Lease) {
@@ -89,6 +99,12 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
                 if(facts.size>=MAX_JOBS||candidate.seenJobs.size>=MAX_RECEIPTS){checking=true;continue}
                 candidate.seenJobs.add(key);facts[key]=Fact(id);terminal=null
             }
+            for(key in expected.value-candidate.seenJobs) {
+                begin()
+                if(facts.size>=MAX_JOBS||candidate.seenJobs.size>=MAX_RECEIPTS){checking=true;break}
+                candidate.seenJobs.add(key);facts[key]=Fact(ImportJobId(key.toString()));terminal=null
+            }
+            expected.value-=candidate.seenJobs
             publish(candidate)
         }
     }
@@ -99,16 +115,17 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         val due=synchronized(this) {
             advance(candidate)
             if(!current(candidate))return
-            facts.values.filter {!it.attempted||it.status in active&&clock()-it.readAt>=POLL_MS}.toList()
+            (facts.values+quiet.values).filter {!it.attempted||it.status in active&&clock()-it.readAt>=POLL_MS}
         }
         for(fact in due) {
             val admitted=synchronized(this) {
-                if(!current(candidate)||facts.values.none {it===fact}||expired())false
+                if(!observing(candidate,fact))false
+                else if(dismissed(fact)&&fact.reads>=MAX_READS){fact.status=null;fact.attempted=true;publish(candidate);false}
                 else if(reads>=MAX_READS){checking=true;facts.values.filter {it.status in active||!it.attempted}.forEach {it.status=null;it.attempted=true};publish(candidate);false}
-                else {reads++;fact.attempted=true;fact.readAt=clock();true}
+                else {if(!dismissed(fact))reads++;fact.reads++;fact.attempted=true;fact.readAt=clock();true}
             }
             if(!admitted)continue
-            fun valid()=synchronized(this){current(candidate)&&!expired()&&facts.values.any {it===fact}}
+            fun valid()=synchronized(this){observing(candidate,fact)}
             val result=runCatching {if(!valid())throw SafeFailure(SafeFailure.Reason.Retired);api.importJob(candidate.scope,fact.id,::valid)}
             synchronized(this) {
                 if(valid()) {
@@ -119,6 +136,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         }
         synchronized(this){advance(candidate)}
     }
+    private fun dismissed(fact:Fact)=quiet.values.any {it===fact}
+    private fun observing(candidate:Lease,fact:Fact)=current(candidate)&&(dismissed(fact)||!expired()&&facts.values.any {it===fact})
     private fun expired()=started?.let {clock()-it>=EXPIRY_MS}==true
     @Synchronized fun advance(candidate:Lease) {
         if(!current(candidate))return
@@ -131,6 +150,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     }
     private fun publish(candidate:Lease) {
         if(!current(candidate))return
+        (facts.values+quiet.values).filter {it.attempted}.takeIf {it.isNotEmpty()}?.let {read->jobFacts.value+=read.associate {it.id.value to it.status}}
+        quiet.values.removeAll {it.attempted&&it.status !in active}
         val completed=facts.values.count {it.status==ImportStatus.Complete}
         if(facts.isEmpty()&&uncertain.isEmpty()&&!checking){mutable.value=null;return}
         if(facts.isNotEmpty()&&completed==facts.size&&uncertain.isEmpty()&&!checking) {
@@ -141,15 +162,20 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     }
     @Synchronized fun nextDelay(candidate:Lease):Long? {
         if(!current(candidate))return null
-        terminal?.let {return (DWELL_MS-(clock()-it)).coerceAtLeast(1)}
-        val due=facts.values.filter {!it.attempted||it.status in active}.minOfOrNull {
+        fun due(rows:Collection<Fact>)=rows.filter {!it.attempted||it.status in active}.minOfOrNull {
             if(!it.attempted)0L else (POLL_MS-(clock()-it.readAt)).coerceAtLeast(0)
-        } ?: return null
+        }
+        val hidden=due(quiet.values)?.coerceAtLeast(1)
+        terminal?.let {val dwell=(DWELL_MS-(clock()-it)).coerceAtLeast(1);return hidden?.let {next->minOf(next,dwell)} ?: dwell}
+        val due=listOfNotNull(due(facts.values),hidden).minOrNull() ?: return null
         val expiry=started?.let {EXPIRY_MS-(clock()-it)} ?: EXPIRY_MS
         return minOf(due,expiry).coerceAtLeast(1)
     }
     @Synchronized fun owns(expected:ImportBatchProgress)=mutable.value===expected&&lease?.let(::current)==true
-    @Synchronized fun dismiss(expected:ImportBatchProgress) {if(owns(expected))clear()}
+    @Synchronized fun dismiss(expected:ImportBatchProgress) {
+        if(!owns(expected))return
+        facts.filterValues {!it.attempted||it.status in active}.let(quiet::putAll);clear()
+    }
 
     /** One binding owns auth acceptance, scope changes and every foreground incarnation. */
     suspend fun observe(events:Flow<Unit>) {
@@ -161,7 +187,7 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     private suspend fun observeLease(events:Flow<Unit>)=coroutineScope {
         val captured=open() ?: return@coroutineScope
         val wake=Channel<Unit>(Channel.CONFLATED)
-        val signals=launch {events.collect {wake.trySend(Unit)}}
+        val signals=launch {merge(events,expected.map {}).collect {wake.trySend(Unit)}}
         try {
             while(isActive&&current(captured)) {
                 receipts(captured);refresh(captured)

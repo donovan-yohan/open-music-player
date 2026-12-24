@@ -28,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soundq.android.data.catalog.RecordingMbid
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.imports.ImportView
+import com.soundq.android.data.imports.rowImport
 import com.soundq.android.product.ProductViewModel
 import com.soundq.android.product.artwork.ArtworkPaint
 import com.soundq.designsystem.*
@@ -38,7 +39,7 @@ import okhttp3.OkHttpClient
 /** Bounded detail subtree. The caller retains the Discover query, filters and list on exit. */
 @Composable
 internal fun DiscoverEntityPage(model: ProductViewModel, view: DiscoveryView, details: DiscoveryDetails,
-    intake: ImportView?, onExit: () -> Unit, artworkRoot: RadarArtworkRoute? = null, isVisible: () -> Boolean = { true },
+    intake: ImportView?, onExit: () -> Unit, onImports: () -> Unit, artworkRoot: RadarArtworkRoute? = null, isVisible: () -> Boolean = { true },
 ) {
     val root = remember(details, artworkRoot) { artworkRoot ?: RadarArtworkRoute() }
     val navigation = rememberEntityBrowseNavigation(details, initial = {
@@ -59,6 +60,8 @@ internal fun DiscoverEntityPage(model: ProductViewModel, view: DiscoveryView, de
     DisposableEffect(actionRoot) { onDispose { actionRoot.retire() } }
     val rowActions = rememberDiscoveryRowActions(model, view, actionRoot, originCurrent && visit?.current() == true)
     val imports by model.imports.collectAsStateWithLifecycle()
+    val importRows by model.graph.imports.rows.collectAsStateWithLifecycle()
+    val importJobs by model.graph.imports.jobs.collectAsStateWithLifecycle()
     val rowSurface = rowActions.surface
     val playback = object : EntityBrowseActions {
         override fun pending(row: Any) = rowActions.pending(row)
@@ -69,6 +72,9 @@ internal fun DiscoverEntityPage(model: ProductViewModel, view: DiscoveryView, de
                 model.graph.api.recordingPreviewSource(view.scope, recording, it)
             }
         }
+        override fun importing(row: Any, recording: RecordingMbid) =
+            rowActions.importing(row, rowImport(importRows[recordingImportRow(recording)], importJobs))
+        override fun checkImport() = onImports()
         override fun add(row: Any, recording: RecordingMbid, current: () -> Boolean) {
             if (intake != null) rowActions.addRecording(view, intake, row, recording) { current() && rowSurface?.current() == true }
         }
@@ -92,6 +98,8 @@ internal interface EntityBrowseActions {
     fun pending(row: Any): Boolean
     fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, current: () -> Boolean)
     fun add(row: Any, recording: RecordingMbid, current: () -> Boolean)
+    fun importing(row: Any, recording: RecordingMbid): SoundQRowImport = SoundQRowImport.Idle
+    fun checkImport() {}
 }
 
 private typealias EntityBrowseWire = (DiscoverBrowseRoute, DiscoveryCalls, () -> Boolean) -> JsonObject
@@ -338,7 +346,8 @@ private class EntityBrowseRows(private val client: OkHttpClient?, private val vi
             fun current() = visit?.current() == true
             SoundQMediaRow(row.title, credit, false, { actions.preview(row, row.recording, row.title, credit, ::current) }, null,
                 enabled = visit != null && actions.canActivate, supporting = duration(row.durationMs),
-                preview = SoundQMediaPreviewActions(actions.pending(row), visit != null && actions.canAdd) {
+                preview = SoundQMediaPreviewActions(actions.pending(row), visit != null && actions.canAdd,
+                    actions.importing(row, row.recording), actions::checkImport) {
                     actions.add(row, row.recording, ::current)
                 })
         }
@@ -383,8 +392,8 @@ private class EntityBrowseRows(private val client: OkHttpClient?, private val vi
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 if (busy) CircularProgressIndicator(Modifier.size(18.dp).semantics { contentDescription = "Preparing preview" }, strokeWidth = 2.dp)
             }
-            SoundQIconButton(SoundQIcon.Plus, "Add to Library: ${row.title}",
-                { actions.add(row, recording, ::current) }, enabled = visit != null && actions.canAdd, outlined = false)
+            SoundQRowImportCell(row.title, SoundQMediaPreviewActions(busy, visit != null && actions.canAdd,
+                actions.importing(row, recording), actions::checkImport) { actions.add(row, recording, ::current) })
         }
     }
 }
