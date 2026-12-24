@@ -87,7 +87,7 @@ class DiscoveryBoundaryTest {
                 failure(mockwebserver3.MockResponse.Builder().addHeader("Content-Type","audio/mpeg").addHeader("Content-Encoding","gzip").addHeader("X-SoundQ-Preview-Sample-Rate",48000).addHeader("X-SoundQ-Preview-Frames",1).body("x").build(),SafeFailure.Reason.InvalidResponse),
                 failure(mockwebserver3.MockResponse.Builder().code(302).addHeader("Location","/api/v1/downloads").build(),SafeFailure.Reason.Endpoint),
                 failure(mockwebserver3.MockResponse.Builder().addHeader("Content-Type","application/json").body("{}").build(),SafeFailure.Reason.InvalidResponse),
-                failure(mockwebserver3.MockResponse.Builder().addHeader("Content-Type","audio/mpeg").addHeader("X-SoundQ-Preview-Sample-Rate",44100).addHeader("X-SoundQ-Preview-Frames",132300).body("x".repeat(2_097_153)).build(),SafeFailure.Reason.InvalidResponse)
+                failure(mockwebserver3.MockResponse.Builder().addHeader("Content-Type","audio/mpeg").addHeader("X-SoundQ-Preview-Sample-Rate",44100).addHeader("X-SoundQ-Preview-Frames",132300).body("x".repeat(10_000_001)).build(),SafeFailure.Reason.InvalidResponse)
             )
             for((reply,reason) in cases) {
                 f.server.enqueue(reply)

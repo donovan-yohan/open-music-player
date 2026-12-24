@@ -627,12 +627,12 @@ struct Host final : Callbacks {
         intent = std::move(accepted);
         return true;
     }
-    bool loadReader(int deck,std::shared_ptr<const PcmReaderFactory> factory,uint64_t identity,uint64_t generation,uint64_t position,double speed,bool progressive) {
+    bool loadReader(int deck,std::shared_ptr<const PcmReaderFactory> factory,uint64_t identity,uint64_t generation,uint64_t position,double speed) {
         if(schedule || scheduleRetiring || deck<0 || deck>=4 || error.load()!=0 || !identity || !generation || !factory || !admittedSpeed(speed))return false;
         auto& intent=intents[deck];
         if(!workers[deck] || intent.unloading || generation<=intent.generation)return false;
         Intent accepted{generation,identity,position,0,{},intent.gain,speed,false,true,true,false};
-        if(!workers[deck]->replaceReader(std::move(factory),identity,generation,position,speed,progressive))return false;
+        if(!workers[deck]->replaceReader(std::move(factory),identity,generation,position,speed))return false;
         intent=std::move(accepted);return true;
     }
     bool crossfade(int out,uint64_t og,int in,uint64_t ig,uint64_t ms) {
@@ -931,9 +931,9 @@ bool Registry::loadSpeed(uint64_t h, int d, const std::string& p, uint64_t id, u
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->valid(h) && impl_->host->load(d, p, id, g, ms, speed);
 }
-bool Registry::loadReader(uint64_t h,int d,std::shared_ptr<const PcmReaderFactory> factory,uint64_t id,uint64_t g,uint64_t ms,double speed,bool progressive) {
+bool Registry::loadReader(uint64_t h,int d,std::shared_ptr<const PcmReaderFactory> factory,uint64_t id,uint64_t g,uint64_t ms,double speed) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->valid(h) && impl_->host->loadReader(d,std::move(factory),id,g,ms,speed,progressive);
+    return impl_->valid(h) && impl_->host->loadReader(d,std::move(factory),id,g,ms,speed);
 }
 OutputRecovery Registry::recoverOutput(uint64_t h) {
     std::lock_guard<std::mutex> lock(impl_->mutex);

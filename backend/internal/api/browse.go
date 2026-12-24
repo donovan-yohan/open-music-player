@@ -1,14 +1,18 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
@@ -20,6 +24,15 @@ var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 type BrowseHandlers struct {
 	mbClient   *musicbrainz.Client
 	popularity *listenbrainz.PopularityService
+	sources    recordingSourceFinder
+}
+
+// Installed apps stop waiting for response headers after ten seconds.
+const recordingSourceBudget = 8 * time.Second
+
+// recordingSourceFinder looks for a recording its catalog entry does not link.
+type recordingSourceFinder interface {
+	FindRecordingSource(context.Context, discovery.RecordingFacts) string
 }
 
 // NewBrowseHandlers creates a new BrowseHandlers instance
@@ -137,16 +150,27 @@ func (h *BrowseHandlers) GetRecordingSource(w http.ResponseWriter, r *http.Reque
 		writeErrorResponse(w, http.StatusServiceUnavailable, "RECORDING_SOURCE_UNAVAILABLE", "recording source lookup is unavailable")
 		return
 	}
-	source, err := h.mbClient.GetRecordingSource(r.Context(), id)
+	ctx, cancel := context.WithTimeout(r.Context(), recordingSourceBudget)
+	defer cancel()
+	source, err := h.mbClient.GetRecordingSource(ctx, id)
 	if err != nil {
 		writeErrorResponse(w, http.StatusServiceUnavailable, "RECORDING_SOURCE_UNAVAILABLE", "recording source lookup is unavailable")
 		return
+	}
+	sourceURL := source.URL
+	// Most new recordings have no source link in the catalog yet. A versioned
+	// one is not searched for: providers cannot confirm which take they hold.
+	searchable := source.Audio && (source.Version == "" || strings.EqualFold(source.Version, "explicit"))
+	if sourceURL == nil && searchable && h.sources != nil {
+		if found := h.sources.FindRecordingSource(ctx, discovery.RecordingFacts{Title: source.Title, Artists: source.Artists, LengthMs: source.LengthMs}); found != "" {
+			sourceURL = &found
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
 		RecordingMBID string  `json:"recordingMbid"`
 		SourceURL     *string `json:"sourceUrl"`
-	}{raw, source})
+	}{raw, sourceURL})
 }
 
 func writeErrorResponse(w http.ResponseWriter, status int, code, message string) {
