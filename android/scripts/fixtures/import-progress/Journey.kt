@@ -57,8 +57,9 @@ fun main(){
   val f=Fixture();val lease=f.progress.open()!!;val ids=List(3){f.submit()}
   f.progress.receipts(lease);f.progress.refresh(lease)
   f.status(ids[0],ImportStatus.Failed);f.api.jobs.remove(ids[1]);f.now+=ImportProgressObservation.POLL_MS
-  f.progress.refresh(lease);f.checkBatch(1,0,failed=1,unknown=1)
-  f.status(ids[2],ImportStatus.Complete);f.now+=ImportProgressObservation.POLL_MS;f.progress.refresh(lease)
+  f.progress.refresh(lease);f.checkBatch(2,0,failed=1) // One dropped read is retried, not an outcome.
+  f.status(ids[2],ImportStatus.Complete)
+  repeat(ImportProgressObservation.MAX_MISSES){f.now+=f.progress.nextDelay(lease)!!;f.progress.refresh(lease)}
   f.checkBatch(0,1,failed=1,unknown=1);check(f.progress.nextDelay(lease)==null)
   val captured=f.repo.progress.value!!;f.progress.dismiss(captured);check(f.repo.progress.value==null)
   repeat(5){f.progress.receipts(lease);f.progress.refresh(lease)};check(f.repo.progress.value==null)

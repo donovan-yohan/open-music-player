@@ -10,6 +10,8 @@ import com.soundq.android.data.catalog.*
 /** Closed source-only capability; no catalog, research, audio or playback authority. */
 enum class SourceProvider(val wire:String,val label:String) { YouTube("youtube","YouTube"), SoundCloud("soundcloud","SoundCloud") }
 class SourceCandidate internal constructor(val id:String,val provider:SourceProvider,val source:ImportSource,val title:String,val artist:String,val durationMs:Long,val downloadable:Boolean,val uploader:String="",val album:String="",val sourceId:String="",val thumbnailUrl:String?=null,val playable:Boolean=false,val explicit:Boolean?=null,internal val previewSource:ImportSource?=null) {
+    /** The row's own facts under the candidate ID of another session for the same source. */
+    internal fun withId(id:String)=SourceCandidate(id,provider,source,title,artist,durationMs,downloadable,uploader,album,sourceId,thumbnailUrl,playable,explicit,previewSource)
     override fun toString()="SourceCandidate([redacted])"
 }
 class SourceSession internal constructor(val id:String,val expires:Instant)
@@ -120,7 +122,7 @@ class DiscoveryDraft internal constructor(val text:String) {
     }
     override fun toString()="DiscoveryDraft([redacted])"
 }
-class SourceChoice internal constructor(internal val scope:AccountScope,val candidate:SourceCandidate,val selection:SourceSession,internal val valid:()->Boolean) {
+class SourceChoice internal constructor(internal val scope:AccountScope,val candidate:SourceCandidate,val selection:SourceSession,internal val row:String=candidate.source.url,internal val valid:()->Boolean) {
     internal var consumed=false
     override fun toString()="SourceChoice([redacted])"
 }

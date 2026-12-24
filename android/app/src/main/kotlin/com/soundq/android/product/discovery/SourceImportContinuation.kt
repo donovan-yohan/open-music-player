@@ -3,6 +3,7 @@ package com.soundq.android.product.discovery
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import com.soundq.android.data.discovery.*
+import com.soundq.android.data.imports.ImportStatus
 import com.soundq.android.data.imports.ImportsState
 import com.soundq.designsystem.*
 
@@ -22,7 +23,7 @@ import com.soundq.designsystem.*
     }
     val detail=when(receipt.phase) {
         SourceImportPhase.DecisionRefused->"Run a fresh search before choosing again."
-        SourceImportPhase.Accepted->"A job was acknowledged. Check Imports for progress; no playback has started."
+        SourceImportPhase.Accepted->if(state.selected?.status in setOf(ImportStatus.Complete,ImportStatus.Failed))null else "You can keep listening while it downloads."
         SourceImportPhase.QueueRefused->"The saved decision is retained. Retry only the import step, without saving another choice."
         else->"This captured source stays locked until its outcome is known. Do not import it again."
     }

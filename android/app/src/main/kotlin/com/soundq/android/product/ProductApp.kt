@@ -29,6 +29,8 @@ import com.soundq.android.data.playlists.*
 import com.soundq.designsystem.*
 import com.soundq.android.data.home.*
 import com.soundq.android.product.home.*
+import com.soundq.android.data.imports.ImportJobId
+import com.soundq.android.data.imports.ImportStatus
 import com.soundq.android.data.imports.ImportView
 import com.soundq.android.product.discovery.RadarArtworkRoute
 import com.soundq.android.product.imports.ImportsScreen
@@ -361,6 +363,19 @@ import com.soundq.android.product.preferences.*
                     if(activeImport!=null) {
                         fun closeImports(){model.graph.imports.close(activeImport);importView=null}
                         androidx.activity.compose.BackHandler {closeImports();returnToSettings()}
+                        // The batch observer already reads this job. Its news refreshes the open screen without another poll.
+                        val importJobs by model.graph.imports.jobs.collectAsStateWithLifecycle()
+                        val shownImport=imports.selected?.id ?: imports.acknowledgement?.id
+                        val observedImport=shownImport?.let {importJobs[it.value]}
+                        // Another read refuses this one, so wait for it. Ask once per status: a failed check must not loop.
+                        val busyImport=imports.loading||imports.pending
+                        var askedImport by remember(activeImport,shownImport) {mutableStateOf<Pair<ImportJobId,ImportStatus>?>(null)}
+                        LaunchedEffect(activeImport,shownImport,observedImport,busyImport) {
+                            if(!busyImport&&shownImport!=null&&observedImport!=null&&observedImport!=imports.selected?.status&&askedImport!=shownImport to observedImport) {
+                                askedImport=shownImport to observedImport
+                                model.checkImport(activeImport)
+                            }
+                        }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             ImportsScreen(imports,{model.graph.imports.edit(activeImport,it)},
                                 {model.submitImport(activeImport,importDraft)},

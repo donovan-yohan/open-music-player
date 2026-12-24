@@ -173,15 +173,15 @@ class ImportProgressUncertaintyTest {
             h.now+=ImportProgressObservation.EXPIRY_MS+1
             h.finish(row,phase);h.progress.receipts(lease)
             if(!liveFact) {
-                val fresh=h.begin();h.finish(fresh,"accepted",jobId);h.progress.receipts(lease)
-            }
-            h.progress.refresh(lease)
+                // The old episode's age belongs to its own jobs. A new job still gets its reads.
+                val fresh=h.begin();h.finish(fresh,"accepted",jobId);h.progress.receipts(lease);h.read(lease)
+            } else h.progress.refresh(lease)
             val retained=h.progress.state.value!!
             assertEquals(old.identity,retained.identity)
             assertTrue(retained.needsChecking)
-            assertEquals(listOf(0,0,0,1),listOf(retained.active,retained.complete,retained.failed,retained.unknown))
-            assertEquals(if(liveFact)1 else 0,h.wire.server.requestCount)
-            assertNull(h.progress.nextDelay(lease))
+            assertEquals(if(liveFact)listOf(0,0,0,1) else listOf(1,0,0,0),listOf(retained.active,retained.complete,retained.failed,retained.unknown))
+            assertEquals(1,h.wire.server.requestCount)
+            assertEquals(if(liveFact)null else ImportProgressObservation.POLL_MS,h.progress.nextDelay(lease))
         }
     }
 
@@ -196,11 +196,11 @@ class ImportProgressUncertaintyTest {
             assertEquals(0,h.progress.state.value!!.unknown)
             h.now+=ImportProgressObservation.EXPIRY_MS+1
             val fresh=h.begin();h.finish(fresh,"accepted",jobId)
-            h.progress.receipts(lease);h.progress.refresh(lease)
+            h.progress.receipts(lease);h.read(lease)
             assertEquals(old.identity,h.progress.state.value!!.identity)
             assertTrue(h.progress.state.value!!.needsChecking)
-            assertEquals(1,h.progress.state.value!!.unknown)
-            assertNull(h.progress.nextDelay(lease));assertEquals(0,h.wire.server.requestCount)
+            assertEquals(1,h.progress.state.value!!.active)
+            assertEquals(1,h.wire.server.requestCount)
         }
     }
 

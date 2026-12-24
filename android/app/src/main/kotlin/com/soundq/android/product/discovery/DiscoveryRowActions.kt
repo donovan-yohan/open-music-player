@@ -11,8 +11,13 @@ import com.soundq.android.data.catalog.RecordingMbid
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.imports.ImportSource
 import com.soundq.android.data.imports.ImportView
+import com.soundq.android.data.imports.RowImport
+import com.soundq.designsystem.SoundQRowImport
 import com.soundq.android.product.ProductViewModel
 import kotlinx.coroutines.*
+
+/** Metadata rows have no source link until one is found, so their import is keyed by recording. */
+internal fun recordingImportRow(recording:RecordingMbid)="recording:${recording.value}"
 
 @Composable internal fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:RadarArtworkRoute,shown:Boolean):DiscoveryRowActions {
     val lifecycle=LocalLifecycleOwner.current.lifecycle
@@ -49,6 +54,14 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
     }
     fun pending(row:Any)=preview?.row===row
     val adding get()=resolvingAdd!=null
+    /** Resolving is local to this visit; everything later belongs to the import itself. */
+    fun importing(row:Any,import:RowImport)=if(resolvingAdd?.row===row)SoundQRowImport.Active else when(import) {
+        RowImport.Idle->SoundQRowImport.Idle
+        RowImport.Active->SoundQRowImport.Active
+        RowImport.Complete->SoundQRowImport.Complete
+        RowImport.Failed->SoundQRowImport.Failed
+        RowImport.Unknown->SoundQRowImport.Unknown
+    }
     private fun feedback(message:String) {Toast.makeText(applicationContext,message,Toast.LENGTH_SHORT).show()}
 
     fun preview(view:DiscoveryView,row:Any,title:String,artist:String,current:()->Boolean,source:(()->Boolean)->ImportSource?) {
@@ -89,26 +102,36 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
     fun addSource(view:DiscoveryView,intake:ImportView,results:SourceResults,row:SourceCandidate,current:()->Boolean) {
         if(!current())return
         val choice=model.graph.discovery.sourceRowChoice(view,results,row,current) ?: return
-        if(model.graph.imports.sourceSessionConsumed(choice))feedback("Search again to add another song")
-        else if(!model.graph.imports.prepareDiscoverySource(intake,choice))feedback("Could not add song. Check Imports.")
+        if(model.graph.imports.sourceSessionConsumed(choice))resolveAdd(row,current) {valid->
+            val fresh=withContext(Dispatchers.IO) {model.graph.discovery.freshRowChoice(view,results,row,current)}
+            if(!valid())return@resolveAdd
+            // The confirmation outlives this read, so it keeps the row's own guard.
+            if(fresh==null||!model.graph.imports.prepareDiscoverySource(intake,fresh))feedback("Could not add song. Check Imports.")
+        } else if(!model.graph.imports.prepareDiscoverySource(intake,choice))feedback("Could not add song. Check Imports.")
     }
 
     fun addRecording(view:DiscoveryView,intake:ImportView,song:RadarSong,current:()->Boolean) =
         addRecording(view,intake,song,song.recording,current)
 
     fun addRecording(view:DiscoveryView,intake:ImportView,row:Any,recording:RecordingMbid,current:()->Boolean) {
-        if(!current()||adding||model.imports.value.pending)return
+        if(model.imports.value.pending)return
+        resolveAdd(row,current) {valid->
+            val source=withContext(Dispatchers.IO) {if(valid())model.graph.api.recordingSource(view.scope,recording,valid) else null}
+            if(!valid())return@resolveAdd
+            if(source==null)feedback("Source unavailable for import")
+            // The independent route guard survives this read's successful completion.
+            else if(!model.addDiscoveryLink(intake,source,recordingImportRow(recording),current))feedback("Could not add song. Check Imports.")
+        }
+    }
+
+    private fun resolveAdd(row:Any,current:()->Boolean,resolve:suspend (()->Boolean)->Unit) {
+        if(!current()||adding)return
         val request=Pending(row).also {resolvingAdd=it}
         request.job=work.launch(start=CoroutineStart.UNDISPATCHED) {
             val active=coroutineContext.job
-            fun valid()=active.isActive&&current()
-            try {
-                val source=withContext(Dispatchers.IO) {if(valid())model.graph.api.recordingSource(view.scope,recording,::valid) else null}
-                if(!valid()||resolvingAdd!==request)return@launch
-                if(source==null)feedback("Source unavailable for import")
-                // The independent route guard survives this read's successful completion.
-                else if(!model.addDiscoveryLink(intake,source,current))feedback("Could not add song. Check Imports.")
-            }catch(e:CancellationException){throw e}
+            fun valid()=active.isActive&&resolvingAdd===request&&current()
+            try {resolve(::valid)}
+            catch(e:CancellationException){throw e}
             catch(_:Exception){if(valid())feedback("Could not add song")}
             finally {if(resolvingAdd===request)resolvingAdd=null}
         }
