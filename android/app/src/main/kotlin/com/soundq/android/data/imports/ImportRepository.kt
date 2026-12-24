@@ -179,6 +179,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
         val token=beginRead(candidate,captured.second) ?: return
         try {
             val job=api.importJob(candidate.scope,id){ownsRead(candidate,token)}
+            progressObservation.observed(candidate.scope,listOf(job))
             val membership=confirmPlaylist(candidate,job){ownsRead(candidate,token)}
             finishRead(candidate,token){it.copy(selected=job,playlistConfirmation=membership)}
         }
@@ -186,7 +187,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
     }
     fun recent(candidate:ImportView) {
         val token=beginRead(candidate) ?: return
-        try {val jobs=api.recentImports(candidate.scope){ownsRead(candidate,token)};finishRead(candidate,token){it.copy(recent=jobs)}}
+        try {val jobs=api.recentImports(candidate.scope){ownsRead(candidate,token)};progressObservation.observed(candidate.scope,jobs);finishRead(candidate,token){it.copy(recent=jobs)}}
         catch(e:Exception){finishRead(candidate,token,(e as? SafeFailure)?.reason ?: SafeFailure.Reason.Network)}
     }
     @Synchronized fun select(candidate:ImportView,job:ImportJob) {
@@ -287,6 +288,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
                 if(ack!=null)settle(post,ack.id)
                 mutable.value=mutable.value.copy(selected=if(decision!=null)null else mutable.value.selected,playlistConfirmation=if(decision!=null)null else mutable.value.playlistConfirmation,sourceReceipt=expected.copy(decision=decision ?: expected.decision,phase=if(ack!=null)SourceImportPhase.Accepted else if(decision!=null)SourceImportPhase.QueueRefused else SourceImportPhase.DecisionUncertain),acknowledgement=ack ?: mutable.value.acknowledgement,error=null)
             }}
+            job?.let {progressObservation.observed(candidate.scope,listOf(it))}
             finishRead(candidate,token,publication?.exceptionOrNull()?.let {(it as? SafeFailure)?.reason ?: SafeFailure.Reason.Network})
         }catch(e:Exception){synchronized(this){if(valid())mutable.value=mutable.value.copy(sourceReceipt=expected.copy(phase=SourceImportPhase.ReadbackFailed))};finishRead(candidate,token,(e as? SafeFailure)?.reason ?: SafeFailure.Reason.Network)}
     }
@@ -312,6 +314,7 @@ class ImportRepository(private val session:AccountSession,private val api:SoundQ
             }}
             val job=(expected.job?.let(::ImportJobId) ?: decision?.job)?.let {api.importJob(candidate.scope,it,::valid)}
             if(valid()&&decision!=null)api.intakeReceipts.finish(session.endpoint.identity,candidate.scope.accountId,expected,"accepted",job?.id?.value,decision.id)
+            job?.let {progressObservation.observed(candidate.scope,listOf(it))}
             val membership=job?.let {confirmPlaylist(candidate,it,::valid)}
             finishRead(candidate,token){s->s.copy(selected=job,durableReceipt=expected.copy(job=job?.id?.value ?: expected.job,decisionId=decision?.id ?: expected.decisionId),playlistConfirmation=membership)}
         }catch(e:Exception){finishRead(candidate,token,(e as? SafeFailure)?.reason ?: SafeFailure.Reason.Network){s->s.copy(durableReceipt=expected.copy(decisionId=recoveredDecision?.id ?: expected.decisionId))}}
