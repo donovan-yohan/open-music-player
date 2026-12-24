@@ -237,7 +237,7 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
                     val enabled=view!=null&&rowSurface!=null&&!radar.stale&&radar.phase==RadarPhase.Ready
                     val importing=rows.importing(song,rowImport(importRows[recordingImportRow(song.recording)],importJobs))
                     SoundQMediaRow(song.title,song.artist,false,onActivate={
-                        if(view!=null)rows.preview(view,song,song.title,song.artist,{rowSurface?.current()==true&&radarSurfaceOwner?.current()==true&&
+                        if(view!=null)rows.preview(view,song,song.title,song.artist,song.artwork?.entryUrl,{rowSurface?.current()==true&&radarSurfaceOwner?.current()==true&&
                             repository.radarCurrent(view,page,song,draft,preview=true)}) {valid->model.graph.api.recordingPreviewSource(view.scope,song.recording,valid)}
                     },onMore=null,
                         artwork={if(view!=null&&radarSurfaceOwner!=null)RadarArtwork(model.graph.mediaClient,repository,view,page,song,draft,radarSurfaceOwner,fullList=fullRadarScroll.takeIf {showRadarCollection})},
@@ -261,7 +261,7 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
                     val current={rowSurface?.current()==true&&exact?.invoke()==true}
                     val importing=rows.importing(row,rowImport(importRows[row.source.url],importJobs))
                     SoundQMediaRow(title=row.title,subtitle=row.artist.ifBlank {row.uploader},current=false,
-                        onActivate={if(view!=null)rows.preview(view,row,row.title,row.artist.ifBlank {row.uploader},
+                        onActivate={if(view!=null)rows.preview(view,row,row.title,row.artist.ifBlank {row.uploader},row.thumbnailUrl,
                             {rowSurface?.current()==true&&previewExact?.invoke()==true}) {row.previewSource}},onMore=null,
                         artwork={Box(Modifier.fillMaxSize()) {
                             DiscoveryArtwork(model.graph.mediaClient,row.thumbnailUrl,results.identity to view) {view?.let(repository::current)==true&&repository.state.value.results?.identity===results.identity}

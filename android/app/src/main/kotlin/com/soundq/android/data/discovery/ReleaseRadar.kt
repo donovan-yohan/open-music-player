@@ -12,6 +12,13 @@ class RadarDate internal constructor(val raw:String,val precision:String,interna
 /** Metadata only: a group can never be used in the edition endpoint. */
 sealed class CaaArtworkRef {
  abstract val entryUrl:String
+ companion object {
+  private val entry=Regex("https://coverartarchive\\.org/(release|release-group)/([^/]+)/front-250")
+  /** Reads back exactly what [entryUrl] writes. */
+  fun of(url:String):CaaArtworkRef?=entry.matchEntire(url)?.destructured?.let {(kind,id)->
+   runCatching {if(kind=="release")Edition(ReleaseMbid(id)) else Group(ReleaseGroupMbid(id))}.getOrNull()
+  }
+ }
  data class Group(val id:ReleaseGroupMbid):CaaArtworkRef() {
   init {require(id.value!="00000000-0000-0000-0000-000000000000")}
   override val entryUrl get()="https://coverartarchive.org/release-group/${id.value}/front-250"

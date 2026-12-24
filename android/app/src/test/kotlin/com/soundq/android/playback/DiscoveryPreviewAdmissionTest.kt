@@ -25,7 +25,7 @@ class DiscoveryPreviewAdmissionTest {
         val scope = checkNotNull(session.capture())
         val source = checkNotNull(ImportSource.parse("https://youtu.be/fixture"))
         val release = CompletableDeferred<Unit>()
-        val target = DiscoveryPreviewHandoff { captured, exact, title, _, current ->
+        val target = DiscoveryPreviewHandoff { captured, exact, title, _, _, current ->
             assertSame(scope,captured)
             assertSame(source,exact)
             if (title == "old") release.await()
@@ -41,7 +41,7 @@ class DiscoveryPreviewAdmissionTest {
         assertTrue(admission.startDiscoveryPreview(scope,source,"new","Artist",newer))
         assertFalse(newer())
         val fresh = admission.captureRead()
-        admission.discoveryPreview = DiscoveryPreviewHandoff { _, _, _, _, current ->
+        admission.discoveryPreview = DiscoveryPreviewHandoff { _, _, _, _, _, current ->
             admission.discoveryPreview = null
             current()
         }

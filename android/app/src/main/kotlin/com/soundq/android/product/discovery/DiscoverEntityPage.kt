@@ -67,8 +67,9 @@ internal fun DiscoverEntityPage(model: ProductViewModel, view: DiscoveryView, de
         override fun pending(row: Any) = rowActions.pending(row)
         override val canActivate = rowSurface != null
         override val canAdd = rowSurface != null && intake != null && !imports.pending && !rowActions.adding
-        override fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, current: () -> Boolean) {
-            rowActions.preview(view, row, title, artist, { current() && rowSurface?.current() == true }) {
+        override fun preview(row: Any, recording: RecordingMbid, title: String, artist: String,
+        artwork: CaaArtworkRef?, current: () -> Boolean) {
+            rowActions.preview(view, row, title, artist, artwork?.entryUrl, { current() && rowSurface?.current() == true }) {
                 model.graph.api.recordingPreviewSource(view.scope, recording, it)
             }
         }
@@ -96,7 +97,7 @@ internal interface EntityBrowseActions {
     val canActivate: Boolean
     val canAdd: Boolean
     fun pending(row: Any): Boolean
-    fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, current: () -> Boolean)
+    fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, artwork: CaaArtworkRef?, current: () -> Boolean)
     fun add(row: Any, recording: RecordingMbid, current: () -> Boolean)
     fun importing(row: Any, recording: RecordingMbid): SoundQRowImport = SoundQRowImport.Idle
     fun checkImport() {}
@@ -260,7 +261,7 @@ internal fun DiscoverEntityBrowseContent(nav: EntityBrowseNavigation, originCurr
                                     if (tracklist.edition.discCount > 1 && (index == 0 || tracklist.tracks[index - 1].disc != track.disc)) {
                                         SoundQSectionHeading("Disc ${track.disc}")
                                     }
-                                    NumberedDiscoverTrack(track, tracklist.edition.artist.orEmpty(), visit, actions)
+                                    NumberedDiscoverTrack(track, tracklist.edition.artist.orEmpty(), CaaArtworkRef.Edition(tracklist.edition.id), visit, actions)
                                 }
                             }
                         }
@@ -344,7 +345,7 @@ private class EntityBrowseRows(private val client: OkHttpClient?, private val vi
         items(rows, key = { "$key:${it.recording.value}" }) { row ->
             val credit = row.artist ?: artist
             fun current() = visit?.current() == true
-            SoundQMediaRow(row.title, credit, false, { actions.preview(row, row.recording, row.title, credit, ::current) }, null,
+            SoundQMediaRow(row.title, credit, false, { actions.preview(row, row.recording, row.title, credit, null, ::current) }, null,
                 enabled = visit != null && actions.canActivate, supporting = duration(row.durationMs),
                 preview = SoundQMediaPreviewActions(actions.pending(row), visit != null && actions.canAdd,
                     actions.importing(row, row.recording), actions::checkImport) {
@@ -368,7 +369,7 @@ private class EntityBrowseRows(private val client: OkHttpClient?, private val vi
     }
 }
 
-@Composable private fun NumberedDiscoverTrack(row: DiscoverBrowseTrack, albumArtist: String, visit: EntityBrowseVisit?, actions: EntityBrowseActions) {
+@Composable private fun NumberedDiscoverTrack(row: DiscoverBrowseTrack, albumArtist: String, artwork: CaaArtworkRef, visit: EntityBrowseVisit?, actions: EntityBrowseActions) {
     val recording = row.audioRecording
     val artist = row.artist ?: albumArtist
     val busy = actions.pending(row)
@@ -377,7 +378,7 @@ private class EntityBrowseRows(private val client: OkHttpClient?, private val vi
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 56.dp).then(if (recording == null) Modifier else Modifier.clickable(
             enabled = visit != null && actions.canActivate && !busy, role = Role.Button, onClickLabel = "Play preview") {
-            actions.preview(row, recording, row.title, artist, ::current)
+            actions.preview(row, recording, row.title, artist, artwork, ::current)
         }).padding(horizontal = SoundQ.spacing.gutter, vertical = SoundQ.spacing.small),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(row.number ?: row.position.toString().padStart(2, '0'), style = SoundQ.typography.mono, color = SoundQ.colors.muted)

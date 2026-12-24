@@ -64,7 +64,7 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
     }
     private fun feedback(message:String) {Toast.makeText(applicationContext,message,Toast.LENGTH_SHORT).show()}
 
-    fun preview(view:DiscoveryView,row:Any,title:String,artist:String,current:()->Boolean,source:(()->Boolean)->ImportSource?) {
+    fun preview(view:DiscoveryView,row:Any,title:String,artist:String,artwork:String?,current:()->Boolean,source:(()->Boolean)->ImportSource?) {
         if(!current()||!model.graph.session.remoteCurrent(view.scope)||pending(row))return
         val command=model.controller.captureContextRead(preview=true)
         if(!command()){feedback("Could not play preview");return}
@@ -86,7 +86,7 @@ internal class DiscoveryRowActions(private val model:ProductViewModel,private va
                 }
                 if(preview!==request||!valid()||!command())return@launch
                 if (exact==null) feedback("Preview unavailable")
-                else if (!model.controller.startDiscoveryPreview(view.scope,exact,title,artist,wireValid=::valid) {valid()&&command()} && valid() && command())
+                else if (!model.controller.startDiscoveryPreview(view.scope,exact,title,artist,artwork,wireValid=::valid) {valid()&&command()} && valid() && command())
                     feedback("Could not play preview")
             }catch(e:CancellationException){throw e}
             catch(e:Exception){if(preview===request&&valid()&&command())feedback(

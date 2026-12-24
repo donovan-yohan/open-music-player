@@ -39,7 +39,9 @@ data class PlaybackProjection(val connection:Connection=Connection.Connecting,va
     /** Selected phone grant version/source, independent of accountEpoch's guest sentinel. */
     val selectedDeviceOwner:SelectedDevicePlaybackOwner?=null,
     val playAlongSource:SelectedPlayAlongSource?=null,internal val clockSeekAppend:ClockSeekAppend?=null,
-    internal val clockOccurrenceRevision:Long=0,internal val clockScopeRevision:Long=0,internal val clockPreviousOccurrence:String?=null) {
+    internal val clockOccurrenceRevision:Long=0,internal val clockScopeRevision:Long=0,internal val clockPreviousOccurrence:String?=null,
+    /** Public cover of a Discover song, which has no Library track to look one up from. */
+    val previewArtwork:String?=null) {
     enum class Connection {Connecting,Connected,Disconnected,Unavailable}
 }
 /** Disposable immutable projection and standard controller-command adapter; no playlist ownership. */
@@ -189,7 +191,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     /** Main only. Waits for acknowledged native window admission, not just an HTTP response. */
     @androidx.annotation.MainThread
     internal suspend fun startDiscoveryPreview(scope:com.soundq.android.data.AccountScope,
-        source:com.soundq.android.data.imports.ImportSource,title:String,artist:String,wireValid:()->Boolean={true},valid:()->Boolean):Boolean {
+        source:com.soundq.android.data.imports.ImportSource,title:String,artist:String,artwork:String?=null,wireValid:()->Boolean={true},valid:()->Boolean):Boolean {
         check(Looper.myLooper()==Looper.getMainLooper())
         val c=controller ?: return false
         val graph=(appContext as com.soundq.android.SoundQApplication).graph
@@ -199,7 +201,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         val revision = contextIntent
         return graph.contextStarts.startDiscoveryPreview(scope,source,title,artist, valid = {
             !closed && connection.accepts(c) && graph.session.previewOwnerCurrent(scope) && valid()
-        }, wireValid = { contextIntent == revision && wireValid() })
+        }, wireValid = { contextIntent == revision && wireValid() }, artwork = artwork)
     }
     fun playContext(tracks:List<Track>,index:Int,localOnly:Boolean=false,valid:(()->Boolean)?=null,
                     delivery:CompletableDeferred<Unit>?=null,expectedEpoch:Long?=null) {
@@ -712,7 +714,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             clockSeekAppend=c.sessionExtras.getString(CLOCK_APPEND_PUBLICATION)?.takeIf {it.length<=512}
                 ?.let {runCatching {Json.decodeFromString<ClockSeekAppend>(it)}.getOrNull()},
             clockOccurrenceRevision=observedSelectionOccurrenceRevision,clockScopeRevision=observedSelectionScopeRevision,
-            clockPreviousOccurrence=observedSelectionPreviousMediaId)
+            clockPreviousOccurrence=observedSelectionPreviousMediaId,
+            previewArtwork=if(source==PlaybackSource.DiscoveryPreview)c.currentMediaItem?.mediaMetadata?.artworkUri?.toString() else null)
         completedUnlinks.forEach {(admission,observed)->admission.completeUnlink(observed)}
     }
     override fun close(){if(closed)return;cancelTempo(tempoLease);retireScratch();closed=true;handler.removeCallbacks(reconnect);handler.removeCallbacks(tick);connection.close();controller=null;retireSyncAdmissions();projectedQueue=emptyList()}
