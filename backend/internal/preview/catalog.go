@@ -52,6 +52,7 @@ type Catalog struct {
 	clips  map[string]clip
 	active chan struct{}
 	fetch  func(context.Context, string) ([]byte, error)
+	song   func(context.Context, string, *songWriter) error
 }
 
 // Configure selects one preview source at startup. Do not fall back to fetching
@@ -64,11 +65,11 @@ func Configure(dir, onDemand string) (*Catalog, error) {
 		if dir != "" {
 			return nil, errors.New("mounted and on-demand preview modes are mutually exclusive")
 		}
-		fetch, err := newYTDLPFetcher()
+		adapter, err := newYTDLPPreview()
 		if err != nil {
 			return nil, err
 		}
-		return &Catalog{active: make(chan struct{}, maxConcurrent), fetch: fetch}, nil
+		return &Catalog{active: make(chan struct{}, maxConcurrent), fetch: adapter.fetch, song: adapter.streamSong}, nil
 	default:
 		return nil, errors.New("DISCOVERY_PREVIEW_ON_DEMAND must be true or false")
 	}

@@ -97,7 +97,7 @@ func TestYTDLPRemovesFailedWork(t *testing.T) {
 func TestYTDLPRequiresAbsoluteInstalledToolsAndPassesLocalRuntimes(t *testing.T) {
 	path := t.TempDir()
 	t.Setenv("PATH", path)
-	if _, err := newYTDLPFetcher(); !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "yt-dlp") {
+	if _, err := newYTDLPPreview(); !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "yt-dlp") {
 		t.Fatalf("missing extractor reason: %v", err)
 	}
 	argsFile := filepath.Join(t.TempDir(), "args")
@@ -110,12 +110,12 @@ func TestYTDLPRequiresAbsoluteInstalledToolsAndPassesLocalRuntimes(t *testing.T)
 			t.Fatal(err)
 		}
 		if name == "yt-dlp" {
-			if _, err := newYTDLPFetcher(); !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "ffmpeg") {
+			if _, err := newYTDLPPreview(); !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "ffmpeg") {
 				t.Fatalf("missing FFmpeg reason: %v", err)
 			}
 		}
 	}
-	fetch, err := newYTDLPFetcher()
+	adapter, err := newYTDLPPreview()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestYTDLPRequiresAbsoluteInstalledToolsAndPassesLocalRuntimes(t *testing.T)
 		{"https://www.youtube.com/watch?v=abcdefghijk", []string{"deno:" + filepath.Join(path, "deno"), "node:" + filepath.Join(path, "node")}},
 		{"https://soundcloud.com/artist/track", nil},
 	} {
-		_, err := fetch(context.Background(), tc.key)
+		_, err := adapter.fetch(context.Background(), tc.key)
 		if !errors.Is(err, errPreviewAcquisition) {
 			t.Fatal(err)
 		}
@@ -448,12 +448,14 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 		t.Fatal(err)
 	}
 	shortFixture := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=619:sample_rate=48000:duration=0.3",
-		"-f", "lavfi", "-i", "color=c=black:size=320x180:r=8:d=0.3", "-ac", "2", "-c:a", "alac", "-c:v", "mpeg4", "-movflags", "+faststart", filepath.Join(hls, "short.mp4"))
+		"-f", "lavfi", "-i", "color=c=black:size=320x180:r=8:d=0.3", "-ac", "2", "-c:a", "alac", "-c:v", "mpeg4", "-threads", "1", "-filter_threads", "1", "-movflags", "+faststart", filepath.Join(hls, "short.mp4"))
 	if output, err := shortFixture.CombinedOutput(); err != nil {
 		t.Fatalf("generate short stereo control: %v: %s", err, output)
 	}
 	var mu sync.Mutex
 	var transferred int64
+	var holdTail <-chan struct{}
+	var tailReached chan<- struct{}
 	hits := map[string]int{}
 	fileServer := http.FileServer(http.Dir(hls))
 	local := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -480,6 +482,20 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusNotFound)
 			return
+		}
+		mu.Lock()
+		release, reached := holdTail, tailReached
+		mu.Unlock()
+		if r.URL.Path == "/audio4.m4s" && release != nil {
+			select {
+			case reached <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		counter := &previewByteCounter{ResponseWriter: w}
 		fileServer.ServeHTTP(counter, r)
@@ -573,6 +589,67 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 			t.Logf("actual CLI+FFmpeg wall=%s, upstream=%d/%d B, MP3=%d B, decoded=%d frames, requests=%v", wall, transferred, fullBytes, len(data), frames, hits)
 		})
 	}
+	t.Run("WholeSongStreamsBeforeItsSourceFinishes", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("TMPDIR", root)
+		songLog := filepath.Join(t.TempDir(), "ffmpeg.log")
+		songFF := previewPythonShim(t, python, "song-ffmpeg", `
+import os, sys
+args=sys.argv[1:]
+i=args.index('-i')
+args[i:i]=['-ca_file',`+strconv.Quote(cert)+`]
+os.environ['SSL_CERT_FILE']=`+strconv.Quote(cert)+`
+with open(`+strconv.Quote(songLog)+`, 'wb') as log:
+    os.dup2(log.fileno(), 2)
+os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
+`)
+		adapter := ytdlpPreview{executable: tool, ffmpeg: songFF, dial: func(ctx context.Context, host string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", local.Listener.Addr().String())
+		}}
+		released, reached := make(chan struct{}), make(chan struct{}, 1)
+		mu.Lock()
+		holdTail, tailReached = released, reached
+		hits = map[string]int{}
+		mu.Unlock()
+		defer func() { mu.Lock(); holdTail, tailReached = nil, nil; mu.Unlock() }()
+		release := sync.OnceFunc(func() { close(released) })
+		defer release()
+		s := httptest.NewServer(&Catalog{active: make(chan struct{}, maxConcurrent), fetch: adapter.fetch, song: adapter.streamSong})
+		defer s.Close()
+		reply := postSong(t, s.URL, "https://www.youtube.com/watch?v=abcdefghijk", lengthFull)
+		defer reply.Body.Close()
+		if reply.StatusCode != 200 {
+			cli, _ := os.ReadFile(fixtureLog)
+			encode, _ := os.ReadFile(songLog)
+			t.Fatalf("full song HTTP %d, extractor %s, ffmpeg %s", reply.StatusCode, cli, encode)
+		}
+		shape, _ := newSongShape(60)
+		prefix := make([]byte, 40*songPacketBytes)
+		if _, err := io.ReadFull(reply.Body, prefix); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-reached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("source tail was never requested")
+		}
+		mu.Lock()
+		if hits["/audio4.m4s"] != 0 {
+			t.Error("source tail was not held")
+		}
+		mu.Unlock()
+		release()
+		tail, err := io.ReadAll(reply.Body)
+		body := append(prefix, tail...)
+		if err != nil || len(body) != shape.bytes() || reply.ContentLength != int64(len(body)) {
+			encode, _ := os.ReadFile(songLog)
+			t.Fatalf("body=%d want=%d err=%v ffmpeg=%s", len(body), shape.bytes(), err, encode)
+		}
+		if got := decodedFrames(t, ffmpeg, body); got != shape.frames {
+			t.Fatalf("decoded %d frames, want %d", got, shape.frames)
+		}
+		assertNoPreviewWork(t, root)
+	})
 	t.Run("ShortMuxedStereoFallbackWithoutPadding", func(t *testing.T) {
 		root := t.TempDir()
 		t.Setenv("TMPDIR", root)
@@ -595,6 +672,9 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 		assertNoPreviewWork(t, root)
 	})
 	t.Run("RejectForeignHLSSegment", func(t *testing.T) {
+		mu.Lock()
+		hits = map[string]int{}
+		mu.Unlock()
 		root := t.TempDir()
 		t.Setenv("TMPDIR", root)
 		adapter := ytdlpPreview{executable: tool, ffmpeg: ffmpegShim, timeout: 5 * time.Second,
