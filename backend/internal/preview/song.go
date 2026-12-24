@@ -137,7 +137,8 @@ type songWriter struct {
 	err       error
 }
 
-func (s *songWriter) begin(shape songShape) { s.shape = shape }
+// begin starts an attempt. A refused one can leave part of a packet behind.
+func (s *songWriter) begin(shape songShape) { s.shape, s.carry = shape, s.carry[:0] }
 
 func (s *songWriter) Write(data []byte) (int, error) {
 	if s.err != nil {
@@ -342,7 +343,7 @@ func (s *songReceipt) Write(data []byte) (int, error) {
 // open and still exits successfully.
 type mediaLog struct {
 	tail    []byte
-	gap     context.CancelFunc // Nil when a short result is caught elsewhere.
+	gap     context.CancelFunc // Nil for excerpts, which may be shorter than asked.
 	refused bool
 }
 

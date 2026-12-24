@@ -233,11 +233,15 @@ func TestRefusedLinksAreReplaced(t *testing.T) {
 		name, message  string
 		failures, asks int
 		status         int
+		early          int // Bytes sent before the failure.
 	}{
-		{"works at once", "HTTP error 403 Forbidden", 0, 1, 200},
-		{"third link works", "HTTP error 403 Forbidden", 2, 3, 200},
-		{"every link refused", "HTTP error 403 Forbidden", 9, 3, 404},
-		{"other failures are final", "HTTP error 410 Gone", 9, 1, 404},
+		{"works at once", "HTTP error 403 Forbidden", 0, 1, 200, 0},
+		{"third link works", "HTTP error 403 Forbidden", 2, 3, 200, 0},
+		{"part of a packet is dropped", "HTTP error 403 Forbidden", 1, 2, 200, 100},
+		{"every link refused", "HTTP error 403 Forbidden", 9, 3, 404, 0},
+		{"other failures are final", "HTTP error 410 Gone", 9, 1, 404, 0},
+		// Another attempt here would splice two starts of the song together.
+		{"audio already sent", "HTTP error 403 Forbidden", 1, 1, 200, len(audio) / 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, bin := t.TempDir(), t.TempDir()
@@ -255,14 +259,15 @@ func TestRefusedLinksAreReplaced(t *testing.T) {
 			asks := filepath.Join(bin, "asks")
 			adapter := ytdlpPreview{
 				executable: script("yt-dlp", "echo x >> '"+asks+"'\n"+`echo '{"extractor_key":"Youtube","id":"abcdefghijk","webpage_url":"x","duration":10.5,"url":"https://r1.googlevideo.com/a","protocol":"https"}'`+"\n"),
-				ffmpeg:     script("ffmpeg", "if [ $(wc -l < '"+asks+"') -le "+strconv.Itoa(tc.failures)+" ]; then echo '[https @ 0x1] "+tc.message+"' >&2; exit 8; fi\ncat '"+filepath.Join(bin, "audio")+"'\n"),
+				ffmpeg:     script("ffmpeg", "if [ $(wc -l < '"+asks+"') -le "+strconv.Itoa(tc.failures)+" ]; then head -c "+strconv.Itoa(tc.early)+" '"+filepath.Join(bin, "audio")+"'; echo '[https @ 0x1] "+tc.message+"' >&2; exit 8; fi\ncat '"+filepath.Join(bin, "audio")+"'\n"),
 			}
 			s := httptest.NewServer(&Catalog{active: make(chan struct{}, 1), fetch: adapter.fetch, song: adapter.streamSong})
 			defer s.Close()
 			reply := postSong(t, s.URL, songKey, lengthFull)
 			defer reply.Body.Close()
 			body, err := io.ReadAll(reply.Body)
-			if err != nil || reply.StatusCode != tc.status || tc.status == 200 && len(body) != shape.bytes() {
+			cut := tc.early >= songPacketBytes
+			if errors.Is(err, io.ErrUnexpectedEOF) != cut || !cut && err != nil || reply.StatusCode != tc.status || tc.status == 200 && !cut && len(body) != shape.bytes() {
 				t.Fatalf("HTTP %d, %d bytes, %v", reply.StatusCode, len(body), err)
 			}
 			if asked, _ := os.ReadFile(asks); len(asked) != 2*tc.asks {
