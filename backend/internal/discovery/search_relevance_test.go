@@ -34,9 +34,9 @@ func TestDiscoverPermalinkRelevance(t *testing.T) {
 		name, providers, output string
 		want                    []string
 	}{
-		{"provider lane", "soundcloud", providerOutput, []string{"1005", "1001", "1002", "1003", "1004"}},
-		{"peer failure", "youtube,soundcloud", providerOutput, []string{"1005", "1001", "1002", "1003", "1004"}},
-		{"candidate absent", "soundcloud", decoys, []string{"1001", "1002", "1003", "1004"}},
+		{"provider lane", "soundcloud", providerOutput, []string{"1005", "1003", "1002", "1001", "1004"}},
+		{"peer failure", "youtube,soundcloud", providerOutput, []string{"1005", "1003", "1002", "1001", "1004"}},
+		{"candidate absent", "soundcloud", decoys, []string{"1003", "1002", "1001", "1004"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := NewYTDLPProvider("soundcloud", "scsearch", "")
@@ -86,7 +86,7 @@ func TestDiscoverPermalinkRelevance(t *testing.T) {
 			}
 			if recalled {
 				row := wire.Results[0]
-				if row.SourceURL != exact || row.PreviewSourceURL != exact || row.Title != title || row.Uploader != "sora" || row.Provider != "soundcloud" || !row.Downloadable || row.Playable {
+				if row.SourceURL != exact || row.PreviewSourceURL != exact || row.Title != "constantly* by sora" || row.Metadata[originalTitleKey] != title || row.Uploader != "sora" || row.Provider != "soundcloud" || !row.Downloadable || row.Playable {
 					t.Fatalf("matched source identity or attribution changed: %#v", row)
 				}
 			}

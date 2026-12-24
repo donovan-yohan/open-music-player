@@ -1546,6 +1546,22 @@ func TestApplyDeterministicCleanupPreservesVersionIdentity(t *testing.T) {
 	}
 }
 
+func TestApplyDeterministicCleanupKeepsSearchArtistForSongFirstTitle(t *testing.T) {
+	metadata := &TrackMetadata{Title: "Radiant Memories - TANUKI (Slowed)", Artist: "Lilith", Uploader: "Lilith", candidateArtist: "TANUKI"}
+	applyDeterministicCleanup(metadata)
+	if metadata.Artist != "TANUKI" || metadata.Title != "Radiant Memories (Slowed)" {
+		t.Fatalf("got %q / %q", metadata.Artist, metadata.Title)
+	}
+}
+
+func TestApplyDeterministicCleanupUsesProviderArtistForSongFirstTitle(t *testing.T) {
+	metadata := &TrackMetadata{Title: "Live Forever - Oasis", Artist: "Oasis", Uploader: "Music Archive"}
+	applyDeterministicCleanup(metadata)
+	if metadata.Artist != "Oasis" || metadata.Title != "Live Forever" {
+		t.Fatalf("got %q / %q", metadata.Artist, metadata.Title)
+	}
+}
+
 func TestApplyDeterministicCleanupDoesNotUseUploaderWhenTitleIsWeak(t *testing.T) {
 	metadata := &TrackMetadata{
 		Title:    "Cheerleader (Official Music Video)",

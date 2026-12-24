@@ -55,6 +55,14 @@ services:
       PLAY_ALONG_LYRICS_ENABLED: ${PLAY_ALONG_LYRICS_ENABLED:-false}
       PLAY_ALONG_CHORDS_VERSION: ${PLAY_ALONG_CHORDS_VERSION:-}
 
+      # Optional model for search titles whose artist and song order is unclear.
+      # Search works without it.
+      SEARCH_TITLE_MODEL_ENABLED: ${SEARCH_TITLE_MODEL_ENABLED:-false}
+      SEARCH_TITLE_MODEL_BASE_URL: ${SEARCH_TITLE_MODEL_BASE_URL:-}
+      SEARCH_TITLE_MODEL: ${SEARCH_TITLE_MODEL:-}
+      SEARCH_TITLE_MODEL_TIMEOUT_MS: ${SEARCH_TITLE_MODEL_TIMEOUT_MS:-}
+      SEARCH_TITLE_MODEL_API_KEY: ${SEARCH_TITLE_MODEL_API_KEY:-}
+
       # Optional source-quality judge. Keep model host and credentials in the
       # operator environment; discovery remains deterministic while disabled.
       SOURCE_QUALITY_LLM_ENABLED: ${SOURCE_QUALITY_LLM_ENABLED:-false}

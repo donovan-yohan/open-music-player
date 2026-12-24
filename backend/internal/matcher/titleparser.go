@@ -19,9 +19,6 @@ type ParsedTitle struct {
 }
 
 var (
-	// Patterns for "Artist - Track" / "Artist | Track" / "Artist // Track" format (most common)
-	separatorPattern = regexp.MustCompile(`^(.+?)\s*(?:[-–—]|\||//)\s*(.+)$`)
-
 	// Patterns for "Track by Artist" format
 	byPattern = regexp.MustCompile(`(?i)^(.+?)\s+by\s+(.+)$`)
 
@@ -51,8 +48,10 @@ var (
 	multiSpace = regexp.MustCompile(`\s+`)
 )
 
-// ParseTitle extracts artist and track information from a video title
-func ParseTitle(title string) *ParsedTitle {
+// ParseTitle extracts artist and track information from a video title.
+// knownArtists are names from other evidence, such as the uploader. They settle
+// "Track - Artist" titles, which look the same as "Artist - Track".
+func ParseTitle(title string, knownArtists ...string) *ParsedTitle {
 	result := &ParsedTitle{
 		Raw: title,
 	}
@@ -82,17 +81,8 @@ func ParseTitle(title string) *ParsedTitle {
 	// Try different parsing strategies in order of reliability
 
 	// 1. Try "Artist - Track"/pipe/double-slash format (most common for music)
-	if match := separatorPattern.FindStringSubmatch(cleaned); match != nil {
-		artist := strings.TrimSpace(match[1])
-		track := strings.TrimSpace(match[2])
-
-		// Sometimes it's "Track - Artist" instead
-		// Heuristic: if the second part looks like it could be an artist name
-		// (shorter, no common track suffixes), swap them
-		if looksLikeArtistName(track) && !looksLikeArtistName(artist) {
-			artist, track = track, artist
-		}
-
+	if sides, ok := SplitTitle(cleaned); ok {
+		artist, track := sides.Names(sides.artistSecond(knownArtists))
 		result.Artist = cleanArtist(artist)
 		result.Track = cleanTrack(track)
 		result.Method = "separator"
@@ -230,37 +220,4 @@ func cleanTrack(track string) string {
 	track = multiSpace.ReplaceAllString(track, " ")
 
 	return strings.TrimSpace(track)
-}
-
-// looksLikeArtistName uses heuristics to determine if a string looks like an artist name
-func looksLikeArtistName(s string) bool {
-	// Artist names tend to be shorter
-	if len(s) > 40 {
-		return false
-	}
-
-	// Check for common track-like patterns (these suggest it's NOT an artist)
-	trackPatterns := []string{
-		`(?i)remix`,
-		`(?i)version`,
-		`(?i)edit`,
-		`(?i)mix`,
-		`(?i)remaster`,
-		`(?i)live`,
-		`(?i)acoustic`,
-		`(?i)instrumental`,
-	}
-
-	for _, pattern := range trackPatterns {
-		if matched, _ := regexp.MatchString(pattern, s); matched {
-			return false
-		}
-	}
-
-	// Check for parenthetical content (more common in track names)
-	if strings.Contains(s, "(") || strings.Contains(s, "[") {
-		return false
-	}
-
-	return true
 }

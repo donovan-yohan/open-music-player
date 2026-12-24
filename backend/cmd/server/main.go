@@ -698,6 +698,22 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	// candidates. Hint-only — it never blocks, rejects, reorders, or delays a
 	// download, and a nil source is the documented off state.
 	discoveryConfig.AcousticBrainzHints = analysisRepo
+	discoveryConfig.TitleJudgeTimeout = cfg.SearchTitleModelTimeout
+	if judge := discovery.NewDecisionTitleJudge(discovery.DecisionTitleJudgeConfig{
+		Enabled: cfg.SearchTitleModelEnabled,
+		BaseURL: cfg.SearchTitleModelBaseURL,
+		Model:   cfg.SearchTitleModel,
+		APIKey:  cfg.SearchTitleModelAPIKey,
+	}); judge != nil {
+		discoveryConfig.TitleJudge = judge
+	}
+	if redisCache != nil {
+		discoveryConfig.TitleCache = redisCache.Interactive()
+	}
+	log.Info(ctx, "Initialized search title model", map[string]interface{}{
+		"enabled": discoveryConfig.TitleJudge != nil,
+		"model":   cfg.SearchTitleModel,
+	})
 	discoveryService := discovery.NewDefaultServiceWithConfig(discoveryConfig)
 	researchRuntime, err := newResearchRuntime(cfg, database, discoveryService, appMetrics)
 	if err != nil {
