@@ -25,6 +25,7 @@ class RowImportTrackingTest {
             answers.forEach {(n,_)->assertEquals("/api/v1/downloads/${id(n)}",wire.server.takeRequest(3,java.util.concurrent.TimeUnit.SECONDS)?.url?.encodedPath)}
             assertNull("no other read",wire.server.takeRequest(0,java.util.concurrent.TimeUnit.MILLISECONDS))
         }
+        fun readAll(jobs:IntArray)=read(*jobs.map {it to "downloading"}.toTypedArray())
         fun foreground() {progress.visible(false);progress.visible(true);lease=progress.open()!!;progress.receipts(lease)}
     }
     private fun rig(block:Rig.()->Unit)=HttpsFixture().use {Rig(it).block()}
@@ -104,5 +105,42 @@ class RowImportTrackingTest {
         session.accept(session.beginIntent(),SecretTokens("b","r","B"));progress.open()
         progress.observed(old,listOf(ImportJob(ImportJobId(id(1)),ImportStatus.Failed,0,null,"youtube")))
         assertTrue(progress.jobs.value.isEmpty())
+    }
+
+    @Test fun anOlderAnswerCannotUndoACheckInImports()=rig {
+        add(1);read(1 to "downloading");now+=poll
+        val sent=java.util.concurrent.CountDownLatch(1);val answer=java.util.concurrent.CountDownLatch(1)
+        wire.server.dispatcher=object:mockwebserver3.Dispatcher() {
+            override fun dispatch(request:mockwebserver3.RecordedRequest):mockwebserver3.MockResponse {
+                sent.countDown();answer.await(3,java.util.concurrent.TimeUnit.SECONDS)
+                return mockwebserver3.MockResponse.Builder().body(job(1,"downloading")).build()
+            }
+        }
+        val poller=Thread {progress.refresh(lease)}.apply {start()}
+        assertTrue(sent.await(3,java.util.concurrent.TimeUnit.SECONDS))
+        progress.observed(session.capture()!!,listOf(ImportJob(ImportJobId(id(1)),ImportStatus.Complete,100,TrackId(7),"youtube")))
+        answer.countDown();poller.join(3_000);assertFalse(poller.isAlive)
+        assertEquals(RowImport.Complete,state(1));assertEquals(1,progress.state.value!!.complete)
+    }
+
+    @Test fun aSongResumedByACheckIsReadOnce()=rig {
+        add(1);read(1 to "failed");progress.dismiss(progress.state.value!!);foreground()
+        progress.observed(session.capture()!!,listOf(ImportJob(ImportJobId(id(1)),ImportStatus.Downloading,0,null,"youtube")))
+        add(1);now+=poll;read(1 to "complete");assertEquals(RowImport.Complete,state(1))
+    }
+
+    @Test fun dismissedSongsAreBoundedAndTheRestReadUnknown()=rig {
+        val old=IntArray(ImportProgressObservation.MAX_JOBS){it};val recent=IntArray(ImportProgressObservation.MAX_JOBS){it+old.size}
+        for(batch in listOf(old,recent)) {
+            add(*batch);readAll(batch);progress.dismiss(progress.state.value!!)
+        }
+        assertTrue(old.all {state(it)==RowImport.Unknown});assertTrue(recent.all {state(it)==RowImport.Active})
+        now+=poll;readAll(recent);assertEquals(poll,progress.nextDelay(lease))
+    }
+
+    @Test fun anUnreachableServerIsRetried()=rig {
+        add(1);read(1 to "downloading");wire.server.close()
+        now+=poll;progress.refresh(lease)
+        assertEquals(RowImport.Active,state(1));assertEquals(2*poll,progress.nextDelay(lease))
     }
 }

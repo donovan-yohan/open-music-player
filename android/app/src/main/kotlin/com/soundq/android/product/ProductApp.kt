@@ -369,7 +369,7 @@ import com.soundq.android.product.preferences.*
                         val observedImport=shownImport?.let {importJobs[it.value]}
                         // Another read refuses this one, so wait for it. Ask once per status: a failed check must not loop.
                         val busyImport=imports.loading||imports.pending
-                        var askedImport by remember(activeImport) {mutableStateOf<Pair<ImportJobId,ImportStatus>?>(null)}
+                        var askedImport by remember(activeImport,shownImport) {mutableStateOf<Pair<ImportJobId,ImportStatus>?>(null)}
                         LaunchedEffect(activeImport,shownImport,observedImport,busyImport) {
                             if(!busyImport&&shownImport!=null&&observedImport!=null&&observedImport!=imports.selected?.status&&askedImport!=shownImport to observedImport) {
                                 askedImport=shownImport to observedImport

@@ -15,9 +15,9 @@ class ImportProgressLifecycleTest {
         override fun dispatch(context:CoroutineContext,block:Runnable) {synchronized(pending){pending.addLast(block)}}
         fun drain() {repeat(10_000) {val next=synchronized(pending){pending.pollFirst()} ?: return;next.run()};error("worker did not settle")}
     }
-    private inner class Harness(signedIn:Boolean=true):AutoCloseable {
+    private inner class Harness(signedIn:Boolean=true,store:SessionStore=MemoryStore()):AutoCloseable {
         val wire=HttpsFixture()
-        val session=AccountSession(wire.endpoint,MemoryStore())
+        val session=AccountSession(wire.endpoint,store)
         val api=SoundQApi(session,wire.client)
         val progress=ImportProgressObservation(session,api)
         val queue=Queued()
@@ -116,6 +116,45 @@ class ImportProgressLifecycleTest {
             assertEquals(1,h.wire.server.requestCount)
             h.progress.visible(false);h.wake();assertNull(h.progress.state.value)
             assertEquals(1,h.wire.server.requestCount)
+        }
+    }
+
+    @Test fun trackingResumesAfterACredentialSaveInterruptsIt() {
+        val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val saved=MemoryStore();var hold=false
+        val store=object:SessionStore by saved {
+            override fun save(endpoint:ApiEndpoint,tokens:SecretTokens) {
+                if(hold){entered.countDown();check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+                saved.save(endpoint,tokens)
+            }
+        }
+        Harness(store=store).use {h ->
+            h.start();val id=h.addJob();h.wake();h.request(id);assertEquals(1,h.progress.state.value?.active)
+            hold=true
+            val scope=h.session.capture()!!
+            val save=Thread {h.session.refresh(scope,"a"){SecretTokens("a2","r2","A")}}.apply {start()}
+            try {
+                assertTrue(entered.await(3,java.util.concurrent.TimeUnit.SECONDS))
+                assertFalse(h.session.remoteCurrent(scope));h.wake() // The checker looks while the save withholds the scope.
+                assertNull(h.progress.state.value)
+            } finally {release.countDown();save.join(3_000)}
+            h.wire.reply("""{"job_id":"$id","status":"downloading","progress":0,"track_id":null,"source_type":"youtube","created_at":"2026-11-14T12:00:00Z"}""")
+            h.queue.drain();h.request(id)
+            assertEquals(1,h.progress.state.value?.active)
+        }
+    }
+
+    @Test fun aCheckThatFindsAStoppedJobRunningWakesTheChecker() {
+        Harness().use {h ->
+            h.start();val id=h.addJob();h.wake();h.request(id)
+            h.now+=ImportProgressObservation.EXPIRY_MS;h.wake()
+            assertEquals("over its limit, so nothing is scheduled",1,h.progress.state.value?.unknown)
+            h.progress.observed(h.session.capture()!!,listOf(ImportJob(ImportJobId(id),ImportStatus.Downloading,0,null,"youtube")))
+            h.queue.drain()
+            h.wire.reply("""{"job_id":"$id","status":"downloading","progress":0,"track_id":null,"source_type":"youtube","created_at":"2026-11-14T12:00:00Z"}""")
+            h.now+=ImportProgressObservation.POLL_MS
+            Thread.sleep(ImportProgressObservation.POLL_MS+500) // The worker's own delay uses real time.
+            h.queue.drain();h.request(id)
         }
     }
 }

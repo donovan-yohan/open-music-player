@@ -27,6 +27,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     private class Fact(val id:ImportJobId,var since:Long) {
         var status:ImportStatus?=null;var attempted=false;var readAt=0L
         var reads=0;var misses=0;var lapsed=false
+        /** Moves when another read settles the job, so an older answer still in flight cannot undo it. */
+        var revision=0
         fun renew(now:Long) {since=now;reads=0;misses=0;lapsed=false}
     }
     private var owner:AccountScope?=null
@@ -135,10 +137,14 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         }
         for(fact in due) {
             fun valid()=synchronized(this){observing(candidate,fact)}
-            if(!synchronized(this){observing(candidate,fact).also {if(it){fact.reads++;fact.readAt=clock()}}})continue
+            // Reads run one at a time. Waiting behind a slow neighbour is not this job's time.
+            val revision=synchronized(this){if(!observing(candidate,fact))null else {
+                if(fact.reads++==0)fact.since=clock()
+                fact.readAt=clock();fact.revision
+            }} ?: continue
             val result=runCatching {if(!valid())throw SafeFailure(SafeFailure.Reason.Retired);api.importJob(candidate.scope,fact.id,::valid)}
             synchronized(this) {
-                if(valid()) {
+                if(valid()&&fact.revision==revision) {
                     fact.attempted=true
                     // A dropped or refused read says nothing about the job. An unreadable answer is not retried.
                     if((result.exceptionOrNull() as? SafeFailure)?.reason in retryable&&fact.misses<MAX_MISSES)fact.misses++
@@ -157,8 +163,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
             val known=facts[key] ?: quiet[key]
             if(known==null&&job.id.value !in jobFacts.value||known?.status==job.status&&known.misses==0)continue
             // A job whose strip already left is followed again only while it runs.
-            val fact=known ?: Fact(job.id,clock()).also {if(job.status in active)quiet[key]=it}
-            fact.renew(clock());fact.status=job.status;fact.attempted=true;fact.readAt=clock()
+            val fact=known ?: Fact(job.id,clock()).also {if(job.status in active){quiet[key]=it;lease?.seenJobs?.add(key)}}
+            fact.revision++;fact.renew(clock());fact.status=job.status;fact.attempted=true;fact.readAt=clock()
             jobFacts.value+=job.id.value to job.status
         }
         lease?.let(::publish);news.value++
@@ -201,8 +207,9 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
 
     /** One binding owns auth acceptance, scope changes and every foreground incarnation. */
     suspend fun observe(events:Flow<Unit>) {
-        combine(session.scopeRevision,session.state,visibility) {revision,auth,visible->Triple(revision,auth,visible)}
-            .collectLatest {(_,_,visible)->if(visible.foreground)observeLease(events) else pause()}
+        // A credential save withholds the scope for a moment, which ends the lease. Its completion starts the next one.
+        combine(session.scopeRevision,session.credentialSaveRevision,session.state,visibility) {revision,saved,auth,visible->listOf(revision,saved,auth) to visible}
+            .collectLatest {(_,visible)->if(visible.foreground)observeLease(events) else pause()}
     }
 
     /** No idle timer. Events wake journal reconciliation; only active facts/dwell own a deadline. */
@@ -221,8 +228,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     companion object {
         const val MAX_JOBS=32
         const val MAX_RECEIPTS=256
-        // Per job.
-        const val MAX_READS=120
+        // Per job. Above EXPIRY_MS/POLL_MS, so a running job is followed for the full time.
+        const val MAX_READS=240
         const val MAX_MISSES=3
         const val POLL_MS=3_000L
         const val DWELL_MS=2_500L
