@@ -264,34 +264,64 @@ func (p ytdlpPreview) streamSong(ctx context.Context, key string, out *songWrite
 		return err
 	}
 	defer closeEgress()
+	return withFreshLinks(ctx, dir, func(dir string) (bool, error) {
+		return p.encodeSong(ctx, cancel, dir, u, source, key, egress, proxy, out)
+	})
+}
+
+// encodeSong reports whether the provider refused the link before any audio.
+func (p ytdlpPreview) encodeSong(ctx context.Context, cancel context.CancelFunc, dir string, u *url.URL, source validators.SourceType, key string, egress *previewEgress, proxy string, out *songWriter) (bool, error) {
 	selection := previewSelection(u, source)
 	args := append(p.selectionArgs(selection, source, proxy, "abr~128"), "--simulate", "--print", "%(.{extractor_key,id,webpage_url,duration,url,protocol})j", "--", key)
 	receipt := songReceipt{cancel: cancel}
 	if !p.runSupervised(ctx, dir, ".song-probed", p.executable, args, &receipt, nil, "") || egress.refused.Load() {
-		return errPreviewAcquisition
+		return false, errPreviewAcquisition
 	}
 	target, err := selection.songTarget(receipt.buf.Bytes(), source)
 	if err != nil {
-		return err
+		return false, err
 	}
 	shape, ok := newSongShape(target.Duration)
 	if !ok {
-		return errSongLength
+		return false, errSongLength
 	}
 	out.begin(shape)
 	// Nested HTTPS requests (HLS) still use the same guarded CONNECT.
 	ff := []string{"-nostdin", "-loglevel", "warning", "-xerror", "-protocol_whitelist", "https,tls,tcp,crypto,httpproxy", "-tls_verify", "1", "-rw_timeout", "4000000", "-probesize", "131072", "-analyzeduration", "1000000", "-threads", "1", "-format_whitelist", "mov,matroska,mp3,aac,ogg,flac,hls,mpegts"}
 	if strings.HasPrefix(target.Protocol, "m3u8") {
-		ff = append(ff, "-f", "hls")
+		// One connection per segment. A host may drop an idle connection, which FFmpeg
+		// recovers from but logs exactly like a segment that was cut short.
+		ff = append(ff, "-f", "hls", "-http_persistent", "0")
 	}
 	ff = append(ff, "-i", target.Media, "-t", strconv.FormatFloat(target.Duration, 'f', 6, 64),
 		"-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-threads", "1", "-filter_threads", "1",
 		"-ar", strconv.Itoa(onDemandRate), "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k",
 		"-write_xing", "0", "-id3v2_version", "0", "-write_id3v1", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1")
-	if !p.runSupervised(ctx, dir, ".song-complete", p.ffmpeg, ff, out, &songGaps{cancel: cancel}, proxy) || egress.refused.Load() {
-		return errPreviewAcquisition
+	log := mediaLog{gap: cancel}
+	if !p.runSupervised(ctx, dir, ".song-complete", p.ffmpeg, ff, out, &log, proxy) || egress.refused.Load() {
+		return log.refused && !out.committed, errPreviewAcquisition
 	}
-	return nil
+	return false, nil
+}
+
+// linkAttempts covers provider links that are dead on arrival. YouTube refuses
+// whole-file requests on about a third of its links; a new link for the same
+// video is independent of the last one.
+const linkAttempts = 3
+
+// withFreshLinks repeats one acquisition of the same source while the provider
+// refuses its link. The caller's deadline still bounds all attempts together.
+func withFreshLinks(ctx context.Context, dir string, acquire func(dir string) (refused bool, err error)) error {
+	for attempt := 1; ; attempt++ {
+		work := filepath.Join(dir, strconv.Itoa(attempt))
+		if os.Mkdir(work, 0700) != nil {
+			return errPreviewAcquisition
+		}
+		refused, err := acquire(work)
+		if err == nil || !refused || attempt == linkAttempts || ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 type songReceipt struct {
@@ -307,25 +337,29 @@ func (s *songReceipt) Write(data []byte) (int, error) {
 	return s.buf.Write(data)
 }
 
-// songGaps stops the encoder when it leaves out part of the source. FFmpeg skips
-// an HLS segment it cannot open and still exits successfully, so its log is the
-// only sign that the song has a hole.
-type songGaps struct {
-	tail   []byte
-	cancel context.CancelFunc
+// mediaLog reads FFmpeg's log for the two facts its exit status hides. A refused
+// link can be replaced. A gap stops a song: FFmpeg skips an HLS segment it cannot
+// open and still exits successfully.
+type mediaLog struct {
+	tail    []byte
+	gap     context.CancelFunc // Nil when a short result is caught elsewhere.
+	refused bool
 }
 
 var songGapMessages = [][]byte{[]byte("failed too many times, skipping"), []byte("Stream ends prematurely")}
 
-func (s *songGaps) Write(data []byte) (int, error) {
-	s.tail = append(s.tail, data...)
+func (l *mediaLog) Write(data []byte) (int, error) {
+	l.tail = append(l.tail, data...)
+	if bytes.Contains(l.tail, []byte("HTTP error 403 Forbidden")) {
+		l.refused = true
+	}
 	for _, message := range songGapMessages {
-		if bytes.Contains(s.tail, message) {
-			s.cancel()
+		if l.gap != nil && bytes.Contains(l.tail, message) {
+			l.gap()
 		}
 	}
 	// A message can arrive in two writes.
-	s.tail = append(s.tail[:0], s.tail[max(0, len(s.tail)-64):]...)
+	l.tail = append(l.tail[:0], l.tail[max(0, len(l.tail)-64):]...)
 	return len(data), nil
 }
 

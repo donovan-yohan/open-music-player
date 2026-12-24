@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -161,7 +162,7 @@ func TestSongResponses(t *testing.T) {
 			{"[https] Stream ends prematurely at 26038, should be 52076\n"},
 		} {
 			ctx, cancel := context.WithCancel(context.Background())
-			gaps := songGaps{cancel: cancel}
+			gaps := mediaLog{gap: cancel}
 			// Recovered on a second try, so nothing is missing.
 			_, _ = gaps.Write([]byte("[hls] keepalive request failed, retrying with new connection\n[hls] Failed to open segment 7 of playlist 0\n"))
 			if ctx.Err() != nil {
@@ -222,6 +223,55 @@ func TestSongResponses(t *testing.T) {
 			t.Fatal("encoder outlived its listener")
 		}
 	})
+}
+
+// YouTube refuses some links outright; only a new link helps.
+func TestRefusedLinksAreReplaced(t *testing.T) {
+	shape, _ := newSongShape(10.5)
+	audio := bytes.Repeat(append(append([]byte{}, songPacketHeader...), make([]byte, songPacketBytes-4)...), shape.packets)
+	for _, tc := range []struct {
+		name, message  string
+		failures, asks int
+		status         int
+	}{
+		{"works at once", "HTTP error 403 Forbidden", 0, 1, 200},
+		{"third link works", "HTTP error 403 Forbidden", 2, 3, 200},
+		{"every link refused", "HTTP error 403 Forbidden", 9, 3, 404},
+		{"other failures are final", "HTTP error 410 Gone", 9, 1, 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, bin := t.TempDir(), t.TempDir()
+			t.Setenv("TMPDIR", root)
+			script := func(name, body string) string {
+				path := filepath.Join(bin, name)
+				if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0700); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			if err := os.WriteFile(filepath.Join(bin, "audio"), audio, 0600); err != nil {
+				t.Fatal(err)
+			}
+			asks := filepath.Join(bin, "asks")
+			adapter := ytdlpPreview{
+				executable: script("yt-dlp", "echo x >> '"+asks+"'\n"+`echo '{"extractor_key":"Youtube","id":"abcdefghijk","webpage_url":"x","duration":10.5,"url":"https://r1.googlevideo.com/a","protocol":"https"}'`+"\n"),
+				ffmpeg:     script("ffmpeg", "if [ $(wc -l < '"+asks+"') -le "+strconv.Itoa(tc.failures)+" ]; then echo '[https @ 0x1] "+tc.message+"' >&2; exit 8; fi\ncat '"+filepath.Join(bin, "audio")+"'\n"),
+			}
+			s := httptest.NewServer(&Catalog{active: make(chan struct{}, 1), fetch: adapter.fetch, song: adapter.streamSong})
+			defer s.Close()
+			reply := postSong(t, s.URL, songKey, lengthFull)
+			defer reply.Body.Close()
+			body, err := io.ReadAll(reply.Body)
+			if err != nil || reply.StatusCode != tc.status || tc.status == 200 && len(body) != shape.bytes() {
+				t.Fatalf("HTTP %d, %d bytes, %v", reply.StatusCode, len(body), err)
+			}
+			if asked, _ := os.ReadFile(asks); len(asked) != 2*tc.asks {
+				t.Fatalf("asked for %d links, want %d", len(asked)/2, tc.asks)
+			}
+			s.Close() // Waits for the handler, which cleans up after the last byte.
+			assertNoPreviewWork(t, root)
+		})
+	}
 }
 
 func TestSongTargetKeepsTheExactSource(t *testing.T) {

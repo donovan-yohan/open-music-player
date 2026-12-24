@@ -93,23 +93,28 @@ func (p ytdlpPreview) fetch(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 	defer closeEgress()
-	receipt := previewReceipt{cancel: cancel}
-	ran := p.runSupervised(ctx, dir, previewComplete, p.executable, p.args(selection, source, key, proxy), &receipt, nil, "")
-	if receipt.overflow || egress.refused.Load() {
-		return nil, errPreviewAcquisition
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if !ran || !selection.matches(receipt.data.Bytes()) {
-		return nil, errPreviewAcquisition
-	}
-	data, err := readLocal(ctx, dir, previewFilename, maxClipBytes, 0)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
+	var data []byte
+	err = withFreshLinks(ctx, dir, func(dir string) (bool, error) {
+		receipt := previewReceipt{cancel: cancel}
+		var log mediaLog
+		ran := p.runSupervised(ctx, dir, previewComplete, p.executable, p.args(selection, source, key, proxy), &receipt, &log, "")
+		if receipt.overflow || egress.refused.Load() {
+			return false, errPreviewAcquisition
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if !ran || !selection.matches(receipt.data.Bytes()) {
+			return !ran && log.refused, errPreviewAcquisition
+		}
+		var err error
+		if data, err = readLocal(ctx, dir, previewFilename, maxClipBytes, 0); err != nil && ctx.Err() == nil {
+			return false, errPreviewAcquisition
+		}
+		return false, ctx.Err()
+	})
 	if err != nil {
-		return nil, errPreviewAcquisition
+		return nil, err
 	}
 	return data, nil
 }
@@ -194,7 +199,7 @@ func (p ytdlpPreview) selectionArgs(s ytdlpSelection, source validators.SourceTy
 	if source == validators.SourceYouTube {
 		// Some anonymous YouTube clients expose only a low-resolution muxed
 		// rendition. Keep the same exact video and byte/time/range budget;
-		// FFmpeg maps its audio only. No retry or alternate track is admitted.
+		// FFmpeg maps its audio only. No alternate track is admitted.
 		selector += "/best[height<=360]" + filter
 	}
 	args := []string{
@@ -223,7 +228,7 @@ func (p ytdlpPreview) args(s ytdlpSelection, source validators.SourceType, key, 
 		previewSectionSeconds, onDemandRate, maxClipBytes-64*1024) // FFmpeg -fs can overshoot by a packet.
 	return append(p.selectionArgs(s, source, proxy, "+abr"),
 		"--download-sections", section, "--downloader", "ffmpeg", "--ffmpeg-location", p.ffmpeg,
-		"--downloader-args", "ffmpeg_i:-nostdin -protocol_whitelist https,tls,tcp,crypto,httpproxy -tls_verify 1 -rw_timeout 4000000 -probesize 131072 -analyzeduration 1000000",
+		"--downloader-args", "ffmpeg_i:-nostdin -loglevel warning -protocol_whitelist https,tls,tcp,crypto,httpproxy -tls_verify 1 -rw_timeout 4000000 -probesize 131072 -analyzeduration 1000000",
 		"--downloader-args", ffmpegOut,
 		"--print", "after_move:%(.{extractor_key,id,webpage_url})j", "--output", previewFilename,
 		"--", key)

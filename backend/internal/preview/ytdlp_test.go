@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -455,7 +456,7 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 	var mu sync.Mutex
 	var transferred int64
 	var holdTail <-chan struct{}
-	var missing string // One path the origin no longer has.
+	var fault, faulty string // What happens to one path: "gone", "refused once", "cut" or "idle close".
 	var tailReached chan<- struct{}
 	hits := map[string]int{}
 	fileServer := http.FileServer(http.Dir(hls))
@@ -486,10 +487,41 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 		}
 		mu.Lock()
 		release, reached := holdTail, tailReached
-		gone := missing == r.URL.Path
+		problem := ""
+		if faulty == r.URL.Path {
+			problem = fault
+		}
 		mu.Unlock()
-		if gone {
+		switch problem {
+		case "gone":
 			w.WriteHeader(http.StatusNotFound)
+			return
+		case "refused once":
+			mu.Lock()
+			fault = ""
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			return
+		case "cut", "idle close":
+			data, err := os.ReadFile(filepath.Join(hls, r.URL.Path))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			sent := data
+			if problem == "cut" {
+				sent = data[:len(data)/4]
+			}
+			conn, out, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = fmt.Fprintf(out, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", len(data))
+			_, _ = out.Write(sent)
+			_ = out.Flush()
+			// Closes without a TLS goodbye, as a host dropping an idle connection does.
+			_ = conn.(*tls.Conn).NetConn().Close()
 			return
 		}
 		if r.URL.Path == "/audio4.m4s" && release != nil {
@@ -522,8 +554,10 @@ func TestYTDLPRealToolsBoundedFirstSection(t *testing.T) {
 	tool = previewPythonShim(t, python, "fixture-ytdlp", `
 import os
 os.environ['SSL_CERT_FILE'] = `+strconv.Quote(cert)+`
-with open(`+strconv.Quote(fixtureLog)+`, 'wb') as log:
-    os.dup2(log.fileno(), 2)
+import subprocess
+# The adapter reads this log too, so copy it instead of redirecting it.
+log = subprocess.Popen(['/usr/bin/tee', `+strconv.Quote(fixtureLog)+`], stdin=subprocess.PIPE, stdout=2)
+os.dup2(log.stdin.fileno(), 2)
 from yt_dlp import main
 from yt_dlp.extractor.youtube import YoutubeIE
 def fixture(self, url):
@@ -656,7 +690,7 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 		}
 		assertNoPreviewWork(t, root)
 	})
-	t.Run("SongWithAMissingSegmentIsNotComplete", func(t *testing.T) {
+	t.Run("OnlyASongWithEverySegmentIsComplete", func(t *testing.T) {
 		root := t.TempDir()
 		t.Setenv("TMPDIR", root)
 		// Unlike the shim above, this one leaves stderr to the adapter.
@@ -675,23 +709,46 @@ os.execv(`+strconv.Quote(ffmpeg)+`, [`+strconv.Quote(ffmpeg)+`, *args])
 		defer s.Close()
 		shape, _ := newSongShape(60)
 		// Two seconds is inside the shortfall that finish would fill with silence.
-		for _, path := range []string{"", "/audio14.m4s"} {
+		for _, tc := range []struct {
+			fault    string
+			complete bool
+		}{{"", true}, {"idle close", true}, {"gone", false}, {"cut", false}} {
 			mu.Lock()
-			missing = path
+			fault, faulty = tc.fault, "/audio14.m4s"
 			mu.Unlock()
 			reply := postSong(t, s.URL, "https://www.youtube.com/watch?v=abcdefghijk", lengthFull)
 			body, err := io.ReadAll(reply.Body)
 			reply.Body.Close()
 			if reply.StatusCode != 200 || reply.ContentLength != int64(shape.bytes()) {
-				t.Fatalf("missing %q: HTTP %d, length %d", path, reply.StatusCode, reply.ContentLength)
+				t.Fatalf("%q: HTTP %d, length %d", tc.fault, reply.StatusCode, reply.ContentLength)
 			}
-			if path == "" && (err != nil || len(body) != shape.bytes()) || path != "" && !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Fatalf("missing %q: %d of %d bytes, %v", path, len(body), shape.bytes(), err)
+			if tc.complete && (err != nil || len(body) != shape.bytes()) || !tc.complete && !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("%q: %d of %d bytes, %v", tc.fault, len(body), shape.bytes(), err)
 			}
 		}
 		mu.Lock()
-		missing = ""
+		fault, faulty = "", ""
 		mu.Unlock()
+		assertNoPreviewWork(t, root)
+	})
+	t.Run("ExcerptReplacesARefusedLink", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("TMPDIR", root)
+		adapter := ytdlpPreview{executable: tool, ffmpeg: ffmpegShim, timeout: 10 * time.Second,
+			dial: func(ctx context.Context, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", local.Listener.Addr().String())
+			}}
+		mu.Lock()
+		fault, faulty = "refused once", "/audio.m3u8"
+		mu.Unlock()
+		data, err := adapter.fetch(context.Background(), "https://www.youtube.com/watch?v=abcdefghijk")
+		mu.Lock()
+		left := fault
+		fault, faulty = "", ""
+		mu.Unlock()
+		if err != nil || left != "" || !validMP3(data, 48000, mp3Frames(data, 48000)) {
+			t.Fatalf("%d bytes, refused=%t, %v", len(data), left == "", err)
+		}
 		assertNoPreviewWork(t, root)
 	})
 	t.Run("ShortMuxedStereoFallbackWithoutPadding", func(t *testing.T) {
