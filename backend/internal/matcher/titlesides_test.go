@@ -31,6 +31,11 @@ func TestParseTitleArtistOrder(t *testing.T) {
 		{"廻廻奇譚 - Eve MV(Live Film ver)", "Eve", "Eve", "廻廻奇譚 (Live Film ver)"},
 		{"涙そうそう - 夏川りみ（フル）", "夏川りみ", "夏川りみ", "涙そうそう （フル）"},
 		{"Canción del mariachi- Antonio Banderas (letra)", "Antonio Banderas", "Antonio Banderas", "Canción del mariachi (letra)"},
+		{"Song - Miki Furukawa (フルカワミキ)", "Miki Furukawa", "Miki Furukawa (フルカワミキ)", "Song"},
+		{"Song - Eve (フルバージョン)", "Eve", "Eve", "Song (フルバージョン)"},
+		{"Song - Official Music Video", "", "", "Song - Official Music Video"},
+		{"Song - Full Music Video", "", "", "Song - Full Music Video"},
+		{"Song - Official MV", "", "", "Song - Official MV"},
 		{"Eve - 廻廻奇譚 MV", "Eve", "Eve", "廻廻奇譚 MV"},
 		{"TANUKI - 腕の中でDancin'", "Artzie Music", "TANUKI", "腕の中でDancin'"},
 	} {

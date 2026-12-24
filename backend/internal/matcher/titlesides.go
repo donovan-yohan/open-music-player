@@ -24,7 +24,7 @@ var (
 	trailingCredit = regexp.MustCompile(`(?i)\s+(?:feat\.?|ft\.?|featuring)\s.*$`)
 	uploaderNoise  = regexp.MustCompile(`(?i)\s*(?:-\s*topic|vevo|official(?:\s+(?:channel|youtube(?:\s+channel)?))?)\s*$`)
 	quoted         = regexp.MustCompile("^[\"“「『]([^\"”」』]+)[\"”」』]$")
-	versionLabel   = regexp.MustCompile(`(?i)\b(?:remix|edit|mix|version|ver|cover|live|acoustic|instrumental|karaoke|slowed|reverb|sped|speed|nightcore|bootleg|flip|rework|mashup|vip|demo|extended|clean|explicit|remaster(?:ed)?|feat|ft|lyrics?|letra)\b|フル|歌詞`)
+	versionLabel   = regexp.MustCompile(`(?i)\b(?:remix|edit|mix|version|ver|cover|live|acoustic|instrumental|karaoke|slowed|reverb|sped|speed|nightcore|bootleg|flip|rework|mashup|vip|demo|extended|clean|explicit|remaster(?:ed)?|feat|ft|lyrics?|letra)\b|(?:^|[^\p{Katakana}ー])フル(?:バージョン|コーラス|サイズ)?(?:$|[^\p{Katakana}ー])|歌詞`)
 )
 
 // TitleSides holds the text before and after the divider in an upload title.
@@ -90,7 +90,11 @@ func NameKey(value string) string {
 		value = name
 	}
 	value = uploaderNoise.ReplaceAllString(value, "")
-	bare := videoLabel.ReplaceAllString(bracketed.ReplaceAllString(value, ""), "")
+	bare := bracketed.ReplaceAllString(value, "")
+	// "Official Music Video" on its own is an upload label, not a name.
+	if !uploadLabel.MatchString(textfold.Words(bare)) {
+		bare = videoLabel.ReplaceAllString(bare, "")
+	}
 	if bare = textfold.Words(trailingCredit.ReplaceAllString(bare, "")); bare != "" {
 		return bare
 	}
