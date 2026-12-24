@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/romaji"
+	"github.com/openmusicplayer/backend/internal/textfold"
 )
 
 var ErrTrackNotFound = errors.New("track not found")
@@ -93,6 +96,21 @@ func NewTrackRepository(db *DB) *TrackRepository {
 	return &TrackRepository{db: db}
 }
 
+// searchMatch builds the condition and rank for a search of tracks by text, an SQL
+// expression whose romaji keys carry the tsvector weight field. The query's limit
+// and offset are $2 and $3. Romaji matches rank below every direct match.
+func searchMatch(text, field, tsQuery, search string, limit, offset int) (match, rank string, args []interface{}) {
+	vector, args := searchVector(text), []interface{}{tsQuery, limit, offset}
+	match = vector + " @@ to_tsquery('english', $1)"
+	rank = "ts_rank(" + vector + ", to_tsquery('english', $1))"
+	if romajiQuery := romaji.Query(search, field); romajiQuery != "" {
+		rank = "CASE WHEN " + match + " THEN " + rank + " ELSE 0 END"
+		match = "(" + match + " OR id = ANY(ARRAY(" + trackRomajiMatches("$4") + ")))"
+		args = append(args, romajiQuery)
+	}
+	return match, rank, args
+}
+
 // SearchRecordings searches the shared catalog by title, artist, and album.
 // Private tracks, including the caller's own, belong in Library search instead.
 func (r *TrackRepository) SearchRecordings(ctx context.Context, query string, limit, offset int) ([]Track, int, error) {
@@ -109,6 +127,8 @@ func (r *TrackRepository) SearchRecordings(ctx context.Context, query string, li
 		return []Track{}, 0, nil
 	}
 
+	match, rank, args := searchMatch(trackSearchText, "", tsQuery, query, limit, offset)
+
 	// Single query with window function to get both results and total count
 	selectQuery := `
 		WITH search_results AS (
@@ -118,11 +138,11 @@ func (r *TrackRepository) SearchRecordings(ctx context.Context, query string, li
 				   codec, bitrate_kbps, sample_rate_hz, channels, content_type,
 				   metadata_json, metadata_status, metadata_confidence, metadata_provenance,
 				   cover_art_url, metadata_user_edited, created_at, updated_at,
-				   ts_rank(to_tsvector('english', COALESCE(title, '') || ' ' || COALESCE(artist, '') || ' ' || COALESCE(album, '')), to_tsquery('english', $1)) as rank,
+				   ` + rank + ` as rank,
 				   COUNT(*) OVER() as total_count
 			FROM tracks
 			WHERE private_owner_id IS NULL
-				AND to_tsvector('english', COALESCE(title, '') || ' ' || COALESCE(artist, '') || ' ' || COALESCE(album, '')) @@ to_tsquery('english', $1)
+				AND ` + match + `
 		)
 		SELECT sr.id, sr.identity_hash, sr.title, sr.artist, sr.album, sr.duration_ms, sr.version,
 			   sr.mb_recording_id, sr.mb_release_id, sr.mb_artist_id, sr.mb_verified,
@@ -140,7 +160,7 @@ func (r *TrackRepository) SearchRecordings(ctx context.Context, query string, li
 		LIMIT $2 OFFSET $3
 	`
 
-	rows, err := r.db.QueryContext(ctx, selectQuery, tsQuery, limit, offset)
+	rows, err := r.db.QueryContext(ctx, selectQuery, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -185,11 +205,11 @@ func (r *TrackRepository) SearchRecordings(ctx context.Context, query string, li
 }
 
 // searchRecordingsTrigram is the pg_trgm fuzzy fallback for SearchRecordings. It ranks
-// tracks by the best similarity() across title/artist/album against the raw query and
-// keeps only rows at or above trigramSearchThreshold. Callers must gate this on
+// tracks by the best similarity() across title/artist/album against the folded query
+// and keeps only rows at or above trigramSearchThreshold. Callers must gate this on
 // r.db.TrigramEnabled; it assumes the extension is installed.
 func (r *TrackRepository) searchRecordingsTrigram(ctx context.Context, query string, limit, offset int) ([]Track, int, error) {
-	q := strings.TrimSpace(query)
+	q := textfold.Fold(strings.TrimSpace(query))
 	if q == "" {
 		return []Track{}, 0, nil
 	}
@@ -203,17 +223,17 @@ func (r *TrackRepository) searchRecordingsTrigram(ctx context.Context, query str
 				   metadata_json, metadata_status, metadata_confidence, metadata_provenance,
 				   cover_art_url, metadata_user_edited, created_at, updated_at,
 				   GREATEST(
-					   similarity(COALESCE(title, ''), $1),
-					   similarity(COALESCE(artist, ''), $1),
-					   similarity(COALESCE(album, ''), $1)
+					   similarity(omp_search_fold(COALESCE(title, '')), $1),
+					   similarity(omp_search_fold(COALESCE(artist, '')), $1),
+					   similarity(omp_search_fold(COALESCE(album, '')), $1)
 				   ) as rank,
 				   COUNT(*) OVER() as total_count
 			FROM tracks
 			WHERE private_owner_id IS NULL
 				AND GREATEST(
-					similarity(COALESCE(title, ''), $1),
-					similarity(COALESCE(artist, ''), $1),
-					similarity(COALESCE(album, ''), $1)
+					similarity(omp_search_fold(COALESCE(title, '')), $1),
+					similarity(omp_search_fold(COALESCE(artist, '')), $1),
+					similarity(omp_search_fold(COALESCE(album, '')), $1)
 				) >= $4
 		)
 		SELECT sr.id, sr.identity_hash, sr.title, sr.artist, sr.album, sr.duration_ms, sr.version,
@@ -284,16 +304,18 @@ func (r *TrackRepository) SearchArtists(ctx context.Context, query string, limit
 		return []Artist{}, 0, nil
 	}
 
+	match, rank, args := searchMatch("artist", "B", tsQuery, query, limit, offset)
+
 	// Single query with window function for total count
 	selectQuery := `
 		WITH artist_results AS (
 			SELECT artist, mb_artist_id, COUNT(*) as track_count,
-				   ts_rank(to_tsvector('english', artist), to_tsquery('english', $1)) as rank,
+				   ` + rank + ` as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
 			WHERE private_owner_id IS NULL
 				AND artist IS NOT NULL
-				AND to_tsvector('english', artist) @@ to_tsquery('english', $1)
+				AND ` + match + `
 			GROUP BY artist, mb_artist_id
 		)
 		SELECT artist, mb_artist_id, track_count, total_groups
@@ -302,7 +324,7 @@ func (r *TrackRepository) SearchArtists(ctx context.Context, query string, limit
 		LIMIT $2 OFFSET $3
 	`
 
-	rows, err := r.db.QueryContext(ctx, selectQuery, tsQuery, limit, offset)
+	rows, err := r.db.QueryContext(ctx, selectQuery, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -331,10 +353,10 @@ func (r *TrackRepository) SearchArtists(ctx context.Context, query string, limit
 }
 
 // searchArtistsTrigram is the pg_trgm fuzzy fallback for SearchArtists, ranking distinct
-// artists by similarity() against the raw query. Callers must gate this on
+// artists by similarity() against the folded query. Callers must gate this on
 // r.db.TrigramEnabled.
 func (r *TrackRepository) searchArtistsTrigram(ctx context.Context, query string, limit, offset int) ([]Artist, int, error) {
-	q := strings.TrimSpace(query)
+	q := textfold.Fold(strings.TrimSpace(query))
 	if q == "" {
 		return []Artist{}, 0, nil
 	}
@@ -342,12 +364,12 @@ func (r *TrackRepository) searchArtistsTrigram(ctx context.Context, query string
 	selectQuery := `
 		WITH artist_results AS (
 			SELECT artist, mb_artist_id, COUNT(*) as track_count,
-				   MAX(similarity(artist, $1)) as rank,
+				   MAX(similarity(omp_search_fold(artist), $1)) as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
 			WHERE private_owner_id IS NULL
 				AND artist IS NOT NULL
-				AND similarity(artist, $1) >= $4
+				AND similarity(omp_search_fold(artist), $1) >= $4
 			GROUP BY artist, mb_artist_id
 		)
 		SELECT artist, mb_artist_id, track_count, total_groups
@@ -394,16 +416,18 @@ func (r *TrackRepository) SearchReleases(ctx context.Context, query string, limi
 		return []Release{}, 0, nil
 	}
 
+	match, rank, args := searchMatch("album", "C", tsQuery, query, limit, offset)
+
 	// Single query with window function for total count
 	selectQuery := `
 		WITH release_results AS (
 			SELECT MIN(id) as id, album, artist, mb_release_id, MAX(cover_art_url) as cover_art_url, COUNT(*) as track_count,
-				   ts_rank(to_tsvector('english', album), to_tsquery('english', $1)) as rank,
+				   ` + rank + ` as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
 			WHERE private_owner_id IS NULL
 				AND album IS NOT NULL
-				AND to_tsvector('english', album) @@ to_tsquery('english', $1)
+				AND ` + match + `
 			GROUP BY album, artist, mb_release_id
 		)
 		SELECT id, album, artist, mb_release_id, cover_art_url, track_count, total_groups
@@ -412,7 +436,7 @@ func (r *TrackRepository) SearchReleases(ctx context.Context, query string, limi
 		LIMIT $2 OFFSET $3
 	`
 
-	rows, err := r.db.QueryContext(ctx, selectQuery, tsQuery, limit, offset)
+	rows, err := r.db.QueryContext(ctx, selectQuery, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -445,10 +469,10 @@ func (r *TrackRepository) SearchReleases(ctx context.Context, query string, limi
 }
 
 // searchReleasesTrigram is the pg_trgm fuzzy fallback for SearchReleases, ranking distinct
-// albums by similarity() against the raw query. Callers must gate this on
+// albums by similarity() against the folded query. Callers must gate this on
 // r.db.TrigramEnabled.
 func (r *TrackRepository) searchReleasesTrigram(ctx context.Context, query string, limit, offset int) ([]Release, int, error) {
-	q := strings.TrimSpace(query)
+	q := textfold.Fold(strings.TrimSpace(query))
 	if q == "" {
 		return []Release{}, 0, nil
 	}
@@ -456,12 +480,12 @@ func (r *TrackRepository) searchReleasesTrigram(ctx context.Context, query strin
 	selectQuery := `
 		WITH release_results AS (
 			SELECT MIN(id) as id, album, artist, mb_release_id, MAX(cover_art_url) as cover_art_url, COUNT(*) as track_count,
-				   MAX(similarity(album, $1)) as rank,
+				   MAX(similarity(omp_search_fold(album), $1)) as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
 			WHERE private_owner_id IS NULL
 				AND album IS NOT NULL
-				AND similarity(album, $1) >= $4
+				AND similarity(omp_search_fold(album), $1) >= $4
 			GROUP BY album, artist, mb_release_id
 		)
 		SELECT id, album, artist, mb_release_id, cover_art_url, track_count, total_groups

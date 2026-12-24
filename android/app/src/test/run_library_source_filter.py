@@ -44,6 +44,8 @@ refs = read(main / 'playback/PlaybackRef.kt')
 emit('PlaybackRef.kt', 'package com.soundq.android.playback\nimport com.soundq.android.data.TrackId\nimport java.util.UUID\n' + refs[refs.index('@Serializable sealed'):refs.index('    fun json()')].replace('@Serializable ', '') + '}\n')
 phone = read(main / 'data/device/PhoneAudioRepository.kt')
 emit('PhoneState.kt', 'package com.soundq.android.data.device\nimport com.soundq.android.data.deviceaudio.*\n' + phone[phone.index('internal data class PhoneAudioState'):phone.index('internal data class PhoneSourceAdmission')])
+if (main / 'data/SearchText.kt').exists():
+    emit('SearchText.kt', read(main / 'data/SearchText.kt'))
 projection = read(main / 'product/UnifiedLibraryProjection.kt')
 emit('Projection.kt', projection)
 notice = read(main / 'product/LocalAudioNotice.kt')
