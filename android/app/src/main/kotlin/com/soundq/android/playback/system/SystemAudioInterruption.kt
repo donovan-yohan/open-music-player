@@ -13,7 +13,9 @@ internal class SystemAudioInterruption(context:Context,private val player:Player
     private var closed=false
     private var focused=false
     private var internal=false
-    private val policy=InterruptionPolicy({player.isPlaying},{invalidatePreparation();internal=true;try {player.pause()}finally {internal=false}},{if(!closed&&current())player.play()})
+    private val policy=InterruptionPolicy(::sounding,{invalidatePreparation();internal=true;try {player.pause()}finally {internal=false}},{if(!closed&&current())player.play()})
+    /** A song waiting for more of its download has already started, so a call must not end it. */
+    private fun sounding()=player.isPlaying || player.playWhenReady && player.playbackState==Player.STATE_BUFFERING && player.currentPosition>0
     private val request=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
         .setWillPauseWhenDucked(true).setAcceptsDelayedFocusGain(false)

@@ -174,7 +174,7 @@ class DiscoveryPreviewServiceTest {
                 await("first song released") {deck(2).getLong("identity")==0L}
                 assertEquals("the first download never finished",1L,tail.tailSent.count)
                 assertEquals(parked,main {requireNotNull(native.parkedQueue).position})
-                main {projection.pause()}
+                main {projection.endPreview()}
                 await("queue restored") {projection.state.value.let {it.source==PlaybackSource.Queue&&it.queue==before.queue}&&deck(3).getLong("identity")==0L}
                 assertNull(projection.state.value.error)
             }
@@ -219,6 +219,44 @@ class DiscoveryPreviewServiceTest {
                 journey.act()
             }
         }
+    }
+
+    /** The system routes these like a headset button, outside this process. */
+    private fun mediaKey(key:String) {
+        val output=InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("cmd media_session dispatch $key")
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(output).use {it.readBytes()}
+    }
+
+    private fun Journey.keysPauseAndResume(shown:()->PlaybackProjection?) {
+        for((place,keys) in listOf("on screen" to ("play-pause" to "play-pause"),"on screen, earbuds" to ("pause" to "play"),
+            "in the background" to ("play-pause" to "play-pause"),"in the background, earbuds" to ("pause" to "play"))) {
+            if(place.startsWith("in the background"))scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            await("$place: playing") {shown()?.isPlaying==true}
+            mediaKey(keys.first)
+            await("$place: paused in place") {shown()?.isPlaying==false&&!native.playWhenReady}
+            SystemClock.sleep(400)
+            val paused=main {native.currentPosition}
+            SystemClock.sleep(1_500)
+            assertEquals(place,paused,main {native.currentPosition})
+            mediaKey(keys.second)
+            await("$place: plays again") {shown()?.isPlaying==true}
+            val resumed=main {native.currentPosition}
+            assertTrue("$place resumed at $resumed after pausing at $paused",resumed in paused..paused+1_500)
+            await("$place: sound moves on") {native.currentPosition>resumed+300}
+            android.util.Log.i("MountDiag","${shown()?.title}, $place: paused at $paused ms, resumed at $resumed ms")
+        }
+    }
+
+    @Test fun mediaKeysPauseAndResumeASongInPlace() = journey(ThrottledBody(songFixtureBytes(),1_000_000)) {
+        keysPauseAndResume(::preview)
+        assertEquals("the song is not fetched again",1,previews.get())
+        main {native.stop()}
+        await("queue restored paused") {projection.state.value.let {it.source==PlaybackSource.Queue&&!it.isPlaying&&it.queue==before.queue&&it.selectedOccurrence==before.selectedOccurrence}}
+    }
+
+    @Test fun mediaKeysPauseAndResumeALibrarySongInPlace() = journey(null) {
+        main {native.repeatMode=Player.REPEAT_MODE_ONE}
+        keysPauseAndResume {projection.state.value.takeIf {it.source==PlaybackSource.Queue&&it.selectedOccurrence==before.selectedOccurrence}}
     }
 
     @Test fun aDownloadSlowerThanPlaybackPausesRarelyInsteadOfEverySecond() = journey(ThrottledBody(songFixtureBytes(),9_600)) {

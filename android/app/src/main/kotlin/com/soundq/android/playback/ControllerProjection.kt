@@ -334,6 +334,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         else {if(it.playbackState==Player.STATE_IDLE || it.playerError!=null)it.prepare();it.play()}
     }}
     fun pause(){contextIntent++;retireScratch();controller?.pause()}
+    /** The parked queue comes back paused where it was. */
+    fun endPreview(){contextIntent++;retireScratch();controller?.stop()}
     fun seek(position:Long){contextIntent++;retireScratch();controller?.let {it.seekTo(position.coerceIn(0,it.duration.coerceAtLeast(0)))}}
     private var clockRequest=0L
     fun seekClock(captured:PlaybackProjection,mode:PlayerClockMode,positionMs:Long,valid:()->Boolean,

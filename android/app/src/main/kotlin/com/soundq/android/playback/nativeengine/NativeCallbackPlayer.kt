@@ -29,6 +29,7 @@ import kotlin.random.Random
 
 private const val QUEUED_LEAD_MS = 15_000L
 private const val UNKNOWN_BYTES_PER_SECOND = 24_000.0
+internal const val PREVIEW_STOPPED = "Preview stopped. Tap the song to try again."
 
 internal class DeckReadinessExpired : IllegalStateException("Audio deck did not become ready")
 
@@ -203,7 +204,8 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    private fun finishDiscoveryPreview(failure: String? = null, restore: Boolean = true, keepPending: Boolean = false) {
+    private fun finishDiscoveryPreview(failure: String? = null, restore: Boolean = true, keepPending: Boolean = false,
+        publish: Boolean = true) {
         val installed = preview ?: return
         retireSelection(keepPending = keepPending)
         preview = null
@@ -216,7 +218,7 @@ internal class NativeCallbackPlayer(
         if (!restore) queueScope = null
         intent = false; playback = Player.STATE_IDLE
         error = failure?.let { PlaybackException(it, null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED) }
-        invalidateState()
+        if (publish) invalidateState()
     }
     /** Main-only capture before recommendation IO. Playback and topology ABA are distinct. */
     internal data class NaturalSuccessorOwner(
@@ -2463,14 +2465,14 @@ internal class NativeCallbackPlayer(
     }
 
     private fun applySetPlayWhenReady(playWhenReady: Boolean, replay: NaturalCommands?): ListenableFuture<*> {
-        if (!playWhenReady && preview != null) { finishDiscoveryPreview(); return done() }
+        if (playWhenReady && preview != null && downloadFailed()) { fail(PREVIEW_STOPPED); return done() }
         // Set → Play → Prepare can record intent while the old deck is still
         // draining. Prepare still needs the receipt before any native load.
         // Only a settled refusal blocks Play when no Prepare owns the intent.
         if (playWhenReady && !selectedLoaded && pending == null && ordinaryRetirementRefused) return done()
         cancelNaturalSuccessor()
+        if (preview == null || !playWhenReady) previewPreparation?.input?.cancel()
         if (preview == null) {
-            previewPreparation?.input?.cancel()
             if (playWhenReady) previewQueueTransient = false
             if(playWhenReady!=intent)journal.transportIntent(playWhenReady)
         }
@@ -2592,7 +2594,13 @@ internal class NativeCallbackPlayer(
     override fun handleAddMediaItems(insertionIndex: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
         val playNext = mediaItems.isNotEmpty() && mediaItems.all { it.mediaMetadata.extras?.getBoolean("playNext") == true }
         return admitNaturalCommand(NaturalCommand.Edit) { replay ->
-            val at = if (playNext && replay != null) (index + 1).coerceAtMost(items.size) else insertionIndex
+            // Adding while a preview is paused returns to the queue. The controller's index counted only the preview.
+            val leavingPreview = preview != null && !intent && mediaItems.isNotEmpty()
+            // Publishing before the insert would drop the new row's grant as unused.
+            if (leavingPreview) finishDiscoveryPreview(publish = false)
+            val at = if (playNext && (replay != null || leavingPreview)) (index + 1).coerceAtMost(items.size)
+                else if (leavingPreview) QueuePolicy.manualInsert(items.map { it.mediaMetadata.extras?.getBoolean("manual") == true }, index)
+                else insertionIndex
             val prioritizePlayNext = playNext && (replay == null || retainedSuccessor?.let {
                 it.natural === replay.preparation && it.deck == ordinaryDeck && it.identity == ordinaryIdentity
             } == true)
@@ -2864,6 +2872,8 @@ internal class NativeCallbackPlayer(
         }
     }
 
+    private fun downloadFailed() = (growingSource as? ServerAudioTransfer)?.failed == true
+
     private fun fail(message: String) {
         if (released) return
         if (preview != null) { finishDiscoveryPreview(message, keepPending = true); return }
@@ -2876,7 +2886,6 @@ internal class NativeCallbackPlayer(
     /** A route error is not a source-release receipt. Keep selection and cursor. */
     private fun failOutput(snapshot: NativeCallbackSnapshot? = null) {
         if (released) return
-        if (preview != null) { outputUnavailable = true; finishDiscoveryPreview("Preview audio output is unavailable"); return }
         revokeNaturalSuccessor() // retain a winning token even if its snapshot has not arrived
         if (!outputUnavailable) {
             revokePerformance()
@@ -2998,8 +3007,10 @@ internal class NativeCallbackPlayer(
             if (preview != null) return // account observer restores or discards the parked owner
             intent = false; retireSelection(); playback = Player.STATE_IDLE; invalidateState(); return
         }
-        if ((growingSource as? ServerAudioTransfer)?.failed == true) {
-            fail(if (preview != null) "Preview stopped. Tap the song to try again." else "Audio transfer stopped. Press Play to retry.")
+        if (downloadFailed()) {
+            // A paused song keeps its place on screen. Pressing Play is what reports the lost download.
+            if (preview != null && !intent) return
+            fail(if (preview != null) PREVIEW_STOPPED else "Audio transfer stopped. Press Play to retry.")
             return
         }
         if (deck.error != 0) { fail("Audio format could not be decoded"); return }

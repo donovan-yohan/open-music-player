@@ -72,7 +72,9 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
         // A native install can still be waiting for its cursor ACK after the
         // custom-command receipt clears auditionRequest. That is Cancel, not a
         // Play toggle: playWhenReady may still be false during BUFFERING.
-        if(playback.preparing) {model.controller.pause();return}
+        // A single song paused while it waits for its download does play again.
+        val song=playback.source in setOf(com.soundq.android.playback.PlaybackSource.Queue,com.soundq.android.playback.PlaybackSource.DiscoveryPreview)
+        if(playback.preparing&&(timelineVisible||!song)) {model.controller.pause();return}
         if(!timelineVisible||playback.isPlaying) {model.controller.toggle();return}
         val document=model.timeline.value.document
         if(playback.arrangement?.document==document) {model.controller.toggle();return}
@@ -109,6 +111,8 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
                 DropdownMenuItem(text={Text("Save queue as playlist")},onClick={menu=false;route?.close();onSave()},enabled=!mixed&&rows.isNotEmpty())
                 DropdownMenuItem(text={Text("Undo queue change")},onClick={menu=false;model.controller.undo()},enabled=playback.canUndo)
                 DropdownMenuItem(text={Text("Clear listening queue")},onClick={menu=false;gesture.cancel();queueMessage=null;clear=QueueClearCapture(playback)},enabled=!mixed&&rows.isNotEmpty()&&valid())
+                if(playback.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview)
+                    DropdownMenuItem(text={Text("Return to your queue")},onClick={menu=false;model.controller.endPreview()})
                 if(mixed&&playback.arrangement!=null)DropdownMenuItem(text={Text("Return to source queue")},onClick={menu=false;preview=null;showTimeline=false;sourceContext=true;model.controller.returnToSources()})
             }
         }
