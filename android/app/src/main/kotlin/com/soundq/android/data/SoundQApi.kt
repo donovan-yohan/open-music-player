@@ -758,6 +758,7 @@ class SoundQApi internal constructor(
                 .header("Authorization", "Bearer $access")
                 .cacheControl(CacheControl.Builder().noCache().noStore().build())
                 .header("Accept", "audio/mpeg").header("Accept-Encoding", "identity")
+                .header("X-SoundQ-Preview-Length", "full")
                 .post(payload("url" to source.url).toString().toRequestBody("application/json".toMediaType())).build()
             http.newCall(request)
         },refresh={valid->

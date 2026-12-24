@@ -1,7 +1,5 @@
 package com.soundq.android.playback.nativeengine
 
-import com.soundq.android.data.DiscoveryPreviewInput
-
 /** JNI is private to the dedicated control owner. Never call this object from UI/IO workers. */
 internal object NativeCallbackBridge {
     init { System.loadLibrary("soundq_callback_android") }
@@ -13,7 +11,6 @@ internal object NativeCallbackBridge {
     @JvmStatic external fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadVerified(handle: Long, deck: Int, fd: Int, length: Long, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
     @JvmStatic external fun loadGrowing(handle: Long, deck: Int, fd: Int, length: Long, input: NativePlaybackSource.Growing, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean
-    @JvmStatic external fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean
     // Explicit paused recovery, independent of diagnostic state JSON.
     @JvmStatic external fun recoverOutput(handle: Long): Int
     // Operation 10 carries its listening-speed request token in eventNanos (admission only).
@@ -52,7 +49,6 @@ internal interface NativeCallbackCalls {
     fun loadReader(handle: Long, deck: Int, reader: NativePcmReader, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
     fun loadVerified(handle: Long, deck: Int, fd: Int, length: Long, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
     fun loadGrowing(handle: Long, deck: Int, input: NativePlaybackSource.Growing, identity: Long, generation: Long, positionMs: Long, speed: Double): Boolean = false
-    fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long): Boolean = false
     fun recoverOutput(handle: Long): NativeOutputRecovery
     fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean
     fun seek(handle: Long, deck: Int, generation: Long, positionMs: Double): Long = 0
@@ -85,8 +81,6 @@ internal object JniNativeCallbackCalls : NativeCallbackCalls {
         NativeCallbackBridge.loadVerified(handle, deck, fd, length, identity, generation, positionMs, speed)
     override fun loadGrowing(handle: Long, deck: Int, input: NativePlaybackSource.Growing, identity: Long, generation: Long, positionMs: Long, speed: Double) =
         NativeCallbackBridge.loadGrowing(handle, deck, input.descriptor, input.length, input, identity, generation, positionMs, speed)
-    override fun loadPreview(handle: Long, deck: Int, input: DiscoveryPreviewInput, generation: Long) =
-        NativeCallbackBridge.loadPreview(handle, deck, input, generation)
     override fun recoverOutput(handle: Long) = when (NativeCallbackBridge.recoverOutput(handle)) {
         0 -> NativeOutputRecovery.Failed
         1 -> NativeOutputRecovery.Healthy

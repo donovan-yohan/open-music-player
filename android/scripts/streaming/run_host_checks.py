@@ -55,7 +55,7 @@ if not args.skip_native:
 run('jni-configure', ['cmake', '-S', native, '-B', build / 'jni', '-DSOUNDQ_CALLBACK_TESTS=ON', '-DSOUNDQ_CALLBACK_JNI_TESTS=ON', '-DCMAKE_BUILD_TYPE=Debug'])
 run('jni-build', ['cmake', '--build', build / 'jni', '--target', 'soundq_streaming_jni', '-j1'])
 common = [probes / 'KeepFacade.kt', kotlin / 'playback/nativeengine/NativePlaybackSource.kt']
-run('jni-kotlin', ['kotlinc', probes / 'StreamingJniProbe.kt', probes / 'PreviewInputFacade.kt', *common, kotlin / 'playback/nativeengine/NativeCallbackBridge.kt', '-include-runtime', '-d', build / 'jni.jar'])
+run('jni-kotlin', ['kotlinc', probes / 'StreamingJniProbe.kt', *common, kotlin / 'playback/nativeengine/NativeCallbackBridge.kt', '-include-runtime', '-d', build / 'jni.jar'])
 for mode in ('normal', 'close-failure'):
     run('jni-' + mode, [java, '--enable-native-access=ALL-UNNAMED', f'-Djava.io.tmpdir={tmp}', f'-Djava.library.path={build / "jni"}', '-jar', build / 'jni.jar', *([] if mode == 'normal' else ['--close-failure'])])
 run('platform-facade-compile', ['kotlinc', probes / 'MediaFacade.kt', probes / 'LeaseFacade.kt', probes / 'PlatformWindowProbe.kt', *common, kotlin / 'playback/nativeengine/AndroidPlatformWindowReader.kt', kotlin / 'playback/nativeengine/OriginalMetadataReader.kt', kotlin / 'playback/nativeengine/Mp3OriginalFrames.kt', '-nowarn', '-include-runtime', '-d', build / 'platform.jar'])

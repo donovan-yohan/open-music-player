@@ -582,13 +582,21 @@ paths:
       summary: Stream an operator-cleared temporary preview without adding it to Library
       description: |
         Pass the Search result's previewSourceUrl verbatim as url, when present.
-        Looks up a mounted clip or acquires a bounded excerpt from that exact
-        supported provider source, depending on server configuration. Does not
-        import tracks, write to Library, or schedule analysis. No query
+        Looks up a mounted clip or acquires that exact supported provider
+        source, depending on server configuration. Acquired sources stream in
+        full when the full length is requested and they are at most ten minutes
+        long; otherwise the response is a 15-second excerpt. Does not import
+        tracks, write to Library, or schedule analysis. No query
         parameters. The JSON request is capped at 8192 bytes and must
         contain exactly one case-sensitive url field. A 200 is identity-encoded
         (no Content-Encoding) and streams the verified MP3 with a fixed length.
         Treat an incomplete body as a failed preview.
+      parameters:
+        - name: X-SoundQ-Preview-Length
+          in: header
+          required: false
+          description: Send full to stream the whole song while it is prepared.
+          schema: { type: string, enum: [full] }
       requestBody:
         required: true
         content:
@@ -601,17 +609,17 @@ paths:
                 url: { type: string, format: uri, minLength: 1, maxLength: 4096 }
       responses:
         '200':
-          description: Exact cleared MP3 clip
+          description: MP3 song or excerpt with its exact length
           headers:
             Content-Length:
-              schema: { type: integer, minimum: 1, maximum: 2097152 }
+              schema: { type: integer, minimum: 1, maximum: 9600768 }
             Cache-Control:
               schema: { type: string, enum: ['private, no-store'] }
             X-SoundQ-Preview-Sample-Rate:
               schema: { type: integer, enum: [44100, 48000] }
             X-SoundQ-Preview-Frames:
-              description: Exact gapless source-rate frame count, at most 30 times the sample rate.
-              schema: { type: integer, minimum: 1, maximum: 1440000 }
+              description: Exact gapless source-rate frame count, at most 600 times the sample rate.
+              schema: { type: integer, minimum: 1, maximum: 28800000 }
           content:
             audio/mpeg:
               schema: { type: string, format: binary }

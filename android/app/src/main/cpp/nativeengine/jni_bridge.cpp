@@ -1,6 +1,5 @@
 #include "callback_host.hpp"
 #include "platform_pcm_reader.hpp"
-#include "preview_pcm_reader.hpp"
 #include "progressive_mp3.hpp"
 #include "portable_pcm_reader.hpp"
 #include <jni.h>
@@ -220,7 +219,7 @@ Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadGrowing(
     jlong identity, jlong generation, jlong position, jdouble speed) {
     try {
         using namespace soundq::nativeengine;
-        if (handle <= 0 || deck < 0 || deck > 1 || identity <= 0 || generation <= 0 || position < 0 ||
+        if (handle <= 0 || deck < 0 || deck > 3 || identity <= 0 || generation <= 0 || position < 0 ||
             size <= 0 || uint64_t(size) > SQ_FILE_MAX_ENCODED_BYTES || !bytes || borrowed < 0) return JNI_FALSE;
         auto peer = std::make_shared<EncodedPeer>(env, bytes);
         auto factory = std::make_shared<const PcmReaderFactory>([peer, borrowed, size] {
@@ -234,17 +233,6 @@ Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadGrowing(
         });
         return registry().loadReader(handle, deck, std::move(factory), identity, generation, position, speed) ? JNI_TRUE : JNI_FALSE;
     } catch (...) { if (env->ExceptionCheck()) env->ExceptionClear(); return JNI_FALSE; }
-}
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadPreview(
-    JNIEnv* env,jclass,jlong handle,jint deck,jobject input,jlong generation) {
-    try {
-        if (handle<=0 || (deck!=2 && deck!=3) || generation<=0 || !input) return JNI_FALSE;
-        using namespace soundq::nativeengine;
-        auto peer=std::make_shared<PreviewPeer>(env,input);
-        auto factory=std::make_shared<const PcmReaderFactory>([peer]{return std::make_unique<PreviewPcmReader>(peer);});
-        return registry().loadReader(handle,deck,std::move(factory),generation,generation,0,1,true)?JNI_TRUE:JNI_FALSE;
-    } catch (...) {if(env->ExceptionCheck())env->ExceptionClear();return JNI_FALSE;}
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_soundq_android_playback_nativeengine_NativeCallbackBridge_loadSpeed(

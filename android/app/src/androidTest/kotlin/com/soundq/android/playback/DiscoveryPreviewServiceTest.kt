@@ -73,6 +73,114 @@ class DiscoveryPreviewServiceTest {
 
     @Test fun heldHttpsRendersNonsilentBeforeTailThenRestoresQueueWithoutWrites() = runBlocking { exercise(false) }
 
+    @Test fun wholeSongPlaysShowsItsLengthAndSeeksPastTheDownload() = runBlocking {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val graph=app.graph
+            val server=ProductTransportFixture.server
+            val original=server.dispatcher
+            val song=songFixtureBytes()
+            val tail=HeldPreviewTail(65_536) // About four of its 128 seconds.
+            val lengths=java.util.concurrent.CopyOnWriteArrayList<String?>()
+            AutoCloseable {tail.release.countDown();server.dispatcher=original;main {graph.session.retire()}}.use {
+                server.dispatcher=object:Dispatcher() {
+                    override fun dispatch(request:RecordedRequest):MockResponse {
+                        if(request.url.encodedPath!="/api/v1/discovery/preview")return original.dispatch(request)
+                        lengths+=request.headers["X-SoundQ-Preview-Length"]
+                        return previewFixtureResponse(song,tail,48_000,6_144_000)
+                    }
+                }
+                main {graph.session.accept(graph.session.beginIntent(),SecretTokens("synthetic-fixture-access","synthetic-fixture-refresh","fixture-account"))}
+                val projection=main {graph.controller}
+                await("authenticated controller") {projection.state.value.accountEpoch>=0}
+                val rows=listOf(Track(TrackId(1),"Preview fixture ordinary","Artist"),Track(TrackId(2),"Following","Artist"))
+                main {graph.rememberTracks(rows);projection.playContext(rows,0)}
+                await("ordinary playback") {projection.state.value.let {it.isPlaying&&it.queue.size==2&&it.positionMs>=100}}
+                val before=projection.state.value
+                val native=main {app.callbackPlayer as NativeCallbackPlayer}
+                fun deck()=JSONObject(native.nativeDiagnostics()).getJSONArray("decks").getJSONObject(2)
+                val scope=checkNotNull(graph.session.capture())
+                val source=checkNotNull(ImportSource.parse("https://www.youtube.com/watch?v=SQPreview01"))
+                assertTrue(withContext(Dispatchers.Main) {
+                    projection.startDiscoveryPreview(scope,source,"Whole song","Synthetic",valid=projection.captureContextRead(preview=true))
+                })
+                fun song()=projection.state.value.takeIf {it.source==PlaybackSource.DiscoveryPreview&&it.title=="Whole song"&&it.error==null}
+                await("sound and full length while most of the song is still on the server") {
+                    song()?.let {it.isPlaying&&it.durationMs==128_000L&&it.positionMs>300}==true&&
+                        deck().getLong("firstNonSilentRenderNanos")>0&&deck().getLong("sourceFrames")==0L&&tail.tailSent.count==1L
+                }
+                val parked=main {requireNotNull(native.parkedQueue).position}
+                main {projection.seek(2_000)}
+                await("seek inside the received audio") {song()?.let {it.positionMs in 2_000..3_500&&it.isPlaying}==true&&tail.tailSent.count==1L}
+                main {projection.seek(100_000)}
+                SystemClock.sleep(1_200)
+                assertEquals("audio past the download cannot be playing yet",1L,tail.tailSent.count)
+                assertTrue(deck().getDouble("sourceFrame")<4_800_000.0||!deck().getBoolean("ready"))
+                assertNotNull("waiting for the download must not end the preview",song())
+                tail.release.countDown()
+                await("seek past the download plays once it arrives") {song()?.let {it.positionMs in 100_100..104_000&&it.isPlaying}==true}
+                main {projection.seek(5_000)}
+                await("backward seek") {song()?.let {it.positionMs in 5_100..8_000&&it.isPlaying}==true}
+                assertEquals(6_144_000L,deck().getLong("sourceFrames"))
+                assertEquals(128_000L,projection.state.value.durationMs)
+                main {projection.seek(127_500)}
+                await("the end of the song restores the parked queue") {
+                    projection.state.value.let {it.source==PlaybackSource.Queue&&it.queue==before.queue}&&deck().getLong("identity")==0L
+                }
+                assertEquals(before.selectedOccurrence,projection.state.value.selectedOccurrence)
+                assertEquals(parked,main {native.currentPosition})
+                assertNull(projection.state.value.error)
+                assertEquals(listOf<String?>("full"),lengths.toList())
+            }
+        }
+    }
+
+    @Test fun tappingAnotherSongWhileOneWaitsForItsDownloadPlaysTheNewOne() = runBlocking {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val graph=app.graph
+            val server=ProductTransportFixture.server
+            val original=server.dispatcher
+            val song=songFixtureBytes()
+            val tail=HeldPreviewTail(65_536)
+            AutoCloseable {tail.release.countDown();server.dispatcher=original;main {graph.session.retire()}}.use {
+                server.dispatcher=object:Dispatcher() {
+                    override fun dispatch(request:RecordedRequest):MockResponse {
+                        if(request.url.encodedPath!="/api/v1/discovery/preview")return original.dispatch(request)
+                        val waits=checkNotNull(request.body).utf8().contains("SQPreview01")
+                        return previewFixtureResponse(song,tail.takeIf {waits},48_000,6_144_000)
+                    }
+                }
+                main {graph.session.accept(graph.session.beginIntent(),SecretTokens("synthetic-fixture-access","synthetic-fixture-refresh","fixture-account"))}
+                val projection=main {graph.controller}
+                await("authenticated controller") {projection.state.value.accountEpoch>=0}
+                val rows=listOf(Track(TrackId(1),"Preview fixture ordinary","Artist"),Track(TrackId(2),"Following","Artist"))
+                main {graph.rememberTracks(rows);projection.playContext(rows,0)}
+                await("ordinary playback") {projection.state.value.let {it.isPlaying&&it.queue.size==2&&it.positionMs>=100}}
+                val before=projection.state.value
+                val native=main {app.callbackPlayer as NativeCallbackPlayer}
+                fun deck(slot:Int)=JSONObject(native.nativeDiagnostics()).getJSONArray("decks").getJSONObject(slot)
+                val scope=checkNotNull(graph.session.capture())
+                suspend fun play(id:String,title:String)=withContext(Dispatchers.Main) {
+                    projection.startDiscoveryPreview(scope,checkNotNull(ImportSource.parse("https://www.youtube.com/watch?v=$id")),title,"Synthetic",
+                        valid=projection.captureContextRead(preview=true))
+                }
+                fun playing(title:String)=projection.state.value.let {it.source==PlaybackSource.DiscoveryPreview&&it.title==title&&it.error==null&&it.isPlaying}
+                assertTrue(play("SQPreview01","Waiting song"))
+                await("first song playing") {playing("Waiting song")&&projection.state.value.positionMs>300}
+                val parked=main {requireNotNull(native.parkedQueue).position}
+                main {projection.seek(100_000)}
+                await("first song waits for its download") {!deck(2).getBoolean("ready")&&tail.tailSent.count==1L}
+                assertTrue(play("SQPreview02","Second song"))
+                await("second song plays") {playing("Second song")&&projection.state.value.positionMs>300&&deck(3).getLong("firstNonSilentRenderNanos")>0}
+                await("first song released") {deck(2).getLong("identity")==0L}
+                assertEquals("the first download never finished",1L,tail.tailSent.count)
+                assertEquals(parked,main {requireNotNull(native.parkedQueue).position})
+                main {projection.pause()}
+                await("queue restored") {projection.state.value.let {it.source==PlaybackSource.Queue&&it.queue==before.queue}&&deck(3).getLong("identity")==0L}
+                assertNull(projection.state.value.error)
+            }
+        }
+    }
+
     @Test fun malformedTailAfterFirstRenderRestoresQueueWithError() = runBlocking { exercise(true) }
 
     @Test fun movingOrdinaryCursorIsParkedFromNativePauseAndUsedForExplicitReplay() = runBlocking { exercise(false, moving = true) }
@@ -97,7 +205,7 @@ class DiscoveryPreviewServiceTest {
             if (corrupt) {
                 var at = 0
                 val kbps = intArrayOf(0,32,40,48,56,64,80,96,112,128,160,192,224,256,320)
-                while(at < 24_000) {
+                while(at < 40_000) {
                     val field=bytes[at+2].toInt() and 255
                     at += 144000*kbps[field shr 4]/44100 + ((field shr 1) and 1)
                 }

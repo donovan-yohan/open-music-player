@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -61,6 +62,24 @@ func (c *Catalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		acquisition, cancel := context.WithTimeout(ctx, acquisitionTimeout)
 		var err error
+		if c.song != nil && wantsSong(r) {
+			if err = c.serveSong(ctx, w, key); err == nil {
+				cancel()
+				return
+			}
+			if !errors.Is(err, errSongLength) {
+				cancel()
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					http.Error(w, "preview acquisition timed out", http.StatusServiceUnavailable)
+				} else {
+					unavailable(w)
+				}
+				return
+			}
+		}
 		data, err = c.fetch(acquisition, key)
 		timedOut := acquisition.Err() == context.DeadlineExceeded
 		cancel()

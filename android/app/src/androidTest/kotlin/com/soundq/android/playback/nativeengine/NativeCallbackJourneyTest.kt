@@ -1,5 +1,7 @@
 package com.soundq.android.playback.nativeengine
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import android.content.ContextWrapper
 import android.net.Uri
 import android.os.Bundle
@@ -58,7 +60,8 @@ class NativeCallbackJourneyTest {
         override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long): Boolean {
             thread(); this.identity = identity; this.generation = generation; position = positionMs; playing = false; handoffPaused = false; return true
         }
-        override fun loadPreview(handle: Long, deck: Int, input: com.soundq.android.data.DiscoveryPreviewInput, generation: Long): Boolean {
+        override fun loadGrowing(handle: Long, deck: Int, input: NativePlaybackSource.Growing, identity: Long, generation: Long,
+            positionMs: Long, speed: Double): Boolean {
             thread(); check(deck == 2); previewIdentity = generation; previewEndedCount = 0; previewPosition = 0; return true
         }
         override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
@@ -172,10 +175,16 @@ class NativeCallbackJourneyTest {
                 f.player.repeatMode = Player.REPEAT_MODE_ONE
                 val item = MediaItem.Builder().setMediaId("discovery-preview:test").setUri("soundqpreview://play/test").build()
                 val scope=checkNotNull(f.graph.session.capture())
-                val source=checkNotNull(com.soundq.android.data.imports.ImportSource.parse("https://youtu.be/fixture"))
+                val client=okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                        .header("Content-Type","audio/mpeg").header("Content-Length","3").header("X-SoundQ-Preview-Sample-Rate","48000").header("X-SoundQ-Preview-Frames","144000")
+                        .body(byteArrayOf(1,2,3).toResponseBody("audio/mpeg".toMediaType())).build()
+                }.build()
+                val input=com.soundq.android.data.DiscoveryPreviewInput(
+                    {client.newCall(okhttp3.Request.Builder().url("https://fixture.invalid/preview").build())},{false},{true})
                 f.jobs.launch {
                     try {
-                        val accepted=f.player.prepareDiscoveryPreview(item,f.graph.api.discoveryPreview(scope,source),scope) { true }
+                        val accepted=f.player.prepareDiscoveryPreview(item,input,scope) { true }
                         if (accepted) f.player.play()
                         ready.complete(accepted)
                     } catch (e: Throwable) { ready.completeExceptionally(e) }
