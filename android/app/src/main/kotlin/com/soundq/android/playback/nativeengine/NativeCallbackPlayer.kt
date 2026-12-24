@@ -2021,7 +2021,9 @@ internal class NativeCallbackPlayer(
         val needsHandoffPause = forPreview && selectedLoaded
         val retiringArrangement = arrangement
         previewStartFence = null
-        preview?.input?.cancel()
+        // A deck waiting for its download reports an error once that download is canceled, and a
+        // failed deck cannot confirm its Pause. Replacing a preview cancels it after the Pause.
+        if (!needsHandoffPause) preview?.input?.cancel()
         retireSpeedRequest(); observedSpeed = null; reconcileNaturalSpeedOn = null
         if(!natural)journal.freeze()
         cancelSuccessor(natural=natural)
@@ -2085,8 +2087,7 @@ internal class NativeCallbackPlayer(
                         if (snap != null && snap.error != 0) break
                         val d = snap?.decks?.getOrNull(retiringDeck)
                         if (d != null && d.identity == retiringIdentity && d.generation == retiringIdentity &&
-                            // Revoking a preview's download can fail its last fill. Its Pause still counts.
-                            (d.error == 0 || retiringPreview != null) && !d.playing && d.handoffPaused && d.sourceRate > 0 && d.positionMs >= 0) {
+                            d.error == 0 && !d.playing && d.handoffPaused && d.sourceRate > 0 && d.positionMs >= 0) {
                             acknowledged = d.positionMs
                         } else delay(10)
                     }
@@ -2110,6 +2111,7 @@ internal class NativeCallbackPlayer(
                             ?.acknowledgesHandoffPause(retiringNatural.identity) != true) pauseNaturalDeck(retiringNatural)
                 }
             }
+            retiringPreview?.input?.cancel()
             if (forPreview || retiringPreview != null) journal.retire() else {
                 var final = owner.snapshot { true }
                 if (retiringNatural == null) withTimeoutOrNull(2_000) {

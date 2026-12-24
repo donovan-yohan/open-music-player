@@ -1759,6 +1759,32 @@ class DiscoveryPreviewHandoffTest {
         }
     }
 
+    @Test fun tappingAnotherSongWhileOneWaitsForItsDownloadPlaysTheNewOne() {
+        Fixture().use { f ->
+            val rows = f.ordinary()
+            f.app.previewFrames = 240L * 44_100
+            f.hw.previewStillGrowing = true
+            f.hw.previewStarved = true
+            f.app.holdPreviewTail = CountDownLatch(1)
+            try {
+                assertTrue(f.await(f.preview("A")))
+                f.drain("A waits for its download") { f.player.isPlaying && f.hw.fillsWaiting == 1 }
+                val parked = checkNotNull(f.player.parkedQueue).position
+                val first = f.hw.previewLoads.single()
+                assertTrue(f.await(f.preview("B")))
+                f.drain("B plays") { f.projection.state.value.let { it.title == "B" && it.isPlaying } }
+                f.drain("A is fully released") { f.hw.identity(first.deck) != first.generation }
+                assertTrue(first.source.awaitBytes(0) < 0)
+                assertNull(f.player.playerError)
+                assertEquals(parked, checkNotNull(f.player.parkedQueue).position)
+                f.controller.stop()
+                f.drain("queue restored") { f.hw.empty() && f.projection.state.value.source == PlaybackSource.Queue }
+                assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+                assertEquals(parked, f.player.currentPosition)
+            } finally { f.app.holdPreviewTail?.countDown() }
+        }
+    }
+
     @Test fun brokenSongDownloadRestoresTheQueueWithAnError() {
         Fixture().use { f ->
             val rows = f.ordinary()
@@ -3087,6 +3113,7 @@ class PreviewHandoffApplication : SoundQApplication() {
     )
     @Volatile internal var rotate = false
     @Volatile internal var previewFrames = 1000L
+    @Volatile internal var holdPreviewTail: CountDownLatch? = null
     @Volatile internal var failSave = false
     override fun onCreate() {
         graph = AppGraph(this, fixture.endpoint, fixture.client, store = object : SessionStore {
@@ -3129,7 +3156,9 @@ class PreviewHandoffApplication : SoundQApplication() {
                         check(JSONObject(body).getString("url") in listOf("A", "B", "C").map(::previewUrl))
                         if (rotate && bearer == "Bearer a") MockResponse.Builder().code(401).build()
                         else MockResponse.Builder().addHeader("Content-Type", "audio/mpeg").addHeader("X-SoundQ-Preview-Sample-Rate", 44100)
-                            .addHeader("X-SoundQ-Preview-Frames", previewFrames).body("fixture").build()
+                            .addHeader("X-SoundQ-Preview-Frames", previewFrames).run {
+                                holdPreviewTail?.let { body(HeldPreviewBody(it)) } ?: body("fixture")
+                            }.build()
                     }
                     else -> MockResponse.Builder().code(404).build()
                 }
@@ -3147,15 +3176,29 @@ class PreviewHandoffApplication : SoundQApplication() {
         }, accountObserverDispatcher = accountCollector ?: Dispatchers.Main)
 }
 
+private class HeldPreviewBody(private val release: CountDownLatch) : mockwebserver3.MockResponseBody {
+    override val contentLength = 8_192L
+    override fun writeTo(sink: okio.BufferedSink) {
+        sink.write(ByteArray(4_096)).flush()
+        release.await(20, TimeUnit.SECONDS)
+        sink.write(ByteArray(4_096)).flush()
+    }
+}
+
 internal class ProjectionPreviewHardware : NativeCallbackCalls {
     data class OrdinaryLoad(val occurrence: String, val cursor: Long)
     data class PreviewLoad(val deck: Int, val generation: Long, val source: NativePlaybackSource.Growing)
     @Volatile var previewStillGrowing = false
+    /** Previews keep waiting for bytes that have not arrived, like a seek past the download. */
+    @Volatile var previewStarved = false
+    @Volatile var fillsWaiting = 0
+        private set
     val previewLoads = CopyOnWriteArrayList<PreviewLoad>()
     private data class Deck(val id: Long = 0, var position: Long = 0, var playing: Boolean = false,
                             var eof: Long = 0, var paused: Boolean = false, var traversal: Long = 1, var boundaryGain: Double = 1.0,
                             val initialSeek: Long = 0, var appliedSeek: Long = initialSeek,
-                            var naturalEnd: NativeNaturalEndReceipt? = null, var endpointEofSeekSequence: Long = 0)
+                            var naturalEnd: NativeNaturalEndReceipt? = null, var endpointEofSeekSequence: Long = 0,
+                            var fillError: Boolean = false)
     private val decks = Array(4) { Deck() }
     private var seekSequence = 0L
     private val io = Executors.newCachedThreadPool()
@@ -3242,6 +3285,10 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                 if (available > 0) break
             }
             synchronized(this) { if (decks[deck].id == generation) previewOpened.add(deck) }
+            if (!previewStarved) return@submit
+            synchronized(this) { fillsWaiting++ }
+            while (input.awaitBytes(input.length) in 0 until input.length) Unit
+            synchronized(this) { if (decks[deck].id == generation) decks[deck].fillError = true }
         }
         return true
     }
@@ -3376,7 +3423,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                     .put("initialSeekSequence", d.initialSeek).put("appliedSeekSequence", if (withholdAppliedSeek) 0L else d.appliedSeek)
                     .put("durationMs", if (slot < 2) ordinaryDuration else 6000).put("sourceRate", 44100).put("sourceFrames", if (slot < 2) ordinaryDuration * 441 / 10 else if (previewStillGrowing) 0 else 264600)
                     .put("ready", ready).put("preparing", d.id != 0L && !ready).put("playing", d.playing)
-                    .put("handoffPaused", d.paused).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && failPreviewReadiness) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1)
+                    .put("handoffPaused", d.paused && !d.fillError).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && (failPreviewReadiness || d.fillError)) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1)
                     .apply { if (slot < 2 && (publishNaturalEnd || ordinaryDuration > 600_000L)) {
                         put("rate", 1.0)
                         put("sourceFrame", d.position * 44.1)
