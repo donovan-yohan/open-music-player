@@ -21,9 +21,8 @@ const (
 var (
 	// These describe the upload, not the performance. Any other suffix, such as
 	// Live, Sped Up or a remix credit, stays in the title and prevents a match.
-	uploadSuffix = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:official\s+)?(?:music\s+video|lyrics?\s+video|video|audio|visuali[sz]er|lyrics?|m/?v|hd|hq|4k)\s*[)\]]`)
-	// A guest credit ends at a bracket or dash, so a version label after it stays.
-	featureCredit = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:feat|ft|featuring)\b\.?[^()\[\]–—|-]*[)\]]|\s+(?:feat|ft|featuring)\b\.?\s[^()\[\]–—|-]*`)
+	uploadSuffix  = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:official\s+)?(?:music\s+video|lyrics?\s+video|video|audio|visuali[sz]er|lyrics?|m/?v|hd|hq|4k)\s*[)\]]`)
+	guestCredit   = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:feat|ft|featuring)\b\.?([^()\[\]]*)[)\]]|\s+(?:feat|ft|featuring)\b\.?\s([^()\[\]]*)`)
 	channelSuffix = regexp.MustCompile(`(?i)(?:\s+-\s+topic|vevo)$`)
 	titleDivider  = regexp.MustCompile(`\s+[-–—|]\s+`)
 	artistDivider = regexp.MustCompile(`(?i)\s*(?:,|&|;|/|\s+x\s+|\s+and\s+|\s+(?:feat|ft|featuring)\b\.?)\s*`)
@@ -73,15 +72,18 @@ func recordingMatchRank(facts RecordingFacts, candidate Candidate) int {
 	if delta := facts.LengthMs - candidate.DurationMs; delta > recordingMatchTolerance || delta < -recordingMatchTolerance {
 		return 0
 	}
-	want := recordingTitle(facts.Title)
-	title := recordingTitle(candidate.Title)
+	names := creditedNames(facts.Artists)
 	artist := matchText(facts.Artists[0])
-	prefixed := false
-	if at := titleDivider.FindStringIndex(candidate.Title); at != nil && creditsArtist(candidate.Title[:at[0]], artist) {
-		prefixed = recordingTitle(candidate.Title[at[1]:]) == want
-	}
-	if title != want && !prefixed {
+	matched, prefixed := titleMatches(facts, candidate.Title, artist, names)
+	if !matched {
 		return 0
+	}
+	// One video can carry a second title from another search surface, and only
+	// that one may say which version it is.
+	if other := metadataStringValue(candidate.Metadata, "duplicateSurfaceTitle"); other != "" {
+		if same, _ := titleMatches(facts, other, artist, names); !same {
+			return 0
+		}
 	}
 	if creditsArtist(candidate.Artist, artist) || creditsArtist(candidate.Uploader, artist) {
 		return 2
@@ -91,6 +93,20 @@ func recordingMatchRank(facts RecordingFacts, candidate Candidate) int {
 		return 1
 	}
 	return 0
+}
+
+// titleMatches accepts the recording's own title, alone or after its artist.
+// prefixed reports that the artist was named.
+func titleMatches(facts RecordingFacts, title, artist string, names map[string]bool) (matched, prefixed bool) {
+	want := recordingTitle(facts.Title, names)
+	title = norm.NFKC.String(title)
+	if at := titleDivider.FindStringIndex(title); at != nil {
+		credit := title[:at[0]]
+		if creditsArtist(credit, artist) && creditsOnly(credit, names) && recordingTitle(title[at[1]:], names) == want {
+			return true, true
+		}
+	}
+	return recordingTitle(title, names) == want, false
 }
 
 func creditsArtist(credit, artist string) bool {
@@ -106,8 +122,49 @@ func creditsArtist(credit, artist string) bool {
 	return false
 }
 
-func recordingTitle(title string) string {
-	return matchText(featureCredit.ReplaceAllString(uploadSuffix.ReplaceAllString(title, ""), ""))
+// creditedNames also holds the parts of names such as "Tyler, The Creator",
+// because a joined credit is split at the same dividers.
+func creditedNames(artists []string) map[string]bool {
+	names := make(map[string]bool)
+	for _, artist := range artists {
+		for _, name := range append(artistDivider.Split(artist, -1), artist) {
+			if name = matchText(name); name != "" {
+				names[name] = true
+			}
+		}
+	}
+	return names
+}
+
+// creditsOnly is false when a credit holds anything but the recording's own
+// artists, such as the version label in "Such Instrumental".
+func creditsOnly(credit string, names map[string]bool) bool {
+	if names[matchText(credit)] {
+		return true
+	}
+	for _, name := range artistDivider.Split(credit, -1) {
+		if !names[matchText(name)] {
+			return false
+		}
+	}
+	return true
+}
+
+// recordingTitle drops upload labels and guest credits the catalog confirms.
+// An unconfirmed credit stays in the title, so it can only prevent a match.
+func recordingTitle(title string, names map[string]bool) string {
+	title = uploadSuffix.ReplaceAllString(norm.NFKC.String(title), "")
+	return matchText(guestCredit.ReplaceAllStringFunc(title, func(credit string) string {
+		parts := guestCredit.FindStringSubmatch(credit)
+		guests, rest := parts[1]+parts[2], ""
+		if at := titleDivider.FindStringIndex(guests); at != nil {
+			guests, rest = guests[:at[0]], guests[at[0]:]
+		}
+		if creditsOnly(strings.TrimSpace(guests), names) {
+			return rest
+		}
+		return credit
+	}))
 }
 
 // matchText keeps letters, digits, combining marks, accidentals and pictographs,

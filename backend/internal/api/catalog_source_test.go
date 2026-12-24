@@ -122,10 +122,10 @@ func TestCatalogRecordingSourceAuthenticated(t *testing.T) {
 	}
 }
 
-type recordingFinderFunc func(discovery.RecordingFacts) string
+type recordingFinderFunc func(context.Context, discovery.RecordingFacts) string
 
-func (f recordingFinderFunc) FindRecordingSource(_ context.Context, facts discovery.RecordingFacts) string {
-	return f(facts)
+func (f recordingFinderFunc) FindRecordingSource(ctx context.Context, facts discovery.RecordingFacts) string {
+	return f(ctx, facts)
 }
 
 func TestRecordingSourceSearchesOnlyWhenTheCatalogHasNoLink(t *testing.T) {
@@ -150,8 +150,12 @@ func TestRecordingSourceSearchesOnlyWhenTheCatalogHasNoLink(t *testing.T) {
 				mbClient: musicbrainz.NewClientWithTransport(nil, catalogSourceTransport(func(*http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 				})),
-				sources: recordingFinderFunc(func(got discovery.RecordingFacts) string {
+				sources: recordingFinderFunc(func(ctx context.Context, got discovery.RecordingFacts) string {
 					searches++
+					// Installed apps stop waiting at ten seconds.
+					if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 8*time.Second {
+						t.Errorf("search deadline: %s (set=%t)", time.Until(deadline), ok)
+					}
 					if got.Title != "Moony Eyes" || got.LengthMs != 246000 || len(got.Artists) != 2 || got.Artists[0] != "rejection" {
 						t.Errorf("facts: %+v", got)
 					}

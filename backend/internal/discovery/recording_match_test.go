@@ -8,7 +8,7 @@ import (
 )
 
 func TestSelectRecordingMatch(t *testing.T) {
-	facts := RecordingFacts{Title: "Moony Eyes (feat. Such)", Artists: []string{"rejection"}, LengthMs: 246000}
+	facts := RecordingFacts{Title: "Moony Eyes (feat. Such)", Artists: []string{"rejection", "Such"}, LengthMs: 246000}
 	row := func(id, title, artist, uploader string, ms int) Candidate {
 		return Candidate{Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=" + id, Title: title, Artist: artist, Uploader: uploader, DurationMs: ms, Downloadable: true}
 	}
@@ -49,22 +49,63 @@ func TestSelectRecordingMatch(t *testing.T) {
 			}
 		})
 	}
-	remix := RecordingFacts{Title: "Moony Eyes (Dyako Remix)", Artists: []string{"rejection"}, LengthMs: 235000}
+	remix := RecordingFacts{Title: "Moony Eyes (Dyako Remix)", Artists: []string{"rejection", "Such"}, LengthMs: 235000}
 	if got := selectRecordingMatch(remix, []Candidate{row(a, "rejection feat.Such - Moony Eyes (Dyako Remix)", "", "Ryuu Music", 236000)}); got != url(a) {
 		t.Fatalf("requested remix: %q", got)
 	}
 	for _, tc := range []struct{ wanted, offered string }{
 		{"Moony Eyes feat. Such (Dyako Remix)", "Moony Eyes feat. Such"},
+		{"Moony Eyes feat. Such Live", "Moony Eyes"},
+		{"Moony Eyes (feat. Such Instrumental)", "Moony Eyes (feat. Such)"},
 		{"Prelude in C minor", "Prelude in C♯ minor"},
 		{"❤️", "☀️"},
 	} {
-		facts := RecordingFacts{Title: tc.wanted, Artists: []string{"rejection"}, LengthMs: 246000}
+		facts := RecordingFacts{Title: tc.wanted, Artists: []string{"rejection", "Such"}, LengthMs: 246000}
 		if got := selectRecordingMatch(facts, []Candidate{row(a, tc.offered, "rejection", "", 246000)}); got != "" {
 			t.Fatalf("%q matched %q", tc.wanted, tc.offered)
 		}
 		if got := selectRecordingMatch(facts, []Candidate{row(a, tc.wanted, "rejection", "", 246000)}); got != url(a) {
 			t.Fatalf("%q did not match itself", tc.wanted)
 		}
+	}
+	for _, title := range []string{
+		"Moony Eyes ft. Such Instrumental",
+		"Moony Eyes ft. Such Live at Budokan",
+		"Moony Eyes (feat. Such Instrumental)",
+		"Moony Eyes (feat. Such, Dyako Remix)",
+		"Moony Eyes ft. Such （Instrumental）",
+		"Moony Eyes ft. Such 【Instrumental】",
+		"Moony Eyes ft. Such / Live",
+		"Moony Eyes ft. Such: Live",
+		"Moony Eyes ft. Such ~ Instrumental",
+		"Moony Eyes ft. Such [Official Audio] Instrumental",
+		"Moony Eyes ft. Someone Else",
+		"rejection ft. Such Instrumental - Moony Eyes",
+		"rejection - Moony Eyes ft. Such Karaoke Version",
+	} {
+		for _, wanted := range []string{"Moony Eyes", facts.Title} {
+			facts := RecordingFacts{Title: wanted, Artists: facts.Artists, LengthMs: facts.LengthMs}
+			for _, candidate := range []Candidate{row(a, title, "rejection", "", 246000), row(a, title, "", "Sing King", 246000)} {
+				if got := selectRecordingMatch(facts, []Candidate{candidate}); got != "" {
+					t.Errorf("%q matched %q", wanted, title)
+				}
+			}
+		}
+	}
+	guests := RecordingFacts{Title: "Song", Artists: []string{"Lead", "JAY-Z", "Tyler, The Creator"}, LengthMs: 200000}
+	for _, title := range []string{"Song (feat. Jay-Z & Tyler, The Creator)", "Lead - Song ft. Jay-Z, Tyler, The Creator", "Lead ft. Jay-Z - Song", "Song ft. JAY-Z (Official Audio)"} {
+		if got := selectRecordingMatch(guests, []Candidate{row(a, title, "Lead", "", 200000)}); got != url(a) {
+			t.Errorf("credited guests: %q did not match", title)
+		}
+	}
+	merged := row(a, "Moony Eyes", "rejection", "", 246000)
+	merged.Metadata = map[string]interface{}{"duplicateSurfaceTitle": "rejection - Moony Eyes (Live)"}
+	if got := selectRecordingMatch(facts, []Candidate{merged}); got != "" {
+		t.Fatal("a live title on another surface was ignored")
+	}
+	merged.Metadata["duplicateSurfaceTitle"] = "rejection - Moony Eyes (Official Video)"
+	if got := selectRecordingMatch(facts, []Candidate{merged}); got != url(a) {
+		t.Fatal("matching titles on both surfaces were refused")
 	}
 	if got := selectRecordingMatch(RecordingFacts{Title: "海", Artists: []string{"夜"}, LengthMs: 200000}, []Candidate{row(a, "海", "夜", "", 200000)}); got != url(a) {
 		t.Fatalf("title without case: %q", got)
