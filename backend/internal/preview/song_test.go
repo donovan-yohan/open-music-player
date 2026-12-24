@@ -22,7 +22,7 @@ const songKey = "https://www.youtube.com/watch?v=abcdefghijk"
 
 func postSong(t *testing.T, url, key, length string) *http.Response {
 	t.Helper()
-	r, err := http.NewRequest(http.MethodPost, url, strings.NewReader(`{"url":"`+key+`"}`))
+	r, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, strings.NewReader(`{"url":"`+key+`"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
