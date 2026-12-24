@@ -24,7 +24,8 @@ internal fun phoneRowUnavailableLabel(row:DeviceAudio):String {
 }
 internal fun unifiedLibraryRows(endpoint:String,account:String?,server:List<Track>,downloads:List<Track>,phone:DeviceListeningSnapshot?,query:LibraryQuery,source:LibrarySource,recent:Boolean,
     associations:List<OriginalAssociation> = emptyList(), deviceOnly:Boolean=false):List<UnifiedLibraryRow> {
-    fun matches(title:String,artist:String,album:String,filename:String="")=query.text.trim().let {it.isEmpty()||listOf(title,artist,album,filename).any {field->field.contains(it,true)}}
+    val text=foldSearchText(query.text.trim())
+    fun matches(title:String,artist:String,album:String,filename:String="")=text.isEmpty()||listOf(title,artist,album,filename).any {foldSearchText(it).contains(text)}
     val downloaded=downloads.associateBy {it.id}
     val acknowledged=if(deviceOnly)emptyMap() else server.associateBy {it.id}
     val linked=if(deviceOnly)emptyMap() else associations.filter {it.intent.destination.endpoint==endpoint&&it.intent.destination.account==account}.groupBy {it.track}

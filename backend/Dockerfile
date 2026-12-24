@@ -354,6 +354,7 @@ RUN adduser -D -u 10001 -g '' appuser \
     && chown -R appuser:appuser /app
 
 COPY --from=builder /server /app/server
+COPY THIRD_PARTY_NOTICES.txt /usr/share/licenses/soundq/THIRD_PARTY_NOTICES.txt
 # Use yt-dlp's system plugin directory so the normal Discover invocation picks
 # up the SoundCloud search-only override without changing provider budgets.
 COPY yt-dlp/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py /etc/yt-dlp/plugins/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py

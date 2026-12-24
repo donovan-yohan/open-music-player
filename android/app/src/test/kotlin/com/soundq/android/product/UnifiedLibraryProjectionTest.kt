@@ -86,6 +86,15 @@ class UnifiedLibraryProjectionTest {
     }
     private fun phone(id:Int,title:String,vararg states:Pair<ScanGrantId,AccessState>)=DeviceAudio(DeviceFileId(UUID(0,id.toLong())),ProviderObjectId("fixture","$id"),ContentRevision("a".repeat(64),40),1,
         OriginalMetadata("$id.mp3",title),null,states.map {(grant,state)->LocatorAccess(grant,ProviderLocator("fixture","$id"),state)})
+    @Test fun localSearchIgnoresAccentsEitherWay() {
+        val phone=file(1,"Phone").copy(metadata=OriginalMetadata("a.wav","Señorita","ROSALÍA","Album"))
+        val download=Track(TrackId(1),"Halo","Beyonce","Album",1000)
+        val snapshot=DeviceListeningSnapshot(1,listOf(phone),emptyList(),emptyList())
+        fun found(text:String)=unifiedLibraryRows("e","a",emptyList(),listOf(download),snapshot,LibraryQuery(text=text),LibrarySource.All,false).map {it.title}
+        for(text in listOf("senorita","señorita"," rosalia "))assertEquals(listOf("Señorita"),found(text))
+        for(text in listOf("beyoncé","beyonce"))assertEquals(listOf("Halo"),found(text))
+    }
+
     @Test fun undecodablePhoneFileStaysVisibleInLocalFilesAsUnplayable() {
         val indexed=ScanGrant(ScanGrantId(UUID(2,1)),GrantKind.INDEXED,"Android audio index",ProviderLocator("android","indexed:external-audio"),false,AccessState.REVOKED)
         val undecodable=phone(1,"Encrypted",indexed.id to AccessState.UNREADABLE)
