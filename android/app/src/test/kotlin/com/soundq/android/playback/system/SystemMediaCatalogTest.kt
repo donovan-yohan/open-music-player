@@ -28,6 +28,15 @@ class SystemMediaCatalogTest {
         assertEquals(listOf("device:7"),localCatalog.page(device,false,"",0,20).tracks.map {it.mediaId})
         assertNull(localCatalog.item(device,"library:26"))
     }
+    @Test fun deviceSearchIgnoresCaseAndAccentsEitherWay() {
+        val session=AccountSession(ApiEndpoint.parse("https://fixture.invalid/api/v1"),Store());assertTrue(session.useDeviceDownloads());val scope=session.capture()!!
+        val rows=listOf(Track(TrackId(1),"Señorita","Beyoncé","Déjà Vu"),Track(TrackId(2),"Malamente","Rosalia","MØ"),Track(TrackId(3),"が","ガラス"))
+        val catalog=SystemMediaCatalog(session,{_,_,_ -> error("device scope must not fetch")},{rows})
+        fun found(query:String)=catalog.page(scope,true,query,0,20).tracks.map {it.track.id.value}
+        for(query in listOf("senorita","SEÑORITA","beyonce","Beyonce\u0301","deja vu"))assertEquals(query,listOf(1L),found(query))
+        for(query in listOf("rosalía","rosalia","mo"))assertEquals(query,listOf(2L),found(query))
+        assertEquals(listOf(3L),found("ｶﾞﾗｽ"));assertEquals(emptyList<Long>(),found("か"))
+    }
     @Test fun heldRemoteReplyCannotPublishIntoReplacementAccount() {
         val session=AccountSession(ApiEndpoint.parse("https://fixture.invalid/api/v1"),Store());session.accept(session.beginIntent(),SecretTokens("a","r","A"));val scope=session.capture()!!
         val catalog=SystemMediaCatalog(session,{_,_,offset -> session.accept(session.beginIntent(),SecretTokens("b","br","B"));LibraryPage(listOf(Track(TrackId(1),"A private")),1,20,offset)},{emptyList()})
