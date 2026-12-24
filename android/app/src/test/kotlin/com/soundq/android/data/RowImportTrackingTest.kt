@@ -143,4 +143,23 @@ class RowImportTrackingTest {
         now+=poll;progress.refresh(lease)
         assertEquals(RowImport.Active,state(1));assertEquals(2*poll,progress.nextDelay(lease))
     }
+
+    @Test fun aRunningSongIsFollowedForItsFullTime()=rig {
+        add(1);read(1 to "downloading")
+        repeat((ImportProgressObservation.EXPIRY_MS/poll).toInt()-1) {now+=poll;read(1 to "downloading")}
+        assertEquals(RowImport.Active,state(1))
+        now+=poll;progress.refresh(lease);assertEquals(RowImport.Unknown,state(1))
+    }
+
+    @Test fun waitingBehindASlowNeighbourDoesNotUseUpASongsTime()=rig {
+        wire.server.dispatcher=object:mockwebserver3.Dispatcher() {
+            override fun dispatch(request:mockwebserver3.RecordedRequest):mockwebserver3.MockResponse {
+                val n=request.url.encodedPath.takeLast(2).toInt()
+                if(n==1)now+=ImportProgressObservation.EXPIRY_MS
+                return mockwebserver3.MockResponse.Builder().body(job(n,"downloading")).build()
+            }
+        }
+        add(1,2);progress.refresh(lease)
+        assertEquals(RowImport.Unknown,state(1));assertEquals(RowImport.Active,state(2))
+    }
 }

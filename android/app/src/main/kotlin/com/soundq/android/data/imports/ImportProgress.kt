@@ -22,6 +22,8 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     internal class Lease(val scope:AccountScope,val floor:Long) {
         val handled=mutableSetOf<Long>()
         val seenJobs=mutableSetOf<java.util.UUID>()
+        /** The same visit continues after a credential save, with its receipts and limits. */
+        fun continued()=Lease(scope,floor).also {it.handled.addAll(handled);it.seenJobs.addAll(seenJobs)}
     }
     /** Each job owns its limits: a slow or older neighbour must not end its tracking. */
     private class Fact(val id:ImportJobId,var since:Long) {
@@ -33,6 +35,7 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
     }
     private var owner:AccountScope?=null
     private var lease:Lease?=null
+    private var visit:Pair<Visibility,Lease>?=null
     private val facts=linkedMapOf<java.util.UUID,Fact>()
     private val uncertain=mutableSetOf<Long>()
     // Dismissing the strip hides a batch. Its rows still need each unsettled job's outcome.
@@ -66,7 +69,7 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         if(previous.foreground!=value)visibility.value=Visibility(value,previous.generation+1)
     }
     @Synchronized fun follow(id:ImportJobId) {expected.value+=java.util.UUID.fromString(id.value)}
-    private fun forget() {clear();quiet.clear();expected.value=emptySet();jobFacts.value=emptyMap()}
+    private fun forget() {visit=null;clear();quiet.clear();expected.value=emptySet();jobFacts.value=emptyMap()}
     /** Worker-only journal snapshot. Old receipts are a boundary, never lifetime totals. */
     fun open():Lease? {
         val admission=synchronized(this){visibility.value.takeIf {it.foreground}} ?: return null
@@ -77,11 +80,12 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
             if(visibility.value!=admission||!session.remoteCurrent(scope))return null
             if(owner?.let(session::remoteCurrent)!=true&&owner!=null)forget()
             owner=scope
-            Lease(scope,floor).also {next->
-                next.seenJobs.addAll(facts.keys+quiet.keys);lease=next
-                // A new foreground lease revalidates active or previously unavailable facts. Nothing was
+            val previous=visit?.takeIf {(seen,old)->seen==admission&&session.remoteCurrent(old.scope)}?.second
+            (previous?.continued() ?: Lease(scope,floor)).also {next->
+                next.seenJobs.addAll(facts.keys+quiet.keys);lease=next;visit=admission to next
+                // A return to the foreground revalidates active or previously unavailable facts. Nothing was
                 // read in the background, so that time does not count against a job.
-                tracked().filter {it.status in active||it.status==null}.forEach {it.attempted=false;it.renew(clock())}
+                if(previous==null)tracked().filter {it.status in active||it.status==null}.forEach {it.attempted=false;it.renew(clock())}
                 publish(next)
             }
         }

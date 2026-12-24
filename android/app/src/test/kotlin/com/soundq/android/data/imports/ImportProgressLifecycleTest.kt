@@ -139,8 +139,38 @@ class ImportProgressLifecycleTest {
                 assertNull(h.progress.state.value)
             } finally {release.countDown();save.join(3_000)}
             h.wire.reply("""{"job_id":"$id","status":"downloading","progress":0,"track_id":null,"source_type":"youtube","created_at":"2026-11-14T12:00:00Z"}""")
+            h.now+=ImportProgressObservation.POLL_MS // The save does not buy an early read.
             h.queue.drain();h.request(id)
             assertEquals(1,h.progress.state.value?.active)
+        }
+    }
+
+    @Test fun repeatedRejectionsAfterEachTokenSaveKeepTheirBackoff() {
+        Harness().use {h ->
+            val reads=java.util.concurrent.atomic.AtomicInteger();val saves=java.util.concurrent.atomic.AtomicInteger()
+            h.start();h.addJob()
+            h.wire.server.dispatcher=object:mockwebserver3.Dispatcher() {
+                override fun dispatch(request:mockwebserver3.RecordedRequest):mockwebserver3.MockResponse {
+                    if(request.url.encodedPath.endsWith("/auth/refresh"))
+                        return mockwebserver3.MockResponse.Builder().body(h.wire.auth("A","a${saves.incrementAndGet()}")).build()
+                    // Bounded, so a failure ends instead of spinning.
+                    return mockwebserver3.MockResponse.Builder().code(if(reads.incrementAndGet()<60)401 else 503).body("{}").build()
+                }
+            }
+            h.wake()
+            assertEquals("one exact read and its one retry",2,reads.get());assertEquals(1,saves.get())
+        }
+    }
+
+    @Test fun aReceiptWrittenBeforeATokenSaveStillReachesTheStrip() {
+        Harness().use {h ->
+            h.start()
+            val row=h.api.intakeReceipts.begin(h.session.endpoint.identity,"A","queue")
+            assertTrue(h.session.refresh(h.session.capture()!!,"a"){SecretTokens("a2","r2","A")});h.queue.drain()
+            val id="123e4567-e89b-12d3-a456-000000000077"
+            h.api.intakeReceipts.finish(h.session.endpoint.identity,"A",row,"accepted",id)
+            h.wire.reply("""{"job_id":"$id","status":"queued","progress":0,"track_id":null,"source_type":"youtube","created_at":"2026-11-14T12:00:00Z"}""")
+            h.wake();h.request(id);assertEquals(1,h.progress.state.value?.active)
         }
     }
 
