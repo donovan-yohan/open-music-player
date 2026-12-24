@@ -2,7 +2,6 @@ package com.soundq.android.product.discovery
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.*
 
 import androidx.compose.material3.Text
@@ -35,10 +34,6 @@ import kotlinx.coroutines.delay
 
 private fun LazyListScope.discoverHeader(content:@Composable ()->Unit) {
     item {Column(Modifier.fillMaxWidth().padding(horizontal=SoundQ.spacing.gutter,vertical=SoundQ.spacing.small)) {content()}}
-}
-/** Section headings share the row edge below them, and their action shares the search strip's clear column. */
-private fun LazyListScope.discoverHeading(content:@Composable RowScope.()->Unit) {
-    item {Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically,content=content)}
 }
 private fun withImport(fact:String,importing:SoundQRowImport)=importing.label?.let {"$fact · $it"} ?: fact
 private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else formatSongTime(ms)
@@ -205,11 +200,10 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
         LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("discover-list"),state=scroll) {
         if(state.invalidQuery)discoverHeader {SoundQFeedback("Enter a query up to 512 UTF-8 bytes.",FeedbackKind.Error)}
         if(!showRadarCollection&&queryFocused&&editor.text.isBlank()&&state.recent.isNotEmpty()) {
-            discoverHeading {
-                Text("Recent searches",Modifier.weight(1f).semantics {heading()},style=SoundQ.typography.title)
-                SoundQIconButton(SoundQIcon.Close,"Clear search history",{view?.let(repository::clearRecent)},outlined=false)
-            }
-            items(state.recent,key={"recent:$it"}) {query->SoundQRow(query,"",false,{
+            item {SoundQSectionHeading("Recent searches",trailing={
+                SoundQIconButton(SoundQIcon.Close,"Clear search history",{view?.let(repository::clearRecent)},outlined=false,container=SoundQ.colors.surface)
+            })}
+            items(state.recent,key={"recent:$it"}) {query->SoundQTextRow(query,{
                 view?.let {route->repository.recent(route,query)?.let {draft->rows.renew();editor=TextFieldValue(draft.text);model.searchSources(route,draft);focus.clearFocus()}}
             })}
         }
@@ -223,10 +217,10 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
             SoundQMediaRowSkeleton(status,showSupporting=state.resultType in setOf(DiscoveryResultType.All,DiscoveryResultType.Song))
         }
         if(state.draft.text.isBlank()) {
-            if(!showRadarCollection)discoverHeading {Text("New releases",style=SoundQ.typography.title,modifier=Modifier
-                .weight(1f).clickable(enabled=visibleRadarPage!=null&&!radar.stale&&radar.phase==RadarPhase.Ready) {
-                    changeRadarCollection(true);focus.clearFocus()
-                }.padding(vertical=SoundQ.spacing.medium).semantics {heading()})}
+            if(!showRadarCollection)item {
+                val openAll={changeRadarCollection(true);focus.clearFocus()}
+                SoundQSectionHeading("New releases",onClick=openAll.takeIf {visibleRadarPage!=null&&!radar.stale&&radar.phase==RadarPhase.Ready})
+            }
             when(radar.phase) {
                 RadarPhase.Held->discoverHeader {Text("Search music",style=SoundQ.typography.body)}
                 RadarPhase.Loading->discoverHeader {SoundQFeedback("Finding new releases",FeedbackKind.Loading)}

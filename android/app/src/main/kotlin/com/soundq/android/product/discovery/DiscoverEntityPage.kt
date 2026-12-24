@@ -258,7 +258,7 @@ internal fun DiscoverEntityBrowseContent(nav: EntityBrowseNavigation, originCurr
                             itemsIndexed(tracklist.tracks, key = { _, track -> "track:${track.id}" }) { index, track ->
                                 Column {
                                     if (tracklist.edition.discCount > 1 && (index == 0 || tracklist.tracks[index - 1].disc != track.disc)) {
-                                        SectionHeader("Disc ${track.disc}")
+                                        SoundQSectionHeading("Disc ${track.disc}")
                                     }
                                     NumberedDiscoverTrack(track, tracklist.edition.artist.orEmpty(), visit, actions)
                                 }
@@ -405,7 +405,7 @@ private fun LazyListScope.viewAll(key: String, label: String, action: () -> Unit
     item("$key-all") { SoundQListActionRow("View all", action, description = "View all $label") }
 }
 private fun LazyListScope.section(key: String, label: String, action: (() -> Unit)? = null, detail: String? = null) {
-    item("section-$key") { SectionHeader(label, action, detail) }
+    item("section-$key") { SoundQSectionHeading(label, detail = detail, onClick = action) }
 }
 private fun LazyListScope.feedback(key: String, label: String, kind: FeedbackKind) {
     item(key) { Box(Modifier.padding(horizontal = SoundQ.spacing.gutter)) { SoundQFeedback(label, kind) } }
@@ -423,21 +423,10 @@ private fun LazyListScope.continuation(key: String, label: String, slot: EntityB
     }
 }
 
-@Composable private fun SectionHeader(label: String, action: (() -> Unit)? = null, detail: String? = null) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).mediaRowBottomRule()
-        .then(if (action == null) Modifier else Modifier.clickable(role = Role.Button, onClick = action))
-        .padding(horizontal = SoundQ.spacing.gutter, vertical = SoundQ.spacing.small),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(label, Modifier.weight(1f).semantics { heading() }, style = SoundQ.typography.title, color = SoundQ.colors.text)
-        if (detail != null) Text(detail, style = SoundQ.typography.caption, color = SoundQ.colors.muted)
-        if (action != null) SoundQIcon(SoundQIcon.Arrow, null, tint = SoundQ.colors.primary)
-    }
-}
-
 @Composable private fun DetailLink(text: String, label: String, enabled: Boolean, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).mediaRowBottomRule().semantics { contentDescription = label }
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-        .padding(horizontal = SoundQ.spacing.gutter, vertical = SoundQ.spacing.small),
+        .padding(start = SoundQ.spacing.gutter, end = SoundQ.spacing.medium, top = SoundQ.spacing.small, bottom = SoundQ.spacing.small),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(text, Modifier.weight(1f), style = SoundQ.typography.body, color = SoundQ.colors.primary)
         SoundQIcon(SoundQIcon.Arrow, null, tint = SoundQ.colors.primary)
