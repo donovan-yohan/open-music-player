@@ -106,7 +106,7 @@ func TestRecordingSourceUsesBoundedSharedClient(t *testing.T) {
 	calls := 0
 	c.httpClient.Transport = fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
-		if r.URL.String() != baseURL+"/recording/"+fixtureRecordingID+"?fmt=json&inc=url-rels" || r.Header.Get("User-Agent") != userAgent {
+		if r.URL.String() != baseURL+"/recording/"+fixtureRecordingID+"?fmt=json&inc=url-rels+artist-credits" || r.Header.Get("User-Agent") != userAgent {
 			return nil, fmt.Errorf("unexpected provider request: %s", r.URL)
 		}
 		deadline, ok := r.Context().Deadline()
@@ -117,7 +117,7 @@ func TestRecordingSourceUsesBoundedSharedClient(t *testing.T) {
 	})
 	for i := 1; i <= 2; i++ {
 		got, err := c.GetRecordingSource(ctx, id)
-		if err != nil || got == nil || *got != soundCloudRecording || calls != i {
+		if err != nil || got == nil || got.URL == nil || *got.URL != soundCloudRecording || calls != i {
 			t.Fatalf("exact lookup: %v, %v, calls=%d, want %d", got, err, calls, i)
 		}
 	}
@@ -147,7 +147,7 @@ func TestRecordingSourceBypassesStalledCache(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			type result struct {
-				source *string
+				source *RecordingSource
 				err    error
 			}
 			done := make(chan result, 1)
@@ -158,7 +158,7 @@ func TestRecordingSourceBypassesStalledCache(t *testing.T) {
 			select {
 			case r := <-done:
 				close(release)
-				if r.err != nil || r.source == nil || *r.source != soundCloudRecording || touched.Load() {
+				if r.err != nil || r.source == nil || r.source.URL == nil || *r.source.URL != soundCloudRecording || touched.Load() {
 					t.Fatalf("lookup depended on cache %s: source=%v err=%v entered=%v", command, r.source, r.err, touched.Load())
 				}
 			case <-ctx.Done():
@@ -175,22 +175,23 @@ func TestRecordingSourceRejectsUnboundedOrRedirectedLookup(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		response func() *http.Response
+		calls    int
 	}{
 		{"oversized body with valid prefix", func() *http.Response {
 			body := sourceRecording(sourceRelation(soundCloudRecording))
 			return fixtureResponse(http.StatusOK, body+strings.Repeat(" ", recordingSourceMaxBytes+1-len(body)))
-		}},
+		}, 1},
 		{"redirect to another recording", func() *http.Response {
 			r := fixtureResponse(http.StatusMovedPermanently, "")
-			r.Header.Set("Location", "/ws/2/recording/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb?fmt=json&inc=url-rels")
+			r.Header.Set("Location", "/ws/2/recording/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb?fmt=json&inc=url-rels+artist-credits")
 			return r
-		}},
+		}, 1},
 		{"redirect to relationship host", func() *http.Response {
 			r := fixtureResponse(http.StatusFound, "")
 			r.Header.Set("Location", soundCloudRecording)
 			return r
-		}},
-		{"retryable provider failure", func() *http.Response { return fixtureResponse(http.StatusServiceUnavailable, "not public") }},
+		}, 1},
+		{"retryable provider failure", func() *http.Response { return fixtureResponse(http.StatusServiceUnavailable, "not public") }, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withFixtureClock(t, func(t *testing.T) {
@@ -198,16 +199,33 @@ func TestRecordingSourceRejectsUnboundedOrRedirectedLookup(t *testing.T) {
 				calls := 0
 				c.httpClient.Transport = fixtureTransport(func(r *http.Request) (*http.Response, error) {
 					calls++
-					if calls != 1 {
+					if calls > tc.calls {
 						return nil, fmt.Errorf("unexpected followup: %s", r.URL)
 					}
 					return tc.response(), nil
 				})
 				got, err := c.GetRecordingSource(context.Background(), id)
-				if got != nil || err == nil || calls != 1 {
+				if got != nil || err == nil || calls != tc.calls {
 					t.Fatalf("bounded lookup source=%v, error=%v, calls=%d", got, err, calls)
 				}
 			})
 		})
 	}
+}
+
+func TestRecordingSourceRecoversFromOneBusyResponse(t *testing.T) {
+	withFixtureClock(t, func(t *testing.T) {
+		c := NewClient(nil)
+		calls := 0
+		c.httpClient.Transport = fixtureTransport(func(*http.Request) (*http.Response, error) {
+			if calls++; calls == 1 {
+				return fixtureResponse(http.StatusServiceUnavailable, "busy"), nil
+			}
+			return fixtureResponse(http.StatusOK, sourceRecording(sourceRelation(soundCloudRecording))), nil
+		})
+		got, err := c.GetRecordingSource(context.Background(), uuid.MustParse(fixtureRecordingID))
+		if err != nil || got == nil || got.URL == nil || *got.URL != soundCloudRecording || calls != 2 {
+			t.Fatalf("source=%+v err=%v calls=%d", got, err, calls)
+		}
+	})
 }

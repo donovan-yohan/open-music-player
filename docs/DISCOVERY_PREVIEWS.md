@@ -8,7 +8,7 @@ For a deployment permitted to preview its configured provider sources, set
 and a local Node.js runtime with yt-dlp's EJS provider scripts. It does not
 download solver components at request time. No clip inventory, library entry,
 object storage, download job, BPM, waveform, or analysis is needed. Tap Play to
-request a temporary excerpt; Add to Library remains the separate import action.
+hear the song without saving it; Add to Library remains the separate import action.
 
 For a new download, Add to Library acquires the full selected source. The
 importer prefers the provider's best audio-only rendition, falls back to audio
@@ -20,11 +20,17 @@ available quality.
 Save may reuse an existing Library track; it does not upgrade existing audio in
 place. Analysis, when needed, uses the durable Library audio after import.
 
-The authenticated endpoint fetches a bounded excerpt of the exact selected
-YouTube, YouTube Music, or SoundCloud source. It returns a validated MP3 on
-the existing preview response with its exact length and gapless frame count.
-It limits simultaneous requests and acquisition time; a slow response body
-has a separate write budget. It does not queue requests or search for another
+The authenticated endpoint fetches the exact selected YouTube, YouTube Music, or
+SoundCloud source. A request with `X-SoundQ-Preview-Length: full` receives the
+whole song as constant-bitrate MP3 while it is still being encoded, so playback
+starts before the download ends. Its byte length and gapless frame count follow
+from the source duration and are exact from the first byte. If the source fails
+or ends early, the response stays shorter than its `Content-Length`; clients must
+treat that as an error, not as the end of the song. The server keeps no copy.
+Requests without that header, and sources longer than ten minutes, receive a
+validated 15-second excerpt in the same response format.
+The endpoint limits simultaneous requests and the time to first audio. Sending a
+whole song has a separate five-minute budget. It does not queue requests or search for another
 recording when a source is unavailable. A canceled request stops acquisition.
 There is no promise of provider availability or instant playback.
 
@@ -34,7 +40,7 @@ Compose profiles pass through `DISCOVERY_PREVIEW_ON_DEMAND` with a default of
 it; restarting an existing container does not update its environment. For a
 direct server deployment, unset both variables and restart to disable previews.
 Set the on-demand mode only on a deployment permitted to fetch and serve those
-excerpts.
+songs in full.
 
 ## Source keys
 

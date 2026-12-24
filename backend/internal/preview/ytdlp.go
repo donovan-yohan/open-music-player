@@ -44,7 +44,7 @@ type ytdlpPreview struct {
 	dial               func(context.Context, string) (net.Conn, error) // nil uses public DNS/IP only
 }
 
-func newYTDLPFetcher() (func(context.Context, string) ([]byte, error), error) {
+func newYTDLPPreview() (*ytdlpPreview, error) {
 	ytdlp, err := exec.LookPath("yt-dlp")
 	if err != nil {
 		return nil, fmt.Errorf("locate yt-dlp for preview: %w", err)
@@ -59,7 +59,7 @@ func newYTDLPFetcher() (func(context.Context, string) ([]byte, error), error) {
 	if !filepath.IsAbs(ffmpeg) {
 		return nil, errors.New("preview requires an absolute ffmpeg path")
 	}
-	p := ytdlpPreview{executable: ytdlp, ffmpeg: ffmpeg, timeout: acquisitionTimeout}
+	p := &ytdlpPreview{executable: ytdlp, ffmpeg: ffmpeg, timeout: acquisitionTimeout}
 	// Use only a locally installed signature runtime, never download one or
 	// remote components as part of a request. SoundCloud does not need it.
 	for _, name := range []string{"deno", "node"} {
@@ -67,7 +67,7 @@ func newYTDLPFetcher() (func(context.Context, string) ([]byte, error), error) {
 			p.jsRuntimes = append(p.jsRuntimes, name+":"+path)
 		}
 	}
-	return p.fetch, nil
+	return p, nil
 }
 
 func (p ytdlpPreview) fetch(ctx context.Context, key string) ([]byte, error) {
@@ -88,18 +88,50 @@ func (p ytdlpPreview) fetch(ctx context.Context, key string) ([]byte, error) {
 	defer os.RemoveAll(dir)
 
 	selection := previewSelection(u, source)
+	egress, proxy, closeEgress, err := p.startEgress(ctx, cancel, source, previewNetworkBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer closeEgress()
+	var data []byte
+	err = withFreshLinks(ctx, dir, func(dir string) (bool, error) {
+		receipt := previewReceipt{cancel: cancel}
+		var log mediaLog
+		ran := p.runSupervised(ctx, dir, previewComplete, p.executable, p.args(selection, source, key, proxy), &receipt, &log, "")
+		if receipt.overflow || egress.refused.Load() {
+			return false, errPreviewAcquisition
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if !ran || !selection.matches(receipt.data.Bytes()) {
+			return !ran && log.refused, errPreviewAcquisition
+		}
+		var err error
+		if data, err = readLocal(ctx, dir, previewFilename, maxClipBytes, 0); err != nil && ctx.Err() == nil {
+			return false, errPreviewAcquisition
+		}
+		return false, ctx.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (p ytdlpPreview) startEgress(ctx context.Context, cancel context.CancelFunc, source validators.SourceType, budget int) (*previewEgress, string, func(), error) {
 	dial := p.dial
 	if dial == nil {
 		dial = dialPreviewOrigin
 	}
-	egress := previewEgress{ctx: ctx, cancel: cancel, source: source, dial: dial, available: previewNetworkBytes}
+	egress := &previewEgress{ctx: ctx, cancel: cancel, source: source, dial: dial, available: budget}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, errPreviewAcquisition
+		return nil, "", nil, errPreviewAcquisition
 	}
-	proxy := &http.Server{Handler: &egress, ReadHeaderTimeout: time.Second, MaxHeaderBytes: 4096}
+	proxy := &http.Server{Handler: egress, ReadHeaderTimeout: time.Second, MaxHeaderBytes: 4096}
 	go func() { _ = proxy.Serve(listener) }()
-	defer func() {
+	return egress, "http://" + listener.Addr().String(), func() {
 		egress.mu.Lock()
 		egress.closing = true // Seal Add before draining the hijacked tunnels.
 		egress.mu.Unlock()
@@ -107,53 +139,25 @@ func (p ytdlpPreview) fetch(ctx context.Context, key string) ([]byte, error) {
 		_ = listener.Close()
 		_ = proxy.Close()
 		egress.active.Wait()
-	}()
-	// Keep a supervisor as the process-group leader until the group has
-	// been signaled. Never signal a numeric group ID after reaping its leader.
-	// The trusted program and its arguments are positional, not shell source.
-	const supervise = `trap 'kill -KILL 0' TERM EXIT
-umask 077
-"$@" &
-wait "$!" && : > ` + previewComplete
-	args := append([]string{"-c", supervise, "soundq-preview", p.executable}, p.args(selection, source, key, "http://"+listener.Addr().String())...)
-	cmd := exec.CommandContext(ctx, "/bin/sh", args...)
-	cmd.Dir = dir
-	cmd.Env = []string{
+	}, nil
+}
+
+func (p ytdlpPreview) environment(dir string) []string {
+	return []string{
 		"HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir, "TMPDIR=" + dir,
 		"PATH=" + strings.Join([]string{filepath.Dir(p.executable), filepath.Dir(p.ffmpeg), "/usr/bin", "/bin"}, string(os.PathListSeparator)),
 		"PYTHONNOUSERSITE=1", "PYTHONUTF8=1", "LC_ALL=C",
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// The supervisor waits asynchronously so TERM interrupts its wait and
-	// enters the same group teardown as an ordinary extractor exit.
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 250 * time.Millisecond
-	receipt := previewReceipt{cancel: cancel}
-	cmd.Stdout = &receipt // stderr goes to the null device; never surface diagnostics.
-	runErr := cmd.Run()
-	if receipt.overflow || egress.refused.Load() {
-		return nil, errPreviewAcquisition
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
+}
+
+func completedPreview(runErr error, path string) bool {
 	var exited *exec.ExitError
-	if !errors.As(runErr, &exited) || !selection.matches(receipt.data.Bytes()) {
-		return nil, errPreviewAcquisition
+	if !errors.As(runErr, &exited) {
+		return false
 	}
 	status, _ := exited.Sys().(syscall.WaitStatus)
-	complete, err := os.Lstat(filepath.Join(dir, previewComplete))
-	if !status.Signaled() || status.Signal() != syscall.SIGKILL || err != nil || !complete.Mode().IsRegular() || complete.Size() != 0 {
-		return nil, errPreviewAcquisition
-	}
-	data, err := readLocal(ctx, dir, previewFilename, maxClipBytes, 0)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, errPreviewAcquisition
-	}
-	return data, nil
+	complete, err := os.Lstat(path)
+	return status.Signaled() && status.Signal() == syscall.SIGKILL && err == nil && complete.Mode().IsRegular() && complete.Size() == 0
 }
 
 type ytdlpSelection struct {
@@ -186,7 +190,7 @@ func (s ytdlpSelection) matches(data []byte) bool {
 	return got.Permalink == s.value
 }
 
-func (p ytdlpPreview) args(s ytdlpSelection, source validators.SourceType, key, proxy string) []string {
+func (p ytdlpPreview) selectionArgs(s ytdlpSelection, source validators.SourceType, proxy, sort string) []string {
 	// A single provider-owned HTTPS audio rendition. yt-dlp also labels
 	// SoundCloud progressive HTTPS formats as protocol "http".
 	filter := `[protocol~='^(https?|m3u8(_native)?)$'][format_id!*='preview']` +
@@ -195,15 +199,9 @@ func (p ytdlpPreview) args(s ytdlpSelection, source validators.SourceType, key, 
 	if source == validators.SourceYouTube {
 		// Some anonymous YouTube clients expose only a low-resolution muxed
 		// rendition. Keep the same exact video and byte/time/range budget;
-		// FFmpeg maps its audio only. No retry or alternate track is admitted.
+		// FFmpeg maps its audio only. No alternate track is admitted.
 		selector += "/best[height<=360]" + filter
 	}
-	section := fmt.Sprintf("*0-%d", previewSectionSeconds)
-	// Let yt-dlp's section downloader start FFmpeg once, and override its
-	// normal remux in that same FFmpeg process. A seekable output is needed to
-	// write the final Xing/Info byte and packet counts and encoder trim.
-	ffmpegOut := fmt.Sprintf("ffmpeg_o:-xerror -t %d -map 0:a:0 -vn -sn -dn -map_metadata -1 -map_chapters -1 -c:a libmp3lame -b:a 96k -ar %d -write_xing 1 -id3v2_version 0 -write_id3v1 0 -fs %d -f mp3",
-		previewSectionSeconds, onDemandRate, maxClipBytes-64*1024) // FFmpeg -fs can overshoot by a packet.
 	args := []string{
 		"--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-js-runtimes",
 		"--no-cache-dir", "--no-cookies", "--no-cookies-from-browser", "--proxy", proxy,
@@ -211,18 +209,29 @@ func (p ytdlpPreview) args(s ytdlpSelection, source validators.SourceType, key, 
 		"--socket-timeout", "4", "--retries", "0", "--fragment-retries", "0", "--extractor-retries", "0",
 		"--no-progress", "--no-simulate", "--no-part", "--no-mtime", "--fixup", "never",
 		"--match-filter", fmt.Sprintf("!is_live & !is_upcoming & %s = '%s'", s.field, s.value),
-		"--format", selector, "--format-sort-force", "--format-sort", "+abr",
-		"--download-sections", section, "--downloader", "ffmpeg", "--ffmpeg-location", p.ffmpeg,
-		"--downloader-args", "ffmpeg_i:-nostdin -protocol_whitelist https,tls,tcp,crypto,httpproxy -tls_verify 1 -rw_timeout 4000000 -probesize 131072 -analyzeduration 1000000",
-		"--downloader-args", ffmpegOut,
-		"--print", "after_move:%(.{extractor_key,id,webpage_url})j", "--output", previewFilename,
+		"--format", selector, "--format-sort-force", "--format-sort", sort,
 	}
 	if source == validators.SourceYouTube {
 		for _, runtime := range p.jsRuntimes {
 			args = append(args, "--js-runtimes", runtime)
 		}
 	}
-	return append(args, "--", key)
+	return args
+}
+
+func (p ytdlpPreview) args(s ytdlpSelection, source validators.SourceType, key, proxy string) []string {
+	section := fmt.Sprintf("*0-%d", previewSectionSeconds)
+	// Let yt-dlp's section downloader start FFmpeg once, and override its
+	// normal remux in that same FFmpeg process. A seekable output is needed to
+	// write the final Xing/Info byte and packet counts and encoder trim.
+	ffmpegOut := fmt.Sprintf("ffmpeg_o:-xerror -t %d -map 0:a:0 -vn -sn -dn -map_metadata -1 -map_chapters -1 -c:a libmp3lame -b:a 96k -ar %d -write_xing 1 -id3v2_version 0 -write_id3v1 0 -fs %d -f mp3",
+		previewSectionSeconds, onDemandRate, maxClipBytes-64*1024) // FFmpeg -fs can overshoot by a packet.
+	return append(p.selectionArgs(s, source, proxy, "+abr"),
+		"--download-sections", section, "--downloader", "ffmpeg", "--ffmpeg-location", p.ffmpeg,
+		"--downloader-args", "ffmpeg_i:-nostdin -loglevel warning -protocol_whitelist https,tls,tcp,crypto,httpproxy -tls_verify 1 -rw_timeout 4000000 -probesize 131072 -analyzeduration 1000000",
+		"--downloader-args", ffmpegOut,
+		"--print", "after_move:%(.{extractor_key,id,webpage_url})j", "--output", previewFilename,
+		"--", key)
 }
 
 type previewReceipt struct {
