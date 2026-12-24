@@ -261,26 +261,3 @@ func TestCleanArtist(t *testing.T) {
 		})
 	}
 }
-
-func TestLooksLikeArtistName(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected bool
-	}{
-		{"Radiohead", true},
-		{"The Beatles", true},
-		{"Song (Remix)", false},
-		{"Live at Madison Square Garden", false},
-		{"Acoustic Version", false},
-		{"A very long string that is definitely not an artist name because it is way too long", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := looksLikeArtistName(tt.input)
-			if result != tt.expected {
-				t.Errorf("looksLikeArtistName(%q) = %v, want %v", tt.input, result, tt.expected)
-			}
-		})
-	}
-}

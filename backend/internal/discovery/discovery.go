@@ -146,6 +146,9 @@ type Service struct {
 	musicCatalog        MusicCatalog
 	sourceQualityJudge  SourceQualityJudge
 	acousticBrainzHints AcousticBrainzHintSource
+	titleJudge          TitleJudge
+	titleJudgeTimeout   time.Duration
+	titleCache          TitleCache
 	overallTimeout      time.Duration
 	perProviderTimeout  time.Duration
 	soundCloudTimeout   time.Duration
@@ -160,7 +163,12 @@ type ServiceConfig struct {
 	// advisory ab_* candidate metadata (issue #400). A nil value disables hints
 	// entirely and is the documented off state; hints never affect ranking,
 	// selection, or downloads.
-	AcousticBrainzHints                       AcousticBrainzHintSource
+	AcousticBrainzHints AcousticBrainzHintSource
+	// TitleJudge optionally settles artist and song order for search titles that
+	// free evidence cannot. Nil leaves those titles as uploaded.
+	TitleJudge                                TitleJudge
+	TitleJudgeTimeout                         time.Duration
+	TitleCache                                TitleCache
 	OverallTimeout                            time.Duration
 	PerProviderTimeout                        time.Duration
 	SoundCloudTimeout                         time.Duration
@@ -215,6 +223,9 @@ func NewService(cfg ServiceConfig) *Service {
 		musicCatalog:        cfg.MusicCatalog,
 		sourceQualityJudge:  cfg.SourceQualityJudge,
 		acousticBrainzHints: cfg.AcousticBrainzHints,
+		titleJudge:          cfg.TitleJudge,
+		titleJudgeTimeout:   cfg.TitleJudgeTimeout,
+		titleCache:          cfg.TitleCache,
 		overallTimeout:      cfg.OverallTimeout,
 		perProviderTimeout:  cfg.PerProviderTimeout,
 		soundCloudTimeout:   cfg.SoundCloudTimeout,
@@ -224,6 +235,9 @@ func NewService(cfg ServiceConfig) *Service {
 // NormalizeServiceConfig applies timeout defaults and keeps the overall request
 // budget from ending before any provider's configured budget.
 func NormalizeServiceConfig(cfg ServiceConfig) ServiceConfig {
+	if cfg.TitleJudgeTimeout <= 0 {
+		cfg.TitleJudgeTimeout = DefaultTitleJudgeTimeout
+	}
 	if cfg.OverallTimeout <= 0 {
 		cfg.OverallTimeout = DefaultOverallTimeout
 	}
@@ -341,6 +355,9 @@ func (s *Service) search(ctx context.Context, query string, requested []string, 
 	defer cancel()
 	raw := s.searchSourcesWithContext(ctx, query, sourceProviders, limit, order)
 	results := raw.Results
+	if order == queryPermalinkOrder {
+		results = s.cleanTitles(ctx, results)
+	}
 	if order == sourceQualityOrder {
 		results = rankSourceCandidatesWithJudge(ctx, query, results, s.sourceQualityJudge)
 	}
@@ -448,7 +465,7 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 	for _, providerName := range sourceProviders {
 		items := providerItems[providerName]
 		if order == queryPermalinkOrder {
-			items = preferQueryPermalinkMatches(query, items)
+			items = preferQueryPermalinkMatches(query, rankByQuery(query, items))
 		}
 		resp.Results = append(resp.Results, items...)
 	}
