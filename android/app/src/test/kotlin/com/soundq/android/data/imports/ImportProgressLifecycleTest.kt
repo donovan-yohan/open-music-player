@@ -4,6 +4,8 @@ import androidx.compose.runtime.mutableStateOf
 import com.soundq.android.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.buffer
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.coroutines.CoroutineContext
@@ -15,10 +17,10 @@ class ImportProgressLifecycleTest {
         override fun dispatch(context:CoroutineContext,block:Runnable) {synchronized(pending){pending.addLast(block)}}
         fun drain() {repeat(10_000) {val next=synchronized(pending){pending.pollFirst()} ?: return;next.run()};error("worker did not settle")}
     }
-    private inner class Harness(signedIn:Boolean=true,store:SessionStore=MemoryStore()):AutoCloseable {
+    private inner class Harness(signedIn:Boolean=true,store:SessionStore=MemoryStore(),intercept:okhttp3.Interceptor?=null):AutoCloseable {
         val wire=HttpsFixture()
         val session=AccountSession(wire.endpoint,store)
-        val api=SoundQApi(session,wire.client)
+        val api=SoundQApi(session,if(intercept==null)wire.client else wire.client.newBuilder().addInterceptor(intercept).build())
         val progress=ImportProgressObservation(session,api)
         val queue=Queued()
         val scope=CoroutineScope(SupervisorJob()+queue)
@@ -185,6 +187,53 @@ class ImportProgressLifecycleTest {
             h.now+=ImportProgressObservation.POLL_MS
             Thread.sleep(ImportProgressObservation.POLL_MS+500) // The worker's own delay uses real time.
             h.queue.drain();h.request(id)
+        }
+    }
+
+    @Test fun aTokenSaveOverlappingTheFirstReadDoesNotStrandTheJob()=saveOverlappingARead(running=false)
+    @Test fun aTokenSaveOverlappingALaterReadDoesNotStrandTheJob()=saveOverlappingARead(running=true)
+
+    /** The save starts before the answer is checked and finishes while its response closes. */
+    private fun saveOverlappingARead(running:Boolean) {
+        val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val saved=MemoryStore();var armed=false;var hold=false
+        lateinit var harness:Harness
+        val store=object:SessionStore by saved {
+            override fun save(endpoint:ApiEndpoint,tokens:SecretTokens) {
+                if(hold){entered.countDown();check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+                saved.save(endpoint,tokens)
+            }
+        }
+        val overlap=okhttp3.Interceptor {chain->
+            val answer=chain.proceed(chain.request())
+            if(!armed)answer else {
+                armed=false;hold=true
+                val save=Thread {harness.session.refresh(harness.session.capture()!!,"a"){SecretTokens("a2","r2","A")}}.apply {start()}
+                check(entered.await(3,java.util.concurrent.TimeUnit.SECONDS))
+                val body=answer.body
+                val source=object:okio.ForwardingSource(body.source()) {
+                    override fun close() {super.close();release.countDown();save.join(3_000)}
+                }
+                answer.newBuilder().body(source.buffer().asResponseBody(body.contentType(),body.contentLength())).build()
+            }
+        }
+        Harness(store=store,intercept=overlap).use {h ->
+            harness=h;h.start();val id=h.addJob()
+            repeat(3) {h.wire.reply("""{"job_id":"$id","status":"downloading","progress":0,"track_id":null,"source_type":"youtube","created_at":"2026-11-14T12:00:00Z"}""")}
+            if(running){h.wake();h.request(id);h.now+=ImportProgressObservation.POLL_MS}
+            armed=true;h.wake();h.request(id)
+            assertFalse("the overlap must happen",armed);assertTrue(h.session.remoteCurrent(h.session.capture()!!))
+            h.now+=60_000;h.wake();h.request(id)
+            assertEquals(1,h.progress.state.value?.active);assertEquals(0,h.progress.state.value?.unknown)
+        }
+    }
+
+    @Test fun aDismissedStripStaysAwayAfterATokenSave() {
+        Harness().use {h ->
+            h.start();val id=h.addJob();h.wake();h.request(id)
+            h.progress.dismiss(h.progress.state.value!!)
+            assertTrue(h.session.refresh(h.session.capture()!!,"a"){SecretTokens("a2","r2","A")});h.queue.drain();h.wake()
+            assertNull(h.progress.state.value)
         }
     }
 }

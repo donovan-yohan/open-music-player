@@ -238,6 +238,7 @@ internal class ImportProgressObservation(private val session:AccountSession,priv
         const val POLL_MS=3_000L
         const val DWELL_MS=2_500L
         const val EXPIRY_MS=10*60_000L
-        private val retryable=setOf(SafeFailure.Reason.Network,SafeFailure.Reason.Refused)
+        // Retired: a credential save withheld the scope as the answer arrived, and this visit continues after it.
+        private val retryable=setOf(SafeFailure.Reason.Network,SafeFailure.Reason.Refused,SafeFailure.Reason.Retired)
     }
 }
