@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
@@ -20,6 +22,12 @@ var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 type BrowseHandlers struct {
 	mbClient   *musicbrainz.Client
 	popularity *listenbrainz.PopularityService
+	sources    recordingSourceFinder
+}
+
+// recordingSourceFinder looks for a recording its catalog entry does not link.
+type recordingSourceFinder interface {
+	FindRecordingSource(context.Context, discovery.RecordingFacts) string
 }
 
 // NewBrowseHandlers creates a new BrowseHandlers instance
@@ -142,11 +150,18 @@ func (h *BrowseHandlers) GetRecordingSource(w http.ResponseWriter, r *http.Reque
 		writeErrorResponse(w, http.StatusServiceUnavailable, "RECORDING_SOURCE_UNAVAILABLE", "recording source lookup is unavailable")
 		return
 	}
+	sourceURL := source.URL
+	// Most new recordings have no source link in the catalog yet.
+	if sourceURL == nil && source.Audio && h.sources != nil {
+		if found := h.sources.FindRecordingSource(r.Context(), discovery.RecordingFacts{Title: source.Title, Artists: source.Artists, LengthMs: source.LengthMs}); found != "" {
+			sourceURL = &found
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
 		RecordingMBID string  `json:"recordingMbid"`
 		SourceURL     *string `json:"sourceUrl"`
-	}{raw, source})
+	}{raw, sourceURL})
 }
 
 func writeErrorResponse(w http.ResponseWriter, status int, code, message string) {

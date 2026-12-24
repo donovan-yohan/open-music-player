@@ -28,9 +28,20 @@ func recordingSourceRead(ctx context.Context) bool {
 	return ctx.Value(recordingSourceReadKey{}) == true
 }
 
+// RecordingSource is one recording's own source link and the credited facts a
+// caller needs to look for it elsewhere. URL is nil when the recording does not
+// name exactly one qualified link.
+type RecordingSource struct {
+	URL      *string
+	Audio    bool // MusicBrainz attests an audio recording, not a video.
+	Title    string
+	Artists  []string // Credited names in order.
+	LengthMs int
+}
+
 // GetRecordingSource returns a canonical audio source only when the exact
 // recording directly names a unique qualified URL. It never opens that URL.
-func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*string, error) {
+func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*RecordingSource, error) {
 	if id == uuid.Nil {
 		return nil, fmt.Errorf("recording ID is required")
 	}
@@ -43,7 +54,7 @@ func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*string,
 	mbID := id.String()
 	// This deadline-bound read shares concurrent provider work, but skips the
 	// Redis cache, whose socket deadlines are independent of the caller's.
-	body, err := c.doRequest(ctx, baseURL+"/recording/"+mbID+"?fmt=json&inc=url-rels")
+	body, err := c.doRequest(ctx, baseURL+"/recording/"+mbID+"?fmt=json&inc=url-rels+artist-credits")
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +65,25 @@ func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return source, nil
+	result := &RecordingSource{URL: source}
+	// The selector above has already rejected malformed or mismatched bodies.
+	var facts struct {
+		Title        string `json:"title"`
+		Length       int    `json:"length"`
+		Video        *bool  `json:"video"`
+		ArtistCredit []struct {
+			Name string `json:"name"`
+		} `json:"artist-credit"`
+	}
+	if err := json.Unmarshal(body, &facts); err != nil {
+		return nil, fmt.Errorf("invalid recording facts: %w", err)
+	}
+	result.Title, result.LengthMs = facts.Title, facts.Length
+	result.Audio = facts.Video != nil && !*facts.Video
+	for _, credit := range facts.ArtistCredit {
+		result.Artists = append(result.Artists, credit.Name)
+	}
+	return result, nil
 }
 
 func selectRecordingSource(body []byte, mbID string) (*string, error) {

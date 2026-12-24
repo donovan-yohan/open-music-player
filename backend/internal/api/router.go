@@ -105,6 +105,7 @@ type RouterConfig struct {
 	RadioHandlers           *RadioHandlers
 	QueueHandlers           *queue.Handlers
 	DiscoveryHandlers       *discovery.Handlers
+	RecordingSources        recordingSourceFinder
 	DiscoveryPreview        *preview.Catalog
 	WeeklyHandlers          *WeeklyHandlers
 	ReleaseRadarHandlers    *ReleaseRadarHandlers
@@ -166,7 +167,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		authHandlers:            cfg.AuthHandlers,
 		authService:             cfg.AuthService,
 		searchHandlers:          cfg.SearchHandlers,
-		browseHandlers:          &BrowseHandlers{mbClient: cfg.MBClient, popularity: cfg.ArtistPopularity},
+		browseHandlers:          &BrowseHandlers{mbClient: cfg.MBClient, popularity: cfg.ArtistPopularity, sources: cfg.RecordingSources},
 		musicbrainzHandlers:     cfg.MBHandlers,
 		wsHandler:               cfg.WSHandler,
 		validatorHandlers:       validators.NewHandlers(validatorRegistry),

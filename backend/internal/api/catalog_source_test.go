@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,8 +11,10 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -41,7 +44,7 @@ func TestCatalogRecordingSourceAuthenticated(t *testing.T) {
 	status, upstreamBody := http.StatusOK, body
 	http.DefaultTransport = catalogSourceTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
-		if r.Method != http.MethodGet || r.URL.String() != "https://musicbrainz.org/ws/2/recording/"+sourceTestMBID+"?fmt=json&inc=url-rels" || r.Header.Get("Authorization") != "" {
+		if r.Method != http.MethodGet || r.URL.String() != "https://musicbrainz.org/ws/2/recording/"+sourceTestMBID+"?fmt=json&inc=url-rels+artist-credits" || r.Header.Get("Authorization") != "" {
 			return nil, fmt.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
 		}
 		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(upstreamBody))}, nil
@@ -105,10 +108,60 @@ func TestCatalogRecordingSourceAuthenticated(t *testing.T) {
 			if tc.wantStatus == http.StatusServiceUnavailable {
 				want = `{"code":"RECORDING_SOURCE_UNAVAILABLE","message":"recording source lookup is unavailable"}` + "\n"
 			}
+			// A busy provider gets one retry; every readable answer is final.
+			wantCalls := 1
+			if tc.status == http.StatusServiceUnavailable {
+				wantCalls = 2
+			}
 			before := calls
 			w := request(http.MethodGet, sourceTestPath, token)
-			if w.Code != tc.wantStatus || w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Content-Type") != "application/json" || w.Body.String() != want || calls-before != 1 {
+			if w.Code != tc.wantStatus || w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Content-Type") != "application/json" || w.Body.String() != want || calls-before != wantCalls {
 				t.Fatalf("status=%d headers=%v body=%q request calls=%d", w.Code, w.Header(), w.Body.String(), calls-before)
+			}
+		})
+	}
+}
+
+type recordingFinderFunc func(discovery.RecordingFacts) string
+
+func (f recordingFinderFunc) FindRecordingSource(_ context.Context, facts discovery.RecordingFacts) string {
+	return f(facts)
+}
+
+func TestRecordingSourceSearchesOnlyWhenTheCatalogHasNoLink(t *testing.T) {
+	const facts = `,"title":"Moony Eyes","length":246000,"artist-credit":[{"name":"rejection"},{"name":"Such"}]}`
+	const linked = `[{"type":"free streaming","type-id":"7e41ef12-a124-4324-afdb-fdbae687a89c","target-type":"url","direction":"forward","attributes":[],"url":{"resource":"https://soundcloud.com/fixture/exact-track"}}]`
+	const found = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+	for _, tc := range []struct {
+		name, body, found, want string
+		searches                int
+	}{
+		{"linked", `{"id":"` + sourceTestMBID + `","video":false,"relations":` + linked + facts, found, `"https://soundcloud.com/fixture/exact-track"`, 0},
+		{"found", `{"id":"` + sourceTestMBID + `","video":false,"relations":[]` + facts, found, `"` + found + `"`, 1},
+		{"not found", `{"id":"` + sourceTestMBID + `","video":false,"relations":[]` + facts, "", "null", 1},
+		{"video", `{"id":"` + sourceTestMBID + `","video":true,"relations":[]` + facts, found, "null", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			searches := 0
+			handler := &BrowseHandlers{
+				mbClient: musicbrainz.NewClientWithTransport(nil, catalogSourceTransport(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				})),
+				sources: recordingFinderFunc(func(got discovery.RecordingFacts) string {
+					searches++
+					if got.Title != "Moony Eyes" || got.LengthMs != 246000 || len(got.Artists) != 2 || got.Artists[0] != "rejection" {
+						t.Errorf("facts: %+v", got)
+					}
+					return tc.found
+				}),
+			}
+			r := httptest.NewRequest(http.MethodGet, sourceTestPath, nil)
+			r.SetPathValue("mb_id", sourceTestMBID)
+			r = r.WithContext(context.WithValue(r.Context(), auth.UserContextKey, &auth.UserContext{UserID: uuid.New()}))
+			w := httptest.NewRecorder()
+			handler.GetRecordingSource(w, r)
+			if want := `{"recordingMbid":"` + sourceTestMBID + `","sourceUrl":` + tc.want + "}\n"; w.Code != http.StatusOK || w.Body.String() != want || searches != tc.searches {
+				t.Fatalf("status=%d body=%s searches=%d", w.Code, w.Body, searches)
 			}
 		})
 	}
