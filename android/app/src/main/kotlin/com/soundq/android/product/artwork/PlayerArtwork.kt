@@ -17,7 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean
     modifier:Modifier=Modifier,
 ) {
     if(observed.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview) {
-        PreviewArtwork(graph.mediaClient,observed.previewArtwork,size,current,modifier);return
+        // Songs from one album share a cover address. Each play gets its own try after a failed read.
+        key(observed.selectedOccurrence) {PreviewArtwork(graph.mediaClient,observed.previewArtwork,size,current,modifier)}
+        return
     }
     val device=observed.queue.singleOrNull {it.occurrenceId==observed.selectedOccurrence}?.ref as? com.soundq.android.playback.PlaybackRef.Device
     if(device!=null){PhoneArtwork(graph,device,size,current,modifier);return}

@@ -211,9 +211,9 @@ class DiscoveryJourneyTest {
         val app=instrumentation.targetContext.applicationContext as SoundQApplication
         val server=ProductTransportFixture.server
         val fallback=server.dispatcher
-        val query="Cover fixture"
+        val query="Synthetic song" // Matches both rows; unmatched batches show only one.
         val song=songFixtureBytes()
-        val covers=AtomicInteger()
+        val covers=AtomicInteger();val coverFails=java.util.concurrent.atomic.AtomicBoolean(true)
         val cover=okio.Buffer().also {out->
             val image=android.graphics.Bitmap.createBitmap(64,64,android.graphics.Bitmap.Config.ARGB_8888)
             image.eraseColor(android.graphics.Color.RED)
@@ -224,12 +224,12 @@ class DiscoveryJourneyTest {
                 "/api/v1/discovery/preview"->previewFixtureResponse(song,null,48_000,6_144_000)
                 "/preview-cover.png"->{
                     assertNull(request.headers["Authorization"]);covers.incrementAndGet()
-                    MockResponse.Builder().addHeader("Content-Type","image/png").body(okio.Buffer().write(cover)).build()
+                    if(coverFails.get())MockResponse.Builder().code(404).build() else MockResponse.Builder().addHeader("Content-Type","image/png").body(okio.Buffer().write(cover)).build()
                 }
                 "/api/v1/discovery/search"->{
                     val provider=request.url.queryParameter("providers")!!
                     MockResponse.Builder().body(if(provider!="youtube")emptyDiscoveryProvider(query,provider) else
-                        """{"query":"$query","results":[{"candidateId":"cover","provider":"youtube","sourceUrl":"https://youtu.be/fixture","previewSourceUrl":"https://www.youtube.com/watch?v=SQPreview01","thumbnailUrl":"${ProductTransportFixture.origin.resolve("/preview-cover.png")}","title":"Covered song","artist":"Synthetic","downloadable":true}],"providers":[{"provider":"youtube","status":"ok"}],"selectionSessionId":"123e4567-e89b-12d3-a456-426614174010","selectionExpiresAt":"2030-01-01T00:00:00Z"}""").build()
+                        """{"query":"$query","results":[{"candidateId":"earlier","provider":"youtube","sourceUrl":"https://youtu.be/earlier","previewSourceUrl":"https://www.youtube.com/watch?v=SQPreview02","thumbnailUrl":"${ProductTransportFixture.origin.resolve("/preview-cover.png")}","title":"Earlier song","artist":"Synthetic","downloadable":true},{"candidateId":"cover","provider":"youtube","sourceUrl":"https://youtu.be/fixture","previewSourceUrl":"https://www.youtube.com/watch?v=SQPreview01","thumbnailUrl":"${ProductTransportFixture.origin.resolve("/preview-cover.png")}","title":"Covered song","artist":"Synthetic","downloadable":true}],"providers":[{"provider":"youtube","status":"ok"}],"selectionSessionId":"123e4567-e89b-12d3-a456-426614174010","selectionExpiresAt":"2030-01-01T00:00:00Z"}""").build()
                 }
                 else->fallback.dispatch(request)
             }
@@ -243,8 +243,12 @@ class DiscoveryJourneyTest {
             val editor=compose.onNodeWithContentDescription("Music search query")
             editor.performTextInput(query);editor.performImeAction()
             compose.waitUntil(8000){compose.onAllNodesWithText("Covered song").fetchSemanticsNodes().isNotEmpty()}
-            compose.onNodeWithText("Covered song").performClick()
             val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
+            // Two songs with one cover address, as on an album. The first song's read fails.
+            compose.onNodeWithText("Earlier song").performClick()
+            compose.waitUntil(12000){model.playback.value.let {it.title=="Earlier song"&&it.isPlaying&&it.positionMs>2000}}
+            assertFalse(red());coverFails.set(false)
+            compose.onNodeWithText("Covered song").performClick()
             compose.waitUntil(12000){model.playback.value.let {it.title=="Covered song"&&it.isPlaying&&it.positionMs>1000}}
             compose.waitUntil(8000){red()}
             compose.onNode(hasContentDescription("Elapsed 0:",substring=true) and hasContentDescription("Duration 2:08",substring=true),useUnmergedTree=true).assertIsDisplayed()

@@ -261,7 +261,7 @@ internal fun DiscoverEntityBrowseContent(nav: EntityBrowseNavigation, originCurr
                                     if (tracklist.edition.discCount > 1 && (index == 0 || tracklist.tracks[index - 1].disc != track.disc)) {
                                         SoundQSectionHeading("Disc ${track.disc}")
                                     }
-                                    NumberedDiscoverTrack(track, tracklist.edition.artist.orEmpty(), CaaArtworkRef.Group(destination.group), visit, actions)
+                                    NumberedDiscoverTrack(track, tracklist.edition.artist.orEmpty(), CaaArtworkRef.Edition(tracklist.edition.id), visit, actions)
                                 }
                             }
                         }
