@@ -14,7 +14,7 @@ func TestSearchFoldAgreesWithGo(t *testing.T) {
 	for _, value := range []string{
 		"", "Plain ASCII 123", "Beyoncé", "Beyonce\u0301", "ROSALÍA", "Señorita", "Tití Me Preguntó",
 		"Ça plane pour moi", "Sigur Rós", "MØ", "Łona", "Đorđe Balašević", "Björk Guðmundsdóttir", "Þursaflokkurinn",
-		"Işın Karaca", "İstanbul", "Straße", "STRAẞE", "Æther", "Cœur de pirate", "Ａ＆Ｂ ＴＡＮＵＫＩ", "ﬁre", "№ 5 ½", "Ⅷ",
+		"Işın Karaca", "İstanbul", "Straße", "STRAẞE", "Æon Flux", "Cœur de pirate", "Ａ＆Ｂ ＴＡＮＵＫＩ", "ﬁre", "𝙏𝘼𝙉𝙐𝙆𝙄", "№ 5 ½", "Ⅷ",
 		"夜に駆ける", "ガラス", "ｶﾞﾗｽ", "か\u3099", "は は\u309a ば", "뉴진스", "Кино й", "Ελλάδα", "tiếng Việt", "¿Qué? “x” … ~",
 	} {
 		var got string

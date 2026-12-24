@@ -1,6 +1,9 @@
 package romaji
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 var kana = map[rune]string{
 	'ア': "a", 'イ': "i", 'ウ': "u", 'エ': "e", 'オ': "o", 'カ': "ka", 'キ': "ki", 'ク': "ku", 'ケ': "ke", 'コ': "ko",
@@ -81,12 +84,10 @@ func IsKana(value string) bool {
 // StartsMidSound reports whether value begins with a kana that only modifies the
 // one before it.
 func StartsMidSound(value string) bool {
-	for _, r := range value {
-		if r >= 'ぁ' && r <= 'ゖ' {
-			r += 'ァ' - 'ぁ'
-		}
-		_, small := smallKana[r]
-		return small || r == 'ー'
+	r, _ := utf8.DecodeRuneInString(value)
+	if r >= 'ぁ' && r <= 'ゖ' {
+		r += 'ァ' - 'ぁ'
 	}
-	return false
+	_, small := smallKana[r]
+	return small || r == 'ー'
 }

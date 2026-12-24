@@ -1365,7 +1365,7 @@ func (db *DB) Migrate() error {
 	AS $$
 		SELECT CASE WHEN octet_length(value) = char_length(value) THEN lower(value)
 			ELSE replace(replace(replace(replace(translate(
-				normalize(regexp_replace(normalize(lower(value), NFKD), '[\u0300-\u036f]', '', 'g'), NFC),
+				normalize(regexp_replace(lower(normalize(value, NFKD)), '[\u0300-\u036f]', '', 'g'), NFC),
 				'øłđðı', 'olddi'), 'ß', 'ss'), 'æ', 'ae'), 'œ', 'oe'), 'þ', 'th')
 		END
 	$$;
