@@ -25,7 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 class Bundle {val fields=mutableMapOf<String,Any>();fun getLong(k:String,d:Long=0)=fields[k] as? Long ?: d;fun getString(k:String)=fields[k] as? String;fun getBoolean(k:String)=fields[k] as? Boolean ?: false;companion object {val EMPTY=Bundle()}}
-class Meta(val extras:Bundle?=Bundle(),val title:String="Queued",val artist:String="Ensemble")
+class Meta(val extras:Bundle?=Bundle(),val title:String="Queued",val artist:String="Ensemble",val artworkUri:Any?=null)
 class Local(val uri:Uri);class Uri(val scheme:String)
 class MediaItem(val mediaId:String,val mediaMetadata:Meta=Meta(),val localConfiguration:Local?=null)
 class Timeline

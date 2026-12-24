@@ -1,5 +1,6 @@
 package com.soundq.android
 
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -203,6 +204,64 @@ class DiscoveryJourneyTest {
             assertEquals(4,searches.get())
             capture("results")
         } finally {release.countDown();server.dispatcher=fallback;app.graph.session.retire()}
+    }
+
+    @Test fun aPlayingSearchResultShowsItsTimeAndCoverInThePlayerBar() {
+        val instrumentation=InstrumentationRegistry.getInstrumentation()
+        val app=instrumentation.targetContext.applicationContext as SoundQApplication
+        val server=ProductTransportFixture.server
+        val fallback=server.dispatcher
+        val query="Cover fixture"
+        val song=songFixtureBytes()
+        val covers=AtomicInteger()
+        val cover=okio.Buffer().also {out->
+            val image=android.graphics.Bitmap.createBitmap(64,64,android.graphics.Bitmap.Config.ARGB_8888)
+            image.eraseColor(android.graphics.Color.RED)
+            check(image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out.outputStream()))
+        }.readByteString()
+        server.dispatcher=object:Dispatcher() {
+            override fun dispatch(request:RecordedRequest):MockResponse=when(request.url.encodedPath) {
+                "/api/v1/discovery/preview"->previewFixtureResponse(song,null,48_000,6_144_000)
+                "/preview-cover.png"->{
+                    assertNull(request.headers["Authorization"]);covers.incrementAndGet()
+                    MockResponse.Builder().addHeader("Content-Type","image/png").body(okio.Buffer().write(cover)).build()
+                }
+                "/api/v1/discovery/search"->{
+                    val provider=request.url.queryParameter("providers")!!
+                    MockResponse.Builder().body(if(provider!="youtube")emptyDiscoveryProvider(query,provider) else
+                        """{"query":"$query","results":[{"candidateId":"cover","provider":"youtube","sourceUrl":"https://youtu.be/fixture","previewSourceUrl":"https://www.youtube.com/watch?v=SQPreview01","thumbnailUrl":"${ProductTransportFixture.origin.resolve("/preview-cover.png")}","title":"Covered song","artist":"Synthetic","downloadable":true}],"providers":[{"provider":"youtube","status":"ok"}],"selectionSessionId":"123e4567-e89b-12d3-a456-426614174010","selectionExpiresAt":"2030-01-01T00:00:00Z"}""").build()
+                }
+                else->fallback.dispatch(request)
+            }
+        }
+        fun red()=compose.onNodeWithTag("compact-artwork",useUnmergedTree=true).captureToImage().asAndroidBitmap().let {
+            it.getPixel(it.width/2,it.height/2)==android.graphics.Color.RED
+        }
+        try {
+            compose.signInThroughSettings("cover@example.test","fixture-only-password"){app.graph.session.capture()!=null}
+            compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
+            val editor=compose.onNodeWithContentDescription("Music search query")
+            editor.performTextInput(query);editor.performImeAction()
+            compose.waitUntil(8000){compose.onAllNodesWithText("Covered song").fetchSemanticsNodes().isNotEmpty()}
+            compose.onNodeWithText("Covered song").performClick()
+            val model=compose.runOnIdle {ViewModelProvider(compose.activity)[ProductViewModel::class.java]}
+            compose.waitUntil(12000){model.playback.value.let {it.title=="Covered song"&&it.isPlaying&&it.positionMs>1000}}
+            compose.waitUntil(8000){red()}
+            compose.onNode(hasContentDescription("Elapsed 0:",substring=true) and hasContentDescription("Duration 2:08",substring=true),useUnmergedTree=true).assertIsDisplayed()
+            InstrumentationRegistry.getArguments().getString("captureLabel")?.let {label->
+                val folder=java.io.File(instrumentation.targetContext.getExternalFilesDir(null),"listening-20261105/$label").apply {mkdirs()}
+                instrumentation.uiAutomation.takeScreenshot().let {shot->java.io.File(folder,"preview-bar.png").outputStream().use {shot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};shot.recycle()}
+            }
+            val read=covers.get()
+            compose.onNodeWithContentDescription("Covered song, Synthetic").performClick()
+            compose.waitForIdle()
+            android.os.SystemClock.sleep(500)
+            assertEquals("the full player reuses the cover",read,covers.get())
+            InstrumentationRegistry.getArguments().getString("captureLabel")?.let {label->
+                val folder=java.io.File(instrumentation.targetContext.getExternalFilesDir(null),"listening-20261105/$label")
+                instrumentation.uiAutomation.takeScreenshot().let {shot->java.io.File(folder,"preview-full.png").outputStream().use {shot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};shot.recycle()}
+            }
+        } finally {server.dispatcher=fallback;app.graph.session.retire()}
     }
 
     @Test fun heldSoundCloudAppendsWithoutChangingEarlyPreviewOrExactAddChoice() {

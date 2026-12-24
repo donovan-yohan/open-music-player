@@ -16,6 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
     current:()->Boolean,
     modifier:Modifier=Modifier,
 ) {
+    if(observed.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview) {
+        PreviewArtwork(graph.mediaClient,observed.previewArtwork,size,current,modifier);return
+    }
     val device=observed.queue.singleOrNull {it.occurrenceId==observed.selectedOccurrence}?.ref as? com.soundq.android.playback.PlaybackRef.Device
     if(device!=null){PhoneArtwork(graph,device,size,current,modifier);return}
     val loader=graph.playerArtwork

@@ -8,6 +8,7 @@ import com.soundq.android.data.catalog.ArtistMbid
 import com.soundq.android.data.catalog.RecordingMbid
 import com.soundq.android.data.catalog.ReleaseGroupMbid
 import com.soundq.android.data.catalog.ReleaseMbid
+import com.soundq.android.data.discovery.CaaArtworkRef
 import com.soundq.android.data.discovery.DiscoverBrowseRoute
 import com.soundq.android.product.discovery.*
 import com.soundq.designsystem.SoundQTheme
@@ -35,7 +36,7 @@ class DiscoverEntityJourneyTest {
         override val canActivate = true
         override val canAdd = true
         override fun pending(row: Any) = false
-        override fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, current: () -> Boolean) {
+        override fun preview(row: Any, recording: RecordingMbid, title: String, artist: String, artwork: CaaArtworkRef?, current: () -> Boolean) {
             if (current()) previews.add(row to recording)
         }
         override fun add(row: Any, recording: RecordingMbid, current: () -> Boolean) {
