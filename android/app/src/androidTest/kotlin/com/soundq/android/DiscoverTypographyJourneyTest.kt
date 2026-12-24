@@ -55,7 +55,8 @@ class DiscoverTypographyJourneyTest {
             val editor=compose.onNodeWithContentDescription("Music search query")
             queries.forEach {query->
                 editor.performTextReplacement(query);editor.performImeAction()
-                compose.waitUntil(10000){app.graph.discovery.state.value.let {query in it.recent&&!it.pendingProviders}}
+                // Newest first. An earlier test may have left the same query further down.
+                compose.waitUntil(10000){app.graph.discovery.state.value.let {it.recent.firstOrNull()==query&&!it.pendingProviders}}
             }
             editor.performClick();editor.performTextClearance()
             compose.waitUntil(10000){compose.onAllNodesWithText("Recent searches").fetchSemanticsNodes().isNotEmpty()}
