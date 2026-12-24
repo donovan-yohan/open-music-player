@@ -273,8 +273,9 @@ func TestAnalysisRepositoryManualTimingRevisionConflictsAndResetSurvivesRerunAga
 	if err != nil {
 		t.Fatal(err)
 	}
-	if afterConflict.ManualOverrideRevision != 2 || strings.Contains(string(afterConflict.OverridesJSON), `122`) {
-		t.Fatalf("stale write mutated revision/payload: revision=%d overrides=%s", afterConflict.ManualOverrideRevision, afterConflict.OverridesJSON)
+	// Compare the whole document. Searching it for 122 also matches a timestamp.
+	if afterConflict.ManualOverrideRevision != 2 || string(afterConflict.OverridesJSON) != string(reset.OverridesJSON) {
+		t.Fatalf("stale write mutated revision/payload: revision=%d overrides=%s, want %s", afterConflict.ManualOverrideRevision, afterConflict.OverridesJSON, reset.OverridesJSON)
 	}
 	if repair, err := analysisRepo.RequestRepairAnalysis(ctx, track.ID, nil, true, false, time.Minute); err != nil || !repair.Queued {
 		t.Fatalf("request explicit analysis rerun: %+v, %v", repair, err)
