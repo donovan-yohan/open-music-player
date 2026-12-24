@@ -1127,6 +1127,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		RadioHandlers:           radioHandlers,
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
+		RecordingSources:        discoveryService,
 		DiscoveryPreview:        discoveryPreview,
 		WeeklyHandlers:          weeklyHandlers,
 		ReleaseRadarHandlers:    releaseRadarHandlers,

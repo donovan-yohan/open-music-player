@@ -710,7 +710,8 @@ func (c *Client) requestWithRetry(ctx context.Context, reqURL string) ([]byte, e
 		maxBody = 1048576
 	}
 	if recordingSourceRead(ctx) {
-		cfg.MaxRetries = 0
+		// MusicBrainz sheds load with brief 503s. The caller's deadline still bounds both tries.
+		cfg.MaxRetries = 1
 		maxBody = recordingSourceMaxBytes
 	}
 	if interactive {
