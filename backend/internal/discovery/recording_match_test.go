@@ -58,6 +58,8 @@ func TestSelectRecordingMatch(t *testing.T) {
 		{"Moony Eyes feat. Such Live", "Moony Eyes"},
 		{"Moony Eyes (feat. Such Instrumental)", "Moony Eyes (feat. Such)"},
 		{"Prelude in C minor", "Prelude in C♯ minor"},
+		{"Song ❶", "Song ❷"},
+		{"二", "二〇"},
 		{"❤️", "☀️"},
 	} {
 		facts := RecordingFacts{Title: tc.wanted, Artists: []string{"rejection", "Such"}, LengthMs: 246000}
@@ -93,9 +95,15 @@ func TestSelectRecordingMatch(t *testing.T) {
 		}
 	}
 	guests := RecordingFacts{Title: "Song", Artists: []string{"Lead", "JAY-Z", "Tyler, The Creator"}, LengthMs: 200000}
-	for _, title := range []string{"Song (feat. Jay-Z & Tyler, The Creator)", "Lead - Song ft. Jay-Z, Tyler, The Creator", "Lead ft. Jay-Z - Song", "Song ft. JAY-Z (Official Audio)"} {
+	for _, title := range []string{"Song (feat. Jay-Z & Tyler, The Creator)", "Lead - Song ft. Jay-Z, Tyler, The Creator", "Lead ft. Jay-Z - Song", "Song ft. JAY-Z (Official Audio)", "Song （feat． JAY-Z）", "Song ft. Tyler The Creator"} {
 		if got := selectRecordingMatch(guests, []Candidate{row(a, title, "Lead", "", 200000)}); got != url(a) {
 			t.Errorf("credited guests: %q did not match", title)
+		}
+	}
+	unnamed := RecordingFacts{Title: "(Audio)", Artists: []string{"rejection"}, LengthMs: 246000}
+	for _, title := range []string{"???", "rejection - (Official Video)"} {
+		if got := selectRecordingMatch(unnamed, []Candidate{row(a, title, "rejection", "", 246000)}); got != "" {
+			t.Errorf("a title that is only an upload label matched %q", title)
 		}
 	}
 	merged := row(a, "Moony Eyes", "rejection", "", 246000)

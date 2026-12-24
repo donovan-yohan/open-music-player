@@ -99,6 +99,9 @@ func recordingMatchRank(facts RecordingFacts, candidate Candidate) int {
 // prefixed reports that the artist was named.
 func titleMatches(facts RecordingFacts, title, artist string, names map[string]bool) (matched, prefixed bool) {
 	want := recordingTitle(facts.Title, names)
+	if want == "" {
+		return false, false
+	}
 	title = norm.NFKC.String(title)
 	if at := titleDivider.FindStringIndex(title); at != nil {
 		credit := title[:at[0]]
@@ -175,7 +178,7 @@ func matchText(value string) string {
 		if r == '♯' {
 			r = '#'
 		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || unicode.Is(unicode.So, r) || r == '#' {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || unicode.Is(unicode.So, r) || r == '#' {
 			out.WriteRune(r)
 		}
 	}
