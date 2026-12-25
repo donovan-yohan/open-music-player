@@ -23,10 +23,10 @@ import platform
 import re
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +39,7 @@ SUFFIX = ".live"
 PACKAGE = "com.soundq.android.dev" + SUFFIX
 IDLE_SECONDS = 12 * 3600
 CAPTURE_SECONDS = 14 * 86400
+REMOTE_VIDEO = "/sdcard/live.mp4"
 STEPS = ("tap", "type", "see", "gone", "wait", "key", "swipe", "shot")
 
 
@@ -71,6 +72,18 @@ def tool(name, *places):
 
 # --- state -----------------------------------------------------------------
 
+def read_state(file):
+    try:
+        state = json.loads(file.read_text())
+        if not isinstance(state, dict):
+            raise ValueError("not an object")
+        return state
+    except ValueError as error:
+        project = "soundq-live-" + file.parent.name
+        raise LiveError(f"{file} is damaged ({error}). Remove what it tracked with "
+                        f"`docker compose -p {project} down -v`, then delete the file") from None
+
+
 class Live:
     def __init__(self, source, check=True):
         self.source = Path(source).resolve()
@@ -81,13 +94,22 @@ class Live:
         self.project = "soundq-live-" + self.id
         self.avd = "soundq_live_" + self.id
         self.file = self.dir / "state.json"
-        self.state = json.loads(self.file.read_text()) if self.file.is_file() else {}
+        self.state = read_state(self.file) if self.file.is_file() else {}
 
     def save(self, **values):
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state.update(values)
-        with open(os.open(self.file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
-            json.dump(self.state, out, indent=1)
+        # Replace the file whole. Half a record would lose track of what is running. mkstemp keeps it private.
+        handle, temp = tempfile.mkstemp(dir=self.dir, prefix="state-")
+        try:
+            with open(handle, "w") as out:
+                json.dump(self.state, out, indent=1)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, self.file)
+        except BaseException:
+            os.unlink(temp)
+            raise
 
     def need(self, key, command):
         if key not in self.state:
@@ -127,20 +149,21 @@ def route_target(config, port):
     return "other"
 
 
-def choose_route(config, wanted, start=18700, stop=18799):
-    """Reuse this tool's route or take an unused port. Other routes are never replaced."""
-    for port in range(start, stop):
-        if route_target(config, port) == wanted:
-            return port
+def choose_route(config, wanted, recorded=None, start=18700, stop=18799):
+    """Keep the recorded route or take an unused port. A matching target alone does not make a route ours."""
+    if recorded is not None and route_target(config, recorded) in (wanted, None):
+        return recorded
     for port in range(start, stop):
         if route_target(config, port) is None:
             return port
     raise LiveError("No free Tailscale HTTPS port")
 
 
-def add_route(local):
-    target = f"http://127.0.0.1:{local}"
-    port = choose_route(serve_config(), target)
+def add_route(live, route, local):
+    target = f"http://127.0.0.1:{live.state[local]}"
+    port = choose_route(serve_config(), target, live.state.get(route))
+    # Recorded first, so `down` can find it even if this stops halfway.
+    live.save(**{route: port})
     run([tailscale(), "serve", "--bg", f"--https={port}", target])
     config = serve_config()
     if route_target(config, port) != target:
@@ -208,10 +231,8 @@ def up(live):
         ports = {key: free_port(taken) for key in ("api_port", "db_port", "media_port", "console_port", "redis_port")}
         live.save(source=str(live.source), jwt=secrets.token_hex(32), password="Lv9-" + secrets.token_hex(8), **ports)
     host = json.loads(run([tailscale(), "status", "--json"]))["Self"]["DNSName"].rstrip(".")
-    media = add_route(live.state["media_port"])
-    live.save(media_route=media, media_url=f"https://{host}:{media}")
-    api = add_route(live.state["api_port"])
-    live.save(api_route=api, api_url=f"https://{host}:{api}")
+    live.save(media_url=f"https://{host}:{add_route(live, 'media_route', 'media_port')}")
+    live.save(api_url=f"https://{host}:{add_route(live, 'api_route', 'api_port')}")
     say("building and starting the backend (slow the first time)")
     compose(live, "up", "-d", "--build", "--wait", "postgres", "minio", "redis")
     compose(live, "build", "minio-init")
@@ -263,11 +284,36 @@ def adb(live, *args, **options):
     return run([sdk() / "platform-tools/adb", "-s", serial, *args], **options)
 
 
-def owned(live):
+def avd_name(live):
+    """The emulator behind the saved serial, or None when it does not answer."""
     if "serial" not in live.state:
-        return False
-    name = adb(live, "emu", "avd", "name", check=False).splitlines()
-    return bool(name) and name[0].strip() == live.avd
+        return None
+    lines = [line.strip() for line in adb(live, "emu", "avd", "name", check=False).splitlines()]
+    return lines[0] if len(lines) > 1 and lines[-1] == "OK" else None
+
+
+def owned(live):
+    return avd_name(live) == live.avd
+
+
+def attached(live):
+    listed = run([sdk() / "platform-tools/adb", "devices"]).splitlines()
+    return any(line.split()[:1] == [live.state["serial"]] for line in listed)
+
+
+def stop_emulator(live, seconds=30):
+    if "serial" not in live.state:
+        return
+    name = avd_name(live)
+    if name == live.avd:
+        adb(live, "emu", "kill")
+    elif name:
+        return  # Ours is gone and another emulator has its port.
+    until = time.time() + seconds
+    while attached(live):
+        if time.time() > until:
+            raise LiveError(f"{live.state['serial']} is still attached and may be this tool's emulator")
+        time.sleep(1)
 
 
 def abi():
@@ -362,8 +408,8 @@ def parse_step(text):
     kind, _, value = text.partition(":")
     if kind not in STEPS or not value:
         raise LiveError(f"Unknown step {text!r}. Use one of: " + ", ".join(k + ":" for k in STEPS))
-    if kind == "wait":
-        float(value)
+    if kind == "wait" and not re.fullmatch(r"\d+(\.\d+)?", value):
+        raise LiveError("wait takes a number of seconds")
     if kind == "swipe" and value not in ("up", "down"):
         raise LiveError("swipe takes up or down")
     if kind == "type" and not value.isascii():
@@ -452,11 +498,16 @@ def dropped_keys(live, since):
     return log.count("Dropped event because it is stale")
 
 
-def check_typed(live, text, since):
+def was_typed(before, text, shown):
+    """True when shown is before with text added at one place, wherever the cursor was."""
+    return any(before[:i] + text + before[i:] == shown for i in range(len(before) + 1))
+
+
+def check_typed(live, before, text, since):
     """The app owns the field, so read it back. Lost letters are a finding, not something to retry."""
     for _ in range(20):
         shown = focused_text(screen(live))
-        if shown is None or shown.endswith(text):
+        if shown is None or was_typed(before, text, shown):
             return
         time.sleep(0.4)
     dropped = dropped_keys(live, since)
@@ -488,8 +539,9 @@ def steps(live, items, echo=True):
             adb(live, "shell", "input", "tap", x, y)
         elif kind == "type":
             since = adb(live, "shell", "date", "+'%m-%d %H:%M:%S.000'").strip()
+            before = focused_text(screen(live)) or ""
             type_text(live, value)
-            check_typed(live, value, since)
+            check_typed(live, before, value, since)
         elif kind == "see":
             wait_for(live, value)
         elif kind == "gone":
@@ -518,30 +570,56 @@ def sheet(video, begin=0.0, seconds=0.0, fps=0.0, columns=8):
     return out
 
 
-def drive(live, items, record):
+def finish_recording(live, recorder, video):
+    early = recorder.poll()
+    adb(live, "shell", "pkill", "-INT", "screenrecord", check=False)
+    try:
+        code = recorder.wait(40)
+    except subprocess.TimeoutExpired:
+        recorder.kill()
+        raise LiveError("The recording did not stop, so its video is incomplete") from None
+    if early is not None:
+        raise LiveError(f"The recording ended early (exit {early}). Android stops one after 3 minutes")
+    if code not in (0, 130):  # 130 is the interrupt sent above.
+        raise LiveError(f"The recording failed (exit {code})")
+    time.sleep(1)
+    adb(live, "pull", REMOTE_VIDEO, video)
+    say(f"video {video}\nframes {sheet(video)}")
+
+
+def record_steps(live, items, name):
+    video = live.dir / "captures" / (re.sub(r"[^\w-]", "-", name) + ".mp4")
+    video.parent.mkdir(parents=True, exist_ok=True)
+    # Without this, a recording that never starts would hand back the previous one.
+    adb(live, "shell", "rm", "-f", REMOTE_VIDEO)
+    recorder = subprocess.Popen([str(sdk() / "platform-tools/adb"), "-s", live.state["serial"], "shell",
+                                 # Half size. A software encoder at full size falls behind and loses the end.
+                                 "screenrecord", "--size", "540x1200", "--bit-rate", "4000000", REMOTE_VIDEO])
+    time.sleep(1)
+    try:
+        steps(live, items)
+    except BaseException:
+        # The failed step is the news. Still keep the video of it when there is one.
+        try:
+            finish_recording(live, recorder, video)
+        except LiveError as error:
+            say(str(error))
+        raise
+    finish_recording(live, recorder, video)
+
+
+def drive(live, items, record, slow=1):
     for item in items:
         parse_step(item)
     if not owned(live):
         raise LiveError("Run scripts/android-live app first")
-    if not record:
-        return steps(live, items)
-    video = live.dir / "captures" / (re.sub(r"[^\w-]", "-", record) + ".mp4")
-    video.parent.mkdir(parents=True, exist_ok=True)
-    recorder = subprocess.Popen([str(sdk() / "platform-tools/adb"), "-s", live.state["serial"], "shell",
-                                 # Half size. A software encoder at full size falls behind and loses the end.
-                                 "screenrecord", "--size", "540x1200", "--bit-rate", "4000000", "/sdcard/live.mp4"])
-    time.sleep(1)
+    if slow != 1:
+        adb(live, "shell", "settings", "put", "global", "animator_duration_scale", slow)
     try:
-        steps(live, items)
+        record_steps(live, items, record) if record else steps(live, items)
     finally:
-        adb(live, "shell", "pkill", "-INT", "screenrecord", check=False)
-        try:
-            recorder.wait(20)
-        except subprocess.TimeoutExpired:
-            recorder.send_signal(signal.SIGTERM)
-        time.sleep(1)
-        adb(live, "pull", "/sdcard/live.mp4", video)
-        say(f"video {video}\nframes {sheet(video)}")
+        if slow != 1 and owned(live):
+            adb(live, "shell", "settings", "put", "global", "animator_duration_scale", "1", check=False)
 
 
 # --- lifecycle -------------------------------------------------------------
@@ -558,15 +636,16 @@ def status(live):
 def sweep(current):
     """Remove stacks whose checkout is gone, or that nobody has used for half a day."""
     for file in CACHE.glob("*/state.json"):
-        state = json.loads(file.read_text())
-        source, idle = Path(state.get("source", "/missing")), time.time() - file.stat().st_mtime
-        if file.parent.name == current.id or (source.is_dir() and idle < IDLE_SECONDS):
+        if file.parent.name == current.id:
             continue
-        other = Live(source, check=False)
-        say(f"removing the unused stack for {source}")
+        # One bad record must not stop the others, or the command that called this.
         try:
-            down(other)
-        except LiveError as error:
+            source, idle = Path(read_state(file).get("source", "/missing")), time.time() - file.stat().st_mtime
+            if source.is_dir() and idle < IDLE_SECONDS:
+                continue
+            say(f"removing the unused stack for {source}")
+            down(Live(source, check=False))
+        except (LiveError, OSError) as error:
             say(f"  {error}")
     for old in CACHE.glob("*/captures/*"):
         if time.time() - old.stat().st_mtime > CAPTURE_SECONDS:
@@ -582,18 +661,22 @@ def down(live):
         except (LiveError, OSError) as error:
             problems.append(str(error))
 
-    if owned(live):
-        attempt(lambda: adb(live, "emu", "kill"))
+    def finished():
+        if problems:
+            raise LiveError("Cleanup is incomplete; run down again\n" + "\n".join(problems))
+
+    attempt(lambda: stop_emulator(live))
     for route, local in (("api_route", "api_port"), ("media_route", "media_port")):
         if route in live.state:
             attempt(lambda: remove_route(live.state[route], live.state[local]))
     if "media_url" in live.state:
         attempt(lambda: compose(live, "down", "-v", "--rmi", "local", "--remove-orphans"))
-    if problems:
-        raise LiveError("Cleanup is incomplete; run down again\n" + "\n".join(problems))
+    finished()
     # Captures stay. The emulator image, build files and test account do not.
-    for name in ("avd", "tmp"):
-        shutil.rmtree(live.dir / name, ignore_errors=True)
+    for folder in (live.dir / "avd", live.dir / "tmp"):
+        if folder.exists():
+            attempt(lambda: shutil.rmtree(folder))
+    finished()
     live.file.unlink(missing_ok=True)
     say(f"removed. Captures stay in {live.dir / 'captures'}")
 
@@ -625,13 +708,7 @@ def main():
         if args.command in ("up", "app"):
             sweep(live)
         if args.command == "do":
-            if args.slow != 1:
-                adb(live, "shell", "settings", "put", "global", "animator_duration_scale", args.slow)
-            try:
-                drive(live, args.steps, args.record)
-            finally:
-                if args.slow != 1:
-                    adb(live, "shell", "settings", "put", "global", "animator_duration_scale", "1", check=False)
+            drive(live, args.steps, args.record, args.slow)
         else:
             {"up": up, "app": app, "status": status, "down": down}[args.command](live)
     except LiveError as error:
