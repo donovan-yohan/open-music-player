@@ -73,8 +73,9 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
         // custom-command receipt clears auditionRequest. That is Cancel, not a
         // Play toggle: playWhenReady may still be false during BUFFERING.
         // A single song paused while it waits for its download does play again.
-        val song=playback.source in setOf(com.soundq.android.playback.PlaybackSource.Queue,com.soundq.android.playback.PlaybackSource.DiscoveryPreview)
-        if(playback.preparing&&(timelineVisible||!song)) {model.controller.pause();return}
+        // A Discover song has no arrangement, so its control is the same in both views.
+        if(playback.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview) {model.controller.toggle();return}
+        if(playback.preparing&&(timelineVisible||playback.source!=com.soundq.android.playback.PlaybackSource.Queue)) {model.controller.pause();return}
         if(!timelineVisible||playback.isPlaying) {model.controller.toggle();return}
         val document=model.timeline.value.document
         if(playback.arrangement?.document==document) {model.controller.toggle();return}
@@ -152,9 +153,10 @@ internal class QueueClearCapture(private val captured:PlaybackProjection) {
         SoundQDivider()
         auditionMessage?.let {Text(it,Modifier.padding(horizontal=20.dp),style=SoundQ.typography.caption,color=SoundQ.colors.error)}
         queueMessage?.let {Text(it,Modifier.padding(horizontal=20.dp),style=SoundQ.typography.caption,color=SoundQ.colors.error)}
+        val arrangementControl=timelineVisible&&playback.source!=com.soundq.android.playback.PlaybackSource.DiscoveryPreview
         SoundQCompactPlayer(playback.title ?: "Queue empty",playback.artist,playback.isPlaying,
-            if(timelineVisible)playback.canAuditionArrangement||playback.isPlaying||playback.preparing else playback.canPlay,
-            playback.preparing||auditionRequest!=null,onPlayer,::primaryAction,{gesture.cancel();preview=null;editorReturnView=showTimeline;showTimeline=false;sourceContext=true},
+            if(arrangementControl)playback.canAuditionArrangement||playback.isPlaying||playback.preparing else playback.canPlay,
+            (if(arrangementControl)playback.preparing else playback.waitingToPlay)||auditionRequest!=null,onPlayer,::primaryAction,{gesture.cancel();preview=null;editorReturnView=showTimeline;showTimeline=false;sourceContext=true},
             timing=compactSongTiming(playback),artwork={com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,72.dp,valid)})
     }
     clear?.let {capture->

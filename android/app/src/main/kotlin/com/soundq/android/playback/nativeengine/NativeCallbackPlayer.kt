@@ -2596,6 +2596,8 @@ internal class NativeCallbackPlayer(
         return admitNaturalCommand(NaturalCommand.Edit) { replay ->
             // Adding while a preview is paused returns to the queue. The controller's index counted only the preview.
             val leavingPreview = preview != null && !intent && mediaItems.isNotEmpty()
+            // Refuse a queue that cannot take the addition before the song is given up for it.
+            if (leavingPreview) preview?.let { validate(it.queue.items + mediaItems) }
             // Publishing before the insert would drop the new row's grant as unused.
             if (leavingPreview) finishDiscoveryPreview(publish = false)
             val at = if (playNext && (replay != null || leavingPreview)) (index + 1).coerceAtMost(items.size)

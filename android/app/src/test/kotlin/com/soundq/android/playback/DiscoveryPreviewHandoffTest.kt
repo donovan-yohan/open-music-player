@@ -1811,6 +1811,12 @@ class DiscoveryPreviewHandoffTest {
                 if (!silent) { assertEquals(4_156L, transfer.awaitBytes(4_100)); return }
                 assertEquals("one more second must not start playback", 4_096L, transfer.awaitBytes(4_100))
                 assertTrue(transfer.waitingForFile)
+                assertTrue("a wait the user started offers Pause", f.projection.state.value.waitingToPlay)
+                f.controller.pause()
+                f.drain("paused while waiting") { f.projection.state.value.let { it.preparing && !it.playRequested } }
+                assertFalse("a paused wait offers Play", f.projection.state.value.waitingToPlay)
+                f.controller.play()
+                f.drain("waiting to play again") { f.projection.state.value.waitingToPlay }
                 body.steps[1].countDown()
                 f.drain("the cushion arrived") { transfer.awaitBytes(4_100) == 4_756L }
                 f.hw.holdPreview = false
@@ -1900,6 +1906,14 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(1, f.player.currentMediaItemIndex)
         assertEquals(321L, f.player.currentPosition)
         assertFalse(f.player.playWhenReady)
+    }
+
+    @Test fun anAdditionTheQueueRefusesLeavesThePausedSongAlone() = playingSong { f, rows ->
+        f.controller.pause(); f.pausedInPlace("before the refused addition")
+        val refused = MediaItem.Builder().setMediaId("ungranted").setUri("soundq://track/9/ungranted").build()
+        assertTrue(runCatching { f.player.addMediaItem(refused); f.drain("addition refused") { true } }.isFailure)
+        f.pausedInPlace("after the refused addition")
+        assertEquals(rows, checkNotNull(f.player.parkedQueue).items)
     }
 
     @Test fun tappingAnotherSongReplacesAPausedOneAndKeepsTheSameParkedQueue() = playingSong { f, rows ->

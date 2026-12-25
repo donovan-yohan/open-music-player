@@ -41,7 +41,11 @@ data class PlaybackProjection(val connection:Connection=Connection.Connecting,va
     val playAlongSource:SelectedPlayAlongSource?=null,internal val clockSeekAppend:ClockSeekAppend?=null,
     internal val clockOccurrenceRevision:Long=0,internal val clockScopeRevision:Long=0,internal val clockPreviousOccurrence:String?=null,
     /** Public cover of a Discover song, which has no Library track to look one up from. */
-    val previewArtwork:String?=null) {
+    val previewArtwork:String?=null,
+    /** The user asked for sound, which may still be waiting for its download. */
+    val playRequested:Boolean=true) {
+    /** Preparing with Pause as the next action. A song paused while it waits for audio offers Play instead. */
+    val waitingToPlay:Boolean get()=preparing&&(playRequested||source!=PlaybackSource.Queue&&source!=PlaybackSource.DiscoveryPreview)
     enum class Connection {Connecting,Connected,Disconnected,Unavailable}
 }
 /** Disposable immutable projection and standard controller-command adapter; no playlist ownership. */
@@ -712,6 +716,7 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             listeningSpeed=c.sessionExtras.getString(LISTENING_SPEED_STATE)?.takeIf {it.length<=4096&&c.isSessionCommandAvailable(SessionCommand(SET_LISTENING_SPEED,Bundle.EMPTY))}
                 ?.let {runCatching {Json.decodeFromString<ListeningSpeedState>(it)}.getOrNull()}?.takeIf {it.occurrence==c.currentMediaItem?.mediaId},
             canPerformArrangement=accepted!=null&&c.sessionExtras.getBoolean("canPerformArrangement")&&c.isSessionCommandAvailable(SessionCommand(PerformanceCommands.BEGIN,Bundle.EMPTY)),
+            playRequested=c.playWhenReady,
             failureRevision=failureEvents.revision,selectedDeviceOwner=deviceOwner,playAlongSource=playAlong,
             clockSeekAppend=c.sessionExtras.getString(CLOCK_APPEND_PUBLICATION)?.takeIf {it.length<=512}
                 ?.let {runCatching {Json.decodeFromString<ClockSeekAppend>(it)}.getOrNull()},

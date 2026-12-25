@@ -234,8 +234,12 @@ class DiscoveryPreviewServiceTest {
             await("$place: playing") {shown()?.isPlaying==true}
             mediaKey(keys.first)
             await("$place: paused in place") {shown()?.isPlaying==false&&!native.playWhenReady}
-            SystemClock.sleep(400)
-            val paused=main {native.currentPosition}
+            // The native Pause lands after the player reports it, and then sets the final cursor.
+            var paused=-1L;var since=0L
+            await("$place: cursor settled") {
+                if(native.currentPosition!=paused) {paused=native.currentPosition;since=SystemClock.elapsedRealtime()}
+                SystemClock.elapsedRealtime()-since>=400
+            }
             SystemClock.sleep(1_500)
             assertEquals(place,paused,main {native.currentPosition})
             mediaKey(keys.second)

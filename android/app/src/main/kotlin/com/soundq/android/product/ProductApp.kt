@@ -541,7 +541,7 @@ import com.soundq.android.product.preferences.*
                         }
                     }
                     ImportProgressStrip(model,::openImports)
-                    SoundQCompactPlayer(playback.title ?: "Nothing playing",playback.artist,playback.isPlaying,playback.canPlay,playback.preparing,{retireRadarArtwork();transportReturn=null;panel="Player"},model.controller::toggle,{retireRadarArtwork();transportReturn=null;panel="Queue"},
+                    SoundQCompactPlayer(playback.title ?: "Nothing playing",playback.artist,playback.isPlaying,playback.canPlay,playback.waitingToPlay,{retireRadarArtwork();transportReturn=null;panel="Player"},model.controller::toggle,{retireRadarArtwork();transportReturn=null;panel="Queue"},
                         timing=compactSongTiming(playback),artwork={com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,72.dp,{compactEntry.get()})},
                         swipe=run {
                             val version=model.graph.session.version()
@@ -665,7 +665,7 @@ import com.soundq.android.product.preferences.*
                                 model.controller.seek(position)
                         }
                         SoundQFullPlayer(playback.title ?: "No track selected",playback.artist,playback.isPlaying,
-                            playback.canPlay,playback.preparing,playback.positionMs,playback.durationMs,playback.selectedOccurrence,
+                            playback.canPlay,playback.waitingToPlay,playback.positionMs,playback.durationMs,playback.selectedOccurrence,
                             onClose={if(!playAlong.close()){panel=transportReturn;transportReturn=null}},onPrimary=model.controller::toggle,onSeek=seekFallback,onQueue={transportReturn="Player";panel="Queue"},
                             onPrevious=model.controller::previous,onNext=model.controller::next,canPrevious=playback.canPrevious,canNext=playback.canNext,
                             shuffle=playback.shuffle,repeat=playback.repeat,onShuffle=model.controller::shuffle,onRepeat=model.controller::repeat,
