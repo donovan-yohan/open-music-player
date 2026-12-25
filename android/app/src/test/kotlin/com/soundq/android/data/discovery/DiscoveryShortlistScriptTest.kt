@@ -25,5 +25,7 @@ class DiscoveryShortlistScriptTest {
     @Test fun otherScriptsAndJapaneseSearchesGetNoSpecialPlace() {
         assertEquals(listOf("Yoru ni Kakeru"),shown("yoru ni kakeru","Я не хочу" to "Uploader","Yoru ni Kakeru" to "YOASOBI"))
         assertEquals(listOf("夏色"),shown("夏色","春泥棒" to "Uploader","夏色" to "ゆず"))
+        // This kanji needs two Chars, and neither half is a letter.
+        assertEquals(listOf("Live"),shown("𠮷 live","春" to "Uploader","夏" to "Uploader","冬" to "Uploader","Live" to "Uploader"))
     }
 }

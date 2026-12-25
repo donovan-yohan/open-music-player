@@ -7,7 +7,9 @@ import java.util.Locale
 internal class DiscoveryShortlist(query: String) {
     private val queryTitle = tokens(query)
     private val queryTerms = queryTitle.toSet()
-    private val latinQuery = query.any(Char::isLetter) && query.none { it.isLetter() && Character.UnicodeScript.of(it.code) != Character.UnicodeScript.LATIN }
+    private val latinQuery = query.codePoints().filter(Character::isLetter).toArray().let { letters ->
+        letters.isNotEmpty() && letters.all { Character.UnicodeScript.of(it) == Character.UnicodeScript.LATIN }
+    }
 
     fun from(rows: List<DiscoveryResultRow>): List<DiscoveryResultRow> {
         val matches = rows.map { it to band(it) }.filter { (_, band) -> band != Band.None }
