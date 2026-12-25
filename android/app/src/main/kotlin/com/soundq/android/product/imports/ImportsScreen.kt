@@ -19,11 +19,10 @@ internal data class ImportSubmitBinding(val editor:TextFieldValue,val draft:Impo
 internal val ImportSubmitBindingKey=SemanticsPropertyKey<ImportSubmitBinding>("ImportSubmitBinding")
 
 /** Product composition only. All imports go to the server Library, not device storage. */
-@Composable fun ImportsScreen(state:ImportsState,onEdit:(String)->Unit,onSubmit:()->Unit,onCheck:()->Unit,onRecent:()->Unit,onSelect:(ImportJob)->Unit,onAnother:()->Unit,onOpenLibrary:()->Unit,onClose:()->Unit,onAccount:()->Unit,onRecoverSource:(com.soundq.android.data.discovery.SourceImportReceipt)->Unit={},onRetrySource:(com.soundq.android.data.discovery.SourceImportReceipt)->Unit={},onRecoverDurable:(com.soundq.android.data.acquisition.IntakeReceipt)->Unit={},onRetryDurable:(com.soundq.android.data.acquisition.IntakeReceipt)->Unit={},onOpenPlaylist:((ImportPlaylistConfirmation)->Unit)?=null) {
+@Composable fun ImportsScreen(state:ImportsState,onEdit:(String)->Unit,onSubmit:()->Unit,onCheck:()->Unit,onRecent:()->Unit,onSelect:(ImportJob)->Unit,onAnother:()->Unit,onOpenLibrary:()->Unit,onClose:()->Unit,onAccount:()->Unit,onRecoverSource:(com.soundq.android.data.discovery.SourceImportReceipt)->Unit={},onRetrySource:(com.soundq.android.data.discovery.SourceImportReceipt)->Unit={},onRecoverDurable:(com.soundq.android.data.acquisition.IntakeReceipt)->Unit={},onRetryDurable:(com.soundq.android.data.acquisition.IntakeReceipt)->Unit={},onOpenPlaylist:((ImportPlaylistConfirmation)->Unit)?=null,currentDraft:()->String={state.draft.text}) {
     val focus=LocalFocusManager.current
-    var editor by remember {mutableStateOf(TextFieldValue(state.draft.text))}
+    var editor by com.soundq.android.product.rememberDraftEditor(null,state.draft.text,currentDraft)
     var details by remember(state.draft) {mutableStateOf<String?>(null)}
-    LaunchedEffect(state.draft) {if(editor.text!=state.draft.text)editor=TextFieldValue(state.draft.text)}
     LazyColumn(Modifier.fillMaxWidth(),contentPadding=PaddingValues(0.dp)) {
         importBand {Row {
             Text("Imports",Modifier.weight(1f).semantics {heading()},style=SoundQ.typography.heading)
