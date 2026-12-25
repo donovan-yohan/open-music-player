@@ -386,7 +386,8 @@ import com.soundq.android.product.preferences.*
                                 {closeImports();returnToSettings()},{openSettings()},
                                 {receipt->model.recoverSourceImport(activeImport,receipt)},
                                 {receipt->model.retrySourceImport(activeImport,receipt)},{receipt->model.recoverDurableImport(activeImport,receipt)},{receipt->model.retryDurablePublication(activeImport,receipt)},
-                                onOpenPlaylist={confirmation->model.graph.imports.openPlaylistTarget(activeImport,confirmation){id->closeImports();navigate("Playlists");if(model.graph.playlistDetail.select(id)!=null)model.retryPlaylistDetail()}})
+                                onOpenPlaylist={confirmation->model.graph.imports.openPlaylistTarget(activeImport,confirmation){id->closeImports();navigate("Playlists");if(model.graph.playlistDetail.select(id)!=null)model.retryPlaylistDetail()}},
+                                currentDraft={model.graph.imports.state.value.draft.text})
                         }
                     } else if(destination=="Acquisition") Box(Modifier.weight(1f).fillMaxWidth()) {
                         acquisitionOwner?.let {owner->key(owner.providerKey) {acquisitionSavedState.SaveableStateProvider(owner.providerKey) {
@@ -394,7 +395,7 @@ import com.soundq.android.product.preferences.*
                                 {job,id->navigate("Playlists");acquisitionReturn=owner.saveJob(job.value);if(model.graph.playlistDetail.select(PlaylistId(id))!=null)model.retryPlaylistDetail()},acquisitionPlaylistJob?.let {com.soundq.android.data.imports.ImportJobId(it)})
                         }}}
                     } else if(destination=="Catalog") Box(Modifier.weight(1f).fillMaxWidth()) {
-                        catalogActions?.let {com.soundq.android.product.catalog.CatalogScreen(catalog,it,{if(!returnToSettings())navigate("Library")})}
+                        catalogActions?.let {com.soundq.android.product.catalog.CatalogScreen(catalog,it,{if(!returnToSettings())navigate("Library")}) {model.graph.catalog.state.value.draft}}
                     } else if(destination=="Mixes") Box(Modifier.weight(1f).fillMaxWidth()) {
                         key(accountVersion) {com.soundq.android.product.mix.MixScreen(model)}
                     } else if(destination=="Downloads") Box(Modifier.weight(1f).fillMaxWidth()) {

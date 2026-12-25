@@ -24,10 +24,9 @@ private fun LazyListScope.catalogHeader(content:@Composable ()->Unit) {
 }
 
 /** Catalog owns metadata and target-bound membership, never playback or acquisition. */
-@Composable fun CatalogScreen(state:CatalogState,actions:CatalogActions,onExit:()->Unit) {
+@Composable fun CatalogScreen(state:CatalogState,actions:CatalogActions,onExit:()->Unit,currentDraft:()->String={state.draft}) {
     var albums by remember {mutableStateOf(false)}
-    var draft by remember {mutableStateOf(TextFieldValue(state.draft))}
-    LaunchedEffect(state.draft) {if(draft.text!=state.draft)draft=TextFieldValue(state.draft)}
+    var draft by com.soundq.android.product.rememberDraftEditor(null,state.draft,currentDraft)
     LaunchedEffect(state.operation) {if(state.operation is CatalogRead.Releases)albums=true}
     val focus=LocalFocusManager.current
     val scrolls=remember {mutableMapOf<String,LazyListState>()}
