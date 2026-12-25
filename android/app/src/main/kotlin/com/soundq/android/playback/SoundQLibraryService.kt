@@ -1250,7 +1250,7 @@ class SoundQLibraryService : MediaLibraryService() {
             return SessionResult.RESULT_SUCCESS
         }
         override fun onAddMediaItems(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,mediaItems:List<MediaItem>):ListenableFuture<List<MediaItem>> =
-            if (parkedQueue != null) Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable)) else
+            if (parkedQueue != null && player.playWhenReady) Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable)) else
                 try {
                     Futures.immediateFuture(resolve(browserRequests(controller,mediaItems),compose={next->validateInsertion(next);next}))
                 } catch(_:Exception) {

@@ -1785,7 +1785,151 @@ class DiscoveryPreviewHandoffTest {
         }
     }
 
-    @Test fun brokenSongDownloadRestoresTheQueueWithAnError() {
+    @Test fun aSongThatRunsDryWaitsForACushionAndShowsThatItIsWaiting() = songRunsDry(silent = true)
+    @Test fun aPollThatMissedTheRendererStartsNoWait() = songRunsDry(silent = false)
+
+    private fun songRunsDry(silent: Boolean) {
+        Fixture().use { f ->
+            f.ordinary()
+            f.app.previewFrames = 240L * 44_100 // 8,192 bytes last 240 seconds, so 60 bytes are under two seconds.
+            f.hw.previewStillGrowing = true
+            f.hw.previewStarved = true
+            val body = SteppedPreviewBody(60, 600)
+            f.app.previewBody = body
+            try {
+                assertTrue(f.await(f.preview("A")))
+                f.drain("A plays and wants more") { f.player.isPlaying && f.hw.fillsWaiting == 1 }
+                val transfer = f.hw.previewLoads.single().source
+                fun received() = transfer.javaClass.getDeclaredField("available").apply { isAccessible = true }.getLong(transfer)
+                synchronized(f.hw) { // one poll must see both
+                    f.hw.coherent = silent
+                    f.hw.holdPreview = true // its audio is used up, if the poll can tell
+                }
+                f.drain("the wait is shown") { f.projection.state.value.let { it.preparing && !it.isPlaying && it.error == null } }
+                body.steps[0].countDown()
+                f.drain("a little more audio arrived") { received() == 4_156L }
+                if (!silent) { assertEquals(4_156L, transfer.awaitBytes(4_100)); return }
+                assertEquals("one more second must not start playback", 4_096L, transfer.awaitBytes(4_100))
+                assertTrue(transfer.waitingForFile)
+                assertTrue("a wait the user started offers Pause", f.projection.state.value.waitingToPlay)
+                f.controller.pause()
+                f.drain("paused while waiting") { f.projection.state.value.let { it.preparing && !it.playRequested } }
+                assertFalse("a paused wait offers Play", f.projection.state.value.waitingToPlay)
+                f.controller.play()
+                f.drain("waiting to play again") { f.projection.state.value.waitingToPlay }
+                body.steps[1].countDown()
+                f.drain("the cushion arrived") { transfer.awaitBytes(4_100) == 4_756L }
+                f.hw.holdPreview = false
+                f.drain("A plays on") { f.projection.state.value.let { it.title == "A" && it.isPlaying && !it.preparing } }
+            } finally { body.steps.forEach { it.countDown() } }
+        }
+    }
+
+    /** The Library queue is parked at 321 ms and song A plays at 2,500 ms on deck 2. */
+    private fun playingSong(test: (Fixture, List<MediaItem>) -> Unit) = Fixture().use { f ->
+        val rows = f.ordinary()
+        assertTrue(f.await(f.preview("A")))
+        f.drain("A playing") { f.player.isPlaying && f.hw.isPlaying(2) }
+        f.hw.cursor(2, 2_500)
+        f.drain("A moved on") { f.player.currentPosition == 2_500L }
+        test(f, rows)
+        assertEquals("A is never fetched again", 1, f.app.previewRequests.count { it == f.app.expectedPreview("A", "a") })
+        assertTrue(f.completed.isEmpty())
+    }
+
+    private fun Fixture.pausedInPlace(label: String) {
+        drain("$label: paused") { !player.playWhenReady && !player.isPlaying && !hw.isPlaying(2) }
+        settled()
+        projection.state.value.let {
+            assertEquals(label, PlaybackSource.DiscoveryPreview to "A", it.source to it.title)
+            assertFalse(label, it.isPlaying)
+        }
+        assertEquals(label, 2_500L, player.currentPosition)
+        assertEquals(label, 321L, player.parkedQueue?.position)
+    }
+
+    private fun Fixture.playsOn(label: String) {
+        drain("$label: plays on") { player.isPlaying && hw.isPlaying(2) && projection.state.value.isPlaying }
+        assertEquals(label, 2_500L, player.currentPosition)
+        assertEquals(label, 1, hw.previewLoads.size)
+    }
+
+    @Test fun aPausedSongPlaysOnFromItsPlaceAndStopStillRestoresTheQueue() = playingSong { f, rows ->
+        for ((label, pause, play) in listOf<Triple<String, () -> Unit, () -> Unit>>(
+            Triple("in the app", { f.projection.toggle() }, { f.projection.toggle() }),
+            Triple("media controls", { f.controller.pause() }, { f.controller.play() }),
+        )) {
+            pause(); f.pausedInPlace(label)
+            play(); f.playsOn(label)
+        }
+        f.controller.pause(); f.pausedInPlace("before Stop")
+        f.controller.stop()
+        f.drain("queue restored") { f.hw.empty() && f.player.parkedQueue == null && f.projection.state.value.title == "Next" }
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertEquals(1, f.player.currentMediaItemIndex)
+        assertEquals(321L, f.player.currentPosition)
+        assertEquals(Player.REPEAT_MODE_ALL, f.player.repeatMode)
+        assertTrue(f.player.shuffleModeEnabled)
+        assertFalse(f.player.playWhenReady)
+    }
+
+    @Test fun aCallResumesTheSongAndLosingTheHeadphonesLeavesItPaused() = playingSong { f, _ ->
+        val audio = f.app.getSystemService(android.media.AudioManager::class.java)
+        fun focus(change: Int) = checkNotNull(Shadows.shadowOf(audio).lastAudioFocusRequest).listener.onAudioFocusChange(change)
+        focus(android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT); f.pausedInPlace("call")
+        focus(android.media.AudioManager.AUDIOFOCUS_GAIN); f.playsOn("after the call")
+        focus(android.media.AudioManager.AUDIOFOCUS_LOSS); f.pausedInPlace("another player")
+        focus(android.media.AudioManager.AUDIOFOCUS_GAIN); f.pausedInPlace("no unasked resume")
+        f.controller.play(); f.playsOn("asked to")
+        f.app.sendBroadcast(android.content.Intent(android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        f.pausedInPlace("headphones removed")
+        f.controller.play(); f.playsOn("headphones back")
+    }
+
+    @Test fun losingTheAudioOutputPausesTheSongAndPlayRecoversIt() = playingSong { f, _ ->
+        f.hw.latchRouteFault()
+        f.drain("the lost output is reported") { f.player.playerError != null && !f.player.playWhenReady }
+        assertEquals("A", f.player.mediaMetadata.title)
+        f.controller.prepare(); f.controller.play() // what a media button does after an error
+        f.playsOn("output back")
+        assertNull(f.player.playerError)
+    }
+
+    @Test fun addingToTheQueueWhileASongIsPausedReturnsToTheQueueWithTheAddition() = playingSong { f, rows ->
+        val added = Track(TrackId(3), "Added", "Fixture", durationMs = 6000)
+        f.graph.rememberTracks(listOf(added))
+        f.controller.pause(); f.pausedInPlace("before adding")
+        f.projection.enqueue(added, next = true)
+        f.drain("queue is back with the addition") { f.hw.empty() && f.player.parkedQueue == null && f.player.mediaItemCount == 3 }
+        assertEquals(listOf("Ordinary", "Next", "Added"), (0 until 3).map { f.player.getMediaItemAt(it).mediaMetadata.title })
+        assertEquals(rows, (0 until 2).map(f.player::getMediaItemAt))
+        assertEquals(1, f.player.currentMediaItemIndex)
+        assertEquals(321L, f.player.currentPosition)
+        assertFalse(f.player.playWhenReady)
+    }
+
+    @Test fun anAdditionTheQueueRefusesLeavesThePausedSongAlone() = playingSong { f, rows ->
+        f.controller.pause(); f.pausedInPlace("before the refused addition")
+        val refused = MediaItem.Builder().setMediaId("ungranted").setUri("soundq://track/9/ungranted").build()
+        assertTrue(runCatching { f.player.addMediaItem(refused); f.drain("addition refused") { true } }.isFailure)
+        f.pausedInPlace("after the refused addition")
+        assertEquals(rows, checkNotNull(f.player.parkedQueue).items)
+    }
+
+    @Test fun tappingAnotherSongReplacesAPausedOneAndKeepsTheSameParkedQueue() = playingSong { f, rows ->
+        f.controller.pause(); f.pausedInPlace("before B")
+        assertTrue(f.await(f.preview("B")))
+        f.drain("B plays alone") { f.player.isPlaying && f.hw.isPlaying(3) && f.hw.identity(2) == 0L }
+        f.controller.stop()
+        f.drain("queue restored") { f.hw.empty() && f.player.parkedQueue == null }
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertEquals(321L, f.player.currentPosition)
+    }
+
+    @Test fun brokenSongDownloadRestoresTheQueueWithAnError() = brokenSongDownload(paused = false)
+    @Test fun aSongPausedWhileItsDownloadBreaksStaysUntilPlayReportsIt() = brokenSongDownload(paused = true)
+
+    private fun brokenSongDownload(paused: Boolean) {
         Fixture().use { f ->
             val rows = f.ordinary()
             f.hw.previewStillGrowing = true
@@ -1813,7 +1957,18 @@ class DiscoveryPreviewHandoffTest {
             assertTrue(f.await(f.jobs.async(start = CoroutineStart.UNDISPATCHED) { f.player.prepareDiscoveryPreview(item, input, f.scope) { true } }))
             f.player.play()
             f.drain("song playing from its first bytes") { f.player.isPlaying && f.projection.state.value.title == "A" }
+            val source = f.hw.previewLoads.single().source
+            if (paused) {
+                f.controller.pause()
+                f.drain("song paused") { !f.player.playWhenReady && !f.hw.isPlaying(2) }
+            }
             release.countDown()
+            if (paused) {
+                f.drain("the drop is known") { source.awaitBytes(5_000) < 0 }
+                f.settled()
+                assertTrue(f.player.parkedQueue != null && f.player.playerError == null)
+                f.controller.play()
+            }
             f.drain("queue restored after the drop") { f.hw.empty() && f.player.parkedQueue == null && f.player.playerError != null }
             assertEquals("Preview stopped. Tap the song to try again.", f.player.playerError?.message)
             assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
@@ -3114,6 +3269,7 @@ class PreviewHandoffApplication : SoundQApplication() {
     @Volatile internal var rotate = false
     @Volatile internal var previewFrames = 1000L
     @Volatile internal var holdPreviewTail: CountDownLatch? = null
+    @Volatile internal var previewBody: mockwebserver3.MockResponseBody? = null
     @Volatile internal var failSave = false
     override fun onCreate() {
         graph = AppGraph(this, fixture.endpoint, fixture.client, store = object : SessionStore {
@@ -3157,7 +3313,7 @@ class PreviewHandoffApplication : SoundQApplication() {
                         if (rotate && bearer == "Bearer a") MockResponse.Builder().code(401).build()
                         else MockResponse.Builder().addHeader("Content-Type", "audio/mpeg").addHeader("X-SoundQ-Preview-Sample-Rate", 44100)
                             .addHeader("X-SoundQ-Preview-Frames", previewFrames).run {
-                                holdPreviewTail?.let { body(HeldPreviewBody(it)) } ?: body("fixture")
+                                (previewBody ?: holdPreviewTail?.let(::HeldPreviewBody))?.let { body(it) } ?: body("fixture")
                             }.build()
                     }
                     else -> MockResponse.Builder().code(404).build()
@@ -3182,6 +3338,19 @@ private class HeldPreviewBody(private val release: CountDownLatch) : mockwebserv
         sink.write(ByteArray(4_096)).flush()
         release.await(20, TimeUnit.SECONDS)
         sink.write(ByteArray(4_096)).flush()
+    }
+}
+
+/** Half of an 8,192-byte song, then each step when released, then the rest with the last one. */
+private class SteppedPreviewBody(vararg private val sizes: Int) : mockwebserver3.MockResponseBody {
+    val steps = List(sizes.size + 1) { CountDownLatch(1) }
+    override val contentLength = 8_192L
+    override fun writeTo(sink: okio.BufferedSink) {
+        sink.write(ByteArray(4_096)).flush()
+        (sizes.toList() + (4_096 - sizes.sum())).forEachIndexed { index, size ->
+            steps[index].await(20, TimeUnit.SECONDS)
+            sink.write(ByteArray(size)).flush()
+        }
     }
 }
 
@@ -3264,7 +3433,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     @Volatile var beforeRecovery: (() -> Unit)? = null
     @Synchronized fun publishHealthyOutput() { outputError = 0 }
     @Synchronized fun breakOutput() { outputError = 1; decks[0].playing = false }
-    private var coherent = true
+    @Volatile internal var coherent = true
     private var generationOffset = 0L
     override fun open() = 1L
     @Synchronized override fun load(handle: Long, deck: Int, path: String, identity: Long, generation: Long, positionMs: Long): Boolean {

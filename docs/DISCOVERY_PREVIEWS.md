@@ -42,6 +42,27 @@ direct server deployment, unset both variables and restart to disable previews.
 Set the on-demand mode only on a deployment permitted to fetch and serve those
 songs in full.
 
+### Pause in the Android app
+
+Pause keeps a preview loaded at its position, and Play resumes it, from the app,
+the notification or a headset button. A call pauses it and resumes it afterwards;
+losing audio focus for good or removing headphones leaves it paused. Stop, the end
+of the song, **Return to your queue** in the queue sheet, or adding a song to the
+queue while the preview is paused brings the parked queue back, paused where it was.
+
+The download continues while a preview is paused. If it finishes, the song can
+stay paused for as long as the app is running. If it breaks first, for example at
+the five-minute budget or the client's 320-second limit, the preview stays on
+screen and the next Play restores the queue with "Preview stopped. Tap the song
+to try again."
+
+### Slow links in the Android app
+
+A streamed song or preview starts on its first second of audio. If it later runs
+out, the app shows buffering and waits until the rest should arrive in time, or
+until eight seconds are ready (then 16, then 32 on later waits). After 30 seconds
+of waiting it settles for two seconds of audio. A seek starts on the first second again.
+
 ## Source keys
 
 `GET /api/v1/discovery/search` may include `previewSourceUrl` on a `results[]`
