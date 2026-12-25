@@ -57,7 +57,7 @@ class OkHttpDataSource(private val client:okhttp3.OkHttpClient):DataSource {
 }
 object HttpDataSource {class InvalidResponseCodeException(val responseCode:Int,val headerFields:Map<String,List<String>> = emptyMap()):Exception()}
 class OriginalImportBoundary {fun playbackTrack(s:AccountScope,t:TrackId,operation:String):Track=error("Verified originals outside managed-download fixture")}
-class Graph(val session:AccountSession,val downloads:DeviceDownloads,val api:SoundQApi,val mediaClient:okhttp3.OkHttpClient,val swipeQueuePreferences:SwipeQueuePreferences){val originalImports=OriginalImportBoundary();val endpoint=session.endpoint;
+class Graph(val session:AccountSession,val downloads:DeviceDownloads,val api:SoundQApi,val mediaClient:okhttp3.OkHttpClient,val swipeQueuePreferences:SwipeQueuePreferences){val autoArtwork=ArtworkNames();class ArtworkNames {fun uri(scope:AccountScope,url:String):Uri?=Uri.parse(url)};val originalImports=OriginalImportBoundary();val endpoint=session.endpoint;
  val temporaryAudio=TemporaryCache();val storagePreferences=StoragePreferences();val known=mutableMapOf<TrackId,Track>()
  fun rememberTracks(t:List<Track>){t.forEach{known[it.id]=it}};fun track(id:TrackId)=known[id]
 }

@@ -22,6 +22,7 @@ open class SoundQApplication : Application() {
         graph = createGraph()
         graph.start()
     }
+    internal open val carConnection:kotlinx.coroutines.flow.Flow<Boolean> get()=com.soundq.android.playback.system.CarConnection.observe(this)
     /** The service owns one callback backend. Legacy output fixtures use the factory below. */
     internal open fun createCallbackLibraryPlayer(
         grants: java.util.concurrent.ConcurrentHashMap<String, com.soundq.android.playback.MediaGrant>,
@@ -66,6 +67,8 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val arrangementSave=com.soundq.android.data.timeline.ArrangementSave(api,timeline)
     val library=LibraryRepository(session,api::library,api::like,LibrarySortStore(File(directory,"library-sort")))
     internal val libraryArtwork=com.soundq.android.product.artwork.LibraryArtwork(session,mediaClient)
+    private val autoArtworkLoader=com.soundq.android.playback.ScopedArtworkLoader(this)
+    internal val autoArtwork=com.soundq.android.playback.system.AutoArtwork(session,applicationContext.packageName+".artwork",autoArtworkLoader::load)
     val trackDetails=com.soundq.android.data.trackdetails.TrackDetailsRepository(api,library)
     val downloads=com.soundq.android.data.offline.DeviceDownloads(File(directory,"device-downloads"),session,api,mediaClient)
     val playlists=com.soundq.android.data.playlists.PlaylistRepository(api)
@@ -136,7 +139,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     fun retireCatalog() {retireCatalog(false)}
     internal fun retireCatalogAfterPlaybackAccount() {retireCatalog(true)}
     private fun retireCatalog(preserveCurrentLibrary:Boolean) {playlistSync.retire();contextStarts.retire();harmonic.retire();playlistBlend.retireAccount();timeline.retire();known.clear();trackDetails.retire();downloads.retire();if(preserveCurrentLibrary)library.retireObsolete()else library.retire();playlists.retire();playlistDetail.retire();playlistManagement.retire();playlistOrder.retire();queuePlaylist.retire();playlistMembership.retire();home.retire();imports.retire();discovery.retire();catalog.retire();acquisition.retire()}
-    override fun close() {phoneAudio.close();if(playerArtworkOwner.isInitialized())playerArtwork.close();libraryArtwork.close();if(presenceOwner.isInitialized())presence.close();if(jamOwner.isInitialized())jam.close();if(controllerOwner.isInitialized())controller.close();io.cancel();retireCatalog()}
+    override fun close() {phoneAudio.close();if(playerArtworkOwner.isInitialized())playerArtwork.close();libraryArtwork.close();autoArtworkLoader.close();if(presenceOwner.isInitialized())presence.close();if(jamOwner.isInitialized())jam.close();if(controllerOwner.isInitialized())controller.close();io.cancel();retireCatalog()}
     private fun keystoreKey():SecretKey {
         val store=KeyStore.getInstance("AndroidKeyStore").apply {load(null)}
         val alias="soundq.session.aes.v1"

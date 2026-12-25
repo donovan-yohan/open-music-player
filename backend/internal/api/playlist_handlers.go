@@ -163,6 +163,8 @@ type TrackResponse struct {
 	// HasMetadataOverride reports that title/artist/album carry the caller's manual
 	// correction rather than the canonical track values (issue #344).
 	HasMetadataOverride bool `json:"hasMetadataOverride,omitempty"`
+	// ArtworkURL is the cover Library and Recent show for the same track.
+	ArtworkURL string `json:"artworkUrl,omitempty"`
 }
 
 type PaginatedPlaylistResponse struct {
@@ -769,6 +771,7 @@ func mapTrackResponses(in []db.Track) []TrackResponse {
 			track.AnalysisUpdatedAt = t.AnalysisUpdatedAt.Time.UTC().Format(time.RFC3339Nano)
 		}
 		track.HasMetadataOverride = t.HasMetadataOverride
+		track.ArtworkURL = db.ResolveTrackArtwork(t).URL
 		tracks = append(tracks, track)
 	}
 	return tracks

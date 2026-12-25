@@ -1150,6 +1150,8 @@ internal class NativeCallbackPlayer(
     /** The already admitted native command is not retryable or owned by Play/Pause intent. */
     private class CueApplication(val sequence: Long, val target: Long, val presentation: ClockSeekReceipt?, var resumeRevision: Long?)
     private var cueApplication: CueApplication? = null
+    /** Where an accepted seek is heading. [getCurrentPosition] stays at the old position until the output confirms it. */
+    internal val pendingSeekMs: Long? get() = desiredSeek
     private fun seekAwaitingObservation() = desiredSeek != null || cueApplication != null
     private var acknowledgedSeekPosition: Long? = null
     private var pausePosition: Long? = null
