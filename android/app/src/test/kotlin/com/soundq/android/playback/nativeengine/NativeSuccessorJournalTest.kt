@@ -3662,6 +3662,9 @@ class NativeSuccessorJournalTest {
             player.prepare()
             player.play()
             drain("outgoing playing and incoming assigned but not ready") { player.isPlaying && hardware.assignment(1) != null }
+            // The journal credits play only when it sees the cursor move while playing. Moving it before
+            // the first playing observation is saved would leave nothing to compare, and no checkpoint.
+            drain("journal observed the outgoing deck playing") { observedPlaying(0) }
             hardware.advance(0, 6_000)
             drain("outgoing durable checkpoint before the hold") { history(0)?.bookmark == 6_000L }
         }
@@ -3679,6 +3682,10 @@ class NativeSuccessorJournalTest {
             val token = Any()
             runBlocking(Dispatchers.IO) { withTimeout(2_000) { mutex.lock(token) } }
             return AutoCloseable { mutex.unlock(token) }
+        }
+        fun observedPlaying(slot: Int): Boolean {
+            val bound = (field(journal, "bindings") as Map<*, *>)[slot] ?: return false
+            return (field(field(bound, "binding"), "previous") as NativeCallbackDeck?)?.playing == true
         }
         fun history(slot: Int): History? {
             val source = admissions[slot].source
