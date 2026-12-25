@@ -1,5 +1,6 @@
 package com.soundq.designsystem
 
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.text.BasicTextField
@@ -27,6 +28,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.semantics.*
@@ -179,20 +181,31 @@ private val LocalMediaRowBottomRule=staticCompositionLocalOf {true}
 
 val LocalMediaRowCompactMetadata=staticCompositionLocalOf {false}
 
-/** Static placeholders retain the media row grid without exposing fake result controls. */
-@Composable fun SoundQMediaRowSkeleton(modifier:Modifier=Modifier,showSupporting:Boolean=true) {
+/** Placeholders pulse on the media row grid without exposing fake result controls. [mark] sits on the empty cover. */
+@Composable fun SoundQMediaRowSkeleton(modifier:Modifier=Modifier,showSupporting:Boolean=true,mark:(@Composable BoxScope.()->Unit)?=null) {
+    val pulse=skeletonPulse()
     val height=SoundQ.sizes.mediaRow
     val colors=SoundQ.colors
     Row(modifier.fillMaxWidth().height(height).background(mediaRowBackground(false)).mediaRowBottomRule(),
         verticalAlignment=Alignment.CenterVertically) {
-        Box(Modifier.size(height).background(colors.surface))
-        Column(Modifier.weight(1f).padding(horizontal=8.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.size(height)) {
+            Box(Modifier.fillMaxSize().then(pulse).background(colors.surface))
+            mark?.let {Box(Modifier.fillMaxSize().clearAndSetSemantics {},content=it)}
+        }
+        Column(Modifier.weight(1f).padding(horizontal=8.dp).then(pulse),verticalArrangement=Arrangement.spacedBy(6.dp)) {
             Box(Modifier.fillMaxWidth(.64f).height(12.dp).background(colors.raised))
             Box(Modifier.fillMaxWidth(.42f).height(8.dp).background(colors.surface))
             if(showSupporting)Box(Modifier.fillMaxWidth(.29f).height(8.dp).background(colors.surface))
         }
         Spacer(Modifier.width(48.dp))
     }
+}
+
+@Composable private fun skeletonPulse():Modifier {
+    if(SoundQ.motion.reduced)return Modifier
+    val alpha=rememberInfiniteTransition(label="Loading rows").animateFloat(1f,.45f,
+        infiniteRepeatable(tween(900,easing=FastOutSlowInEasing),RepeatMode.Reverse),label="Pulse")
+    return Modifier.graphicsLayer {this.alpha=alpha.value}
 }
 
 /** Names the rows beneath it. With [onClick] it also opens the full list and shows an arrow in the row action column. */
