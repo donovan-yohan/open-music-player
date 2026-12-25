@@ -7,6 +7,7 @@ import java.util.Locale
 internal class DiscoveryShortlist(query: String) {
     private val queryTitle = tokens(query)
     private val queryTerms = queryTitle.toSet()
+    private val latinQuery = query.any(Char::isLetter) && query.none { it.isLetter() && Character.UnicodeScript.of(it.code) != Character.UnicodeScript.LATIN }
 
     fun from(rows: List<DiscoveryResultRow>): List<DiscoveryResultRow> {
         val matches = rows.map { it to band(it) }.filter { (_, band) -> band != Band.None }
@@ -26,6 +27,8 @@ internal class DiscoveryShortlist(query: String) {
         if (titleTokens == queryTitle) return Band.ExactTitle
         val titleTerms = titleTokens.toSet()
         if (titleTerms.containsAll(queryTerms)) return Band.TitleTokens
+        // Romaji cannot be compared with Japanese script, so keep the server's order for these.
+        if (latinQuery && japanese.containsMatchIn(title)) return Band.TitleAndCredit
         val creditTerms = tokens(credit).toSet()
         if (queryTerms.any(titleTerms::contains)) {
             return if (queryTerms.all { it in titleTerms || it in creditTerms }) Band.TitleAndCredit else Band.PartialTitle
@@ -38,7 +41,11 @@ internal class DiscoveryShortlist(query: String) {
     private companion object {
         const val MAX_PER_BATCH = 3
         val word = Regex("[\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}]*")
-        fun tokens(value: String): List<String> = word.findAll(Normalizer.normalize(value, Normalizer.Form.NFKC).lowercase(Locale.ROOT))
-            .map { it.value }.toList()
+        val japanese = Regex("[\\p{IsHiragana}\\p{IsKatakana}\\p{IsHan}]")
+        val latinAccents = Regex("(?<=\\p{IsLatin})[\\u0300-\\u036F]+")
+        fun tokens(value: String): List<String> {
+            val plain = Normalizer.normalize(value, Normalizer.Form.NFKD).replace(latinAccents, "")
+            return word.findAll(Normalizer.normalize(plain, Normalizer.Form.NFC).lowercase(Locale.ROOT)).map { it.value }.toList()
+        }
     }
 }
