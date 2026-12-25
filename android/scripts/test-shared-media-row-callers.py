@@ -165,7 +165,7 @@ class SharedMediaRowCallersContract(unittest.TestCase):
 
     def test_discovery_rows_share_anatomy_and_split_preview_from_add(self):
         text = source('discovery/DiscoverScreen.kt')
-        self.assertIn('items(state.items,key={it.key})', text)
+        self.assertIn('items(shown.items,key={it.key})', text)
         rows = between(text, 'is DiscoveryResultRow.Source -> {', 'is DiscoveryResultRow.Entity -> {')
         self.shared(rows)
         self.assertIn('val batch=item.batch', rows)

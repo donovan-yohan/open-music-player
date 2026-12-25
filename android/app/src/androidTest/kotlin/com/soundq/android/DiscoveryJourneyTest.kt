@@ -345,6 +345,69 @@ class DiscoveryJourneyTest {
         } finally {release.countDown();first.release.countDown();server.dispatcher=fallback;app.graph.session.retire()}
     }
 
+    @Test fun aSlowSourceKeepsItsLoadingRowsThenExpandsBelowTheEarlierResults() {
+        val instrumentation=InstrumentationRegistry.getInstrumentation()
+        val app=instrumentation.targetContext.applicationContext as SoundQApplication
+        val server=ProductTransportFixture.server
+        val fallback=server.dispatcher
+        val releases=mapOf("youtube" to CountDownLatch(1),"soundcloud" to CountDownLatch(1))
+        val query="Slow source fixture"
+        server.dispatcher=object:Dispatcher() {
+            override fun dispatch(request:RecordedRequest):MockResponse {
+                if(request.url.encodedPath!="/api/v1/discovery/search")return fallback.dispatch(request)
+                val provider=checkNotNull(request.url.queryParameter("providers"))
+                check(releases.getValue(provider).await(25,TimeUnit.SECONDS))
+                val origin=if(provider=="youtube")"https://youtu.be/fixture" else "https://soundcloud.com/fixture/slow"
+                val rows=(1..3).joinToString(",") {"""{"candidateId":"$provider-$it","provider":"$provider","sourceUrl":"$origin$it","title":"${if(provider=="youtube")"Early" else "Late"} song $it","artist":"Fixture Artist","downloadable":true,"durationMs":180000}"""}
+                val session=if(provider=="youtube")"10" else "11"
+                return MockResponse.Builder().body("""{"query":"$query","results":[$rows],"providers":[{"provider":"$provider","status":"ok"}],"selectionSessionId":"123e4567-e89b-12d3-a456-4266141740$session","selectionExpiresAt":"2030-01-01T00:00:00Z"}""").build()
+            }
+        }
+        fun capture(name:String) {
+            if(InstrumentationRegistry.getArguments().getString("discoverCaptures")!="true")return
+            val frame=checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+            try {java.io.File(instrumentation.targetContext.filesDir,"loading-$name.png").outputStream().use {
+                check(frame.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it))
+            }} finally {frame.recycle()}
+        }
+        fun row(title:String)=compose.onNode(hasText(title) and hasClickAction())
+        fun expand(provider:String,rows:Int,steady:()->Unit) {
+            releases.getValue(provider).countDown()
+            compose.waitUntil(8000){app.graph.discovery.state.value.results?.rows?.size==rows}
+            repeat(10) {compose.mainClock.advanceTimeBy(48);steady();capture("$provider-$it")}
+            compose.mainClock.advanceTimeBy(1_000)
+        }
+        try {
+            compose.signInThroughSettings("slow-source@example.test","fixture-only-password"){app.graph.session.capture()!=null}
+            compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
+            val editor=compose.onNodeWithContentDescription("Music search query")
+            editor.performTextInput(query)
+            editor.performImeAction()
+            compose.waitUntil(8000){compose.onAllNodesWithContentDescription("Loading search results").fetchSemanticsNodes().isNotEmpty()}
+            compose.waitForIdle()
+            compose.mainClock.autoAdvance=false
+            // The screenshot reads the display, which can be a few frames behind the semantics tree.
+            fun painted():Boolean {
+                val row=compose.onNodeWithContentDescription("Loading search results").fetchSemanticsNode()
+                val x=(row.positionOnScreen.x+row.size.height/3).toInt();val y=(row.positionOnScreen.y+row.size.height/3).toInt()
+                val frame=checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+                val bitmap=checkNotNull(frame.copy(android.graphics.Bitmap.Config.ARGB_8888,false));frame.recycle()
+                try {return row.size.height>1&&bitmap.getPixel(x,y)!=bitmap.getPixel(bitmap.width-8,y)} finally {bitmap.recycle()}
+            }
+            compose.waitUntil(5_000) {painted()}
+            capture("start")
+            expand("youtube",3) {}
+            row("Early song 1").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Loading SoundCloud results").assertIsDisplayed().assertHasNoClickAction()
+            capture("waiting")
+            val before=(1..3).map {row("Early song $it").getUnclippedBoundsInRoot()}
+            expand("soundcloud",6) {assertEquals(before,(1..3).map {row("Early song $it").getUnclippedBoundsInRoot()})}
+            compose.onNodeWithContentDescription("Loading SoundCloud results").assertDoesNotExist()
+            row("Late song 1").assertIsDisplayed()
+            capture("done")
+        } finally {compose.mainClock.autoAdvance=true;releases.values.forEach {it.countDown()};server.dispatcher=fallback;app.graph.session.retire()}
+    }
+
     @Test fun searchInspectExplicitDecisionImportJobLibraryAndNoImplicitPlayback() {
         val app=InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as SoundQApplication
         val server=ProductTransportFixture.server;val original=server.dispatcher;val fixture=DiscoveryDispatcher(original);server.dispatcher=fixture
@@ -398,7 +461,8 @@ class DiscoveryJourneyTest {
         val audio=previewFixtureBytes()
         val first=HeldPreviewTail(3);val second=CountDownLatch(1);val releaseSecond=CountDownLatch(1)
         val calls=java.util.concurrent.CopyOnWriteArrayList<String>()
-        val query="Competing previews"
+        // The mixed list shows only rows that share a word with the search.
+        val query="Preview"
         server.dispatcher=object:Dispatcher() {override fun dispatch(request:RecordedRequest):MockResponse {
             val path=request.url.encodedPath
             if(path=="/api/v1/discovery/search") {
@@ -435,7 +499,13 @@ class DiscoveryJourneyTest {
             compose.onAllNodesWithText("Discover").filterToOne(hasClickAction()).performClick()
             compose.onNodeWithContentDescription("Music search query").performTextInput(query)
             compose.waitUntil(10000){app.graph.discovery.state.value.results?.query==query}
-            fun tap(name:String)=compose.onNodeWithText("Preview $name").performScrollTo().performClick()
+            // SoundCloud's empty page can arrive first, so wait for the rows themselves.
+            compose.waitUntil(10000){app.graph.discovery.state.value.results?.rows?.size==2}
+            compose.onNodeWithText("Preview alpha").assertIsDisplayed()
+            fun tap(name:String) {
+                compose.onNodeWithTag("discover-list").performScrollToNode(hasText("Preview $name"))
+                compose.onNodeWithText("Preview $name").performClick()
+            }
             fun loading(name:String)=compose.onNodeWithContentDescription("Loading preview for Preview $name",useUnmergedTree=true)
             tap("alpha")
             compose.waitUntil(10000){first.prefixSent.count==0L && model.playback.value.positionMs>playing.positionMs}
