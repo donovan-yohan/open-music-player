@@ -1003,8 +1003,8 @@ final class _Fixture {
 
 // Nearly every case writes the same few files. Build and check each one once.
 final _waves = <String, Uint8List>{};
-Uint8List _wave(int frames, int rate, int lb, int rb, int lw, int rw,
-        String digest) =>
+Uint8List _wave(
+        int frames, int rate, int lb, int rb, int lw, int rw, String digest) =>
     _waves[digest] ??= _buildWave(frames, rate, lb, rb, lw, rw, digest);
 
 Uint8List _buildWave(
