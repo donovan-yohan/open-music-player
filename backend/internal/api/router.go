@@ -279,6 +279,7 @@ func (r *Router) setupRoutes() {
 		r.mux.HandleFunc("GET /health", r.healthHandler.HealthHandler)
 		r.mux.HandleFunc("GET /health/live", r.healthHandler.LivenessHandler)
 		r.mux.HandleFunc("GET /health/ready", r.healthHandler.ReadinessHandler)
+		r.mux.HandleFunc("GET /sysinfo", r.healthHandler.SysInfoHandler)
 	} else {
 		// Fallback to simple health check if handler not configured
 		r.mux.HandleFunc("GET /health", defaultHealthHandler)

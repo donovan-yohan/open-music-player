@@ -72,6 +72,8 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: true
+          build-args: |
+            SOURCE_COMMIT=${{ needs.qualify.outputs.sha }}
           tags: ghcr.io/${{ github.repository }}/${{ matrix.component }}:${{ needs.qualify.outputs.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
