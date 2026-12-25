@@ -157,6 +157,9 @@ domain concept moves or a new production harness becomes canonical.
 - Search cleanup, optional model and ordering:
   `backend/internal/discovery/title_cleanup.go`, `title_judge.go`,
   `query_rank.go`.
+- Romaji searches on SoundCloud: `japanese_title.go` reads the Japanese title
+  from YouTube results and searches SoundCloud for it too. It must not return
+  more than `limit` results, because the Android client rejects a larger page.
 - Guardrail: the provider's title stays in `metadata.originalTitle`. A title
   that nothing can settle is shown as uploaded.
 - Guardrail: the model is off by default and only sees titles the uploader name

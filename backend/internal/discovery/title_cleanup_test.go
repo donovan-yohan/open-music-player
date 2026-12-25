@@ -266,6 +266,8 @@ func TestRankByQuery(t *testing.T) {
 		{"oliver anthony rich men", []string{"Oliver Anthony Rich Men (Live)", "Oliver Anthony Rich Men"}, []string{"Oliver Anthony Rich Men", "Oliver Anthony Rich Men (Live)"}},
 		{"pink floyd comfortably numb", []string{"Pink Floyd", "Pink Floyd Comfortably"}, []string{"Pink Floyd Comfortably", "Pink Floyd"}},
 		{"aimyon kimi wa rock wo kikanai", []string{"Aimyon rock reaction", "君はロックを聴かない"}, []string{"君はロックを聴かない", "Aimyon rock reaction"}},
+		{"gurenge lisa", []string{"Lisa reaction", "紅蓮華"}, []string{"紅蓮華", "Lisa reaction"}},
+		{"yoru ni kakeru", []string{"Я не хочу", "Yoru ni Kakeru"}, []string{"Yoru ni Kakeru", "Я не хочу"}},
 		{"live forever", []string{"Live Forever", "Forever"}, []string{"Live Forever", "Forever"}},
 	} {
 		if got := rank(tc.query, tc.in...); !slices.Equal(got, tc.want) {

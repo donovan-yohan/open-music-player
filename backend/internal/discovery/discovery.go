@@ -299,7 +299,10 @@ func NewDefaultServiceWithConfig(cfg ServiceConfig) *Service {
 			cfg.YouTubeMusicMetadataEnrichmentConcurrency,
 			cfg.YouTubeMusicMetadataEnrichmentTimeout,
 		),
-		NewYTDLPProvider("soundcloud", "scsearch", ""),
+		newRomajiProvider(
+			NewYTDLPProvider("soundcloud", "scsearch", ""),
+			NewYTDLPProvider("youtube", "ytsearch", "https://www.youtube.com/watch?v="),
+		),
 	}
 	cfg.Providers = providers
 	cfg.DefaultProviders = []string{"youtube", "soundcloud"}
