@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/openmusicplayer/backend/internal/romaji"
 	"github.com/openmusicplayer/backend/internal/textfold"
 )
 
@@ -29,7 +30,7 @@ func rankByQuery(query string, items []Candidate) []Candidate {
 		return items
 	}
 	queryText := " " + textfold.Words(query) + " "
-	romaji := looksRomaji(words)
+	trustJapanese := looksRomaji(words)
 	type ranked struct {
 		item    Candidate
 		match   int
@@ -40,9 +41,9 @@ func rankByQuery(query string, items []Candidate) []Candidate {
 		text := textfold.Words(item.Title + " " + item.Artist + " " + item.Uploader)
 		rows[i] = ranked{item: item, match: wordMatch(words, text)}
 		// Romaji cannot be compared with Japanese script, so trust the provider.
-		if romaji && !isLatin(textfold.Words(item.Title)) {
+		if trustJapanese && romaji.HasJapanese(item.Title) {
 			rows[i].match = len(words)
-		} else if romaji && !isLatin(textfold.Words(item.Artist)) {
+		} else if trustJapanese && romaji.HasJapanese(item.Artist) {
 			rows[i].match = min(len(words), rows[i].match+1)
 		}
 		for _, label := range alteredUpload.FindAllString(textfold.Words(item.Title), -1) {
@@ -92,8 +93,9 @@ func wordMatch(words []string, text string) int {
 	return found
 }
 
-// looksRomaji reports whether most of the query can be read as Japanese. One
-// longer word is required, because short English words such as "me" also fit.
+// looksRomaji reports whether at least half of the query can be read as Japanese,
+// as in "gurenge lisa". One longer word is required, because short English words
+// such as "me" also fit.
 func looksRomaji(words []string) bool {
 	fit, long := 0, false
 	for _, word := range words {
@@ -102,7 +104,7 @@ func looksRomaji(words []string) bool {
 			long = long || len(word) >= 5
 		}
 	}
-	return long && fit*2 > len(words)
+	return long && fit*2 >= len(words)
 }
 
 func isLatin(text string) bool {
