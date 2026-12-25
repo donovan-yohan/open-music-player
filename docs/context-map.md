@@ -389,7 +389,7 @@ domain concept moves or a new production harness becomes canonical.
 | Deterministic evidence artifact | `scripts/agentic-cycle --run --evidence /tmp/omp-cycle.json` | Uses a stable evidence path for PR comments, issue handoff, or agent-to-agent transfer. |
 | PR status and source closeout | `scripts/release-audit --pr <number>` (strict: add `--strict`) | Status reports PR and optional issue facts. Strict requires verified merge ancestry; it does not verify whole-feature scope or live adoption. |
 | Exact-head/release policy check | `scripts/lint delivery` | Ensures OMP delivery docs, PR template, and CI script wiring stay present. |
-| CI pull-request scope | `python3 -I -B scripts/test_ci_pr_scope.py` | Exercises first-parent classification in real Git checkouts; only exact delivery-only file edits can skip product jobs, never a `main` push. |
+| CI pull-request scope | `python3 -I -B scripts/test_ci_pr_scope.py` | Exercises first-parent classification in real Git checkouts; only exact delivery-file edits and changes confined to `android/` can skip the backend, Flutter and extension jobs, never a `main` push. |
 | Backend static/build | `scripts/lint backend`, `scripts/build backend` | `go vet` plus server/analyzer/local smoke binaries. |
 | Native Android setup | `python3 scripts/android-product preflight` | Explicit private Gradle home, canonical TMPDIR, SDK/NDK/CMake, full host JDK, fixture tools and API/build identity; see `android/README.md`. |
 | Native Android product | `scripts/test android-product`, `scripts/lint android-product`, `scripts/build android-product` | Compose source tests with real host JNI fixtures, Android lint and APK assembly. Not Flutter dogfood or retired framework preview. |

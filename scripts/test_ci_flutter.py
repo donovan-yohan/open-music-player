@@ -169,13 +169,13 @@ class FlutterCITest(unittest.TestCase):
 
     def test_required_status_admits_only_success(self):
         for result in ("failure", "cancelled", "skipped", "", "SUCCESS"):
-            for index in range(3):
+            for index in range(4):
                 with self.subTest(result=result, lane=index):
-                    lanes = ["success"] * 3
+                    lanes = ["success"] * 4
                     lanes[index] = result
                     with self.assertRaisesRegex(ValueError, "Flutter prerequisite"):
                         ci.require(*lanes)
-        ci.require("success", "success", "success")
+        ci.require("success", "success", "success", "success")
 
     def test_nonzero_flutter_process_cannot_seal_a_successful_report(self):
         expected = ci.plan(self.client)[0]
@@ -406,7 +406,7 @@ class FlutterJoinWorkflowTest(unittest.TestCase):
             expected = (standalone, folded) == ("skipped", "success") if event == "pull_request" else standalone == "success"
             with self.subTest(event=event, standalone=standalone, folded=folded):
                 proc = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], cwd=root,
-                                      env=dict(os.environ, CI_EVENT=event, VM_RESULT="success", CONTRACTS_RESULT="success",
+                                      env=dict(os.environ, CI_EVENT=event, VM_RESULT="success", CONTRACTS_RESULT="success", PLAYED_OFF_RESULT="success",
                                                WEB_RESULT=standalone, FOLDED_WEB_OUTCOME=folded), capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0 if expected else 1, proc.stderr)
 

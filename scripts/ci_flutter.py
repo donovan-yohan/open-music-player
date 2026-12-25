@@ -24,27 +24,33 @@ EXTRA_MS = {
     "test/analysis_correction_sheet_test.dart": 2500,
     "test/auth_desktop_presentation_test.dart": 3500,
     "test/desktop_compact_target_regression_test.dart": 2500,
-    "test/desktop_hotate_presentation_test.dart": 12500,
-    "test/desktop_mix_editor_widget_test.dart": 6500,
-    "test/desktop_mix_performance_test.dart": 14000,
+    "test/desktop_hotate_presentation_test.dart": 17000,
+    "test/desktop_mix_editor_widget_test.dart": 11000,
+    "test/desktop_mix_performance_test.dart": 30500,
     "test/desktop_native_control_regression_test.dart": 4000,
+    "test/desktop_play_along_journey_test.dart": 79000,
+    "test/desktop_timeline_review_regression_test.dart": 18500,
     "test/dj_screen_test.dart": 2000,
     "test/features/dj/dj_deck_tempo_sheet_test.dart": 3000,
-    "test/flight_caller_contrast_regression_test.dart": 5500,
-    "test/flight_core_independent_review_test.dart": 35000,
-    "test/flight_theme_real_font_native_test.dart": 4000,
+    "test/flight_caller_contrast_regression_test.dart": 12000,
+    "test/flight_core_independent_review_test.dart": 28000,
+    "test/flight_theme_real_font_native_test.dart": 9500,
     "test/harmonic_discovery_sheet_test.dart": 2500,
     "test/home_desktop_capture_test.dart": 2000,
     "test/home_desktop_density_test.dart": 4000,
     "test/hotate_entry_repair_test.dart": 5000,
-    "test/hotate_playlist_detail_header_test.dart": 2500,
-    "test/hotate_playlists_creation_entry_test.dart": 3500,
+    "test/hotate_playlist_detail_header_test.dart": 13500,
+    "test/hotate_playlists_creation_entry_test.dart": 9500,
     "test/hotate_timeline_route_capture_test.dart": 2000,
     "test/hotate_title_disclosure_test.dart": 2500,
     "test/native_playback_integration_test.dart": 3000,
+    "test/paused_restore_voice_test.dart": 11500,
     "test/playlist_mix_toggle_test.dart": 2500,
-    "test/queue_screen_test.dart": 6500,
-    "test/stacked_waveform_timeline_test.dart": 6000,
+    "test/queue_resume_failure_ownership_test.dart": 25000,
+    "test/queue_screen_test.dart": 14500,
+    "test/signed_queue_core_test.dart": 290000,
+    "test/signed_queue_played_test.dart": 42500,
+    "test/stacked_waveform_timeline_test.dart": 15500,
 }
 
 
@@ -361,8 +367,8 @@ def collect(client, artifacts, sha, run_id):
     return merged, len(cases) - skipped, skipped
 
 
-def require(vm, contracts, web):
-    for name, status in (("VM matrix", vm), ("contracts", contracts), ("web build", web)):
+def require(vm, contracts, played_off, web):
+    for name, status in (("VM matrix", vm), ("contracts", contracts), ("Played disabled", played_off), ("web build", web)):
         if status != "success":
             raise ValueError(f"Flutter prerequisite {name} did not succeed: {status!r}")
 
@@ -377,13 +383,14 @@ def main():
     verify = commands.add_parser("require")
     verify.add_argument("vm")
     verify.add_argument("contracts")
+    verify.add_argument("played_off")
     verify.add_argument("web")
     merge = commands.add_parser("merge")
     merge.add_argument("artifacts", type=Path)
     merge.add_argument("output", type=Path)
     args = cli.parse_args()
     if args.command == "require":
-        require(args.vm, args.contracts, args.web)
+        require(args.vm, args.contracts, args.played_off, args.web)
         return
     if args.command == "plan":
         print(json.dumps({"vm": plan(CLIENT), "browser_only": sorted(BROWSER_ONLY)}, indent=2))

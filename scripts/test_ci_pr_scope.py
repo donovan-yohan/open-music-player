@@ -135,6 +135,37 @@ class PullRequestScopeTests(unittest.TestCase):
         self.assertIn("backend/go.sum", git(self.repo, "diff", "--name-only", self.base, self.topic))
         self.route("delivery-only")
 
+    def test_android_edits_additions_and_deletions_skip_the_other_suites(self):
+        git(self.repo, "switch", "-q", "topic")
+        self.file("android/app/old.kt", "old")
+        self.file("android/app/edited.kt", "old")
+        start = self.commit()
+        git(self.repo, "switch", "-q", "base")
+        git(self.repo, "merge", "-q", "--no-ff", "--no-edit", start)
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-q", "topic")
+        (self.repo / "android/app/old.kt").unlink()
+        self.file("android/app/edited.kt", "new")
+        self.file("android/app/added.kt", "new")
+        self.file("README.md", "doc update")
+        self.merge()
+        self.route("android-only")
+
+    def test_android_change_with_anything_else_runs_full(self):
+        for name in ("backend/main.go", "client/native/mix.cc", "androidx.txt", "scripts/android-product"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.file("android/app/edited.kt", "new")
+                self.file(name, "shared")
+                self.merge()
+                self.route("full")
+
+    def test_android_symlink_runs_full(self):
+        (self.repo / "android").mkdir()
+        (self.repo / "android/link").symlink_to("../backend/go.sum")
+        self.merge()
+        self.route("full")
+
     def test_shared_wrapper_mixed_with_doc_runs_full(self):
         self.file("README.md", "doc update")
         self.file("scripts/test", "changed shared test wrapper")
