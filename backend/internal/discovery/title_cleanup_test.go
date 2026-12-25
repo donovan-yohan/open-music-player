@@ -104,6 +104,16 @@ func TestCleanTitlesVotesForProvenOrder(t *testing.T) {
 	}
 }
 
+func TestCleanTitlesReadsArtistBeforeVideoLabel(t *testing.T) {
+	service := NewService(ServiceConfig{})
+	got := service.cleanTitles(t.Context(), []Candidate{
+		upload("廻廻奇譚 - Eve MV", "Eve"), upload("廻廻奇譚 - Eve MV(Live Film ver)", "Eve"),
+	})
+	if got[0].Artist != "Eve" || got[0].Title != "廻廻奇譚" || got[1].Artist != "Eve" || got[1].Title != "廻廻奇譚 (Live Film ver)" {
+		t.Errorf("got %q / %q and %q / %q", got[0].Artist, got[0].Title, got[1].Artist, got[1].Title)
+	}
+}
+
 func TestCleanTitlesKeepsProviderArtist(t *testing.T) {
 	service := NewService(ServiceConfig{})
 	got := service.cleanTitles(t.Context(), []Candidate{
