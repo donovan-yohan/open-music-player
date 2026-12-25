@@ -4,6 +4,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 android {
+    // Test sources take most of a lint run. Pull requests skip them and main checks them.
+    lint { ignoreTestSources = providers.gradleProperty("OMP_LINT_APP_ONLY").isPresent }
     namespace = "com.soundq.android"
     compileSdk = 37
     ndkVersion = "27.1.12297006"

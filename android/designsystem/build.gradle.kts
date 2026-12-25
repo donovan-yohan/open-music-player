@@ -3,6 +3,8 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 android {
+    // Test sources take most of a lint run. Pull requests skip them and main checks them.
+    lint { ignoreTestSources = providers.gradleProperty("OMP_LINT_APP_ONLY").isPresent }
     namespace = "com.soundq.designsystem"
     compileSdk = 37
     defaultConfig { minSdk = 26; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }

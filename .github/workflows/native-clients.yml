@@ -126,8 +126,9 @@ jobs:
       - name: Install pinned SDK
         run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
       - uses: gradle/actions/setup-gradle@v4
+      # Main also lints the test sources.
       - name: Lint the Compose product and compile its device tests
-        run: python3 scripts/android-product lint :app:compileDebugAndroidTestKotlin --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g'
+        run: python3 scripts/android-product lint :app:compileDebugAndroidTestKotlin -POMP_LINT_APP_ONLY --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g'
       - name: Preserve Compose lint reports
         if: always()
         uses: actions/upload-artifact@v4

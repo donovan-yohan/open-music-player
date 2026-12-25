@@ -68,7 +68,8 @@ In a pull request, `Native Clients` runs the tests and lint as two parallel jobs
 with a private Gradle home and synthetic HTTPS endpoint. Its path filters include
 `android/**` and shared `client/native/**`. `Android Package` also builds the APKs
 when native code or the build changes, and `nightly-apk` runs the whole check on
-main. Compiled code can come from main's Gradle cache. Test results never do.
+main. Pull requests lint app code
+only; main also lints test code. Compiled code can come from main's Gradle cache. Test results never do.
 Packaging runs upload
 `android/app/build/outputs/apk/debug/app-debug.apk` and
 `android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`, plus
