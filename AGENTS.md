@@ -21,6 +21,7 @@ physical mobile dogfood path continue to work together.
 - Local/tailnet dogfood -> `scripts/local-low-memory.sh`, `scripts/local-e2e-smoke.py`, `scripts/tailnet-staging.sh`, `docs/LOW_MEMORY_LOCAL_DEV.md`, `docs/TAILNET_STAGING.md`.
 - Private VM preparation -> `docs/PRIVATE_VM_MIGRATION.md`, `scripts/private-vm-preflight`, `scripts/private-vm-build`, `scripts/test private-vm`. Approved migration artifact builds must use the gated entrypoint; ordinary builds/dogfood are local/dev only. Cutover/distribution held; never select production endpoints from legacy examples.
 - Android/audio dogfood -> `scripts/dogfood-android`, `docs/ANDROID_PR_ARTIFACTS.md`.
+- See an Android change in the real app -> `scripts/android-live`, `docs/ANDROID_LIVE.md`.
 - Agentic delivery gates -> `docs/agentic-delivery.md`,
   `.github/pull_request_template.md`, `scripts/agentic-harness`,
   `scripts/agentic-cycle`, `scripts/release-audit`.
@@ -89,6 +90,9 @@ See `docs/context-map.md` for the fuller map and harness table.
 - Local backend smoke: `scripts/smoke`
 - Isolated backend smoke: `scripts/smoke isolated`
 - Download/worker smoke: `scripts/smoke e2e`
+- Real app on its own emulator, with a throwaway backend, sign-in and recording:
+  `scripts/android-live up`, `app`, `do`, `down`. Use it before calling an
+  Android UI or search change done; fixture tests cannot show what providers return.
 - Native Android dogfood build: `scripts/dogfood-android build`; installation is
   separately authorized with explicit target, compatible signer and private receipt.
 

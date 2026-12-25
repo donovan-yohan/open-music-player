@@ -41,7 +41,7 @@ def gradle_options(extra):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("build", "test", "lint", "check", "preflight"))
+    parser.add_argument("action", choices=("apk", "build", "test", "lint", "check", "preflight"))
     args, extra = parser.parse_known_args()
     env = os.environ.copy()
     required = ("JAVA_HOME", "ANDROID_HOME", "GRADLE_USER_HOME", "TMPDIR", "OMP_API_BASE_URL", "OMP_SOURCE_REF", "OMP_BUILD_ID")
@@ -111,6 +111,9 @@ def main():
         tasks += [":app:testDebugUnitTest", ":designsystem:testDebugUnitTest"]
     if args.action in ("build", "check"):
         tasks += [":app:assembleDebug", ":app:assembleDebugAndroidTest"]
+    if args.action == "apk":
+        # The app alone, for looking at a change. The test APK is a second full compile.
+        tasks.append(":app:assembleDebug")
     if args.action in ("lint", "check"):
         tasks += [":app:lintDebug", ":designsystem:lintDebug"]
     run(["./gradlew", *tasks, *gradle_options(extra)], env)

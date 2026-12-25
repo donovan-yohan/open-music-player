@@ -22,7 +22,8 @@ android {
         require(Regex("(?:\\.[a-z][a-z0-9]*)*").matches(packageSuffix))
         applicationId = "com.soundq.android.dev$packageSuffix"
         minSdk = 26
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        // OMP_ABIS builds native code for one emulator instead of every supported device.
+        ndk { abiFilters += providers.gradleProperty("OMP_ABIS").getOrElse("arm64-v8a,x86_64").split(',') }
         externalNativeBuild { cmake {
             arguments += listOf("-DSQ_DEVICE_TESTS=OFF")
             targets += listOf("soundq_mix_android", "soundq_callback_android")

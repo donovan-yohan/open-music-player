@@ -148,6 +148,7 @@ case "$TARGET" in
     ;;
   android-product)
     python3 "$ROOT/scripts/test-android-product.py"
+    python3 "$ROOT/scripts/test-android-live.py"
     python3 "$ROOT/scripts/android-product" test "${@:2}"
     ;;
   private-vm)

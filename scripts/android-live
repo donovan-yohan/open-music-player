@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""See the real Android app on an emulator against a throwaway backend.
+
+  scripts/android-live up                 start the backend, private HTTPS and a test account
+  scripts/android-live app                build, install and sign in on this tool's own emulator
+  scripts/android-live do STEP...         drive the app; add --record NAME for a video and frame sheet
+  scripts/android-live sheet VIDEO        lay out part of a video as frames
+  scripts/android-live status             show what is running
+  scripts/android-live down               remove the backend, its data, the HTTPS routes and the emulator
+
+Steps: tap:LABEL  type:TEXT  see:LABEL  gone:LABEL  wait:SECONDS  key:NAME  swipe:up|down  shot:NAME
+A LABEL is visible text or a content description. An exact match wins over a partial one.
+
+--source DIR uses the app and backend from another checkout. Searches reach the real YouTube and
+SoundCloud. The tool never selects a phone or an emulator it did not create.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = Path(os.environ.get("SOUNDQ_LIVE_HOME", Path.home() / ".cache/soundq-android-live")).resolve()
+EMAIL = "live@example.test"
+SUFFIX = ".live"
+PACKAGE = "com.soundq.android.dev" + SUFFIX
+IDLE_SECONDS = 12 * 3600
+CAPTURE_SECONDS = 14 * 86400
+REMOTE_VIDEO = "/sdcard/live.mp4"
+STEPS = ("tap", "type", "see", "gone", "wait", "key", "swipe", "shot")
+
+
+class LiveError(RuntimeError):
+    pass
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def run(argv, *, env=None, cwd=None, check=True, quiet=True, timeout=None):
+    result = subprocess.run([str(a) for a in argv], env=env, cwd=cwd, timeout=timeout, text=True,
+                            stdout=subprocess.PIPE if quiet else None, stderr=subprocess.STDOUT if quiet else None)
+    if check and result.returncode:
+        tail = "\n".join((result.stdout or "").splitlines()[-25:])
+        raise LiveError(f"{Path(str(argv[0])).name} {argv[1] if len(argv) > 1 else ''} failed ({result.returncode})\n{tail}")
+    return result.stdout or ""
+
+
+def tool(name, *places):
+    for place in places:
+        if place and Path(place).is_file():
+            return str(place)
+    found = shutil.which(name)
+    if not found:
+        raise LiveError(f"Missing {name}")
+    return found
+
+
+# --- state -----------------------------------------------------------------
+
+def read_state(file):
+    try:
+        state = json.loads(file.read_text())
+        if not isinstance(state, dict):
+            raise ValueError("not an object")
+        return state
+    except ValueError as error:
+        project = "soundq-live-" + file.parent.name
+        raise LiveError(f"{file} is damaged ({error}). Remove what it tracked with "
+                        f"`docker compose -p {project} down -v`, then delete the file") from None
+
+
+class Live:
+    def __init__(self, source, check=True):
+        self.source = Path(source).resolve()
+        if check and not (self.source / "docker-compose.local-low-memory.yml").is_file():
+            raise LiveError(f"{self.source} is not a SoundQ checkout")
+        self.id = hashlib.sha256(str(self.source).encode()).hexdigest()[:8]
+        self.dir = CACHE / self.id
+        self.project = "soundq-live-" + self.id
+        self.avd = "soundq_live_" + self.id
+        self.file = self.dir / "state.json"
+        self.state = read_state(self.file) if self.file.is_file() else {}
+
+    def save(self, **values):
+        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.state.update(values)
+        # Replace the file whole. Half a record would lose track of what is running. mkstemp keeps it private.
+        handle, temp = tempfile.mkstemp(dir=self.dir, prefix="state-")
+        try:
+            with open(handle, "w") as out:
+                json.dump(self.state, out, indent=1)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, self.file)
+        except BaseException:
+            os.unlink(temp)
+            raise
+
+    def need(self, key, command):
+        if key not in self.state:
+            raise LiveError(f"Run scripts/android-live {command} first")
+        return self.state[key]
+
+
+def free_port(taken):
+    while True:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        if port not in taken:
+            taken.add(port)
+            return port
+
+
+# --- private HTTPS ---------------------------------------------------------
+
+def tailscale():
+    return tool("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+
+
+def serve_config():
+    return json.loads(run([tailscale(), "serve", "status", "--json"]) or "{}")
+
+
+def route_target(config, port):
+    """The proxy behind an HTTPS port, None when unused, or "other" when it is not a plain proxy."""
+    if str(port) not in config.get("TCP", {}):
+        return None
+    for host, site in config.get("Web", {}).items():
+        if host.endswith(f":{port}"):
+            handlers = site.get("Handlers", {})
+            if list(handlers) == ["/"] and "Proxy" in handlers["/"]:
+                return handlers["/"]["Proxy"]
+    return "other"
+
+
+def choose_route(config, wanted, recorded=None, start=18700, stop=18799):
+    """Keep the recorded route or take an unused port. A matching target alone does not make a route ours."""
+    if recorded is not None and route_target(config, recorded) in (wanted, None):
+        return recorded
+    for port in range(start, stop):
+        if route_target(config, port) is None:
+            return port
+    raise LiveError("No free Tailscale HTTPS port")
+
+
+def add_route(live, route, local):
+    target = f"http://127.0.0.1:{live.state[local]}"
+    port = choose_route(serve_config(), target, live.state.get(route))
+    # Recorded first, so `down` can find it even if this stops halfway.
+    live.save(**{route: port})
+    run([tailscale(), "serve", "--bg", f"--https={port}", target])
+    config = serve_config()
+    if route_target(config, port) != target:
+        raise LiveError(f"Tailscale did not accept the HTTPS route on {port}")
+    if any(host.endswith(f":{port}") and on for host, on in config.get("AllowFunnel", {}).items()):
+        raise LiveError(f"Port {port} is public through Funnel")
+    return port
+
+
+def remove_route(port, local):
+    # The port may have been reused since. Only remove the route this tool made.
+    if route_target(serve_config(), port) == f"http://127.0.0.1:{local}":
+        run([tailscale(), "serve", f"--https={port}", "off"])
+
+
+# --- backend ---------------------------------------------------------------
+
+def compose_env(state):
+    keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "TMPDIR")}
+    return keep | {
+        # Compose takes "address:port" here, which keeps every service on loopback.
+        "SERVER_PORT": f"127.0.0.1:{state['api_port']}", "POSTGRES_PORT": f"127.0.0.1:{state['db_port']}",
+        "MINIO_PORT": f"127.0.0.1:{state['media_port']}", "MINIO_CONSOLE_PORT": f"127.0.0.1:{state['console_port']}",
+        "REDIS_PORT": f"127.0.0.1:{state['redis_port']}", "REDIS_ENABLED": "true", "WORKER_COUNT": "1",
+        "MINIO_PUBLIC_ENDPOINT": state["media_url"], "JWT_SECRET": state["jwt"],
+        "DISCOVERY_PREVIEW_ON_DEMAND": "true",
+    }
+
+
+def compose(live, *args, **options):
+    if not live.source.is_dir():
+        # The checkout is gone, so work from the names Docker still has.
+        return remove_project(live.project)
+    # An empty env file keeps the checkout's .env, and any real credentials in it, out of this stack.
+    return run(["docker", "compose", "-p", live.project, "--env-file", os.devnull,
+                "-f", live.source / "docker-compose.local-low-memory.yml", "--profile", "downloads", *args],
+               env=compose_env(live.state), cwd=live.source, **options)
+
+
+def remove_project(project):
+    if not re.fullmatch(r"soundq-live-[0-9a-f]{8}", project):
+        raise LiveError(f"Refusing to remove {project}")
+    label = f"label=com.docker.compose.project={project}"
+    out = ""
+    for kind, remove in (("container", ("rm", "-f")), ("volume", ("rm",)), ("network", ("rm",))):
+        found = run(["docker", kind, "ls", "-q", *(["-a"] if kind == "container" else []), "--filter", label]).split()
+        if found:
+            out += run(["docker", kind, *remove, *found])
+    images = run(["docker", "images", "-q", f"{project}-*"]).split()
+    return out + (run(["docker", "rmi", *sorted(set(images))]) if images else "")
+
+
+def post(url, body):
+    request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as reply:
+            return reply.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+def up(live):
+    if "api_port" not in live.state:
+        taken = set()
+        ports = {key: free_port(taken) for key in ("api_port", "db_port", "media_port", "console_port", "redis_port")}
+        live.save(source=str(live.source), jwt=secrets.token_hex(32), password="Lv9-" + secrets.token_hex(8), **ports)
+    host = json.loads(run([tailscale(), "status", "--json"]))["Self"]["DNSName"].rstrip(".")
+    live.save(media_url=f"https://{host}:{add_route(live, 'media_route', 'media_port')}")
+    live.save(api_url=f"https://{host}:{add_route(live, 'api_route', 'api_port')}")
+    say("building and starting the backend (slow the first time)")
+    compose(live, "up", "-d", "--build", "--wait", "postgres", "minio", "redis")
+    compose(live, "build", "minio-init")
+    compose(live, "run", "--rm", "--no-deps", "minio-init")
+    # The analyzer image is several GB. Search, previews and playback do not need it.
+    compose(live, "up", "-d", "--build", "--no-deps", "--wait", "backend")
+    base = live.state["api_url"]
+    for _ in range(60):
+        try:
+            if urllib.request.urlopen(base + "/health", timeout=10).status == 200:
+                break
+        except (urllib.error.URLError, OSError):
+            time.sleep(2)
+    else:
+        raise LiveError(f"{base}/health did not answer")
+    account = {"email": EMAIL, "password": live.state["password"], "username": "live"}
+    post(base + "/api/v1/auth/register", account)
+    if post(base + "/api/v1/auth/login", account) != 200:
+        raise LiveError("The test account cannot sign in")
+    say(f"backend {base} from {revision(live.source)}")
+
+
+def revision(source):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    head = run(["git", "rev-parse", "--short", "HEAD"], cwd=source, env=env).strip()
+    return head + ("+changes" if run(["git", "status", "--porcelain"], cwd=source, env=env).strip() else "")
+
+
+# --- emulator --------------------------------------------------------------
+
+def sdk():
+    home = Path(os.environ.get("ANDROID_HOME") or Path.home() / ("Library/Android/sdk" if sys.platform == "darwin" else "Android/Sdk"))
+    if not home.is_dir():
+        raise LiveError("Set ANDROID_HOME")
+    return home
+
+
+def java_home():
+    for home in (os.environ.get("JAVA_HOME"), "/Applications/Android Studio.app/Contents/jbr/Contents/Home"):
+        if home and Path(home, "bin/java").is_file():
+            return home
+    raise LiveError("Set JAVA_HOME")
+
+
+def adb(live, *args, **options):
+    serial = live.need("serial", "app")
+    if not re.fullmatch(r"emulator-\d+", serial):
+        raise LiveError(f"Refusing {serial}: this tool only drives its own emulator")
+    return run([sdk() / "platform-tools/adb", "-s", serial, *args], **options)
+
+
+def avd_name(live):
+    """The emulator behind the saved serial, or None when it does not answer."""
+    if "serial" not in live.state:
+        return None
+    lines = [line.strip() for line in adb(live, "emu", "avd", "name", check=False).splitlines()]
+    return lines[0] if len(lines) > 1 and lines[-1] == "OK" else None
+
+
+def owned(live):
+    return avd_name(live) == live.avd
+
+
+def attached(live):
+    listed = run([sdk() / "platform-tools/adb", "devices"]).splitlines()
+    return any(line.split()[:1] == [live.state["serial"]] for line in listed)
+
+
+def stop_emulator(live, seconds=30):
+    if "serial" not in live.state:
+        return
+    name = avd_name(live)
+    if name == live.avd:
+        adb(live, "emu", "kill")
+    elif name:
+        return  # Ours is gone and another emulator has its port.
+    until = time.time() + seconds
+    while attached(live):
+        if time.time() > until:
+            raise LiveError(f"{live.state['serial']} is still attached and may be this tool's emulator")
+        time.sleep(1)
+
+
+def abi():
+    return "arm64-v8a" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+
+
+def boot(live):
+    if owned(live):
+        return
+    env = os.environ | {"ANDROID_AVD_HOME": str(live.dir / "avd"), "JAVA_HOME": java_home(), "ANDROID_HOME": str(sdk())}
+    if not (live.dir / "avd" / (live.avd + ".ini")).is_file():
+        image = f"system-images;android-34;google_apis;{abi()}"
+        if not (sdk() / image.replace(";", "/")).is_dir():
+            raise LiveError(f"Install the emulator image first: sdkmanager '{image}'")
+        (live.dir / "avd").mkdir(parents=True, exist_ok=True)
+        run([sdk() / "cmdline-tools/latest/bin/avdmanager", "create", "avd", "-n", live.avd, "-k", image,
+             "-d", "pixel_7", "-p", live.dir / "avd" / (live.avd + ".avd")], env=env)
+    used = set(re.findall(r"emulator-(\d+)", run([sdk() / "platform-tools/adb", "devices"])))
+    port = next(p for p in range(5600, 5680, 2) if str(p) not in used)
+    argv = [sdk() / "emulator/emulator", "-avd", live.avd, "-port", port, "-no-audio", "-no-boot-anim", "-no-snapshot",
+            "-no-window", "-gpu", "host", "-dns-server", "100.100.100.100"]
+    with open(live.dir / "emulator.log", "w") as log:
+        subprocess.Popen([str(a) for a in argv], env=env, stdout=log, stderr=log, start_new_session=True)
+    live.save(serial=f"emulator-{port}")
+    for _ in range(150):
+        if adb(live, "shell", "getprop", "sys.boot_completed", check=False).strip() == "1":
+            break
+        time.sleep(2)
+    else:
+        raise LiveError(f"The emulator did not start; see {live.dir}/emulator.log")
+    if not owned(live):
+        raise LiveError("Another emulator answered on this port")
+
+
+def build(live):
+    temp = live.dir / "tmp"
+    temp.mkdir(parents=True, exist_ok=True)
+    gradle = Path(os.environ.get("GRADLE_USER_HOME") or CACHE / "gradle")
+    gradle.mkdir(parents=True, exist_ok=True)
+    env = os.environ | {
+        "JAVA_HOME": java_home(), "ANDROID_HOME": str(sdk()), "GRADLE_USER_HOME": str(gradle), "TMPDIR": str(temp),
+        "JAVA_TOOL_OPTIONS": f"-Djava.io.tmpdir={temp}", "OMP_API_BASE_URL": live.need("api_url", "up") + "/api/v1",
+        # Fixed, because a new value here recompiles the app even when no code changed.
+        "OMP_SOURCE_REF": "live", "OMP_BUILD_ID": "live"}
+    log = live.dir / "build.log"
+    say(f"building the app from {revision(live.source)} (log: {log})")
+    with open(log, "w") as out:
+        code = subprocess.run([sys.executable, str(live.source / "scripts/android-product"), "apk", "--max-workers=4", "--build-cache",
+                               f"-POMP_ABIS={abi()}", f"-POMP_APPLICATION_ID_SUFFIX={SUFFIX}"], env=env, stdout=out, stderr=out).returncode
+    if code:
+        lines = [l for l in log.read_text().splitlines() if re.search(r"^e: |FAILED|went wrong|rror:", l)]
+        raise LiveError("App build failed\n" + "\n".join(lines[:15]))
+    return live.source / "android/app/build/outputs/apk/debug/app-debug.apk"
+
+
+def app(live):
+    live.need("api_url", "up")
+    boot(live)
+    # A busy computer makes Android cover the app with "isn't responding" dialogs.
+    adb(live, "shell", "settings", "put", "global", "hide_error_dialogs", "1")
+    apk = build(live)
+    adb(live, "install", "-r", "-t", apk)
+    for attempt_left in (2, 1, 0):
+        try:
+            sign_in(live)
+            break
+        except LiveError as error:
+            # Signing in is setup, so it may retry. Steps under `do` never do.
+            if not attempt_left:
+                raise
+            say(f"sign-in failed, trying again: {error}")
+    say(f"signed in on {live.state['serial']} as {EMAIL}")
+
+
+def sign_in(live):
+    # A fresh start each time, so a run never depends on what the last one left behind.
+    adb(live, "shell", "pm", "clear", PACKAGE)
+    launch(live)
+    steps(live, ["tap:Settings", "tap:Account", "tap:Sign in", "tap:Email", "type:" + EMAIL, "tap:Password"], echo=False)
+    type_text(live, live.state["password"])
+    hide_keyboard(live)
+    steps(live, ["tap:Sign in", "gone:Password", "key:BACK", "key:BACK", "see:Discover"], echo=False)
+
+
+def launch(live):
+    adb(live, "shell", "am", "start", "-W", "-n", f"{PACKAGE}/com.soundq.android.MainActivity")
+
+
+# --- driving ---------------------------------------------------------------
+
+def parse_step(text):
+    kind, _, value = text.partition(":")
+    if kind not in STEPS or not value:
+        raise LiveError(f"Unknown step {text!r}. Use one of: " + ", ".join(k + ":" for k in STEPS))
+    if kind == "wait" and not re.fullmatch(r"\d+(\.\d+)?", value):
+        raise LiveError("wait takes a number of seconds")
+    if kind == "swipe" and value not in ("up", "down"):
+        raise LiveError("swipe takes up or down")
+    if kind == "type" and not value.isascii():
+        raise LiveError("adb can only type plain ASCII letters")
+    return kind, value
+
+
+def center(node):
+    left, top, right, bottom = map(int, re.findall(r"-?\d+", node.get("bounds")))
+    return (left + right) // 2, (top + bottom) // 2, (right - left) * (bottom - top)
+
+
+def find(tree, label):
+    """The best on-screen node for a label. Exact beats partial, then clickable, then the lowest one."""
+    best = None
+    for order, node in enumerate(tree.iter("node")):
+        names = [node.get("text") or "", node.get("content-desc") or ""]
+        exact = label in names
+        if not exact and not any(label.lower() in name.lower() for name in names):
+            continue
+        x, y, area = center(node)
+        if area <= 0:
+            continue
+        rank = (exact, node.get("clickable") == "true", order)
+        if best is None or rank > best[0]:
+            best = (rank, x, y)
+    return best and best[1:]
+
+
+def screen(live):
+    for _ in range(5):
+        text = adb(live, "exec-out", "uiautomator", "dump", "/dev/tty", check=False)
+        start, end = text.find("<?xml"), text.rfind("</hierarchy>")
+        if start >= 0 and end >= 0:
+            tree = ET.fromstring(text[start:end + 12])
+            # One from before the setting above can still be open.
+            stuck = find(tree, "isn't responding") and find(tree, "Wait")
+            if not stuck:
+                return tree
+            adb(live, "shell", "input", "tap", *stuck)
+        time.sleep(0.5)
+    raise LiveError("Could not read the screen")
+
+
+def wait_for(live, label, present=True, seconds=40):
+    deadline = time.time() + seconds
+    while True:
+        spot = find(screen(live), label)
+        if bool(spot) == present:
+            return spot
+        if time.time() > deadline:
+            shot = capture(live, "failed")
+            raise LiveError(f"{label!r} {'did not appear' if present else 'did not go away'}. Screen: {shot}")
+        time.sleep(0.4)
+
+
+def keyboard_shown(live):
+    return "mInputShown=true" in adb(live, "shell", "dumpsys", "input_method", check=False)
+
+
+def wait_for_keyboard(live, seconds=15):
+    """Letters sent while the keyboard is still opening can be lost before the app sees them."""
+    until = time.time() + seconds
+    while not keyboard_shown(live):
+        if time.time() > until:
+            raise LiveError(f"The keyboard did not open. Screen: {capture(live, 'failed')}")
+        time.sleep(0.3)
+    time.sleep(0.5)
+
+
+def type_text(live, text):
+    wait_for_keyboard(live)
+    # `input text` runs in the device shell. Quote it and use its own code for a space.
+    quoted = "'" + text.replace("'", "'\\''").replace(" ", "%s") + "'"
+    adb(live, "shell", "input", "text", quoted)
+
+
+def focused_text(tree):
+    field = next((n for n in tree.iter("node") if n.get("focused") == "true" and "EditText" in (n.get("class") or "")), None)
+    return None if field is None else field.get("text") or ""
+
+
+def dropped_keys(live, since):
+    """Android discards key presses that waited too long. That is a slow computer, not the app."""
+    log = adb(live, "logcat", "-d", "-v", "time", "-T", since, "-s", "InputDispatcher", check=False)
+    return log.count("Dropped event because it is stale")
+
+
+def was_typed(before, text, shown):
+    """True when shown is before with text added at one place, wherever the cursor was."""
+    return any(before[:i] + text + before[i:] == shown for i in range(len(before) + 1))
+
+
+def check_typed(live, before, text, since):
+    """The app owns the field, so read it back. Lost letters are a finding, not something to retry."""
+    for _ in range(20):
+        shown = focused_text(screen(live))
+        if shown is None or was_typed(before, text, shown):
+            return
+        time.sleep(0.4)
+    dropped = dropped_keys(live, since)
+    why = f" Android dropped {dropped} late key events, so this says nothing about the app." if dropped else ""
+    raise LiveError(f"Typed {text!r}, but the field shows {shown!r}.{why} Screen: {capture(live, 'failed')}")
+
+
+def hide_keyboard(live):
+    if keyboard_shown(live):
+        adb(live, "shell", "input", "keyevent", "BACK")
+        time.sleep(0.6)
+
+
+def capture(live, name):
+    path = live.dir / "captures" / (re.sub(r"[^\w-]", "-", name) + ".png")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    adb(live, "shell", "screencap", "-p", "/sdcard/live.png")
+    adb(live, "pull", "/sdcard/live.png", path)
+    return path
+
+
+def steps(live, items, echo=True):
+    started = time.time()
+    for kind, value in [parse_step(item) for item in items]:
+        if echo:
+            say(f"{time.time() - started:6.1f}s  {kind}: {value}")
+        if kind == "tap":
+            x, y = wait_for(live, value)
+            adb(live, "shell", "input", "tap", x, y)
+        elif kind == "type":
+            since = adb(live, "shell", "date", "+'%m-%d %H:%M:%S.000'").strip()
+            before = focused_text(screen(live)) or ""
+            type_text(live, value)
+            check_typed(live, before, value, since)
+        elif kind == "see":
+            wait_for(live, value)
+        elif kind == "gone":
+            wait_for(live, value, present=False)
+        elif kind == "wait":
+            time.sleep(float(value))
+        elif kind == "key":
+            adb(live, "shell", "input", "keyevent", value)
+            time.sleep(0.5)
+        elif kind == "swipe":
+            a, b = ("1700", "700") if value == "up" else ("700", "1700")
+            adb(live, "shell", "input", "swipe", 540, a, 540, b, 300)
+        elif kind == "shot":
+            say(f"        {capture(live, value)}")
+
+
+def sheet(video, begin=0.0, seconds=0.0, fps=0.0, columns=8):
+    out = Path(video).with_suffix(".png")
+    if not fps:
+        # Spread the frames over the whole part, so the end is never cut off.
+        length = float(run([tool("ffprobe"), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video]))
+        fps = max(0.1, columns * 4 / max(1, seconds or length - begin))
+    window = ["-ss", begin] + (["-t", seconds] if seconds else [])
+    run([tool("ffmpeg"), "-v", "error", "-y", *window, "-i", video, "-frames:v", "1", "-vf",
+         f"fps={fps},scale=270:-1,tile={columns}x4:padding=6:color=gray", out])
+    return out
+
+
+def finish_recording(live, recorder, video):
+    early = recorder.poll()
+    adb(live, "shell", "pkill", "-INT", "screenrecord", check=False)
+    try:
+        code = recorder.wait(40)
+    except subprocess.TimeoutExpired:
+        recorder.kill()
+        raise LiveError("The recording did not stop, so its video is incomplete") from None
+    if early is not None:
+        raise LiveError(f"The recording ended early (exit {early}). Android stops one after 3 minutes")
+    if code not in (0, 130):  # 130 is the interrupt sent above.
+        raise LiveError(f"The recording failed (exit {code})")
+    time.sleep(1)
+    adb(live, "pull", REMOTE_VIDEO, video)
+    say(f"video {video}\nframes {sheet(video)}")
+
+
+def record_steps(live, items, name):
+    video = live.dir / "captures" / (re.sub(r"[^\w-]", "-", name) + ".mp4")
+    video.parent.mkdir(parents=True, exist_ok=True)
+    # Without this, a recording that never starts would hand back the previous one.
+    adb(live, "shell", "rm", "-f", REMOTE_VIDEO)
+    recorder = subprocess.Popen([str(sdk() / "platform-tools/adb"), "-s", live.state["serial"], "shell",
+                                 # Half size. A software encoder at full size falls behind and loses the end.
+                                 "screenrecord", "--size", "540x1200", "--bit-rate", "4000000", REMOTE_VIDEO])
+    time.sleep(1)
+    try:
+        steps(live, items)
+    except BaseException:
+        # The failed step is the news. Still keep the video of it when there is one.
+        try:
+            finish_recording(live, recorder, video)
+        except LiveError as error:
+            say(str(error))
+        raise
+    finish_recording(live, recorder, video)
+
+
+def drive(live, items, record, slow=1):
+    for item in items:
+        parse_step(item)
+    if not owned(live):
+        raise LiveError("Run scripts/android-live app first")
+    if slow != 1:
+        adb(live, "shell", "settings", "put", "global", "animator_duration_scale", slow)
+    try:
+        record_steps(live, items, record) if record else steps(live, items)
+    finally:
+        if slow != 1 and owned(live):
+            adb(live, "shell", "settings", "put", "global", "animator_duration_scale", "1", check=False)
+
+
+# --- lifecycle -------------------------------------------------------------
+
+def status(live):
+    say(f"source   {live.source} {revision(live.source)}")
+    say(f"backend  {live.state.get('api_url', 'not started')}")
+    if "api_port" in live.state:
+        say(compose(live, "ps", "--format", "{{.Service}} {{.Status}}", check=False).strip())
+    say(f"emulator {live.state['serial'] if owned(live) else 'not running'}")
+    say(f"captures {live.dir / 'captures'}")
+
+
+def sweep(current):
+    """Remove stacks whose checkout is gone, or that nobody has used for half a day."""
+    for file in CACHE.glob("*/state.json"):
+        if file.parent.name == current.id:
+            continue
+        # One bad record must not stop the others, or the command that called this.
+        try:
+            source, idle = Path(read_state(file).get("source", "/missing")), time.time() - file.stat().st_mtime
+            if source.is_dir() and idle < IDLE_SECONDS:
+                continue
+            say(f"removing the unused stack for {source}")
+            down(Live(source, check=False))
+        except (LiveError, OSError) as error:
+            say(f"  {error}")
+    for old in CACHE.glob("*/captures/*"):
+        if time.time() - old.stat().st_mtime > CAPTURE_SECONDS:
+            old.unlink()
+
+
+def down(live):
+    problems = []
+
+    def attempt(action):
+        try:
+            action()
+        except (LiveError, OSError) as error:
+            problems.append(str(error))
+
+    def finished():
+        if problems:
+            raise LiveError("Cleanup is incomplete; run down again\n" + "\n".join(problems))
+
+    attempt(lambda: stop_emulator(live))
+    for route, local in (("api_route", "api_port"), ("media_route", "media_port")):
+        if route in live.state:
+            attempt(lambda: remove_route(live.state[route], live.state[local]))
+    if "media_url" in live.state:
+        attempt(lambda: compose(live, "down", "-v", "--rmi", "local", "--remove-orphans"))
+    finished()
+    # Captures stay. The emulator image, build files and test account do not.
+    for folder in (live.dir / "avd", live.dir / "tmp"):
+        if folder.exists():
+            attempt(lambda: shutil.rmtree(folder))
+    finished()
+    live.file.unlink(missing_ok=True)
+    say(f"removed. Captures stay in {live.dir / 'captures'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", default=ROOT, help="checkout to run (default: this one)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("up", "app", "status", "down"):
+        commands.add_parser(name)
+    drive_args = commands.add_parser("do")
+    drive_args.add_argument("--record", metavar="NAME")
+    drive_args.add_argument("--slow", type=float, default=1, metavar="TIMES",
+                            help="play animations this many times slower, to see them on a busy computer")
+    drive_args.add_argument("steps", nargs="+", metavar="STEP")
+    sheet_args = commands.add_parser("sheet")
+    sheet_args.add_argument("video")
+    sheet_args.add_argument("--from", dest="begin", type=float, default=0)
+    sheet_args.add_argument("--seconds", type=float, default=0)
+    sheet_args.add_argument("--fps", type=float, default=0, help="default: fit the whole part")
+    args = parser.parse_args()
+    try:
+        if args.command == "sheet":
+            say(sheet(args.video, args.begin, args.seconds, args.fps))
+            return
+        live = Live(args.source)
+        if live.file.is_file():
+            os.utime(live.file)
+        if args.command in ("up", "app"):
+            sweep(live)
+        if args.command == "do":
+            drive(live, args.steps, args.record, args.slow)
+        else:
+            {"up": up, "app": app, "status": status, "down": down}[args.command](live)
+    except LiveError as error:
+        raise SystemExit(f"android-live: {error}")
+
+
+if __name__ == "__main__":
+    main()
