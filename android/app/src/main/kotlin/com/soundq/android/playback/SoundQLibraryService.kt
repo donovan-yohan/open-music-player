@@ -148,7 +148,6 @@ class SoundQLibraryService : MediaLibraryService() {
     /** Shown only in a car: the phone's own media controls read the same list.
      * Both have room for two extras and move the rest into a menu, so in a car these replace Like. */
     private var carConnected=false
-    private val skipTarget=SkipTarget(android.os.SystemClock::elapsedRealtime)
     private fun skipCommandsAvailable()=carConnected && player.mediaItemCount>0 && player.availableCommands.contains(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
     private fun skipButtons():List<CommandButton> = if(!skipCommandsAvailable())emptyList() else listOf(
         CommandButton.Builder(CommandButton.ICON_SKIP_BACK_15).setDisplayName("Back 15 seconds").setSessionCommand(SessionCommand(SKIP_BACK,Bundle.EMPTY)),
@@ -289,11 +288,6 @@ class SoundQLibraryService : MediaLibraryService() {
             if(phone.ready&&account==null&&localAccess())restoreGuestQueue()
         }}
         jobs.launch(Dispatchers.Main) {graph.library.likeRevision.collect {refreshLikeButton()}}
-        player.addListener(object:Player.Listener {
-            override fun onPositionDiscontinuity(oldPosition:Player.PositionInfo,newPosition:Player.PositionInfo,reason:Int) {
-                if(reason==Player.DISCONTINUITY_REASON_SEEK)skipTarget.landed(newPosition.positionMs)
-            }
-        })
         jobs.launch(Dispatchers.Main) {(application as SoundQApplication).carConnection.collect {carConnected=it;refreshLikeButton()}}
         // A car can connect before restore or sign-in finishes. Tell it to read the menu again.
         jobs.launch(Dispatchers.Main) {
@@ -1322,14 +1316,12 @@ class SoundQLibraryService : MediaLibraryService() {
         /** A relative seek under the same admission as dragging the progress bar. */
         private fun skip(session:MediaSession,controller:MediaSession.ControllerInfo,byMs:Long):ListenableFuture<SessionResult> {
             if(!skipCommandsAvailable())return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
-            val item=transport.currentMediaItem?.mediaId ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
-            val from=skipTarget.from(item,transport.currentPosition,transport.revision) // Admission changes the revision.
+            // An unconfirmed drag or skip is where the listener already expects to be.
+            val from=(player as? NativeCallbackPlayer)?.pendingSeekMs ?: transport.currentPosition
             val admission=onPlayerCommandRequest(session,controller,Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
             if(admission!=SessionResult.RESULT_SUCCESS)return Futures.immediateFuture(SessionResult(admission))
             val end=transport.duration.takeIf {it!=C.TIME_UNSET} ?: Long.MAX_VALUE
-            val target=(from+byMs).coerceIn(0,end)
-            skipTarget.sent(item,target,transport.revision)
-            transport.seekTo(target)
+            transport.seekTo((from+byMs).coerceIn(0,end))
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
         /** [read] runs on IO and returns the new queue with its start index. */
@@ -1638,7 +1630,8 @@ class SoundQLibraryService : MediaLibraryService() {
         override fun onGetLibraryRoot(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,params:LibraryParams?):ListenableFuture<LibraryResult<MediaItem>> = Futures.immediateFuture(LibraryResult.ofItem(root(),params))
         override fun onGetItem(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,mediaId:String):ListenableFuture<LibraryResult<MediaItem>> {
             val scope=graph.session.capture()
-            val item=when(mediaId){FoundationCatalog.ROOT->root();else->scope?.let {current->auto.tabs(current).firstOrNull {it.id==mediaId}?.let {folder(current,it)} ?: catalog.item(current,mediaId)?.let(::browserItem)}}
+            val item=when(mediaId){FoundationCatalog.ROOT->root();else->scope?.let {current->auto.folder(current,mediaId)?.let {folder(current,it)}
+                ?: auto.song(current,mediaId)?.let {browserItem(it,mediaId,auto=true)} ?: catalog.item(current,mediaId)?.let(::browserItem)}}
             return Futures.immediateFuture(if(item!=null && (mediaId==FoundationCatalog.ROOT||scope!=null))LibraryResult.ofItem(item,null) else LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
         }
         override fun onGetChildren(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,parentId:String,page:Int,pageSize:Int,params:LibraryParams?):ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = libraryRead {
@@ -1654,14 +1647,14 @@ class SoundQLibraryService : MediaLibraryService() {
             } else if(parentId==AutoLibrary.PLAYLISTS) {
                 if(scope==null)throw SafeFailure(SafeFailure.Reason.Retired)
                 withContext(Dispatchers.IO){auto.playlists(scope)}.map {folder(scope,it)}.onPage()
-            } else if(AutoLibrary.isSongList(parentId) && (whole || !own(browser) || parentId!=LIBRARY && parentId!=DEVICE)) {
+            } else if(AutoLibrary.isSongList(parentId) && (whole || !own(browser) && AutoLibrary.holdsPage(parentId,page,pageSize) || parentId!=LIBRARY && parentId!=DEVICE)) {
                 if(scope==null)throw SafeFailure(SafeFailure.Reason.Retired)
                 val localOnly=auto.localOnly(scope,parentId)
                 withContext(Dispatchers.IO){auto.songs(scope,parentId)}.onPage().map {browserItem(SystemTrack(it,localOnly),AutoLibrary.songId(parentId,it.id),auto=true)}
             } else {
                 require(parentId==LIBRARY||parentId==DEVICE)
                 if(scope==null)throw SafeFailure(SafeFailure.Reason.Retired)
-                withContext(Dispatchers.IO){catalog.page(scope,parentId==DEVICE,"",page,pageSize)}.tracks.map(::browserItem)
+                withContext(Dispatchers.IO){catalog.page(scope,parentId==DEVICE,"",page,pageSize)}.tracks.map {browserItem(it,auto=!own(browser))}
             }
             if(scope!=null)graph.session.checkScope(scope)
             LibraryResult.ofItemList(items,params)

@@ -64,10 +64,10 @@ class AndroidAutoBrowseTest {
     }
 
     private fun titles(rows:List<MediaBrowser.MediaItem>)=rows.map {it.description.title.toString()}
-    private fun await(message:String,condition:()->Boolean) {
+    private fun await(message:String,actual:()->Any?={null},condition:()->Boolean) {
         val until=System.nanoTime()+TimeUnit.SECONDS.toNanos(20)
         while(System.nanoTime()<until) {if(condition())return;Thread.sleep(50)}
-        fail(message)
+        fail("$message; last saw ${actual()}")
     }
 
     @Test fun tappingAPlaylistSongPlaysItAndNextFollowsThatPlaylist() {
@@ -130,7 +130,8 @@ class AndroidAutoBrowseTest {
 
     @Test fun skipButtonsMoveFifteenSecondsAndShowOnlyInACar() {
         val app=context.applicationContext as FixtureApplication
-        ProductTransportFixture.audioDurationMs=120_000
+        // Same song, longer audio: earlier journeys may have cached the short copy.
+        ProductTransportFixture.audioDurationMs=120_000;graph.temporaryAudio.clear()
         assertTrue(graph.api.authenticate("synthetic@example.test","test-only-password"))
         val browser=connect()
         try {
@@ -143,26 +144,29 @@ class AndroidAutoBrowseTest {
             assertEquals("Phone controls keep their own buttons",listOf("Like"),labels())
 
             app.carFixture.value=true
-            await("No skip buttons in the car: ${labels()}") {labels()==listOf("Back 15 seconds","Forward 15 seconds")}
+            await("No skip buttons in the car",::labels) {labels()==listOf("Back 15 seconds","Forward 15 seconds")}
             assertTrue(car.playbackState!!.customActions.all {it.icon!=0})
             car.transportControls.pause()
             await("Did not pause") {car.playbackState?.state==PlaybackState.STATE_PAUSED}
             car.transportControls.seekTo(40_000)
-            await("Seek: ${position()}") {position()==40_000L}
+            await("Seek",{car.playbackState}) {position()==40_000L}
             press("Forward 15 seconds");press("Forward 15 seconds")
-            await("Two quick taps forward: ${position()}") {position()==70_000L}
+            await("Two quick taps forward",{car.playbackState}) {position()==70_000L}
             press("Back 15 seconds")
-            await("Back: ${position()}") {position()==55_000L}
+            await("Back",{car.playbackState}) {position()==55_000L}
             car.transportControls.seekTo(6_000)
-            await("Seek: ${position()}") {position()==6_000L}
+            await("Seek",{car.playbackState}) {position()==6_000L}
             press("Back 15 seconds")
-            await("Back stops at the start: ${position()}") {position()==0L}
+            await("Back stops at the start",{car.playbackState}) {position()==0L}
+            // Nothing here waits for the output, so each skip must count from the seek before it.
+            car.transportControls.seekTo(40_000);press("Forward 15 seconds");car.transportControls.pause();press("Forward 15 seconds")
+            await("Skips undid the drag",{car.playbackState}) {position()==70_000L}
             assertEquals("Fixture 2",car.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE))
             assertEquals("A skip must not start playback",PlaybackState.STATE_PAUSED,car.playbackState?.state)
 
             app.carFixture.value=false
-            await("Skip buttons stayed on the phone: ${labels()}") {labels()==listOf("Like")}
-        } finally {app.carFixture.value=false;instrumentation.runOnMainSync {browser.disconnect()};graph.session.retire()}
+            await("Skip buttons stayed on the phone",::labels) {labels()==listOf("Like")}
+        } finally {app.carFixture.value=false;instrumentation.runOnMainSync {browser.disconnect()};graph.session.retire();ProductTransportFixture.audioDurationMs=12_000;graph.temporaryAudio.clear()}
     }
 
     @Test fun aVoiceRequestPlaysTheMatchAndAFailedOneDoesNotResumeTheOldSong() {
@@ -219,6 +223,24 @@ class AndroidAutoBrowseTest {
             assertTrue("No search reply",done.await(10,TimeUnit.SECONDS))
             assertEquals(listOf("Fixture 2"),found.get())
         } finally {instrumentation.runOnMainSync {browser.disconnect()};graph.session.retire()}
+    }
+
+    @Test fun shownPlaylistsAndSongsCanBeLookedUpAgain() {
+        ProductTransportFixture.playlistCover=ByteArrayOutputStream().also {Bitmap.createBitmap(8,8,Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG,100,it)}.toByteArray()
+        assertTrue(graph.api.authenticate("synthetic@example.test","test-only-password"))
+        val browser=connect()
+        try {
+            val list=children(browser,"soundq:playlists")[1];val song=children(browser,list.mediaId!!)[0]
+            for(shown in listOf(list,song)) {
+                val done=CountDownLatch(1);val found=AtomicReference<MediaBrowser.MediaItem?>()
+                instrumentation.runOnMainSync {browser.getItem(shown.mediaId!!,object:MediaBrowser.ItemCallback() {
+                    override fun onItemLoaded(item:MediaBrowser.MediaItem?) {found.set(item);done.countDown()}
+                    override fun onError(itemId:String) {done.countDown()}
+                })}
+                assertTrue(done.await(10,TimeUnit.SECONDS))
+                assertEquals(shown.description.title.toString(),found.get()?.description?.title?.toString())
+            }
+        } finally {ProductTransportFixture.playlistCover=null;instrumentation.runOnMainSync {browser.disconnect()};graph.session.retire()}
     }
 
     @Test fun signingInWhileConnectedRefreshesTheEmptyMenu() {

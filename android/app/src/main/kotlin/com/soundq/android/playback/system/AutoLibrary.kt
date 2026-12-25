@@ -36,6 +36,8 @@ internal class AutoLibrary(
             ?.takeIf {it.firstOrNull() in '1'..'9'}?.toLongOrNull()?.let(::PlaylistId)
         fun isSongList(id:String):Boolean = id in SONG_LISTS || playlistId(id)!=null
         fun isList(id:String):Boolean = id==PLAYLISTS || isSongList(id)
+        /** The car's Library stops at [MAX_ROWS]; a client that pages past it needs the full catalog. */
+        fun holdsPage(list:String,page:Int,size:Int):Boolean = list!=LIBRARY || (page+1L)*size<=MAX_ROWS
         fun songId(list:String,track:TrackId):String = "$list|${track.value}"
         fun parseSong(id:String):Pair<String,TrackId>? {
             val list=id.substringBeforeLast('|',"").takeIf(::isSongList) ?: return null
@@ -47,6 +49,9 @@ internal class AutoLibrary(
     private val held=object:LinkedHashMap<String,Held>(HELD_LISTS,0.75f,true) {
         override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,Held>)=size>HELD_LISTS
     }
+
+    private var folders:Pair<AccountScope,List<AutoFolder>>?=null
+    private fun same(scope:AccountScope,owner:AccountScope)=owner.owner===scope.owner && owner.epoch==scope.epoch && session.current(scope)
 
     /** Cars show at most four tabs. Without a server session only downloaded songs can play. */
     fun tabs(scope:AccountScope):List<AutoFolder> {
@@ -65,7 +70,18 @@ internal class AutoLibrary(
             page.rows.mapTo(rows) {AutoFolder(PLAYLIST+it.id.value,it.name,if(it.trackCount==1)"1 song" else "${it.trackCount} songs",it.draft.coverUrl.ifBlank {null})}
             offset+=page.rows.size
         } while(page.rows.isNotEmpty() && offset<page.total && rows.size<MAX_ROWS)
-        return rows.distinctBy {it.id}.take(MAX_ROWS)
+        return rows.distinctBy {it.id}.take(MAX_ROWS).also {accepted->
+            synchronized(held) {session.checkRemote(scope);folders=scope to accepted}
+        }
+    }
+    /** A folder or song already shown to a browser, without another read. */
+    fun folder(scope:AccountScope,id:String):AutoFolder? = tabs(scope).firstOrNull {it.id==id}
+        ?: synchronized(held) {folders?.takeIf {same(scope,it.first) && session.remoteCurrent(scope)}?.second?.firstOrNull {it.id==id}}
+    fun song(scope:AccountScope,id:String):SystemTrack? {
+        val (list,track)=parseSong(id) ?: return null
+        if(list!=DOWNLOADS && !session.remoteCurrent(scope))return null
+        val row=synchronized(held) {held[list]?.takeIf {same(scope,it.scope)}?.tracks?.firstOrNull {it.id==track}} ?: return null
+        return SystemTrack(row,localOnly(scope,list))
     }
     /** The complete accepted list. Callers bound what they display; playback keeps the rest. */
     fun songs(scope:AccountScope,list:String):List<Track> {
@@ -90,7 +106,7 @@ internal class AutoLibrary(
     fun queue(scope:AccountScope,id:String):AutoQueue {
         val (list,track)=requireNotNull(parseSong(id))
         // Prefer the rows the driver saw. A restarted service has none, so read the list again.
-        val seen=synchronized(held) {held[list]?.takeIf {it.scope.owner===scope.owner && it.scope.epoch==scope.epoch && session.current(scope)}?.tracks}
+        val seen=synchronized(held) {held[list]?.takeIf {same(scope,it.scope)}?.tracks}
         val tracks=seen?.takeIf {rows->rows.any {it.id==track}} ?: songs(scope,list)
         val index=tracks.indexOfFirst {it.id==track}
         if(index<0)throw SafeFailure(SafeFailure.Reason.AudioUnavailable)

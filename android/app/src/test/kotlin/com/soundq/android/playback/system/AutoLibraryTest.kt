@@ -61,6 +61,20 @@ class AutoLibraryTest {
         val next=session.capture()!!;val before=auto.queue(next,"soundq:playlist:7|1")
         assertEquals(0,before.start);assertFalse(before.localOnly)
     }
+    @Test fun onlyShownRowsCanBeLookedUpAndNotAcrossAccounts() {
+        val session=signedIn();val scope=session.capture()!!;val auto=auto(session,songs={tracks(1L..3L)})
+        assertNull(auto.folder(scope,"soundq:playlist:7"));assertNull(auto.song(scope,"soundq:playlist:7|2"))
+        auto.playlists(scope);auto.songs(scope,"soundq:playlist:7")
+        assertEquals("List 7",auto.folder(scope,"soundq:playlist:7")!!.title);assertEquals("Library",auto.folder(scope,AutoLibrary.LIBRARY)!!.title)
+        val row=auto.song(scope,"soundq:playlist:7|2")!!
+        assertEquals("Track 2",row.track.title);assertFalse(row.localOnly);assertNull(auto.song(scope,"soundq:playlist:7|9"))
+        session.accept(session.beginIntent(),SecretTokens("b","br","B"));val next=session.capture()!!
+        assertNull(auto.folder(next,"soundq:playlist:7"));assertNull(auto.song(next,"soundq:playlist:7|2"))
+    }
+    @Test fun pagesPastTheCarLibraryUseTheFullCatalog() {
+        assertTrue(AutoLibrary.holdsPage(AutoLibrary.LIBRARY,1,100));assertFalse(AutoLibrary.holdsPage(AutoLibrary.LIBRARY,2,100))
+        assertFalse(AutoLibrary.holdsPage(AutoLibrary.LIBRARY,3,60));assertTrue(AutoLibrary.holdsPage(AutoLibrary.DOWNLOADS,9,100))
+    }
     @Test fun withoutAServerSessionOnlyDownloadsAreOffered() {
         val session=AccountSession(ApiEndpoint.parse("https://fixture.invalid/api/v1"),Store());assertTrue(session.useDeviceDownloads())
         val scope=session.capture()!!;val auto=auto(session,downloads=tracks(7L..8L))

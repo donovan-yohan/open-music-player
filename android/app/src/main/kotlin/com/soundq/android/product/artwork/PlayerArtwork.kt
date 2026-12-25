@@ -18,7 +18,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 ) {
     if(observed.source==com.soundq.android.playback.PlaybackSource.DiscoveryPreview) {
         // Songs from one album share a cover address. Each play gets its own try after a failed read.
-        key(observed.selectedOccurrence) {PreviewArtwork(graph.mediaClient,observed.previewArtwork,size,current,modifier)}
+        key(observed.selectedOccurrence) {
+            // The playing item carries a car-readable name; this process reads the cover it stands for.
+            val cover=remember(observed.previewArtwork) {observed.previewArtwork?.let {graph.autoArtwork.source(android.net.Uri.parse(it))?.toString() ?: it}}
+            PreviewArtwork(graph.mediaClient,cover,size,current,modifier)
+        }
         return
     }
     val device=observed.queue.singleOrNull {it.occurrenceId==observed.selectedOccurrence}?.ref as? com.soundq.android.playback.PlaybackRef.Device
