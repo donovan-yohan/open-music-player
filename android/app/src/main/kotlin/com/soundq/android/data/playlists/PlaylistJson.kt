@@ -1,6 +1,7 @@
 package com.soundq.android.data.playlists
 
 import com.soundq.android.data.SafeFailure
+import com.soundq.android.data.SoundQApi
 import com.soundq.android.data.Track
 import com.soundq.android.data.TrackId
 import kotlinx.serialization.json.*
@@ -38,7 +39,8 @@ internal object PlaylistJson {
             val track = value.jsonObject
             Track(TrackId(scalar(track, "id").long), string(track, "title"),
                 optionalString(track, "artist"), optionalString(track, "album"),
-                if ("durationMs" in track) scalar(track, "durationMs").long else 0).also { require(it.durationMs >= 0) }
+                if ("durationMs" in track) scalar(track, "durationMs").long else 0,
+                artwork = optionalString(track, "artworkUrl").takeIf(SoundQApi::safeMediaUrl)).also { require(it.durationMs >= 0) }
         }
         require(tracks.map { it.id }.distinct().size == tracks.size && tracks.size == playlist.trackCount)
         val seeds = body.getValue("tracks").jsonArray.mapNotNull { value ->

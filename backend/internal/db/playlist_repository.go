@@ -109,7 +109,7 @@ func (r *PlaylistRepository) GetByIDWithTracks(ctx context.Context, id int64) (*
 			   t.mb_recording_id, t.mb_release_id, t.mb_artist_id, t.mb_verified,
 			   t.source_url, t.source_type, t.storage_key, t.file_size_bytes,
 			   t.codec, t.bitrate_kbps, t.sample_rate_hz, t.channels, t.content_type,
-			   t.metadata_json,
+			   t.metadata_json, t.metadata_provenance, t.cover_art_url,
 			   ta.status, COALESCE(` + analysisCompactSummaryExpression + `, '{}'::jsonb),
 			   COALESCE(` + analysisCompactOverridesExpression + `, '{}'::jsonb),
 			   ta.updated_at,
@@ -143,7 +143,7 @@ func (r *PlaylistRepository) GetByIDWithTracks(ctx context.Context, id int64) (*
 		var mbVerified sql.NullBool
 		var createdAt, updatedAt sql.NullTime
 		var analysisOverrides json.RawMessage
-		var metadataJSON sql.NullString
+		var metadataJSON, metadataProvenance sql.NullString
 
 		err := rows.Scan(
 			&p.ID, &p.UserID, &p.Name, &p.Description, &p.CoverURL, &p.IsPublic, &p.CreatedAt, &p.UpdatedAt,
@@ -151,13 +151,15 @@ func (r *PlaylistRepository) GetByIDWithTracks(ctx context.Context, id int64) (*
 			&t.MBRecordingID, &t.MBReleaseID, &t.MBArtistID, &mbVerified,
 			&t.SourceURL, &t.SourceType, &t.StorageKey, &t.FileSizeBytes,
 			&t.Codec, &t.BitrateKbps, &t.SampleRateHz, &t.Channels, &t.ContentType,
-			&metadataJSON, &t.AnalysisStatus, &t.AnalysisSummary, &analysisOverrides, &t.AnalysisUpdatedAt,
+			&metadataJSON, &metadataProvenance, &t.CoverArtURL,
+			&t.AnalysisStatus, &t.AnalysisSummary, &analysisOverrides, &t.AnalysisUpdatedAt,
 			&createdAt, &updatedAt,
 		)
 		if err != nil {
 			return nil, err
 		}
 		t.MetadataJSON = rawJSONFromNullString(metadataJSON)
+		t.MetadataProvenance = rawJSONFromNullString(metadataProvenance)
 
 		// Initialize playlist on first row
 		if result == nil {

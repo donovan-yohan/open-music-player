@@ -89,6 +89,11 @@ class AndroidAutoBrowseTest {
 
             val songs=children(browser,requireNotNull(lists[1].mediaId))
             assertEquals(listOf("Fixture 2","Fixture 3","Fixture 1"),titles(songs))
+            for(song in songs) {
+                val songArt=requireNotNull(song.description.iconUri) {"No cover for ${song.description.title}"}
+                assertEquals("content",songArt.scheme)
+                assertNotNull(context.contentResolver.openInputStream(songArt)!!.use {BitmapFactory.decodeStream(it)})
+            }
             val car=MediaController(context,browser.sessionToken)
             fun title()=car.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
             car.transportControls.playFromMediaId(songs[1].mediaId,null)

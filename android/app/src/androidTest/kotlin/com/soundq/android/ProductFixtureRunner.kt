@@ -185,7 +185,7 @@ object ProductTransportFixture {
             if(path.endsWith("/like")){liked=request.method=="POST";return reply("{}",204)}
             if(playlistCover!=null && path in setOf("/api/v1/playlists","/api/v1/playlists/7")) {
                 val summary=""""id":7,"name":"Road trip","description":"","coverUrl":"${origin.resolve("/art/playlist.png")}","isPublic":false,"trackCount":3,"durationMs":36000"""
-                val tracks=listOf(2,3,1).joinToString(",") {"""{"id":$it,"title":"Fixture $it","artist":"Synthetic ensemble","durationMs":12000}"""}
+                val tracks=listOf(2,3,1).joinToString(",") {"""{"id":$it,"title":"Fixture $it","artist":"Synthetic ensemble","durationMs":12000,"artworkUrl":"${origin.resolve("/art/playlist.png")}"}"""}
                 return reply(if(path.endsWith("/7"))"""{$summary,"tracks":[$tracks]}""" else """{"data":[{$summary}],"total":1,"limit":20,"offset":0}""")
             }
             if(path=="/api/v1/library") {

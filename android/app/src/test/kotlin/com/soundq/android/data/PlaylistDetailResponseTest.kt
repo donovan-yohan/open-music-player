@@ -1,6 +1,7 @@
 package com.soundq.android.data
 
 import com.soundq.android.data.playlists.*
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -34,6 +35,14 @@ class PlaylistDetailResponseTest {
                 assertEquals(SafeFailure.Reason.InvalidResponse, repository.state.value.error)
                 assertNull(repository.capturePlayback())
             }
+        }
+    }
+    @Test fun songsKeepTheirSafeCoverAndOlderServersStillWork() {
+        val cover = "https://covers.example.test/a.jpg"
+        for ((sent, kept) in listOf("" to null, ""","artworkUrl":"$cover"""" to cover,
+            ""","artworkUrl":"http://covers.example.test/a.jpg"""" to null, ""","artworkUrl":"https://user:pass@covers.example.test/a.jpg"""" to null)) {
+            val body = Json.parseToJsonElement("""{"id":41,"name":"Covers","isPublic":false,"trackCount":1,"durationMs":0,"tracks":[{"id":7,"title":"Song"$sent}]}""").jsonObject
+            assertEquals(kept, PlaylistJson.detail(body, PlaylistId(41)).tracks.single().artwork)
         }
     }
     @Test fun emptyPlaylistIsValidButCannotPlayAMissingTrack() {

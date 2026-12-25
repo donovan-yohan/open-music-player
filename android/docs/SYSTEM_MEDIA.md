@@ -18,7 +18,7 @@ Android Auto is a legacy `MediaBrowserCompat` client. Three of its habits differ
 
 - It binds before it is identified. Media3 calls `onGetSession` with an anonymous placeholder (negative UID, `LEGACY_CONTROLLER_PACKAGE_NAME`); returning null there means no car can ever connect. The placeholder is admitted, and `onConnect` still checks the real UID and OS trust before any root is returned.
 - It asks for whole lists, which arrive as page 0 of `Int.MAX_VALUE` rows. These are answered with at most 200 rows (50 for search). Explicit pages keep the 1-100 bound.
-- It loads list covers only from content URIs. `AutoArtworkProvider` serves JPEGs up to 320px under random names minted when a row is listed. It never exposes the signed source URL and stops serving when the account is retired.
+- It loads list covers only from content URIs. `AutoArtworkProvider` serves JPEGs up to 320px under random names minted when a row is listed. It never exposes the signed source URL and stops serving when the account is retired. Playlist songs get theirs from `artworkUrl` in the playlist response, which older servers omit; Downloads never shows remote covers.
 
 The tabs are Recent, Playlists (with Liked songs first), Library and Downloads. Without a server session only Downloads is offered. A tapped row's ID names its list, so the queue is that list positioned on the song; lists over 500 songs are windowed around it. The root waits up to 10 seconds for a session that is still being restored, and connected cars are told to reload when the account changes.
 
