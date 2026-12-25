@@ -46,9 +46,7 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
     val imports by model.imports.collectAsStateWithLifecycle()
     val importRows by model.graph.imports.rows.collectAsStateWithLifecycle()
     val importJobs by model.graph.imports.jobs.collectAsStateWithLifecycle()
-    var editor by remember(view) {mutableStateOf(TextFieldValue(state.draft.text))}
-    // Only an authoritative navigation/refinement may replace the editor. Local edits publish synchronously.
-    LaunchedEffect(state.draft){if(editor.text!=state.draft.text)editor=TextFieldValue(state.draft.text)}
+    var editor by com.soundq.android.product.rememberDraftEditor(view,state.draft.text) {repository.state.value.draft.text}
     val focus=LocalFocusManager.current
     val queryFocus=remember {FocusRequester()}
     var options by remember(view) {mutableStateOf(false)}
@@ -151,7 +149,7 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
                 onDispose {actions.close()}
             }
             val catalog by model.graph.catalog.state.collectAsStateWithLifecycle()
-            com.soundq.android.product.catalog.CatalogScreen(catalog,actions,::exit)
+            com.soundq.android.product.catalog.CatalogScreen(catalog,actions,::exit) {model.graph.catalog.state.value.draft}
         } else {
             DiscoverEntityPage(model,view,openedCatalog,intake,::exit,onImports,radarArtworkRoot) {
                 radarVisible()&&catalogDetails===openedCatalog
