@@ -7,6 +7,7 @@ this product's actual JNI bridge and generate synthetic codec fixtures first.
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -40,10 +41,36 @@ def gradle_options(extra):
     return [*defaults, *extra]
 
 
+def test_tasks(only):
+    """Every unit test, or just the named classes: `Class` or `Class.method`."""
+    tests = {module: f":{module}:testDebugUnitTest" for module in ("app", "designsystem")}
+    if not only:
+        return list(tests.values())
+    chosen = {}
+    for name in only:
+        declared = re.compile(rf"^(?:\w+ )*class {re.escape(name.split('.')[0])}\b", re.MULTILINE)
+        modules = [module for module in tests if any(declared.search(path.read_text())
+                   for path in (ANDROID / module / "src/test").rglob("*.kt"))]
+        if not modules:
+            raise ValueError(f"No unit test class named {name.split('.')[0]}")
+        for module in modules:
+            chosen.setdefault(module, []).extend(["--tests", "*." + name])
+    # Gradle applies a filter to the task before it, and fails a task that matches nothing.
+    return [arg for module, filters in chosen.items() for arg in (tests[module], *filters)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("apk", "build", "test", "lint", "check", "preflight"))
+    parser.add_argument("--only", action="append", metavar="CLASS[.METHOD]",
+                        help="with test: run just this class or method; repeatable")
     args, extra = parser.parse_known_args()
+    if args.only and args.action != "test":
+        parser.error("--only goes with test")
+    try:
+        unit_tests = test_tasks(args.only)
+    except ValueError as error:
+        parser.error(str(error))
     env = os.environ.copy()
     required = ("JAVA_HOME", "ANDROID_HOME", "GRADLE_USER_HOME", "TMPDIR", "OMP_API_BASE_URL", "OMP_SOURCE_REF", "OMP_BUILD_ID")
     missing = [key for key in required if not env.get(key)]
@@ -109,7 +136,7 @@ def main():
         env["SOUNDQ_MIX_FIXTURE"] = str(fixture)
         env["SOUNDQ_LISTENING_FIXTURE"] = str(listening)
         env["SOUNDQ_LISTENING_OUTPUT"] = str(output)
-        tasks += [":app:testDebugUnitTest", ":designsystem:testDebugUnitTest"]
+        tasks += unit_tests
     if args.action in ("build", "check"):
         tasks += [":app:assembleDebug", ":app:assembleDebugAndroidTest"]
     if args.action == "apk":

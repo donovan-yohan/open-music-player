@@ -51,6 +51,12 @@ python3 scripts/android-product check --no-daemon --max-workers=1 \
   '-Dorg.gradle.jvmargs=-Xmx3g -XX:ActiveProcessorCount=2'
 ```
 
+While working, run one class or method instead of everything:
+
+```sh
+python3 scripts/android-product test --only DraftEditorTest --only ScopeRaceTest.methodName
+```
+
 Preflight checks prerequisites and frozen design/payload inputs. It does not
 resolve dependencies, compile or prove runtime behavior. The first clean check
 needs network access to the pinned Gradle distribution, Google/Maven repositories,

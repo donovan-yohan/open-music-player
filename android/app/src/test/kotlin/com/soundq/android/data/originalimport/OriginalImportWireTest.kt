@@ -1342,8 +1342,15 @@ class OriginalImportWireTest {
         }
         fun restartTlsServer(port: Int) {
             server.close()
-            server = MockWebServer().apply { serverSocketFactory = com.soundq.android.data.PromptServerSockets }
-            startTls(port, cert)
+            // The endpoint keeps its port, and another test process can borrow it while it is closed.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (true) {
+                server = MockWebServer().apply { serverSocketFactory = com.soundq.android.data.PromptServerSockets }
+                try { return startTls(port, cert) } catch (busy: java.net.BindException) {
+                    if (System.nanoTime() >= deadline) throw busy
+                    Thread.sleep(50)
+                }
+            }
         }
         val endpoint = ApiEndpoint.parse(server.url("/api/v1").newBuilder().host("127.0.0.1").build().toString())
         var beforeSave: () -> Unit = {}

@@ -13,6 +13,8 @@ import javax.net.SocketFactory
 internal object PromptServerSockets : ServerSocketFactory() {
     private class Prompt : ServerSocket() {
         override fun accept():Socket=super.accept().apply {tcpNoDelay=true}
+        // MockWebServer turns this off for a new port. Closed connections would then block a restart on it.
+        override fun setReuseAddress(on:Boolean)=super.setReuseAddress(true)
     }
     override fun createServerSocket():ServerSocket=Prompt()
     override fun createServerSocket(port:Int):ServerSocket=createServerSocket(port,50)

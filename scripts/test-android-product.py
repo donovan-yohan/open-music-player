@@ -28,6 +28,14 @@ class ProductTemporaryDirectoryTest(unittest.TestCase):
         self.assertEqual(['--max-workers=1', '--no-daemon'], MODULE['gradle_options'](['--max-workers=1', '--no-daemon']))
         self.assertEqual(['--no-daemon', '--max-workers', '1'], MODULE['gradle_options'](['--max-workers', '1']))
 
+    def test_only_selects_the_module_that_declares_the_class(self):
+        tasks = MODULE['test_tasks']
+        self.assertEqual([':app:testDebugUnitTest', ':designsystem:testDebugUnitTest'], tasks(None))
+        self.assertEqual([':app:testDebugUnitTest', '--tests', '*.DraftEditorTest', '--tests', '*.ScopeRaceTest.x'],
+                         tasks(['DraftEditorTest', 'ScopeRaceTest.x']))
+        with self.assertRaisesRegex(ValueError, 'No unit test class named Missing'):
+            tasks(['Missing'])
+
     def test_canonical_owned_directory_is_preserved(self):
         self.assertEqual(str(self.root), CHECK(str(self.root)))
 
