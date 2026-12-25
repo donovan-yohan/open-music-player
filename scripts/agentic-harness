@@ -286,14 +286,19 @@ def check_agent_docs() -> None:
 
 
 def check_ci_wires_harness() -> None:
-    native = ROOT / ".github/workflows/native-clients.yml"
-    if not native.is_file():
-        fail(".github/workflows/native-clients.yml: missing native validation workflow")
-    else:
-        text = native.read_text()
-        for phrase in ("android/**", "client/native/**", "Android Compose product", "scripts/android-product check", "android/app/build/outputs/apk/debug/app-debug.apk"):
+    compose = {
+        # Pull requests test and lint every Android change, and package the ones that can break packaging.
+        "native-clients.yml": ("android/**", "client/native/**", "Android Compose product", "scripts/android-product test", "scripts/android-product lint"),
+        "android-package.yml": ("client/native/**", "scripts/android-product build", "android/app/build/outputs/apk/debug/app-debug.apk"),
+        # Main runs everything.
+        "nightly-apk.yml": ("branches: [main]", "scripts/android-product check"),
+    }
+    for name, phrases in compose.items():
+        workflow = ROOT / ".github/workflows" / name
+        text = workflow.read_text() if workflow.is_file() else ""
+        for phrase in phrases:
             if phrase not in text:
-                fail(".github/workflows/native-clients.yml: missing Compose contract " + phrase)
+                fail(f".github/workflows/{name}: missing Compose contract {phrase}")
     for name in ("AGENTS.md", "docs/context-map.md", "android/README.md"):
         if "android-product" not in (ROOT / name).read_text():
             fail(name + ": missing explicit android-product target")

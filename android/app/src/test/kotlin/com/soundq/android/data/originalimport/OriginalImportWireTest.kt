@@ -1319,7 +1319,7 @@ class OriginalImportWireTest {
         Fixture(temp.newFolder(), listener, untrustedServer)
     private class Fixture(dir: File, listener: okhttp3.EventListener, untrustedServer: Boolean) : AutoCloseable {
         val account = "a85209c6-2c36-42ac-88b5-a3440838f66c"
-        var server = MockWebServer()
+        var server = MockWebServer().apply { serverSocketFactory = com.soundq.android.data.PromptServerSockets }
             private set
         val bytes = System.getenv("SOUNDQ_ORIGINAL_IMPORT_QA")?.let { File(it, "original.mp3").readBytes() }
             ?: byteArrayOf(0, 0xff.toByte(), 10, 13, 22, 19, 8)
@@ -1342,7 +1342,7 @@ class OriginalImportWireTest {
         }
         fun restartTlsServer(port: Int) {
             server.close()
-            server = MockWebServer()
+            server = MockWebServer().apply { serverSocketFactory = com.soundq.android.data.PromptServerSockets }
             startTls(port, cert)
         }
         val endpoint = ApiEndpoint.parse(server.url("/api/v1").newBuilder().host("127.0.0.1").build().toString())

@@ -33,7 +33,8 @@ def gradle_options(extra):
     # Gradle rejects duplicate value options, including an identical worker cap.
     defaults = []
     if not any(arg == "--max-workers" or arg.startswith("--max-workers=") for arg in extra):
-        defaults.append("--max-workers=1")
+        # Half the machine, up to the four test processes the build allows.
+        defaults.append(f"--max-workers={max(1, min(4, (os.cpu_count() or 2) // 2))}")
     if "--no-daemon" not in extra and "--daemon" not in extra:
         defaults.append("--no-daemon")
     return [*defaults, *extra]

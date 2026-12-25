@@ -1,0 +1,55 @@
+name: Android Package
+
+# App and test APKs for a pull request that changes native audio code or the build itself.
+# Every other change is packaged on main by nightly-apk.yml.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['client/native/**', 'android/app/src/main/cpp/**', 'android/app/src/main/AndroidManifest.xml', 'android/**/*.gradle.kts', 'android/gradle.properties', 'android/gradle/**', 'scripts/android-product', '.github/workflows/android-package.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  OMP_API_BASE_URL: https://fixture.invalid/api/v1
+  OMP_SOURCE_REF: ${{ github.sha }}
+  OMP_BUILD_ID: native-compose-${{ github.run_id }}-${{ github.run_attempt }}
+  CMAKE_BUILD_PARALLEL_LEVEL: '4'
+jobs:
+  android-package:
+    name: Android Compose product (package)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare private build directories
+        run: |
+          mkdir -p "$RUNNER_TEMP/compose-tmp" "$RUNNER_TEMP/compose-gradle"
+          printf 'TMPDIR=%s\nGRADLE_USER_HOME=%s\n' "$RUNNER_TEMP/compose-tmp" "$RUNNER_TEMP/compose-gradle" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          # The action's default also requests the retired "tools" package.
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned SDK
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Package the Compose product
+        run: python3 scripts/android-product build --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g'
+      - name: Upload Compose debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundq-android-compose-${{ github.sha }}-debug
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 7

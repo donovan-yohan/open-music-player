@@ -21,7 +21,10 @@ class ProductTemporaryDirectoryTest(unittest.TestCase):
         self.root = Path(self.scope.name)
 
     def test_gradle_options_do_not_duplicate_caller_worker_limit(self):
-        self.assertEqual(['--max-workers=1', '--no-daemon'], MODULE['gradle_options']([]))
+        from unittest.mock import patch
+        for cpus, workers in ((None, 1), (1, 1), (4, 2), (18, 4)):
+            with patch('os.cpu_count', return_value=cpus):
+                self.assertEqual([f'--max-workers={workers}', '--no-daemon'], MODULE['gradle_options']([]))
         self.assertEqual(['--max-workers=1', '--no-daemon'], MODULE['gradle_options'](['--max-workers=1', '--no-daemon']))
         self.assertEqual(['--no-daemon', '--max-workers', '1'], MODULE['gradle_options'](['--max-workers', '1']))
 

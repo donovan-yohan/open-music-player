@@ -13,7 +13,7 @@ import javax.net.SocketFactory
 
 /** Real TLS on loopback with canonical hostnames. Only socket port/DNS admission are fixture seams. */
 internal class CaaTlsFixture:AutoCloseable {
- val server=MockWebServer()
+ val server=MockWebServer().apply {serverSocketFactory=PromptServerSockets}
  private val cert=HeldCertificate.Builder().commonName("CAA fixture").addSubjectAlternativeName("coverartarchive.org").addSubjectAlternativeName("archive.org").addSubjectAlternativeName("dn711103.ca.archive.org").build()
  private val trust=HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
  init {server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory());server.start()}

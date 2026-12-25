@@ -303,7 +303,7 @@ class DeviceDownloadsTest {
     }
     @Test fun trustedHttpsExactTransferReconstructAndResolveWithoutNetwork() {
         val cert=HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
-        val server=MockWebServer();server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory());server.start()
+        val server=MockWebServer().apply {serverSocketFactory=PromptServerSockets};server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory());server.start()
         val trust=HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         val client=OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(),trust.trustManager).build()
         val dir=Files.createTempDirectory(File(System.getenv("TMPDIR")).toPath(),"offline-test-").toFile()

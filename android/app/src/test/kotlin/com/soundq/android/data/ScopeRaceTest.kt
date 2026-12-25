@@ -8,7 +8,7 @@ import org.junit.Test
 import java.util.concurrent.*
 
 internal class HttpsFixture : AutoCloseable {
-    val server=MockWebServer()
+    val server=MockWebServer().apply {serverSocketFactory=PromptServerSockets}
     private val cert=HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
     private val trust=HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
     val client:OkHttpClient=OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(),trust.trustManager).build()

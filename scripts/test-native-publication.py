@@ -176,17 +176,18 @@ class NativePublicationTest(unittest.TestCase):
         restore = "Restore Compose Robolectric cache"
         save = "Save verified Compose Robolectric cache"
         self.assertEqual(step(native, acquire), step(nightly, acquire))
-        self.assertEqual(step(native, "Test, assemble and lint the Compose product"),
-                         step(nightly, "Check native Android product"))
+        consume = "Test the Compose product"
+        options = [re.search(r"android-product \w+ (.+)", "\n".join(step(workflow, name)))[1]
+                   for workflow, name in ((native, consume), (nightly, "Check native Android product"))]
+        self.assertEqual(*options)
         self.assertEqual(step(native, restore), step(nightly, restore))
         self.assertEqual(step(native, lookup), step(nightly, lookup))
-        self.assertEqual(step(native, save), step(nightly, save))
-        for workflow, consume in ((native, "Test, assemble and lint the Compose product"),
-                                  (nightly, "Check native Android product")):
-            self.assertLess(workflow.index(lookup), workflow.index(restore))
-            self.assertLess(workflow.index(restore), workflow.index(acquire))
-            self.assertLess(workflow.index(acquire), workflow.index(save))
-            self.assertLess(workflow.index(save), workflow.index(consume))
+        # Pull requests only read the shared cache. Main writes it.
+        self.assertNotIn(save, native)
+        for workflow, order in ((native, (lookup, restore, acquire, consume)),
+                                (nightly, (lookup, restore, acquire, save, "Check native Android product"))):
+            positions = [workflow.index(name) for name in order]
+            self.assertEqual(sorted(positions), positions)
         restore_step = "\n".join(step(nightly, restore))
         lookup_step = "\n".join(step(nightly, lookup))
         acquire_step = "\n".join(step(nightly, acquire))
@@ -322,7 +323,7 @@ print(prefix + " certificate SHA-256 digest: " + cert)
 
     def test_runner_context_is_not_used_in_job_environment(self):
         import re
-        for name in ("ci.yml", "native-clients.yml", "nightly-apk.yml"):
+        for name in ("ci.yml", "native-clients.yml", "native-preview.yml", "android-package.yml", "nightly-apk.yml"):
             workflow = (ROOT / ".github/workflows" / name).read_text()
             for block in re.findall(r"(?m)^    env:\n((?:      .*\n|\n)*)", workflow):
                 self.assertNotRegex(block, r"\$\{\{\s*runner\.", name)
@@ -331,7 +332,7 @@ print(prefix + " certificate SHA-256 digest: " + cert)
         import re
         import subprocess
         import textwrap
-        for name in ("ci.yml", "native-clients.yml", "nightly-apk.yml"):
+        for name in ("ci.yml", "native-clients.yml", "android-package.yml", "nightly-apk.yml"):
             workflow = (ROOT / ".github/workflows" / name).read_text()
             setup = re.search(r"(?m)^      - name: Prepare (?:temporary root|private build directories)\n"
                               r"        run: \|\n((?:          .*\n)+)", workflow)
