@@ -225,6 +225,103 @@ class ServerAudioTransferTest {
         }
     }
 
+    /** One 32,000-byte arrival at a time. The test's 8,000 bytes per second make that four seconds of audio. */
+    private inner class SlowSong : AutoCloseable {
+        private val arrivals = java.util.concurrent.Semaphore(0)
+        private val reads = java.util.concurrent.atomic.AtomicInteger()
+        private val bytes = ByteArray(1_600_000)
+        private val nanos = java.util.concurrent.atomic.AtomicLong()
+        val transfer = ServerAudioTransfer(spool(folder.newFile()), bytes.size.toLong(), Input(bytes).apply {
+            beforeRead = { reads.incrementAndGet(); arrivals.acquire() }
+        }, DiscoveryCalls(), nanos::get) {}.also { it.start() }
+        private fun awaitRead(count: Int) {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (reads.get() < count) { check(System.nanoTime() < until); Thread.sleep(1) }
+        }
+        fun arrive(afterSeconds: Int) {
+            awaitRead(reads.get().coerceAtLeast(1))
+            val before = reads.get()
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(afterSeconds.toLong()))
+            arrivals.release()
+            awaitRead(before + 1) // The writer publishes a prefix before it reads again.
+        }
+        fun deck(ready: Boolean = false, seeking: Boolean = false, playing: Boolean = true) =
+            transfer.observeDeck(ready, seeking, playing, 8_000.0)
+        override fun close() { transfer.revoke(); arrivals.release(100); assertTrue(transfer.release()) }
+    }
+
+    @Test fun runningDryWaitsForACushionThatGrowsAndNeverReportsLess() = SlowSong().use { song ->
+        song.arrive(1)
+        assertEquals(32_000L, song.transfer.awaitBytes(40_000))
+        song.deck()
+        song.arrive(10)
+        assertEquals("four seconds is not a cushion on this link", 32_000L, song.transfer.awaitBytes(40_000))
+        assertTrue(song.transfer.waitingForFile)
+        song.arrive(10)
+        assertEquals(96_000L, song.transfer.awaitBytes(40_000))
+        assertFalse(song.transfer.waitingForFile)
+
+        assertEquals(96_000L, song.transfer.awaitBytes(100_000))
+        song.deck(ready = true)
+        song.deck()
+        repeat(3) { song.arrive(9); assertEquals(96_000L, song.transfer.awaitBytes(100_000)) }
+        song.arrive(9)
+        assertEquals("the second wait is twice as long", 224_000L, song.transfer.awaitBytes(100_000))
+    }
+
+    @Test fun aWaitEndsEarlyOnceTheRestWillArriveInTimeAndNeverLastsAMinute() {
+        // The same four seconds of audio, after two, ten and thirty-one seconds of silence.
+        for ((seconds, reported) in listOf(2 to 64_000L, 10 to 32_000L, 31 to 64_000L)) SlowSong().use { song ->
+            song.arrive(1)
+            song.transfer.awaitBytes(40_000)
+            song.deck()
+            song.arrive(seconds)
+            assertEquals("after $seconds seconds", reported, song.transfer.awaitBytes(40_000))
+        }
+    }
+
+    @Test fun onlyRunningDryWhilePlayingWaitsAndASeekStartsAtOnce() = SlowSong().use { song ->
+        song.arrive(1)
+        song.deck() // Nothing has waited for the network yet.
+        song.transfer.awaitBytes(40_000)
+        song.deck(playing = false)
+        song.arrive(10)
+        assertEquals(64_000L, song.transfer.awaitBytes(40_000))
+
+        song.transfer.awaitBytes(70_000)
+        song.deck()
+        song.deck(ready = true) // A page finished before the wait began does not cancel it.
+        song.arrive(10)
+        assertEquals(64_000L, song.transfer.awaitBytes(70_000))
+        song.deck(seeking = true)
+        assertEquals("a seek takes the first page", 96_000L, song.transfer.awaitBytes(90_000))
+
+        song.transfer.awaitBytes(100_000)
+        song.deck()
+        song.arrive(10)
+        assertEquals(96_000L, song.transfer.awaitBytes(100_000))
+        song.transfer.revoke()
+        assertFalse(song.transfer.waitingForFile)
+        assertEquals(-1L, song.transfer.awaitBytes(100_000))
+    }
+
+    @Test fun theEndOfTheFileEndsAWait() {
+        val last = CountDownLatch(1)
+        val input = Input(audio)
+        input.beforeRead = { if (input.offset == 128_000) check(last.await(5, TimeUnit.SECONDS)) }
+        val transfer = ServerAudioTransfer(spool(folder.newFile()), audio.size.toLong(), input, DiscoveryCalls()) {}
+        transfer.start()
+        try {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (transfer.awaitBytes(130_000) < 128_000) check(System.nanoTime() < until)
+            transfer.observeDeck(ready = false, seeking = false, playing = true, bytesPerSecond = 16_000.0)
+            transfer.awaitBytes(0)
+            assertTrue("a wait has begun", transfer.waitingForFile)
+            last.countDown()
+            while (transfer.awaitBytes(audio.size.toLong()) != audio.size.toLong()) check(System.nanoTime() < until)
+        } finally { last.countDown(); assertTrue(transfer.release()) }
+    }
+
     @Test fun fullLengthAndHashWaitForCloseAndRetireBeforeUnlink() {
         val closing = CountDownLatch(1); val finish = CountDownLatch(1)
         val input = Input(audio)

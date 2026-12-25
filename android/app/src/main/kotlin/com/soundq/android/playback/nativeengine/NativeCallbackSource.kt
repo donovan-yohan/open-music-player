@@ -119,7 +119,7 @@ internal open class GrantedNativeCallbackSource(
                     graph.storagePreferences.state.value.temporaryAudioEnabled && grants[key] === grant && current()
                 }
                 try {
-                    val transfer = ServerAudioTransfer(spool, expected, source, request.calls, ::checkRead)
+                    val transfer = ServerAudioTransfer(spool, expected, source, request.calls, checkCurrent = ::checkRead)
                     transfer.start()
                     handedOff = true
                     return transfer

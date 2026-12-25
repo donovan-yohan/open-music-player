@@ -174,11 +174,122 @@ class DiscoveryPreviewServiceTest {
                 await("first song released") {deck(2).getLong("identity")==0L}
                 assertEquals("the first download never finished",1L,tail.tailSent.count)
                 assertEquals(parked,main {requireNotNull(native.parkedQueue).position})
-                main {projection.pause()}
+                main {projection.endPreview()}
                 await("queue restored") {projection.state.value.let {it.source==PlaybackSource.Queue&&it.queue==before.queue}&&deck(3).getLong("identity")==0L}
                 assertNull(projection.state.value.error)
             }
         }
+    }
+
+    private class Journey(val scenario:ActivityScenario<MainActivity>,val projection:ControllerProjection,val native:NativeCallbackPlayer,
+        val before:PlaybackProjection,val previews:java.util.concurrent.atomic.AtomicInteger) {
+        fun preview()=projection.state.value.takeIf {it.source==PlaybackSource.DiscoveryPreview&&it.title=="Whole song"&&it.error==null}
+    }
+
+    /** A two-song Library queue is playing, then [song] if there is one. */
+    private fun journey(song:MockResponseBody?,act:Journey.()->Unit) = runBlocking {
+        ActivityScenario.launch(MainActivity::class.java).use {scenario->
+            val graph=app.graph
+            val server=ProductTransportFixture.server
+            val original=server.dispatcher
+            val previews=java.util.concurrent.atomic.AtomicInteger()
+            AutoCloseable {server.dispatcher=original;main {graph.session.retire()}}.use {
+                server.dispatcher=object:Dispatcher() {
+                    override fun dispatch(request:RecordedRequest):MockResponse {
+                        if(request.url.encodedPath!="/api/v1/discovery/preview")return original.dispatch(request)
+                        previews.incrementAndGet()
+                        return previewFixtureResponse(checkNotNull(song),48_000,6_144_000)
+                    }
+                }
+                main {graph.session.accept(graph.session.beginIntent(),SecretTokens("synthetic-fixture-access","synthetic-fixture-refresh","fixture-account"))}
+                val projection=main {graph.controller}
+                await("authenticated controller") {projection.state.value.accountEpoch>=0}
+                val rows=listOf(Track(TrackId(1),"Preview fixture ordinary","Artist"),Track(TrackId(2),"Following","Artist"))
+                main {graph.rememberTracks(rows);projection.playContext(rows,0)}
+                await("ordinary playback") {projection.state.value.let {it.isPlaying&&it.queue.size==2&&it.positionMs>=100}}
+                val journey=Journey(scenario,projection,main {app.callbackPlayer as NativeCallbackPlayer},projection.state.value,previews)
+                if(song!=null) {
+                    val source=checkNotNull(ImportSource.parse("https://www.youtube.com/watch?v=SQPreview01"))
+                    val scope=checkNotNull(graph.session.capture())
+                    assertTrue(withContext(Dispatchers.Main) {
+                        projection.startDiscoveryPreview(scope,source,"Whole song","Synthetic",valid=projection.captureContextRead(preview=true))
+                    })
+                    await("song playing") {journey.preview()?.let {it.isPlaying&&it.positionMs>300}==true}
+                }
+                journey.act()
+            }
+        }
+    }
+
+    /** The system routes these like a headset button, outside this process. */
+    private fun mediaKey(key:String) {
+        val output=InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("cmd media_session dispatch $key")
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(output).use {it.readBytes()}
+    }
+
+    private fun Journey.keysPauseAndResume(shown:()->PlaybackProjection?) {
+        for((place,keys) in listOf("on screen" to ("play-pause" to "play-pause"),"on screen, earbuds" to ("pause" to "play"),
+            "in the background" to ("play-pause" to "play-pause"),"in the background, earbuds" to ("pause" to "play"))) {
+            if(place.startsWith("in the background"))scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            await("$place: playing") {shown()?.isPlaying==true}
+            mediaKey(keys.first)
+            await("$place: paused in place") {shown()?.isPlaying==false&&!native.playWhenReady}
+            // The native Pause lands after the player reports it, and then sets the final cursor.
+            var paused=-1L;var since=0L
+            await("$place: cursor settled") {
+                if(native.currentPosition!=paused) {paused=native.currentPosition;since=SystemClock.elapsedRealtime()}
+                SystemClock.elapsedRealtime()-since>=400
+            }
+            SystemClock.sleep(1_500)
+            assertEquals(place,paused,main {native.currentPosition})
+            mediaKey(keys.second)
+            await("$place: plays again") {shown()?.isPlaying==true}
+            val resumed=main {native.currentPosition}
+            assertTrue("$place resumed at $resumed after pausing at $paused",resumed in paused..paused+1_500)
+            await("$place: sound moves on") {native.currentPosition>resumed+300}
+            android.util.Log.i("MountDiag","${shown()?.title}, $place: paused at $paused ms, resumed at $resumed ms")
+        }
+    }
+
+    @Test fun mediaKeysPauseAndResumeASongInPlace() = journey(ThrottledBody(songFixtureBytes(),1_000_000)) {
+        keysPauseAndResume(::preview)
+        assertEquals("the song is not fetched again",1,previews.get())
+        main {native.stop()}
+        await("queue restored paused") {projection.state.value.let {it.source==PlaybackSource.Queue&&!it.isPlaying&&it.queue==before.queue&&it.selectedOccurrence==before.selectedOccurrence}}
+    }
+
+    @Test fun mediaKeysPauseAndResumeALibrarySongInPlace() = journey(null) {
+        main {native.repeatMode=Player.REPEAT_MODE_ONE}
+        keysPauseAndResume {projection.state.value.takeIf {it.source==PlaybackSource.Queue&&it.selectedOccurrence==before.selectedOccurrence}}
+    }
+
+    @Test fun aDownloadSlowerThanPlaybackPausesRarelyInsteadOfEverySecond() = journey(ThrottledBody(songFixtureBytes(),9_600)) {
+        // One snapshot that missed the renderer also reads as buffering for a poll. A stop is one that lasts.
+        val waits=java.util.concurrent.CopyOnWriteArrayList<Long>()
+        var since=0L
+        val listener=object:Player.Listener {
+            override fun onPlaybackStateChanged(state:Int) {
+                val now=SystemClock.elapsedRealtime()
+                if(state==Player.STATE_BUFFERING)since=now
+                else if(since>0L) {waits+=now-since;since=0L}
+            }
+        }
+        main {native.addListener(listener)}
+        val started=SystemClock.elapsedRealtime()
+        var waitingShown=0;var playing=0;var samples=0
+        while(SystemClock.elapsedRealtime()-started<45_000) {
+            val shown=checkNotNull(preview()) {"The song ended: ${projection.state.value.error}"}
+            if(shown.preparing&&!shown.isPlaying)waitingShown++
+            if(shown.isPlaying)playing++
+            samples++
+            SystemClock.sleep(100)
+        }
+        main {native.removeListener(listener);if(since>0L)waits+=SystemClock.elapsedRealtime()-since}
+        val stops=waits.count {it>=200}
+        val summary="0.6x link, 45 s after first sound: $stops stops, playing $playing/$samples, waiting shown $waitingShown/$samples, waits $waits ms"
+        android.util.Log.i("MountDiag",summary)
+        assertTrue(summary,stops in 1..3)
+        assertTrue(summary,waitingShown>50&&playing>150)
     }
 
     @Test fun malformedTailAfterFirstRenderRestoresQueueWithError() = runBlocking { exercise(true) }

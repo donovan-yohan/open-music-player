@@ -136,7 +136,7 @@ internal class PlayAlongPanel(
                 }
             })
         }
-        SoundQTransport(playback.isPlaying, playback.canPlay && routeCurrent(), playback.preparing,
+        SoundQTransport(playback.isPlaying, playback.canPlay && routeCurrent(), playback.waitingToPlay,
             { if (routeCurrent() && model.playback.value.canPlay) model.controller.toggle() },
             { if (routeCurrent() && model.playback.value.let { it.canPlay && it.canPrevious }) model.controller.previous() },
             { if (routeCurrent() && model.playback.value.let { it.canPlay && it.canNext }) model.controller.next() },
