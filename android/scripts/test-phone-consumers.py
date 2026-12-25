@@ -72,7 +72,7 @@ private class Phone(val graph:Graph) {
  suspend fun <T> journal(publishState:Boolean=false,block:(DeviceListeningStore,AccessCapture)->T):T?=withContext(Dispatchers.IO){journalGate?.let {journalEntered.countDown();it.await()};mutex.withLock {block(store,access)}}
 }
 private class OriginalImportBoundary {fun playbackTrack(s:AccountScope,t:TrackId,operation:String):Track=error("Imported originals outside ordinary phone fixture")}
-private class Graph(val directory:File) {val originalImports=OriginalImportBoundary();val endpoint=ApiEndpoint.parse("https://fixture.invalid/api/v1");val session=AccountSession(endpoint,Store()).apply{retire()};val phoneAudio=Phone(this);fun track(id:TrackId):Track?=null}
+private class Graph(val directory:File) {val autoArtwork=ArtworkNames();class ArtworkNames {fun uri(scope:AccountScope,url:String):Uri?=Uri.parse(url)};val originalImports=OriginalImportBoundary();val endpoint=ApiEndpoint.parse("https://fixture.invalid/api/v1");val session=AccountSession(endpoint,Store()).apply{retire()};val phoneAudio=Phone(this);fun track(id:TrackId):Track?=null}
 private class Service(val graph:Graph) {val grants=ConcurrentHashMap<String,MediaGrant>();fun localAccess()=graph.phoneAudio.current(graph.session.version());fun validateSelection(items:List<MediaItem>,index:Int,position:Long){require(index in items.indices&&position>=0)}
 SERVICE
 }

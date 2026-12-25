@@ -5,11 +5,26 @@ The existing MediaLibraryService remains the only player/session/transport. Medi
 ## Implemented
 
 - Exported media service and Auto media descriptor. Connections require own UID or Media3 OS-trusted control plus verified package/UID identity. On API <33 legacy callbacks use PackageManager UID membership because Media3 does not set its verification flag there. There is no package-name allowlist, untrusted read access or blanket UID grant.
-- Authenticated Library and On this device folders; stable `library:<track>` / `device:<track>` IDs, bounded paging (1–100 rows, offset <=100000), search/results, subscription admission, metadata and artwork. Browse runs off-main via the existing API. A bounded 500-entry scope-owned admission cache prevents arbitrary controller IDs becoming audio grants. External URL/mediaUri requests are refused. Every playback item is resolved through the existing occurrence/grant path. Device items keep localOnly and omit remote artwork.
+- Paged Media3 browsing: authenticated Library and Downloads folders; stable `library:<track>` / `device:<track>` IDs, bounded paging (1–100 rows, offset <=100000), search/results, subscription admission, metadata and artwork. Browse runs off-main via the existing API. A bounded 500-entry scope-owned admission cache prevents arbitrary controller IDs becoming audio grants. External URL/mediaUri requests are refused. Every playback item is resolved through the existing occurrence/grant path. Device items keep localOnly and omit remote artwork.
+- Android Auto: see [Car browsing](#car-browsing).
 - Voice request metadata resolves an authenticated search through onSetMediaItems. Held search/resumption is fenced by account and transport generation, including interruption cancellation. Browse/prepare never calls play. Media3 owns explicit play. Queue startup restores paused; metadata-only resumption never starts playback.
 - AudioManager focus with pause-on-duck, transient resume token, explicit command cancellation, noisy and removed private-output pause. No telephony permission or second player. Calls are represented by OS audio focus loss. No automatic resume after noisy/route/permanent loss. Notification transport/metadata are Media3 defaults, with immutable session Activity intent and existing scoped artwork loader.
 - Bounded reconnect attempts (1/2/4/8/16 seconds) rebuild a fresh connection without replaying old commands. Existing terminal connection guards remain. Queue metadata list is reused on progress-only projection ticks; queue visuals are remembered by list/current identity.
 - Service-owned playback history producer. It matches the executed Flutter raw position >=30000ms OR natural completion rule, with track-ID dedup across same-track occurrences and reset on null/account retirement. Auto-transition completion uses the old canonical occurrence/track. POST `/me/plays` is off-main, remoteCurrent-only, exact201 and typed `{trackId,played:true}`. No context is invented where native queue lacks context provenance. Unlike Flutter, uncertain/failed writes are NOT blindly retried. There is no server idempotency key. Device-only and explicit localOnly playback do not post.
+
+## Car browsing
+
+Android Auto is a legacy `MediaBrowserCompat` client. Three of its habits differ from a Media3 `MediaBrowser`, and tests that use only the latter miss them:
+
+- It binds before it is identified. Media3 calls `onGetSession` with an anonymous placeholder (negative UID, `LEGACY_CONTROLLER_PACKAGE_NAME`); returning null there means no car can ever connect. The placeholder is admitted, and `onConnect` still checks the real UID and OS trust before any root is returned.
+- It asks for whole lists, which arrive as page 0 of `Int.MAX_VALUE` rows. These are answered with at most 200 rows (50 for search). Explicit pages keep the 1-100 bound.
+- It loads list covers only from content URIs. `AutoArtworkProvider` serves JPEGs up to 320px under random names minted when a row is listed. It never exposes the signed source URL and stops serving when the account is retired.
+
+The tabs are Recent, Playlists (with Liked songs first), Library and Downloads. Without a server session only Downloads is offered. A tapped row's ID names its list, so the queue is that list positioned on the song; lists over 500 songs are windowed around it. The root waits up to 10 seconds for a session that is still being restored, and connected cars are told to reload when the account changes.
+
+Back and Forward 15 seconds are session buttons that replace Like while `CarConnection` reports a car. The phone's media controls read the same platform list, and both screens have room for two extras: with Like as a third, the car moved Forward into its overflow menu. The manifest must keep its `<queries>` entry for that provider or Android 11+ reports no car. A skip uses the same admission as the progress bar and adds up across quick taps (`SkipTarget`), since the player reports its old position until the output confirms a seek.
+
+`AndroidAutoBrowseTest` drives the real service with platform and support-library browsers. It does not run the Android Auto host. Phone audio outside Downloads is not listed, and a signed-out app shows an empty menu.
 
 ## Current-song Like
 

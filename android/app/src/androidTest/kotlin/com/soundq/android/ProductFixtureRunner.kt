@@ -42,6 +42,8 @@ open class ProductFixtureRunner:AndroidJUnitRunner() {
 /** Installed only by this test runner: production graph/endpoint/Keystore never start. */
 open class FixtureApplication:SoundQApplication() {
     protected open fun prepareGraph(graph:AppGraph) {}
+    internal val carFixture=kotlinx.coroutines.flow.MutableStateFlow(false)
+    override val carConnection get()=carFixture
     @Volatile internal var beforeFixtureSessionSave:((SecretTokens)->Unit)?=null
     @Volatile internal var phoneAudioCommitFault:((String)->Unit)?=null
     lateinit var fixtureClient:OkHttpClient
@@ -131,6 +133,8 @@ object ProductTransportFixture {
         InstrumentationRegistry.getInstrumentation().context.assets.open("ordinary-radar-wire.json").bufferedReader().use {it.readText()}
     }
     @Volatile var liked=false
+    /** Serves one playlist, ordered unlike the Library, whose cover is these bytes. */
+    @Volatile var playlistCover:ByteArray?=null
     @Volatile var playAlongDescriptorRevisions:Map<Long,String> = emptyMap()
     var audioDurationMs=12000L
     private val wav:ByteArray by lazy {
@@ -152,6 +156,10 @@ object ProductTransportFixture {
                 val response=MockResponse.Builder().code(if(start>0)206 else 200).addHeader("Content-Type","audio/wav").addHeader("Accept-Ranges","bytes")
                 if(start>0)response.addHeader("Content-Range","bytes $start-${wav.size-1}/${wav.size}")
                 return response.body(Buffer().write(body)).build()
+            }
+            if(path=="/art/playlist.png") {
+                if(request.headers["Authorization"]!=null)return MockResponse.Builder().code(400).build()
+                return MockResponse.Builder().code(200).addHeader("Content-Type","image/png").body(Buffer().write(playlistCover!!)).build()
             }
             if(path in listOf("/api/v1/auth/login","/api/v1/auth/register","/api/v1/auth/refresh"))return reply("""{"accessToken":"synthetic-fixture-access","refreshToken":"synthetic-fixture-refresh","user":{"id":"fixture-account"}}""",if(path.endsWith("register"))201 else 200)
             if(request.headers["Authorization"]!="Bearer synthetic-fixture-access")return reply("{}",401)
@@ -175,13 +183,18 @@ object ProductTransportFixture {
                 return reply("""{"trackId":$id,"played":true}""",201)
             }
             if(path.endsWith("/like")){liked=request.method=="POST";return reply("{}",204)}
+            if(playlistCover!=null && path in setOf("/api/v1/playlists","/api/v1/playlists/7")) {
+                val summary=""""id":7,"name":"Road trip","description":"","coverUrl":"${origin.resolve("/art/playlist.png")}","isPublic":false,"trackCount":3,"durationMs":36000"""
+                val tracks=listOf(2,3,1).joinToString(",") {"""{"id":$it,"title":"Fixture $it","artist":"Synthetic ensemble","durationMs":12000}"""}
+                return reply(if(path.endsWith("/7"))"""{$summary,"tracks":[$tracks]}""" else """{"data":[{$summary}],"total":1,"limit":20,"offset":0}""")
+            }
             if(path=="/api/v1/library") {
                 val offset=request.url.queryParameter("offset")?.toIntOrNull() ?: 0
                 val query=request.url.queryParameter("q").orEmpty()
                 val count=if(request.url.queryParameter("liked")=="true"&&!liked)0 else 3
                 // Like the server, total counts the query's matches, so a refined list pages to its end.
                 val matches=(1..count).filter {"Fixture $it".contains(query,true)||query.isBlank()}
-                val rows=matches.filter {offset==0}.joinToString(",") {"""{"id":$it,"title":"Fixture $it","artist":"Synthetic ensemble","duration_ms":12000,"is_liked":$liked}"""}
+                val rows=matches.filter {offset==0}.joinToString(",") {"""{"id":$it,"title":"Fixture $it","artist":"Synthetic ensemble","duration_ms":12000,"is_liked":$liked${if(playlistCover==null)"" else ""","cover_art_url":"${origin.resolve("/art/playlist.png")}""""}}"""}
                 return reply("""{"tracks":[$rows],"total":${matches.size},"limit":20,"offset":$offset}""")
             }
             if(path=="/api/v1/playback/urls") {

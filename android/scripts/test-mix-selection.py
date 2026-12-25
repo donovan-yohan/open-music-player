@@ -231,6 +231,8 @@ private class ExtractedService(val graph:Graph,val player:PlayerFacade,val jobs:
  fun admitted(c:MediaSession.ControllerInfo)=true
  fun publishSessionExtras(){}
  fun likeCommand(c:MediaSession.ControllerInfo,v:SessionCommand):ListenableFuture<SessionResult> = error("Like outside mix-selection fixture")
+ private val SKIP_BACK="soundq.skip.back15";private val SKIP_FORWARD="soundq.skip.forward15";private val SKIP_MS=15_000L
+ fun skip(s:MediaSession,c:MediaSession.ControllerInfo,byMs:Long):ListenableFuture<SessionResult> = error("Skip outside this fixture")
  fun resolve(items:List<MediaItem>):List<MediaItem> = error("Jam resolution outside mix-selection fixture")
  val grants=ConcurrentHashMap<String,MediaGrant>()
  val mixGrants=ConcurrentHashMap<String,com.soundq.android.playback.mix.MixGrant>()

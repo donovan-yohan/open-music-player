@@ -67,6 +67,9 @@ prelude+='\n class WakeLockBoundary {val isHeld=false;fun release(){error("OS wa
 # onDestroy is extracted unchanged. Continuation owns no Like work in this facade.
 prelude+='\n val continuation=CloseBoundary()\n fun saveJamQueue():Unit=error("Jam persistence outside Like fixture")\n'
 prelude+='''
+ private val SKIP_BACK="soundq.skip.back15";private val SKIP_FORWARD="soundq.skip.forward15";private val SKIP_MS=15_000L
+ fun skip(s:MediaSession,c:MediaSession.ControllerInfo,byMs:Long):ListenableFuture<SessionResult> = error("Skip outside this fixture")
+ fun skipButtons()=emptyList<CommandButton>() // Not in a car.
  private val START_CONTEXT="soundq.context.start"
  fun startContext(args:Bundle):ListenableFuture<SessionResult> = error("Large context outside Like fixture")
  // Clock transport is outside the Like fixture and must fail closed if entered.

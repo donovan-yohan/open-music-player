@@ -17,6 +17,7 @@ import com.soundq.android.data.timeline.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -78,6 +79,7 @@ class SoundQLibraryService : MediaLibraryService() {
     private val queueFileLock=Any()
     @Volatile private var queueSaveEpoch=0L
     private lateinit var catalog:SystemMediaCatalog
+    private lateinit var auto:AutoLibrary
     private lateinit var interruptions:SystemAudioInterruption
     private lateinit var recorder:ServicePlayRecorder
     private lateinit var continuation:ServiceLibraryContinuation
@@ -99,7 +101,7 @@ class SoundQLibraryService : MediaLibraryService() {
         val id = DISCOVERY_PREVIEW_PREFIX + UUID.randomUUID()
         val item = MediaItem.Builder().setMediaId(id).setUri(Uri.parse("soundqpreview://play/" + id.substringAfter(':')))
             .setMimeType("audio/mpeg").setMediaMetadata(MediaMetadata.Builder().setTitle(title.take(512)).setArtist(artist.take(512))
-                .setArtworkUri(artwork?.takeIf { it.length <= 4096 && SoundQApi.safeMediaUrl(it) }?.let(Uri::parse))
+                .setArtworkUri(artwork?.takeIf { it.length <= 4096 }?.let { graph.autoArtwork.uri(scope, it) })
                 .setIsBrowsable(false).setIsPlayable(true).build()).build()
         radio?.retire()
         val input = graph.api.discoveryPreview(scope, source, current.wireCurrent)
@@ -143,6 +145,15 @@ class SoundQLibraryService : MediaLibraryService() {
         if(view.track.liked==null)return null
         return LikeTarget(item,view)
     }
+    /** Shown only in a car: the phone's own media controls read the same list.
+     * Both have room for two extras and move the rest into a menu, so in a car these replace Like. */
+    private var carConnected=false
+    private val skipTarget=SkipTarget(android.os.SystemClock::elapsedRealtime)
+    private fun skipCommandsAvailable()=carConnected && player.mediaItemCount>0 && player.availableCommands.contains(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+    private fun skipButtons():List<CommandButton> = if(!skipCommandsAvailable())emptyList() else listOf(
+        CommandButton.Builder(CommandButton.ICON_SKIP_BACK_15).setDisplayName("Back 15 seconds").setSessionCommand(SessionCommand(SKIP_BACK,Bundle.EMPTY)),
+        CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_15).setDisplayName("Forward 15 seconds").setSessionCommand(SessionCommand(SKIP_FORWARD,Bundle.EMPTY)),
+    ).map {it.setSlots(CommandButton.SLOT_OVERFLOW).build()}
     private fun refreshLikeButton() {
         val next=currentLikeTarget()
         val prior=likeTarget
@@ -152,7 +163,7 @@ class SoundQLibraryService : MediaLibraryService() {
         val buttons=if(next==null||token==null)emptyList() else listOf(CommandButton.Builder(if(next.view.track.liked==true)CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
             .setDisplayName(if(next.view.outcome in setOf(MutationOutcome.Uncertain,MutationOutcome.ReadbackFailed))"Reload Like status" else if(next.view.track.liked==true)"Unlike" else "Like")
             .setSessionCommand(SessionCommand(token,Bundle.EMPTY)).setEnabled(next.view.outcome!=MutationOutcome.Pending).setSlots(CommandButton.SLOT_OVERFLOW).build())
-        session?.setMediaButtonPreferences(buttons)
+        session?.setMediaButtonPreferences(skipButtons().ifEmpty {buttons})
         session?.connectedControllers?.forEach {controller->session?.setAvailableCommands(controller,sessionCommands(controller),commands(graph.session.capture()!=null||localAccess(),controller))}
     }
     private fun likeCommand(controller:MediaSession.ControllerInfo,command:SessionCommand):ListenableFuture<SessionResult> {
@@ -232,10 +243,15 @@ class SoundQLibraryService : MediaLibraryService() {
         super.onCreate()
         graph=(application as SoundQApplication).graph
         graph.jamAdmission.attachOwner(serviceIncarnation)
-        catalog=SystemMediaCatalog(graph.session,graph.api::library) {scope ->
+        val downloaded={scope:AccountScope ->
             graph.downloads.load(scope)
             graph.downloads.state.value.rows.filter {it.status==com.soundq.android.data.offline.DownloadStatus.Complete}.map {it.track}
         }
+        catalog=SystemMediaCatalog(graph.session,graph.api::library,downloaded)
+        auto=AutoLibrary(graph.session,{scope,query,offset->graph.api.ownedLibraryPage(scope,query,offset,100) {graph.session.remoteCurrent(scope)}},
+            {scope->graph.api.recentPage(scope).rows.filter {it.eligible}.map {it.track}},
+            {scope,offset->graph.api.playlists(scope,offset)},
+            {scope,id->graph.api.playlistDetail(scope,id).tracks},downloaded)
         player = try { (application as SoundQApplication).createCallbackLibraryPlayer(grants, jobs) }
             catch (failure: Throwable) { jobs.cancel(); throw failure }
         speeds=ListeningSpeedPreferences(java.io.File(graph.directory,"listening-speed.json"))
@@ -273,6 +289,17 @@ class SoundQLibraryService : MediaLibraryService() {
             if(phone.ready&&account==null&&localAccess())restoreGuestQueue()
         }}
         jobs.launch(Dispatchers.Main) {graph.library.likeRevision.collect {refreshLikeButton()}}
+        player.addListener(object:Player.Listener {
+            override fun onPositionDiscontinuity(oldPosition:Player.PositionInfo,newPosition:Player.PositionInfo,reason:Int) {
+                if(reason==Player.DISCONTINUITY_REASON_SEEK)skipTarget.landed(newPosition.positionMs)
+            }
+        })
+        jobs.launch(Dispatchers.Main) {(application as SoundQApplication).carConnection.collect {carConnected=it;refreshLikeButton()}}
+        // A car can connect before restore or sign-in finishes. Tell it to read the menu again.
+        jobs.launch(Dispatchers.Main) {
+            graph.session.state.map {graph.session.capture()?.let {scope->scope.epoch to graph.session.remoteCurrent(scope)}}.distinctUntilChanged().drop(1)
+                .collect {session?.notifyChildrenChanged(FoundationCatalog.ROOT,Int.MAX_VALUE,null)}
+        }
         jobs.launch(Dispatchers.Main) {graph.crossfadePreferences.state.collect {publishSessionExtras()}}
         jobs.observeAccountState(graph.session) {observation ->
                 val state=observation.state
@@ -618,7 +645,13 @@ class SoundQLibraryService : MediaLibraryService() {
             packageManager.getPackagesForUid(controller.uid)?.contains(controller.packageName)==true)
         return systemControllerAllowed(own(controller),controller.isTrusted,verified)
     }
-    override fun onGetSession(controllerInfo:MediaSession.ControllerInfo):MediaLibrarySession? = session.takeIf {admitted(controllerInfo)}
+    /** Android Auto and other platform browsers bind before Media3 knows who they are, so it asks here with an
+     * anonymous placeholder. Refusing that leaves them nothing to connect to. Their real UID and trust are
+     * checked by onConnect, which still refuses the root. A Media3 client always arrives with its real UID. */
+    private fun unidentifiedBrowser(controller:MediaSession.ControllerInfo)=controller.uid<0 &&
+        controller.packageName==MediaSession.ControllerInfo.LEGACY_CONTROLLER_PACKAGE_NAME
+    override fun onGetSession(controllerInfo:MediaSession.ControllerInfo):MediaLibrarySession? =
+        session.takeIf {unidentifiedBrowser(controllerInfo) || admitted(controllerInfo)}
     override fun onDestroy() {
         continuation.close()
         if (graph.contextStarts.discoveryPreview === previewHandoff) graph.contextStarts.discoveryPreview = null
@@ -766,6 +799,7 @@ class SoundQLibraryService : MediaLibraryService() {
             .add(SessionCommand.COMMAND_CODE_LIBRARY_SEARCH).add(SessionCommand.COMMAND_CODE_LIBRARY_GET_SEARCH_RESULT)
             .add(SessionCommand.COMMAND_CODE_LIBRARY_SUBSCRIBE).add(SessionCommand.COMMAND_CODE_LIBRARY_UNSUBSCRIBE)
         if(admitted(controller))likeToken?.let {builder.add(SessionCommand(it,Bundle.EMPTY))}
+        if(admitted(controller) && skipCommandsAvailable())builder.add(SessionCommand(SKIP_BACK,Bundle.EMPTY)).add(SessionCommand(SKIP_FORWARD,Bundle.EMPTY))
         if(own(controller)) {
             if(player is com.soundq.android.playback.nativeengine.NativeCallbackPlayer && account?.let(graph.session::current)==true)
                 builder.add(SessionCommand(CLOCK_SEEK,Bundle.EMPTY)).add(SessionCommand(PLAY_ALONG_SEEK,Bundle.EMPTY))
@@ -1004,7 +1038,7 @@ class SoundQLibraryService : MediaLibraryService() {
 
             MediaItem.Builder().setMediaId(occurrence).setUri(uri).setMimeType("audio/*")
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).setAlbumTitle(track.album)
-                    .setArtworkUri(track.artwork?.takeIf {!localOnly && graph.session.remoteCurrent(scope)}?.let(Uri::parse)).setIsPlayable(true).setIsBrowsable(false).setExtras(extra).build()).build()
+                    .setArtworkUri(track.artwork?.takeIf {!localOnly}?.let {graph.autoArtwork.uri(scope,it)}).setIsPlayable(true).setIsBrowsable(false).setExtras(extra).build()).build()
         }
         if(scope!=null)graph.session.checkScope(scope) else check(localAccess())
         val final=compose?.invoke(accepted) ?: accepted
@@ -1264,27 +1298,15 @@ class SoundQLibraryService : MediaLibraryService() {
                     require(admitted(controller) && mediaItems[0].localConfiguration==null && mediaItems[0].requestMetadata.mediaUri==null)
                     val query=mediaItems[0].requestMetadata.searchQuery!!
                     val scope=graph.session.capture() ?: throw SafeFailure(SafeFailure.Reason.Retired)
-                    val owner=transport.begin {graph.session.current(scope)}
-                    jobs.launch {
-                        yield() // finish the immediate Media3 handoff before a fast read can publish
-                        var staged=emptySet<String>()
-                        try {
-                            val found=withContext(Dispatchers.IO){catalog.page(scope,false,query,0,20)}
-                            if(!transport.accepts(owner))return@launch
-                            graph.session.checkScope(scope)
-                            val requests=found.tracks.map(::request)
-                            require(requests.isNotEmpty())
-                            val old=ordinaryItems()
-                            val manual=QueuePolicy.carriedManual(old.map {it.mediaMetadata.extras?.getBoolean("manual")==true},ordinaryIndex(),graph.queueSettings.state.value.keepQueued).map(old::get)
-                            val prior=grants.keys.toSet()
-                            val items=resolve(requests,0,0){next->next.toMutableList().apply {addAll(1,manual)}}
-                            staged=grants.keys.filter {it !in prior}.toSet()
-                            radio?.topologyChanged(false)
-                            transport.complete(owner,items,0,0)
-                        }catch(_:Exception){staged.forEach(grants::remove);transport.fail(owner)}
+                    return installLater(scope) {catalog.page(scope,false,query,0,20).tracks to 0}
+                }
+                if(mediaItems.size==1 && AutoLibrary.parseSong(mediaItems[0].mediaId)!=null) {
+                    require(admitted(controller) && mediaItems[0].localConfiguration==null && mediaItems[0].requestMetadata.mediaUri==null)
+                    val scope=graph.session.capture() ?: throw SafeFailure(SafeFailure.Reason.Retired)
+                    return installLater(scope) {
+                        val list=auto.queue(scope,mediaItems[0].mediaId)
+                        list.tracks.map {SystemTrack(it,list.localOnly)} to list.start
                     }
-                    // Never hold the controller FIFO behind IO: a later Pause must execute.
-                    return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(transport.handoff(),C.INDEX_UNSET,C.TIME_UNSET))
                 }
                 val old=ordinaryItems()
                 val manual=QueuePolicy.carriedManual(old.map {it.mediaMetadata.extras?.getBoolean("manual")==true},ordinaryIndex(),graph.queueSettings.state.value.keepQueued).map(old::get)
@@ -1296,6 +1318,43 @@ class SoundQLibraryService : MediaLibraryService() {
                 radio?.topologyChanged(false)
                 Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(resolved,start,startPositionMs))
             }catch(_:Exception){transport.rejectSelection();Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.AudioUnavailable))}
+        }
+        /** A relative seek under the same admission as dragging the progress bar. */
+        private fun skip(session:MediaSession,controller:MediaSession.ControllerInfo,byMs:Long):ListenableFuture<SessionResult> {
+            if(!skipCommandsAvailable())return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
+            val item=transport.currentMediaItem?.mediaId ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
+            val from=skipTarget.from(item,transport.currentPosition,transport.revision) // Admission changes the revision.
+            val admission=onPlayerCommandRequest(session,controller,Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+            if(admission!=SessionResult.RESULT_SUCCESS)return Futures.immediateFuture(SessionResult(admission))
+            val end=transport.duration.takeIf {it!=C.TIME_UNSET} ?: Long.MAX_VALUE
+            val target=(from+byMs).coerceIn(0,end)
+            skipTarget.sent(item,target,transport.revision)
+            transport.seekTo(target)
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+        /** [read] runs on IO and returns the new queue with its start index. */
+        private fun installLater(scope:AccountScope,read:()->Pair<List<SystemTrack>,Int>):ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val owner=transport.begin {graph.session.current(scope)}
+            jobs.launch {
+                yield() // finish the immediate Media3 handoff before a fast read can publish
+                var staged=emptySet<String>()
+                try {
+                    val (tracks,start)=withContext(Dispatchers.IO){read()}
+                    if(!transport.accepts(owner))return@launch
+                    graph.session.checkScope(scope)
+                    val requests=tracks.map(::request)
+                    require(start in requests.indices)
+                    val old=ordinaryItems()
+                    val manual=QueuePolicy.carriedManual(old.map {it.mediaMetadata.extras?.getBoolean("manual")==true},ordinaryIndex(),graph.queueSettings.state.value.keepQueued).map(old::get)
+                    val prior=grants.keys.toSet()
+                    val items=resolve(requests,start,0){next->next.toMutableList().apply {addAll(start+1,manual)}}
+                    staged=grants.keys.filter {it !in prior}.toSet()
+                    radio?.topologyChanged(false)
+                    transport.complete(owner,items,start,0)
+                }catch(_:Exception){staged.forEach(grants::remove);transport.fail(owner)}
+            }
+            // Never hold the controller FIFO behind IO: a later Pause must execute.
+            return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(transport.handoff(),C.INDEX_UNSET,C.TIME_UNSET))
         }
         override fun onPlaybackResumption(mediaSession:MediaSession,controller:MediaSession.ControllerInfo,isForPlayback:Boolean):ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             if(!admitted(controller))return Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.Retired))
@@ -1329,6 +1388,8 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         override fun onCustomCommand(session:MediaSession,controller:MediaSession.ControllerInfo,customCommand:SessionCommand,args:Bundle):ListenableFuture<SessionResult> {
             if(customCommand.customAction.startsWith(LIKE))return likeCommand(controller,customCommand)
+            if(customCommand.customAction==SKIP_BACK)return skip(session,controller,-SKIP_MS)
+            if(customCommand.customAction==SKIP_FORWARD)return skip(session,controller,SKIP_MS)
             if(!own(controller))return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
             if(customCommand.customAction==START_CONTEXT)return startContext(args)
             if(customCommand.customAction==CLOCK_SEEK)return seekClock(args)
@@ -1561,17 +1622,42 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         private fun folder(id:String,title:String)=MediaItem.Builder().setMediaId(id).setMediaMetadata(MediaMetadata.Builder().setTitle(title).setIsBrowsable(true).setIsPlayable(false).setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED).build()).build()
         private fun root()=folder(FoundationCatalog.ROOT,"SoundQ")
+        private fun folder(scope:AccountScope,row:AutoFolder):MediaItem {
+            val base=folder(row.id,row.title)
+            val icon=when(row.id) {
+                AutoLibrary.RECENT->com.soundq.android.R.drawable.auto_recent
+                AutoLibrary.PLAYLISTS->com.soundq.android.R.drawable.auto_playlists
+                AutoLibrary.LIBRARY->com.soundq.android.R.drawable.auto_library
+                AutoLibrary.DOWNLOADS->com.soundq.android.R.drawable.auto_downloads
+                AutoLibrary.LIKED->com.soundq.android.R.drawable.auto_liked
+                else->null
+            }
+            val art=icon?.let {Uri.parse("android.resource://$packageName/drawable/${resources.getResourceEntryName(it)}")} ?: graph.autoArtwork.uri(scope,row.cover)
+            return base.buildUpon().setMediaMetadata(base.mediaMetadata.buildUpon().setSubtitle(row.subtitle.ifEmpty {null}).setArtworkUri(art).build()).build()
+        }
         override fun onGetLibraryRoot(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,params:LibraryParams?):ListenableFuture<LibraryResult<MediaItem>> = Futures.immediateFuture(LibraryResult.ofItem(root(),params))
         override fun onGetItem(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,mediaId:String):ListenableFuture<LibraryResult<MediaItem>> {
             val scope=graph.session.capture()
-            val item=when(mediaId){FoundationCatalog.ROOT->root();LIBRARY->folder(LIBRARY,"Library");DEVICE->folder(DEVICE,"On this device");else->scope?.let {catalog.item(it,mediaId)}?.let(::browserItem)}
+            val item=when(mediaId){FoundationCatalog.ROOT->root();else->scope?.let {current->auto.tabs(current).firstOrNull {it.id==mediaId}?.let {folder(current,it)} ?: catalog.item(current,mediaId)?.let(::browserItem)}}
             return Futures.immediateFuture(if(item!=null && (mediaId==FoundationCatalog.ROOT||scope!=null))LibraryResult.ofItem(item,null) else LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
         }
         override fun onGetChildren(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,parentId:String,page:Int,pageSize:Int,params:LibraryParams?):ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = libraryRead {
-            require(page>=0 && pageSize in 1..100 && page.toLong()*pageSize<=100_000)
+            // Cars ask for a whole list at once, which Media3 forwards as one page of Int.MAX_VALUE rows.
+            val whole=page==0 && pageSize==Int.MAX_VALUE
+            require(whole || page>=0 && pageSize in 1..100 && page.toLong()*pageSize<=100_000)
+            fun <R> List<R>.onPage()=if(whole)take(AutoLibrary.MAX_ROWS) else drop(page*pageSize).take(pageSize)
+            // The car may have started this process, with the saved session still loading.
+            if(parentId==FoundationCatalog.ROOT)withTimeoutOrNull(10_000) {graph.session.state.first {it !is AuthState.Restoring && it !is AuthState.Pending}}
             val scope=graph.session.capture()
             val items=if(parentId==FoundationCatalog.ROOT) {
-                if(scope==null)emptyList() else listOfNotNull(if(graph.session.remoteCurrent(scope))folder(LIBRARY,"Library") else null,folder(DEVICE,"On this device")).drop(page*pageSize).take(pageSize)
+                if(scope==null)emptyList() else auto.tabs(scope).map {folder(scope,it)}.onPage()
+            } else if(parentId==AutoLibrary.PLAYLISTS) {
+                if(scope==null)throw SafeFailure(SafeFailure.Reason.Retired)
+                withContext(Dispatchers.IO){auto.playlists(scope)}.map {folder(scope,it)}.onPage()
+            } else if(AutoLibrary.isSongList(parentId) && (whole || !own(browser) || parentId!=LIBRARY && parentId!=DEVICE)) {
+                if(scope==null)throw SafeFailure(SafeFailure.Reason.Retired)
+                val localOnly=auto.localOnly(scope,parentId)
+                withContext(Dispatchers.IO){auto.songs(scope,parentId)}.onPage().map {browserItem(SystemTrack(it,localOnly),AutoLibrary.songId(parentId,it.id),auto=true)}
             } else {
                 require(parentId==LIBRARY||parentId==DEVICE)
                 if(scope==null)throw SafeFailure(SafeFailure.Reason.Retired)
@@ -1589,18 +1675,20 @@ class SoundQLibraryService : MediaLibraryService() {
         }
         override fun onGetSearchResult(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,query:String,page:Int,pageSize:Int,params:LibraryParams?):ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = libraryRead {
             val scope=graph.session.capture() ?: throw SafeFailure(SafeFailure.Reason.Retired)
-            val result=withContext(Dispatchers.IO){catalog.page(scope,false,query,page,pageSize)}
-            graph.session.checkScope(scope);LibraryResult.ofItemList(result.tracks.map(::browserItem),params)
+            val whole=page==0 && pageSize==Int.MAX_VALUE // A car's search, as in onGetChildren.
+            val result=withContext(Dispatchers.IO){catalog.page(scope,false,query,page,if(whole)50 else pageSize)}
+            graph.session.checkScope(scope);LibraryResult.ofItemList(result.tracks.map {browserItem(it,auto=whole)},params)
         }
         override fun onSubscribe(session:MediaLibrarySession,browser:MediaSession.ControllerInfo,parentId:String,params:LibraryParams?):ListenableFuture<LibraryResult<Void>> = Futures.immediateFuture(
-            if(parentId in listOf(FoundationCatalog.ROOT,LIBRARY,DEVICE))LibraryResult.ofVoid(params) else LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+            if(parentId==FoundationCatalog.ROOT || AutoLibrary.isList(parentId))LibraryResult.ofVoid(params) else LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
     }
-    private fun browserItem(row:SystemTrack):MediaItem {
+    /** Cars cannot open signed HTTPS covers, so they get a content URI for the same picture. */
+    private fun browserItem(row:SystemTrack,id:String=row.mediaId,auto:Boolean=false):MediaItem {
         val metadata=MediaMetadata.Builder().setTitle(row.track.title).setArtist(row.track.artist).setAlbumTitle(row.track.album)
             .setIsPlayable(true).setIsBrowsable(false).setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
         // Device entries never expose remote artwork, even while online.
-        if(!row.localOnly)metadata.setArtworkUri(row.track.artwork?.let(Uri::parse))
-        return MediaItem.Builder().setMediaId(row.mediaId).setMediaMetadata(metadata.build()).build()
+        if(!row.localOnly)metadata.setArtworkUri(if(auto)graph.session.capture()?.let {graph.autoArtwork.uri(it,row.track.artwork)} else row.track.artwork?.let(Uri::parse))
+        return MediaItem.Builder().setMediaId(id).setMediaMetadata(metadata.build()).build()
     }
     private fun request(row:SystemTrack):MediaItem {
         graph.rememberTracks(listOf(row.track))
@@ -1626,5 +1714,5 @@ class SoundQLibraryService : MediaLibraryService() {
     private fun <T:Any> libraryRead(block:suspend ()->LibraryResult<T>):ListenableFuture<LibraryResult<T>> = future<LibraryResult<T>> {
         try {block()}catch(_:IllegalArgumentException){LibraryResult.ofError<T>(SessionError.ERROR_BAD_VALUE)}catch(_:Exception){LibraryResult.ofError<T>(SessionError.ERROR_PERMISSION_DENIED)}
     }
-    companion object {const val START_CONTEXT="soundq.context.start";const val LIKE="soundq.library.like.";const val UNDO="soundq.queue.undo";const val LIBRARY="soundq:library";const val DEVICE="soundq:device";const val JAM_ADMIT="soundq.jam.admit";const val APPLY_ARRANGEMENT="soundq.arrangement.apply";const val RETURN_SOURCES="soundq.arrangement.sources";const val PLAY_MIX="soundq.mix.play"}
+    companion object {const val SKIP_BACK="soundq.skip.back15";const val SKIP_FORWARD="soundq.skip.forward15";private const val SKIP_MS=15_000L;const val START_CONTEXT="soundq.context.start";const val LIKE="soundq.library.like.";const val UNDO="soundq.queue.undo";const val LIBRARY=AutoLibrary.LIBRARY;const val DEVICE=AutoLibrary.DOWNLOADS;const val JAM_ADMIT="soundq.jam.admit";const val APPLY_ARRANGEMENT="soundq.arrangement.apply";const val RETURN_SOURCES="soundq.arrangement.sources";const val PLAY_MIX="soundq.mix.play"}
 }

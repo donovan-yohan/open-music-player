@@ -20,22 +20,24 @@ internal class ScopedArtworkLoader(private val graph:AppGraph):BitmapLoader,Auto
     override fun decodeBitmap(data:ByteArray):ListenableFuture<Bitmap> = executor.submit<Bitmap> {decode(data)}
     override fun loadBitmap(uri:Uri):ListenableFuture<Bitmap> {
         val scope=graph.session.capture() ?: return Futures.immediateFailedFuture(SafeFailure(SafeFailure.Reason.Retired))
-        return executor.submit<Bitmap> {
-            graph.session.checkRemote(scope)
-            if(!SoundQApi.safeMediaUrl(uri.toString()))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
-            val archived=CaaArtworkRef.of(uri.toString())
-            if(archived!=null) {
-                val data=CaaArtworkRead(graph.mediaClient).use {it.load(archived) {graph.session.remoteCurrent(scope)}}
-                    ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
-                return@submit decode(data)
-            }
-            try {
-                graph.mediaClient.newBuilder().addNetworkInterceptor {chain ->graph.session.checkRemote(scope);require(chain.request().header("Authorization")==null);chain.proceed(chain.request())}.build().newCall(Request.Builder().url(uri.toString()).build()).execute().use {response ->
-                    if(!response.isSuccessful||response.body.source().request(4_000_001))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
-                    val bitmap=decode(response.body.bytes());graph.session.checkRemote(scope);bitmap
-                }
-            } catch(error:SafeFailure) {throw error} catch(_:Exception) {throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}
+        return executor.submit<Bitmap> {load(scope,graph.autoArtwork.source(uri) ?: uri)}
+    }
+    /** Blocking read for a scope the caller already captured. */
+    fun load(scope:AccountScope,uri:Uri):Bitmap {
+        graph.session.checkRemote(scope)
+        if(!SoundQApi.safeMediaUrl(uri.toString()))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+        val archived=CaaArtworkRef.of(uri.toString())
+        if(archived!=null) {
+            val data=CaaArtworkRead(graph.mediaClient).use {it.load(archived) {graph.session.remoteCurrent(scope)}}
+                ?: throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+            return decode(data)
         }
+        return try {
+            graph.mediaClient.newBuilder().addNetworkInterceptor {chain ->graph.session.checkRemote(scope);require(chain.request().header("Authorization")==null);chain.proceed(chain.request())}.build().newCall(Request.Builder().url(uri.toString()).build()).execute().use {response ->
+                if(!response.isSuccessful||response.body.source().request(4_000_001))throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
+                val bitmap=decode(response.body.bytes());graph.session.checkRemote(scope);bitmap
+            }
+        } catch(error:SafeFailure) {throw error} catch(_:Exception) {throw SafeFailure(SafeFailure.Reason.AudioUnavailable)}
     }
     private fun decode(data:ByteArray):Bitmap {
         if(data.size>4_000_000)throw SafeFailure(SafeFailure.Reason.AudioUnavailable)
