@@ -3733,9 +3733,7 @@ class NativeSuccessorJournalTest {
             do {
                 // Once close has acknowledged on Main, the owner can already be quitting.
                 // Main still needs pumping for any subsequent grant settlement.
-                if (!player.nativeReleased.isDone) {
-                    ownerThread.looper?.let { shadowOf(it).idleFor(Duration.ofMillis(50)) }
-                }
+                player.pumpOwner(ownerThread.looper, Duration.ofMillis(50))
                 shadowOf(Looper.getMainLooper()).idle()
                 if (predicate()) return
                 Thread.sleep(5) // real repository IO is not a shadow looper
