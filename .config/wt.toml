@@ -1,0 +1,17 @@
+# Worktrunk (https://worktrunk.dev) shortcuts for this repo. Run `wt <name>`.
+# Shared words, the same in every project: setup, check, run.
+# `wt new`, `wt tidy-preview` and `wt tidy` come from the user config.
+
+[pre-remove]
+# Take this checkout's emulator, backend and test data with it.
+live = "python3 scripts/android-live down"
+
+[aliases]
+# See a change in the real app: wt run, then wt drive tap:Discover ...
+run = "python3 scripts/android-live up && python3 scripts/android-live app"
+drive = "python3 scripts/android-live do {{ args }}"
+stop = "python3 scripts/android-live down"
+# Tests and lint by component: wt check backend, wt check android-product
+check = "scripts/test {{ args }} && scripts/lint {{ args }}"
+# Which gates this branch needs.
+gates = "python3 scripts/agentic-cycle --base origin/{{ default_branch }} {{ args }}"

@@ -26,6 +26,7 @@ domain concept moves or a new production harness becomes canonical.
 | Local stack | `docker-compose*.yml`, `scripts/local-low-memory.sh` | Postgres, Redis, MinIO, backend/analyzer dogfood services, worker-free backend test dependencies | `scripts/dev`, `scripts/dev test-infra`, `scripts/smoke`, `scripts/smoke e2e` |
 | Protected dogfood database | `backend/internal/db/environment.go`, `backend/internal/db/testguard.go`, `scripts/local-low-memory.sh`, `scripts/dogfood-backup.sh`, `scripts/tests/`, `deploy/README.md` | Single-row `omp_environment` marker plus the refusals it drives: truncating integration-test helpers stop on a protected DSN port or marker, `clean` refuses `down -v` on a protected compose project, and `dogfood-backup.sh` handles `pg_dump -Fc` retention and guarded restore. Escape hatches are `OMP_ALLOW_PROTECTED_DB_TESTS`, `OMP_ALLOW_PROTECTED_STACK_TEARDOWN`, `OMP_ALLOW_PROTECTED_DB_RESTORE` | `go -C backend test ./internal/db -run Protected`, `scripts/lint delivery` |
 | Android dogfood | `scripts/dogfood-android`, `docs/ANDROID_PR_ARTIFACTS.md` | Debug APK build/install evidence for physical-device playback checks | `scripts/dogfood-android build`, `scripts/dogfood-android all` |
+| Android live check | `scripts/android-live`, `docs/ANDROID_LIVE.md` | The real app on an emulator the tool creates, against a throwaway low-memory backend over private Tailscale HTTPS; scripted taps, video and frame sheets | `scripts/android-live up`, `scripts/android-live app`, `scripts/test-android-live.py` |
 | Delivery harness | `AGENTS.md`, `docs/context-map.md`, `docs/agentic-delivery.md`, `docs/adr/0002-agentic-delivery-harness.md`, `.github/`, `scripts/agentic-harness`, `scripts/agentic-cycle`, `scripts/release-audit` | Agent handoff map, CI wiring, PR evidence, adversarial doctrine-vs-harness review, exact-head gates, release audits, scaffold drift checks | `scripts/agentic-harness`, `scripts/agentic-cycle`, `scripts/release-audit`, `scripts/lint delivery` |
 | Architecture decisions | `docs/adr/` | Durable decisions and consequences for hard-to-reverse seams | `scripts/agentic-harness` |
 
@@ -401,6 +402,7 @@ domain concept moves or a new production harness becomes canonical.
 | Download/worker smoke | `scripts/smoke e2e` | Enables Redis/worker path and writes evidence under `/tmp`. |
 | Android APK evidence | `scripts/dogfood-android build` | Builds the native APK with explicit API/source/build markers; see `android/README.md`. |
 | Android device dogfood | `scripts/dogfood-android all` | Separately authorized native build/install, explicit target and compatible signer, private installed-byte receipt. Never automatic qualification or Flutter migration. |
+| Android live check | `scripts/android-live do --record NAME STEP...` | Drives and records the signed-in app against real YouTube and SoundCloud. Never selects a phone. |
 | Full local confidence | `scripts/lint && scripts/test && scripts/build` | Heavy because Flutter build can invoke Gradle. |
 
 ## Updating This Map

@@ -499,6 +499,7 @@ def check_python_syntax(files: list[Path]) -> None:
             "scripts/agentic-cycle",
             "scripts/release-audit",
             "scripts/android-product",
+            "scripts/android-live",
         }:
             continue
         try:

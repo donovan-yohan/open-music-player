@@ -1,10 +1,10 @@
 name: Native Clients
 on:
   pull_request:
-    paths: ['native/**', 'android/**', 'client/native/**', 'scripts/native-client', 'scripts/android-product', 'scripts/test-android-product.py', 'scripts/test-native-publication.py', 'scripts/check-native-payload.py', 'scripts/test', 'scripts/lint', 'scripts/build', 'scripts/agentic-cycle', 'scripts/agentic-harness', 'scripts/dogfood-android', '.github/workflows/ci.yml', '.github/workflows/nightly-apk.yml', '.github/workflows/native-clients.yml']
+    paths: ['native/**', 'android/**', 'client/native/**', 'scripts/native-client', 'scripts/android-product', 'scripts/test-android-product.py', 'scripts/android-live', 'scripts/test-android-live.py', 'scripts/test-native-publication.py', 'scripts/check-native-payload.py', 'scripts/test', 'scripts/lint', 'scripts/build', 'scripts/agentic-cycle', 'scripts/agentic-harness', 'scripts/dogfood-android', '.github/workflows/ci.yml', '.github/workflows/nightly-apk.yml', '.github/workflows/native-clients.yml']
   push:
     branches: [main]
-    paths: ['native/**', 'android/**', 'client/native/**', 'scripts/native-client', 'scripts/android-product', 'scripts/test-android-product.py', 'scripts/test-native-publication.py', 'scripts/check-native-payload.py', 'scripts/test', 'scripts/lint', 'scripts/build', 'scripts/agentic-cycle', 'scripts/agentic-harness', 'scripts/dogfood-android', '.github/workflows/ci.yml', '.github/workflows/nightly-apk.yml', '.github/workflows/native-clients.yml']
+    paths: ['native/**', 'android/**', 'client/native/**', 'scripts/native-client', 'scripts/android-product', 'scripts/test-android-product.py', 'scripts/android-live', 'scripts/test-android-live.py', 'scripts/test-native-publication.py', 'scripts/check-native-payload.py', 'scripts/test', 'scripts/lint', 'scripts/build', 'scripts/agentic-cycle', 'scripts/agentic-harness', 'scripts/dogfood-android', '.github/workflows/ci.yml', '.github/workflows/nightly-apk.yml', '.github/workflows/native-clients.yml']
 permissions:
   contents: read
 jobs:
@@ -46,6 +46,7 @@ jobs:
       - name: Check native publication tooling
         run: |
           python3 -B scripts/test-android-product.py
+          python3 -B scripts/test-android-live.py
           python3 -B scripts/test-native-publication.py
           python3 -B scripts/check-native-payload.py
           python3 -B android/ci/test-compose-robolectric.py

@@ -132,7 +132,7 @@ def is_test_path(path: str) -> bool:
 def components_for(files: Iterable[str]) -> set[str]:
     components: set[str] = set()
     for path in files:
-        if path.startswith("android/") or path in {"scripts/android-product", "scripts/test-android-product.py", "scripts/check-native-payload.py", "scripts/test-native-publication.py"}:
+        if path.startswith("android/") or path in {"scripts/android-product", "scripts/test-android-product.py", "scripts/android-live", "scripts/test-android-live.py", "scripts/check-native-payload.py", "scripts/test-native-publication.py"}:
             components.add("android-product")
         elif path.startswith("native/"):
             components.add("native")
