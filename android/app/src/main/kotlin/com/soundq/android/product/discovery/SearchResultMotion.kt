@@ -65,10 +65,12 @@ private fun Modifier.grown(fraction:()->Float)=clipToBounds().layout {measurable
     private val growing=mutableMapOf<String,Animatable<Float,AnimationVector1D>>()
     val started=Channel<Animatable<Float,AnimationVector1D>>(Channel.UNLIMITED)
 
+    /** Safe to call on every composition. A row counts as an arrival only once. */
     fun admit(results:DiscoveryResults?,visible:List<DiscoveryResultRow>,animate:Boolean) {
         if(results==null) {known.clear();return}
         val arrived=visible.filter {it.key !in known}
         results.items.mapTo(known) {it.key}
+        arrived.mapTo(known) {it.key}
         if(!animate||arrived.isEmpty())return
         val growth=Animatable(0f)
         // Later rows start below the screen. At full height they are not composed early.
@@ -84,7 +86,7 @@ private fun Modifier.grown(fraction:()->Float)=clipToBounds().layout {measurable
     val arrivals=remember(view,state.draft) {SearchArrivals(state.results?.items.orEmpty().map {it.key})}
     val motion=SoundQ.motion
     val hadRows=remember(arrivals) {booleanArrayOf(state.items.isNotEmpty())}
-    remember(arrivals,state.results,state.resultType) {arrivals.admit(state.results,state.items,!motion.reduced)}
+    arrivals.admit(state.results,state.items,!motion.reduced)
     SideEffect {
         // The list follows its top row. Without this it would follow a loading row and hide the results above it.
         if(!hadRows[0]&&state.items.isNotEmpty()&&scroll.firstVisibleItemIndex==0&&scroll.firstVisibleItemScrollOffset==0)scroll.requestScrollToItem(0)
