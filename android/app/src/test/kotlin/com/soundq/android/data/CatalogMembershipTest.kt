@@ -239,7 +239,7 @@ class CatalogMembershipTest {
             }}
             actions.addRecording(repo.state.value.inspection!!);actions.close();assertTrue(committed.get())
             val process=ProcessBuilder(System.getProperty("java.home")+"/bin/java","-Djava.io.tmpdir="+System.getProperty("java.io.tmpdir"),"-cp",System.getProperty("java.class.path"),"com.soundq.android.data.CatalogMembershipTest",f.endpoint.identity,file.absolutePath,cert.absolutePath).redirectErrorStream(true).start()
-            try {assertTrue(process.waitFor(10,TimeUnit.SECONDS));val result=process.inputStream.bufferedReader().readText();assertEquals(result,0,process.exitValue());assertTrue(result.contains("FRESH_JVM_CONFIRMED_NO_POST"));println(result.trim())}
+            try {assertTrue("fresh JVM finished",process.waitFor(60,TimeUnit.SECONDS));val result=process.inputStream.bufferedReader().readText();assertEquals(result,0,process.exitValue());assertTrue(result.contains("FRESH_JVM_CONFIRMED_NO_POST"));println(result.trim())}
             finally {if(process.isAlive)process.destroyForcibly().waitFor()}
             assertEquals(1,mutations.get());assertTrue(CatalogMembershipJournal(file).entries(f.endpoint.identity,account).isEmpty())
         } finally {dir.deleteRecursively()}

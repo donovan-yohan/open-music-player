@@ -76,7 +76,8 @@ See `docs/context-map.md` for the fuller map and harness table.
   `python3 scripts/android-product check` for all three. Explicit SDK/JDK,
   private Gradle home, temporary root and API/build identity are required.
   `python3 scripts/android-product preflight` verifies setup without compilation.
-  CI `Native Clients / Android Compose product` uploads debug/test APKs only.
+  CI runs tests and lint side by side in `Native Clients`. `Android Package` builds
+  debug/test APKs when native code or the build changes; main's `nightly-apk` runs it all.
   This does not alter signed3-image production qualification or authorize install.
 - Build checks: `scripts/build client` selects native Android. Flutter Android is
   deprecated; explicit recovery uses `scripts/build client-flutter-android-legacy`.

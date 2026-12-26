@@ -84,7 +84,7 @@ class DiscoveryPreviewHandoffTest {
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
             do {
                 if (advanceOwner) {
-                    ownerLooper?.let { Shadows.shadowOf(it).idleFor(Duration.ofMillis(25)) }
+                    player.pumpOwner(ownerLooper, Duration.ofMillis(25))
                 }
                 Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(25))
                 if (predicate()) return

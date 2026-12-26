@@ -67,8 +67,8 @@ then performs the separately documented host JNI fixture, unit, assembly and
 Android lint gates. A Gradle dry run only validates configuration/task selection;
 `BUILD SUCCESSFUL` with `SKIPPED` tasks does not mean compilation or tests passed.
 
-Native Clients CI uploads only named debug/test APKs and bounded test/lint
-reports as workflow artifacts. Native Clients and nightly APK share a GitHub
+Android Package uploads only named debug/test APKs, and Native Clients only
+bounded test/lint reports, as workflow artifacts. Native Clients and nightly APK share a GitHub
 Actions cache containing only the pinned Compose Robolectric dependencies.
 Only `main` saves a verified tree. Both jobs recheck the full inventory, sizes
 and SHA-512 digests before passing the restored path to Gradle. A cold miss

@@ -136,7 +136,7 @@ In the browser, verify:
 
 ## Android PR APK artifact flow
 
-Android artifacts now come from **Native Clients / Android Compose product**,
+Android artifacts now come from **Android Package** and main's **nightly-apk**,
 not **Client (Flutter)**. Flutter Android is deprecated; Flutter web/desktop/shared
 checks remain supported. See [`ANDROID_PR_ARTIFACTS.md`](ANDROID_PR_ARTIFACTS.md)
 for native PR/nightly names, synthetic public endpoints, explicitly configured

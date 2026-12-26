@@ -100,7 +100,7 @@ class PlaylistManagementBoundaryTest {
     }
     @Test fun heldRecoveryAccountReplacementCannotPublishIntoReplacementDetail() {
         HttpsFixture().use {f ->
-            val (session,detail,owner)=setup(f);val actions=PlaylistManagementActions(owner){it()}
+            val (session,detail,owner)=setup(f);var enqueue:(()->Unit)->Unit={it()};val actions=PlaylistManagementActions(owner){enqueue(it)}
             f.reply("{}",503);actions.rename(actions.capture()!!,"New")
             val entered=CountDownLatch(1);val release=CountDownLatch(1)
             f.server.dispatcher=object:Dispatcher(){override fun dispatch(request:RecordedRequest):MockResponse {
@@ -108,9 +108,12 @@ class PlaylistManagementBoundaryTest {
             }}
             val pool=Executors.newSingleThreadExecutor()
             try {
-                val task=pool.submit{actions.recover()};assertTrue(entered.await(3,TimeUnit.SECONDS))
+                // Queue the read as the app does. Run inline it holds the repository, and the account cannot change under it.
+                var task:java.util.concurrent.Future<*>?=null;enqueue={work->task=pool.submit(work)}
+                actions.recover();assertTrue(entered.await(3,TimeUnit.SECONDS))
                 session.revoke();check(session.accept(session.beginIntent(),SecretTokens("other-a","other-r","other")))
                 owner.retire();detail.retire();val replacement=owner.state.value
+                assertFalse("recovery is still in flight",task!!.isDone)
                 release.countDown();task.get(5,TimeUnit.SECONDS)
                 assertSame(replacement,owner.state.value);assertNull(detail.state.value.detail)
                 assertEquals(3,f.server.requestCount)
