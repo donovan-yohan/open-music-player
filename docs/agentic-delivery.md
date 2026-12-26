@@ -61,7 +61,9 @@ Use this rerun policy when the head changes:
 CI keeps the `Delivery Harness` required on every PR to `main`. Product jobs
 are skipped only when `PR CI Scope` verifies that the tested merge differs from
 its first parent solely by content edits to the exact documentation and
-release-audit paths in `scripts/ci_pr_scope.py`. The tested base supplies the
+release-audit paths in `scripts/ci_pr_scope.py`, or by ordinary file additions,
+edits and deletions under `android/`, with or without those edits. Android
+changes keep their own `Native Clients` checks. The tested base supplies the
 selector. Missing history or policy, other files, and path/type/mode changes
 run the full suite. A failed scope job also fails `Delivery Harness` and does
 not suppress product jobs. Job skips are not product test passes. Pushes to

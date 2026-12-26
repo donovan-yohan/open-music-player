@@ -19,8 +19,12 @@ DELIVERY_FILES = {
     b"docs/adr/0002-agentic-delivery-harness.md": b"100644",
     b"scripts/release-audit": b"100755",
 }
+# The Compose app has its own workflows. Nothing the other suites build or test reads this folder.
+ANDROID = b"android/"
+REGULAR = {b"100644", b"100755"}
+ABSENT = b"000000"
 SHA = re.compile(r"[0-9a-f]{40}")
-MODIFIED = re.compile(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} M")
+CHANGE = re.compile(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} ([AMD])")
 
 
 def git(*args):
@@ -52,11 +56,21 @@ def classify(event, merge, head):
     records = changes.split(b"\0")
     if records[-1] != b"" or len(records) < 3 or len(records) % 2 != 1:
         return "full", "empty or invalid Git change list"
+    android = False
     for metadata, path in zip(records[:-1:2], records[1:-1:2]):
-        modified = MODIFIED.fullmatch(metadata)
+        change = CHANGE.fullmatch(metadata)
+        if change is None:
+            return "full", "change is not an ordinary file edit"
+        before, after, kind = change.groups()
         mode = DELIVERY_FILES.get(path)
-        if mode is None or modified is None or modified.groups() != (mode, mode):
-            return "full", "change is not a content edit to an allowlisted delivery file"
+        if mode is not None and (before, after, kind) == (mode, mode, b"M"):
+            continue
+        if path.startswith(ANDROID) and {before, after} <= REGULAR | {ABSENT}:
+            android = True
+            continue
+        return "full", "change is outside the Android app and the allowlisted delivery files"
+    if android:
+        return "android-only", "all changes are in the Android app, plus any allowlisted delivery files"
     return "delivery-only", "all changes are allowlisted delivery-file edits"
 
 

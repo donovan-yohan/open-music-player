@@ -1001,7 +1001,15 @@ final class _Fixture {
   }
 }
 
+// Nearly every case writes the same few files. Build and check each one once.
+// Return a copy: some cases flip a byte to make a different recording.
+final _waves = <String, Uint8List>{};
 Uint8List _wave(
+        int frames, int rate, int lb, int rb, int lw, int rw, String digest) =>
+    Uint8List.fromList(
+        _waves[digest] ??= _buildWave(frames, rate, lb, rb, lw, rw, digest));
+
+Uint8List _buildWave(
     int frames, int rate, int lb, int rb, int lw, int rw, String digest) {
   final data = ByteData(44 + frames * 4);
   final bytes = data.buffer.asUint8List();

@@ -89,7 +89,7 @@ jobs:
   backend-tests:
     name: Backend tests (${{ matrix.shard }})
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -128,7 +128,7 @@ jobs:
   backend-lint:
     name: Backend lint
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -165,7 +165,7 @@ jobs:
   backend-build:
     name: Backend build and replay
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -193,7 +193,7 @@ jobs:
     name: Backend (Go)
     runs-on: ubuntu-latest
     needs: [pr-scope, backend-tests, backend-lint, backend-build]
-    if: ${{ always() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     steps:
       - name: Require every backend lane to succeed
         env:
@@ -241,7 +241,7 @@ jobs:
   analyzer:
     name: Audio Analyzer (MIR)
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -261,7 +261,7 @@ jobs:
   stems:
     name: Stem Separation (DSP contract)
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -282,7 +282,7 @@ jobs:
   client-vm:
     name: Flutter VM shard ${{ matrix.shard }}
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -320,7 +320,7 @@ jobs:
   client-contracts:
     name: Flutter analysis and fixture contracts
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     outputs:
       web-outcome: ${{ steps.folded-web.outcome }}
@@ -362,16 +362,10 @@ jobs:
       - name: Test opted-in fixture refusal and credential-session isolation
         run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_PERFORMANCE_FIXTURE=true test/performance_fixture_test.dart test/performance_fixture_source_test.dart test/performance_fixture_export_test.dart
 
-      - name: Test default dry Queue DJ and Played ownership
-        run: flutter test --no-pub --concurrency=1 test/signed_queue_core_test.dart test/signed_queue_played_test.dart test/desktop_queue_dj_waveform_test.dart test/signed_queue_eof_test.dart test/macos_signed_queue_prepare_recovery_test.dart
-
-      # The VM shards now exercise the default-on cases. Keep the prior
-      # transport-off controls and test Played's opt-out with DJ still enabled.
+      # The VM shards run the default-on cases, and client-played-off runs
+      # Played's opt-out. This keeps the prior transport-off controls.
       - name: Test ordinary Queue with signed transport disabled
         run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_SIGNED_QUEUE_TRANSPORT=false test/signed_queue_core_test.dart test/signed_queue_played_test.dart test/signed_queue_eof_test.dart test/macos_signed_queue_prepare_recovery_test.dart
-
-      - name: Test dry Queue DJ with Played disabled
-        run: flutter test --no-pub --concurrency=1 --dart-define=SOUNDQ_SIGNED_QUEUE_PLAYED=false test/signed_queue_core_test.dart test/signed_queue_played_test.dart
 
       # On full PRs reuse setup; a contract failure must not hide the web result.
       - name: Build Flutter web (pull request)
@@ -379,6 +373,31 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.flutter-setup.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: scripts/build client-web
+
+  # The same cases as the shards with Played off and DJ still on. They take as
+  # long as a shard, so they do not wait behind analysis.
+  client-played-off:
+    name: Flutter with Played disabled
+    needs: pr-scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          channel: 'stable'
+          cache: true
+
+      - name: Test dry Queue DJ with Played disabled
+        run: flutter test --concurrency=2 --dart-define=SOUNDQ_SIGNED_QUEUE_PLAYED=false test/signed_queue_core_test.dart test/signed_queue_played_test.dart
 
   client-web:
     name: Flutter web build
@@ -401,8 +420,8 @@ jobs:
   # cannot turn this into an implicitly skipped (and therefore green) job.
   client:
     name: Client (Flutter)
-    needs: [pr-scope, client-vm, client-contracts, client-web]
-    if: ${{ always() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    needs: [pr-scope, client-vm, client-contracts, client-played-off, client-web]
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -412,6 +431,7 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           VM_RESULT: ${{ needs.client-vm.result }}
           CONTRACTS_RESULT: ${{ needs.client-contracts.result }}
+          PLAYED_OFF_RESULT: ${{ needs.client-played-off.result }}
           WEB_RESULT: ${{ needs.client-web.result }}
           FOLDED_WEB_OUTCOME: ${{ needs.client-contracts.outputs.web-outcome }}
         run: |
@@ -422,7 +442,7 @@ jobs:
             fi
             WEB_RESULT="$FOLDED_WEB_OUTCOME"
           fi
-          python3 -I -B scripts/ci_flutter.py require "$VM_RESULT" "$CONTRACTS_RESULT" "$WEB_RESULT"
+          python3 -I -B scripts/ci_flutter.py require "$VM_RESULT" "$CONTRACTS_RESULT" "$PLAYED_OFF_RESULT" "$WEB_RESULT"
       - name: Download Flutter VM shard evidence
         uses: actions/download-artifact@v4
         with:
@@ -445,7 +465,7 @@ jobs:
   extension:
     name: Extension (TypeScript)
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -490,7 +510,7 @@ jobs:
   agent-evals:
     name: Agent Search Evals
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
 
     steps:
@@ -535,7 +555,7 @@ jobs:
   local-smoke:
     name: Local Stack Smoke
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'delivery-only') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || !contains(fromJSON('["delivery-only", "android-only"]'), needs.pr-scope.outputs.scope)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
