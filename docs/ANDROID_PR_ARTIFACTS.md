@@ -6,7 +6,10 @@ unit-test and native-readback checks remain. No app or user data is removed.
 
 ## Download a native artifact
 
-1. Open the PR's **Native Clients / Android Compose product** workflow run.
+1. Open the PR's **Android Package** workflow run. It runs when native code or the
+   build changes. For any other branch, start it from **Actions / Android Package /
+   Run workflow**. It only proves the app builds, so check **Native Clients** for
+   the same commit's tests and lint.
 2. Download `soundq-android-compose-<full-commit-sha>-debug` from **Artifacts**.
 3. The application is `app-debug.apk`; `app-debug-androidTest.apk` is only the
    instrumentation test package, not the user application.

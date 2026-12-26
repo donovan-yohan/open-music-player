@@ -133,7 +133,9 @@ class NativeSdkTest(unittest.TestCase):
         self.assertEqual([], list(self.output.iterdir()))
 
     def test_donor_lookup_matches_compose_producer_exactly(self):
-        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/native-clients.yml').read_text()
+        root = Path(__file__).resolve().parents[2] / '.github/workflows'
+        # Main's nightly saves the cache this job borrows from.
+        workflow = (root / 'nightly-apk.yml').read_text() + (root / 'native-preview.yml').read_text()
 
         def step(step_id):
             marker = f'        id: {step_id}\n'

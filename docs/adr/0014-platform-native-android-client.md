@@ -28,7 +28,8 @@ before registered Gradle tests. `scripts/lint android-product` runs Android lint
 `python3 scripts/android-product check`. See `android/README.md` for portable
 prerequisites, private cache ownership, dependency pins and qualification limits.
 
-The Native Clients workflow validates this target and uploads debug artifacts.
+The Native Clients workflow tests and lints this target. Android Package and the
+main nightly upload debug artifacts.
 It does not install applications or change protected production qualification,
 signed3-image releases, updater enrollment, host access or deployment authority.
 No new mandatory protected check is inferred from this ADR.

@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: nightly-apk
+  group: nightly-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       OMP_API_BASE_URL: https://fixture.invalid/api/v1
       OMP_SOURCE_REF: ${{ github.sha }}
       OMP_BUILD_ID: native-nightly-${{ github.run_id }}-${{ github.run_attempt }}
-      CMAKE_BUILD_PARALLEL_LEVEL: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,13 +90,19 @@ jobs:
         with:
           path: ${{ runner.temp }}/compose-robolectric-cache
           key: ${{ steps.compose-robolectric-lookup.outputs.cache-primary-key }}
+      - uses: gradle/actions/setup-gradle@v4
       - name: Check native Android product
         if: success() && steps.compose-robolectric.outcome == 'success'
         env:
           SOUNDQ_COMPOSE_ROBOLECTRIC_STAGE: ${{ steps.compose-robolectric.outputs.stage }}
+          # These are compiled in. Pull requests can only reuse code built with the same values.
+          OMP_SOURCE_REF: ci
+          OMP_BUILD_ID: ci
         run: |
           export PATH="$ANDROID_HOME/cmake/3.22.1/bin:$PATH"
-          python3 scripts/android-product check --init-script ci/compose-robolectric.init.gradle -Pkotlin.compiler.execution.strategy=in-process '-Dorg.gradle.jvmargs=-Xmx3g -XX:ActiveProcessorCount=2'
+          python3 scripts/android-product check --init-script ci/compose-robolectric.init.gradle --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g'
+      - name: Package the checked app with its own identity
+        run: python3 scripts/android-product apk --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process '-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g'
       - name: Upload nightly APK
         uses: actions/upload-artifact@v4
         with:

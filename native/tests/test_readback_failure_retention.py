@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS = (
     ('.github/workflows/ci.yml', 'native-readback-method',
      'native-readback-method', 'client-native-readback-method'),
-    ('.github/workflows/native-clients.yml', 'flutter-native-readback',
+    ('.github/workflows/native-preview.yml', 'flutter-native-readback',
      'flutter-native-readback', 'native-macos-flutter-native-readback'),
 )
 

@@ -21,9 +21,23 @@ class ProductTemporaryDirectoryTest(unittest.TestCase):
         self.root = Path(self.scope.name)
 
     def test_gradle_options_do_not_duplicate_caller_worker_limit(self):
-        self.assertEqual(['--max-workers=1', '--no-daemon'], MODULE['gradle_options']([]))
+        from unittest.mock import patch
+        for cpus, workers in ((None, 1), (1, 1), (4, 2), (18, 4)):
+            with patch('os.cpu_count', return_value=cpus):
+                self.assertEqual([f'--max-workers={workers}', '--no-daemon'], MODULE['gradle_options']([]))
         self.assertEqual(['--max-workers=1', '--no-daemon'], MODULE['gradle_options'](['--max-workers=1', '--no-daemon']))
         self.assertEqual(['--no-daemon', '--max-workers', '1'], MODULE['gradle_options'](['--max-workers', '1']))
+
+    def test_only_selects_the_module_that_declares_the_class(self):
+        tasks = MODULE['test_tasks']
+        self.assertEqual([':app:testDebugUnitTest', ':designsystem:testDebugUnitTest'], tasks(None))
+        self.assertEqual([':app:testDebugUnitTest', '--tests', '*.DraftEditorTest', '--tests', '*.ScopeRaceTest.x'],
+                         tasks(['DraftEditorTest', 'ScopeRaceTest.x']))
+        for name in ('AudioReadRetirementTest', 'QueueModePersistenceExtractedTest', 'DevicePlayExtractedTest'):
+            with self.subTest(name=name):
+                self.assertEqual([':app:testDebugUnitTest', '--tests', '*.' + name], tasks([name]))
+        with self.assertRaisesRegex(ValueError, 'No unit test class named Missing'):
+            tasks(['Missing'])
 
     def test_canonical_owned_directory_is_preserved(self):
         self.assertEqual(str(self.root), CHECK(str(self.root)))

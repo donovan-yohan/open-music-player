@@ -362,6 +362,9 @@ COPY yt-dlp/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py /etc/yt-
 USER appuser
 RUN --network=none --mount=type=bind,source=yt-dlp/check-soundcloud-search.py,target=/tmp/check-soundcloud-search.py \
     python3 -B /tmp/check-soundcloud-search.py
+# Reported by GET /sysinfo. Kept last so a new commit reuses every layer above.
+ARG SOURCE_COMMIT=""
+ENV OMP_SOURCE_COMMIT=$SOURCE_COMMIT
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:8080/health || exit 1

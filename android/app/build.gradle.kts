@@ -4,13 +4,13 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 android {
+    // Test sources take most of a lint run. Pull requests skip them and main checks them.
+    lint { ignoreTestSources = providers.gradleProperty("OMP_LINT_APP_ONLY").isPresent }
     namespace = "com.soundq.android"
     compileSdk = 37
     ndkVersion = "27.1.12297006"
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     testOptions { unitTests.isIncludeAndroidResources = true; unitTests.all {
-        it.maxParallelForks = 1
-        it.jvmArgs("-XX:ActiveProcessorCount=1")
         providers.environmentVariable("SOUNDQ_MIX_HOST_LIBRARY").orNull?.let {path -> it.systemProperty("soundq.mix.library",path)}
         providers.environmentVariable("SOUNDQ_MIX_FIXTURE").orNull?.let {path -> it.systemProperty("soundq.mix.fixture",path)}
         providers.environmentVariable("SOUNDQ_LISTENING_FIXTURE").orNull?.let {path -> it.systemProperty("soundq.listening.fixture",path)}
@@ -48,7 +48,10 @@ android {
 }
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }
 dependencyLocking { lockAllConfigurations() }
-tasks.withType<Test>().configureEach { maxParallelForks=1; maxHeapSize="1536m"; jvmArgs("-XX:ActiveProcessorCount=1", "-Djava.io.tmpdir="+System.getenv("TMPDIR")) }
+// Test classes run in parallel processes, one per Gradle worker. Results are never taken from the
+// build cache: tests read native libraries and fixtures that Gradle does not track as inputs.
+val testForks=minOf(gradle.startParameter.maxWorkerCount,4)
+tasks.withType<Test>().configureEach { outputs.cacheIf {false}; maxParallelForks=testForks; maxHeapSize="1536m"; jvmArgs("-XX:ActiveProcessorCount=1", "-Djava.io.tmpdir="+System.getenv("TMPDIR")) }
 // Compile exact production device-play blocks against host boundary facades in the ordinary unit gate.
 val devicePlayProbe = layout.buildDirectory.dir("generated/device-play-test")
 val queueModesProbe=layout.buildDirectory.dir("generated/queue-mode-persistence-test")

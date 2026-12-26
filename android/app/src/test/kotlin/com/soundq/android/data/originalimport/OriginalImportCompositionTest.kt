@@ -1565,7 +1565,7 @@ class OriginalImportCompositionTest {
     }
 
     internal class Fixture(seedReceipt: Boolean = true) : AutoCloseable {
-        val server = MockWebServer()
+        val server = MockWebServer().apply { serverSocketFactory = com.soundq.android.data.PromptServerSockets }
         private val cert = HeldCertificate.Builder().addSubjectAlternativeName("127.0.0.1").addSubjectAlternativeName("localhost").build()
         private val trust = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         init { server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory()); server.start(InetAddress.getByName("127.0.0.1"), 0) }
