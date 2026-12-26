@@ -37,6 +37,14 @@ class DependencySourcesTest(unittest.TestCase):
             dockerfile,
         )
 
+    def test_release_image_reports_its_source_commit(self):
+        """A renamed build argument would silently turn /sysinfo into "unknown"."""
+        runtime = (ROOT / "backend/Dockerfile").read_text().split(" AS server-runtime", 1)[1]
+        self.assertIn('ARG SOURCE_COMMIT=""\nENV OMP_SOURCE_COMMIT=$SOURCE_COMMIT\n', runtime)
+        self.assertIn("SOURCE_COMMIT=${{ needs.qualify.outputs.sha }}\n",
+                      (ROOT / ".github/workflows/release-image.yml").read_text())
+        self.assertIn('os.Getenv("OMP_SOURCE_COMMIT")', (ROOT / "backend/cmd/server/main.go").read_text())
+
     def test_compose_builds_official_pinned_storage_sources(self):
         """Require verified storage sources without changing the default image."""
         dockerfile = (ROOT / "backend/Dockerfile").read_text()

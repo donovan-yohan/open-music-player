@@ -40,7 +40,9 @@ before promotion. Never automatically restore old database state after new write
 
 Production OTel configuration and store/Collector/query access belong to the
 private infrastructure repo. Public receipt publication is NOT proof that the
-VM was updated or that real telemetry arrived. Initial enrollment and genuine
+VM was updated or that real telemetry arrived. `GET /sysinfo` on the server reports
+the commit it is running; compare it with the latest `deploy-<sha>`. Only release
+images carry a commit, so other builds report `unknown`. Initial enrollment and genuine
 merge-to-guest acceptance remain required before calling the cycle operational.
 
 ## Checks and risks

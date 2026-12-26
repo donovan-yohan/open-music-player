@@ -41,6 +41,8 @@ type Checker struct {
 	redis        *redis.Client
 	storageCheck func(ctx context.Context) error
 	version      string
+	commit       string
+	startedAt    time.Time
 	checkTimeout time.Duration
 }
 
@@ -50,6 +52,8 @@ type CheckerConfig struct {
 	Redis        *redis.Client
 	StorageCheck func(ctx context.Context) error
 	Version      string
+	Commit       string    // Source commit of the running build; empty when not a release image.
+	StartedAt    time.Time // Process start.
 	Timeout      time.Duration
 }
 
@@ -64,6 +68,8 @@ func NewChecker(cfg *CheckerConfig) *Checker {
 		redis:        cfg.Redis,
 		storageCheck: cfg.StorageCheck,
 		version:      cfg.Version,
+		commit:       cfg.Commit,
+		startedAt:    cfg.StartedAt,
 		checkTimeout: timeout,
 	}
 }

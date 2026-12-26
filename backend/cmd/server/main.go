@@ -49,6 +49,8 @@ import (
 
 const version = "1.0.0"
 
+var processStarted = time.Now()
+
 // Release radar uses the existing durable database: Redis's evicting public
 // metadata cache cannot own a daily attempt. Deploy this registered backend
 // path before the automatic native Discover consumer.
@@ -1106,8 +1108,10 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		StorageCheck: func(ctx context.Context) error {
 			return storageClient.Ping(ctx)
 		},
-		Version: version,
-		Timeout: 5 * time.Second,
+		Version:   version,
+		Commit:    os.Getenv("OMP_SOURCE_COMMIT"),
+		StartedAt: processStarted,
+		Timeout:   5 * time.Second,
 	})
 	healthHandler := health.NewHandler(healthChecker)
 

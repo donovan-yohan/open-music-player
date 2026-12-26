@@ -347,6 +347,7 @@ The backend exposes health check endpoints:
 |----------|-------------|
 | `GET /health` | Basic liveness check |
 | `GET /health?deep=true` | Full readiness check (checks DB, Redis, Storage) |
+| `GET /sysinfo` | Running release commit, start time and uptime |
 | `GET /healthz` | Kubernetes liveness probe |
 | `GET /readyz` | Kubernetes readiness probe |
 
