@@ -33,6 +33,9 @@ class ProductTemporaryDirectoryTest(unittest.TestCase):
         self.assertEqual([':app:testDebugUnitTest', ':designsystem:testDebugUnitTest'], tasks(None))
         self.assertEqual([':app:testDebugUnitTest', '--tests', '*.DraftEditorTest', '--tests', '*.ScopeRaceTest.x'],
                          tasks(['DraftEditorTest', 'ScopeRaceTest.x']))
+        for name in ('AudioReadRetirementTest', 'QueueModePersistenceExtractedTest', 'DevicePlayExtractedTest'):
+            with self.subTest(name=name):
+                self.assertEqual([':app:testDebugUnitTest', '--tests', '*.' + name], tasks([name]))
         with self.assertRaisesRegex(ValueError, 'No unit test class named Missing'):
             tasks(['Missing'])
 

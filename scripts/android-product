@@ -48,9 +48,17 @@ def test_tasks(only):
         return list(tests.values())
     chosen = {}
     for name in only:
-        declared = re.compile(rf"^(?:\w+ )*class {re.escape(name.split('.')[0])}\b", re.MULTILINE)
-        modules = [module for module in tests if any(declared.search(path.read_text())
-                   for path in (ANDROID / module / "src/test").rglob("*.kt"))]
+        # The second start matches a class written inside a Python string.
+        declared = re.compile(rf"(?:^|\\n)(?:\w+ )*class {re.escape(name.split('.')[0])}\b", re.MULTILINE)
+
+        def declares(folder):
+            return any(declared.search(path.read_text()) for path in folder.rglob("*")
+                       if path.suffix in (".kt", ".java", ".py"))
+
+        modules = [module for module in tests if declares(ANDROID / module / "src/test")]
+        if not modules and declares(ANDROID / "scripts"):
+            # These scripts generate tests for the app module.
+            modules = ["app"]
         if not modules:
             raise ValueError(f"No unit test class named {name.split('.')[0]}")
         for module in modules:

@@ -180,6 +180,10 @@ class NativePublicationTest(unittest.TestCase):
         options = [re.search(r"android-product \w+ (.+)", "\n".join(step(workflow, name)))[1]
                    for workflow, name in ((native, consume), (nightly, "Check native Android product"))]
         self.assertEqual(*options)
+        # The build cache only helps when main compiles in the same values as a pull request.
+        check = "\n".join(step(nightly, "Check native Android product"))
+        for name in ("OMP_SOURCE_REF", "OMP_BUILD_ID"):
+            self.assertEqual(re.search(rf"{name}: (.+)", native)[1], re.search(rf"{name}: (.+)", check)[1])
         self.assertEqual(step(native, restore), step(nightly, restore))
         self.assertEqual(step(native, lookup), step(nightly, lookup))
         # Pull requests only read the shared cache. Main writes it.

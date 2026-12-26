@@ -5,7 +5,7 @@ name: Android Package
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['client/native/**', 'android/app/src/main/cpp/**', 'android/app/src/main/AndroidManifest.xml', 'android/**/*.gradle.kts', 'android/gradle.properties', 'android/gradle/**', 'scripts/android-product', '.github/workflows/android-package.yml']
+    paths: ['client/native/**', 'android/app/src/main/cpp/**', 'android/app/src/main/AndroidManifest.xml', 'android/**/*.gradle.kts', 'android/gradle.properties', 'android/gradlew', 'android/gradle/**', 'android/**/*.lockfile', 'scripts/android-product', '.github/workflows/android-package.yml']
 permissions:
   contents: read
 concurrency:

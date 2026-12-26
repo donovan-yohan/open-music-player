@@ -15,6 +15,8 @@ android {
 }
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }
 dependencyLocking { lockAllConfigurations() }
+// Compiled code may come from the build cache. Test results never do.
+tasks.withType<Test>().configureEach { outputs.cacheIf { false } }
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

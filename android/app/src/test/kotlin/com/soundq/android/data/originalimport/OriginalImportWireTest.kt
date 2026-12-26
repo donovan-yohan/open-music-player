@@ -1347,6 +1347,7 @@ class OriginalImportWireTest {
             while (true) {
                 server = MockWebServer().apply { serverSocketFactory = com.soundq.android.data.PromptServerSockets }
                 try { return startTls(port, cert) } catch (busy: java.net.BindException) {
+                    server.close()
                     if (System.nanoTime() >= deadline) throw busy
                     Thread.sleep(50)
                 }
