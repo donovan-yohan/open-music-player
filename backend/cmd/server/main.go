@@ -563,6 +563,30 @@ func main() {
 	os.Exit(runServer())
 }
 
+// Share one startup budget across all attempts. Retry only the health GET,
+// never identity validation, queue setup or worker startup.
+func checkStemsStartup(ctx context.Context, client *stems.ServiceClient) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		info, err := client.Info(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			return stems.ValidateInfo(info)
+		}
+		if !errors.Is(err, stems.ErrHealthUnavailable) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w; last probe: %w", ctx.Err(), err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
 func runServer() int { return runServerWithPrivateLibraryFixture(nil) }
 
 func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) int {
@@ -993,17 +1017,8 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 			// Do this before opening the queue or exposing trigger handlers. A
 			// reachable but stale/misconfigured worker would otherwise accept jobs
 			// whose artifact identity this server cannot safely persist.
-			healthCtx, cancelStemsHealth := context.WithTimeout(ctx, 15*time.Second)
-			stemsInfo, healthErr := stemsServiceClient.Info(healthCtx)
-			cancelStemsHealth()
-			if healthErr != nil {
+			if healthErr := checkStemsStartup(ctx, stemsServiceClient); healthErr != nil {
 				log.Error(ctx, "Stem separation unavailable: worker health check failed", map[string]interface{}{
-					"base_url": cfg.StemsBaseURL,
-				}, healthErr)
-				break
-			}
-			if healthErr = stems.ValidateInfo(stemsInfo); healthErr != nil {
-				log.Error(ctx, "Stem separation unavailable: worker identity does not match this server", map[string]interface{}{
 					"base_url": cfg.StemsBaseURL,
 				}, healthErr)
 				break
