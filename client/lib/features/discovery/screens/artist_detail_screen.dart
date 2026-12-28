@@ -38,24 +38,21 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
       _error = null;
     });
 
+    ArtistDetail? artist;
+    String? error;
     try {
-      final artist = await _browseService.getArtist(widget.artistMbid);
-      setState(() {
-        _artist = artist;
-      });
+      artist = await _browseService.getArtist(widget.artistMbid);
     } on ApiException catch (e) {
-      setState(() {
-        _error = e.message;
-      });
-    } catch (e) {
-      setState(() {
-        _error = 'Failed to load artist details';
-      });
-    } finally {
-      setState(() {
-        _isLoading = false;
-      });
+      error = e.message;
+    } catch (_) {
+      error = 'Failed to load artist details';
     }
+    if (!mounted) return;
+    setState(() {
+      _artist = artist;
+      _error = error;
+      _isLoading = false;
+    });
   }
 
   void _navigateToAlbum(String mbid) {
@@ -72,6 +69,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      appBar: _artist == null ? AppBar(title: const Text('Artist')) : null,
       body: _buildBody(),
     );
   }

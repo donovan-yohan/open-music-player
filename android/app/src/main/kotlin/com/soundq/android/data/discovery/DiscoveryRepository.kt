@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -228,7 +229,9 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
                 calls = request.calls, valid = valid)
         } }
         if (response.exceptionOrNull() is NoCatalogSnapshot && valid()) {
-            fallback(request)?.let { search(it); return }
+            // A fast local miss must not send each partial draft to external providers.
+            delay(PROVIDER_TYPING_PAUSE_MS - request.draft.editedAt.elapsedNow().inWholeMilliseconds)
+            if (valid()) fallback(request)?.let { search(it); return }
         }
         settleSearch(request, job) { lane ->
             val page = response.getOrNull()
@@ -323,11 +326,13 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
                         settleSearch(request,worker) {lane->
                             val page=response.getOrNull()
                             val next=offset+(page?.rows?.size ?: 0)
+                            val prior = lane.catalog[type] as? DiscoveryCatalogStatus.Ready
                             val status=when {
-                                page!=null->DiscoveryCatalogStatus.Ready(page.hasMore&&next in 1..1000)
-                                offset>0->DiscoveryCatalogStatus.Ready(hasMore=true,continuationFailed=true)
+                                page!=null->DiscoveryCatalogStatus.Ready(page.hasMore&&next in 1..1000,
+                                    stale=page.stale || offset>0 && prior?.stale==true)
+                                offset>0->checkNotNull(prior).copy(continuationFailed=true)
                                 legacyOk||legacyRows.isNotEmpty()->DiscoveryCatalogStatus.Legacy(partial=!legacyOk)
-                                else->DiscoveryCatalogStatus.Unavailable()
+                                else->DiscoveryCatalogStatus.Unavailable(busy=response.exceptionOrNull() is DiscoveryCatalogBusy)
                             }
                             val catalog=lane.catalog+(type to status)
                             val results=when {
@@ -551,12 +556,19 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
             } catch (e: NoCatalogSnapshot) {
                 if (request.offset != 0 || request.prior.restartReleases) throw e else null
             } else null
-            val next = if (indexed == null) RadarState(RadarPhase.Ready, api.releaseRadar(request.view.scope, ::valid))
-                else {
-                    val merged = if (request.offset == 0) indexed else requireNotNull(request.prior.releases).append(indexed)
-                    if (merged == null) request.prior.copy(error = SafeFailure.Reason.ServiceUnavailable, restartReleases = true)
-                    else RadarState(RadarPhase.Ready, releases = merged)
-                }
+            val next = if (indexed == null) {
+                val page = api.releaseRadar(request.view.scope, ::valid)
+                // An unknown Library match is not evidence that there are no releases.
+                val unavailable = page.coverage.reasons.any { it == "membership_unavailable" || it == "seeds_unavailable" } ||
+                    page.coverage.providerStatus in setOf("unavailable", "timeout")
+                if (page.songs.isEmpty() && unavailable)
+                    RadarState(RadarPhase.Failed, error = SafeFailure.Reason.ServiceUnavailable)
+                else RadarState(RadarPhase.Ready, page)
+            } else {
+                val merged = if (request.offset == 0) indexed else requireNotNull(request.prior.releases).append(indexed)
+                if (merged == null) request.prior.copy(error = SafeFailure.Reason.ServiceUnavailable, restartReleases = true)
+                else RadarState(RadarPhase.Ready, releases = merged)
+            }
             synchronized(this) { if (valid()) { radarRead = null; radarMutable.value = next } }
         }
         catch (error: Exception) { synchronized(this) {

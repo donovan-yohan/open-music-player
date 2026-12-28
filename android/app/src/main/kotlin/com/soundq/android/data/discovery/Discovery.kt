@@ -38,12 +38,13 @@ sealed interface DiscoveryCatalogTarget {
 class DiscoveryDetails internal constructor(internal val scope:AccountScope,val entity:DiscoveryEntity,val target:DiscoveryCatalogTarget,val valid:()->Boolean)
 enum class DiscoveryProvider(val wire:String,val label:String) { YouTube("youtube","YouTube"),SoundCloud("soundcloud","SoundCloud"),MusicBrainz("musicbrainz","MusicBrainz") }
 class SourceResults internal constructor(val query:String,val rows:List<SourceCandidate>,val selection:SourceSession?,val providers:List<ProviderObservation>,val entities:List<DiscoveryEntity> = emptyList())
-internal class DiscoveryCatalogPage(val rows:List<DiscoveryEntity>,val hasMore:Boolean)
+internal class DiscoveryCatalogPage(val rows:List<DiscoveryEntity>,val hasMore:Boolean,val stale:Boolean=false)
+internal class DiscoveryCatalogBusy:Exception()
 internal class DiscoveryCatalogRouteMissing:Exception()
 sealed interface DiscoveryCatalogStatus {
     data object Loading:DiscoveryCatalogStatus
-    class Unavailable internal constructor():DiscoveryCatalogStatus
-    data class Ready(val hasMore:Boolean,val continuationFailed:Boolean=false):DiscoveryCatalogStatus
+    class Unavailable internal constructor(val busy:Boolean=false):DiscoveryCatalogStatus
+    data class Ready(val hasMore:Boolean,val continuationFailed:Boolean=false,val stale:Boolean=false):DiscoveryCatalogStatus
     data class Legacy(val partial:Boolean):DiscoveryCatalogStatus
 }
 sealed interface DiscoveryResultRow {
@@ -115,7 +116,10 @@ internal class DiscoveryCalls {
         calls.forEach {it()}
     }
 }
+internal const val PROVIDER_TYPING_PAUSE_MS = 350L
+
 class DiscoveryDraft internal constructor(val text:String) {
+    internal val editedAt = kotlin.time.TimeSource.Monotonic.markNow()
     internal val source=ImportSource.parse(text)
     internal fun family(type:DiscoveryResultType,unified:Boolean)=when {
         source!=null->SearchFamily.Link
@@ -138,6 +142,18 @@ class SourceImportReceipt internal constructor(val choice:SourceChoice,val decis
 enum class DiscoveryPhase { Idle, Loading, Ready, Failed }
 data class DiscoveryState(val draft:DiscoveryDraft=DiscoveryDraft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val results:DiscoveryResults?=null,val inspected:SourceChoice?=null,val error:SafeFailure.Reason?=null,val expired:Boolean=false,val invalidQuery:Boolean=false,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val canBack:Boolean=false,val recent:List<String> = emptyList(),internal val pendingProviders:Boolean=false,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),internal val searchActive:Boolean=false,
     internal val catalogFirst:Boolean=false, internal val uploadsOnly:Boolean=false) {
+    internal val confirmedEmpty: Boolean get() {
+        val page = results ?: return false
+        if (phase != DiscoveryPhase.Ready || items.isNotEmpty()) return false
+        val songsComplete = !pendingProviders && page.providers.all { it.status == "ok" }
+        fun complete(status: DiscoveryCatalogStatus) = status is DiscoveryCatalogStatus.Ready ||
+            status is DiscoveryCatalogStatus.Legacy && !status.partial
+        return when (resultType) {
+            DiscoveryResultType.All -> songsComplete && catalog.values.all(::complete)
+            DiscoveryResultType.Song -> songsComplete
+            else -> catalog[resultType]?.let(::complete) ?: page.providers.all { it.status == "ok" }
+        }
+    }
     val items:List<DiscoveryResultRow> get()=when {
         resultType==DiscoveryResultType.All->results?.mixedItems.orEmpty()
         draft.source!=null->results?.items.orEmpty()

@@ -1,6 +1,7 @@
 package com.soundq.android.data
 
 import com.soundq.android.data.discovery.*
+import kotlinx.serialization.json.*
 import mockwebserver3.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -158,6 +159,70 @@ class IndexedDiscoverTest {
         }
     }
 
+    @Test fun personalReleasesCanUseTheServerBudgetAfterAnUnpublishedIndex() = HttpsFixture().use { f ->
+        val limits = ConcurrentLinkedQueue<Int>()
+        val client = f.client.newBuilder().readTimeout(1, TimeUnit.SECONDS)
+            .addNetworkInterceptor { chain ->
+                limits.add(chain.readTimeoutMillis())
+                chain.proceed(chain.request())
+            }.build()
+        val repo = repository(SoundQApi(f.catalogApi().session, client)); val route = repo.open()!!
+        repo.showRadar(route) { true }
+        f.server.enqueue(unavailable(404))
+        f.server.enqueue(MockResponse.Builder().headersDelay(1500, TimeUnit.MILLISECONDS)
+            .body(javaClass.getResource("/release-radar-wire.json")!!.readText()).build())
+        repo.loadRadar(repo.claimRadar(route, automatic = true)!!)
+        assertEquals(RadarPhase.Ready, repo.radar.value.phase)
+        assertEquals("Synthetic newest song", repo.radar.value.page!!.songs.single().title)
+        assertEquals("/api/v1/catalog/releases", f.server.takeRequest().url.encodedPath)
+        val personal = f.server.takeRequest()
+        assertEquals("/api/v1/me/discovery/releases", personal.url.encodedPath)
+        assertEquals("recording-radar-v2", personal.headers["X-SoundQ-Radar-Policy"])
+        assertEquals(listOf(1000, 20000), limits.toList())
+    }
+
+    @Test fun aMissingLibraryCheckIsRetryableNotAnEmptyReleaseList() = HttpsFixture().use { f ->
+        val repo = repository(f.catalogApi()); val route = repo.open()!!
+        repo.showRadar(route) { true }
+        val good = javaClass.getResource("/release-radar-wire.json")!!.readText()
+        val page = Json.parseToJsonElement(good).jsonObject
+        val coverage = page.getValue("coverage").jsonObject
+        fun withoutSongs(reasons: List<String>, owned: Int?) = JsonObject(page + mapOf(
+            "items" to JsonArray(emptyList()),
+            "coverage" to JsonObject(coverage + mapOf(
+                "partial" to JsonPrimitive(reasons.isNotEmpty()),
+                "reasons" to JsonArray(reasons.map { JsonPrimitive(it) }),
+                "ownedExcluded" to JsonPrimitive(owned),
+                "returned" to JsonPrimitive(0),
+            )),
+        )).toString()
+        f.server.enqueue(unavailable(404)); f.reply(withoutSongs(listOf("membership_unavailable"), null))
+        repo.loadRadar(repo.claimRadar(route, automatic = true)!!)
+        assertEquals(RadarPhase.Failed, repo.radar.value.phase)
+        assertNull(repo.radar.value.page)
+        assertNull(repo.claimRadar(route, automatic = true))
+        f.server.enqueue(unavailable(404)); f.reply(good)
+        repo.loadRadar(repo.claimRadar(route, refresh = true)!!)
+        assertEquals(RadarPhase.Ready, repo.radar.value.phase)
+        assertEquals("Synthetic newest song", repo.radar.value.page!!.songs.single().title)
+        f.server.enqueue(unavailable(404)); f.reply(withoutSongs(listOf("seed_limit"), 1))
+        repo.loadRadar(repo.claimRadar(route, refresh = true)!!)
+        assertEquals(RadarPhase.Ready, repo.radar.value.phase)
+        assertTrue(repo.radar.value.page!!.songs.isEmpty())
+        assertEquals(6, f.server.requestCount)
+    }
+
+    @Test fun aFailedDailyReadDoesNotReplayAnImmediateGatewayRetry() = HttpsFixture().use { f ->
+        val repo = repository(f.catalogApi()); val route = repo.open()!!
+        repo.showRadar(route) { true }
+        f.server.enqueue(unavailable(404)); f.server.enqueue(unavailable(503))
+        f.reply(javaClass.getResource("/release-radar-wire.json")!!.readText())
+        repo.loadRadar(repo.claimRadar(route, automatic = true)!!)
+        assertEquals(2, f.server.requestCount)
+        assertEquals(RadarPhase.Failed, repo.radar.value.phase)
+        assertNull(repo.radar.value.page)
+    }
+
     @Test fun absentReleaseIndexStillUsesPersonalRadarButNetworkFailuresDoNotMasqueradeAsEmpty() {
         for (code in listOf(404, 503, 500)) HttpsFixture().use { f ->
             val repo = repository(f.catalogApi()); val route = repo.open()!!
@@ -194,6 +259,27 @@ class IndexedDiscoverTest {
             assertEquals(if (response === old) 5 else 1, f.server.requestCount)
             assertEquals(if (response === old) DiscoveryPhase.Ready else DiscoveryPhase.Failed, repo.state.value.phase)
         }
+    }
+
+    @Test fun unpublishedIndexDoesNotSendPartialDraftsAtLocalSearchSpeed() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val repo = repository(api); val view = repo.open()!!
+        val responses = legacy()
+        val calls = ConcurrentLinkedQueue<Long>()
+        f.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.url.encodedPath.startsWith("/api/v1/discovery/")) calls.add(System.nanoTime())
+                return responses.dispatch(request)
+            }
+        }
+        // Establish the TLS connection with an indexed result first.
+        repo.edit(view, "new"); repo.searchBlocking(view, repo.state.value.draft)
+        assertTrue(calls.isEmpty())
+        val edit = System.nanoTime()
+        repo.edit(view, "ne"); repo.searchBlocking(view, repo.state.value.draft)
+        assertEquals(4, calls.size)
+        val first = TimeUnit.NANOSECONDS.toMillis(calls.min() - edit)
+        assertTrue("provider fallback started after only $first ms", first >= 350L)
     }
 
     @Test fun onlyMissingOrUnpublishedCatalogRestoresOldFlowAndNextDraftSeesUpgrade() {

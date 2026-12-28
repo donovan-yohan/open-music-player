@@ -33,6 +33,69 @@ func requireStartSpacing(t *testing.T, starts []time.Time) {
 	}
 }
 
+func TestProviderBusyHoldsLaterMetadataAcrossClients(t *testing.T) {
+	for _, code := range []int{429, 503} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			withFixtureClock(t, func(t *testing.T) {
+				calls := 0
+				first := time.Now()
+				transport := fixtureTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if calls == 1 {
+						resp := fixtureResponse(code, `{}`)
+						resp.Header = make(http.Header)
+						value := "120"
+						if code == 503 {
+							value = first.Add(2 * time.Minute).UTC().Format(http.TimeFormat)
+						}
+						resp.Header.Set("Retry-After", value)
+						return resp, nil
+					}
+					return fixtureResponse(200, `{"count":0,"offset":0,"artists":[]}`), nil
+				})
+				owner := NewClientWithTransport(nil, transport)
+				if _, err := owner.doRequest(t.Context(), baseURL+"/recording?query=test"); !errors.Is(err, ErrCatalogBusy) || calls != 1 {
+					t.Fatalf("retry escaped hold: calls=%d err=%v", calls, err)
+				}
+				peer := NewClientWithTransport(nil, transport)
+				if _, err := peer.SearchInteractiveArtists(t.Context(), "other", 8, 0); !errors.Is(err, ErrCatalogBusy) || calls != 1 {
+					t.Fatalf("other client escaped hold: calls=%d err=%v", calls, err)
+				}
+				if time.Since(first) >= 4*time.Second {
+					t.Fatal("a busy result outlived the interactive request budget")
+				}
+				time.Sleep(time.Until(first.Add(2 * time.Minute)))
+				page, err := peer.SearchInteractiveArtists(t.Context(), "other", 8, 0)
+				if err != nil || page == nil || page.Stale || len(page.Results) != 0 || calls != 2 {
+					t.Fatalf("did not recover after hold: calls=%d err=%v", calls, err)
+				}
+			})
+		})
+	}
+}
+
+func TestSharedBudgetHonorsGlobalHoldFromISRC(t *testing.T) {
+	withFixtureClock(t, func(t *testing.T) {
+		calls := 0
+		client := NewClientWithTransport(nil, fixtureTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			res := fixtureResponse(503, `{}`)
+			res.Header.Set("X-RateLimit-Zone", "global")
+			res.Header.Set("Retry-After", "120")
+			return res, nil
+		}))
+		_, err := client.PlayAlongISRCs(t.Context(), fixtureRecordingID)
+		var hold *ISRCBackoff
+		if !errors.As(err, &hold) || hold.RetryAfter != "120" {
+			t.Fatalf("missing worker hold: %v", err)
+		}
+		_, err = client.SearchInteractiveAlbums(t.Context(), "another", 8, 0)
+		if !errors.Is(err, ErrCatalogBusy) || calls != 1 {
+			t.Fatalf("global hold lost across lookups: err=%v calls=%d", err, calls)
+		}
+	})
+}
+
 func TestRequestBudgetIncludesRedirectDispatch(t *testing.T) {
 	var mu sync.Mutex
 	var starts []time.Time

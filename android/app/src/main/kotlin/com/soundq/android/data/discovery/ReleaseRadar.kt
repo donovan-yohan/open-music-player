@@ -32,7 +32,7 @@ class RadarSong internal constructor(val recording:RecordingMbid,val title:Strin
  val artwork:CaaArtworkRef? get()=releaseGroupMbid?.let {CaaArtworkRef.Group(it)} ?: releaseMbid?.let {CaaArtworkRef.Edition(it)}
 }
 class RadarCoverage internal constructor(val partial:Boolean,val reasons:List<String>,val providerStatus:String,val serverEvents:Int?,val seedsAvailable:Int?,val seedsSelected:Int,val unresolvedSeedTracks:Int?,val unlinkedLibraryTracks:Int?,val pagesFetched:Int,val knownTotal:Int?,val retrieved:Int,val deduped:Int,val dateRejected:Int,val identityRejected:Int,val ownedExcluded:Int?,val returned:Int)
-class RadarPage internal constructor(val songs:List<RadarSong>,val coverage:RadarCoverage,val generatedAt:Instant,val selectedArtists:List<ArtistMbid>)
+class RadarPage internal constructor(val songs:List<RadarSong>,val coverage:RadarCoverage,val generatedAt:Instant,val selectedArtists:List<ArtistMbid>,val previousList:Boolean=false)
 enum class RadarPhase { Held,Idle,Loading,Ready,Failed }
 data class RadarState(val phase:RadarPhase=RadarPhase.Held,val page:RadarPage?=null,val error:SafeFailure.Reason?=null,val stale:Boolean=false,val finding:Boolean=false,val visibleCount:Int=5, val releases:CatalogPage?=null,
     internal val restartReleases: Boolean = false)
@@ -105,7 +105,9 @@ object RadarJson {
   if(songs.isNotEmpty())require(owned!=null)
   if("membership_unavailable" in reasons||"seeds_unavailable" in reasons)require(songs.isEmpty())
   if(status!="ok")require(partial||status=="not_requested")
-  RadarPage(songs,RadarCoverage(partial,reasons,status,events,available,count,unresolved,unlinked,pages,total,raw,deduped,rejected,identity,owned,returned),generated,selected)
+  val previous="stale" in o&&bool(o,"stale")
+  if(previous)require(version=="recording-radar-v2"&&songs.isNotEmpty()&&status=="unavailable"&&"provider_unavailable" in reasons)
+  RadarPage(songs,RadarCoverage(partial,reasons,status,events,available,count,unresolved,unlinked,pages,total,raw,deduped,rejected,identity,owned,returned),generated,selected,previous)
  }
  fun membership(o:JsonObject,recording:RecordingMbid):Boolean=parse {require(text(o,"recordingMbid")==recording.value);bool(o,"inLibrary")}
 }

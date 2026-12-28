@@ -142,7 +142,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         val draft=state.draft
         if(draft.text.isNotBlank()&&state.phase==DiscoveryPhase.Idle) {
             delay(when {
-                !state.catalogFirst -> 350L
+                !state.catalogFirst -> PROVIDER_TYPING_PAUSE_MS
                 draft.text.length == 1 -> 150L
                 else -> CATALOG_TYPING_PAUSE_MS
             })
@@ -248,6 +248,15 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("discover-list"),state=scroll) {
         if(shown.invalidQuery)discoverHeader {SoundQFeedback(if (shown.catalogFirst) "Enter up to 160 characters." else "Enter a query up to 512 UTF-8 bytes.",FeedbackKind.Error)}
         indexRows?.error?.let { message -> item { CatalogNotice(message) } }
+        val earlier = shown.catalog.filter { (type, status) ->
+            (shown.resultType == DiscoveryResultType.All || type == shown.resultType) &&
+                status is DiscoveryCatalogStatus.Ready && status.stale
+        }.keys
+        if (earlier.isNotEmpty()) discoverHeader(compact=editingSearch) {
+            val family = earlier.singleOrNull()?.label?.lowercase()
+            Text(if (family == null) "Showing earlier results" else "Showing earlier $family results",
+                style = SoundQ.typography.caption, color = SoundQ.colors.muted)
+        }
         val indexed = if (shown.draft.text.isBlank()) radar.releases else shown.results?.indexed
         indexed?.asOf?.let { stamp ->
             if (stamp <= java.time.Instant.now().minus(48, java.time.temporal.ChronoUnit.HOURS)) {
@@ -292,7 +301,10 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             }
             visibleRadarPage?.let {page->
                 val draft=shown.draft
-                if(page.coverage.providerStatus in setOf("unavailable","timeout"))discoverHeader {SoundQFeedback("Could not update new releases",FeedbackKind.Error)}
+                if (page.previousList) discoverHeader {
+                    SoundQFeedback("Showing the previous release list", FeedbackKind.Notice,
+                        "Last updated ${page.generatedAt.toString().substringBefore('T')} UTC")
+                } else if(page.coverage.providerStatus in setOf("unavailable","timeout"))discoverHeader {SoundQFeedback("Could not update new releases",FeedbackKind.Error)}
                 if(page.songs.isEmpty()&&radar.phase==RadarPhase.Ready)discoverHeader {SoundQFeedback(radarEmptyMessage(page.coverage),FeedbackKind.Empty)}
                 items(page.songs.take(if(showRadarCollection)20 else 5),key={"radar:${it.recording.value}"}) {song->
                     val current={view!=null&&rowSurface?.current()==true&&radarSurfaceOwner?.current()==true&&repository.radarCurrent(view,page,song,draft)}
@@ -352,9 +364,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
         searchLoadingRows(loading,shown)
         shown.results?.let {results->
-            val allCovered=shown.catalog.values.all {it is DiscoveryCatalogStatus.Ready||it is DiscoveryCatalogStatus.Legacy&&!it.partial}&&
-                results.providers.all {it.status=="ok"}
-            if(shown.phase==DiscoveryPhase.Ready&&shown.items.isEmpty()&&(shown.resultType!=DiscoveryResultType.All||allCovered))discoverHeader {
+            if (shown.confirmedEmpty) discoverHeader {
                 val message=when(shown.resultType) {
                     DiscoveryResultType.All->"No matches"
                     DiscoveryResultType.Song->if (shown.catalogFirst) "No songs found" else "No song sources"
@@ -395,7 +405,9 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         shown.catalog.forEach { (type,status)->
             if(shown.resultType==DiscoveryResultType.All||shown.resultType==type) {
                 if(status is DiscoveryCatalogStatus.Unavailable)discoverHeader {
-                    SoundQFeedback("${type.tabLabel} unavailable",FeedbackKind.Error,action="Retry ${type.tabLabel.lowercase()}".takeIf {view!=null},
+                    val title = if (status.busy) "${type.label} search is busy" else "${type.tabLabel} unavailable"
+                    SoundQFeedback(title, if (status.busy) FeedbackKind.Notice else FeedbackKind.Error,
+                        action="Retry ${type.tabLabel.lowercase()}".takeIf {view!=null},
                         onAction={view?.let {model.retryDiscoveryCatalog(it,shown.draft,type,status)}})
                 }
                 if(status is DiscoveryCatalogStatus.Legacy&&status.partial)discoverHeader {

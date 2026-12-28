@@ -221,17 +221,26 @@ func TestStemsProductionCompositionKeepsReadsIndependentOfWorkerAdmission(t *tes
 		t.Fatal("startup must compose the enabled read fallback before wiring the production router")
 	}
 	admission, ok := startup.Body.List[fallbackIndex-1].(*ast.SwitchStmt)
-	if !ok || len(admission.Body.List) == 0 {
+	if !ok || len(admission.Body.List) < 2 {
 		t.Fatal("read fallback must run after the worker admission switch")
 	}
 	first, ok := admission.Body.List[0].(*ast.CaseClause)
 	if !ok || len(first.List) != 1 || source(first.List[0]) != "!cfg.StemsEnabled" {
 		t.Fatal("explicit global off must bypass worker admission")
 	}
+	redis, ok := admission.Body.List[1].(*ast.CaseClause)
+	if !ok || len(redis.List) != 1 || source(redis.List[0]) != "!cfg.RedisEnabled" {
+		t.Fatal("missing Redis must bypass worker admission")
+	}
 	for node := range ast.Preorder(admission) {
 		if clause, ok := node.(*ast.CaseClause); ok && len(clause.List) == 0 {
 			for i, stmt := range clause.Body {
 				if i > 0 && source(stmt) == compose("stemsQueue") && source(clause.Body[i-1]) == "stemsWorkers.Start(ctx)" {
+					guard, ok := clause.Body[0].(*ast.IfStmt)
+					if !ok || guard.Init == nil || source(guard.Init) != "healthErr := checkStemsStartup(ctx, stemsServiceClient)" ||
+						source(guard.Cond) != "healthErr != nil" || len(guard.Body.List) == 0 || source(guard.Body.List[len(guard.Body.List)-1]) != "break" {
+						t.Fatal("failed startup health must exit worker admission before opening the queue")
+					}
 					return
 				}
 			}

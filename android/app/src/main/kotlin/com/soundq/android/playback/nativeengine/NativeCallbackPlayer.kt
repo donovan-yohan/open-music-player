@@ -147,6 +147,8 @@ internal class NativeCallbackPlayer(
     }
     internal val queueShuffleEnabled get() = shuffle
 
+    internal class PreviewHandoffUnavailable : IllegalStateException()
+
     /** Called on Main. Native loads a paused spare deck; old audio remains selected and playing. */
     internal suspend fun prepareDiscoveryPreview(item: MediaItem, input: DiscoveryPreviewInput, scope: AccountScope,
         beforeCommit: (suspend (() -> Boolean) -> Boolean)? = null, firstPlayCurrent: (() -> Boolean)? = null,
@@ -159,7 +161,9 @@ internal class NativeCallbackPlayer(
         }
         val request = PreviewPreparation(input, scope)
         previewPreparation = request
-        cancelNaturalSuccessor()
+        // Catalog audio loads on a separate deck. Keep the Library standby through a failed open.
+        if (input.expected == null || successor?.natural?.destination != NaturalDestination.HiddenRecommendation)
+            cancelNaturalSuccessor()
         val deck = if (ordinaryDeck == 2) 3 else 2
         val generation = maxOf(epoch, sourceSequence) + 2
         sourceSequence = generation
@@ -191,6 +195,21 @@ internal class NativeCallbackPlayer(
             if (input.expected != null && (ready.sourceFrames != input.frames || ready.sourceRate.toLong() != input.sampleRate)) return false
             if (beforeCommit != null && (!beforeCommit(::valid) || !valid())) return false
             if (!owner.controlDeck(deck, 7, volume.toDouble(), ::nativeCurrent) || !valid()) return false
+            if (revokeNaturalSuccessor()) {
+                // The renderer already started B. Keep the sealed preview paused while the
+                // ordinary observer qualifies the receipt and publishes B as the park target.
+                val cut = checkNotNull(successor)
+                val revision = transportRevision
+                fun stillRequested() = valid() && revision == transportRevision && naturalCommands == null
+                val settled = withTimeoutOrNull(2_000) {
+                    while (successor === cut && stillRequested()) delay(10)
+                    true
+                }
+                if (!stillRequested()) throw CancellationException("Preview superseded during handoff")
+                if (settled != true || retainedSuccessor !== cut || cut.natural?.published != true ||
+                    pendingNaturalProjection != null || ordinaryIdentity != cut.identity || activeGrant !== cut.grant ||
+                    selected()?.mediaId != cut.item.mediaId || !assignmentCurrent()) throw PreviewHandoffUnavailable()
+            }
             val previous = preview
             val parked = previous?.queue ?: ParkedQueue(items, index,
                 restoredPark ?: ParkedCursor(position, ended = playback == Player.STATE_ENDED))
@@ -215,7 +234,8 @@ internal class NativeCallbackPlayer(
                 return false
             }
             return true
-        } catch (_: DeckReadinessExpired) {
+        } catch (e: PreviewHandoffUnavailable) { throw e }
+        catch (_: DeckReadinessExpired) {
             if (valid()) throw SafeFailure(SafeFailure.Reason.Network)
             return false
         } catch (e: CancellationException) {

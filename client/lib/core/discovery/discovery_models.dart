@@ -407,6 +407,12 @@ class DiscoveryProviderSummary {
   final int elapsedMs;
   final String? errorMessage;
   final String? errorKind;
+  final Set<String> failedSections;
+
+  // A grouped failure on older servers does not identify the failed lookups.
+  bool unavailableFor(String section) =>
+      status != 'ok' &&
+      (failedSections.isEmpty || failedSections.contains(section));
 
   const DiscoveryProviderSummary({
     required this.provider,
@@ -415,11 +421,20 @@ class DiscoveryProviderSummary {
     required this.elapsedMs,
     this.errorMessage,
     this.errorKind,
+    this.failedSections = const {},
   });
 
   factory DiscoveryProviderSummary.fromJson(Map<String, dynamic> json) {
     final error = json['error'];
+    final failed =
+        error is Map<String, dynamic> ? error['failedSections'] : null;
     return DiscoveryProviderSummary(
+      failedSections: failed is List
+          ? failed
+              .whereType<String>()
+              .where(const {'tracks', 'artists', 'albums'}.contains)
+              .toSet()
+          : const {},
       provider: json['provider'] as String? ?? 'unknown',
       status: json['status'] as String? ?? 'unknown',
       resultCount: json['resultCount'] as int? ?? 0,

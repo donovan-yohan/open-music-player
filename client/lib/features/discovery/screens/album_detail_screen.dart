@@ -95,24 +95,21 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
       _error = null;
     });
 
+    AlbumDetail? album;
+    String? error;
     try {
-      final album = await _browseService.getAlbum(widget.albumMbid);
-      setState(() {
-        _album = album;
-      });
+      album = await _browseService.getAlbum(widget.albumMbid);
     } on ApiException catch (e) {
-      setState(() {
-        _error = e.message;
-      });
-    } catch (e) {
-      setState(() {
-        _error = 'Failed to load album details';
-      });
-    } finally {
-      setState(() {
-        _isLoading = false;
-      });
+      error = e.message;
+    } catch (_) {
+      error = 'Failed to load album details';
     }
+    if (!mounted) return;
+    setState(() {
+      _album = album;
+      _error = error;
+      _isLoading = false;
+    });
   }
 
   Future<void> _addAllToLibrary() async {
@@ -209,6 +206,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      appBar: _album == null ? AppBar(title: const Text('Album')) : null,
       body: _buildBody(),
     );
   }

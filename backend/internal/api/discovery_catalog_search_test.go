@@ -248,7 +248,7 @@ func TestDiscoveryCatalogSearchDoesNotRetryProviderFailure(t *testing.T) {
 	h := discovery.NewHandlersWithAssistAndSelectionStore(discovery.NewService(discovery.ServiceConfig{MusicCatalog: mb}), nil, nil)
 	r := httptest.NewRecorder()
 	h.CatalogSearch(r, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/discovery/catalog?kind=artist&q=Genesis", nil))
-	if r.Code != http.StatusServiceUnavailable || attempts.Load() != 1 || !strings.Contains(r.Body.String(), "CATALOG_UNAVAILABLE") {
+	if r.Code != http.StatusServiceUnavailable || attempts.Load() != 1 || !strings.Contains(r.Body.String(), "CATALOG_UNAVAILABLE") || !strings.Contains(r.Body.String(), `"busy":true`) {
 		t.Fatalf("provider failure: status=%d attempts=%d body=%s", r.Code, attempts.Load(), r.Body.String())
 	}
 }
@@ -270,7 +270,7 @@ func TestDiscoveryCatalogSearchDistinguishesInvalidMetadataFromEmpty(t *testing.
 			h := discovery.NewHandlersWithAssistAndSelectionStore(discovery.NewService(discovery.ServiceConfig{MusicCatalog: mb}), nil, nil)
 			w := httptest.NewRecorder()
 			h.CatalogSearch(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/discovery/catalog?kind=artist&q=Genesis", nil))
-			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.response) {
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.response) || strings.Contains(w.Body.String(), `"busy"`) {
 				t.Fatalf("status=%d body=%s, want %d with %q", w.Code, w.Body.String(), tc.status, tc.response)
 			}
 		})

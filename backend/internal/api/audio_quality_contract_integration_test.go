@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
@@ -314,6 +315,19 @@ func TestIngestAndBackfillExposeStoredObjectFFprobeFactsThroughLibraryAPI(t *tes
 	}
 }
 
+type qualityMinIOStore struct {
+	*storage.Client
+	created string
+}
+
+func (s *qualityMinIOStore) PutDownloadObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
+	if err := s.Client.PutDownloadObject(ctx, key, reader, size, contentType); err != nil {
+		return err
+	}
+	s.created = key
+	return nil
+}
+
 func TestIngestQualityContractAgainstRealMinIO(t *testing.T) {
 	endpoint := os.Getenv("OMP_MINIO_TEST_ENDPOINT")
 	if endpoint == "" {
@@ -341,12 +355,21 @@ func TestIngestQualityContractAgainstRealMinIO(t *testing.T) {
 	trackRepo := db.NewTrackRepository(database)
 	libraryRepo := db.NewLibraryRepository(database)
 	jobID := "quality-minio-" + uuid.NewString()
-	key := "tracks/fixture/" + jobID + ".wav"
-	t.Cleanup(func() { _ = minioClient.DeleteObject(context.Background(), key) })
+	store := &qualityMinIOStore{Client: minioClient}
+	t.Cleanup(func() {
+		if store.created == "" {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := minioClient.DeleteDownloadObject(cleanup, store.created); err != nil {
+			t.Errorf("remove fixture upload: %v", err)
+		}
+	})
 	jobProcessor := processor.New(&processor.ProcessorConfig{
 		TrackRepo:   trackRepo,
 		LibraryRepo: libraryRepo,
-		Storage:     minioClient,
+		Storage:     store,
 	})
 	job := &download.DownloadJob{
 		ID:         jobID,
@@ -358,7 +381,17 @@ func TestIngestQualityContractAgainstRealMinIO(t *testing.T) {
 	if err := jobProcessor.Process(ctx, job, func(int) {}); err != nil {
 		t.Fatalf("ingest fixture through MinIO: %v", err)
 	}
-	reader, info, err := minioClient.GetObject(ctx, key)
+	if job.TrackID == nil || !storage.IsDownloadSourceKey(store.created) {
+		t.Fatal("missing track or acknowledged upload")
+	}
+	track, err := trackRepo.GetByID(ctx, *job.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !track.StorageKey.Valid || track.StorageKey.String != store.created {
+		t.Fatal("ingest did not adopt the uploaded object")
+	}
+	reader, info, err := minioClient.GetObject(ctx, track.StorageKey.String)
 	if err != nil {
 		t.Fatalf("read stored MinIO object: %v", err)
 	}
@@ -373,7 +406,8 @@ func TestIngestQualityContractAgainstRealMinIO(t *testing.T) {
 		t.Fatalf("MinIO library tracks = %d, want 1", len(response.Tracks))
 	}
 	got := response.Tracks[0]
-	if got.SourceURL != "fixture://quality-minio" ||
+	if got.ID != *job.TrackID ||
+		got.SourceURL != "fixture://quality-minio" ||
 		got.FileSizeBytes != info.Size ||
 		got.Codec != codec ||
 		got.BitrateKbps != bitrateKbps ||

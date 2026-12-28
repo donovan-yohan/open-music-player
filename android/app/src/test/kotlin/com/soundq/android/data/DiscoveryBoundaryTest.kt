@@ -21,7 +21,9 @@ class DiscoveryBoundaryTest {
             f.server.enqueue(mockwebserver3.MockResponse.Builder().headersDelay(2,TimeUnit.SECONDS).body(search()).build())
             assertEquals("candidate-1",api.discoverySearch(scope,"海 & music").rows.single().id)
             f.server.enqueue(mockwebserver3.MockResponse.Builder().headersDelay(2,TimeUnit.SECONDS).body("{}").build())
-            val failure=runCatching {api.releaseRadar(scope){true}}.exceptionOrNull() as? SafeFailure
+            // The personal releases GET now also waits on providers. Membership stays an ordinary read.
+            val id=RecordingMbid("123e4567-e89b-12d3-a456-426614174010")
+            val failure=runCatching {api.radarMembership(scope,id){true}}.exceptionOrNull() as? SafeFailure
             assertEquals(SafeFailure.Reason.Network,failure?.reason)
             assertEquals(2,f.server.requestCount)
         }
