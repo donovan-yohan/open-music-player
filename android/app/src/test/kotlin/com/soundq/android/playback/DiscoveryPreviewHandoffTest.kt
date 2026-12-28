@@ -2247,22 +2247,21 @@ class DiscoveryPreviewHandoffTest {
         Station(f)
         f.chooseEnd(EndOfQueue.DiscoveryRadio)
         val rows = f.libraryQueue()
-        val release = CountDownLatch(1)
-        val listener = object : Player.Listener {
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                if (mediaItem?.mediaId?.startsWith(DISCOVERY_PREVIEW_PREFIX) == true) f.hw.holdRendererSnapshot = release
-            }
-        }
-        f.player.addListener(listener)
+        val ordinary = f.hw.identity(0)
+        val pauses = f.hw.pauseRequests
+        // The owner can acknowledge Pause before the media transition listener runs.
+        f.hw.holdPause = true
         try {
             f.finishSong()
-            f.drain("handoff waiting on the old assignment") { f.hw.holdRendererSnapshot === release }
+            f.drain("handoff waiting on the old assignment") {
+                f.hw.pauseRequests > pauses && f.player.parkedQueue != null && f.player.playWhenReady
+            }
+            assertEquals(ordinary, f.hw.identity(0))
             assertTrue(f.hw.played.none { it >= 2 })
             f.chooseEnd(EndOfQueue.Off)
         } finally {
-            f.player.removeListener(listener)
-            f.hw.holdRendererSnapshot = null
-            release.countDown()
+            f.hw.holdPause = false
+            f.hw.applyHeldPause(6000)
         }
         f.drain("handoff settled") { f.hw.empty() || f.hw.played.any { it >= 2 } }
         assertTrue(f.hw.played.none { it >= 2 })
@@ -2349,6 +2348,66 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(1, f.player.currentMediaItemIndex); assertEquals(parked, f.player.currentPosition)
         assertFalse(f.player.playWhenReady); assertNull(f.graph.catalogNow.value)
         assertTrue(f.player.shuffleModeEnabled); assertEquals(Player.REPEAT_MODE_ALL, f.player.repeatMode)
+    }
+
+    @Test fun catalogEndCannotPutTheNewSongBackIntoBuffering() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val advance = checkNotNull(f.player.onCatalogEnd)
+        var installed = false
+        f.player.onCatalogEnd = { occurrence ->
+            val requested = advance(occurrence)
+            assertTrue(requested)
+            // Let the real source check and deck change finish before this callback returns.
+            f.drain("successor installed inside end dispatch") { f.graph.catalogNow.value?.song?.mbid == station.ids[1] }
+            installed = true
+            requested
+        }
+        f.hw.eof(2)
+        f.drain("end dispatch returned") { installed }
+        assertFalse("the old EOF cannot own the new song", f.player.awaitingCatalog)
+        station.staged(1)
+        assertEquals(listOf(1), station.checked.toList())
+        assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+        assertEquals(rows, f.player.parkedQueue!!.items)
+    }
+
+    @Test fun catalogEndCannotPutTheRestoredQueueBackIntoBuffering() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val advance = checkNotNull(f.player.onCatalogEnd)
+        f.player.onCatalogEnd = { occurrence ->
+            val requested = advance(occurrence)
+            assertTrue(requested)
+            f.player.stop()
+            requested
+        }
+        f.hw.eof(2)
+        f.drain("queue restored during end dispatch") { f.hw.empty() && f.player.parkedQueue == null }
+        assertFalse("Stop retired the pending catalog end", f.player.awaitingCatalog)
+        assertEquals(Player.STATE_IDLE, f.player.playbackState)
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertFalse(f.player.playWhenReady)
+    }
+
+    @Test fun catalogPauseInsideEndDispatchWaitsForExplicitResume() = Fixture().use { f ->
+        f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val advance = checkNotNull(f.player.onCatalogEnd)
+        val release = CountDownLatch(1)
+        station.beforeCheck = { check(release.await(10, TimeUnit.SECONDS)) }
+        f.player.onCatalogEnd = { occurrence ->
+            try {
+                advance(occurrence).also { assertTrue(it); f.player.pause() }
+            } finally { release.countDown() }
+        }
+        f.hw.eof(2)
+        f.drain("Pause cancels the standby") { !f.player.playWhenReady && f.hw.identity(3) == 0L }
+        assertEquals(Player.STATE_READY, f.player.playbackState)
+        assertTrue(f.player.awaitingCatalog)
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        f.player.play(); station.staged(1)
+        assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
     }
 
     @Test fun catalogRefusedEnqueueKeepsStagedSuccessorForNaturalEnd() = stagedAfterCommand(enqueue = true)
@@ -4544,7 +4603,8 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
             }
             1 -> { d.playing = true; d.paused = false; played += deck }
             2, 11 -> {
-                if (deck == 0 && d.id != 0L && d.playing) {
+                // Handoff Pause needs its own acknowledgement even after the deck reached EOF.
+                if (deck == 0 && d.id != 0L && (d.playing || operation == 11)) {
                     pauseRequests++
                     if (refusePause) return false
                     if (holdPause) return true

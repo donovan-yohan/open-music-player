@@ -3133,12 +3133,19 @@ internal class NativeCallbackPlayer(
         if (eof) {
             if (preview != null) {
                 val occurrence = selected()?.mediaId
-                if (intent && !seekEnd && deck.naturalEnd != null && occurrence != null &&
-                    preview?.input?.expected != null && onCatalogEnd?.invoke(occurrence) == true) {
+                if (intent && !seekEnd && deck.naturalEnd != null && occurrence != null && preview?.input?.expected != null) {
+                    // Requesting the next song can install it inline. Replacement, Stop and
+                    // Seek all clear the wait; never put their selection back into buffering.
                     awaitingCatalog = true
-                    playback = Player.STATE_BUFFERING
-                    invalidateState()
-                } else finishDiscoveryPreview(keepPending = true)
+                    val requested = onCatalogEnd?.invoke(occurrence) == true
+                    if (!awaitingCatalog) return
+                    if (requested) {
+                        playback = if (intent) Player.STATE_BUFFERING else Player.STATE_READY
+                        invalidateState()
+                        return
+                    }
+                }
+                finishDiscoveryPreview(keepPending = true)
                 return
             }
             val outgoing = selected() ?: return

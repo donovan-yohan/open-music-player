@@ -471,9 +471,14 @@ class CatalogJourneyTest {
         waitFor("the selected copy is saved by explicit action") { app.graph.catalogEdits.state.value?.outcome == MutationOutcome.Confirmed }
         assertEquals(listOf("""{"sourceId":"$COPY"}"""), writes.toList())
         icon("Close Radio"); capture("radio-player", dialog = true); icon("Next track")
-        waitFor("full player Next") { model.playback.value.title == "Harbor · Live" && app.hardware.previewLoads.size == 3 }
+        waitFor("full player Next") {
+            model.playback.value.let { it.title == "Harbor · Live" && it.isPlaying } &&
+                app.hardware.isPlaying(3) && app.hardware.previewLoads.size == 3
+        }
+        assertEquals(listOf(2, 3), app.hardware.played.filter { it >= 2 })
         app.hardware.eof(3)
         waitFor("radio advances at natural end") { model.playback.value.title == "Inlet · Live" && model.playback.value.isPlaying }
+        assertEquals(listOf(2, 3, 2), app.hardware.played.filter { it >= 2 })
         icon("Radio actions"); tap("Exit radio")
         waitFor("the selected Library occurrence is back, paused") {
             model.playback.value.let { it.selectedOccurrence == original.selectedOccurrence && !it.playRequested && it.queue == original.queue }
