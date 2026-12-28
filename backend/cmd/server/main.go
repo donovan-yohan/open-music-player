@@ -1222,7 +1222,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	if podcasts != nil {
 		feedCtx, stopFeeds := context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { defer close(done); podcasts.Run(feedCtx) }()
+		go func() { defer close(done); podcasts.Run(feedCtx, log) }()
 		defer func() { stopFeeds(); <-done }()
 	}
 

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
+
+	"github.com/openmusicplayer/backend/internal/logger"
 )
 
 const (
@@ -55,14 +57,27 @@ func Configure(raw string, location *time.Location) (*Service, error) {
 
 // Run one refresh loop per configured feed. Slow or broken feeds don't delay
 // publication of their peers. A bad response never replaces a good snapshot.
-func (s *Service) Run(ctx context.Context) {
+func (s *Service) Run(ctx context.Context, log *logger.Logger) {
 	var wg sync.WaitGroup
 	for i := range s.sources {
 		wg.Go(func() {
+			var reported, healthy bool
 			for ctx.Err() == nil {
 				delay := 30 * time.Minute
-				if !s.refresh(ctx, i) {
+				ok := s.refresh(ctx, i)
+				if !ok {
 					delay = 5 * time.Minute
+				}
+				if !reported || healthy != ok {
+					if ok {
+						s.mu.RLock()
+						count := len(s.feeds[i].show.Episodes)
+						s.mu.RUnlock()
+						log.Info(ctx, "Podcast feed indexed", map[string]any{"source_number": i + 1, "episodes": count})
+					} else if ctx.Err() == nil {
+						log.Warn(ctx, "Podcast feed refresh failed", map[string]any{"source_number": i + 1})
+					}
+					reported, healthy = true, ok
 				}
 				select {
 				case <-ctx.Done():

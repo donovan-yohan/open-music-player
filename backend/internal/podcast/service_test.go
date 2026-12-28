@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/openmusicplayer/backend/internal/logger"
 )
 
 const sourceFixture = `[{"type":"rss","id":"night","url":"https://radio.example.org/show","aliases":["nf"]}]`
@@ -173,7 +175,9 @@ func TestBrokenFeedDoesNotHoldPeerOrOutliveShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
-	go func() { res.Run(ctx); close(done) }()
+	var events strings.Builder
+	log := logger.New(&logger.Config{Output: &events})
+	go func() { res.Run(ctx, log); close(done) }()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		page := res.Page("", time.Now(), 0, 10)
@@ -190,6 +194,16 @@ func TestBrokenFeedDoesNotHoldPeerOrOutliveShutdown(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("feed loop did not stop")
+	}
+	var event logger.Entry
+	if err := json.Unmarshal([]byte(events.String()), &event); err != nil || event.Message != "Podcast feed indexed" ||
+		event.Fields["source_number"] != float64(1) || event.Fields["episodes"] != float64(1) || len(event.Fields) != 2 {
+		t.Fatal("expected just the configured position and searchable episode count for the healthy feed")
+	}
+	for _, private := range []string{"night", "slow", "example.org", "archive.mp3", "publisher-id-123", "broken bridge"} {
+		if strings.Contains(events.String(), private) {
+			t.Fatal("feed details leaked into the refresh log")
+		}
 	}
 }
 
