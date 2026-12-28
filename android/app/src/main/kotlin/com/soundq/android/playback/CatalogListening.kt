@@ -52,7 +52,7 @@ internal class CatalogListening(
         get() = graph.catalogNow.value
         set(value) {
             if (value?.occurrence != graph.catalogNow.value?.occurrence) {
-                graph.contextStarts.radioReturn = if (value?.radio == true) player.captureParkedReturn() else null
+                graph.contextStarts.catalogReturn = if (value != null) player.captureParkedReturn() else null
             }
             graph.catalogNow.value = value
         }

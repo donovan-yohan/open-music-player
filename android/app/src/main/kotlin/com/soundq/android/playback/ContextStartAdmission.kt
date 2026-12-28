@@ -35,12 +35,12 @@ internal class ContextStartAdmission(private val directory:File) {
     @Volatile private var selection=0L
     // Service attach, detach and preview handoff are all confined to the main looper.
     @Volatile internal var discoveryPreview: DiscoveryPreviewHandoff? = null
-    internal var radioReturn: (() -> Boolean)? = null
+    internal var catalogReturn: (() -> Boolean)? = null
 
-    /** Returning the old station's paused queue publishes a new selection, not a new command. */
+    /** Restoring a catalog song's paused queue publishes a new selection, not a new command. */
     internal fun observeProjection(incarnation: () -> Long): () -> Boolean {
         val captured = incarnation()
-        val returned = radioReturn
+        val returned = catalogReturn
         return { incarnation() == captured || returned?.invoke() == true }
     }
     internal suspend fun startDiscoveryPreview(scope: com.soundq.android.data.AccountScope,

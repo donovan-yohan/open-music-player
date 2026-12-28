@@ -2420,16 +2420,22 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
     }
 
-    @Test fun catalogReturnKeepsTheNewerPagedLibraryTap() = libraryTapDuringRadioEnd()
-    @Test fun catalogReturnKeepsTheNewerLibraryTapDuringStaging() = libraryTapDuringRadioEnd(holdStaging = true)
-    @Test fun catalogReturnDoesNotExcuseAnotherSelectionAndBack() = libraryTapDuringRadioEnd(changeSelection = true)
+    @Test fun catalogReturnKeepsTheNewerPagedLibraryTap() = libraryTapDuringCatalogReturn()
+    @Test fun catalogReturnKeepsTheNewerLibraryTapDuringStaging() = libraryTapDuringCatalogReturn(holdStaging = true)
+    @Test fun catalogReturnDoesNotExcuseAnotherSelectionAndBack() = libraryTapDuringCatalogReturn(changeSelection = true)
 
-    @Test fun catalogReturnBeforeControllerPublicationKeepsTheNewerTap() = libraryTapDuringRadioEnd(beforeProjection = true)
+    @Test fun catalogReturnBeforeControllerPublicationKeepsTheNewerTap() = libraryTapDuringCatalogReturn(beforeProjection = true)
     @Test fun catalogReturnBeforeControllerPublicationDoesNotExcuseAnotherSelectionAndBack() =
-        libraryTapDuringRadioEnd(beforeProjection = true, changeSelection = true)
+        libraryTapDuringCatalogReturn(beforeProjection = true, changeSelection = true)
 
-    private fun libraryTapDuringRadioEnd(changeSelection: Boolean = false, holdStaging: Boolean = false,
-        beforeProjection: Boolean = false) = Fixture().use { f ->
+    @Test fun oneShotRejectionPreservesANewerPagedLibraryTap() = libraryTapDuringCatalogReturn(rejectOne = true)
+    @Test fun oneShotRejectionWhileStagingPreservesTheNewerTap() =
+        libraryTapDuringCatalogReturn(rejectOne = true, holdStaging = true)
+    @Test fun oneShotRejectionCannotExcuseAnotherSelectionAndBack() =
+        libraryTapDuringCatalogReturn(rejectOne = true, changeSelection = true)
+
+    private fun libraryTapDuringCatalogReturn(changeSelection: Boolean = false, holdStaging: Boolean = false,
+        beforeProjection: Boolean = false, rejectOne: Boolean = false) = Fixture().use { f ->
         val store = ViewModelStore()
         val page = LibraryPageGate("", 100, 100)
         f.app.libraryGates += page
@@ -2442,11 +2448,31 @@ class DiscoveryPreviewHandoffTest {
             f.drain("ordinary queue playing") { f.player.isPlaying && model.playback.value.queue.size == 3 }
             val parked = model.playback.value.queue
             val station = Station(f)
-            assertTrue(f.await(station.start())); station.staged(0)
-            station.beforeCheck = { checking.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
-            f.hw.eof(2)
-            f.drain("radio waiting for the next source at EOF") {
-                checking.count == 0L && f.player.awaitingCatalog && f.graph.catalogNow.value?.advancing == true
+            if (rejectOne) {
+                val song = catalogSong(station.entry(0))
+                assertTrue(f.await(f.jobs.async { f.projection.startCatalog(f.scope, CatalogPlay.One(song)) { true } }))
+                f.drain("one catalog song playing") { f.hw.isPlaying(2) && model.playback.value.source == PlaybackSource.DiscoveryPreview }
+                val copy = checkNotNull(song.copy)
+                f.app.catalogReply = { request ->
+                    when (request.url.pathSegments.last()) {
+                        "reject" -> {
+                            checking.countDown(); check(release.await(10, TimeUnit.SECONDS))
+                            catalogJSON("""{"mbid":"${copy.recording.value}","sourceId":"${copy.sourceId}","rejected":true}""")
+                        }
+                        "sources" -> catalogJSON(catalogSources("", station.entry(0).replace(
+                            """"sourceId":"${copy.sourceId}","canSave":true""", """"canSave":false""")))
+                        else -> error("Unexpected catalog operation")
+                    }
+                }
+                f.graph.catalogEdits.reject(f.scope, CatalogSource(copy, CatalogMatch.Authorized, null, null, true)) { true }
+                f.drain("Wrong version sent before the Library tap") { checking.count == 0L }
+            } else {
+                assertTrue(f.await(station.start())); station.staged(0)
+                station.beforeCheck = { checking.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                f.hw.eof(2)
+                f.drain("radio waiting for the next source at EOF") {
+                    checking.count == 0L && f.player.awaitingCatalog && f.graph.catalogNow.value?.advancing == true
+                }
             }
             val jobs = model.viewModelScope.coroutineContext.job
             val before = jobs.children.toSet()
@@ -2455,12 +2481,13 @@ class DiscoveryPreviewHandoffTest {
             assertFalse(tap.isCompleted); assertEquals(1L, page.release.count)
             fun restoreQueue() {
                 release.countDown()
-                f.drain("radio released and exact paused queue projected") {
+                f.drain("catalog released and exact paused queue projected") {
                     f.hw.empty() && f.graph.catalogNow.value == null && !f.player.playWhenReady &&
                         model.playback.value.let { it.source == PlaybackSource.Queue && !it.playRequested &&
                             it.queue == parked && it.selectedOccurrence == parked[1].occurrenceId }
                 }
-                assertEquals(listOf(1), station.checked.toList())
+                if (rejectOne) assertEquals(MutationOutcome.Confirmed, f.graph.catalogEdits.state.value?.outcome)
+                else assertEquals(listOf(1), station.checked.toList())
                 assertEquals(listOf(0, 2), f.hw.played.toList())
             }
             fun changeAndReturn() {
