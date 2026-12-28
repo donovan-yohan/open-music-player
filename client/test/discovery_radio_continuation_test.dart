@@ -886,6 +886,45 @@ void main() {
     }
   }
 
+  for (final action in ['catalog', 'playlist', 'row removed', 'sign out']) {
+    test('$action after two rapid taps during an ordinary radio exit',
+        () async {
+      final f = CatalogPlaybackFixture();
+      final p = _optIn(f);
+      await p.playTrack(local(7));
+      final cue = p.snapshot.currentCueId;
+      expect(await f.start(), isTrue);
+      final seed = await f.seed();
+      final starts = f.plays.length;
+      final exit = p.leaveCatalog();
+      var visible = true;
+      final first = p.playTrack(local(11));
+      final chosen = p.playCatalogSong(seed, current: () => visible);
+      if (action == 'row removed') visible = false;
+      if (action == 'playlist') await p.playQueue([local(12), local(13)]);
+      if (action == 'sign out') await p.retireAccount();
+      await Future.wait([exit, first]);
+      expect(await chosen, action == 'catalog');
+      await pumpEventQueue();
+      expect(p.isResolvingSignedUrl, isFalse);
+      expect(f.streamed.where((id) => id == copyId).length,
+          action == 'catalog' ? 1 : 0);
+      if (action == 'catalog') {
+        expect(f.plays.skip(starts).single.scheme, 'soundq-catalog');
+        expect(p.currentItem?.id, 'catalog:$songId');
+        await p.leaveCatalog();
+        expect(p.snapshot.currentCueId, cue);
+      } else if (action == 'playlist') {
+        expect(f.plays.skip(starts), [Uri.file('/fixture/12.mp3')]);
+        expect(p.queue.map((item) => item.id), ['12', '13']);
+      } else {
+        expect(f.plays.skip(starts), isEmpty);
+        expect(p.isPlaying, isFalse);
+        expect(p.currentItem?.id, action == 'sign out' ? null : '7');
+      }
+    });
+  }
+
   for (final target in ['owned', 'unsaved', 'unavailable', 'cancelled']) {
     test('late Wrong version during a newer $target catalog selection',
         () async {

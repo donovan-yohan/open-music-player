@@ -240,6 +240,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   int _resolvingQueueEdits = 0;
   _CatalogBuffer? _catalog;
   _CatalogIntent? _catalogIntent;
+  Object? _selectionAfterReturn;
   _CatalogBuffer? get _openingCatalog => _catalogIntent?.opening;
   // A superseded install can carry only its one-shot pause handback to Close.
   _MixPreviewLoan? _editedMixPreviewLoan;
@@ -1869,7 +1870,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // Read the user queue first: _beginPlaybackReplacement empties the
     // controller, and after that the manual items are gone for good.
     final carriedOver = _manualCarryOver();
-    final generation = await _beginPlaybackReplacement(context: null);
+    final request = await _beginPlaybackReplacement(context: null);
+    if (request == null) return;
+    final generation = request.generation;
     await _resolveSignedUrls(() async {
       await _startWithRecovery(() async {
         final item = await _sourceResolver.resolveTrack(track);
@@ -1900,7 +1903,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
 
     // Stamp (or clear) the attribution before playback starts so the player
     // updates immediately and a context-less play never leaves a stale label.
-    final generation = await _beginPlaybackReplacement(context: context);
+    final request = await _beginPlaybackReplacement(context: context);
+    if (request == null) return;
+    final generation = request.generation;
     bool current() =>
         _isCurrentPlayRequest(generation) && (scope?.isCurrent ?? true);
     final guard = recoverSigner ? current : null;
@@ -1980,12 +1985,12 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
     final account = _accountGeneration;
     final scope = _signedAudioUrlService.captureRequestScope();
-    final opening = _beginPlaybackReplacement(
+    final request = await _beginPlaybackReplacement(
         context: context,
         authoredStillCurrent: () =>
             _isCurrentAccount(account) && (scope?.isCurrent ?? true));
-    final transport = _transportCommandGeneration;
-    final generation = await opening;
+    if (request == null) return;
+    final (:generation, :transport) = request;
     bool current() =>
         _isCurrentPlayRequest(generation) &&
         _isCurrentAccount(account) &&
@@ -2074,9 +2079,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     if (seamIndex < 0 || seamIndex + 1 >= plan.clips.length) return;
     if (_catalog != null) {
       final handback = leaveCatalog();
-      final intent = _playRequestGeneration;
+      final selected = _selectAfterCatalogReturn();
       await handback;
-      if (!_isCurrentPlayRequest(intent)) return;
+      if (!selected()) return;
     }
     _validateMixPlanOrder(tracks, plan);
 
@@ -2359,16 +2364,22 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     }
   }
 
-  Future<int> _beginPlaybackReplacement({
+  Future<({int generation, int transport})?> _beginPlaybackReplacement({
     required PlaybackContext? context,
     bool Function()? authoredStillCurrent,
   }) async {
+    final returning = _catalog?.returning;
+    if (returning != null) {
+      final selected = _selectAfterCatalogReturn();
+      await returning;
+      if (!selected()) return null;
+    }
     _cancelCatalogRequest();
     final generation = ++_playRequestGeneration;
-    // The editor must capture exactly its own intent before its first yield.
     final authored = authoredStillCurrent != null;
     if (authored) _transportCommandGeneration++;
     final transport = _transportCommandGeneration;
+    final request = (generation: generation, transport: transport);
     bool current() =>
         _isCurrentPlayRequest(generation) &&
         (!authored ||
@@ -2377,7 +2388,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     previous?.replacement = generation;
     try {
       await accountRetirement;
-      if (!current()) return generation;
+      if (!current()) return request;
       final replacingCatalog = _catalog != null;
       void claimSession() {
         if (replacingCatalog) _releaseCatalog();
@@ -2404,9 +2415,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             onPreviewClear: replacingCatalog ? (_) => claimSession() : null);
       } else {
         await _queueController.pause();
-        if (!current()) return generation;
+        if (!current()) return request;
         await _queueController.engine.selectLegacyBackend();
-        if (!current()) return generation;
+        if (!current()) return request;
         await _queueController.setQueue(const []);
       }
     } catch (_) {
@@ -2425,7 +2436,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _retireRejectedCopy();
       }
     }
-    return generation;
+    return request;
   }
 
   bool _isCurrentPlayRequest(int generation) {
@@ -2467,7 +2478,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// the duration of resolution.
   Future<void> _startManualTrack(Map<String, dynamic> track) async {
     // The queue is empty, so there is no unplayed user queue to carry over.
-    final generation = await _beginPlaybackReplacement(context: null);
+    final request = await _beginPlaybackReplacement(context: null);
+    if (request == null) return;
+    final generation = request.generation;
     await _resolveSignedUrls(() async {
       await _startWithRecovery(() async {
         final item = markOrigin(

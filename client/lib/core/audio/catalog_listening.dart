@@ -96,7 +96,23 @@ final class _CatalogBuffer {
 }
 
 extension _CatalogListening on PlaybackState {
+  // A tap must supersede other selections without invalidating the transport
+  // generations that are still restoring the paused queue.
+  bool Function() _selectAfterCatalogReturn() {
+    _cancelCatalogRequest();
+    final selection = _selectionAfterReturn = Object();
+    final account = _accountGeneration;
+    final request = _playRequestGeneration;
+    final transport = _transportCommandGeneration;
+    return () =>
+        identical(_selectionAfterReturn, selection) &&
+        _isCurrentPlayRequest(request) &&
+        _isCurrentAccount(account) &&
+        transport == _transportCommandGeneration;
+  }
+
   void _cancelCatalogRequest() {
+    _selectionAfterReturn = null;
     _openingCatalog?.clear();
     _catalogIntent = null;
   }
@@ -201,15 +217,25 @@ extension _CatalogListening on PlaybackState {
       Object? exhaustion}) async {
     final api = buffer.api;
     final queueOwner = advancing ? null : buffer.queueOwner;
-    if (_catalog?.returning != null ||
-        !api.isCurrent ||
-        !current() ||
-        _disposed ||
-        _accountRetirement != null ||
-        signedQueueTransportInUse ||
-        _queueController.engine.usesNativeBackend ||
-        (_mixPreview != null && _catalog == null)) {
-      return false;
+    bool canListen() =>
+        api.isCurrent &&
+        current() &&
+        !_disposed &&
+        _accountRetirement == null &&
+        !signedQueueTransportInUse &&
+        !_queueController.engine.usesNativeBackend &&
+        (_mixPreview == null || _catalog != null);
+    if (!canListen()) return false;
+    final returning = _catalog?.returning;
+    if (returning != null) {
+      if (advancing || exhaustion != null) return false;
+      final selected = _selectAfterCatalogReturn();
+      try {
+        await returning;
+      } catch (_) {
+        return false;
+      }
+      if (!selected() || !canListen()) return false;
     }
     if (advancing &&
         (_catalogIntent != null ||
