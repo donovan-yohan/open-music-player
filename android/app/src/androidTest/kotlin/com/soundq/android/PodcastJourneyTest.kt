@@ -7,6 +7,10 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import com.soundq.android.data.AuthState
 import com.soundq.android.data.deviceaudio.DeviceAudio
+import com.soundq.android.data.deviceaudio.DeviceFileId
+import com.soundq.android.data.deviceaudio.DomainFile
+import com.soundq.android.data.deviceaudio.OriginalMetadata
+import com.soundq.android.data.deviceaudio.ProviderObjectId
 import com.soundq.android.data.podcast.EpisodeCopy
 import com.soundq.android.data.podcast.EpisodeFormat
 import com.soundq.android.data.podcast.PendingEpisode
@@ -288,7 +292,18 @@ class PodcastJourneyTest {
             val copy = complete.write(data.inputStream(), data.size.toLong(), { true }) {}
             val marker = checkNotNull(PendingWrite.observe(app, phone.platform, Uri.parse(copy.uri)))
             files.record(id, copy)
+            // A second save sees the same retained rows until the scan publishes. The pending
+            // copy fits, but the moment it is published it consumes the last durable slot.
+            val retained = List(DomainFile.MAX_RECORDS - 1) { n ->
+                DeviceAudio(DeviceFileId(UUID(0, n.toLong())), ProviderObjectId("android-content", "missing-$n"),
+                    copy.revision, 1, OriginalMetadata("missing-$n.mp3"), null, emptyList())
+            }
+            assertTrue(graph.podcasts.hasLibraryRoom(retained))
             complete.publish { true }
+            assertFalse("a published copy is waiting for its scan", graph.podcasts.hasLibraryRoom(retained))
+            assertTrue(graph.podcasts.hasLibraryRoom(retained.dropLast(1)))
+            val scanned = retained.last().copy(objectId = ProviderObjectId("android-content", copy.key))
+            assertTrue(graph.podcasts.hasLibraryRoom(retained.dropLast(1) + scanned))
             // Process death between clearing IS_PENDING and removing the write-ahead marker.
             files.begin(id, marker)
             val restarted = PodcastFiles(app)

@@ -113,11 +113,26 @@ internal class PodcastDownloads(private val graph: AppGraph) : AutoCloseable {
 
     @RequiresApi(29)
     private fun requireLibraryRoom() {
-        val stored = checkNotNull(phone.state.value.snapshot).files.size
+        if (!hasLibraryRoom(checkNotNull(phone.state.value.snapshot).files)) throw LibraryFull()
+    }
+
+    @RequiresApi(29)
+    internal fun hasLibraryRoom(stored: List<DeviceAudio>): Boolean {
         val visible = checkNotNull(graph.applicationContext.contentResolver.query(
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL), arrayOf(MediaStore.MediaColumns._ID),
             "${MediaStore.MediaColumns.IS_PENDING}=0", null, null)).use { it.count }
-        if (!canIndexEpisode(stored, visible)) throw LibraryFull()
+        if (!canIndexEpisode(stored.size, visible)) return false
+        // Publication is serialized, scanning is not. The durable receipt and the published
+        // provider row together reserve a slot until that object appears in the phone index.
+        val free = DomainFile.MAX_RECORDS - stored.size
+        val copies = files.load().values
+        if (copies.size < free) return true
+        val indexed = stored.mapNotNullTo(hashSetOf()) { row ->
+            row.objectId.objectId.takeIf { row.objectId.provider == "android-content" }
+        }
+        val unscanned = copies.asSequence().filterNot { it.key in indexed }
+            .distinctBy { it.key }.filter(::published).take(free).count()
+        return unscanned < free
     }
 
     @RequiresApi(29)
@@ -174,12 +189,17 @@ internal class PodcastDownloads(private val graph: AppGraph) : AutoCloseable {
     }
 
     @RequiresApi(29)
-    private fun exists(copy: EpisodeCopy): Boolean {
+    private fun published(copy: EpisodeCopy): Boolean {
         val uri = episodeUri(copy.uri) ?: return false
         val resolver = graph.applicationContext.contentResolver
         val present = checkNotNull(resolver.query(uri, arrayOf(MediaStore.MediaColumns.IS_PENDING), null, null, null))
             .use { it.moveToFirst() && it.getInt(0) == 0 }
-        if (!present || phone.platform.identity(uri).key != copy.key) return false
+        return present && phone.platform.identity(uri).key == copy.key
+    }
+
+    @RequiresApi(29)
+    private fun exists(copy: EpisodeCopy): Boolean {
+        if (!published(copy)) return false
         val indexed = phone.state.value.snapshot?.files?.singleOrNull { it.objectId.objectId == copy.key && it.available }
         return indexed == null || copy.matches(indexed)
     }
