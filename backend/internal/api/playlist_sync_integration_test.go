@@ -287,6 +287,12 @@ func TestManualSyncPipeline(t *testing.T) {
 	}
 	playlist = legacyPlaylist
 	playlists.AddTracks(ctx, playlist.ID, []int64{a, b, m})
+	// A playlist filled by Add (including catalog recommendations) has no
+	// external source to repair. A damaged binding below is a different case.
+	unlinked, err := service.InspectSync(ctx, user, playlist.ID)
+	if err != nil || unlinked.Eligible || unlinked.BindingID != 0 || unlinked.Reason != "" || unlinked.Operation != nil {
+		t.Fatalf("plain playlist offered source repair: %#v %v", unlinked, err)
+	}
 	for i, url := range []string{"https://music.youtube.com/playlist?list=PLlegacy&index=2", "https://www.youtube.com/playlist?list=PLlegacy"} {
 		j := &playlistimport.ImportJob{ID: uuid.New(), UserID: user, PlaylistID: playlist.ID, SourceURL: url, Status: "complete", MaxItems: 500}
 		if err = imports.CreateJob(ctx, j); err != nil {

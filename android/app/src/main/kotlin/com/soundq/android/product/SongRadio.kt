@@ -27,7 +27,7 @@ import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicBoolean
 
 private class RadioSource(val scope: AccountScope, val title: String, val query: SongRadioQuery,
-    val playlist: PlaylistDetail? = null, val current: () -> Boolean)
+    val playlist: PlaylistDetail? = null, val playing: TrackId? = null, val current: () -> Boolean)
 
 @Composable internal fun PlaylistRadioEntry(model: ProductViewModel, capture: PlaylistPlaybackCapture,
     management: PlaylistManagementActions?, admit: () -> Boolean, visible: () -> Boolean) {
@@ -57,7 +57,7 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
         if (serverId(row) != capture.trackId) return@remember null
         val history = playback.queue.take(index + 1).asReversed().mapNotNull(::serverId)
         val upcoming = playback.queue.drop(index + 1).mapNotNull(::serverId)
-        RadioSource(capture.scope, row.title, SongRadioQuery(history, upcoming)) {
+        RadioSource(capture.scope, row.title, SongRadioQuery(history, upcoming), playing = capture.trackId) {
             visible() && capture.valid() && model.playback.value.queueRevision == playback.queueRevision
         }
     } ?: return
@@ -146,6 +146,15 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                 if (!pending && index != mode.ordinal && request.current()) reload(SongRadioMode.entries[index])
             }
             Text("Based on ${source.title}", inset, style = SoundQ.typography.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val catalogRows = com.soundq.android.product.discovery.rememberCatalogRows(model, source.scope)
+            // The explicit Player action means this song, not its queue history. Owned Mix and
+            // Playlist suggestions retain their existing seed and exclusion policy.
+            val seed = remember(request) {
+                com.soundq.android.data.discovery.CatalogSeed.Library(source.playing?.let(::listOf) ?: source.query.seeds)
+            }
+            com.soundq.android.product.discovery.CatalogRadioAction(catalogRows, seed,
+                { request.current() && selected == null && picker == null }, close)
+            catalogRows.error?.let { com.soundq.android.product.discovery.CatalogNotice(it) }
             if (hidden.isNotEmpty()) SongActionRow("Undo dismissal", {
                 if (request.current()) onHidden(hidden.dropLast(1))
             }, SoundQIcon.Retry, horizontalPadding = SoundQ.spacing.gutter)

@@ -356,9 +356,10 @@ domain concept moves or a new production harness becomes canonical.
 - `python3 -I -B scripts/ci_flutter.py plan` partitions tracked `client/test/**/*_test.dart`
   by whole file into four VM shards. Timings only balance the work; new and
   renamed VM suites are automatically included. The explicitly listed
-  `@TestOn('browser')` suite was not executed by the old VM gate and is not
-  counted here. Adding a browser-only exclusion requires explicit review; the
-  web build is not Chrome test evidence.
+  `@TestOn('browser')` suites cannot run in the VM. Adding a browser-only
+  exclusion requires explicit review. The contracts job runs that same list
+  in Chrome with `python3 -I -B scripts/ci_flutter.py browser`. A web build
+  alone does not exercise streaming, playback or authentication.
 - `scripts/test client` remains the ordinary local full VM gate.
   `scripts/test client-shard INDEX OUTPUT` expects dependencies already resolved
   and creates fresh host audio fixtures in the runner's temporary directory.

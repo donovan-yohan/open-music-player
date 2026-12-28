@@ -85,6 +85,10 @@ object DiscoveryJson {
     private val nonTrackCloudSections=setOf("sets","likes","tracks","albums","playlists","reposts","followers","following","popular-tracks")
     private fun previewSource(value:JsonElement?,provider:SourceProvider):ImportSource? {
         val key=(value as? JsonPrimitive)?.takeIf {it.isString}?.content ?: return null
+        return canonicalSource(key, provider)
+    }
+    /** Validating a source address does not grant playback, import or a provider lookup. */
+    internal fun canonicalSource(key: String, provider: SourceProvider): ImportSource? {
         val canonical=if(provider==SourceProvider.YouTube)videoPreviewKey else cloudPreviewKey
         if(key.startsWith("https://soundcloud.com/")) {
             val path=key.removePrefix("https://soundcloud.com/").lowercase()

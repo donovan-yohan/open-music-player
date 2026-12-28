@@ -6,6 +6,7 @@ import 'package:just_audio/just_audio.dart';
 import '../api/api_client.dart';
 import 'play_record_decider.dart';
 import 'playback_session.dart';
+import 'playback_media_item_source.dart';
 import 'playback_state.dart';
 
 /// Sink for a decided play event. Kept as a thin interface so the recorder can
@@ -92,6 +93,9 @@ class PlayRecorderService {
   }
 
   void _handleSnapshot(PlaybackSnapshot snapshot) {
+    // Temporary listening borrows a paused occurrence. Neither the loan nor
+    // the return may re-arm its already-recorded Library play.
+    if (catalogAudioForItem(snapshot.currentMediaItem) != null) return;
     _decider.onTrackChanged(snapshot.currentMediaItem?.id);
     _emit(_decider.onPosition(
       snapshot.localPosition,

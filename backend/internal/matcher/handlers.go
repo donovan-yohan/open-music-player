@@ -95,12 +95,19 @@ func (h *Handler) HandleMatch(w http.ResponseWriter, r *http.Request) {
 
 // Numeric matcher actions are shared-catalog operations, never an owner
 // lookup for private Library tracks. Fence before any provider request.
-func (h *Handler) getSharedTrack(r *http.Request, trackID int64) (*db.Track, error) {
+func (h *Handler) editableTrack(w http.ResponseWriter, r *http.Request, trackID int64) *db.Track {
 	track, err := h.trackRepo.GetByID(r.Context(), trackID)
-	if err == nil && track.Private {
-		return nil, db.ErrTrackNotFound
+	switch {
+	case err == db.ErrTrackNotFound || (err == nil && track.Private):
+		writeError(w, http.StatusNotFound, "Track not found")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "Failed to get track")
+	case track.SourceType.String == "catalog":
+		writeError(w, http.StatusConflict, "The recording is fixed for this copy. Edit your Library details instead.")
+	default:
+		return track
 	}
-	return track, err
+	return nil
 }
 
 // HandleMatchTrack handles POST /api/v1/tracks/{id}/match - matches an existing track
@@ -124,13 +131,8 @@ func (h *Handler) HandleMatchTrack(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get the track
-	track, err := h.getSharedTrack(r, trackID)
-	if err != nil {
-		if err == db.ErrTrackNotFound {
-			writeError(w, http.StatusNotFound, "Track not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "Failed to get track")
+	track := h.editableTrack(w, r, trackID)
+	if track == nil {
 		return
 	}
 
@@ -251,12 +253,7 @@ func (h *Handler) HandleConfirmMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify track exists
-	if _, err := h.getSharedTrack(r, trackID); err != nil {
-		if err == db.ErrTrackNotFound {
-			writeError(w, http.StatusNotFound, "Track not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "Failed to get track")
+	if h.editableTrack(w, r, trackID) == nil {
 		return
 	}
 
@@ -362,13 +359,8 @@ func (h *Handler) HandleLinkMB(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify track exists
-	track, err := h.getSharedTrack(r, trackID)
-	if err != nil {
-		if err == db.ErrTrackNotFound {
-			writeError(w, http.StatusNotFound, "Track not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "Failed to get track")
+	track := h.editableTrack(w, r, trackID)
+	if track == nil {
 		return
 	}
 

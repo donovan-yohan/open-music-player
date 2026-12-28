@@ -385,6 +385,7 @@ type SourceSearchResponse struct {
 	Query     string            `json:"query"`
 	Results   []Candidate       `json:"results"`
 	Providers []ProviderSummary `json:"providers"`
+	partial   bool              // Includes a failed search surface behind a successful provider.
 }
 
 // SearchSources reuses the normal provider fanout but deliberately excludes
@@ -410,6 +411,7 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 		items    []Candidate
 		err      error
 		elapsed  time.Duration
+		partial  bool
 	}
 	ch := make(chan result, len(sourceProviders))
 	var wg sync.WaitGroup
@@ -433,8 +435,14 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 			}
 			providerCtx, providerCancel := context.WithTimeout(ctx, providerTimeout)
 			defer providerCancel()
-			items, err := p.Search(providerCtx, query, limit)
-			ch <- result{provider: p.Name(), items: items, err: err, elapsed: time.Since(start)}
+			res := result{provider: p.Name()}
+			if combined, ok := p.(*combinedProvider); ok {
+				res.items, res.partial, res.err = combined.searchSurfaces(providerCtx, query, limit)
+			} else {
+				res.items, res.err = p.Search(providerCtx, query, limit)
+			}
+			res.elapsed = time.Since(start)
+			ch <- res
 		}(p)
 	}
 	go func() {
@@ -445,6 +453,7 @@ func (s *Service) searchSourcesWithContext(ctx context.Context, query string, so
 	resp := SourceSearchResponse{Query: query, Results: []Candidate{}, Providers: []ProviderSummary{}}
 	providerItems := make(map[string][]Candidate, len(sourceProviders))
 	for res := range ch {
+		resp.partial = resp.partial || res.partial || res.err != nil
 		summary := ProviderSummary{Provider: res.provider, ResultCount: len(res.items), ElapsedMs: res.elapsed.Milliseconds()}
 		if res.err != nil {
 			summary.Status = ProviderStatusFailed
@@ -1229,6 +1238,11 @@ func newCombinedProvider(name string, providers []Provider) *combinedProvider {
 func (p *combinedProvider) Name() string { return p.name }
 
 func (p *combinedProvider) Search(ctx context.Context, query string, limit int) ([]Candidate, error) {
+	items, _, err := p.searchSurfaces(ctx, query, limit)
+	return items, err
+}
+
+func (p *combinedProvider) searchSurfaces(ctx context.Context, query string, limit int) ([]Candidate, bool, error) {
 	type result struct {
 		items []Candidate
 		err   error
@@ -1266,13 +1280,10 @@ func (p *combinedProvider) Search(ctx context.Context, query string, limit int) 
 			items = append(items, candidate)
 		}
 	}
-	if len(items) > 0 {
-		return items, nil
+	if len(items) == 0 && len(errs) > 0 {
+		return nil, true, &providerFailure{code: ErrProviderBadResponse, status: ProviderStatusFailed, err: fmt.Errorf("all %s search surfaces failed: %s", p.name, strings.Join(errs, "; "))}
 	}
-	if len(errs) > 0 {
-		return nil, &providerFailure{code: ErrProviderBadResponse, status: ProviderStatusFailed, err: fmt.Errorf("all %s search surfaces failed: %s", p.name, strings.Join(errs, "; "))}
-	}
-	return items, nil
+	return items, len(errs) > 0, nil
 }
 
 // mergeDuplicateCandidate keeps first-seen ordering and stable source identity,

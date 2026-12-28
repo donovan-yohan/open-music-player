@@ -39,6 +39,9 @@ for p in ['data/AccountSession.kt', 'data/Contracts.kt', 'data/catalog/Catalog.k
           'data/discovery/Discovery.kt', 'data/discovery/DiscoveryRepository.kt',
           'data/discovery/DiscoveryShortlist.kt', 'data/imports/Imports.kt']:
     emit(Path(p).name, source(p).replace('import kotlinx.serialization.json.*\n', ''))
+missing = Path(__file__).parent / 'fixtures/radar/NoCatalog.kt'
+inputs[str(missing)] = hashlib.sha256(missing.read_bytes()).hexdigest()
+emit(missing.name, missing.read_text())
 radar = source('data/discovery/ReleaseRadar.kt')
 emit('ReleaseRadar.kt', radar[:radar.index('/** Strict Go wire projection.')].replace('import kotlinx.serialization.json.*\n', ''))
 vm = source('product/ProductViewModel.kt')
@@ -48,7 +51,7 @@ import com.soundq.android.data.discovery.*
 class Graph(val discovery:DiscoveryRepository)
 object Dispatchers {var IO:CoroutineDispatcher=object:CoroutineDispatcher(){override fun dispatch(context:kotlin.coroutines.CoroutineContext,block:Runnable)=block.run()}}
 class ProductViewModel(val graph:Graph,val viewModelScope:CoroutineScope) {
-''' + '\n'.join(block(vm, '    fun ' + name) for name in ['loadReleaseRadar(', 'searchSources(', 'findReleaseSources(']) + '\n}\n')
+''' + block(vm, '    internal fun loadReleases(') + '\n' + '\n'.join(block(vm, '    fun ' + name) for name in ['loadReleaseRadar(', 'searchSources(', 'findReleaseSources(']) + '\n}\n')
 for node in ast.walk(ast.parse(text)):
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'emit' and isinstance(node.args[0], ast.Constant) and node.args[0].value in ['HttpUrl.kt', 'History.kt', 'Transport.kt', 'Lifecycle.kt']:
         value = ast.literal_eval(node.args[1])

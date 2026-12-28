@@ -102,6 +102,39 @@ void main() {
     expect(storedMode(preferences), EndOfQueueMode.off);
   });
 
+  testWidgets('Discovery radio is a separate opt-in and survives relaunch',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 740));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final preferences = await pumpPlaybackSettings(tester);
+    final picker = find.byKey(const ValueKey('settings_end_of_queue'));
+    await tester.ensureVisible(picker);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(find.text('Similar tracks radio'), findsOneWidget);
+    expect(find.text('Discovery radio'), findsOneWidget);
+    expect(find.text('Play similar songs beyond your Library'), findsOneWidget);
+    final choice =
+        find.byKey(const ValueKey('settings_end_of_queue_discoveryRadio'));
+    await tester.ensureVisible(choice);
+    await tester.tap(choice);
+    await tester.pumpAndSettle();
+    final saved = preferences.getString('app_settings')!;
+    expect(jsonDecode(saved)['endOfQueueMode'], 'discoveryRadio');
+    await tester.pumpWidget(const SizedBox.shrink());
+    final restored = await pumpPlaybackSettings(tester,
+        initialValues: {'app_settings': saved});
+    expect(
+        find.text('Discovery radio · Play similar songs beyond your Library'),
+        findsOneWidget);
+    await tester.ensureVisible(picker);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('settings_end_of_queue_off')));
+    await tester.pumpAndSettle();
+    expect(storedMode(restored), EndOfQueueMode.off);
+  });
+
   testWidgets('choosing Similar tracks radio persists and restores the choice',
       (tester) async {
     final preferences = await pumpPlaybackSettings(tester);
@@ -111,7 +144,7 @@ void main() {
     final radio =
         find.byKey(const ValueKey('settings_end_of_queue_similarRadio'));
     expect(radio, findsOneWidget);
-    expect(find.byType(RadioListTile<EndOfQueueMode>), findsNWidgets(3));
+    expect(find.byType(RadioListTile<EndOfQueueMode>), findsNWidgets(4));
     await tester.tap(radio);
     await tester.pumpAndSettle();
     expect(storedMode(preferences)?.name, 'similarRadio');

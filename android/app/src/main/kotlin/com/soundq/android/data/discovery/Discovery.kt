@@ -20,7 +20,7 @@ enum class DiscoveryResultType(val label:String,val section:String,val tabLabel:
     internal val catalogKind get()=when(this) {Artist->"artist";Album->"album";else->null}
 }
 /** Catalog items are read projections, never SourceChoice or playback identities. */
-class DiscoveryEntity internal constructor(val type:DiscoveryResultType,val id:String,val title:String,val subtitle:String,val artist:String="",val releaseDate:String="",val artistMbid:String?=null,val score:Int?=null,internal val legacyDetails:Boolean=false) {
+class DiscoveryEntity internal constructor(val type:DiscoveryResultType,val id:String,val title:String,val subtitle:String,val artist:String="",val releaseDate:String="",val artistMbid:String?=null,val score:Int?=null,internal val legacyDetails:Boolean=false,internal val indexed:CatalogEntry?=null) {
     // Grouped MusicBrainz album search returns release groups, never editions.
     val catalogTarget:DiscoveryCatalogTarget? get()=runCatching {
         require(id!="00000000-0000-0000-0000-000000000000")
@@ -62,7 +62,7 @@ sealed interface DiscoveryResultRow {
 class DiscoveryResults internal constructor(internal val batches:List<SourceResults>,internal val identity:Any=Any(),
     val query:String=batches.first().query,internal val items:List<DiscoveryResultRow> = batches.flatMap {batch ->
         batch.rows.map {DiscoveryResultRow.Source(batch,it)}+batch.entities.map {DiscoveryResultRow.Entity(it)}
-    },private val shortlist:DiscoveryShortlist?=null,internal val mixedItems:List<DiscoveryResultRow> = items) {
+    },private val shortlist:DiscoveryShortlist?=null,internal val mixedItems:List<DiscoveryResultRow> = items,internal val indexed:CatalogPage?=null) {
     val rows=batches.flatMap {it.rows}
     val providers=batches.flatMap {it.providers}
     val entities=items.filterIsInstance<DiscoveryResultRow.Entity>().map {it.entity}
@@ -91,7 +91,10 @@ data class ProviderObservation(val provider:DiscoveryProvider,val status:String,
     constructor(provider:SourceProvider,status:String):this(DiscoveryProvider.entries.single {it.wire==provider.wire},status)
 }
 class DiscoveryView internal constructor(internal val scope:AccountScope)
-internal enum class SearchFamily { Song, Grouped, Link, Unified }
+internal enum class SearchFamily(val indexed: DiscoveryResultType? = null) {
+    Song, Grouped, Link, Unified,
+    Ranked(DiscoveryResultType.All), Songs(DiscoveryResultType.Song), Artists(DiscoveryResultType.Artist), Albums(DiscoveryResultType.Album)
+}
 class DiscoverySearchRequest internal constructor(internal val view:DiscoveryView,internal val draft:DiscoveryDraft,internal val family:SearchFamily,
     internal val catalogOnly:DiscoveryResultType?=null,internal val catalogOffset:Int=0) {
     internal val catalogRetry get()=catalogOnly.takeIf {catalogOffset==0}
@@ -133,7 +136,8 @@ class SourceImportReceipt internal constructor(val choice:SourceChoice,val decis
     override fun toString()="SourceImportReceipt([redacted])"
 }
 enum class DiscoveryPhase { Idle, Loading, Ready, Failed }
-data class DiscoveryState(val draft:DiscoveryDraft=DiscoveryDraft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val results:DiscoveryResults?=null,val inspected:SourceChoice?=null,val error:SafeFailure.Reason?=null,val expired:Boolean=false,val invalidQuery:Boolean=false,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val canBack:Boolean=false,val recent:List<String> = emptyList(),internal val pendingProviders:Boolean=false,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),internal val searchActive:Boolean=false) {
+data class DiscoveryState(val draft:DiscoveryDraft=DiscoveryDraft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val results:DiscoveryResults?=null,val inspected:SourceChoice?=null,val error:SafeFailure.Reason?=null,val expired:Boolean=false,val invalidQuery:Boolean=false,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val canBack:Boolean=false,val recent:List<String> = emptyList(),internal val pendingProviders:Boolean=false,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),internal val searchActive:Boolean=false,
+    internal val catalogFirst:Boolean=false, internal val uploadsOnly:Boolean=false) {
     val items:List<DiscoveryResultRow> get()=when {
         resultType==DiscoveryResultType.All->results?.mixedItems.orEmpty()
         draft.source!=null->results?.items.orEmpty()

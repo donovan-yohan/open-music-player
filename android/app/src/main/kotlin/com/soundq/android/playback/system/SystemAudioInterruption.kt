@@ -3,7 +3,9 @@ package com.soundq.android.playback.system
 import android.content.*
 import android.media.*
 import android.os.*
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import com.soundq.android.playback.nativeengine.NativeCallbackPlayer
 
 /** One focus request for the service player. No telephony permission or second audio output. */
 internal class SystemAudioInterruption(context:Context,private val player:Player,private val current:()->Boolean,private val invalidatePreparation:()->Unit):AutoCloseable {
@@ -14,8 +16,9 @@ internal class SystemAudioInterruption(context:Context,private val player:Player
     private var focused=false
     private var internal=false
     private val policy=InterruptionPolicy(::sounding,{invalidatePreparation();internal=true;try {player.pause()}finally {internal=false}},{if(!closed&&current())player.play()})
-    /** A song waiting for more of its download has already started, so a call must not end it. */
-    private fun sounding()=player.isPlaying || player.playWhenReady && player.playbackState==Player.STATE_BUFFERING && player.currentPosition>0
+    // A stalled download can resume. A completed song waiting on a different copy cannot.
+    private fun sounding() = player.isPlaying || player.playWhenReady && player.playbackState == Player.STATE_BUFFERING &&
+        player.currentPosition > 0 && (player as? NativeCallbackPlayer)?.awaitingCatalog != true
     private val request=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
         .setWillPauseWhenDucked(true).setAcceptsDelayedFocusGain(false)
@@ -25,6 +28,7 @@ internal class SystemAudioInterruption(context:Context,private val player:Player
             AudioManager.AUDIOFOCUS_LOSS->{focused=false;policy.loss(false)}
         }},handler).build()
     private val listener=object:Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { policy.command() }
         override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int) {
             if(closed||internal)return
             if(playWhenReady)reconcileFocus() else abandon()

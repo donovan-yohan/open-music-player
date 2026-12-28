@@ -76,6 +76,9 @@ import com.soundq.android.product.preferences.*
     DisposableEffect(shell) {onDispose {shell.close()}}
     val route by shell.route.collectAsStateWithLifecycle()
     val playback by model.playback.collectAsStateWithLifecycle()
+    val catalogProjection by model.graph.catalogNow.collectAsStateWithLifecycle()
+    val listening = catalogProjection?.takeIf { it.matches(playback) && model.graph.session.previewOwnerCurrent(it.scope) }
+    val radioNext = listening?.let { it.radio && !it.advancing && !it.exhausted && playback.playRequested } == true
     val queueSettings by model.queueSettings.collectAsStateWithLifecycle()
     val playlists by model.playlists.collectAsStateWithLifecycle()
     val playlistDetail by model.playlistDetail.collectAsStateWithLifecycle()
@@ -421,6 +424,13 @@ import com.soundq.android.product.preferences.*
                                         blendForeground && destination == "Playlists" && panel == null && settingsRoutes.isEmpty()
                                     }
                             },
+                            suggestions = { target, current, close ->
+                                managementActions?.let { actions ->
+                                    com.soundq.android.product.playlists.CatalogSuggestions(model, actions, target, {
+                                        current() && blendForeground && destination == "Playlists" && panel == null && settingsRoutes.isEmpty()
+                                    }, close)
+                                }
+                            },
                             sourceSync=playlistSourceSync.let { observed ->
                                 val sync=model.graph.playlistSync
                                 val owner=sync.lifetime()
@@ -542,6 +552,7 @@ import com.soundq.android.product.preferences.*
                         }
                     }
                     ImportProgressStrip(model,::openImports)
+                    if (listening != null) CatalogControls(model, listening) { compactEntry.get() && panel == null }
                     SoundQCompactPlayer(playback.title ?: "Nothing playing",playback.artist,playback.isPlaying,playback.canPlay,playback.waitingToPlay,{retireRadarArtwork();transportReturn=null;panel="Player"},model.controller::toggle,{retireRadarArtwork();transportReturn=null;panel="Queue"},
                         timing=compactSongTiming(playback),artwork={com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,72.dp,{compactEntry.get()})},
                         swipe=run {
@@ -557,8 +568,11 @@ import com.soundq.android.product.preferences.*
                                     now.selectionIncarnation==captured.selectionIncarnation&&now.selectedOccurrence==captured.selectedOccurrence&&
                                     now.source==captured.source&&now.localOnly==captured.localOnly&&now.arrangementService==captured.arrangementService&&now.selectedDeviceOwner==captured.selectedDeviceOwner
                             }}
-                            CompactPlayerSwipe(owner,connected&&captured.canNext,connected&&captured.canPrevious,
-                                {if(current()&&model.playback.value.canNext)model.controller.next()},
+                            CompactPlayerSwipe(owner,connected&&(captured.canNext || radioNext),connected&&captured.canPrevious,
+                                {if(current()) {
+                                    if (listening != null && radioNext) model.graph.catalogListening?.skip(listening)
+                                    else if (model.playback.value.canNext) model.controller.next()
+                                }},
                                 {if(current()&&model.playback.value.canPrevious)model.controller.previous()})
                         })
                     SoundQBottomNavigation(when(destination){"History"->"Home";"Catalog","Downloads","Acquisition"->"Library";else->destination},{settingsReturn=null;navigate(it)})
@@ -668,8 +682,13 @@ import com.soundq.android.product.preferences.*
                         SoundQFullPlayer(playback.title ?: "No track selected",playback.artist,playback.isPlaying,
                             playback.canPlay,playback.waitingToPlay,playback.positionMs,playback.durationMs,playback.selectedOccurrence,
                             onClose={if(!playAlong.close()){panel=transportReturn;transportReturn=null}},onPrimary=model.controller::toggle,onSeek=seekFallback,onQueue={transportReturn="Player";panel="Queue"},
-                            onPrevious=model.controller::previous,onNext=model.controller::next,canPrevious=playback.canPrevious,canNext=playback.canNext,
-                            shuffle=playback.shuffle,repeat=playback.repeat,onShuffle=model.controller::shuffle,onRepeat=model.controller::repeat,
+                            onPrevious=model.controller::previous,onNext={
+                                if (listening == null) model.controller.next()
+                                else if (playerCurrent() && radioNext) model.graph.catalogListening?.skip(listening)
+                            },canPrevious=playback.canPrevious,canNext=playback.canNext || radioNext,
+                            shuffle=playback.shuffle,repeat=playback.repeat,
+                            onShuffle=if (listening == null) model.controller::shuffle else null,
+                            onRepeat=if (listening == null) model.controller::repeat else null,
                             onDevices=if(auth is AuthState.SignedIn){{panel="Devices"}}else null,onInfo=openInfo,error=playback.error,
                             clockContent={
                                 if(capturedFallbackScope==null)
@@ -677,7 +696,10 @@ import com.soundq.android.product.preferences.*
                                 else key(capturedFallbackScope) {SoundQSeek(playback.positionMs,playback.durationMs,playback.selectedOccurrence,seekFallback)}
                             },
                             speedCell=speed.cell,speedContent=speed.content,onPlayAlong=playAlong.open,alternateContent=playAlong.content,
-                            leadingAction={if (infoCapture != null) PlayerRadioEntry(model, playback, infoCapture, libraryActions, playerCurrent)},
+                            leadingAction={
+                                if (listening != null) CatalogControls(model, listening, full = true, visible = playerCurrent)
+                                else if (infoCapture != null) PlayerRadioEntry(model, playback, infoCapture, libraryActions, playerCurrent)
+                            },
                             artwork={BoxWithConstraints(Modifier.fillMaxSize()) {
                                 com.soundq.android.product.artwork.PlayerArtwork(model.graph,playback,maxWidth,{playerEntry.get()&&panel=="Player"})
                             }})

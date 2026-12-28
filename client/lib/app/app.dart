@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart'
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import '../core/api/api_client.dart';
+import '../core/api/catalog_api.dart';
 import '../core/audio/playback_state.dart';
 import '../core/auth/auth_state.dart';
 import '../core/connect/connect_service.dart';
@@ -20,6 +21,7 @@ import '../core/commands/command_registry.dart';
 import '../core/commands/command_widgets.dart';
 import '../core/commands/search_focus_controller.dart';
 import '../core/models/settings_model.dart';
+import '../core/network/connectivity_service.dart';
 import '../core/providers/settings_provider.dart';
 import '../core/share/shared_intent_receiver.dart';
 import '../core/share/shared_url_parser.dart';
@@ -92,6 +94,33 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
   AuthSessionScope? _connectScope;
   Object? _connectAdmission;
   JamHostController? _jamHost;
+  ConnectivityService? _connectivity;
+  CatalogApi? _discoveryRadio;
+  bool _hasJam = false;
+
+  void _jamChanged() {
+    // The host also notifies on every playback tick.
+    final active = _jamHost?.hasJam == true;
+    if (active == _hasJam) return;
+    _hasJam = active;
+    _syncDiscoveryRadio();
+  }
+
+  void _syncDiscoveryRadio() {
+    final routes = widget.router.routerDelegate.currentConfiguration.matches;
+    const exclusive = {'/dj', '/dj-session', '/jam'};
+    final available = _connectivity?.isOnline == true &&
+        ref.read(settingsProvider).endOfQueueMode ==
+            EndOfQueueMode.discoveryRadio &&
+        widget.authState.isAuthenticated &&
+        !widget.authState.isLoading &&
+        !_hasJam &&
+        !routes.any((route) => exclusive.contains(route.matchedLocation));
+    final source = available ? CatalogApi(widget.apiClient) : null;
+    if (identical(source, _discoveryRadio)) return;
+    _discoveryRadio = source;
+    widget.playbackState.setDiscoveryRadioSource(source);
+  }
 
   JamHostController _createJamHost() {
     final service = JamService(widget.apiClient);
@@ -104,7 +133,7 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
       accountRevision: () => widget.authState.sessionRevision,
       admit: canonicalJamAdmission(
           playback: widget.playbackState, service: service),
-    );
+    )..addListener(_jamChanged);
   }
 
   @override
@@ -126,6 +155,10 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
     final settings = ref.read(settingsProvider);
     _applyCrossfadeDuration(settings.crossfadeDuration);
     widget.playbackState.setEndOfQueueMode(settings.endOfQueueMode);
+    _connectivity = context.read<ConnectivityService?>();
+    _connectivity?.addListener(_syncDiscoveryRadio);
+    widget.router.routerDelegate.addListener(_syncDiscoveryRadio);
+    _syncDiscoveryRadio();
     widget.playbackState.setSwipeQueueMode(settings.swipeQueueMode);
     widget.playbackState.setPreserveManualQueue(settings.preserveManualQueue);
   }
@@ -135,6 +168,12 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
     WidgetsBinding.instance.removeObserver(this);
     widget.authState.removeListener(_handleAuthStateChanged);
     _connectAdmission = null;
+    widget.router.routerDelegate.removeListener(_syncDiscoveryRadio);
+    _connectivity?.removeListener(_syncDiscoveryRadio);
+    _jamHost?.removeListener(_jamChanged);
+    if (_discoveryRadio != null) {
+      widget.playbackState.setDiscoveryRadioSource(null);
+    }
     _jamHost?.dispose();
     _presence.dispose();
     _sharedTextSubscription?.cancel();
@@ -161,7 +200,10 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
     );
     ref.listen<EndOfQueueMode>(
       settingsProvider.select((settings) => settings.endOfQueueMode),
-      (_, mode) => widget.playbackState.setEndOfQueueMode(mode),
+      (_, mode) {
+        widget.playbackState.setEndOfQueueMode(mode);
+        _syncDiscoveryRadio();
+      },
     );
     ref.listen<QueueInsertMode>(
       settingsProvider.select((settings) => settings.swipeQueueMode),
@@ -273,6 +315,7 @@ class _OpenMusicPlayerAppState extends ConsumerState<OpenMusicPlayerApp>
 
   void _handleAuthStateChanged() {
     _syncConnectSession();
+    _syncDiscoveryRadio();
     if (!mounted || _isAuthCheckInFlight) return;
     final sharedText = _pendingSharedText;
     if (sharedText == null) return;

@@ -23,9 +23,14 @@ import androidx.lifecycle.viewModelScope
 import com.google.common.util.concurrent.ListenableFuture
 import com.soundq.android.*
 import com.soundq.android.data.*
+import com.soundq.android.data.catalog.RecordingMbid
+import com.soundq.android.data.discovery.CatalogMatch
+import com.soundq.android.data.discovery.CatalogSeed
+import com.soundq.android.data.discovery.CatalogSource
 import com.soundq.android.data.deviceaudio.HistoryKey
 import com.soundq.android.data.deviceaudio.ServerAudioId
 import com.soundq.android.data.imports.ImportSource
+import com.soundq.android.data.preferences.EndOfQueue
 import com.soundq.android.playback.nativeengine.*
 import com.soundq.android.product.ProductViewModel
 import kotlinx.coroutines.*
@@ -1379,6 +1384,8 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(occurrence, f.player.currentMediaItem?.mediaId)
         assertFalse(f.player.playWhenReady)
         assertEquals(plays, f.hw.played.size)
+        // Renderer polls do not drain the journal's serialized IO.
+        f.drain("paused cue bookmark committed before Resume") { bookmark() == pausedAt }
         f.settled()
         assertEquals("Pause discarded the admitted cue's durable traversal acknowledgement", pausedAt, bookmark())
         f.drain("superseded cue presentation settles") { cue.reply.isDone }
@@ -1723,6 +1730,1027 @@ class DiscoveryPreviewHandoffTest {
             assertNull(f.player.playerError)
             assertTrue(f.player.isPlaying)
         }
+    }
+
+    private class Station(private val f: Fixture) {
+        val titles = listOf("First", "Second", "Third", "Fourth")
+        val ids = titles.indices.map { "ca123456-1234-1234-1234-12345678901$it" }
+        val sources = titles.indices.map { "ce123456-1234-1234-1234-12345678901$it" }
+        val streamed = CopyOnWriteArrayList<Int>()
+        val checked = CopyOnWriteArrayList<Int>()
+        val ranked = CopyOnWriteArrayList<JSONObject>()
+        val revoked = ConcurrentHashMap.newKeySet<Int>()
+        var beforeCheck: (Int) -> Unit = {}
+        var audio: (Int) -> MockResponse = { catalogAudio(ids[it], sources[it]).build() }
+        fun entry(i: Int) = ENTRY.replace(SONG, ids[i]).replace(COPY, sources[i]).replace("Beacon", titles[i])
+        init {
+            f.hw.publishNaturalEnd = true
+            f.hw.previewExtent = 4608L
+            f.app.catalogReply = { request ->
+                check(request.headers["Authorization"] == "Bearer a")
+                when (request.url.pathSegments.last()) {
+                    "recommendations" -> {
+                        val body = JSONObject(request.body!!.utf8()); ranked += body
+                        val excluded = body.optJSONArray("excludeMbids")?.toString().orEmpty()
+                        val suggestions = ids.indices.filterNot { ids[it] in excluded }
+                        catalogJSON(catalogPage(suggestions.joinToString(",") { entry(it) }))
+                    }
+                    "stream" -> {
+                        val i = ids.indexOf(request.url.pathSegments.dropLast(1).last())
+                        check(request.method == "GET" && request.url.queryParameter("sourceId") == sources[i])
+                        streamed += i; audio(i)
+                    }
+                    "sources" -> {
+                        val i = ids.indexOf(request.url.pathSegments.dropLast(1).last())
+                        check(request.method == "GET" && request.url.query == null)
+                        checked += i; beforeCheck(i)
+                        catalogJSON(catalogSources(if (i in revoked) "" else SOURCE.replace(COPY, sources[i]), entry(i)))
+                    }
+                    else -> error("Unexpected catalog operation")
+                }
+            }
+        }
+        fun start() = f.jobs.async(start = CoroutineStart.UNDISPATCHED) {
+            f.projection.startCatalog(f.scope, CatalogPlay.Radio(CatalogSeed.Song(RecordingMbid(SONG)))) { true }
+        }
+        fun staged(index: Int) {
+            f.drain("playing $index with next staged") {
+                f.projection.state.value.let { it.isPlaying && it.title == "${titles[index]} · Live" && it.queue.isEmpty() } &&
+                    f.hw.previewOpened.size == 2 && f.hw.identity(2) > 0 && f.hw.identity(3) > 0 && f.hw.previewLoads.size >= index + 2
+            }
+        }
+    }
+
+    private fun Fixture.chooseEnd(mode: EndOfQueue) = graph.listeningPreferences.run {
+        if (!state.value.ready) load()
+        assertTrue(setMode(checkNotNull(capture()), mode) { true })
+    }
+
+    private fun Fixture.libraryQueue(start: Int = 1, localOnly: Boolean = false): List<MediaItem> {
+        val tracks = listOf(Track(TrackId(11), "Opening", "Fixture", durationMs = 6000),
+            Track(TrackId(23), "Ending", "Fixture", durationMs = 6000))
+        graph.rememberTracks(tracks)
+        projection.playContext(tracks, start, localOnly)
+        drain("ordinary playback acknowledged") { player.isPlaying && player.currentMediaItemIndex == start && hw.isPlaying(0) }
+        hw.cursor(0, 3200)
+        drain("ordinary cursor advanced") { player.currentPosition == 3200L }
+        return (0 until player.mediaItemCount).map(player::getMediaItemAt)
+    }
+
+    private fun Fixture.finishSong(natural: Boolean = true) {
+        hw.cursor(0, 6000)
+        hw.eof(0, natural)
+    }
+
+    @Test fun discoveryRadioUsesOnlyTheLastNaturalLibraryEndAndReturnsToThatExactQueuePaused() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue(start = 0)
+        f.finishSong()
+        f.drain("ordinary successor playing") { f.player.isPlaying && f.player.currentMediaItemIndex == 1 && f.hw.isPlaying(0) }
+        f.hw.cursor(0, 4100)
+        f.drain("last ordinary row advanced") { f.player.currentPosition == 4100L }
+        assertTrue(station.ranked.isEmpty())
+        f.finishSong()
+        station.staged(0)
+        assertEquals(rows.map { it.mediaId }, f.completed)
+        assertEquals(2, station.ranked.size) // first song, then one pending
+        for (rank in station.ranked) {
+            assertEquals("radio", rank.getString("mode"))
+            assertEquals("[23]", rank.getJSONArray("seedTrackIds").toString())
+            assertFalse(rank.has("seedMbid") || rank.has("playlistId"))
+        }
+        assertEquals(listOf(0, 1), station.streamed.toList())
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertEquals(rows, f.player.parkedQueue!!.items)
+        assertEquals(6000L, f.player.parkedQueue!!.position)
+        f.hw.eof(2)
+        station.staged(1)
+        assertEquals(listOf(1), station.checked.toList())
+        assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+        f.graph.catalogListening!!.exit(f.graph.catalogNow.value!!)
+        f.drain("radio drained and queue restored") { f.hw.empty() && f.projection.state.value.source == PlaybackSource.Queue }
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertEquals(1, f.player.currentMediaItemIndex)
+        assertEquals(6000L, f.player.currentPosition)
+        assertFalse(f.player.playWhenReady)
+        assertNull(f.graph.catalogNow.value)
+        assertEquals(rows.map { it.mediaId }, f.completed)
+        assertEquals(3, station.ranked.size)
+        assertTrue(f.app.wirePaths.all { it in setOf("/api/v1/library", "/api/v1/me/plays", "/api/v1/catalog/recommendations") ||
+            it.endsWith("/stream") || it.endsWith("/sources") })
+    }
+
+    private fun Fixture.turnOffDiscovery() {
+        val owner = graph.listeningPreferences
+        val capture = checkNotNull(owner.capture())
+        assertTrue(await(jobs.async {
+            owner.duringModeChange {
+                withContext(Dispatchers.IO) { owner.setMode(capture, EndOfQueue.Off) { true } }
+            } == true
+        }))
+    }
+
+    @Test fun automaticStationEndsAfterCurrentSongWhenTurnedOff() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        f.finishSong(); station.staged(0)
+        f.turnOffDiscovery()
+        assertTrue(f.hw.isPlaying(2))
+        f.hw.eof(2)
+        f.drain("natural end after opting out") { f.hw.isPlaying(3) || f.hw.empty() }
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertTrue(station.checked.isEmpty())
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertFalse(f.player.playWhenReady)
+        assertNull(f.graph.catalogNow.value)
+    }
+
+    @Test fun automaticStationCannotAdvanceAfterOptOutDuringSourceCheck() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        f.finishSong(); station.staged(0)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            f.hw.eof(2)
+            f.drain("second song awaiting revalidation") { entered.count == 0L && f.player.awaitingCatalog }
+            f.turnOffDiscovery()
+            f.chooseEnd(EndOfQueue.DiscoveryRadio)
+            release.countDown()
+            f.drain("retired automatic station") { f.hw.isPlaying(3) || f.hw.empty() }
+            assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+            assertEquals(rows.last(), f.player.currentMediaItem)
+            assertFalse(f.player.playWhenReady)
+            assertNull(f.graph.catalogNow.value)
+        } finally { release.countDown() }
+    }
+
+    @Test fun explicitStationIgnoresTheEndOfQueuePreference() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        assertTrue(f.await(station.start())); station.staged(0)
+        f.turnOffDiscovery(); f.hw.eof(2)
+        station.staged(1)
+        assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+    }
+
+    @Test fun discoveryRadioAfterLibraryRowPlayback() = radioAfterLibraryTap(retap = false)
+    @Test fun discoveryRadioAfterRetappingThePlayingLibraryRow() = radioAfterLibraryTap(retap = true)
+
+    @Test fun discoveryRadioAfterMaskedRetapFollowingNativePlay() = radioAfterLibraryTap(retap = false, maskedRetap = true)
+
+    private fun radioAfterLibraryTap(retap: Boolean, maskedRetap: Boolean = false) = Fixture().use { f ->
+        val store = ViewModelStore()
+        try {
+            val model = f.libraryModel(store, 2)
+            val shown = model.library.value.rows
+            val station = Station(f)
+            f.chooseEnd(EndOfQueue.DiscoveryRadio)
+            var joined: String? = null
+            val listener = object : Player.Listener {
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (!playWhenReady || joined != null) return
+                    joined = f.player.currentMediaItem!!.mediaId
+                    assertEquals("10", f.controller.currentMediaItem?.mediaId)
+                    assertNotEquals(joined, f.controller.currentMediaItem?.mediaId)
+                    model.play(0, shown)
+                }
+            }
+            if (maskedRetap) f.player.addListener(listener)
+            model.play(0, shown)
+            f.drain("first Library song playing") {
+                f.player.isPlaying && f.hw.isPlaying(0) && model.playback.value.queue.map { it.trackId } == listOf(10L, 11L)
+            }
+            if (maskedRetap) {
+                f.player.removeListener(listener)
+                assertEquals(joined, model.playback.value.selectedOccurrence)
+            }
+            val queue = model.playback.value.queue
+            f.finishSong()
+            f.drain("ordinary successor playing") {
+                f.hw.isPlaying(0) && model.playback.value.let { it.isPlaying && it.selectedOccurrence == queue.last().occurrenceId }
+            }
+            f.hw.cursor(0, 3200)
+            f.drain("last song advanced") { f.player.currentPosition == 3200L }
+            f.settled()
+            val playing = f.topology()
+            val loads = f.hw.acceptedLoads.toList()
+            val plays = f.hw.played.toList()
+            if (retap) model.play(1, shown)
+            f.settled()
+            assertEquals(playing, f.topology())
+            assertEquals(loads, f.hw.acceptedLoads.toList())
+            assertEquals(plays, f.hw.played.toList())
+            assertTrue(station.ranked.isEmpty())
+
+            val service = (f.field("jobs") as CoroutineScope).coroutineContext.job
+            val before = service.children.toSet()
+            f.finishSong()
+            f.drain("last completion and automatic choice settled") {
+                f.completed.size == 2 && (f.graph.catalogNow.value != null ||
+                    f.player.playbackState == Player.STATE_ENDED && service.children.none { it !in before })
+            }
+            assertEquals(queue.map { it.occurrenceId }, f.completed)
+            assertEquals("only the final song seeds radio", "[11]", station.ranked.firstOrNull()?.getJSONArray("seedTrackIds")?.toString())
+            station.staged(0)
+            assertEquals(listOf("[11]", "[11]"), station.ranked.map { it.getJSONArray("seedTrackIds").toString() })
+            assertEquals(plays + 2, f.hw.played.toList())
+            assertEquals(loads, f.hw.acceptedLoads.toList())
+        } finally { store.clear() }
+    }
+
+    @Test fun discoveryRadioReturnedPlayRestartsTheCompletedLibrarySong() = replayAfterDiscoveryRadio(null)
+    @Test fun discoveryRadioReturnedPlayRespectsAnExplicitSeek() = replayAfterDiscoveryRadio(1200L)
+
+    private fun replayAfterDiscoveryRadio(seek: Long?) = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        f.finishSong()
+        station.staged(0)
+        f.graph.catalogListening!!.exit(f.graph.catalogNow.value!!)
+        f.drain("ended song back, unprepared and paused") {
+            f.hw.empty() && f.projection.state.value.source == PlaybackSource.Queue &&
+                f.controller.playbackState == Player.STATE_IDLE && !f.controller.playWhenReady
+        }
+        assertEquals(6000L, f.player.currentPosition)
+        val before = f.hw.acceptedLoads.size
+        if (seek != null) {
+            f.projection.seek(seek)
+            f.drain("accepted new position") { f.player.currentPosition == seek }
+        }
+        f.projection.toggle()
+        f.drain("explicit replay loaded or refused") { f.hw.acceptedLoads.size > before || f.player.playerError != null }
+        assertEquals(listOf(ProjectionPreviewHardware.OrdinaryLoad(rows.last().mediaId, seek ?: 0L)), f.hw.acceptedLoads.drop(before))
+        f.drain("same Library occurrence actually playing") { f.player.isPlaying && f.hw.isPlaying(0) }
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertNull(f.graph.catalogNow.value)
+        assertEquals(listOf(0, 1), station.streamed.toList())
+        assertEquals(listOf(rows.last().mediaId), f.completed)
+    }
+
+    private fun Fixture.settleEnd(action: Fixture.() -> Unit = { finishSong() }) {
+        val parent = (field("jobs") as CoroutineScope).coroutineContext.job
+        val before = parent.children.toSet()
+        action()
+        drain("ordinary completion published") { player.playbackState == Player.STATE_ENDED && completed.isNotEmpty() }
+        settled()
+        drain("end-of-queue work settled") { parent.children.none { it !in before } || graph.catalogNow.value != null }
+        assertNull(graph.catalogNow.value)
+        assertNull(player.parkedQueue)
+        assertTrue(hw.played.none { it >= 2 })
+        assertNull(player.playerError)
+    }
+
+    @Test fun discoveryRadioDoesNotRunWithEndOfQueueOff() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.Off)
+        f.libraryQueue()
+        f.settleEnd()
+        assertTrue(station.ranked.isEmpty())
+    }
+
+    @Test fun discoveryRadioRefusesAnOfflineOnlyGrantEvenWhenSignedIn() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue(localOnly = true)
+        f.settleEnd()
+        assertTrue(station.ranked.isEmpty())
+    }
+
+    @Test fun discoveryRadioRequiresANativeNaturalEndNotAGenericEof() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        f.hw.publishNaturalEnd = false
+        f.settleEnd()
+        assertTrue(station.ranked.isEmpty())
+    }
+
+    @Test fun discoveryRadioDoesNotRunOnNextOrOnTheLastSongsEndpointSeek() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue(start = 0)
+        f.projection.next()
+        f.drain("manual Next reached the final song") { f.player.currentMediaItemIndex == 1 && f.player.isPlaying }
+        assertTrue(f.completed.isEmpty())
+        f.settleEnd {
+            hw.holdSeek = true
+            projection.seek(6000)
+            drain("endpoint seek admitted") { hw.heldSeekSamples.isNotEmpty() }
+            synchronized(hw) {
+                hw.acknowledgeHeldSeek()
+                hw.holdSeek = false
+                finishSong(natural = false)
+            }
+        }
+        assertEquals(listOf(rows.last().mediaId), f.completed)
+        assertTrue(station.ranked.isEmpty())
+    }
+
+    @Test fun discoveryRadioDoesNotDisplaceRepeatOneOrRepeatAll() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        f.player.repeatMode = Player.REPEAT_MODE_ONE
+        f.finishSong()
+        f.drain("repeat one replayed last song") { f.completed.size == 1 && f.player.currentPosition == 0L && f.hw.isPlaying(0) }
+        f.player.repeatMode = Player.REPEAT_MODE_ALL
+        f.finishSong()
+        f.drain("repeat all wrapped to first song") { f.completed.size == 2 && f.player.currentMediaItemIndex == 0 && f.player.isPlaying }
+        f.settled()
+        assertTrue(station.ranked.isEmpty())
+    }
+
+    @Test fun discoveryRadioUnavailablePageEndsOnceWithoutFallbackOrReentry() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        val original = checkNotNull(f.app.catalogReply)
+        f.app.catalogReply = { request -> original(request); MockResponse.Builder().code(503).body("{}").build() }
+        f.settleEnd()
+        f.chooseEnd(EndOfQueue.Off)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.settled()
+        assertEquals(1, station.ranked.size)
+        assertTrue(station.streamed.isEmpty())
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertEquals(6000L, f.player.currentPosition)
+        assertTrue(f.app.wirePaths.all { it in setOf("/api/v1/library", "/api/v1/me/plays", "/api/v1/catalog/recommendations") })
+    }
+
+    @Test fun discoveryRadioCannotOvertakeAnExplicitChoiceAlreadyReadingAtEof() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val original = checkNotNull(f.app.catalogReply)
+        f.app.catalogReply = { request ->
+            val result = original(request)
+            if (entered.count > 0L) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+            result
+        }
+        val manual = station.start()
+        try {
+            f.drain("manual seed in flight") { entered.count == 0L }
+            f.settleEnd()
+            assertEquals(1, station.ranked.size)
+            assertTrue(station.streamed.isEmpty())
+        } finally { release.countDown() }
+        assertTrue(f.await(manual))
+        station.staged(0)
+        assertTrue(station.ranked.all { it.getString("seedMbid") == SONG })
+    }
+
+    private fun refuseHeldDiscovery(command: Fixture.() -> Unit) = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        f.hw.holdPreview = true
+        f.finishSong()
+        f.drain("first unsaved song waiting on native readiness") {
+            f.player.playbackState == Player.STATE_ENDED && f.hw.identity(2) != 0L && 2 in f.hw.previewOpened
+        }
+        val input = f.pendingInput()
+        try { f.command() } finally { f.hw.holdPreview = false }
+        f.drain("retired preparation drained") { f.pendingPreview() == null && f.hw.identity(2) == 0L }
+        f.settled()
+        assertTrue(input.canceled)
+        assertNull(f.graph.catalogNow.value)
+        assertNull(f.player.parkedQueue)
+        assertTrue(f.hw.played.none { it >= 2 })
+        assertEquals(1, station.ranked.size)
+        assertEquals(listOf(0), station.streamed.toList())
+    }
+
+    @Test fun discoveryRadioLosesToPauseDuringPreparation() = refuseHeldDiscovery {
+        controller.pause()
+        drain("Pause acknowledged") { !player.playWhenReady }
+    }
+
+    @Test fun discoveryRadioLosesToStopDuringPreparation() = refuseHeldDiscovery {
+        controller.stop()
+        drain("Stop acknowledged") { player.playbackState == Player.STATE_IDLE && !player.playWhenReady }
+    }
+
+    @Test fun discoveryRadioLosesToPlayNextDuringPreparation() = refuseHeldDiscovery {
+        val track = Track(TrackId(42), "Manual next", durationMs = 6000)
+        graph.rememberTracks(listOf(track))
+        projection.enqueue(track, next = true)
+        drain("queue edit committed") { player.mediaItemCount == 3 }
+        assertEquals("Manual next", player.getMediaItemAt(2).mediaMetadata.title)
+    }
+
+    @Test fun discoveryRadioLosesToAnExplicitPlayDuringPreparation() = refuseHeldDiscovery {
+        val track = Track(TrackId(42), "Manual replacement", durationMs = 6000)
+        graph.rememberTracks(listOf(track))
+        projection.playContext(listOf(track), 0)
+        drain("manual replacement playing") { player.isPlaying && player.currentMediaItem?.mediaMetadata?.title == "Manual replacement" }
+    }
+
+    @Test fun discoveryRadioRejectsAChangedThenRestoredPreferenceDuringPreparation() = refuseHeldDiscovery {
+        chooseEnd(EndOfQueue.Off)
+        chooseEnd(EndOfQueue.DiscoveryRadio)
+    }
+
+    @Test fun discoveryRadioRejectsAChangedThenRestoredTraversalDuringPreparation() = refuseHeldDiscovery {
+        player.repeatMode = Player.REPEAT_MODE_ALL
+        player.repeatMode = Player.REPEAT_MODE_OFF
+    }
+
+    @Test fun discoveryRadioLosesToANewContextReadBeforeItPublishesAnyRows() = refuseHeldDiscovery {
+        assertTrue(projection.captureContextRead()())
+    }
+
+    @Test fun discoveryRadioRejectsReplacementOfTheSameAccountDuringPreparation() = refuseHeldDiscovery {
+        assertTrue(graph.session.accept(graph.session.beginIntent(), SecretTokens("new", "new-refresh", "fixture")))
+        assertFalse(graph.session.current(scope))
+    }
+
+    @Test fun discoveryRadioCannotReplayTheQueueAfterStopReentersFromPublication() = Fixture().use { f ->
+        Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        var stopped = false
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (!stopped && mediaItem?.mediaId?.startsWith(DISCOVERY_PREVIEW_PREFIX) == true) {
+                    stopped = true
+                    f.player.stop()
+                }
+            }
+        }
+        f.player.addListener(listener)
+        try {
+            f.finishSong()
+            f.drain("listener stopped initial catalog publication") { stopped && f.hw.empty() }
+            f.settled()
+            assertEquals(rows.last(), f.player.currentMediaItem)
+            assertFalse(f.player.playWhenReady)
+            assertNull(f.graph.catalogNow.value)
+            assertTrue(f.hw.played.none { it >= 2 })
+        } finally { f.player.removeListener(listener) }
+    }
+
+    @Test fun discoveryRadioLateRecommendationsCannotOvertakeANewCommand() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val original = checkNotNull(f.app.catalogReply)
+        f.app.catalogReply = { request ->
+            val result = original(request)
+            entered.countDown(); check(release.await(10, TimeUnit.SECONDS))
+            result
+        }
+        try {
+            f.settleEnd {
+                finishSong()
+                drain("automatic rank held") { entered.count == 0L }
+                val intent = graph.contextStarts.observeIntent()
+                controller.pause()
+                drain("Pause reached the service") { !intent() && !player.playWhenReady }
+                release.countDown()
+            }
+            assertEquals(1, station.ranked.size)
+            assertTrue(station.streamed.isEmpty())
+        } finally { release.countDown() }
+    }
+
+    @Test fun discoveryRadioManualCatalogChoiceWinsWhileFirstDeckIsBlocked() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        f.hw.holdPreview = true
+        f.finishSong()
+        f.drain("auto song borrowed the spare") { f.hw.previewOpened.contains(2) }
+        val auto = f.pendingInput()
+        val manual = f.jobs.async(start = CoroutineStart.UNDISPATCHED) {
+            f.projection.startCatalog(f.scope, CatalogPlay.One(catalogSong(station.entry(3)))) { true }
+        }
+        f.drain("manual song got a new assignment") { f.hw.previewLoads.size == 2 && f.hw.previewOpened.contains(2) }
+        assertTrue(auto.canceled)
+        f.hw.holdPreview = false
+        assertTrue(f.await(manual))
+        f.drain("manual song playing") { f.player.isPlaying && f.hw.isPlaying(2) }
+        assertEquals(station.ids[3], f.graph.catalogNow.value?.song?.mbid)
+        assertEquals(listOf(0, 3), station.streamed.toList())
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertEquals(rows, f.player.parkedQueue!!.items)
+    }
+
+    @Test fun discoveryRadioHonorsOptOutWhileWaitingForTheHandoffPause() = Fixture().use { f ->
+        Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        val release = CountDownLatch(1)
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (mediaItem?.mediaId?.startsWith(DISCOVERY_PREVIEW_PREFIX) == true) f.hw.holdRendererSnapshot = release
+            }
+        }
+        f.player.addListener(listener)
+        try {
+            f.finishSong()
+            f.drain("handoff waiting on the old assignment") { f.hw.holdRendererSnapshot === release }
+            assertTrue(f.hw.played.none { it >= 2 })
+            f.chooseEnd(EndOfQueue.Off)
+        } finally {
+            f.player.removeListener(listener)
+            f.hw.holdRendererSnapshot = null
+            release.countDown()
+        }
+        f.drain("handoff settled") { f.hw.empty() || f.hw.played.any { it >= 2 } }
+        assertTrue(f.hw.played.none { it >= 2 })
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertFalse(f.player.playWhenReady)
+        assertNull(f.graph.catalogNow.value)
+    }
+
+    @Test fun discoveryRadioCannotRestartAfterAnUnsavedOneShotEnds() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        assertTrue(f.await(f.jobs.async(start = CoroutineStart.UNDISPATCHED) {
+            f.projection.startCatalog(f.scope, CatalogPlay.One(catalogSong(station.entry(2)))) { true }
+        }))
+        f.drain("temporary one-shot playing") { f.hw.isPlaying(2) && f.player.isPlaying }
+        f.hw.eof(2)
+        f.drain("one-shot returned to ordinary queue") { f.hw.empty() && f.player.parkedQueue == null }
+        f.settled()
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertFalse(f.player.playWhenReady)
+        assertTrue(station.ranked.isEmpty())
+        assertEquals(listOf(2), station.streamed.toList())
+    }
+
+    @Test fun discoveryRadioNoPlayableCopyLeavesTheEndedQueueAlone() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        station.audio = { MockResponse.Builder().code(404).build() }
+        f.settleEnd()
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertEquals(1, station.ranked.size)
+        assertEquals(listOf(0, 1, 2, 3), station.streamed.toList())
+        assertTrue(f.app.previewRequests.isEmpty())
+        assertTrue(f.hw.previewLoads.isEmpty())
+    }
+
+    @Test fun discoveryRadioFreshContextBeforeFirstNativePlayWins() = Fixture().use { f ->
+        Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        var newer: (() -> Boolean)? = null
+        val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady && f.player.parkedQueue != null) newer = f.graph.contextStarts.captureRead()
+            }
+        }
+        f.player.addListener(listener)
+        try {
+            f.finishSong()
+            f.drain("first native Play decision settled") { newer != null && (f.hw.empty() || f.hw.played.any { it >= 2 }) }
+            assertTrue(checkNotNull(newer)())
+            assertTrue(f.hw.played.none { it >= 2 })
+            assertEquals(rows.last(), f.player.currentMediaItem)
+            assertFalse(f.player.playWhenReady)
+        } finally { f.player.removeListener(listener) }
+    }
+
+    @Test fun catalogNaturalEndAndSkipAdoptOneRevalidatedSpareAndRestoreParkedQueue() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val parked = f.player.parkedQueue!!.position
+        val first = f.graph.catalogNow.value!!
+        assertEquals(listOf(0, 1), station.streamed.toList()); assertTrue(station.checked.isEmpty())
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertEquals(SONG, station.ranked.first().getString("seedMbid"))
+        f.hw.eof(2); station.staged(1)
+        assertEquals(listOf(1), station.checked.toList())
+        assertEquals(listOf(0, 1, 2), station.streamed.toList())
+        val current = f.graph.catalogNow.value!!
+        f.graph.catalogListening!!.skip(first)
+        assertSame(current, f.graph.catalogNow.value)
+        f.graph.catalogListening!!.skip(current); f.graph.catalogListening!!.skip(current)
+        station.staged(2)
+        assertEquals(listOf(1, 2), station.checked.toList())
+        assertEquals(listOf(2, 3, 2), f.hw.played.filter { it >= 2 })
+        assertEquals(listOf(0, 1, 2, 3), station.streamed.toList())
+        assertTrue(f.completed.isEmpty())
+        assertTrue(f.app.wirePaths.none { it.endsWith("/save") || it.endsWith("/preview") || it.endsWith("/plays") })
+        f.graph.catalogListening!!.exit(f.graph.catalogNow.value!!)
+        f.drain("both temporary assignments drained") { f.hw.empty() && f.projection.state.value.source == PlaybackSource.Queue }
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertEquals(1, f.player.currentMediaItemIndex); assertEquals(parked, f.player.currentPosition)
+        assertFalse(f.player.playWhenReady); assertNull(f.graph.catalogNow.value)
+        assertTrue(f.player.shuffleModeEnabled); assertEquals(Player.REPEAT_MODE_ALL, f.player.repeatMode)
+    }
+
+    @Test fun catalogRefusedEnqueueKeepsStagedSuccessorForNaturalEnd() = stagedAfterCommand(enqueue = true)
+
+    @Test fun catalogRedundantPlayKeepsStagedSuccessorForSkip() = stagedAfterCommand(enqueue = false)
+
+    private fun stagedAfterCommand(enqueue: Boolean) = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val first = f.graph.catalogNow.value!!
+        f.drain("sealed standby waiting for demand") { f.pendingPreview() != null && f.pendingInput().onStandbyCancelled != null }
+        val spare = f.hw.identity(3)
+        val command = f.graph.contextStarts.observeIntent()
+        if (enqueue) {
+            val track = Track(TrackId(3), "Manual", durationMs = 6000)
+            f.graph.rememberTracks(listOf(track)); f.projection.enqueue(track, next = true)
+        } else f.controller.play()
+        f.drain("service handled the command and the controller settled") {
+            !command() && f.controller.mediaItemCount == 1 && f.controller.currentMediaItem?.mediaId == first.occurrence
+        }
+        assertEquals(rows, f.player.parkedQueue!!.items)
+        assertTrue(f.player.isPlaying); assertEquals(first.occurrence, f.graph.catalogNow.value?.occurrence)
+        if (enqueue) f.hw.eof(2) else f.graph.catalogListening!!.skip(f.graph.catalogNow.value!!)
+        f.drain("station advanced or exited") { f.graph.catalogNow.value?.occurrence != first.occurrence }
+        assertEquals(station.ids[1], f.graph.catalogNow.value?.song?.mbid)
+        station.staged(1)
+        assertEquals(spare, f.hw.identity(3)); assertEquals(listOf(1), station.checked.toList())
+        assertEquals(listOf(0, 1, 2), station.streamed.toList())
+        assertEquals(rows, f.player.parkedQueue!!.items)
+    }
+
+    @Test fun catalogFocusGainAfterNaturalEndCannotPlayTheParkedQueue() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val first = f.graph.catalogNow.value!!
+        val played = f.hw.played.toList()
+        val focus = checkNotNull(Shadows.shadowOf(f.app.getSystemService(AudioManager::class.java)).lastAudioFocusRequest).listener
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+            f.hw.cursor(2, 104); f.hw.eof(2)
+            f.drain("positive final cursor with the standby check held") {
+                entered.count == 0L && f.player.currentPosition > 0 && f.player.playbackState == Player.STATE_BUFFERING
+            }
+            focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            assertFalse(f.player.playWhenReady)
+            focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+            assertFalse("focus gain must not play the parked Library", f.player.playWhenReady)
+            release.countDown()
+            f.drain("unheard copy retired") { f.pendingPreview() == null && f.hw.identity(3) == 0L }
+            f.settled()
+            assertEquals(played, f.hw.played.toList()); assertFalse(f.player.playWhenReady)
+            assertEquals(first.occurrence, f.graph.catalogNow.value?.occurrence)
+            assertEquals(rows, f.player.parkedQueue!!.items)
+            f.projection.toggle(); station.staged(1)
+            assertEquals(listOf(1, 1), station.checked.toList())
+            assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+        } finally { release.countDown() }
+    }
+
+    @Test fun catalogExitDuringTransientLossDoesNotGiveFocusGainToTheQueue() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val focus = checkNotNull(Shadows.shadowOf(f.app.getSystemService(AudioManager::class.java)).lastAudioFocusRequest).listener
+        focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertFalse(f.player.playWhenReady)
+        f.graph.catalogListening!!.exit(f.graph.catalogNow.value!!)
+        f.drain("queue restored after interrupted exit") { f.hw.empty() && f.player.parkedQueue == null }
+        focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertFalse("resume belongs to the interrupted occurrence", f.player.playWhenReady)
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+    }
+
+    @Test fun catalogReturnKeepsTheNewerPagedLibraryTap() = libraryTapDuringCatalogReturn()
+    @Test fun catalogReturnKeepsTheNewerLibraryTapDuringStaging() = libraryTapDuringCatalogReturn(holdStaging = true)
+    @Test fun catalogReturnDoesNotExcuseAnotherSelectionAndBack() = libraryTapDuringCatalogReturn(changeSelection = true)
+
+    @Test fun catalogReturnBeforeControllerPublicationKeepsTheNewerTap() = libraryTapDuringCatalogReturn(beforeProjection = true)
+    @Test fun catalogReturnBeforeControllerPublicationDoesNotExcuseAnotherSelectionAndBack() =
+        libraryTapDuringCatalogReturn(beforeProjection = true, changeSelection = true)
+
+    @Test fun oneShotRejectionPreservesANewerPagedLibraryTap() = libraryTapDuringCatalogReturn(rejectOne = true)
+    @Test fun oneShotRejectionWhileStagingPreservesTheNewerTap() =
+        libraryTapDuringCatalogReturn(rejectOne = true, holdStaging = true)
+    @Test fun oneShotRejectionCannotExcuseAnotherSelectionAndBack() =
+        libraryTapDuringCatalogReturn(rejectOne = true, changeSelection = true)
+
+    private fun libraryTapDuringCatalogReturn(changeSelection: Boolean = false, holdStaging: Boolean = false,
+        beforeProjection: Boolean = false, rejectOne: Boolean = false) = Fixture().use { f ->
+        val store = ViewModelStore()
+        val page = LibraryPageGate("", 100, 100)
+        f.app.libraryGates += page
+        val checking = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            val model = f.libraryModel(store, 501)
+            val shown = model.library.value.rows
+            f.drain("Library scan held at the second page") { page.entered.count == 0L }
+            f.projection.playContext(shown.take(3), 1)
+            f.drain("ordinary queue playing") { f.player.isPlaying && model.playback.value.queue.size == 3 }
+            val parked = model.playback.value.queue
+            val station = Station(f)
+            if (rejectOne) {
+                val song = catalogSong(station.entry(0))
+                assertTrue(f.await(f.jobs.async { f.projection.startCatalog(f.scope, CatalogPlay.One(song)) { true } }))
+                f.drain("one catalog song playing") { f.hw.isPlaying(2) && model.playback.value.source == PlaybackSource.DiscoveryPreview }
+                val copy = checkNotNull(song.copy)
+                f.app.catalogReply = { request ->
+                    when (request.url.pathSegments.last()) {
+                        "reject" -> {
+                            checking.countDown(); check(release.await(10, TimeUnit.SECONDS))
+                            catalogJSON("""{"mbid":"${copy.recording.value}","sourceId":"${copy.sourceId}","rejected":true}""")
+                        }
+                        "sources" -> catalogJSON(catalogSources("", station.entry(0).replace(
+                            """"sourceId":"${copy.sourceId}","canSave":true""", """"canSave":false""")))
+                        else -> error("Unexpected catalog operation")
+                    }
+                }
+                f.graph.catalogEdits.reject(f.scope, CatalogSource(copy, CatalogMatch.Authorized, null, null, true)) { true }
+                f.drain("Wrong version sent before the Library tap") { checking.count == 0L }
+            } else {
+                assertTrue(f.await(station.start())); station.staged(0)
+                station.beforeCheck = { checking.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                f.hw.eof(2)
+                f.drain("radio waiting for the next source at EOF") {
+                    checking.count == 0L && f.player.awaitingCatalog && f.graph.catalogNow.value?.advancing == true
+                }
+            }
+            val jobs = model.viewModelScope.coroutineContext.job
+            val before = jobs.children.toSet()
+            model.play(8, shown)
+            val tap = jobs.children.single { it !in before }
+            assertFalse(tap.isCompleted); assertEquals(1L, page.release.count)
+            fun restoreQueue() {
+                release.countDown()
+                f.drain("catalog released and exact paused queue projected") {
+                    f.hw.empty() && f.graph.catalogNow.value == null && !f.player.playWhenReady &&
+                        model.playback.value.let { it.source == PlaybackSource.Queue && !it.playRequested &&
+                            it.queue == parked && it.selectedOccurrence == parked[1].occurrenceId }
+                }
+                if (rejectOne) assertEquals(MutationOutcome.Confirmed, f.graph.catalogEdits.state.value?.outcome)
+                else assertEquals(listOf(1), station.checked.toList())
+                assertEquals(listOf(0, 2), f.hw.played.toList())
+            }
+            fun changeAndReturn() {
+                // Change only the player's selection, without a newer controller command masking the ABA.
+                for (index in listOf(2, 1)) {
+                    f.player.seekTo(index, 0)
+                    f.drain("different occurrence projected at $index") { model.playback.value.selectedOccurrence == parked[index].occurrenceId }
+                }
+            }
+            val lock = checkNotNull(QueueSnapshotStore::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(null))
+            if (beforeProjection) {
+                val capture = checkNotNull(f.graph.library.capturePlayback(shown, 8))
+                val scan = ProductViewModel::class.java.getDeclaredField("libraryScan").apply { isAccessible = true }.get(model)
+                @Suppress("UNCHECKED_CAST")
+                val result = scan.javaClass.getDeclaredField("result").apply { isAccessible = true }.get(scan) as CompletableDeferred<List<Track>?>
+                var staged = false
+                val listener = object : Player.Listener {
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (mediaItem?.mediaId != parked[1].occurrenceId || staged) return
+                        // Deliver the real completed scan before Media3 posts the restored selection.
+                        assertNull(f.graph.catalogNow.value)
+                        page.release.countDown()
+                        val rows = runBlocking { withTimeout(5000) {
+                            while (f.graph.library.preparedPlayback(capture) == null) delay(1)
+                            checkNotNull(f.graph.library.preparedPlayback(capture))
+                        } }
+                        assertEquals(501, rows.size)
+                        assertEquals(PlaybackSource.DiscoveryPreview, model.playback.value.source)
+                        assertTrue(result.complete(rows))
+                        staged = f.graph.contextStarts.captureDelivery()()
+                    }
+                }
+                synchronized(lock) {
+                    f.player.addListener(listener)
+                    try { restoreQueue() } finally { f.player.removeListener(listener) }
+                    assertTrue("tap reached staging before restore publication", staged)
+                    if (changeSelection) changeAndReturn()
+                }
+            } else if (holdStaging) {
+                synchronized(lock) {
+                    page.release.countDown()
+                    f.drain("complete Library metadata waiting to stage") { f.graph.contextStarts.captureDelivery()() }
+                    restoreQueue()
+                    assertFalse(tap.isCompleted)
+                }
+            } else {
+                restoreQueue()
+                if (changeSelection) changeAndReturn()
+                assertFalse(tap.isCompleted); assertEquals(1L, page.release.count)
+                page.release.countDown()
+            }
+            f.drain("paged Library tap settled") { tap.isCompleted }
+            if (changeSelection) {
+                assertEquals(parked, model.playback.value.queue)
+                assertEquals(parked[1].occurrenceId, f.player.currentMediaItem?.mediaId)
+                assertFalse(f.player.playWhenReady)
+                assertEquals(listOf(0, 2), f.hw.played.toList())
+            } else {
+                assertEquals("newer tap installs the complete Library", 501, f.player.mediaItemCount)
+                f.drain("tapped row plays on its first request") { f.player.isPlaying && f.hw.isPlaying(0) && model.playback.value.queue.size == 501 }
+                val row = model.playback.value.queue[8]
+                assertEquals(18L, row.trackId)
+                assertEquals(row.occurrenceId, f.player.currentMediaItem?.mediaId)
+                assertEquals(listOf(0, 2, 0), f.hw.played.toList())
+            }
+        } finally { release.countDown(); page.release.countDown(); store.clear() }
+    }
+
+    @Test fun catalogStagedSuccessorCannotOvertakeAnExplicitOwnedSelectionStillReading() = ownedSelectionDuringRadio(reject = false)
+    @Test fun catalogLateWrongVersionStopsOnlyTheRejectedCopyDuringOwnedLookup() = ownedSelectionDuringRadio(reject = true)
+
+    private fun ownedSelectionDuringRadio(reject: Boolean) = Fixture().use { f ->
+        f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        f.drain("sealed standby waiting for demand") { f.pendingPreview() != null && f.pendingInput().onStandbyCancelled != null }
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val rejecting = CountDownLatch(1); val confirm = CountDownLatch(1)
+        val copy = f.graph.catalogNow.value!!.song.copy!!
+        val server = f.app.fixture.server
+        val original = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.url.encodedPath.endsWith("/reject")) {
+                    rejecting.countDown(); check(confirm.await(10, TimeUnit.SECONDS))
+                    return catalogJSON("""{"mbid":"${copy.recording.value}","sourceId":"${copy.sourceId}","rejected":true}""")
+                }
+                if (request.url.encodedPath.endsWith("/${copy.recording.value}/sources")) {
+                    val removed = station.entry(0).replace(""""sourceId":"${copy.sourceId}","canSave":true""", """"canSave":false""")
+                    return catalogJSON(catalogSources("", removed))
+                }
+                if (request.url.queryParameter("fields")?.contains("mb_recording_id") != true) return original.dispatch(request)
+                entered.countDown(); check(release.await(10, TimeUnit.SECONDS))
+                return catalogJSON(ownedJson(100))
+            }
+        }
+        try {
+            val first = f.graph.catalogNow.value!!
+            if (reject) {
+                f.graph.catalogEdits.reject(f.scope, CatalogSource(copy, CatalogMatch.Authorized, null, null, true)) { true }
+                f.drain("Wrong version sent") { rejecting.count == 0L }
+            }
+            val start = f.jobs.async(start = CoroutineStart.UNDISPATCHED) {
+                f.projection.startCatalog(f.scope, CatalogPlay.One(catalogSong(ownedEntry()))) { true }
+            }
+            f.drain("owned track read entered") { entered.count == 0L }
+            if (reject) {
+                assertTrue(f.hw.isPlaying(2))
+                confirm.countDown()
+                f.drain("confirmed copy stopped before lookup returns") {
+                    f.graph.catalogEdits.state.value?.outcome == MutationOutcome.Confirmed &&
+                        !f.player.playWhenReady && f.hw.empty() && f.graph.catalogNow.value == null
+                }
+                assertEquals(1L, release.count)
+            } else f.hw.eof(2)
+            f.drain("outgoing occurrence ended") { f.graph.catalogNow.value?.occurrence != first.occurrence }
+            assertNull(f.graph.catalogNow.value); assertTrue(station.checked.isEmpty())
+            release.countDown(); assertTrue(f.await(start))
+            f.drain("owned selection accepted") { f.player.isPlaying && f.hw.isPlaying(0) && f.projection.state.value.title == "Saved Beacon" }
+            f.settled()
+            assertEquals(listOf(0, 2, 0), f.hw.played.toList())
+        } finally { confirm.countDown(); release.countDown() }
+    }
+
+    @Test fun catalogRejectionBeatsAnOlderPositiveSourceReplyHeldAcrossTheEdit() = Fixture().use { f ->
+        f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val old = checkNotNull(f.app.catalogReply)
+        val copy = catalogSong(station.entry(1)).copy!!
+        val removed = station.entry(1).replace(""""sourceId":"${copy.sourceId}","canSave":true""", """"canSave":false""")
+        f.app.catalogReply = { request ->
+            when {
+                request.url.encodedPath.endsWith("/reject") -> catalogJSON(
+                    """{"mbid":"${copy.recording.value}","sourceId":"${copy.sourceId}","rejected":true}""")
+                request.url.encodedPath.endsWith("/${copy.recording.value}/sources") && entered.count == 0L ->
+                    catalogJSON(catalogSources("", removed))
+                else -> old(request)
+            }
+        }
+        try {
+            station.beforeCheck = { if (it == 1) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) } }
+            f.hw.eof(2); f.drain("old authorization in flight") { entered.count == 0L }
+            val source = CatalogSource(copy, CatalogMatch.Authorized, null, null, true)
+            f.graph.catalogEdits.reject(f.scope, source) { true }
+            f.drain("source rejection observed") { f.graph.catalogEdits.state.value?.outcome == MutationOutcome.Confirmed }
+            release.countDown()
+            f.drain("handoff complete") { f.graph.catalogNow.value?.song?.mbid != station.ids[0] }
+            assertEquals(station.ids[2], f.graph.catalogNow.value?.song?.mbid)
+            assertEquals(listOf(1, 2), station.checked.toList())
+        } finally { release.countDown() }
+    }
+
+    @Test fun catalogRefusesExcerptAndBadDecodedExtentBeforeChangingOrdinaryPlayback() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        station.audio = { index -> when (index) {
+            0 -> catalogAudio(station.ids[index], station.sources[index]).setHeader("X-SoundQ-Preview-Length", "excerpt").build()
+            1 -> catalogAudio(station.ids[index], station.sources[index]).setHeader("X-SoundQ-Preview-Frames", 4607).build()
+            2 -> catalogAudio(station.ids[index], station.sources[0]).build()
+            else -> MockResponse.Builder().code(404).build()
+        } }
+        assertFalse(f.await(station.start()))
+        assertEquals(listOf(0, 1, 2, 3), station.streamed.toList())
+        assertTrue(f.player.isPlaying); assertNull(f.graph.catalogNow.value)
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertTrue(f.hw.played.none { it >= 2 }); assertTrue(f.completed.isEmpty())
+    }
+
+    @Test fun catalogRevokedNextSkipsWithoutPlayingAndManualSelectionWinsDuringRecheck() = Fixture().use { f ->
+        f.ordinary(); val station = Station(f)
+        station.revoked += 1
+        assertTrue(f.await(station.start())); station.staged(0)
+        f.hw.eof(2)
+        f.drain("third after revoked second") {
+            f.graph.catalogNow.value?.song?.mbid == station.ids[2] && f.player.isPlaying && f.hw.previewLoads.size == 4 && f.hw.previewOpened.size == 2
+        }
+        assertEquals(listOf(1, 2), station.checked.toList()); assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            f.graph.catalogListening!!.skip(f.graph.catalogNow.value!!)
+            f.drain("fourth revalidation entered") { entered.count == 0L }
+            val manual = Track(TrackId(7), "Manual", durationMs = 6000)
+            f.graph.rememberTracks(listOf(manual)); f.projection.playContext(listOf(manual), 0)
+            f.drain("new manual owner") { f.player.isPlaying && f.projection.state.value.title == "Manual" }
+            release.countDown(); f.settled()
+            assertNull(f.graph.catalogNow.value); assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+            assertEquals("Manual", f.projection.state.value.title)
+        } finally { release.countDown() }
+    }
+
+    @Test fun catalogPauseReleasesUnheardCopyResumeRestagesItAndExitCancelsHeldCheck() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val service = f.graph.catalogListening!!
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            service.skip(f.graph.catalogNow.value!!)
+            f.drain("pending verification entered") { entered.count == 0L }
+            f.projection.pause()
+            f.drain("pause releases the withheld standby without advancing") {
+                !f.player.playWhenReady && f.hw.identity(3) == 0L && f.graph.catalogNow.value?.advancing == false
+            }
+            assertEquals(listOf(2), f.hw.played.filter { it >= 2 }); assertEquals(1, f.hw.previewOpened.size)
+            release.countDown(); f.projection.toggle(); station.staged(0)
+            assertEquals(listOf(0, 1, 1), station.streamed.toList())
+            val nextCheck = CountDownLatch(1); val unblock = CountDownLatch(1)
+            try {
+                station.beforeCheck = { nextCheck.countDown(); unblock.await(10, TimeUnit.SECONDS) }
+                f.hw.eof(2)
+                f.drain("natural handoff waiting for authority") { nextCheck.count == 0L && f.player.playbackState == Player.STATE_BUFFERING }
+                service.exit(f.graph.catalogNow.value!!)
+                f.drain("exit while verification still held") { f.hw.empty() && f.player.parkedQueue == null && !f.player.playWhenReady }
+                assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+                assertNull(f.graph.catalogNow.value); assertTrue(f.hw.played.none { it == 3 })
+            } finally { unblock.countDown() }
+        } finally { release.countDown() }
+    }
+
+    @Test fun catalogFailedFreshChoiceCannotLeaveAnEndedStationWaitingOrReviveItsSpare() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            f.hw.eof(2)
+            f.drain("old station held at its natural end") { entered.count == 0L && f.player.playbackState == Player.STATE_BUFFERING }
+            station.audio = { MockResponse.Builder().code(404).build() }
+            val fresh = f.jobs.async(start = CoroutineStart.UNDISPATCHED) {
+                f.projection.startCatalog(f.scope, CatalogPlay.One(catalogSong(station.entry(3)))) { true }
+            }
+            assertFalse(f.await(fresh))
+            f.drain("old station released independently of stale check") { f.hw.empty() && !f.player.playWhenReady && f.graph.catalogNow.value == null }
+            release.countDown(); f.settled()
+            assertEquals(listOf(0, 1, 3), station.streamed.toList())
+            assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+            assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        } finally { release.countDown() }
+    }
+
+    @Test fun catalogExhaustedRevalidationRestoresWithoutRepeatingOrFallingBack() = Fixture().use { f ->
+        val rows = f.ordinary(); val station = Station(f)
+        station.revoked.addAll(listOf(1, 2, 3))
+        assertTrue(f.await(station.start())); station.staged(0)
+        f.hw.eof(2)
+        f.drain("all alternatives unavailable") { f.graph.catalogNow.value == null && f.hw.empty() && !f.player.playWhenReady }
+        assertEquals(listOf(0, 1, 2, 3), station.streamed.toList())
+        assertEquals(listOf(1, 2, 3), station.checked.toList())
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 }); assertEquals(2, station.ranked.size)
+        assertEquals(rows, (0 until f.player.mediaItemCount).map(f.player::getMediaItemAt))
+        assertTrue(f.completed.isEmpty())
+    }
+
+    @Test fun catalogLogoutDrainsEvenWithFullStandbyPrepared() = Fixture().use { f ->
+        f.ordinary(); val station = Station(f)
+        assertTrue(f.await(station.start())); station.staged(0)
+        val captured = f.graph.catalogNow.value!!
+        f.graph.session.accept(f.graph.session.beginIntent(), SecretTokens("b", "r-b", "other"))
+        f.graph.catalogListening!!.skip(captured)
+        f.drain("temporary audio and stale queue retired") { f.hw.empty() && f.graph.catalogNow.value == null && f.player.mediaItemCount == 0 }
+        assertTrue(station.checked.isEmpty()); assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
     }
 
     @Test fun wholeSongShowsItsLengthAndSeeksBeforeTheDownloadEnds() {
@@ -3268,6 +4296,7 @@ class PreviewHandoffApplication : SoundQApplication() {
     )
     @Volatile internal var rotate = false
     @Volatile internal var previewFrames = 1000L
+    @Volatile internal var catalogReply: ((RecordedRequest) -> MockResponse)? = null
     @Volatile internal var holdPreviewTail: CountDownLatch? = null
     @Volatile internal var previewBody: mockwebserver3.MockResponseBody? = null
     @Volatile internal var failSave = false
@@ -3285,6 +4314,7 @@ class PreviewHandoffApplication : SoundQApplication() {
         fixture.server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 wirePaths += request.url.encodedPath
+                if (request.url.encodedPath.startsWith("/api/v1/catalog/")) catalogReply?.let { return it(request) }
                 return when (request.url.encodedPath) {
                     "/api/v1/library" -> if (libraryFixtureRows > 0 && request.method == "GET") {
                         val offset = checkNotNull(request.url.queryParameter("offset")).toInt()
@@ -3358,6 +4388,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     data class OrdinaryLoad(val occurrence: String, val cursor: Long)
     data class PreviewLoad(val deck: Int, val generation: Long, val source: NativePlaybackSource.Growing)
     @Volatile var previewStillGrowing = false
+    @Volatile var previewExtent = 264600L
     /** Previews keep waiting for bytes that have not arrived, like a seek past the download. */
     @Volatile var previewStarved = false
     @Volatile var fillsWaiting = 0
@@ -3525,7 +4556,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                 if (holdSeek) { check(heldSeek == null); heldSeek = PendingSeek(deck, value.toLong(), sequence) }
                 else { d.position = value.toLong(); d.traversal++; d.appliedSeek = sequence }
             }
-            8 -> decks[deck] = Deck()
+            8 -> { decks[deck] = Deck(); previewOpened.remove(deck) }
         }
         return true
     }
@@ -3590,10 +4621,10 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
                 }
                 put(JSONObject().put("traversalRevision", d.traversal).put("identity", d.id).put("generation", d.id + if (slot == 0) generationOffset else 0).put("positionMs", d.position)
                     .put("initialSeekSequence", d.initialSeek).put("appliedSeekSequence", if (withholdAppliedSeek) 0L else d.appliedSeek)
-                    .put("durationMs", if (slot < 2) ordinaryDuration else 6000).put("sourceRate", 44100).put("sourceFrames", if (slot < 2) ordinaryDuration * 441 / 10 else if (previewStillGrowing) 0 else 264600)
+                    .put("durationMs", if (slot < 2) ordinaryDuration else previewExtent * 1000 / 44100).put("sourceRate", 44100).put("sourceFrames", if (slot < 2) ordinaryDuration * 441 / 10 else if (previewStillGrowing) 0 else previewExtent)
                     .put("ready", ready).put("preparing", d.id != 0L && !ready).put("playing", d.playing)
                     .put("handoffPaused", d.paused && !d.fillError).put("boundaryGain", d.boundaryGain).put("eofCount", d.eof).put("error", if (slot >= 2 && d.id != 0L && (failPreviewReadiness || d.fillError)) -1 else 0).put("openDecoders", if (d.id == 0L) 0 else 1)
-                    .apply { if (slot < 2 && (publishNaturalEnd || ordinaryDuration > 600_000L)) {
+                    .apply { if (publishNaturalEnd || slot < 2 && ordinaryDuration > 600_000L) {
                         put("rate", 1.0)
                         put("sourceFrame", d.position * 44.1)
                         put("endpointEofSeekSequence", d.endpointEofSeekSequence)

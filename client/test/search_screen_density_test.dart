@@ -14,13 +14,16 @@ import 'package:open_music_player/features/search/search_screen.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:provider/provider.dart';
 
+import 'support/catalog_fixture.dart' show oldCatalogRoute;
 import 'support/mock_dio_client.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
-    FlutterSecureStorage.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({
+      'access_token:${ApiClient.baseUrl}': 'fixture',
+    });
   });
 
   testWidgets(
@@ -119,6 +122,7 @@ class _SearchResultAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
+    if (options.path.startsWith('/catalog/')) return oldCatalogRoute();
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return _jsonResponse({
         'query': options.queryParameters['q'] ?? 'porter robinson',

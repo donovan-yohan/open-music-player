@@ -1,11 +1,35 @@
 import 'package:audio_service/audio_service.dart';
 
+import '../api/catalog_api.dart';
 import '../cache/playback_cache_manager.dart';
 import '../storage/secure_storage.dart';
 import 'playback_analysis_origin.dart';
 import 'signed_audio_url_service.dart';
 
 // Never put authority in serializable/public extras or restore it from storage.
+final _catalogAudio = Expando<CatalogAudio>();
+int _catalogSerial = 0;
+
+CatalogAudio? catalogAudioForItem(MediaItem? item) =>
+    item == null ? null : _catalogAudio[item];
+
+MediaItem catalogMediaItem(CatalogAudio audio, {required bool radio}) {
+  final song = audio.song;
+  final item = MediaItem(
+      id: song.mediaId,
+      title: song.displayTitle,
+      artist: song.artist,
+      album: song.album,
+      duration: audio.duration,
+      extras: {
+        'url': 'soundq-catalog:${++_catalogSerial}',
+        'discoveryRadio': radio,
+      });
+  _catalogAudio[item] = audio;
+  _borrowedSourceAuthorities[item] = () => audio.available;
+  return item;
+}
+
 final _remoteBindings = Expando<SignedAudioSourceBinding>();
 final _remoteUrlIssuers = Expando<SignedAudioUrlIssuer>();
 final _borrowedSourceAuthorities = Expando<bool Function()>();
@@ -244,6 +268,9 @@ MediaItem copyPlaybackSourceBinding(MediaItem from, MediaItem to) {
       from.extras?['url'] == to.extras?['url'] &&
       localArtifactPath(from) == localArtifactPath(to)) {
     _authoredScopes[to] = _authoredScopes[from];
+    if (_borrowedSourceAuthorities[to] != null) {
+      _catalogAudio[to] = _catalogAudio[from];
+    }
   }
   final cold = issuedColdQueueMp3Source(from);
   _coldMp3Grants[to] =

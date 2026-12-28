@@ -45,6 +45,7 @@ commands:
   list              show the dumps on disk with size and age, newest first
   restore <file>    pg_restore --clean --if-exists --no-owner --single-transaction from <file>
                     (all-or-nothing: a bad dump rolls back instead of emptying the database)
+                    Restore pre-catalog dumps to a fresh database; see docs/catalog.md.
   help              show this message
 
 environment:

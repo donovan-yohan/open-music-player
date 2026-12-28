@@ -13,6 +13,9 @@ import 'package:go_router/go_router.dart';
 import '../core/api/api_client.dart';
 import '../core/audio/audition_output_route_monitor.dart';
 import '../core/audio/playback_state.dart';
+import '../core/audio/playback_media_item_source.dart';
+import '../features/discovery/catalog_rows.dart';
+import '../features/discovery/catalog_transport_actions.dart';
 import '../core/audio/playback_context.dart';
 import '../core/audio/playback_session.dart';
 import '../core/audio/playback_queue_projection.dart';
@@ -305,6 +308,25 @@ class _QueueScreenState extends State<QueueScreen> {
                 _clearAnalysisHydration(provider);
               }
               if (!widget.showImportJobs) {
+                final item = playbackView.playback.snapshot.currentMediaItem;
+                if (item != null && catalogAudioForItem(item) != null) {
+                  _clearAnalysisHydration(provider);
+                  return ListView(children: [
+                    Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(
+                            playbackView.playbackContext?.label ?? 'Discover',
+                            style: Theme.of(context).textTheme.titleLarge)),
+                    CatalogRow(
+                        title: item.title,
+                        subtitle: item.artist ?? '',
+                        trackId: item.id,
+                        icon: Icons.music_note,
+                        actions: [
+                          CatalogTransportActions(item: item, showNext: true)
+                        ]),
+                  ]);
+                }
                 if (playbackView.queue.isEmpty) {
                   _clearAnalysisHydration(provider);
                   return const SoundQSurfaceState(

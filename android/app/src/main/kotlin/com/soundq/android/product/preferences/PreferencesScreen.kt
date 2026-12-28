@@ -260,7 +260,9 @@ private const val CLEAR_FAILED="Couldn’t clear some audio"
             {if(!pending)capture?.let {captured->pending=true;work.launch {try {
                 val saved=if(valid())owner.duringModeChange {withContext(Dispatchers.IO){owner.setMode(captured,mode,valid)}} else null
                 if(saved!=null&&valid())failedWrite=!saved&&owner.state.value.error
-            }finally {pending=false}}}},enabled=capture!=null&&!pending)
+            }finally {pending=false}}}},
+            supporting=if(mode==EndOfQueue.DiscoveryRadio)"Play similar songs beyond your Library" else null,
+            enabled=capture!=null&&!pending)
     }
     if(!state.ready)SoundQSettingsBlock {SoundQFeedback("Loading…",FeedbackKind.Loading)}
     if(state.error)SoundQSettingsBlock {SoundQFeedback(if(failedWrite)"Couldn’t save End of queue" else "Couldn’t load End of queue",FeedbackKind.Error,action="Reload",onAction={work.launch {if(valid())owner.duringModeChange {withContext(Dispatchers.IO){owner.load()}}}})}

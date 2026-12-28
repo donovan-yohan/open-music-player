@@ -152,7 +152,7 @@ func (v *SoundCloudValidator) validateMainURL(rawURL string, parsed *url.URL) Va
 		"privacy":      true,
 	}
 
-	if reservedPaths[segments[0]] {
+	if reservedPaths[strings.ToLower(segments[0])] {
 		return ValidationResult{
 			Valid:      false,
 			SourceType: SourceSoundCloud,

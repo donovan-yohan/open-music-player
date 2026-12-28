@@ -232,6 +232,39 @@ class VoicePool {
         _voiceStatus[clipId] == VoiceEventKind.ready;
   }
 
+  bool _observeStart(String clipId, Voice voice) {
+    if (!_hasStarted(clipId, voice)) return false;
+    final owner = _sourceOwners[voice]!;
+    owner.observedStartTraversal = owner.traversal;
+    return true;
+  }
+
+  /// At a synchronous EOF tick the clip is already outside its half-open
+  /// range. The decoder may also have completed before this last clock tick.
+  bool startedForAdvance(MixClip clip) {
+    final active = _activeClips[clip.id];
+    final voice = _activeVoices[clip.id];
+    // An unrecognized browser backend may still play, but its optimistic
+    // playing flag cannot earn radio, even after a completed notification.
+    if (kIsWeb &&
+        voice is JustAudioVoice &&
+        voice.observedPlaybackStart == null) {
+      return false;
+    }
+    final owner = _sourceOwners[voice];
+    return active != null &&
+        _sameResyncMapping(active, clip) &&
+        voice != null &&
+        owner != null &&
+        owner.startedSeekRevision == _seekRevision &&
+        !owner.startObservationRetired &&
+        (_hasStarted(clip.id, voice) ||
+            (owner.readCompleted &&
+                !owner._readFailed &&
+                owner.observedStartTraversal == owner.traversal &&
+                _loadAcknowledged(clip.id, voice)));
+  }
+
   bool hasStartedCue(String? clipId) {
     final voice = _activeVoices[clipId];
     return clipId != null &&
@@ -576,7 +609,9 @@ class VoicePool {
         continue;
       }
       voice.resetPlaybackStartObservation();
-      _sourceOwners[voice]?.startObservationRetired = true;
+      _sourceOwners[voice]
+        ?..startObservationRetired = true
+        ..observedStartTraversal = null;
     }
     if (preserveActivePlayback) {
       for (final clip in retained.values) {
@@ -1078,9 +1113,13 @@ class VoicePool {
           if (!_isCurrentVoice(entry.key, voice, generation)) continue;
           owner?.lateJoin?.cancel();
           if (_activeSourceIdentities[entry.key] == null &&
-              owner?.preparingAuthoredSource == null) continue;
+              owner?.preparingAuthoredSource == null) {
+            continue;
+          }
           if (!requiresRenewedVoice(entry.key) &&
-              owner?.preparingAuthoredSource != null) continue;
+              owner?.preparingAuthoredSource != null) {
+            continue;
+          }
           try {
             await voice.pause();
           } catch (_) {
@@ -1744,8 +1783,13 @@ class VoicePool {
                 'The selected Queue cache row retired before Load');
           }
           enteredLoad = true;
-          await voice.load(source.uri,
-              initialLocalPositionMs: _localPosition(clip, globalMs));
+          final audio = clip.catalogAudio;
+          final position = _localPosition(clip, globalMs);
+          if (audio != null && voice is JustAudioVoice) {
+            await voice.loadCatalog(audio, initialLocalPositionMs: position);
+          } else {
+            await voice.load(source.uri, initialLocalPositionMs: position);
+          }
         });
         if (renewal == null) {
           await load;
@@ -1785,7 +1829,9 @@ class VoicePool {
             source.descriptor != null ||
             !valid() ||
             resolver is! DirectEngineAudioSourceResolver ||
-            !isAuthoredObjectRejection(error)) rethrow;
+            !isAuthoredObjectRejection(error)) {
+          rethrow;
+        }
         // No recursion and no new voice: unload the rejected decoder before
         // one scoped re-sign and one replacement Load on this same assignment.
         final unload =
@@ -1967,7 +2013,9 @@ class VoicePool {
       if (voice == null) return;
       if (!isCurrent() ||
           !_isCurrentVoice(clip.id, voice, generation) ||
-          !_authoredDemandCurrent(clip, seekRevision)) return;
+          !_authoredDemandCurrent(clip, seekRevision)) {
+        return;
+      }
       final owner = _sourceOwners[voice];
       if (!voice.isReady || !_loadAcknowledged(clip.id, voice)) {
         // Ready may arrive while another voice still owns the commit barrier.
@@ -2065,7 +2113,9 @@ class VoicePool {
               seekRevision: seekRevision, clockDriven: clockDriven)
           .then((prepared) async {
         if (prepared == null ||
-            clip.authoredArrangement && generation != _generation) return;
+            clip.authoredArrangement && generation != _generation) {
+          return;
+        }
         await _finishLateJoinWhenReady(
             prepared.clip, prepared.voice, generation, seekRevision);
       }));
@@ -2412,7 +2462,9 @@ class VoicePool {
     final clipId = clip.id;
     if (!(_resumeIntent?.call() ?? true) ||
         !_clock.isPlaying ||
-        !_authoredDemandCurrent(clip, seekRevision)) return;
+        !_authoredDemandCurrent(clip, seekRevision)) {
+      return;
+    }
     final owner = _sourceOwners[voice];
     if (clip.authoredArrangement &&
         (owner == null ||
@@ -2455,6 +2507,7 @@ class VoicePool {
     }
     owner.pendingPlayTraversal = traversal;
     owner.startedTraversal = traversal;
+    owner.observedStartTraversal = null;
     owner.startedSeekRevision = seekRevision;
     owner.startObservationRetired = false;
     unawaited(() async {
@@ -2804,7 +2857,7 @@ class VoicePool {
       if (voice == null) {
         hasUnassigned = true;
       } else if (_clock.isPlaying
-          ? _hasStarted(clip.id, voice)
+          ? _observeStart(clip.id, voice)
           : voice.isReady && _loadAcknowledged(clip.id, voice)) {
         _clock.releaseHold(syncVoices: false);
         return;
@@ -2863,7 +2916,7 @@ class VoicePool {
       if (event.kind == VoiceEventKind.started) {
         // A wake, not a processing-state change. Read the current traversal's
         // receipt again, since this callback can follow a seek or replacement.
-        if (_hasStarted(clipId, voice)) {
+        if (_observeStart(clipId, voice)) {
           _publishStatus();
           _updateBufferingHold();
         }
@@ -3119,6 +3172,7 @@ class _VoiceSourceOwner {
   int traversal = 0;
   int acknowledgedTraversal = 0;
   int? startedTraversal;
+  int? observedStartTraversal;
   int? startedSeekRevision;
   bool startObservationRetired = false;
   _HardResync? hardResync;

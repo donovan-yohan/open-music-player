@@ -1,6 +1,12 @@
 # Open Music Player
 
-A self-hosted music library management system that allows you to save, organize, and stream audio from YouTube and SoundCloud.
+SoundQ is a self-hosted music catalog with a personal Library. Search songs,
+albums and artists together, compare sources for one recording, or listen to
+approved tracks before saving them. Your Library holds the music you keep.
+
+[Set up the catalog](docs/catalog.md) to publish local MusicBrainz metadata,
+refresh releases and enable full-track discovery. Existing Library playback,
+provider search and imports also work without a catalog snapshot.
 
 ## Architecture
 
@@ -11,7 +17,7 @@ backend/infrastructure; native Android also consumes this Go API.
 ```
 ┌─────────────────┐     ┌─────────────────┐
 │  Chrome/Firefox │     │  Flutter Client │
-│   Extension     │     │  (Mobile/Web)   │
+│  Extension     │     │  (Web/Desktop)  │
 └────────┬────────┘     └────────┬────────┘
          │                       │
          └───────────┬───────────┘
@@ -211,6 +217,12 @@ The backend exposes the following API groups:
 | `POST /api/v1/auth/register` | User registration |
 | `POST /api/v1/auth/login` | User login |
 | `POST /api/v1/auth/refresh` | Refresh access token |
+| `GET /api/v1/catalog/search` | Search the local catalog by song, album or artist |
+| `GET /api/v1/catalog/releases` | Browse released albums by date |
+| `GET /api/v1/catalog/recordings/{mbid}/sources` | List distinct sources for a recording |
+| `POST /api/v1/catalog/recommendations` | Discover unsaved radio tracks or suggestions for a playlist |
+| `GET /api/v1/catalog/recordings/{mbid}/stream` | Play an authorized full recording without adding it |
+| `POST /api/v1/catalog/recordings/{mbid}/save` | Explicitly keep or add the selected recording |
 | `GET /api/v1/search/recordings` | Search local tracks |
 | `GET /api/v1/library` | Get user's library |
 | `POST /api/v1/playlists` | Create playlist |

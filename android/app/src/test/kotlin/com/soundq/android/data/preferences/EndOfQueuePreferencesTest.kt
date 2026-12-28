@@ -33,6 +33,17 @@ class EndOfQueuePreferencesTest {
         assertTrue(restored.setMode(restored.capture()!!,EndOfQueue.Off){true})
         assertEquals(EndOfQueue.Off,EndOfQueuePreferences(file).also {it.load()}.state.value.mode)
     }
+    @Test fun discoveryRadioIsSeparateFromOwnedRadioAndSurvivesReconstruction()=fixture {file->
+        val owner=EndOfQueuePreferences(file).also {it.load()}
+        assertTrue(owner.setMode(owner.capture()!!,EndOfQueue.SimilarTrackRadio){true})
+        val choice=EndOfQueue.DiscoveryRadio
+        assertTrue(owner.setMode(owner.capture()!!,choice){true})
+        assertEquals("""{"version":1,"endOfQueue":"discoveryRadio"}""",file.readText())
+        val restored=EndOfQueuePreferences(file).also {it.load()}
+        assertEquals(choice,restored.state.value.mode)
+        assertTrue(restored.setMode(restored.capture()!!,EndOfQueue.SimilarTrackRadio){true})
+        assertEquals(EndOfQueue.SimilarTrackRadio,EndOfQueuePreferences(file).also {it.load()}.state.value.mode)
+    }
     @Test fun strictRejectedValuesArePreservedAndUnwritable()=fixture {file->
         for(raw in listOf("{}","""{"version":1,"endOfQueue":"radio"}""","""{"version":"1","endOfQueue":"off"}""","""{"version":1,"endOfQueue":false}""","""{"version":2,"endOfQueue":"off"}""","""{"version":1,"endOfQueue":"off","keepQueued":true}""")) {
             file.writeText(raw);val p=EndOfQueuePreferences(file);p.load();assertTrue(p.state.value.error);assertNull(p.capture());assertEquals(raw,file.readText())

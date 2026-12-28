@@ -57,7 +57,8 @@ void main() {
   });
 
   setUp(() {
-    FlutterSecureStorage.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues(
+        {'access_token:${ApiClient.baseUrl}': 'home-fixture'});
     SharedPreferences.setMockInitialValues({});
   });
   tearDown(() => HttpOverrides.global = null);
@@ -160,6 +161,10 @@ void main() {
           await tester.enterText(find.byType(TextField), 'fixture source');
           await tester.testTextInput.receiveAction(TextInputAction.search);
           await tester.pumpAndSettle();
+          expect(
+              app.http.calls
+                  .where((c) => c.uri.path == '/api/v1/catalog/search'),
+              hasLength(1));
           expect(find.text('Fixture source recording'), findsOneWidget);
           final request = app.http.calls
               .singleWhere((c) => c.uri.path == '/api/v1/discovery/search');
@@ -551,6 +556,11 @@ class _Request extends Fake implements HttpClientRequest {
       stream.drain<void>();
   @override
   Future<HttpClientResponse> close() async {
+    if (uri.path == '/api/v1/catalog/releases' ||
+        uri.path == '/api/v1/catalog/search') {
+      // No snapshot yet. Discover must still find uploads.
+      return _Response({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
+    }
     if (uri.path == '/api/v1/queue') await fixture.queueGate?.future;
     final error = uri.path == '/api/v1/queue' && fixture.queueError;
     return _Response(

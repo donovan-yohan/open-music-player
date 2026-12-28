@@ -1,0 +1,132 @@
+// Package catalog describes public music metadata. A recording is not an upload,
+// a license to play it, or a user's choice to keep it.
+package catalog
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	Song   = "song"
+	Album  = "album"
+	Artist = "artist"
+)
+
+var (
+	ErrInvalid     = errors.New("invalid catalog request")
+	ErrUnavailable = errors.New("catalog unavailable")
+	ErrUnpublished = fmt.Errorf("%w: no publication", ErrUnavailable)
+	ErrNotFound    = errors.New("catalog item unavailable")
+	ErrChanged     = errors.New("catalog selection changed")
+)
+
+func ValidID(id string) bool {
+	value, err := uuid.Parse(id)
+	return err == nil && value != uuid.Nil && value.String() == id
+}
+
+// Identity is keyed by (kind, MBID): recording, release group, or artist.
+// A release track is an appearance of a recording, not a new recording.
+type Identity struct {
+	Kind        string   `json:"kind"`
+	MBID        string   `json:"mbid"`
+	Title       string   `json:"title,omitempty"`
+	Artist      string   `json:"artist,omitempty"`
+	ArtistMBIDs []string `json:"artistMbids,omitempty"`
+	Album       string   `json:"album,omitempty"`
+	AlbumMBID   string   `json:"albumMbid,omitempty"`
+	Version     string   `json:"version,omitempty"`
+	DurationMS  int      `json:"durationMs,omitempty"`
+	ReleaseDate string   `json:"releaseDate,omitempty"`
+}
+
+// Record is upstream evidence, never the authenticated search response.
+type Record struct {
+	Identity
+	Aliases      []string `json:"aliases,omitempty"`
+	Credits      []string `json:"credits,omitempty"`
+	AlbumMBIDs   []string `json:"albumMbids,omitempty"`
+	RelatedMBIDs []string `json:"relatedMbids,omitempty"`
+	SourceURLs   []string `json:"sourceUrls,omitempty"`
+	Weight       int      `json:"weight,omitempty"`
+	Deleted      bool     `json:"deleted,omitempty"`
+}
+
+type Entry struct {
+	Identity
+	TrackID  int64  `json:"trackId,omitempty"`  // present only in this account's Library
+	SourceID string `json:"sourceId,omitempty"` // an authorized full stream, never an upload match
+	CanSave  bool   `json:"canSave"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+type Revision struct {
+	Sequence int64     `json:"sequence"`
+	AsOf     time.Time `json:"asOf"`
+}
+
+type Page struct {
+	Revision
+	Results       []Entry `json:"results"`
+	HasMore       bool    `json:"hasMore"`
+	OffersEnabled bool    `json:"offersEnabled,omitempty"`
+}
+
+type Search struct {
+	Text, Kind, ArtistMBID, AlbumMBID string
+	Limit, Offset                     int
+	Releases                          bool
+}
+
+type Recommendation struct {
+	Mode         string   `json:"mode"`
+	PlaylistID   int64    `json:"playlistId,omitempty"`
+	SeedTrackIDs []int64  `json:"seedTrackIds,omitempty"`
+	SeedMBID     string   `json:"seedMbid,omitempty"`
+	ExcludeMBIDs []string `json:"excludeMbids,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+}
+
+type Source struct {
+	UploadTitle string `json:"uploadTitle,omitempty"`
+	Uploader    string `json:"uploader,omitempty"`
+	DurationMS  int    `json:"durationMs,omitempty"`
+	SourceID    string `json:"sourceId"`
+	Provider    string `json:"provider"`
+	Match       string `json:"match"`
+	URL         string `json:"url,omitempty"`
+	TrackID     int64  `json:"trackId,omitempty"`
+	CanSave     bool   `json:"canSave"`
+}
+
+// HiddenSource carries display and exact Undo identity, not a playable URL.
+type HiddenSource struct {
+	SourceID    string `json:"sourceId"`
+	RejectionID string `json:"rejectionId"`
+	Label       string `json:"label"`
+}
+
+type Sources struct {
+	HiddenSources []HiddenSource `json:"hiddenSources"`
+	Recording     Entry          `json:"recording"`
+	Sources       []Source       `json:"sources"`
+	Partial       bool           `json:"partial"`
+}
+
+type Save struct {
+	SourceID   string `json:"sourceId,omitempty"`
+	TrackID    int64  `json:"trackId,omitempty"`
+	PlaylistID int64  `json:"playlistId,omitempty"`
+}
+
+type Receipt struct {
+	MBID       string `json:"mbid"`
+	TrackID    int64  `json:"trackId"`
+	PlaylistID int64  `json:"playlistId,omitempty"`
+	Saved      bool   `json:"saved"`
+	Added      bool   `json:"added"`
+}

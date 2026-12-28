@@ -110,7 +110,7 @@ internal class NativeCallbackPlayer(
         }
     }
     private var sourceSequence = 0L
-    internal class ParkedCursor(initialPosition: Long) {
+    internal class ParkedCursor(initialPosition: Long, val ended: Boolean) {
         var position: Long = initialPosition
             private set
         fun acknowledgePause(cursor: Long) { position = cursor }
@@ -119,23 +119,37 @@ internal class NativeCallbackPlayer(
         val position get() = cursor.position
     }
     private class Preview(val input: DiscoveryPreviewInput, val scope: AccountScope,
-        val queue: ParkedQueue, val order: List<Int>, val durations: Map<String, Long>)
+        val queue: ParkedQueue, val order: List<Int>, val durations: Map<String, Long>,
+        var firstPlayCurrent: (() -> Boolean)?)
     private class PreviewPreparation(val input: DiscoveryPreviewInput, val scope: AccountScope) {
         val drained = CompletableDeferred<Boolean>()
     }
     private var previewPreparation: PreviewPreparation? = null
     private var previewStartFence: Deferred<Boolean>? = null
     @Volatile private var preview: Preview? = null
+    internal var onCatalogEnd: ((String) -> Boolean)? = null
+    internal var onNaturalQueueEnd: ((MediaGrant, () -> Boolean) -> Unit)? = null
+    internal var awaitingCatalog = false
+        private set
     // Once the ordinary queue is live, only its retained selection owns the
     // late Pause and first explicit reload (including zero), never old rows.
-    private var restoredPark: ParkedCursor? = null
+    @Volatile private var restoredPark: ParkedCursor? = null
     internal val parkedQueue get() = preview?.queue
-    internal var previewQueueTransient = false
+    @Volatile internal var previewQueueTransient = false
         private set
+
+    /** Captured on Main, checked during paging and staging. Only the immediate return
+     * to this park counts, never another preview or a replacement using the same rows. */
+    internal fun captureParkedReturn(): (() -> Boolean)? {
+        val cursor = parkedQueue?.cursor ?: return null
+        val restoredEpoch = epoch + 1
+        return { epoch == restoredEpoch && restoredPark === cursor && previewQueueTransient }
+    }
     internal val queueShuffleEnabled get() = shuffle
 
     /** Called on Main. Native loads a paused spare deck; old audio remains selected and playing. */
     internal suspend fun prepareDiscoveryPreview(item: MediaItem, input: DiscoveryPreviewInput, scope: AccountScope,
+        beforeCommit: (suspend (() -> Boolean) -> Boolean)? = null, firstPlayCurrent: (() -> Boolean)? = null,
         current: () -> Boolean): Boolean {
         while (true) {
             if (!current() || released || arrangement != null) return false
@@ -164,14 +178,23 @@ internal class NativeCallbackPlayer(
             opening = open
             while (!open.isCompleted) { if (!valid()) return false; delay(20) }
             val source = open.await()
+            // Only catalog streams require the whole entity. The existing anonymous spool publishes
+            // its receipt after exact HTTP EOF; a full spool makes the native decoder seal on open.
+            if (input.expected != null) {
+                while (source.contentSha256 == null && !source.failed && valid()) delay(20)
+                if (source.contentSha256 == null || source.failed) return false
+            }
             if (!valid()) return false
             borrowed = true
             if (!withContext(NonCancellable) { owner.loadPreview(deck, source, generation, ::nativeCurrent) }) return false
             val ready = awaitDeckReady(deck, generation, ::valid, ::nativeCurrent, source)
+            if (input.expected != null && (ready.sourceFrames != input.frames || ready.sourceRate.toLong() != input.sampleRate)) return false
+            if (beforeCommit != null && (!beforeCommit(::valid) || !valid())) return false
             if (!owner.controlDeck(deck, 7, volume.toDouble(), ::nativeCurrent) || !valid()) return false
             val previous = preview
-            val parked = previous?.queue ?: ParkedQueue(items, index, restoredPark ?: ParkedCursor(position))
-            val next = Preview(input, scope, parked, previous?.order ?: order, previous?.durations ?: durations.toMap())
+            val parked = previous?.queue ?: ParkedQueue(items, index,
+                restoredPark ?: ParkedCursor(position, ended = playback == Player.STATE_ENDED))
+            val next = Preview(input, scope, parked, previous?.order ?: order, previous?.durations ?: durations.toMap(), firstPlayCurrent)
             previewPreparation = null
             retireSelection(forPreview = true, park = parked.cursor.takeIf { previous == null })
             previewQueueTransient = true
@@ -182,7 +205,15 @@ internal class NativeCallbackPlayer(
             epoch = maxOf(epoch, generation); ordinaryDeck = deck; ordinaryIdentity = generation; eofCount = ready.eofCount
             selectedLoaded = true; intent = false; playback = Player.STATE_READY
             committed = true
+            val publication = transportRevision
             invalidateState()
+            // A listener can synchronously Stop or replace this preview. Never let the
+            // original caller issue Play against the restored queue or the new selection.
+            if (released || preview !== next) return false
+            if (firstPlayCurrent != null && (publication != transportRevision || !firstPlayCurrent())) {
+                if (!intent) finishDiscoveryPreview(keepPending = true)
+                return false
+            }
             return true
         } catch (_: DeckReadinessExpired) {
             if (valid()) throw SafeFailure(SafeFailure.Reason.Network)
@@ -202,6 +233,11 @@ internal class NativeCallbackPlayer(
                 request.drained.complete(drained)
             }
         }
+    }
+
+    internal fun releaseCatalog(occurrence: String) {
+        if (preview?.input?.expected != null && selected()?.mediaId == occurrence)
+            finishDiscoveryPreview(keepPending = true)
     }
 
     private fun finishDiscoveryPreview(failure: String? = null, restore: Boolean = true, keepPending: Boolean = false,
@@ -2021,6 +2057,7 @@ internal class NativeCallbackPlayer(
     /** Revocation is synchronous. The old acquisition then joins before any successor is admitted. */
     private fun retireSelection(natural:Boolean=false, forPreview:Boolean=false, park:ParkedCursor?=null,
         keepPending: Boolean = false, keepPark: Boolean = false, replay: NaturalCommands? = null) {
+        awaitingCatalog = false
         if (!natural && !forPreview && !keepPending) previewPreparation?.input?.cancel()
         if (!keepPark) restoredPark = null
         val needsHandoffPause = forPreview && selectedLoaded
@@ -2231,8 +2268,15 @@ internal class NativeCallbackPlayer(
                 awaitAccess()
                 val original=file as? NativePlaybackSource.BorrowedOriginal
                 val seekAtLoad = explicitSeek
-                val allowResume = allowSavedResume && fromPark == null && position == 0L && seekAtLoad == seekAtPreparation && pendingClockSeek() == null
-                val initialPosition = if(allowResume && original!=null)journal.initialResume(original,grant,ordinaryDeck) else position
+                val noNewSeek = seekAtLoad == seekAtPreparation && pendingClockSeek() == null
+                val allowResume = allowSavedResume && fromPark == null && position == 0L && noNewSeek
+                // Exit restores the completed position, but that decoder is gone.
+                // A fresh Prepare must replay, not load another deck at EOF.
+                val initialPosition = when {
+                    fromPark?.ended == true && restoredPark === fromPark && noNewSeek -> 0L
+                    allowResume && original != null -> journal.initialResume(original, grant, ordinaryDeck)
+                    else -> position
+                }
                 if(initialPosition!=position){position=initialPosition;acknowledgedSeekPosition=initialPosition}
                 transferred = true
                 val accepted = withContext(NonCancellable) { owner.load(requireNotNull(file), generation, generation, initialPosition, ::current, loadSpeed(item)) }
@@ -2400,6 +2444,9 @@ internal class NativeCallbackPlayer(
             var recovered = false
             val playing: Boolean
             val ordinary = preview == null && arrangement == null
+            // The automatic command must still own the first Play after the outgoing
+            // Pause and route recovery. Later explicit transport has its own authority.
+            val firstPlay = if (intent) preview?.firstPlayCurrent?.also { preview?.firstPlayCurrent = null } else null
             val identity = ordinaryIdentity
             val traversal = seekRevision
             val grant = activeGrant
@@ -2452,9 +2499,14 @@ internal class NativeCallbackPlayer(
             val accepted = when {
                 arrangement != null -> owner.arrangement(if (playing) 1 else 2, current = current)
                 playing && ordinary -> owner.playOrdinary(ordinaryDeck, identity, revision, traversal, ::admitPlay) ?: return@launch
+                playing && firstPlay != null -> owner.controlDeck(ordinaryDeck, 1) { current() && firstPlay() }
                 else -> owner.controlDeck(ordinaryDeck, if (playing) 1 else 2, current = current)
             }
             if (!accepted && generation == epoch && revision == transportRevision && !naturalPauseOwed(generation)) {
+                if (firstPlay != null && !firstPlay()) {
+                    finishDiscoveryPreview(keepPending = true)
+                    return@launch
+                }
                 val state = owner.snapshot { !released && generation == epoch && revision == transportRevision }
                 if (released || generation != epoch || revision != transportRevision) return@launch
                 if (state?.error != 0) failOutput() else fail("Audio output refused transport")
@@ -2467,6 +2519,14 @@ internal class NativeCallbackPlayer(
     }
 
     private fun applySetPlayWhenReady(playWhenReady: Boolean, replay: NaturalCommands?): ListenableFuture<*> {
+        if (awaitingCatalog) {
+            // EOF stopped this deck. Pause keeps the station selected, and the next Play
+            // requests a fresh validated handoff rather than replaying the ended deck.
+            transportRevision++
+            intent = playWhenReady && currentScope()
+            playback = if (intent) Player.STATE_BUFFERING else Player.STATE_READY
+            return done()
+        }
         if (playWhenReady && preview != null && downloadFailed()) { fail(PREVIEW_STOPPED); return done() }
         // Set → Play → Prepare can record intent while the old deck is still
         // draining. Prepare still needs the receipt before any native load.
@@ -2682,6 +2742,7 @@ internal class NativeCallbackPlayer(
     private fun applySeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int, replay: NaturalCommands?): ListenableFuture<*> {
         if (items.isEmpty()) return done()
         if (preview != null) {
+            awaitingCatalog = false
             // Only within the song. The parked queue keeps its own cursor and history.
             if (seekCommand == Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM && positionMs != C.TIME_UNSET) {
                 transportRevision++
@@ -3018,6 +3079,7 @@ internal class NativeCallbackPlayer(
             return
         }
         if (deck.error != 0) { fail("Audio format could not be decoded"); return }
+        if (awaitingCatalog) return
         if (deck.sourceFrames > 0 && growingSource != null) {
             ordinaryPlayAlongRevision = growingSource?.playAlongRevision
             growingSource = null
@@ -3069,8 +3131,19 @@ internal class NativeCallbackPlayer(
         // when the producer cannot distinguish an older generic count.
         if (!awaitingSeek || deck.endpointEofSeekSequence == null) eofCount = maxOf(eofCount, deck.eofCount)
         if (eof) {
-            if (preview != null) { finishDiscoveryPreview(keepPending = true); return }
+            if (preview != null) {
+                val occurrence = selected()?.mediaId
+                if (intent && !seekEnd && deck.naturalEnd != null && occurrence != null &&
+                    preview?.input?.expected != null && onCatalogEnd?.invoke(occurrence) == true) {
+                    awaitingCatalog = true
+                    playback = Player.STATE_BUFFERING
+                    invalidateState()
+                } else finishDiscoveryPreview(keepPending = true)
+                return
+            }
             val outgoing = selected() ?: return
+            if (intent && !seekEnd && !deck.playing && deck.naturalEnd != null && playback != Player.STATE_ENDED)
+                offerLibraryEnd(outgoing)
             val generation = epoch
             val revision = transportRevision
             completions.toList().forEach { callback ->
@@ -3094,6 +3167,25 @@ internal class NativeCallbackPlayer(
         acknowledgePausePosition(deck.ready)
         prepareSuccessor()
         invalidateState()
+    }
+
+    /** Capture before completion listeners can issue a new command. The service rechecks
+     * this exact assignment and traversal after ENDED publication and before handoff. */
+    private fun offerLibraryEnd(outgoing: MediaItem) {
+        val offer = onNaturalQueueEnd ?: return
+        val grant = activeGrant ?: return
+        if (repeat != Player.REPEAT_MODE_OFF || previewQueueTransient || previewPreparation != null ||
+            naturalCommands != null || cueReserved || grant.device != null || grant.localOnly || grant.originalOnly ||
+            grant.phoneAdmission != null || outgoing.localConfiguration?.uri?.scheme != "soundq" ||
+            outgoing.mediaMetadata.extras?.getString("soundqJam") != null || immediateSuccessor() != null) return
+        val transport = transportRevision
+        val queue = successorRevision
+        val seek = explicitSeek
+        offer(grant) {
+            !released && intent && playback == Player.STATE_ENDED && transport == transportRevision &&
+                queue == successorRevision && seek == explicitSeek && selected() === outgoing &&
+                activeGrant === grant && assignmentCurrent()
+        }
     }
 
     private fun observeAppliedSeek(deck: NativeCallbackDeck, target: Long): Boolean {

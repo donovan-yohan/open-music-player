@@ -15,6 +15,8 @@ import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:provider/provider.dart';
 
+import 'support/catalog_fixture.dart' show oldCatalogRoute;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -225,6 +227,9 @@ class _SearchAdapter implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (options.path.startsWith('/catalog/')) {
+      return oldCatalogRoute();
+    }
     final isSearch = options.path == '/discovery/search';
     if (isSearch) queries.add(options.queryParameters['q'] as String);
     return ResponseBody.fromString(

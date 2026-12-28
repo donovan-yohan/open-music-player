@@ -183,6 +183,49 @@ class PlaylistManagementRepository internal constructor(
             }catch(error:Exception){fail(op,error)}
         }
     }
+    /** Save and add is one server transaction. It shares the existing private edit and recovery lane. */
+    @Synchronized internal fun addCatalog(target: PlaylistManagementTarget, song: com.soundq.android.data.discovery.CatalogEntry,
+        refreshLibrary: (AccountScope) -> Unit, admit: () -> Boolean): (() -> Unit)? {
+        if (!admit() || target.playlist.draft.isPublic || !target.detail.canManage ||
+            song.trackId == null && (!song.canSave || song.copy == null) || target.detail.tracks.any { it.id == song.trackId }) return null
+        val op = claim(target, PlaylistManagementKind.Add) ?: return null
+        mutable.value = mutable.value.copy(ack = null)
+        return work@{
+            if (!begin(op)) return@work
+            val scope = target.route.scope
+            try {
+                val reply = api.music.save(scope, song, target.playlist.id, dispatch = {
+                    synchronized(this) {
+                        (dispatchOwns(op) && !op.dispatched && admit()).also { if (it) op.dispatched = true }
+                    }
+                }, valid = { accountOwns(op) })
+                synchronized(this) {
+                    if (!accountOwns(op)) return@work
+                    // The write is acknowledged, but its membership read is still pending.
+                    // Only a failed or retired read can open the recovery action.
+                    op.acknowledged = true
+                    if (!dispatchOwns(op)) throw SafeFailure(SafeFailure.Reason.Retired)
+                }
+                val observed = api.playlistDetail(scope, target.playlist.id) { dispatchOwns(op) }
+                require(observed.canManage && !observed.playlist.draft.isPublic && observed.tracks.any { it.id == reply.track })
+                synchronized(this) {
+                    if (!dispatchOwns(op) || !detail.publishManagement(target.detail, observed)) {
+                        throw SafeFailure(SafeFailure.Reason.Retired)
+                    }
+                    val member = listOf(reply.track)
+                    val ack = PlaylistAddAck(observed.playlist, if (reply.added) member else emptyList(), if (!reply.added) member else emptyList())
+                    mutable.value = mutable.value.copy(ack = ack, outcome = MutationOutcome.Confirmed, observed = observed, error = null)
+                }
+            } catch (error: Exception) {
+                fail(op, error)
+                val check = synchronized(this) { if (dispatchOwns(op) && op.dispatched) recover(target.route) else null }
+                check?.invoke()
+            } finally {
+                if (op.dispatched && song.trackId == null && api.session.remoteCurrent(scope)) refreshLibrary(scope)
+            }
+        }
+    }
+
     @Synchronized fun captureUndo(owner: PlaylistManagementRoute): PlaylistUndoTarget? {
         val receipt = mutable.value.undo ?: return null
         if (!owns(owner) || !available() || !api.session.current(receipt.scope)) return null

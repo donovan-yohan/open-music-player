@@ -82,7 +82,7 @@ class Adoption(unittest.TestCase):
         titles = {
             'library': '"Library"',
             'home': 'when(collection) {HomeSection.Recent->"Recently played";HomeSection.Top->"Your top tracks";else->"Home"}',
-            'discover': 'if(showRadarCollection)"New releases" else "Discover"',
+            'discover': 'if(showRadarCollection)"New releases" else if (state.uploadsOnly) "Other uploads" else "Discover"',
             'playlists': '"Playlists"',
         }
         for key, title in [('library', 'Library'), ('home', 'Home'), ('discover', 'Discover'), ('playlists', 'Playlists')]:
@@ -159,6 +159,7 @@ if not result.wasSuccessful():
 # Reuse the retained Library declaration facade, not its callback implementation.
 parsed = ast.parse((a.root / 'scripts/test-library-search-submit.py').read_text())
 prelude = next(ast.literal_eval(n.value) for n in parsed.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'prelude' for t in n.targets))
+prelude = prelude.replace('package librarysearchprobe', 'package com.soundq.android.product')
 prelude = prelude.replace('import kotlin.reflect.KProperty', 'import kotlin.reflect.KProperty\nimport kotlin.coroutines.*')
 prelude = prelude.replace('''class State<T>(var value:T) {
  operator fun getValue(o:Any?,p:KProperty<*>)=value
@@ -226,7 +227,12 @@ object WindowInsets {val ime=Insets()}
 fun DisposableEffect(vararg keys:Any?,body:DisposeScope.()->Unit){}
 class DisposeScope {fun onDispose(block:()->Unit){}}
 fun <T> State<T>.collectAsStateWithLifecycle()=this
-class DiscoveryView(val id:Int)
+typealias MutableState<T> = State<T>
+fun <T> rememberUpdatedState(value:T)=remember{State(value)}.apply{this.value=value}
+class DiscoveryView(val id:Int) {val scope=Any()}
+class CatalogSelection
+class CatalogActions {fun clear(){}}
+fun rememberCatalogRows(model:ProductViewModel,scope:Any)=CatalogActions()
 class DiscoveryEntity
 class DiscoveryDetails
 class SourceResults(val identity:Any=Any())
@@ -237,9 +243,9 @@ fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:
 class Draft(val text:String)
 enum class DiscoveryPhase {Idle,Loading,Ready}
 enum class DiscoveryResultType(val tabLabel:String) {All("All"),Song("Songs"),Artist("Artists"),Album("Albums")}
-sealed interface DiscoveryCatalogStatus {class Unavailable:DiscoveryCatalogStatus;data object Loading:DiscoveryCatalogStatus}
-data class DiscoveryState(val draft:Draft=Draft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val results:SourceResults?=null,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap())
-enum class FeedbackKind {Error}
+sealed interface DiscoveryCatalogStatus {class Unavailable:DiscoveryCatalogStatus;data object Loading:DiscoveryCatalogStatus;class Legacy(val partial:Boolean):DiscoveryCatalogStatus}
+data class DiscoveryState(val draft:Draft=Draft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val results:SourceResults?=null,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),val catalogFirst:Boolean=false,val searchActive:Boolean=false)
+enum class FeedbackKind {Error,Notice}
 fun discoverHeader(content:()->Unit)=content()
 fun SoundQFeedback(title:String,kind:FeedbackKind,action:String?,onAction:()->Unit) {
  if(action!=null)UI.actions[action]=Action(true,onAction)
@@ -256,7 +262,7 @@ class Repository {
  fun edit(route:DiscoveryView,text:String){if(route===current){edits.add(text);state.value=state.value.copy(draft=Draft(text),phase=DiscoveryPhase.Idle)}}
  fun close(route:DiscoveryView){}
 }
-class Imports {fun close(route:Any){}}
+class Imports {val rows=State(0);val jobs=State(0);fun close(route:Any){}}
 class Graph(val discovery:Repository=Repository(),val imports:Imports=Imports())
 class ProductViewModel {
  val graph=Graph();val imports=State(0);val sent=mutableListOf<String>()
@@ -291,10 +297,14 @@ strip = function(files['components'], 'SoundQSearchStrip').replace('@Composable 
 header = function(files['components'], 'SoundQMainPageHeader').replace('@Composable ', '')
 wrapper = function(files['wrapper'], 'MainPageHeader').replace('@Composable ', '')
 discover = files['discover']
-prefix = discover[discover.index('    val repository=model.graph.discovery'):discover.index('    val openedCatalog=catalogDetails')]
-retry_start = discover.rfind('\n', 0, discover.index('state.catalog.forEach'))
-retry_region = discover[retry_start:discover.index('        state.error?', retry_start)]
-discover_body = 'class RadarArtworkRoute {fun retire(){}}\nfun DiscoverInput(model:ProductViewModel,view:DiscoveryView?,intake:Any?,radarVisible:()->Boolean={false},radarArtworkRoot:RadarArtworkRoute=RadarArtworkRoute()) {\n' + prefix + '\n' + call(discover, 'SoundQSearchStrip') + '\n' + retry_region + '\n}\n'
+# Use the active editor and the real typing delays; result sheets have their own mounted gate.
+editor = function((p / 'DraftEditor.kt').read_text(), 'rememberDraftEditor').replace('@Composable ', '')
+pause = next(line for line in discover.splitlines() if line.startswith('internal const val CATALOG_TYPING_PAUSE_MS = '))
+prefix = discover[discover.index('    val repository=model.graph.discovery'):discover.index('    val picked = selection')]
+retry_start = discover.rfind('\n', 0, discover.index('shown.catalog.forEach'))
+retry_region = discover[retry_start:discover.index('        shown.error?', retry_start)]
+shown = next(line for line in discover.splitlines() if line.strip() == 'val shown=state')
+discover_body = editor + '\n' + pause + '\nclass RadarArtworkRoute {fun retire(){}}\nfun DiscoverInput(model:ProductViewModel,view:DiscoveryView?,intake:Any?,radarVisible:()->Boolean={false},radarArtworkRoot:RadarArtworkRoute=RadarArtworkRoute()) {\n' + prefix + '\n' + call(discover, 'SoundQSearchStrip') + '\n' + shown + retry_region + '\n}\n'
 playlist = files['playlists']
 playlist_prefix = playlist[playlist.index('    var search by remember'):playlist.index('    var sorting by remember')]
 playlist_body = 'fun PlaylistInput(state:PlaylistState,capture:PlaylistCapture?,pending:Boolean,onRefine:(PlaylistQuery)->Unit) {\nval scope=capture?.scope\nvar sorting=false\n' + playlist_prefix + call(playlist, 'SoundQSearchStrip') + '\n}\n'
@@ -329,6 +339,15 @@ fun main(){
   val composing=first.copy(selection=TextRange(1,3),composition=TextRange(5,7));D.edit(composing)
   check(UI.editor.value===composing);check(D.model.graph.discovery.edits==listOf(first.text))
   Memory.advance(149);check(D.model.sent.isEmpty());Memory.advance(1);check(D.model.sent==listOf(first.text))
+ }
+ case("indexed_debounce_avoids_legacy_delay_and_cancels_the_first_letter") {
+  D.start();D.model.graph.discovery.state.value=DiscoveryState(catalogFirst=true);D.render()
+  D.edit(TextFieldValue("p"));Memory.advance(149);check(D.model.sent.isEmpty())
+  D.edit(TextFieldValue("po"));Memory.advance(49);check(D.model.sent.isEmpty())
+  Memory.advance(1);check(D.model.sent==listOf("po"));Memory.advance(350);check(D.model.sent==listOf("po"))
+  D.start();D.model.graph.discovery.state.value=DiscoveryState(catalogFirst=true);D.render()
+  D.edit(TextFieldValue("灯"));Memory.advance(149);check(D.model.sent.isEmpty())
+  Memory.advance(1);check(D.model.sent==listOf("灯"))
  }
  case("discover_replacement_cancels_old_debounce_and_route") {
   D.start();D.edit(TextFieldValue("A"));Memory.advance(200);D.edit(TextFieldValue("B"));Memory.advance(150);check(D.model.sent.isEmpty())
@@ -410,7 +429,7 @@ compile_result = subprocess.run([kotlinc, '-nowarn', '-include-runtime', '-d', s
 print(compile_result.stdout, end='')
 if compile_result.returncode:
     raise SystemExit(compile_result.returncode)
-run = subprocess.run([java, '-cp', str(a.output / 'probe.jar'), 'librarysearchprobe.ProbeKt'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+run = subprocess.run([java, '-cp', str(a.output / 'probe.jar'), 'com.soundq.android.product.ProbeKt'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 (a.output / 'result.log').write_text(run.stdout)
 print(run.stdout, end='')
 raise SystemExit(run.returncode)

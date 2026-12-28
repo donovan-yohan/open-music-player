@@ -61,14 +61,32 @@ class FlutterCITest(unittest.TestCase):
         self.assertCountEqual([path for shard in plan for path in shard], self.vm + [future])
         self.assertTrue(all(plan))
 
+    def test_browser_runs_each_vm_exception_and_propagates_failure(self):
+        real_run = subprocess.run
+
+        def run(argv, **kwargs):
+            if argv[0] != "flutter":
+                return real_run(argv, **kwargs)
+            self.assertEqual(argv[1], "test")
+            self.assertEqual(argv[argv.index("--platform") + 1], "chrome")
+            self.assertCountEqual([arg for arg in argv if arg.endswith(".dart")], ci.BROWSER_ONLY)
+            self.assertTrue(kwargs["check"])
+            raise subprocess.CalledProcessError(1, argv)
+
+        with patch.object(ci.subprocess, "run", run), self.assertRaises(subprocess.CalledProcessError):
+            ci.run_browser(self.client)
+
     def test_browser_exception_does_not_hide_a_vm_test_or_stale_path(self):
-        path = next(iter(ci.BROWSER_ONLY))
-        self.write_test(path)
-        with self.assertRaisesRegex(ValueError, "browser-only"):
-            ci.plan(self.client)
-        self.run_git("rm", "-f", f"client/{path}")
-        with self.assertRaisesRegex(ValueError, "browser-only"):
-            ci.plan(self.client)
+        for path in sorted(ci.BROWSER_ONLY):
+            with self.subTest(path=path):
+                self.write_test(path)
+                with self.assertRaisesRegex(ValueError, "browser-only"):
+                    ci.plan(self.client)
+                self.run_git("rm", "-f", f"client/{path}")
+                with self.assertRaisesRegex(ValueError, "browser-only"):
+                    ci.plan(self.client)
+                self.write_test(path, "@TestOn('browser')\nlibrary;\n")
+                self.run_git("add", f"client/{path}")
 
     def report(self, files):
         events = [{"type": "start", "protocolVersion": "0.1.1"},

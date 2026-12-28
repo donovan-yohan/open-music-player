@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart' show CancelToken;
 import '../api/api_client.dart';
 import 'discovery_models.dart';
 
@@ -9,13 +10,17 @@ class DiscoveryService {
   Future<DiscoverySearchResponse> search(
     String query, {
     int limit = 12,
+    bool Function()? current,
+    CancelToken? cancel,
     // 'musicbrainz' opts this request into grouped catalog sections. Source-only
     // callers can omit it so fast provider results are not held behind catalog
     // lookups.
     List<String> providers = const ['youtube', 'soundcloud', 'musicbrainz'],
   }) async {
-    final response = await _apiClient.get<Map<String, dynamic>>(
-      '/discovery/search',
+    final response = await _apiClient.sessionRequest<Map<String, dynamic>>(
+      _apiClient.captureRequestAuthSession(), '/discovery/search',
+      method: 'GET', stillCurrent: current, cancelToken: cancel,
+      guardAuthRefresh: current != null, followRedirects: false,
       queryParameters: {
         'q': query,
         'limit': limit,

@@ -20,6 +20,14 @@ class PlaylistSourceSyncControlsTest {
         compose.onNodeWithText("Read sync status").assertDoesNotExist()
         compose.runOnIdle {assertEquals(0,sync);assertEquals(0,read)}
     }
+    @Test fun handBuiltPlaylistHasNoBrokenSourceOrSyncAction() {
+        val plain = SourceSyncObservation(false, 0, null, null)
+        compose.setContent { SoundQTheme {
+            PlaylistSourceSyncControls(PlaylistSourceSyncState(PlaylistId(41), plain), {}, {})
+        } }
+        compose.onNodeWithText("Source unavailable—relink required").assertDoesNotExist()
+        compose.onNodeWithText("Read sync status").assertDoesNotExist()
+    }
     @Test fun uncertaintyOffersExactRequestRetryAndSeparateReadback() {
         var sync=0;var read=0
         compose.setContent {SoundQTheme {PlaylistSourceSyncControls(PlaylistSourceSyncState(playlist=PlaylistId(41),observation=SourceSyncObservation(true,1,null,null),uncertain=true),{sync++},{read++},writeReady=true)}}

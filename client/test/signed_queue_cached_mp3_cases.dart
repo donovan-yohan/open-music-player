@@ -333,6 +333,11 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
     final firstBReturned = Completer<void>();
     CancelToken? firstBCancel;
     final dio = mockQueueDio((request) async {
+      if (request.url.path == '/api/v1/playlists/7') {
+        expectSync(request.method, 'GET');
+        expectSync(request.headers['authorization'], 'Bearer fixture-a');
+        return http.Response(jsonEncode(playlist.playlist), 200);
+      }
       final id = int.parse(request.url.pathSegments[3]);
       expectSync(request.url.path, '/api/v1/tracks/$id/analysis');
       expectSync(request.method, 'GET');
@@ -434,6 +439,9 @@ void _cachedMp3Case(TestWidgetsFlutterBinding binding, _Mp3Case mode,
           200);
     });
     dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      if (options.uri.path == '/api/v1/playlists/7') {
+        return handler.next(options);
+      }
       final id = int.parse(options.uri.pathSegments[3]);
       if (id == 27) firstBCancel ??= options.cancelToken!;
       unawaited(options.cancelToken!.whenCancel.then((_) => cancelled.add(id)));

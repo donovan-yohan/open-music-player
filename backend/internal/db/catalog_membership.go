@@ -48,7 +48,7 @@ func (r *LibraryRepository) AddCatalogMembership(ctx context.Context, userID, re
 	defer tx.Rollback()
 	var recording uuid.NullUUID
 	var verified bool
-	err = tx.QueryRowContext(ctx, `SELECT mb_recording_id, mb_verified FROM tracks WHERE id=$1 AND private_owner_id IS NULL FOR UPDATE`, trackID).Scan(&recording, &verified)
+	err = tx.QueryRowContext(ctx, `SELECT mb_recording_id, mb_verified FROM tracks WHERE id=$1 AND private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog' FOR UPDATE`, trackID).Scan(&recording, &verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CatalogMembership{}, CatalogTargetUnavailable
 	}
@@ -62,7 +62,7 @@ func (r *LibraryRepository) AddCatalogMembership(ctx context.Context, userID, re
 		return CatalogMembership{}, CatalogNeedsReview
 	}
 	var ambiguous bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tracks WHERE mb_recording_id=$1 AND id<>$2 AND private_owner_id IS NULL)`, recordingID, trackID).Scan(&ambiguous); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tracks WHERE mb_recording_id=$1 AND id<>$2 AND private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog')`, recordingID, trackID).Scan(&ambiguous); err != nil {
 		return CatalogMembership{}, fmt.Errorf("check catalog evidence: %w", err)
 	}
 	if ambiguous {

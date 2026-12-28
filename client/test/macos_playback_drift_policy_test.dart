@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music_player/core/api/catalog_api.dart' show CatalogAudio;
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
 import 'package:open_music_player/core/audio/queue_persistence.dart';
@@ -813,6 +814,11 @@ class _DriftVoice extends FakeVoice {
 }
 
 class _AvPlayerVoice extends _DriftVoice implements JustAudioVoice {
+  @override
+  Future<void> loadCatalog(CatalogAudio audio,
+          {required int initialLocalPositionMs}) =>
+      throw UnsupportedError('Not a catalog playback fixture');
+
   @override
   bool? get observedPlaybackStart => null;
 

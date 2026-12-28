@@ -1,0 +1,291 @@
+# SoundQ catalog
+
+A catalog result identifies a recording, release group or artist. A source is
+one way to reach a particular recording. Your Library is the set you saved.
+Publishing metadata grants neither playback nor membership.
+
+| Action | What changes |
+| --- | --- |
+| Search, browse an album, see new releases | Reads the local publication and your own availability. No provider search. |
+| List sources | Shows saved copies, approved full streams and known links for this recording. |
+| Find a release | Optionally asks [Prowlarr](catalog-offers.md) about one selected album. No request to acquire it. |
+| Find more sources | Requests provider metadata for the selected recording. A possible match is not a verified stream. |
+| Wrong version / Undo | Hides one copy for you or reverses that exact choice. Other listeners, saved songs and other copies are unaffected. |
+| Play or skip a discovery track | Reads one approved object. No Library entry, download job or playlist write. |
+| Keep | Adds the selected copy to your Library if retention is allowed. |
+| Add / Save and add | Adds an owned copy or saves and adds in one transaction, to your own private playlist only. |
+
+Studio, live and remix recordings can have the same name. SoundQ groups
+sources by recording MBID, not by title or uploader. Multiple releases can
+point to one recording. The album ID is a release **group**, not a particular
+pressing. Unidentified uploads remain separate from catalog identity.
+
+To reverse **Wrong version**, open **Sources** on that recording and use
+**Undo** for the hidden copy. This removes a personal preference, even if the
+original link has disappeared. It cannot reactivate an expired stream. **Find
+more** is still required to search the providers again. An older device cannot
+undo a later rejection of the same copy.
+
+## Listening and upgrading
+
+Use **Discover** to look up a song, album or artist. Open **Sources** on a
+song to compare copies. A link opens the provider; it does not mean that
+SoundQ can play or save the recording. **Other uploads** searches outside
+the published catalog. These searches do not populate your Library.
+
+* For a station now, use **Play beyond Library** in Android's radio or
+  recording actions, or **Start discovery radio** on a song in the web or
+  desktop player. Skip advances without saving. **Keep** is available only
+  for a copy that can be saved.
+* For automatic listening, select **Settings → End of queue → Discovery
+  radio**. When the last eligible Library track finishes naturally online,
+  SoundQ uses that track as the seed. If no approved match is available it
+  stops. It does not silently start shuffle or a provider search. The existing
+  Library-only modes are separate. Upgrading keeps the current setting;
+  new installations still default to **Shuffle library**.
+* **Exit** on Android or **Leave radio** on desktop returns to the previous
+  queue, paused. If it had already finished, Play starts the last song again.
+* For a private playlist you manage, open **Similar songs** (under playlist
+  actions on Android). Dismiss or refresh to see other choices. **Add** uses
+  a saved track. **Save and add** changes both the Library and this playlist
+  together. Neither operation starts a download job.
+
+The server can be upgraded before the clients. Existing clients still use
+Library search, signed playback, playlists and Library-only radio. A recording
+kept by a newer client appears as an ordinary saved song, even if the operator
+later withdraws it from discovery. Changing the shared recording identity of
+such a copy is refused, including from an old match editor. Personal display
+edits are separate. Update the app to get the new catalog and radio controls.
+
+Before the first upgrade, back up the database and stop writers, including
+older servers and import jobs. Startup briefly needs both the tracks and
+Library tables. If a writer holds either one, startup retries for up to five
+seconds. Drain the writer before restarting. A rollback to the preceding
+server keeps the database checks that protect previously saved copies.
+
+To recover a **pre-catalog backup**, restore it to a fresh, empty database
+and verify Library and playlist counts there before switching over. Do not
+restore it in place on a migrated database: even an empty catalog has foreign
+keys to users and tracks. The older dump cannot remove those dependencies
+with `pg_restore --clean`. Keep the current database intact until you have
+verified the recovery.
+
+## Storage and publication
+
+Keep the signed archives and completed exports on bulk storage. Keep the live
+PostgreSQL data, indexes and temporary tables on fast local storage. A large
+NAS does not make the serving database fit on a small VM. Size the replica,
+application DB, indexes, temporary COPY, WAL and rollback space separately.
+Use separate databases and credentials for the read-only MusicBrainz source
+and the SoundQ publication target. Never point an importer at a listener's
+Library as if it were a replica.
+
+1. Start the matching Go backend first. Its startup migration owns the tables.
+   Set `CATALOG_TIMEZONE` to a deployment-wide IANA zone such as
+   `America/Toronto` or leave it unset for UTC. Catalog endpoints need a
+   signed-in account. Before the first publication, search and releases return
+   404 (`CATALOG_NOT_PUBLISHED`). Clients can fall back to the existing
+   provider flow on that response or a recognized older server. A generic
+   404 or temporary failure (503) does not trigger a provider search.
+   Retry or choose **Other uploads** explicitly.
+2. Select a dated [MusicBrainz export](https://musicbrainz.org/doc/MusicBrainz_Database/Download)
+   and the official public signing key. Verify the fingerprint independently:
+   `D5E63B4BDCCE195642948684B8FC2375C777580F`. Provide a dedicated binary
+   public keyring for `gpgv`. The helper downloads no audio or listening data.
+3. For an explicit fetch, prepare a dedicated operator-owned directory with a
+   regular `.soundq-catalog` file containing exactly `soundq-catalog-v1` and
+   one LF. On Linux, mount the dedicated NFS export at the directory itself
+   and pass its exact `findmnt` source as `--nfs-source`. Do not write a
+   marker before verifying the mount. Use `--local` **instead** only on a
+   local disk. Use Python 3, `curl`, `gpgv`, and `findmnt` for NFS.
+
+   ```sh
+   python3 scripts/catalog-seed.py --root "$CATALOG_ROOT" --snapshot "$DATED_SNAPSHOT" \
+     --keyring "$PUBLIC_KEYRING" --replica --nfs-source "$EXPECTED_NFS_SOURCE" --fetch
+   python3 scripts/catalog-seed.py --root "$CATALOG_ROOT" --snapshot "$DATED_SNAPSHOT" \
+     --keyring "$PUBLIC_KEYRING" --replica
+   ```
+
+   `DATED_SNAPSHOT` is an explicit `YYYYMMDD-HHMMSS` UTC directory. The second
+   command verifies the files offline. `--replica` requires the five archives
+   used by the [mirror loader](catalog-replica.md), checks each digest against
+   the signed manifest and requires matching dates, schema 31 and replication
+   sequence. Only load the set after a successful **whole-set** receipt. Without
+   `--replica` this verifies just the core file, useful for metadata experiments
+   but not a complete mirror seed. Retry an interrupted transfer in place. For
+   a bad digest, quarantine that partial file and verify the date, signer and
+   upstream bytes before starting over. Keep the last good snapshot.
+4. [Prepare the replica and export](catalog-replica.md). Build the operator
+   binaries from `backend/` with `go build -o /your/bin/catalog-export
+   ./cmd/catalog-export` and `go build -o /your/bin/catalog-admin
+   ./cmd/catalog-admin`. Supply `SOUNDQ_CATALOG_DSN` privately as an explicit
+   PostgreSQL URL with user, host and database. Use the intended target, not
+   implicit libpq defaults. The admin command does not migrate the database.
+
+   ```sh
+   # From the verified mirror, with SOUNDQ_MB_REPLICA_URL set for its reader:
+   catalog-admin status
+   catalog-admin refresh -bootstrap  # only for an empty publication
+   catalog-admin status
+   ```
+
+   If the two databases cannot be reached from the same machine, use the
+   [file workflow](catalog-replica.md#portable-batches) instead. Import an
+   absolute, clean, regular file with `catalog-admin import -file "$COMPLETE_EXPORT"`.
+   Alternatively, pipe a **previously verified** export into the receiver:
+
+   ```sh
+   catalog-admin import -file - -sha256 "$EXPORT_SHA256" < "$COMPLETE_EXPORT"
+   ```
+
+   The API image includes `/app/catalog-admin`. Run it as the image user in
+   the intended database environment; do not publish a port or put a DSN on
+   the command line. Use stdin without a TTY. `EXPORT_SHA256` is the reviewed
+   lower-case hash of the entire uncompressed file, including its footer.
+   It is **not** the digest inside that footer. A wrong pin or incomplete stream
+   aborts the transaction. Streaming saves a local file copy, not PostgreSQL
+   staging, index, WAL, rehearsal or backup space. Check all of those before import.
+
+   Compare `sequence`, `asOf` and `digest` with the publication. Verify a known artist,
+   song and album using the authenticated API. A partial file, bad footer,
+   older timestamp, duplicate identity or sequence conflict leaves the old
+   publication in place. Replaying the same bytes is safe. For an ambiguous
+   command exit read `status` before retrying.
+
+### Keeping releases current
+
+For a daily or hourly refresh, apply every intervening packet with `mbslave sync`
+on the mirror. After a successful sync run `catalog-admin refresh`, then
+`catalog-admin status`. The refresh reads only changes since the **published**
+sequence, including affected credits, releases and placements. It verifies the
+base timestamp and journal before publication. Compare the mirror and application
+watermarks with the current time, not the job start time. A successful no-op
+(`replay: true`) does not make old data fresh. A packet with no catalog changes
+still advances the watermark. Neither command runs a scheduler.
+
+On a gap, leave the last good publication serving. Never use `-bootstrap` to
+repair a live index. Follow [strictly forward recovery](catalog-replica.md#handle-gaps-and-recovery)
+before considering a replacement. An empty snapshot is refused.
+
+A future release with an exact date becomes eligible at local midnight
+without a reimport. A month or year alone never invents a release day. A
+release missing upstream still needs an upstream edit and a successful
+publication. Search does not contact MusicBrainz while a listener types.
+
+## Audio and retention
+
+For full playback the operator must have the right to serve the **specific
+recording** to the server's signed-in listeners. Do not use this path for
+private files, arbitrary provider links or a match inferred from text. No
+existing personal upload becomes a catalog source on upgrade.
+
+* Verify the recording, version, duration and rights before publication. Use
+  a local stereo MPEG-1 Layer III file, 44.1 or 48 kHz, at most 10,000,000
+  bytes and ten minutes, with Xing/Info and LAME or Lavc gapless metadata,
+  no ID3 prefix. Its measured duration must agree within both 2% and two
+  seconds of the known catalog duration. Review the final file's SHA-256.
+* Supply the same private object store used by the backend: `MINIO_ENDPOINT`,
+  `MINIO_BUCKET`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_USE_SSL`
+  and optional `MINIO_REGION`. Keep secrets out of command arguments and
+  logs. Use a new random source UUID per approved copy. `RIGHTS_REF` is a
+  non-secret operator record reference; `EXPIRES_AT` is RFC 3339.
+
+  ```sh
+  catalog-admin publish -file "$APPROVED_MP3" -mbid "$RECORDING_ID" \
+    -source-id "$SOURCE_ID" -sha256 "$REVIEWED_SHA256" \
+    -rights "$RIGHTS_REF" -expires "$EXPIRES_AT"
+  ```
+
+  This grants temporary listening only. Add `-allow-save` at first publication
+  **only** if listeners may retain a permanent copy after expiration or
+  withdrawal. An uncertain object write is never repeated blindly. Retry the
+  identical command to check the reserved object's readback. If an exact
+  missing-object response confirms a pending upload never landed, stop other
+  attempts and verify no writer is in flight. Revoke the failed reservation,
+  confirm the revocation, then approve a new source UUID. For an ambiguous
+  error, check storage and retry readback. Never replace a retained asset with
+  another recording.
+* Inspect the exact source on the recording. Revoke with `catalog-admin revoke
+  -mbid "$RECORDING_ID" -source-id "$SOURCE_ID"`. Verify the source has
+  disappeared and a new stream request is refused. Revocation cannot recall
+  bytes already delivered. Withdrawal of a song retires its grants. It does
+  not delete saved copies, custom metadata or playlists. Do not expire the
+  object-store prefix as if it were a cache: a retained track may refer to
+  the very same object.
+
+### Prepare a reviewed set from disk
+
+Use this for a set of local files you can share with everyone on this server.
+No Library is scanned. The input can be a read-only mount; verify the mount
+and ownership first. Run as an unprivileged operator with a current FFmpeg
+build containing `libmp3lame`. Keep staging on a trusted local disk outside
+both the media share and any served directory.
+
+1. Make a UTF-8 list with no header: one recording MBID, a literal tab, the
+   relative file path, then LF. Use absolute paths for the three flags below.
+   One set covers 1–200 files under the same root, with the same permission,
+   expiry and retention policy. Split sets if these differ. The input types are
+   MP3, FLAC, WAV, AIFF, Ogg and Opus. Each input is limited to 256 MiB.
+2. Run `prepare` with the catalog connection. No object-store credentials
+   are needed. The output directory must not exist. SoundQ copies an already
+   compatible MP3 unchanged. Other files are converted to a private gapless
+   stereo MP3, without artwork, chapters or tags. Originals stay untouched.
+
+   ```sh
+   catalog-admin prepare -file "$LIST" -root "$READ_ONLY_AUDIO" -out "$NEW_REVIEW_DIR"
+   ```
+
+3. Compare each row in `review.ndjson` with the original, including the
+   recording, version, duration and your rights. Listen to the staged files
+   named by `sourceId`. Duration alone cannot identify a performance. Review
+   the exact file hashes and retain the returned SHA-256 of the whole review.
+   A failed preparation may leave private files; it grants nothing. Use a new
+   review directory after correcting the list. Never treat a partial directory
+   as an approved set.
+4. Only after approval, supply the storage credentials. The default permits
+   streaming only. Use `-allow-save` only if **every** row permits permanent
+   retention. The command rechecks all identities and bytes before the first
+   grant, then reserves and reads back each object separately.
+
+   ```sh
+   catalog-admin publish-set -file "$NEW_REVIEW_DIR/review.ndjson" \
+     -sha256 "$REVIEWED_SET_SHA256" -rights "$RIGHTS_REF" -expires "$EXPIRES_AT"
+   ```
+
+The set is not an all-or-nothing transaction. A failure reports the line and
+number confirmed. Keep the private review for reconciliation. Retry with
+**the same review, source IDs, rights, expiry and flags**, not a new `prepare`.
+A prior reservation is checked, not uploaded again. Inspect missing objects
+or revoked grants individually as described above. Granting a source never
+adds a track to a listener's Library.
+
+## Radio and playlists
+
+`POST /api/v1/catalog/recommendations` accepts a recording seed, verified
+owned track IDs, or a private playlist ID. The server samples across the
+playlist, excludes all its existing recordings and applies artist blocks and
+negative feedback. Evidence includes related recordings, shared albums and
+artists, similar artists and, where available, tempo and key. The response
+explains the match. Radio requires an unsaved, authorized **full** recording.
+Playlist suggestions require ownership or a savable copy. Neither returns a
+candidate upload or a short preview as an automatic next song.
+
+For cross-artist matches the operator can run `catalog-admin neighbors -mbid
+"$RECORDING_ID"` for a public recording already in the catalog. This explicitly
+sends that MBID, not a user ID, playlist or listening history, to
+[ListenBrainz Labs](https://labs.api.listenbrainz.org/similar-recordings).
+The command pins a model and stores ranked IDs for up to 30 days. It does not
+fetch music. Do not submit a whole mirror to the public API. Radio also works
+without this optional data. For the original owned-only route see
+[Library radio](../backend/docs/radio-api.md).
+
+Clients request an exact recording and source, keep the current song and at
+most one pending successor in memory, and recheck the source before a
+buffered handoff. The server validates the complete object before issuing a
+private `no-store` response. Never persist or hand out a catalog stream as a
+Library playback URL. A playlist or Library mutation requires an explicit
+user action. For errors after a write, re-read the actual membership and
+playlist instead of assuming the write failed.
+
+See the [OpenAPI contract](../backend/api/openapi.yaml) for request bodies,
+status codes, source identifiers and stream headers.

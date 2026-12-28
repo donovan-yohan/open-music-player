@@ -12,6 +12,8 @@ import 'package:share_plus/share_plus.dart';
 import '../../app/theme.dart';
 import '../../core/api/api_client.dart';
 import '../../core/audio/playback_context.dart';
+import '../../core/audio/playback_media_item_source.dart';
+import '../discovery/catalog_transport_actions.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/player_presentation.dart';
 import 'widgets/radio_waiting.dart';
@@ -89,8 +91,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
             ),
             centerTitle: true,
             actions: [
-              const _DjModeAction(),
-              const _DjSessionAction(),
+              if (catalogAudioForItem(item) == null) ...[
+                const _DjModeAction(),
+                const _DjSessionAction(),
+              ],
               IconButton(
                 icon: const Icon(Icons.info_outline),
                 tooltip: 'Song info',
@@ -560,6 +564,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Widget _buildControls(BuildContext context, PlaybackState playback) {
     final presentation = PlayerPresentation.fromSnapshot(playback.snapshot);
+    final item = playback.snapshot.currentMediaItem;
+    if (item != null && catalogAudioForItem(item) != null) {
+      return Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        IconButton(
+            tooltip: presentation.actionLabel,
+            iconSize: 40,
+            onPressed: playback.togglePlayPause,
+            icon: Icon(playback.isPlaying ? Icons.pause : Icons.play_arrow)),
+        CatalogTransportActions(item: item, showNext: true),
+      ]);
+    }
     return PlaybackControls(
       actionLabel: presentation.actionLabel,
       isPlaying: playback.isPlaying,
@@ -582,6 +597,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget _buildSecondaryControls(BuildContext context, PlaybackState playback) {
     final color = Theme.of(context).colorScheme.onSurfaceVariant;
     final item = playback.currentItem;
+    if (catalogAudioForItem(item) != null) return const SizedBox.shrink();
     final trackId = item == null ? null : int.tryParse(item.id);
     final likedState = context.watch<LikedTracksState?>();
     final payloadLiked = item?.extras?['isLiked'];
@@ -670,6 +686,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
           onPressed:
               trackId == null ? null : () => _addToPlaylist(context, trackId),
         ),
+        if (item != null)
+          SavedSongDiscoveryRadio(key: ObjectKey(item), item: item),
         IconButton(
           key: const ValueKey('player_share_action'),
           icon: Icon(Icons.share, color: color),

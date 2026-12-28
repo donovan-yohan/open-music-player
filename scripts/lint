@@ -7,6 +7,7 @@ TARGET="${1:-all}"
 run_delivery() {
   "$ROOT/scripts/agentic-harness"
   python3 "$ROOT/scripts/test-android-product.py"
+  python3 -B "$ROOT/scripts/test-catalog-seed.py"
   python3 "$ROOT/scripts/test-native-publication.py"
   python3 "$ROOT/scripts/check-native-payload.py"
   "$ROOT/scripts/agentic-cycle" --self-test

@@ -227,7 +227,8 @@ internal class Hardware {
 private class Journal {fun initialResume(s:NativePlaybackSource.BorrowedOriginal,g:MediaGrant,d:Int)=s.resumeMs}
 internal class CanonicalPrepare(val graph:AppGraph,val grants:ConcurrentHashMap<String,MediaGrant>,val items:List<MediaItem>,val lifetime:CoroutineScope) {
  // Ordinary phone preparation has no parked or preview selection.
- private var preview:Any?=null;private var restoredPark:Any?=null
+'''+block('playback/nativeengine/NativeCallbackPlayer.kt','    internal class ParkedCursor(')+'''
+ private var preview:Any?=null;private var restoredPark:ParkedCursor?=null
  private class NaturalCommands // No private radio cut in the source lookup fixture.
  private class ClockSeek(val target:Long,var loadedAtTarget:Boolean=false)
  private fun pendingClockSeek():ClockSeek?=null

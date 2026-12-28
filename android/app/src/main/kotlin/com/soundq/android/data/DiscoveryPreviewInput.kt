@@ -7,7 +7,8 @@ import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
 /** Single-use HTTP body, opened, read and closed by one thread at a time. Only cancel crosses threads. */
-internal class DiscoveryPreviewInput(private val createCall: () -> Call, private val refresh: (() -> Boolean)->Boolean, private val current: () -> Boolean) {
+internal class DiscoveryPreviewInput(private val createCall: () -> Call, private val refresh: (() -> Boolean)->Boolean, private val current: () -> Boolean,
+    internal val expected: com.soundq.android.data.discovery.CatalogCopy? = null) {
     private val ownership = Any()
     private var activeCall: Call? = null
     private var opened = false // worker only
@@ -87,6 +88,36 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
             (encodings.isNotEmpty() && !encodings.singleOrNull().equals("identity", ignoreCase = true)) ||
             reply.header("Transfer-Encoding") != null || reply.header("Content-Range") != null
         ) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+        expected?.let { copy ->
+            val request = activeCall?.request()
+            val sent = reply.networkResponse?.request
+            if (request == null || sent == null || request.url != sent.url || sent.method != "GET" ||
+                request.header("Authorization") != sent.header("Authorization") || reply.cacheResponse != null ||
+                !reply.cacheControl.noStore || reply.headers.values("X-SoundQ-Preview-Length") != listOf("full") ||
+                reply.headers.values("X-SoundQ-Recording-Id") != listOf(copy.recording.value) ||
+                reply.headers.values("X-SoundQ-Source-Id") != listOf(copy.sourceId))
+                throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+            // The native player accepts other formats and downmixes mono. The catalog never does.
+            val prefix = reply.body.source().peek()
+            if (prefix.rangeEquals(0, okio.ByteString.of(73, 68, 51))) {
+                prefix.skip(5)
+                val flags = prefix.readByte().toInt()
+                var tag = 0L
+                repeat(4) {
+                    val n = prefix.readByte().toInt()
+                    if (n < 0) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+                    tag = tag * 128 + n
+                }
+                if (tag > length - 14) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+                prefix.skip(tag + if (flags and 16 != 0) 10 else 0)
+            }
+            val header = prefix.readInt()
+            if (header ushr 17 != 0x7ffd || (header ushr 12 and 15) !in 1..14 ||
+                (header ushr 10 and 3) != (if (rate == 44_100L) 0 else 1) || (header ushr 6 and 3) == 3)
+                throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+        }
+        sampleRate = rate
+        this.frames = frames
         input = reply.body.byteStream()
         remaining = length.toInt()
         durationMs = frames * 1000 / rate
@@ -106,10 +137,18 @@ internal class DiscoveryPreviewInput(private val createCall: () -> Call, private
         }
     }
 
+    internal var sampleRate = 0L
+        private set
+    internal var frames = 0L
+        private set
     val canceled get() = retired
+    // A sealed standby has closed HTTP already. Retiring its slot must still wake the
+    // waiter and interrupt any in-flight source revalidation before another load.
+    @Volatile internal var onStandbyCancelled: (() -> Unit)? = null
     fun cancel() {
         val call=synchronized(ownership) { retired=true;activeCall }
         call?.cancel()
+        onStandbyCancelled?.invoke()
     }
 
     fun close() { closeResponse() }

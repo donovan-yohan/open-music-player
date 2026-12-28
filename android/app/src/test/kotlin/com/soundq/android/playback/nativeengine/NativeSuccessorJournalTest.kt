@@ -160,9 +160,12 @@ class NativeSuccessorJournalTest {
         val wireReply = if (direct) port.sendWire(staleWire, request) else null
         if (!direct) projection.seekClock(before, PlayerClockMode.Queue, 1500L, { true }, request) { results += it }
         try {
-            f.drain("real service admitted Queue request before hidden publication") {
+            // The suspended seek retries after 10 ms. Advancing the usual 50 ms here
+            // can put its second read ahead of the poll that must publish B separately.
+            f.drain("real service admitted Queue request before hidden publication", advanceTime = { !observePromotionFirst }) {
                 port.selectionEpoch() == 1L && (!observePromotionFirst || f.hardware.polls.get() > readsBeforeSeek)
             }
+            if (observePromotionFirst) assertEquals(1, f.hardware.polls.get() - readsBeforeSeek)
             f.hardware.publishNaturalReceipt = true
         } finally { poll?.close() }
         if (observePromotionFirst) {
@@ -170,7 +173,10 @@ class NativeSuccessorJournalTest {
             assertEquals("registered controller separately saw the committed B promotion", b.mediaId, projection.state.value.selectedOccurrence)
             assertEquals(request, projection.state.value.clockSeekAppend?.request)
         }
-        f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK") {
+        // X opens on real IO. Pump its due work without racing the simulated
+        // seek deadline ahead of the load, then let the native poll publish X.
+        f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK",
+            advanceTime = { f.player.preparationSettled }) {
             projection.state.value.let { it.sourceQueueIncarnation != before.sourceQueueIncarnation && it.selectedOccurrence == x.mediaId && it.queue.size == 3 } &&
                 f.hardware.loads.size == 3 && f.player.playbackState == Player.STATE_READY
         }
@@ -211,6 +217,18 @@ class NativeSuccessorJournalTest {
         assertEquals(listOf(true), held.results)
         assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
         assertEquals(1500L, f.player.currentPosition)
+    }
+
+    @Test fun registeredQueueClockRefusesAnUnacknowledgedLoadAtTheTarget() = Fixture(authoredSuccessor = false).use { f ->
+        val held = holdRegisteredQueueClock(f, direct = true, observePromotionFirst = true)
+        val reply = checkNotNull(held.wireReply)
+        assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(1500L, f.player.currentPosition)
+        // The published cursor is not the renderer's applied sequence. Keep that
+        // sequence withheld for the entire production seek deadline.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(8))
+        f.drain("service refused the unacknowledged seek", advanceTime = { false }) { reply.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
     }
 
     @Test fun registeredQueueClockRejectsUnrelatedQueueOrJamRotationWhileAwaitingNativeAck() {
@@ -2616,7 +2634,7 @@ class NativeSuccessorJournalTest {
                 assertTrue(readerClosed.await(4, TimeUnit.SECONDS)) // Do not pump Main before checking settlement.
                 assertSame(candidateGrant, f.grants[f.uris[1]])
                 assertFalse("reader destruction is not Main grant settlement", settled())
-                f.drain("exact retired cut drains while receipt remains withheld", ::settled)
+                f.drain("exact retired cut drains while receipt remains withheld", predicate = ::settled)
             } finally {
                 allowClose.countDown()
             }
@@ -3241,7 +3259,10 @@ class NativeSuccessorJournalTest {
                 pendingUnload = -1
             }
             val fault = outputError
-            if (cut != null && (!publishNaturalReceipt || countPublishedReceiptPolls)) polls.incrementAndGet()
+            // The test can release the handoff as soon as it observes this poll.
+            // Count and serialize the same native snapshot, not two volatile reads.
+            val publish = publishNaturalReceipt
+            if (cut != null && (!publish || countPublishedReceiptPolls)) polls.incrementAndGet()
             val root = JSONObject().put("error", fault).put("sampleRate", 48_000).put("coherent", coherent)
             if (variableSpeed) root.put("speedMin", 0.5).put("speedMax", 2.0)
             root.put("naturalEndVersion", 1).put("decks", JSONArray().apply { decks.forEachIndexed { slot, d ->
@@ -3262,7 +3283,7 @@ class NativeSuccessorJournalTest {
                         .put("naturalEndCount", if (fault == 0) d?.eof ?: 0 else 0).put("naturalEndIdentity", if (fault == 0) id else 0)
                         .put("naturalEndGeneration", if (fault == 0) id else 0).put("naturalEndTraversalRevision", if (fault == 0) d?.traversal ?: 0 else 0))
                 } })
-            if (publishNaturalReceipt) cut?.let { root.put("naturalHandoffToken", it.token)
+            if (publish) cut?.let { root.put("naturalHandoffToken", it.token)
                 .put("naturalHandoffFrom", it.outgoingAssignment).put("naturalHandoffTo", it.incomingAssignment)
                 .put("naturalHandoffEndCount", it.endCount).put("naturalHandoffFirstFrame", it.firstOutputFrame) }
             else cut?.let { root.put("naturalHandoffPending", it.token) }
@@ -3728,12 +3749,13 @@ class NativeSuccessorJournalTest {
             }
             fail("Main did not deliver $stage")
         }
-        fun drain(stage: String, predicate: () -> Boolean) {
+        fun drain(stage: String, advanceTime: () -> Boolean = { true }, predicate: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
             do {
+                val step = if (advanceTime()) Duration.ofMillis(50) else Duration.ZERO
                 // Once close has acknowledged on Main, the owner can already be quitting.
                 // Main still needs pumping for any subsequent grant settlement.
-                player.pumpOwner(ownerThread.looper, Duration.ofMillis(50))
+                player.pumpOwner(ownerThread.looper, step)
                 shadowOf(Looper.getMainLooper()).idle()
                 if (predicate()) return
                 Thread.sleep(5) // real repository IO is not a shadow looper

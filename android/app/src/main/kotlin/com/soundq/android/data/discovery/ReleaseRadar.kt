@@ -34,10 +34,14 @@ class RadarSong internal constructor(val recording:RecordingMbid,val title:Strin
 class RadarCoverage internal constructor(val partial:Boolean,val reasons:List<String>,val providerStatus:String,val serverEvents:Int?,val seedsAvailable:Int?,val seedsSelected:Int,val unresolvedSeedTracks:Int?,val unlinkedLibraryTracks:Int?,val pagesFetched:Int,val knownTotal:Int?,val retrieved:Int,val deduped:Int,val dateRejected:Int,val identityRejected:Int,val ownedExcluded:Int?,val returned:Int)
 class RadarPage internal constructor(val songs:List<RadarSong>,val coverage:RadarCoverage,val generatedAt:Instant,val selectedArtists:List<ArtistMbid>)
 enum class RadarPhase { Held,Idle,Loading,Ready,Failed }
-data class RadarState(val phase:RadarPhase=RadarPhase.Held,val page:RadarPage?=null,val error:SafeFailure.Reason?=null,val stale:Boolean=false,val finding:Boolean=false,val visibleCount:Int=5)
+data class RadarState(val phase:RadarPhase=RadarPhase.Held,val page:RadarPage?=null,val error:SafeFailure.Reason?=null,val stale:Boolean=false,val finding:Boolean=false,val visibleCount:Int=5, val releases:CatalogPage?=null,
+    internal val restartReleases: Boolean = false)
 /** Revoked on route/background loss. A resumed successor never revives an old read. */
 class RadarLanding internal constructor(internal val view:DiscoveryView,internal val visible:()->Boolean)
-class RadarRead internal constructor(internal val view:DiscoveryView,internal val draft:DiscoveryDraft,internal val token:Any,internal val landing:RadarLanding,internal val prior:RadarState,internal val automatic:Boolean){internal var dispatched=false}
+class RadarRead internal constructor(internal val view:DiscoveryView,internal val draft:DiscoveryDraft,internal val token:Any,internal val landing:RadarLanding,internal val prior:RadarState,internal val automatic:Boolean, internal val offset:Int=0) {
+    internal var dispatched = false
+    internal val calls = DiscoveryCalls()
+}
 class RadarFind internal constructor(internal val view:DiscoveryView,internal val draft:DiscoveryDraft,internal val page:RadarPage,internal val song:RadarSong,internal val token:Any){internal var dispatched=false}
 
 fun radarEmptyMessage(coverage:RadarCoverage):String=when {

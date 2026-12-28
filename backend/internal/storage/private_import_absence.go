@@ -308,6 +308,10 @@ func (e *privateDeleteError) Unwrap() error    { return e.cause }
 // endpoint. Bare/HTML 404s (including synthetic SDK NoSuchKey), version
 // metadata, bucket errors and present-but-unreadable objects fail closed.
 func (c *Client) VerifyPrivateImportObjectAbsent(ctx context.Context, key string) bool {
+	return c.verifyExactAbsence(ctx, key)
+}
+
+func (c *Client) verifyExactAbsence(ctx context.Context, key string) bool {
 	opts := minio.GetObjectOptions{}
 	if err := opts.SetRange(0, 0); err != nil {
 		return false

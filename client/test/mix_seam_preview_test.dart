@@ -29,6 +29,7 @@ import 'package:open_music_player/models/timeline_clip.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'connect_auth_scope_test.dart' show MemoryTokens, Wire, client, reply;
+import 'support/catalog_playback_fixture.dart' show CatalogPlaybackFixture;
 import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
 
@@ -40,6 +41,38 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final command in ['Preview', 'Library', 'Pause']) {
+    test('$command wins during radio exit for a seam preview', () async {
+      final f = CatalogPlaybackFixture();
+      addTearDown(f.dispose);
+      final p = f.player;
+      await p.playTrack(_track(7, seconds: 120));
+      final cue = p.snapshot.currentCueId;
+      expect(await f.start(), isTrue);
+      final starts = f.plays.length;
+      final preview = _pendingTakeoverPreview(p);
+      if (command == 'Library') await p.playTrack(_track(8, seconds: 120));
+      if (command == 'Pause') await p.pause();
+      await preview;
+      await pumpEventQueue();
+      expect(p.isPreviewingMixSeam, command == 'Preview');
+      if (command == 'Library') {
+        expect(f.plays.skip(starts), [Uri.file('/fixture/8.mp3')]);
+        expect(p.currentItem?.id, '8');
+        expect(p.isPlaying, isTrue);
+      } else {
+        if (command == 'Preview') {
+          expect(p.isPlaying, isTrue);
+          await p.endMixSeamPreview();
+        } else {
+          expect(f.plays.skip(starts), isEmpty);
+        }
+        expect(p.snapshot.currentCueId, cue);
+        expect(p.isPlaying, isFalse);
+      }
+    });
+  }
 
   test('held resolver sends callback failures to its caller', () async {
     final source = Uri.parse('/fixture/offline/7.wav');

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 var ErrSyncConflict = errors.New("source sync conflict")
 var ErrSyncUnavailable = errors.New("source unavailable; relink required")
+var errNoImport = fmt.Errorf("playlist has no source: %w", ErrSyncUnavailable)
 
 type SyncOperation struct {
 	ID             uuid.UUID `json:"id"`
@@ -117,6 +119,9 @@ func (r *ImportRepository) syncSource(ctx context.Context, tx *sql.Tx, user uuid
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
+	if count == 0 {
+		return nil, nil, errNoImport
+	}
 	if source == "" || len(entries) == 0 {
 		return nil, nil, ErrSyncUnavailable
 	}
@@ -155,7 +160,11 @@ func (r *ImportRepository) InspectSync(ctx context.Context, user uuid.UUID, play
 	b, _, err := r.syncSource(ctx, tx, user, playlist)
 	state := &SyncState{}
 	if errors.Is(err, ErrSyncUnavailable) {
-		state.Reason = "relink_required"
+		// Hand-built playlists have no import to repair. Keep the same ineligible
+		// write policy but don't present a broken-source warning for them.
+		if !errors.Is(err, errNoImport) {
+			state.Reason = "relink_required"
+		}
 	} else if err != nil {
 		return nil, err
 	} else {

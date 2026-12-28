@@ -1554,6 +1554,7 @@ class PlaybackCue {
         audioSourceRef: audioUri.toString(),
         signedSource: signedSourceBindingForItem(mediaItem),
         borrowedSourceAuthority: playbackSourceAuthorityForItem(mediaItem),
+        catalogAudio: catalogAudioForItem(mediaItem),
         cachedQueueMp3Source: issuedCachedQueueMp3Source(mediaItem),
         authoredArrangement: authored,
         authoredAuthScope:

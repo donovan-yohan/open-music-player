@@ -265,8 +265,16 @@ class ProductViewModel internal constructor(app:Application,
         val request=graph.discovery.claimCatalogContinuation(view,draft,type,expected) ?: return
         viewModelScope.launch(Dispatchers.IO){graph.discovery.search(request)}.invokeOnCompletion {graph.discovery.abandonSearch(request)}
     }
+    internal fun catalogSearch(request: com.soundq.android.data.discovery.DiscoverySearchRequest?) {
+        request ?: return
+        viewModelScope.launch(Dispatchers.IO) { graph.discovery.search(request) }
+            .invokeOnCompletion { graph.discovery.abandonSearch(request) }
+    }
     fun loadReleaseRadar(view:com.soundq.android.data.discovery.DiscoveryView,refresh:Boolean=false,automatic:Boolean=false) {
-        val request=graph.discovery.claimRadar(view,refresh,automatic)?:return
+        loadReleases(graph.discovery.claimRadar(view, refresh, automatic))
+    }
+    internal fun loadReleases(request: com.soundq.android.data.discovery.RadarRead?) {
+        request ?: return
         viewModelScope.launch(Dispatchers.IO){
             try {graph.discovery.loadRadar(request)}finally {graph.discovery.abandonRadar(request)}
         }.invokeOnCompletion {graph.discovery.abandonRadar(request)}
@@ -315,7 +323,7 @@ class ProductViewModel internal constructor(app:Application,
                         else->{
                             val settled=CompletableDeferred<Unit>().also {delivery=it}
                             graph.rememberTracks(tracks)
-                            controller.playContext(tracks,index,valid={consumer.isActive&&graph.library.collectionPlaybackCurrent(request)},delivery=settled)
+                            controller.playContext(tracks,index,valid={consumer.isActive&&graph.library.collectionPlaybackCurrent(request)},delivery=settled,selection=intent.selection)
                             null
                         }
                     }
@@ -365,7 +373,7 @@ class ProductViewModel internal constructor(app:Application,
         @Synchronized fun leaveProjection(){projections--}
         // captureContextRead retires the previous command. IO must see either the
         // old live command or its replacement, never the gap between the two.
-        @Synchronized fun select(controller:ControllerProjection):()->Boolean {
+        @Synchronized fun select(controller:ControllerProjection):ControllerProjection.ContextRead {
             val join=current()
             val next=controller.captureContextRead()
             if(join && next())command=next // A rejected tap cannot cancel passive browsing.
@@ -430,7 +438,7 @@ class ProductViewModel internal constructor(app:Application,
                 val rows=if(!capture.validPages)null else graph.library.preparedPlayback(capture) ?: scanLibrary(capture,intent).result.await()
                 if(!intent()||!graph.library.ownsPlayback(capture))return@launch
                 if(rows==null){controller.contextReadRefused {intent()&&graph.library.ownsPlayback(capture)};return@launch}
-                if(controller.playingLibraryContext(capture,rows))return@launch
+                if(controller.keepPlayingLibraryContext(capture,rows))return@launch
                 val consumer=coroutineContext.job
                 val delivery=CompletableDeferred<Unit>()
                 synchronized(graph.session) {
@@ -439,7 +447,7 @@ class ProductViewModel internal constructor(app:Application,
                 }
                 if(!intent())return@launch
                 controller.playContext(rows,index,valid={consumer.isActive&&graph.library.ownsPlayback(capture)},
-                    delivery=delivery,expectedEpoch=capture.scope.epoch)
+                    delivery=delivery,expectedEpoch=capture.scope.epoch,selection=intent.selection)
                 if(!delivery.isCompleted) {
                     request.current=graph.contextStarts.captureDelivery()
                     delivery.await()

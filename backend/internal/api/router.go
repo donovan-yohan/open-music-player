@@ -48,6 +48,7 @@ type Router struct {
 	queueHandlers           *queue.Handlers
 	discoveryHandlers       *discovery.Handlers
 	discoveryPreview        *preview.Catalog
+	catalog                 *CatalogHandlers
 	weeklyHandlers          *WeeklyHandlers
 	releaseRadarHandlers    *ReleaseRadarHandlers
 	agentToolsHandler       http.Handler
@@ -107,6 +108,7 @@ type RouterConfig struct {
 	DiscoveryHandlers       *discovery.Handlers
 	RecordingSources        recordingSourceFinder
 	DiscoveryPreview        *preview.Catalog
+	Catalog                 *CatalogHandlers
 	WeeklyHandlers          *WeeklyHandlers
 	ReleaseRadarHandlers    *ReleaseRadarHandlers
 	AgentToolsHandler       http.Handler
@@ -182,6 +184,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		queueHandlers:           cfg.QueueHandlers,
 		discoveryHandlers:       cfg.DiscoveryHandlers,
 		discoveryPreview:        cfg.DiscoveryPreview,
+		catalog:                 cfg.Catalog,
 		weeklyHandlers:          cfg.WeeklyHandlers,
 		releaseRadarHandlers:    cfg.ReleaseRadarHandlers,
 		agentToolsHandler:       cfg.AgentToolsHandler,
@@ -227,7 +230,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		transformed := middleware.Gzip(middleware.ETag(routes))
 		response = middleware.Timing(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			// The preview contract fixes the encoded byte length and requires identity.
-			if req.Pattern == discoveryPreviewPattern {
+			if req.Pattern == discoveryPreviewPattern || req.Pattern == catalogStreamPattern {
 				routes.ServeHTTP(w, req)
 				return
 			}
@@ -310,6 +313,7 @@ func (r *Router) setupRoutes() {
 	r.mux.HandleFunc("GET /api/v1/musicbrainz/search/albums", r.withAuth(r.musicbrainzHandlers.SearchAlbums))
 
 	// Browse/discovery routes (auth required)
+	r.registerCatalog()
 	r.registerDiscoveryPreview()
 	r.registerDiscoveryAuditionSource()
 	if h := r.weeklyHandlers; h != nil {

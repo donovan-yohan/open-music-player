@@ -79,24 +79,25 @@ enum class FeedbackKind {Loading,Empty,Error,Notice}
 @Composable fun SoundQSearchStrip(value:TextFieldValue,onValueChange:(TextFieldValue)->Unit,placeholder:String,
     queryLabel:String,searchLabel:String,clearLabel:String,onSubmit:(()->Unit)?,onClear:()->Unit,
     modifier:Modifier=Modifier,editorModifier:Modifier=Modifier,enabled:Boolean=true,submitEnabled:Boolean=enabled,
-    clearEnabled:Boolean=enabled&&value.text.isNotEmpty(),trailing:(@Composable RowScope.()->Unit)?=null) {
+    clearEnabled:Boolean=enabled&&value.text.isNotEmpty(),compact:Boolean=false,trailing:(@Composable RowScope.()->Unit)?=null) {
     val colors=SoundQ.colors
+    val minimumHeight = if (compact) 48.dp else 64.dp
     Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().heightIn(min=64.dp),verticalAlignment=Alignment.CenterVertically) {
-            if(onSubmit!=null)SoundQIconButton(SoundQIcon.Search,searchLabel,onSubmit,Modifier.heightIn(min=64.dp),enabled=submitEnabled,outlined=false)
+        Row(Modifier.fillMaxWidth().heightIn(min=minimumHeight),verticalAlignment=Alignment.CenterVertically) {
+            if(onSubmit!=null)SoundQIconButton(SoundQIcon.Search,searchLabel,onSubmit,Modifier.heightIn(min=minimumHeight),enabled=submitEnabled,outlined=false)
             else Box(Modifier.size(48.dp),contentAlignment=Alignment.Center) {SoundQIcon(SoundQIcon.Search,null,tint=colors.muted)}
             BasicTextField(value,onValueChange,
-                editorModifier.weight(1f).heightIn(min=64.dp).semantics {contentDescription=queryLabel},
+                editorModifier.weight(1f).heightIn(min=minimumHeight).semantics {contentDescription=queryLabel},
                 enabled=enabled,singleLine=true,textStyle=SoundQ.typography.body.copy(color=colors.text),
                 cursorBrush=androidx.compose.ui.graphics.SolidColor(colors.focus),
                 keyboardOptions=KeyboardOptions(imeAction=if(onSubmit==null)ImeAction.Done else ImeAction.Search),
                 keyboardActions=KeyboardActions(onSearch={if(submitEnabled)onSubmit?.invoke()}),
-                decorationBox={editor->Box(Modifier.fillMaxWidth().heightIn(min=64.dp)
+                decorationBox={editor->Box(Modifier.fillMaxWidth().heightIn(min=minimumHeight)
                     .padding(horizontal=SoundQ.spacing.gutter,vertical=SoundQ.spacing.small),contentAlignment=Alignment.CenterStart) {
                     if(value.text.isEmpty())Text(placeholder,Modifier.clearAndSetSemantics {testTag="search-placeholder:$queryLabel"},style=SoundQ.typography.body,color=colors.muted)
                     editor()
                 }})
-            SoundQIconButton(SoundQIcon.Close,clearLabel,onClear,Modifier.heightIn(min=64.dp),enabled=clearEnabled,outlined=false)
+            SoundQIconButton(SoundQIcon.Close,clearLabel,onClear,Modifier.heightIn(min=minimumHeight),enabled=clearEnabled,outlined=false)
             trailing?.invoke(this)
         }
         SoundQDivider()

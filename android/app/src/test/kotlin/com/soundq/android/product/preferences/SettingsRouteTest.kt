@@ -77,8 +77,9 @@ class SettingsRouteTest {
     @Test fun summariesShowAcceptedStateOrAPlaceholderNeverADefault() {
         assertEquals("Loading…",summary(false,endOfQueueLabel(EndOfQueue.Off)))
         assertEquals("Shuffle library",summary(true,endOfQueueLabel(EndOfQueue.ShuffleLibrary)))
-        assertEquals(listOf("Off","Shuffle library","Similar-track radio"),EndOfQueue.entries.map(::endOfQueueLabel))
+        assertEquals(listOf("Off","Shuffle library","Similar-track radio","Discovery radio"),EndOfQueue.entries.map(::endOfQueueLabel))
         assertEquals("Similar-track radio",summary(true,endOfQueueLabel(EndOfQueue.SimilarTrackRadio)))
+        assertEquals("Discovery radio",summary(true,endOfQueueLabel(EndOfQueue.DiscoveryRadio)))
         assertEquals("Play next",swipeQueueLabel(SwipeQueue.PlayNext))
         assertEquals("Add to queue",swipeQueueLabel(SwipeQueue.AddToQueue))
         assertEquals("Camelot",keyNotationLabel(KeyNotation.Camelot))
@@ -132,6 +133,23 @@ class SettingsLogoutCleanupTest {
     class TestApp:SoundQApplication() { override fun onCreate() = Unit }
     @get:Rule val compose=createAndroidComposeRule<ComponentActivity>()
     private val failure get()=compose.onNodeWithText("Couldn’t clear some temporary audio")
+
+    @Test fun discoveryRadioIsAnIndependentEndOfQueueChoice() = withSettings { model ->
+        val graph = model.graph
+        graph.listeningPreferences.load()
+        val row = compose.onNode(hasText("End of queue") and hasClickAction())
+        row.performScrollTo().assert(hasText("Shuffle library")).performClick()
+        compose.onNode(hasText("Similar-track radio") and isSelectable()).assertIsNotSelected()
+        val discovery = compose.onNode(hasText("Discovery radio") and isSelectable())
+        discovery.performScrollTo().assertIsNotSelected().assert(hasText("Play similar songs beyond your Library")).performClick()
+        compose.waitUntil(5000) { graph.listeningPreferences.state.value.mode == EndOfQueue.DiscoveryRadio }
+        discovery.assertIsSelected()
+        compose.onNodeWithContentDescription("Back").performClick()
+        row.performScrollTo().assert(hasText("Discovery radio"))
+        val saved = EndOfQueuePreferences(graph.directory.resolve("end-of-queue.v1.json"))
+        saved.load()
+        assertEquals(EndOfQueue.DiscoveryRadio, saved.state.value.mode)
+    }
 
     @Test fun requestedFailureIsDismissibleOnTheSignedOutSettingsPage() = withSettings {model ->
         val file=seed(model);file.writeText("oops")

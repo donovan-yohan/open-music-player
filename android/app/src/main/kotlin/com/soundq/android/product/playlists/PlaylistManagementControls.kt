@@ -42,12 +42,16 @@ import com.soundq.android.product.SongActionRow
     if(undo!=null) SoundQButton("Undo removal",{actions.undo(undo)},variant=SoundQButtonVariant.Secondary)
 }
 
-@Composable fun PlaylistManagementMenu(target: PlaylistManagementTarget, actions: PlaylistManagementActions, onDismiss: () -> Unit, onRename: () -> Unit, onDelete: (PlaylistDeleteConfirmation) -> Unit, onSelect: () -> Unit = {}, sourceSync: PlaylistSourceSyncUi? = null) {
+@Composable fun PlaylistManagementMenu(target: PlaylistManagementTarget, actions: PlaylistManagementActions, onDismiss: () -> Unit, onRename: () -> Unit, onDelete: (PlaylistDeleteConfirmation) -> Unit, onSelect: () -> Unit = {}, sourceSync: PlaylistSourceSyncUi? = null, onSimilar: (() -> Unit)? = null) {
     val enabled=actions.capture()?.detail===target.detail
     SoundQSheet("Playlist actions",onDismiss,presentation=SoundQSheetPresentation.Actions) {
         val row=Modifier.mediaRowBottomRule()
         SongActionRow("Rename playlist",onRename,SoundQIcon.Info,value=target.playlist.name,opensDestination=true,enabled=enabled,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
         SongActionRow("Select tracks",onSelect,SoundQIcon.List,value="Remove multiple playlist members",opensDestination=true,enabled=enabled,modifier=row,horizontalPadding=SoundQ.spacing.gutter)
+        if (onSimilar != null && target.detail.canManage && !target.playlist.draft.isPublic && target.detail.tracks.isNotEmpty()) {
+            SongActionRow("Similar songs", { if (actions.ownsMenu(target)) onSimilar() }, SoundQIcon.Note,
+                opensDestination = true, enabled = enabled, modifier = row, horizontalPadding = SoundQ.spacing.gutter)
+        }
         if (sourceSync?.offersSync(target.playlist.id)==true) {
             SongActionRow("Sync source", {
                 onDismiss()

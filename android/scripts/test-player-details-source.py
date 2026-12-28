@@ -171,6 +171,10 @@ object Modifier {fun fillMaxSize()=this}
 class BoxConstraints {val maxWidth=Dp()}
 fun BoxWithConstraints(modifier:Modifier,content:BoxConstraints.()->Unit){BoxConstraints().content()}
 val libraryActions:Any?=null
+val listening:Any?=null
+val radioNext=false
+class DetailCatalog {fun skip(item:Any):Unit=error("Catalog radio outside the ordinary queue fixture")}
+fun CatalogControls(model:DetailCallerModel,item:Any,full:Boolean,visible:()->Boolean):Unit=error("Catalog controls outside this fixture")
 fun PlayerRadioEntry(model:DetailCallerModel,playback:PlaybackProjection,capture:PlayerDetailsCapture,actions:Any?,visible:()->Boolean){}
 fun SoundQFullPlayer(
  title:String,artist:String,playing:Boolean,available:Boolean,preparing:Boolean,
@@ -192,7 +196,7 @@ fun rememberPlayerPlayAlong(model:DetailCallerModel,playback:PlaybackProjection,
 class DetailCallerSpeed {val cell:Any?=null;val content:(()->Unit)?=null}
 fun rememberFullPlayerSpeed(p:PlaybackProjection,request:(PlaybackProjection,Double,()->Boolean,(Boolean)->Unit)->Unit)=DetailCallerSpeed()
 class DetailCallerPhone {internal fun observed(ref:PlaybackRef.Device):com.soundq.android.data.deviceaudio.DeviceAudio?=null}
-class DetailCallerGraph(val session:AccountSession,val trackDetails:TrackDetailsRepository){val phoneAudio=DetailCallerPhone()}
+class DetailCallerGraph(val session:AccountSession,val trackDetails:TrackDetailsRepository){val phoneAudio=DetailCallerPhone();val catalogListening:DetailCatalog?=null}
 fun FullPlayerClock(p:PlaybackProjection,routeCurrent:()->Boolean,seek:(PlaybackProjection,com.soundq.android.playback.PlayerClockMode,Long,()->Boolean,String,(Boolean)->Unit)->Unit){renderedClock=p}
 class DetailCallerController {var commands=0;val legacySeeks=mutableListOf<Long>();fun toggle(){commands++};fun seek(p:Long){commands++;legacySeeks+=p};fun previous(){commands++};fun next(){commands++};fun shuffle(){commands++};fun repeat(){commands++};fun seekClock(p:PlaybackProjection,m:com.soundq.android.playback.PlayerClockMode,t:Long,v:()->Boolean,id:String,d:(Boolean)->Unit){error("Out of scope clock")};fun setListeningSpeed(p:PlaybackProjection,s:Double,v:()->Boolean,d:(Boolean)->Unit){error("Out of scope speed")}}
 class DetailCallerModel(val graph:DetailCallerGraph,p:PlaybackProjection) {val playback=MutableStateFlow(p);val controller=DetailCallerController();var scheduled:DetailsRoute?=null;fun loadTrackDetails(r:DetailsRoute){scheduled=r}}
