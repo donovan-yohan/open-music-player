@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:dio/dio.dart' show ResponseBody;
+import 'package:dio/dio.dart' show DioException, DioExceptionType, ResponseBody;
 import 'package:flutter/material.dart';
 import 'package:open_music_player/shared/widgets/song_list_item.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -433,6 +433,203 @@ void main() {
       expect(find.text('Other uploads'), findsOneWidget);
     });
   }
+  for (final tab in ['artist', 'album']) {
+    testWidgets('legacy $tab outage retries only metadata and keeps songs',
+        (tester) async {
+      var attempts = 0;
+      final wire = CatalogWire((o) {
+        if (o.path.startsWith('/catalog/')) {
+          return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
+        }
+        if (++attempts == 2) return jsonReply({}, 503);
+        return jsonReply({
+          'query': 'rare',
+          if (attempts == 3 && tab == 'album')
+            'sections': [
+              {
+                'kind': 'albums',
+                'items': [
+                  {'kind': 'album', 'id': albumId, 'title': 'Rare edition'},
+                ],
+              },
+            ],
+          if (attempts == 1)
+            'results': [
+              {
+                'candidateId': 'youtube:rare',
+                'provider': 'youtube',
+                'sourceId': 'rare',
+                'sourceUrl': 'https://youtube.com/watch?v=rare',
+                'title': 'Rare recording',
+                'downloadable': true,
+              }
+            ],
+          'providers': [
+            if (attempts == 1) {'provider': 'youtube', 'status': 'ok'},
+            {
+              'provider': 'musicbrainz',
+              'status': attempts == 1 ? 'timeout' : 'ok'
+            },
+          ],
+        });
+      });
+      await discover(tester, wire);
+      await type(tester, 'rare');
+      expect(find.text('Rare recording'), findsOneWidget);
+      await tester.tap(find.byKey(ValueKey('search_result_tab_$tab')));
+      await settleCatalog(tester);
+      expect(find.text('No $tab matches'), findsNothing);
+      expect(attempts, 1);
+      for (final attempt in [2, 3]) {
+        expect(
+            find.text(
+                '${tab == 'artist' ? 'Artist' : 'Album'} search unavailable'),
+            findsOneWidget);
+        await tester.tap(find.text('Retry'));
+        await settleCatalog(tester);
+        expect(attempts, attempt);
+        expect(wire.requests.last.path, '/discovery/search');
+        expect(wire.requests.last.queryParameters,
+            {'q': 'rare', 'limit': 12, 'providers': 'musicbrainz'});
+      }
+      expect(find.text(tab == 'album' ? 'Rare edition' : 'No artist matches'),
+          findsOneWidget);
+      expect(find.text('Retry'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('search_result_tab_song')));
+      await settleCatalog(tester);
+      expect(find.text('Rare recording'), findsOneWidget);
+      expect(find.text('2/2 sources available'), findsOneWidget);
+    });
+  }
+
+  for (final tab in ['artist', 'album']) {
+    testWidgets('a song metadata timeout does not fail an empty $tab search',
+        (tester) async {
+      final wire = CatalogWire((request) {
+        if (request.path.startsWith('/catalog/')) {
+          return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
+        }
+        return jsonReply({
+          'query': 'rare',
+          'results': [
+            {
+              'candidateId': 'youtube:rare',
+              'provider': 'youtube',
+              'sourceId': 'rare',
+              'sourceUrl': 'https://youtube.com/watch?v=rare',
+              'title': 'Rare recording',
+              'downloadable': true,
+            }
+          ],
+          'providers': [
+            {'provider': 'youtube', 'status': 'ok'},
+            {
+              'provider': 'musicbrainz',
+              'status': 'timeout',
+              'error': {
+                'failedSections': ['tracks'],
+              },
+            },
+          ],
+        });
+      });
+      await discover(tester, wire);
+      await type(tester, 'rare');
+      await tester.tap(find.byKey(ValueKey('search_result_tab_$tab')));
+      await settleCatalog(tester);
+      expect(find.text('No $tab matches'), findsOneWidget);
+      expect(find.text('Retry'), findsNothing);
+    });
+  }
+
+  testWidgets('failed song provider retries without dropping the album',
+      (tester) async {
+    var attempts = 0;
+    final wire = CatalogWire((o) {
+      if (o.path.startsWith('/catalog/')) {
+        return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
+      }
+      attempts++;
+      if (attempts == 2) return jsonReply({}, 503);
+      return jsonReply({
+        'query': 'rare',
+        if (attempts == 1)
+          'sections': [
+            {
+              'kind': 'albums',
+              'items': [
+                {'kind': 'album', 'id': albumId, 'title': 'Rare edition'},
+              ],
+            },
+          ],
+        if (attempts == 3)
+          'results': [
+            {
+              'candidateId': 'youtube:rare',
+              'provider': 'youtube',
+              'sourceId': 'rare',
+              'sourceUrl': 'https://youtube.com/watch?v=rare',
+              'title': 'Rare recording',
+              'downloadable': true,
+            },
+          ],
+        'providers': [
+          if (attempts == 1) ...[
+            {'provider': 'musicbrainz', 'status': 'ok'},
+            {'provider': 'soundcloud', 'status': 'ok'},
+          ],
+          {'provider': 'youtube', 'status': attempts == 1 ? 'timeout' : 'ok'},
+        ],
+      });
+    });
+    await discover(tester, wire);
+    await type(tester, 'rare');
+    for (final attempt in [2, 3]) {
+      expect(find.text('No downloadable sources'), findsNothing);
+      expect(find.text('Song search unavailable'), findsOneWidget);
+      await tester.tap(find.text('Retry'));
+      await settleCatalog(tester);
+      expect(attempts, attempt);
+      expect(wire.requests.last.queryParameters,
+          {'q': 'rare', 'limit': 12, 'providers': 'youtube'});
+    }
+    expect(find.text('Rare recording'), findsOneWidget);
+    expect(find.text('3/3 sources available'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('search_result_tab_album')));
+    await settleCatalog(tester);
+    expect(find.text('Rare edition'), findsOneWidget);
+    expect(attempts, 3);
+  });
+
+  for (final failure in ['503', 'timeout']) {
+    testWidgets('legacy $failure is not a successful empty search',
+        (tester) async {
+      var failed = false;
+      final wire = CatalogWire((o) {
+        if (o.path.startsWith('/catalog/')) {
+          return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
+        }
+        if (failed) return jsonReply({'query': 'rare', 'results': []});
+        failed = true;
+        if (failure == 'timeout') {
+          throw DioException(
+              requestOptions: o, type: DioExceptionType.receiveTimeout);
+        }
+        return jsonReply({'message': 'Search unavailable'}, 503);
+      });
+      await discover(tester, wire);
+      await type(tester, 'rare');
+      expect(find.text('Retry'), findsOneWidget);
+      expect(find.text('No results'), findsNothing);
+      await tester.tap(find.text('Retry'));
+      await settleCatalog(tester);
+      expect(
+          wire.requests.last.queryParameters, wire.requests[2].queryParameters);
+      expect(find.text('Retry'), findsNothing);
+      expect(find.text('No results'), findsOneWidget);
+    });
+  }
+
   testWidgets('an absent catalog keeps uploads and rechecks the next query',
       (tester) async {
     var indexed = false;
@@ -443,11 +640,12 @@ void main() {
         : jsonReply({'query': 'old', 'results': [], 'providers': []}));
     await discover(tester, wire);
     await type(tester, 'old');
-    expect(
-        find.text('Catalog unavailable · Searching uploads'), findsOneWidget);
+    expect(find.text('External search · No local catalog'), findsOneWidget);
+    expect(find.textContaining('Catalog unavailable'), findsNothing);
     expect(wire.requests.last.path, '/discovery/search');
     indexed = true;
     await type(tester, 'new');
+    expect(find.textContaining('External search'), findsNothing);
     expect(find.text('Signal · Live'), findsOneWidget);
     expect(wire.requests.where((r) => r.path == '/discovery/search'),
         hasLength(1));

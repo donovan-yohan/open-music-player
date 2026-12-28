@@ -62,8 +62,9 @@ type Candidate struct {
 }
 
 type ProviderError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code           string   `json:"code"`
+	Message        string   `json:"message"`
+	FailedSections []string `json:"failedSections,omitempty"`
 }
 
 type ProviderSummary struct {
@@ -586,41 +587,37 @@ func (s *Service) searchMusicCatalog(ctx context.Context, query string, limit in
 	}
 	summary := ProviderSummary{Provider: CatalogProvider, Status: ProviderStatusOK}
 	start := time.Now()
-	var errMessages []string
-	var errs []error
+	var failed, messages []string
+	code := ErrProviderUnavailable
+	recordFailure := func(section string, err error) {
+		if err == nil {
+			return
+		}
+		failed = append(failed, section)
+		messages = append(messages, section+": "+err.Error())
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			code = ErrProviderTimeout
+		}
+	}
 
 	tracksResp, err := s.musicCatalog.SearchTracks(ctx, query, entityLimit, 0, false)
-	if err != nil {
-		errMessages = append(errMessages, "tracks: "+err.Error())
-		errs = append(errs, err)
-	}
+	recordFailure("tracks", err)
 	artistsResp, err := s.musicCatalog.SearchArtists(ctx, query, entityLimit, 0, false)
-	if err != nil {
-		errMessages = append(errMessages, "artists: "+err.Error())
-		errs = append(errs, err)
-	}
+	recordFailure("artists", err)
 	albumsResp, err := s.musicCatalog.SearchAlbums(ctx, query, entityLimit, 0, false)
-	if err != nil {
-		errMessages = append(errMessages, "albums: "+err.Error())
-		errs = append(errs, err)
-	}
+	recordFailure("albums", err)
 
 	tracks := trackItems(tracksResp)
 	artists := artistItems(artistsResp)
 	albums := albumItems(albumsResp)
 	summary.ResultCount = len(tracks) + len(artists) + len(albums)
 	summary.ElapsedMs = time.Since(start).Milliseconds()
-	if len(errMessages) > 0 {
+	if len(failed) > 0 {
 		summary.Status = ProviderStatusFailed
-		code := ErrProviderUnavailable
-		for _, err := range errs {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				code = ErrProviderTimeout
-				summary.Status = ProviderStatusTimeout
-				break
-			}
+		if code == ErrProviderTimeout {
+			summary.Status = ProviderStatusTimeout
 		}
-		summary.Error = &ProviderError{Code: code, Message: strings.Join(errMessages, "; ")}
+		summary.Error = &ProviderError{Code: code, Message: strings.Join(messages, "; "), FailedSections: failed}
 	}
 	return tracks, artists, albums, summary
 }

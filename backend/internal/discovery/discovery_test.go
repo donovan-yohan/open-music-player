@@ -839,6 +839,35 @@ func TestServiceSearchBuildsGroupedMusicBrainzSectionsAndKeepsFlatSources(t *tes
 	}
 }
 
+func TestSearchReportsWhichMetadataSectionsFailed(t *testing.T) {
+	for _, tc := range []struct {
+		catalog fakeMusicCatalog
+		failed  []string
+	}{
+		{fakeMusicCatalog{tracksErr: context.DeadlineExceeded}, []string{"tracks"}},
+		{fakeMusicCatalog{artistsErr: errors.New("busy")}, []string{"artists"}},
+		{fakeMusicCatalog{artistsErr: errors.New("busy"), albumsErr: errors.New("busy")}, []string{"artists", "albums"}},
+	} {
+		h := NewHandlers(NewService(ServiceConfig{MusicCatalog: tc.catalog}))
+		w := httptest.NewRecorder()
+		h.Search(w, httptest.NewRequest(http.MethodGet, "/api/v1/discovery/search?q=quiet&providers=musicbrainz", nil))
+		var body struct {
+			Providers []struct {
+				Provider string `json:"provider"`
+				Error    struct {
+					FailedSections []string `json:"failedSections"`
+				} `json:"error"`
+			} `json:"providers"`
+			Sections []SearchSection `json:"sections"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Providers) != 1 ||
+			body.Providers[0].Provider != CatalogProvider || !reflect.DeepEqual(body.Providers[0].Error.FailedSections, tc.failed) ||
+			len(body.Sections) != 3-len(tc.failed) {
+			t.Errorf("expected only %v unavailable, got %+v", tc.failed, body)
+		}
+	}
+}
+
 func TestServiceSearchMusicBrainzFailureDoesNotHideSourceResults(t *testing.T) {
 	svc := NewService(ServiceConfig{
 		Providers: []Provider{
