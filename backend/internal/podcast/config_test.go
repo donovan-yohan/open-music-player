@@ -61,7 +61,11 @@ func TestEveryHopRequiresPublicHTTPS(t *testing.T) {
 			}
 			return &http.Response{StatusCode: 302, Header: http.Header{"Location": {target}}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
 		})
-		res, err := client.Get("https://example.org/start")
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.org/start", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
 		if err == nil {
 			res.Body.Close()
 			t.Errorf("expected rejection of %q", target)
