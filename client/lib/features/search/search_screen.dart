@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
 import '../discovery/catalog_browser.dart';
+import '../discovery/podcast_section.dart';
 import '../discovery/catalog_rows.dart';
 import '../../core/storage/search_history.dart';
 import '../../shared/widgets/recent_searches.dart';
@@ -73,6 +74,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   late DiscoveryService _discoveryService;
   late CatalogApi _catalog;
+  late PodcastVisit _podcasts;
   ApiClient? _client;
   CancelToken? _uploadRequest;
   FutureOr<CatalogPage?> _firstPage;
@@ -82,7 +84,10 @@ class _SearchScreenState extends State<SearchScreen> {
     if (!mounted) return;
     _debounceTimer?.cancel();
     _queryController.clear();
+    _podcasts.search(null);
+    _podcasts.dispose();
     _catalog = CatalogApi(_client!);
+    _podcasts = PodcastVisit(_catalog, widget.externalUrlLauncher)..search('');
     _resetSearch();
     _resetAssist();
     _assistMode = false;
@@ -140,7 +145,12 @@ class _SearchScreenState extends State<SearchScreen> {
       _client = api;
       _catalog = CatalogApi(api);
       api.authSessionChanges.addListener(_resetOwner);
-      if (previous != null) _resetOwner();
+      if (previous != null) {
+        _resetOwner();
+      } else {
+        _podcasts = PodcastVisit(_catalog, widget.externalUrlLauncher)
+          ..search('');
+      }
     }
     _discoveryService = DiscoveryService(api);
     _researchService =
@@ -162,6 +172,7 @@ class _SearchScreenState extends State<SearchScreen> {
     _client?.authSessionChanges.removeListener(_resetOwner);
     _uploadRequest?.cancel();
     widget.commandFocusController?.unregister(_queryFocusNode);
+    _podcasts.dispose();
     _queryFocusNode.dispose();
     _queryController.dispose();
     super.dispose();
@@ -185,6 +196,7 @@ class _SearchScreenState extends State<SearchScreen> {
     if (next == _query && next.isNotEmpty) return;
     _debounceTimer?.cancel();
     setState(_resetSearch);
+    _podcasts.search(next.isEmpty ? '' : null);
     if (next.isEmpty) return;
     final visit = _searchRequestSerial;
     // The local index can answer as the listener types. Preserve the longer
@@ -212,6 +224,7 @@ class _SearchScreenState extends State<SearchScreen> {
     }
     final catalog = _catalog;
     if (!catalog.isCurrent) return;
+    _podcasts.search(uploads && !legacy ? null : text);
     if (!uploads) {
       if (_query == text && !_uploads) return;
       setState(() {
@@ -345,6 +358,7 @@ class _SearchScreenState extends State<SearchScreen> {
     }
     _debounceTimer?.cancel();
     setState(() {
+      _podcasts.search(null);
       _assistMode = true;
       _resetSearch();
       _resetAssist();
@@ -995,7 +1009,9 @@ class _SearchScreenState extends State<SearchScreen> {
           Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
               child: Column(children: [
-                _buildSearchBox(),
+                ListenableBuilder(
+                    listenable: _podcasts,
+                    builder: (_, __) => _buildSearchBox()),
                 RecentSearches(
                     controller: _queryController,
                     focusNode: _queryFocusNode,
@@ -1024,6 +1040,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                   query: query,
                                   current: current,
                                   firstPage: _firstPage,
+                                  podcasts: _podcasts,
                                   openOriginal: widget.externalUrlLauncher,
                                   onOtherUploads: () {
                                     if (current()) _runSearch(uploads: true);
@@ -1056,6 +1073,8 @@ class _SearchScreenState extends State<SearchScreen> {
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 112),
             children: [
+              if (!_assistMode && (!_uploads || _legacy))
+                PodcastSection(_podcasts),
               if (!_assistMode && _legacy)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1156,7 +1175,9 @@ class _SearchScreenState extends State<SearchScreen> {
       onChanged: _onQueryChanged,
       onSubmitted: _onSubmit,
       decoration: InputDecoration(
-        hintText: 'Search songs, artists and albums',
+        hintText: _podcasts.configured
+            ? 'Search music and podcasts'
+            : 'Search songs, artists and albums',
         prefixIcon: const Icon(Icons.travel_explore),
         suffixIcon: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1887,12 +1908,15 @@ class _SearchScreenState extends State<SearchScreen> {
     final response = _response;
     final sections = response?.sections ?? const <DiscoverySearchSection>[];
     if (sections.isEmpty && (response?.results.isEmpty ?? true)) {
-      return _buildEmptyPanel(
-        icon: Icons.search_off,
-        title: 'No results',
-        body:
-            'Try a different query. MusicBrainz or yt-dlp may also be acting possessed.',
-      );
+      return ListenableBuilder(
+          listenable: _podcasts,
+          builder: (_, __) => _podcasts.hasEpisodes
+              ? const SizedBox.shrink()
+              : _buildEmptyPanel(
+                  icon: Icons.search_off,
+                  title: 'No results',
+                  body: 'Try a different query.',
+                ));
     }
 
     final tab = _resultTab;

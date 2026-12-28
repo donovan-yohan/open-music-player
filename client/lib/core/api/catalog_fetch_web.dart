@@ -94,6 +94,7 @@ Future<ResponseBody> fetchCatalog(
           'x-soundq-preview-length',
           'x-soundq-recording-id',
           'x-request-id',
+          'x-soundq-sources',
           'x-soundq-source-id'
         ])
           if (response.headers.get(name) case final String value) name: [value],

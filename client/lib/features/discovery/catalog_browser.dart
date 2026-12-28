@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/api/catalog_api.dart';
 import '../../shared/formatters/byte_formatter.dart';
 import 'catalog_rows.dart';
+import 'podcast_section.dart';
 import 'screens/artist_detail_screen.dart';
 
 /// One query visit. Tabs retain their own pending or accepted pages. A
@@ -36,7 +37,9 @@ class CatalogBrowser extends StatefulWidget {
       this.onUnavailable,
       this.openOriginal,
       this.current,
+      this.podcasts,
       this.firstPage});
+  final PodcastVisit? podcasts;
   final CatalogApi catalog;
   final FutureOr<CatalogPage?> firstPage;
   final String query;
@@ -230,6 +233,9 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
     final rows = batch.rows.values
         .take(preview ? 5 : batch.rows.length)
         .toList(growable: false);
+    final podcasts = kind == null ? widget.podcasts : null;
+    final slot =
+        podcasts != null && !_releases ? rows.length.clamp(0, 3) : null;
     void expand() => setState(() => _expanded = true);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (_releases || widget.within?.kind == CatalogKind.album)
@@ -262,8 +268,12 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 slivers: [
                   SliverList.builder(
-                      itemCount: rows.length,
-                      itemBuilder: (_, i) => _row(rows[i].entry, rows[i].page)),
+                      itemCount: rows.length + (slot == null ? 0 : 1),
+                      itemBuilder: (_, i) {
+                        if (i == slot) return PodcastSection(podcasts!);
+                        final row = rows[slot != null && i > slot ? i - 1 : i];
+                        return _row(row.entry, row.page);
+                      }),
                   SliverToBoxAdapter(
                       child: switch (batch) {
                     _Batch(request: != null) => const CatalogLoading(),
@@ -279,6 +289,11 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                         subtitle: 'New releases',
                         icon: Icons.arrow_forward,
                         onTap: expand),
+                    _ when rows.isEmpty && slot != null => ListenableBuilder(
+                        listenable: podcasts!,
+                        builder: (_, __) => podcasts.hasEpisodes
+                            ? const SizedBox.shrink()
+                            : const CatalogNotice('No matches')),
                     _ when rows.isEmpty => CatalogNotice(
                         _releases ? 'No new releases' : 'No matches'),
                     _Batch(more: true) => CatalogRow(
@@ -288,6 +303,8 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                         onTap: () => _read(kind)),
                     _ => const SizedBox.shrink(),
                   }),
+                  if (_releases && podcasts != null)
+                    SliverToBoxAdapter(child: PodcastSection(podcasts)),
                 ],
               )))
     ]);

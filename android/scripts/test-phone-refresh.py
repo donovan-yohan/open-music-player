@@ -31,7 +31,8 @@ import org.junit.Assert.*
 import org.junit.Test
 private class Uri(val value:String) {companion object {fun parse(v:String)=Uri(v)};override fun toString()=value;val authority:String? get()=null}
 private class Session {@Volatile var version=1L;fun version()=version;fun owns(v:Long)=v==version}
-private class Graph {val session=Session();lateinit var phoneAudio:Repository}
+private class Graph {val session=Session();lateinit var phoneAudio:Repository;val podcasts=Podcasts()}
+private class Podcasts {val files=this;fun byObject()=emptyMap<String,com.soundq.android.data.podcast.EpisodeCopy>()}
 private data class Observation(val locator:String,val providerObject:String=locator,val filename:String=locator,val title:String=locator,val artist:String?=null,val album:String?=null,val durationMs:Long?=601000,val aliases:Set<String> = setOf(providerObject))
 private data class Coverage(val complete:Boolean,val observations:List<Observation>,val truncated:Boolean=false)
 private data class AudioContentProof(val bytes:Long,val sha256:String)

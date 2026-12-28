@@ -231,14 +231,17 @@ internal class PhoneAudioRepository(private val graph: AppGraph,
                     // Rows an older build's picker keyed fold into the index row the provider proves is the same object.
                     val legacy = (owner.legacyObjects(accepted) ?: throw CancellationException()).mapKeys { it.key.objectId }
                     val proven = platform.provenIndexKeys(legacy.keys)
+                    val podcasts = graph.podcasts.files.byObject()
                     result.observations.mapNotNull { observation ->
                         if (!active()) throw CancellationException()
                         try {
                             val proof = platform.proof(observation.locator) { active() }
                             val revision = ContentRevision(proof.sha256, proof.bytes)
                             val former = proven.filter { (old, key) -> key.key == observation.providerObject && (!key.sameContent || legacy[old] == revision) }.keys
+                            val episode = podcasts[observation.providerObject]?.takeIf { it.revision == revision }
                             DiscoveredAudio(ProviderObjectId("android-content", observation.providerObject), locator(observation.locator), revision,
-                                OriginalMetadata(observation.filename, observation.title, observation.artist, observation.album, observation.locator), observation.durationMs?.takeIf { it > 0 },
+                                OriginalMetadata(observation.filename, episode?.title ?: observation.title, episode?.show ?: observation.artist,
+                                    observation.album, observation.locator), observation.durationMs?.takeIf { it > 0 },
                                 formerObjectIds = (observation.aliases - observation.providerObject + former).map { ProviderObjectId("android-content", it) }.toSet())
                         } catch(e:CancellationException){throw e}
                         catch(_:Exception){complete=false;null}

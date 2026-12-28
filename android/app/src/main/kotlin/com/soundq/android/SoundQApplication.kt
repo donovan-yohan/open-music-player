@@ -96,6 +96,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     }
     init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete() } } }
     internal val phoneAudio=com.soundq.android.data.device.PhoneAudioRepository(this, openPhoneAudioStore)
+    internal val podcasts=com.soundq.android.data.podcast.PodcastDownloads(this)
     private val phoneImportOriginals=PhoneImportOriginals(phoneAudio,session::version)
     internal val originalImports=OriginalImportRepository(session,OriginalImportJournal(File(directory,"original-import.v1.json")),
         phoneImportOriginals::open,phoneImportOriginals::current,sourceStamp=phoneImportOriginals::stamp) {scope,_->
@@ -148,7 +149,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     fun retireCatalog() {retireCatalog(false)}
     internal fun retireCatalogAfterPlaybackAccount() {retireCatalog(true)}
     private fun retireCatalog(preserveCurrentLibrary:Boolean) {playlistSync.retire();contextStarts.retire();harmonic.retire();playlistBlend.retireAccount();timeline.retire();known.clear();trackDetails.retire();downloads.retire();if(preserveCurrentLibrary)library.retireObsolete()else library.retire();playlists.retire();playlistDetail.retire();playlistManagement.retire();playlistOrder.retire();queuePlaylist.retire();playlistMembership.retire();home.retire();imports.retire();discovery.retire();if(preserveCurrentLibrary)catalogEdits.retireObsolete()else catalogEdits.retire();catalog.retire();acquisition.retire()}
-    override fun close() {phoneAudio.close();if(playerArtworkOwner.isInitialized())playerArtwork.close();libraryArtwork.close();autoArtworkLoader.close();if(presenceOwner.isInitialized())presence.close();if(jamOwner.isInitialized())jam.close();if(controllerOwner.isInitialized())controller.close();io.cancel();retireCatalog()}
+    override fun close() {podcasts.close();phoneAudio.close();if(playerArtworkOwner.isInitialized())playerArtwork.close();libraryArtwork.close();autoArtworkLoader.close();if(presenceOwner.isInitialized())presence.close();if(jamOwner.isInitialized())jam.close();if(controllerOwner.isInitialized())controller.close();io.cancel();retireCatalog()}
     private fun keystoreKey():SecretKey {
         val store=KeyStore.getInstance("AndroidKeyStore").apply {load(null)}
         val alias="soundq.session.aes.v1"

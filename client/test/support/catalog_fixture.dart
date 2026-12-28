@@ -157,7 +157,9 @@ Future<void> settleCatalog(WidgetTester tester) async {
 }
 
 class CatalogWire implements HttpClientAdapter {
-  CatalogWire(this.respond);
+  CatalogWire(this.respond, {this.podcasts});
+  FutureOr<ResponseBody> Function(RequestOptions)? podcasts;
+  final podcastRequests = <RequestOptions>[];
   final FutureOr<ResponseBody> Function(RequestOptions) respond;
   final requests = <RequestOptions>[];
   final storage = SecureStorage(tokenStorage: _MemoryTokens());
@@ -166,8 +168,17 @@ class CatalogWire implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(
       RequestOptions o, Stream<Uint8List>? s, Future<void>? c) async {
+    if (o.path.startsWith('/discovery/podcasts')) {
+      podcastRequests.add(o);
+      return podcasts?.call(o) ?? oldCatalogRoute();
+    }
     requests.add(o);
-    return respond(o);
+    final reply = await respond(o);
+    if (podcasts != null &&
+        (o.path == '/catalog/search' || o.path == '/catalog/releases')) {
+      reply.headers['x-soundq-sources'] = ['rss'];
+    }
+    return reply;
   }
 
   @override

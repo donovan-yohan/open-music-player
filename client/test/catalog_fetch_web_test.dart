@@ -38,6 +38,36 @@ void main() {
     expect(wire.requests, isEmpty);
   });
 
+  test('browser keeps the optional source advertisement on catalog reads',
+      () async {
+    final prior = _fetch;
+    addTearDown(() => _fetch = prior);
+    final calls = <String>[];
+    _fetch = ((JSString url, web.RequestInit options) {
+      calls.add(Uri.parse(url.toDart).path);
+      final headers = web.Headers()..set('content-type', 'application/json');
+      if (calls.length == 1) headers.set('x-soundq-sources', 'rss');
+      return Future.value(web.Response(
+              jsonEncode({
+                'sequence': 12,
+                'asOf': '2026-12-24T08:00:00Z',
+                'hasMore': false,
+                'results': []
+              }).toJS,
+              web.ResponseInit(headers: headers, status: 200)))
+          .toJS;
+    }).toJS;
+    final storage =
+        CatalogWire((_) => throw StateError('Unexpected transport')).storage;
+    final api = CatalogApi(
+        ApiClient(storage: storage, dio: Dio()..httpClientAdapter = _NoXHR()));
+    await api.browse(releases: true);
+    expect(api.podcastsConfigured.value, isTrue);
+    await api.browse(query: 'night');
+    expect(api.podcastsConfigured.value, isFalse);
+    expect(calls, ['/api/v1/catalog/releases', '/api/v1/catalog/search']);
+  });
+
   test(
       'browser wire checks identity, avoids redirect/cache and carries authenticated JSON and MP3',
       () async {

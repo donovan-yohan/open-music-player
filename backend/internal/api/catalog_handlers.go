@@ -64,6 +64,14 @@ func (r *Router) registerCatalog() {
 				writeLibraryError(w, 401, "UNAUTHORIZED", "authentication required")
 				return
 			}
+			// Advertise the independent index even before the music catalog is published.
+			// Unconfigured and older servers need no extra probe or search request.
+			if r.podcastsEnabled && (pattern == "GET /api/v1/catalog/search" || pattern == "GET /api/v1/catalog/releases") {
+				w.Header().Set("X-SoundQ-Sources", "rss")
+				if w.Header().Get("Access-Control-Allow-Origin") != "" {
+					w.Header().Add("Access-Control-Expose-Headers", "X-SoundQ-Sources")
+				}
+			}
 			if h == nil || h.Repository == nil {
 				catalogError(w, catalog.ErrUnavailable)
 				return
