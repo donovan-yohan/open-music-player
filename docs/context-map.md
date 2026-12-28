@@ -357,9 +357,9 @@ domain concept moves or a new production harness becomes canonical.
   by whole file into four VM shards. Timings only balance the work; new and
   renamed VM suites are automatically included. The explicitly listed
   `@TestOn('browser')` suites cannot run in the VM. Adding a browser-only
-  exclusion requires explicit review. The contracts job runs
-  `test/catalog_fetch_web_test.dart` in Chrome; the web build alone does not
-  exercise streaming or authentication.
+  exclusion requires explicit review. The contracts job runs that same list
+  in Chrome with `python3 -I -B scripts/ci_flutter.py browser`. A web build
+  alone does not exercise streaming, playback or authentication.
 - `scripts/test client` remains the ordinary local full VM gate.
   `scripts/test client-shard INDEX OUTPUT` expects dependencies already resolved
   and creates fresh host audio fixtures in the runner's temporary directory.

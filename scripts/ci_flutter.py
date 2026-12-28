@@ -17,6 +17,7 @@ SHARD_COUNT = 4
 # gate. An exception must still be present and explicitly browser-only in Dart.
 BROWSER_ONLY = frozenset({
     "test/catalog_fetch_web_test.dart",
+    "test/discovery_radio_web_start_test.dart",
     "test/web_session_token_storage_test.dart",
 })
 # Rounded whole-suite case time above a 2s threshold from a full --machine run.
@@ -315,6 +316,12 @@ def summarize_failure(log, client, expected, returncode):
     return "\n".join(summary)
 
 
+def run_browser(client):
+    plan(client)  # Check the same tracked files and annotations as the VM shards.
+    subprocess.run(["flutter", "test", "--no-pub", "--platform", "chrome", "--concurrency=1",
+                    *sorted(BROWSER_ONLY)], cwd=client, check=True)
+
+
 def run_shard(client, index, output, sha, run_id):
     expected = plan(client)[index]
     output = output.resolve()
@@ -380,6 +387,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")
+    commands.add_parser("browser")
     shard = commands.add_parser("shard")
     shard.add_argument("index", type=int, choices=range(SHARD_COUNT))
     shard.add_argument("output", type=Path)
@@ -394,6 +402,9 @@ def main():
     args = cli.parse_args()
     if args.command == "require":
         require(args.vm, args.contracts, args.played_off, args.web)
+        return
+    if args.command == "browser":
+        run_browser(CLIENT)
         return
     if args.command == "plan":
         print(json.dumps({"vm": plan(CLIENT), "browser_only": sorted(BROWSER_ONLY)}, indent=2))

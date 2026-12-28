@@ -1,8 +1,6 @@
 import 'dart:async';
 
 import 'package:just_audio/just_audio.dart';
-// The platform registry used by the pinned just_audio and just_audio_web.
-// ignore: depend_on_referenced_packages
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart'
     show JustAudioPlatform;
 import 'package:just_audio_web/just_audio_web.dart';
