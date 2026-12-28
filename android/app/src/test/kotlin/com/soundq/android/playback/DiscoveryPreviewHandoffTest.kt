@@ -1839,6 +1839,63 @@ class DiscoveryPreviewHandoffTest {
             it.endsWith("/stream") || it.endsWith("/sources") })
     }
 
+    private fun Fixture.turnOffDiscovery() {
+        val owner = graph.listeningPreferences
+        val capture = checkNotNull(owner.capture())
+        assertTrue(await(jobs.async {
+            owner.duringModeChange {
+                withContext(Dispatchers.IO) { owner.setMode(capture, EndOfQueue.Off) { true } }
+            } == true
+        }))
+    }
+
+    @Test fun automaticStationEndsAfterCurrentSongWhenTurnedOff() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        f.finishSong(); station.staged(0)
+        f.turnOffDiscovery()
+        assertTrue(f.hw.isPlaying(2))
+        f.hw.eof(2)
+        f.drain("natural end after opting out") { f.hw.isPlaying(3) || f.hw.empty() }
+        assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+        assertTrue(station.checked.isEmpty())
+        assertEquals(rows.last(), f.player.currentMediaItem)
+        assertFalse(f.player.playWhenReady)
+        assertNull(f.graph.catalogNow.value)
+    }
+
+    @Test fun automaticStationCannotAdvanceAfterOptOutDuringSourceCheck() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        val rows = f.libraryQueue()
+        f.finishSong(); station.staged(0)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            station.beforeCheck = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            f.hw.eof(2)
+            f.drain("second song awaiting revalidation") { entered.count == 0L && f.player.awaitingCatalog }
+            f.turnOffDiscovery()
+            f.chooseEnd(EndOfQueue.DiscoveryRadio)
+            release.countDown()
+            f.drain("retired automatic station") { f.hw.isPlaying(3) || f.hw.empty() }
+            assertEquals(listOf(2), f.hw.played.filter { it >= 2 })
+            assertEquals(rows.last(), f.player.currentMediaItem)
+            assertFalse(f.player.playWhenReady)
+            assertNull(f.graph.catalogNow.value)
+        } finally { release.countDown() }
+    }
+
+    @Test fun explicitStationIgnoresTheEndOfQueuePreference() = Fixture().use { f ->
+        val station = Station(f)
+        f.chooseEnd(EndOfQueue.DiscoveryRadio)
+        f.libraryQueue()
+        assertTrue(f.await(station.start())); station.staged(0)
+        f.turnOffDiscovery(); f.hw.eof(2)
+        station.staged(1)
+        assertEquals(listOf(2, 3), f.hw.played.filter { it >= 2 })
+    }
+
     @Test fun discoveryRadioAfterLibraryRowPlayback() = radioAfterLibraryTap(retap = false)
     @Test fun discoveryRadioAfterRetappingThePlayingLibraryRow() = radioAfterLibraryTap(retap = true)
 

@@ -514,6 +514,7 @@ class SoundQLibraryService : MediaLibraryService() {
         jobs.launch {
             var revision = recommendations.modeRevision()
             graph.listeningPreferences.state.collect {
+                catalogListening?.onEndModeChanged()
                 val next = recommendations.modeRevision()
                 if (next != revision) { revision = next; driver.retire() }
             }

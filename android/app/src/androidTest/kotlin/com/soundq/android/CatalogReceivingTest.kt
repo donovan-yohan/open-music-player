@@ -110,7 +110,10 @@ class CatalogReceivingTest {
         return checkNotNull(receipt.song.sourceId)
     }
 
-    @Test fun continueOnCandidate() {
+    @Test fun continueOnCandidate() = automaticRadio(optOut = false)
+    @Test fun optOutOnCandidate() = automaticRadio(optOut = true)
+
+    private fun automaticRadio(optOut: Boolean) {
         assumeTrue(instrumentation.targetContext.applicationContext is NativeJamBackendApplication)
         signIn(1)
         val vm = model
@@ -136,12 +139,28 @@ class CatalogReceivingTest {
             // No seek, Skip or explicit radio start. Both transitions are natural.
             val first = observeRadio(vm, "Glass")
             capture("automatic-first")
-            assertNotEquals(first, observeRadio(vm, "Sand"))
+            val second = observeRadio(vm, "Sand")
+            assertNotEquals(first, second)
             capture("automatic-next")
             assertEquals(listOf("Cedar"), api.library(scope, LibraryQuery(), 0).tracks.map { it.title })
-            tap("Exit")
+            if (optOut) {
+                icon("Settings")
+                compose.onNode(hasText("End of queue") and hasClickAction()).performScrollTo().performClick()
+                val off = compose.onNode(hasText("Off") and isSelectable())
+                off.performScrollTo().assertIsNotSelected().performClick()
+                compose.waitUntil(5000) { graph.listeningPreferences.state.value.mode == EndOfQueue.Off &&
+                    graph.catalogNow.value?.exhausted == true }
+                off.assertIsSelected()
+                assertEquals(second, graph.catalogNow.value?.song?.sourceId)
+                assertTrue(vm.playback.value.isPlaying)
+                phase("automatic discovery off while playing")
+                capture("automatic-off")
+                icon("Back"); icon("Back")
+            } else tap("Exit")
             compose.waitUntil(conditionDescription = "Paused return to the same completed queue", timeoutMillis = 10000) {
-                graph.catalogNow.value == null && vm.playback.value.let {
+                val active = graph.catalogNow.value
+                if (optOut && active != null) assertEquals(second, active.song.sourceId)
+                active == null && vm.playback.value.let {
                     it.selectedOccurrence == queue.selectedOccurrence && !it.playRequested && !it.isPlaying && !it.preparing
                 }
             }

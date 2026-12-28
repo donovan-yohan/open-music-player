@@ -29,7 +29,8 @@ internal class CatalogListening(
     private val graph: AppGraph, private val player: NativeCallbackPlayer, private val jobs: CoroutineScope,
     private val admitted: (AccountScope) -> Boolean, private val retireTail: () -> Unit, private val play: () -> Unit,
 ) : Player.Listener {
-    private class Station(val seed: CatalogSeed) {
+    private class Station(val seed: CatalogSeed, val autoCurrent: (() -> Boolean)?) {
+        fun enabled() = autoCurrent?.invoke() != false
         val recent = ArrayDeque<RecordingMbid>()
         fun exclude(song: CatalogEntry) {
             recent.addLast(song.recording)
@@ -137,8 +138,8 @@ internal class CatalogListening(
         if (!mode.ready || mode.error || mode.mode != EndOfQueue.DiscoveryRadio || preference.modeChangeInProgress ||
             librarySelection?.invoke() != true || !graph.session.remoteCurrent(scope) || !admitted(scope)) return
         val command = graph.contextStarts.observeIntent()
-        fun wire() = command() && !preference.modeChangeInProgress && preference.state.value === mode &&
-            graph.session.remoteCurrent(scope) && graph.session.discoveryCurrent(scope)
+        fun optedIn() = !preference.modeChangeInProgress && preference.state.value === mode
+        fun wire() = command() && optedIn() && graph.session.remoteCurrent(scope) && graph.session.discoveryCurrent(scope)
         fun current() = wire() && ended() && player.playbackState == Player.STATE_ENDED &&
             player.playWhenReady && player.repeatMode == Player.REPEAT_MODE_OFF && !player.hasNextMediaItem()
         // Dispatch after the ordinary completion and ENDED listeners have settled. A failed
@@ -147,14 +148,22 @@ internal class CatalogListening(
             try {
                 withTimeoutOrNull(15_000) {
                     start(scope, CatalogPlay.Radio(CatalogSeed.Library(listOf(grant.track))),
-                        PreviewLifetime(::current, ::wire), automatic = true)
+                        PreviewLifetime(::current, ::wire), autoCurrent = ::optedIn)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* Optional catalog continuation is unavailable. */ }
         }
     }
 
-    suspend fun start(scope: AccountScope, request: CatalogPlay, lifetime: PreviewLifetime, automatic: Boolean = false): Boolean {
+    fun onEndModeChanged() {
+        val item = now ?: return
+        if (station?.enabled() != false || !selected(item)) return
+        cancelNext()
+        exhausted(item)
+    }
+
+    suspend fun start(scope: AccountScope, request: CatalogPlay, lifetime: PreviewLifetime,
+        autoCurrent: (() -> Boolean)? = null): Boolean {
         val job = currentCoroutineContext().job
         fun current() = job.isActive && graph.catalogListening === this && lifetime() && admitted(scope)
         if (!current()) return false
@@ -162,7 +171,7 @@ internal class CatalogListening(
         cancelNext()
         if (previous != null) exhausted(previous)
         retireTail()
-        val route = (request as? CatalogPlay.Radio)?.let { Station(it.seed) }
+        val route = (request as? CatalogPlay.Radio)?.let { Station(it.seed, autoCurrent) }
         val calls = DiscoveryCalls()
         try {
             val songs = when (request) {
@@ -171,7 +180,7 @@ internal class CatalogListening(
             }
             for (song in songs) {
                 if (!current()) return false
-                if (install(scope, song, route, null, lifetime.wireCurrent, ::current, automatic)) return true
+                if (install(scope, song, route, null, lifetime.wireCurrent, ::current)) return true
                 route?.exclude(song)
             }
             return false
@@ -191,7 +200,7 @@ internal class CatalogListening(
     }
 
     private suspend fun install(scope: AccountScope, song: CatalogEntry, route: Station?, pending: Next?,
-        wire: () -> Boolean, current: () -> Boolean, automatic: Boolean = false): Boolean {
+        wire: () -> Boolean, current: () -> Boolean): Boolean {
         val copy = song.copy ?: return false
         // An older in-flight sources reply cannot undo a later Keep or Wrong version.
         fun eligible() = graph.catalogEdits.unchanged(scope, song)
@@ -216,7 +225,9 @@ internal class CatalogListening(
         }
         incoming = id
         val accepted = try {
-            val firstPlay = if (automatic) ::wireCurrent else null
+            // The standby job finishes before native Play. Carry the setting check,
+            // not the completed job, across the final dispatch.
+            val firstPlay = if (pending == null && route?.autoCurrent != null) ::wireCurrent else route?.autoCurrent
             player.prepareDiscoveryPreview(item, input, scope, release, firstPlay) { current() && eligible() }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { false }
@@ -235,11 +246,12 @@ internal class CatalogListening(
 
     private fun prime(item: CatalogNow) {
         val route = station ?: return
+        if (!route.enabled()) return exhausted(item)
         val pending = Next(item, graph.contextStarts.observeSelection())
         next = pending
         pending.job = jobs.launch {
             val worker = currentCoroutineContext().job
-            fun wire() = worker.isActive && pending.command() && graph.session.previewOwnerCurrent(item.scope)
+            fun wire() = worker.isActive && pending.command() && route.enabled() && graph.session.previewOwnerCurrent(item.scope)
             fun current() = next === pending && wire() && selected(item) && player.playWhenReady && admitted(item.scope)
             try {
                 val songs = read(item.scope, route, pending.calls, ::wire)
@@ -276,6 +288,7 @@ internal class CatalogListening(
     }
 
     private fun advance(item: CatalogNow): Boolean {
+        if (station?.enabled() != true) return false
         val pending = next ?: return false
         if (pending.current.occurrence != item.occurrence || !pending.command() || pending.job?.isActive != true) return false
         if (!pending.requested) {
