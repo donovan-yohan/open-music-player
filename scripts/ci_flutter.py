@@ -15,7 +15,10 @@ CLIENT = Path(__file__).resolve().parents[1] / "client"
 SHARD_COUNT = 4
 # This is the VM gate the old unfiltered Flutter command ran, not a Chrome
 # gate. An exception must still be present and explicitly browser-only in Dart.
-BROWSER_ONLY = frozenset({"test/web_session_token_storage_test.dart"})
+BROWSER_ONLY = frozenset({
+    "test/catalog_fetch_web_test.dart",
+    "test/web_session_token_storage_test.dart",
+})
 # Rounded whole-suite case time above a 2s threshold from a full --machine run.
 # This is only a balancing hint, never the inventory. All suites, including new
 # and renamed files, receive a floor for loading/compiling the suite.

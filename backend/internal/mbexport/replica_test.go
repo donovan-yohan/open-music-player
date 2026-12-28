@@ -129,7 +129,7 @@ func TestRankingDependencies(t *testing.T) {
 	ctx, db := replica(t)
 	execute(t, ctx, db, readSQL(t, "journal.sql"))
 	_, before := batch(t, ctx, db, 0)
-	// A second country on an edition is not a second edition. A cancelled
+	// A second country on an edition is not a second edition. A canceled
 	// release is not evidence for ranking, nor is a data track.
 	const other = "10000000-0000-4000-8000-000000000002"
 	if before[groupID].Weight != 2 || before[songID].Weight != 3 || before[liveID].Weight != 1 || before[albumID].Weight != 1 || before[other].Weight != 2 {

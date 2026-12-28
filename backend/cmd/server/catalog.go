@@ -7,6 +7,7 @@ import (
 	_ "time/tzdata" // minimal containers still need IANA daylight-saving rules
 
 	"github.com/google/uuid"
+
 	"github.com/openmusicplayer/backend/internal/api"
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/discovery"
