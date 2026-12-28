@@ -6,7 +6,7 @@ Publishing metadata grants neither playback nor membership.
 
 | Action | What changes |
 | --- | --- |
-| Search, browse an album, see new releases | Reads the local publication and your own availability. No provider search. |
+| Search a published catalog, browse an album, see new releases | Reads the local publication and your own availability. No provider search. |
 | List sources | Shows saved copies, approved full streams and known links for this recording. |
 | Find a release | Optionally asks [Prowlarr](catalog-offers.md) about one selected album. No request to acquire it. |
 | Find more sources | Requests provider metadata for the selected recording. A possible match is not a verified stream. |
@@ -69,6 +69,32 @@ restore it in place on a migrated database: even an empty catalog has foreign
 keys to users and tracks. The older dump cannot remove those dependencies
 with `pg_restore --clean`. Keep the current database intact until you have
 verified the recovery.
+
+## Discover without a published catalog
+
+Before the first publication, Android searches song sources, artists, and
+albums separately. A temporary failure of an existing local catalog does
+not send your query to an outside service.
+
+If MusicBrainz is busy, Android can show earlier matches for the same search.
+The server reuses a cached page for 24 hours before requesting an update.
+After that, it can reuse a nonempty page less than seven days old if the
+provider returns 429 or 503. A failed update never extends that limit.
+**Retry artists** and **Retry albums** repeat only the selected search.
+
+In this mode, **New releases** uses your recent listening. The server allows
+one refresh attempt per account every 24 hours, even if the attempt fails.
+**Try again** checks the server, not necessarily MusicBrainz. If a refresh
+fails, Android can show the previous list and its date for up to 72 hours
+from the last successful update. The server checks your current Library
+before returning any song and omits releases outside the 90-day window.
+If the Library check fails, Android offers **Try again** instead of reporting
+an empty list.
+
+On web and desktop, **Retry** on an unavailable Artist or Album tab asks
+MusicBrainz again. It keeps the songs and their source selections. If no
+song is available because a source search failed, **Retry** on the Song tab
+checks only the failed sources and keeps the artist and album results.
 
 ## Storage and publication
 
