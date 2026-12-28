@@ -2,6 +2,7 @@ package musicbrainz
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,20 +31,43 @@ func (c *Client) doPacedRequest(req *http.Request) (*http.Response, error) {
 		// URL, even when the redirect points to another path on this provider.
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
-	return doPacedRequestWithClient(req, client)
+	return doPacedRequestWithClient(req, client, sharedBackoff)
 }
 
-func doPacedRequestWithClient(req *http.Request, client http.Client) (*http.Response, error) {
+type backoffOwner int
+
+const (
+	sharedBackoff backoffOwner = iota
+	reportedISRCBackoff
+)
+
+func doPacedRequestWithClient(req *http.Request, client http.Client, owner backoffOwner) (*http.Response, error) {
 	transport := client.Transport
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	client.Transport = pacedTransport{next: transport}
+	client.Transport = pacedTransport{next: transport, owner: owner}
 	return client.Do(req)
 }
 
 type pacedTransport struct {
-	next http.RoundTripper
+	next  http.RoundTripper
+	owner backoffOwner
+}
+
+// The normal one-second gap still applies to absent, zero and past values.
+func retryAfter(resp *http.Response, now time.Time) time.Time {
+	value := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if value != "" && strings.Trim(value, "0123456789") == "" {
+		const longest = time.Duration(1<<63 - 1)
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(longest/time.Second) {
+			return now.Add(longest)
+		}
+		return now.Add(time.Duration(seconds) * time.Second)
+	}
+	date, _ := http.ParseTime(value)
+	return date
 }
 
 func (p pacedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,6 +95,14 @@ func (p pacedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	defer func() { <-budget.slot }()
 	if delay := time.Until(budget.next); delay > 0 {
+		// Don't tie up the shared slot through a provider outage. A later read
+		// can try again when the hold ends; cache hits never enter this path.
+		if delay > time.Second {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, ErrCatalogBusy
+		}
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
@@ -88,6 +120,16 @@ func (p pacedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// even if this goroutine is delayed immediately before HTTP dispatch. Body
 	// reads and JSON conversion do not hold the slot. No background timer owner.
 	resp, err := weeklyRoundTrip(req, p.next)
-	budget.next = time.Now().Add(time.Second)
+	now := time.Now()
+	budget.next = now.Add(time.Second)
+	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+		// The ISRC worker durably schedules its own next attempt. An explicit
+		// global hold applies to all traffic, regardless of who received it.
+		if p.owner == sharedBackoff || resp.Header.Get("X-RateLimit-Zone") == "global" {
+			if until := retryAfter(resp, now); until.After(budget.next) {
+				budget.next = until
+			}
+		}
+	}
 	return resp, err
 }

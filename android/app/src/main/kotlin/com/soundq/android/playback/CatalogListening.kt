@@ -170,7 +170,6 @@ internal class CatalogListening(
         val previous = now?.takeIf { it.radio && selected(it) }
         cancelNext()
         if (previous != null) exhausted(previous)
-        retireTail()
         val route = (request as? CatalogPlay.Radio)?.let { Station(it.seed, autoCurrent) }
         val calls = DiscoveryCalls()
         try {
@@ -230,6 +229,8 @@ internal class CatalogListening(
             val firstPlay = if (pending == null && route?.autoCurrent != null) ::wireCurrent else route?.autoCurrent
             player.prepareDiscoveryPreview(item, input, scope, release, firstPlay) { current() && eligible() }
         } catch (cancelled: CancellationException) { throw cancelled }
+        // A missing Library receipt is not a bad song. Do not reopen the stream or try another rank.
+        catch (e: NativeCallbackPlayer.PreviewHandoffUnavailable) { throw e }
         catch (_: Exception) { false }
         finally { if (incoming == id) incoming = null }
         if (!accepted) return false
@@ -239,6 +240,7 @@ internal class CatalogListening(
         val installed = CatalogNow(scope, song, id, route != null)
         now = installed
         if (!selected(installed)) return false
+        if (pending == null) retireTail()
         play()
         if (route != null && selected(installed) && next == null && player.playWhenReady) prime(installed)
         return true

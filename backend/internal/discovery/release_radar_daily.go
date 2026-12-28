@@ -22,6 +22,10 @@ const radarDailyNamespace = "recording-radar-v1:musicbrainz-ws2:daily-v1"
 
 var errRadarDailyUnavailable = errors.New("daily radar unavailable")
 
+// ErrRadarStale accompanies a nonempty, ownership-checked page for Discover.
+// The update failed, so the page retains its original generation and windows.
+var ErrRadarStale = errors.New("showing previous releases after a failed refresh")
+
 type radarDailyStore struct {
 	database  *db.DB
 	namespace string
@@ -156,22 +160,45 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 			return RadarPage{}, e
 		}
 		finished = true
-		if failed {
-			return RadarPage{}, errRadarDailyUnavailable
+		if !failed {
+			return s.filterMembership(ctx, user, page, policy)
 		}
-		return s.filterMembership(ctx, user, page, policy)
+		state.phase = "failed"
 	}
-	// Bounded existing-state response, not duplicate provider work: concurrent cold
-	// readers receive 503; live warm pending readers may see the original good snapshot
-	// with original dates and fresh ownership. Failed attempts always reach the
-	// existing HTTP/native error owner. Last-good bytes stay intact in the row;
-	// an existing native page can remain visible/stale, never as a fresh success.
-	if state.phase == "failed" || (state.phase == "pending" && !state.active) || state.data == "" {
+	if state.data == "" || (state.phase == "pending" && !state.active) || (state.phase == "failed" && policy != RadarVarietyPolicy) {
 		return RadarPage{}, errRadarDailyUnavailable
 	}
 	var page RadarPage
 	if json.Unmarshal([]byte(state.data), &page) != nil || page.PolicyVersion != RadarPolicy || len(page.Items) > 200 || page.GeneratedAt.After(now.UTC()) || !radarLegacyOrder(page.Items) {
 		return RadarPage{}, errRadarDailyUnavailable
 	}
-	return s.filterMembership(ctx, user, page, policy)
+	if policy != RadarVarietyPolicy {
+		return s.filterMembership(ctx, user, page, policy)
+	}
+
+	// A missed day and a failed daily refresh can leave the last good feed
+	// nearly three days old. Further failures must not extend its lifetime.
+	if now.Sub(page.GeneratedAt) >= 3*radarDailyInterval {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	since := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -90)
+	for i, song := range page.Items {
+		_, start, _, _ := radarDate(song.FirstRelease.Raw)
+		if start.Before(since) {
+			page.Coverage.DateRejected += len(page.Items) - i
+			page.Items = page.Items[:i]
+			break
+		}
+	}
+	page, err = s.filterMembership(ctx, user, page, policy)
+	if state.phase != "failed" {
+		return page, err
+	}
+	if err != nil || ctx.Err() != nil || len(page.Items) == 0 || page.Coverage.ProviderStatus != "ok" {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	page.Coverage.Partial = true
+	page.Coverage.ProviderStatus = "unavailable"
+	page.Coverage.Reasons = append(page.Coverage.Reasons, "provider_unavailable")
+	return page, ErrRadarStale
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -24,6 +25,8 @@ const (
 )
 
 var (
+	// ErrHealthUnavailable marks transient failures before a health identity is available.
+	ErrHealthUnavailable = errors.New("stems health endpoint temporarily unavailable")
 	// ErrWorkerIdentityMismatch is the worker's 409: it is not the worker (or
 	// version) the caller asked for. Callers must not persist such a result.
 	ErrWorkerIdentityMismatch = errors.New("stems worker identity mismatch")
@@ -198,6 +201,9 @@ func (c *ServiceClient) Info(ctx context.Context) (Info, error) {
 	}
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
+		if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ETIMEDOUT) {
+			return Info{}, fmt.Errorf("%w: %w", ErrHealthUnavailable, err)
+		}
 		return Info{}, fmt.Errorf("call stems health endpoint: %w", err)
 	}
 	defer resp.Body.Close()
@@ -206,6 +212,10 @@ func (c *ServiceClient) Info(ctx context.Context) (Info, error) {
 		return Info{}, fmt.Errorf("read stems health response: %w", err)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return Info{}, fmt.Errorf("%w: HTTP %d", ErrHealthUnavailable, resp.StatusCode)
+		}
 		return Info{}, fmt.Errorf("stems health endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var info Info

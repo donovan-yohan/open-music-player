@@ -242,8 +242,8 @@ class RowActions {val surface:RadarArtworkRoute?=null;fun renew(){}}
 fun rememberDiscoveryRowActions(model:ProductViewModel,view:DiscoveryView?,root:RadarArtworkRoute,shown:Boolean)=RowActions()
 class Draft(val text:String)
 enum class DiscoveryPhase {Idle,Loading,Ready}
-enum class DiscoveryResultType(val tabLabel:String) {All("All"),Song("Songs"),Artist("Artists"),Album("Albums")}
-sealed interface DiscoveryCatalogStatus {class Unavailable:DiscoveryCatalogStatus;data object Loading:DiscoveryCatalogStatus;class Legacy(val partial:Boolean):DiscoveryCatalogStatus}
+enum class DiscoveryResultType(val tabLabel:String) {All("All"),Song("Songs"),Artist("Artists"),Album("Albums");val label get()=name}
+sealed interface DiscoveryCatalogStatus {class Unavailable(val busy:Boolean=false):DiscoveryCatalogStatus;data object Loading:DiscoveryCatalogStatus;class Legacy(val partial:Boolean):DiscoveryCatalogStatus}
 data class DiscoveryState(val draft:Draft=Draft(""),val phase:DiscoveryPhase=DiscoveryPhase.Idle,val resultType:DiscoveryResultType=DiscoveryResultType.Song,val results:SourceResults?=null,val catalog:Map<DiscoveryResultType,DiscoveryCatalogStatus> = emptyMap(),val catalogFirst:Boolean=false,val searchActive:Boolean=false)
 enum class FeedbackKind {Error,Notice}
 fun discoverHeader(content:()->Unit)=content()
@@ -301,6 +301,8 @@ discover = files['discover']
 # Use the active editor and the real typing delays; result sheets have their own mounted gate.
 editor = function((p / 'DraftEditor.kt').read_text(), 'rememberDraftEditor').replace('@Composable ', '')
 pause = next(line for line in discover.splitlines() if line.startswith('internal const val CATALOG_TYPING_PAUSE_MS = '))
+provider = (p.parent / 'data/discovery/Discovery.kt').read_text()
+pause += '\n' + next(line for line in provider.splitlines() if line.startswith('internal const val PROVIDER_TYPING_PAUSE_MS = '))
 prefix = discover[discover.index('    val repository=model.graph.discovery'):discover.index('    val picked = selection')]
 retry_start = discover.rfind('\n', 0, discover.index('shown.catalog.forEach'))
 retry_region = discover[retry_start:discover.index('        shown.error?', retry_start)]
@@ -380,7 +382,7 @@ fun main(){
   check("Search music" !in UI.actions);UI.editor.keyboard.onSearch();check(D.model.sent.isEmpty())
  }
  case("discover_all_retry_buttons_dispatch_only_their_captured_family") {
-  D.start();val draft=Draft("Genesis");val artist=DiscoveryCatalogStatus.Unavailable();val album=DiscoveryCatalogStatus.Unavailable()
+  D.start();val draft=Draft("Genesis");val artist=DiscoveryCatalogStatus.Unavailable(busy=true);val album=DiscoveryCatalogStatus.Unavailable()
   val state=DiscoveryState(draft,DiscoveryPhase.Ready,DiscoveryResultType.All,catalog=mapOf(DiscoveryResultType.Artist to artist,DiscoveryResultType.Album to album))
   D.model.graph.discovery.state.value=state;D.render()
   check("Retry artists" in UI.actions && "Retry albums" in UI.actions)

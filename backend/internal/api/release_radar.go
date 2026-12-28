@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -61,11 +62,15 @@ func (h *ReleaseRadarHandlers) Releases(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	page, err := h.service.ReadWithOrdering(r.Context(), user, h.now(), policy)
-	if err != nil {
+	stale := errors.Is(err, discovery.ErrRadarStale)
+	if err != nil && !stale {
 		writePlayEventError(w, 503, "RADAR_UNAVAILABLE", "release discovery is unavailable")
 		return
 	}
-	body, err := json.Marshal(page)
+	body, err := json.Marshal(struct {
+		discovery.RadarPage
+		Stale bool `json:"stale,omitempty"`
+	}{page, stale})
 	if err != nil || len(body) > 262144 {
 		writePlayEventError(w, 503, "RADAR_UNAVAILABLE", "release discovery is unavailable")
 		return

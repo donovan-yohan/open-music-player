@@ -4347,6 +4347,7 @@ internal class LibraryPageGate(val query: String, val offset: Int, val limit: In
 class PreviewHandoffApplication : SoundQApplication() {
     internal val fixture = HttpsFixture()
     internal val hardware = ProjectionPreviewHardware()
+    internal var renderer: NativeCallbackCalls = hardware
     internal val saveEntered = CountDownLatch(1)
     internal val saveRelease = CountDownLatch(1)
     @Volatile internal var accountCollector: HeldAccountCollector? = null
@@ -4416,7 +4417,7 @@ class PreviewHandoffApplication : SoundQApplication() {
         }
     }
     override fun createCallbackLibraryPlayer(grants: ConcurrentHashMap<String, MediaGrant>, jobs: CoroutineScope): Player =
-        NativeCallbackPlayer(graph, grants, jobs, hardware, object : NativeCallbackSource {
+        NativeCallbackPlayer(graph, grants, jobs, renderer, object : NativeCallbackSource {
             override fun prepare(item: MediaItem, current: () -> Boolean): File {
                 check(current()); return File.createTempFile("preview-ordinary", ".encoded", graph.directory.apply { mkdirs() }).apply { writeText(item.mediaId) }
             }

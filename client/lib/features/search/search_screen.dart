@@ -288,6 +288,71 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
+  Future<void> _retrySection(
+    DiscoverySearchResponse original,
+    List<String> providers,
+  ) async {
+    final catalog = _catalog;
+    final text = _query;
+    bool current() =>
+        mounted &&
+        identical(original, _response) &&
+        catalog.isCurrent &&
+        identical(catalog, _catalog) &&
+        _queryController.text.trim() == text;
+    if (_isSearching || !current()) return;
+    final cancel = _uploadRequest = CancelToken();
+    setState(() => _isSearching = true);
+    try {
+      final retry = await catalog.client.inAuthSession(
+          catalog.scope,
+          () => _discoveryService.search(text,
+              providers: providers, current: current, cancel: cancel));
+      if (!current() || retry.query != text) return;
+      final summaries =
+          retry.providers.where((p) => providers.contains(p.provider));
+      if (summaries.length != providers.length ||
+          !providers
+              .every((name) => summaries.any((p) => p.provider == name))) {
+        return;
+      }
+      // A source retry is offered only when no song is selectable. Replace
+      // the rows and their selection together; never combine two grants.
+      final songs = !providers.contains('musicbrainz');
+      if (songs &&
+          _collectSourceCandidates(retry)
+              .any((c) => !providers.contains(c.provider))) {
+        return;
+      }
+      _response = DiscoverySearchResponse(
+        query: original.query,
+        results: songs ? retry.results : original.results,
+        selection: songs ? retry.selection : original.selection,
+        sections: [
+          for (final section in original.sections)
+            if (!songs || !section.isSources) section,
+          for (final section in retry.sections)
+            if (songs
+                ? section.isSources
+                : (section.kind == 'artists' || section.kind == 'albums') &&
+                    section.items.every((item) => item.candidate == null) &&
+                    !original.sections.any((s) => s.kind == section.kind))
+              section,
+        ],
+        providers: [
+          ...original.providers.where((p) => !providers.contains(p.provider)),
+          ...summaries,
+        ],
+      );
+    } catch (_) {
+      // Keep the original outage and its retry available on transport failure.
+    } finally {
+      if (mounted && identical(cancel, _uploadRequest)) {
+        setState(() => _isSearching = false);
+      }
+    }
+  }
+
   // Tear down a mode's transient view state in one place: bump its request
   // serial so any in-flight response is ignored on completion, then clear its
   // result/error/prompt/spinner. Callers wrap these in setState. This is the
@@ -1078,7 +1143,7 @@ class _SearchScreenState extends State<SearchScreen> {
               if (!_assistMode && _legacy)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
-                  child: Text('Catalog unavailable · Searching uploads',
+                  child: Text('External search · No local catalog',
                       style: Theme.of(context).textTheme.bodySmall),
                 ),
               if (_uploads && !_legacy)
@@ -1123,10 +1188,20 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   List<Widget> _buildSearchModeBody(QueueProvider queueProvider) {
+    if (_searchError != null) {
+      final request = _searchRequestSerial;
+      return [
+        _buildErrorCard(_searchError!, () async {
+          if (!mounted ||
+              request != _searchRequestSerial ||
+              _queryController.text.trim() != _query) {
+            return;
+          }
+          await _runSearch(query: _query, uploads: true, legacy: _legacy);
+        }),
+      ];
+    }
     return [
-      if (_searchError != null)
-        _buildErrorCard(
-            _searchError!, () => _runSearch(uploads: true, legacy: _legacy)),
       if (_sourceSelectionStatus != null) _buildSourceSelectionStatus(),
       if (_response != null) _buildProviderRow(_response!.providers),
       const SizedBox(height: 12),
@@ -1898,16 +1973,45 @@ class _SearchScreenState extends State<SearchScreen> {
       );
     }
 
-    if (_isSearching) {
+    final response = _response;
+    final tab = _resultTab;
+    final kind = tab == SearchResultTab.artist ? 'artists' : 'albums';
+    final sections = response?.sections ?? const <DiscoverySearchSection>[];
+    final entities = tab == SearchResultTab.song
+        ? const <DiscoverySearchItem>[]
+        : sections
+            .where((section) => section.kind == kind)
+            .expand((section) => section.items)
+            .where((item) => item.candidate == null)
+            .toList(growable: false);
+    final candidates = tab == SearchResultTab.song && response != null
+        ? _collectSourceCandidates(response)
+        : const <DiscoveryCandidate>[];
+    final failed = <String>[
+      for (final p in response?.providers ?? const <DiscoveryProviderSummary>[])
+        if (tab == SearchResultTab.song
+            ? candidates.isEmpty &&
+                (p.provider == 'youtube' || p.provider == 'soundcloud') &&
+                p.status != 'ok'
+            : entities.isEmpty &&
+                p.provider == 'musicbrainz' &&
+                p.unavailableFor(kind))
+          p.provider,
+    ];
+    if (_isSearching && (response == null || failed.isNotEmpty)) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 48),
         child: Center(child: CircularProgressIndicator()),
       );
     }
 
-    final response = _response;
-    final sections = response?.sections ?? const <DiscoverySearchSection>[];
-    if (sections.isEmpty && (response?.results.isEmpty ?? true)) {
+    if (failed.isNotEmpty && response != null) {
+      return _buildErrorCard('${tab.label} search unavailable',
+          () => _retrySection(response, failed));
+    }
+    if (sections.isEmpty &&
+        (response?.results.isEmpty ?? true) &&
+        (response?.providers.every((p) => p.status == 'ok') ?? true)) {
       return ListenableBuilder(
           listenable: _podcasts,
           builder: (_, __) => _podcasts.hasEpisodes
@@ -1919,9 +2023,7 @@ class _SearchScreenState extends State<SearchScreen> {
                 ));
     }
 
-    final tab = _resultTab;
     if (tab == SearchResultTab.song) {
-      final candidates = _collectSourceCandidates(response!);
       if (candidates.isEmpty) {
         return _buildEmptyPanel(
           icon: Icons.cloud_off,
@@ -1939,19 +2041,13 @@ class _SearchScreenState extends State<SearchScreen> {
             _buildResultTile(
               queueProvider,
               candidate,
-              selection: response.selection,
+              selection: response!.selection,
               queueAvailable: queueAvailable,
             ),
         ],
       );
     }
 
-    final kind = tab == SearchResultTab.artist ? 'artists' : 'albums';
-    final entities = sections
-        .where((section) => section.kind == kind)
-        .expand((section) => section.items)
-        .where((item) => item.candidate == null)
-        .toList(growable: false);
     if (entities.isEmpty) {
       return _buildEmptyPanel(
         icon: tab == SearchResultTab.artist

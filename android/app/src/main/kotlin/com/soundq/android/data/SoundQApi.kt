@@ -7,6 +7,7 @@ import com.soundq.android.data.device.LOCAL_ENRICHMENT_PATH
 import com.soundq.android.data.device.LocalEnrichmentReply
 import com.soundq.android.data.device.LocalEnrichmentTerms
 import com.soundq.android.data.discovery.DiscoveryCalls
+import com.soundq.android.data.discovery.DiscoveryCatalogBusy
 import com.soundq.android.data.discovery.DiscoveryCatalogRouteMissing
 import com.soundq.android.data.discovery.NoCatalogSnapshot
 import com.soundq.android.data.discovery.DiscoveryProvider
@@ -86,6 +87,7 @@ class SoundQApi internal constructor(
     internal val music = com.soundq.android.data.discovery.MusicCatalog(this)
     private val rss = MutableStateFlow(false)
     internal val podcastsConfigured = rss.asStateFlow()
+    private val devicePath = Regex("/me/devices/[0-9a-f-]{36}")
     private val indexRead = Regex("/catalog/(search|releases|recordings/[0-9a-f-]{36}/sources|release-groups/[0-9a-f-]{36}/offers)")
     private val indexWrite = Regex("/catalog/recordings/[0-9a-f-]{36}/(save|reject|restore)")
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -94,7 +96,8 @@ class SoundQApi internal constructor(
             val r=chain.request()
             // Discovery can wait on an upstream source before sending response headers.
             // Keep total calls bounded and leave ordinary request deadlines alone.
-            val discoveryRead=r.method=="GET"&&r.url.encodedPath=="/api/v1/discovery/search"
+            val discoveryRead = r.method == "GET" && (r.url.encodedPath == "/api/v1/discovery/search" ||
+                r.url.encodedPath == "/api/v1/me/discovery/releases")
             val previewRead=r.method=="POST"&&r.url.encodedPath=="/api/v1/discovery/preview"
             val readChain=when {
                 r.tag(WireGuard::class.java)?.originalImport==true -> if(r.method=="POST")
@@ -118,8 +121,9 @@ class SoundQApi internal constructor(
                     r.method != submitted.method || r.body !== submitted.body)) throw SafeFailure(SafeFailure.Reason.Endpoint)
             guard.check(chain.call()::isCanceled)
             val reply = chain.proceed(r)
-            // Keep the first status. Otherwise OkHttp tries a second GET before we can distinguish an unpublished index.
-            if (reply.code == 503 && r.url.encodedPath in setOf("/api/v1/catalog/search", "/api/v1/catalog/releases"))
+            // Preserve the first response: OkHttp can otherwise repeat a 503 with Retry-After: 0.
+            if (reply.code == 503 && r.url.encodedPath in setOf("/api/v1/catalog/search", "/api/v1/catalog/releases",
+                    "/api/v1/me/discovery/releases", "/api/v1/discovery/catalog"))
                 reply.newBuilder().removeHeader("Retry-After").build() else reply
         }.build()
     private val json = Json { ignoreUnknownKeys = true }
@@ -128,7 +132,7 @@ class SoundQApi internal constructor(
         SecretTokens(body.getValue("accessToken").jsonPrimitive.content,body.getValue("refreshToken").jsonPrimitive.content,body.getValue("user").jsonObject.getValue("id").jsonPrimitive.content)
     } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
     private class Reply(val code: Int, val body: JsonObject, val text: String = "", val missingDiscoverCatalogRoute:Boolean=false, val unpublishedIndex: Boolean = false,
-        val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null)
+        val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null, val catalogBusy:Boolean=false, val presenceExpired:Boolean=false)
 
     // A generic proxy 404 must not send a private search to providers. Only
     // the two collection reads can establish that this server has no index.
@@ -147,6 +151,16 @@ class SoundQApi internal constructor(
         } catch (_: IllegalArgumentException) { false }
     }
 
+    private val expiredAccess = "{\"code\":\"TOKEN_EXPIRED\",\"message\":\"access token has expired\"}\n"
+
+    // withConnect preserves http.Error's body and nosniff but sets JSON and no-store.
+    private fun isPresenceExpiry(response: Response): Boolean {
+        if (!response.cacheControl.noStore || response.header("X-Content-Type-Options") != "nosniff" ||
+            response.header("Content-Type") != "application/json") return false
+        val source = response.body.source()
+        return !source.request(expiredAccess.length + 1L) && source.readUtf8() == expiredAccess
+    }
+
     /** Exact pre-handler error emitted by Go auth.Middleware, not arbitrary HTTP 401 text. */
     private fun isLibraryAuthRefusal(response: Response): Boolean {
         val content = response.body.contentType()
@@ -155,7 +169,7 @@ class SoundQApi internal constructor(
         val source = response.body.source()
         if (source.request(161)) return false
         return when (source.readUtf8()) {
-            "{\"code\":\"TOKEN_EXPIRED\",\"message\":\"access token has expired\"}\n",
+            expiredAccess,
             "{\"code\":\"UNAUTHORIZED\",\"message\":\"invalid access token\"}\n",
             "{\"code\":\"UNAUTHORIZED\",\"message\":\"invalid user ID in token\"}\n",
             "{\"code\":\"UNAUTHORIZED\",\"message\":\"missing authorization header\"}\n",
@@ -163,7 +177,7 @@ class SoundQApi internal constructor(
             else -> false
         }
     }
-    private fun wire(path: String, method: String = "GET", body: JsonObject? = null, access: String? = null, dispatchValid: (() -> Boolean)? = null, headers:Map<String,String> = emptyMap(), emptyBody:Boolean=false, rawJson:String?=null, calls:DiscoveryCalls?=null, responseValid:(()->Boolean)?=null, originalImport:Boolean=false, originalBody:RequestBody?=null, libraryRemovalAccepted:(()->Unit)?=null, valid: () -> Boolean): Reply {
+    private fun wire(path: String, method: String = "GET", body: JsonObject? = null, access: String? = null, dispatchValid: (() -> Boolean)? = null, headers:Map<String,String> = emptyMap(), emptyBody:Boolean=false, rawJson:String?=null, calls:DiscoveryCalls?=null, responseValid:(()->Boolean)?=null, originalImport:Boolean=false, originalBody:RequestBody?=null, libraryRemovalAccepted:(()->Unit)?=null, presenceRotation:Boolean=false, valid: () -> Boolean): Reply {
         if (!valid()) {
             if (originalBody != null) throw OriginalUploadNotAdmitted()
             throw SafeFailure(SafeFailure.Reason.Retired)
@@ -181,7 +195,9 @@ class SoundQApi internal constructor(
         val playbackOpen = calls != null && method == "POST" && path == "/playback/urls"
         val indexed = indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) || pathOnly == "/catalog/recommendations" ||
             method == "GET" && pathOnly == "/discovery/podcasts"
-        val singleExchange=indexed||playbackOpen||discoverBrowse||playAlong||radio||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog")
+        val presenceWrite = method == "POST" && path == "/me/devices" ||
+            method == "PUT" && devicePath.matches(path)
+        val singleExchange=presenceWrite||presenceRotation||indexed||playbackOpen||discoverBrowse||playAlong||radio||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog"||pathOnly=="/me/discovery/releases")
         val guard: () -> Boolean = if (dispatchValid is LibraryMutationAdmission) {
             LibraryMutationAdmission { isCanceled -> valid() && dispatchValid.admit(isCanceled) }
         } else {
@@ -202,7 +218,7 @@ class SoundQApi internal constructor(
         val content = if (method in listOf("GET","HEAD")) null else originalBody ?: (rawJson ?: if(emptyBody)"" else body?.toString() ?: "{}").toRequestBody("application/json".toMediaType())
         // OkHttp can follow up a 503 Retry-After: 0 even with connection retries disabled.
         // A reviewed Enrich lookup authorizes one request body, including under that response.
-        request.method(method, if (playbackOpen || enrichment || (indexed || playAlong) && method=="POST") object : RequestBody() {
+        request.method(method, if (presenceWrite || presenceRotation || playbackOpen || enrichment || (indexed || playAlong) && method=="POST") object : RequestBody() {
             private val delegate = requireNotNull(content)
             override fun contentType() = delegate.contentType()
             override fun contentLength() = delegate.contentLength()
@@ -248,6 +264,8 @@ class SoundQApi internal constructor(
                     if (sources.isNotEmpty() || response.code == 200 || response.code == 404)
                         rss.value = sources.any { value -> value.split(',').any { it.trim() == "rss" } }
                 }
+                if (response.code == 401 && presenceWrite)
+                    return Reply(401, buildJsonObject {}, presenceExpired = ownsNetworkReply(response) && isPresenceExpiry(response))
                 if (response.code == 401 && method == "DELETE" && dispatchValid is LibraryMutationAdmission)
                     return Reply(401, buildJsonObject {}, libraryAuthRefusal = isLibraryAuthRefusal(response))
                 if(playAlong && response.code!=401) {
@@ -291,6 +309,19 @@ class SoundQApi internal constructor(
                     if (method == "GET" && response.code == 404 &&
                         (pathOnly == "/catalog/search" || pathOnly == "/catalog/releases")) {
                         return Reply(404, buildJsonObject {}, unpublishedIndex = indexAbsent(response))
+                    }
+                    if (method == "GET" && pathOnly == "/discovery/catalog" && response.code == 503) {
+                        val busy = try {
+                            val type = response.body.contentType()
+                            val source = response.body.source()
+                            if (type?.type != "application" || type.subtype != "json" || source.request(513)) false else {
+                                val text = source.readByteArray().decodeToString(throwOnInvalidSequence = true)
+                                requireBoundedJsonDepth(text)
+                                val error = json.parseToJsonElement(text).jsonObject
+                                error["code"] == JsonPrimitive("CATALOG_UNAVAILABLE") && error["busy"] == JsonPrimitive(true)
+                            }
+                        } catch (_: Exception) { false }
+                        return Reply(503, buildJsonObject {}, catalogBusy = busy)
                     }
                     // Only this collection GET recognizes the bounded Go ServeMux route-miss
                     // marker. Entity 404s and other error bodies never grant fallback.
@@ -360,16 +391,22 @@ class SoundQApi internal constructor(
     }
     fun restore(): Boolean = session.restore { refresh(it) }
     fun restoreOnline(ticket:AccountSession.OnlineRestoreTicket):Boolean = session.restoreOnline(ticket) {refresh(it)}
-    private fun refresh(scope: AccountScope, access: String? = null, routeValid: () -> Boolean = { true }, joinDiscoverySave:Boolean=false): Boolean = session.refreshExchange(scope,access,joinDiscoverySave) { token ->
+    private fun refresh(scope: AccountScope, access: String? = null, routeValid: () -> Boolean = { true }, joinDiscoverySave:Boolean=false, presenceRotation:Boolean=false): Boolean = session.refreshExchange(scope,access,joinDiscoverySave) { token ->
         var dispatched = false
+        var refused = false
         try {
-            // A dispatched rotation must still persist on route exit; only admission is route-owned.
-            val result = wire("/auth/refresh","POST",payload("refreshToken" to token),
-                dispatchValid={ (routeValid()&&session.remoteCurrent(scope)).also { if(it) dispatched=true } },valid={session.rotationCurrent(scope)})
+            val result = wire("/auth/refresh", "POST", payload("refreshToken" to token), presenceRotation = presenceRotation,
+                dispatchValid = {
+                    // The route can reopen before the refusal reaches the caller.
+                    val allowed = routeValid() && session.remoteCurrent(scope)
+                    if (allowed) dispatched = true else refused = true
+                    allowed
+                },
+                valid = { session.rotationCurrent(scope) })
             if (result.code !in 200..299) throw SafeFailure(SafeFailure.Reason.Refused)
             RefreshExchange.Rotated(tokens(result.body))
-        } catch(error: SafeFailure) {
-            if(!dispatched && error.reason == SafeFailure.Reason.Retired && session.current(scope) && !routeValid())
+        } catch (error: SafeFailure) {
+            if (refused && !dispatched && error.reason == SafeFailure.Reason.Retired && session.rotationCurrent(scope))
                 RefreshExchange.Undispatched
             else throw error
         }
@@ -401,7 +438,10 @@ class SoundQApi internal constructor(
         } else wire(path,method,body,bearer,admit,headers,emptyBody,rawJson,calls) {session.remoteCurrent(scope) && valid()}
         var result = exchange(access,dispatchValid)
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
-        if (result.code == 401 && readOnly && refresh(scope,access,valid,joinDiscoverySave=discoveryRead)) {
+        // Leave the failed write rejected. The next scheduled tick builds a fresh report.
+        if (result.presenceExpired) {
+            refresh(scope, access, valid, presenceRotation = true)
+        } else if (result.code == 401 && readOnly && refresh(scope,access,valid,joinDiscoverySave=discoveryRead)) {
             if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
             result = exchange(session.access(scope),null)
         }
@@ -416,6 +456,7 @@ class SoundQApi internal constructor(
         }
         if (result.unpublishedIndex) throw NoCatalogSnapshot()
         if(result.missingDiscoverCatalogRoute)throw DiscoveryCatalogRouteMissing()
+        if (result.catalogBusy) throw DiscoveryCatalogBusy()
         if (privateFeature && result.code !in 200..299) throw com.soundq.android.data.connect.FeatureFailure(result.code)
         if (allowMissing && result.code == 404) throw PlaylistMissing()
         if (result.code !in 200..299) {
@@ -451,7 +492,7 @@ class SoundQApi internal constructor(
 
     /** Feature-local transport through the canonical auth/refresh and dispatch fence. */
     internal fun privateExchange(scope:AccountScope,path:String,method:String="GET",body:JsonObject?=null,status:Int=200,valid:()->Boolean):JsonObject {
-        require(path=="/me/devices" || Regex("^/me/devices/[0-9a-f-]{36}$").matches(path) || path=="/jams" || Regex("^/jams/[0-9a-f-]{36}(/(host|invites)|/requests/[0-9a-f-]{36}(/approval)?)?$").matches(path))
+        require(path=="/me/devices" || devicePath.matches(path) || path=="/jams" || Regex("^/jams/[0-9a-f-]{36}(/(host|invites)|/requests/[0-9a-f-]{36}(/approval)?)?$").matches(path))
         return authorized(scope,path,method,body,valid=valid,expectedStatus=status,privateFeature=true)
     }
     /** Released original import routes, admitted only for a disposable loopback fixture. */

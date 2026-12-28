@@ -17,6 +17,40 @@ heads=list(re.finditer(r'^    (?:internal |private )?fun (\w+)\(',api,re.M))
 selected={'browsePlaylists','createPlaylist','playlistSourceSync','startPlaylistSourceSync','playlistDetail','playlistManagementSnapshot','library','ownedLibraryPage','renamePlaylist','deletePrivatePlaylist','removePlaylistMembers','removePlaylistMember','restorePlaylistPosition','addQueuePlaylistTracks','addPlaylistTrack'}
 methods=''.join(api[m.start():heads[i+1].start()] for i,m in enumerate(heads[:-1]) if m[1] in selected)
 companion=api[api.index('    companion object {'):api.rindex('\n}')]
+# The shared authenticated transport imports types used only below this slice.
+# Drop those imports, not any request, status, or lifecycle checks.
+body=prefix[prefix.index('internal fun '):]+methods+companion
+def keep(line):
+ if not line.startswith('import com.soundq.android.data.'):return True
+ package,name=line.removeprefix('import com.soundq.android.data.').rsplit('.',1)
+ return package!='playalong' and (name=='*' or re.search(r'\b'+name+r'\b',body))
+prefix='\n'.join(line for line in prefix.split('\n') if keep(line))
+def extracts(path,begin,end):
+ text=(b/'data'/path).read_text(); start=text.index(begin)
+ return text[start:text.index(end,start)].rstrip()+'\n'
+put('RadioPath.kt','package com.soundq.android.data\n'+extracts('RadioRecommendations.kt','internal object RadioRecommendationsJson','    const val ALGORITHM_VERSION')+'}\n')
+put('EnrichmentPath.kt','package com.soundq.android.data.device\n'+extracts('device/LocalEnrichment.kt','internal const val LOCAL_ENRICHMENT_PATH','\n'))
+put('Original.kt','''package com.soundq.android.data.originalimport
+class OriginalImportRepository
+class OriginalUploadNotAdmitted:java.io.IOException()
+''')
+put('DiscoveryTransport.kt','''package com.soundq.android.data.discovery
+import com.soundq.android.data.*
+import com.soundq.android.data.playlists.PlaylistId
+'''
+ +extracts('discovery/Discovery.kt','internal class DiscoveryCalls {','\n}')+'}\n'
+ +extracts('discovery/DiscoverBrowse.kt','private const val MBID_PATH','\ninternal fun isDiscoverBrowsePath')
+ +extracts('discovery/DiscoverBrowse.kt','internal fun isDiscoverBrowsePath','\n')
+ +''.join(line+'\n' for line in (b/'data/discovery/Discovery.kt').read_text().splitlines()
+          if line.startswith('internal class DiscoveryCatalog') and line.endswith(':Exception()'))
+ +extracts('discovery/MusicCatalog.kt','internal class NoCatalogSnapshot','\n')
+ +'''// Playlist suggestions never participate in source sync.
+class CatalogEntry(val trackId:TrackId?, val canSave:Boolean, val copy:Any?)
+class CatalogSave(val track:TrackId, val added:Boolean)
+class MusicCatalog(api:SoundQApi) {
+ fun save(scope:AccountScope, song:CatalogEntry, playlist:PlaylistId?, dispatch:()->Boolean, valid:()->Boolean):CatalogSave = error("catalog outside sync probe")
+}
+''')
 put('SoundQApi.kt',prefix+methods+companion+'\n}\n')
 # Cached product dependency is Android variant. Replace ONLY its platform
 # registry with the real base JVM/JDK Platform for this host TLS run; no HTTP,
@@ -47,6 +81,9 @@ put('LibraryTrackCapture.kt','package com.soundq.android.data.playlists\nimport 
 import runpy
 generated.extend(runpy.run_path(str(Path(__file__).resolve().parent/'host-tests/generate_playlist_sync_probes.py'))['generate'](b,o))
 tests=testroot/'app/src/test/kotlin/com/soundq/android/data'
+generated.append(tests/'PromptServerSockets.kt')
+queue=(tests/'DiscoveryWireFixture.kt').read_text()
+put('FixtureQueue.kt',queue[:queue.index('internal fun DiscoveryRepository.searchBlocking')].replace('import kotlinx.coroutines.runBlocking','')+queue[queue.index('internal class DiscoveryFixtureQueue'):])
 fixture=(tests/'ScopeRaceTest.kt').read_text();put('Fixture.kt',fixture[:fixture.index('class ScopeRaceTest')])
 memory=(tests/'AccountSessionTest.kt').read_text();put('Memory.kt',memory[:memory.index('class AccountSessionTest')])
 def jar(g,art,v):

@@ -54,7 +54,7 @@ func (c *Client) PlayAlongISRCs(ctx context.Context, recordingID string) ([]stri
 	client := *c.httpClient
 	client.Jar = nil
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	res, err := doPacedRequestWithClient(req, client)
+	res, err := doPacedRequestWithClient(req, client, reportedISRCBackoff)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

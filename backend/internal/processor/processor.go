@@ -218,9 +218,27 @@ func (p *Processor) Process(ctx context.Context, job *download.DownloadJob, prog
 	progress(65)
 
 	if p.matcher != nil {
-		log.Printf("Processing job %s: running MusicBrainz matching", job.ID)
-		if err := p.runMatching(ctx, track, metadata); err != nil {
-			log.Printf("Warning: matching failed for job %s: %v", job.ID, err)
+		// Keep the final seconds of the job for library and playlist writes.
+		const attachmentReserve = 5 * time.Second
+		matchCtx := ctx
+		deadline, bounded := ctx.Deadline()
+		if bounded {
+			var cancel context.CancelFunc
+			matchCtx, cancel = context.WithDeadline(ctx, deadline.Add(-attachmentReserve))
+			defer cancel()
+		}
+		if matchCtx.Err() == nil {
+			log.Printf("Processing job %s: running MusicBrainz matching", job.ID)
+			if err := p.runMatching(matchCtx, track, metadata); err != nil {
+				log.Printf("Warning: matching failed for job %s: %v", job.ID, err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The deadline can pass before the cancellation timer runs.
+		if bounded && time.Until(deadline) <= 0 {
+			return context.DeadlineExceeded
 		}
 	}
 	progress(80)
