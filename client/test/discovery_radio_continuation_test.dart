@@ -812,6 +812,80 @@ void main() {
     expect(p.isPlaying, isFalse);
   });
 
+  for (final target in ['catalog', 'Library']) {
+    for (final action in ['Play', 'Pause', 'Stop']) {
+      test('$action after a $target tap during a rejected copy return',
+          () async {
+        final gate = _HeldRejection(target: 'unsaved');
+        final f = gate.fixture;
+        final p = _optIn(f);
+        await p.playTrack(local(7));
+        final cue = p.snapshot.currentCueId;
+        final first = await f.seed();
+        final latest =
+            (await f.catalog.radio(seed: first, current: () => true)).last;
+        expect(await f.start(), isTrue);
+        final reply = gate.rejectPlaying();
+        final entered = Completer<void>(), release = Completer<void>();
+        f.loadGate = () async {
+          f.loadGate = null;
+          entered.complete();
+          await release.future;
+        };
+        final starts = f.plays.length;
+        late Future<bool> older;
+        Future<bool>? chosen;
+        Future<void>? library, cancel;
+        try {
+          await gate.rejecting.future.timeout(const Duration(seconds: 2));
+          // Keep the return behind a decoder Load already in progress.
+          f.advance(2401);
+          await entered.future.timeout(const Duration(seconds: 2));
+          older = p.playCatalogSong(first, current: () => true);
+          await gate.opening.future.timeout(const Duration(seconds: 2));
+          gate.rejected.complete();
+          await reply;
+          if (target == 'catalog') {
+            chosen = p.playCatalogSong(latest, current: () => true);
+          } else {
+            library = p.playTrack(local(11));
+          }
+          await pumpEventQueue();
+          if (action == 'Pause') cancel = p.pause();
+          if (action == 'Stop') cancel = p.stop();
+        } finally {
+          if (!gate.rejected.isCompleted) gate.rejected.complete();
+          gate.release.complete();
+          release.complete();
+        }
+        final firstPlayed = await older;
+        await library;
+        await cancel;
+        final lastPlayed = await chosen;
+        await pumpEventQueue();
+        expect(firstPlayed, isFalse);
+        expect(p.isResolvingSignedUrl, isFalse);
+        if (target == 'catalog') expect(lastPlayed, action == 'Play');
+        if (action != 'Play') {
+          expect(f.plays.skip(starts), isEmpty);
+        } else if (target == 'Library') {
+          expect(f.plays.skip(starts), [Uri.file('/fixture/11.mp3')]);
+          expect(p.currentItem?.id, '11');
+          expect(p.isPlaying, isTrue);
+          return;
+        } else {
+          expect(f.plays.skip(starts).single.scheme, 'soundq-catalog');
+          expect(p.currentItem?.id, 'catalog:${latest.mbid}');
+          expect(p.isPlaying, isTrue);
+          await p.leaveCatalog();
+        }
+        expect(p.snapshot.currentCueId, cue);
+        expect(p.isPlaying, isFalse);
+        await _expectReplay(f, 7, toggle: true);
+      });
+    }
+  }
+
   for (final target in ['owned', 'unsaved', 'unavailable', 'cancelled']) {
     test('late Wrong version during a newer $target catalog selection',
         () async {
