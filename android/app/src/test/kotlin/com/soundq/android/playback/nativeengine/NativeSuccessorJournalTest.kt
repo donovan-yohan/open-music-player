@@ -162,7 +162,7 @@ class NativeSuccessorJournalTest {
         try {
             // The suspended seek retries after 10 ms. Advancing the usual 50 ms here
             // can put its second read ahead of the poll that must publish B separately.
-            f.drain("real service admitted Queue request before hidden publication", advanceTime = !observePromotionFirst) {
+            f.drain("real service admitted Queue request before hidden publication", advanceTime = { !observePromotionFirst }) {
                 port.selectionEpoch() == 1L && (!observePromotionFirst || f.hardware.polls.get() > readsBeforeSeek)
             }
             if (observePromotionFirst) assertEquals(1, f.hardware.polls.get() - readsBeforeSeek)
@@ -173,7 +173,10 @@ class NativeSuccessorJournalTest {
             assertEquals("registered controller separately saw the committed B promotion", b.mediaId, projection.state.value.selectedOccurrence)
             assertEquals(request, projection.state.value.clockSeekAppend?.request)
         }
-        f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK") {
+        // X opens on real IO. Pump its due work without racing the simulated
+        // seek deadline ahead of the load, then let the native poll publish X.
+        f.drain("registered controller sees exact [X, A, B] and X owes native seek ACK",
+            advanceTime = { f.player.preparationSettled }) {
             projection.state.value.let { it.sourceQueueIncarnation != before.sourceQueueIncarnation && it.selectedOccurrence == x.mediaId && it.queue.size == 3 } &&
                 f.hardware.loads.size == 3 && f.player.playbackState == Player.STATE_READY
         }
@@ -214,6 +217,18 @@ class NativeSuccessorJournalTest {
         assertEquals(listOf(true), held.results)
         assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
         assertEquals(1500L, f.player.currentPosition)
+    }
+
+    @Test fun registeredQueueClockRefusesAnUnacknowledgedLoadAtTheTarget() = Fixture(authoredSuccessor = false).use { f ->
+        val held = holdRegisteredQueueClock(f, direct = true, observePromotionFirst = true)
+        val reply = checkNotNull(held.wireReply)
+        assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
+        assertEquals(1500L, f.player.currentPosition)
+        // The published cursor is not the renderer's applied sequence. Keep that
+        // sequence withheld for the entire production seek deadline.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(8))
+        f.drain("service refused the unacknowledged seek", advanceTime = { false }) { reply.isDone }
+        assertEquals(SessionError.ERROR_INVALID_STATE, reply.get().resultCode)
     }
 
     @Test fun registeredQueueClockRejectsUnrelatedQueueOrJamRotationWhileAwaitingNativeAck() {
@@ -3734,10 +3749,10 @@ class NativeSuccessorJournalTest {
             }
             fail("Main did not deliver $stage")
         }
-        fun drain(stage: String, advanceTime: Boolean = true, predicate: () -> Boolean) {
-            val step = if (advanceTime) Duration.ofMillis(50) else Duration.ZERO
+        fun drain(stage: String, advanceTime: () -> Boolean = { true }, predicate: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
             do {
+                val step = if (advanceTime()) Duration.ofMillis(50) else Duration.ZERO
                 // Once close has acknowledged on Main, the owner can already be quitting.
                 // Main still needs pumping for any subsequent grant settlement.
                 player.pumpOwner(ownerThread.looper, step)
