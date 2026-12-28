@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import '../audio/audio_file_extension.dart';
@@ -327,6 +328,8 @@ class DownloadService implements LocalAudioArtifactResolver {
 
   @override
   Future<String?> localAudioPath(int trackId) async {
+    // The browser has no SQLite download store or filesystem artifacts.
+    if (kIsWeb) return null;
     final download = await _db.getDownloadedTrack(trackId);
     if (download == null || !download.isCompleted) {
       return null;

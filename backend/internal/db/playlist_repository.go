@@ -472,6 +472,21 @@ func (r *PlaylistRepository) addTracks(ctx context.Context, playlistID int64, tr
 		return result, ErrPlaylistPublic
 	}
 
+	result, err = appendPlaylistTracksLocked(ctx, tx, playlistID, trackIDs)
+	if err != nil {
+		return AddTracksResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AddTracksResult{Added: []int64{}, Skipped: []int64{}}, err
+	}
+
+	return result, nil
+}
+
+// appendPlaylistTracksLocked requires the playlist visibility lock. Catalog
+// Save and add uses the same position and admission rules in its transaction.
+func appendPlaylistTracksLocked(ctx context.Context, tx *sql.Tx, playlistID int64, trackIDs []int64) (AddTracksResult, error) {
+	result := AddTracksResult{Added: []int64{}, Skipped: []int64{}}
 	if err := checkPlaylistTrackAdmission(ctx, tx, playlistID, trackIDs); err != nil {
 		return result, err
 	}
@@ -531,10 +546,6 @@ func (r *PlaylistRepository) addTracks(ctx context.Context, playlistID int64, tr
 
 	// Update playlist's updated_at
 	if _, err := tx.ExecContext(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, playlistID); err != nil {
-		return AddTracksResult{Added: []int64{}, Skipped: []int64{}}, err
-	}
-
-	if err := tx.Commit(); err != nil {
 		return AddTracksResult{Added: []int64{}, Skipped: []int64{}}, err
 	}
 

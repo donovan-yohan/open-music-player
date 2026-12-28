@@ -63,7 +63,7 @@ int manualEnqueueIndex(List<MediaItem> queue, int? currentIndex) {
   return i;
 }
 
-/// The manual items of [queue] the listener has not heard yet, in queue order.
+/// The manual items of [queue] still ahead in [playOrder] or plain queue order.
 ///
 /// "Unplayed" is everything strictly after [currentIndex]. The item playing
 /// right now is excluded even when it is manual: the listener is leaving it on
@@ -74,12 +74,16 @@ int manualEnqueueIndex(List<MediaItem> queue, int? currentIndex) {
 /// Manual items are collected wherever they sit, not only from the contiguous
 /// run after the current item, because the queue screen lets the listener drag
 /// a queued track further down the list and it is still their track.
-List<MediaItem> unplayedManualItems(List<MediaItem> queue, int? currentIndex) {
-  final first = max(0, (currentIndex ?? -1) + 1);
-  return [
-    for (var i = first; i < queue.length; i++)
-      if (itemOrigin(queue[i]) == queueOriginManual) queue[i],
-  ];
+List<MediaItem> unplayedManualItems(List<MediaItem> queue, int? currentIndex,
+    {List<int>? playOrder}) {
+  final current = currentIndex == null
+      ? -1
+      : playOrder?.indexOf(currentIndex) ?? currentIndex;
+  final ordered = playOrder?.map((index) => queue[index]) ?? queue;
+  return ordered
+      .skip(max(0, current + 1))
+      .where((item) => itemOrigin(item) == queueOriginManual)
+      .toList();
 }
 
 /// Splices a carried-over user queue into a freshly built context queue.

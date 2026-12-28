@@ -1,0 +1,153 @@
+package catalog
+
+import (
+	"cmp"
+	"slices"
+	"strings"
+)
+
+func (in Recommendation) Valid() bool {
+	if in.Limit < 1 || in.Limit > 20 || len(in.ExcludeMBIDs) > 100 {
+		return false
+	}
+	for _, x := range in.ExcludeMBIDs {
+		if !ValidID(x) {
+			return false
+		}
+	}
+	switch in.Mode {
+	case "playlist":
+		return in.PlaylistID > 0 && len(in.SeedTrackIDs) == 0 && in.SeedMBID == ""
+	case "radio":
+		if in.PlaylistID != 0 {
+			return false
+		}
+		if in.SeedMBID != "" {
+			return ValidID(in.SeedMBID) && len(in.SeedTrackIDs) == 0
+		}
+		if len(in.SeedTrackIDs) == 0 || len(in.SeedTrackIDs) > 8 {
+			return false
+		}
+		for i, id := range in.SeedTrackIDs {
+			if id <= 0 || slices.Contains(in.SeedTrackIDs[:i], id) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+type Seed struct {
+	Record
+	BPM       float64
+	Camelot   string
+	Neighbors []string
+}
+
+type Suggestion struct {
+	Hit
+	Harmonic bool
+}
+
+func intersects(a, b []string) bool {
+	for _, id := range a {
+		if slices.Contains(b, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func label(prefix, name, fallback string) string {
+	if name == "" || len([]rune(name)) > 60 {
+		return fallback
+	}
+	return prefix + name
+}
+
+// Evidence is combined across representative seeds. Distinct recordings may
+// share a work or title. Neither text matching nor a provider name is a vote.
+func Suggestions(seeds []Seed, hits []Suggestion) []Entry {
+	type choice struct {
+		entry                                 Entry
+		strongest, coverage, weight, affinity int
+		artist                                string
+	}
+	var ranked []choice
+	for _, hit := range hits {
+		row := hit.Record
+		c := choice{entry: hit.Entry, weight: row.Weight}
+		if len(row.ArtistMBIDs) > 0 {
+			c.artist = row.ArtistMBIDs[0]
+		}
+		for _, s := range seeds {
+			var rank int
+			var reason string
+			index := slices.Index(s.RelatedMBIDs, row.MBID)
+			switch {
+			case index >= 0:
+				// For equally well-covered direct matches, favor upstream
+				// similarity over popularity, even across different artists.
+				if c.affinity == 0 || index+1 < c.affinity {
+					c.affinity = index + 1
+				}
+				rank = 5
+				reason = label("Similar to ", s.Title, "Related recording")
+			case intersects(s.Groups(), row.Groups()):
+				rank = 4
+				reason = "From the same album"
+				if s.AlbumMBID != "" && slices.Contains(row.Groups(), s.AlbumMBID) {
+					reason = label("Also on ", s.Album, reason)
+				}
+			case intersects(row.ArtistMBIDs, s.ArtistMBIDs):
+				rank = 3
+				reason = label("More by ", row.Artist, "Same artist")
+			case intersects(row.ArtistMBIDs, s.Neighbors):
+				rank = 2
+				reason = label("Related to ", s.Artist, "Related artist")
+			default:
+				continue
+			}
+			c.coverage++
+			if rank > c.strongest {
+				c.strongest = rank
+				c.entry.Reason = reason
+			}
+		}
+		if hit.Harmonic {
+			c.coverage++
+			if c.strongest == 0 {
+				c.strongest = 1
+				c.entry.Reason = "Similar tempo and key"
+			}
+		}
+		if c.strongest != 0 {
+			ranked = append(ranked, c)
+		}
+	}
+	slices.SortFunc(ranked, func(a, b choice) int {
+		return cmp.Or(cmp.Compare(b.coverage, a.coverage), cmp.Compare(b.strongest, a.strongest), cmp.Compare(a.affinity, b.affinity), cmp.Compare(b.weight, a.weight), strings.Compare(a.entry.MBID, b.entry.MBID))
+	})
+	// Keep the best result, then avoid consecutive repeats when another matching
+	// artist is available. Return one spare for pagination, not an entire radio.
+	out := make([]Entry, 0, min(21, len(ranked)))
+	last := ""
+	for len(ranked) > 0 && len(out) < 21 {
+		next := 0
+		if last != "" {
+			for i, c := range ranked {
+				if c.artist != last {
+					next = i
+					break
+				}
+			}
+		}
+		selected := ranked[next]
+		last = selected.artist
+		out = append(out, selected.entry)
+		ranked = slices.Delete(ranked, next, next+1)
+	}
+	return out
+}

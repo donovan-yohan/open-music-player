@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
+import '../api/catalog_api.dart' show CatalogAudio;
+
 /// Injection seam so VoicePool never constructs real audio in tests.
 typedef VoiceFactory = Voice Function();
 
@@ -62,6 +64,38 @@ abstract class Voice {
   Future<void> resync(int expectedLocalPositionMs);
 }
 
+/// just_audio exposes byte ranges through its existing loopback transport on
+/// desktop and a revocable object on web. The handler outlives an assignment
+/// on some platforms, so detach it instead of retaining a song in the proxy.
+// The app pins just_audio and exercises this range API end to end.
+// ignore: experimental_member_use
+final class CatalogStreamSource extends StreamAudioSource {
+  CatalogStreamSource(this._audio);
+  CatalogAudio? _audio;
+  AudioSource get playable {
+    final url = _audio!.decoderObjectUrl;
+    return url == null ? this : AudioSource.uri(url);
+  }
+
+  void detach() => _audio = null;
+  @override
+  // ignore: experimental_member_use
+  Future<StreamAudioResponse> request([int? start, int? end]) async {
+    final audio = _audio;
+    if (audio == null || !audio.available) throw StateError('Retired stream');
+    final first = start ?? 0;
+    final last = math.min(end ?? audio.length, audio.length);
+    if (first < 0 || last <= first) throw RangeError('Invalid audio range');
+    // ignore: experimental_member_use
+    return StreamAudioResponse(
+        sourceLength: audio.length,
+        contentLength: last - first,
+        offset: first,
+        stream: audio.range(first, last),
+        contentType: 'audio/mpeg');
+  }
+}
+
 class JustAudioVoice implements Voice {
   JustAudioVoice({required this.debugId, AudioPlayer? player})
       : _player = player ??
@@ -113,6 +147,7 @@ class JustAudioVoice implements Voice {
   }
 
   final AudioPlayer _player;
+  CatalogStreamSource? _catalogSource;
   late final StreamSubscription<PlayerState> _stateSubscription;
   late final bool _observesPlaybackClock;
   Timer? _startPoll;
@@ -191,6 +226,7 @@ class JustAudioVoice implements Voice {
   Future<Map<String, dynamic>> soundqNativeReadback({
     required String capability,
   }) =>
+      // ignore: experimental_member_use
       _player.soundqNativeReadback(capability: capability);
 
   final _events = StreamController<VoiceEvent>.broadcast();
@@ -213,14 +249,23 @@ class JustAudioVoice implements Voice {
   Stream<VoiceEvent> get events => _events.stream;
 
   @override
-  Future<void> load(Uri source, {int initialLocalPositionMs = 0}) async {
+  Future<void> load(Uri source, {int initialLocalPositionMs = 0}) =>
+      _load(AudioSource.uri(source), initialLocalPositionMs);
+
+  Future<void> loadCatalog(CatalogAudio audio,
+          {required int initialLocalPositionMs}) =>
+      _load(CatalogStreamSource(audio), initialLocalPositionMs);
+
+  Future<void> _load(AudioSource source, int initialLocalPositionMs) async {
+    _catalogSource?.detach();
+    _catalogSource = source is CatalogStreamSource ? source : null;
     _retireStartObservation();
     final command = _positionCommand = Object();
     _isReady = false;
     _events.add(const VoiceEvent(VoiceEventKind.buffering));
     try {
       await _player.setAudioSource(
-        AudioSource.uri(source),
+        source is CatalogStreamSource ? source.playable : source,
         initialPosition: Duration(
           milliseconds: math.max(0, initialLocalPositionMs),
         ),
@@ -297,7 +342,13 @@ class JustAudioVoice implements Voice {
   Future<void> release() async {
     _retireStartObservation();
     _positionCommand = null;
+    final temporary = _catalogSource;
+    temporary?.detach();
     await _player.stop();
+    if (temporary != null && identical(temporary, _catalogSource)) {
+      await _player.clearAudioSources();
+      _catalogSource = null;
+    }
     _startReads = _StartClockReads();
     _isLoaded = false;
     _isReady = false;
@@ -307,6 +358,7 @@ class JustAudioVoice implements Voice {
   Future<void> dispose() async {
     _retireStartObservation();
     _positionCommand = null;
+    _catalogSource?.detach();
     await _stateSubscription.cancel();
     await _events.close();
     await _player.dispose();

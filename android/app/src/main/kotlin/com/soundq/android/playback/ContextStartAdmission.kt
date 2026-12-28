@@ -32,8 +32,17 @@ internal class ContextStartAdmission(private val directory:File) {
     }
     @Volatile private var active:Capture?=null
     @Volatile private var generation=0L
+    @Volatile private var selection=0L
     // Service attach, detach and preview handoff are all confined to the main looper.
     @Volatile internal var discoveryPreview: DiscoveryPreviewHandoff? = null
+    internal var radioReturn: (() -> Boolean)? = null
+
+    /** Returning the old station's paused queue publishes a new selection, not a new command. */
+    internal fun observeProjection(incarnation: () -> Long): () -> Boolean {
+        val captured = incarnation()
+        val returned = radioReturn
+        return { incarnation() == captured || returned?.invoke() == true }
+    }
     internal suspend fun startDiscoveryPreview(scope: com.soundq.android.data.AccountScope,
         source: com.soundq.android.data.imports.ImportSource, title: String, artist: String, valid: () -> Boolean,
         wireValid: () -> Boolean = { true }, artwork: String? = null): Boolean {
@@ -47,13 +56,25 @@ internal class ContextStartAdmission(private val directory:File) {
     /** Reserve before asynchronous metadata IO. Retirement is remembered even
      * without a staged ticket. This guard ends at the synchronous ticket handoff;
      * do not retain it as that ticket's source guard, since capture supersedes it. */
+    internal fun observeIntent(): () -> Boolean {
+        val revision = generation
+        return { generation == revision }
+    }
+    /** A buffered radio successor belongs to its playing occurrence. Only a fresh selection
+     * may preempt it before installation, not e.g. a refused append or redundant Play. */
+    internal fun observeSelection(): () -> Boolean {
+        val revision = selection
+        return { selection == revision }
+    }
     @Synchronized fun captureRead():()->Boolean {
         retire()
+        selection=generation
         val revision=generation
         return {generation==revision}
     }
     @Synchronized fun capture(endpoint:String,account:String,current:()->Boolean):Capture {
         retire()
+        selection=generation
         return Capture(UUID.randomUUID().toString(),endpoint,account,generation,current).also {active=it}
     }
     fun current(c:Capture)=active===c && c.current()

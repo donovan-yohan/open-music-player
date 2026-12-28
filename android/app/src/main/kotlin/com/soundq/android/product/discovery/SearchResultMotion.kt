@@ -27,6 +27,7 @@ internal data class SearchWaiting(val youTube:Int=0,val soundCloud:Int=0,val oth
 
 internal fun searchWaiting(state:DiscoveryState,starting:Boolean=false):SearchWaiting {
     val first=starting||state.phase==DiscoveryPhase.Loading
+    if (state.catalogFirst) return SearchWaiting(other = if (first) 6 else 0)
     val songs=state.resultType==DiscoveryResultType.All||state.resultType==DiscoveryResultType.Song
     if(state.draft.source!=null||!songs)return SearchWaiting(other=if(first)6 else 0)
     if(!first&&!(state.phase==DiscoveryPhase.Ready&&state.pendingProviders))return SearchWaiting()

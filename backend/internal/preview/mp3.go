@@ -9,11 +9,24 @@ func validMP3(data []byte, rate, frames int) bool {
 // mp3Frames derives the exact gapless extent of the bounded MPEG-1 Layer III
 // envelope expected by the existing Android reader. Zero means invalid.
 func mp3Frames(data []byte, rate int) int {
-	if len(data) > maxClipBytes || (rate != 44100 && rate != 48000) {
+	return packetExtent(data, rate, maxClipBytes, maxSeconds, false)
+}
+
+// FullSongFrames checks an operator-authorized full stereo object. The excerpt
+// reader above deliberately keeps its own, much smaller admission envelope.
+func FullSongFrames(data []byte, rate int) int {
+	return packetExtent(data, rate, 10000000, songMaxSeconds, true)
+}
+
+func packetExtent(data []byte, rate, byteLimit, seconds int, stereo bool) int {
+	if len(data) > byteLimit || (rate != 44100 && rate != 48000) {
 		return 0
 	}
 	const packetFrames = 1152
 	firstSize, channels := mp3Packet(data, rate)
+	if stereo && channels != 2 {
+		return 0
+	}
 	marker := 36
 	if channels == 1 {
 		marker = 21
@@ -48,7 +61,7 @@ func mp3Frames(data []byte, rate int) int {
 	packets := int64(binary.BigEndian.Uint32(tag[8:12]))
 	frames := packets*packetFrames - delay - padding
 	if packets == 0 || int64(binary.BigEndian.Uint32(tag[12:16])) != int64(len(data)) ||
-		padding < 529 || frames < 1 || frames > int64(maxSeconds*rate) {
+		padding < 529 || frames < 1 || frames > int64(seconds*rate) {
 		return 0
 	}
 	// After the tag, count every complete packet with the same rate and channel

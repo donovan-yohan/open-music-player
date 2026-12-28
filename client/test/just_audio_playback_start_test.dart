@@ -1,15 +1,25 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:http/http.dart' as http;
+import 'package:open_music_player/core/api/catalog_api.dart';
+import 'package:open_music_player/core/audio/playback_state.dart';
+import 'package:open_music_player/core/audio/signed_audio_url_service.dart';
 import 'package:open_music_player/core/engine/playback_engine.dart';
 import 'package:open_music_player/core/engine/tempo_automation.dart';
 import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/timeline_model.dart';
 import 'package:open_music_player/core/engine/voice.dart';
 import 'package:open_music_player/core/engine/voice_pool.dart';
+import 'package:open_music_player/core/models/settings_model.dart';
 import 'package:open_music_player/models/timeline_clip.dart';
+
+import 'support/catalog_fixture.dart';
 
 const _limit = Duration(seconds: 3);
 const _root = MethodChannel('com.ryanheise.just_audio.methods');
@@ -18,6 +28,65 @@ const _codec = StandardMethodCodec();
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('catalog selection reaches just_audio as the exact temporary MP3',
+      () async {
+    final rig = _Rig();
+    final wire = CatalogWire((options) =>
+        options.path.endsWith('/stream') ? fullSong() : page([song()]));
+    final state = PlaybackState(rig.engine,
+        signedAudioUrlService: SignedAudioUrlService(wire.api));
+    addTearDown(() async {
+      for (final platform in rig.all) {
+        platform.unblock();
+      }
+      final closed = rig.engine.playbackErrors.drain<void>();
+      state.dispose();
+      await closed.timeout(_limit);
+      await rig.dispose();
+    });
+    final entry =
+        (await CatalogApi(wire.api).browse(query: 'signal')).results.single;
+    expect(
+        await state.playCatalogSong(entry, current: () => true).timeout(_limit),
+        isTrue);
+    final player = await rig.endpoint.next();
+    final selected = player.loadedSource!;
+    final child = (selected['children'] as List).single as Map;
+    expect(child['headers'], isNull);
+    final uri = Uri.parse(child['uri'] as String);
+    expect(uri.toString(), isNot(contains(copyId)));
+    if (kIsWeb) {
+      expect(uri.scheme, 'blob');
+      expect((await http.get(uri)).bodyBytes, silence());
+    } else {
+      expect(uri.scheme, 'http');
+      expect(uri.host, InternetAddress.loopbackIPv4.address);
+      // Only the randomly addressed local just_audio proxy receives traffic.
+      final client = _Loopback().createHttpClient(null)
+        ..findProxy = (_) => 'DIRECT';
+      try {
+        final request = await client.getUrl(uri);
+        request.headers.set(HttpHeaders.rangeHeader, 'bytes=94-100');
+        final response = await request.close().timeout(_limit);
+        expect(response.statusCode, 206);
+        expect(response.headers.contentType!.mimeType, 'audio/mpeg');
+        expect(await response.expand((chunk) => chunk).toList(),
+            silence().sublist(94, 101));
+        final full = await (await client.getUrl(uri)).close().timeout(_limit);
+        expect(full.statusCode, 200);
+        expect(await full.expand((chunk) => chunk).toList(), silence());
+      } finally {
+        client.close(force: true);
+      }
+    }
+    expect(player.playCount, 1);
+    await state.leaveCatalog().timeout(_limit);
+    expect(state.queue, isEmpty);
+    if (kIsWeb) {
+      await expectLater(http.get(uri), throwsA(isA<http.ClientException>()));
+    }
+  });
 
   for (final boundary in ['speed', 'pitch', 'neutral', 'current']) {
     test('late-join tuning receipt: $boundary', () async {
@@ -193,6 +262,67 @@ void main() {
         await statusSub.cancel();
         await rig.dispose();
       }
+    });
+  }
+
+  for (final started in [false, true]) {
+    test(
+        'decoder EOF before the final Queue tick with start observed: $started',
+        () async {
+      final rig = _Rig();
+      final wire = CatalogWire((o) => o.path == '/playback/urls'
+          ? jsonReply({
+              'urls': [
+                {
+                  'trackId': 8,
+                  'url': 'https://fixture.invalid/8.mp3',
+                  'expiresAt': '2099-01-01T00:00:00Z',
+                }
+              ]
+            })
+          : page([]));
+      final p = PlaybackState(rig.engine,
+          signedAudioUrlService: SignedAudioUrlService(wire.api),
+          accountIdProvider: () async => 'A')
+        ..setDiscoveryRadioSource(CatalogApi(wire.api))
+        ..setEndOfQueueMode(EndOfQueueMode.discoveryRadio);
+      addTearDown(() async {
+        for (final platform in rig.all) {
+          platform.unblock();
+        }
+        final closed = rig.engine.playbackErrors.drain<void>();
+        p.dispose();
+        await closed.timeout(_limit);
+        await rig.dispose();
+      });
+      await p.playTrack({'id': 8, 'title': 'Owned 8', 'duration': 60});
+      final cue = p.snapshot.currentCueId!;
+      final endpoint = await rig.endpoint.next();
+      final lifetime = await endpoint.plays.next();
+      final first = await endpoint.samples.next();
+      if (started) {
+        first.complete(0);
+        final released = rig.released;
+        (await endpoint.samples.next()).complete(25000);
+        await released;
+      }
+      expect(rig.engine.hasStartedCue(cue), started);
+      final completed = rig.engine.pool.voiceStatusStream
+          .firstWhere((status) => status[cue] == VoiceEventKind.completed);
+      await endpoint.emit(4, 60000000);
+      lifetime.complete();
+      await completed.timeout(_limit);
+      if (!started) first.complete(null);
+      expect(rig.engine.hasStartedCue(cue), isFalse);
+      expect(rig.clock.isBufferingHeld, isFalse);
+      rig.advance(60001);
+      rig.clock.tickForTest();
+      expect(rig.clock.positionMs, 60000);
+      await pumpEventQueue();
+      expect(wire.requests.map((o) => o.path), [
+        '/playback/urls',
+        if (started) '/catalog/recommendations',
+      ]);
     });
   }
 
@@ -550,6 +680,8 @@ void main() {
   });
 }
 
+class _Loopback extends HttpOverrides {}
+
 class _Rig {
   _Rig(
       {Duration driftInterval = const Duration(hours: 1),
@@ -657,6 +789,7 @@ class _Endpoint {
     messenger.setMockMethodCallHandler(methods, (call) async {
       switch (call.method) {
         case 'load':
+          loadedSource = (call.arguments as Map)['audioSource'] as Map?;
           loadCount++;
           if (beforeLoadReply case final beforeReply?) await beforeReply();
           await emit(3, 0);
@@ -713,6 +846,7 @@ class _Endpoint {
   int position = 0;
   Completer<void>? activePlay, pendingSeek;
   int playCount = 0;
+  Map? loadedSource;
   int loadCount = 0;
   int sampleCount = 0;
   bool holdSeek = false;

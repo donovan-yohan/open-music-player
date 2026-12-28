@@ -37,6 +37,12 @@ class DependencySourcesTest(unittest.TestCase):
             dockerfile,
         )
 
+    def test_catalog_admin_is_executable_in_the_api_image(self):
+        runtime = (ROOT / "backend/Dockerfile").read_text().split(" AS server-runtime", 1)[1]
+        self.assertIn("COPY --from=builder /catalog-admin /app/catalog-admin", runtime)
+        non_root = runtime.split("USER appuser", 1)[1]
+        self.assertIn("RUN --network=none /app/catalog-admin --help", non_root)
+
     def test_release_image_reports_its_source_commit(self):
         """A renamed build argument would silently turn /sysinfo into "unknown"."""
         runtime = (ROOT / "backend/Dockerfile").read_text().split(" AS server-runtime", 1)[1]

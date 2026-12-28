@@ -33,15 +33,18 @@ enum KeyNotation {
 /// silent. [shuffleLibrary] appends a shuffled batch of library tracks as an
 /// auto-continuation segment and keeps playing. [similarRadio] continues
 /// with ranked matches from the listener's library when available.
+/// [discoveryRadio] streams unsaved songs without extending the saved queue.
 enum EndOfQueueMode {
   off,
   shuffleLibrary,
-  similarRadio;
+  similarRadio,
+  discoveryRadio;
 
   String get displayName => switch (this) {
         EndOfQueueMode.off => 'Off',
         EndOfQueueMode.shuffleLibrary => 'Shuffle library',
         EndOfQueueMode.similarRadio => 'Similar tracks radio',
+        EndOfQueueMode.discoveryRadio => 'Discovery radio',
       };
 
   String get description => switch (this) {
@@ -49,6 +52,8 @@ enum EndOfQueueMode {
         EndOfQueueMode.shuffleLibrary =>
           'Keep playing shuffled tracks from your library',
         EndOfQueueMode.similarRadio => 'Play similar tracks from your library',
+        EndOfQueueMode.discoveryRadio =>
+          'Play similar songs beyond your Library',
       };
 }
 
@@ -348,6 +353,7 @@ EndOfQueueMode _endOfQueueModeFromJson(Object? value) {
   return switch (normalized) {
     'shufflelibrary' || 'shuffle_library' => EndOfQueueMode.shuffleLibrary,
     'similarradio' => EndOfQueueMode.similarRadio,
+    'discoveryradio' => EndOfQueueMode.discoveryRadio,
     _ => EndOfQueueMode.off,
   };
 }

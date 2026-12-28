@@ -19,7 +19,8 @@ class PlaylistSourceSyncUi(
 @Composable fun PlaylistSourceSyncControls(state:PlaylistSourceSyncState,onSync:()->Unit,onRead:()->Unit,writeReady:Boolean=false) {
  val source=state.observation
  if(source==null){if(state.error){Text("Could not read source status.",style=SoundQ.typography.caption);SoundQButton("Read sync status",onRead,enabled=!state.busy,variant=SoundQButtonVariant.Secondary)};return}
- if(source.eligible && source.operation==null && writeReady && !state.error && !state.uncertain && !state.readbackFailed)return
+ val plain = !source.eligible && source.binding == 0L && source.reason == null
+ if((plain || (source.eligible && writeReady)) && source.operation==null && !state.error && !state.uncertain && !state.readbackFailed)return
  Column {
   if(!source.eligible)Text("Source unavailable—relink required",style=SoundQ.typography.caption)
   else if(state.uncertain)SoundQButton("Retry sync request",onSync,enabled=writeReady&&!state.busy&&source.operation?.let {it.active&&!it.accepted}!=true,variant=SoundQButtonVariant.Secondary)

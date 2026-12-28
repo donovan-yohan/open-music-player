@@ -265,8 +265,16 @@ class ProductViewModel internal constructor(app:Application,
         val request=graph.discovery.claimCatalogContinuation(view,draft,type,expected) ?: return
         viewModelScope.launch(Dispatchers.IO){graph.discovery.search(request)}.invokeOnCompletion {graph.discovery.abandonSearch(request)}
     }
+    internal fun catalogSearch(request: com.soundq.android.data.discovery.DiscoverySearchRequest?) {
+        request ?: return
+        viewModelScope.launch(Dispatchers.IO) { graph.discovery.search(request) }
+            .invokeOnCompletion { graph.discovery.abandonSearch(request) }
+    }
     fun loadReleaseRadar(view:com.soundq.android.data.discovery.DiscoveryView,refresh:Boolean=false,automatic:Boolean=false) {
-        val request=graph.discovery.claimRadar(view,refresh,automatic)?:return
+        loadReleases(graph.discovery.claimRadar(view, refresh, automatic))
+    }
+    internal fun loadReleases(request: com.soundq.android.data.discovery.RadarRead?) {
+        request ?: return
         viewModelScope.launch(Dispatchers.IO){
             try {graph.discovery.loadRadar(request)}finally {graph.discovery.abandonRadar(request)}
         }.invokeOnCompletion {graph.discovery.abandonRadar(request)}
@@ -430,7 +438,7 @@ class ProductViewModel internal constructor(app:Application,
                 val rows=if(!capture.validPages)null else graph.library.preparedPlayback(capture) ?: scanLibrary(capture,intent).result.await()
                 if(!intent()||!graph.library.ownsPlayback(capture))return@launch
                 if(rows==null){controller.contextReadRefused {intent()&&graph.library.ownsPlayback(capture)};return@launch}
-                if(controller.playingLibraryContext(capture,rows))return@launch
+                if(controller.keepPlayingLibraryContext(capture,rows))return@launch
                 val consumer=coroutineContext.job
                 val delivery=CompletableDeferred<Unit>()
                 synchronized(graph.session) {

@@ -225,6 +225,9 @@ class _SearchAdapter implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (options.path.startsWith('/catalog/')) {
+      return ResponseBody.fromString('404 page not found\n', 404);
+    }
     final isSearch = options.path == '/discovery/search';
     if (isSearch) queries.add(options.queryParameters['q'] as String);
     return ResponseBody.fromString(

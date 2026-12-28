@@ -7,6 +7,10 @@ class Playlist {
   final String? description;
   final String? coverUrl;
   final bool isPublic;
+
+  /// Only the owner-checked detail route emits this capability. Never infer
+  /// it from a user ID, a list response or a missing privacy field.
+  final bool canManage;
   final DateTime createdAt;
   final DateTime updatedAt;
   final List<Track>? tracks;
@@ -20,6 +24,7 @@ class Playlist {
     this.description,
     this.coverUrl,
     this.isPublic = false,
+    this.canManage = false,
     required this.createdAt,
     required this.updatedAt,
     this.tracks,
@@ -38,6 +43,10 @@ class Playlist {
       name: json['name'] as String,
       description: json['description'] as String?,
       coverUrl: json['coverUrl'] as String? ?? json['cover_url'] as String?,
+      canManage: json['canManage'] == true &&
+          json['isPublic'] is bool &&
+          json['id'] is int &&
+          (json['id'] as int) > 0,
       isPublic: _boolValue(json['isPublic'] ?? json['is_public']),
       createdAt: _dateTimeValue(json['createdAt'] ?? json['created_at']),
       updatedAt: _dateTimeValue(json['updatedAt'] ?? json['updated_at']),

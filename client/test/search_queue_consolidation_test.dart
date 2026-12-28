@@ -134,7 +134,9 @@ void main() {
   });
 
   setUp(() {
-    FlutterSecureStorage.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({
+      'access_token:${ApiClient.baseUrl}': 'fixture',
+    });
   });
 
   testWidgets(

@@ -26,7 +26,8 @@ func (r *TrackRepository) ResolveCatalogRecording(ctx context.Context, recording
 	}
 	rows, err := r.db.QueryContext(ctx, `SELECT t.id, t.mb_verified,
  EXISTS(SELECT 1 FROM user_library ul WHERE ul.track_id=t.id AND ul.user_id=$2)
- FROM tracks t WHERE t.mb_recording_id=$1 AND t.private_owner_id IS NULL ORDER BY t.id LIMIT $3`, recordingID, userID, CatalogResolutionLimit+1)
+ FROM tracks t WHERE t.mb_recording_id=$1 AND t.private_owner_id IS NULL
+ AND (t.source_type IS DISTINCT FROM 'catalog' OR EXISTS(SELECT 1 FROM user_library kept WHERE kept.track_id=t.id AND kept.user_id=$2)) ORDER BY t.id LIMIT $3`, recordingID, userID, CatalogResolutionLimit+1)
 	if err != nil {
 		return nil, false, fmt.Errorf("resolve catalog recording: %w", err)
 	}

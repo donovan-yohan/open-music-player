@@ -9,6 +9,8 @@ import 'package:provider/provider.dart';
 import '../../../app/theme.dart';
 import '../../../core/api/api_client.dart';
 import '../../../core/audio/playback_context.dart';
+import '../../../core/audio/playback_media_item_source.dart';
+import '../../discovery/catalog_transport_actions.dart';
 import '../../../core/audio/playback_state.dart';
 import '../../../core/audio/player_presentation.dart';
 import '../../../core/services/playlist_service.dart';
@@ -92,6 +94,7 @@ class MiniPlayer extends StatelessWidget {
         }
 
         final item = snapshot.item!;
+        final temporary = catalogAudioForItem(item) != null;
 
         final colors = Theme.of(context).colorScheme;
         final playerTheme = SoundQPlayerTheme.of(context);
@@ -100,7 +103,8 @@ class MiniPlayer extends StatelessWidget {
           onTap: () => context.push('/player'),
           // A long press instead of another always-visible icon: the bar is
           // four controls wide already and grows with the text scale.
-          onLongPress: () => _addToPlaylist(hostContext, item.id),
+          onLongPress:
+              temporary ? null : () => _addToPlaylist(hostContext, item.id),
           child: Container(
             key: const ValueKey('spotify_like_mini_player'),
             constraints: const BoxConstraints(minHeight: 64),
@@ -211,11 +215,18 @@ class MiniPlayer extends StatelessWidget {
                               )
                             : null,
                       ),
-                      IconButton(
-                        icon: Icon(Icons.queue_music, color: colors.onSurface),
-                        tooltip: 'Open queue',
-                        onPressed: () => context.go('/queue'),
-                      ),
+                      if (!temporary)
+                        SavedSongDiscoveryRadio(
+                            key: ObjectKey(item), item: item),
+                      if (temporary)
+                        CatalogTransportActions(item: item, showNext: true)
+                      else
+                        IconButton(
+                          icon:
+                              Icon(Icons.queue_music, color: colors.onSurface),
+                          tooltip: 'Open queue',
+                          onPressed: () => context.go('/queue'),
+                        ),
                     ],
                   ),
                 ),
@@ -288,6 +299,7 @@ class _MiniPlayerSnapshot {
       other.isPlaying == isPlaying &&
       other.isPending == isPending &&
       other.playbackContext == playbackContext &&
+      identical(catalogAudioForItem(other.item), catalogAudioForItem(item)) &&
       other.item?.id == item?.id &&
       other.item?.title == item?.title &&
       other.item?.artist == item?.artist &&

@@ -175,6 +175,7 @@ func (db *DB) Migrate() error {
 		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		track_id BIGINT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
 		added_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		catalog_source_id UUID,
 		PRIMARY KEY (user_id, track_id)
 	);
 
@@ -192,16 +193,39 @@ func (db *DB) Migrate() error {
 		FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.oid = library_relation;
 
+		-- Take this lock only on upgrade, before any conflicting tracks DDL.
+		IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=library_relation
+			AND attname='catalog_source_id' AND NOT attisdropped) THEN
+			EXECUTE pg_catalog.format('ALTER TABLE %I.user_library ADD COLUMN catalog_source_id UUID', library_schema);
+		END IF;
+
 		-- Check the final INSERT/UPDATE row for every writer, including upserts.
 		-- Resolve the track in the fired table's schema and lock its key to commit.
 		EXECUTE pg_catalog.format('CREATE OR REPLACE FUNCTION %I.enforce_user_library_visible_track()', library_schema) || $ddl$
 		RETURNS TRIGGER AS $body$
 		DECLARE
 			visible BOOLEAN;
+			bound BOOLEAN;
 		BEGIN
-			EXECUTE format('SELECT TRUE FROM %I.tracks WHERE id = $1 AND (private_owner_id IS NULL OR private_owner_id = $2) FOR KEY SHARE', TG_TABLE_SCHEMA)
-				INTO visible USING NEW.track_id, NEW.user_id;
-			IF visible IS DISTINCT FROM TRUE THEN
+			EXECUTE format('SELECT TRUE, source_type IS NOT DISTINCT FROM ''catalog'' FROM %I.tracks
+				WHERE id = $1 AND (private_owner_id IS NULL OR private_owner_id = $2) FOR KEY SHARE', TG_TABLE_SCHEMA)
+				INTO visible, bound USING NEW.track_id, NEW.user_id;
+			-- Only Keep supplies the exact source receipt. Generic numeric rows,
+			-- upserts and ownership transfers cannot grant permanent retention.
+			-- Existing members retain playback after a grant ends.
+			IF TG_OP='UPDATE' AND (NEW.catalog_source_id IS NOT NULL OR OLD.catalog_source_id IS NOT NULL) THEN
+				visible := visible AND (OLD.user_id, OLD.track_id, OLD.catalog_source_id)
+					IS NOT DISTINCT FROM (NEW.user_id, NEW.track_id, NEW.catalog_source_id);
+			ELSIF visible AND bound AND NEW.catalog_source_id IS NOT NULL THEN
+				EXECUTE format('SELECT TRUE FROM %1$I.catalog_grants g
+					JOIN %1$I.catalog_entries e ON e.kind=''song'' AND e.mbid=g.recording_id
+					WHERE g.track_id=$1 AND g.source_id=$2 AND g.ready_at IS NOT NULL AND g.can_save
+					AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp() AND NOT EXISTS
+					(SELECT 1 FROM %1$I.catalog_source_rejections x WHERE x.user_id=$3
+					AND x.recording_id=g.recording_id AND x.source_id=g.source_id) FOR SHARE OF g', TG_TABLE_SCHEMA)
+					INTO visible USING NEW.track_id, NEW.catalog_source_id, NEW.user_id;
+			END IF;
+			IF visible IS DISTINCT FROM TRUE OR bound IS DISTINCT FROM (NEW.catalog_source_id IS NOT NULL) THEN
 				RAISE EXCEPTION 'library track not found' USING
 					ERRCODE = '23503', TABLE = 'user_library', CONSTRAINT = 'user_library_visible_track';
 			END IF;
@@ -620,6 +644,20 @@ func (db *DB) Migrate() error {
 	-- track's identity and original byte handle never change in place.
 	CREATE OR REPLACE FUNCTION enforce_tracks_private_custody() RETURNS TRIGGER AS $$
 	BEGIN
+		-- A retained catalog copy remains the same reviewed edition for all
+		-- listeners. Account-specific overrides live outside this row.
+		IF (OLD.source_type='catalog' OR NEW.source_type='catalog') AND
+			(OLD.id, OLD.source_type, OLD.source_url, OLD.identity_hash, OLD.storage_key, OLD.source_file_hash,
+			 OLD.file_size_bytes, OLD.duration_ms, OLD.mb_recording_id, OLD.mb_release_id, OLD.mb_artist_id,
+			 OLD.mb_verified, OLD.title, OLD.artist, OLD.album, OLD.version, OLD.sample_rate_hz, OLD.codec, OLD.channels)
+			IS DISTINCT FROM
+			(NEW.id, NEW.source_type, NEW.source_url, NEW.identity_hash, NEW.storage_key, NEW.source_file_hash,
+			 NEW.file_size_bytes, NEW.duration_ms, NEW.mb_recording_id, NEW.mb_release_id, NEW.mb_artist_id,
+			 NEW.mb_verified, NEW.title, NEW.artist, NEW.album, NEW.version, NEW.sample_rate_hz, NEW.codec, NEW.channels)
+		THEN
+			RAISE EXCEPTION 'reviewed catalog copy cannot change' USING
+				ERRCODE = '23514', CONSTRAINT = 'tracks_catalog_custody';
+		END IF;
 		IF NEW.private_owner_id IS DISTINCT FROM OLD.private_owner_id OR (
 			OLD.private_owner_id IS NOT NULL AND
 			(NEW.id, NEW.identity_hash, NEW.storage_key, NEW.source_file_hash, NEW.file_size_bytes, NEW.duration_ms)
@@ -634,7 +672,8 @@ func (db *DB) Migrate() error {
 	$$ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp;
 	DROP TRIGGER IF EXISTS trg_tracks_private_custody ON tracks;
 	CREATE TRIGGER trg_tracks_private_custody AFTER UPDATE ON tracks FOR EACH ROW
-		WHEN (OLD.private_owner_id IS NOT NULL OR NEW.private_owner_id IS NOT NULL)
+		WHEN (OLD.private_owner_id IS NOT NULL OR NEW.private_owner_id IS NOT NULL
+			OR OLD.source_type='catalog' OR NEW.source_type='catalog')
 		EXECUTE FUNCTION enforce_tracks_private_custody();
 
 
@@ -1386,6 +1425,75 @@ func (db *DB) Migrate() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_track_romaji_keys ON track_romaji USING GIN (keys);
 
+	-- A public projection and a single atomic upstream watermark. Neither implies
+	-- membership, storage rights, nor a private user's identification of a file.
+	CREATE TABLE IF NOT EXISTS catalog_publication (
+		id SMALLINT PRIMARY KEY CHECK (id=1),
+		sequence BIGINT NOT NULL CHECK (sequence>0),
+		as_of TIMESTAMPTZ NOT NULL,
+		digest TEXT NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
+		published_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE TABLE IF NOT EXISTS catalog_entries (
+		kind TEXT NOT NULL CHECK (kind IN ('song','album','artist')),
+		mbid UUID NOT NULL,
+		record JSONB NOT NULL,
+		title_key TEXT COLLATE "C" NOT NULL,
+		terms TSVECTOR NOT NULL,
+		artist_ids UUID[] NOT NULL,
+		album_ids UUID[] NOT NULL,
+		released_on DATE,
+		weight INTEGER NOT NULL,
+		duration_ms INTEGER NOT NULL,
+		PRIMARY KEY (kind,mbid)
+	);
+	CREATE INDEX IF NOT EXISTS idx_catalog_title ON catalog_entries (title_key,weight DESC,kind,mbid);
+	CREATE INDEX IF NOT EXISTS idx_catalog_terms ON catalog_entries USING GIN (terms);
+	CREATE INDEX IF NOT EXISTS idx_catalog_featured_terms ON catalog_entries USING GIN (terms) WHERE weight>=8;
+	CREATE INDEX IF NOT EXISTS idx_catalog_artists ON catalog_entries USING GIN (artist_ids);
+	CREATE INDEX IF NOT EXISTS idx_catalog_albums ON catalog_entries USING GIN (album_ids);
+	CREATE INDEX IF NOT EXISTS idx_catalog_releases ON catalog_entries (released_on DESC NULLS LAST,weight DESC,mbid)
+		WHERE kind='album' AND released_on IS NOT NULL;
+
+	CREATE TABLE IF NOT EXISTS catalog_neighbors (
+		recording_id UUID PRIMARY KEY,
+		kind TEXT NOT NULL DEFAULT 'song' CHECK (kind='song'),
+		algorithm TEXT NOT NULL,
+		related UUID[] NOT NULL CHECK (cardinality(related)<=100),
+		retrieved_at TIMESTAMPTZ NOT NULL,
+		FOREIGN KEY(kind,recording_id) REFERENCES catalog_entries(kind,mbid) ON DELETE CASCADE
+	);
+
+	-- Operator-provisioned objects are independent of tracks. Only an explicit
+	-- Save binds one to a shared track. Withdrawal retires the grant, not the
+	-- retained asset receipt or any saved music.
+	CREATE TABLE IF NOT EXISTS catalog_grants (
+		source_id UUID PRIMARY KEY,
+		recording_id UUID NOT NULL,
+		track_id BIGINT UNIQUE REFERENCES tracks(id) ON DELETE RESTRICT,
+		storage_key TEXT UNIQUE NOT NULL CHECK (storage_key ~ '^catalog-audio/v1/[0-9a-f-]{36}[.]mp3$'),
+		source_file_hash TEXT NOT NULL CHECK (source_file_hash ~ '^sha256:[0-9a-f]{64}$'),
+		file_size_bytes BIGINT NOT NULL CHECK (file_size_bytes BETWEEN 1 AND 10000000),
+		sample_rate INTEGER NOT NULL CHECK (sample_rate IN (44100,48000)),
+		frames INTEGER NOT NULL CHECK (frames BETWEEN 1 AND 600*sample_rate),
+		rights_ref TEXT NOT NULL CHECK (length(btrim(rights_ref)) BETWEEN 1 AND 256),
+		can_save BOOLEAN NOT NULL DEFAULT FALSE,
+		expires_at TIMESTAMPTZ NOT NULL,
+		granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		ready_at TIMESTAMPTZ,
+		revoked_at TIMESTAMPTZ
+	);
+	CREATE INDEX IF NOT EXISTS idx_catalog_grants_recording ON catalog_grants (recording_id);
+	CREATE TABLE IF NOT EXISTS catalog_source_rejections (
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		recording_id UUID NOT NULL,
+		source_id UUID NOT NULL,
+		rejected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		PRIMARY KEY (user_id,recording_id,source_id)
+	);
+	ALTER TABLE catalog_source_rejections ADD COLUMN IF NOT EXISTS rejection_id UUID NOT NULL DEFAULT gen_random_uuid();
+	ALTER TABLE catalog_source_rejections ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT 'Hidden source' CHECK (octet_length(label) BETWEEN 1 AND 192);
+
 	-- Single-row environment marker (issue #407). protected = TRUE means "this
 	-- database holds human-owned data": automated test helpers and teardown
 	-- tooling MUST refuse to truncate, drop, or restore over it.
@@ -1705,6 +1813,7 @@ func (db *DB) tryEnableTrigram() bool {
 	for _, stmt := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_tracks_title_trgm ON tracks USING GIN (title gin_trgm_ops)`,
 		`CREATE INDEX IF NOT EXISTS idx_tracks_artist_trgm ON tracks USING GIN (artist gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_catalog_featured_typo ON catalog_entries USING GIN (title_key gin_trgm_ops) WHERE weight>=8`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			log.Printf("db: failed to create trigram index (fuzzy search may be slower): %v", err)

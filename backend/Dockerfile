@@ -12,6 +12,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /server ./cmd/server
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /audio-analyzer ./cmd/audio-analyzer
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /stems-worker ./cmd/stems-worker
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /catalog-admin ./cmd/catalog-admin
 
 # Fast synthetic MIR tests do not need ffmpeg, PyTorch, or the model.
 FROM python:3.11-slim-bookworm AS analyzer-test
@@ -354,12 +355,14 @@ RUN adduser -D -u 10001 -g '' appuser \
     && chown -R appuser:appuser /app
 
 COPY --from=builder /server /app/server
+COPY --from=builder /catalog-admin /app/catalog-admin
 COPY THIRD_PARTY_NOTICES.txt /usr/share/licenses/soundq/THIRD_PARTY_NOTICES.txt
 # Use yt-dlp's system plugin directory so the normal Discover invocation picks
 # up the SoundCloud search-only override without changing provider budgets.
 COPY yt-dlp/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py /etc/yt-dlp/plugins/soundq/yt_dlp_plugins/extractor/soundq_soundcloud_search.py
 
 USER appuser
+RUN --network=none /app/catalog-admin --help
 RUN --network=none --mount=type=bind,source=yt-dlp/check-soundcloud-search.py,target=/tmp/check-soundcloud-search.py \
     python3 -B /tmp/check-soundcloud-search.py
 # Reported by GET /sysinfo. Kept last so a new commit reuses every layer above.

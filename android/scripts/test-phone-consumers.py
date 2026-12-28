@@ -14,7 +14,7 @@ def block(path,marker):
         depth+=(text[i]=='{')-(text[i]=='}');i+=1
     return text[start:i]
 service='\n'.join(block('playback/SoundQLibraryService.kt',m) for m in ['    private fun resolveDevice(','    private fun grantFor(','    private fun resolve(']).replace('private fun resolve(','fun resolve(')
-prepare=block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun applyPrepare(')
+prepare='\n'.join(block('playback/nativeengine/NativeCallbackPlayer.kt',marker) for marker in ('    internal class ParkedCursor(', '    private fun applyPrepare('))
 bind='\n'.join(block('playback/nativeengine/NativeCallbackPlayer.kt',marker) for marker in ('    private suspend fun awaitDeckReady(', '    private suspend fun bindJournal('))
 seek=block('playback/nativeengine/NativeCallbackPlayer.kt','    private fun seekNative(')
 repeat=block('playback/nativeengine/NativeCallbackPlayer.kt','else if (successor == index)').replace('else if','if',1)
@@ -114,7 +114,7 @@ private class CanonicalPrepare(val graph:Graph,val grants:ConcurrentHashMap<Stri
  private class NaturalCommands // No private radio successor in this Phone fixture.
  private fun advanceSelectionEpoch(next:Long,replay:NaturalCommands?){check(replay==null);epoch=next}
  fun handlePrepare()=applyPrepare(null)
- var restoredPark:Any?=null // no Discovery transition in the original-device fixture
+ private var restoredPark:ParkedCursor?=null // no Discovery transition in the original-device fixture
  var ordinaryPlayAlongRevision:String?=null;var playAlongBoundary=0L
  var growingSource:NativePlaybackSource.Growing?=null
  val source=Source(graph,grants);val owner=Hardware();val journal=NativeListeningJournal(graph,lifetime)

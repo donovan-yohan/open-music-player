@@ -200,6 +200,49 @@ void main() {
     await source.close();
   });
   testWidgets(
+      'a radio transition waits one server interval from acknowledgement',
+      (tester) async {
+    final gate = Completer<void>();
+    final reports = <Map>[];
+    final storage = SecureStorage(tokenStorage: support.MemoryTokens());
+    final wire = support.Wire((o) async {
+      if (o.method == 'POST') {
+        return support.reply({
+          'device': {...deviceJson(), 'deviceId': (o.data as Map)['deviceId']}
+        }, 201);
+      }
+      if (o.method == 'PUT') {
+        reports.add(Map.from(o.data as Map));
+        if (reports.length == 1) await gate.future;
+      }
+      return support.reply({'device': deviceJson()});
+    });
+    final api = support.client(storage, wire);
+    final source = BehaviorSubject<PlaybackSnapshot>.seeded(snapshot(id: '7'));
+    final observer = DevicePresenceService(ConnectService(api),
+        label: 'Browser', platform: 'web');
+    observer.attach(source, api.captureAuthSession());
+    await flush(tester);
+    expect(reports, hasLength(1));
+    await flush(tester, const Duration(milliseconds: 400));
+    gate.complete();
+    await flush(tester);
+    source.add(snapshot(id: 'catalog:temporary'));
+    await flush(tester, const Duration(milliseconds: 999));
+    expect(reports, hasLength(1));
+    source.add(snapshot(id: 'catalog:next', position: 123));
+    await flush(tester);
+    await flush(tester, const Duration(milliseconds: 1));
+    expect(reports, hasLength(2));
+    final last = reports.last['playback'] as Map;
+    expect(last['positionMs'], 123);
+    expect(last['track']['trackId'], isNull);
+    expect(last.toString(), isNot(contains('catalog:')));
+    observer.dispose();
+    await flush(tester);
+    await source.close();
+  });
+  testWidgets(
       'one report in flight retains only latest snapshot; suspend resets identity',
       (tester) async {
     final storage = SecureStorage(tokenStorage: support.MemoryTokens());

@@ -263,6 +263,7 @@ func (r *LibraryRepository) AddTrackToLibrary(ctx context.Context, userID uuid.U
 	const query = `
 		WITH visible_track AS (
 			SELECT id FROM tracks WHERE id = $2 AND (private_owner_id IS NULL OR private_owner_id = $1)
+			  AND source_type IS DISTINCT FROM 'catalog'
 		), added AS (
 			INSERT INTO user_library (user_id, track_id, added_at)
 			SELECT $1, id, NOW() FROM visible_track

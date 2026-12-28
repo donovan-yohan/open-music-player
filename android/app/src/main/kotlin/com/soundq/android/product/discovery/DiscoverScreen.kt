@@ -32,11 +32,17 @@ import com.soundq.android.product.MainPageHeader
 import com.soundq.designsystem.*
 import kotlinx.coroutines.delay
 
-private fun LazyListScope.discoverHeader(content:@Composable ()->Unit) {
-    item {Column(Modifier.fillMaxWidth().padding(horizontal=SoundQ.spacing.gutter,vertical=SoundQ.spacing.small)) {content()}}
+private fun LazyListScope.discoverHeader(compact:Boolean=false, content:@Composable ()->Unit) {
+    item {
+        val padding = if (compact) SoundQ.spacing.small / 2 else SoundQ.spacing.small
+        Column(Modifier.fillMaxWidth().padding(horizontal=SoundQ.spacing.gutter,vertical=padding)) {content()}
+    }
 }
 private fun withImport(fact:String,importing:SoundQRowImport)=importing.label?.let {"$fact · $it"} ?: fact
 private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else formatSongTime(ms)
+// The indexed path issues one local rank read, not the legacy provider batch.
+internal const val CATALOG_TYPING_PAUSE_MS = 50L
+
 @Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean) {
     val repository=model.graph.discovery
     DisposableEffect(view,intake){onDispose {view?.let(repository::close);intake?.let(model.graph.imports::close)}}
@@ -61,6 +67,8 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
     val showRadarCollection=radarCollection&&state.draft.text.isBlank()
     var entityDetails by remember(view) {mutableStateOf<DiscoveryEntity?>(null)}
     var catalogDetails by remember(view) {mutableStateOf<DiscoveryDetails?>(null)}
+    var selection by remember(view) { mutableStateOf<CatalogSelection?>(null) }
+    val indexRows = if (view != null) rememberCatalogRows(model, view.scope) else null
     // Keep the same accepted query and native list state while details are open.
     val scrolls=remember(view) {mutableMapOf<Pair<Any?,DiscoveryResultType>,LazyListState>()}
     val pageIdentity=state.results?.identity
@@ -133,9 +141,32 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
         val route=view ?: return@LaunchedEffect
         val draft=state.draft
         if(draft.text.isNotBlank()&&state.phase==DiscoveryPhase.Idle) {
-            delay(350)
+            delay(when {
+                !state.catalogFirst -> 350L
+                draft.text.length == 1 -> 150L
+                else -> CATALOG_TYPING_PAUSE_MS
+            })
             val latest=repository.state.value
             if(latest.draft===draft&&latest.phase==DiscoveryPhase.Idle)model.searchSources(route,draft)
+        }
+    }
+    val editingSearch = queryFocused && keyboardVisible && !showRadarCollection
+    val picked = selection
+    if (view != null && picked != null) {
+        fun dismiss() { if (selection === picked) selection = null }
+        LaunchedEffect(picked, state.draft, radar.releases) { if (!picked.current()) dismiss() }
+        if (picked.entry.kind == DiscoveryResultType.Song) {
+            key(picked, radarArtworkRoot) {
+                val target = remember(picked, radarArtworkRoot) {
+                    CatalogSelection(picked.entry, false) {
+                        selection === picked && picked.current() && radarArtworkRoot.current() && radarVisible()
+                    }
+                }
+                if (radarShown) CatalogSourcesSheet(model, view.scope, target, ::dismiss)
+            }
+        } else {
+            key(picked) { CatalogFolder(model, view, picked, intake, radarArtworkRoot, radarVisible, onImports, ::dismiss) }
+            return
         }
     }
     val openedCatalog=catalogDetails
@@ -165,12 +196,26 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
             }
         }
     } else null
-    fun back() {rows.renew();view?.let(repository::back)}
+    @Composable fun result(entry: CatalogEntry, page: CatalogPage) {
+        if (indexRows == null || view == null) return
+        val check = remember(view, entry, rowSurface) { repository.indexedGuard(view, entry) }
+        val current = { check() && rowSurface?.current() == true && selection == null && radarVisible() }
+        val open = {
+            if (current()) {
+                indexRows.clear(); rows.renew(); focus.clearFocus()
+                selection = CatalogSelection(entry, page.offersEnabled, check)
+            }
+        }
+        CatalogRow(entry, indexRows, current, open, open.takeIf { entry.kind == DiscoveryResultType.Song })
+    }
+    fun back() {indexRows?.clear();rows.renew();view?.let(repository::back)}
     BackHandler(state.canBack&&entityDetails==null) {back()}
     BackHandler(showRadarCollection) {changeRadarCollection(false)}
     BackHandler(queryFocused&&entityDetails==null) {focus.clearFocus()}
     Column(Modifier.fillMaxSize()) {
-        MainPageHeader(if(showRadarCollection)"New releases" else "Discover",navigation=if(showRadarCollection) ({
+        // The editor replaces the page title while typing. Leave playback, filters
+        // and navigation mounted; dismissing the IME returns the page actions.
+        if (!editingSearch) MainPageHeader(if(showRadarCollection)"New releases" else if (state.uploadsOnly) "Other uploads" else "Discover",navigation=if(showRadarCollection) ({
             SoundQIconButton(SoundQIcon.Back,"Back to Discover",{changeRadarCollection(false)},Modifier.heightIn(min=56.dp),outlined=false)
         }) else if(state.canBack) ({
             SoundQIconButton(SoundQIcon.Back,"Back to previous search",{back()},Modifier.heightIn(min=56.dp),outlined=false)
@@ -186,14 +231,14 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
         }
         val starting=rememberSearchStarting(view,state)
         if(!showRadarCollection) {
-        SoundQSearchStrip(editor,{next->val changed=next.text!=editor.text;editor=next;if(changed){rows.renew();view?.let {repository.edit(it,next.text)}}},
+        SoundQSearchStrip(editor,{next->val changed=next.text!=editor.text;editor=next;if(changed){indexRows?.clear();rows.renew();view?.let {repository.edit(it,next.text)}}},
             "Search music","Music search query","Search music","Clear search",onSubmit=null,
-            onClear={rows.renew();editor=TextFieldValue("");view?.let {repository.edit(it,"")};queryFocus.requestFocus()},
+            onClear={indexRows?.clear();rows.renew();editor=TextFieldValue("");view?.let {repository.edit(it,"")};queryFocus.requestFocus()},
             editorModifier=Modifier.focusRequester(queryFocus).onFocusChanged {queryFocused=it.hasFocus},
-            clearEnabled=view!=null&&editor.text.isNotEmpty())
-        if(state.draft.source==null&&(starting||state.phase!=DiscoveryPhase.Idle))SoundQTabs(DiscoveryResultType.entries.map {it.tabLabel},state.resultType.ordinal,Modifier.fillMaxWidth(),SoundQTabsTreatment.MainPageCells) {index->
+            clearEnabled=view!=null&&editor.text.isNotEmpty(), compact=editingSearch)
+        if(!state.uploadsOnly&&state.draft.source==null&&(starting||state.phase!=DiscoveryPhase.Idle))SoundQTabs(DiscoveryResultType.entries.map {it.tabLabel},state.resultType.ordinal,Modifier.fillMaxWidth(),SoundQTabsTreatment.MainPageCells) {index->
             val type=DiscoveryResultType.entries[index]
-            view?.let {if(repository.state.value.resultType!=type){rows.renew();model.selectDiscoveryType(it,type);focus.clearFocus()}}
+            view?.let {if(repository.state.value.resultType!=type){indexRows?.clear();rows.renew();model.selectDiscoveryType(it,type);focus.clearFocus()}}
         }
         }
         // Composed once per frame. Reading the live state in the list would let results move its top row before arrivals sees them.
@@ -201,7 +246,17 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
         val arrivals=rememberSearchArrivals(view,shown,searchScroll)
         val loading=rememberSearchLoading(shown,starting)
         LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("discover-list"),state=scroll) {
-        if(shown.invalidQuery)discoverHeader {SoundQFeedback("Enter a query up to 512 UTF-8 bytes.",FeedbackKind.Error)}
+        if(shown.invalidQuery)discoverHeader {SoundQFeedback(if (shown.catalogFirst) "Enter up to 160 characters." else "Enter a query up to 512 UTF-8 bytes.",FeedbackKind.Error)}
+        indexRows?.error?.let { message -> item { CatalogNotice(message) } }
+        val indexed = if (shown.draft.text.isBlank()) radar.releases else shown.results?.indexed
+        indexed?.asOf?.let { stamp ->
+            if (stamp <= java.time.Instant.now().minus(48, java.time.temporal.ChronoUnit.HOURS)) {
+                discoverHeader(compact=editingSearch) {
+                    Text("Catalog as of ${stamp.toString().substringBefore('T')} UTC",
+                        style = SoundQ.typography.caption, color = SoundQ.colors.muted)
+                }
+            }
+        }
         if(!showRadarCollection&&queryFocused&&editor.text.isBlank()&&shown.recent.isNotEmpty()) {
             item {SoundQSectionHeading("Recent searches",trailing={
                 SoundQIconButton(SoundQIcon.Close,"Clear search history",{view?.let(repository::clearRecent)},outlined=false,container=SoundQ.colors.surface)
@@ -214,15 +269,27 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
         if(shown.draft.text.isBlank()) {
             if(!showRadarCollection)item {
                 val openAll={changeRadarCollection(true);focus.clearFocus()}
-                SoundQSectionHeading("New releases",onClick=openAll.takeIf {visibleRadarPage!=null&&!radar.stale&&radar.phase==RadarPhase.Ready})
+                SoundQSectionHeading("New releases",onClick=openAll.takeIf {(visibleRadarPage!=null||radar.releases!=null)&&!radar.stale&&radar.phase==RadarPhase.Ready})
             }
             when(radar.phase) {
                 RadarPhase.Held->discoverHeader {Text("Search music",style=SoundQ.typography.body)}
-                RadarPhase.Loading->discoverHeader {SoundQFeedback("Finding new releases",FeedbackKind.Loading)}
+                RadarPhase.Loading->if (radar.releases == null) items(3) { SoundQMediaRowSkeleton() }
                 RadarPhase.Failed->discoverHeader {SoundQFeedback("New releases unavailable",FeedbackKind.Error,action="Try again",onAction={view?.let {model.loadReleaseRadar(it,true)}})}
                 else->Unit
             }
             if(radar.stale)discoverHeader {SoundQFeedback("Releases need refreshing",FeedbackKind.Notice,action="Refresh",onAction={view?.let {model.loadReleaseRadar(it,true)}})}
+            radar.releases?.takeIf { view?.let(repository::current) == true }?.let { page ->
+                if (page.results.isEmpty() && radar.phase == RadarPhase.Ready) item { CatalogNotice("No new releases") }
+                items(if (showRadarCollection) page.results else page.results.take(5), key = { it.key }) { result(it, page) }
+                if (!showRadarCollection && page.results.isNotEmpty()) item {
+                    SoundQListActionRow("View all", { changeRadarCollection(true); focus.clearFocus() },
+                        enabled = radar.phase == RadarPhase.Ready, description = "View all New releases")
+                } else if (showRadarCollection && page.next != null && view != null) item {
+                    SoundQListActionRow(if (radar.error == null) "More releases" else "Retry more releases",
+                        { model.loadReleases(repository.moreReleases(view, page)) },
+                        enabled = radar.phase != RadarPhase.Loading)
+                }
+            }
             visibleRadarPage?.let {page->
                 val draft=shown.draft
                 if(page.coverage.providerStatus in setOf("unavailable","timeout"))discoverHeader {SoundQFeedback("Could not update new releases",FeedbackKind.Error)}
@@ -269,6 +336,10 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
                 }
                 is DiscoveryResultRow.Entity -> {
                     val entity=item.entity
+                    if (entity.indexed != null) {
+                        result(entity.indexed, requireNotNull(results.indexed))
+                        return@Box
+                    }
                     val refine:()->Unit={view?.let {route->repository.refine(route,entity)?.let {model.searchSources(route,it)}}}
                     SoundQMediaRow(entity.title,entity.subtitle.ifBlank {entity.artist},false,onActivate={
                         if(entity.legacyDetails&&entity.title!=shown.draft.text.trim())refine()
@@ -286,10 +357,16 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
             if(shown.phase==DiscoveryPhase.Ready&&shown.items.isEmpty()&&(shown.resultType!=DiscoveryResultType.All||allCovered))discoverHeader {
                 val message=when(shown.resultType) {
                     DiscoveryResultType.All->"No matches"
-                    DiscoveryResultType.Song->"No song sources"
+                    DiscoveryResultType.Song->if (shown.catalogFirst) "No songs found" else "No song sources"
                     else->"No ${shown.resultType.label.lowercase()} matches"
                 }
                 SoundQFeedback(message,FeedbackKind.Empty)
+            }
+            val page = results.indexed
+            if (page?.next != null && view != null) item {
+                SoundQListActionRow(if (shown.error == null) "More results" else "Retry more results", {
+                    focus.clearFocus(); model.catalogSearch(repository.moreIndexed(view, shown))
+                }, enabled = !shown.searchActive)
             }
             val next=shown.catalog[shown.resultType] as? DiscoveryCatalogStatus.Ready
             if(view!=null&&next?.hasMore==true)item {
@@ -306,6 +383,14 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
             if(!shown.searchActive&&shown.phase==DiscoveryPhase.Ready&&!shown.expired&&failedSources.isNotEmpty())discoverHeader {
                 SoundQButton("Search again",{search()},variant=SoundQButtonVariant.Secondary)
             }
+        }
+        if (view != null && shown.catalogFirst && shown.phase in setOf(DiscoveryPhase.Ready, DiscoveryPhase.Failed) &&
+            shown.draft.text.trim().toByteArray().size <= 512) item {
+            SoundQListActionRow("Other uploads", {
+                if (rowSurface?.current() == true && selection == null) {
+                    indexRows?.clear(); rows.renew(); focus.clearFocus(); model.catalogSearch(repository.otherUploads(view, shown))
+                }
+            })
         }
         shown.catalog.forEach { (type,status)->
             if(shown.resultType==DiscoveryResultType.All||shown.resultType==type) {

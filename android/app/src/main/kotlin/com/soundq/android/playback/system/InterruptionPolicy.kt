@@ -7,9 +7,9 @@ internal class InterruptionPolicy(private val playing:()->Boolean,private val pa
     fun command() {generation++;pending=null}
     fun loss(transient:Boolean) {
         val mayResume=pending==generation || (pending==null && playing())
-        pending=null
+        // Pause can synchronously change the selected occurrence and revoke this resume.
+        pending=if(transient && mayResume)generation else null
         pause()
-        if(transient && mayResume)pending=generation
     }
     fun gain() {
         val accepted=pending==generation

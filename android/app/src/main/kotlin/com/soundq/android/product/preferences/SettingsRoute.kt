@@ -40,6 +40,7 @@ internal fun endOfQueueLabel(mode:EndOfQueue):String = when(mode) {
     EndOfQueue.Off -> "Off"
     EndOfQueue.ShuffleLibrary -> "Shuffle library"
     EndOfQueue.SimilarTrackRadio -> "Similar-track radio"
+    EndOfQueue.DiscoveryRadio -> "Discovery radio"
 }
 internal fun swipeQueueLabel(mode:SwipeQueue):String = if(mode==SwipeQueue.PlayNext)"Play next" else "Add to queue"
 internal fun keyNotationLabel(choice:KeyNotation):String = if(choice==KeyNotation.Camelot)"Camelot" else "Musical key"

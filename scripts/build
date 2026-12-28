@@ -13,6 +13,8 @@ run_backend() {
     build_dir="$(mktemp -d)"
     trap 'rm -rf "$build_dir"' EXIT
     go build -o "$build_dir/server" ./cmd/server
+    go build -o "$build_dir/catalog-export" ./cmd/catalog-export
+    go build -o "$build_dir/catalog-admin" ./cmd/catalog-admin
     go build -o "$build_dir/audio-analyzer" ./cmd/audio-analyzer
     go build -o "$build_dir/local-playback-smoke" ./cmd/local-playback-smoke
   )

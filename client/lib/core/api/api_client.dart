@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'api_endpoint.dart';
+import 'catalog_fetch.dart'
+    if (dart.library.js_interop) 'catalog_fetch_web.dart';
 import '../auth/auth_tokens.dart';
 import '../discovery/discovery_models.dart';
 import '../storage/secure_storage.dart';
@@ -19,6 +21,7 @@ class ApiClient {
   final SecureStorage _storage;
   static const _logoutIntentKey = 'logoutAuthIntent';
   static const _scopeKey = 'capturedAuthSession';
+  static const _catalogKey = 'catalogSameOrigin';
   static const _wireSettledKey = 'authWireSettled';
   static final _scopeZoneKey = Object();
   static final _failedRefreshRetirements = Expando<AuthSessionScope>();
@@ -53,15 +56,18 @@ class ApiClient {
       Map<String, dynamic>? queryParameters,
       CancelToken? cancelToken,
       ResponseType? responseType,
+      Duration? receiveTimeout,
       bool? followRedirects,
       bool Function()? stillCurrent,
       bool guardAuthRefresh = false,
+      bool catalogRequest = false,
       bool retryAuthentication = true}) async {
     assert(!guardAuthRefresh || stillCurrent != null);
     final wire = _WireLifetime();
     final extra = <String, dynamic>{
       _scopeKey: scope,
       _wireSettledKey: wire,
+      if (catalogRequest) _catalogKey: true,
       if (stillCurrent != null) _dispatchGuardKey: stillCurrent,
       if (guardAuthRefresh) _guardAuthRefreshKey: true,
       if (!retryAuthentication) _authRetryExtraKey: true,
@@ -74,7 +80,9 @@ class ApiClient {
           options: Options(
               method: method,
               responseType: responseType,
-              followRedirects: followRedirects,
+              receiveTimeout: receiveTimeout,
+              followRedirects: catalogRequest ? false : followRedirects,
+              receiveDataWhenStatusError: catalogRequest ? false : null,
               extra: extra));
     } finally {
       // Dio may complete cancellation before its adapter actually settles.
@@ -134,7 +142,9 @@ class ApiClient {
           captureAuthSession();
       options.extra[_scopeKey] = scope;
       final token = await _storage.accessTokenFor(scope);
-      if (!_storage.accepts(scope)) {
+      if (!_storage.accepts(scope) ||
+          (options.extra[_catalogKey] == true &&
+              (token == null || token.isEmpty))) {
         return handler.reject(DioException(
             requestOptions: options,
             type: DioExceptionType.cancel,
@@ -758,15 +768,21 @@ class _SessionGuardAdapter implements HttpClientAdapter {
         options.extra[ApiClient._logoutIntentKey] as AuthSessionScope?;
     final guard =
         options.extra[ApiClient._dispatchGuardKey] as bool Function()?;
-    if ((scope != null && !storage.accepts(scope)) ||
-        (intent != null && !storage.ownsIntent(intent)) ||
-        (guard != null && !guard())) {
-      throw DioException(
-          requestOptions: options,
-          type: DioExceptionType.cancel,
-          message: 'Authentication session changed before dispatch');
+    void verify() {
+      if ((scope != null && !storage.accepts(scope)) ||
+          (intent != null && !storage.ownsIntent(intent)) ||
+          (guard != null && !guard())) {
+        throw DioException(
+            requestOptions: options,
+            type: DioExceptionType.cancel,
+            message: 'Authentication session changed before dispatch');
+      }
     }
-    final pending = inner.fetch(options, requestStream, cancelFuture);
+
+    verify();
+    final pending = options.extra[ApiClient._catalogKey] == true
+        ? fetchCatalog(inner, options, requestStream, cancelFuture, verify)
+        : inner.fetch(options, requestStream, cancelFuture);
     final wire = options.extra[ApiClient._wireSettledKey];
     if (wire is _WireLifetime) {
       wire.settled =

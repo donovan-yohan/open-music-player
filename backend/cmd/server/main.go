@@ -594,6 +594,11 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		}
 	}()
 	cfg := config.Load()
+	catalogZone, err := catalogLocation(os.Getenv("CATALOG_TIMEZONE"))
+	if err != nil {
+		log.Error(ctx, "Invalid catalog configuration", nil, err)
+		return 1
+	}
 	privateLibraryMode, privateLibraryMarker := os.Getenv("PRIVATE_LIBRARY_UPLOAD_MODE"), os.Getenv("OMP_PRIVATE_FENCE_TEST_MARKER")
 	if err := validatePrivateLibraryFixture(cfg, privateLibraryMode, privateLibraryMarker, binding); err != nil {
 		log.Error(ctx, "Invalid private Library upload configuration", nil, err)
@@ -1128,6 +1133,16 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	if redisCache != nil && cfg.ListenBrainzPopularityToken != "" {
 		artistPopularity = listenbrainz.NewPopularityService(redisCache.Interactive(), cfg.ListenBrainzPopularityToken)
 	}
+	releaseOffers, offerErr := catalogOffers(os.Getenv)
+	if offerErr != nil {
+		log.Warn(ctx, "Catalog release search disabled", map[string]interface{}{"reason": offerErr.Error()})
+	}
+	catalogHandlers := api.NewCatalogHandlers(api.CatalogOptions{
+		Repository: db.NewCatalogRepository(database), Objects: storageClient, Location: catalogZone,
+		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
+		Lookup:                 catalogLookup(mbClient.GetRecordingSource, discoveryService.FindRecordingSources),
+		Offers:                 releaseOffers,
+	})
 	router := api.NewRouterWithConfig(&api.RouterConfig{
 		Telemetry:               telemetry,
 		Logger:                  log,
@@ -1153,6 +1168,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		RadioHandlers:           radioHandlers,
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
+		Catalog:                 catalogHandlers,
 		RecordingSources:        discoveryService,
 		DiscoveryPreview:        discoveryPreview,
 		WeeklyHandlers:          weeklyHandlers,

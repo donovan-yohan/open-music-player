@@ -116,6 +116,319 @@ paths:
           description: Lookup unavailable or provider response invalid.
         '504':
           description: MusicBrainz lookup deadline exceeded.
+  /catalog/search:
+    get:
+      tags: [Browse]
+      operationId: searchCatalog
+      summary: Rank songs, artists and albums from the local publication
+      description: |
+        Supply q or one browse filter. Album means release group. Each recording has one row,
+        regardless of edition or source. Keep the same sequence across pages. A missing
+        publication returns 404 (CATALOG_NOT_PUBLISHED), not an empty page. A 503 is a temporary
+        failure; do not forward the query to external providers on failure. Never contacts a provider.
+      parameters:
+        - { name: q, in: query, schema: { type: string, minLength: 1, maxLength: 160 } }
+        - { name: kind, in: query, schema: { type: string, enum: [all, artist, album, song], default: all } }
+        - { name: artistMbid, in: query, schema: { $ref: '#/components/schemas/CatalogId' } }
+        - { name: albumMbid, in: query, schema: { $ref: '#/components/schemas/CatalogId' } }
+        - $ref: '#/components/parameters/CatalogLimit'
+        - $ref: '#/components/parameters/CatalogOffset'
+      responses:
+        '200': { $ref: '#/components/responses/CatalogPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/releases:
+    get:
+      tags: [Browse]
+      operationId: catalogReleases
+      summary: List released albums, newest first, for the server's release calendar
+      description: Exact release dates only. The calendar advances independently of upstream edits. An unpublished catalog returns 404.
+      parameters:
+        - $ref: '#/components/parameters/CatalogLimit'
+        - $ref: '#/components/parameters/CatalogOffset'
+      responses:
+        '200': { $ref: '#/components/responses/CatalogPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recordings/{mb_id}/sources:
+    get:
+      tags: [Browse]
+      operationId: catalogRecordingSources
+      summary: Resolve personal, authorized and public links for an exact recording
+      description: |
+        Only an explicit lookup=providers may contact external providers with the
+        public recording facts. A link or candidate never grants playback or Save.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+        - { name: lookup, in: query, schema: { type: string, enum: [providers] } }
+      responses:
+        '200':
+          description: Current account's visible sources. A partial lookup preserves local results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recording, sources, hiddenSources, partial]
+                properties:
+                  recording: { $ref: '#/components/schemas/CatalogEntry' }
+                  sources: { type: array, items: { $ref: '#/components/schemas/CatalogSource' } }
+                  hiddenSources:
+                    type: array
+                    maxItems: 128
+                    description: Personal Undo choices only. Labels are plain text, not links.
+                    items:
+                      type: object
+                      required: [sourceId, rejectionId, label]
+                      properties:
+                        sourceId: { $ref: '#/components/schemas/CatalogId' }
+                        rejectionId: { $ref: '#/components/schemas/CatalogId' }
+                        label: { type: string, minLength: 1, maxLength: 192 }
+                  partial: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recordings/{mb_id}/reject:
+    post:
+      tags: [Browse]
+      operationId: rejectCatalogSource
+      summary: Hide one recently presented source for this account only
+      description: Rejecting a Library track is not supported. Refresh Sources on a stale receipt.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sourceId]
+              properties:
+                sourceId: { $ref: '#/components/schemas/CatalogId' }
+      responses:
+        '200':
+          description: The recording and its other sources remain available.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mbid, sourceId, rejected]
+                properties:
+                  mbid: { $ref: '#/components/schemas/CatalogId' }
+                  sourceId: { $ref: '#/components/schemas/CatalogId' }
+                  rejected: { type: boolean, enum: [true] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recordings/{mb_id}/restore:
+    post:
+      tags: [Browse]
+      operationId: restoreCatalogSource
+      summary: Undo this account's exact Wrong version choice
+      description: |
+        Use the source and rejection IDs from hiddenSources, never an upload URL.
+        An already absent rejection is a no-op. A later rejection returns 409.
+        Refresh Sources before use. Undo neither restores an expired or withdrawn
+        grant nor authorizes playback, acquisition or automatic provider requests.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sourceId, rejectionId]
+              properties:
+                sourceId: { $ref: '#/components/schemas/CatalogId' }
+                rejectionId: { $ref: '#/components/schemas/CatalogId' }
+      responses:
+        '200':
+          description: The specified personal rejection is absent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mbid, sourceId, rejectionId, rejected]
+                properties:
+                  mbid: { $ref: '#/components/schemas/CatalogId' }
+                  sourceId: { $ref: '#/components/schemas/CatalogId' }
+                  rejectionId: { $ref: '#/components/schemas/CatalogId' }
+                  rejected: { type: boolean, enum: [false] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/release-groups/{mb_id}/offers:
+    get:
+      tags: [Browse]
+      operationId: catalogReleaseOffers
+      summary: Check an album against the configured music indexers on request
+      description: Sends only public artist and album text. Does not request files or grant playback.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+      responses:
+        '200':
+          description: Release metadata without download references.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offers, partial]
+                properties:
+                  partial: { type: boolean }
+                  offers:
+                    type: array
+                    items:
+                      type: object
+                      required: [title, indexer, sizeBytes]
+                      properties:
+                        title: { type: string }
+                        indexer: { type: string }
+                        sizeBytes: { type: integer, format: int64, minimum: 0 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recommendations:
+    post:
+      tags: [Browse]
+      operationId: recommendCatalogSongs
+      summary: Recommend songs for a private playlist or unsaved listening
+      description: |
+        Read only. Use a playlist ID, one catalog song MBID, or one to eight owned
+        track IDs. To refresh, exclude songs already shown. Radio returns only full,
+        authorized, unsaved recordings. Playlist suggestions also admit owned songs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [radio, playlist] }
+                playlistId: { type: integer, format: int64, minimum: 1 }
+                seedTrackIds: { type: array, minItems: 1, maxItems: 8, uniqueItems: true, items: { type: integer, format: int64, minimum: 1 } }
+                seedMbid: { $ref: '#/components/schemas/CatalogId' }
+                excludeMbids: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/CatalogId' } }
+                limit: { type: integer, minimum: 1, maximum: 20, default: 8 }
+              oneOf:
+                - required: [playlistId]
+                  properties: { mode: { type: string, enum: [playlist] } }
+                  not: { anyOf: [{ required: [seedTrackIds] }, { required: [seedMbid] }] }
+                - required: [seedTrackIds]
+                  properties: { mode: { type: string, enum: [radio] } }
+                  not: { required: [playlistId] }
+                - required: [seedMbid]
+                  properties: { mode: { type: string, enum: [radio] } }
+                  not: { required: [playlistId] }
+      responses:
+        '200': { $ref: '#/components/responses/CatalogPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recordings/{mb_id}/stream:
+    get:
+      tags: [Playback]
+      operationId: streamCatalogRecording
+      summary: Play an explicitly authorized full recording without saving
+      description: |
+        Require identity encoding, matching recording and source IDs, full length,
+        exact byte count and valid gapless extent. Never use an excerpt as a successor.
+        Recheck the same authorized source in Sources before starting a buffered song.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+        - { name: sourceId, in: query, required: true, schema: { $ref: '#/components/schemas/CatalogId' } }
+      responses:
+        '200':
+          description: Complete stereo MP3, up to 600 seconds. No range or excerpt fallback.
+          headers:
+            Content-Length: { required: true, schema: { type: integer, minimum: 1, maximum: 10000000 } }
+            Cache-Control: { required: true, schema: { type: string, enum: ['private, no-store'] } }
+            X-SoundQ-Recording-Id: { required: true, schema: { $ref: '#/components/schemas/CatalogId' } }
+            X-SoundQ-Source-Id: { required: true, schema: { $ref: '#/components/schemas/CatalogId' } }
+            X-SoundQ-Preview-Length: { required: true, schema: { type: string, enum: [full] } }
+            X-SoundQ-Preview-Sample-Rate: { required: true, schema: { type: integer, enum: [44100, 48000] } }
+            X-SoundQ-Preview-Frames: { required: true, schema: { type: integer, minimum: 1, maximum: 28800000 } }
+          content:
+            audio/mpeg:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recordings/{mb_id}/save:
+    post:
+      tags: [Library]
+      operationId: saveCatalogRecording
+      summary: Keep a specific source, optionally adding it to a private playlist in the same transaction
+      description: |
+        Use sourceId for a savable authorized source or trackId plus playlistId for an
+        existing Library copy. The response distinguishes newly saved and added rows
+        from a successful replay. No automatic fallback to another copy.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                sourceId: { $ref: '#/components/schemas/CatalogId' }
+                trackId: { type: integer, format: int64, minimum: 1 }
+                playlistId: { type: integer, format: int64, minimum: 1 }
+              oneOf:
+                - required: [sourceId]
+                  not: { required: [trackId] }
+                - required: [trackId, playlistId]
+                  not: { required: [sourceId] }
+      responses:
+        '200':
+          description: Committed result for the selected recording and target.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mbid, trackId, saved, added]
+                properties:
+                  mbid: { $ref: '#/components/schemas/CatalogId' }
+                  trackId: { type: integer, format: int64, minimum: 1 }
+                  playlistId: { type: integer, format: int64, minimum: 1 }
+                  saved: { type: boolean }
+                  added: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /catalog/recordings/{mb_id}/membership:
     post:
       tags: [Library]
@@ -1080,7 +1393,7 @@ paths:
         '400': {description: Invalid explicit intent}
         '401': {description: Authentication required}
         '403': {description: Playlist is not owned}
-        '409': {description: Conflicting intent, changed source, or relink required}
+        '409': {description: 'Conflicting intent, changed source, or relink required'}
 
   /playlist-imports:
     post:
@@ -1751,6 +2064,20 @@ components:
       description: JWT access token
 
   parameters:
+    CatalogMbid:
+      name: mb_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/CatalogId' }
+    CatalogLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+    CatalogOffset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, maximum: 200, default: 0 }
+
     QueryParam:
       name: q
       in: query
@@ -1852,6 +2179,22 @@ components:
         maxLength: 128
 
   responses:
+    CatalogPage:
+      description: Ranked account-specific results from one complete publication.
+      headers:
+        Cache-Control: { schema: { type: string, enum: ['private, no-store'] } }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [sequence, asOf, results, hasMore]
+            properties:
+              sequence: { type: integer, format: int64, minimum: 1 }
+              asOf: { type: string, format: date-time }
+              results: { type: array, items: { $ref: '#/components/schemas/CatalogEntry' } }
+              hasMore: { type: boolean }
+              offersEnabled: { type: boolean, default: false }
+
     BadRequest:
       description: Invalid request parameters
       content:
@@ -1895,6 +2238,43 @@ components:
             $ref: '#/components/schemas/Error'
 
   schemas:
+    CatalogId:
+      type: string
+      format: uuid
+      description: Non-nil canonical lowercase UUID in the field's namespace.
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    CatalogEntry:
+      type: object
+      required: [kind, mbid, title, canSave]
+      properties:
+        kind: { type: string, enum: [song, album, artist] }
+        mbid: { $ref: '#/components/schemas/CatalogId' }
+        title: { type: string, minLength: 1 }
+        artist: { type: string }
+        artistMbids: { type: array, items: { $ref: '#/components/schemas/CatalogId' } }
+        album: { type: string }
+        albumMbid: { $ref: '#/components/schemas/CatalogId' }
+        version: { type: string }
+        durationMs: { type: integer, minimum: 1 }
+        releaseDate: { type: string, description: 'Year, year-month or full release date.' }
+        trackId: { type: integer, minimum: 1, format: int64, description: Verified personal Library copy only. }
+        sourceId: { $ref: '#/components/schemas/CatalogId' }
+        canSave: { type: boolean }
+        reason: { type: string }
+    CatalogSource:
+      type: object
+      required: [provider, match, sourceId, canSave]
+      properties:
+        provider: { type: string, enum: [library, catalog, youtube, soundcloud] }
+        match: { type: string, enum: [owned, authorized, linked, candidate] }
+        sourceId: { $ref: '#/components/schemas/CatalogId' }
+        trackId: { type: integer, minimum: 1, format: int64 }
+        url: { type: string, format: uri, description: External link for deliberate inspection only. }
+        uploadTitle: { type: string, maxLength: 256, description: Original public provider title when available. }
+        uploader: { type: string, maxLength: 256, description: 'Provider channel name, not a catalog credit.' }
+        durationMs: { type: integer, minimum: 1, description: 'Reported upload length, never a byte authorization.' }
+        canSave: { type: boolean }
+
     # ========================================================================
     # Auth Schemas
     # ========================================================================

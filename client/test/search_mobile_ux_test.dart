@@ -19,7 +19,9 @@ import 'package:url_launcher_platform_interface/url_launcher_platform_interface.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+  setUp(() => FlutterSecureStorage.setMockInitialValues({
+        'access_token:${ApiClient.baseUrl}': 'fixture',
+      }));
 
   Future<_SearchAdapter> pumpSearch(
     WidgetTester tester, {
@@ -46,6 +48,7 @@ void main() {
       ),
     );
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 10)); // Catalog miss.
     return searchAdapter;
   }
 
@@ -60,7 +63,7 @@ void main() {
   }
 
   testWidgets(
-      'Song is the default tab and catalog sources stay in response order',
+      'old servers keep Song as default with provider sources in response order',
       (tester) async {
     await pumpSearch(tester);
     expect(
@@ -164,6 +167,9 @@ class _SearchAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
+    if (options.path.startsWith('/catalog/')) {
+      return ResponseBody.fromString('404 page not found\n', 404);
+    }
     if (options.method == 'POST' && options.path == '/source-selections') {
       sourceSelectionRequests.add(
         Map<String, dynamic>.from(options.data as Map),

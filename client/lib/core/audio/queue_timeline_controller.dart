@@ -85,6 +85,7 @@ class BorrowedMixPreviewQueue {
     required MixSession session,
     required List<int> playOrder,
     required PlaybackSnapshot cursor,
+    required bool replayAtEnd,
     required bool shuffleEnabled,
     required LoopMode loopMode,
     required bool deferredDefaultAdoption,
@@ -96,6 +97,7 @@ class BorrowedMixPreviewQueue {
         _session = session,
         _playOrder = playOrder,
         _cursor = cursor,
+        _replayAtEnd = replayAtEnd,
         _shuffleEnabled = shuffleEnabled,
         _loopMode = loopMode,
         _deferredDefaultAdoption = deferredDefaultAdoption,
@@ -108,6 +110,8 @@ class BorrowedMixPreviewQueue {
   final MixSession _session;
   final List<int> _playOrder;
   final PlaybackSnapshot _cursor;
+  // The command may already have dismissed the continuation indicator.
+  final bool _replayAtEnd;
   final bool _shuffleEnabled;
   final LoopMode _loopMode;
   final bool _deferredDefaultAdoption;
@@ -115,6 +119,9 @@ class BorrowedMixPreviewQueue {
   final bool _wasPreviewQueue;
 
   bool get wasPlaying => _cursor.playing;
+  List<MediaItem> manualCarryOver() =>
+      unplayedManualItems(_queue, _cursor.currentQueueIndex,
+          playOrder: _shuffleEnabled ? _playOrder : null);
   bool get hasNewOrdinaryEdit =>
       _ordinaryEditRevision != _owner._ordinaryEditRevision;
   bool get signedSourcesCurrent => _queue
@@ -142,10 +149,8 @@ class QueueTimelineController {
       {math.Random? shuffleRandom, int radioSeedCapacity = 0})
       : _shuffleRandom = shuffleRandom ?? math.Random() {
     _bind();
-    if (radioSeedCapacity > 0) {
-      _subscriptions.add(_engine.ordinaryPlaybackAdvances.listen(
-          (advance) => _recordRadioAdvance(advance, radioSeedCapacity)));
-    }
+    _subscriptions.add(_engine.ordinaryPlaybackAdvances
+        .listen((advance) => _recordRadioAdvance(advance, radioSeedCapacity)));
   }
 
   final PlaybackEngine _engine;
@@ -186,6 +191,9 @@ class QueueTimelineController {
       StreamController<Object>.broadcast();
   final _queueRetirements = StreamController<int>.broadcast(sync: true);
   _QueueExhaustion? _exhaustion;
+  // The clock reports advances synchronously, but delivers completion later.
+  // A command in that gap must still be able to veto automatic Catalog play.
+  MixSession? _discoveryEnd;
   int _continuationRevision = 0;
 
   bool _disposed = false;
@@ -205,6 +213,20 @@ class QueueTimelineController {
       event.selectionRevision == _selectionRevision &&
       _currentCue()?.queueItemId == event.queueItemId;
 
+  /// A signed DJ cutoff can also earn Library radio, but must never open
+  /// Catalog listening, even after its signed lease has been released.
+  bool isCurrentDiscoveryExhaustion(Object event) =>
+      isCurrentRadioExhaustion(event) &&
+      identical(_discoveryEnd, _session) &&
+      _session.continuationAllowed &&
+      !_session.hasExplicitPlacements &&
+      (!_isMixPreviewQueue || _currentClip()?.catalogAudio != null) &&
+      _loopMode == LoopMode.off &&
+      _playOrder.lastOrNull == _currentIndex &&
+      _signedStaging == null &&
+      !_engine.hasSignedQueueLease &&
+      !_engine.usesNativeBackend;
+
   void beginContinuation(Object event, {bool radio = false}) {
     if (!isCurrentExhaustion(event)) return;
     _exhaustion!.radio = radio;
@@ -214,6 +236,7 @@ class QueueTimelineController {
 
   void finishContinuation(Object event) {
     if (!isCurrentExhaustion(event)) return;
+    _discoveryEnd = null;
     if (_exhaustion!.radio && !isCurrentRadioExhaustion(event)) {
       cancelContinuation();
       return;
@@ -229,6 +252,7 @@ class QueueTimelineController {
   }
 
   void _retireContinuation() {
+    _discoveryEnd = null;
     _exhaustion = null;
     _continuationRevision++;
     _continuationDisposition = ContinuationDisposition.none;
@@ -332,6 +356,7 @@ class QueueTimelineController {
     required bool Function() transportCurrent,
   }) async {
     if (_disposed || _signedStaging != null) return false;
+    _discoveryEnd = null;
     ++_signedSelectionRevision;
     final revision = _signedCommandRevision;
     final staging = _stageSignedQueue(prepare, ownerCurrent,
@@ -746,6 +771,8 @@ class QueueTimelineController {
         _engine.isPreparingQueueContinuation) {
       return;
     }
+    final atEnd = advance.toMs == _engine.durationMs;
+    if (capacity <= 0 && !atEnd) return;
     // Credit the occurrence sounding at the start of the sampled interval only.
     // A coarse tick can cross other cues without identifying their playback.
     final clip = _engine.model.dominantClipAt(advance.fromMs);
@@ -757,6 +784,15 @@ class QueueTimelineController {
             clip.sourcePositionAt(advance.fromMs)) {
       return;
     }
+    if (atEnd &&
+        clip.timelineEndMs == advance.toMs &&
+        _cueTimeline.cues.lastOrNull?.queueItemId == occurrence &&
+        _loopMode == LoopMode.off &&
+        !_engine.hasSignedQueueLease &&
+        _engine.pool.startedForAdvance(clip)) {
+      _discoveryEnd = _session;
+    }
+    if (capacity <= 0) return;
     if (_radioSeedIncarnation != _queueIncarnation) {
       _radioSeedOccurrences.clear();
       _radioSeedIncarnation = _queueIncarnation;
@@ -824,6 +860,9 @@ class QueueTimelineController {
       : null;
 
   List<MediaItem> get queue => _queue;
+  List<MediaItem> manualCarryOver() =>
+      unplayedManualItems(_queue, _currentIndex,
+          playOrder: _shuffleEnabled ? _playOrder : null);
   int? get currentIndex => _currentIndex;
   MediaItem? get currentMediaItem => _currentMediaItemSubject.valueOrNull;
   bool get shuffleEnabled => _shuffleEnabled;
@@ -896,6 +935,8 @@ class QueueTimelineController {
             session: _session,
             playOrder: List.unmodifiable(_playOrder),
             cursor: snapshot,
+            replayAtEnd: _eofRenewalReplay != null &&
+                _ownsEofRenewalReplay(_eofRenewalReplay!),
             shuffleEnabled: _shuffleEnabled,
             loopMode: _loopMode,
             deferredDefaultAdoption: _deferredLegacyDefaultCrossfadeAdoption,
@@ -980,6 +1021,29 @@ class QueueTimelineController {
       ),
       admission: (isCurrent: current, refused: false),
     );
+  }
+
+  /// A full catalog song borrows the queue like a seam, but requires the
+  /// selected decoder's Load acknowledgement before publishing the new row.
+  Future<bool> installCatalogSong(
+    MediaItem item, {
+    required bool Function() guard,
+    required void Function(int incarnation) onInstall,
+  }) {
+    bool current() =>
+        guard() &&
+        catalogAudioForItem(item)?.available == true &&
+        !_engine.usesNativeBackend &&
+        !_engine.hasSignedQueueLease &&
+        !_engine.isPlaying;
+    return _enqueueCommand(
+        () => _setQueue([item],
+            isMixPreview: true,
+            measuredHandback: true,
+            renewalCanLoad: current,
+            renewalCanPublish: current,
+            onPreviewInstall: onInstall),
+        admission: (isCurrent: current, refused: false));
   }
 
   /// Install or clear a transient preview and deliver its exact receipt before
@@ -1622,6 +1686,14 @@ class QueueTimelineController {
               cue == null ? ProcessingState.idle : ProcessingState.ready;
           if (_engine.usesNativeBackend) _admittedPreparedClock = _engine.clock;
           _positionEofTraversal(targetMs);
+          // The parked cursor is at a half-open end. Keep it paused there,
+          // but let a subsequent explicit Play (or URL renewal) replay it.
+          if (cue != null &&
+              targetMs == nextModel.durationMs &&
+              handback.queue._replayAtEnd) {
+            _processingState = ProcessingState.completed;
+            _eofRenewalReplay = _captureEofRenewalReplay(cue);
+          }
           _restoredPausedPositionMs = _engine.positionMs;
           _settleCheckpointGeometry();
           _nativeCandidatePending = false;
@@ -1662,14 +1734,24 @@ class QueueTimelineController {
       _authoredSourceTrial = !nextSession.continuationAllowed;
       var published = false;
       try {
-        cancelContinuation();
+        // A Catalog trial must keep the earned end cancellable through Load.
+        // Only its accepted replacement consumes that end.
+        if (onPreviewInstall == null) cancelContinuation();
         bool canPublish() => !_disposed && renewalCanPublish();
         void publish() {
+          if (onPreviewInstall != null) _retireContinuation();
           installQueue(retainsOrdinarySource: false);
           _currentIndex = requestedInitialIndex;
           _cueTimeline = nextTimeline;
           _processingState = ProcessingState.ready;
           _settleCheckpointGeometry();
+          if (onPreviewInstall != null) {
+            _shuffleEnabled = false;
+            _loopMode = LoopMode.off;
+            _positionEofTraversal(targetMs);
+            onPreviewInstall(_queueIncarnation);
+            _queueRetirements.add(retiredIncarnation);
+          }
           published = true;
           _authoredSourceTrial = false;
           _suppressPositionSync = false;
@@ -1702,17 +1784,19 @@ class QueueTimelineController {
           // rollback. Keep earned placement only if the pool has restored
           // the incumbent and retired every trial assignment. The original
           // error propagates unchanged; no Play authority survives.
-          if (!replayRenewal ||
-              _engine.activeVoiceCount != 0 ||
-              !_ownsEofRenewalReplay(earnedEof)) {
-            _eofRenewalReplay = null;
-          }
+          final restoredEnd = (replayRenewal || onPreviewInstall != null) &&
+              earnedEof != null &&
+              _engine.activeVoiceCount == 0 &&
+              _ownsEofRenewalReplay(earnedEof);
+          if (!restoredEnd) _eofRenewalReplay = null;
           // Candidate failure did not replace the old Queue, but its renderer
           // assignments were retired. Never revive old transport/cue work.
           _sessionGeneration++;
           _queueSourceGeneration++;
           _playAlongQueueLifetime++;
-          _processingState = ProcessingState.idle;
+          _processingState = restoredEnd && onPreviewInstall != null
+              ? ProcessingState.completed
+              : ProcessingState.idle;
           _publishPosition(_engine.positionMs);
           _publishPlayerState();
         }
@@ -1931,6 +2015,9 @@ class QueueTimelineController {
       ({int nextIndex, bool Function() canPublish})? stagedContinuation,
       void Function()? beforeMutation}) async {
     if (items.isEmpty) return false;
+    if (catalogAudioForItem(snapshot.currentMediaItem) != null) {
+      throw StateError('Leave catalog listening before editing the queue');
+    }
     await start();
     final canInstall = stagedContinuation?.canPublish ?? guard;
     if (canInstall != null && !canInstall()) return false;
@@ -3174,6 +3261,7 @@ class QueueTimelineController {
   Future<T> _enqueueCommand<T>(Future<T> Function() command,
       {({bool Function() isCurrent, T refused})? admission,
       bool signedCommand = false,
+      bool completion = false,
       _SignedNextIntent? signedNext}) {
     if (_disposed) {
       return Future.error(StateError('Playback controller disposed'));
@@ -3189,7 +3277,10 @@ class QueueTimelineController {
     // A deliberate, unconditional transport command can retire a held
     // Activate now. Deferred source/transport work must first prove its owner
     // on this lane; an already stale admission may not even park the lease.
-    if (admission == null) parkForOrdinaryCommand();
+    if (admission == null) {
+      if (!completion) _discoveryEnd = null;
+      parkForOrdinaryCommand();
+    }
     final pendingNext = _signedNextIntent;
     if (admission == null && pendingNext != null) {
       pendingNext.canTransfer = identical(pendingNext, signedNext);
@@ -4058,7 +4149,7 @@ class QueueTimelineController {
         return;
       }
       await _handleClipCompleted(event);
-    });
+    }, completion: true);
   }
 
   Future<void> _handleClipCompleted(ClipCompletionEvent event) async {
@@ -4172,6 +4263,12 @@ class QueueTimelineController {
   void _positionEofTraversal(int targetMs) {
     _restoredPausedPositionMs = null;
     _eofTraversalRevision++;
+    // Explicit positioning retires both renewal placement and the ordinary
+    // Play rewind, even if the listener picked the exact same endpoint.
+    if (_eofRenewalReplay != null &&
+        _processingState == ProcessingState.completed) {
+      _processingState = ProcessingState.ready;
+    }
     _eofRenewalReplay = null;
     // A clock tick may report completion after an explicit endpoint seek.
     // It does not prove playback traversed to the endpoint.
@@ -4202,7 +4299,7 @@ class QueueTimelineController {
       }
       await _handleCompleted(
           ordinaryNaturalEnd: observedEof && _isStoppedAtEof(model, clock));
-    });
+    }, completion: true);
   }
 
   Future<void> _handleCompleted(

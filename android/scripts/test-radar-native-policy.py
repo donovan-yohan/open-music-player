@@ -42,6 +42,9 @@ for p in ['data/AccountSession.kt', 'data/Contracts.kt', 'data/catalog/Catalog.k
           'data/discovery/Discovery.kt', 'data/discovery/DiscoveryRepository.kt',
           'data/discovery/DiscoveryShortlist.kt', 'data/imports/Imports.kt']:
     emit(Path(p).name, source(p).replace('import kotlinx.serialization.json.*\n', ''))
+missing = Path(__file__).parent / 'fixtures/radar/NoCatalog.kt'
+inputs[str(missing)] = hashlib.sha256(missing.read_bytes()).hexdigest()
+emit(missing.name, missing.read_text())
 radar = source('data/discovery/ReleaseRadar.kt')
 emit('ReleaseRadar.kt', radar[:radar.index('/** Strict Go wire projection.')].replace('import kotlinx.serialization.json.*\n', ''))
 emit('RadarArtworkRoute.kt', 'package com.soundq.android.product.discovery\nimport java.util.concurrent.atomic.AtomicBoolean\n' +
@@ -54,7 +57,7 @@ class Graph(val discovery:DiscoveryRepository) {val mediaClient=Any();val api=Ho
 class HostPreviewApi {fun recordingPreviewSource(scope:com.soundq.android.data.AccountScope,id:com.soundq.android.data.catalog.RecordingMbid,valid:()->Boolean):com.soundq.android.data.imports.ImportSource?=error("Network is outside row wiring fixture")}
 object Dispatchers {var IO:CoroutineDispatcher=object:CoroutineDispatcher(){override fun dispatch(context:kotlin.coroutines.CoroutineContext,block:Runnable)=block.run()}}
 class ProductViewModel(val graph:Graph,val viewModelScope:CoroutineScope) {
-''' + '\n'.join(block(vm, '    fun ' + name) for name in ['loadReleaseRadar(', 'searchSources(', 'findReleaseSources(']) + '\n}\n')
+''' + block(vm, '    internal fun loadReleases(') + '\n' + '\n'.join(block(vm, '    fun ' + name) for name in ['loadReleaseRadar(', 'searchSources(', 'findReleaseSources(']) + '\n}\n')
 screen = source('product/discovery/DiscoverScreen.kt')
 lifecycle = block(screen, '    DisposableEffect(view,radarLifecycle,catalogDetails,radarShown)')
 presentation = block(screen, '            visibleRadarPage?.let {page->')
@@ -94,7 +97,7 @@ internal fun render(model:ProductViewModel,view:DiscoveryView?,full:Boolean=fals
  UI.rows.clear();UI.actions.clear();UI.messages.clear();UI.artwork.clear()
  if(catalogDetails!=null){UI.forget();return {null}}
  if(!radarActive||!radarShown||state.draft.text.isNotBlank()||radarSurfaceVisit==null)UI.forget()
-''' + surface + '\n if(state.draft.text.isBlank()) {\n' + presentation + '\n}\n return {rows.selected}\n}\n' + '''
+''' + surface + '\n if(state.draft.text.isBlank()) {\n val shown=state\n' + presentation + '\n}\n return {rows.selected}\n}\n' + '''
 fun invalidation(model:ProductViewModel,view:DiscoveryView?) {
  val radar=model.graph.discovery.radar.value
  val state=model.graph.discovery.state.value
@@ -142,8 +145,10 @@ assert 'radarFixtureAdmission' not in line
 assert 'items(page.songs.take(if(showRadarCollection)20 else 5)' in presentation
 assert 'RadarArtwork(model.graph.mediaClient,repository,view,page,song,draft,radarSurfaceOwner,fullList=fullRadarScroll.takeIf {showRadarCollection})' in presentation
 # Full normal text-change/debounce/submit owners stay in the delivered source.
-assert 'val changed=next.text!=editor.text;editor=next;if(changed){rows.renew();view?.let {repository.edit(it,next.text)}}' in screen
-assert 'LaunchedEffect(view,state.draft) {' in screen and 'delay(350)' in screen
+assert 'val changed=next.text!=editor.text;editor=next;if(changed){indexRows?.clear();rows.renew();view?.let {repository.edit(it,next.text)}}' in screen
+debounce = block(screen, '    LaunchedEffect(view,state.draft)')
+assert 'delay(when {' in debounce and '!state.catalogFirst -> 350L' in debounce
+assert 'draft.text.length == 1 -> 150L' in debounce and 'else -> CATALOG_TYPING_PAUSE_MS' in debounce
 assert 'if(latest.draft===draft&&latest.phase==DiscoveryPhase.Idle)model.searchSources(route,draft)' in screen
 emit('HttpUrl.kt', '''package okhttp3
 class HttpUrl(private val uri:java.net.URI) {
@@ -250,7 +255,7 @@ class HostRows {
  fun pending(song:RadarSong)=false
  val adding=false
  fun importing(song:RadarSong,import:SoundQRowImport)=import
- fun preview(view:DiscoveryView,song:RadarSong,title:String,artist:String,current:()->Boolean,source:(()->Boolean)->com.soundq.android.data.imports.ImportSource?) {
+ fun preview(view:DiscoveryView,song:RadarSong,title:String,artist:String,artwork:String?,current:()->Boolean,source:(()->Boolean)->com.soundq.android.data.imports.ImportSource?) {
   if(current())selected=song
  }
  fun addRecording(view:DiscoveryView,intake:Any,song:RadarSong,current:()->Boolean){if(current())error("Write outside row wiring fixture")}

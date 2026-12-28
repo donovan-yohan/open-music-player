@@ -10,6 +10,9 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/api/api_client.dart';
+import '../../core/api/catalog_api.dart';
+import '../discovery/catalog_browser.dart';
+import '../discovery/catalog_rows.dart';
 import '../../core/storage/search_history.dart';
 import '../../shared/widgets/recent_searches.dart';
 import '../../core/commands/search_focus_controller.dart';
@@ -69,6 +72,25 @@ class _SearchScreenState extends State<SearchScreen> {
   Timer? _researchPollTimer;
 
   late DiscoveryService _discoveryService;
+  late CatalogApi _catalog;
+  ApiClient? _client;
+  CancelToken? _uploadRequest;
+  FutureOr<CatalogPage?> _firstPage;
+  bool _uploads = false, _legacy = false, _blankUnavailable = false;
+
+  void _resetOwner() {
+    if (!mounted) return;
+    _debounceTimer?.cancel();
+    _queryController.clear();
+    _catalog = CatalogApi(_client!);
+    _resetSearch();
+    _resetAssist();
+    _assistMode = false;
+    _blankUnavailable = false;
+    _pendingCandidateKeys.clear();
+    setState(() {});
+  }
+
   late ResearchJobService _researchService;
   bool _didPrimeQueue = false;
   bool _isPollingQueue = false;
@@ -111,7 +133,16 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _discoveryService = DiscoveryService(context.read<ApiClient>());
+    final api = context.watch<ApiClient>();
+    if (!identical(_client, api)) {
+      final previous = _client;
+      previous?.authSessionChanges.removeListener(_resetOwner);
+      _client = api;
+      _catalog = CatalogApi(api);
+      api.authSessionChanges.addListener(_resetOwner);
+      if (previous != null) _resetOwner();
+    }
+    _discoveryService = DiscoveryService(api);
     _researchService =
         widget.researchService ?? ResearchService(context.read<ApiClient>());
     if (!_didPrimeQueue) {
@@ -128,6 +159,8 @@ class _SearchScreenState extends State<SearchScreen> {
     _debounceTimer?.cancel();
     _pollTimer?.cancel();
     _researchPollTimer?.cancel();
+    _client?.authSessionChanges.removeListener(_resetOwner);
+    _uploadRequest?.cancel();
     widget.commandFocusController?.unregister(_queryFocusNode);
     _queryFocusNode.dispose();
     _queryController.dispose();
@@ -149,67 +182,96 @@ class _SearchScreenState extends State<SearchScreen> {
     }
 
     final next = value.trim();
+    if (next == _query && next.isNotEmpty) return;
     _debounceTimer?.cancel();
-    if (next.isEmpty) {
-      setState(_resetSearch);
-      return;
-    }
-
-    setState(() {});
-    _debounceTimer = Timer(const Duration(milliseconds: 350), () {
-      if (next == _query) return;
+    setState(_resetSearch);
+    if (next.isEmpty) return;
+    final visit = _searchRequestSerial;
+    // The local index can answer as the listener types. Preserve the longer
+    // pause for first-letter drafts and old servers that consult providers.
+    final delay = _catalog.indexed
+        ? CatalogBrowser.typingPause(next)
+        : const Duration(milliseconds: 350);
+    _debounceTimer = Timer(delay, () {
+      if (!mounted ||
+          visit != _searchRequestSerial ||
+          _queryController.text.trim() != next) {
+        return;
+      }
       _runSearch(query: next);
     });
   }
 
-  Future<void> _runSearch({String? query}) async {
-    final searchText = (query ?? _queryController.text).trim();
+  Future<void> _runSearch(
+      {String? query, bool uploads = false, bool legacy = false}) async {
+    final text = (query ?? _queryController.text).trim();
     _debounceTimer?.cancel();
-    final requestId = ++_searchRequestSerial;
-
-    if (searchText.isEmpty) {
+    if (text.isEmpty) {
+      setState(_resetSearch);
+      return;
+    }
+    final catalog = _catalog;
+    if (!catalog.isCurrent) return;
+    if (!uploads) {
+      if (_query == text && !_uploads) return;
       setState(() {
-        _clearSourceSelectionStatus();
-        _query = '';
-        _response = null;
-        _searchError = null;
-        _isSearching = false;
+        _resetSearch();
+        _query = text;
+        if (text.runes.length <= 160) {
+          final visit = _searchRequestSerial;
+          final token = _uploadRequest = CancelToken();
+          bool active() =>
+              mounted &&
+              visit == _searchRequestSerial &&
+              catalog.isCurrent &&
+              _queryController.text.trim() == text;
+          // Dispatch at the debounce boundary rather than a frame later. Only
+          // this unavailable first search may downgrade to an older server.
+          _firstPage = catalog
+              .browse(query: text, cancel: token, current: active)
+              .then<CatalogPage?>((page) {
+            // If the reply beats the next build, render it immediately. A
+            // browser already on screen is awaiting the same future.
+            if (active()) _firstPage = page;
+            return page;
+          }, onError: (Object error) {
+            if (active() && catalog.missingIndex(error)) {
+              unawaited(_runSearch(query: text, uploads: true, legacy: true));
+            }
+            return null;
+          });
+        }
       });
       return;
     }
-
+    _uploadRequest?.cancel();
+    final cancel = _uploadRequest = CancelToken();
+    final request = ++_searchRequestSerial;
+    bool current() =>
+        mounted &&
+        catalog.isCurrent &&
+        identical(catalog, _catalog) &&
+        request == _searchRequestSerial &&
+        _queryController.text.trim() == text;
     setState(() {
       _clearSourceSelectionStatus();
-      _query = searchText;
+      _query = text;
+      _uploads = true;
+      _legacy = legacy;
       _isSearching = true;
       _searchError = null;
+      _response = null;
     });
-
     try {
-      final response = await _discoveryService.search(searchText);
-      if (!mounted ||
-          requestId != _searchRequestSerial ||
-          _query != searchText) {
-        return;
-      }
-      setState(() {
-        _response = response;
-      });
+      final result = await catalog.client.inAuthSession(
+          catalog.scope,
+          () =>
+              _discoveryService.search(text, current: current, cancel: cancel));
+      if (current()) setState(() => _response = result);
     } catch (error) {
-      if (!mounted ||
-          requestId != _searchRequestSerial ||
-          _query != searchText) {
-        return;
-      }
-      setState(() {
-        _searchError = _friendlyApiError(error);
-      });
+      if (current()) setState(() => _searchError = _friendlyApiError(error));
     } finally {
-      if (mounted && requestId == _searchRequestSerial) {
-        setState(() {
-          _isSearching = false;
-        });
-      }
+      if (current()) setState(() => _isSearching = false);
     }
   }
 
@@ -242,6 +304,11 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _resetSearch() {
+    _uploads = false;
+    _legacy = false;
+    _firstPage = null;
+    _uploadRequest?.cancel();
+    _uploadRequest = null;
     _clearSourceSelectionStatus();
     _searchRequestSerial++;
     _response = null;
@@ -262,7 +329,12 @@ class _SearchScreenState extends State<SearchScreen> {
         _resetAssist();
       });
     }
-    _runSearch(query: text);
+    final link = Uri.tryParse(text);
+    _runSearch(
+        query: text,
+        uploads: link != null &&
+            ['http', 'https'].contains(link.scheme) &&
+            link.host.isNotEmpty);
   }
 
   void _triggerAssist() {
@@ -892,62 +964,117 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final queueProvider = context.watch<QueueProvider>();
-    final queueAvailable = !queueProvider.queueServiceDisabled;
-
+    final queue = context.watch<QueueProvider>();
+    final showLegacy = _assistMode ||
+        _uploads ||
+        (_query.isEmpty && _blankUnavailable && !_catalog.indexed);
+    final catalog = _catalog;
+    final query = _query;
+    final visit = _searchRequestSerial;
+    bool current() =>
+        mounted &&
+        identical(catalog, _catalog) &&
+        catalog.isCurrent &&
+        visit == _searchRequestSerial &&
+        !_assistMode &&
+        !_uploads &&
+        _queryController.text.trim() == query;
+    final pending = !_assistMode && query != _queryController.text.trim();
     return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          'Discover',
-          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-        ),
-        actions: queueAvailable
-            ? [
+        appBar: AppBar(
+            title: const Text('Discover',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+            actions: [
+              if (showLegacy && !queue.queueServiceDisabled)
                 IconButton(
-                  tooltip: 'Refresh queue status',
-                  onPressed: () => _refreshQueue(force: true),
-                  icon: const Icon(Icons.refresh),
-                ),
-              ]
-            : const [],
-      ),
-      body: RefreshIndicator(
+                    tooltip: 'Refresh queue status',
+                    onPressed: () => _refreshQueue(force: true),
+                    icon: const Icon(Icons.refresh))
+            ]),
+        body: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: Column(children: [
+                _buildSearchBox(),
+                RecentSearches(
+                    controller: _queryController,
+                    focusNode: _queryFocusNode,
+                    store: _history,
+                    onSelected: (query) {
+                      _queryController.text = query;
+                      _queryController.selection =
+                          TextSelection.collapsed(offset: query.length);
+                      _queryFocusNode.unfocus();
+                      _onSubmit(query);
+                    }),
+              ])),
+          Expanded(
+              child: !catalog.isCurrent
+                  ? const CatalogNotice('Sign in again')
+                  : pending
+                      ? const CatalogLoading()
+                      : showLegacy
+                          ? _legacyResults(queue)
+                          : query.runes.length > 160
+                              ? const CatalogNotice(
+                                  'Search with up to 160 characters')
+                              : CatalogBrowser(
+                                  key: ValueKey((catalog, query, visit)),
+                                  catalog: catalog,
+                                  query: query,
+                                  current: current,
+                                  firstPage: _firstPage,
+                                  openOriginal: widget.externalUrlLauncher,
+                                  onOtherUploads: () {
+                                    if (current()) _runSearch(uploads: true);
+                                  },
+                                  onUnavailable: query.isNotEmpty
+                                      ? null
+                                      : () {
+                                          if (current() && !catalog.indexed) {
+                                            setState(
+                                                () => _blankUnavailable = true);
+                                          }
+                                        })),
+        ]));
+  }
+
+  Widget _legacyResults(QueueProvider queue) {
+    final available = !queue.queueServiceDisabled;
+    return RefreshIndicator(
         onRefresh: () async {
           await Future.wait([
             if (_assistMode && _askedPrompt.isNotEmpty)
               _runAssist(prompt: _askedPrompt)
-            else if (!_assistMode && _query.isNotEmpty)
-              _runSearch(),
-            if (queueAvailable) _refreshQueue(force: true),
+            else if (_query.isNotEmpty)
+              _runSearch(uploads: true, legacy: _legacy),
+            if (available) _refreshQueue(force: true),
           ]);
         },
         child: ListView(
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 112),
-          children: [
-            _buildSearchBox(),
-            RecentSearches(
-              controller: _queryController,
-              focusNode: _queryFocusNode,
-              store: _history,
-              onSelected: (query) {
-                _queryController.text = query;
-                _queryController.selection =
-                    TextSelection.collapsed(offset: query.length);
-                _queryFocusNode.unfocus();
-                _onSubmit(query);
-              },
-            ),
-            const SizedBox(height: 6),
-            _buildResultTabs(),
-            const SizedBox(height: 6),
-            ..._buildCatalogBody(queueProvider),
-            const SizedBox(height: 16),
-            if (queueAvailable) _buildQueueAffordance(queueProvider),
-          ],
-        ),
-      ),
-    );
+            key: const ValueKey('discover_uploads'),
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 112),
+            children: [
+              if (!_assistMode && _legacy)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Text('Catalog unavailable · Searching uploads',
+                      style: Theme.of(context).textTheme.bodySmall),
+                ),
+              if (_uploads && !_legacy)
+                Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                        onPressed: () => _runSearch(),
+                        icon: const Icon(Icons.arrow_back),
+                        label: const Text('Back to catalog'))),
+              _buildResultTabs(),
+              const SizedBox(height: 6),
+              if (_assistMode || _query.isNotEmpty) ..._buildCatalogBody(queue),
+              const SizedBox(height: 16),
+              if (available) _buildQueueAffordance(queue),
+            ]));
   }
 
   List<Widget> _buildCatalogBody(QueueProvider queueProvider) {
@@ -978,7 +1105,9 @@ class _SearchScreenState extends State<SearchScreen> {
 
   List<Widget> _buildSearchModeBody(QueueProvider queueProvider) {
     return [
-      if (_searchError != null) _buildErrorCard(_searchError!, _runSearch),
+      if (_searchError != null)
+        _buildErrorCard(
+            _searchError!, () => _runSearch(uploads: true, legacy: _legacy)),
       if (_sourceSelectionStatus != null) _buildSourceSelectionStatus(),
       if (_response != null) _buildProviderRow(_response!.providers),
       const SizedBox(height: 12),
@@ -1027,8 +1156,7 @@ class _SearchScreenState extends State<SearchScreen> {
       onChanged: _onQueryChanged,
       onSubmitted: _onSubmit,
       decoration: InputDecoration(
-        labelText: 'Discover songs, artists, albums',
-        hintText: 'iPod Touch, Ninajirachi, live set...',
+        hintText: 'Search songs, artists and albums',
         prefixIcon: const Icon(Icons.travel_explore),
         suffixIcon: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1051,7 +1179,7 @@ class _SearchScreenState extends State<SearchScreen> {
           ],
         ),
         suffixIconConstraints: const BoxConstraints(minWidth: 48),
-        border: const OutlineInputBorder(),
+        border: const OutlineInputBorder(borderRadius: BorderRadius.zero),
       ),
     );
   }

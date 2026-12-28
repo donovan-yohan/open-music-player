@@ -19,6 +19,8 @@ import '../../core/providers/settings_provider.dart';
 import '../../core/services/library_service.dart';
 import '../../core/services/playlist_service.dart';
 import '../../core/api/api_client.dart';
+import '../../core/api/catalog_api.dart';
+import 'catalog_suggestions.dart';
 import '../../core/api/radio_recommendations.dart';
 import '../../models/mix_plan.dart';
 import '../../models/nearby_tracks.dart';
@@ -137,12 +139,15 @@ class _PlaylistDetail extends StatefulWidget {
 
 class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
   late final int _playlistId = widget.screen.playlistId;
-  late final ApiClient _api = ApiClient(storage: SecureStorage());
+  late final ApiClient _api =
+      context.read<ApiClient?>() ?? ApiClient(storage: SecureStorage());
   late final PlaylistService _playlistService =
       widget.screen.playlistService ?? PlaylistService(api: _api);
   late AuthSessionScope _detailScope;
   int _loadGeneration = 0;
   Playlist? _radioPlaylist;
+  CatalogPlaylist? _suggestions;
+  Object? _suggestionsVisit;
   int? _addingRadioTrack;
 
   late final LibraryService _libraryService =
@@ -530,6 +535,8 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     final scope = _detailScope = _api.captureRequestAuthSession();
     setState(() {
       _radioPlaylist = null;
+      _suggestionsVisit = null;
+      _suggestions = null;
       _isLoading = true;
       _error = null;
     });
@@ -1410,6 +1417,19 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     );
   }
 
+  CatalogPlaylist? _suggestionsFor(
+          Playlist playlist, AuthSessionScope scope, Object visit) =>
+      CatalogApi(_api).privatePlaylist(
+          playlist,
+          scope,
+          () =>
+              mounted &&
+              !_isLoading &&
+              identical(_playlist, playlist) &&
+              playlist.id == _playlistId &&
+              identical(_detailScope, scope) &&
+              identical(_suggestionsVisit, visit));
+
   Widget _buildHeader() {
     final playlist = _playlist!;
     final scope = _detailScope;
@@ -1421,6 +1441,12 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
         playlist.id == _playlistId &&
         identical(scope, _detailScope);
     bool radioOpen() => ownsPlaylist() && identical(_radioPlaylist, playlist);
+    final suggestions = _suggestions;
+    final open = suggestions != null &&
+        suggestions.isCurrent &&
+        identical(suggestions.playlist, playlist);
+    bool ownsSuggestions() =>
+        ownsPlaylist() && identical(_suggestions, suggestions) && open;
     final theme = Theme.of(context);
     final desktop = MediaQuery.sizeOf(context).width >= 960;
     final utilities = <Widget>[
@@ -1435,12 +1461,38 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
                 ? null
                 : () {
                     if (ownsPlaylist() && _addingRadioTrack == null) {
-                      setState(
-                          () => _radioPlaylist = radioOpen() ? null : playlist);
+                      setState(() {
+                        _suggestionsVisit = null;
+                        _suggestions = null;
+                        _radioPlaylist = radioOpen() ? null : playlist;
+                      });
                     }
                   },
             icon: Icon(radioOpen() ? Icons.close : Icons.sensors),
             label: const Text('Song radio')),
+      if (_hasPlayableTracks &&
+          ownsPlaylist() &&
+          playlist.canManage &&
+          !playlist.isPublic)
+        TextButton.icon(
+            onPressed: _addingRadioTrack != null
+                ? null
+                : () {
+                    if (!ownsPlaylist()) return;
+                    setState(() {
+                      _radioPlaylist = null;
+                      if (open) {
+                        _suggestionsVisit = null;
+                        _suggestions = null;
+                        return;
+                      }
+                      final visit = Object();
+                      _suggestionsVisit = visit;
+                      _suggestions = _suggestionsFor(playlist, scope, visit);
+                    });
+                  },
+            icon: Icon(open ? Icons.close : Icons.playlist_add),
+            label: const Text('Similar songs')),
     ];
     final content = Padding(
       padding: const EdgeInsets.all(16),
@@ -1517,6 +1569,26 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     final header =
         Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       content,
+      if (open)
+        CatalogSuggestions(
+            key: ObjectKey(_suggestionsVisit),
+            api: CatalogApi(_api),
+            target: suggestions,
+            onAdded: (result) {
+              final updated = result.playlist;
+              if (updated == null ||
+                  !ownsSuggestions() ||
+                  updated.id != playlist.id) {
+                return;
+              }
+              setState(() {
+                _playlist = updated;
+                _suggestions =
+                    _suggestionsFor(updated, scope, _suggestionsVisit!);
+                _mixEnabled = false;
+                _mixPlan = null;
+              });
+            }),
       if (radioOpen())
         SongRadioPanel(
             key: ObjectKey(playlist),

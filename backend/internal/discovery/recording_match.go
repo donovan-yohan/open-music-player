@@ -3,8 +3,10 @@ package discovery
 import (
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -16,9 +18,13 @@ const (
 	// one tap reads them together instead of queueing a second round.
 	recordingMatchLimit     = 4
 	recordingMatchTolerance = 3000 // milliseconds
+	// Two YouTube surfaces and one SoundCloud search. Do not ask for more
+	// results to replace duplicates or misses.
+	maxRecordingCandidates = 3 * recordingMatchLimit
 )
 
 var (
+	versionLabel = regexp.MustCompile(`(?i)(?:\s+[-–—|]\s+|[(\[【])[^()\[\]】]*\b(?:edit|version|remaster(?:ed)?|live|cover|remix|mix|instrumental|acoustic|karaoke|demo|alternate|dub|mono|stereo|clean|explicit|sped up|slowed|nightcore|reprise|take)\b`)
 	// These describe the upload, not the performance. Any other suffix, such as
 	// Live, Sped Up or a remix credit, stays in the title and prevents a match.
 	uploadSuffix  = regexp.MustCompile(`(?i)\s*[(\[]\s*(?:official\s+)?(?:music\s+video|lyrics?\s+video|video|audio|visuali[sz]er|lyrics?|m/?v|hd|hq|4k)\s*[)\]]`)
@@ -33,6 +39,81 @@ type RecordingFacts struct {
 	Title    string
 	Artists  []string
 	LengthMs int
+	Version  string // Nonempty disambiguation requires a direct MusicBrainz link.
+}
+
+// RecordingMatch is public display evidence. No provider payload, thumbnail,
+// credentials, player or acquisition capability survives this projection.
+type RecordingMatch struct {
+	URL, Title, Uploader string
+	DurationMs           int
+}
+
+func recordingLabel(value string) string {
+	if !utf8.ValidString(value) || strings.ContainsFunc(value, unicode.IsControl) {
+		return ""
+	}
+	return sanitizeBoundedField(value, 256)
+}
+
+// FindRecordingSources returns public candidates, never playback or save grants.
+// A version note or a labeled take requires an explicit link, not a title guess.
+func (s *Service) FindRecordingSources(ctx context.Context, facts RecordingFacts) (matches []RecordingMatch, partial bool) {
+	if facts.Version != "" || facts.LengthMs <= 0 || len(facts.Artists) == 0 || len(facts.Artists) > 128 || len(facts.Title) > 2048 {
+		return nil, false
+	}
+	for _, name := range facts.Artists {
+		if len(name) > 2048 {
+			return nil, false
+		}
+	}
+	query := facts.Artists[0] + " " + facts.Title
+	if len(query) > 512 || !utf8.ValidString(query) || strings.ContainsFunc(query, unicode.IsControl) || unsafeURLTextPattern.MatchString(query) ||
+		matchText(facts.Artists[0]) == "" || recordingTitle(facts.Title, creditedNames(facts.Artists)) == "" || versionLabel.MatchString(norm.NFKC.String(facts.Title)) {
+		return nil, false
+	}
+	providers := slices.DeleteFunc(s.normalizeRequestedProviders(nil), func(name string) bool {
+		return name != "youtube" && name != "soundcloud"
+	})
+	if len(providers) == 0 || ctx.Err() != nil {
+		return nil, true
+	}
+	found := s.SearchSources(ctx, query, providers, recordingMatchLimit)
+	partial = ctx.Err() != nil || found.partial
+
+	// Keep the existing exact preview-key checks, then collapse Music and
+	// ordinary YouTube aliases to the same public watch link as MusicBrainz.
+	var urls []string
+	ranks := make(map[string]int)
+	evidence := make(map[string]RecordingMatch)
+	for _, candidate := range found.Results[:min(len(found.Results), maxRecordingCandidates)] {
+		key, ok := canonicalEvidenceURL(preview.SourceKey(candidate.Provider, candidate.SourceURL))
+		if !ok {
+			continue
+		}
+		if candidate.Provider == "youtube" && candidate.SourceID != "" && strings.TrimPrefix(key, "https://www.youtube.com/watch?v=") != candidate.SourceID {
+			continue
+		}
+		rank := recordingMatchRank(facts, candidate)
+		previous, exists := ranks[key]
+		if rank > previous {
+			evidence[key] = RecordingMatch{URL: key, Title: recordingLabel(candidate.Title), Uploader: recordingLabel(candidate.Uploader), DurationMs: candidate.DurationMs}
+		}
+		if !exists {
+			urls = append(urls, key)
+		} else if previous == 0 || rank == 0 {
+			rank = 0 // Conflicting evidence for one upload rules it out on both surfaces.
+		} else {
+			rank = max(previous, rank)
+		}
+		ranks[key] = rank
+	}
+	urls = slices.DeleteFunc(urls, func(key string) bool { return ranks[key] == 0 })
+	slices.SortStableFunc(urls, func(a, b string) int { return ranks[b] - ranks[a] })
+	for _, key := range urls {
+		matches = append(matches, evidence[key])
+	}
+	return matches, partial
 }
 
 // FindRecordingSource searches providers for one catalog recording and returns
@@ -40,7 +121,7 @@ type RecordingFacts struct {
 // and length. A near miss is not returned: it may be a cover or another version.
 // The search returns what it has when ctx ends.
 func (s *Service) FindRecordingSource(ctx context.Context, facts RecordingFacts) string {
-	if matchText(facts.Title) == "" || facts.LengthMs <= 0 || len(facts.Artists) == 0 || matchText(facts.Artists[0]) == "" {
+	if facts.Version != "" || matchText(facts.Title) == "" || facts.LengthMs <= 0 || len(facts.Artists) == 0 || matchText(facts.Artists[0]) == "" {
 		return ""
 	}
 	found := s.SearchSources(ctx, facts.Artists[0]+" "+facts.Title, nil, recordingMatchLimit)
@@ -80,10 +161,15 @@ func recordingMatchRank(facts RecordingFacts, candidate Candidate) int {
 	}
 	// One video can carry a second title from another search surface, and only
 	// that one may say which version it is.
-	if other := metadataStringValue(candidate.Metadata, "duplicateSurfaceTitle"); other != "" {
-		if same, _ := titleMatches(facts, other, artist, names); !same {
-			return 0
+	for _, field := range []string{"duplicateSurfaceTitle", "track"} {
+		if other := metadataStringValue(candidate.Metadata, field); other != "" {
+			if same, _ := titleMatches(facts, other, artist, names); !same {
+				return 0
+			}
 		}
+	}
+	if credit := strings.TrimSpace(candidate.Artist); credit != "" && !creditsOnly(channelSuffix.ReplaceAllString(credit, ""), names) {
+		return 0
 	}
 	if creditsArtist(candidate.Artist, artist) || creditsArtist(candidate.Uploader, artist) {
 		return 2

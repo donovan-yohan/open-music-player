@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -128,6 +130,130 @@ type recordingSearchProvider struct {
 func (p recordingSearchProvider) Name() string { return p.name }
 func (p recordingSearchProvider) Search(ctx context.Context, query string, limit int) ([]Candidate, error) {
 	return p.search(ctx, query, limit)
+}
+
+func TestFindRecordingSourcesRanksExactPublicTracks(t *testing.T) {
+	facts := RecordingFacts{Title: "Signal", Artists: []string{"Singer", "Guest"}, LengthMs: 180000}
+	row := func(link, title, artist string) Candidate {
+		return Candidate{Provider: "youtube", SourceURL: link, Title: title, Artist: artist, DurationMs: 180000, Downloadable: true}
+	}
+	const a = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+	const b = "https://www.youtube.com/watch?v=bbbbbbbbbbb"
+	const c = "https://soundcloud.com/singer/signal"
+	const d = "https://www.youtube.com/watch?v=ddddddddddd"
+	const musicB = "https://music.youtube.com/watch?v=bbbbbbbbbbb"
+	sound := row(c+"?utm_source=fixture", "Signal", "Singer")
+	sound.Provider = "soundcloud"
+	sound.Uploader = "Singer Official"
+	wrongLength := row("https://www.youtube.com/watch?v=eeeeeeeeeee", "Signal", "Singer")
+	wrongLength.DurationMs = 183001
+	alternate := row("https://www.youtube.com/watch?v=fffffffffff", "Signal", "Singer")
+	alternate.Metadata = map[string]any{"duplicateSurfaceTitle": "Signal (Karaoke)"}
+	version := row("https://www.youtube.com/watch?v=ggggggggggg", "Signal", "Singer")
+	version.Metadata = map[string]any{"track": "Signal (Instrumental)"}
+	cover := row("https://www.youtube.com/watch?v=hhhhhhhhhhh", "Signal", "Cover band")
+	cover.Uploader = "Singer"
+	conflictingID := row(a, "Signal", "Singer")
+	conflictingID.SourceID = "bbbbbbbbbbb"
+	service := NewService(ServiceConfig{DefaultProviders: []string{"youtube", "soundcloud"}, Providers: []Provider{
+		recordingSearchProvider{"youtube", func(ctx context.Context, query string, limit int) ([]Candidate, error) {
+			if _, ok := ctx.Deadline(); !ok || query != "Singer Signal" || limit != 4 {
+				t.Errorf("deadline=%v query=%q limit=%d", ok, query, limit)
+			}
+			return []Candidate{
+				row(a, "Singer - Signal", ""), row(musicB+"&si=fixture", "Signal", "Singer"),
+				row(b, "Signal ft. Guest", "Singer"), row("https://youtu.be/ddddddddddd", "Signal (Official Audio)", "Singer"),
+			}, nil
+		}},
+		fakeProvider{name: "soundcloud", items: []Candidate{sound, sound}},
+	}})
+	got, partial := service.FindRecordingSources(t.Context(), facts)
+	if partial || !slices.EqualFunc(got, []string{b, d, c, a}, func(match RecordingMatch, key string) bool { return match.URL == key && match.DurationMs == 180000 }) || got[2].Uploader != "Singer Official" || got[2].Title != "Signal" {
+		t.Fatalf("ranked links=%v partial=%v", got, partial)
+	}
+	for _, bad := range []Candidate{
+		row(a, "Signal (Live)", "Singer"), row(a, "Signal (Remix)", "Singer"), wrongLength, alternate, version, cover, conflictingID,
+		row(a+"&list=playlist", "Signal", "Singer"), row(c, "Signal", "Singer"), row("https://invalid.test/song", "Signal", "Singer"),
+	} {
+		svc := NewService(ServiceConfig{Providers: []Provider{fakeProvider{name: "youtube", items: []Candidate{bad}}}})
+		if links, partial := svc.FindRecordingSources(t.Context(), facts); len(links) != 0 || partial {
+			t.Errorf("unexpected match for %+v: links=%v partial=%v", bad, links, partial)
+		}
+	}
+}
+
+func TestRecordingLabelIsBoundedDisplayText(t *testing.T) {
+	for _, bad := range []string{"https://example.invalid/note", "line\nfeed", "cookie: hidden", "abc\x00def"} {
+		if recordingLabel(bad) != "" {
+			t.Fatal("unsafe upload label")
+		}
+	}
+	if got := recordingLabel(strings.Repeat("声", 257)); got != strings.Repeat("声", 256) {
+		t.Fatal("UTF-8 label was split")
+	}
+}
+
+func TestFindRecordingSourcesDoesNotSearchVersionedOrUnusableFacts(t *testing.T) {
+	service := NewService(ServiceConfig{Providers: []Provider{recordingSearchProvider{"youtube", func(context.Context, string, int) ([]Candidate, error) {
+		t.Error("unexpected provider search")
+		return nil, nil
+	}}}})
+	for _, facts := range []RecordingFacts{
+		{Title: "Signal", Artists: []string{"Singer"}, LengthMs: 180000, Version: "live, 2020"},
+		{Title: "Signal", Artists: []string{"Singer"}, LengthMs: 180000, Version: "explicit"},
+		{Title: "Signal (Radio Edit)", Artists: []string{"Singer"}, LengthMs: 180000},
+		{Title: "Signal - Live", Artists: []string{"Singer"}, LengthMs: 180000},
+		{Title: "Signal", Artists: []string{"Singer"}},
+		{Title: "Signal", LengthMs: 180000},
+		{Title: "(Official Audio)", Artists: []string{"Singer"}, LengthMs: 180000},
+		{Title: "Signal\n", Artists: []string{"Singer"}, LengthMs: 180000},
+		{Title: strings.Repeat("x", 2049), Artists: []string{"Singer"}, LengthMs: 180000},
+	} {
+		if links, partial := service.FindRecordingSources(t.Context(), facts); len(links) != 0 || partial {
+			t.Fatalf("ineligible facts yielded links=%v partial=%v", links, partial)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if links, partial := service.FindRecordingSources(ctx, RecordingFacts{Title: "Signal", Artists: []string{"Singer"}, LengthMs: 180000}); len(links) != 0 || !partial {
+		t.Fatalf("canceled: links=%v partial=%v", links, partial)
+	}
+}
+
+func TestFindRecordingSourcesReportsPartialWithoutLosingEarlierMatches(t *testing.T) {
+	const watch = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+	facts := RecordingFacts{Title: "Live Forever", Artists: []string{"Singer"}, LengthMs: 180000}
+	good := Candidate{Provider: "youtube", SourceURL: watch, Title: facts.Title, Artist: "Singer", DurationMs: facts.LengthMs, Downloadable: true}
+	yt := fakeProvider{name: "youtube", items: []Candidate{good}}
+	for _, tc := range []struct {
+		name      string
+		providers []Provider
+	}{
+		{"provider timeout", []Provider{yt, fakeProvider{name: "soundcloud", delay: time.Minute}}},
+		{"one YouTube search failed", []Provider{newCombinedProvider("youtube", []Provider{yt, fakeProvider{name: "youtube", err: context.DeadlineExceeded}})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				service := NewService(ServiceConfig{Providers: tc.providers})
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				start := time.Now()
+				got, partial := service.FindRecordingSources(ctx, facts)
+				if !slices.Equal(got, []RecordingMatch{{URL: watch, Title: facts.Title, DurationMs: facts.LengthMs}}) || !partial || time.Since(start) > time.Second {
+					t.Fatalf("links=%v partial=%v after %s", got, partial, time.Since(start))
+				}
+			})
+		})
+	}
+	conflict := good
+	conflict.SourceURL = "https://music.youtube.com/watch?v=aaaaaaaaaaa"
+	conflict.Title = "Live Forever (Live)"
+	for _, rows := range [][]Candidate{{good, conflict}, {conflict, good}} {
+		service := NewService(ServiceConfig{Providers: []Provider{fakeProvider{name: "youtube", items: rows}}})
+		if got, partial := service.FindRecordingSources(t.Context(), facts); len(got) != 0 || partial {
+			t.Errorf("conflicting titles for the same video: links=%v partial=%v", got, partial)
+		}
+	}
 }
 
 func TestFindRecordingSourceKeepsAMatchWhenAnotherProviderStalls(t *testing.T) {

@@ -85,18 +85,28 @@ class SoundQLibraryService : MediaLibraryService() {
     private lateinit var continuation:ServiceLibraryContinuation
     private var radio: RadioTailDriver<AccountScope, NativeCallbackPlayer.NaturalSuccessorOwner, RadioRecommendation>? = null
     private var playbackWakeLock: android.os.PowerManager.WakeLock? = null
+    private var catalogListening: CatalogListening? = null
     private val previewHandoff = DiscoveryPreviewHandoff(::startDiscoveryPreview)
     private val parkedQueue get() = (player as? NativeCallbackPlayer)?.parkedQueue
     private fun ordinaryItems() = parkedQueue?.items ?: (0 until player.mediaItemCount).map(player::getMediaItemAt)
     private fun ordinaryIndex() = parkedQueue?.index ?: player.currentMediaItemIndex
     private fun ordinaryPosition() = parkedQueue?.position ?: player.currentPosition
 
+    private fun mayPreview(scope: AccountScope) = account?.let(graph.session::previewOwnerCurrent) == true &&
+        graph.session.previewOwnerCurrent(scope) && !transport.resolving && acceptedArrangement == null &&
+        player.currentMediaItem?.localConfiguration?.uri?.scheme !in setOf("soundqmix", "soundqarrangement") &&
+        !(player.mediaItemCount == 0 && pendingQueueRestore != null)
+
+    private fun playPreparedPreview() {
+        selectionEpoch++; pendingArrangement=null; graph.timeline.cancelAudition(); interruptions.command()
+        transport.selectionCommitted()
+        player.play()
+    }
+
     private suspend fun startDiscoveryPreview(scope: AccountScope, source: com.soundq.android.data.imports.ImportSource,
         title: String, artist: String, artwork: String?, current: PreviewLifetime): Boolean {
         val native = player as? NativeCallbackPlayer ?: return false
-        fun admitted() = current() && account?.let(graph.session::previewOwnerCurrent) == true && graph.session.previewOwnerCurrent(scope) && !transport.resolving &&
-            acceptedArrangement == null && player.currentMediaItem?.localConfiguration?.uri?.scheme !in setOf("soundqmix", "soundqarrangement") &&
-            !(player.mediaItemCount == 0 && pendingQueueRestore != null)
+        fun admitted() = current() && mayPreview(scope)
         if (!admitted()) return false
         val id = DISCOVERY_PREVIEW_PREFIX + UUID.randomUUID()
         val item = MediaItem.Builder().setMediaId(id).setUri(Uri.parse("soundqpreview://play/" + id.substringAfter(':')))
@@ -105,10 +115,8 @@ class SoundQLibraryService : MediaLibraryService() {
                 .setIsBrowsable(false).setIsPlayable(true).build()).build()
         radio?.retire()
         val input = graph.api.discoveryPreview(scope, source, current.wireCurrent)
-        if (!native.prepareDiscoveryPreview(item, input, scope, ::admitted)) return false
-        selectionEpoch++; pendingArrangement=null; graph.timeline.cancelAudition(); interruptions.command()
-        transport.selectionCommitted()
-        player.play()
+        if (!native.prepareDiscoveryPreview(item, input, scope, current = ::admitted)) return false
+        playPreparedPreview()
         return true
     }
 
@@ -277,6 +285,10 @@ class SoundQLibraryService : MediaLibraryService() {
         val activity=android.app.PendingIntent.getActivity(this,0,android.content.Intent(this,MainActivity::class.java),android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
         session=MediaLibrarySession.Builder(this,transport,Callback()).setBitmapLoader(artwork).setSessionActivity(activity).build()
         graph.contextStarts.discoveryPreview = previewHandoff
+        (player as? NativeCallbackPlayer)?.let { native ->
+            catalogListening = CatalogListening(graph, native, jobs, ::mayPreview, { radio?.retire() }, ::playPreparedPreview)
+            graph.catalogListening = catalogListening
+        }
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.onPerformanceChanged={validateLiveQualifications();publishSessionExtras()}
         (player as? com.soundq.android.playback.nativeengine.NativeCallbackPlayer)?.onSpeedChanged={publishSessionExtras()}
         (player as? NativeCallbackPlayer)?.onPlayAlongSourceChanged={publishSessionExtras()}
@@ -648,6 +660,7 @@ class SoundQLibraryService : MediaLibraryService() {
         session.takeIf {unidentifiedBrowser(controllerInfo) || admitted(controllerInfo)}
     override fun onDestroy() {
         continuation.close()
+        catalogListening?.close()
         if (graph.contextStarts.discoveryPreview === previewHandoff) graph.contextStarts.discoveryPreview = null
         graph.contextStarts.retire()
         graph.jamAdmission.detachOwner()

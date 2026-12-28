@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music_player/core/api/catalog_api.dart';
 import 'package:open_music_player/core/audio/local_audio_artifact_resolver.dart';
 import 'package:open_music_player/core/audio/playback_session.dart';
 import 'package:open_music_player/core/audio/playback_state.dart';
@@ -17,6 +18,7 @@ import 'package:open_music_player/core/engine/timeline_clock.dart';
 import 'package:open_music_player/core/engine/voice_pool.dart';
 import 'package:open_music_player/core/models/settings_model.dart';
 
+import 'support/catalog_fixture.dart' show CatalogWire, page;
 import 'support/fake_playback_cache_store.dart';
 import 'support/fake_voice.dart';
 import 'support/radio_request_fixture.dart';
@@ -499,6 +501,34 @@ void main() {
       (source: fresh, at: _seek.inMilliseconds),
     ]);
     expect(f.engine.isPlaying, isTrue);
+  }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
+
+  test('a signed DJ tail cannot start Discovery radio after the lease drains',
+      () async {
+    final catalog = CatalogWire((_) => page([]));
+    final radio = RadioRequestFixture();
+    final f = await _fixture(messenger,
+        count: 1, radio: radio, signedUrls: SignedAudioUrlService(catalog.api));
+    final state = f.state
+      ..setDiscoveryRadioSource(CatalogApi(catalog.api))
+      ..setEndOfQueueMode(EndOfQueueMode.discoveryRadio);
+    final cue = state.snapshot.cues.single;
+    expect(await state.activateSignedQueueTransport(() => true), isTrue);
+    f.wire.atEnd = true;
+    await f.wire.closeEntered.future.timeout(_deadline);
+    await _until(
+        () =>
+            !f.engine.hasSignedQueueLease &&
+            state.snapshot.continuationDisposition ==
+                ContinuationDisposition.completed,
+        'signed completion reached the ordinary queue');
+    await pumpEventQueue();
+    expect(f.signedEnds, [cue.queueItemId]);
+    expect(state.snapshot.currentCueId, cue.cueId);
+    expect(state.isPlaying, isFalse);
+    expect(f.plays, hasLength(1));
+    expect(catalog.requests, isEmpty);
+    expect(radio.radioRequests, isEmpty);
   }, skip: enabled ? false : 'requires SOUNDQ_SIGNED_QUEUE_TRANSPORT');
 
   for (final mode in _Tail.values) {

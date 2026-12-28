@@ -7,6 +7,8 @@ import 'package:just_audio/just_audio.dart' show LoopMode;
 import 'package:provider/provider.dart';
 
 import '../../core/audio/playback_session.dart';
+import '../../core/audio/playback_media_item_source.dart';
+import '../discovery/catalog_transport_actions.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/player_presentation.dart';
 import '../../core/commands/app_command.dart';
@@ -48,6 +50,7 @@ class DesktopTransport extends StatelessWidget {
         final presentation = data.presentation;
         final pending = data.pending;
         final item = pending ? null : data.item;
+        final temporary = catalogAudioForItem(item) != null;
         final colors = Theme.of(context).colorScheme;
         return Material(
           key: const ValueKey('soundq_desktop_transport'),
@@ -95,7 +98,12 @@ class DesktopTransport extends StatelessWidget {
                                         ? (data.resolving
                                             ? 'Starting playback…'
                                             : presentation.label)
-                                        : presentation.label,
+                                        : temporary &&
+                                                item?.extras?[
+                                                        'discoveryRadio'] ==
+                                                    true
+                                            ? 'Discovery radio'
+                                            : presentation.label,
                                     pending: pending,
                                   ),
                                 ),
@@ -116,9 +124,10 @@ class DesktopTransport extends StatelessWidget {
                                 child: Row(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
-                                    const _TransportCommand(
-                                        id: CommandId.toggleShuffle,
-                                        tooltip: 'Toggle shuffle'),
+                                    if (!temporary)
+                                      const _TransportCommand(
+                                          id: CommandId.toggleShuffle,
+                                          tooltip: 'Toggle shuffle'),
                                     const _TransportCommand(
                                         id: CommandId.previous,
                                         tooltip: 'Previous'),
@@ -147,9 +156,10 @@ class DesktopTransport extends StatelessWidget {
                                       ),
                                     const _TransportCommand(
                                         id: CommandId.next, tooltip: 'Next'),
-                                    const _TransportCommand(
-                                        id: CommandId.cycleRepeat,
-                                        tooltip: 'Cycle repeat mode'),
+                                    if (!temporary)
+                                      const _TransportCommand(
+                                          id: CommandId.cycleRepeat,
+                                          tooltip: 'Cycle repeat mode'),
                                   ],
                                 ),
                               ),
@@ -172,7 +182,14 @@ class DesktopTransport extends StatelessWidget {
                             alignment: Alignment.centerRight,
                             child:
                                 Row(mainAxisSize: MainAxisSize.min, children: [
-                              if (playAlongToggle != null) playAlongToggle!,
+                              if (temporary)
+                                CatalogTransportActions(item: item!)
+                              else ...[
+                                if (item != null)
+                                  SavedSongDiscoveryRadio(
+                                      key: ObjectKey(item), item: item),
+                                if (playAlongToggle != null) playAlongToggle!,
+                              ],
                               IconButton(
                                 tooltip: 'Open queue',
                                 style: _transportCellStyle(context,
@@ -364,6 +381,7 @@ class _TransportChrome {
       other.presentation == presentation &&
       other.playing == playing &&
       other.resolving == resolving &&
+      identical(catalogAudioForItem(other.item), catalogAudioForItem(item)) &&
       other.item?.id == item?.id &&
       other.item?.title == item?.title &&
       other.item?.artist == item?.artist &&
@@ -455,7 +473,10 @@ class _TrackIdentityState extends State<_TrackIdentity> {
                 child: Tooltip(
                   key: _titleTooltip,
                   message: [
-                    if (pending || item == null || label == 'Queue ended')
+                    if (pending ||
+                        item == null ||
+                        label == 'Queue ended' ||
+                        label == 'Discovery radio')
                       label,
                     if (item != null) ...[
                       item!.title,
@@ -479,7 +500,10 @@ class _TrackIdentityState extends State<_TrackIdentity> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (pending || item == null || label == 'Queue ended')
+                        if (pending ||
+                            item == null ||
+                            label == 'Queue ended' ||
+                            label == 'Discovery radio')
                           Semantics(
                             liveRegion: pending,
                             child: Text(

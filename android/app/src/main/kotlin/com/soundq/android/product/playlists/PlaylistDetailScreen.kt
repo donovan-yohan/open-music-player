@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.semantics
 import com.soundq.android.data.TrackId
 import com.soundq.android.data.playlists.*
 import com.soundq.android.playback.QueuePolicy
+import com.soundq.android.product.RowIdentity
 import com.soundq.android.playback.PlaybackProjection
 import com.soundq.android.playback.PlaybackSource
 import com.soundq.designsystem.*
@@ -66,6 +67,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
     playback:PlaybackProjection=PlaybackProjection(),
     sourceSync:PlaylistSourceSyncUi?=null,
     songRadio:@Composable (()->Boolean)->Unit={},
+    suggestions: (@Composable (PlaylistManagementTarget, () -> Boolean, () -> Unit) -> Unit)? = null,
 ) {
     // Member rows represent tracks, not the saved mix's global cursor or an editor selection.
     // Reuse the accepted queue projection, including paused selection, in every list branch.
@@ -92,6 +94,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
     val gesture=remember {PlaylistOrderGesture()}
     androidx.activity.compose.BackHandler {if(!gesture.cancel())onBack()}
     var menu by remember(state.id) { mutableStateOf<PlaylistManagementTarget?>(null) }
+    var similar by remember(state.id, actions) { mutableStateOf<PlaylistManagementTarget?>(null) }
     var rename by remember(state.id) { mutableStateOf<PlaylistManagementTarget?>(null) }
     var batch by remember(state.id,state.detail) { mutableStateOf<PlaylistManagementTarget?>(null) }
     var deletion by remember(state.id) { mutableStateOf<PlaylistDeleteConfirmation?>(null) }
@@ -101,7 +104,29 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
         if(management.outcome==com.soundq.android.data.MutationOutcome.Confirmed || management.reconciled)rename=null
     }
     if(actions!=null) {
-        menu?.let { captured -> PlaylistManagementMenu(captured,actions,{menu=null},{rename=captured;menu=null},{deletion=it;menu=null},{batch=captured;menu=null},sourceSync) }
+        menu?.let { captured -> PlaylistManagementMenu(captured, actions, { menu = null }, { rename = captured; menu = null },
+            { deletion = it; menu = null }, { batch = captured; menu = null }, sourceSync,
+            onSimilar = if (suggestions == null) null else ({
+                if (menu === captured && lifetime.current() && !gesture.cancel()) {
+                    revealOwner.close(); menu = null; similar = captured
+                }
+            })) }
+        similar?.let { opened ->
+            // A successful Add publishes a new detail in this visit. Rebind its actions,
+            // never the sheet itself, and never follow a reload of the same playlist ID.
+            val here = actions.captureMenu()?.takeIf {
+                it.route === opened.route && it.destinationVersion == opened.destinationVersion &&
+                    it.playlist.id == opened.playlist.id && !it.playlist.draft.isPublic
+            }
+            if (here == null) {
+                LaunchedEffect(opened) { if (similar === opened) similar = null }
+            } else {
+                // The sheet owns its lifecycle and checks the exact management detail.
+                // The member list can still be painting the previous detail after Add.
+                val bound = remember(opened, RowIdentity(here.detail)) { here }
+                suggestions?.invoke(bound, { similar === opened }, { if (similar === opened) similar = null })
+            }
+        }
         rename?.let { captured -> PlaylistRenameSheet(captured,management,actions,{rename=null}) }
         batch?.let { captured -> PlaylistBatchSheet(captured,actions,{batch=null}) }
         deletion?.let { captured -> PlaylistDeleteSheet(captured,actions,{deletion=null}) }
@@ -120,7 +145,7 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
                 SoundQIconButton(SoundQIcon.Back,"Back to playlists",onBack,Modifier.width(48.dp).fillMaxHeight(),outlined=false)
                 Column(Modifier.weight(1f).padding(horizontal=8.dp,vertical=8.dp)) {
                     Text(state.detail?.playlist?.name ?: "Playlist",style=SoundQ.typography.title.copy(fontSize=20.sp,lineHeight=24.sp),modifier=Modifier.semantics {heading()},maxLines=1,overflow=TextOverflow.Ellipsis)
-                    state.detail?.let {detail->Text("${detail.playlist.trackCount} tracks",style=SoundQ.typography.caption.copy(fontSize=12.sp,lineHeight=16.sp),color=SoundQ.colors.muted,maxLines=1,softWrap=false)}
+                    state.detail?.let {detail->Text(if (detail.playlist.trackCount == 1) "1 track" else "${detail.playlist.trackCount} tracks",style=SoundQ.typography.caption.copy(fontSize=12.sp,lineHeight=16.sp),color=SoundQ.colors.muted,maxLines=1,softWrap=false)}
                 }
                 songRadio {revealOwner.close();!gesture.cancel()}
                 harmonic {revealOwner.close();!gesture.cancel()}

@@ -184,13 +184,6 @@ class DevicePresenceService extends ChangeNotifier {
       final playback = _latest;
       _sentSemantic = _semantic(playback);
       _heartbeatDue = false;
-      _rateReady = false;
-      _rateTimer?.cancel();
-      _rateTimer = Timer(const Duration(seconds: 1), () {
-        _rateTimer = null;
-        _rateReady = true;
-        _pump();
-      });
       _heartbeatTimer?.cancel();
       _heartbeatTimer = Timer(const Duration(seconds: 5), () {
         _heartbeatTimer = null;
@@ -205,6 +198,16 @@ class DevicePresenceService extends ChangeNotifier {
           playback: playback,
           cancelToken: cancel);
       if (!current()) return;
+      // The server measures between accepted reports, not dispatches. A
+      // slower first request can otherwise make the next track change arrive
+      // too early. _inFlight already blocks sends until this reply arrives.
+      _rateReady = false;
+      _rateTimer?.cancel();
+      _rateTimer = Timer(const Duration(seconds: 1), () {
+        _rateTimer = null;
+        _rateReady = true;
+        _pump();
+      });
       _leaseExpiresAt = reported.leaseExpiresAt;
       _failures = 0;
       _status = DevicePresenceStatus.online;

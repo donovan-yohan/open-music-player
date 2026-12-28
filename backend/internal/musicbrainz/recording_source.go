@@ -17,9 +17,12 @@ const (
 	recordingSourceTimeout  = 5 * time.Second
 	recordingSourceMaxBytes = 256 << 10
 	recordingSourceMaxURL   = 2048
+	recordingSourceMaxLinks = 32
 	// MusicBrainz recording-to-URL "free streaming" relation (not the
 	// release/artist variants). Its optional "video" attribute is not audio.
 	freeRecordingStream = "7e41ef12-a124-4324-afdb-fdbae687a89c"
+	// Recording-to-URL "streaming" is evidence for a link, not free access.
+	recordingStream = "b5f3058a-666c-406f-aafb-f9249fc7b122"
 )
 
 type recordingSourceReadKey struct{}
@@ -28,11 +31,12 @@ func recordingSourceRead(ctx context.Context) bool {
 	return ctx.Value(recordingSourceReadKey{}) == true
 }
 
-// RecordingSource is one recording's own source link and the credited facts a
-// caller needs to look for it elsewhere. URL is nil when the recording does not
-// name exactly one qualified link.
+// RecordingSource includes distinct, direct audio links in relationship order.
+// URLs is for deliberate external opening. The legacy URL requires exactly
+// one distinct free streaming link. Neither field grants playback.
 type RecordingSource struct {
 	URL      *string
+	URLs     []string
 	Audio    bool // MusicBrainz attests an audio recording, not a video.
 	Title    string
 	Artists  []string // Credited names in order.
@@ -42,8 +46,7 @@ type RecordingSource struct {
 	Version string
 }
 
-// GetRecordingSource returns a canonical audio source only when the exact
-// recording directly names a unique qualified URL. It never opens that URL.
+// GetRecordingSource reads the exact recording without opening any linked URL.
 func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*RecordingSource, error) {
 	if id == uuid.Nil {
 		return nil, fmt.Errorf("recording ID is required")
@@ -68,33 +71,19 @@ func (c *Client) GetRecordingSource(ctx context.Context, id uuid.UUID) (*Recordi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	result := &RecordingSource{URL: source}
-	// The selector above has already rejected malformed or mismatched bodies.
-	var facts struct {
+	return source, nil
+}
+
+func selectRecordingSource(body []byte, mbID string) (*RecordingSource, error) {
+	var recording struct {
+		ID           string `json:"id"`
+		Video        *bool  `json:"video"`
 		Title        string `json:"title"`
 		Length       int    `json:"length"`
 		Version      string `json:"disambiguation"`
-		Video        *bool  `json:"video"`
 		ArtistCredit []struct {
 			Name string `json:"name"`
 		} `json:"artist-credit"`
-	}
-	if err := json.Unmarshal(body, &facts); err != nil {
-		return nil, fmt.Errorf("invalid recording facts: %w", err)
-	}
-	result.Title, result.LengthMs = facts.Title, facts.Length
-	result.Version = strings.TrimSpace(facts.Version)
-	result.Audio = facts.Video != nil && !*facts.Video
-	for _, credit := range facts.ArtistCredit {
-		result.Artists = append(result.Artists, credit.Name)
-	}
-	return result, nil
-}
-
-func selectRecordingSource(body []byte, mbID string) (*string, error) {
-	var recording struct {
-		ID        string `json:"id"`
-		Video     *bool  `json:"video"`
 		Relations []struct {
 			TypeID     string   `json:"type-id"`
 			TargetType string   `json:"target-type"`
@@ -115,30 +104,44 @@ func selectRecordingSource(body []byte, mbID string) (*string, error) {
 	if recording.Relations == nil {
 		return nil, fmt.Errorf("recording source response did not contain URL relationships")
 	}
-	// Video recordings are distinct MusicBrainz entities, even when their
-	// audio sounds the same. Missing video metadata cannot attest audio.
-	if recording.Video == nil || *recording.Video {
-		return nil, nil
+	result := &RecordingSource{
+		Title: recording.Title, LengthMs: recording.Length,
+		Version: strings.TrimSpace(recording.Version),
+		Audio:   recording.Video != nil && !*recording.Video,
 	}
-
-	var source string
+	for _, credit := range recording.ArtistCredit {
+		result.Artists = append(result.Artists, credit.Name)
+	}
+	// MusicBrainz treats video recordings as distinct, even for identical audio.
+	if !result.Audio {
+		return result, nil
+	}
+	seen := make(map[string]bool)
+	var free string
+	var ambiguous bool
 	for _, rel := range recording.Relations {
-		if rel.TypeID != freeRecordingStream || rel.TargetType != "url" || rel.Direction != "forward" || len(rel.Attributes) != 0 || rel.Ended {
+		if (rel.TypeID != freeRecordingStream && rel.TypeID != recordingStream) || rel.TargetType != "url" || rel.Direction != "forward" || len(rel.Attributes) != 0 || rel.Ended {
 			continue
 		}
 		canonical := canonicalRecordingSourceURL(rel.URL.Resource)
 		if canonical == "" {
 			continue
 		}
-		if source != "" && canonical != source {
-			return nil, nil // distinct qualified sources; do not guess
+		// Check the whole response for legacy ambiguity, even past the list cap
+		// and when the same URL was already listed as ordinary streaming.
+		if rel.TypeID == freeRecordingStream {
+			ambiguous = ambiguous || free != "" && free != canonical
+			free = canonical
 		}
-		source = canonical
+		if len(canonical) <= recordingSourceMaxURL && len(result.URLs) < recordingSourceMaxLinks && !seen[canonical] {
+			seen[canonical] = true
+			result.URLs = append(result.URLs, canonical)
+		}
 	}
-	if source == "" {
-		return nil, nil
+	if free != "" && !ambiguous {
+		result.URL = &free
 	}
-	return &source, nil
+	return result, nil
 }
 
 var recordingSourceValidators = validators.DefaultRegistry()

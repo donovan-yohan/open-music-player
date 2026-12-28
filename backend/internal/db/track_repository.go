@@ -141,7 +141,7 @@ func (r *TrackRepository) SearchRecordings(ctx context.Context, query string, li
 				   ` + rank + ` as rank,
 				   COUNT(*) OVER() as total_count
 			FROM tracks
-			WHERE private_owner_id IS NULL
+			WHERE private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog'
 				AND ` + match + `
 		)
 		SELECT sr.id, sr.identity_hash, sr.title, sr.artist, sr.album, sr.duration_ms, sr.version,
@@ -229,7 +229,7 @@ func (r *TrackRepository) searchRecordingsTrigram(ctx context.Context, query str
 				   ) as rank,
 				   COUNT(*) OVER() as total_count
 			FROM tracks
-			WHERE private_owner_id IS NULL
+			WHERE private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog'
 				AND GREATEST(
 					similarity(omp_search_fold(COALESCE(title, '')), $1),
 					similarity(omp_search_fold(COALESCE(artist, '')), $1),
@@ -313,7 +313,7 @@ func (r *TrackRepository) SearchArtists(ctx context.Context, query string, limit
 				   ` + rank + ` as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
-			WHERE private_owner_id IS NULL
+			WHERE private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog'
 				AND artist IS NOT NULL
 				AND ` + match + `
 			GROUP BY artist, mb_artist_id
@@ -367,7 +367,7 @@ func (r *TrackRepository) searchArtistsTrigram(ctx context.Context, query string
 				   MAX(similarity(omp_search_fold(artist), $1)) as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
-			WHERE private_owner_id IS NULL
+			WHERE private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog'
 				AND artist IS NOT NULL
 				AND similarity(omp_search_fold(artist), $1) >= $4
 			GROUP BY artist, mb_artist_id
@@ -425,7 +425,7 @@ func (r *TrackRepository) SearchReleases(ctx context.Context, query string, limi
 				   ` + rank + ` as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
-			WHERE private_owner_id IS NULL
+			WHERE private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog'
 				AND album IS NOT NULL
 				AND ` + match + `
 			GROUP BY album, artist, mb_release_id
@@ -483,7 +483,7 @@ func (r *TrackRepository) searchReleasesTrigram(ctx context.Context, query strin
 				   MAX(similarity(omp_search_fold(album), $1)) as rank,
 				   COUNT(*) OVER() as total_groups
 			FROM tracks
-			WHERE private_owner_id IS NULL
+			WHERE private_owner_id IS NULL AND source_type IS DISTINCT FROM 'catalog'
 				AND album IS NOT NULL
 				AND similarity(omp_search_fold(album), $1) >= $4
 			GROUP BY album, artist, mb_release_id

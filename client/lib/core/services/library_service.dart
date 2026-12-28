@@ -78,7 +78,10 @@ class LibraryService {
       'offset': '0',
       'fields': deckListFields.join(','),
     });
-    final data = response.data;
+    return exactLibraryTrack(response.data, trackId);
+  }
+
+  static Track? exactLibraryTrack(Map<String, dynamic>? data, int trackId) {
     if (data == null || data['total'] is! int || data['total'] != 1) {
       return null;
     }

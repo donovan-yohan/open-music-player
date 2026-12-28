@@ -151,19 +151,19 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
     internal fun captureContextRead(preview: Boolean = false):()->Boolean {
         contextError=null
         val revision=++contextIntent
-        val selection=selectionIncarnation
         val c=controller ?: return {false}
         val owner=connection
         val graph=(appContext as com.soundq.android.SoundQApplication).graph
         val scope=graph.session.capture() ?: return {false}
+        val selection=graph.contextStarts.observeProjection { selectionIncarnation }
         val command=graph.contextStarts.captureRead()
         return {!closed&&contextIntent==revision&&connection===owner&&owner.accepts(c)&&command()&&
-            (if(preview) graph.session.previewOwnerCurrent(scope) else selectionIncarnation==selection&&graph.session.current(scope))}
+            (if(preview) graph.session.previewOwnerCurrent(scope) else selection()&&graph.session.current(scope))}
     }
     internal fun contextReadRefused(current:()->Boolean) {if(current())refuseContext("Playback context could not be loaded. The existing queue is unchanged.")}
     /** A track ID alone is not an occurrence. Another order, a manual selection,
      * or the same song in a different context must still accept a fresh start. */
-    internal fun playingLibraryContext(capture:LibraryRepository.PlaybackCapture,tracks:List<Track>):Boolean {
+    internal fun keepPlayingLibraryContext(capture:LibraryRepository.PlaybackCapture,tracks:List<Track>):Boolean {
         val c=controller ?: return false
         val p=state.value
         if(!connection.accepts(c) || !c.playWhenReady || c.playerError!=null || c.playbackState==Player.STATE_ENDED ||
@@ -190,8 +190,38 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
             if(row.origin!=QueueOrigin.Context || row.trackId!=track.id.value || row.title!=track.title ||
                 row.artist!=track.artist || row.durationMs!=track.durationMs)return false
         }
-        return index==tracks.size && p.queue[capture.selected].occurrenceId==p.selectedOccurrence
+        if(index!=tracks.size || p.queue[capture.selected].occurrenceId!=p.selectedOccurrence)return false
+        val graph=(appContext as com.soundq.android.SoundQApplication).graph
+        graph.catalogListening?.keepLibrarySelection(p.queue[capture.selected].occurrenceId)
+        return true
     }
+    /** Capture the submitting connection and command before any owned-track or recommendation read. */
+    @androidx.annotation.MainThread
+    internal suspend fun startCatalog(scope: AccountScope, request: CatalogPlay, valid: () -> Boolean): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val graph = (appContext as com.soundq.android.SoundQApplication).graph
+        if (!valid() || !graph.session.discoveryCurrent(scope) || !graph.session.remoteCurrent(scope)) return false
+        val command = captureContextRead(preview = true)
+        if (!command()) return false
+        val revision = contextIntent
+        val service = graph.contextStarts.observeIntent()
+        val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!
+        fun wire() = job.isActive && contextIntent == revision && service() && valid() && graph.session.previewOwnerCurrent(scope)
+        fun current() = wire() && command()
+        val song = (request as? CatalogPlay.One)?.song
+        val trackId = song?.trackId
+        if (trackId != null) {
+            val track = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                graph.api.music.owned(scope, trackId, song.recording, ::wire)
+            } ?: return false
+            if (!current() || !graph.session.remoteCurrent(scope)) return false
+            graph.rememberCatalogTrack(scope, track)
+            playContext(listOf(track), 0, valid = { valid() && service() && graph.session.remoteCurrent(scope) }, expectedEpoch = scope.epoch)
+            return true
+        }
+        return graph.catalogListening?.start(scope, request, PreviewLifetime(::current, ::wire)) == true
+    }
+
     /** Main only. Waits for acknowledged native window admission, not just an HTTP response. */
     @androidx.annotation.MainThread
     internal suspend fun startDiscoveryPreview(scope:com.soundq.android.data.AccountScope,
@@ -229,8 +259,8 @@ internal class ControllerProjection(context:Context,private val sessionToken:Ses
         val graph=(appContext as com.soundq.android.SoundQApplication).graph
         val scope=graph.session.capture() ?: return false
         val intent=contextIntent
-        val selection=selectionIncarnation
-        fun currentIntent() = !closed && contextIntent==intent && selectionIncarnation==selection && connection.accepts(c)
+        val selection=graph.contextStarts.observeProjection { selectionIncarnation }
+        fun currentIntent() = !closed && contextIntent==intent && selection() && connection.accepts(c)
         val command=SessionCommand(SoundQLibraryService.START_CONTEXT,Bundle.EMPTY)
         if(!connection.accepts(c)||!c.isSessionCommandAvailable(command)){refuseContext("Playback context is unavailable. The existing queue is unchanged.");return false}
         val capture=graph.contextStarts.capture(graph.endpoint.identity,scope.accountId) {

@@ -28,7 +28,9 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
-    FlutterSecureStorage.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({
+      'access_token:${ApiClient.baseUrl}': 'fixture',
+    });
   });
 
   testWidgets('the queue action reads as a queue action, not a playlist one',

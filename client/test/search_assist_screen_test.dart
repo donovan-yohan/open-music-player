@@ -19,7 +19,9 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
-    FlutterSecureStorage.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({
+      'access_token:${ApiClient.baseUrl}': 'fixture',
+    });
   });
 
   Future<_QueueClient> pumpSearch(

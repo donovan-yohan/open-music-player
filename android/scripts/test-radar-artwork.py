@@ -39,6 +39,8 @@ copy(main/'data/discovery/ReleaseRadar.kt');copy(main/'data/catalog/Catalog.kt')
 emit('OwnerBoundary.kt','''package com.soundq.android.data.discovery
 class DiscoveryView
 class DiscoveryDraft
+class CatalogPage
+internal class DiscoveryCalls
 ''')
 emit('FailureBoundary.kt','''package com.soundq.android.data
 class SafeFailure(val reason:Reason):Exception(){enum class Reason {InvalidResponse}}
@@ -57,6 +59,8 @@ object Log {
  emit('AndroidBuild.kt','''package android.os
 object Build {object VERSION {@JvmField val SDK_INT=0}}
 ''')
+ copy(r/'scripts/fixtures/radar/NoCatalog.kt')
+ copy(main/'data/discovery/DiscoveryShortlist.kt')
  for name in ['SourceArtworkRead.kt','CaaArtworkRead.kt']:copy(main/'data/discovery'/name)
  for name in ['CaaArtworkReadTest.kt','DiscoverArtworkReadTest.kt']:copy(test/'data'/name)
  classes+=['com.soundq.android.data.CaaArtworkReadTest','com.soundq.android.data.DiscoverArtworkReadTest']
@@ -76,7 +80,7 @@ class SoundQApi(val session:AccountSession,val client:OkHttpClient) {
   headers.forEach {(k,v)->req.header(k,v)}
   return client.newCall(req.build()).execute().use {response->check(response.code==expectedStatus&&session.remoteCurrent(scope)&&valid());Json.parseToJsonElement(response.body.string()).jsonObject}
  }
-'''+api[api.index('    fun releaseRadar('):api.index('    fun createSourceDecision(')]+'''
+'''+api[api.index('    fun releaseRadar('):api.index('    internal fun discoverBrowseBody(')]+'''
  internal fun resolveSource(scope:AccountScope,s:com.soundq.android.data.imports.ImportSource,calls:DiscoveryCalls?=null,valid:()->Boolean):SourceResults=error("unrelated resolve boundary")
  companion object {
 '''+policy+'\n}\n}\n')
@@ -91,6 +95,7 @@ internal class RadarViewModel(val graph:RadarGraph,val viewModelScope:CoroutineS
  (out/'OwnerBoundary.kt').unlink();(out/'FailureBoundary.kt').unlink()
  scope=(test/'data/ScopeRaceTest.kt').read_text();start=scope.index('internal class HttpsFixture');end=scope.index('\nclass ',start)
  copy(test/'data/DiscoveryWireFixture.kt')
+ copy(test/'data/PromptServerSockets.kt')
  emit('HttpsFixture.kt','package com.soundq.android.data\nimport okhttp3.*\nimport okhttp3.tls.*\nimport mockwebserver3.*\n'+scope[start:end])
 dependency_manifest=[];private_jars=[]
 (out/'dependencies').mkdir()
@@ -250,7 +255,8 @@ data class LazyListItemInfo(val key:Any,val offset:Int,val size:Int)
  visit_value=line(r'^                radarSurfaceVisit=if\(landing!=null\)(.*?)else null$')
  system_back=line(r'^    BackHandler\(showRadarCollection\) \{([^\n]+)\}$')
  header_back=line(r'SoundQIconButton\(SoundQIcon.Back,"Back to Discover",\{([^\n]+?)\},Modifier')
- heading_all=line(r'clickable\(enabled=visibleRadarPage[^\n]+\) \{\n\s+([^\n]+)\n')
+ assert 'SoundQSectionHeading("New releases",onClick=openAll.takeIf' in screen
+ heading_all=line(r'^\s+val openAll=\{([^\n]+)\}$')
  row_all=line(r'SoundQListActionRow\("View all",\{([^\n]+?)\},enabled=')
  if 'internal class RadarArtworkRoute(' not in store.read_text():
   emit('PredecessorRouteType.kt','package com.soundq.android.product.discovery\ninternal class RadarArtworkRoute\n')

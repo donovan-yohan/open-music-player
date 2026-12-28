@@ -244,8 +244,8 @@ func (c *Client) PresignGetObject(ctx context.Context, key string, expires time.
 
 // PutObject uploads an object to storage.
 func (c *Client) PutObject(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
-	if strings.HasPrefix(key, downloadSourcePrefix) {
-		return fmt.Errorf("download source objects require a create-only upload")
+	if strings.HasPrefix(key, downloadSourcePrefix) || strings.HasPrefix(key, catalogAudioPrefix) {
+		return fmt.Errorf("source objects require a create-only upload")
 	}
 	opts := minio.PutObjectOptions{
 		ContentType: contentType,
@@ -263,8 +263,8 @@ func (c *Client) PutObject(ctx context.Context, key string, reader io.Reader, si
 // previously reserved attempt key. A failed response is uncertain: the
 // caller must not replay the write or authorize deletion on that basis.
 func (c *Client) PutPrivateImportObject(ctx context.Context, key string, reader io.Reader, size int64) error {
-	if strings.HasPrefix(key, downloadSourcePrefix) {
-		return fmt.Errorf("download source key is not a private import attempt")
+	if strings.HasPrefix(key, downloadSourcePrefix) || strings.HasPrefix(key, catalogAudioPrefix) {
+		return fmt.Errorf("source key is not a private import attempt")
 	}
 	if err := c.putObjectOnce(ctx, key, reader, size, "audio/mpeg"); err != nil {
 		return privatePutError{err}

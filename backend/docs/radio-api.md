@@ -2,6 +2,11 @@
 
 `POST /api/v1/radio/recommendations` is an authenticated, read-only way to look for a continuation in the caller's existing Library. It does not update a queue/playlist/history, acquire tracks, emit listening events, or issue media URLs.
 
+For songs **outside** the Library, use the separate [catalog recommendation
+and stream endpoints](../../docs/catalog.md#radio-and-playlists). A playlist
+suggestion is not a queue entry. Playing a catalog source does not create a
+track or authorize retention. The Library endpoint below is unchanged.
+
 ## Request
 
 ```json
