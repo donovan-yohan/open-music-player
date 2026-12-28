@@ -160,9 +160,12 @@ class NativeSuccessorJournalTest {
         val wireReply = if (direct) port.sendWire(staleWire, request) else null
         if (!direct) projection.seekClock(before, PlayerClockMode.Queue, 1500L, { true }, request) { results += it }
         try {
-            f.drain("real service admitted Queue request before hidden publication") {
+            // The suspended seek retries after 10 ms. Advancing the usual 50 ms here
+            // can put its second read ahead of the poll that must publish B separately.
+            f.drain("real service admitted Queue request before hidden publication", advanceTime = !observePromotionFirst) {
                 port.selectionEpoch() == 1L && (!observePromotionFirst || f.hardware.polls.get() > readsBeforeSeek)
             }
+            if (observePromotionFirst) assertEquals(1, f.hardware.polls.get() - readsBeforeSeek)
             f.hardware.publishNaturalReceipt = true
         } finally { poll?.close() }
         if (observePromotionFirst) {
@@ -2616,7 +2619,7 @@ class NativeSuccessorJournalTest {
                 assertTrue(readerClosed.await(4, TimeUnit.SECONDS)) // Do not pump Main before checking settlement.
                 assertSame(candidateGrant, f.grants[f.uris[1]])
                 assertFalse("reader destruction is not Main grant settlement", settled())
-                f.drain("exact retired cut drains while receipt remains withheld", ::settled)
+                f.drain("exact retired cut drains while receipt remains withheld", predicate = ::settled)
             } finally {
                 allowClose.countDown()
             }
@@ -3731,12 +3734,13 @@ class NativeSuccessorJournalTest {
             }
             fail("Main did not deliver $stage")
         }
-        fun drain(stage: String, predicate: () -> Boolean) {
+        fun drain(stage: String, advanceTime: Boolean = true, predicate: () -> Boolean) {
+            val step = if (advanceTime) Duration.ofMillis(50) else Duration.ZERO
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
             do {
                 // Once close has acknowledged on Main, the owner can already be quitting.
                 // Main still needs pumping for any subsequent grant settlement.
-                player.pumpOwner(ownerThread.looper, Duration.ofMillis(50))
+                player.pumpOwner(ownerThread.looper, step)
                 shadowOf(Looper.getMainLooper()).idle()
                 if (predicate()) return
                 Thread.sleep(5) // real repository IO is not a shadow looper
