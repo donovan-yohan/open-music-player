@@ -28,11 +28,17 @@ class DiscoveryQueryRepairTest {
         HttpsFixture().use {f ->
             val session=AccountSession(f.endpoint,MemoryStore()).apply {accept(beginIntent(),SecretTokens("a","r","A"))};val api=SoundQApi(session,f.client)
             val wire=SoundQApi::class.java.declaredMethods.single {it.name=="wire"}.apply {isAccessible=true}
+            fun get(path: String) = wire.invoke(api, path, "GET", null, "a", null, emptyMap<String, String>(),
+                false, null, null, null, false, null, null, false, { true })
             for(path in listOf("/../auth/login","/library/../auth/login","/library/./tracks","/%2e%2e/auth/login","/library/%2E./tracks","//evil.test/api/v1/library","/library\\..\\auth/login","/library#fragment")) {
                 f.reply("{}")
-                assertTrue("path must be refused: $path",runCatching {wire.invoke(api,path,"GET",null,"a",null,emptyMap<String,String>(),false,null,null,null,false,null,null,{true})}.exceptionOrNull()?.cause is IllegalArgumentException)
+                assertTrue("path must be refused: $path",runCatching { get(path) }.exceptionOrNull()?.cause is IllegalArgumentException)
                 assertEquals(0,f.server.requestCount)
             }
+            // Exercise the same reflective adapter with a valid path, not only exceptions.
+            get("/library")
+            assertEquals("/api/v1/library", f.server.takeRequest(2, TimeUnit.SECONDS)!!.url.encodedPath)
+            assertEquals(1, f.server.requestCount)
         }
     }
 }

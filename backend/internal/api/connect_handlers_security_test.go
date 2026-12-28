@@ -29,6 +29,27 @@ func connectCode(t *testing.T, rec *httptest.ResponseRecorder, status int, code 
 		t.Fatalf("code=%q expected=%q err=%v", result.Code, code, err)
 	}
 }
+
+// Android renews idle device presence only on this exact pre-handler refusal.
+func TestConnectExpiredPresenceWire(t *testing.T) {
+	key := uuid.NewString()
+	service := auth.NewService(nil, nil, key)
+	router := NewRouterWithConfig(&RouterConfig{AuthHandlers: auth.NewHandlers(service), AuthService: service, ResponseTransforms: true})
+	claims := auth.Claims{UserID: uuid.NewString(), RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Minute))}}
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for method, path := range map[string]string{"POST": "/api/v1/me/devices", "PUT": "/api/v1/me/devices/" + uuid.NewString()} {
+		w := connectCall(router, method, path, token, `{}`)
+		connectCode(t, w, http.StatusUnauthorized, "TOKEN_EXPIRED")
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Body.String() != `{"code":"TOKEN_EXPIRED","message":"access token has expired"}`+"\n" {
+			t.Fatalf("%s: unexpected expiry response", method)
+		}
+		connectCode(t, connectCall(router, method, path, "invalid", `{}`), http.StatusUnauthorized, "UNAUTHORIZED")
+	}
+}
+
 func TestConnectFailureStatusCodesRealInfra(t *testing.T) {
 	router, service, database, client, token, _ := connectRouterFixture(t)
 	secret := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{23}, 32))

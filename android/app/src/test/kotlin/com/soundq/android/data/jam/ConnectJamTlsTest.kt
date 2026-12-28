@@ -43,11 +43,13 @@ class ConnectJamTlsTest {
         var holdPath:String?=null
         val entered=CountDownLatch(1)
         val release=CountDownLatch(1)
+        @Volatile var intercept: (RecordedRequest) -> MockResponse? = { null }
         val calls=CopyOnWriteArrayList<RecordedRequest>()
         val receiptDirectory=java.nio.file.Files.createTempDirectory(java.io.File(requireNotNull(System.getenv("TMPDIR"))).toPath(),"connect-jam-receipts-").toFile()
         val host=JamHostRepository(api,presence,playback,admission,{ticket->admission.consume(ticket){track->beforeInsert?.invoke();if(admissionFails)throw IllegalStateException("synthetic unknown");inserts.add(track);admission.replaceOwner();"occurrence-${inserts.size}"}},jobs,receiptDirectory){now}
         init {tls.server.dispatcher=object:Dispatcher(){override fun dispatch(r:RecordedRequest):MockResponse {
             calls.add(r)
+            intercept(r)?.let { return it }
             val path=r.url.encodedPath
             if(path==holdPath&&r.method=="GET"){entered.countDown();release.await(3,TimeUnit.SECONDS)}
             fun reply(s:String,code:Int=200)=MockResponse.Builder().code(code).apply {if(code!=204)body(s)}.build()
@@ -80,6 +82,278 @@ class ConnectJamTlsTest {
         fun create():JamConsent {presence.step();val c=host.open();host.create(c,listOf(Track(TrackId(7),"Stale UI title")));host.refresh(c);assertNotNull(host.state.value.snapshot);return c}
         override fun close(){try {release.countDown();host.close();presence.close();jobs.cancel();tls.close()}finally {receiptDirectory.deleteRecursively()}}
     }
+    private val expired = """{"code":"TOKEN_EXPIRED","message":"access token has expired"}""" + "\n"
+    private val refreshPath = "/api/v1/auth/refresh"
+    private fun refusal(text: String = expired, cache: String = "no-store") = MockResponse.Builder()
+        .code(401).addHeader("Content-Type", "application/json").addHeader("Cache-Control", cache)
+        .addHeader("X-Content-Type-Options", "nosniff").body(text).build()
+    private fun rotated() = MockResponse.Builder().body(
+        """{"accessToken":"fixture-next","refreshToken":"fixture-renewed","user":{"id":"owner"}}"""
+    ).build()
+    private fun Fixture.expireBearer() {
+        intercept = { request -> when {
+            request.url.encodedPath == refreshPath -> rotated()
+            request.headers["Authorization"] == "Bearer synthetic-account-access" -> refusal()
+            else -> null
+        } }
+    }
+    private fun Fixture.tick() { now = now.plusSeconds(5); presence.step() }
+    private fun Fixture.actions() = calls.map { if (it.url.encodedPath == refreshPath) "refresh" else it.method }
+
+    @Test fun expiredRegistrationRotatesWithoutReplayUntilNextTick() = Fixture().use { f ->
+        f.expireBearer()
+        f.presence.step()
+        assertEquals(PresenceStatus.Offline, f.presence.state.value.status)
+        assertNull(f.presence.capture())
+        f.presence.step()
+        val first = f.actions()
+        f.tick()
+        assertEquals(listOf("POST", "refresh", "POST", "PUT"), f.actions())
+        assertEquals(listOf("POST", "refresh"), first)
+        assertNull(f.calls[1].headers["Authorization"])
+        assertTrue(f.calls.drop(2).all { it.headers["Authorization"] == "Bearer fixture-next" })
+        assertNotNull(f.presence.capture())
+    }
+
+    @Test fun expiredHeartbeatSendsOnlyCurrentPlaybackOnNextTick() = Fixture().use { f ->
+        f.presence.step()
+        f.expireBearer()
+        f.tick()
+        assertEquals(PresenceStatus.Offline, f.presence.state.value.status)
+        val first = f.actions()
+        f.playback.value = PlaybackProjection(title = "New", accountEpoch = f.session.capture()!!.epoch,
+            selectedOccurrence = f.id, queue = listOf(com.soundq.android.playback.QueueOccurrence(f.id, 7, "New", "Artist", true)))
+        f.tick()
+        assertEquals(listOf("POST", "PUT", "PUT", "refresh", "PUT"), f.actions())
+        assertEquals(f.actions().dropLast(1), first)
+        assertTrue(f.calls.last().headers["Authorization"] == "Bearer fixture-next")
+        val reports = f.calls.filter { it.method == "PUT" }.map { Json.parseToJsonElement(it.body!!.utf8()).jsonObject }
+        assertEquals(listOf(1L, 2L, 3L), reports.map { it.getValue("sequence").jsonPrimitive.long })
+        assertEquals(JsonNull, reports[1]["playback"])
+        assertEquals(JsonPrimitive(f.id), reports[2].getValue("playback").jsonObject["queueItemId"])
+        assertEquals(PresenceStatus.Online, f.presence.state.value.status)
+    }
+
+    @Test fun revokedInvalidOrAmbiguousPresenceRefusalsNeverRotateOrReplay() = Fixture().use { f ->
+        val owner = f.session.capture()!!
+        listOf(
+            refusal("""{"code":"CONNECT_SESSION_REVOKED"}""" + "\n"),
+            refusal("""{"code":"UNAUTHORIZED","message":"invalid access token"}""" + "\n"),
+            refusal(expired + " "), refusal(expired.repeat(10)), refusal(cache = "no-cache"),
+            MockResponse.Builder().code(401).body(expired).build(),
+        ).forEach { response ->
+            val before = f.calls.size
+            f.intercept = { response }
+            f.tick()
+            assertEquals(listOf("POST"), f.actions().drop(before))
+            assertTrue(f.session.remoteCurrent(owner))
+            assertNull(f.presence.capture())
+        }
+    }
+
+    @Test fun disconnectAndJamWritesDoNotRecoverFromPresenceExpiry() = Fixture().use { f ->
+        f.presence.step()
+        f.expireBearer()
+        val scope = f.session.capture()!!
+        assertThrows(FeatureFailure::class.java) {
+            f.api.privateExchange(scope, "/jams", "POST", buildJsonObject {}, 201) { true }
+        }
+        f.presence.disconnect()
+        f.tick()
+        assertEquals(listOf("POST", "PUT", "POST", "DELETE"), f.actions())
+    }
+
+    @Test fun retryAfterZeroCannotRepeatPresenceOrItsRefresh() {
+        val unavailable = MockResponse.Builder().code(503).addHeader("Retry-After", "0").build()
+        Fixture().use { f ->
+            f.intercept = { unavailable }
+            f.presence.step()
+            assertEquals(listOf("POST"), f.actions())
+            assertEquals(PresenceStatus.Disabled, f.presence.state.value.status)
+        }
+        Fixture().use { f ->
+            f.intercept = { if (it.url.encodedPath == refreshPath) unavailable else refusal() }
+            f.presence.step()
+            f.tick()
+            assertEquals(listOf("POST", "refresh"), f.actions())
+            assertTrue(f.session.state.value is AuthState.SignedOut)
+        }
+    }
+
+    @Test fun localOnlyBeforeRefreshDispatchStopsRotationWithoutSigningOut() {
+        lateinit var playback: MutableStateFlow<PlaybackProjection>
+        val attempted = AtomicInteger()
+        Fixture { request -> if (request.url.encodedPath == refreshPath) {
+            attempted.incrementAndGet()
+            playback.value = PlaybackProjection(localOnly = true)
+        } }.use { f ->
+            playback = f.playback
+            f.expireBearer()
+            f.presence.step()
+            f.tick()
+            assertEquals(1, attempted.get())
+            assertEquals(listOf("POST"), f.actions())
+            assertTrue(f.session.state.value is AuthState.SignedIn)
+        }
+    }
+
+    @Test fun localLockWhileClaimingExpiredPresenceDoesNotSignOut() = Fixture().use { f ->
+        val session = f.session
+        val previous = requireNotNull(session.capture())
+        val unlock = com.soundq.android.localunlock.LocalUnlock(f.receiptDirectory.resolve("local-lock"), session)
+        unlock.loadBeforeRestore()
+        assertTrue(unlock.complete(requireNotNull(unlock.requestEnrollment(true)), true) { true })
+        // Model an already published but unclaimed refresh. Lock at the actual winner check,
+        // before an exchange can enter the HTTP client, not at the later network interceptor.
+        val flight = object : CompletableFuture<Boolean>() {
+            override fun isDone(): Boolean {
+                if (Thread.holdsLock(this) && !super.isDone()) assertTrue(unlock.lock())
+                return super.isDone()
+            }
+        }
+        AccountSession::class.java.getDeclaredField("refresh").apply {
+            isAccessible = true
+            assertNull(get(session))
+            set(session, previous.epoch to flight)
+        }
+        f.expireBearer()
+        f.presence.step()
+        assertFalse(flight.get(2, TimeUnit.SECONDS))
+        assertEquals(listOf("POST"), f.actions())
+        assertEquals(AuthState.LocalLocked, session.state.value)
+        assertNull(session.capture())
+        assertTrue(unlock.complete(requireNotNull(unlock.requestUnlock()), true) { true })
+        assertEquals(AuthState.SignedIn("owner"), session.state.value)
+        assertFalse(session.remoteCurrent(previous))
+        f.tick()
+        f.tick()
+        assertEquals(listOf("POST", "POST", "refresh", "POST", "PUT"), f.actions())
+        assertNotNull(f.presence.capture())
+    }
+
+    @Test fun undispatchedRestoreCannotExposeLoadedCredentialsAfterUnlock() {
+        for (explicit in listOf(true, false)) Fixture().use { f ->
+            val store = MemoryStore().apply { tokens = SecretTokens("saved", "saved-r", "owner") }
+            val session = AccountSession(f.tls.endpoint, store)
+            val api = SoundQApi(session, f.tls.client.newBuilder().addInterceptor { chain ->
+                if (chain.request().url.encodedPath == refreshPath) assertTrue(session.lockLocal())
+                chain.proceed(chain.request())
+            }.build())
+            f.expireBearer()
+            if (explicit) {
+                assertTrue(session.useDeviceDownloads())
+                assertFalse(api.restoreOnline(requireNotNull(session.claimOnlineRestore(session.capture()!!))))
+            } else assertFalse(api.restore())
+            assertEquals(AuthState.LocalLocked, session.state.value)
+            assertTrue(f.calls.isEmpty())
+            assertEquals(0, store.writes)
+            assertTrue(session.completeLocalUnlock(session.localUnlockTicket()!!))
+            assertNull("unlock is not an authenticated restore", session.capture())
+            assertEquals(if (explicit) AuthState.SignedOut() else AuthState.Restoring, session.state.value)
+            val fresh = SoundQApi(session, f.tls.client)
+            assertTrue(if (explicit) fresh.restoreOnline(session.claimSavedRestore()!!) else fresh.restore())
+            assertEquals(listOf("refresh"), f.actions())
+            assertEquals(1, store.writes)
+            assertEquals(AuthState.SignedIn("owner"), session.state.value)
+        }
+    }
+
+    @Test fun startupLockAfterSavedDecodeCannotGrantAccessBeforeRefreshStarts() = Fixture().use { f ->
+        val store = MemoryStore().apply { tokens = SecretTokens("saved", "saved-r", "owner") }
+        val session = AccountSession(f.tls.endpoint, store)
+        var loaded = false
+        assertFalse(session.restore { scope ->
+            assertTrue(session.remoteCurrent(scope))
+            loaded = true
+            assertTrue(session.lockLocal())
+            assertTrue(session.completeLocalUnlock(session.localUnlockTicket()!!))
+            assertEquals(AuthState.Restoring, session.state.value)
+            assertNull(session.capture())
+            session.refresh(scope) { throw AssertionError("retired restore reached the exchange") }
+        })
+        assertTrue(loaded)
+        assertEquals(0, store.writes)
+        assertTrue(f.calls.isEmpty())
+        f.expireBearer()
+        assertTrue(SoundQApi(session, f.tls.client).restore())
+        assertEquals(listOf("refresh"), f.actions())
+        assertEquals(AuthState.SignedIn("owner"), session.state.value)
+    }
+
+    @Test fun localLockBeforeRefreshDispatchPreservesSignInWithoutReplay() {
+        lateinit var session: AccountSession
+        Fixture { request -> if (request.url.encodedPath == refreshPath) {
+            assertTrue(session.lockLocal())
+        } }.use { f ->
+            session = f.session
+            val previous = requireNotNull(session.capture())
+            f.expireBearer()
+            f.presence.step()
+            assertEquals(AuthState.LocalLocked, session.state.value)
+            assertNull(session.capture())
+            assertTrue(session.completeLocalUnlock(requireNotNull(session.localUnlockTicket())))
+            assertEquals(listOf("POST"), f.actions())
+            assertEquals(AuthState.SignedIn("owner"), session.state.value)
+            assertFalse(session.remoteCurrent(previous))
+            assertNotNull(session.capture())
+        }
+    }
+
+    @Test fun localLockAfterRefreshDispatchCannotResumeAmbiguousCredentials() = Fixture().use { f ->
+        f.intercept = { request ->
+            if (request.url.encodedPath == refreshPath) {
+                f.session.lockLocal()
+                MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+            } else refusal()
+        }
+        f.presence.step()
+        assertEquals(AuthState.LocalLocked, f.session.state.value)
+        assertTrue(f.session.completeLocalUnlock(requireNotNull(f.session.localUnlockTicket())))
+        assertTrue((f.session.state.value as AuthState.SignedOut).uncertain)
+        assertNull(f.session.capture())
+        f.tick()
+        assertEquals(listOf("POST", "refresh"), f.actions())
+        assertNull(f.calls.last().headers["Authorization"])
+    }
+
+    @Test fun logoutWhileRefreshIsOnWireCannotRestorePresence() = Fixture().use { f ->
+        f.intercept = { request ->
+            if (request.url.encodedPath == refreshPath) {
+                f.session.retire()
+                rotated()
+            } else refusal()
+        }
+        f.presence.step()
+        f.tick()
+        assertEquals(listOf("POST", "refresh"), f.actions())
+        assertNull(f.presence.capture())
+        assertTrue(f.session.state.value is AuthState.SignedOut)
+    }
+
+    @Test fun lateHeartbeatExpiryDoesNotRotateAgainAfterConcurrentRead() = Fixture().use { f ->
+        f.presence.step()
+        f.expireBearer()
+        val respond = f.intercept
+        f.intercept = { request ->
+            if (request.method == "PUT") {
+                f.entered.countDown()
+                check(f.release.await(5, TimeUnit.SECONDS))
+            }
+            respond(request)
+        }
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val work = pool.submit { f.tick() }
+            assertTrue(f.entered.await(3, TimeUnit.SECONDS))
+            f.api.privateExchange(f.session.capture()!!, "/me/devices") { true }
+            f.release.countDown()
+            work.get(3, TimeUnit.SECONDS)
+            f.tick()
+            assertEquals(listOf("POST", "PUT", "PUT", "GET", "refresh", "GET", "PUT"), f.actions())
+            assertEquals(PresenceStatus.Online, f.presence.state.value.status)
+        } finally { f.release.countDown(); pool.shutdownNow() }
+    }
+
     @Test fun restoredLegacyTargetCannotGrantNewInsertionAuthority()=Fixture().use {f ->
         f.create();f.host.close()
         val restored=JamHostRepository(f.api,f.presence,f.playback,f.admission,{ticket ->f.admission.consume(ticket){track ->f.inserts.add(track);"forbidden"}},f.jobs,f.receiptDirectory){f.now}

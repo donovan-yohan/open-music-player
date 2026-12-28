@@ -70,8 +70,9 @@ object DiscoveryJson {
         }
         require(rows.distinctBy {it.id}.size==rows.size)
         val more=bool(o,"hasMore")
-        require(!more||rows.isNotEmpty())
-        DiscoveryCatalogPage(rows,more)
+        val stale="stale" in o&&bool(o,"stale")
+        require(rows.isNotEmpty()||!more&&!stale)
+        DiscoveryCatalogPage(rows,more,stale)
     }
     fun resolved(o:JsonObject,query:String):SourceResults=parse {
         require(bool(o,"selectionRequired"))

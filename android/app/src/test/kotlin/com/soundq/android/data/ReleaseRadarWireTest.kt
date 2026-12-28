@@ -14,7 +14,8 @@ class ReleaseRadarWireTest {
   assertEquals("Synthetic newest song",page.songs.single().title)
   assertEquals("2026-11-12",page.songs.single().firstRelease.raw)
   assertFalse(page.coverage.partial)
-  for ((key,value) in listOf("policyVersion" to JsonPrimitive("old"),"calendarZone" to JsonPrimitive("local"),"items" to JsonArray(List(21){body.getValue("items").jsonArray.single()}))) {
+  assertFalse(page.previousList)
+  for ((key,value) in listOf("stale" to JsonPrimitive(true),"stale" to JsonPrimitive("false"),"policyVersion" to JsonPrimitive("old"),"calendarZone" to JsonPrimitive("local"),"items" to JsonArray(List(21){body.getValue("items").jsonArray.single()}))) {
    try {RadarJson.page(JsonObject(body+mapOf(key to value)));fail("malformed $key admitted")}catch(_:SafeFailure){}
   }
  }

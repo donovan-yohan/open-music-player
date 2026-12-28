@@ -147,7 +147,8 @@ assert 'RadarArtwork(model.graph.mediaClient,repository,view,page,song,draft,rad
 # Full normal text-change/debounce/submit owners stay in the delivered source.
 assert 'val changed=next.text!=editor.text;editor=next;if(changed){indexRows?.clear();rows.renew();view?.let {repository.edit(it,next.text)}}' in screen
 debounce = block(screen, '    LaunchedEffect(view,state.draft)')
-assert 'delay(when {' in debounce and '!state.catalogFirst -> 350L' in debounce
+assert 'delay(when {' in debounce and '!state.catalogFirst -> PROVIDER_TYPING_PAUSE_MS' in debounce
+assert 'internal const val PROVIDER_TYPING_PAUSE_MS = 350L' in source('data/discovery/Discovery.kt')
 assert 'draft.text.length == 1 -> 150L' in debounce and 'else -> CATALOG_TYPING_PAUSE_MS' in debounce
 assert 'if(latest.draft===draft&&latest.phase==DiscoveryPhase.Idle)model.searchSources(route,draft)' in screen
 emit('HttpUrl.kt', '''package okhttp3
@@ -235,7 +236,7 @@ object SoundQ {object typography {val title=Any()}}
 enum class FeedbackKind {Notice,Empty,Error}
 enum class SoundQButtonVariant {Secondary}
 fun Text(value:String,style:Any){UI.messages+=value}
-fun SoundQFeedback(value:String,kind:FeedbackKind){UI.messages+=value}
+fun SoundQFeedback(value:String,kind:FeedbackKind,detail:String?=null){UI.messages+=value;detail?.let {UI.messages+=it}}
 fun discoverHeader(block:()->Unit)=block()
 fun item(block:()->Unit)=block()
 fun <T> items(rows:List<T>,key:(T)->Any,block:(T)->Unit){rows.forEach {key(it);block(it)}}
@@ -412,6 +413,10 @@ fun main(){
   f.api.feed={failed};f.model.loadReleaseRadar(v,true);render(f.model,v)
   check("Could not update new releases" in UI.messages&&"Some releases may be missing" !in UI.messages)
   check(UI.rows.size==5&&r.radar.value.page===failed)
+  val earlier=RadarPage(prior.songs,failed.coverage,prior.generatedAt,prior.selectedArtists,previousList=true)
+  f.api.feed={earlier};f.model.loadReleaseRadar(v,true);render(f.model,v)
+  check("Showing the previous release list" in UI.messages && "Last updated 2026-11-14 UTC" in UI.messages)
+  check("Could not update new releases" !in UI.messages&&UI.rows.size==5&&r.radar.value.page===earlier)
   f.close();println("last good cache retention/provider failure honesty with existing coverage DTO PASS")
  }
  run {

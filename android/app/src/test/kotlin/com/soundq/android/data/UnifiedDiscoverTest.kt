@@ -105,6 +105,71 @@ class UnifiedDiscoverTest {
 
     @Test fun genesisSongArrivesFirstWithoutBuryingTheBandBehindTheWholeProviderBatch() = genesisRace(songFirst = true)
 
+    @Test fun emptySongsNeedBothProvidersButNotArtistOrAlbumSuccess() {
+        val artist = DiscoveryResultType.Artist
+        val album = DiscoveryResultType.Album
+        fun state(status: String) = DiscoveryState(
+            phase = DiscoveryPhase.Ready,
+            resultType = DiscoveryResultType.Song,
+            catalog = mapOf(artist to DiscoveryCatalogStatus.Unavailable(), album to DiscoveryCatalogStatus.Ready(false)),
+            results = DiscoveryResults(listOf(SourceResults("North", emptyList(), null, listOf(
+                ProviderObservation(SourceProvider.YouTube, "ok"),
+                ProviderObservation(SourceProvider.SoundCloud, status),
+            )))),
+        )
+        val partial = state("timeout")
+        assertFalse("one empty and one timed out does not mean no songs", partial.confirmedEmpty)
+        assertFalse(partial.copy(resultType = DiscoveryResultType.All).confirmedEmpty)
+        assertFalse(partial.copy(resultType = artist).confirmedEmpty)
+        assertTrue(partial.copy(resultType = album).confirmedEmpty)
+        assertTrue(state("ok").confirmedEmpty)
+        assertFalse(state("ok").copy(resultType = DiscoveryResultType.All).confirmedEmpty)
+        assertFalse(state("ok").copy(pendingProviders = true).confirmedEmpty)
+        assertTrue(DiscoveryState(phase = DiscoveryPhase.Ready, catalogFirst = true,
+            results = DiscoveryResults(listOf(SourceResults("test", emptyList(), null, emptyList())))).confirmedEmpty)
+    }
+
+    @Test fun busyArtistRetryKeepsEarlierAlbumMatchesAndOnlyRetriesTheArtist() = HttpsFixture().use { f ->
+        val repo = account(f).let { DiscoveryRepository(it, SoundQApi(it, f.client), unifiedSearch = true) }
+        val view = repo.open()!!
+        var artist = 0
+        f.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.family) {
+                "artist" -> when (++artist) {
+                    1 -> MockResponse.Builder().code(503).addHeader("Content-Type", "application/json")
+                        .addHeader("Retry-After", "0")
+                        .body("""{"code":"CATALOG_UNAVAILABLE","busy":true,"message":"not for display"}""").build()
+                    2 -> MockResponse.Builder().code(503).addHeader("Content-Type", "application/json")
+                        .body("""{"code":"CATALOG_UNAVAILABLE","busy":"true"}""").build()
+                    else -> page("artist", CatalogContractTest.A, "Recovered")
+                }
+                "album" -> MockResponse.Builder().body(
+                    """{"results":[{"kind":"album","id":"${CatalogContractTest.G}","title":"Earlier"}],"hasMore":false,"stale":true}""").build()
+                "youtube", "soundcloud" -> songEmpty("test", request.family!!)
+                else -> error("Unexpected read")
+            }
+        }
+        repo.edit(view, "test")
+        val draft = repo.state.value.draft
+        repo.searchBlocking(view, draft)
+        assertRequests("test", List(4) { f.server.takeRequest(4, SECONDS)!! })
+        val type = DiscoveryResultType.Artist
+        val album = repo.state.value.catalog.getValue(DiscoveryResultType.Album) as DiscoveryCatalogStatus.Ready
+        assertTrue(album.stale)
+        val retained = repo.state.value.items.single()
+        for (busy in listOf(true, false)) {
+            val failure = repo.state.value.catalog.getValue(type) as DiscoveryCatalogStatus.Unavailable
+            assertEquals(busy, failure.busy)
+            repo.searchBlocking(repo.claimCatalogRetry(view, draft, type, failure)!!)
+            assertEquals("artist", f.server.takeRequest(4, SECONDS)!!.family)
+            assertSame(album, repo.state.value.catalog.getValue(DiscoveryResultType.Album))
+            assertTrue(repo.state.value.items.any { it === retained })
+        }
+        assertEquals(DiscoveryCatalogStatus.Ready(true), repo.state.value.catalog[type])
+        assertEquals(setOf("Earlier", "Recovered"), repo.state.value.items.map(::rowTitle).toSet())
+        assertEquals(6, f.server.requestCount)
+    }
+
     @Test fun missingCatalogDoesNotTurnUnconfirmedLegacyFamiliesIntoEmptySuccess() = HttpsFixture().use { f ->
         val repo = account(f).let { DiscoveryRepository(it, SoundQApi(it, f.client), unifiedSearch = true) }
         val view = repo.open()!!
@@ -691,7 +756,9 @@ class UnifiedDiscoverTest {
         assertFalse(good.hasMore)
         assertEquals(CatalogContractTest.A, good.rows.first().artistMbid)
         assertEquals(100, good.rows.first().score)
-        for (bad in listOf(body((1..9).map { row(it) }), body(listOf(row(1), row(1))), body(listOf(row(1,"artist"))),
+        for (bad in listOf("""{"results":[],"hasMore":false,"stale":true}""",
+            """{"results":[${row(1)}],"hasMore":false,"stale":"false"}""",
+            body((1..9).map { row(it) }), body(listOf(row(1), row(1))), body(listOf(row(1,"artist"))),
             body(listOf(row(1).replace(CatalogContractTest.A,"bad id"))), body(listOf(row(1))).replace("false", "\"false\""))) {
             assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) { decode(bad) }.reason)
         }

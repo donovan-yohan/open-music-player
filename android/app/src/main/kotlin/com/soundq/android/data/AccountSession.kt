@@ -128,6 +128,9 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
     @Synchronized fun cancelLocalUnlock() {promptSerial++}
     @Synchronized fun completeLocalUnlock(ticket:LocalUnlockTicket):Boolean {
         if(!localLocked||refresh!=null||ticket.owner!==this||ticket.epoch!=epoch||ticket.serial!=promptSerial)return false
+        // A restore can still be waiting for its first exchange when the app locks.
+        // Only an accepted rotation can turn those loaded credentials into a session.
+        if (beforeLocalLock is AuthState.Restoring || beforeLocalLock is AuthState.SignedOut) tokens = null
         advanceEpoch()
         resumedFromEpoch=lockedFromEpoch;lockedFromEpoch=null
         localLocked=false;promptSerial++;mutable.value=beforeLocalLock
@@ -441,8 +444,9 @@ class AccountSession(val endpoint: ApiEndpoint, private val store: SessionStore)
         }
         if (!winner) return flight.get()
         try {
-            checkScope(scope)
-            when(val result = exchange(before.refresh)) {
+            // Losing dispatch authority before exchange entry cannot consume a refresh token.
+            val result = if (remoteCurrent(scope)) exchange(before.refresh) else RefreshExchange.Undispatched
+            when (result) {
                 RefreshExchange.Undispatched -> flight.complete(false)
                 is RefreshExchange.Rotated -> {
                     val rotated = result.tokens
