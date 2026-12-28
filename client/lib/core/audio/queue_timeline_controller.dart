@@ -1175,14 +1175,17 @@ class QueueTimelineController {
     });
   }
 
-  /// Stop and clear the incumbent under the same lane as authored admission.
-  Future<bool> clearForAuthoredArrangement(bool Function() current) =>
+  /// A pending replacement can be canceled while waiting for Pause. Retire
+  /// a borrowed catalog queue only at the accepted empty installation.
+  Future<bool> clearForPlaybackReplacement(bool Function() current,
+          {void Function(int)? onPreviewClear}) =>
       _enqueueCommand(() async {
         await _pause();
         if (!current()) return false;
         await _engine.selectLegacyBackend();
         if (!current()) return false;
-        return _setQueue(const []);
+        return _setQueue(const [],
+            authoredAdmission: current, onPreviewInstall: onPreviewClear);
       }, admission: (isCurrent: current, refused: false));
 
   Future<bool> installAuthoredArrangement(
@@ -2035,7 +2038,12 @@ class QueueTimelineController {
     final nextQueue = List<MediaItem>.from(_queue)
       ..insertAll(insertIndex, items);
     final exhaustion = _exhaustion;
-    final minimumStartMs = exhaustion == null ? 0 : _engine.positionMs;
+    // Canceling a Discovery request retires its event, not the completed
+    // occurrence. A seek or replacement also retires the replay receipt.
+    final replay = _eofRenewalReplay;
+    final atEnd =
+        exhaustion != null || (replay != null && _ownsEofRenewalReplay(replay));
+    final minimumStartMs = atEnd ? _engine.positionMs : 0;
     var nextCurrentIndex = previousCurrent;
     if (previousCurrent == null) {
       nextCurrentIndex = 0;
@@ -2051,7 +2059,8 @@ class QueueTimelineController {
           items,
           nextPlayOrder,
           minimumStartMs: minimumStartMs,
-          provisionalMinimumStart: exhaustion?.provisionalPosition ?? false,
+          provisionalMinimumStart: exhaustion?.provisionalPosition ??
+              (atEnd && _session.hasProvisionalQueueGeometry),
         )
         .normalizedForQueue(nextQueue);
     nextSession = _refineSessionRuntimeBeatAlignments(nextSession,

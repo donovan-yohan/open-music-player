@@ -732,6 +732,119 @@ void main() {
     });
   }
 
+  test('disabling Discovery during successor Load survives a superseding seek',
+      () async {
+    final f = CatalogPlaybackFixture();
+    final p = _optIn(f);
+    await p.playTrack(local(7));
+    f.advance(60001);
+    await pumpEventQueue();
+    final first = catalogAudioForItem(p.currentItem)!;
+    final entered = Completer<void>(), release = Completer<void>();
+    f.loadGate = () async {
+      f.loadGate = null;
+      entered.complete();
+      await release.future;
+    };
+    f.advance(2401);
+    late Future<void> seek;
+    try {
+      await entered.future.timeout(const Duration(seconds: 2));
+      expect(f.wire.requests.last.path, '/catalog/recordings/$lastId/sources');
+      p.setEndOfQueueMode(EndOfQueueMode.off);
+      seek = p.seek(const Duration(milliseconds: 500));
+    } finally {
+      release.complete();
+    }
+    await seek;
+    expect(p.currentItem?.id, 'catalog:$nextId');
+    expect(first.available, isTrue);
+    await p.play();
+    expect(p.isPlaying, isTrue);
+    f.advance(2401);
+    await pumpEventQueue();
+    expect(f.streamed, [nextCopy, lastCopy]);
+    expect(p.currentItem?.id, '7');
+    expect(first.available, isFalse);
+    expect(p.isPlaying, isFalse);
+  });
+
+  test(
+      'canceling Library replacement during successor Load retains a usable loan',
+      () async {
+    final f = CatalogPlaybackFixture();
+    final p = _optIn(f);
+    await p.playTrack(local(7));
+    final cue = p.snapshot.currentCueId;
+    f.advance(60001);
+    await pumpEventQueue();
+    final first = catalogAudioForItem(p.currentItem)!;
+    final entered = Completer<void>(), release = Completer<void>();
+    f.loadGate = () async {
+      f.loadGate = null;
+      entered.complete();
+      await release.future;
+    };
+    f.advance(2401);
+    late Future<void> replacement, cancel;
+    try {
+      await entered.future.timeout(const Duration(seconds: 2));
+      expect(f.wire.requests.last.path, '/catalog/recordings/$lastId/sources');
+      replacement = p.playTrack(local(11));
+      await pumpEventQueue();
+      expect(p.isResolvingSignedUrl, isTrue);
+      cancel = p.pause();
+    } finally {
+      release.complete();
+    }
+    await Future.wait([replacement, cancel]);
+    expect(p.currentItem?.id, 'catalog:$nextId');
+    expect(p.isPlaying, isFalse);
+    expect(first.available, isTrue);
+    expect(p.playbackContext?.label, 'Discovery radio');
+    final starts = f.plays.length;
+    await p.play();
+    f.advance(500);
+    await pumpEventQueue();
+    expect(f.plays.skip(starts).single.scheme, 'soundq-catalog');
+    expect(p.position, const Duration(milliseconds: 500));
+    await p.leaveCatalog();
+    expect(first.available, isFalse);
+    expect(p.snapshot.currentCueId, cue);
+    expect(p.currentItem?.id, '7');
+    await _expectReplay(f, 7);
+  });
+
+  test('Play next keeps the EOF placement floor while Discovery is waiting',
+      () async {
+    final entered = Completer<void>(), release = Completer<void>();
+    final f = CatalogPlaybackFixture(override: (o) async {
+      if (o.path == '/catalog/recommendations') {
+        entered.complete();
+        await release.future;
+      }
+      return null;
+    });
+    final p = _optIn(f);
+    await p.applyAudioDefaults(
+        const AudioPlaybackDefaults(defaultCrossfadeMs: 3000));
+    await p.playTrack(local(7));
+    f.advance(60001);
+    try {
+      await entered.future.timeout(const Duration(seconds: 2));
+      expect(
+          p.snapshot.continuationDisposition, ContinuationDisposition.waiting);
+      await p.playNext(local(11));
+    } finally {
+      release.complete();
+    }
+    await pumpEventQueue();
+    expect(f.streamed, isEmpty);
+    expect(p.queue.map((item) => item.id), ['7', '11']);
+    expect(p.timelineModel.clips.last.timelineStartMs, 60000);
+    expect(p.isPlaying, isFalse);
+  });
+
   test(
       'after automatic entry, losing eligibility drops prefetch without cutting off the current song',
       () async {

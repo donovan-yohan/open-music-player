@@ -244,6 +244,13 @@ class VoicePool {
   bool startedForAdvance(MixClip clip) {
     final active = _activeClips[clip.id];
     final voice = _activeVoices[clip.id];
+    // An unrecognized browser backend may still play, but its optimistic
+    // playing flag cannot earn radio, even after a completed notification.
+    if (kIsWeb &&
+        voice is JustAudioVoice &&
+        voice.observedPlaybackStart == null) {
+      return false;
+    }
     final owner = _sourceOwners[voice];
     return active != null &&
         _sameResyncMapping(active, clip) &&

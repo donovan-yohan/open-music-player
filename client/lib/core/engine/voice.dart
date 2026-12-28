@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../api/catalog_api.dart' show CatalogAudio;
+import 'web_playback_clock_stub.dart'
+    if (dart.library.js_interop) 'web_playback_clock.dart';
 
 /// Injection seam so VoicePool never constructs real audio in tests.
 typedef VoiceFactory = Voice Function();
@@ -155,11 +157,11 @@ class JustAudioVoice implements Voice {
   int _startEpoch = 0;
   bool _observedStart = false;
   Object? _positionCommand;
+  int? Function()? _webClock;
 
-  /// Null means this is not a bundled MethodChannel producer. In particular,
-  /// the separate web plugin has no equivalent source-clock read.
+  /// Null means no source clock is bound to this decoder.
   bool? get observedPlaybackStart =>
-      _observesPlaybackClock ? _observedStart : null;
+      _observesPlaybackClock || _webClock != null ? _observedStart : null;
 
   /// Retire an old arrangement demand without perturbing a surviving renderer.
   /// Only a settled, still-owned demand may ask to sample it again.
@@ -177,7 +179,10 @@ class JustAudioVoice implements Voice {
   }
 
   void _observeStart(int epoch) {
-    if (!_observesPlaybackClock || !_isLoaded || _positionCommand != null) {
+    final webClock = _webClock;
+    if ((!_observesPlaybackClock && webClock == null) ||
+        !_isLoaded ||
+        _positionCommand != null) {
       return;
     }
     const pollMs = 40;
@@ -193,7 +198,9 @@ class JustAudioVoice implements Voice {
         };
         return;
       }
-      final read = _startReads.track(_player.readSoundqPlaybackClock());
+      final read = _startReads.track(webClock == null
+          ? _player.readSoundqPlaybackClock()
+          : Future.value(webClock()));
       int? cursor;
       try {
         cursor = await read.timeout(const Duration(seconds: 1));
@@ -264,13 +271,17 @@ class JustAudioVoice implements Voice {
     _isReady = false;
     _events.add(const VoiceEvent(VoiceEventKind.buffering));
     try {
-      await _player.setAudioSource(
-        source is CatalogStreamSource ? source.playable : source,
-        initialPosition: Duration(
-          milliseconds: math.max(0, initialLocalPositionMs),
-        ),
-      );
+      _webClock = null;
+      final webClock = await loadWithWebClock(
+          _player,
+          () => _player.setAudioSource(
+                source is CatalogStreamSource ? source.playable : source,
+                initialPosition: Duration(
+                  milliseconds: math.max(0, initialLocalPositionMs),
+                ),
+              ));
       if (!identical(command, _positionCommand)) return;
+      _webClock = webClock;
       _isLoaded = true;
       _isReady = true;
       _events.add(const VoiceEvent(VoiceEventKind.ready));
@@ -342,6 +353,7 @@ class JustAudioVoice implements Voice {
   Future<void> release() async {
     _retireStartObservation();
     _positionCommand = null;
+    _webClock = null;
     final temporary = _catalogSource;
     temporary?.detach();
     await _player.stop();

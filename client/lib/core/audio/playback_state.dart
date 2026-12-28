@@ -1622,7 +1622,8 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       // Retire even a deferred Library end, not the listener's selection.
       _cancelContinuation(keepAudition: true);
     } else if (_catalogIntent?.automatic == true) {
-      // A handoff is already pending, possibly between publication and Play.
+      // A seek can supersede the return, but not restore the opt-in.
+      _catalog!.exhausted = true;
       unawaited(leaveCatalog().catchError((Object _) {}));
     } else if (_catalog?.queueOwner != null) {
       // Finish the current full song, but discard the future copy permanently.
@@ -2363,14 +2364,17 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
             transport == _transportCommandGeneration && authoredStillCurrent());
     await accountRetirement;
     if (!current()) return generation;
-    _releaseCatalog();
-    // A new listening request owns the session. Dismissing an older preview
-    // must not restore the queue that existed before this replacement.
-    _mixPreview = null;
-    _editedMixPreviewLoan = null;
+    final replacingCatalog = _catalog != null;
+    void claimSession() {
+      if (replacingCatalog) _releaseCatalog();
+      _mixPreview = null;
+      _editedMixPreviewLoan = null;
+      _playbackContext = context;
+    }
+
+    if (!replacingCatalog) claimSession();
     _cancelContinuation();
     if (!authored) _transportCommandGeneration++;
-    _playbackContext = context;
     _playbackError = null;
 
     // Include the serialized clear in pending feedback, even on a cold start.
@@ -2382,8 +2386,9 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
     // the pause button appear to "stop A and start B" once the pending request
     // finally resolves.
     try {
-      if (authored) {
-        await _queueController.clearForAuthoredArrangement(current);
+      if (authored || replacingCatalog) {
+        await _queueController.clearForPlaybackReplacement(current,
+            onPreviewClear: replacingCatalog ? (_) => claimSession() : null);
       } else {
         await _queueController.pause();
         if (!current()) return generation;
