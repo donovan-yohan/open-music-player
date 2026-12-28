@@ -3241,7 +3241,10 @@ class NativeSuccessorJournalTest {
                 pendingUnload = -1
             }
             val fault = outputError
-            if (cut != null && (!publishNaturalReceipt || countPublishedReceiptPolls)) polls.incrementAndGet()
+            // The test can release the handoff as soon as it observes this poll.
+            // Count and serialize the same native snapshot, not two volatile reads.
+            val publish = publishNaturalReceipt
+            if (cut != null && (!publish || countPublishedReceiptPolls)) polls.incrementAndGet()
             val root = JSONObject().put("error", fault).put("sampleRate", 48_000).put("coherent", coherent)
             if (variableSpeed) root.put("speedMin", 0.5).put("speedMax", 2.0)
             root.put("naturalEndVersion", 1).put("decks", JSONArray().apply { decks.forEachIndexed { slot, d ->
@@ -3262,7 +3265,7 @@ class NativeSuccessorJournalTest {
                         .put("naturalEndCount", if (fault == 0) d?.eof ?: 0 else 0).put("naturalEndIdentity", if (fault == 0) id else 0)
                         .put("naturalEndGeneration", if (fault == 0) id else 0).put("naturalEndTraversalRevision", if (fault == 0) d?.traversal ?: 0 else 0))
                 } })
-            if (publishNaturalReceipt) cut?.let { root.put("naturalHandoffToken", it.token)
+            if (publish) cut?.let { root.put("naturalHandoffToken", it.token)
                 .put("naturalHandoffFrom", it.outgoingAssignment).put("naturalHandoffTo", it.incomingAssignment)
                 .put("naturalHandoffEndCount", it.endCount).put("naturalHandoffFirstFrame", it.firstOutputFrame) }
             else cut?.let { root.put("naturalHandoffPending", it.token) }
