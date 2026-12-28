@@ -1384,6 +1384,8 @@ class DiscoveryPreviewHandoffTest {
         assertEquals(occurrence, f.player.currentMediaItem?.mediaId)
         assertFalse(f.player.playWhenReady)
         assertEquals(plays, f.hw.played.size)
+        // Renderer polls do not drain the journal's serialized IO.
+        f.drain("paused cue bookmark committed before Resume") { bookmark() == pausedAt }
         f.settled()
         assertEquals("Pause discarded the admitted cue's durable traversal acknowledgement", pausedAt, bookmark())
         f.drain("superseded cue presentation settles") { cue.reply.isDone }
