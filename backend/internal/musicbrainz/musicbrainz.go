@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -133,10 +134,11 @@ type AlbumResult struct {
 }
 
 type SearchResponse[T any] struct {
-	Results []T `json:"results"`
-	Total   int `json:"total"`
-	Limit   int `json:"limit"`
-	Offset  int `json:"offset"`
+	Results []T  `json:"results"`
+	Total   int  `json:"total"`
+	Limit   int  `json:"limit"`
+	Offset  int  `json:"offset"`
+	Stale   bool `json:"-"`
 }
 
 // Browse types (for detailed lookups)
@@ -734,6 +736,9 @@ func (c *Client) requestWithRetry(ctx context.Context, reqURL string) ([]byte, e
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if errors.Is(err, ErrCatalogBusy) {
+				return ErrCatalogBusy
+			}
 			if !interactive {
 				log.Warn(ctx, "MusicBrainz request failed, may retry", map[string]interface{}{
 					"url":   reqURL,
@@ -746,6 +751,10 @@ func (c *Client) requestWithRetry(ctx context.Context, reqURL string) ([]byte, e
 
 		if resp.StatusCode == http.StatusNotFound {
 			return ErrNotFound
+		}
+
+		if interactive && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+			return ErrCatalogBusy
 		}
 
 		// Check for rate limiting (429)

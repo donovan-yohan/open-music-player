@@ -25,6 +25,7 @@ var catalogSearchQuotes = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 type catalogSearchPage struct {
 	Results []SearchItem `json:"results"`
 	HasMore bool         `json:"hasMore"`
+	Stale   bool         `json:"stale,omitempty"`
 }
 
 // Interactive search does not fall back to the legacy catalog contract: it
@@ -76,7 +77,9 @@ func (h *Handlers) CatalogSearch(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	page, err := catalogPage(ctx, catalog, kind, catalogSearchQuery(kind, words), offset)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, musicbrainz.ErrCatalogBusy) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "CATALOG_UNAVAILABLE", "message": "Catalog search is busy", "busy": true})
+		} else if errors.Is(err, context.DeadlineExceeded) {
 			writeError(w, http.StatusGatewayTimeout, "CATALOG_TIMEOUT", "Catalog search timed out")
 		} else {
 			writeError(w, http.StatusServiceUnavailable, "CATALOG_UNAVAILABLE", "Catalog search is unavailable")
@@ -110,13 +113,13 @@ func catalogPage(ctx context.Context, catalog interactiveMusicCatalog, kind, que
 		if err != nil {
 			return page, err
 		}
-		page.Results, total = artistItems(response), response.Total
+		page.Results, total, page.Stale = artistItems(response), response.Total, response.Stale
 	} else {
 		response, err := catalog.SearchInteractiveAlbums(ctx, query, limit, offset)
 		if err != nil {
 			return page, err
 		}
-		page.Results, total = albumItems(response), response.Total
+		page.Results, total, page.Stale = albumItems(response), response.Total, response.Stale
 	}
 	page.HasMore = len(page.Results) > 0 && offset+len(page.Results) < min(total, catalogSearchMaxResults)
 	return page, nil

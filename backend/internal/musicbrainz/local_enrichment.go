@@ -135,7 +135,7 @@ func (c *Client) SearchLocalEnrichment(ctx context.Context, title, artist string
 	}
 	client.Jar = nil
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := doPacedRequestWithClient(req, client)
+	resp, err := doPacedRequestWithClient(req, client, sharedBackoff)
 	if err != nil {
 		return nil, localEnrichmentProviderError(ctx)
 	}

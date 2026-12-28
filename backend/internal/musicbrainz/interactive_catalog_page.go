@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const interactiveCatalogPageMaxBytes = 1 << 20
 
 var errInteractiveCatalogPage = errors.New("invalid MusicBrainz interactive catalog page")
+
+// ErrCatalogBusy distinguishes load shedding from invalid data and cancellation.
+var ErrCatalogBusy = errors.New("MusicBrainz is busy")
 
 // SearchInteractiveArtists reads a validated artist page without consulting or
 // populating the permissive legacy artist search cache.
@@ -36,25 +40,46 @@ func readInteractiveCatalogPage[T any](ctx context.Context, c *Client, entity, q
 		return nil, errInteractiveCatalogPage
 	}
 	key := c.buildCacheKey("interactive-catalog-v1-"+entity, query, limit, offset)
+	var previous *SearchResponse[T]
+	var fetched time.Time
 	if cached, ok := c.cacheGet(ctx, key); ok && len(cached) <= interactiveCatalogPageMaxBytes {
 		var stored struct {
-			Results []T  `json:"results"`
-			Total   *int `json:"total"`
-			Limit   *int `json:"limit"`
-			Offset  *int `json:"offset"`
+			Results   []T        `json:"results"`
+			Total     *int       `json:"total"`
+			Limit     *int       `json:"limit"`
+			Offset    *int       `json:"offset"`
+			FetchedAt *time.Time `json:"fetchedAt"`
 		}
 		if json.Unmarshal([]byte(cached), &stored) == nil && stored.Limit != nil && *stored.Limit == limit {
 			if page, err := validatedInteractivePage(stored.Results, stored.Total, stored.Offset, limit, offset, validRow); err == nil {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				return page, nil
+				// Pre-upgrade pages have only Redis's original 24-hour expiry.
+				if stored.FetchedAt == nil {
+					return page, nil
+				}
+				fetched = *stored.FetchedAt
+				age := time.Since(fetched)
+				if age >= 0 && age < searchTTL {
+					return page, nil
+				}
+				if age >= searchTTL && age < entityLookupTTL && len(page.Results) > 0 {
+					previous = page
+				}
 			}
 		}
 	}
 	reqURL := fmt.Sprintf("%s/%s?query=%s&limit=%d&offset=%d&fmt=json", baseURL, entity, url.QueryEscape(query), limit, offset)
 	body, err := c.doRequest(ctx, reqURL)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
+		if previous != nil && errors.Is(err, ErrCatalogBusy) && time.Since(fetched) < entityLookupTTL {
+			previous.Stale = true
+			return previous, nil
+		}
 		return nil, err
 	}
 	page, err := decode(body, limit, offset)
@@ -64,8 +89,16 @@ func readInteractiveCatalogPage[T any](ctx context.Context, c *Client, entity, q
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if data, err := json.Marshal(page); err == nil && len(data) <= interactiveCatalogPageMaxBytes {
-		c.cacheSet(ctx, key, string(data), searchTTL)
+	entry := struct {
+		*SearchResponse[T]
+		FetchedAt time.Time `json:"fetchedAt"`
+	}{page, time.Now().UTC()}
+	if data, err := json.Marshal(entry); err == nil && len(data) <= interactiveCatalogPageMaxBytes {
+		ttl := searchTTL
+		if len(page.Results) > 0 {
+			ttl = entityLookupTTL
+		}
+		c.cacheSet(ctx, key, string(data), ttl)
 	}
 	return page, nil
 }

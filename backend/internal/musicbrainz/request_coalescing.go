@@ -7,6 +7,8 @@ import (
 )
 
 type inflightRequest struct {
+	callers       int // interactive readers, protected by requestsMu
+	cancel        context.CancelFunc
 	done          chan struct{}
 	body          []byte // read-only bytes; each caller independently decodes its own DTO
 	err           error
@@ -28,16 +30,26 @@ func (c *Client) doRequest(ctx context.Context, reqURL string) ([]byte, error) {
 	if bounded {
 		flightKey += "\x00radar-1mib-1retry"
 	}
-	if recordingSourceRead(ctx) {
+	source := recordingSourceRead(ctx)
+	if source {
 		flightKey += "\x00recording-source"
 	}
-	if interactiveCatalogRead(ctx) {
+	interactive := interactiveCatalogRead(ctx)
+	if interactive {
 		flightKey += "\x00interactive-catalog"
 	}
-	if budget := weeklyBudget(ctx); budget != nil {
+	budget := weeklyBudget(ctx)
+	if budget != nil {
 		flightKey += fmt.Sprintf("\x00weekly-4requests-2mib-%p", budget)
 	}
+	// Only public interactive reads can run independently of the first
+	// caller. Never detach a caller-specific budget or another read policy.
+	sharedInteractive := interactive && !bounded && !source && budget == nil
 	c.requestsMu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.requestsMu.Unlock()
+		return nil, err
+	}
 	pending := c.requests[flightKey]
 	leader := pending == nil
 	if leader {
@@ -46,6 +58,17 @@ func (c *Client) doRequest(ctx context.Context, reqURL string) ([]byte, error) {
 			c.requests = make(map[string]*inflightRequest)
 		}
 		c.requests[flightKey] = pending
+		if sharedInteractive {
+			fillCtx, cancel := context.WithTimeout(WithInteractiveCatalogRead(context.Background()), discoverBrowseTimeout)
+			pending.cancel = cancel
+			go c.runInteractiveRequest(fillCtx, flightKey, reqURL, pending)
+		}
+	}
+	if sharedInteractive {
+		// Even the first reader waits independently of the transport.
+		leader = false
+		pending.callers++
+		defer c.leaveInteractiveRequest(flightKey, pending)
 	}
 	c.requestsMu.Unlock()
 
@@ -87,5 +110,30 @@ func (c *Client) doRequest(ctx context.Context, reqURL string) ([]byte, error) {
 		// waiter joins that same takeover rather than launching duplicate I/O.
 		pending = pending.next
 		c.requestsMu.Unlock()
+	}
+}
+
+func (c *Client) runInteractiveRequest(ctx context.Context, key, reqURL string, flight *inflightRequest) {
+	defer flight.cancel()
+	flight.body, flight.err = c.requestWithRetry(ctx, reqURL)
+	if err := ctx.Err(); err != nil {
+		flight.body, flight.err = nil, err
+	}
+	c.requestsMu.Lock()
+	if c.requests[key] == flight {
+		delete(c.requests, key)
+	}
+	close(flight.done)
+	c.requestsMu.Unlock()
+}
+
+func (c *Client) leaveInteractiveRequest(key string, flight *inflightRequest) {
+	c.requestsMu.Lock()
+	defer c.requestsMu.Unlock()
+	flight.callers--
+	if flight.callers == 0 && c.requests[key] == flight {
+		// A later reader must not join the abandoned transport while it unwinds.
+		delete(c.requests, key)
+		flight.cancel()
 	}
 }

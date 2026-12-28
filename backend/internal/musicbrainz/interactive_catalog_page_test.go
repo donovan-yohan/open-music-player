@@ -11,6 +11,61 @@ import (
 	"time"
 )
 
+func TestInteractiveSearchBusyUsesOnlyRecentMatches(t *testing.T) {
+	const id = "6f12404a-c015-4b05-bc96-33594ade1227"
+	for _, tc := range []struct {
+		name, rows string
+	}{
+		{"artist", `[{"mbid":"` + id + `","name":"Example"}]`},
+		{"release-group", `[{"mbid":"` + id + `","title":"Example"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateFixtureBudgets(t)
+			store := fixturePublicCache(t)
+			ctx := t.Context()
+			calls := 0
+			client := NewClientWithTransport(store, fixtureTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return fixtureResponse(http.StatusServiceUnavailable, `{}`), nil
+			}))
+			read := func() (string, error) {
+				if tc.name == "artist" {
+					return interactivePageTestResult(client.SearchInteractiveArtists(ctx, "Example", 8, 0))
+				}
+				return interactivePageTestResult(client.SearchInteractiveAlbums(ctx, "Example", 8, 0))
+			}
+			key := client.buildCacheKey("interactive-catalog-v1-"+tc.name, "Example", 8, 0)
+			for _, visit := range []struct {
+				age  time.Duration
+				rows string
+				want string
+			}{
+				{time.Hour, tc.rows, id},
+				{2 * searchTTL, tc.rows, id},
+				{entityLookupTTL, tc.rows, ""},
+				{2 * searchTTL, "[]", ""},
+			} {
+				count := 1
+				if visit.rows == "[]" {
+					count = 0
+				}
+				raw := fmt.Sprintf(`{"results":%s,"total":%d,"offset":0,"limit":8,"fetchedAt":%q}`, visit.rows, count, time.Now().Add(-visit.age).Format(time.RFC3339Nano))
+				if err := store.Set(ctx, key, raw, time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				before := calls
+				got, err := read()
+				if got != visit.want || (err != nil) != (visit.want == "") || (calls != before) != (visit.age >= searchTTL) || calls-before > 1 {
+					t.Errorf("age=%s count=%d: matches=%q err=%v requests=%d", visit.age, count, got, err, calls-before)
+				}
+				if stored, ok := store.Get(ctx, key); !ok || stored != raw {
+					t.Fatal("busy reply replaced or renewed the last good result")
+				}
+			}
+		})
+	}
+}
+
 func TestInteractiveCatalogRetriesWithoutCachingMalformedPage(t *testing.T) {
 	const (
 		query = "isolated cache"
