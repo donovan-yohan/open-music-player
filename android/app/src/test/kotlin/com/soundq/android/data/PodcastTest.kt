@@ -122,6 +122,37 @@ class PodcastTest {
         assertEquals(4, f.server.requestCount)
     }
 
+    @Test fun partialFirstPageKeepsRetryUntilRefreshRestoresTheMissingEpisode() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val route = DiscoveryView(api.session.capture()!!)
+        val results = PodcastResults(route, DiscoveryDraft("june"))
+        val visit = EntityBrowseVisit { true }
+        val newest = episode.replace(id, "9".repeat(64)).replace("NF42", "NF43")
+        val older = episode.replace(id, "8".repeat(64)).replace("NF42", "NF41")
+        runBlocking {
+            f.server.enqueue(catalogJSON("""{"enabled":true,"hasMore":true,"showMatch":false,"period":"June 2026","partial":true,"results":[$episode]}"""))
+            results.load(visit, api) { assertTrue(it) }
+            assertEquals("0", f.server.takeRequest().url.queryParameter("offset"))
+            assertTrue(results.page!!.partial)
+
+            // A slow feed inserted the newest episode ahead of the cursor.
+            results.request()
+            f.server.enqueue(page("$episode,$older"))
+            results.load(visit, api) { assertTrue(it) }
+            assertEquals("1", f.server.takeRequest().url.queryParameter("offset"))
+            assertEquals(listOf(id, "8".repeat(64)), results.page!!.episodes.map { it.id })
+            assertTrue("pagination cannot repair a gap before the cursor", results.page!!.partial)
+
+            results.request(refresh = true)
+            f.server.enqueue(page("$newest,$episode,$older"))
+            results.load(visit, api) { assertTrue(it) }
+            assertEquals("0", f.server.takeRequest().url.queryParameter("offset"))
+            assertFalse(results.page!!.partial)
+            assertEquals(listOf("9".repeat(64), id, "8".repeat(64)), results.page!!.episodes.map { it.id })
+            visit.retire()
+        }
+    }
+
     @Test fun repeatedPageKeepsOriginalRankAndRetiredDraftCannotPublish() = HttpsFixture().use { f ->
         val api = f.catalogApi()
         val route = DiscoveryView(api.session.capture()!!)

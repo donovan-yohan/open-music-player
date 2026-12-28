@@ -34,7 +34,7 @@ internal class PodcastPage(
 ) {
     fun append(page: PodcastPage): PodcastPage {
         if (!page.enabled || page.period != period) return page
-        return PodcastPage(true, page.partial, period, (episodes + page.episodes).distinctBy { it.id }, page.next, showMatch)
+        return PodcastPage(true, partial || page.partial, period, (episodes + page.episodes).distinctBy { it.id }, page.next, showMatch)
     }
 }
 
