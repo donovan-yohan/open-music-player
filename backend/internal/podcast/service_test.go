@@ -141,8 +141,36 @@ func TestRefreshValidatorsStayWithTheAcceptedFeedURL(t *testing.T) {
 	}
 }
 
+func TestSiteDiscoveryUsesFirstBaseHrefAfterRedirect(t *testing.T) {
+	const page = "https://site.example.org/shows/night/index.html"
+	const feed = "https://site.example.org/shows/feeds/night.xml"
+	s := podcastFixture(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://radio.example.org/show":
+			res := originReply(r, "text/html", "")
+			res.StatusCode = http.StatusFound
+			res.Header.Set("Location", page)
+			return res, nil
+		case page:
+			return originReply(r, "text/html", `<head><base target="_blank">
+				<link rel="alternate" type="application/rss+xml" href="night.xml">
+				<base href="../feeds/"><base href="/ignored/">
+				<link rel="alternate" type="application/rss+xml" href="`+feed+`"></head>`), nil
+		case feed:
+			return originReply(r, "application/rss+xml", feedFixture), nil
+		default:
+			t.Fatalf("unexpected URL: %s", r.URL)
+			return nil, errFetch
+		}
+	})
+	if !s.refresh(t.Context(), 0) {
+		t.Fatalf("expected both alternates to resolve to %s", feed)
+	}
+}
+
 func TestSiteDiscoveryNeverCrawlsOrGuesses(t *testing.T) {
 	for _, head := range []string{
+		`<link type="application/rss+xml" rel="alternate" href="feed"><base href="https://127.0.0.1/">`,
 		`<a href="https://example.org/feed">rss</a>`,
 		`<link type="application/rss+xml" rel="alternate" href="https://127.0.0.1/feed">`,
 		`<link type="application/rss+xml" rel="alternate" href="/first"><link rel="alternate" type="application/rss+xml" href="/second">`,

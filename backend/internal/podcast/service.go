@@ -155,19 +155,34 @@ func (s *Service) fetchFeed(ctx context.Context, source Source, target string, p
 // advertise HTTP links; only try the HTTPS form, never fall back to plaintext.
 func feedLink(base *url.URL, r io.Reader) string {
 	z := html.NewTokenizer(r)
-	var link string
+	var hrefs []string
+	baseSeen := false
+head:
 	for {
 		switch z.Next() {
 		case html.ErrorToken:
 			return ""
 		case html.EndTagToken:
 			if tag, _ := z.TagName(); string(tag) == "head" {
-				return link
+				break head
 			}
 		case html.StartTagToken, html.SelfClosingTagToken:
 			t := z.Token()
 			if t.Data == "body" {
-				return link
+				break head
+			}
+			if t.Data == "base" && !baseSeen {
+				for _, a := range t.Attr {
+					if a.Key != "href" {
+						continue
+					}
+					resolved, err := base.Parse(strings.TrimSpace(a.Val))
+					if err != nil {
+						return ""
+					}
+					base, baseSeen = resolved, true
+					break
+				}
 			}
 			if t.Data != "link" {
 				continue
@@ -186,19 +201,27 @@ func feedLink(base *url.URL, r io.Reader) string {
 			if kind != "application/rss+xml" || !slices.Contains(strings.Fields(rel), "alternate") || href == "" {
 				continue
 			}
-			u, err := base.Parse(href)
-			if err != nil {
-				return ""
-			}
-			if u.Scheme == "http" {
-				u.Scheme = "https"
-			}
-			if !allowedURL(u.String()) || link != "" && link != u.String() {
-				return ""
-			}
-			link = u.String()
+			hrefs = append(hrefs, href)
 		}
 	}
+
+	// A base can follow the links it applies to. Compare only resolved URLs.
+	var link string
+	for _, href := range hrefs {
+		u, err := base.Parse(href)
+		if err != nil {
+			return ""
+		}
+		if u.Scheme == "http" {
+			u.Scheme = "https"
+		}
+		target := u.String()
+		if !allowedURL(target) || link != "" && link != target {
+			return ""
+		}
+		link = target
+	}
+	return link
 }
 
 func (s *Service) Enabled() bool { return s != nil && len(s.feeds) > 0 }

@@ -64,6 +64,12 @@ func TestSearchRanking(t *testing.T) {
 	}
 }
 
+func TestSearchWholeUnicodeEpisodeNumber(t *testing.T) {
+	show := testFeed(t, Source{ID: "cloud"},
+		archiveItem("CSB٤٠٣", "2026-06-01", "")+archiveItem("CSB٤٠٣٠", "2026-06-02", ""))
+	assertTitles(t, Search([]*Show{show}, "٤٠٣", time.Time{}, 0, 5), "CSB٤٠٣")
+}
+
 func TestSearchRejectedNoise(t *testing.T) {
 	show := searchArchive(t)
 	assertTitles(t, Search([]*Show{show}, "?!", time.Now(), 0, 5), "")

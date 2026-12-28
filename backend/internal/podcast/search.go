@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/openmusicplayer/backend/internal/textfold"
 )
@@ -122,7 +123,7 @@ func (e *Episode) score(show string, terms []string) int {
 // Avoid allocating or splitting long descriptions during a query. Words can
 // match prefixes, but episode numbers must match the whole number.
 func hasTerm(words, term string) bool {
-	if term[0] >= '0' && term[0] <= '9' {
+	if first, _ := utf8.DecodeRuneInString(term); unicode.IsDigit(first) {
 		return words == term || strings.HasPrefix(words, term+" ") || strings.HasSuffix(words, " "+term) ||
 			strings.Contains(words, " "+term+" ")
 	}
