@@ -111,6 +111,8 @@ The default `.env` values work for local development. Key configuration options:
 | `REDIS_PORT` | `6380` | Redis port (non-standard to avoid conflicts) |
 | `MINIO_PORT` | `9000` | MinIO API port |
 | `MINIO_CONSOLE_PORT` | `9001` | MinIO web console port |
+| `SOUNDQ_SOURCES` | `[]` | [Public RSS shows in Discover](docs/RSS_SOURCES.md). Set on the server, not in the app. |
+| `CATALOG_TIMEZONE` | `UTC` | Time zone for catalog and podcast dates |
 | `DATABASE_URL` | `postgresql://omp:omp_dev_password@localhost:5434/openmusicplayer` | Full database connection string |
 
 ### 2. Start Infrastructure Services
@@ -218,6 +220,9 @@ The backend exposes the following API groups:
 | `POST /api/v1/auth/login` | User login |
 | `POST /api/v1/auth/refresh` | Refresh access token |
 | `GET /api/v1/catalog/search` | Search the local catalog by song, album or artist |
+| `GET /api/v1/discovery/podcasts` | Search configured episodes with `q`, `offset`, and `limit`. Omit `q` for recent episodes. |
+| `GET /api/v1/discovery/podcasts/{episode}/audio` | Download a complete public episode by its search result ID |
+| `GET /api/v1/discovery/podcasts/{episode}/artwork` | Fetch a configured episode's cover by ID |
 | `GET /api/v1/catalog/releases` | Browse released albums by date |
 | `GET /api/v1/catalog/recordings/{mbid}/sources` | List distinct sources for a recording |
 | `POST /api/v1/catalog/recommendations` | Discover unsaved radio tracks or suggestions for a playlist |

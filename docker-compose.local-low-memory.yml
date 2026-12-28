@@ -12,6 +12,8 @@ services:
       ENABLE_PLAYLIST_MIX: ${ENABLE_PLAYLIST_MIX:-false}
       ENABLE_LISTENBRAINZ_MIX: ${ENABLE_LISTENBRAINZ_MIX:-false}
       ENABLE_HARMONIC_LINEUP: ${ENABLE_HARMONIC_LINEUP:-false}
+      SOUNDQ_SOURCES: ${SOUNDQ_SOURCES:-}
+      CATALOG_TIMEZONE: ${CATALOG_TIMEZONE:-UTC}
       DISCOVERY_PREVIEW_ON_DEMAND: ${DISCOVERY_PREVIEW_ON_DEMAND:-false}
 
       # Discovery source budgets. Lower metadata concurrency if this host is RAM-bound.

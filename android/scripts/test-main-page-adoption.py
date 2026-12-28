@@ -263,7 +263,8 @@ class Repository {
  fun close(route:DiscoveryView){}
 }
 class Imports {val rows=State(0);val jobs=State(0);fun close(route:Any){}}
-class Graph(val discovery:Repository=Repository(),val imports:Imports=Imports())
+class Api {val podcastsConfigured=State(false)}
+class Graph(val discovery:Repository=Repository(),val imports:Imports=Imports(),val api:Api=Api())
 class ProductViewModel {
  val graph=Graph();val imports=State(0);val sent=mutableListOf<String>()
  val catalogRetries=mutableListOf<CatalogRetry>()
@@ -334,6 +335,13 @@ fun main(){
   }
   check(brands==4&&navigation==4&&actions==4)
   check(UI.decorations==listOf("Home","Discover","Library","Playlists"))
+ }
+ case("discover_advertised_podcasts_update_the_hint_without_submitting") {
+  D.start();check(UI.decorations==listOf("Search music"))
+  D.model.graph.api.podcastsConfigured.value=true;D.render()
+  check(UI.decorations==listOf("Search music and podcasts"))
+  D.model.graph.api.podcastsConfigured.value=false;D.render();Memory.advance(350)
+  check(UI.decorations==listOf("Search music"));check(D.model.sent.isEmpty())
  }
  case("discover_text_only_debounce_at_350ms_preserves_native_value") {
   D.start();val first=TextFieldValue("café 東京",TextRange(2),TextRange(0,4));D.edit(first)

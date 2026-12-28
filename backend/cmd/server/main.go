@@ -34,6 +34,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 	"github.com/openmusicplayer/backend/internal/observability"
 	"github.com/openmusicplayer/backend/internal/playlistimport"
+	"github.com/openmusicplayer/backend/internal/podcast"
 	"github.com/openmusicplayer/backend/internal/preview"
 	"github.com/openmusicplayer/backend/internal/processor"
 	"github.com/openmusicplayer/backend/internal/queue"
@@ -636,6 +637,10 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	if fixtureAnalyzerHTTP != nil {
 		defer fixtureAnalyzerHTTP.CloseIdleConnections()
 	}
+	podcasts, err := podcast.Configure(os.Getenv("SOUNDQ_SOURCES"), catalogZone)
+	if err != nil {
+		log.Warn(ctx, "Configured sources disabled", map[string]interface{}{"reason": err.Error()})
+	}
 	discoveryPreview, err := preview.Configure(os.Getenv("DISCOVERY_PREVIEW_DIR"), os.Getenv("DISCOVERY_PREVIEW_ON_DEMAND"))
 	if err != nil {
 		log.Warn(ctx, "Discovery previews disabled", map[string]interface{}{"reason": err.Error()})
@@ -1184,6 +1189,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		QueueHandlers:           queueHandlers,
 		DiscoveryHandlers:       discoveryHandlers,
 		Catalog:                 catalogHandlers,
+		Podcasts:                podcasts,
 		RecordingSources:        discoveryService,
 		DiscoveryPreview:        discoveryPreview,
 		WeeklyHandlers:          weeklyHandlers,
@@ -1226,6 +1232,13 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		stopEnrichment = func() { cancel(); <-done }
 		defer stopEnrichment()
 		log.Info(ctx, "Background radio enrichment enabled", nil)
+	}
+
+	if podcasts != nil {
+		feedCtx, stopFeeds := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); podcasts.Run(feedCtx, log) }()
+		defer func() { stopFeeds(); <-done }()
 	}
 
 	romajiCtx, stopRomaji := context.WithCancel(ctx)

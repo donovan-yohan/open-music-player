@@ -23,6 +23,7 @@ import com.soundq.android.playback.CLOCK_SEEK
 import com.soundq.android.playback.ControllerProjection
 import com.soundq.android.playback.ClockDestination
 import com.soundq.android.playback.ClockSeek
+import com.soundq.android.playback.ClockSeekCustody
 import com.soundq.android.playback.HeldAccountCollector
 import com.soundq.android.playback.PlaybackProjection
 import com.soundq.android.playback.PlayerClockMode
@@ -57,6 +58,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import org.json.JSONArray
 import org.json.JSONObject
@@ -188,6 +190,8 @@ class NativeSuccessorJournalTest {
         assertNotEquals(before.sessionIdentity, after.sessionIdentity)
         assertEquals(listOf(x.mediaId, a.mediaId, b.mediaId), after.queue.map { it.occurrenceId })
         assertEquals(listOf(a.mediaId, b.mediaId, x.mediaId), f.acquired)
+        assertTrue("the controller still owns this seek across the append",
+            ClockSeekCustody(before, staleWire.destination, request).accepts(after))
         assertTrue("real native cursor receipt is still owed", results.isEmpty() && wireReply?.isDone != true)
         return HeldQueueClock(port, after, staleWire, results, wireReply)
     }
@@ -212,7 +216,19 @@ class NativeSuccessorJournalTest {
 
     @Test fun registeredQueueClockAcknowledgesDifferentTargetAfterObservedPromotion() = Fixture(authoredSuccessor = false).use { f ->
         val held = holdRegisteredQueueClock(f, observePromotionFirst = true)
-        f.hardware.holdInitialSeekAck = false
+        val receipt = checkNotNull(field(f.player, "clockSeekReceipt"))
+        assertEquals(1500L, field(receipt, "target"))
+        assertEquals("X loaded at the requested cursor", true, field(receipt, "loadedAtTarget"))
+        assertEquals(false, field(receipt, "acknowledged"))
+
+        // Deliver the first poll with X's applied sequence before advancing the seek deadline.
+        f.holdNativePoll().use { f.hardware.holdInitialSeekAck = false }
+        f.deliverCurrentNativeAndMainTurns()
+        val x = NativeCallbackSnapshot.parse(f.player.nativeDiagnostics()).deck
+        assertEquals(field(receipt, "generation"), x.generation)
+        assertTrue(x.initialSeekSequence > 0)
+        assertEquals(x.initialSeekSequence, x.appliedSeekSequence)
+        assertEquals("the player consumed X's native receipt", true, field(receipt, "acknowledged"))
         f.drain("exact seek reply returned through MediaController") { held.results.isNotEmpty() }
         assertEquals(listOf(true), held.results)
         assertEquals(held.staleWire.destination.occurrence, f.player.currentMediaItem?.mediaId)
@@ -3344,8 +3360,9 @@ class NativeSuccessorJournalTest {
             graph.phoneAudio.start()
             admissions = runBlocking {
                 withTimeout(4_000) {
-                    while (!graph.phoneAudio.current(graph.session.version()) || graph.phoneAudio.state.value.snapshot == null) delay(10)
-                    val rows = graph.phoneAudio.state.value.snapshot!!.files.sortedBy { it.objectId.objectId }
+                    // The initial snapshot predates the storage grant, which invalidates earlier admissions.
+                    val state = graph.phoneAudio.state.first { it.scan != null && graph.phoneAudio.current(graph.session.version()) }
+                    val rows = checkNotNull(state.snapshot).files.sortedBy { it.objectId.objectId }
                     rows.map { checkNotNull(graph.phoneAudio.admit(it)) }.also { check(it.size == items.size) }
                 }
             }

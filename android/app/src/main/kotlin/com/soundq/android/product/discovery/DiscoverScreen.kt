@@ -58,6 +58,9 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     var options by remember(view) {mutableStateOf(false)}
     var queryFocused by remember(view) {mutableStateOf(false)}
     var radarCollection by rememberSaveable(view) {mutableStateOf(false)}
+    val advertised by model.graph.api.podcastsConfigured.collectAsStateWithLifecycle()
+    var podcastEnabled by remember(view, advertised) { mutableStateOf(advertised) }
+    var podcastsOnly by remember(view) { mutableStateOf(false) }
     var keyboardWasVisible by remember(view) {mutableStateOf(false)}
     val keyboardVisible=WindowInsets.ime.getBottom(LocalDensity.current)>0
     LaunchedEffect(view,keyboardVisible,queryFocused) {
@@ -75,7 +78,8 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     val searchScroll=remember(view,pageIdentity,state.resultType) {scrolls.getOrPut(pageIdentity to state.resultType){LazyListState()}}
     val radarScroll=remember(view,radar.page) {LazyListState()}
     val fullRadarScroll=remember(view,radar.page) {radarFullListState()}
-    val scroll=if(showRadarCollection)fullRadarScroll else if(state.draft.text.isBlank())radarScroll else searchScroll
+    val podcastScroll = remember(view, state.draft) { LazyListState() }
+    val scroll=if(podcastsOnly)podcastScroll else if(showRadarCollection)fullRadarScroll else if(state.draft.text.isBlank())radarScroll else searchScroll
     // A normal route visit, not query edits or playback ticks, asks the server's daily policy.
     // The observer retires synchronously through STOP/RESUME even without recomposition.
     val radarLifecycle=LocalLifecycleOwner.current
@@ -137,17 +141,19 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
     }
     // IMEs can retain a composing word indefinitely. Debounce text, not composition;
     // composition-only updates neither restart the timer nor issue another read.
-    LaunchedEffect(view,state.draft) {
-        val route=view ?: return@LaunchedEffect
-        val draft=state.draft
-        if(draft.text.isNotBlank()&&state.phase==DiscoveryPhase.Idle) {
-            delay(when {
-                !state.catalogFirst -> PROVIDER_TYPING_PAUSE_MS
-                draft.text.length == 1 -> 150L
-                else -> CATALOG_TYPING_PAUSE_MS
-            })
-            val latest=repository.state.value
-            if(latest.draft===draft&&latest.phase==DiscoveryPhase.Idle)model.searchSources(route,draft)
+    if (!podcastsOnly) {
+        LaunchedEffect(view,state.draft) {
+            val route=view ?: return@LaunchedEffect
+            val draft=state.draft
+            if(draft.text.isNotBlank()&&state.phase==DiscoveryPhase.Idle) {
+                delay(when {
+                    !state.catalogFirst -> PROVIDER_TYPING_PAUSE_MS
+                    draft.text.length == 1 -> 150L
+                    else -> CATALOG_TYPING_PAUSE_MS
+                })
+                val latest=repository.state.value
+                if(latest.draft===draft&&latest.phase==DiscoveryPhase.Idle)model.searchSources(route,draft)
+            }
         }
     }
     val editingSearch = queryFocused && keyboardVisible && !showRadarCollection
@@ -208,15 +214,36 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
         CatalogRow(entry, indexRows, current, open, open.takeIf { entry.kind == DiscoveryResultType.Song })
     }
+    val podcastQuery = !state.uploadsOnly && state.draft.source == null && !showRadarCollection
+    val podcasts = if (view != null && podcastEnabled && podcastQuery) {
+        remember(view, state.draft) { PodcastResults(view, state.draft) }
+    } else null
+    val visit = if (podcasts != null && radarShown && selection == null && entityDetails == null &&
+        (podcastsOnly || state.resultType == DiscoveryResultType.All || state.draft.text.isBlank())) {
+        rememberPodcastRead(model, podcasts, radarArtworkRoot, {
+            radarVisible() && selection == null && entityDetails == null && !radarCollection
+        }) { podcastEnabled = it }
+    } else null
+    fun filterPodcasts(only: Boolean) {
+        if (podcastsOnly == only) return
+        indexRows?.clear(); rows.renew(); focus.clearFocus()
+        podcastsOnly = only
+    }
+    LaunchedEffect(podcastQuery, podcastEnabled) {
+        if (!podcastQuery || !podcastEnabled) filterPodcasts(false)
+    }
     fun back() {indexRows?.clear();rows.renew();view?.let(repository::back)}
     BackHandler(state.canBack&&entityDetails==null) {back()}
     BackHandler(showRadarCollection) {changeRadarCollection(false)}
+    BackHandler(podcastsOnly) {filterPodcasts(false)}
     BackHandler(queryFocused&&entityDetails==null) {focus.clearFocus()}
     Column(Modifier.fillMaxSize()) {
         // The editor replaces the page title while typing. Leave playback, filters
         // and navigation mounted; dismissing the IME returns the page actions.
         if (!editingSearch) MainPageHeader(if(showRadarCollection)"New releases" else if (state.uploadsOnly) "Other uploads" else "Discover",navigation=if(showRadarCollection) ({
             SoundQIconButton(SoundQIcon.Back,"Back to Discover",{changeRadarCollection(false)},Modifier.heightIn(min=56.dp),outlined=false)
+        }) else if (podcastsOnly) ({
+            SoundQIconButton(SoundQIcon.Back,"Back to Discover",{filterPodcasts(false)},Modifier.heightIn(min=56.dp),outlined=false)
         }) else if(state.canBack) ({
             SoundQIconButton(SoundQIcon.Back,"Back to previous search",{back()},Modifier.heightIn(min=56.dp),outlined=false)
         }) else null) {
@@ -232,20 +259,42 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         val starting=rememberSearchStarting(view,state)
         if(!showRadarCollection) {
         SoundQSearchStrip(editor,{next->val changed=next.text!=editor.text;editor=next;if(changed){indexRows?.clear();rows.renew();view?.let {repository.edit(it,next.text)}}},
-            "Search music","Music search query","Search music","Clear search",onSubmit=null,
+            when { podcastsOnly -> "Search podcasts"; podcastEnabled -> "Search music and podcasts"; else -> "Search music" },
+            when { podcastsOnly -> "Podcast search query"; podcastEnabled -> "Music and podcast search query"; else -> "Music search query" },
+            "Search music","Clear search",onSubmit=null,
             onClear={indexRows?.clear();rows.renew();editor=TextFieldValue("");view?.let {repository.edit(it,"")};queryFocus.requestFocus()},
             editorModifier=Modifier.focusRequester(queryFocus).onFocusChanged {queryFocused=it.hasFocus},
             clearEnabled=view!=null&&editor.text.isNotEmpty(), compact=editingSearch)
-        if(!state.uploadsOnly&&state.draft.source==null&&(starting||state.phase!=DiscoveryPhase.Idle))SoundQTabs(DiscoveryResultType.entries.map {it.tabLabel},state.resultType.ordinal,Modifier.fillMaxWidth(),SoundQTabsTreatment.MainPageCells) {index->
-            val type=DiscoveryResultType.entries[index]
-            view?.let {if(repository.state.value.resultType!=type){indexRows?.clear();rows.renew();model.selectDiscoveryType(it,type);focus.clearFocus()}}
+        if (podcastQuery && (podcastEnabled || starting || state.phase != DiscoveryPhase.Idle)) {
+            val music = if (state.draft.text.isBlank()) listOf("All") else DiscoveryResultType.entries.map {it.tabLabel}
+            val labels = if (podcastEnabled) music + "Podcasts" else music
+            val selected = if (podcastsOnly && podcastEnabled) music.size else if (music.size == 1) 0 else state.resultType.ordinal
+            SoundQTabs(labels, selected, Modifier.fillMaxWidth(), SoundQTabsTreatment.MainPageCells) { index ->
+                filterPodcasts(index == music.size)
+                if (index < music.size && music.size > 1 && view != null) {
+                    val type = DiscoveryResultType.entries[index]
+                    if (repository.state.value.resultType != type) {
+                        indexRows?.clear(); rows.renew(); model.selectDiscoveryType(view, type); focus.clearFocus()
+                    }
+                }
+            }
         }
         }
         // Composed once per frame. Reading the live state in the list would let results move its top row before arrivals sees them.
         val shown=state
         val arrivals=rememberSearchArrivals(view,shown,searchScroll)
         val loading=rememberSearchLoading(shown,starting)
+        val podcastRows = podcasts?.takeIf { visit != null && podcastEnabled }
+        val allowFileAccess = if (podcastRows != null) rememberEpisodeFileAccess(model) else null
+        val showFirst = podcastRows?.page?.let { it.showMatch || it.period != null } == true
+        fun LazyListScope.episodes() {
+            if (podcastRows != null && visit != null && allowFileAccess != null) episodeSection(model, podcastRows, visit, podcastsOnly, allowFileAccess) {
+                filterPodcasts(true)
+            }
+        }
         LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("discover-list"),state=scroll) {
+        if (podcastsOnly && podcastRows != null) { episodes(); return@LazyColumn }
+        if (showFirst) episodes()
         if(shown.invalidQuery)discoverHeader {SoundQFeedback(if (shown.catalogFirst) "Enter up to 160 characters." else "Enter a query up to 512 UTF-8 bytes.",FeedbackKind.Error)}
         indexRows?.error?.let { message -> item { CatalogNotice(message) } }
         val earlier = shown.catalog.filter { (type, status) ->
@@ -362,9 +411,12 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
                 }
             }}}
         }
+        if (!showFirst) episodes()
         searchLoadingRows(loading,shown)
         shown.results?.let {results->
-            if (shown.confirmedEmpty) discoverHeader {
+            if (shown.confirmedEmpty &&
+                (podcastRows == null || !podcastRows.waiting && !podcastRows.failed && podcastRows.page?.partial == false &&
+                    podcastRows.page?.episodes.isNullOrEmpty()))discoverHeader {
                 val message=when(shown.resultType) {
                     DiscoveryResultType.All->"No matches"
                     DiscoveryResultType.Song->if (shown.catalogFirst) "No songs found" else "No song sources"

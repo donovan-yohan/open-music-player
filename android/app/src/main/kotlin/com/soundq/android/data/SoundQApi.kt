@@ -1,5 +1,7 @@
 package com.soundq.android.data
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.*
 import com.soundq.android.data.device.LOCAL_ENRICHMENT_PATH
 import com.soundq.android.data.device.LocalEnrichmentReply
@@ -32,14 +34,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Retiring this selection cancels only its waiter, never the shared save. */
 internal fun DiscoveryCalls.awaitPlaybackRead(scope: AccountScope, current: () -> Boolean): Boolean {
     while (true) {
-        val pending = synchronized(scope.owner) {
-            when (val state = scope.owner.discoveryReadState(scope)) {
-                DiscoveryReadState.Current -> return current()
-                DiscoveryReadState.Retired -> return false
-                is DiscoveryReadState.Saving -> state.completion
-            }
+        // A row guard can enter a repository which itself takes the session lock.
+        // Sample again after the guard, never run its callback under that lock.
+        var state = scope.owner.discoveryReadState(scope)
+        if (state == DiscoveryReadState.Current) {
+            val accepted = current()
+            state = scope.owner.discoveryReadState(scope)
+            if (state == DiscoveryReadState.Current) return accepted
         }
-        val waiter = pending.thenApply { it }
+        if (state !is DiscoveryReadState.Saving) return false
+        val waiter = state.completion.thenApply { it }
         val cancel = { waiter.cancel(false); Unit }
         if (!track(cancel)) return false
         try {
@@ -48,6 +52,9 @@ internal fun DiscoveryCalls.awaitPlaybackRead(scope: AccountScope, current: () -
         finally { untrack(cancel) }
     }
 }
+
+// A chunked publisher has to finish before the server can send the episode length.
+private const val EPISODE_TRANSFER_MINUTES = 30
 
 /** Only authenticated HTTP path. Response bodies/credentials/signed URLs never enter errors or logs. */
 class SoundQApi internal constructor(
@@ -78,6 +85,8 @@ class SoundQApi internal constructor(
         override fun invoke(): Boolean = false
     }
     internal val music = com.soundq.android.data.discovery.MusicCatalog(this)
+    private val rss = MutableStateFlow(false)
+    internal val podcastsConfigured = rss.asStateFlow()
     private val devicePath = Regex("/me/devices/[0-9a-f-]{36}")
     private val indexRead = Regex("/catalog/(search|releases|recordings/[0-9a-f-]{36}/sources|release-groups/[0-9a-f-]{36}/offers)")
     private val indexWrite = Regex("/catalog/recordings/[0-9a-f-]{36}/(save|reject|restore)")
@@ -94,6 +103,8 @@ class SoundQApi internal constructor(
                 r.tag(WireGuard::class.java)?.originalImport==true -> if(r.method=="POST")
                     chain.withReadTimeout(95,TimeUnit.SECONDS).withWriteTimeout(66,TimeUnit.SECONDS)
                     else chain.withReadTimeout(30,TimeUnit.SECONDS)
+                r.method == "GET" && r.url.encodedPath.startsWith("/api/v1/discovery/podcasts/") && r.url.encodedPath.endsWith("/audio") ->
+                    chain.withReadTimeout(EPISODE_TRANSFER_MINUTES, TimeUnit.MINUTES)
                 discoveryRead||previewRead -> chain.withReadTimeout(20,TimeUnit.SECONDS)
                 else -> chain
             }
@@ -182,7 +193,8 @@ class SoundQApi internal constructor(
         val playAlong=PLAY_ALONG_PATH.matches(pathOnly)
         val radio=method=="POST"&&path==RadioRecommendationsJson.PATH
         val playbackOpen = calls != null && method == "POST" && path == "/playback/urls"
-        val indexed = indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) || pathOnly == "/catalog/recommendations"
+        val indexed = indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) || pathOnly == "/catalog/recommendations" ||
+            method == "GET" && pathOnly == "/discovery/podcasts"
         val presenceWrite = method == "POST" && path == "/me/devices" ||
             method == "PUT" && devicePath.matches(path)
         val singleExchange=presenceWrite||presenceRotation||indexed||playbackOpen||discoverBrowse||playAlong||radio||method=="GET"&&(pathOnly=="/discovery/search"||pathOnly=="/discovery/catalog"||pathOnly=="/me/discovery/releases")
@@ -244,6 +256,14 @@ class SoundQApi internal constructor(
                 if (!(responseValid?.invoke() ?: valid())) throw SafeFailure(SafeFailure.Reason.Retired)
                 if (response.code == 204 && libraryRemovalAccepted != null) return Reply(204, buildJsonObject {})
                 if (response.code in 300..399) throw SafeFailure(SafeFailure.Reason.Endpoint)
+                // Only an authenticated, current response from this server can enable the optional
+                // source. The header is also present on a not-yet-published music catalog.
+                if (method == "GET" && access != null && (pathOnly == "/catalog/releases" || pathOnly == "/catalog/search") &&
+                    response.code != 401 && response.code != 403 && ownsNetworkReply(response)) {
+                    val sources = response.headers("X-SoundQ-Sources")
+                    if (sources.isNotEmpty() || response.code == 200 || response.code == 404)
+                        rss.value = sources.any { value -> value.split(',').any { it.trim() == "rss" } }
+                }
                 if (response.code == 401 && presenceWrite)
                     return Reply(401, buildJsonObject {}, presenceExpired = ownsNetworkReply(response) && isPresenceExpiry(response))
                 if (response.code == 401 && method == "DELETE" && dispatchValid is LibraryMutationAdmission)
@@ -394,7 +414,7 @@ class SoundQApi internal constructor(
     private fun authorized(scope: AccountScope, path: String, method: String = "GET", body: JsonObject? = null, readOnly: Boolean = method == "GET", valid: () -> Boolean = { true }, expectedStatus: Int? = null, acceptedStatuses:Set<Int>? = null, dispatchValid: (() -> Boolean)? = null, allowMissing: Boolean = false, headers:Map<String,String> = emptyMap(), emptyBody:Boolean=false, privateFeature: Boolean = false, rawJson:String?=null, calls:DiscoveryCalls?=null, received:((String)->Unit)?=null, previewRecording:String?=null, importRead:ImportRefreshRead?=null, playAlongReply:((Reply)->Unit)?=null): JsonObject {
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
         val access = importRead?.access(session,scope) ?: session.access(scope)
-        val discoveryRead=method=="GET"&&(indexRead.matches(path.substringBefore('?'))||path.startsWith("/discovery/search?")||path.startsWith("/discovery/catalog?")||isDiscoverBrowsePath(path.substringBefore('?'))||
+        val discoveryRead=method=="GET"&&(indexRead.matches(path.substringBefore('?'))||path.startsWith("/discovery/podcasts?")||path.startsWith("/discovery/search?")||path.startsWith("/discovery/catalog?")||isDiscoverBrowsePath(path.substringBefore('?'))||
             (previewRecording!=null&&path=="/catalog/recordings/$previewRecording/source"))
         val playback = calls?.takeIf { method == "POST" && path == "/playback/urls" }
         fun exchange(bearer:String, admit:(()->Boolean)?):Reply = if(discoveryRead) {
@@ -826,6 +846,52 @@ class SoundQApi internal constructor(
         if(raw===JsonNull)return null
         val value=(raw as? JsonPrimitive)?.takeIf {it.isString}?.content ?: throw SafeFailure(SafeFailure.Reason.InvalidResponse)
         return ImportSource.parse(value)?.takeIf {it.url==value} ?: throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+    }
+
+    internal fun podcastPageBody(scope: AccountScope, args: String, calls: DiscoveryCalls, current: () -> Boolean) =
+        authorized(scope, "/discovery/podcasts?$args", valid = current, calls = calls, expectedStatus = 200, privateFeature = true)
+
+    /** Only the configured SoundQ origin receives the bearer. No publisher URL or redirect is admitted. */
+    internal fun <T> podcastMedia(scope: AccountScope, episode: com.soundq.android.data.podcast.PodcastEpisode,
+        artwork: Boolean, calls: DiscoveryCalls, current: () -> Boolean, consume: (java.io.InputStream, Long) -> T): T {
+        val resource = if (artwork) "artwork" else "audio"
+        val limit = if (artwork) 4L * 1024 * 1024 else com.soundq.android.data.podcast.MAX_EPISODE_BYTES
+        fun checkOwner() {
+            if (!current() || !calls.awaitPlaybackRead(scope, current)) throw SafeFailure(SafeFailure.Reason.Retired)
+        }
+        repeat(2) { attempt ->
+            checkOwner()
+            val access = session.access(scope)
+            val guard = WireGuard(singleExchange = true) { current() && session.discoveryDispatchCurrent(scope, access) }
+            val request = Request.Builder().url("${session.endpoint.identity}/discovery/podcasts/${episode.id}/$resource")
+                .tag(WireGuard::class.java, guard).header("Authorization", "Bearer $access")
+                .header("Accept-Encoding", "identity").header("Accept", if (artwork) "image/*" else episode.format.mime)
+                .cacheControl(CacheControl.Builder().noCache().noStore().build()).build()
+            val call = http.newCall(request)
+            if (!artwork) call.timeout().timeout(EPISODE_TRANSFER_MINUTES.toLong(), TimeUnit.MINUTES)
+            val cancel = call::cancel
+            if (!calls.track(cancel)) throw SafeFailure(SafeFailure.Reason.Retired)
+            try {
+                call.execute().use { response ->
+                    checkOwner()
+                    val sent = response.networkResponse?.request
+                    if (sent?.url != request.url || sent.tag(WireGuard::class.java) !== guard || response.cacheResponse != null ||
+                        sent.header("Authorization") != request.header("Authorization")) throw SafeFailure(SafeFailure.Reason.Endpoint)
+                    if (response.code == 401 && attempt == 0) return@use
+                    val length = response.body.contentLength()
+                    val type = response.body.contentType()?.let { "${it.type}/${it.subtype}" }
+                    val matches = if (artwork) type in setOf("image/png", "image/webp", "image/gif", "image/jpeg") else type == episode.format.mime
+                    if (response.code != 200 || !matches || length !in 1..limit || response.header("Content-Range") != null ||
+                        response.headers("X-SoundQ-Episode-Id").singleOrNull() != episode.id ||
+                        (response.header("Content-Encoding") ?: "identity") != "identity") throw SafeFailure(SafeFailure.Reason.InvalidResponse)
+                    val result = consume(response.body.byteStream(), length)
+                    checkOwner()
+                    return result
+                }
+            } finally { calls.untrack(cancel) }
+            if (!refresh(scope, access, current, joinDiscoverySave = true)) throw SafeFailure(SafeFailure.Reason.Refused)
+        }
+        throw SafeFailure(SafeFailure.Reason.Refused)
     }
 
     /** Builds but does not dispatch the exact-source read. The service owns its cancellation. */

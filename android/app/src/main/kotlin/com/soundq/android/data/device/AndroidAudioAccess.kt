@@ -100,7 +100,9 @@ internal class AndroidAudioAccess(private val context: Context, private val stor
                 resolver.query(collection, arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
                     MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.ALBUM,
                     MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.DATE_MODIFIED,
-                    MediaStore.Audio.Media.MIME_TYPE), null, null, "_id ASC", signal)?.use { cursor ->
+                    MediaStore.Audio.Media.MIME_TYPE),
+                    if (Build.VERSION.SDK_INT >= 29) "${MediaStore.MediaColumns.IS_PENDING}=0" else null,
+                    null, "_id ASC", signal)?.use { cursor ->
                     while (cursor.moveToNext()) {
                         checkCurrent()
                         if (found.size >= MAX_FILES) { truncated = true; break }
@@ -216,7 +218,16 @@ internal class AndroidAudioAccess(private val context: Context, private val stor
     }
     /** Object identity, not the route used to reach it: a MediaStore row is keyed on its audio-index URI (see
      * [MediaStoreIdentity]), with any earlier key kept as former so stored rows fold into one Library row. */
-    private fun identity(uri: Uri): ProviderIdentity =
+    // A fresh insert uses the concrete audio collection, so no alias fold is needed. Keep the
+    // generation and the scanner's canonical key from one query for conditional update/delete.
+    @RequiresApi(29) internal fun insertedAudio(uri: Uri): Pair<String, Long?> {
+        val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+        require(uri == ContentUris.withAppendedId(MediaStore.Audio.Media.getContentUri(volume), ContentUris.parseId(uri)))
+        val facts = mediaRows.row(uri.toString())
+        return mediaRows.key(uri.toString(), volume, facts) to facts.generation
+    }
+
+    internal fun identity(uri: Uri): ProviderIdentity =
         if (uri.authority == MediaStore.AUTHORITY && Build.VERSION.SDK_INT >= 29) MediaStoreIdentity.of(uri.toString(), uri.pathSegments, mediaRows)
         else ProviderIdentity("provider:$uri")
     @RequiresApi(29) private val mediaRows = object : MediaStoreRows {

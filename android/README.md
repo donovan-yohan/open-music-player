@@ -104,8 +104,11 @@ For explicit legacy Android recovery, use
 `scripts/build client-flutter-android-legacy`. There is no automatic Flutter data
 migration or claim of complete native feature parity. See
 [`docs/ANDROID_PR_ARTIFACTS.md`](../docs/ANDROID_PR_ARTIFACTS.md) for artifact,
-endpoint, signing and recovery boundaries. This foundation does not add device
-file discovery or durable per-file resume; those are a separate feature.
+endpoint, signing and recovery boundaries.
+
+## Podcasts in Discover
+
+[Configure public RSS feeds on the backend](../docs/RSS_SOURCES.md). No shows ship with the app. After the first app update, adding a feed needs only a backend configuration change. Android 10 and later can save episodes to `Podcasts/SoundQ`. A saved episode uses the same verified phone file, offline playback, and progress history as other local audio. It does not create a server music import.
 
 ## Ownership boundaries
 

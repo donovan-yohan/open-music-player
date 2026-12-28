@@ -2881,12 +2881,17 @@ class DiscoveryPreviewHandoffTest {
             f.app.previewFrames = 240L * 44_100 // 8,192 bytes last 240 seconds, so 60 bytes are under two seconds.
             f.hw.previewStillGrowing = true
             f.hw.previewStarved = true
+            // Don't let a startup poll mistake a speculative read for the underrun we're about to test.
+            val refill = CountDownLatch(1)
+            f.hw.firstRefill = refill
             val body = SteppedPreviewBody(60, 600)
             f.app.previewBody = body
             try {
                 assertTrue(f.await(f.preview("A")))
-                f.drain("A plays and wants more") { f.player.isPlaying && f.hw.fillsWaiting == 1 }
                 val transfer = f.hw.previewLoads.single().source
+                f.drain("A started") { f.player.isPlaying }
+                refill.countDown()
+                f.drain("A plays and wants more") { f.player.isPlaying && f.hw.fillsWaiting == 1 && transfer.waitingForFile }
                 fun received() = transfer.javaClass.getDeclaredField("available").apply { isAccessible = true }.getLong(transfer)
                 synchronized(f.hw) { // one poll must see both
                     f.hw.coherent = silent
@@ -2908,7 +2913,7 @@ class DiscoveryPreviewHandoffTest {
                 f.drain("the cushion arrived") { transfer.awaitBytes(4_100) == 4_756L }
                 f.hw.holdPreview = false
                 f.drain("A plays on") { f.projection.state.value.let { it.title == "A" && it.isPlaying && !it.preparing } }
-            } finally { body.steps.forEach { it.countDown() } }
+            } finally { refill.countDown(); body.steps.forEach { it.countDown() } }
         }
     }
 
@@ -4451,6 +4456,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
     @Volatile var previewExtent = 264600L
     /** Previews keep waiting for bytes that have not arrived, like a seek past the download. */
     @Volatile var previewStarved = false
+    @Volatile var firstRefill: CountDownLatch? = null
     @Volatile var fillsWaiting = 0
         private set
     val previewLoads = CopyOnWriteArrayList<PreviewLoad>()
@@ -4546,6 +4552,7 @@ internal class ProjectionPreviewHardware : NativeCallbackCalls {
             }
             synchronized(this) { if (decks[deck].id == generation) previewOpened.add(deck) }
             if (!previewStarved) return@submit
+            firstRefill?.await()
             synchronized(this) { fillsWaiting++ }
             while (input.awaitBytes(input.length) in 0 until input.length) Unit
             synchronized(this) { if (decks[deck].id == generation) decks[deck].fillError = true }

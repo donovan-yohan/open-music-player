@@ -248,7 +248,7 @@ class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val i
     val onCheckImport:()->Unit={},val onAdd:()->Unit)
 
 /** compactSupporting retains dense facts; supportingMaxLines > 1 opts into natural-height event facts. */
-@Composable fun SoundQMediaRow(title:String,subtitle:String,current:Boolean,onActivate:()->Unit,onMore:(()->Unit)?,modifier:Modifier=Modifier,artwork:(@Composable ()->Unit)?=null,supporting:String?=null,metadata:(@Composable ()->Unit)?=null,enabled:Boolean=true,compactSupporting:String?=supporting,supportingMaxLines:Int=1,preview:SoundQMediaPreviewActions?=null) {
+@Composable fun SoundQMediaRow(title:String,subtitle:String,current:Boolean,onActivate:()->Unit,onMore:(()->Unit)?,modifier:Modifier=Modifier,artwork:(@Composable ()->Unit)?=null,supporting:String?=null,metadata:(@Composable ()->Unit)?=null,enabled:Boolean=true,compactSupporting:String?=supporting,supportingMaxLines:Int=1,preview:SoundQMediaPreviewActions?=null,activateLabel:String?=null) {
     require(supportingMaxLines>0)
     val colors=SoundQ.colors
     val multiline=supportingMaxLines>1
@@ -268,7 +268,7 @@ class SoundQMediaPreviewActions(val pending:Boolean,val addEnabled:Boolean,val i
             // A metadata content description must not eclipse the song's accessible identity.
             contentDescription=listOfNotNull(title,subtitle,supporting ?: compactFact).joinToString(", ")
         }
-        .clickable(enabled=enabled&&preview?.pending!=true,role=Role.Button,onClickLabel=if(preview!=null)"Play preview" else null,onClick=onActivate)) {
+        .clickable(enabled=enabled&&preview?.pending!=true,role=Role.Button,onClickLabel=if(preview!=null)"Play preview" else activateLabel,onClick=onActivate)) {
         Row(if(multiline)Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min=SoundQ.sizes.mediaRow)else Modifier.fillMaxSize(),verticalAlignment=Alignment.CenterVertically) {
             SoundQArtworkSlot(Modifier.testTag("media-artwork"),size=if(multiline)SoundQ.sizes.mediaRow else rowHeight,artwork=artwork)
             Column(Modifier.weight(1f).then(if(multiline)Modifier else Modifier.fillMaxHeight()).padding(horizontal=if(enlarged&&metadata!=null&&!multiline)4.dp else 8.dp),verticalArrangement=Arrangement.Center) {

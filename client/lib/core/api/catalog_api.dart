@@ -16,6 +16,7 @@ import 'catalog_fetch.dart'
 
 part 'catalog_models.dart';
 part 'catalog_audio.dart';
+part 'podcast_api.dart';
 
 /// One authenticated lifetime. Keep only the last disposition so already open
 /// lists and the listening bar can update without re-running a search.
@@ -50,6 +51,8 @@ final class CatalogApi {
       error.errorCode == 'CATALOG_NOT_PUBLISHED';
 
   final changes = ValueNotifier<CatalogChange?>(null);
+  final _podcastsConfigured = ValueNotifier(false);
+  ValueListenable<bool> get podcastsConfigured => _podcastsConfigured;
   final _writing = <String>{};
   bool writing(String mbid) => _writing.contains(mbid);
   // A new decision retires outstanding reads and buffers of that copy even
@@ -103,6 +106,7 @@ final class CatalogApi {
     bool Function()? current,
     CancelToken? cancel,
     bool write = false,
+    bool download = false,
     required Future<T> Function(Response<ResponseBody> response) read,
   }) async {
     final token = cancel ?? CancelToken();
@@ -112,10 +116,25 @@ final class CatalogApi {
       if (!isCurrent) token.cancel();
     }
 
+    void sources(Headers headers, int status) {
+      if (path != '/catalog/releases' && path != '/catalog/search') return;
+      if (status == 401 || status == 403) return;
+      final types = headers['x-soundq-sources'];
+      if (types != null || status == 200 || status == 404) {
+        _podcastsConfigured.value =
+            types?.expand((s) => s.split(',')).any((s) => s.trim() == 'rss') ??
+                false;
+      }
+    }
+
     _check(active());
     var consumed = false;
     scope.changes.addListener(retire);
-    final deadline = Timer(const Duration(seconds: 30), () => token.cancel());
+    // Chunked episodes are spooled on the server before it can send Content-Length.
+    const transferBudget = Duration(minutes: 30);
+    final deadline = Timer(
+        download ? transferBudget : const Duration(seconds: 30),
+        () => token.cancel());
     try {
       final response = await client.sessionRequest<ResponseBody>(scope, path,
           method: body == null ? 'GET' : 'POST',
@@ -124,6 +143,8 @@ final class CatalogApi {
           cancelToken: token,
           responseType: ResponseType.stream,
           catalogRequest: true,
+          boundedStream: download,
+          receiveTimeout: download ? transferBudget : null,
           stillCurrent: active,
           guardAuthRefresh: true,
           retryAuthentication: !write);
@@ -133,6 +154,7 @@ final class CatalogApi {
           response.data == null) {
         _invalid();
       }
+      sources(response.headers, response.statusCode ?? 0);
       // An authenticated request can still lose its query or song owner while
       // the body streams. Refuse the next chunk rather than buffer to EOF.
       response.data!.stream = response.data!.stream.map((chunk) {
@@ -156,6 +178,9 @@ final class CatalogApi {
       if (error.response?.isRedirect == true ||
           error.response?.redirects.isNotEmpty == true) {
         _invalid();
+      }
+      if (error.response case final response?) {
+        sources(response.headers, status);
       }
       throw ApiException('Catalog request failed', status);
     } finally {

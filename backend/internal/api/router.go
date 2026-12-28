@@ -49,6 +49,7 @@ type Router struct {
 	discoveryHandlers       *discovery.Handlers
 	discoveryPreview        *preview.Catalog
 	catalog                 *CatalogHandlers
+	podcastsEnabled         bool
 	weeklyHandlers          *WeeklyHandlers
 	releaseRadarHandlers    *ReleaseRadarHandlers
 	agentToolsHandler       http.Handler
@@ -109,6 +110,7 @@ type RouterConfig struct {
 	RecordingSources        recordingSourceFinder
 	DiscoveryPreview        *preview.Catalog
 	Catalog                 *CatalogHandlers
+	Podcasts                podcastCatalog
 	WeeklyHandlers          *WeeklyHandlers
 	ReleaseRadarHandlers    *ReleaseRadarHandlers
 	AgentToolsHandler       http.Handler
@@ -185,6 +187,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		discoveryHandlers:       cfg.DiscoveryHandlers,
 		discoveryPreview:        cfg.DiscoveryPreview,
 		catalog:                 cfg.Catalog,
+		podcastsEnabled:         cfg.Podcasts != nil && cfg.Podcasts.Enabled(),
 		weeklyHandlers:          cfg.WeeklyHandlers,
 		releaseRadarHandlers:    cfg.ReleaseRadarHandlers,
 		agentToolsHandler:       cfg.AgentToolsHandler,
@@ -209,6 +212,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		corsAllowedOrigins:      corsAllowedOrigins,
 	}
 	r.setupRoutes()
+	r.registerPodcasts(cfg.Podcasts)
 	cfg.LibraryUploadHandlers.register(r)
 	if cfg.LocalEnrichmentEnabled && cfg.AuthService != nil {
 		h := &localEnrichmentHandler{client: cfg.MBClient, active: make(map[uuid.UUID]struct{})}
@@ -229,8 +233,8 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 	if cfg.ResponseTransforms {
 		transformed := middleware.Gzip(middleware.ETag(routes))
 		response = middleware.Timing(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			// The preview contract fixes the encoded byte length and requires identity.
-			if req.Pattern == discoveryPreviewPattern || req.Pattern == catalogStreamPattern {
+			// Media responses require identity encoding and an exact content length.
+			if req.Pattern == discoveryPreviewPattern || req.Pattern == catalogStreamPattern || req.Pattern == podcastAudioPattern || req.Pattern == podcastArtPattern {
 				routes.ServeHTTP(w, req)
 				return
 			}

@@ -61,9 +61,14 @@ class ApiClient {
       bool Function()? stillCurrent,
       bool guardAuthRefresh = false,
       bool catalogRequest = false,
+      bool boundedStream = false,
       bool retryAuthentication = true}) async {
     assert(!guardAuthRefresh || stillCurrent != null);
     final wire = _WireLifetime();
+    if (boundedStream) {
+      assert(responseType == ResponseType.stream && cancelToken != null);
+      wire.window = _StreamWindow(cancelToken!);
+    }
     final extra = <String, dynamic>{
       _scopeKey: scope,
       _wireSettledKey: wire,
@@ -73,7 +78,7 @@ class ApiClient {
       if (!retryAuthentication) _authRetryExtraKey: true,
     };
     try {
-      return await _dio.request<T>(path,
+      final response = await _dio.request<T>(path,
           data: data,
           queryParameters: queryParameters,
           cancelToken: cancelToken,
@@ -81,6 +86,7 @@ class ApiClient {
               method: method,
               responseType: responseType,
               receiveTimeout: receiveTimeout,
+              headers: boundedStream ? {'Accept-Encoding': 'identity'} : null,
               followRedirects: catalogRequest ? false : followRedirects,
               receiveDataWhenStatusError: catalogRequest ? false : null,
               validateStatus: catalogRequest &&
@@ -89,6 +95,11 @@ class ApiClient {
                   ? (status) => status == 200 || status == 404
                   : null,
               extra: extra));
+      if (wire.window case final window?) {
+        final body = response.data as ResponseBody;
+        body.stream = window.consume(body.stream);
+      }
+      return response;
     } finally {
       // Dio may complete cancellation before its adapter actually settles.
       // The shared mutable extra is copied by Dio; use a stable barrier holder.
@@ -755,6 +766,42 @@ class ApiClient {
 /// and body transformation), including refresh and retries.
 class _WireLifetime {
   Future<void>? settled;
+  _StreamWindow? window;
+}
+
+// Dio's response stream can drain the adapter while a file write is pending.
+// Admit one packet at the adapter and wait for the reader to ask for the next.
+class _StreamWindow {
+  _StreamWindow(this.cancel) {
+    cancel.whenCancel.then((_) => _release());
+  }
+  final CancelToken cancel;
+  Completer<void>? _ack;
+  void _release() {
+    _ack?.complete();
+    _ack = null;
+  }
+
+  Stream<Uint8List> produce(Stream<Uint8List> source) async* {
+    await for (final bytes in source) {
+      if (cancel.isCancelled) return;
+      if (bytes.isEmpty) continue;
+      final ack = _ack = Completer<void>();
+      yield bytes;
+      await ack.future;
+      if (cancel.isCancelled) return;
+    }
+  }
+
+  Stream<Uint8List> consume(Stream<Uint8List> source) async* {
+    await for (final bytes in source) {
+      try {
+        yield bytes;
+      } finally {
+        _release();
+      }
+    }
+  }
 }
 
 class _SessionGuardAdapter implements HttpClientAdapter {
@@ -792,6 +839,14 @@ class _SessionGuardAdapter implements HttpClientAdapter {
     if (wire is _WireLifetime) {
       wire.settled =
           pending.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    }
+    if (wire is _WireLifetime && wire.window != null) {
+      return pending.then((body) {
+        if (body.statusCode == 200) {
+          body.stream = wire.window!.produce(body.stream);
+        }
+        return body;
+      });
     }
     return pending;
   }

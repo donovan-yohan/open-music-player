@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -21,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openmusicplayer/backend/internal/publicnet"
 	"github.com/openmusicplayer/backend/internal/validators"
 )
 
@@ -122,7 +122,7 @@ func (p ytdlpPreview) fetch(ctx context.Context, key string) ([]byte, error) {
 func (p ytdlpPreview) startEgress(ctx context.Context, cancel context.CancelFunc, source validators.SourceType, budget int) (*previewEgress, string, func(), error) {
 	dial := p.dial
 	if dial == nil {
-		dial = dialPreviewOrigin
+		dial = publicnet.DialHTTPS
 	}
 	egress := &previewEgress{ctx: ctx, cancel: cancel, source: source, dial: dial, available: budget}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -384,47 +384,4 @@ func previewOrigin(source validators.SourceType, host string) bool {
 	return source == validators.SourceSoundCloud && (within("soundcloud.com") || within("sndcdn.com") || within("media-streaming.soundcloud.cloud"))
 }
 
-func dialPreviewOrigin(ctx context.Context, host string) (net.Conn, error) {
-	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, errPreviewAcquisition
-	}
-	dialer := net.Dialer{Timeout: 2 * time.Second}
-	for _, addr := range addresses {
-		addr = addr.Unmap()
-		if !routablePreviewIP(addr) {
-			continue
-		}
-		if connection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), "443")); err == nil {
-			return connection, nil
-		}
-	}
-	return nil, errPreviewAcquisition
-}
-
-func routablePreviewIP(ip netip.Addr) bool {
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && !globalIPv6.Contains(ip)) {
-		return false
-	}
-	for _, prefix := range specialPreviewIPs {
-		if prefix.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
-
-var (
-	previewDNSName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$`)
-	globalIPv6     = netip.MustParsePrefix("2000::/3")
-	// IsGlobalUnicast includes shared, benchmark, documentation and transition
-	// ranges. Never dial one of those from a provider-origin DNS result.
-	specialPreviewIPs = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
-	}
-)
+var previewDNSName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$`)

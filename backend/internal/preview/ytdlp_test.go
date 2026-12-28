@@ -31,6 +31,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/openmusicplayer/backend/internal/publicnet"
 	"github.com/openmusicplayer/backend/internal/validators"
 )
 
@@ -395,13 +396,13 @@ func TestYTDLPProviderOriginRules(t *testing.T) {
 			t.Errorf("unexpected allowed origin %s", host)
 		}
 	}
-	for _, address := range []string{"10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "198.18.0.1", "::1", "fe80::1", "64:ff9b::a00:1", "::ffff:127.0.0.1"} {
-		if routablePreviewIP(netip.MustParseAddr(address).Unmap()) {
+	for _, address := range []string{"168.63.129.16", "10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "198.18.0.1", "::1", "fe80::1", "64:ff9b::a00:1", "::ffff:127.0.0.1"} {
+		if publicnet.Routable(netip.MustParseAddr(address)) {
 			t.Errorf("unexpected allowed address %s", address)
 		}
 	}
 	for _, address := range []string{"8.8.8.8", "2607:f8b0:4005:80a::200e"} {
-		if !routablePreviewIP(netip.MustParseAddr(address)) {
+		if !publicnet.Routable(netip.MustParseAddr(address)) {
 			t.Errorf("expected public address %s", address)
 		}
 	}
