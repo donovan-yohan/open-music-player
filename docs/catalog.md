@@ -91,10 +91,11 @@ before returning any song and omits releases outside the 90-day window.
 If the Library check fails, Android offers **Try again** instead of reporting
 an empty list.
 
-On web and desktop, **Retry** on an unavailable Artist or Album tab asks
-MusicBrainz again. It keeps the songs and their source selections. If no
-song is available because a source search failed, **Retry** on the Song tab
-checks only the failed sources and keeps the artist and album results.
+On web and desktop, **Retry** on the Artist or Album tab asks the server
+for results again. The server may use cached results or respect a rate limit
+without contacting MusicBrainz. Your songs and source selections stay in
+place. If a failed source search left the Song tab empty, **Retry** checks
+only the failed sources and keeps the artist and album results.
 
 ## Storage and publication
 

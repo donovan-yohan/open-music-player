@@ -433,6 +433,23 @@ void main() {
       expect(find.text('Other uploads'), findsOneWidget);
     });
   }
+  const originalSession = '11111111-1111-4111-8111-111111111111';
+  const retrySession = '22222222-2222-4222-8222-222222222222';
+
+  Future<void> expectSongChoice(
+      WidgetTester tester, CatalogWire wire, String sessionId) async {
+    final choices = wire.requests.where((r) => r.path == '/source-selections');
+    expect(choices, isEmpty);
+    await tester.tap(find.byIcon(Icons.queue_music));
+    await settleCatalog(tester);
+    expect(choices.single.method, 'POST');
+    expect(choices.single.data, {
+      'sessionId': sessionId,
+      'candidateId': 'youtube:rare',
+      'action': 'selected',
+    });
+  }
+
   for (final tab in ['artist', 'album']) {
     testWidgets('legacy $tab outage retries only metadata and keeps songs',
         (tester) async {
@@ -441,9 +458,12 @@ void main() {
         if (o.path.startsWith('/catalog/')) {
           return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
         }
+        if (o.path == '/source-selections') return jsonReply({}, 409);
         if (++attempts == 2) return jsonReply({}, 503);
         return jsonReply({
           'query': 'rare',
+          'selectionSessionId': attempts == 1 ? originalSession : retrySession,
+          'selectionExpiresAt': '2099-01-01T00:00:00Z',
           if (attempts == 3 && tab == 'album')
             'sections': [
               {
@@ -499,6 +519,7 @@ void main() {
       await settleCatalog(tester);
       expect(find.text('Rare recording'), findsOneWidget);
       expect(find.text('2/2 sources available'), findsOneWidget);
+      await expectSongChoice(tester, wire, originalSession);
     });
   }
 
@@ -549,10 +570,13 @@ void main() {
       if (o.path.startsWith('/catalog/')) {
         return jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
       }
+      if (o.path == '/source-selections') return jsonReply({}, 409);
       attempts++;
       if (attempts == 2) return jsonReply({}, 503);
       return jsonReply({
         'query': 'rare',
+        'selectionSessionId': attempts == 1 ? originalSession : retrySession,
+        'selectionExpiresAt': '2099-01-01T00:00:00Z',
         if (attempts == 1)
           'sections': [
             {
@@ -599,6 +623,9 @@ void main() {
     await settleCatalog(tester);
     expect(find.text('Rare edition'), findsOneWidget);
     expect(attempts, 3);
+    await tester.tap(find.byKey(const ValueKey('search_result_tab_song')));
+    await settleCatalog(tester);
+    await expectSongChoice(tester, wire, retrySession);
   });
 
   for (final failure in ['503', 'timeout']) {

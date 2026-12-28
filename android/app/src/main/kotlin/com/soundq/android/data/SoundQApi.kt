@@ -373,15 +373,20 @@ class SoundQApi internal constructor(
     fun restoreOnline(ticket:AccountSession.OnlineRestoreTicket):Boolean = session.restoreOnline(ticket) {refresh(it)}
     private fun refresh(scope: AccountScope, access: String? = null, routeValid: () -> Boolean = { true }, joinDiscoverySave:Boolean=false, presenceRotation:Boolean=false): Boolean = session.refreshExchange(scope,access,joinDiscoverySave) { token ->
         var dispatched = false
+        var refused = false
         try {
-            // A dispatched rotation must still persist on route exit; only admission is route-owned.
-            val result = wire("/auth/refresh","POST",payload("refreshToken" to token), presenceRotation=presenceRotation,
-                dispatchValid={ (routeValid()&&session.remoteCurrent(scope)).also { if(it) dispatched=true } },valid={session.rotationCurrent(scope)})
+            val result = wire("/auth/refresh", "POST", payload("refreshToken" to token), presenceRotation = presenceRotation,
+                dispatchValid = {
+                    // The route can reopen before the refusal reaches the caller.
+                    val allowed = routeValid() && session.remoteCurrent(scope)
+                    if (allowed) dispatched = true else refused = true
+                    allowed
+                },
+                valid = { session.rotationCurrent(scope) })
             if (result.code !in 200..299) throw SafeFailure(SafeFailure.Reason.Refused)
             RefreshExchange.Rotated(tokens(result.body))
-        } catch(error: SafeFailure) {
-            if (!dispatched && error.reason == SafeFailure.Reason.Retired &&
-                session.rotationCurrent(scope) && (!session.remoteCurrent(scope) || !routeValid()))
+        } catch (error: SafeFailure) {
+            if (refused && !dispatched && error.reason == SafeFailure.Reason.Retired && session.rotationCurrent(scope))
                 RefreshExchange.Undispatched
             else throw error
         }

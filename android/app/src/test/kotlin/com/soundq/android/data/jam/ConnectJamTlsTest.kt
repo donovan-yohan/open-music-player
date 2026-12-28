@@ -197,6 +197,40 @@ class ConnectJamTlsTest {
         }
     }
 
+    @Test fun localOnlyEndsAfterRefreshRefusalWithoutSigningOut() = Fixture().use { f ->
+        var refused = false
+        val client = f.tls.client.newBuilder().addInterceptor { chain ->
+            val request = chain.request()
+            if (request.url.encodedPath != refreshPath || refused) return@addInterceptor chain.proceed(request)
+            val previous = f.playback.value
+            f.playback.value = PlaybackProjection(localOnly = true)
+            try {
+                chain.proceed(request)
+            } catch (error: SafeFailure) {
+                refused = error.reason == SafeFailure.Reason.Retired
+                throw error
+            } finally {
+                f.playback.value = previous
+            }
+        }.build()
+        val presence = DevicePresence(SoundQApi(f.session, client), f.playback, f.jobs) { f.now }
+        try {
+            f.expireBearer()
+            presence.step()
+            assertTrue(refused)
+            assertEquals(listOf("POST"), f.actions())
+            assertEquals(AuthState.SignedIn("owner"), f.session.state.value)
+            repeat(2) {
+                f.now = f.now.plusSeconds(5)
+                presence.step()
+            }
+            assertEquals(listOf("POST", "POST", "refresh", "POST", "PUT"), f.actions())
+            assertNotNull(presence.capture())
+        } finally {
+            presence.close()
+        }
+    }
+
     @Test fun localLockWhileClaimingExpiredPresenceDoesNotSignOut() = Fixture().use { f ->
         val session = f.session
         val previous = requireNotNull(session.capture())
