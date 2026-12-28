@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -143,5 +144,74 @@ func TestReleaseRadarDailyRealAccountMembershipOnCachedRoute(t *testing.T) {
 	var after string
 	if e := database.QueryRow(`SELECT candidates FROM release_radar_daily WHERE user_id=$1`, users[0]).Scan(&after); e != nil || after != before {
 		t.Fatal("HTTP failure lost last-good candidates")
+	}
+}
+
+func TestReleaseRadarDiscoverKeepsRecentSongsAfterFailure(t *testing.T) {
+	database, ctx := newPlaylistMixTestDB(t)
+	user := seedMixUser(t, database, "discover-refresh@example.test")
+	seeds := &radarWireFixture{user: user}
+	provider := &radarDailyHTTPProvider{}
+	membership := db.NewLibraryRepository(database)
+	const secret = "synthetic-daily-http-secret"
+	authService := auth.NewService(nil, nil, secret)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, auth.Claims{UserID: user.String(), RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))}}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+	read := func(status int) discovery.RadarPage {
+		t.Helper()
+		service := discovery.NewDailyRadarService(seeds, membership, provider, database)
+		h := NewReleaseRadarHandlers(service, membership, true)
+		h.now = func() time.Time { return now }
+		router := NewRouterWithConfig(&RouterConfig{AuthHandlers: auth.NewHandlers(authService), AuthService: authService, ReleaseRadarHandlers: h})
+		r := httptest.NewRequestWithContext(t.Context(), "GET", "/api/v1/me/discovery/releases", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-SoundQ-Radar-Policy", discovery.RadarVarietyPolicy)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != status || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("Discover got %d, want %d: %s", w.Code, status, w.Body.String())
+		}
+		var p struct {
+			discovery.RadarPage
+			Stale bool `json:"stale"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Stale != (provider.fail && status == 200) {
+			t.Fatalf("incorrect previous-list marker: %v", p.Stale)
+		}
+		return p.RadarPage
+	}
+	initial := read(200)
+	if len(initial.Items) != 1 || initial.Coverage.ProviderStatus != "ok" {
+		t.Fatal("missing successful snapshot")
+	}
+	now = now.Add(42 * time.Hour)
+	if _, err := database.ExecContext(ctx, `UPDATE release_radar_daily SET attempted_at=attempted_at-interval '42 hours' WHERE user_id=$1`, user); err != nil {
+		t.Fatal(err)
+	}
+	provider.fail = true
+	for _, visit := range []string{"refresh", "independent retry"} {
+		page := read(200)
+		if page.PolicyVersion != discovery.RadarVarietyPolicy || !page.GeneratedAt.Equal(initial.GeneratedAt) || page.EffectiveWindows != initial.EffectiveWindows ||
+			!page.Coverage.Partial || page.Coverage.ProviderStatus != "unavailable" || !slices.Contains(page.Coverage.Reasons, "provider_unavailable") ||
+			len(page.Items) != 1 || page.Items[0].RecordingMbid != initial.Items[0].RecordingMbid || page.Coverage.Returned != 1 {
+			t.Fatalf("%s lost the song or the failed update: %+v", visit, page)
+		}
+	}
+	var track int64
+	if err := database.QueryRowContext(ctx, `INSERT INTO tracks(identity_hash,title,artist,mb_recording_id) VALUES($1,'Imported','Artist',$2) RETURNING id`, uuid.NewString(), initial.Items[0].RecordingMbid).Scan(&track); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, user, track); err != nil {
+		t.Fatal(err)
+	}
+	read(503) // The only retained song is now owned. This isn't a successful empty refresh.
+	if seeds.calls != 2 || provider.calls != 2 {
+		t.Fatalf("failed attempt was repeated: seeds=%d provider=%d", seeds.calls, provider.calls)
 	}
 }

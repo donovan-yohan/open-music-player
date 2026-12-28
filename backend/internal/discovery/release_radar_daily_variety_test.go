@@ -194,6 +194,85 @@ func TestRadarDailyVarietyTwoHundredMetadataCandidatesWithinBound(t *testing.T) 
 	}
 }
 
+func TestRadarDailyVarietyWarmReadersRespectAgeWhileRefreshIsPending(t *testing.T) {
+	for _, age := range []time.Duration{48 * time.Hour, 72 * time.Hour} {
+		rows := dailyRows(2)
+		rows[1].FirstReleaseDate = radarNow.AddDate(0, 0, -89).Format(time.DateOnly)
+		f := &dailyCatalog{rows: rows}
+		s, clock := dailyService(t, f)
+		user := radartest.RadarAccount(t, s.daily.database)
+		first := dailyRead(t, s, user, clock)
+		clock.advance(age)
+		state, err := s.daily.begin(t.Context(), user)
+		if err != nil || !state.admitted || len(first.Items) != 2 {
+			t.Fatal("missing previous page or pending owner")
+		}
+		page, err := s.ReadWithOrdering(t.Context(), user, clock.now(), RadarVarietyPolicy)
+		if age < 72*time.Hour {
+			if err != nil || len(page.Items) != 1 || page.Items[0].RecordingMbid != rows[0].MBID || !page.GeneratedAt.Equal(first.GeneratedAt) {
+				t.Error("pending page returned releases outside the rolling window")
+			}
+		} else if err == nil || len(page.Items) != 0 {
+			t.Error("pending refresh extended an expired page")
+		}
+		if f.count() != 1 || s.daily.finish(t.Context(), user, state.token, "failed", "") != nil {
+			t.Fatal("a reader interfered with the refresh")
+		}
+	}
+}
+
+func TestRadarDailyVarietyFailedRefreshUsesOnlyCurrentEligibleSongs(t *testing.T) {
+	rows := dailyRows(23)
+	rows[22].FirstReleaseDate = radarNow.AddDate(0, 0, -89).Format(time.DateOnly)
+	f := &dailyCatalog{rows: rows}
+	s, clock := dailyService(t, f)
+	user := radartest.RadarAccount(t, s.daily.database)
+	initial := dailyRead(t, s, user, clock)
+	good := dailyStoredData(t, s, user)
+	clock.advance(48 * time.Hour)
+	f.fail = true
+	if _, err := s.Read(t.Context(), user, clock.now()); err == nil {
+		t.Fatal("legacy refresh must fail")
+	}
+	failed := dailyRowIdentity(t, s, user)
+	read := func() RadarPage {
+		t.Helper()
+		page, err := s.ReadWithOrdering(t.Context(), user, clock.now(), RadarVarietyPolicy)
+		if err == nil {
+			t.Fatal("lost the failed refresh")
+		}
+		return page
+	}
+	f.owned = map[uuid.UUID]map[uuid.UUID]bool{user: {}}
+	for _, song := range initial.Items {
+		f.owned[user][uuid.MustParse(song.RecordingMbid)] = true
+	}
+	page := read()
+	if len(page.Items) != 2 || page.Items[0].RecordingMbid != rows[20].MBID || page.Items[1].RecordingMbid != rows[21].MBID ||
+		page.Coverage.OwnedExcluded == nil || *page.Coverage.OwnedExcluded != 20 || page.Coverage.DateRejected != 1 {
+		t.Fatalf("retained songs weren't filtered before the cap: %+v", page)
+	}
+	f.membershipFail = true
+	if len(read().Items) != 0 {
+		t.Fatal("unknown membership exposed stale rows")
+	}
+	f.membershipFail = false
+	clock.advance(24*time.Hour - time.Millisecond)
+	if len(read().Items) != 2 || f.count() != 2 || dailyRowIdentity(t, s, user) != failed || dailyStoredData(t, s, user) != good {
+		t.Fatal("warm reads changed admission, candidates or their age")
+	}
+	clock.advance(time.Millisecond)
+	if len(read().Items) != 0 || f.count() != 3 {
+		t.Fatal("repeated failure extended the prior snapshot")
+	}
+	clock.advance(24 * time.Hour)
+	f.fail = false
+	fresh, err := s.ReadWithOrdering(t.Context(), user, clock.now(), RadarVarietyPolicy)
+	if err != nil || f.count() != 4 || fresh.Coverage.ProviderStatus != "ok" || !fresh.GeneratedAt.Equal(clock.now()) {
+		t.Fatal("next eligible refresh did not recover", err)
+	}
+}
+
 func TestRadarDailyRejectsReorderedLegacyRawBeforeWire(t *testing.T) {
 	f := &varietyCatalog{dailyCatalog: dailyCatalog{rows: varietyRows("A1/A/X", "A2/A/X", "B1/B/Y")}}
 	s, c := varietyDailyService(t, f)
