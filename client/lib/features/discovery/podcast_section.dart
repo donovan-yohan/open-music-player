@@ -24,7 +24,8 @@ class PodcastVisit extends ChangeNotifier {
   bool _retryRefresh = false;
   bool get configured =>
       catalog.podcastsConfigured.value && !_disabled && catalog.isCurrent;
-  bool get hasEpisodes => active && _rows.isNotEmpty;
+  bool get suppressEmptyState =>
+      active && (_pending != null || _failed || _partial || _rows.isNotEmpty);
   bool get active => configured && _query != null;
 
   void _sourcesChanged() {
@@ -215,8 +216,9 @@ class PodcastSection extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
       listenable: visit,
       builder: (context, _) {
-        if (!visit.active || (visit._pending != null && visit._rows.isEmpty)) {
-          return const SizedBox.shrink();
+        if (!visit.active) return const SizedBox.shrink();
+        if (visit._pending != null && visit._rows.isEmpty) {
+          return const CatalogNotice('Searching podcasts…');
         }
         final rows = visit._rows.values;
         final preview = visit._period == null ? 3 : 5;

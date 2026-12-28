@@ -291,7 +291,7 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                         onTap: expand),
                     _ when rows.isEmpty && slot != null => ListenableBuilder(
                         listenable: podcasts!,
-                        builder: (_, __) => podcasts.hasEpisodes
+                        builder: (_, __) => podcasts.suppressEmptyState
                             ? const SizedBox.shrink()
                             : const CatalogNotice('No matches')),
                     _ when rows.isEmpty => CatalogNotice(

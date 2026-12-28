@@ -21,7 +21,63 @@ void main() {
     await type(tester, 'CSB june');
     expect(find.text('Signal · Live'), findsOneWidget);
     expect(find.text('Podcasts'), findsNothing);
+    expect(find.text('Searching podcasts…'), findsNothing);
     expect(wire.podcastRequests, isEmpty);
+  });
+
+  testWidgets('All waits for the first podcast search after empty music',
+      (tester) async {
+    final wire = CatalogWire((_) => page([]));
+    await discover(tester, wire);
+    final held = Completer<ResponseBody>();
+    wire.podcasts = (_) => held.future;
+    await type(tester, 'harbour');
+    expect(wire.podcastRequests.single.queryParameters['q'], 'harbour');
+    expect(find.text('No matches'), findsNothing);
+    expect(find.text('Searching podcasts…'), findsOneWidget);
+
+    held.complete(episodes([1]));
+    await settleCatalog(tester);
+    expect(find.text('Searching podcasts…'), findsNothing);
+    expect(find.text('Episode 1'), findsOneWidget);
+    expect(find.text('No matches'), findsNothing);
+  });
+
+  testWidgets('All only reports no matches after a complete empty search',
+      (tester) async {
+    final wire = CatalogWire((_) => page([]));
+    await discover(tester, wire);
+    wire.podcasts = (_) => jsonReply({}, 503);
+    await type(tester, 'june');
+    expect(find.text('Could not load episodes'), findsOneWidget);
+    expect(find.text('No matches'), findsNothing);
+
+    wire.podcasts = (_) => episodes([], partial: true);
+    await tester.tap(find.text('Retry'));
+    await settleCatalog(tester);
+    expect(find.text('Some shows are unavailable'), findsOneWidget);
+    expect(find.text('No matches'), findsNothing);
+
+    wire.podcasts = (_) => episodes([]);
+    await tester.tap(find.text('Retry'));
+    await settleCatalog(tester);
+    expect(find.text('No episodes for June 2026'), findsOneWidget);
+    expect(find.text('No matches'), findsOneWidget);
+  });
+
+  testWidgets('All keeps music visible while podcasts load', (tester) async {
+    final wire = CatalogWire((_) => page([song()]));
+    await discover(tester, wire);
+    final held = Completer<ResponseBody>();
+    wire.podcasts = (_) => held.future;
+    await type(tester, 'signal');
+    expect(find.text('Signal · Live'), findsOneWidget);
+    expect(find.text('Searching podcasts…'), findsOneWidget);
+    held.complete(jsonReply({'enabled': false}));
+    await settleCatalog(tester);
+    expect(find.text('Searching podcasts…'), findsNothing);
+    expect(find.text('Podcasts'), findsNothing);
+    expect(find.text('Signal · Live'), findsOneWidget);
   });
 
   for (final missing in [true, false]) {

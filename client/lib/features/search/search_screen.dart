@@ -2014,7 +2014,7 @@ class _SearchScreenState extends State<SearchScreen> {
         (response?.providers.every((p) => p.status == 'ok') ?? true)) {
       return ListenableBuilder(
           listenable: _podcasts,
-          builder: (_, __) => _podcasts.hasEpisodes
+          builder: (_, __) => _podcasts.suppressEmptyState
               ? const SizedBox.shrink()
               : _buildEmptyPanel(
                   icon: Icons.search_off,
