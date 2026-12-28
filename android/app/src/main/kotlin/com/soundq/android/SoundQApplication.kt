@@ -92,7 +92,7 @@ class AppGraph internal constructor(context: Context, val endpoint: ApiEndpoint,
     val io=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     internal fun refreshCatalogLibrary(scope: AccountScope) = library.scheduleImportRefresh(scope, io, api::libraryImportRefresh)
     internal val catalogEdits = com.soundq.android.data.discovery.CatalogEdits(api, io, ::refreshCatalogLibrary) { scope, copy ->
-        catalogNow.value?.takeIf { it.scope.epoch == scope.epoch && it.song.copy == copy }?.let { catalogListening?.exit(it) }
+        catalogNow.value?.takeIf { it.scope.epoch == scope.epoch && it.song.copy == copy }?.let { catalogListening?.rejected(it) }
     }
     init { io.launch { session.scopeRevision.collect { catalogEdits.retireObsolete() } } }
     internal val phoneAudio=com.soundq.android.data.device.PhoneAudioRepository(this, openPhoneAudioStore)

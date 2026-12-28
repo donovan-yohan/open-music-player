@@ -235,8 +235,8 @@ internal class NativeCallbackPlayer(
         }
     }
 
-    internal fun releaseEndedCatalog(occurrence: String) {
-        if (awaitingCatalog && preview?.input?.expected != null && selected()?.mediaId == occurrence)
+    internal fun releaseCatalog(occurrence: String) {
+        if (preview?.input?.expected != null && selected()?.mediaId == occurrence)
             finishDiscoveryPreview(keepPending = true)
     }
 

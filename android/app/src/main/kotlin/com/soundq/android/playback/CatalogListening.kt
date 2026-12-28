@@ -6,6 +6,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import com.soundq.android.AppGraph
 import com.soundq.android.data.AccountScope
+import com.soundq.android.data.Track
 import com.soundq.android.data.catalog.RecordingMbid
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.preferences.EndOfQueue
@@ -107,6 +108,26 @@ internal class CatalogListening(
     fun keepLibrarySelection(occurrence: String) {
         if (player.parkedQueue == null && player.playWhenReady && player.currentMediaItem?.mediaId == occurrence)
             librarySelection = graph.contextStarts.observeSelection()
+    }
+
+    /** The controller can still show request IDs after the service has already started Play. */
+    fun keepMaskedLibrarySelection(selected: Int, tracks: List<Track>) {
+        if (!player.playWhenReady || player.parkedQueue != null || player.currentMediaItemIndex != selected) return
+        val occurrence = player.currentMediaItem?.mediaId ?: return
+        var index = 0
+        for (i in 0 until player.mediaItemCount) {
+            val metadata = player.getMediaItemAt(i).mediaMetadata
+            val extras = metadata.extras ?: return
+            if (extras.getBoolean("manual")) {
+                if (index != selected + 1) return
+                continue
+            }
+            val track = tracks.getOrNull(index++) ?: return
+            if (extras.getBoolean("localOnly") || extras.getString("origin") != QueueOrigin.Context.name ||
+                extras.getLong("trackId") != track.id.value || metadata.title?.toString().orEmpty() != track.title ||
+                metadata.artist?.toString().orEmpty() != track.artist || extras.getLong("durationMs") != track.durationMs) return
+        }
+        if (index == tracks.size) keepLibrarySelection(occurrence)
     }
 
     private fun continueLibrary(grant: MediaGrant, ended: () -> Boolean) {
@@ -245,7 +266,7 @@ internal class CatalogListening(
         now = CatalogNow(item.scope, item.song, item.occurrence, true, exhausted = true)
         // A new command can retire the old source check, then itself fail. Don't leave
         // the ended selection waiting for an advancement that can no longer arrive.
-        player.releaseEndedCatalog(item.occurrence)
+        if (player.awaitingCatalog) player.releaseCatalog(item.occurrence)
     }
 
     private fun ended(occurrence: String): Boolean {
@@ -267,6 +288,12 @@ internal class CatalogListening(
     fun skip(item: CatalogNow) {
         if (!owns(item) || !item.radio || item.advancing || !player.playWhenReady) return
         if (!advance(item)) exit(item)
+    }
+
+    /** The source decision is not a new transport command. A later selection can still be loading. */
+    fun rejected(item: CatalogNow) {
+        if (!owns(item)) return
+        clear(); player.releaseCatalog(item.occurrence)
     }
 
     fun exit(item: CatalogNow) {

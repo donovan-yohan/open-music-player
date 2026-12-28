@@ -2367,7 +2367,9 @@ class DiscoveryPreviewHandoffTest {
     @Test fun catalogReturnKeepsTheNewerLibraryTapDuringStaging() = libraryTapDuringRadioEnd(holdStaging = true)
     @Test fun catalogReturnDoesNotExcuseAnotherSelectionAndBack() = libraryTapDuringRadioEnd(changeSelection = true)
 
-    @Test fun catalogReturnBetweenPagingAndControllerPublicationKeepsTheNewerTap() = libraryTapDuringRadioEnd(beforeProjection = true)
+    @Test fun catalogReturnBeforeControllerPublicationKeepsTheNewerTap() = libraryTapDuringRadioEnd(beforeProjection = true)
+    @Test fun catalogReturnBeforeControllerPublicationDoesNotExcuseAnotherSelectionAndBack() =
+        libraryTapDuringRadioEnd(beforeProjection = true, changeSelection = true)
 
     private fun libraryTapDuringRadioEnd(changeSelection: Boolean = false, holdStaging: Boolean = false,
         beforeProjection: Boolean = false) = Fixture().use { f ->
@@ -2404,6 +2406,14 @@ class DiscoveryPreviewHandoffTest {
                 assertEquals(listOf(1), station.checked.toList())
                 assertEquals(listOf(0, 2), f.hw.played.toList())
             }
+            fun changeAndReturn() {
+                // Change only the player's selection, without a newer controller command masking the ABA.
+                for (index in listOf(2, 1)) {
+                    f.player.seekTo(index, 0)
+                    f.drain("different occurrence projected at $index") { model.playback.value.selectedOccurrence == parked[index].occurrenceId }
+                }
+            }
+            val lock = checkNotNull(QueueSnapshotStore::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(null))
             if (beforeProjection) {
                 val capture = checkNotNull(f.graph.library.capturePlayback(shown, 8))
                 val scan = ProductViewModel::class.java.getDeclaredField("libraryScan").apply { isAccessible = true }.get(model)
@@ -2426,11 +2436,13 @@ class DiscoveryPreviewHandoffTest {
                         staged = f.graph.contextStarts.captureDelivery()()
                     }
                 }
-                f.player.addListener(listener)
-                try { restoreQueue() } finally { f.player.removeListener(listener) }
-                assertTrue("tap reached staging before restore publication", staged)
+                synchronized(lock) {
+                    f.player.addListener(listener)
+                    try { restoreQueue() } finally { f.player.removeListener(listener) }
+                    assertTrue("tap reached staging before restore publication", staged)
+                    if (changeSelection) changeAndReturn()
+                }
             } else if (holdStaging) {
-                val lock = checkNotNull(QueueSnapshotStore::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(null))
                 synchronized(lock) {
                     page.release.countDown()
                     f.drain("complete Library metadata waiting to stage") { f.graph.contextStarts.captureDelivery()() }
@@ -2439,13 +2451,7 @@ class DiscoveryPreviewHandoffTest {
                 }
             } else {
                 restoreQueue()
-                if (changeSelection) {
-                    // Change only the player's selection, without a newer controller command masking the ABA.
-                    for (index in listOf(2, 1)) {
-                        f.player.seekTo(index, 0)
-                        f.drain("different occurrence projected at $index") { model.playback.value.selectedOccurrence == parked[index].occurrenceId }
-                    }
-                }
+                if (changeSelection) changeAndReturn()
                 assertFalse(tap.isCompleted); assertEquals(1L, page.release.count)
                 page.release.countDown()
             }
