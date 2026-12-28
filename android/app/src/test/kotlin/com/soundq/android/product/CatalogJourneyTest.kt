@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaSession
 import com.soundq.android.AppGraph
@@ -20,6 +21,7 @@ import com.soundq.android.product.playlists.CatalogSuggestions
 import com.soundq.android.product.playlists.PlaylistDetailScreen
 import com.soundq.designsystem.SoundQTheme
 import com.soundq.android.playback.*
+import com.soundq.android.playback.nativeengine.NativeCallbackCalls
 import com.soundq.android.playback.nativeengine.NativeCallbackPlayer
 import com.soundq.android.playback.nativeengine.pumpOwner
 import kotlinx.coroutines.cancel
@@ -205,9 +207,10 @@ class CatalogJourneyTest {
         }
     }
 
-    private fun withApp(content: (@Composable () -> Unit)? = null, run: () -> Unit) {
+    private fun withApp(content: (@Composable () -> Unit)? = null, cut: Boolean = false, run: () -> Unit) {
         app = RuntimeEnvironment.getApplication() as PreviewHandoffApplication
         app.fixture.server.dispatcher = server
+        if (cut) app.renderer = HeldCut(app.hardware)
         app.hardware.publishNaturalEnd = true; app.hardware.previewExtent = 1152L * packets
         val lifecycle = ui.runOnIdle { Robolectric.buildService(SoundQLibraryService::class.java).create() }
         val service = lifecycle.get()
@@ -341,6 +344,58 @@ class CatalogJourneyTest {
         tap("Beacon"); see("Keep"); assertEquals(1, routes.count { "/stream?" in it })
     }
 
+    @Test fun retryInitialSourceFailureDoesNotContactProviders() = withApp {
+        val path = "/api/v1/catalog/recordings/$SONG/sources"
+        val reads = CopyOnWriteArrayList<String>()
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.url.encodedPath != path) return server.dispatch(request)
+                reads += request.target
+                return if (reads.size == 1) MockResponse.Builder().code(503).build() else server.dispatch(request)
+            }
+        }
+        tap("Discover"); see("Beacon Hill"); tap("Beacon Hill"); see("Beacon")
+        icon("More for Beacon"); see("Sources unavailable"); tap("Retry sources"); see("Play full song")
+        assertEquals(listOf(path, path), reads.toList())
+    }
+
+    @Test fun retrySourcesRepeatsOnlyTheExplicitProviderLookup() = retryProviders(resume = false)
+    @Test fun resumingSourcesAfterProviderFailureReadsCacheUntilExplicitRetry() = retryProviders(resume = true)
+
+    private fun retryProviders(resume: Boolean) = withApp {
+        val path = "/api/v1/catalog/recordings/$SONG/sources"
+        val providers = "$path?lookup=providers"
+        val reads = CopyOnWriteArrayList<String>()
+        val song = JSONObject(ENTRY).apply { remove("sourceId"); put("canSave", false) }.toString()
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.url.encodedPath != path) return server.dispatch(request)
+                reads += request.target
+                return when {
+                    request.target == path -> catalogJSON(catalogSources("", song))
+                    reads.size == 2 -> MockResponse.Builder().code(503).build()
+                    else -> catalogJSON(catalogSources(LINK, song))
+                }
+            }
+        }
+        tap("Discover"); see("Beacon Hill"); tap("Beacon Hill"); see("Beacon")
+        icon("More for Beacon"); see("No sources found")
+        assertEquals(listOf(path), reads.toList())
+        tap("Find more"); see("Sources unavailable"); see("Retry sources")
+        assertEquals(listOf(path, providers), reads.toList())
+        val expected = mutableListOf(path, providers)
+        if (resume) {
+            ui.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+            ui.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            waitFor("resumed Sources read") { reads.size >= 3 }
+            expected += path
+            assertEquals(expected, reads.toList())
+            see("Retry sources")
+        }
+        tap("Retry sources"); see("Open SoundCloud")
+        assertEquals(expected + providers, reads.toList())
+    }
+
     @Test fun artistShelfRetryRestartsAtZeroWithoutMixingSequences() = withApp {
         tap("Discover"); see("Beacon Hill"); search("bea"); see("Beacon"); tap("Artists"); see("Ária")
         val offsets = CopyOnWriteArrayList<String>()
@@ -442,6 +497,191 @@ class CatalogJourneyTest {
         assertEquals(listOf("""{"sourceId":"$COPY","playlistId":41}"""), writes.toList())
         assertEquals(MutationOutcome.Confirmed, model.playlistManagement.value.outcome)
         assertTrue(model.playback.value.queue.isEmpty()); assertTrue(app.hardware.played.isEmpty())
+    }
+
+    @Test fun unavailableStationKeepsLibrarySuccessorUntilExplicitRetryPlays() = failedStation(stream = false)
+    @Test fun unavailableStationStreamKeepsLibrarySuccessorUntilExplicitRetryPlays() = failedStation(stream = true)
+
+    private class HeldCut(private val hw: ProjectionPreviewHardware) : NativeCallbackCalls by hw {
+        private var from = 0L
+        private var to = 0L
+        private var committed = false
+        @Volatile var armed = false
+        @Volatile var sawCommit = false
+        @Volatile var publish = false
+        @Volatile var wrongAssignment = false
+        @Volatile var mismatches = 0
+        override fun reserveNaturalHandoff(handle: Long) = if (committed) 0L else 73L
+        @Synchronized override fun armNaturalHandoff(handle: Long, token: Long, out: Int, og: Long, ot: Long,
+            incoming: Int, ig: Long, it: Long): Boolean {
+            check(token == 73L && out == 0 && incoming == 1 && hw.isPlaying(out) && !hw.isPlaying(incoming))
+            check(hw.identity(out) == og && hw.identity(incoming) == ig && hw.traversal(out) == ot && hw.traversal(incoming) == it)
+            from = og; to = ig; armed = true
+            return true
+        }
+        @Synchronized override fun control(handle: Long, operation: Int, deck: Int, value: Double, eventNanos: Long): Boolean {
+            val ok = hw.control(handle, operation, deck, value, eventNanos)
+            if (ok && operation == 7 && deck == 2 && armed) {
+                check(hw.identity(0) == from && hw.identity(1) == to && hw.isPlaying(0))
+                hw.cursor(0, hw.ordinaryDuration); hw.eof(0)
+                check(hw.control(handle, 1, 1, 0.0, 0L)); hw.cursor(1, 137L)
+                armed = false; committed = true
+            }
+            return ok
+        }
+        @Synchronized override fun revokeNaturalHandoff(handle: Long, token: Long): Boolean {
+            check(token == 73L); armed = false
+            sawCommit = committed
+            return committed
+        }
+        @Synchronized override fun state(handle: Long): String {
+            val snapshot = hw.state(handle)
+            if (!committed) return snapshot
+            val root = JSONObject(snapshot)
+            if (!publish) return root.put("naturalHandoffPending", 73L).toString()
+            val mismatch = wrongAssignment
+            if (mismatch) mismatches++
+            return root.put("naturalHandoffToken", 73L).put("naturalHandoffFrom", from)
+                .put("naturalHandoffTo", if (mismatch) to + 1 else to)
+                .put("naturalHandoffEndCount", 1).put("naturalHandoffFirstFrame", 264600L).toString()
+        }
+    }
+
+    private fun libraryStandby(stream: Boolean? = null): Pair<NativeCallbackPlayer.NaturalSuccessorOwner, NativeCallbackPlayer.NaturalSuccessorReady> {
+        val preferences = app.graph.listeningPreferences
+        preferences.load()
+        assertTrue(preferences.setMode(preferences.capture()!!, EndOfQueue.SimilarTrackRadio) { true })
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target == "/api/v1/radio/recommendations" && libraryRanks.isEmpty()) {
+                    val body = JSONObject(request.body!!.utf8()); libraryRanks += body
+                    check(!body.has("mode"))
+                    val row = """{"track":{"id":3,"title":"Next","artist":"Fixture","durationMs":6000},"reason":"same_artist"}"""
+                    return MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
+                        .body("""{"algorithmVersion":"owned-radio-v1","recommendations":[$row]}""").build()
+                }
+                if (stream == null && request.target == "/api/v1/catalog/recommendations") {
+                    ranks += JSONObject(request.body!!.utf8())
+                    return catalogJSON(catalogPage(if (ranks.size == 1) "$radioSong,$thirdSong" else ""))
+                }
+                if (stream != null && request.target == "/api/v1/catalog/recommendations" && ranks.isEmpty()) {
+                    ranks += JSONObject(request.body!!.utf8())
+                    return if (stream) catalogJSON(catalogPage(ENTRY)) else MockResponse.Builder().code(503).build()
+                }
+                if (stream == true && request.url.encodedPath == "/api/v1/catalog/recordings/$SONG/stream" && ranks.size == 1)
+                    return MockResponse.Builder().code(503).build()
+                return server.dispatch(request)
+            }
+        }
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 7"); tap("Member 7")
+        waitFor("playing last Library song") { model.playback.value.isPlaying && player.captureNaturalSuccessorOwner() != null }
+        val tail = checkNotNull(player.captureNaturalSuccessorOwner())
+        waitFor("prepared Library successor") {
+            app.hardware.cursor(0, (player.currentPosition + 100).coerceAtMost(5000L))
+            player.preparedNaturalSuccessor(tail) != null
+        }
+        val standby = checkNotNull(player.preparedNaturalSuccessor(tail))
+        assertEquals(3L, standby.item.mediaMetadata.extras!!.getLong("trackId"))
+        return tail to standby
+    }
+
+    private fun heldStation(): NativeCallbackPlayer.NaturalSuccessorReady {
+        val (_, standby) = libraryStandby()
+        val cut = app.renderer as HeldCut
+        waitFor("armed Library cut") { cut.armed }
+        tap("Discover"); see("Beacon Hill"); tap("Beacon Hill"); see("Beacon")
+        icon("More for Beacon"); see("Play beyond Library"); tap("Play beyond Library")
+        waitFor("commit before preview acceptance") { cut.sawCommit }
+        assertTrue(app.hardware.isPlaying(standby.deck))
+        assertEquals("Member 7", model.playback.value.title)
+        return standby
+    }
+
+    @Test fun committedLibraryCutParksExactSuccessorBeforePlayingPreparedStation() = withApp(cut = true) {
+        val standby = heldStation()
+        val cut = app.renderer as HeldCut
+        cut.wrongAssignment = true; cut.publish = true
+        waitFor("mismatched receipt observed") { cut.mismatches >= 3 }
+        assertEquals("Member 7", model.playback.value.title)
+        assertFalse(app.hardware.isPlaying(2))
+        cut.wrongAssignment = false
+        waitFor("station or refusal") { model.playback.value.title == "Harbor · Live" ||
+            ui.onAllNodesWithText("No full songs available for radio").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("Harbor · Live", model.playback.value.title)
+        waitFor("prepared song plays") { model.playback.value.isPlaying && app.hardware.isPlaying(2) }
+        val parked = checkNotNull(player.parkedQueue)
+        assertEquals(standby.item.mediaId, parked.items[parked.index].mediaId)
+        assertEquals(137L, parked.position)
+        assertEquals(1, app.hardware.previewLoads.size)
+        assertEquals(1, routes.count { "/stream?" in it })
+        model.controller.endPreview()
+        waitFor("restore committed song") { model.playback.value.selectedOccurrence == standby.item.mediaId }
+        assertFalse(model.playback.value.isPlaying)
+    }
+
+    @Test fun committedLibraryCutTimeoutRefusesOnlyThePreviewAndNeverTriesAnotherRank() = withApp(cut = true) {
+        val standby = heldStation()
+        see("Could not load music")
+        assertEquals(0L, app.hardware.identity(2))
+        assertTrue(app.hardware.isPlaying(standby.deck))
+        (app.renderer as HeldCut).publish = true
+        waitFor("late receipt still publishes") { model.playback.value.selectedOccurrence == standby.item.mediaId }
+        assertNull(player.parkedQueue)
+        assertEquals(1, routes.count { "/stream?" in it })
+        assertEquals(1, app.hardware.previewLoads.size)
+        assertFalse(2 in app.hardware.played)
+    }
+
+    @Test fun committedLibraryCutReopeningSameSourcesCannotReviveOldStation() = withApp(cut = true) {
+        val standby = heldStation()
+        icon("Close Sources"); icon("More for Beacon"); see("Play beyond Library")
+        waitFor("retired source releases preview") { app.hardware.identity(2) == 0L }
+        (app.renderer as HeldCut).publish = true
+        waitFor("committed Library song survives source ABA") {
+            model.playback.value.let { it.selectedOccurrence == standby.item.mediaId && it.isPlaying }
+        }
+        assertEquals(1, app.hardware.previewLoads.size)
+        assertFalse(2 in app.hardware.played)
+        assertNull(player.parkedQueue)
+        see("Play beyond Library")
+    }
+
+    @Test fun committedLibraryCutPauseAndPlayCannotReviveOldStation() = withApp(cut = true) {
+        val standby = heldStation()
+        model.controller.pause()
+        waitFor("later Pause silences the exact cut and releases preview") {
+            !app.hardware.isPlaying(standby.deck) && app.hardware.identity(2) == 0L
+        }
+        (app.renderer as HeldCut).publish = true
+        waitFor("paused successor published") {
+            model.playback.value.let { it.selectedOccurrence == standby.item.mediaId && !it.isPlaying }
+        }
+        model.controller.toggle()
+        waitFor("Play resumes only the committed successor") {
+            model.playback.value.isPlaying && app.hardware.isPlaying(standby.deck)
+        }
+        assertEquals(standby.item.mediaId, model.playback.value.selectedOccurrence)
+        assertNull(player.parkedQueue)
+        assertEquals(1, routes.count { "/stream?" in it })
+        assertFalse(2 in app.hardware.played)
+    }
+
+    private fun failedStation(stream: Boolean) = withApp {
+        val (tail, standby) = libraryStandby(stream)
+        val original = model.playback.value
+        ui.onNode(hasClickAction() and hasAnyDescendant(hasTestTag("compact-title")), useUnmergedTree = true).assertIsDisplayed().performClick()
+        see("Now playing")
+        ui.onNode(hasContentDescription("Song radio") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
+        see("Based on Member 7"); tap("Play beyond Library")
+        see(if (stream) "No full songs available for radio" else "Could not load music")
+        assertEquals("[7]", ranks.single().getJSONArray("seedTrackIds").toString())
+        assertEquals(original.selectedOccurrence, model.playback.value.selectedOccurrence)
+        assertEquals(standby, player.preparedNaturalSuccessor(tail))
+        tap("Play beyond Library")
+        waitFor("accepted station replaces the Library standby") {
+            model.playback.value.let { it.title == "Beacon · Live" && it.isPlaying } && app.hardware.identity(standby.deck) == 0L
+        }
+        assertNull(player.preparedNaturalSuccessor(tail))
     }
 
     @Test fun nowPlayingSeedsOnlyTheSelectedSavedSongAndPreservesEndOfQueueRadio() = withApp {

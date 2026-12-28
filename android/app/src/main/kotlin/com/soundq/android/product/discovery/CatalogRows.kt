@@ -137,6 +137,8 @@ private fun openOriginal(context: Context, source: ImportSource): Boolean {
 
 internal class CatalogSelection(val entry: CatalogEntry, val offers: Boolean, val current: () -> Boolean)
 
+private class SourceLookup(val providers: Boolean)
+
 @Composable internal fun CatalogSourcesSheet(model: ProductViewModel, scope: AccountScope, selected: CatalogSelection,
     close: () -> Unit) {
     val song = selected.entry
@@ -146,28 +148,38 @@ internal class CatalogSelection(val entry: CatalogEntry, val offers: Boolean, va
     val latest by rows.observed
     val change = latest?.takeIf { model.graph.session.previewOwnerCurrent(it.scope) && it.copy.recording == song.recording }
     val context = LocalContext.current
-    var more by remember(selected) { mutableStateOf(false) }
-    var revision by remember(selected) { mutableIntStateOf(0) }
+    var retryProviders by remember(selected) { mutableStateOf(false) }
     var page by remember(selected) { mutableStateOf<CatalogSources?>(null) }
     var loading by remember(selected) { mutableStateOf(true) }
     var error by remember(selected) { mutableStateOf<String?>(null) }
     val visit = catalogVisit(selected) { selected.current() && model.graph.session.previewOwnerCurrent(scope) }
+    // A new visit may refresh the cache, but never inherits a provider command.
+    var lookup by remember(visit) { mutableStateOf(SourceLookup(providers = false)) }
     fun dismiss() { visit?.retire(); rows.clear(); close() }
     val prior = remember(selected) { change }
     val readback = change?.takeUnless { it === prior }?.observed
     LaunchedEffect(readback) {
-        if (readback != null && visit?.current() == true) { page = readback; error = null }
+        if (readback != null && visit?.current() == true) { page = readback; error = null; retryProviders = false }
     }
-    LaunchedEffect(visit, revision) {
+    val request = lookup
+    LaunchedEffect(visit, request) {
         if (visit == null) return@LaunchedEffect
-        val providers = more
-        more = false
+        val providers = request.providers
         loading = true; error = null
         try {
             val sources = visit.read { calls, valid -> api.music.sources(scope, song.recording, providers, calls, valid) }
-            if (visit.current()) page = sources
+            if (visit.current()) {
+                page = sources
+                if (providers) retryProviders = false
+                if (retryProviders) error = "Sources unavailable"
+            }
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { if (visit.current()) error = "Sources unavailable" }
+        catch (_: Exception) {
+            if (visit.current()) {
+                if (providers) retryProviders = true
+                error = "Sources unavailable"
+            }
+        }
         finally { if (visit.current()) loading = false }
     }
     val shown = page
@@ -215,21 +227,25 @@ internal class CatalogSelection(val entry: CatalogEntry, val offers: Boolean, va
                     edits.keep(scope, shown.recording.withSource(source), current)
                 }
             if (source.match != CatalogMatch.Owned) CatalogAction("Wrong version", SoundQIcon.Close, enabled = !busy && !loading) {
-                if (current()) { rows.clear(); more = false; edits.reject(scope, source, current) }
+                if (current()) { rows.clear(); retryProviders = false; edits.reject(scope, source, current) }
             }
         } }
         if (hidden.isNotEmpty()) CatalogNotice("Hidden sources")
         hidden.forEach { item -> key(item.copy) {
             CatalogAction("Undo", SoundQIcon.Back, item.label, enabled = !busy && !loading) {
                 if (active() && !loading) {
-                    rows.clear(); more = false
+                    rows.clear(); retryProviders = false
                     edits.restore(scope, item) { active() && !loading }
                 }
             }
         } }
         error?.let { CatalogNotice(it) }
         CatalogAction(if (error != null) "Retry sources" else "Find more", SoundQIcon.Search, enabled = !busy && !loading) {
-            if (active()) { rows.clear(); if (error == null) more = true; loading = true; revision++ }
+            if (active() && !loading) {
+                rows.clear()
+                loading = true
+                lookup = SourceLookup(providers = error == null || retryProviders)
+            }
         }
     }
 }
