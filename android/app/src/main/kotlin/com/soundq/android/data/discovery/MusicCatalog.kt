@@ -100,8 +100,7 @@ internal class MusicCatalog(private val api: SoundQApi) {
     private fun page(scope: AccountScope, path: String, kind: DiscoveryResultType, offset: Int,
         calls: DiscoveryCalls?, valid: () -> Boolean): CatalogPage = try {
         MusicCatalogJson.page(api.indexExchange(scope, path, calls = calls, valid = valid), kind, offset, 20)
-    } catch (error: FeatureFailure) {
-        if (error.status == 404) throw NoCatalogSnapshot()
+    } catch (_: FeatureFailure) {
         throw SafeFailure(SafeFailure.Reason.Refused)
     }
 

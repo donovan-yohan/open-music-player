@@ -15,6 +15,8 @@ import 'package:open_music_player/models/queue_state.dart';
 import 'package:open_music_player/providers/queue_provider.dart';
 import 'package:provider/provider.dart';
 
+import 'support/catalog_fixture.dart' show oldCatalogRoute;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -672,6 +674,7 @@ class _DiscoveryAdapter implements HttpClientAdapter {
       }
       return _json(assistEnvelope, statusCode: assistStatus);
     }
+    if (options.path.startsWith('/catalog/')) return oldCatalogRoute();
     if (options.method == 'GET' && options.path == '/discovery/search') {
       return _json({
         'query': options.queryParameters['q'] ?? '',

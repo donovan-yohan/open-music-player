@@ -52,6 +52,11 @@ const album = {
   'releaseDate': '2026-12',
   'canSave': false
 };
+ResponseBody oldCatalogRoute() =>
+    ResponseBody.fromString('404 page not found\n', 404, headers: {
+      'content-type': ['text/plain; charset=utf-8'],
+      'x-request-id': ['router'],
+    });
 ResponseBody jsonReply(Object body, [int status = 200]) =>
     ResponseBody.fromString(jsonEncode(body), status, headers: {
       Headers.contentTypeHeader: [Headers.jsonContentType]

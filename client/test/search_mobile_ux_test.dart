@@ -16,6 +16,8 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
+import 'support/catalog_fixture.dart' show oldCatalogRoute;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -168,7 +170,7 @@ class _SearchAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path.startsWith('/catalog/')) {
-      return ResponseBody.fromString('404 page not found\n', 404);
+      return oldCatalogRoute();
     }
     if (options.method == 'POST' && options.path == '/source-selections') {
       sourceSelectionRequests.add(

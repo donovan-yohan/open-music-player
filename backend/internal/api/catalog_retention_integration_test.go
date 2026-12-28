@@ -4,11 +4,106 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/db"
 )
+
+// Old servers reinstall these two private-track guards at startup. Neither
+// function knows about the catalog. Its grants must survive a binary rollback.
+const predecessorTrackGuards = `
+CREATE OR REPLACE FUNCTION enforce_user_library_visible_track() RETURNS TRIGGER AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM tracks WHERE id=NEW.track_id AND
+        (private_owner_id IS NULL OR private_owner_id=NEW.user_id) FOR KEY SHARE) THEN
+        RAISE EXCEPTION 'library track not found';
+    END IF;
+    RETURN NULL;
+END; $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_tracks_private_custody ON tracks;
+CREATE TRIGGER trg_tracks_private_custody AFTER UPDATE ON tracks FOR EACH ROW
+    WHEN (OLD.private_owner_id IS NOT NULL OR NEW.private_owner_id IS NOT NULL)
+    EXECUTE FUNCTION enforce_tracks_private_custody();`
+
+func TestCatalogRetentionSurvivesPredecessorRestart(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	row := catalogSong(uuid.NewString(), "Rollback")
+	f.importRows(0, 1, row)
+	grant := f.grant(row, true)
+	var receipt catalog.Receipt
+	f.request(f.account, "recordings/"+row.MBID+"/save", catalog.Save{SourceID: grant.SourceID}, 200, &receipt)
+	if err := f.repo.Revoke(t.Context(), row.MBID, grant.SourceID); err != nil {
+		t.Fatal(err)
+	}
+	f.mustExec(predecessorTrackGuards)
+	shared := f.owned(catalogSong(uuid.NewString(), "Shared"))
+	f.mustExec(`INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, f.other, shared)
+	if _, err := f.db.Exec(`INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, f.other, receipt.TrackID); err == nil {
+		t.Error("older numeric Add retained a revoked copy")
+	}
+	if _, err := f.db.Exec(`UPDATE tracks SET source_type='local' WHERE id=$1`, receipt.TrackID); err == nil {
+		t.Error("older shared editor could remove catalog ownership")
+	}
+	f.count(`user_library WHERE track_id=$1 AND user_id=$2`, 1, receipt.TrackID, f.account)
+	f.count(`user_library WHERE track_id=$1 AND user_id=$2`, 0, receipt.TrackID, f.other)
+}
+
+func TestCatalogFirstMigrationYieldsToTrackWriter(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	shared := f.owned(catalogSong(uuid.NewString(), "Upgrade"))
+	f.mustExec(predecessorTrackGuards + `
+		DROP TRIGGER IF EXISTS trg_user_library_catalog ON user_library;
+		ALTER TABLE user_library DROP COLUMN catalog_source_id;`)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	writer, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = writer.ExecContext(ctx, `SELECT id FROM tracks WHERE id=$1 FOR UPDATE`, shared); err != nil {
+		_ = writer.Rollback()
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- f.db.Migrate() }()
+	defer func() {
+		_ = writer.Rollback()
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Errorf("migration failed: %v", err)
+			}
+		case <-ctx.Done():
+			t.Error("migration did not settle")
+		}
+	}()
+	// Wait for the migration's first lock attempt, not an arbitrary delay.
+	for {
+		var blocked bool
+		err = f.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname=current_database() AND state='active' AND pid<>pg_backend_pid()
+			AND (wait_event='PgSleep' OR wait_event_type='Lock'))`).Scan(&blocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err = writer.ExecContext(ctx, `LOCK TABLE user_library IN ROW EXCLUSIVE MODE NOWAIT`); err != nil {
+		t.Fatal("migration took the Library lock while the writer held tracks: ", err)
+	}
+	if _, err = writer.ExecContext(ctx, `INSERT INTO user_library(user_id,track_id) VALUES($1,$2)`, f.other, shared); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestCatalogKeepIsTheOnlyNewMembershipPath(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})

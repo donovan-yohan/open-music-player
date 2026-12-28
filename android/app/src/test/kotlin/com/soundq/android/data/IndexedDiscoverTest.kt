@@ -138,13 +138,19 @@ class IndexedDiscoverTest {
         assertEquals(listOf("0", "1", "1"), requests.map { it.queryParameter("offset") })
     }
 
-    private fun legacy(status: Int = 404) = object : Dispatcher() {
+    private fun unavailable(status: Int, missing: MockResponse? = null): MockResponse =
+        if (status == 404) missing ?: MockResponse.Builder().code(404)
+            .addHeader("Content-Type", "application/json")
+            .body("""{"code":"CATALOG_NOT_PUBLISHED","message":"catalog not published"}""").build()
+        else MockResponse.Builder().code(status).addHeader("Retry-After", "0").build()
+
+    private fun legacy(status: Int = 404, missing: MockResponse? = null) = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
             val query = request.url.queryParameter("q")
             val provider = request.url.queryParameter("providers")
             return when (request.url.encodedPath) {
                 "/api/v1/catalog/search" -> if (query == "new") catalogJSON(catalogPage(ENTRY))
-                    else MockResponse.Builder().code(status).addHeader("Retry-After", "0").build()
+                    else unavailable(status, missing)
                 "/api/v1/discovery/catalog" -> catalogJSON("""{"results":[],"hasMore":false}""")
                 "/api/v1/discovery/search" -> catalogJSON("""{"query":"$query","results":[],"providers":[{"provider":"$provider","status":"ok"}]}""")
                 else -> error("Unexpected read")
@@ -156,7 +162,7 @@ class IndexedDiscoverTest {
         for (code in listOf(404, 503, 500)) HttpsFixture().use { f ->
             val repo = repository(f.catalogApi()); val route = repo.open()!!
             repo.showRadar(route) { true }
-            f.server.enqueue(MockResponse.Builder().code(code).addHeader("Retry-After", "0").build())
+            f.server.enqueue(unavailable(code))
             f.reply(javaClass.getResource("/release-radar-wire.json")!!.readText())
             repo.loadRadar(repo.claimRadar(route, automatic = true)!!)
             assertEquals("/api/v1/catalog/releases", f.server.takeRequest().url.encodedPath)
@@ -168,6 +174,25 @@ class IndexedDiscoverTest {
                 assertEquals("/api/v1/me/discovery/releases", f.server.takeRequest().url.encodedPath)
                 assertEquals("Synthetic newest song", repo.radar.value.page!!.songs.single().title)
             }
+        }
+    }
+
+    @Test fun anUnrelatedNotFoundDoesNotDiscloseTheFirstSearch() {
+        val old = MockResponse.Builder().code(404).addHeader("Content-Type", "text/plain; charset=utf-8")
+            .addHeader("X-Request-ID", "router").body("404 page not found\n").build()
+        for (response in listOf(old,
+            MockResponse.Builder().code(404).build(),
+            MockResponse.Builder().code(404).addHeader("Content-Type", "application/json").body("""{"code":"NOT_FOUND"}""").build(),
+            MockResponse.Builder().code(404).addHeader("Content-Type", "text/plain").body("404 page not found\n").build(),
+            MockResponse.Builder().code(404).addHeader("Content-Type", "text/html").body("Not found").build(),
+            MockResponse.Builder().code(404).addHeader("Content-Type", "application/json")
+                .body("""{"code":"CATALOG_NOT_PUBLISHED"}""" + " ".repeat(512)).build()
+        )) HttpsFixture().use { f ->
+            f.server.dispatcher = legacy(missing = response)
+            val repo = repository(f.catalogApi()); val view = repo.open()!!
+            repo.edit(view, "rare"); repo.searchBlocking(view, repo.state.value.draft)
+            assertEquals(if (response === old) 5 else 1, f.server.requestCount)
+            assertEquals(if (response === old) DiscoveryPhase.Ready else DiscoveryPhase.Failed, repo.state.value.phase)
         }
     }
 

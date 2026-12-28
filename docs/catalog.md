@@ -57,6 +57,19 @@ later withdraws it from discovery. Changing the shared recording identity of
 such a copy is refused, including from an old match editor. Personal display
 edits are separate. Update the app to get the new catalog and radio controls.
 
+Before the first upgrade, back up the database and stop writers, including
+older servers and import jobs. Startup briefly needs both the tracks and
+Library tables. If a writer holds either one, startup retries for up to five
+seconds. Drain the writer before restarting. A rollback to the preceding
+server keeps the database checks that protect previously saved copies.
+
+To recover a **pre-catalog backup**, restore it to a fresh, empty database
+and verify Library and playlist counts there before switching over. Do not
+restore it in place on a migrated database: even an empty catalog has foreign
+keys to users and tracks. The older dump cannot remove those dependencies
+with `pg_restore --clean`. Keep the current database intact until you have
+verified the recovery.
+
 ## Storage and publication
 
 Keep the signed archives and completed exports on bulk storage. Keep the live
@@ -72,8 +85,9 @@ Library as if it were a replica.
    `America/Toronto` or leave it unset for UTC. Catalog endpoints need a
    signed-in account. Before the first publication, search and releases return
    404 (`CATALOG_NOT_PUBLISHED`). Clients can fall back to the existing
-   provider flow as on an older server. A temporary failure (503) is not an
-   absent catalog. In that case retry or choose **Other uploads** explicitly.
+   provider flow on that response or a recognized older server. A generic
+   404 or temporary failure (503) does not trigger a provider search.
+   Retry or choose **Other uploads** explicitly.
 2. Select a dated [MusicBrainz export](https://musicbrainz.org/doc/MusicBrainz_Database/Download)
    and the official public signing key. Verify the fingerprint independently:
    `D5E63B4BDCCE195642948684B8FC2375C777580F`. Provide a dedicated binary

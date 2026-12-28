@@ -412,11 +412,34 @@ void main() {
     expect(find.text('Catalog unavailable'), findsOneWidget);
     expect(find.text('Other uploads'), findsOneWidget);
   });
+  for (final bad in ['empty', 'other', 'proxy', 'oversized']) {
+    testWidgets('an unrelated $bad 404 never forwards the first query',
+        (tester) async {
+      final wire = CatalogWire((o) => switch (bad) {
+            'other' => jsonReply({'code': 'NOT_FOUND'}, 404),
+            'proxy' =>
+              ResponseBody.fromString('404 page not found\n', 404, headers: {
+                'content-type': ['text/plain']
+              }),
+            'oversized' => jsonReply(
+                {'code': 'CATALOG_NOT_PUBLISHED', 'message': 'x' * 512}, 404),
+            _ => jsonReply({}, 404),
+          });
+      await discover(tester, wire);
+      await type(tester, 'rare');
+      expect(wire.requests.map((o) => o.path),
+          ['/catalog/releases', '/catalog/search']);
+      expect(find.text('Catalog unavailable'), findsOneWidget);
+      expect(find.text('Other uploads'), findsOneWidget);
+    });
+  }
   testWidgets('an absent catalog keeps uploads and rechecks the next query',
       (tester) async {
     var indexed = false;
     final wire = CatalogWire((o) => o.path.startsWith('/catalog/')
-        ? (indexed ? page([song()]) : jsonReply({}, 404))
+        ? (indexed
+            ? page([song()])
+            : jsonReply({'code': 'CATALOG_NOT_PUBLISHED'}, 404))
         : jsonReply({'query': 'old', 'results': [], 'providers': []}));
     await discover(tester, wire);
     await type(tester, 'old');

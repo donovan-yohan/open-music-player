@@ -46,7 +46,8 @@ final class CatalogApi {
       isCurrent &&
       !_indexed &&
       error is ApiException &&
-      error.statusCode == 404;
+      error.statusCode == 404 &&
+      error.errorCode == 'CATALOG_NOT_PUBLISHED';
 
   final changes = ValueNotifier<CatalogChange?>(null);
   final _writing = <String>{};
@@ -64,6 +65,35 @@ final class CatalogApi {
 
   void _check([bool valid = true]) {
     if (!isCurrent || !valid) throw StateError('Catalog request retired');
+  }
+
+  // A proxy, a missing song and an uninitialized catalog can all be 404s.
+  // Only a positive collection response can opt the caller into provider search.
+  Future<bool> _indexAbsent(Response<ResponseBody> response) async {
+    final type = response.headers
+        .value('content-type')
+        ?.split(';')
+        .first
+        .trim()
+        .toLowerCase();
+    if (type != 'application/json' && type != 'text/plain') return false;
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in response.data!.stream) {
+      if (bytes.length + chunk.length > 512) {
+        // Abort the transport, not just this subscription. Dio can otherwise
+        // leave its reader paused while awaiting an early loop exit.
+        response.requestOptions.cancelToken!.cancel();
+        continue;
+      }
+      bytes.add(chunk);
+    }
+    final text = utf8.decode(bytes.takeBytes());
+    if (type == 'text/plain') {
+      final id = response.headers.value('x-request-id')?.trim();
+      return id != null && id.isNotEmpty && text == '404 page not found\n';
+    }
+    final data = jsonDecode(text);
+    return data is Map && data['code'] == 'CATALOG_NOT_PUBLISHED';
   }
 
   Future<T> _request<T>(
@@ -98,8 +128,7 @@ final class CatalogApi {
           guardAuthRefresh: true,
           retryAuthentication: !write);
       _check(active());
-      if (response.statusCode != 200 ||
-          response.isRedirect ||
+      if (response.isRedirect ||
           response.redirects.isNotEmpty ||
           response.data == null) {
         _invalid();
@@ -110,6 +139,13 @@ final class CatalogApi {
         _check(active());
         return chunk;
       });
+      if (response.statusCode == 404) {
+        final absent = await _indexAbsent(response);
+        _check(active());
+        throw ApiException('Catalog request failed', 404,
+            errorCode: absent ? 'CATALOG_NOT_PUBLISHED' : null);
+      }
+      if (response.statusCode != 200) _invalid();
       final result = await read(response);
       _check(active());
       consumed = true;

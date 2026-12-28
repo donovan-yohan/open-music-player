@@ -188,6 +188,8 @@ func (db *DB) Migrate() error {
 	DECLARE
 		library_relation pg_catalog.regclass := 'user_library'::pg_catalog.regclass;
 		library_schema name;
+		guard_trigger name;
+		guard_function name;
 	BEGIN
 		SELECT n.nspname INTO STRICT library_schema
 		FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -196,6 +198,18 @@ func (db *DB) Migrate() error {
 		-- Take this lock only on upgrade, before any conflicting tracks DDL.
 		IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=library_relation
 			AND attname='catalog_source_id' AND NOT attisdropped) THEN
+			-- A finishing writer can hold tracks before adding membership. Never
+			-- sit on the Library lock waiting for that writer. A failed NOWAIT
+			-- releases both locks at the end of this subtransaction.
+			FOR attempt IN 1..100 LOOP
+				BEGIN
+					EXECUTE pg_catalog.format('LOCK TABLE %1$I.user_library, %1$I.tracks IN ACCESS EXCLUSIVE MODE NOWAIT', library_schema);
+					EXIT;
+				EXCEPTION WHEN lock_not_available THEN
+					IF attempt = 100 THEN RAISE; END IF;
+					PERFORM pg_catalog.pg_sleep(0.05);
+				END;
+			END LOOP;
 			EXECUTE pg_catalog.format('ALTER TABLE %I.user_library ADD COLUMN catalog_source_id UUID', library_schema);
 		END IF;
 
@@ -205,18 +219,35 @@ func (db *DB) Migrate() error {
 		RETURNS TRIGGER AS $body$
 		DECLARE
 			visible BOOLEAN;
+		BEGIN
+			EXECUTE format('SELECT TRUE FROM %I.tracks WHERE id = $1 AND (private_owner_id IS NULL OR private_owner_id = $2) FOR KEY SHARE', TG_TABLE_SCHEMA)
+				INTO visible USING NEW.track_id, NEW.user_id;
+			IF visible IS DISTINCT FROM TRUE THEN
+				RAISE EXCEPTION 'library track not found' USING
+					ERRCODE = '23503', TABLE = 'user_library', CONSTRAINT = 'user_library_visible_track';
+			END IF;
+			RETURN NULL;
+		END;
+		$body$ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+		$ddl$;
+
+		-- A server rollback reinstalls both private-track triggers. Keep catalog
+		-- retention independent so the old numeric Add still cannot grant it.
+		EXECUTE pg_catalog.format('CREATE OR REPLACE FUNCTION %I.enforce_catalog_membership()', library_schema) || $ddl$
+		RETURNS TRIGGER AS $body$
+		DECLARE
+			visible BOOLEAN := TRUE;
 			bound BOOLEAN;
 		BEGIN
-			EXECUTE format('SELECT TRUE, source_type IS NOT DISTINCT FROM ''catalog'' FROM %I.tracks
-				WHERE id = $1 AND (private_owner_id IS NULL OR private_owner_id = $2) FOR KEY SHARE', TG_TABLE_SCHEMA)
-				INTO visible, bound USING NEW.track_id, NEW.user_id;
+			EXECUTE format('SELECT source_type IS NOT DISTINCT FROM ''catalog'' FROM %I.tracks
+				WHERE id=$1 FOR KEY SHARE', TG_TABLE_SCHEMA) INTO bound USING NEW.track_id;
 			-- Only Keep supplies the exact source receipt. Generic numeric rows,
 			-- upserts and ownership transfers cannot grant permanent retention.
 			-- Existing members retain playback after a grant ends.
 			IF TG_OP='UPDATE' AND (NEW.catalog_source_id IS NOT NULL OR OLD.catalog_source_id IS NOT NULL) THEN
-				visible := visible AND (OLD.user_id, OLD.track_id, OLD.catalog_source_id)
+				visible := (OLD.user_id, OLD.track_id, OLD.catalog_source_id)
 					IS NOT DISTINCT FROM (NEW.user_id, NEW.track_id, NEW.catalog_source_id);
-			ELSIF visible AND bound AND NEW.catalog_source_id IS NOT NULL THEN
+			ELSIF bound AND NEW.catalog_source_id IS NOT NULL THEN
 				EXECUTE format('SELECT TRUE FROM %1$I.catalog_grants g
 					JOIN %1$I.catalog_entries e ON e.kind=''song'' AND e.mbid=g.recording_id
 					WHERE g.track_id=$1 AND g.source_id=$2 AND g.ready_at IS NOT NULL AND g.can_save
@@ -234,19 +265,24 @@ func (db *DB) Migrate() error {
 		$body$ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 		$ddl$;
 
-		IF NOT EXISTS (
-			SELECT 1 FROM pg_catalog.pg_trigger
-			WHERE tgrelid = library_relation AND tgname = 'trg_user_library_visible_track'
-				AND tgfoid = pg_catalog.to_regprocedure(pg_catalog.format('%I.enforce_user_library_visible_track()', library_schema))
-				AND tgtype = 21 -- ROW (1) + INSERT (4) + UPDATE (16), neither BEFORE nor INSTEAD OF
-				AND tgenabled = 'O' AND NOT tgisinternal AND tgconstraint = 0
-				AND tgnargs = 0 AND tgattr = '' AND tgqual IS NULL
-				AND tgoldtable IS NULL AND tgnewtable IS NULL
-		) THEN
-			EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS trg_user_library_visible_track ON %I.user_library', library_schema);
-			EXECUTE pg_catalog.format('CREATE TRIGGER trg_user_library_visible_track AFTER INSERT OR UPDATE ON %I.user_library
-				FOR EACH ROW EXECUTE FUNCTION %I.enforce_user_library_visible_track()', library_schema, library_schema);
-		END IF;
+		FOR guard_trigger, guard_function IN VALUES
+			('trg_user_library_visible_track', 'enforce_user_library_visible_track'),
+			('trg_user_library_catalog', 'enforce_catalog_membership')
+		LOOP
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_catalog.pg_trigger
+				WHERE tgrelid = library_relation AND tgname = guard_trigger
+					AND tgfoid = pg_catalog.to_regprocedure(pg_catalog.format('%I.%I()', library_schema, guard_function))
+					AND tgtype = 21 -- ROW (1) + INSERT (4) + UPDATE (16), neither BEFORE nor INSTEAD OF
+					AND tgenabled = 'O' AND NOT tgisinternal AND tgconstraint = 0
+					AND tgnargs = 0 AND tgattr = '' AND tgqual IS NULL
+					AND tgoldtable IS NULL AND tgnewtable IS NULL
+			) THEN
+				EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS %I ON %I.user_library', guard_trigger, library_schema);
+				EXECUTE pg_catalog.format('CREATE TRIGGER %I AFTER INSERT OR UPDATE ON %I.user_library
+					FOR EACH ROW EXECUTE FUNCTION %I.%I()', guard_trigger, library_schema, library_schema, guard_function);
+			END IF;
+		END LOOP;
 	END $library_fence$;
 
 	ALTER TABLE users ADD COLUMN IF NOT EXISTS connect_auth_generation BIGINT NOT NULL DEFAULT 0;
@@ -644,20 +680,6 @@ func (db *DB) Migrate() error {
 	-- track's identity and original byte handle never change in place.
 	CREATE OR REPLACE FUNCTION enforce_tracks_private_custody() RETURNS TRIGGER AS $$
 	BEGIN
-		-- A retained catalog copy remains the same reviewed edition for all
-		-- listeners. Account-specific overrides live outside this row.
-		IF (OLD.source_type='catalog' OR NEW.source_type='catalog') AND
-			(OLD.id, OLD.source_type, OLD.source_url, OLD.identity_hash, OLD.storage_key, OLD.source_file_hash,
-			 OLD.file_size_bytes, OLD.duration_ms, OLD.mb_recording_id, OLD.mb_release_id, OLD.mb_artist_id,
-			 OLD.mb_verified, OLD.title, OLD.artist, OLD.album, OLD.version, OLD.sample_rate_hz, OLD.codec, OLD.channels)
-			IS DISTINCT FROM
-			(NEW.id, NEW.source_type, NEW.source_url, NEW.identity_hash, NEW.storage_key, NEW.source_file_hash,
-			 NEW.file_size_bytes, NEW.duration_ms, NEW.mb_recording_id, NEW.mb_release_id, NEW.mb_artist_id,
-			 NEW.mb_verified, NEW.title, NEW.artist, NEW.album, NEW.version, NEW.sample_rate_hz, NEW.codec, NEW.channels)
-		THEN
-			RAISE EXCEPTION 'reviewed catalog copy cannot change' USING
-				ERRCODE = '23514', CONSTRAINT = 'tracks_catalog_custody';
-		END IF;
 		IF NEW.private_owner_id IS DISTINCT FROM OLD.private_owner_id OR (
 			OLD.private_owner_id IS NOT NULL AND
 			(NEW.id, NEW.identity_hash, NEW.storage_key, NEW.source_file_hash, NEW.file_size_bytes, NEW.duration_ms)
@@ -672,10 +694,31 @@ func (db *DB) Migrate() error {
 	$$ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp;
 	DROP TRIGGER IF EXISTS trg_tracks_private_custody ON tracks;
 	CREATE TRIGGER trg_tracks_private_custody AFTER UPDATE ON tracks FOR EACH ROW
-		WHEN (OLD.private_owner_id IS NOT NULL OR NEW.private_owner_id IS NOT NULL
-			OR OLD.source_type='catalog' OR NEW.source_type='catalog')
+		WHEN (OLD.private_owner_id IS NOT NULL OR NEW.private_owner_id IS NOT NULL)
 		EXECUTE FUNCTION enforce_tracks_private_custody();
 
+	CREATE OR REPLACE FUNCTION enforce_tracks_catalog_custody() RETURNS TRIGGER AS $$
+	BEGIN
+		-- A retained catalog copy remains the same reviewed edition for all
+		-- listeners. Account-specific overrides live outside this row.
+		IF (OLD.id, OLD.source_type, OLD.source_url, OLD.identity_hash, OLD.storage_key, OLD.source_file_hash,
+			 OLD.file_size_bytes, OLD.duration_ms, OLD.mb_recording_id, OLD.mb_release_id, OLD.mb_artist_id,
+			 OLD.mb_verified, OLD.title, OLD.artist, OLD.album, OLD.version, OLD.sample_rate_hz, OLD.codec, OLD.channels)
+			IS DISTINCT FROM
+			(NEW.id, NEW.source_type, NEW.source_url, NEW.identity_hash, NEW.storage_key, NEW.source_file_hash,
+			 NEW.file_size_bytes, NEW.duration_ms, NEW.mb_recording_id, NEW.mb_release_id, NEW.mb_artist_id,
+			 NEW.mb_verified, NEW.title, NEW.artist, NEW.album, NEW.version, NEW.sample_rate_hz, NEW.codec, NEW.channels)
+		THEN
+			RAISE EXCEPTION 'reviewed catalog copy cannot change' USING
+				ERRCODE = '23514', CONSTRAINT = 'tracks_catalog_custody';
+		END IF;
+		RETURN NULL;
+	END;
+	$$ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp;
+	DROP TRIGGER IF EXISTS trg_tracks_catalog_custody ON tracks;
+	CREATE TRIGGER trg_tracks_catalog_custody AFTER UPDATE ON tracks FOR EACH ROW
+		WHEN (OLD.source_type='catalog' OR NEW.source_type='catalog')
+		EXECUTE FUNCTION enforce_tracks_catalog_custody();
 
 	-- Retain committed operations independently of current Library membership.
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_private_receipt_custody ON tracks(private_owner_id, id);

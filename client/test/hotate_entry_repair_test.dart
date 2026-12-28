@@ -558,8 +558,8 @@ class _Request extends Fake implements HttpClientRequest {
   Future<HttpClientResponse> close() async {
     if (uri.path == '/api/v1/catalog/releases' ||
         uri.path == '/api/v1/catalog/search') {
-      // No catalog on this legacy server. Discover must still find uploads.
-      return _Response({'code': 'NOT_FOUND'}, 404);
+      // No snapshot yet. Discover must still find uploads.
+      return _Response({'code': 'CATALOG_NOT_PUBLISHED'}, 404);
     }
     if (uri.path == '/api/v1/queue') await fixture.queueGate?.future;
     final error = uri.path == '/api/v1/queue' && fixture.queueError;

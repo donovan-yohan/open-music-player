@@ -6,6 +6,7 @@ import com.soundq.android.data.device.LocalEnrichmentReply
 import com.soundq.android.data.device.LocalEnrichmentTerms
 import com.soundq.android.data.discovery.DiscoveryCalls
 import com.soundq.android.data.discovery.DiscoveryCatalogRouteMissing
+import com.soundq.android.data.discovery.NoCatalogSnapshot
 import com.soundq.android.data.discovery.DiscoveryProvider
 import com.soundq.android.data.discovery.DiscoveryResultType
 import com.soundq.android.data.discovery.SourceProvider
@@ -115,8 +116,25 @@ class SoundQApi internal constructor(
     private fun tokens(body: JsonObject): SecretTokens = try {
         SecretTokens(body.getValue("accessToken").jsonPrimitive.content,body.getValue("refreshToken").jsonPrimitive.content,body.getValue("user").jsonObject.getValue("id").jsonPrimitive.content)
     } catch (_: Exception) { throw SafeFailure(SafeFailure.Reason.InvalidResponse) }
-    private class Reply(val code: Int, val body: JsonObject, val text: String = "", val missingDiscoverCatalogRoute:Boolean=false,
+    private class Reply(val code: Int, val body: JsonObject, val text: String = "", val missingDiscoverCatalogRoute:Boolean=false, val unpublishedIndex: Boolean = false,
         val libraryAuthRefusal:Boolean=false, val retryAfterSeconds:Int?=null)
+
+    // A generic proxy 404 must not send a private search to providers. Only
+    // the two collection reads can establish that this server has no index.
+    private fun indexAbsent(response: Response): Boolean {
+        val type = response.body.contentType() ?: return false
+        val source = response.body.source()
+        if (source.request(513)) return false
+        if (type.type == "text" && type.subtype == "plain") {
+            return !response.header("X-Request-ID").isNullOrBlank() && source.readUtf8() == "404 page not found\n"
+        }
+        if (type.type != "application" || type.subtype != "json") return false
+        return try {
+            val text = source.readByteArray().decodeToString(throwOnInvalidSequence = true)
+            requireBoundedJsonDepth(text)
+            json.parseToJsonElement(text).jsonObject["code"] == JsonPrimitive("CATALOG_NOT_PUBLISHED")
+        } catch (_: IllegalArgumentException) { false }
+    }
 
     /** Exact pre-handler error emitted by Go auth.Middleware, not arbitrary HTTP 401 text. */
     private fun isLibraryAuthRefusal(response: Response): Boolean {
@@ -250,6 +268,10 @@ class SoundQApi internal constructor(
                     if (playbackOpen && response.code in listOf(502, 503, 504) &&
                         (response.headers("Retry-After").isEmpty() || response.headers("Retry-After") == listOf("0")))
                         throw SafeFailure(SafeFailure.Reason.ServiceUnavailable)
+                    if (method == "GET" && response.code == 404 &&
+                        (pathOnly == "/catalog/search" || pathOnly == "/catalog/releases")) {
+                        return Reply(404, buildJsonObject {}, unpublishedIndex = indexAbsent(response))
+                    }
                     // Only this collection GET recognizes the bounded Go ServeMux route-miss
                     // marker. Entity 404s and other error bodies never grant fallback.
                     if(method=="GET"&&pathOnly=="/discovery/catalog"&&response.code==404) {
@@ -372,6 +394,7 @@ class SoundQApi internal constructor(
             playAlongReply(result)
             return result.body
         }
+        if (result.unpublishedIndex) throw NoCatalogSnapshot()
         if(result.missingDiscoverCatalogRoute)throw DiscoveryCatalogRouteMissing()
         if (privateFeature && result.code !in 200..299) throw com.soundq.android.data.connect.FeatureFailure(result.code)
         if (allowMissing && result.code == 404) throw PlaylistMissing()

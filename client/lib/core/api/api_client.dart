@@ -83,6 +83,11 @@ class ApiClient {
               receiveTimeout: receiveTimeout,
               followRedirects: catalogRequest ? false : followRedirects,
               receiveDataWhenStatusError: catalogRequest ? false : null,
+              validateStatus: catalogRequest &&
+                      method == 'GET' &&
+                      (path == '/catalog/search' || path == '/catalog/releases')
+                  ? (status) => status == 200 || status == 404
+                  : null,
               extra: extra));
     } finally {
       // Dio may complete cancellation before its adapter actually settles.
