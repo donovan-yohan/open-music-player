@@ -30,6 +30,7 @@ final class _CatalogBuffer {
   CancelToken? _request;
   bool exhausted = false;
   Future<void>? returning;
+  int? replacement;
 
   Future<CatalogAudio?> prepare(bool Function() current) =>
       _slot ??= _fetch(current);
@@ -102,6 +103,10 @@ extension _CatalogListening on PlaybackState {
 
   void _releaseCatalog() {
     _cancelCatalogRequest();
+    _releaseInstalledCatalog();
+  }
+
+  void _releaseInstalledCatalog() {
     _catalog?.clear();
     _catalog?.api.scope.changes.removeListener(_catalogAccountChanged);
     _catalog?.api.changes.removeListener(_catalogSourceChanged);
@@ -122,9 +127,23 @@ extension _CatalogListening on PlaybackState {
     audio?.acceptDisposition();
     final pending = _catalog;
     if (pending != null && pending._ready?.available == false) pending.clear();
-    if (audio != null && !audio.available) {
-      unawaited(leaveCatalog().catchError((Object _) {}));
+    _retireRejectedCopy();
+  }
+
+  void _retireRejectedCopy() {
+    final active = _catalog;
+    if (active == null ||
+        active.returning != null ||
+        active.replacement != null ||
+        catalogAudioForItem(currentItem)?.available != false) {
+      return;
     }
+    // Stop this station's own successor, not a different audition still opening.
+    final opening = _openingCatalog;
+    final returning = opening != null && !identical(opening, active)
+        ? _returnCatalog(keepAudition: true)
+        : leaveCatalog();
+    unawaited(returning.catchError((Object _) {}));
   }
 
   Future<void> _startQueueDiscovery(Object event) async {
@@ -258,6 +277,8 @@ extension _CatalogListening on PlaybackState {
               await _accountIdProvider?.call() != queueOwner) {
             return false;
           }
+          final returning = _catalog?.returning;
+          if (returning != null) await returning;
           if (!valid()) return false;
           if (!audio.available) continue;
           final previous = catalogAudioForItem(currentItem);

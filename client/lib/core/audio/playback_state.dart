@@ -1844,18 +1844,23 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   /// Returning a catalog loan is always paused. A newer manual choice owns
   /// playback and cannot be replaced by a late handback.
   Future<void> leaveCatalog() {
-    final active = _catalog;
     _cancelCatalogRequest();
+    return _returnCatalog(keepAudition: false);
+  }
+
+  Future<void> _returnCatalog({required bool keepAudition}) {
+    final active = _catalog;
     if (active == null) return Future.value();
     final audio = catalogAudioForItem(currentItem);
     active.clear();
     // Retain the account listener until the controller actually returns (or
     // discards) this loan. A superseding queue has its own release path.
-    return active.returning ??= _returnBorrowedQueue().whenComplete(() {
+    return active.returning ??=
+        _returnBorrowedQueue(keepAudition: keepAudition).whenComplete(() {
       active.returning = null;
       if (identical(_catalog, active) && _mixPreview == null) {
         audio?.release();
-        _releaseCatalog();
+        _releaseInstalledCatalog();
       }
     });
   }
@@ -2192,7 +2197,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   Future<void> endMixSeamPreview() =>
       _catalog == null ? _returnBorrowedQueue() : Future.value();
 
-  Future<void> _returnBorrowedQueue() async {
+  Future<void> _returnBorrowedQueue({bool keepAudition = false}) async {
     final loan = _mixPreview ?? _editedMixPreviewLoan;
     final edited = loan != null &&
         loan.installedIncarnation == null &&
@@ -2213,8 +2218,14 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       return;
     }
     final installed = loan.installedIncarnation;
-    final transport = ++_transportCommandGeneration;
-    final generation = ++_playRequestGeneration;
+    if (!keepAudition) {
+      _transportCommandGeneration++;
+      _playRequestGeneration++;
+      // The superseded replacement cannot clear its own startup feedback.
+      _isResolvingSignedUrl = false;
+    }
+    final transport = _transportCommandGeneration;
+    final generation = _playRequestGeneration;
     bool ownsIntent() =>
         _isCurrentAccount(loan.accountGeneration) &&
         _isCurrentPlayRequest(generation) &&
@@ -2274,7 +2285,7 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
       });
     }
 
-    _cancelContinuation();
+    _cancelContinuation(keepAudition: keepAudition);
     if (edited) {
       await resumeEditedQueue();
       return;
@@ -2362,30 +2373,32 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         _isCurrentPlayRequest(generation) &&
         (!authored ||
             transport == _transportCommandGeneration && authoredStillCurrent());
-    await accountRetirement;
-    if (!current()) return generation;
-    final replacingCatalog = _catalog != null;
-    void claimSession() {
-      if (replacingCatalog) _releaseCatalog();
-      _mixPreview = null;
-      _editedMixPreviewLoan = null;
-      _playbackContext = context;
-    }
-
-    if (!replacingCatalog) claimSession();
-    _cancelContinuation();
-    if (!authored) _transportCommandGeneration++;
-    _playbackError = null;
-
-    // Include the serialized clear in pending feedback, even on a cold start.
-    _isResolvingSignedUrl = true;
-    notifyListeners();
-
-    // Stop/release the old session before waiting on signed URL resolution.
-    // Otherwise Android keeps playing A while B is still preparing, which makes
-    // the pause button appear to "stop A and start B" once the pending request
-    // finally resolves.
+    final previous = _catalog;
+    previous?.replacement = generation;
     try {
+      await accountRetirement;
+      if (!current()) return generation;
+      final replacingCatalog = _catalog != null;
+      void claimSession() {
+        if (replacingCatalog) _releaseCatalog();
+        _mixPreview = null;
+        _editedMixPreviewLoan = null;
+        _playbackContext = context;
+      }
+
+      if (!replacingCatalog) claimSession();
+      _cancelContinuation();
+      if (!authored) _transportCommandGeneration++;
+      _playbackError = null;
+
+      // Include the serialized clear in pending feedback, even on a cold start.
+      _isResolvingSignedUrl = true;
+      notifyListeners();
+
+      // Stop/release the old session before waiting on signed URL resolution.
+      // Otherwise Android keeps playing A while B is still preparing, which makes
+      // the pause button appear to "stop A and start B" once the pending request
+      // finally resolves.
       if (authored || replacingCatalog) {
         await _queueController.clearForPlaybackReplacement(current,
             onPreviewClear: replacingCatalog ? (_) => claimSession() : null);
@@ -2402,6 +2415,15 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
         notifyListeners();
       }
       rethrow;
+    } finally {
+      // If the last Library tap was cancelled, return the parked queue
+      // instead of leaving a rejected song selected.
+      if (previous != null &&
+          identical(_catalog, previous) &&
+          previous.replacement == generation) {
+        previous.replacement = null;
+        _retireRejectedCopy();
+      }
     }
     return generation;
   }
@@ -3309,7 +3331,10 @@ class PlaybackState extends ChangeNotifier implements AudioFocusPlayback {
   @override
   Future<void> pause() async {
     final returning = _catalog?.returning;
-    if (returning != null) return returning;
+    if (returning != null) {
+      _cancelCatalogRequest();
+      return returning;
+    }
     _mixPreview?.resumeListening = false;
     _cancelContinuation();
     _transportCommandGeneration++;
