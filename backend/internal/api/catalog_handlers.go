@@ -20,12 +20,16 @@ import (
 	"github.com/openmusicplayer/backend/internal/auth"
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/db"
+	"github.com/openmusicplayer/backend/internal/discovery"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 )
 
 const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
 
 type CatalogOptions struct {
 	Repository             *db.CatalogRepository
+	TasteOnline            *discovery.TasteService
+	TasteIndex             *metadataindex.Index
 	Objects                catalog.AudioStore
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
@@ -41,8 +45,9 @@ type ReleaseOffer struct {
 
 type CatalogHandlers struct {
 	CatalogOptions
-	transfers chan struct{}
-	presented presentedSources
+	transfers   chan struct{}
+	tasteWrites chan struct{}
+	presented   presentedSources
 }
 
 func NewCatalogHandlers(o CatalogOptions) *CatalogHandlers {
@@ -50,7 +55,7 @@ func NewCatalogHandlers(o CatalogOptions) *CatalogHandlers {
 		o.Location = time.UTC
 	}
 	// Four bounded objects is at most 40 MB of admitted audio payload per server.
-	return &CatalogHandlers{CatalogOptions: o, transfers: make(chan struct{}, 4)}
+	return &CatalogHandlers{CatalogOptions: o, transfers: make(chan struct{}, 4), tasteWrites: make(chan struct{}, 4)}
 }
 
 type catalogAction func(http.ResponseWriter, *http.Request, uuid.UUID) (any, error)
@@ -99,6 +104,11 @@ func (r *Router) registerCatalog() {
 			authorized(w, req.WithContext(ctx))
 		})
 	}
+	register("GET /api/v1/me/discovery/taste", 4*time.Second, h.tasteSummary)
+	register("POST /api/v1/me/discovery/taste", 7*time.Second, h.replaceTaste)
+	register("POST /api/v1/me/discovery/taste/match", 15*time.Second, h.matchTaste)
+	register("GET /api/v1/me/discovery/picks", 15*time.Second, h.tastePicks)
+	register("GET /api/v1/me/discovery/starters", radioRequestTimeout, r.libraryStarters)
 	register("GET /api/v1/catalog/search", 3*time.Second, h.search)
 	register("GET /api/v1/catalog/releases", 3*time.Second, h.releases)
 	register("GET /api/v1/catalog/recordings/{mb_id}/sources", 12*time.Second, h.sources)
@@ -172,14 +182,22 @@ func (h *CatalogHandlers) page(r *http.Request, user uuid.UUID, releases bool) (
 
 // An ambiguous numeric target must never turn "Save and add" into just Save.
 func catalogBody(w http.ResponseWriter, r *http.Request, fields map[string]any) (map[string]bool, error) {
+	return boundedCatalogBody(w, r, 8192, fields)
+}
+
+func boundedCatalogBody(w http.ResponseWriter, r *http.Request, limit int64, fields map[string]any) (map[string]bool, error) {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if media != "application/json" || err != nil || r.URL.RawQuery != "" {
+	if media != "application/json" || err != nil || r.URL.RawQuery != "" || r.ContentLength > limit {
 		return nil, catalog.ErrInvalid
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil || !utf8.Valid(data) {
 		return nil, catalog.ErrInvalid
 	}
+	return catalogFields(data, fields)
+}
+
+func catalogFields(data []byte, fields map[string]any) (map[string]bool, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	t, err := d.Token()
 	if err != nil || t != json.Delim('{') {

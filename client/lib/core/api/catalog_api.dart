@@ -17,6 +17,7 @@ import 'catalog_fetch.dart'
 part 'catalog_models.dart';
 part 'catalog_audio.dart';
 part 'podcast_api.dart';
+part 'taste_api.dart';
 
 /// One authenticated lifetime. Keep only the last disposition so already open
 /// lists and the listening bar can update without re-running a search.
@@ -51,6 +52,8 @@ final class CatalogApi {
       error.errorCode == 'CATALOG_NOT_PUBLISHED';
 
   final changes = ValueNotifier<CatalogChange?>(null);
+  ({Object owner, Future<PersonalPicks> result})? _picksRead;
+  ({String revision, Future<void> settled})? _artistMatch;
   final _podcastsConfigured = ValueNotifier(false);
   ValueListenable<bool> get podcastsConfigured => _podcastsConfigured;
   final _writing = <String>{};
@@ -144,7 +147,11 @@ final class CatalogApi {
           responseType: ResponseType.stream,
           catalogRequest: true,
           boundedStream: download,
-          receiveTimeout: download ? transferBudget : null,
+          receiveTimeout: switch (path) {
+            // The server can spend 15 seconds on paced MusicBrainz requests.
+            _picksPath || _matchPath => const Duration(seconds: 20),
+            _ => download ? transferBudget : null,
+          },
           stillCurrent: active,
           guardAuthRefresh: true,
           retryAuthentication: !write);

@@ -36,6 +36,9 @@ type Vibe struct {
 
 type Features struct {
 	Artist           string
+	Genre            string
+	LocalEnergy      *float64 // analyzed RMS energy, not on the catalog Vibe scale
+	Preference       int      // imported affinity; cannot qualify a seeded radio match
 	VerifiedArtistID uuid.UUID
 	BPM              float64
 	Camelot          string

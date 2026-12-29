@@ -10,6 +10,7 @@ class MainFlutterWindow: NSWindow {
   private var flx4Input: FLX4MIDIInput?
   private var flx4Observers: [NSObjectProtocol] = []
   private var queueMP3Channel: FlutterMethodChannel?
+  private var takeoutPicker: TakeoutPicker?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -18,6 +19,7 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    takeoutPicker = TakeoutPicker(window: self, messenger: flutterViewController.engine.binaryMessenger)
 
     let legacyOutput = flutterViewController.valuePublished(byPlugin: "JustAudioPlugin") as? JustAudioPlugin
     let control = FLX4TransportControl()

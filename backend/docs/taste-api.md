@@ -1,0 +1,81 @@
+# Imported preferences and personal discovery
+
+The [Mac and Android Takeout readers](../../docs/youtube-music.md) run locally and share a single profile per SoundQ account. The server accepts a reviewed list of songs, never a Takeout archive. All paths below are relative to `/api/v1/me/discovery`. They authenticate the current account and return `Cache-Control: private, no-store`. No account field or query parameter is accepted.
+
+| Method and path | Purpose | Handler budget |
+| --- | --- | --- |
+| `GET /taste` | Read import status and samples | 4 s |
+| `POST /taste` | Replace or remove the import | 7 s |
+| `POST /taste/match` | Enable or stop the optional artist lookup | 15 s |
+| `GET /picks` | Read personal songs and releases | 15 s |
+| `GET /starters` | Find a first song in the caller’s Library | 4 s |
+
+## Import
+
+Read `/taste` first. For an account with no previous import it returns:
+
+```json
+{"revision":"none","songCount":0,"artistCount":0,"onlineArtistCount":0,"samples":[],"canMatch":false}
+```
+
+To replace the whole profile, send `Content-Type: application/json` to `POST /taste`. For example:
+
+```json
+{"revision":"none","songs":[{"artist":"Glass Piers","title":"Paper","weight":72}]}
+```
+
+Use the exact current revision. After a change it is a canonical lowercase, nonzero UUID, even after deletion. For removal, send `revision` and `remove: true` instead of `songs`. A valid write returns the same summary shape as GET. Samples are the strongest song for each of the top three artist credits, or fewer if the profile is smaller. Never treat the samples as the full import.
+
+The replacement body is at most 2 MiB. Supply 1–2,048 unique artist/title pairs. UTF-8 artist and title fields are nonempty, trimmed, at most 160 and 240 bytes respectively, and contain no control characters, replacement characters or `://`. Placeholder artists are invalid. The integer `weight` is 1–100. Keys for comparison collapse whitespace, normalize to NFC and lowercase; they preserve accents and version punctuation. Unknown, duplicated, mis-cased and null fields are invalid, including inside song objects. Raw history, URLs, watch timestamps, play counts and provider IDs are not part of the contract.
+
+The server sorts the selection before comparing it. An unchanged snapshot at its current revision keeps its revision and matches. Any changed import clears the online links. The transaction locks the caller’s account before comparing revisions, including the first write. Removal clears the songs and links and keeps a revision marker so a delayed write cannot recreate the profile. The same transaction retires pending results and deletes old candidate data without resetting daily admission. Deleting an account cascades to its profile. No operation here writes events, ratings, explicit artist preferences, Library copies, queue items, jobs or playlist tracks.
+
+## Optional MusicBrainz matching
+
+`canMatch` is true when the profile has songs, no linked artists, the server has the lookup service and no catalog is published. Show the **current samples** before asking the listener to enable it. `POST /taste/match` takes `revision` and a Boolean `enabled` (8 KiB maximum). On enable, it uses the server's samples for that revision, not client-supplied IDs or search terms. Disable with `enabled: false` even if a catalog has since been published. The response is the updated summary. A successful search can find zero artists.
+
+Matching makes up to three paced, uncached recording searches for the displayed title and artist pairs. Only exact, unambiguous single-artist matches can establish a link. These IDs are recommendation hints, not verified track identities. When linked and no publication exists, `/picks` can fetch two pages of at most 80 recordings by artist ID: recent releases and a broader selection. Searches share the MusicBrainz request budget. The server checks the account revision and absence of a publication again after waiting for the provider slot. Disabling cannot recall an already sent request; it prevents later dispatches and publication of obsolete results.
+
+Disabling advances the revision even if the first search has not saved a link yet. A client holding the earlier revision must read the new summary before it can enable matching again.
+
+The daily store uses a separate `taste-musicbrainz-v1` source per account. A durable claim precedes network access. Failed attempts, cache loss, replacement, unlinking and concurrent clients do not grant another fetch within 24 hours. Explicit artist matching is a separate reviewed action, not a daily fetch. A published catalog always takes precedence. A failed catalog read is not permission to contact a provider.
+
+## Reading picks
+
+`GET /picks` returns `revision`, `source`, `status`, `songs` and `releases`. Both arrays are present even when empty.
+
+| `source` | `status` | Client behavior |
+| --- | --- | --- |
+| `none` | `no_profile` | Offer import without replacing public releases. |
+| `none` | `no_catalog` | Keep Library radio available. Check `/taste` before offering matching. |
+| `index` | `ready` | Show the snapshot date from `indexAsOf` and offer an explicit source search. |
+| `catalog` or `musicbrainz` | `ready` | Show only nonempty shelves. |
+| `catalog` or `musicbrainz` | `empty` | No suitable songs. Do not substitute popularity results. |
+| `musicbrainz` | `pending` | Another request is preparing results. Read again later. |
+| `musicbrainz` | `cooldown` | No current snapshot. A later visit can refresh after the daily window. |
+
+Each shelf has at most 20 distinct [catalog entries](../../docs/catalog.md). The two shelves do not overlap. Release radar needs a complete first-release day from today or the previous 89 calendar days in the server's location. It orders days newest first before applying the cap. Older, partial or unknown dates can appear under For you. Future dates are excluded. Imported artist/title pairs, known Library recordings, negative recording feedback and blocked artists are filtered. The account's current feedback and membership apply even to a cached online snapshot. These picks do not assert that a listener has never heard a recording.
+
+For you takes the best remaining song from each artist before repeating an artist. An artist's strongest song sets its weight, plus a quarter of its other weights capped at 35 extra points.
+
+With a published catalog, SoundQ looks up one representative song per credit for up to 32 artists. If an edition is ambiguous but the artist is clear, the server can use that artist alone. It skips conflicting artists. The server expands eligible seeds through the existing catalog relationships and ranks a shortlist of at most 512 recordings. Only a published catalog can supply authorized copy actions.
+
+Without a publication or online artist links, an attached [metadata index](../../docs/metadata-index.md) can supply local picks. SoundQ checks up to 128 names in preference order, stopping at 32 unique canonical matches. It requires a single matching artist credit and skips ambiguous names, including collisions after accent folding. It checks up to 32 recordings and 10 recent recordings per match. The server rechecks revision, publication, membership and feedback after the lookup. It makes no provider request, stores no links and consumes no daily attempt.
+
+Only `index` responses carry `indexAsOf`, the snapshot's original UTC timestamp (RFC 3339, possibly fractional seconds). A snapshot at least seven days old cannot supply Release radar. A future snapshot or failed read returns 503. No eligible results without a publication or online links returns `none` / `no_catalog`. Both snapshot and online entries are metadata only. Never infer a grant from the recording identifier.
+
+The same preference index breaks ties in catalog recommendations and can seed an empty private playlist. It cannot make a nonmatching track eligible for [Library radio](radio-api.md). The independent [weekly discovery](weekly-api.md) and play-history release policies retain their own inputs and permissions. Their resets do not erase this import.
+
+## Starting a private playlist from the Library
+
+When an empty playlist has no eligible catalog suggestions or the catalog is unpublished, either client can request `GET /starters` without a body or query parameters. This read does not require a catalog, online matching, a playlist ID or previous plays. It returns up to ten owned songs, for example:
+
+```json
+{"tracks":[{"id":12,"title":"Saved Harbor","artist":"Ária"}]}
+```
+
+No profile or no match returns `{"tracks":[]}`. SoundQ considers up to 256 eligible tracks from the caller's 1,024 highest track IDs. It respects display overrides, blocked artists and negative recording feedback. It ranks by imported preference before checking storage for up to 32 candidates. It rechecks membership, source and profile revisions before returning results. The handler shares Library radio’s four execution slots. Only an explicit **Add** submits a track ID to the existing private-playlist writer.
+
+## Errors and retry
+
+`400 INVALID_REQUEST` rejects invalid input; `401` requires sign-in. `409 SELECTION_CHANGED` means the revision or selection is no longer current. Re-read `/taste` and let the listener review again. `503 CATALOG_UNAVAILABLE` covers unavailable storage, provider or write capacity. Four concurrent import and matching writes share a limit; body intake has a three-second deadline. On an uncertain write, read the summary rather than automatically replaying the request. A server without these endpoints may return 404; do not fall back to sending the file elsewhere.

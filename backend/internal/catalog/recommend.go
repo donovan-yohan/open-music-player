@@ -48,7 +48,8 @@ type Seed struct {
 
 type Suggestion struct {
 	Hit
-	Harmonic bool
+	Harmonic   bool
+	Preference int // Personal tie-break; never qualifies a recording on its own.
 }
 
 func intersects(a, b []string) bool {
@@ -67,18 +68,19 @@ func label(prefix, name, fallback string) string {
 	return prefix + name
 }
 
+type rankedSuggestion struct {
+	entry                                             Entry
+	strongest, coverage, weight, affinity, preference int
+	artist                                            string
+}
+
 // Evidence is combined across representative seeds. Distinct recordings may
 // share a work or title. Neither text matching nor a provider name is a vote.
-func Suggestions(seeds []Seed, hits []Suggestion) []Entry {
-	type choice struct {
-		entry                                 Entry
-		strongest, coverage, weight, affinity int
-		artist                                string
-	}
-	var ranked []choice
+func rankSuggestions(seeds []Seed, hits []Suggestion) []rankedSuggestion {
+	var ranked []rankedSuggestion
 	for _, hit := range hits {
 		row := hit.Record
-		c := choice{entry: hit.Entry, weight: row.Weight}
+		c := rankedSuggestion{entry: hit.Entry, weight: row.Weight, preference: hit.Preference}
 		if len(row.ArtistMBIDs) > 0 {
 			c.artist = row.ArtistMBIDs[0]
 		}
@@ -127,9 +129,40 @@ func Suggestions(seeds []Seed, hits []Suggestion) []Entry {
 			ranked = append(ranked, c)
 		}
 	}
-	slices.SortFunc(ranked, func(a, b choice) int {
-		return cmp.Or(cmp.Compare(b.coverage, a.coverage), cmp.Compare(b.strongest, a.strongest), cmp.Compare(a.affinity, b.affinity), cmp.Compare(b.weight, a.weight), strings.Compare(a.entry.MBID, b.entry.MBID))
+	slices.SortFunc(ranked, func(a, b rankedSuggestion) int {
+		return cmp.Or(cmp.Compare(b.coverage, a.coverage), cmp.Compare(b.strongest, a.strongest),
+			cmp.Compare(a.affinity, b.affinity), cmp.Compare(b.preference, a.preference),
+			cmp.Compare(b.weight, a.weight), strings.Compare(a.entry.MBID, b.entry.MBID))
 	})
+	return ranked
+}
+
+// ForYou takes the best remaining recording per artist on each pass. Apply
+// this before the shelf limit so two deep discographies cannot fill the page.
+func ForYou(seeds []Seed, hits []Suggestion) []Entry {
+	ranked := rankSuggestions(seeds, hits)
+	out := make([]Entry, 0, min(20, len(ranked)))
+	for len(ranked) > 0 {
+		seen := make(map[string]bool)
+		rest := ranked[:0]
+		for _, row := range ranked {
+			if seen[row.artist] {
+				rest = append(rest, row)
+				continue
+			}
+			seen[row.artist] = true
+			out = append(out, row.entry)
+			if len(out) == 20 {
+				return out
+			}
+		}
+		ranked = rest
+	}
+	return out
+}
+
+func Suggestions(seeds []Seed, hits []Suggestion) []Entry {
+	ranked := rankSuggestions(seeds, hits)
 	// Keep the best result, then avoid consecutive repeats when another matching
 	// artist is available. Return one spare for pagination, not an entire radio.
 	out := make([]Entry, 0, min(21, len(ranked)))

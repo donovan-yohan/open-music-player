@@ -6,7 +6,7 @@ import com.soundq.android.data.preferences.*
 /** One typed route family. Back pops exactly one entry; an empty stack means Settings is closed. */
 internal enum class SettingsRoute(val title:String) {
     Root("Settings"), Account("Account"), SignIn("Sign in"), CreateAccount("Create account"),
-    LocalAudio("Local audio"), Storage("Storage"), StorageDetails("Storage details"),
+    LocalAudio("Local audio"), Storage("Storage"), StorageDetails("Storage details"), YouTubeMusic("YouTube Music"),
     Theme("Theme"), EndOfQueue("End of queue"), SwipeToQueue("Swipe to queue"), Crossfade("Crossfade"), KeyNotation("Key notation"),
     MusicTools("Music tools"), About("About"), Notices("Open-source notices");
     companion object {
@@ -19,7 +19,13 @@ internal fun List<SettingsRoute>.push(route:SettingsRoute):List<SettingsRoute> =
 internal fun List<SettingsRoute>.pop():List<SettingsRoute> = dropLast(1)
 /** Auth form routes retire once the session they were collecting exists. */
 internal fun List<SettingsRoute>.settled(auth:AuthState):List<SettingsRoute> =
-    if(auth is AuthState.SignedIn||auth is AuthState.DeviceOnly) filterNot {it==SettingsRoute.SignIn||it==SettingsRoute.CreateAccount} else this
+    filterNot {
+        when (it) {
+            SettingsRoute.SignIn, SettingsRoute.CreateAccount -> auth is AuthState.SignedIn || auth is AuthState.DeviceOnly
+            SettingsRoute.YouTubeMusic -> auth !is AuthState.SignedIn
+            else -> false
+        }
+    }
 /** Opening Account for an action that needs a session goes straight to the form when one is required. */
 internal fun accountEntry(auth:AuthState):List<SettingsRoute> =
     if(auth is AuthState.SignedOut) listOf(SettingsRoute.Account,SettingsRoute.SignIn) else listOf(SettingsRoute.Account)

@@ -20,7 +20,7 @@ internal object MusicCatalogJson {
     private fun JsonObject.text(key: String) = getValue(key).text()
     private fun JsonObject.flag(key: String) = getValue(key).flag()
     private fun JsonObject.track() = get("trackId")?.let { TrackId(it.number()) }
-    private fun entry(o: JsonObject): CatalogEntry = with(o) {
+    internal fun entry(o: JsonObject): CatalogEntry = with(o) {
         val kind = DiscoveryResultType.entries.single { it.name.lowercase() == text("kind") }
         CatalogEntry(kind, text("mbid"), text("title"), get("artist")?.text().orEmpty(), get("album")?.text().orEmpty(),
             get("version")?.text().orEmpty(), get("releaseDate")?.text().orEmpty(), get("durationMs")?.number(),

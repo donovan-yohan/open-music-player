@@ -174,12 +174,20 @@ class PlaylistManagementRepository internal constructor(
                 val ack=api.addQueuePlaylistTracks(target.route.scope,target.playlist.id,listOf(track),{accountOwns(op)},
                     {(dispatchOwns(op)&&admit()).also {if(it)op.dispatched=true}}, requirePrivate = requirePrivateAtWrite)
                 require(!ack.playlist.draft.isPublic)
-                synchronized(this) {if(accountOwns(op)){op.acknowledged=true;mutable.value=mutable.value.copy(ack=ack,outcome=MutationOutcome.ReadbackFailed)}}
+                synchronized(this) {
+                    if (accountOwns(op)) {
+                        op.acknowledged = true
+                        mutable.value = mutable.value.copy(ack = ack)
+                    }
+                }
                 if(!dispatchOwns(op)||!admit())throw SafeFailure(SafeFailure.Reason.Retired)
                 val observed=api.playlistDetail(target.route.scope,target.playlist.id){dispatchOwns(op)&&admit()}
                 require(!observed.playlist.draft.isPublic&&observed.tracks.any {it.id==track})
                 require(observed.playlist==ack.playlist)
-                synchronized(this) {if(dispatchOwns(op)&&admit())accept(op,observed,mutable.value.undo)}
+                synchronized(this) {
+                    if (!dispatchOwns(op) || !admit()) throw SafeFailure(SafeFailure.Reason.Retired)
+                    accept(op, observed, mutable.value.undo)
+                }
             }catch(error:Exception){fail(op,error)}
         }
     }

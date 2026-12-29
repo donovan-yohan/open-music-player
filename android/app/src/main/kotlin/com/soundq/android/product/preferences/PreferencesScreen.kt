@@ -27,6 +27,7 @@ internal class SettingsExits(
     val onTool:(MusicTool)->Unit,
     val onSignedOut:()->Unit,
     val onGallery:(()->Unit)?,
+    val onDiscover:()->Unit,
 )
 
 /** Settings view state that outlives one host composition: exits to Downloads/History/tools and account changes. */
@@ -81,7 +82,7 @@ internal class SettingsMemory {
     fun Modifier.opens(target:SettingsRoute)=focusRequester(opener(target.name))
     fun Modifier.opens(key:String)=focusRequester(opener(key))
     val leaving=SettingsExits(exits.onExit,{leave("Downloads",exits.onDownloads)},{leave("Listening history",exits.onHistory)},
-        {tool->leave(tool.name,{exits.onTool(tool)})},exits.onSignedOut,exits.onGallery)
+        {tool->leave(tool.name,{exits.onTool(tool)})},exits.onSignedOut,exits.onGallery,exits.onDiscover)
     pages.SaveableStateProvider(route.name) {
         SoundQSettingsScaffold(route.title,::back,scrollState=rememberScrollState()) {
             when(route) {
@@ -90,6 +91,8 @@ internal class SettingsMemory {
                 SettingsRoute.SignIn->authForm(false)
                 SettingsRoute.CreateAccount->authForm(true)
                 SettingsRoute.LocalAudio->LocalAudioDetail(graph,graph.session.version())
+                SettingsRoute.YouTubeMusic -> if (scope != null && auth is AuthState.SignedIn)
+                    YouTubeMusicSettings(graph, scope, accountValid, exits.onDiscover)
                 SettingsRoute.Storage->StorageSettings(graph,cache,{refresh()},valid,{open(SettingsRoute.StorageDetails)},{leave("Manage downloads",exits.onDownloads)},
                     Modifier.opens(SettingsRoute.StorageDetails),Modifier.opens("Manage downloads"))
                 SettingsRoute.StorageDetails->StorageDetails(cache)
@@ -133,6 +136,8 @@ internal class SettingsMemory {
     SoundQSettingsRow("Downloads",onClick=exits.onDownloads,modifier=opener("Downloads"))
     SoundQSettingsRow("Storage",value=cache?.bytes?.let(::readableStorageSize),onClick={open(SettingsRoute.Storage)},modifier=opener("Storage"))
     SoundQSettingsRow("Listening history",onClick=exits.onHistory,modifier=opener("Listening history"))
+    if (auth is AuthState.SignedIn) SoundQSettingsRow("YouTube Music", supporting="Tune recommendations with Google Takeout",
+        onClick={open(SettingsRoute.YouTubeMusic)}, modifier=opener("YouTubeMusic"))
     SoundQSettingsSectionLabel("Playback")
     val capture=graph.queueSettings.capture()
     SoundQSettingsSwitchRow("Keep queued songs",settings.keepQueued,{capture?.let {captured->model.keepQueued(captured,it,valid)}},

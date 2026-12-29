@@ -159,6 +159,7 @@ class CatalogSongRow extends StatefulWidget {
       required this.entry,
       this.openOriginal,
       this.sourceLabel,
+      this.showReleaseDate = false,
       this.onWrongVersion,
       this.target,
       this.onSaved,
@@ -167,6 +168,7 @@ class CatalogSongRow extends StatefulWidget {
   final CatalogEntry entry;
   final OpenOriginal? openOriginal;
   final String? sourceLabel;
+  final bool showReleaseDate;
   final VoidCallback? onWrongVersion, onDismiss;
   final CatalogPlaylist? target;
   final ValueChanged<CatalogSave>? onSaved;
@@ -233,7 +235,12 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
             : selected.mediaId)
         : song.mediaId;
     final info = [
-      if (source) widget.sourceLabel! else if (!playlist) 'Song',
+      if (source)
+        widget.sourceLabel!
+      else if (widget.showReleaseDate && song.releaseDate != null)
+        song.releaseDate!
+      else if (!playlist)
+        'Song',
       if (song.reason != null) song.reason!,
       if (song.artist != null && song.reason != 'More by ${song.artist}')
         song.artist!,

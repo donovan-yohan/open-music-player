@@ -85,6 +85,10 @@ class SoundQApi internal constructor(
         override fun invoke(): Boolean = false
     }
     internal val music = com.soundq.android.data.discovery.MusicCatalog(this)
+    internal val personal = com.soundq.android.data.discovery.PersonalDiscovery(this)
+    private val tasteReads = setOf("/me/discovery/taste", "/me/discovery/picks", "/me/discovery/starters")
+    private val tasteWrites = setOf("/me/discovery/taste", "/me/discovery/taste/match")
+    private val tastePaths = tasteReads + tasteWrites
     private val rss = MutableStateFlow(false)
     internal val podcastsConfigured = rss.asStateFlow()
     private val devicePath = Regex("/me/devices/[0-9a-f-]{36}")
@@ -105,7 +109,8 @@ class SoundQApi internal constructor(
                     else chain.withReadTimeout(30,TimeUnit.SECONDS)
                 r.method == "GET" && r.url.encodedPath.startsWith("/api/v1/discovery/podcasts/") && r.url.encodedPath.endsWith("/audio") ->
                     chain.withReadTimeout(EPISODE_TRANSFER_MINUTES, TimeUnit.MINUTES)
-                discoveryRead||previewRead -> chain.withReadTimeout(20,TimeUnit.SECONDS)
+                discoveryRead || previewRead || r.url.encodedPath.removePrefix("/api/v1") in tastePaths ->
+                    chain.withReadTimeout(20,TimeUnit.SECONDS)
                 else -> chain
             }
             readChain.proceed(r)
@@ -122,8 +127,9 @@ class SoundQApi internal constructor(
             guard.check(chain.call()::isCanceled)
             val reply = chain.proceed(r)
             // Preserve the first response: OkHttp can otherwise repeat a 503 with Retry-After: 0.
-            if (reply.code == 503 && r.url.encodedPath in setOf("/api/v1/catalog/search", "/api/v1/catalog/releases",
-                    "/api/v1/me/discovery/releases", "/api/v1/discovery/catalog"))
+            if (reply.code == 503 && (r.url.encodedPath.removePrefix("/api/v1") in tastePaths ||
+                    r.url.encodedPath in setOf("/api/v1/catalog/search", "/api/v1/catalog/releases",
+                    "/api/v1/me/discovery/releases", "/api/v1/discovery/catalog")))
                 reply.newBuilder().removeHeader("Retry-After").build() else reply
         }.build()
     private val json = Json { ignoreUnknownKeys = true }
@@ -193,7 +199,8 @@ class SoundQApi internal constructor(
         val playAlong=PLAY_ALONG_PATH.matches(pathOnly)
         val radio=method=="POST"&&path==RadioRecommendationsJson.PATH
         val playbackOpen = calls != null && method == "POST" && path == "/playback/urls"
-        val indexed = indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) || pathOnly == "/catalog/recommendations" ||
+        val personalReadOrWrite = pathOnly in tastePaths
+        val indexed = personalReadOrWrite || indexRead.matches(pathOnly) || indexWrite.matches(pathOnly) || pathOnly == "/catalog/recommendations" ||
             method == "GET" && pathOnly == "/discovery/podcasts"
         val presenceWrite = method == "POST" && path == "/me/devices" ||
             method == "PUT" && devicePath.matches(path)
@@ -351,6 +358,12 @@ class SoundQApi internal constructor(
                 // Enrichment, canonical analysis and typed edition tracklists have their own byte caps.
                 // Auth, endpoint and retirement fences apply regardless of response size.
                 val responseLimit = when {
+                    // 40 entries, each with four 2,048-byte labels escaped up to sixfold,
+                    // 128 quoted artist UUIDs and room for IDs, date, reason and JSON framing.
+                    pathOnly == "/me/discovery/picks" -> 2304L * 1024
+                    // Ten pairs of 2,000-byte labels can expand sixfold in Go JSON.
+                    pathOnly == "/me/discovery/starters" -> 256L * 1024
+                    personalReadOrWrite -> 16384L
                     enrichment->32768L
                     method=="GET"&&path=="/me/discovery/releases"->262144L
                     discoverBrowse&&pathOnly.endsWith("/tracklist")->4L * 1024 * 1024
@@ -360,7 +373,7 @@ class SoundQApi internal constructor(
                 if (source.request(responseLimit + 1)) throw SafeFailure(SafeFailure.Reason.InvalidResponse)
                 val text = if (radio || indexed) {
                     val jsonType = response.body.contentType()?.let { it.type == "application" && it.subtype == "json" } == true
-                    if (!jsonType || radio && (!response.cacheControl.isPrivate || !response.cacheControl.noStore))
+                    if (!jsonType || (radio || personalReadOrWrite) && (!response.cacheControl.isPrivate || !response.cacheControl.noStore))
                         throw SafeFailure(SafeFailure.Reason.InvalidResponse)
                     val bytes = source.readByteArray()
                     try { bytes.decodeToString(throwOnInvalidSequence = true).also(::requireBoundedJsonDepth) }
@@ -414,7 +427,7 @@ class SoundQApi internal constructor(
     private fun authorized(scope: AccountScope, path: String, method: String = "GET", body: JsonObject? = null, readOnly: Boolean = method == "GET", valid: () -> Boolean = { true }, expectedStatus: Int? = null, acceptedStatuses:Set<Int>? = null, dispatchValid: (() -> Boolean)? = null, allowMissing: Boolean = false, headers:Map<String,String> = emptyMap(), emptyBody:Boolean=false, privateFeature: Boolean = false, rawJson:String?=null, calls:DiscoveryCalls?=null, received:((String)->Unit)?=null, previewRecording:String?=null, importRead:ImportRefreshRead?=null, playAlongReply:((Reply)->Unit)?=null): JsonObject {
         if (!valid()) throw SafeFailure(SafeFailure.Reason.Retired)
         val access = importRead?.access(session,scope) ?: session.access(scope)
-        val discoveryRead=method=="GET"&&(indexRead.matches(path.substringBefore('?'))||path.startsWith("/discovery/podcasts?")||path.startsWith("/discovery/search?")||path.startsWith("/discovery/catalog?")||isDiscoverBrowsePath(path.substringBefore('?'))||
+        val discoveryRead=method=="GET"&&(path in tasteReads||indexRead.matches(path.substringBefore('?'))||path.startsWith("/discovery/podcasts?")||path.startsWith("/discovery/search?")||path.startsWith("/discovery/catalog?")||isDiscoverBrowsePath(path.substringBefore('?'))||
             (previewRecording!=null&&path=="/catalog/recordings/$previewRecording/source"))
         val playback = calls?.takeIf { method == "POST" && path == "/playback/urls" }
         fun exchange(bearer:String, admit:(()->Boolean)?):Reply = if(discoveryRead) {
@@ -423,7 +436,7 @@ class SoundQApi internal constructor(
             // Ordinary Add lookup and resolve POST do not borrow this custody.
             wire(path,access=bearer,calls=calls,dispatchValid={session.discoveryDispatchCurrent(scope,bearer)},
                 responseValid={valid()&&session.awaitDiscoveryRead(scope)&&valid()},valid=valid)
-        } else if (method == "POST" && (path == "/catalog/recommendations" || indexWrite.matches(path))) {
+        } else if (method == "POST" && (path in tasteWrites || path == "/catalog/recommendations" || indexWrite.matches(path))) {
             wire(path, method, body, bearer, calls = calls,
                 dispatchValid = { session.discoveryDispatchCurrent(scope, bearer) && (admit?.invoke() ?: true) },
                 valid = { session.remoteCurrent(scope) && valid() })
@@ -481,6 +494,13 @@ class SoundQApi internal constructor(
         received?.invoke(result.text)
         return result.body
     }
+    internal fun tasteExchange(scope: AccountScope, path: String, body: JsonObject?, calls: DiscoveryCalls,
+        valid: () -> Boolean): JsonObject {
+        require(path in if (body == null) tasteReads else tasteWrites)
+        return authorized(scope, path, if (body == null) "GET" else "POST", body, valid = valid,
+            calls = calls, expectedStatus = 200, privateFeature = true)
+    }
+
     internal fun indexExchange(scope: AccountScope, path: String, body: JsonObject? = null, calls: DiscoveryCalls? = null,
         dispatch: (() -> Boolean)? = null, valid: () -> Boolean): JsonObject {
         val read = path == "/catalog/recommendations" || body == null

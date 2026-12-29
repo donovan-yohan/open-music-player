@@ -195,6 +195,17 @@ class PlaylistService {
     return AddTracksResult.fromJson(data);
   }
 
+  /// The server checks visibility under the playlist lock, even if another
+  /// device published the playlist after suggestions loaded.
+  Future<AddTracksResult> addPrivateTracks(
+      int playlistId, List<int> trackIds) async {
+    final response = await _api.post<Map<String, dynamic>>(
+      '/playlists/$playlistId/private-tracks',
+      data: {'trackIds': trackIds},
+    );
+    return AddTracksResult.fromJson(response.data!);
+  }
+
   Future<void> removeTrack(int playlistId, int trackId) async {
     await _api.delete('/playlists/$playlistId/tracks/$trackId');
   }

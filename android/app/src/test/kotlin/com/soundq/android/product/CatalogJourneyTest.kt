@@ -36,9 +36,12 @@ import org.junit.runner.RunWith
 import org.robolectric.*
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowToast
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** The product root, authenticated TLS client, MediaController and service. Only the renderer is a test double. */
 @RunWith(RobolectricTestRunner::class)
@@ -63,6 +66,11 @@ class CatalogJourneyTest {
     private val thirdCopy = "fff11111-5555-4444-cccc-100000000012"
     private val thirdSong = ENTRY.replace(SONG, thirdId).replace(COPY, thirdCopy).replace("Beacon", "Inlet")
     @Volatile private var threeSongs = false
+    @Volatile private var startEmpty = false
+    @Volatile private var unpublished = false
+    @Volatile private var personal = false
+    @Volatile private var noAlbums = false
+    @Volatile private var holdSaveReceipt: CountDownLatch? = null
     @Volatile private var alternative = false
     @Volatile private var rejected = false
     @Volatile private var kept = false
@@ -77,7 +85,8 @@ class CatalogJourneyTest {
             routes += request.target
             if (request.headers["Authorization"] != "Bearer a") return MockResponse.Builder().code(401).build()
             val query = request.url::queryParameter
-            val members = listOfNotNull(9L, 7L, 11L.takeIf { added }, 12L.takeIf { harborAdded })
+            val members = listOfNotNull(9L.takeUnless { startEmpty }, 7L.takeUnless { startEmpty },
+                11L.takeIf { added }, 12L.takeIf { harborAdded })
             return when (path) {
                 "/library" -> {
                     val limit = query("limit")!!.toInt()
@@ -90,7 +99,25 @@ class CatalogJourneyTest {
                 "/playlists" -> catalogJSON("""{"data":[${managementSummary(name = "Field notes", ids = members)}],"limit":20,"offset":0,"total":1}""")
                 "/playlists/41/source-sync" -> catalogJSON("""{"eligible":true,"bindingId":1}""")
                 "/playlists/41" -> catalogJSON(managementDetail(name = "Field notes", ids = members))
-                "/catalog/releases" -> catalogJSON(catalogPage(ALBUM))
+                "/playlists/41/private-tracks" -> {
+                    writes += request.body!!.utf8()
+                    harborAdded = true
+                    catalogJSON("""{"playlist":${managementSummary(name = "Field notes", ids = members + 12L)},"added":[12],"skipped":[]}""")
+                }
+                "/catalog/releases" -> catalogJSON(catalogPage(if (noAlbums) "" else ALBUM))
+                "/me/discovery/starters" -> MockResponse.Builder().addHeader("Content-Type", "application/json")
+                    .addHeader("Cache-Control", "private, no-store")
+                    .body("""{"tracks":[{"id":12,"title":"Saved Harbor","artist":"Ária"}]}""").build()
+                "/me/discovery/taste" -> MockResponse.Builder().addHeader("Content-Type", "application/json")
+                    .addHeader("Cache-Control", "private, no-store")
+                    .body("""{"revision":"$COPY","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"onlineArtistCount":0,"canMatch":false}""").build()
+                "/me/discovery/picks" -> {
+                    if (!personal) return MockResponse.Builder().code(404).build()
+                    val songs = if (kept) "" else ENTRY
+                    val recent = JSONObject(radioSong).put("releaseDate", "2026-09-13")
+                    MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
+                        .body("""{"status":"ready","revision":"$COPY","source":"catalog","songs":[$songs],"releases":[$recent]}""").build()
+                }
                 "/catalog/search" -> {
                     val songs = if (kept) ownedEntry() else ENTRY
                     catalogJSON(catalogPage(when {
@@ -104,7 +131,10 @@ class CatalogJourneyTest {
                     }))
                 }
                 "/catalog/recordings/$SONG/sources" -> catalogJSON(when {
-                    kept -> catalogSources(OWNED, ownedEntry())
+                    kept -> {
+                        holdSaveReceipt?.await(10, TimeUnit.SECONDS)
+                        catalogSources(OWNED, ownedEntry())
+                    }
                     alternative -> catalogSources("$SOURCE,${SOURCE.replace(COPY, SECOND)}")
                     rejected -> withHidden(catalogSources())
                     query("lookup") == "providers" -> catalogSources("$SOURCE," + LINK.dropLast(1) +
@@ -154,10 +184,14 @@ class CatalogJourneyTest {
                 "/radio/recommendations" -> {
                     val body = JSONObject(request.body!!.utf8()); libraryRanks += body
                     val version = if (body.has("mode")) "owned-radio-${body.getString("mode")}-v2" else "owned-radio-v1"
+                    val mix = if (startEmpty && harborKept && !harborAdded && body.optString("mode") == "mix")
+                        """{"track":{"id":12,"title":"Saved Harbor","artist":"Ária","durationMs":120000},"reason":"close_tempo","bpm":120.5}"""
+                    else ""
                     MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
-                        .body("""{"algorithmVersion":"$version","recommendations":[]}""").build()
+                        .body("""{"algorithmVersion":"$version","recommendations":[$mix]}""").build()
                 }
                 "/catalog/recommendations" -> {
+                    if (unpublished) return MockResponse.Builder().code(404).build()
                     val body = JSONObject(request.body!!.utf8()); ranks += body
                     val omitted = body.optJSONArray("excludeMbids")?.toString().orEmpty()
                     val songs = when {
@@ -232,14 +266,163 @@ class CatalogJourneyTest {
         }
     }
 
+    @Test fun onlyExplicitOpenDiscoverClearsRetainedSearchAndLoadsPicks() = withApp {
+        personal = true
+        tap("Discover"); see("For you")
+        search("bea"); see("Beacon Hill")
+        tap("Home"); tap("Discover"); see("Beacon")
+        assertEquals("bea", app.graph.discovery.state.value.draft.text)
+        icon("Discover options"); tap("Settings")
+        ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+        see("Open Discover")
+        val before = routes.count { it.endsWith("/me/discovery/picks") }
+        tap("Open Discover"); ui.waitForIdle()
+        assertEquals("", app.graph.discovery.state.value.draft.text)
+        see("For you")
+        assertEquals(before + 1, routes.count { it.endsWith("/me/discovery/picks") })
+    }
+
+    @Test fun libraryReadsCoalesceBehindAdmittedPicks() = withApp {
+        personal = true
+        val first = CountDownLatch(1)
+        val second = CountDownLatch(1)
+        val invalidations = app.graph.discovery.personalInvalidation
+        fun requests() = routes.count { it.endsWith("/picks") }
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = server.dispatch(request)
+                if (request.target.endsWith("/picks")) {
+                    val gate = if (requests() == 1) first else second
+                    check(gate.await(20, TimeUnit.SECONDS))
+                }
+                return response
+            }
+        }
+        try {
+            tap("Discover")
+            waitFor("daily picks") { requests() == 1 }
+            kept = true
+            repeat(2) {
+                val before = invalidations.value
+                ui.runOnIdle { model.refine(LibraryQuery()) }
+                waitFor("accepted Library read") { !model.library.value.loading && invalidations.value > before }
+            }
+            search("bea"); see("Beacon Hill"); search("")
+            ui.waitForIdle()
+            assertEquals(1, requests())
+            first.countDown()
+            waitFor("current exclusions") { requests() == 2 }
+            ui.onNodeWithText("Beacon").assertDoesNotExist()
+            ui.onNodeWithText("For you").assertDoesNotExist()
+        } finally {
+            first.countDown(); second.countDown()
+        }
+        see("Harbor")
+        ui.onNodeWithText("Beacon").assertDoesNotExist()
+        assertEquals(2, requests())
+    }
+
+    @Test fun typingDoesNotDiscardTheDailyPicksRequest() = withApp {
+        personal = true
+        val release = CountDownLatch(1)
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = server.dispatch(request)
+                if (request.target.endsWith("/picks")) check(release.await(15, TimeUnit.SECONDS))
+                return response
+            }
+        }
+        try {
+            tap("Discover")
+            waitFor("daily picks") { routes.any { it.endsWith("/picks") } }
+            search("bea"); see("Beacon")
+            ui.onNodeWithText("For you").assertDoesNotExist()
+        } finally { release.countDown() }
+        search(""); see("For you")
+        assertEquals(1, routes.count { it.endsWith("/picks") })
+    }
+
+    @Test fun withdrawWhileFirstMatchIsPendingRetiresItsRevision() = withApp {
+        val release = CountDownLatch(1)
+        val changes = CopyOnWriteArrayList<JSONObject>()
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.url.encodedPath
+                if (!path.contains("/discovery/taste")) return server.dispatch(request)
+                val enable = if (path.endsWith("/match")) {
+                    val body = JSONObject(request.body!!.utf8())
+                    changes += body
+                    body.getBoolean("enabled")
+                } else null
+                if (enable == true) check(release.await(15, TimeUnit.SECONDS))
+                val revision = when (enable) { true -> SONG; false -> GROUP; null -> COPY }
+                val count = if (enable == true) 1 else 0
+                return MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
+                    .body("""{"revision":"$revision","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"onlineArtistCount":$count,"canMatch":${count == 0}}""").build()
+            }
+        }
+        try {
+            icon("Settings")
+            ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+            see("Open Discover"); tap("Match artists"); tap("Match artists")
+            waitFor("first lookup") { changes.isNotEmpty() }
+            tap("Stop matching"); see("MusicBrainz matching is off.")
+        } finally { release.countDown() }
+        assertEquals(listOf(true, false), changes.map { it.getBoolean("enabled") })
+        assertEquals(listOf(COPY, COPY), changes.map { it.getString("revision") })
+        ui.onNodeWithText("Artists matched.").assertDoesNotExist()
+    }
+
+    @Test fun savedTasteOpensDiscoverWithoutOnlineMatching() = withApp {
+        personal = true
+        noAlbums = true
+        icon("Settings")
+        ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+        see("Open Discover"); tap("Open Discover"); see("For you")
+        see("Tap + to add a song to your Library.")
+        see("Release radar"); see("Harbor"); see("No new albums")
+        ui.onNodeWithText("New releases").assertHasNoClickAction()
+        assertTrue(routes.none { it.endsWith("/taste/match") })
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun personalDiscoverAddsOnlyTheChosenCopyWithoutPlaying() = withApp {
+        personal = true
+        tap("Discover"); see("For you"); see("Beacon"); see("Release radar"); see("Harbor")
+        assertTrue(writes.isEmpty())
+        val receipt = CountDownLatch(1)
+        holdSaveReceipt = receipt
+        try {
+            icon("Add Beacon to Library")
+            waitFor("Library refresh before save confirmation") {
+                routes.count { it.endsWith("/me/discovery/picks") } >= 2 &&
+                    ui.onAllNodesWithText("Beacon").fetchSemanticsNodes().isEmpty()
+            }
+            assertNotEquals("Added to Library", ShadowToast.getTextOfLatestToast())
+        } finally { receipt.countDown() }
+        waitFor("confirmed Library save") { app.graph.catalogEdits.state.value?.outcome == MutationOutcome.Confirmed }
+        waitFor("confirmed Library receipt outlives the row") { ShadowToast.getTextOfLatestToast() == "Added to Library" }
+        see("Harbor")
+        val count = ShadowToast.shownToastCount()
+        tap("Home"); tap("Discover"); see("Harbor")
+        assertEquals(count, ShadowToast.shownToastCount())
+        assertEquals(listOf("""{"sourceId":"$COPY"}"""), writes.toList())
+        assertTrue(model.playback.value.queue.isEmpty()); assertTrue(app.hardware.played.isEmpty())
+        assertTrue(routes.none { "/stream" in it })
+    }
+
     @Test fun catalogFirstDiscoverScopedBrowseSourcesAndExplicitOffer() = withApp {
+        fun discoveryReads() = routes.filter { "/discovery/" in it }
+        val personalRead = listOf("/api/v1/me/discovery/picks")
         tap("Discover"); see("Beacon Hill"); capture("releases")
-        assertTrue(routes.none { "/discovery/" in it })
+        waitFor("private recommendations on an empty search") { discoveryReads().isNotEmpty() }
+        assertEquals(personalRead, discoveryReads())
         search("bea"); see("Beacon"); see("Beacon Hill"); ui.onNodeWithContentDescription("Ária, Artist, British band").assertIsDisplayed()
         ui.onAllNodesWithText("Beacon").assertCountEquals(1)
         capture("results")
         assertEquals(1, routes.count { "/catalog/search?" in it })
-        assertTrue(routes.none { "/sources" in it || "/offers" in it || "/discovery/" in it })
+        assertEquals(personalRead, discoveryReads())
+        assertTrue(routes.none { "/sources" in it || "/offers" in it })
         tap("Artists"); see("Ária"); tap("Ária"); see("Discography"); see("Beacon")
         assertTrue(routes.any { "artistMbid=$CREDIT" in it })
         tap("Albums"); see("Beacon Hill"); tap("Beacon Hill"); see("Editions and tracklist"); see("Beacon")
@@ -265,7 +448,8 @@ class CatalogJourneyTest {
         assertEquals("""{"sourceId":"$SECOND","rejectionId":"$CREDIT"}""", writes.last())
         assertEquals(2, writes.size)
         icon("Close Sources"); search("miss"); see("No matches"); see("Other uploads")
-        assertEquals(1, routes.count { "lookup=providers" in it }); assertTrue(routes.none { "/discovery/" in it || "/stream?" in it })
+        assertEquals(1, routes.count { "lookup=providers" in it }); assertTrue(routes.none { "/stream?" in it })
+        assertEquals(personalRead, discoveryReads())
     }
 
     @Test fun explicitSecondCopyKeepsThatCopyAndTheSameRowThenOpensTheVerifiedLibrarySong() = withApp {
@@ -479,6 +663,61 @@ class CatalogJourneyTest {
         }
     }
 
+    @Test fun unpublishedCatalogStartsPrivatePlaylistFromLibrary() = withApp {
+        startEmpty = true
+        harborKept = true
+        unpublished = true
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("No tracks yet")
+        tap("Recommended songs"); see("From your Library"); see("Saved Harbor")
+        assertTrue(writes.isEmpty())
+        icon("Add to this playlist: Saved Harbor")
+        waitFor("first track published") { model.playlistDetail.value.detail?.tracks?.singleOrNull()?.id == TrackId(12) }
+        waitFor("return to playlist after a confirmed Library starter") {
+            ui.onAllNodesWithContentDescription("Close Recommended songs").fetchSemanticsNodes().isEmpty()
+        }
+        see("Added to Field notes")
+        icon("Song radio"); see("Mix"); tap("Mix")
+        waitFor("mix uses the selected Library starter") {
+            libraryRanks.lastOrNull()?.let { it.optString("mode") == "mix" &&
+                it.getJSONArray("seedTrackIds").toString() == "[12]" } == true
+        }
+        assertEquals(listOf("""{"trackIds":[12]}"""), writes.toList())
+        assertEquals(MutationOutcome.Confirmed, model.playlistManagement.value.outcome)
+        assertTrue(model.playback.value.queue.isEmpty()); assertTrue(app.hardware.played.isEmpty())
+        assertEquals(1, routes.count { it.endsWith("/me/discovery/starters") })
+        assertTrue(routes.none { it.endsWith("/me/discovery/picks") || it.contains("/stream") })
+    }
+
+    @Test fun emptyPrivatePlaylistCanStartWithOneRecommendation() = withApp {
+        startEmpty = true
+        harborKept = true
+        tap("Playlists"); see("Field notes"); tap("Field notes"); see("No tracks yet")
+        tap("Recommended songs"); see("Beacon")
+        assertTrue(routes.none { it.endsWith("/me/discovery/starters") })
+        assertEquals(41L, ranks.single().getLong("playlistId"))
+        assertEquals("playlist", ranks.single().getString("mode"))
+        assertTrue(writes.isEmpty())
+        icon("Save and add: Beacon")
+        waitFor("first track published") { model.playlistDetail.value.detail?.tracks?.singleOrNull()?.id == TrackId(11) }
+        assertEquals(listOf("""{"sourceId":"$COPY","playlistId":41}"""), writes.toList())
+        assertEquals(MutationOutcome.Confirmed, model.playlistManagement.value.outcome)
+        icon("Close Recommended songs")
+        icon("Song radio"); see("Mix"); tap("Mix"); see("Saved Harbor")
+        val oldReceipt = hasText("Added to Field notes") and hasAnyAncestor(isDialog())
+        ui.onNode(oldReceipt).assertDoesNotExist()
+        icon("Add to this playlist: Saved Harbor")
+        waitFor("Mix continues from the chosen song") {
+            libraryRanks.lastOrNull()?.optJSONArray("seedTrackIds")?.optLong(0) == 12L
+        }
+        assertEquals("mix", libraryRanks.last().getString("mode"))
+        assertEquals(listOf(TrackId(11), TrackId(12)), model.playlistDetail.value.detail?.tracks?.map { it.id })
+        assertEquals(listOf("""{"sourceId":"$COPY","playlistId":41}""", """{"trackIds":[12]}"""), writes.toList())
+        ui.onNode(oldReceipt).assertIsDisplayed()
+        icon("Close Song radio"); icon("Playlist actions"); tap("Similar songs"); see("Similar songs")
+        ui.onNode(oldReceipt).assertDoesNotExist()
+        assertTrue(model.playback.value.queue.isEmpty()); assertTrue(app.hardware.played.isEmpty())
+    }
+
     @Test fun privatePlaylistSuggestionsDismissRefreshAndAddOnlyToThatPlaylist() = withApp {
         tap("Playlists"); see("Field notes"); tap("Field notes"); see("Member 9")
         icon("Playlist actions"); tap("Similar songs"); see("Beacon"); capture("suggestions", dialog = true)
@@ -621,6 +860,9 @@ class CatalogJourneyTest {
 
     @Test fun committedLibraryCutTimeoutRefusesOnlyThePreviewAndNeverTriesAnotherRank() = withApp(cut = true) {
         val standby = heldStation()
+        // The preview waits on the Compose caller's clock. Drive its two-second
+        // handoff deadline directly instead of relying on one frame per assertion poll.
+        ui.mainClock.advanceTimeBy(2_000)
         see("Could not load music")
         assertEquals(0L, app.hardware.identity(2))
         assertTrue(app.hardware.isPlaying(standby.deck))

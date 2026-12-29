@@ -13,10 +13,12 @@ class CatalogSuggestions extends StatefulWidget {
       {super.key,
       required this.api,
       required this.target,
+      this.onStart,
       required this.onAdded});
   final CatalogApi api;
   final CatalogPlaylist target;
   final ValueChanged<CatalogSave> onAdded;
+  final Future<void> Function(int)? onStart;
   @override
   State<CatalogSuggestions> createState() => _CatalogSuggestionsState();
 }
@@ -24,6 +26,8 @@ class CatalogSuggestions extends StatefulWidget {
 class _CatalogSuggestionsState extends State<CatalogSuggestions> {
   final _exclude = <String>{};
   List<CatalogEntry> _rows = [];
+  List<LibraryStarter> _starters = const [];
+  int? _adding;
   CancelToken? _request;
   bool _failed = false, _starting = false;
   bool get _active => mounted && widget.target.isCurrent;
@@ -71,6 +75,7 @@ class _CatalogSuggestionsState extends State<CatalogSuggestions> {
 
   Future<void> _read({bool more = false}) async {
     if (!_active ||
+        _adding != null ||
         _request != null ||
         _rows.any((e) => widget.api.writing(e.mbid))) {
       return;
@@ -79,13 +84,52 @@ class _CatalogSuggestionsState extends State<CatalogSuggestions> {
     final request = _request = CancelToken();
     setState(() => _failed = false);
     try {
-      final rows = await widget.api
-          .suggestions(widget.target, exclude: _exclude, cancel: request);
-      if (_active) setState(() => _rows = rows);
+      final empty =
+          widget.onStart != null && widget.target.playlist.tracks!.isEmpty;
+      List<CatalogEntry> rows;
+      try {
+        rows = await widget.api
+            .suggestions(widget.target, exclude: _exclude, cancel: request);
+      } catch (error) {
+        if (!empty || !widget.api.missingIndex(error)) rethrow;
+        rows = [];
+      }
+      if (!_active) return;
+      // The catalog request owns its token until the entire response drains.
+      // A missing catalog cancels that token; the Library read needs its own.
+      final starters = empty && rows.isEmpty && _exclude.isEmpty
+          ? await widget.api
+              .tasteStarters(widget.target, cancel: _request = CancelToken())
+          : const <LibraryStarter>[];
+      if (_active) {
+        setState(() {
+          _rows = rows;
+          _starters = starters;
+        });
+      }
     } catch (_) {
       if (_active) setState(() => _failed = true);
     } finally {
       if (_active) setState(() => _request = null);
+    }
+  }
+
+  Future<void> _start(LibraryStarter song) async {
+    final add = widget.onStart;
+    if (!_active ||
+        add == null ||
+        _request != null ||
+        _adding != null ||
+        !_starters.contains(song) ||
+        widget.target.playlist.tracks!.isNotEmpty ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    setState(() => _adding = song.id);
+    try {
+      await add(song.id);
+    } finally {
+      if (mounted) setState(() => _adding = null);
     }
   }
 
@@ -121,8 +165,9 @@ class _CatalogSuggestionsState extends State<CatalogSuggestions> {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 TextButton.icon(
-                    onPressed:
-                        _request == null ? () => _read(more: true) : null,
+                    onPressed: _request == null && _adding == null
+                        ? () => _read(more: true)
+                        : null,
                     icon: const Icon(Icons.refresh),
                     label: const Text('Refresh suggestions')),
                 if (_exclude.isNotEmpty)
@@ -134,16 +179,35 @@ class _CatalogSuggestionsState extends State<CatalogSuggestions> {
                             }
                           : null,
                       child: const Text('Reset')),
-                TextButton.icon(
-                    onPressed: _starting ? null : _radio,
-                    icon: const Icon(Icons.sensors),
-                    label: const Text('Discovery radio')),
+                if (widget.target.playlist.tracks!.isNotEmpty)
+                  TextButton.icon(
+                      onPressed: _starting ? null : _radio,
+                      icon: const Icon(Icons.sensors),
+                      label: const Text('Discovery radio')),
               ])),
       if (_request != null)
         const LinearProgressIndicator()
       else if (_failed)
         CatalogNotice('Could not load suggestions', retry: _read)
-      else if (_rows.isEmpty)
+      else if (_starters.isNotEmpty) ...[
+        Padding(
+            padding: const EdgeInsets.all(16),
+            child: Text('From your Library',
+                style: Theme.of(context).textTheme.titleMedium)),
+        for (final song in _starters)
+          CatalogRow(
+              key: ValueKey(song.id),
+              title: song.title,
+              subtitle: song.artist,
+              icon: Icons.music_note,
+              actions: [
+                TextButton.icon(
+                    onPressed: _adding == null ? () => _start(song) : null,
+                    icon: const Icon(Icons.playlist_add, size: 20),
+                    label: Text(_adding == song.id ? 'Adding…' : 'Add',
+                        semanticsLabel: 'Add ${song.title} to playlist')),
+              ]),
+      ] else if (_rows.isEmpty)
         const CatalogNotice('No more suggestions'),
       for (final entry in _rows)
         CatalogSongRow(

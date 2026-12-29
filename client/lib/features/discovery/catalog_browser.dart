@@ -38,7 +38,9 @@ class CatalogBrowser extends StatefulWidget {
       this.openOriginal,
       this.current,
       this.podcasts,
+      this.personal,
       this.firstPage});
+  final Widget? personal;
   final PodcastVisit? podcasts;
   final CatalogApi catalog;
   final FutureOr<CatalogPage?> firstPage;
@@ -237,7 +239,8 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
     final slot =
         podcasts != null && !_releases ? rows.length.clamp(0, 3) : null;
     void expand() => setState(() => _expanded = true);
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    final personal = _releases ? widget.personal : null;
+    final header = <Widget>[
       if (_releases || widget.within?.kind == CatalogKind.album)
         InkWell(
             onTap: preview ? expand : null,
@@ -257,6 +260,9 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
               style: Theme.of(context).textTheme.bodySmall),
         ),
       const Divider(height: 1),
+    ];
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (personal == null) ...header,
       Expanded(
           child: RefreshIndicator(
               onRefresh: () => _read(kind, restart: true),
@@ -267,6 +273,13 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 slivers: [
+                  if (personal != null) ...[
+                    SliverToBoxAdapter(child: personal),
+                    SliverToBoxAdapter(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: header)),
+                  ],
                   SliverList.builder(
                       itemCount: rows.length + (slot == null ? 0 : 1),
                       itemBuilder: (_, i) {
