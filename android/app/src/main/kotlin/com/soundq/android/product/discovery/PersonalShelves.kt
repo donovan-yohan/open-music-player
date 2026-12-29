@@ -18,7 +18,7 @@ import com.soundq.designsystem.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
-internal class PersonalRead {
+internal class PersonalRead(val stamp: Long) {
     var result by mutableStateOf<PersonalPicks?>(null)
     var failed by mutableStateOf(false)
     var retry by mutableIntStateOf(0)
@@ -57,25 +57,30 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: P
         onDispose { toast?.cancel() }
     }
     val revision by repository.personalInvalidation.collectAsStateWithLifecycle()
-    val stamp = revision
-    val owner = remember(view, root, stamp) { Any() }
-    val visit = catalogVisit(owner) { onScreen() && repository.personalInvalidation.value == stamp } ?: return null
-    val read = remember(visit) { PersonalRead() }
-    LaunchedEffect(read, read.retry) {
-        // Wait for the landing once. Typing can hide the rows, but the server may
-        // already have spent today's lookup by the time the first character arrives.
-        repository.state.first { it.draft.text.isBlank() }
-        try {
-            val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
-            if (visit.current()) read.result = response
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (e: Exception) {
-            // An older host has no such feature. Its ordinary Discover experience is unchanged.
-            if (visit.current() && (e as? FeatureFailure)?.status != 404) read.failed = true
+    val visit = catalogVisit(remember(view, root) { Any() }, ::onScreen) ?: return null
+    val read = remember(visit, revision) { PersonalRead(revision) }
+    val latest by rememberUpdatedState(read)
+    LaunchedEffect(visit) {
+        // A Library read retires the rows, not the daily lookup. Collect sequentially
+        // so changes during a request collapse into one read of the latest exclusions.
+        snapshotFlow { latest to latest.retry }.collect { (target, _) ->
+            repository.state.first { it.draft.text.isBlank() }
+            fun current() = visit.current() && repository.personalInvalidation.value == target.stamp
+            if (!current()) return@collect
+            try {
+                val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
+                if (current()) target.result = response
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (e: Exception) {
+                // An older host has no such feature. Its ordinary Discover experience is unchanged.
+                if (current() && (e as? FeatureFailure)?.status != 404) target.failed = true
+            }
         }
     }
     if (draft.text.isNotBlank()) return null
-    val landing = catalogVisit(remember(visit, draft) { Any() }) { visit.current() && onLanding() } ?: return null
+    val landing = catalogVisit(remember(read, draft) { Any() }) {
+        visit.current() && repository.personalInvalidation.value == read.stamp && onLanding()
+    } ?: return null
     return remember(landing) { PersonalShelves(landing, read) { song, valid ->
         val before = edits.state.value
         edits.keep(view.scope, song, valid)

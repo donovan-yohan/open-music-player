@@ -358,7 +358,9 @@ class SoundQApi internal constructor(
                 // Enrichment, canonical analysis and typed edition tracklists have their own byte caps.
                 // Auth, endpoint and retirement fences apply regardless of response size.
                 val responseLimit = when {
-                    pathOnly == "/me/discovery/picks" -> 524288L
+                    // 40 entries, each with four 2,048-byte labels escaped up to sixfold,
+                    // 128 quoted artist UUIDs and room for IDs, date, reason and JSON framing.
+                    pathOnly == "/me/discovery/picks" -> 2304L * 1024
                     // Ten pairs of 2,000-byte labels can expand sixfold in Go JSON.
                     pathOnly == "/me/discovery/starters" -> 256L * 1024
                     personalReadOrWrite -> 16384L

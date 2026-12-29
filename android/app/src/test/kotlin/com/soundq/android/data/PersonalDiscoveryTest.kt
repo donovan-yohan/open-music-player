@@ -16,6 +16,33 @@ private fun privateJSON(body: String) = MockResponse.Builder().addHeader("Conten
     .addHeader("Cache-Control", "private, no-store").body(body).build()
 
 class PersonalDiscoveryTest {
+    @Test fun picksFitBothFullyEscapedCatalogShelvesButRemainBounded() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        fun read() = api.personal.picks(scope, DiscoveryCalls()) { true }
+        val escaped = "\\u0026".repeat(2048)
+        fun id(n: Int) = SONG.dropLast(4) + n.toString().padStart(4, '0')
+        val artists = (101..228).joinToString(",") { "\"${id(it)}\"" }
+        fun shelf(ids: IntRange, date: String) = ids.joinToString(",") {
+            """{"kind":"song","mbid":"${id(it)}","title":"$escaped","artist":"$escaped","artistMbids":[$artists],"album":"$escaped","albumMbid":"$GROUP","version":"$escaped","durationMs":2147483647,"releaseDate":"$date","sourceId":"${id(300 + it)}","canSave":true,"reason":"Same artist"}"""
+        }
+        val songs = shelf(1..20, "2000-01-01")
+        val releases = shelf(21..40, "2026-09-13")
+        val body = """{"revision":"$COPY","status":"ready","source":"catalog","songs":[$songs],"releases":[$releases]}"""
+        f.server.enqueue(privateJSON(body))
+        val picks = read()
+        assertEquals(20, picks.songs.size)
+        assertEquals(20, picks.releases.size)
+        (picks.songs + picks.releases).forEachIndexed { index, row ->
+            assertEquals(id(index + 1), row.mbid)
+            assertEquals(id(index + 301), row.sourceId)
+            assertEquals(128, row.artists.size)
+            assertTrue(listOf(row.title, row.artist, row.album, row.version).all { it == "&".repeat(2048) })
+        }
+        f.server.enqueue(privateJSON(body.padEnd(2304 * 1024 + 1)))
+        assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) { read() }.reason)
+    }
+
     @Test fun startersFitTenFullyEscapedPairsButRemainBounded() = HttpsFixture().use { f ->
         val api = f.catalogApi()
         val scope = api.session.capture()!!
