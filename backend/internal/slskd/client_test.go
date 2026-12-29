@@ -51,7 +51,7 @@ func TestConfiguration(t *testing.T) {
 		}
 	}
 	for _, base := range []string{"", "http://localhost", "http://127.0.0.2", "http://[::ffff:127.0.0.1]", "http://[127.0.0.1]",
-		"https://user:***@host", "https://host:0", "https://host:65536", "https://host:", "https://host/#private", "https://host?private",
+		"https://user@host", "https://host:0", "https://host:65536", "https://host:", "https://host/#private", "https://host?private",
 		"https://host//", "https://host/../private", "https://host/%2e", "https://host/" + key, "https://bad..host"} {
 		reject("1", base, key)
 	}
