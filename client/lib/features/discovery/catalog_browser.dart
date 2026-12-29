@@ -32,6 +32,7 @@ class CatalogBrowser extends StatefulWidget {
       {super.key,
       required this.catalog,
       required this.query,
+      this.snapshot = false,
       this.within,
       this.onOtherUploads,
       this.onUnavailable,
@@ -40,6 +41,7 @@ class CatalogBrowser extends StatefulWidget {
       this.podcasts,
       this.personal,
       this.firstPage});
+  final bool snapshot;
   final Widget? personal;
   final PodcastVisit? podcasts;
   final CatalogApi catalog;
@@ -65,7 +67,7 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
     super.initState();
     widget.catalog.changes.addListener(_disposition);
     widget.catalog.scope.changes.addListener(_auth);
-    _kind = widget.within == null ? null : CatalogKind.song;
+    _kind = widget.within == null && !widget.snapshot ? null : CatalogKind.song;
     _read(_kind, initial: widget.firstPage);
   }
 
@@ -112,15 +114,21 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
     try {
       final page = initial is CatalogPage
           ? initial
-          : await (initial ??
-              widget.catalog.browse(
-                  query: widget.query,
-                  kind: kind,
-                  within: widget.within,
-                  releases: _releases,
+          : widget.snapshot
+              ? await widget.catalog.sourceSearch(widget.query,
+                  kind: kind!,
                   offset: batch.offset,
                   current: current,
-                  cancel: request));
+                  cancel: request)
+              : await (initial ??
+                  widget.catalog.browse(
+                      query: widget.query,
+                      kind: kind,
+                      within: widget.within,
+                      releases: _releases,
+                      offset: batch.offset,
+                      current: current,
+                      cancel: request));
       if (!current()) return;
       if (page == null) {
         batch.failed = true;
@@ -165,6 +173,31 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
   }
 
   Widget _row(CatalogEntry entry, CatalogPage page) {
+    if (widget.snapshot && entry.kind == CatalogKind.album) {
+      return CatalogRow(
+          key: ObjectKey(entry),
+          title: entry.displayTitle,
+          subtitle: [
+            if (entry.artist != null) entry.artist!,
+            if (entry.releaseDate != null) entry.releaseDate!
+          ].join(' · '),
+          icon: Icons.album_outlined,
+          actions: [
+            if (page.offersEnabled)
+              TextButton.icon(
+                  icon: const Icon(Icons.search),
+                  label: const Text('Find release'),
+                  onPressed: () {
+                    if (!_active ||
+                        !identical(
+                            _tabs[_kind]?.rows[entry.identity]?.entry, entry)) {
+                      return;
+                    }
+                    Navigator.of(context).push(MaterialPageRoute<void>(
+                        builder: (_) => _Offers(album: entry, page: page)));
+                  })
+          ]);
+    }
     if (entry.kind == CatalogKind.song) {
       return CatalogSongRow(
           key: ObjectKey(entry),
@@ -191,10 +224,13 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
 
   Widget _filters() {
     final kinds = <CatalogKind?, String>{
-      if (widget.within == null) null: 'All',
+      if (!widget.snapshot && widget.within == null) null: 'All',
       CatalogKind.song: 'Songs',
-      if (widget.within == null) CatalogKind.artist: 'Artists',
-      CatalogKind.album: 'Albums'
+      if (!widget.snapshot && widget.within == null)
+        CatalogKind.artist: 'Artists',
+      if (!widget.snapshot ||
+          _tabs[CatalogKind.song]?.first?.offersEnabled == true)
+        CatalogKind.album: 'Albums'
     };
     return SingleChildScrollView(
         scrollDirection: Axis.horizontal,
@@ -252,7 +288,7 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                         style: Theme.of(context).textTheme.titleLarge))))
       else
         _filters(),
-      if (stale)
+      if (stale && !widget.snapshot)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: Text(
@@ -487,8 +523,22 @@ class _Offers extends StatefulWidget {
 
 class _OffersState extends State<_Offers> {
   final _cancel = CancelToken();
+  ModalRoute<dynamic>? _route;
   late final _read = widget.album.catalog.offers(widget.album,
-      from: widget.page, current: () => mounted, cancel: _cancel);
+      from: widget.page,
+      current: () => mounted && (_route?.isCurrent ?? true),
+      cancel: _cancel);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_route == null) {
+      _route = ModalRoute.of(context);
+      _route?.popped.then((_) {
+        _cancel.cancel();
+      });
+    }
+  }
+
   @override
   void dispose() {
     _cancel.cancel();
@@ -511,6 +561,9 @@ class _OffersState extends State<_Offers> {
                     final data = result.data;
                     if (data == null) return const CatalogLoading();
                     return ListView(children: [
+                      if (widget.album.indexRef != null)
+                        CatalogNotice(
+                            '${widget.album.displayTitle} · Prowlarr release listings'),
                       if (data.partial)
                         const CatalogNotice('Some results are unavailable')
                       else if (data.offers.isEmpty)

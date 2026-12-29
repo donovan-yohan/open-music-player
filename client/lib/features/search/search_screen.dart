@@ -1142,6 +1142,30 @@ class _SearchScreenState extends State<SearchScreen> {
         ]));
   }
 
+  void _findRecordings() {
+    final api = _catalog;
+    final query = _query;
+    final visit = _searchRequestSerial;
+    bool current() =>
+        mounted &&
+        visit == _searchRequestSerial &&
+        api.recordingsEnabled &&
+        !_assistMode &&
+        _legacy &&
+        query.isNotEmpty &&
+        _queryController.text.trim() == query;
+    if (!current()) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Find recordings')),
+            body: CatalogBrowser(
+                catalog: api,
+                query: query,
+                snapshot: true,
+                current: current,
+                openOriginal: widget.externalUrlLauncher))));
+  }
+
   Widget _legacyResults(QueueProvider queue, Widget? personal) {
     final available = !queue.queueServiceDisabled;
     return RefreshIndicator(
@@ -1162,7 +1186,17 @@ class _SearchScreenState extends State<SearchScreen> {
               if (personal != null) personal,
               if (!_assistMode && (!_uploads || _legacy))
                 PodcastSection(_podcasts),
-              if (!_assistMode && _legacy)
+              if (!_assistMode &&
+                  _legacy &&
+                  _query.isNotEmpty &&
+                  _catalog.recordingsEnabled)
+                Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                        onPressed: _findRecordings,
+                        icon: const Icon(Icons.library_music_outlined),
+                        label: const Text('Find recordings')))
+              else if (!_assistMode && _legacy)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Text('External search · No local catalog',
@@ -1222,7 +1256,10 @@ class _SearchScreenState extends State<SearchScreen> {
     if (_searchError != null) {
       final request = _searchRequestSerial;
       return [
-        _buildErrorCard(_searchError!, () async {
+        _buildErrorCard(
+            _legacy && _catalog.recordingsEnabled
+                ? 'External search unavailable'
+                : _searchError!, () async {
           if (!mounted ||
               request != _searchRequestSerial ||
               _queryController.text.trim() != _query) {

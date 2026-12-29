@@ -41,6 +41,8 @@ final class CatalogApi {
   final AuthSessionScope scope;
   bool get isCurrent => client.acceptsAuthSession(scope);
   bool _indexed = false;
+  bool _recordings = false;
+  bool get recordingsEnabled => isCurrent && !_indexed && _recordings;
   bool get indexed => _indexed;
 
   // A timeout or a gateway error must not forward local queries to providers.
@@ -171,6 +173,17 @@ final class CatalogApi {
       if (response.statusCode == 404) {
         final absent = await _indexAbsent(response);
         _check(active());
+        if (path == '/catalog/releases' || path == '/catalog/search') {
+          _recordings = absent &&
+              response.headers
+                  .value('content-type')!
+                  .toLowerCase()
+                  .startsWith('application/json') &&
+              (response.headers['x-soundq-sources']
+                      ?.expand((s) => s.split(','))
+                      .any((s) => s.trim() == 'recordings') ??
+                  false);
+        }
         throw ApiException('Catalog request failed', 404,
             errorCode: absent ? 'CATALOG_NOT_PUBLISHED' : null);
       }
@@ -234,7 +247,7 @@ final class CatalogApi {
   // still be able to report removals and edits made on another device.
   Future<CatalogPage> _page(
       Future<Map<String, dynamic>> request, int limit, CatalogKind? kind,
-      {int? playlistId}) async {
+      {int? playlistId, bool snapshot = false}) async {
     final edits = <(CatalogKind, String), CatalogChange>{};
     final added = <String>{};
     void observe() {
@@ -267,7 +280,7 @@ final class CatalogApi {
     }
     final results = <CatalogEntry>[];
     for (final row in entries) {
-      final entry = CatalogEntry._parse(this, row);
+      final entry = CatalogEntry._parse(this, row, snapshot: snapshot);
       if (kind != null && entry.kind != kind) _invalid();
       if (added.contains(entry.mbid)) continue;
       final edit = edits[entry.identity];
@@ -292,7 +305,8 @@ final class CatalogApi {
             ? (within != null || query.isNotEmpty || kind != null)
             : (query.isEmpty && within == null)) ||
         (within != null &&
-            (!identical(within.catalog, this) ||
+            (within.indexRef != null ||
+                !identical(within.catalog, this) ||
                 within.kind == CatalogKind.song))) {
       _invalid();
     }
@@ -319,6 +333,59 @@ final class CatalogApi {
     return result;
   }
 
+  Future<CatalogPage> sourceSearch(String query,
+      {required CatalogKind kind,
+      required int offset,
+      required bool Function() current,
+      required CancelToken cancel}) {
+    _check(recordingsEnabled &&
+        kind != CatalogKind.artist &&
+        query.trim().isNotEmpty &&
+        query.runes.length <= 160 &&
+        offset >= 0 &&
+        offset <= 200);
+    return _page(
+        _json('/catalog/source-search',
+            query: {
+              'kind': kind.name,
+              'q': query,
+              'limit': 20,
+              'offset': offset
+            },
+            current: current,
+            cancel: cancel),
+        20,
+        kind,
+        snapshot: true);
+  }
+
+  Future<PeerResults> searchSoulseek(CatalogSources from,
+      {required bool Function() current, required CancelToken cancel}) async {
+    final song = from.recording;
+    final searchId = from.soulseekSearchId;
+    _check(identical(song.catalog, this) && searchId != null && current());
+    final data = await _json('/catalog/recordings/${song.mbid}/soulseek',
+        body: {
+          'searchId': searchId,
+          if (song.indexRef != null) 'indexRef': song.indexRef
+        },
+        write: true,
+        current: current,
+        cancel: cancel);
+    final rows = data['listings'] as List;
+    if (data['recordingMbid'] != song.mbid ||
+        data['searchId'] != searchId ||
+        rows.length > 24) {
+      _invalid();
+    }
+    final listings = rows.map((row) => _listing(row)).toSet();
+    if (listings.length != rows.length) _invalid();
+    return (
+      partial: data['partial'] as bool,
+      listings: List<PeerListing>.unmodifiable(listings)
+    );
+  }
+
   Future<CatalogSources> sources(CatalogEntry song,
           {bool providers = false,
           bool Function()? current,
@@ -332,11 +399,17 @@ final class CatalogApi {
       HiddenCatalogSource? restoring}) async {
     _check(identical(song.catalog, this) && song.kind == CatalogKind.song);
     final data = await _json('/catalog/recordings/${song.mbid}/sources',
-        query: providers ? {'lookup': 'providers'} : null,
+        query: {
+          if (providers) 'lookup': 'providers',
+          if (song.indexRef != null) 'indexRef': song.indexRef
+        },
         current: current,
         cancel: cancel);
-    final entry = CatalogEntry._parse(this, data['recording']);
-    if (entry.identity != song.identity) _invalid();
+    final entry = CatalogEntry._parse(this, data['recording'],
+        snapshot: song.indexRef != null);
+    if (entry.identity != song.identity || song.indexRef != entry.indexRef) {
+      _invalid();
+    }
     final ids = <String>{};
     final rows = <CatalogSource>[];
     final sources = data['sources'] as List;
@@ -350,7 +423,7 @@ final class CatalogApi {
       }
     }
     List<HiddenCatalogSource>? hidden;
-    if (data.containsKey('hiddenSources')) {
+    if (song.indexRef == null && data.containsKey('hiddenSources')) {
       final items = data['hiddenSources'];
       if (items is! List || items.length > 128) _invalid();
       hidden = List.unmodifiable(items.map((item) {
@@ -366,12 +439,14 @@ final class CatalogApi {
             entry, id, _uuidOf(item['rejectionId']), label);
       }));
     }
-    return (
-      recording: entry,
-      hidden: hidden,
-      sources: List<CatalogSource>.unmodifiable(rows),
-      partial: data['partial'] as bool
-    );
+    return CatalogSources._(
+        soulseekSearchId: data.containsKey('soulseekSearchId')
+            ? _uuidOf(data['soulseekSearchId'])
+            : null,
+        recording: entry,
+        hidden: hidden,
+        sources: List<CatalogSource>.unmodifiable(rows),
+        partial: data['partial'] as bool);
   }
 
   Future<CatalogOffers> offers(CatalogEntry album,
@@ -383,7 +458,9 @@ final class CatalogApi {
         from.offersEnabled &&
         from.results.contains(album));
     final data = await _json('/catalog/release-groups/${album.mbid}/offers',
-        current: current, cancel: cancel);
+        query: {if (album.indexRef != null) 'indexRef': album.indexRef},
+        current: current,
+        cancel: cancel);
     return (
       partial: data['partial'] as bool,
       offers: [
@@ -445,7 +522,7 @@ final class CatalogApi {
       required bool Function() current,
       CancelToken? cancel}) async {
     if ((seed == null) == (tracks == null) ||
-        (seed != null && !allows(seed)) ||
+        (seed != null && (seed.indexRef != null || !allows(seed))) ||
         (tracks != null && (tracks.isEmpty || tracks.length > 8))) {
       _invalid();
     }
@@ -515,6 +592,7 @@ final class CatalogApi {
       {CatalogPlaylist? target, required bool Function() current}) async {
     bool active() => allows(song);
     final playlistId = target?.playlist.id;
+    _check(song.indexRef == null);
     final owned = song.trackId;
     _check(current() &&
         (target == null ||
@@ -638,6 +716,7 @@ final class CatalogApi {
     final key = (song.mbid, source.id);
     _check(current() &&
         identical(song.catalog, this) &&
+        song.indexRef == null &&
         source.match != CatalogMatch.owned &&
         _choices[key]?.hidden != true &&
         _writing.add(song.mbid));

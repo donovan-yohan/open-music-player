@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/api/api_client.dart' show ApiException;
+import '../../shared/formatters/source_quality_formatter.dart';
 import '../../core/api/catalog_api.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/playback_media_item_source.dart';
@@ -17,6 +19,11 @@ typedef OpenOriginal = Future<bool> Function(Uri uri);
 String? _runningTime(int? durationMs) {
   if (durationMs == null || durationMs <= 0) return null;
   final seconds = durationMs ~/ 1000;
+  if (seconds >= 3600) {
+    return [seconds ~/ 3600, seconds ~/ 60 % 60, seconds % 60]
+        .map((v) => v.toString().padLeft(2, '0'))
+        .join(':');
+  }
   return '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
 }
 
@@ -188,8 +195,10 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
   void _sources() {
     final song = widget.entry;
     if (!_active(song)) return;
+    if (ModalRoute.of(context)?.isCurrent == false) return;
     final route = _Sources(
         song: song,
+        current: song.indexRef == null ? null : widget.current,
         openOriginal: widget.openOriginal,
         target: widget.target,
         onAdded: widget.onSaved);
@@ -221,6 +230,7 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
   Widget build(BuildContext context) {
     final song = widget.entry;
     final source = widget.sourceLabel != null;
+    final snapshot = song.indexRef != null;
     final playlist = widget.target != null;
     // Recording rows match any chosen copy; in Sources only that exact
     // authorization may inherit the shared now-playing treatment.
@@ -244,7 +254,7 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
       if (song.reason != null) song.reason!,
       if (song.artist != null && song.reason != 'More by ${song.artist}')
         song.artist!,
-      if (_runningTime(song.durationMs) case final time?) time,
+      if (_runningTime(source ? null : song.durationMs) case final time?) time,
       if (song.album != null && song.reason != 'Also on ${song.album}')
         song.album!,
       if (!source && song.trackId != null) 'In Library'
@@ -255,12 +265,12 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
             tooltip: 'Sources',
             onPressed: _sources,
             icon: const Icon(Icons.library_music_outlined)),
-      if (!source && !playlist)
+      if (!snapshot && !source && !playlist)
         IconButton(
             tooltip: 'Start discovery radio',
             onPressed: _preparing ? null : () => _listen(radio: true),
             icon: const Icon(Icons.sensors)),
-      if (song.canSave || (playlist && song.trackId != null))
+      if (!snapshot && (song.canSave || (playlist && song.trackId != null)))
         CatalogSaveButton(
             key: ObjectKey(song),
             entry: song,
@@ -285,10 +295,12 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
       return CatalogRow(
           title: song.displayTitle,
           subtitle: info.join(' · '),
-          icon: song.playable ? Icons.play_arrow : Icons.music_note,
+          icon: song.playable && (!snapshot || source)
+              ? Icons.play_arrow
+              : Icons.music_note,
           trackId: mediaId,
           busy: _preparing,
-          onTap: song.playable ? _listen : _sources,
+          onTap: song.playable && (!snapshot || source) ? _listen : _sources,
           // The same Keep action is available under Sources on narrow rows.
           actions: compact && !source && !playlist
               ? actions
@@ -301,7 +313,12 @@ class _CatalogSongRowState extends State<CatalogSongRow> {
 
 class _Sources extends StatefulWidget {
   const _Sources(
-      {required this.song, this.openOriginal, this.target, this.onAdded});
+      {required this.song,
+      this.current,
+      this.openOriginal,
+      this.target,
+      this.onAdded});
+  final bool Function()? current;
   final CatalogPlaylist? target;
   final ValueChanged<CatalogSave>? onAdded;
   final CatalogEntry song;
@@ -314,7 +331,70 @@ class _SourcesState extends State<_Sources> {
   CatalogSources? _result;
   bool _loading = false, _failed = false, _providers = false;
   bool _changing = false;
-  CancelToken? _cancel;
+  CancelToken? _cancel, _peerRequest;
+  PeerResults? _peers;
+  String? _peerError;
+  bool _stale = false;
+  ModalRoute<dynamic>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_route == null) {
+      _route = ModalRoute.of(context);
+      _route?.popped.then((_) {
+        _cancel?.cancel();
+        _peerRequest?.cancel();
+      });
+    }
+  }
+
+  void _clearPeers() {
+    _peerRequest?.cancel();
+    _peerRequest = null;
+    _peerError = null;
+    _peers = null;
+    _stale = false;
+  }
+
+  Future<void> _searchPeers(CatalogSources result) async {
+    bool selected() =>
+        mounted &&
+        _api.isCurrent &&
+        _route?.isCurrent == true &&
+        (widget.current?.call() ?? true) &&
+        (widget.target?.isCurrent ?? true) &&
+        !_failed &&
+        identical(result, _result) &&
+        !_loading &&
+        !_changing;
+    if (!selected() || _peerRequest != null || _stale) return;
+    final token = CancelToken();
+    setState(() {
+      _clearPeers();
+      _peerRequest = token;
+    });
+    bool current() => selected() && identical(token, _peerRequest);
+    try {
+      final peers =
+          await _api.searchSoulseek(result, current: current, cancel: token);
+      if (current()) setState(() => _peers = peers);
+    } catch (error) {
+      if (current()) {
+        setState(() {
+          _stale = error is ApiException && error.statusCode == 409;
+          _peerError = _stale
+              ? 'Refresh sources before searching again.'
+              : 'Soulseek unavailable';
+        });
+      }
+    } finally {
+      if (mounted && identical(token, _peerRequest)) {
+        setState(() => _peerRequest = null);
+      }
+    }
+  }
+
   CatalogApi get _api => widget.song.catalog;
   @override
   void initState() {
@@ -326,6 +406,7 @@ class _SourcesState extends State<_Sources> {
   void _changed() {
     if (mounted && !_api.isCurrent) {
       setState(() {
+        _clearPeers();
         _result = null;
         _failed = true;
         _loading = false;
@@ -336,14 +417,22 @@ class _SourcesState extends State<_Sources> {
   @override
   void dispose() {
     _cancel?.cancel();
+    _clearPeers();
     _api.scope.changes.removeListener(_changed);
     super.dispose();
   }
 
   Future<void> _load(bool providers) async {
+    if (!mounted || !_api.isCurrent || _route?.isCurrent == false) return;
+    _clearPeers();
     _cancel?.cancel();
     final cancel = _cancel = CancelToken();
-    bool current() => mounted && _api.isCurrent && identical(cancel, _cancel);
+    bool current() =>
+        mounted &&
+        _api.isCurrent &&
+        (_route?.isActive ?? true) &&
+        (widget.current?.call() ?? true) &&
+        identical(cancel, _cancel);
     setState(() {
       _loading = true;
       _failed = false;
@@ -370,7 +459,10 @@ class _SourcesState extends State<_Sources> {
         identical(result, _result) &&
         (route?.isCurrent ?? true);
     if (!current()) return;
-    setState(() => _changing = true);
+    setState(() {
+      _clearPeers();
+      _changing = true;
+    });
     try {
       final fresh = await send(current);
       if (current()) {
@@ -421,8 +513,16 @@ class _SourcesState extends State<_Sources> {
           if (_api.isCurrent)
             Padding(
                 padding: const EdgeInsets.all(16),
-                child: Text(widget.song.displayTitle,
+                child: Text(
+                    [
+                      widget.song.displayTitle,
+                      if (result?.soulseekSearchId != null &&
+                          result?.recording.artist != null)
+                        result!.recording.artist!
+                    ].join(' · '),
                     style: Theme.of(context).textTheme.titleLarge)),
+          if (!_failed && result != null && result.soulseekSearchId != null)
+            _peerAction(result, busy),
           if (busy) const LinearProgressIndicator(),
           if (!_api.isCurrent)
             const CatalogNotice('Sign in again')
@@ -432,7 +532,10 @@ class _SourcesState extends State<_Sources> {
                     ? 'Could not load sources'
                     : 'Some sources are unavailable',
                 retry: busy ? null : () => _load(_providers))
-          else if (result != null && result.sources.isEmpty && hidden.isEmpty)
+          else if (result != null &&
+              result.sources.isEmpty &&
+              hidden.isEmpty &&
+              _peers == null)
             const CatalogNotice('No sources found'),
           if (result != null)
             for (final (index, source) in result.sources.indexed)
@@ -441,6 +544,26 @@ class _SourcesState extends State<_Sources> {
                   child: KeyedSubtree(
                       key: ObjectKey(source),
                       child: _row(source, index, result))),
+          if (_peers case final peers?) ...[
+            const CatalogNotice('Soulseek · Reported by peers, not verified'),
+            if (peers.partial)
+              const CatalogNotice('Partial Soulseek results')
+            else if (peers.listings.isEmpty)
+              const CatalogNotice('No Soulseek matches'),
+            for (final item in peers.listings)
+              CatalogRow(
+                  title: item.format.toUpperCase(),
+                  subtitle: [
+                    if (_runningTime(item.durationMs) case final duration?)
+                      duration,
+                    if (item.bitDepth != null) '${item.bitDepth}-bit',
+                    formatSourceQuality(
+                        sizeBytes: item.sizeBytes,
+                        sampleRateHz: item.sampleRateHz,
+                        bitrateKbps: item.bitrateKbps)!,
+                  ].join(' · '),
+                  icon: Icons.graphic_eq),
+          ],
           if (result != null && hidden.isNotEmpty) ...[
             const CatalogNotice('Hidden sources'),
             for (final item in hidden)
@@ -459,17 +582,59 @@ class _SourcesState extends State<_Sources> {
         ]));
   }
 
+  Widget _peerAction(CatalogSources result, bool busy) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Wrap(
+          spacing: 12,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text('Sends the artist and title to Soulseek peers.'),
+            if (_peerRequest != null)
+              const SizedBox.square(
+                  dimension: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+            else if (_stale)
+              TextButton(
+                  onPressed: busy ? null : () => _load(false),
+                  child: const Text('Refresh sources'))
+            else
+              TextButton.icon(
+                  onPressed: busy ? null : () => _searchPeers(result),
+                  icon: const Icon(Icons.search),
+                  label: const Text('Search Soulseek')),
+            if (_peerError != null) Text(_peerError!),
+          ]));
+
   Widget _row(CatalogSource source, int index, CatalogSources result) {
     final selection = source.selection;
     void reject() =>
         _change(result, (current) => _api.reject(source, current: current));
     if (selection != null) {
+      final audio = source.audio;
+      final quality = formatSourceQuality(
+          codec: audio?.format,
+          bitrateKbps: audio?.bitrateKbps,
+          sampleRateHz: audio?.sampleRateHz,
+          sizeBytes: audio?.sizeBytes);
       return CatalogSongRow(
           entry: selection,
           target: widget.target,
-          sourceLabel: source.match == CatalogMatch.owned
-              ? 'In Library'
-              : 'Catalog copy ${index + 1}',
+          sourceLabel: [
+            source.match == CatalogMatch.owned
+                ? 'In Library'
+                : 'Catalog copy ${index + 1}',
+            if (audio?.origin != null &&
+                !(audio?.origin == 'catalog' &&
+                    source.match == CatalogMatch.authorized))
+              switch (audio!.origin) {
+                'youtube' => 'YouTube',
+                'soundcloud' => 'SoundCloud',
+                _ => 'Catalog'
+              },
+            if (quality != null) quality,
+            if (_runningTime(audio?.durationMs) case final duration?) duration,
+          ].join(' · '),
           current: () =>
               mounted && identical(_result, result) && !_changing && !_loading,
           onWrongVersion: source.match == CatalogMatch.owned ? null : reject,
@@ -507,10 +672,11 @@ class _SourcesState extends State<_Sources> {
               tooltip: 'Open $label',
               onPressed: () => _open(source),
               icon: const Icon(Icons.open_in_new)),
-          IconButton(
-              tooltip: 'Wrong version',
-              onPressed: reject,
-              icon: const Icon(Icons.link_off))
+          if (widget.song.indexRef == null)
+            IconButton(
+                tooltip: 'Wrong version',
+                onPressed: reject,
+                icon: const Icon(Icons.link_off))
         ]);
   }
 }
