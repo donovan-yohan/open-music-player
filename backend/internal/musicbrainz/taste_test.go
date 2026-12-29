@@ -38,6 +38,28 @@ func TestTasteArtistSearchPrivateProjection(t *testing.T) {
 	}
 }
 
+func TestTasteMatchNeedsTheCompleteRecordingPage(t *testing.T) {
+	isolateFixtureBudgets(t)
+	artist := uuid.NewString()
+	row := fmt.Sprintf(`{"id":%q,"title":"Paper","artist-credit":[{"artist":{"id":%q,"name":"Glass Piers"}}]}`, uuid.NewString(), artist)
+	count := localEnrichmentLimit + 1
+	c := NewClientWithTransport(nil, fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		body := fmt.Sprintf(`{"count":%d,"recordings":[%s]}`, count, strings.Repeat(row+",", localEnrichmentLimit-1)+row)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+	admit := func(context.Context) error { return nil }
+	if rows, err := c.SearchTasteMatch(t.Context(), "Paper", "Glass Piers", admit); err != nil || len(rows) != 0 {
+		t.Fatalf("an unseen row could name another artist: %d results, %v", len(rows), err)
+	}
+	if rows, err := c.SearchLocalEnrichment(t.Context(), "Paper", "Glass Piers"); err != nil || len(rows) != localEnrichmentLimit {
+		t.Fatalf("manual lookup lost its first page: %d results, %v", len(rows), err)
+	}
+	count = localEnrichmentLimit
+	if rows, err := c.SearchTasteMatch(t.Context(), "Paper", "Glass Piers", admit); err != nil || len(rows) != count || rows[0].ArtistID != artist {
+		t.Fatalf("complete page lost: %d results, %v", len(rows), err)
+	}
+}
+
 func TestTastePrivateSearchChecksAfterPacing(t *testing.T) {
 	isolateFixtureBudgets(t)
 	dispatches := 0

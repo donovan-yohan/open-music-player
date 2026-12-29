@@ -118,6 +118,37 @@ func TestTasteCannotExpandBlockedSeeds(t *testing.T) {
 	check(0)
 }
 
+func TestTastePicksNormalizeArtistCreditsBeforeSeedLookup(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	artist := uuid.NewString()
+	seed, pick := catalogSong(artist, "Paper"), catalogSong(artist, "Storm")
+	seed.Artist, pick.Artist = "Cafe\u0301\u00a0Piers", "Café Piers"
+	f.importRows(0, 1, seed, pick)
+	profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"Café  Piers","title":"Paper","weight":65}]}`)
+	if p := picksOf(t, f, f.account); len(p.Songs) != 1 || p.Songs[0].MBID != pick.MBID {
+		t.Fatalf("lost the artist on whitespace or Unicode normalization: %+v", p)
+	}
+}
+
+func TestTastePicksRefuseTruncatedFoldedTitleMatches(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	artist := uuid.NewString()
+	rows := []catalog.Record{catalogSong(artist, "Another song"), catalogSong(uuid.NewString(), "Mirror")}
+	for i := range 9 {
+		song := catalogSong(artist, "Mirror")
+		if i == 0 {
+			song.Title = "Mirror!"
+		}
+		song.Weight = 100
+		rows = append(rows, song)
+	}
+	f.importRows(0, 1, rows...)
+	profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"Fixture Artist","title":"Mirror","weight":65}]}`)
+	if p := picksOf(t, f, f.account); p.Status != "empty" || len(p.Songs)+len(p.Releases) != 0 {
+		t.Fatalf("chose an artist without seeing all candidates: %+v", p)
+	}
+}
+
 func TestTastePicksRejectAmbiguousArtistAndUnrelatedFallback(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})
 	a, b := catalogSong(uuid.NewString(), "Mirror"), catalogSong(uuid.NewString(), "Mirror")
