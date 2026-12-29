@@ -145,11 +145,16 @@ private class Records(val now: Instant, val current: () -> Boolean) {
         return true
     }
 
+    private fun historyRow(record: Map<*, *>?) {
+        row()
+        if (record == null || !watch(record)) skipped++
+    }
+
     fun document(input: InputStream, name: String? = null): Boolean {
         val reader = InputStreamReader(input, Charsets.UTF_8.newDecoder()).buffered()
         reader.mark(1)
         if (reader.read() != 0xfeff) reader.reset()
-        if (name == null || name.endsWith(".json")) {
+        if (name == null || !name.endsWith(".csv")) {
             reader.mark(4098)
             var first = reader.read()
             var padding = 0
@@ -158,11 +163,12 @@ private class Records(val now: Instant, val current: () -> Boolean) {
                 first = reader.read()
             }
             reader.reset()
-            if (first == '['.code) {
-                HistoryJson(reader).records {
-                    row()
-                    if (!watch(it)) skipped++
-                }
+            if (first == '<'.code && (name == null || name.endsWith(".html"))) {
+                HistoryHtml(reader).records(::historyRow)
+                return true
+            }
+            if (first == '['.code && (name == null || name.endsWith(".json"))) {
+                HistoryJson(reader).records(::historyRow)
                 return true
             }
             require(name == null)
