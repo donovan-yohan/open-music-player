@@ -40,13 +40,15 @@ const (
 // NextOffset follows the number of source rows actually returned, which can be
 // less than the requested limit even when the provider has more results.
 type DiscoverBrowsePage[T any] struct {
-	Results    []T  `json:"results"`
-	Total      int  `json:"total"`
-	Limit      int  `json:"limit"`
-	Offset     int  `json:"offset"`
-	HasMore    bool `json:"hasMore"`
-	NextOffset *int `json:"nextOffset,omitempty"`
-	Truncated  bool `json:"truncated,omitempty"` // provider has more past our offset cap
+	Results        []T        `json:"results"`
+	Total          int        `json:"total"`
+	Limit          int        `json:"limit"`
+	Offset         int        `json:"offset"`
+	HasMore        bool       `json:"hasMore"`
+	NextOffset     *int       `json:"nextOffset,omitempty"`
+	Truncated      bool       `json:"truncated,omitempty"` // provider has more past our offset cap
+	IndexAsOf      *time.Time `json:"indexAsOf,omitempty"`
+	IndexTruncated bool       `json:"indexTruncated,omitempty"`
 }
 
 type DiscoverReleaseGroup struct {

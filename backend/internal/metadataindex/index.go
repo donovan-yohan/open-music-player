@@ -1,0 +1,140 @@
+// Package metadataindex reads a sealed, public-only search snapshot. It has no
+// application database, account, audio storage or provider connections.
+package metadataindex
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
+)
+
+const format = "soundq-metadata-v1"
+
+var errInvalid = errors.New("invalid SoundQ metadata index")
+
+type Info struct {
+	catalog.Revision
+	Count      int64  `json:"count"`
+	Artists    int64  `json:"artists"`
+	Albums     int64  `json:"albums"`
+	Songs      int64  `json:"songs"`
+	FeedSHA256 string `json:"feedSha256"`
+}
+
+type Receipt struct {
+	Info
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type Index struct {
+	db   *sql.DB
+	info Info
+}
+
+func (idx *Index) Close() error { return idx.db.Close() }
+func (idx *Index) Info() Info   { return idx.info }
+
+func database(path string, readOnly bool) (*sql.DB, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, errInvalid
+	}
+	file, err := os.Lstat(path)
+	if err != nil || !file.Mode().IsRegular() {
+		return nil, errInvalid
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	q := url.Values{"mode": {"rw"}, "_pragma": {"trusted_schema(OFF)", "mmap_size(0)"}}
+	if readOnly {
+		q.Set("mode", "ro")
+		q.Set("immutable", "1")
+		q.Add("_pragma", "query_only(ON)")
+		q.Add("_pragma", "cache_size(-8192)")
+	}
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// Open checks the manifest, not every page. The operator verifies the digest
+// before binding this immutable file; server startup must not scan gigabytes.
+func Open(ctx context.Context, path string) (*Index, error) {
+	db, err := database(path, true)
+	if err != nil {
+		return nil, err
+	}
+	var m Info
+	var version, stamp string
+	err = db.QueryRowContext(ctx, `SELECT format,sequence,as_of,count,artists,albums,songs,feed FROM manifest WHERE id=1`).Scan(
+		&version, &m.Sequence, &stamp, &m.Count, &m.Artists, &m.Albums, &m.Songs, &m.FeedSHA256)
+	asOf, timeErr := time.Parse(time.RFC3339Nano, stamp)
+	digest, digestErr := hex.DecodeString(m.FeedSHA256)
+	if err != nil || version != format || timeErr != nil || asOf.IsZero() || m.Sequence <= 0 || m.Count <= 0 ||
+		m.Artists < 0 || m.Albums < 0 || m.Songs < 0 || m.Count != m.Artists+m.Albums+m.Songs || digestErr != nil || len(digest) != sha256.Size {
+		db.Close()
+		return nil, errInvalid
+	}
+	m.AsOf = asOf.UTC()
+	return &Index{db: db, info: m}, nil
+}
+
+func checksum(ctx context.Context, path string) (string, int64, error) {
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() {
+		return "", 0, errInvalid
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", 0, err
+		}
+	}
+	after, err := f.Stat()
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return "", 0, errInvalid
+	}
+	return hex.EncodeToString(h.Sum(nil)), after.Size(), nil
+}
+
+// Verify checks the entire file against a separately received build receipt.
+func Verify(ctx context.Context, path, expected string) (Receipt, error) {
+	sum, size, err := checksum(ctx, path)
+	if err != nil || sum != expected {
+		return Receipt{}, errInvalid
+	}
+	idx, err := Open(ctx, path)
+	if err != nil {
+		return Receipt{}, err
+	}
+	defer idx.Close()
+	return Receipt{Info: idx.Info(), Bytes: size, SHA256: sum}, nil
+}

@@ -73,13 +73,17 @@ def verify_manifest(folder, keyring, names):
     return expected
 
 
+def digest_of(stream):
+    digest = hashlib.sha256()
+    while data := stream.read(1024 * 1024):
+        digest.update(data)
+    return digest.hexdigest()
+
+
 def verify_archive(path, expected):
     before = regular(path, LIMIT)
-    digest = hashlib.sha256()
     with path.open("rb") as source:
-        while data := source.read(1024 * 1024):
-            digest.update(data)
-        require(digest.hexdigest() == expected, "metadata digest mismatch: " + path.name)
+        require(digest_of(source) == expected, "metadata digest mismatch: " + path.name)
         source.seek(0)
         # Read the signed archive's own bounded metadata, never extract paths.
         receipt = {}
@@ -102,7 +106,7 @@ def verify_archive(path, expected):
                 "sha256": expected, "bytes": before.st_size}
 
 
-def fetch(folder, release, name, limit):
+def fetch(folder, release, name, limit, expected=None):
     target = folder / name
     if os.path.lexists(target):
         regular(target, limit)
@@ -110,6 +114,12 @@ def fetch(folder, release, name, limit):
     part = folder / (name + ".part")
     if os.path.lexists(part):
         regular(part, limit, minimum=0)
+        # A completed transfer can be interrupted before the final rename.
+        # A Range request starting at EOF can fail with HTTP 416.
+        if expected is not None:
+            with part.open("rb") as stream:
+                if digest_of(stream) == expected:
+                    return part
     # Never resume over a different date or manifest.
     opts = ["--continue-at", "-"] if name in REPLICA else []
     status = subprocess.run([
@@ -170,6 +180,7 @@ def lock_directory(folder, writing):
 
 def run(args):
     release = check_release(args.snapshot)
+    started = datetime.datetime.strptime(release, "%Y%m%d-%H%M%S").replace(tzinfo=datetime.timezone.utc)
     root = directory(args.root)
     folder = root / release
     if args.fetch:
@@ -187,10 +198,13 @@ def run(args):
             if args.fetch:
                 check_cache(root, args.local, args.nfs_source)
                 require(os.path.samestat(os.fstat(locked), folder.lstat()), "snapshot directory changed")
-            path = fetch(folder, release, name, LIMIT) if args.fetch else folder / name
+            path = fetch(folder, release, name, LIMIT, expected[name]) if args.fetch else folder / name
             receipt = verify_archive(path, expected[name])
             stamp = datetime.datetime.fromisoformat(re.sub(r"[+]00$", "+00:00", receipt["timestamp"]))
-            require(stamp.utcoffset() == datetime.timedelta(0) and stamp.strftime("%Y%m%d-%H%M%S") == release,
+            # RunExport names the folder before MBDump gets SELECT NOW().
+            # Accept the named UTC second or its immediate successor only.
+            require(stamp.utcoffset() == datetime.timedelta(0) and
+                    datetime.timedelta(0) <= stamp - started < datetime.timedelta(seconds=2),
                     "signed timestamp does not match snapshot name")
             if name != CORE:
                 require(all(verified[CORE][k] == receipt[k] for k in ("schema", "timestamp", "sequence")),

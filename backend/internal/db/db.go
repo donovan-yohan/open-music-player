@@ -90,6 +90,10 @@ func (db *DB) Migrate() error {
 		PRIMARY KEY (user_id,source)
 	);
 
+	-- Match the failure to its claim, even if a previous server version later
+	-- writes a different token without knowing about this optional column.
+	ALTER TABLE release_radar_daily ADD COLUMN IF NOT EXISTS provider_failure_token UUID;
+
 	-- Background radio work is shared by recording, never by account. The
 	-- admission row survives restarts, including provider throttling and a
 	-- process lost between claiming a recording and publishing its profile.

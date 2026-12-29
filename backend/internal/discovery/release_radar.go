@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/db"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -78,6 +80,7 @@ type RadarPage struct {
 	SelectedArtistMbids []string      `json:"selectedArtistMbids"`
 	Items               []RadarSong   `json:"items"`
 	Coverage            RadarCoverage `json:"coverage"`
+	IndexAsOf           *time.Time    `json:"indexAsOf,omitempty"`
 }
 type RadarSeedReader interface {
 	RecentArtistSeeds(context.Context, uuid.UUID, time.Time, time.Time, int) (db.RadarSeeds, error)
@@ -93,6 +96,7 @@ type RadarService struct {
 	membership RadarMembershipReader
 	catalog    RadarCatalog
 	daily      *radarDailyStore
+	index      *metadataindex.Index
 }
 
 // NewRadarService constructs the bounded computation, without automatic daily
@@ -100,6 +104,14 @@ type RadarService struct {
 func NewRadarService(seeds RadarSeedReader, membership RadarMembershipReader, catalog RadarCatalog) *RadarService {
 	return &RadarService{seeds: seeds, membership: membership, catalog: catalog}
 }
+
+// WithMetadataIndex adds an independent read-only source, never a writer of
+// daily provider successes or a replacement for membership verification.
+func (s RadarService) WithMetadataIndex(index *metadataindex.Index) *RadarService {
+	s.index = index
+	return &s
+}
+
 func (s *RadarService) Read(ctx context.Context, user uuid.UUID, now time.Time) (RadarPage, error) {
 	return s.ReadWithOrdering(ctx, user, now, RadarPolicy)
 }
@@ -127,7 +139,13 @@ func (s *RadarService) ReadWithOrdering(ctx context.Context, user uuid.UUID, now
 
 // candidates caches metadata eligibility, never an account ownership verdict.
 func (s *RadarService) candidates(ctx context.Context, user uuid.UUID, now time.Time) (RadarPage, error) {
-	ctx = musicbrainz.WithRadarReadBudget(ctx)
+	page, _, err := s.collect(ctx, user, now, nil)
+	return page, err
+}
+
+// collect uses the same recording/credit/date checks for both sources. The
+// second return value is evidence of provider failure, not a seed or DB error.
+func (s *RadarService) collect(ctx context.Context, user uuid.UUID, now time.Time, local *metadataindex.Index) (RadarPage, bool, error) {
 	now = now.UTC()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	since := today.AddDate(0, 0, -90)
@@ -145,7 +163,7 @@ func (s *RadarService) candidates(ctx context.Context, user uuid.UUID, now time.
 	seeds, err := s.seeds.RecentArtistSeeds(ctx, user, page.EffectiveWindows.ListenSince, now, 5)
 	if err != nil {
 		reason("seeds_unavailable")
-		return page, nil
+		return page, false, nil
 	}
 	c.SeedsAvailable = &seeds.Available
 	c.ServerEvents = &seeds.Events
@@ -171,62 +189,57 @@ func (s *RadarService) candidates(ctx context.Context, user uuid.UUID, now time.
 	sort.Strings(page.SelectedArtistMbids)
 	c.SeedsSelected = len(terms)
 	if len(terms) == 0 {
-		return page, nil
+		return page, false, nil
 	}
-	query := "(" + strings.Join(terms, " OR ") + ") AND firstreleasedate:[" + since.Format("2006-01-02") + " TO " + today.Format("2006-01-02") + "]"
+	var records []musicbrainz.TrackResult
+	var outage bool
+	if local == nil {
+		query := "(" + strings.Join(terms, " OR ") + ") AND firstreleasedate:[" + since.Format("2006-01-02") + " TO " + today.Format("2006-01-02") + "]"
+		records, outage = s.recordings(ctx, query, c, reason)
+	} else {
+		matches, err := local.Recent(ctx, page.SelectedArtistMbids, since, today, page.EffectiveBounds.RawCandidates)
+		if err != nil {
+			return RadarPage{}, false, err
+		}
+		stamp := local.Info().AsOf
+		page.IndexAsOf = &stamp
+		c.ProviderStatus = "unavailable"
+		reason("provider_unavailable")
+		if matches.More {
+			reason("catalog_budget")
+		} else {
+			n := len(matches.Rows)
+			c.KnownTotal = &n
+		}
+		for i, row := range matches.Rows {
+			if i%page.EffectiveBounds.PageSize == 0 {
+				c.PagesFetched++
+			}
+			// Only the credited IDs feed eligibility. Do not trigger remote
+			// artwork fetches or imply knowledge of a concrete edition.
+			track := musicbrainz.TrackResult{MBID: row.MBID, Title: row.Title, Artist: row.Artist, FirstReleaseDate: row.ReleaseDate}
+			for _, id := range row.ArtistMBIDs {
+				track.ArtistCredits = append(track.ArtistCredits, musicbrainz.ArtistCredit{MBID: id})
+			}
+			records = append(records, track)
+		}
+	}
 	candidates := map[string]musicbrainz.TrackResult{}
 	conflicts := map[string]bool{}
-	for offset := 0; offset < 200; offset += 100 {
-		if ctx.Err() != nil {
-			c.ProviderStatus = "timeout"
-			reason("timeout")
-			break
+	for _, row := range records {
+		c.Retrieved++
+		if !radarID(row.MBID) {
+			c.IdentityRejected++
+			reason("identity_omissions")
+			continue
 		}
-		response, e := s.catalog.SearchTracks(ctx, query, 100, offset, false)
-		if e != nil || response == nil {
-			c.ProviderStatus = "unavailable"
-			if ctx.Err() != nil {
-				c.ProviderStatus = "timeout"
-				reason("timeout")
-			} else {
-				reason("provider_unavailable")
+		if prior, ok := candidates[row.MBID]; ok {
+			if prior.FirstReleaseDate != row.FirstReleaseDate {
+				conflicts[row.MBID] = true
 			}
-			break
+			continue
 		}
-		if response.Offset != offset || response.Limit != 100 || response.Total < 0 || len(response.Results) > 100 {
-			c.ProviderStatus = "unavailable"
-			reason("provider_unavailable")
-			break
-		}
-		c.ProviderStatus = "ok"
-		c.PagesFetched++
-		total := response.Total
-		c.KnownTotal = &total
-		for _, row := range response.Results {
-			c.Retrieved++
-			if !radarID(row.MBID) {
-				c.IdentityRejected++
-				reason("identity_omissions")
-				continue
-			}
-			if prior, ok := candidates[row.MBID]; ok {
-				if prior.FirstReleaseDate != row.FirstReleaseDate {
-					conflicts[row.MBID] = true
-				}
-				continue
-			}
-			candidates[row.MBID] = row
-		}
-		if offset+len(response.Results) >= response.Total {
-			break
-		}
-		if len(response.Results) < 100 {
-			reason("catalog_budget")
-			break
-		}
-		if offset == 100 {
-			reason("catalog_budget")
-		}
+		candidates[row.MBID] = row
 	}
 	c.Deduped = len(candidates)
 	type dated struct {
@@ -282,7 +295,62 @@ func (s *RadarService) candidates(ctx context.Context, user uuid.UUID, now time.
 	for _, entry := range eligible {
 		page.Items = append(page.Items, entry.song)
 	}
-	return page, nil
+	return page, outage, nil
+}
+
+func (s *RadarService) recordings(ctx context.Context, query string, c *RadarCoverage, reason func(string)) ([]musicbrainz.TrackResult, bool) {
+	ctx = musicbrainz.WithRadarReadBudget(ctx)
+	if s.index != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = primaryContext(ctx, 15*time.Second, 2*time.Second)
+		defer cancel()
+	}
+	var records []musicbrainz.TrackResult
+	for offset := 0; offset < 200; offset += 100 {
+		if ctx.Err() != nil {
+			c.ProviderStatus = "timeout"
+			reason("timeout")
+			return records, offset != 0 && errors.Is(ctx.Err(), context.DeadlineExceeded)
+		}
+		var response *musicbrainz.SearchResponse[musicbrainz.TrackResult]
+		var e error
+		if strict, ok := s.catalog.(interactiveTrackCatalog); s.index != nil && ok {
+			response, e = strict.SearchInteractiveTracks(ctx, query, 100, offset)
+		} else {
+			response, e = s.catalog.SearchTracks(ctx, query, 100, offset, false)
+		}
+		if e != nil || response == nil || response.Stale {
+			c.ProviderStatus = "unavailable"
+			if ctx.Err() != nil {
+				c.ProviderStatus = "timeout"
+				reason("timeout")
+			} else {
+				reason("provider_unavailable")
+			}
+			return records, e == nil || providerFailed(e)
+		}
+		if response.Offset != offset || response.Limit != 100 || response.Total < 0 || len(response.Results) > 100 {
+			c.ProviderStatus = "unavailable"
+			reason("provider_unavailable")
+			return records, true
+		}
+		c.ProviderStatus = "ok"
+		c.PagesFetched++
+		total := response.Total
+		c.KnownTotal = &total
+		records = append(records, response.Results...)
+		if offset+len(response.Results) >= response.Total {
+			break
+		}
+		if len(response.Results) < 100 {
+			reason("catalog_budget")
+			break
+		}
+		if offset == 100 {
+			reason("catalog_budget")
+		}
+	}
+	return records, false
 }
 
 // Re-run current-account membership on every serve, including a warm cache hit.

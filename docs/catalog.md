@@ -76,6 +76,11 @@ Before the first publication, Android searches song sources, artists, and
 albums separately. A temporary failure of an existing local catalog does
 not send your query to an outside service.
 
+The optional [metadata fallback](metadata-index.md) lets the server check
+MusicBrainz first, then search a read-only snapshot on failure. It also helps
+New releases when there is no usable previous list. A successful search with
+no matches stays empty. This file does not provide playable songs.
+
 If MusicBrainz is busy, Android can show earlier matches for the same search.
 The server reuses a cached page for 24 hours before requesting an update.
 After that, it can reuse a nonempty page less than seven days old if the
@@ -142,6 +147,11 @@ Library as if it were a replica.
    but not a complete mirror seed. Retry an interrupted transfer in place. For
    a bad digest, quarantine that partial file and verify the date, signer and
    upstream bytes before starting over. Keep the last good snapshot.
+
+   MusicBrainz [names the directory](https://github.com/metabrainz/musicbrainz-server/blob/4ce1fbd44e5c35a605a66fb9063833d5cff817b7/admin/RunExport#L29)
+   before the database [records its own UTC timestamp](https://github.com/metabrainz/musicbrainz-server/blob/4ce1fbd44e5c35a605a66fb9063833d5cff817b7/lib/MusicBrainz/Script/MBDump.pm#L90).
+   The verifier accepts the named second or the very next second. All archives
+   in a replica seed must still have the same signed timestamp.
 4. [Prepare the replica and export](catalog-replica.md). Build the operator
    binaries from `backend/` with `go build -o /your/bin/catalog-export
    ./cmd/catalog-export` and `go build -o /your/bin/catalog-admin

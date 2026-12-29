@@ -15,6 +15,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
 	"github.com/openmusicplayer/backend/internal/logger"
 	"github.com/openmusicplayer/backend/internal/matcher"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/metrics"
 	"github.com/openmusicplayer/backend/internal/middleware"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
@@ -92,6 +93,7 @@ type RouterConfig struct {
 	AuthService             *auth.Service
 	SearchHandlers          *search.Handlers
 	MBClient                *musicbrainz.Client
+	MetadataIndex           *metadataindex.Index
 	MBHandlers              *musicbrainz.Handlers
 	ArtistPopularity        *listenbrainz.PopularityService
 	LocalEnrichmentEnabled  bool
@@ -171,7 +173,7 @@ func NewRouterWithConfig(cfg *RouterConfig) *Router {
 		authHandlers:            cfg.AuthHandlers,
 		authService:             cfg.AuthService,
 		searchHandlers:          cfg.SearchHandlers,
-		browseHandlers:          &BrowseHandlers{mbClient: cfg.MBClient, popularity: cfg.ArtistPopularity, sources: cfg.RecordingSources},
+		browseHandlers:          &BrowseHandlers{mbClient: cfg.MBClient, index: cfg.MetadataIndex, popularity: cfg.ArtistPopularity, sources: cfg.RecordingSources},
 		musicbrainzHandlers:     cfg.MBHandlers,
 		wsHandler:               cfg.WSHandler,
 		validatorHandlers:       validators.NewHandlers(validatorRegistry),

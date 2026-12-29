@@ -17,8 +17,8 @@ seed = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(seed)
 
 
-def archive(schema="31", sequence=217):
-    values = [("TIMESTAMP", b"2026-02-17 02:03:04.123456+00\n"), ("COPYING", b"License"),
+def archive(schema="31", sequence=217, timestamp="2026-02-17 02:03:04.123456+00"):
+    values = [("TIMESTAMP", (timestamp + "\n").encode()), ("COPYING", b"License"),
               ("README", b"Notes"), ("REPLICATION_SEQUENCE", f"{sequence}\n".encode()),
               ("SCHEMA_SEQUENCE", schema.encode()), ("mbdump/artist", b"fixture")]
     result = io.BytesIO()
@@ -77,6 +77,41 @@ class CatalogSeed(unittest.TestCase):
             self.args.fetch = False
             self.assertEqual(seed.run(self.args), result)
         self.assertEqual(self.downloads, ["SHA256SUMS", "SHA256SUMS.asc", seed.CORE])
+
+    def test_export_starts_before_database_clock_crosses_the_next_second(self):
+        self.args.snapshot = "20261229-002558"
+        stamp = "2026-12-29 00:25:59.69498+00"
+        data = archive(timestamp=stamp)
+        self.payloads[seed.CORE] = data
+        self.payloads["SHA256SUMS"] = f"{hashlib.sha256(data).hexdigest()} *{seed.CORE}\n".encode()
+        with patch.object(seed.subprocess, "run", self.tool):
+            receipt = seed.run(self.args)
+            self.assertEqual(receipt["timestamp"], stamp)
+            self.args.fetch = False
+            self.assertEqual(seed.run(self.args), receipt)
+
+    def test_wrong_day_negative_clock_or_larger_shift_not_published(self):
+        for timestamp in ("2026-02-16 02:03:04+00", "2026-02-17 02:03:03.999999+00",
+                          "2026-02-17 02:03:06+00", "2026-02-17 03:03:04+01", "2026-02-17 02:03:04"):
+            with self.subTest(timestamp=timestamp):
+                data = archive(timestamp=timestamp)
+                self.payloads[seed.CORE] = data
+                self.payloads["SHA256SUMS"] = f"{hashlib.sha256(data).hexdigest()} *{seed.CORE}\n".encode()
+                with patch.object(seed.subprocess, "run", self.tool), self.assertRaisesRegex(ValueError, "timestamp"):
+                    seed.run(self.args)
+                self.assertFalse((self.folder / seed.CORE).exists())
+                for name in ("SHA256SUMS", "SHA256SUMS.asc", seed.CORE + ".part"):
+                    (self.folder / name).unlink()
+
+    def test_fully_transferred_part_is_verified_before_resuming(self):
+        self.folder.mkdir()
+        partial = self.folder / (seed.CORE + ".part")
+        partial.write_bytes(self.core)
+        with patch.object(seed.subprocess, "run", self.tool):
+            receipt = seed.run(self.args)
+        self.assertEqual(receipt["sha256"], self.expected)
+        self.assertEqual(self.downloads, ["SHA256SUMS", "SHA256SUMS.asc"])
+        self.assertFalse(partial.exists())
 
     def prepare_mirror(self, different=False):
         self.args.replica = True

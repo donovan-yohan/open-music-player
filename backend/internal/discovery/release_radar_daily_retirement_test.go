@@ -103,7 +103,7 @@ func TestRadarDailyWarmLeaseExactBoundaryAndRequestClock(t *testing.T) {
 	if _, e := peer.Read(context.Background(), u, old.GeneratedAt); e == nil {
 		t.Error("exact lease boundary served success using stale request clock")
 	}
-	if e := s.daily.finish(context.Background(), u, state.token, "ready", before); e == nil {
+	if e := s.daily.finish(context.Background(), u, state.token, "ready", before, false); e == nil {
 		t.Error("exact lease boundary published")
 	}
 	if dailyStoredData(t, s, u) != before || f.count() != 1 {
@@ -140,7 +140,7 @@ func TestRadarDailyFailureFinalizationRetainsExactAuthority(t *testing.T) {
 		{"source", &wrongSource, u, next.token},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if e := tc.store.finish(context.Background(), tc.user, tc.token, "failed", ""); e == nil {
+			if e := tc.store.finish(context.Background(), tc.user, tc.token, "failed", "", false); e == nil {
 				t.Fatal("foreign failure finalization accepted")
 			}
 		})
@@ -149,10 +149,10 @@ func TestRadarDailyFailureFinalizationRetainsExactAuthority(t *testing.T) {
 	if e != nil || state.admitted || state.phase != "pending" || state.data != before {
 		t.Fatal("stale finalization altered successor", e)
 	}
-	if e := s.daily.finish(context.Background(), u, next.token, "ready", before); e != nil {
+	if e := s.daily.finish(context.Background(), u, next.token, "ready", before, false); e != nil {
 		t.Fatal("current owner cannot publish", e)
 	}
-	if e := s.daily.finish(context.Background(), u, next.token, "failed", ""); e == nil {
+	if e := s.daily.finish(context.Background(), u, next.token, "failed", "", false); e == nil {
 		t.Fatal("terminal phase overwritten")
 	}
 	if p := dailyRead(t, s, u, c); len(p.Items) != 1 || dailyStoredData(t, s, u) != before || f.count() != 1 {

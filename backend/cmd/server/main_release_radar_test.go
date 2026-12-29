@@ -97,7 +97,7 @@ func TestReleaseRadarNormalConstructorRegisteredDailyAndDeliberateSearchUnchange
 	secret := "normal-daily-synthetic-secret"
 	authService := auth.NewService(nil, nil, secret)
 	makeRouter := func(c *db.DB) *api.Router {
-		return api.NewRouterWithConfig(&api.RouterConfig{AuthHandlers: auth.NewHandlers(authService), AuthService: authService, MBHandlers: musicbrainz.NewHandlers(catalog), ReleaseRadarHandlers: newReleaseRadarHandlers(account, account, catalog, c)})
+		return api.NewRouterWithConfig(&api.RouterConfig{AuthHandlers: auth.NewHandlers(authService), AuthService: authService, MBHandlers: musicbrainz.NewHandlers(catalog), ReleaseRadarHandlers: newReleaseRadarHandlers(account, account, catalog, c, nil)})
 	}
 	router := makeRouter(database)
 	token, e := jwt.NewWithClaims(jwt.SigningMethodHS256, auth.Claims{UserID: user.String(), RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))}}).SignedString([]byte(secret))
@@ -166,7 +166,7 @@ func TestReleaseRadarNormalConstructorRegisteredDailyAndDeliberateSearchUnchange
 	if e != nil {
 		t.Fatal(e)
 	}
-	if !strings.Contains(string(source), "releaseRadarHandlers := newReleaseRadarHandlers(playEventRepo, libraryRepo, mbClient, database)") {
+	if !strings.Contains(string(source), "releaseRadarHandlers := newReleaseRadarHandlers(playEventRepo, libraryRepo, mbClient, database, metadata)") {
 		t.Fatal("normal serving composition bypasses tested constructor")
 	}
 }

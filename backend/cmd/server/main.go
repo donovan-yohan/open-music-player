@@ -30,6 +30,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
 	"github.com/openmusicplayer/backend/internal/logger"
 	"github.com/openmusicplayer/backend/internal/matcher"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/metrics"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 	"github.com/openmusicplayer/backend/internal/observability"
@@ -55,8 +56,8 @@ var processStarted = time.Now()
 // Release radar uses the existing durable database: Redis's evicting public
 // metadata cache cannot own a daily attempt. Deploy this registered backend
 // path before the automatic native Discover consumer.
-func newReleaseRadarHandlers(seeds discovery.RadarSeedReader, membership discovery.RadarMembershipReader, catalog discovery.RadarCatalog, database *db.DB) *api.ReleaseRadarHandlers {
-	return api.NewReleaseRadarHandlers(discovery.NewDailyRadarService(seeds, membership, catalog, database), membership, true)
+func newReleaseRadarHandlers(seeds discovery.RadarSeedReader, membership discovery.RadarMembershipReader, catalog discovery.RadarCatalog, database *db.DB, index *metadataindex.Index) *api.ReleaseRadarHandlers {
+	return api.NewReleaseRadarHandlers(discovery.NewDailyRadarService(seeds, membership, catalog, database).WithMetadataIndex(index), membership, true)
 }
 
 // Reuse the configured cache client: Redis-off remains a registered, private,
@@ -730,10 +731,26 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	authHandlers := auth.NewHandlers(authService)
 	searchHandlers := search.NewHandlersWithMetadataOverrides(trackRepo, metadataOverrideRepo)
 	mbClient := musicbrainz.NewClient(redisCache)
-	mbHandlers := musicbrainz.NewHandlers(mbClient)
+	var metadata *metadataindex.Index
+	if path := os.Getenv("SOUNDQ_METADATA_INDEX"); path != "" {
+		openCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		metadata, err = metadataindex.Open(openCtx, path)
+		cancel()
+		if err != nil {
+			log.Warn(ctx, "Metadata index unavailable; keeping MusicBrainz search", nil)
+		} else {
+			defer metadata.Close()
+			info := metadata.Info()
+			log.Info(ctx, "Metadata fallback enabled", map[string]interface{}{
+				"sequence": info.Sequence, "asOf": info.AsOf, "rows": info.Count,
+			})
+		}
+	}
+	mbHandlers := musicbrainz.NewHandlers(discovery.NewPublicSearch(mbClient, metadata))
 	sourceQualityJudge := newSourceQualityJudge(cfg)
 	discoveryConfig := discoveryServiceConfigFromEnv(os.Getenv)
 	discoveryConfig.MusicCatalog = mbClient
+	discoveryConfig.MetadataIndex = metadata
 	discoveryConfig.SourceQualityJudge = sourceQualityJudge
 	// AcousticBrainz candidate hints (issue #400): a pure read of the local
 	// dump-loaded cache that attaches advisory ab_* metadata to discovery
@@ -823,7 +840,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	expansionService := listenbrainz.NewExpansionService(listenbrainz.NewClient(), analysisRepo)
 	listenBrainzHandlers := api.NewListenBrainzHandlers(expansionService, cfg.EnableListenBrainzMix)
 	playEventHandlers := api.NewPlayEventHandlersWithMetadataOverrides(playEventRepo, trackRepo, metadataOverrideRepo)
-	releaseRadarHandlers := newReleaseRadarHandlers(playEventRepo, libraryRepo, mbClient, database)
+	releaseRadarHandlers := newReleaseRadarHandlers(playEventRepo, libraryRepo, mbClient, database, metadata)
 	weeklyHandlers := api.NewWeeklyHandlers(db.NewWeeklyRepository(database), mbClient)
 	// libraryRepo supplies the harmonic nearby+affinity candidate read behind
 	// ENABLE_HARMONIC_LINEUP (issue #401); with the flag off the lineup is
@@ -1173,6 +1190,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 		AuthService:             authService,
 		SearchHandlers:          searchHandlers,
 		MBClient:                mbClient,
+		MetadataIndex:           metadata,
 		MBHandlers:              mbHandlers,
 		ArtistPopularity:        artistPopularity,
 		LocalEnrichmentEnabled:  cfg.LocalEnrichmentEnabled,

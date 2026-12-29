@@ -215,7 +215,7 @@ func TestRadarDailyVarietyWarmReadersRespectAgeWhileRefreshIsPending(t *testing.
 		} else if err == nil || len(page.Items) != 0 {
 			t.Error("pending refresh extended an expired page")
 		}
-		if f.count() != 1 || s.daily.finish(t.Context(), user, state.token, "failed", "") != nil {
+		if f.count() != 1 || s.daily.finish(t.Context(), user, state.token, "failed", "", false) != nil {
 			t.Fatal("a reader interfered with the refresh")
 		}
 	}

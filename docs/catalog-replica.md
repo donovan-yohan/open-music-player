@@ -76,6 +76,10 @@ go build -o catalog-export ./cmd/catalog-export
 ./catalog-export -snapshot -out seed.ndjson
 ```
 
+If you want a [MusicBrainz-first fallback](metadata-index.md), stop here
+and use the snapshot with `catalog-admin build-index`. The following steps
+publish a separate local-first catalog instead.
+
 1. Pass the successful batch to `catalog-admin import -file "$ABSOLUTE_FILE"` on the SoundQ side. Verify publication and record the sequence **visible in SoundQ**, not just the latest export. Keep the last good snapshot and the batches needed for recovery.
 2. Hourly or daily, run one `mbslave sync` as the replication operator. It requests consecutive packets and commits each packet in one transaction.[8] If replication fails, investigate before advancing. Check replica age separately from publication age.
 3. Read `PUBLISHED_SEQUENCE` from the last successful publication in the same catalog. As the reader, run `./catalog-export -from "$PUBLISHED_SEQUENCE" -out next.ndjson`. This covers every packet after that sequence through the current read snapshot. Import only on exit **0**. Verify publication before moving the checkpoint. Do not overlap publishers.

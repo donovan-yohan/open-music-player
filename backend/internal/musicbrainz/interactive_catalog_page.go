@@ -17,6 +17,27 @@ var errInteractiveCatalogPage = errors.New("invalid MusicBrainz interactive cata
 // ErrCatalogBusy distinguishes load shedding from invalid data and cancellation.
 var ErrCatalogBusy = errors.New("MusicBrainz is busy")
 
+// SearchInteractiveTracks keeps the outage path out of the legacy matcher
+// cache, where an omitted recordings array can look like a valid empty page.
+func (c *Client) SearchInteractiveTracks(ctx context.Context, query string, limit, offset int) (*SearchResponse[TrackResult], error) {
+	valid := func(row TrackResult) bool {
+		return validDiscoverID(row.MBID) && strings.TrimSpace(row.Title) != "" &&
+			(row.ArtistMBID == "" || validDiscoverID(row.ArtistMBID)) && (row.AlbumMBID == "" || validDiscoverID(row.AlbumMBID))
+	}
+	decode := func(body []byte, limit, offset int) (*SearchResponse[TrackResult], error) {
+		wire := struct {
+			mbRecordingResponse
+			Count  *int `json:"count"`
+			Offset *int `json:"offset"`
+		}{}
+		if err := json.Unmarshal(body, &wire); err != nil || wire.Recordings == nil || len(wire.Recordings) > limit {
+			return nil, errInteractiveCatalogPage
+		}
+		return validatedInteractivePage(c.trackResults(wire.mbRecordingResponse), wire.Count, wire.Offset, limit, offset, valid)
+	}
+	return readInteractiveCatalogPage(ctx, c, "recording", query, limit, offset, decode, valid)
+}
+
 // SearchInteractiveArtists reads a validated artist page without consulting or
 // populating the permissive legacy artist search cache.
 func (c *Client) SearchInteractiveArtists(ctx context.Context, query string, limit, offset int) (*SearchResponse[ArtistResult], error) {

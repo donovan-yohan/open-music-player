@@ -1,0 +1,265 @@
+package metadataindex
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/romaji"
+	"github.com/openmusicplayer/backend/internal/textfold"
+)
+
+type Page struct {
+	Rows []catalog.Record
+	More bool
+}
+
+// Keep artists, release groups and recordings in separate token namespaces.
+func prefix(kind string) string {
+	switch kind {
+	case catalog.Artist:
+		return "a"
+	case catalog.Album:
+		return "g"
+	case catalog.Song:
+		return "s"
+	}
+	return ""
+}
+
+func titleToken(prefix, key string) string {
+	if textfold.Words(key) == "" {
+		return prefix + "p" + hex.EncodeToString([]byte(key))
+	}
+	return prefix + "t" + strings.ReplaceAll(key, " ", "_")
+}
+
+func tokens(r catalog.Record) string {
+	key, terms := r.Keys()
+	p := prefix(r.Kind)
+	for i, term := range terms {
+		terms[i] = p + "w" + term
+	}
+	for _, id := range r.ArtistMBIDs {
+		terms = append(terms, artistToken(p, id))
+	}
+	return strings.Join(append(terms, titleToken(p, key)), " ")
+}
+
+func artistToken(p, id string) string { return p + "i" + strings.ReplaceAll(id, "-", "") }
+
+func match(p, key string, partial bool) string {
+	words := strings.Fields(textfold.Words(key))
+	if len(words) == 0 {
+		return ""
+	}
+	plain := strings.Join(words, "")
+	for i, word := range words {
+		words[i] = `"` + p + "w" + word + `"`
+		if partial && i == len(words)-1 {
+			words[i] += "*"
+		}
+	}
+	q := strings.Join(words, " AND ")
+	if !strings.ContainsFunc(plain, func(c rune) bool { return c < 'a' || c > 'z' }) {
+		loose := romaji.Loosen(plain)
+		switch {
+		case len(loose) >= romaji.MinPrefix:
+			q += ` OR "` + p + "w~" + loose + `"*`
+		case len(words) == 1 && len(loose) >= romaji.MinWhole:
+			q += ` OR "` + p + "w~" + loose + romaji.Whole + `"`
+		}
+	}
+	return q
+}
+
+const fields = `e.kind,e.mbid,e.title,e.artist,e.credits,e.album,e.group_id,e.version,e.duration,e.released,e.weight,e.aliases`
+
+func scan(rows *sql.Rows) (catalog.Record, error) {
+	var r catalog.Record
+	var mbid, credits, group []byte
+	var aliases string
+	if err := rows.Scan(&r.Kind, &mbid, &r.Title, &r.Artist, &credits, &r.Album, &group, &r.Version, &r.DurationMS,
+		&r.ReleaseDate, &r.Weight, &aliases); err != nil {
+		return r, err
+	}
+	if len(mbid) != 16 || len(credits)%16 != 0 || len(credits) > 128*16 || len(group) != 0 && len(group) != 16 {
+		return r, errInvalid
+	}
+	r.MBID = uuid.UUID(mbid).String()
+	if len(group) > 0 {
+		r.AlbumMBID = uuid.UUID(group).String()
+	}
+	for len(credits) > 0 {
+		r.ArtistMBIDs = append(r.ArtistMBIDs, uuid.UUID(credits[:16]).String())
+		credits = credits[16:]
+	}
+	if aliases != "" {
+		r.Aliases = strings.Split(aliases, "\n")
+	}
+	return r, nil
+}
+
+const maxResults = 500
+
+// Search ranks a fixed shortlist before slicing so later pages neither repeat
+// earlier winners nor change the pool. Exact titles get their own small lane.
+func (idx *Index) Search(ctx context.Context, kind, text string, limit, offset int) (Page, error) {
+	return idx.find(ctx, kind, text, "", limit, offset)
+}
+
+// ArtistTitles scopes the postings by credited identity before the shortlist.
+// A name match in the credit alone cannot satisfy a title search.
+func (idx *Index) ArtistTitles(ctx context.Context, artist, kind, text string, limit int) (Page, error) {
+	if !catalog.ValidID(artist) || kind != catalog.Song && kind != catalog.Album {
+		return Page{}, catalog.ErrInvalid
+	}
+	return idx.find(ctx, kind, text, artist, limit, 0)
+}
+
+func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, offset int) (Page, error) {
+	p := prefix(kind)
+	if p == "" || limit < 1 || limit > 100 || offset < 0 || offset >= maxResults || !utf8.ValidString(text) ||
+		len(text) > 512 || strings.ContainsFunc(text, unicode.IsControl) || len(strings.Fields(text)) > 24 {
+		return Page{}, catalog.ErrInvalid
+	}
+	key := textfold.Words(text)
+	if key == "" {
+		key = textfold.Fold(strings.TrimSpace(text))
+	}
+	if key == "" || len(strings.Fields(key)) > 32 {
+		return Page{}, catalog.ErrInvalid
+	}
+	exact := `"` + titleToken(p, key) + `"`
+	q := match(p, key, false)
+	if q == "" {
+		q = exact
+	}
+	lookup := func(expr string) ([]catalog.Hit, error) {
+		if artist == "" {
+			return idx.search(ctx, expr, exact)
+		}
+		scope := `"` + artistToken(p, artist) + `" AND `
+		hits, err := idx.search(ctx, scope+"("+expr+")", scope+exact)
+		return slices.DeleteFunc(hits, func(h catalog.Hit) bool {
+			if !slices.Contains(h.Record.ArtistMBIDs, artist) {
+				return true
+			}
+			for _, title := range append(slices.Clone(h.Record.Aliases), h.Record.Title) {
+				if strings.Contains(" "+textfold.Words(title), " "+key) || textfold.Fold(title) == key {
+					return false
+				}
+			}
+			return true
+		}), err
+	}
+	hits, err := lookup(q)
+	if err != nil {
+		return Page{}, err
+	}
+	if len(hits) == 0 && q != exact && utf8.RuneCountInString(key) >= 3 {
+		hits, err = lookup(match(p, key, true))
+		if err != nil {
+			return Page{}, err
+		}
+	}
+	if len(hits) == 0 && artist == "" && q != exact && utf8.RuneCountInString(key) <= 48 {
+		near := (catalog.Phrase{Key: key, Terms: q}).NearTitles()
+		if len(near) > 0 {
+			for i, title := range near {
+				near[i] = `"` + titleToken(p, title) + `"`
+			}
+			hits, err = lookup(strings.Join(near, " OR "))
+			if err != nil {
+				return Page{}, err
+			}
+		}
+	}
+	catalog.Rank(hits, key)
+	n := min(maxResults, len(hits))
+	end := min(offset+limit, n)
+	page := Page{More: end < n}
+	for _, hit := range hits[min(offset, n):end] {
+		page.Rows = append(page.Rows, hit.Record)
+	}
+	return page, ctx.Err()
+}
+
+func (idx *Index) search(ctx context.Context, q, exact string) ([]catalog.Hit, error) {
+	rows, err := idx.db.QueryContext(ctx, `WITH candidates AS (
+  SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT 500)
+  UNION SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT 64)
+) SELECT `+fields+` FROM candidates c JOIN entity e ON e.id=c.rowid`, q, exact)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hits []catalog.Hit
+	for rows.Next() {
+		r, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		hits = append(hits, catalog.Hit{Record: r, Entry: catalog.Entry{Identity: r.Identity}})
+	}
+	return hits, rows.Err()
+}
+
+// Recent only reads recording-level dates for the exact credited artist IDs.
+// Bound each artist before union, then deduplicate collaborations before LIMIT.
+func (idx *Index) Recent(ctx context.Context, artists []string, from, through time.Time, limit int) (Page, error) {
+	start, end := from.UTC().Format(time.DateOnly), through.UTC().Format(time.DateOnly)
+	if len(artists) == 0 || len(artists) > 5 || start > end || limit < 1 || limit > 200 ||
+		start < idx.info.AsOf.AddDate(0, 0, -90).Format(time.DateOnly) {
+		return Page{}, catalog.ErrInvalid
+	}
+	var parts []string
+	var args []any
+	for _, id := range artists {
+		if !catalog.ValidID(id) {
+			return Page{}, catalog.ErrInvalid
+		}
+		u := uuid.MustParse(id)
+		parts = append(parts, `SELECT * FROM (SELECT entity,day FROM recent WHERE artist=? AND day BETWEEN ? AND ? ORDER BY day DESC,entity LIMIT ?)`)
+		args = append(args, u[:], start, end, limit+1)
+	}
+	rows, err := idx.db.QueryContext(ctx, `WITH found AS (`+strings.Join(parts, " UNION ")+`)
+SELECT `+fields+` FROM found f JOIN entity e ON e.id=f.entity ORDER BY f.day DESC,f.entity LIMIT ?`, append(args, limit+1)...)
+	if err != nil {
+		return Page{}, err
+	}
+	defer rows.Close()
+	var page Page
+	for rows.Next() {
+		r, err := scan(rows)
+		if err != nil {
+			return Page{}, err
+		}
+		if len(page.Rows) == limit {
+			page.More = true
+			break
+		}
+		page.Rows = append(page.Rows, r)
+	}
+	return page, rows.Err()
+}
+
+// ArtistName resolves the canonical display name, never the first string in
+// Record.Credits: alternate spellings there are not positionally paired IDs.
+func (idx *Index) ArtistName(ctx context.Context, artist string) (string, error) {
+	if !catalog.ValidID(artist) {
+		return "", catalog.ErrInvalid
+	}
+	id := uuid.MustParse(artist)
+	var name string
+	err := idx.db.QueryRowContext(ctx, `SELECT title FROM entity WHERE kind='artist' AND mbid=?`, id[:]).Scan(&name)
+	return name, err
+}
