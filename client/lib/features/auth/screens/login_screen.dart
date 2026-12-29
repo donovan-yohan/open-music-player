@@ -5,6 +5,7 @@ import '../../../core/auth/auth_state.dart';
 import '../../../shared/widgets/app_snack_bar.dart';
 
 import '../auth_frame.dart';
+import '../email_validator.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -24,17 +25,6 @@ class _LoginScreenState extends State<LoginScreen> {
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
-  }
-
-  String? _validateEmail(String? value) {
-    if (value == null || value.isEmpty) {
-      return 'Please enter your email';
-    }
-    final emailRegex = RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$');
-    if (!emailRegex.hasMatch(value)) {
-      return 'Please enter a valid email';
-    }
-    return null;
   }
 
   String? _validatePassword(String? value) {
@@ -101,7 +91,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 prefixIcon: Icon(Icons.email_outlined),
                 border: OutlineInputBorder(),
               ),
-              validator: _validateEmail,
+              validator: validateEmail,
             ),
             const SizedBox(height: 16),
             TextFormField(
