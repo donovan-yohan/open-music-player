@@ -87,10 +87,17 @@ def html_checks(root, read):
         loose.write_text(oversized)
         assert read(loose) == 'limit'
     # Split an entity and the record boundary across native stream chunks.
-    for marker in ('&amp;', '</div></div></div>', '🌊'):
-        size = page(music).encode().index(marker.encode())
-        loose.write_text(page(music, padding=65535 - size))
+    literal = music.replace('&#x1F30A;', '🌊')
+    for marker in ('&amp;', '</div></div></div>', '🌊', '</head><body>'):
+        size = page(literal).encode().index(marker.encode())
+        loose.write_text(page(literal, padding=65535 - size))
         assert json.loads(read(loose)) == {'songs': [dict(song, weight=28)], 'skipped': 0, 'omitted': 0}
+    equivalent = ['Dec 21, 2026, 12:00:00 AM EDT', 'Dec 21, 2026, 4:00:00 AM UTC',
+                  'Dec 21, 2026, 12:00:00 PM GMT+08:00', 'Dec 20, 2026, 8:00:00 PM PST']
+    loose.write_text(page(*(activity('new', time=t) for t in equivalent)))
+    assert json.loads(read(loose)) == {'songs': [dict(song, weight=28)], 'skipped': 0, 'omitted': 0}
+    loose.write_text(page().replace('<style type="text/css"></style>', '') + '\n')
+    assert json.loads(read(loose)) == {'songs': [], 'skipped': 0, 'omitted': 0}
 
 
 def large_archive(path):
@@ -118,14 +125,13 @@ def large_archive(path):
 
 
 def run(root, large):
+    compiler = ['swiftc', '-swift-version', '5', '-O', RUNNER / 'TakeoutRecords.swift',
+                RUNNER / 'TakeoutInput.swift', RUNNER / 'TakeoutHistoryHTML.swift']
     records = root / 'records_test'
-    subprocess.run(['swiftc', '-swift-version', '5', '-O', RUNNER / 'TakeoutRecords.swift',
-                    HERE / 'takeout' / 'TakeoutRecordsTests.swift', '-o', records], check=True)
+    subprocess.run([*compiler, HERE / 'takeout' / 'TakeoutRecordsTests.swift', '-o', records], check=True)
     subprocess.run([records], check=True, timeout=120)
     binary = root / 'takeout_test'
-    subprocess.run(['swiftc', '-swift-version', '5', '-O', RUNNER / 'TakeoutRecords.swift',
-                    RUNNER / 'TakeoutInput.swift', HERE / 'TakeoutInputChecks.swift', '-o', binary],
-                   check=True)
+    subprocess.run([*compiler, HERE / 'TakeoutInputChecks.swift', '-o', binary], check=True)
 
     def read(*paths, mode='read'):
         return subprocess.check_output([binary, mode, *paths], timeout=30, text=True).strip()

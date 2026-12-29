@@ -133,7 +133,7 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
       setState(() {
         if (draft.songs.isEmpty) {
           _message =
-              'No songs found. Try the music library CSV or choose JSON for watch history in Takeout.';
+              'No songs found. Try the music library CSV or export your watch history as JSON.';
         } else {
           _draft = draft;
         }
@@ -148,7 +148,7 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
             PlatformException(code: 'busy') =>
               'The last export is still closing. Try again in a moment.',
             _ =>
-              'Could not read this export. Try the original Takeout ZIP, music library CSV or watch history JSON.',
+              'Could not read this export. Try the original Takeout ZIP, music library CSV or watch history (HTML or JSON).',
           });
     } finally {
       if (current()) setState(() => _picker = null);
@@ -324,7 +324,7 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
         Text('Which files?', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         const Text(
-            'Select the ZIP files from one export together, or choose the music library CSV and watch history JSON. For a new export, choose YouTube and YouTube Music and set history to JSON instead of HTML.'),
+            'In Google Takeout, choose YouTube and YouTube Music. Select the ZIP files from one export together, or choose your music library (CSV), watch history (HTML or JSON), or both.'),
         const SizedBox(height: 24),
         Text('What stays on this Mac?',
             style: Theme.of(context).textTheme.titleMedium),

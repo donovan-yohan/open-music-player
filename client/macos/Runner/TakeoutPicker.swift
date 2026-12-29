@@ -44,14 +44,14 @@ final class TakeoutPicker {
     pending = (id, progress)
     let picker = NSOpenPanel()
     panel = picker
-    picker.message = "Choose ZIP files from one Google Takeout export, or a music library CSV and watch history JSON."
+    picker.message = "Choose ZIP files from one Google Takeout export, or select your music library (CSV) and watch history (HTML or JSON)."
     picker.prompt = "Review"
     picker.allowsMultipleSelection = true
     picker.canChooseDirectories = false
     if #available(macOS 11, *) {
-      picker.allowedContentTypes = [.zip, .commaSeparatedText, .json]
+      picker.allowedContentTypes = [.zip, .commaSeparatedText, .json, .html]
     } else {
-      picker.allowedFileTypes = ["zip", "csv", "json"]
+      picker.allowedFileTypes = ["zip", "csv", "json", "html"]
     }
     picker.beginSheetModal(for: window) { [weak self] response in
       self?.panel = nil
@@ -67,9 +67,7 @@ final class TakeoutPicker {
           let granted = files.filter { $0.startAccessingSecurityScopedResource() }
           defer { granted.forEach { $0.stopAccessingSecurityScopedResource() } }
           let records = TakeoutRecords()
-          try TakeoutInput.read(files, cancelled: { progress.isCancelled }) { data, history, last in
-            try records.consume(data, history: history, final: last)
-          }
+          try TakeoutInput.read(files, cancelled: { progress.isCancelled }, consume: records.consume)
           draft = try records.finish()
         } catch {
           let code: String
