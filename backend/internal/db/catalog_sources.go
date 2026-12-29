@@ -116,59 +116,92 @@ func (r *CatalogRepository) Sources(ctx context.Context, user uuid.UUID, mbid st
 		if err = grants.Err(); err != nil {
 			return err
 		}
-		hidden, err := tx.QueryContext(ctx, `SELECT source_id,rejection_id,label FROM catalog_source_rejections WHERE user_id=$1 AND recording_id=$2 ORDER BY rejected_at DESC,source_id LIMIT 128`, user, mbid)
-		if err != nil {
-			return err
-		}
-		defer hidden.Close()
-		seen := make(map[string]bool)
-		for hidden.Next() {
-			var item catalog.HiddenSource
-			if err = hidden.Scan(&item.SourceID, &item.RejectionID, &item.Label); err != nil {
-				return err
-			}
-			seen[item.SourceID] = true
-			reply.HiddenSources = append(reply.HiddenSources, item)
-		}
-		if err = hidden.Err(); err != nil {
-			return err
-		}
-		// A provider may rediscover a linked video. Keep the stronger match
-		// and its original URL, attaching public labels only to that same key.
-		links := make(map[string]int)
-		add := func(s catalog.Source) {
-			if seen[s.SourceID] {
-				return
-			}
-			if i, ok := links[s.SourceID]; ok {
-				current := &reply.Sources[i]
-				if current.UploadTitle == "" && s.UploadTitle != "" {
-					current.UploadTitle, current.Uploader, current.DurationMS = s.UploadTitle, s.Uploader, s.DurationMS
-				}
-				return
-			}
-			links[s.SourceID] = len(reply.Sources)
-			reply.Sources = append(reply.Sources, s)
-		}
-		for _, raw := range record.SourceURLs {
-			if s, ok := catalog.Link(mbid, raw, true); ok {
-				add(s)
-			}
-		}
-		for _, link := range extra {
-			if s, ok := catalog.Link(mbid, link.URL, link.Match == "linked"); ok {
-				if link.Match == "candidate" {
-					s.UploadTitle, s.Uploader, s.DurationMS = link.UploadTitle, link.Uploader, link.DurationMS
-				}
-				add(s)
-			}
-		}
-		return nil
+		return sourceLinks(ctx, tx, user, &reply, record, extra)
 	})
 	if err != nil {
 		return catalog.Sources{}, err
 	}
 	return reply, nil
+}
+
+// IndexSources joins verified Library copies only. A snapshot is not a
+// publication and cannot issue grants, save rights or a playback fallback.
+func (r *CatalogRepository) IndexSources(ctx context.Context, user uuid.UUID, item catalog.Record, ref string, extra []catalog.Source) (catalog.Sources, error) {
+	if user == uuid.Nil || item.Kind != catalog.Song || !catalog.ValidID(item.MBID) || ref == "" {
+		return catalog.Sources{}, catalog.ErrInvalid
+	}
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return catalog.Sources{}, err
+	}
+	defer tx.Rollback()
+	if _, err := readPublication(ctx, tx); err == nil {
+		return catalog.Sources{}, catalog.ErrChanged
+	} else if !errors.Is(err, catalog.ErrUnpublished) {
+		return catalog.Sources{}, err
+	}
+	reply := catalog.Sources{Recording: catalog.Entry{Identity: item.Identity, IndexRef: ref}, Sources: []catalog.Source{}, HiddenSources: []catalog.HiddenSource{}}
+	if err := libraryCopies(ctx, tx, user, &reply); err != nil {
+		return catalog.Sources{}, err
+	}
+	if err := sourceLinks(ctx, tx, user, &reply, item, extra); err != nil {
+		return catalog.Sources{}, err
+	}
+	return reply, tx.Commit()
+}
+
+func sourceLinks(ctx context.Context, tx *sql.Tx, user uuid.UUID, reply *catalog.Sources, record catalog.Record, extra []catalog.Source) error {
+	mbid := record.MBID
+	hidden, err := tx.QueryContext(ctx, `SELECT source_id,rejection_id,label FROM catalog_source_rejections WHERE user_id=$1 AND recording_id=$2 ORDER BY rejected_at DESC,source_id LIMIT 128`, user, mbid)
+	if err != nil {
+		return err
+	}
+	defer hidden.Close()
+	seen := make(map[string]bool)
+	for hidden.Next() {
+		var item catalog.HiddenSource
+		if err = hidden.Scan(&item.SourceID, &item.RejectionID, &item.Label); err != nil {
+			return err
+		}
+		seen[item.SourceID] = true
+		if reply.Recording.IndexRef == "" {
+			reply.HiddenSources = append(reply.HiddenSources, item)
+		}
+	}
+	if err = hidden.Err(); err != nil {
+		return err
+	}
+	// A provider may rediscover a linked video. Keep the stronger match
+	// and its original URL, attaching public labels only to that same key.
+	links := make(map[string]int)
+	add := func(s catalog.Source) {
+		if seen[s.SourceID] {
+			return
+		}
+		if i, ok := links[s.SourceID]; ok {
+			current := &reply.Sources[i]
+			if current.UploadTitle == "" && s.UploadTitle != "" {
+				current.UploadTitle, current.Uploader, current.DurationMS = s.UploadTitle, s.Uploader, s.DurationMS
+			}
+			return
+		}
+		links[s.SourceID] = len(reply.Sources)
+		reply.Sources = append(reply.Sources, s)
+	}
+	for _, raw := range record.SourceURLs {
+		if s, ok := catalog.Link(mbid, raw, true); ok {
+			add(s)
+		}
+	}
+	for _, link := range extra {
+		if s, ok := catalog.Link(mbid, link.URL, link.Match == "linked"); ok {
+			if link.Match == "candidate" {
+				s.UploadTitle, s.Uploader, s.DurationMS = link.UploadTitle, link.Uploader, link.DurationMS
+			}
+			add(s)
+		}
+	}
+	return nil
 }
 
 // Serialize a rejection with a concurrent Keep for this account/recording.

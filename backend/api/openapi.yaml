@@ -126,6 +126,8 @@ paths:
         regardless of edition or source. Keep the same sequence across pages. A missing
         publication returns 404 (CATALOG_NOT_PUBLISHED), not an empty page. A 503 is a temporary
         failure; do not forward the query to external providers on failure. Never contacts a provider.
+        The unpublished response can advertise recordings in the comma-separated
+        X-SoundQ-Sources header for a separate, local source-search page.
       parameters:
         - { name: q, in: query, schema: { type: string, minLength: 1, maxLength: 160 } }
         - { name: kind, in: query, schema: { type: string, enum: [all, artist, album, song], default: all } }
@@ -141,12 +143,31 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /catalog/source-search:
+    get:
+      tags: [Browse]
+      operationId: searchSourceMetadata
+      summary: Select a recording or release from a sealed snapshot when no catalog is published
+      description: Local only. Carry each entry's indexRef with its MBID. Albums require offersEnabled. No grants, radio or saves.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 160 } }
+        - { name: kind, in: query, required: true, schema: { type: string, enum: [song, album] } }
+        - $ref: '#/components/parameters/CatalogLimit'
+        - $ref: '#/components/parameters/CatalogOffset'
+      responses:
+        '200': { $ref: '#/components/responses/CatalogPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /catalog/releases:
     get:
       tags: [Browse]
       operationId: catalogReleases
       summary: List released albums, newest first, for the server's release calendar
-      description: Exact release dates only. The calendar advances independently of upstream edits. An unpublished catalog returns 404.
+      description: Exact release dates only. An unpublished catalog returns 404 and may advertise recordings in X-SoundQ-Sources, as for catalog search.
       parameters:
         - $ref: '#/components/parameters/CatalogLimit'
         - $ref: '#/components/parameters/CatalogOffset'
@@ -168,6 +189,7 @@ paths:
         public recording facts. A link or candidate never grants playback or Save.
       parameters:
         - $ref: '#/components/parameters/CatalogMbid'
+        - $ref: '#/components/parameters/IndexSelection'
         - { name: lookup, in: query, schema: { type: string, enum: [providers] } }
       responses:
         '200':
@@ -179,6 +201,7 @@ paths:
                 required: [recording, sources, hiddenSources, partial]
                 properties:
                   recording: { $ref: '#/components/schemas/CatalogEntry' }
+                  soulseekSearchId: { $ref: '#/components/schemas/CatalogId' }
                   sources: { type: array, items: { $ref: '#/components/schemas/CatalogSource' } }
                   hiddenSources:
                     type: array
@@ -192,6 +215,51 @@ paths:
                         rejectionId: { $ref: '#/components/schemas/CatalogId' }
                         label: { type: string, minLength: 1, maxLength: 192 }
                   partial: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /catalog/recordings/{mb_id}/soulseek:
+    post:
+      tags: [Browse]
+      operationId: searchSoulseekListings
+      summary: Compare peer-reported files for this recording on explicit request
+      description: |
+        Only allowlisted accounts. Sends public artist and title to the peer network; never
+        send free text or automatically retry. Echo the Sources response's soulseekSearchId
+        as searchId and supply indexRef only for a snapshot. Neither is a playable source.
+      parameters:
+        - $ref: '#/components/parameters/CatalogMbid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [searchId]
+              additionalProperties: false
+              properties:
+                searchId: { $ref: '#/components/schemas/CatalogId' }
+                indexRef: { $ref: '#/components/schemas/IndexRef' }
+      responses:
+        '200':
+          description: Ephemeral metadata, not files or a transfer capability.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recordingMbid, searchId, listings, partial]
+                additionalProperties: false
+                properties:
+                  recordingMbid: { $ref: '#/components/schemas/CatalogId' }
+                  searchId: { $ref: '#/components/schemas/CatalogId' }
+                  partial: { type: boolean }
+                  listings:
+                    type: array
+                    maxItems: 24
+                    items: { $ref: '#/components/schemas/PeerListing' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -283,6 +351,7 @@ paths:
       description: Sends only public artist and album text. Does not request files or grant playback.
       parameters:
         - $ref: '#/components/parameters/CatalogMbid'
+        - $ref: '#/components/parameters/IndexSelection'
       responses:
         '200':
           description: Release metadata without download references.
@@ -2064,6 +2133,11 @@ components:
       description: JWT access token
 
   parameters:
+    IndexSelection:
+      name: indexRef
+      in: query
+      description: Required for a source-search selection. Omit for a published catalog row.
+      schema: { $ref: '#/components/schemas/IndexRef' }
     CatalogMbid:
       name: mb_id
       in: path
@@ -2243,11 +2317,27 @@ components:
       format: uuid
       description: Non-nil canonical lowercase UUID in the field's namespace.
       pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    IndexRef:
+      type: string
+      pattern: '^[0-9a-f]{64}\.[0-9a-f]{16}$'
+      description: Opaque locator for a single entry in one immutable public feed.
+    PeerListing:
+      type: object
+      required: [format, sizeBytes]
+      additionalProperties: false
+      properties:
+        format: { type: string, enum: [flac, mp3, opus, ogg, wav, m4a, aac, alac, aiff] }
+        sizeBytes: { type: integer, format: int64, minimum: 1, maximum: 1099511627776 }
+        durationMs: { type: integer, minimum: 1, maximum: 86400000 }
+        bitrateKbps: { type: integer, minimum: 1, maximum: 20000 }
+        sampleRateHz: { type: integer, minimum: 1, maximum: 768000 }
+        bitDepth: { type: integer, minimum: 1, maximum: 64 }
     CatalogEntry:
       type: object
       required: [kind, mbid, title, canSave]
       properties:
         kind: { type: string, enum: [song, album, artist] }
+        indexRef: { $ref: '#/components/schemas/IndexRef' }
         mbid: { $ref: '#/components/schemas/CatalogId' }
         title: { type: string, minLength: 1 }
         artist: { type: string }
