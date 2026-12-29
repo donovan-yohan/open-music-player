@@ -3,6 +3,7 @@ package com.soundq.android.product.discovery
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
@@ -16,6 +17,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soundq.android.data.*
+import com.soundq.android.data.connect.FeatureFailure
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.imports.ImportSource
 import com.soundq.android.playback.CatalogPlay
@@ -146,13 +148,14 @@ private class SourceLookup(val providers: Boolean)
     val rows = rememberCatalogRows(model, scope)
     val edits = model.graph.catalogEdits
     val latest by rows.observed
-    val change = latest?.takeIf { model.graph.session.previewOwnerCurrent(it.scope) && it.copy.recording == song.recording }
+    val published = song.indexRef == null
+    val change = latest?.takeIf { published && model.graph.session.previewOwnerCurrent(it.scope) && it.copy.recording == song.recording }
     val context = LocalContext.current
     var retryProviders by remember(selected) { mutableStateOf(false) }
-    var page by remember(selected) { mutableStateOf<CatalogSources?>(null) }
     var loading by remember(selected) { mutableStateOf(true) }
     var error by remember(selected) { mutableStateOf<String?>(null) }
-    val visit = catalogVisit(selected) { selected.current() && model.graph.session.previewOwnerCurrent(scope) }
+    val visit = catalogVisit(selected to scope) { selected.current() && model.graph.session.previewOwnerCurrent(scope) }
+    var page by remember(visit) { mutableStateOf<CatalogSources?>(null) }
     // A new visit may refresh the cache, but never inherits a provider command.
     var lookup by remember(visit) { mutableStateOf(SourceLookup(providers = false)) }
     fun dismiss() { visit?.retire(); rows.clear(); close() }
@@ -167,7 +170,7 @@ private class SourceLookup(val providers: Boolean)
         val providers = request.providers
         loading = true; error = null
         try {
-            val sources = visit.read { calls, valid -> api.music.sources(scope, song.recording, providers, calls, valid) }
+            val sources = visit.read { calls, valid -> api.music.sources(scope, song.recording, providers, calls, song.indexRef, valid) }
             if (visit.current()) {
                 page = sources
                 if (providers) retryProviders = false
@@ -183,21 +186,23 @@ private class SourceLookup(val providers: Boolean)
         finally { if (visit.current()) loading = false }
     }
     val shown = page
-    val sources = shown?.sources?.filterNot { latest?.rejected(scope, it.copy) == true }
+    val sources = shown?.sources?.filterNot { published && latest?.rejected(scope, it.copy) == true }
     val recordingCurrent = { visit?.current() == true && model.graph.session.discoveryCurrent(scope) }
     val active = { recordingCurrent() && page === shown }
-    val busy = latest?.let { it.busy && model.graph.session.previewOwnerCurrent(it.scope) } == true
+    val busy = published && latest?.let { it.busy && model.graph.session.previewOwnerCurrent(it.scope) } == true
     SoundQSheet("Sources", ::dismiss, presentation = SoundQSheetPresentation.Actions) {
         BackHandler { dismiss() }
         CatalogNotice(listOf(song.title, song.artist, song.version).filter(String::isNotBlank).joinToString(" · "))
-        val seed = remember(selected) { CatalogSeed.Song(song.recording) }
-        CatalogRadioAction(rows, seed, recordingCurrent, ::dismiss)
+        if (published) {
+            val seed = remember(selected) { CatalogSeed.Song(song.recording) }
+            CatalogRadioAction(rows, seed, recordingCurrent, ::dismiss)
+        }
         rows.error?.let { CatalogNotice(it) }
         change?.takeIf { it !== prior || it.busy }?.let { CatalogNotice(it.message) }
         if (loading) SoundQMediaRowSkeleton()
         if (shown?.partial == true) CatalogNotice("Some sources unavailable")
-        val hidden = shown?.hidden.orEmpty()
-        if (!loading && sources != null && sources.isEmpty() && hidden.isEmpty()) CatalogNotice("No sources found")
+        val hidden = shown?.hidden.takeIf { published }.orEmpty()
+        if (!loading && shown?.partial == false && sources.isNullOrEmpty() && hidden.isEmpty()) CatalogNotice("No sources found")
         if (shown != null && sources != null) sources.forEachIndexed { index, source -> key(source.copy) {
             val link = source.link
             val label = when (source.match) {
@@ -211,9 +216,9 @@ private class SourceLookup(val providers: Boolean)
                     else it.url.removePrefix("https://soundcloud.com/")
                 listOfNotNull(match, source.uploadTitle, source.uploader, source.durationMs?.let(::formatSongTime), address)
                     .joinToString(" · ")
-            }
+            } ?: source.audio?.description(context)
             val current = { active() && !loading && shown.sources.any { it === source } &&
-                edits.state.value?.rejected(scope, source.copy) != true }
+                (!published || edits.state.value?.rejected(scope, source.copy) != true) }
             val preparing = rows.loading === source
             CatalogAction(if (preparing) "Loading song…" else label, if (link == null) SoundQIcon.Play else SoundQIcon.Arrow,
                 detail, !preparing && !loading && !busy) {
@@ -222,11 +227,11 @@ private class SourceLookup(val providers: Boolean)
                     else if (!openOriginal(context, link)) error = "Could not open source"
                 }
             }
-            if (source.canSave && shown.recording.trackId == null && source.match == CatalogMatch.Authorized)
+            if (published && source.canSave && shown.recording.trackId == null && source.match == CatalogMatch.Authorized)
                 CatalogAction("Keep", SoundQIcon.Plus, enabled = !busy && !loading) {
                     edits.keep(scope, shown.recording.withSource(source), current)
                 }
-            if (source.match != CatalogMatch.Owned) CatalogAction("Wrong version", SoundQIcon.Close, enabled = !busy && !loading) {
+            if (published && source.match != CatalogMatch.Owned) CatalogAction("Wrong version", SoundQIcon.Close, enabled = !busy && !loading) {
                 if (current()) { rows.clear(); retryProviders = false; edits.reject(scope, source, current) }
             }
         } }
@@ -245,6 +250,71 @@ private class SourceLookup(val providers: Boolean)
                 rows.clear()
                 loading = true
                 lookup = SourceLookup(providers = error == null || retryProviders)
+            }
+        }
+        if (visit != null && shown?.soulseekSearchId != null) key(visit, shown) {
+            PeerSearch(api.music, scope, visit, shown, !loading && !busy, active) {
+                loading = true
+                retryProviders = false
+                page = null
+                lookup = SourceLookup(providers = false)
+            }
+        }
+    }
+}
+
+private fun AudioFacts.description(context: Context): String? = listOfNotNull(
+    when (origin) { "youtube" -> "YouTube"; "soundcloud" -> "SoundCloud"; "catalog" -> "Catalog"; else -> null },
+    format?.uppercase(), durationMs?.let(::formatSongTime), bitrateKbps?.let { "$it kbps" },
+    sampleRateHz?.let { "$it Hz" }, bitDepth?.let { "$it-bit" },
+    sizeBytes?.let { Formatter.formatShortFileSize(context, it) },
+).joinToString(" · ").takeIf(String::isNotBlank)
+
+private sealed interface PeerResult {
+    data object Searching : PeerResult
+    data object Stale : PeerResult
+    data object Unavailable : PeerResult
+    class Found(val page: PeerListings) : PeerResult
+}
+
+@Composable private fun PeerSearch(music: MusicCatalog, scope: AccountScope, visit: EntityBrowseVisit,
+    sources: CatalogSources, enabled: Boolean, active: () -> Boolean, refresh: () -> Unit) {
+    val work = rememberCoroutineScope()
+    var result by remember { mutableStateOf<PeerResult?>(null) }
+    when (val state = result) {
+        PeerResult.Searching -> CatalogNotice("Searching Soulseek…")
+        PeerResult.Stale -> CatalogAction("Refresh sources", SoundQIcon.Search, "This search expired.", enabled) {
+            if (active() && result === state) refresh()
+        }
+        is PeerResult.Found -> {
+            val page = state.page
+            if (page.partial) CatalogNotice("Soulseek results are incomplete")
+            if (page.listings.isNotEmpty()) {
+                CatalogNotice("Soulseek · Reported by peers, not verified")
+                for (listing in page.listings) {
+                    Text(requireNotNull(listing.description(LocalContext.current)),
+                        Modifier.fillMaxWidth().mediaRowBottomRule().padding(SoundQ.spacing.gutter),
+                        style = SoundQ.typography.body)
+                }
+            } else if (!page.partial) CatalogNotice("No matches on Soulseek")
+        }
+        null, PeerResult.Unavailable -> {
+            if (state != null) CatalogNotice("Soulseek unavailable")
+            CatalogAction("Search Soulseek", SoundQIcon.Search, "Sends the artist and title to peers.", enabled) {
+                if (active() && result === state) {
+                    result = PeerResult.Searching
+                    work.launch {
+                        val next = try {
+                            PeerResult.Found(visit.read { calls, valid ->
+                                music.soulseek(scope, sources, calls) { valid() && active() }
+                            })
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (failure: FeatureFailure) {
+                            if (failure.status == 409) PeerResult.Stale else PeerResult.Unavailable
+                        } catch (_: Exception) { PeerResult.Unavailable }
+                        if (active()) result = next
+                    }
+                }
             }
         }
     }

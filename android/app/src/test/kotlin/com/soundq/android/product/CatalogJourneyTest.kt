@@ -528,6 +528,137 @@ class CatalogJourneyTest {
         tap("Beacon"); see("Keep"); assertEquals(1, routes.count { "/stream?" in it })
     }
 
+    @Test fun snapshotSearchWorksThroughAnOutageAndOnlyTheChosenCopyPlays() = withApp {
+        val sources = "/api/v1/catalog/recordings/$SONG/sources?indexRef=$snapshotRef"
+        val albumRef = "01" + snapshotRef.drop(2)
+        val album = JSONObject(ALBUM).put("indexRef", albumRef).toString()
+        val copies = OWNED.dropLast(1) + ""","audio":{"format":"mp3","origin":"youtube","durationMs":121000,"bitrateKbps":192}}""" +
+            "," + OWNED.replace(SECOND, COPY).replace(":11,", ":12,").dropLast(1) + ""","audio":{"format":"opus","durationMs":133000}}"""
+        val requests = CopyOnWriteArrayList<String>()
+        val bodies = CopyOnWriteArrayList<String>()
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests += request.target
+                return when (request.url.encodedPath.removePrefix("/api/v1")) {
+                    "/catalog/search" -> unpublishedIndex()
+                    "/discovery/catalog", "/discovery/search" -> MockResponse.Builder().code(503).build()
+                    "/catalog/source-search" -> catalogJSON(catalogPage(if (request.url.queryParameter("kind") == "song") snapshotSong else album))
+                    "/catalog/recordings/$SONG/sources" -> catalogJSON(eligible(copies, snapshotSong))
+                    "/catalog/recordings/$SONG/soulseek" -> {
+                        bodies += request.body!!.utf8()
+                        catalogJSON(peerPage())
+                    }
+                    else -> server.dispatch(request)
+                }
+            }
+        }
+        kept = true
+        tap("Discover"); see("Beacon Hill"); search("bea")
+        waitFor("live fallback attempted") { requests.any { "/discovery/search?" in it } }
+        see("Find recordings")
+        assertTrue(requests.none { "source-search" in it })
+        tap("Find recordings"); see("Beacon")
+        assertTrue(requests.none { "/sources" in it || "/offers" in it })
+        tap("Albums"); see("Beacon Hill"); assertTrue(requests.none { "/offers" in it })
+        tap("Beacon Hill"); see("Beacon archive")
+        assertEquals("/api/v1/catalog/release-groups/$GROUP/offers?indexRef=$albumRef", requests.single { "/offers" in it })
+        icon("Close Release results"); tap("Songs"); see("Beacon"); tap("Beacon")
+        see("Find more"); assertEquals(listOf(sources), requests.filter { "/sources" in it })
+        for (label in listOf("Play beyond Library", "Keep", "Wrong version", "Undo")) ui.onNodeWithText(label).assertDoesNotExist()
+        ui.onNodeWithText("YouTube · MP3 · 2:01 · 192 kbps").assertIsDisplayed()
+        ui.onNodeWithText("OPUS · 2:13").assertIsDisplayed()
+        tap("Find more"); see("Search Soulseek")
+        waitFor("explicit provider lookup") { requests.contains("$sources&lookup=providers") }
+        waitFor("enabled peer action") { ui.onAllNodes(hasText("Search Soulseek") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        see("Sends the artist and title to peers."); assertTrue(bodies.isEmpty())
+        tap("Search Soulseek"); see("Soulseek · Reported by peers, not verified")
+        ui.onNodeWithText("FLAC · 3:03 · 44100 Hz · 16-bit", substring = true).performScrollTo().assertIsDisplayed().assertHasNoClickAction()
+        assertEquals(listOf("""{"searchId":"$CREDIT","indexRef":"$snapshotRef"}"""), bodies.toList())
+        assertTrue(writes.isEmpty()); assertFalse(model.playback.value.isPlaying)
+        capture("recording-sources", dialog = true)
+        ui.onNodeWithText("YouTube · MP3 · 2:01 · 192 kbps").performScrollTo().performClick()
+        waitFor("selected Library copy") { model.playback.value.let { it.isPlaying && it.queue.singleOrNull()?.trackId == 11L } }
+        assertEquals(2, requests.count { "/catalog/source-search?" in it })
+        assertTrue(requests.none { "/stream?" in it }); assertEquals(1, bodies.size)
+    }
+
+    @Test fun publishedPeerSearchExpiresWithoutRetryAndNeverOutlivesItsVisit() = withApp {
+        val requests = CopyOnWriteArrayList<String>()
+        val held = CountDownLatch(1)
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.url.encodedPath.removePrefix("/api/v1")) {
+                    "/catalog/recordings/$SONG/sources" -> {
+                        requests += request.target
+                        catalogJSON(eligible(SOURCE, ENTRY))
+                    }
+                    "/catalog/recordings/$SONG/soulseek" -> {
+                        writes += request.body!!.utf8()
+                        when (writes.size) {
+                            1 -> MockResponse.Builder().code(409).build()
+                            2 -> MockResponse.Builder().code(503).build()
+                            3 -> { held.await(10, TimeUnit.SECONDS); catalogJSON(peerPage()) }
+                            4 -> catalogJSON(peerPage("").replace("false", "true"))
+                            else -> catalogJSON(peerPage(""))
+                        }
+                    }
+                    else -> server.dispatch(request)
+                }
+            }
+        }
+        tap("Discover"); see("Beacon Hill"); search("bea"); see("Beacon")
+        ui.onNodeWithText("Find recordings").assertDoesNotExist()
+        fun open() { icon("More for Beacon"); see("Search Soulseek"); see("Play full song") }
+        open(); see("Keep"); assertTrue(writes.isEmpty())
+        tap("Search Soulseek"); see("Refresh sources"); assertEquals(1, writes.size)
+        tap("Refresh sources"); see("Search Soulseek"); assertEquals(1, writes.size)
+        tap("Search Soulseek"); see("Soulseek unavailable"); see("Play full song")
+        ui.onNodeWithText("No matches on Soulseek").assertDoesNotExist()
+        try {
+            tap("Search Soulseek"); see("Searching Soulseek…"); waitFor("held peer search") { writes.size == 3 }
+            ui.onNodeWithText("Play full song").assertIsEnabled()
+            icon("Close Sources"); open()
+        } finally { held.countDown() }
+        tap("Search Soulseek"); see("Soulseek results are incomplete")
+        ui.onNodeWithText("No matches on Soulseek").assertDoesNotExist()
+        ui.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        ui.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        see("Search Soulseek"); assertEquals(4, writes.size)
+        ui.onNodeWithText("Soulseek results are incomplete").assertDoesNotExist()
+        tap("Search Soulseek"); see("No matches on Soulseek")
+        ui.onNodeWithText("FLAC", substring = true).assertDoesNotExist()
+        assertEquals(List(5) { """{"searchId":"$CREDIT"}""" }, writes.toList())
+        assertEquals(List(4) { "/api/v1/catalog/recordings/$SONG/sources" }, requests.toList())
+        ui.runOnIdle { app.graph.session.retire() }
+        waitFor("account retired") { ui.onAllNodesWithText("No matches on Soulseek").fetchSemanticsNodes().isEmpty() }
+    }
+
+    @Test fun recordingSearchWithoutOffersReturnsToTheSameDraft() = withApp {
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.url.encodedPath.removePrefix("/api/v1")) {
+                    "/catalog/search", "/catalog/releases" -> unpublishedIndex()
+                    "/catalog/source-search" -> {
+                        routes += request.target
+                        catalogJSON(JSONObject(catalogPage(snapshotSong)).put("offersEnabled", false).toString())
+                    }
+                    "/catalog/recordings/$SONG/sources" -> catalogJSON(catalogSources("", snapshotSong))
+                    else -> server.dispatch(request)
+                }
+            }
+        }
+        tap("Discover"); search("beacon")
+        see("Find recordings"); tap("Find recordings"); see("Beacon")
+        ui.onNodeWithText("Albums").assertDoesNotExist()
+        tap("Beacon"); see("No sources found")
+        ui.onNodeWithText("Search Soulseek").assertDoesNotExist()
+        icon("Close Sources"); icon("Back to Discover"); see("Find recordings")
+        ui.onNodeWithContentDescription("Music search query").assert(hasText("beacon"))
+        icon("Clear search"); ui.onNodeWithText("Find recordings").assertDoesNotExist()
+        assertEquals(1, routes.count { "source-search" in it })
+        assertTrue(routes.none { "/soulseek" in it || "/offers" in it })
+    }
+
     @Test fun retryInitialSourceFailureDoesNotContactProviders() = withApp {
         val path = "/api/v1/catalog/recordings/$SONG/sources"
         val reads = CopyOnWriteArrayList<String>()
