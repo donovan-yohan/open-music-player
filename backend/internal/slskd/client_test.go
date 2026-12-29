@@ -189,6 +189,30 @@ func TestCancellationAndAdmission(t *testing.T) {
 	d.check(t, "POST GET PUT DELETE")
 }
 
+func TestBusySearchStopsOnceAndReadsOnlyFinalPartialResults(t *testing.T) {
+	d := daemon{reply: func(w http.ResponseWriter, r *http.Request, id string, n int) {
+		switch n {
+		case 1, 2:
+			status(w, id, `"state":"InProgress","responseCount":1`)
+		case 3:
+			w.WriteHeader(200)
+		case 4:
+			status(w, id, `"state":"Completed, Cancelled","isComplete":true,"responses":[]`)
+		case 5:
+			status(w, id, strings.Replace(final, "TimedOut", "Cancelled", 1)+`,"responses":[{"files":[{"filename":"Test Band - One Song.mp3","size":7}]}]`)
+		case 6:
+			w.WriteHeader(204)
+		default:
+			t.Error("unbounded polling")
+		}
+	}}
+	got, partial, err := d.client(t).search(t.Context(), song(), 0)
+	if err != nil || !partial || len(got) != 1 || got[0].SizeBytes != 7 {
+		t.Fatalf("lost finalized listing: %+v, %v, %v", got, partial, err)
+	}
+	d.check(t, "POST GET PUT GET GET DELETE")
+}
+
 func TestSearchRefusals(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"bad creation ID", "POST PUT DELETE"},

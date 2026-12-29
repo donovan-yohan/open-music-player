@@ -114,7 +114,11 @@ type privateContext struct{ context.Context }
 
 func (privateContext) Value(any) any { return nil }
 
-func (c *Client) Search(ctx context.Context, song catalog.Record) (items []Listing, partial bool, err error) {
+func (c *Client) Search(ctx context.Context, song catalog.Record) ([]Listing, bool, error) {
+	return c.search(ctx, song, 6*time.Second)
+}
+
+func (c *Client) search(ctx context.Context, song catalog.Record, collect time.Duration) (items []Listing, partial bool, err error) {
 	if c == nil || c.transport == nil {
 		return []Listing{}, true, errUnavailable
 	}
@@ -144,10 +148,11 @@ func (c *Client) Search(ctx context.Context, song catalog.Record) (items []Listi
 		"responseLimit": responseLimit, "fileLimit": fileLimit,
 	})
 	own := "/" + id
-	finished := false
+	cutoff := time.Now().Add(collect)
+	finished, stopped := false, false
 	// StartAsync can persist the search even if POST fails or its reply is lost.
 	defer func() {
-		if !finished {
+		if !finished && !stopped {
 			c.cleanup(http.MethodPut, own)
 		}
 		if !c.cleanup(http.MethodDelete, own) {
@@ -176,6 +181,19 @@ func (c *Client) Search(ctx context.Context, song catalog.Record) (items []Listi
 			if status.IsComplete || !status.EndedAt.IsZero() {
 				return []Listing{}, true, errUnavailable
 			}
+			// The daemon resets its idle timer for every peer. Stop a busy
+			// search early enough to read its final responses before our deadline.
+			if !stopped && method == http.MethodGet && status.ResponseCount > 0 && !time.Now().Before(cutoff) {
+				stopped = true
+				if err := c.request(ctx, http.MethodPut, own, nil, nil); err != nil {
+					return []Listing{}, true, err
+				}
+			}
+		case "Completed, Cancelled":
+			if !stopped {
+				return []Listing{}, true, errUnavailable
+			}
+			fallthrough
 		case "Completed", "Completed, TimedOut", "Completed, ResponseLimitReached", "Completed, FileLimitReached":
 			// SearchService saves Completed before the final responses and EndedAt.
 			if finished && method == http.MethodGet {
@@ -185,7 +203,7 @@ func (c *Client) Search(ctx context.Context, song catalog.Record) (items []Listi
 				}
 				items, partial = listings(song, responses)
 				truncated := strings.HasSuffix(status.State, "LimitReached") || status.FileCount >= fileLimit || status.ResponseCount >= responseLimit
-				return items, partial || truncated, nil
+				return items, partial || truncated || stopped, nil
 			}
 		default:
 			return []Listing{}, true, errUnavailable
