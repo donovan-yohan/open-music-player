@@ -197,9 +197,9 @@ func TestBusySearchStopsOnceAndReadsOnlyFinalPartialResults(t *testing.T) {
 		case 3:
 			w.WriteHeader(200)
 		case 4:
-			status(w, id, `"state":"Completed, Cancelled","isComplete":true,"responses":[]`)
+			status(w, id, `"state":"Completed, `+canceledState+`","isComplete":true,"responses":[]`)
 		case 5:
-			status(w, id, strings.Replace(final, "TimedOut", "Cancelled", 1)+`,"responses":[{"files":[{"filename":"Test Band - One Song.mp3","size":7}]}]`)
+			status(w, id, strings.Replace(final, "TimedOut", canceledState, 1)+`,"responses":[{"files":[{"filename":"Test Band - One Song.mp3","size":7}]}]`)
 		case 6:
 			w.WriteHeader(204)
 		default:
@@ -224,7 +224,7 @@ func TestSearchRefusals(t *testing.T) {
 		{"oversize", "POST GET PUT DELETE"},
 		{"invalid JSON", "POST GET PUT DELETE"},
 		{"Errored", "POST GET DELETE"},
-		{"Cancelled", "POST GET DELETE"},
+		{canceledState, "POST GET DELETE"},
 		{"missing responses", "POST GET DELETE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -257,7 +257,7 @@ func TestSearchRefusals(t *testing.T) {
 						status(w, id, final+`,"responses":[]`+strings.Repeat(" ", 1<<20))
 					case "invalid JSON":
 						fmt.Fprint(w, key)
-					case "Errored", "Cancelled":
+					case "Errored", canceledState:
 						status(w, id, strings.Replace(final, "TimedOut", tc.name, 1)+`,"responses":[]`)
 					case "missing responses":
 						status(w, id, final)

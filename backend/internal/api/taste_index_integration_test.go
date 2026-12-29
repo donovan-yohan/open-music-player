@@ -45,7 +45,7 @@ func TestTasteIndexPrivatePicks(t *testing.T) {
 	future := catalogSong(artist.MBID, "Not yet")
 	future.ReleaseDate = now.AddDate(0, 0, 2).Format(time.DateOnly)
 	idx := tasteIndex(t, now, artist, known, old, fresh, future)
-	f.router.catalog.TasteIndex = idx
+	f.router.catalog.MetadataIndex = idx
 	p := profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"fixture artist","title":"Here","weight":88}]}`)
 	page := picksOf(t, f, f.account)
 	if page.Status != "ready" || page.Source != "index" || page.IndexAsOf == nil || !page.IndexAsOf.Equal(idx.Info().AsOf) || page.Revision != p.Revision {
@@ -98,13 +98,13 @@ func TestTasteIndexLooksPastMissingCredits(t *testing.T) {
 	songs = append(songs, taste.Song{Artist: "HE\u0301LICE", Title: "Known", Weight: 60})
 	profileOf(t, f, f.account, map[string]any{"revision": "none", "songs": songs})
 	now := time.Now().UTC()
-	f.router.catalog.TasteIndex = tasteIndex(t, now, artist, other, joint, old, mismatch)
+	f.router.catalog.MetadataIndex = tasteIndex(t, now, artist, other, joint, old, mismatch)
 	if page := picksOf(t, f, f.account); len(page.Songs) != 1 || page.Songs[0].MBID != old.MBID {
 		t.Fatalf("missed a unique artist or accepted a conflicting credit: %+v", page)
 	}
 	for _, name := range []string{"Hélice", "Helice"} {
 		other.Title = name
-		f.router.catalog.TasteIndex = tasteIndex(t, now, artist, other, old)
+		f.router.catalog.MetadataIndex = tasteIndex(t, now, artist, other, old)
 		if page := picksOf(t, f, f.account); page.Status != "no_catalog" || len(provider.matches)+provider.feeds != 0 {
 			t.Fatal(page)
 		}
@@ -121,21 +121,21 @@ func TestTasteIndexAgeAndReadFailures(t *testing.T) {
 	old.ReleaseDate = "2001-04-01"
 	recent.ReleaseDate = now.AddDate(0, 0, -15).Format(time.DateOnly)
 	stale := tasteIndex(t, now.AddDate(0, 0, -7), artist, recent, old)
-	f.router.catalog.TasteIndex = stale
+	f.router.catalog.MetadataIndex = stale
 	page := picksOf(t, f, f.account)
 	if page.IndexAsOf == nil || !page.IndexAsOf.Equal(stale.Info().AsOf) || len(page.Releases) != 0 || len(page.Songs) != 1 || page.Songs[0].MBID != old.MBID {
 		t.Fatal(page)
 	}
-	f.router.catalog.TasteIndex = tasteIndex(t, now.AddDate(0, 0, -7), artist, recent)
+	f.router.catalog.MetadataIndex = tasteIndex(t, now.AddDate(0, 0, -7), artist, recent)
 	if page = picksOf(t, f, f.account); page.Status != "no_catalog" || page.IndexAsOf != nil {
 		t.Fatal(page)
 	}
-	f.router.catalog.TasteIndex = tasteIndex(t, now.Add(2*time.Hour), artist, old)
+	f.router.catalog.MetadataIndex = tasteIndex(t, now.Add(2*time.Hour), artist, old)
 	tasteRequest(t, f, f.account, picksPath, nil, 503)
 	if err := stale.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f.router.catalog.TasteIndex = stale
+	f.router.catalog.MetadataIndex = stale
 	tasteRequest(t, f, f.account, picksPath, nil, 503)
 	if len(provider.matches)+provider.feeds != 0 {
 		t.Fatal("index failure sent a provider request")
@@ -149,7 +149,7 @@ func TestTasteIndexRespectsRevisionConsentAndPublication(t *testing.T) {
 	song := catalogSong(artist.MBID, "Local")
 	song.Artist = artist.Title
 	idx := tasteIndex(t, time.Now().UTC(), artist, song)
-	f.router.catalog.TasteIndex = idx
+	f.router.catalog.MetadataIndex = idx
 	p := profileOf(t, f, f.account, tasteReview)
 	read := func() taste.Profile {
 		t.Helper()

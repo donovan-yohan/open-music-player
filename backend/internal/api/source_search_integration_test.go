@@ -13,6 +13,7 @@ import (
 
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/catalog/catalogtest"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/slskd"
 )
@@ -37,7 +38,7 @@ func TestSourceSearchWithoutPublication(t *testing.T) {
 	web, offers, peers := 0, 0, 0
 	accounts := map[uuid.UUID]bool{}
 	f := newCatalogFixture(t, CatalogOptions{
-		SourceIndex: sourceIndex(t, song, album),
+		MetadataIndex: sourceIndex(t, song, album),
 		Lookup: func(_ context.Context, record catalog.Record) ([]catalog.Source, bool) {
 			web++
 			if record.MBID != song.MBID || record.Title != song.Title {
@@ -200,6 +201,59 @@ func TestPeerListingAdmissionAndFreshness(t *testing.T) {
 	f.count("user_library", 0)
 	f.count("download_jobs", 0)
 	f.count("catalog_grants", 0)
+}
+
+func TestSourceSearchKeepsPrivatePicksLocal(t *testing.T) {
+	artist := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: "Fixture Artist", MBID: uuid.NewString()}}
+	song := catalogSong(artist.MBID, "Copper Sky")
+	song.ReleaseDate = "2016-01-01"
+	accounts := map[uuid.UUID]bool{}
+	peerCalls := 0
+	f := newCatalogFixture(t, CatalogOptions{
+		MetadataIndex: sourceIndex(t, artist, song), PeerAccounts: accounts,
+		PeerSearch: func(_ context.Context, record catalog.Record) ([]slskd.Listing, bool, error) {
+			peerCalls++
+			if record.MBID != song.MBID || record.Title != song.Title || record.Artist != song.Artist {
+				t.Fatal("forwarded private history instead of the selected public credit")
+			}
+			return nil, false, nil
+		},
+		Lookup: func(context.Context, catalog.Record) ([]catalog.Source, bool) {
+			t.Fatal("personal picks dispatched a web search")
+			return nil, false
+		},
+		Offers: func(context.Context, string, string) ([]ReleaseOffer, bool, error) {
+			t.Fatal("personal picks dispatched a release search")
+			return nil, false, nil
+		},
+	})
+	accounts[f.account] = true
+	provider := &tasteProvider{artist: uuid.New()}
+	f.router.catalog.TasteOnline = discovery.NewTasteService(f.db, provider)
+	before := profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"fixture artist","title":"Private reference","weight":88}]}`)
+	page := picksOf(t, f, f.account)
+	if page.Source != "index" || len(page.Songs) != 1 || page.Songs[0].MBID != song.MBID || page.Songs[0].IndexRef != "" || page.Songs[0].SourceID != "" {
+		t.Fatal("a private suggestion must remain metadata only", page)
+	}
+	var public catalog.Page
+	f.request(f.account, "source-search?kind=song&q=Copper", nil, 200, &public)
+	if len(public.Results) != 1 {
+		t.Fatal("missing manual local result")
+	}
+	path := "recordings/" + song.MBID + "/"
+	ref := public.Results[0].IndexRef
+	var choices catalog.Sources
+	f.request(f.account, path+"sources?indexRef="+ref, nil, 200, &choices)
+	if peerCalls != 0 {
+		t.Fatal("passive read disclosed a search")
+	}
+	f.request(f.account, path+"soulseek", map[string]string{"searchId": choices.SoulseekSearchID, "indexRef": ref}, 200, nil)
+	after := profileOf(t, f, f.account, nil)
+	if peerCalls != 1 || after.Revision != before.Revision || after.Online != 0 || !before.CanMatch || !after.CanMatch || len(provider.matches)+provider.feeds != 0 {
+		t.Fatal("explicit search changed taste or online matching consent")
+	}
+	f.count("download_jobs", 0)
+	f.count("user_library", 0)
 }
 
 func TestSourceSearchDisabledByDefault(t *testing.T) {

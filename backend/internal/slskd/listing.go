@@ -6,9 +6,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/textfold"
-	"golang.org/x/text/unicode/norm"
 )
 
 // Listing contains comparable audio facts, never a peer or file locator.

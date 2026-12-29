@@ -29,11 +29,10 @@ const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
 
 type CatalogOptions struct {
 	Repository             *db.CatalogRepository
-	SourceIndex            *metadataindex.Index
+	MetadataIndex          *metadataindex.Index
 	PeerAccounts           map[uuid.UUID]bool
 	PeerSearch             func(context.Context, catalog.Record) ([]slskd.Listing, bool, error)
 	TasteOnline            *discovery.TasteService
-	TasteIndex             *metadataindex.Index
 	Objects                catalog.AudioStore
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
@@ -100,7 +99,7 @@ func (r *Router) registerCatalog() {
 			}
 			result, err := action(w, req, user.UserID)
 			if err != nil {
-				if discoveryPage && errors.Is(err, catalog.ErrUnpublished) && h.SourceIndex != nil {
+				if discoveryPage && errors.Is(err, catalog.ErrUnpublished) && h.MetadataIndex != nil {
 					advertiseSource(w, "recordings")
 				}
 				catalogError(w, err)

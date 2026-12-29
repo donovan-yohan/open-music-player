@@ -15,7 +15,7 @@ import (
 // The local snapshot is an alternative to a missing publication, never to a
 // storage failure or a missing entry within an active publication.
 func (h *CatalogHandlers) checkSourceIndex(ctx context.Context) error {
-	if h.SourceIndex == nil {
+	if h.MetadataIndex == nil {
 		return catalog.ErrNotFound
 	}
 	_, err := h.Repository.Publication(ctx)
@@ -43,7 +43,7 @@ func (h *CatalogHandlers) sourceSearch(_ http.ResponseWriter, r *http.Request, _
 	if err := h.checkSourceIndex(r.Context()); err != nil {
 		return nil, err
 	}
-	page, err := h.SourceIndex.SourceSearch(r.Context(), s.Kind, s.Text, s.Limit, s.Offset)
+	page, err := h.MetadataIndex.SourceSearch(r.Context(), s.Kind, s.Text, s.Limit, s.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -56,10 +56,10 @@ func (h *CatalogHandlers) sourceRecord(ctx context.Context, kind, mbid, ref stri
 	if ref == "" {
 		return h.Repository.Record(ctx, kind, mbid)
 	}
-	if h.SourceIndex == nil {
+	if h.MetadataIndex == nil {
 		return catalog.Record{}, catalog.ErrChanged
 	}
-	item, err := h.SourceIndex.SourceRecord(ctx, kind, mbid, ref)
+	item, err := h.MetadataIndex.SourceRecord(ctx, kind, mbid, ref)
 	if err != nil {
 		return catalog.Record{}, err
 	}

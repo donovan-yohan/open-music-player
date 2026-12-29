@@ -19,9 +19,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/openmusicplayer/backend/internal/catalog"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
 )
+
+const canceledState = "Cancelled" //nolint:misspell // slskd wire value
 
 // Share one Client across all accounts to enforce admission through cleanup.
 type Client struct {
@@ -189,7 +192,7 @@ func (c *Client) search(ctx context.Context, song catalog.Record, collect time.D
 					return []Listing{}, true, err
 				}
 			}
-		case "Completed, Cancelled":
+		case "Completed, " + canceledState:
 			if !stopped {
 				return []Listing{}, true, errUnavailable
 			}
