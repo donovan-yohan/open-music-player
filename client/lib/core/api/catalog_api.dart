@@ -17,6 +17,7 @@ import 'catalog_fetch.dart'
 part 'catalog_models.dart';
 part 'catalog_audio.dart';
 part 'podcast_api.dart';
+part 'taste_api.dart';
 
 /// One authenticated lifetime. Keep only the last disposition so already open
 /// lists and the listening bar can update without re-running a search.

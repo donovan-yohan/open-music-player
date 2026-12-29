@@ -90,8 +90,11 @@ class ApiClient {
               followRedirects: catalogRequest ? false : followRedirects,
               receiveDataWhenStatusError: catalogRequest ? false : null,
               validateStatus: catalogRequest &&
-                      method == 'GET' &&
-                      (path == '/catalog/search' || path == '/catalog/releases')
+                      ((method == 'GET' &&
+                              (path == '/catalog/search' ||
+                                  path == '/catalog/releases')) ||
+                          (method == 'POST' &&
+                              path == '/catalog/recommendations'))
                   ? (status) => status == 200 || status == 404
                   : null,
               extra: extra));
