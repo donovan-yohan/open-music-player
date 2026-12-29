@@ -349,7 +349,7 @@ void main() {
             ]
           });
         }
-        if (o.path == '/playlists/14/tracks') {
+        if (o.path == '/playlists/14/private-tracks') {
           tracks.addAll((o.data['trackIds'] as List).cast<int>());
           if (!confirmed) tracks.add(18);
           return jsonReply({
@@ -398,7 +398,7 @@ void main() {
           ]
         });
       }
-      if (o.path == '/playlists/14/tracks') {
+      if (o.path == '/playlists/14/private-tracks') {
         tracks.addAll((o.data['trackIds'] as List).cast<int>());
         return jsonReply({
           'added': [7],
@@ -423,4 +423,71 @@ void main() {
       await finish(tester, f);
     }
   }, variant: _mac);
+
+  for (final starter in [true, false]) {
+    testWidgets(
+        '${starter ? 'Starter' : 'Song radio'} Add stops when another device publishes the playlist',
+        (tester) async {
+      final tracks = [if (!starter) 16];
+      var published = false;
+      const song = {
+        'id': 17,
+        'title': 'Ridge',
+        'artist': 'Circuit',
+        'durationMs': 45000
+      };
+      final f = CatalogPlaybackFixture(override: (o) {
+        if (o.path == '/playlists/14') {
+          return jsonReply(playlistDetail(tracks: tracks, public: published));
+        }
+        if (o.path == '/catalog/recommendations') return oldCatalogRoute();
+        if (o.path == '/me/discovery/starters') {
+          return jsonReply({
+            'tracks': [song]
+          });
+        }
+        if (o.path == '/radio/recommendations') {
+          return jsonReply({
+            'algorithmVersion': 'owned-radio-${o.data['mode']}-v2',
+            'recommendations': [
+              {'reason': 'close_tempo', 'bpm': 125, 'track': song}
+            ]
+          });
+        }
+        if (o.path == '/playlists/14/private-tracks' && published) {
+          return jsonReply({'code': 'FORBIDDEN'}, 403);
+        }
+        if (o.path == '/playlists/14/tracks' ||
+            o.path == '/playlists/14/private-tracks') {
+          final added = (o.data['trackIds'] as List).cast<int>();
+          tracks.addAll(added);
+          return jsonReply({'added': added, 'skipped': []});
+        }
+        return null;
+      });
+      await mount(tester, f, playlist: true);
+      try {
+        await tap(
+            tester, find.text(starter ? 'Recommended songs' : 'Song radio'));
+        expect(find.text('Ridge'), findsOneWidget);
+        final before = f.wire.requests.length;
+        published = true;
+        await tap(tester, find.text(starter ? 'Add' : 'Add to playlist'));
+        expect(tracks, [if (!starter) 16]);
+        final write = f.wire.requests.skip(before).single;
+        expect(write.method, 'POST');
+        expect(write.path, '/playlists/14/private-tracks');
+        expect(write.data, {
+          'trackIds': [17]
+        });
+        expect(find.text('Could not add to this playlist. Try again.'),
+            findsOneWidget);
+        expect(find.textContaining('Added to'), findsNothing);
+        expect(find.text('Track 17'), findsNothing);
+        expect(find.text('Ridge'), findsOneWidget);
+      } finally {
+        await finish(tester, f);
+      }
+    }, variant: _mac);
+  }
 }

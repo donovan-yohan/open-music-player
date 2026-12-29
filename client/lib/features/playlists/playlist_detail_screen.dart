@@ -770,7 +770,9 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
   /// match and a library pick surface the backend's added/skipped report —
   /// and reload the list behind it — identically.
   Future<void> _addTracksToPlaylist(List<int> trackIds,
-      {bool undo = false, bool Function()? continueMix}) async {
+      {bool undo = false,
+      bool privateOnly = false,
+      bool Function()? continueMix}) async {
     final scope = _detailScope;
     // Radio admission requires the exact snapshot. Once sent, the write still
     // needs a readback after a reorder or edit replaces that snapshot.
@@ -780,8 +782,11 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     final messenger = ScaffoldMessenger.of(context);
     final playlistName = _playlistDisplayName;
     try {
-      final result = await _api.inAuthSession(
-          scope, () => _playlistService.addTracks(_playlistId, trackIds));
+      final add = privateOnly
+          ? _playlistService.addPrivateTracks
+          : _playlistService.addTracks;
+      final result =
+          await _api.inAuthSession(scope, () => add(_playlistId, trackIds));
       if (!current()) return;
       if (!undo || (result.hasSkipped && !result.hasAdded)) {
         messenger.showSnackBar(
@@ -1471,6 +1476,7 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
       setState(() => _addingRadioTrack = id);
       try {
         await _addTracksToPlaylist([id],
+            privateOnly: true,
             continueMix:
                 supportsTakeout && mode == SongRadioMode.mix ? current : null);
       } finally {
