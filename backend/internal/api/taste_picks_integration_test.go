@@ -130,6 +130,33 @@ func TestTastePicksNormalizeArtistCreditsBeforeSeedLookup(t *testing.T) {
 	}
 }
 
+func TestTastePicksResolveCreditCaseBeforeChoosingAnArtist(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	seed := catalogSong(uuid.NewString(), "Mirror")
+	other := catalogSong(uuid.NewString(), "Mirror")
+	seed.Artist, other.Artist = "élan", "Élan"
+	pick := catalogSong(seed.ArtistMBIDs[0], "Storm")
+	pick.Artist = seed.Artist
+	// This credit shares search terms, not the imported artist's exact key.
+	unaccented := catalogSong(uuid.NewString(), "Mirror")
+	unaccented.Artist = "Elan"
+	rows := []catalog.Record{seed, pick, unaccented}
+	for range 10 {
+		unrelated := catalogSong(uuid.NewString(), "Mirror")
+		unrelated.Weight = 100
+		rows = append(rows, unrelated)
+	}
+	f.importRows(0, 1, rows...)
+	profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"Élan","title":"Mirror","weight":65}]}`)
+	if p := picksOf(t, f, f.account); len(p.Songs) != 1 || p.Songs[0].MBID != pick.MBID {
+		t.Fatalf("lost a unique credit among unrelated artists: %+v", p)
+	}
+	f.importRows(1, 2, other)
+	if p := picksOf(t, f, f.account); p.Status != "empty" || len(p.Songs)+len(p.Releases) != 0 {
+		t.Fatalf("picked a namesake after a case-only credit change: %+v", p)
+	}
+}
+
 func TestTastePicksRefuseTruncatedFoldedTitleMatches(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})
 	artist := uuid.NewString()

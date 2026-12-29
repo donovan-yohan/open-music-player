@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,22 +22,23 @@ const maxSeedRecordings = 8
 // only exact titles and credits count. Don't pick an edition when several fit.
 func tasteSeeds(ctx context.Context, tx *sql.Tx, index taste.Index, excluded, blocked []string) ([]catalog.Seed, error) {
 	artists := index.Artists[:min(32, len(index.Artists))]
-	var titles, names, credits []string
+	var titles, names, creditTerms []string
 	for _, a := range artists {
 		title, _ := (catalog.Record{Identity: catalog.Identity{Title: a.Sample.Title}}).Keys()
-		name, _ := (catalog.Record{Identity: catalog.Identity{Title: a.Sample.Artist}}).Keys()
+		name, terms := (catalog.Record{Identity: catalog.Identity{Title: a.Sample.Artist}}).Keys()
 		titles = append(titles, title)
 		names = append(names, name)
-		credits = append(credits, taste.Key(a.Sample.Artist))
+		creditTerms = append(creditTerms, strings.Join(terms, " "))
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.n-1,m.record FROM unnest($1::text[],$2::text[],$3::text[]) WITH ORDINALITY a(title,name,credit,n)
+	// The importer builds terms with the same Go fold. PostgreSQL lower() can
+	// discard a namesake under LC_CTYPE=C before resolveTasteSeed sees it.
+	rows, err := tx.QueryContext(ctx, `SELECT a.n-1,m.record FROM unnest($1::text[],$2::text[],$3::text[]) WITH ORDINALITY a(title,name,credit_terms,n)
  CROSS JOIN LATERAL (
   (SELECT record FROM catalog_entries WHERE kind='song' AND title_key=a.title
-    AND lower(normalize(btrim(regexp_replace(record->>'artist',
-      '[[:space:]\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+',' ','g'))))=a.credit
+    AND tsvector_to_array(terms) @> string_to_array(a.credit_terms,' ')
     ORDER BY weight DESC,mbid LIMIT $4)
   UNION ALL (SELECT record FROM catalog_entries WHERE kind='artist' AND title_key=a.name ORDER BY weight DESC,mbid LIMIT 2)
- ) m`, pq.Array(titles), pq.Array(names), pq.Array(credits), maxSeedRecordings+1)
+ ) m`, pq.Array(titles), pq.Array(names), pq.Array(creditTerms), maxSeedRecordings+1)
 	if err != nil {
 		return nil, fmt.Errorf("query taste seeds: %w", err)
 	}
