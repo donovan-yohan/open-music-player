@@ -29,6 +29,8 @@ class _MusicPreferences extends StatefulWidget {
 
 enum _Confirm { match, remove }
 
+enum _Write { save, match, withdraw }
+
 class _MusicPreferencesState extends State<_MusicPreferences> {
   TasteProfile? _profile;
   TakeoutRead? _picker;
@@ -36,10 +38,11 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
   CancelToken? _read;
   _Confirm? _confirm;
   String? _message;
-  bool _writing = false, _retired = false;
+  _Write? _writing;
+  bool _retired = false;
 
   bool get _active => mounted && !_retired && widget.api.isCurrent;
-  bool get _busy => _writing || _picker != null || _read != null;
+  bool get _busy => _writing != null || _picker != null || _read != null;
 
   @override
   void initState() {
@@ -78,20 +81,41 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
   Future<void> _load() async {
     if (!_active || _busy) return;
     final request = CancelToken();
+    final started = widget.api.pendingArtistMatch;
     setState(() {
+      _profile = null;
       _read = request;
       _message = null;
     });
     try {
       final saved = await widget.api.taste(cancel: request);
-      if (_active) setState(() => _profile = saved);
+      if (!_active) return;
+      // Reopening Settings can race an already dispatched search. Let the
+      // listener stop it, then read back the result rather than sending again.
+      final pending = widget.api.pendingArtistMatch ?? started;
+      final matching = pending != null && pending.revision == saved.revision;
+      setState(() {
+        _profile = saved;
+        _read = null;
+        if (matching) _writing = _Write.match;
+      });
+      if (matching) {
+        await pending.settled;
+        if (!_active ||
+            !identical(_profile, saved) ||
+            _writing != _Write.match) {
+          return;
+        }
+        _writing = null;
+        await _load();
+      }
     } catch (error) {
       if (!_active) return;
       setState(() => _message = error is ApiException && error.statusCode == 404
           ? 'Update your SoundQ server to import YouTube Music preferences.'
           : 'Could not load your preferences. Check your connection and try again.');
     } finally {
-      if (_active) setState(() => _read = null);
+      if (_active && identical(_read, request)) setState(() => _read = null);
     }
   }
 
@@ -132,13 +156,19 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
   }
 
   Future<void> _write(
-      TasteProfile profile,
-      Future<TasteProfile> Function(bool Function()) send,
-      String? success) async {
-    bool current() => _active && identical(_profile, profile);
-    if (!current() || _busy) return;
+    TasteProfile profile,
+    Future<TasteProfile> Function(bool Function()) send,
+    String? success, {
+    _Write action = _Write.save,
+  }) async {
+    final stopping = action == _Write.withdraw && _writing == _Write.match;
+    if (!_active || !identical(_profile, profile) || (_busy && !stopping)) {
+      return;
+    }
+    bool current() =>
+        _active && identical(_profile, profile) && _writing == action;
     setState(() {
-      _writing = true;
+      _writing = action;
       _draft = null;
       _confirm = null;
       _message = null;
@@ -147,6 +177,7 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
       final updated = await send(current);
       if (!current()) return;
       setState(() {
+        _writing = null;
         _profile = updated;
         _message = success ??
             (updated.onlineArtistCount == 0
@@ -158,15 +189,20 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
       // A lost acknowledgement is not permission to repeat a write, especially
       // a lookup. Read the server's revision before offering another action.
       setState(() {
+        _writing = null;
         _profile = null;
-        _message = error is ApiException && error.statusCode == 409
+        _message = !stopping && error is ApiException && error.statusCode == 409
             ? 'Your preferences changed on another device. Check the latest import before trying again.'
             : 'Could not confirm the change. Check your saved preferences before trying again.';
       });
-    } finally {
-      if (_active) setState(() => _writing = false);
     }
   }
+
+  Future<void> _withdraw(TasteProfile profile) => _write(
+      profile,
+      (current) => profile.match(false, current: current),
+      'Artist matching is off.',
+      action: _Write.withdraw);
 
   Future<void> _openTakeout() async {
     try {
@@ -202,15 +238,21 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
       return const Text(
           'Your session changed. Reopen YouTube Music from Settings.');
     }
+    final profile = _profile;
     if (_busy) {
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const LinearProgressIndicator(),
         const SizedBox(height: 16),
-        Text(_writing
-            ? 'Saving preferences…'
-            : _read != null
-                ? 'Checking preferences…'
-                : 'Reading the export on this Mac…'),
+        Text(switch (_writing) {
+          _Write.match => 'Matching artists…',
+          _Write.save || _Write.withdraw => 'Saving preferences…',
+          null when _read != null => 'Checking preferences…',
+          null => 'Reading the export on this Mac…',
+        }),
+        if (_writing == _Write.match && profile != null)
+          TextButton(
+              onPressed: () => _withdraw(profile),
+              child: const Text('Turn off matching')),
         if (_picker case final picker?)
           TextButton(
               onPressed: () {
@@ -220,7 +262,6 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
               child: const Text('Cancel')),
       ]);
     }
-    final profile = _profile;
     final draft = _draft;
     if (draft != null && profile != null) {
       void cancel() => setState(() => _draft = null);
@@ -332,10 +373,7 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
             child: TextButton(
               onPressed: linked == 0
                   ? () => _ask(_Confirm.match)
-                  : () => _write(
-                      profile,
-                      (current) => profile.match(false, current: current),
-                      'Artist matching is off.'),
+                  : () => _withdraw(profile),
               child: Text(
                   linked == 0 ? 'Review artist matching' : 'Turn off matching'),
             )),
@@ -388,7 +426,8 @@ class _MusicPreferencesState extends State<_MusicPreferences> {
                     : _write(
                         profile,
                         (current) => profile.match(true, current: current),
-                        null),
+                        null,
+                        action: _Write.match),
                 child: Text(remove ? 'Confirm removal' : 'Match artists')),
           ]),
     ];

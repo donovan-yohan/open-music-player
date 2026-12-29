@@ -126,6 +126,88 @@ void main() {
     expect(wire.requests, hasLength(2));
   });
 
+  test('only online discovery requests allow the full 15s server budget',
+      () async {
+    final wire = CatalogWire((o) {
+      if (o.path == '/me/discovery/picks') {
+        return jsonReply({
+          'revision': nextId,
+          'status': 'empty',
+          'source': 'musicbrainz',
+          'songs': [],
+          'releases': []
+        });
+      }
+      return jsonReply(o.method == 'GET'
+          ? status(revision: songId, saved: true, canMatch: true)
+          : status(revision: nextId, saved: true, linked: 1));
+    });
+    final api = CatalogApi(wire.api);
+    final profile = await api.taste();
+    await profile.match(true, current: () => true);
+    await api.personalPicks();
+    expect(wire.requests.first.receiveTimeout, const Duration(seconds: 10));
+    for (final request in wire.requests.skip(1)) {
+      expect(request.receiveTimeout, greaterThan(const Duration(seconds: 15)),
+          reason: request.path);
+      expect(request.receiveTimeout,
+          lessThanOrEqualTo(const Duration(seconds: 30)));
+    }
+  });
+
+  test('removal retires only the old read, never the next pending picks',
+      () async {
+    final old = Completer<void>(), fresh = Completer<void>();
+    final first = Completer<void>(), second = Completer<void>();
+    final wire = CatalogWire((o) async {
+      if (o.path == '/me/discovery/taste') {
+        return jsonReply(o.method == 'GET'
+            ? status(revision: songId, saved: true)
+            : status(revision: nextId));
+      }
+      if (!first.isCompleted) {
+        first.complete();
+        await old.future;
+        return jsonReply({
+          'revision': songId,
+          'source': 'catalog',
+          'status': 'ready',
+          'songs': [song()],
+          'releases': []
+        });
+      }
+      second.complete();
+      await fresh.future;
+      return jsonReply({
+        'revision': nextId,
+        'source': 'none',
+        'status': 'no_profile',
+        'songs': [],
+        'releases': []
+      });
+    });
+    final api = CatalogApi(wire.api);
+    final profile = await api.taste();
+    final retired = expectLater(api.personalPicks(), throwsStateError);
+    await first.future;
+    await profile.remove(current: () => true);
+    // The server can have admitted the read after committing the change but
+    // before the response arrived. Ignore its result without cancelling it.
+    final reads = wire.requests.where((o) => o.path.endsWith('/picks'));
+    expect(reads.single.cancelToken!.isCancelled, isFalse);
+    final pending = api.personalPicks();
+    await second.future;
+    old.complete();
+    await retired;
+    final joined = api.personalPicks();
+    fresh.complete();
+    for (final picks in await Future.wait([pending, joined])) {
+      expect(picks.status, PickStatus.noProfile);
+      expect(picks.songs, isEmpty);
+    }
+    expect(reads, hasLength(2));
+  });
+
   test('a delayed pick never crosses a session boundary', () async {
     final started = Completer<void>(), resume = Completer<void>();
     final wire = CatalogWire((o) async {

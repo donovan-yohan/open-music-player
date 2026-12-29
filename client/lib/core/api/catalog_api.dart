@@ -52,6 +52,8 @@ final class CatalogApi {
       error.errorCode == 'CATALOG_NOT_PUBLISHED';
 
   final changes = ValueNotifier<CatalogChange?>(null);
+  ({Object owner, Future<PersonalPicks> result})? _picksRead;
+  ({String revision, Future<void> settled})? _artistMatch;
   final _podcastsConfigured = ValueNotifier(false);
   ValueListenable<bool> get podcastsConfigured => _podcastsConfigured;
   final _writing = <String>{};
@@ -145,7 +147,11 @@ final class CatalogApi {
           responseType: ResponseType.stream,
           catalogRequest: true,
           boundedStream: download,
-          receiveTimeout: download ? transferBudget : null,
+          receiveTimeout: switch (path) {
+            // The server can spend 15 seconds on paced MusicBrainz requests.
+            _picksPath || _matchPath => const Duration(seconds: 20),
+            _ => download ? transferBudget : null,
+          },
           stillCurrent: active,
           guardAuthRefresh: true,
           retryAuthentication: !write);

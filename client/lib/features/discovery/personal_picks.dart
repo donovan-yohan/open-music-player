@@ -1,4 +1,3 @@
-import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 
 import '../../core/api/api_client.dart';
@@ -26,11 +25,10 @@ class PersonalPicksSection extends StatefulWidget {
 
 class _PersonalPicksSectionState extends State<PersonalPicksSection>
     with AutomaticKeepAliveClientMixin {
-  CancelToken? _request;
+  bool _loading = false;
   PersonalPicks? _picks;
   bool _unsupported = false;
   final _expanded = <String>{};
-  final _edits = <String, CatalogChange>{};
   bool get _active => mounted && widget.current() && widget.api.isCurrent;
   @override
   bool get wantKeepAlive => true;
@@ -45,14 +43,12 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   @override
   void dispose() {
     widget.api.changes.removeListener(_applyChange);
-    _request?.cancel();
     super.dispose();
   }
 
   void _applyChange() {
     final change = widget.api.changes.value;
     if (!_active || change == null) return;
-    if (_request != null) _edits[change.entry.mbid] = change;
     if (_picks case final picks?) {
       for (final rows in [picks.songs, picks.releases]) {
         final i =
@@ -63,31 +59,21 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   }
 
   Future<void> _load() async {
-    if (!_active || _request != null) return;
-    final request = CancelToken();
+    if (!_active || _loading) return;
     setState(() {
-      _request = request;
+      _loading = true;
       _picks = null;
       _expanded.clear();
     });
     try {
-      final picks = await widget.api.personalPicks(cancel: request);
-      if (!_active) return;
-      for (final rows in [picks.songs, picks.releases]) {
-        for (var i = 0; i < rows.length; i++) {
-          if (_edits[rows[i].mbid] case final change?) {
-            rows[i] = rows[i].withDisposition(change);
-          }
-        }
-      }
-      setState(() => _picks = picks);
+      final picks = await widget.api.personalPicks();
+      if (_active) setState(() => _picks = picks);
     } catch (error) {
       if (_active && error is ApiException && error.statusCode == 404) {
         _unsupported = true;
       }
     } finally {
-      _edits.clear();
-      if (mounted) setState(() => _request = null);
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -101,7 +87,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   Widget build(BuildContext context) {
     super.build(context);
     if (!_active || _unsupported) return const SizedBox.shrink();
-    if (_request != null) {
+    if (_loading) {
       return const CatalogNotice('Checking recommendations…');
     }
     final picks = _picks;

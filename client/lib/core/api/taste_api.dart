@@ -1,6 +1,8 @@
 part of 'catalog_api.dart';
 
 const _tastePath = '/me/discovery/taste';
+const _matchPath = '$_tastePath/match';
+const _picksPath = '/me/discovery/picks';
 
 /// This is the entire projection allowed to leave the Mac after review.
 final class TasteSong {
@@ -102,22 +104,38 @@ final class TasteProfile {
 
   Future<TasteProfile> match(bool enabled,
       {required bool Function() current}) async {
-    _api._check(enabled ? canMatch : songCount > 0);
-    final updated =
-        await _write('$_tastePath/match', {'enabled': enabled}, current);
-    if (!_sameSelection(updated) ||
-        updated.revision == revision ||
-        (!enabled && updated.onlineArtistCount != 0)) {
-      _invalid();
+    _api._check(enabled
+        ? canMatch && _api._artistMatch?.revision != revision
+        : songCount > 0);
+    final lookup = enabled ? Completer<void>() : null;
+    if (lookup != null) {
+      _api._artistMatch = (revision: revision, settled: lookup.future);
     }
-    return updated;
+    try {
+      final updated = await _write(_matchPath, {'enabled': enabled}, current);
+      if (!_sameSelection(updated) ||
+          updated.revision == revision ||
+          (!enabled && updated.onlineArtistCount != 0)) {
+        _invalid();
+      }
+      return updated;
+    } finally {
+      if (lookup != null) {
+        if (identical(_api._artistMatch?.settled, lookup.future)) {
+          _api._artistMatch = null;
+        }
+        lookup.complete();
+      }
+    }
   }
 
   Future<TasteProfile> _write(
       String path, Map<String, Object> fields, bool Function() current) async {
     final data = await _api._json(path,
         current: current, write: true, body: {'revision': revision, ...fields});
-    return TasteProfile._(_api, data);
+    final updated = TasteProfile._(_api, data);
+    if (updated.revision != revision) _api._picksRead = null;
+    return updated;
   }
 }
 
@@ -135,11 +153,40 @@ typedef PersonalPicks = ({
 typedef LibraryStarter = ({int id, String title, String artist});
 
 extension PersonalDiscovery on CatalogApi {
+  ({String revision, Future<void> settled})? get pendingArtistMatch =>
+      isCurrent ? _artistMatch : null;
+
   Future<TasteProfile> taste({CancelToken? cancel}) async =>
       TasteProfile._(this, await _json(_tastePath, cancel: cancel));
 
-  Future<PersonalPicks> personalPicks({CancelToken? cancel}) async {
-    final data = await _json('/me/discovery/picks', cancel: cancel);
+  // The server claims a daily attempt before fetching. A search hides the
+  // shelf, not the account's request. Only share the unfinished read.
+  Future<PersonalPicks> personalPicks() {
+    _check();
+    if (_picksRead case final pending?) return pending.result;
+    final owner = Object();
+    final result = _readPicks(owner).whenComplete(() {
+      if (identical(_picksRead?.owner, owner)) _picksRead = null;
+    });
+    _picksRead = (owner: owner, result: result);
+    return result;
+  }
+
+  Future<PersonalPicks> _readPicks(Object owner) async {
+    final edits = <String, CatalogChange>{};
+    void observe() {
+      final change = changes.value;
+      if (change != null) edits[change.entry.mbid] = change;
+    }
+
+    changes.addListener(observe);
+    final Map<String, dynamic> data;
+    try {
+      data = await _json(_picksPath);
+    } finally {
+      changes.removeListener(observe);
+    }
+    _check(identical(_picksRead?.owner, owner));
     final revision = _tasteRevision(data);
     final source = data['source'];
     final status = switch ((source, data['status'])) {
@@ -174,7 +221,8 @@ extension PersonalDiscovery on CatalogApi {
             _invalid();
           }
         }
-        return entry;
+        final edit = edits[entry.mbid];
+        return edit == null ? entry : entry.withDisposition(edit);
       }).toList(growable: false);
     }
 
