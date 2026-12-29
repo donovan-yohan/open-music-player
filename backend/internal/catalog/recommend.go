@@ -48,7 +48,8 @@ type Seed struct {
 
 type Suggestion struct {
 	Hit
-	Harmonic bool
+	Harmonic   bool
+	Preference int // Personal tie-break; never qualifies a recording on its own.
 }
 
 func intersects(a, b []string) bool {
@@ -71,14 +72,14 @@ func label(prefix, name, fallback string) string {
 // share a work or title. Neither text matching nor a provider name is a vote.
 func Suggestions(seeds []Seed, hits []Suggestion) []Entry {
 	type choice struct {
-		entry                                 Entry
-		strongest, coverage, weight, affinity int
-		artist                                string
+		entry                                             Entry
+		strongest, coverage, weight, affinity, preference int
+		artist                                            string
 	}
 	var ranked []choice
 	for _, hit := range hits {
 		row := hit.Record
-		c := choice{entry: hit.Entry, weight: row.Weight}
+		c := choice{entry: hit.Entry, weight: row.Weight, preference: hit.Preference}
 		if len(row.ArtistMBIDs) > 0 {
 			c.artist = row.ArtistMBIDs[0]
 		}
@@ -128,7 +129,9 @@ func Suggestions(seeds []Seed, hits []Suggestion) []Entry {
 		}
 	}
 	slices.SortFunc(ranked, func(a, b choice) int {
-		return cmp.Or(cmp.Compare(b.coverage, a.coverage), cmp.Compare(b.strongest, a.strongest), cmp.Compare(a.affinity, b.affinity), cmp.Compare(b.weight, a.weight), strings.Compare(a.entry.MBID, b.entry.MBID))
+		return cmp.Or(cmp.Compare(b.coverage, a.coverage), cmp.Compare(b.strongest, a.strongest),
+			cmp.Compare(a.affinity, b.affinity), cmp.Compare(b.preference, a.preference),
+			cmp.Compare(b.weight, a.weight), strings.Compare(a.entry.MBID, b.entry.MBID))
 	})
 	// Keep the best result, then avoid consecutive repeats when another matching
 	// artist is available. Return one spare for pagination, not an entire radio.

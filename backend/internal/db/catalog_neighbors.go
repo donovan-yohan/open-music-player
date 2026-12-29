@@ -33,9 +33,11 @@ func (r *CatalogRepository) StoreNeighbors(ctx context.Context, n catalog.Record
 }
 
 func expandRecordingNeighbors(ctx context.Context, tx *sql.Tx, seeds []catalog.Seed) error {
-	ids := make([]string, len(seeds))
-	for i, seed := range seeds {
-		ids[i] = seed.MBID
+	ids := make([]string, 0, len(seeds))
+	for _, seed := range seeds {
+		if seed.MBID != "" {
+			ids = append(ids, seed.MBID)
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT recording_id,related FROM catalog_neighbors
  WHERE recording_id=ANY($1::uuid[]) AND algorithm=$2 AND retrieved_at BETWEEN now()-interval '30 days' AND now()`, pq.Array(ids), catalog.RecordingAlgorithm)

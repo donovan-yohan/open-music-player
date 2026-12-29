@@ -11,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 const localEnrichmentLimit = 10
@@ -24,6 +27,7 @@ var ErrLocalEnrichmentUnavailable = errors.New("MusicBrainz enrichment unavailab
 // IDs are untrusted strings until the API validates and types them.
 type LocalRecording struct {
 	ID, Title, Artist, Album, ReleaseID, ReleaseGroupID string
+	ArtistID, FirstReleaseDate                          string // ArtistID only for a single credit.
 	DurationMS                                          int
 }
 
@@ -112,11 +116,46 @@ func (c *Client) localEnrichmentTransport() http.RoundTripper {
 // SearchLocalEnrichment performs one private recording search. It deliberately
 // never enters the public Redis cache, retry logger, or coalesced flights.
 func (c *Client) SearchLocalEnrichment(ctx context.Context, title, artist string) ([]LocalRecording, error) {
+	return c.privateRecordings(ctx, recordingTerms(title, artist), localEnrichmentLimit, nil)
+}
+
+func recordingTerms(title, artist string) string {
 	query := "recording:" + lucenePhrase(title)
 	if artist != "" {
 		query += " AND artist:" + lucenePhrase(artist)
 	}
-	values := url.Values{"query": {query}, "limit": {strconv.Itoa(localEnrichmentLimit)}, "offset": {"0"}, "fmt": {"json"}}
+	return query
+}
+
+func (c *Client) SearchTasteMatch(ctx context.Context, title, artist string, admit func(context.Context) error) ([]LocalRecording, error) {
+	if admit == nil || title == "" || artist == "" {
+		return nil, ErrLocalEnrichmentUnavailable
+	}
+	return c.privateRecordings(ctx, recordingTerms(title, artist), localEnrichmentLimit, admit)
+}
+
+// Artist combinations can identify a listener too. Keep these reads out of
+// shared search caches and diagnostics, under the same application pacer.
+func (c *Client) SearchTasteRecordings(ctx context.Context, ids []uuid.UUID, since, through time.Time, admit func(context.Context) error) ([]LocalRecording, error) {
+	if admit == nil || len(ids) < 1 || len(ids) > 3 || since.IsZero() != through.IsZero() || since.After(through) {
+		return nil, ErrLocalEnrichmentUnavailable
+	}
+	terms := make([]string, len(ids))
+	for i, id := range ids {
+		if id == uuid.Nil {
+			return nil, ErrLocalEnrichmentUnavailable
+		}
+		terms[i] = "arid:" + id.String()
+	}
+	query := "(" + strings.Join(terms, " OR ") + ")"
+	if !since.IsZero() {
+		query += " AND firstreleasedate:[" + since.Format(time.DateOnly) + " TO " + through.Format(time.DateOnly) + "]"
+	}
+	return c.privateRecordings(ctx, query, 80, admit)
+}
+
+func (c *Client) privateRecordings(ctx context.Context, query string, limit int, admit func(context.Context) error) ([]LocalRecording, error) {
+	values := url.Values{"query": {query}, "limit": {strconv.Itoa(limit)}, "offset": {"0"}, "fmt": {"json"}}
 	// Deliberately no GetBody: a nil or rewindable GET body permits Go's
 	// transport to silently resend the URL after a failed pooled connection.
 	// This reader yields zero bytes; it never sends user data as a body.
@@ -135,7 +174,23 @@ func (c *Client) SearchLocalEnrichment(ctx context.Context, title, artist string
 	}
 	client.Jar = nil
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// A queued query can outlive the user's consent. Wrap the private transport
+	// inside the shared pacer; check after the wait and before sending the URL.
+	var denied error
+	if admit != nil {
+		transport := client.Transport
+		client.Transport = localEnrichmentRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if denied = admit(r.Context()); denied != nil {
+				r.Body.Close()
+				return nil, ErrLocalEnrichmentUnavailable
+			}
+			return transport.RoundTrip(r)
+		})
+	}
 	resp, err := doPacedRequestWithClient(req, client, sharedBackoff)
+	if denied != nil {
+		return nil, denied
+	}
 	if err != nil {
 		return nil, localEnrichmentProviderError(ctx)
 	}
@@ -143,7 +198,7 @@ func (c *Client) SearchLocalEnrichment(ctx context.Context, title, artist string
 	if resp.StatusCode != http.StatusOK {
 		return nil, localEnrichmentProviderError(ctx)
 	}
-	out, ok := decodeLocalEnrichmentProvider(ctx, resp.Body)
+	out, ok := decodeLocalEnrichmentProvider(ctx, resp.Body, limit)
 	if !ok || ctx.Err() != nil {
 		return nil, localEnrichmentProviderError(ctx)
 	}
@@ -151,8 +206,8 @@ func (c *Client) SearchLocalEnrichment(ctx context.Context, title, artist string
 }
 
 // The decoder reads the decompressed body, with a single limit covering even
-// unknown fields and trailing whitespace. It never projects an eleventh row.
-func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader) ([]LocalRecording, bool) {
+// unknown fields and trailing whitespace. Check the row limit before decoding.
+func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader, limit int) ([]LocalRecording, bool) {
 	bound := &localEnrichmentProviderBody{LimitedReader: io.LimitedReader{R: body, N: localEnrichmentProviderBytes + 1}}
 	dec := json.NewDecoder(bound)
 	dec.UseNumber()
@@ -175,7 +230,7 @@ func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader) ([]Local
 			if out != nil {
 				return nil, false
 			}
-			out, err = decodeLocalEnrichmentRecordings(ctx, dec)
+			out, err = decodeLocalEnrichmentRecordings(ctx, dec, limit)
 			if err != nil {
 				return nil, false
 			}
@@ -208,21 +263,23 @@ func (body *localEnrichmentProviderBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func decodeLocalEnrichmentRecordings(ctx context.Context, dec *json.Decoder) ([]LocalRecording, error) {
+func decodeLocalEnrichmentRecordings(ctx context.Context, dec *json.Decoder, limit int) ([]LocalRecording, error) {
 	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
 		return nil, ErrLocalEnrichmentUnavailable
 	}
-	out := make([]LocalRecording, 0, localEnrichmentLimit)
+	out := make([]LocalRecording, 0, limit)
 	for dec.More() {
-		if len(out) == localEnrichmentLimit || ctx.Err() != nil {
+		if len(out) == limit || ctx.Err() != nil {
 			return nil, ErrLocalEnrichmentUnavailable
 		}
 		var row struct {
-			ID      *string `json:"id"`
-			Title   *string `json:"title"`
-			Length  int     `json:"length"`
-			Credits localEnrichmentFirst[struct {
+			ID               *string `json:"id"`
+			Title            *string `json:"title"`
+			Length           int     `json:"length"`
+			FirstReleaseDate string  `json:"first-release-date"`
+			Credits          localEnrichmentFirst[struct {
 				Artist struct {
+					ID   string `json:"id"`
 					Name string `json:"name"`
 				} `json:"artist"`
 			}] `json:"artist-credit"`
@@ -239,7 +296,12 @@ func decodeLocalEnrichmentRecordings(ctx context.Context, dec *json.Decoder) ([]
 			return nil, ErrLocalEnrichmentUnavailable
 		}
 		edition := row.Releases.value
+		artistID := row.Credits.value.Artist.ID
+		if row.Credits.more {
+			artistID = ""
+		}
 		out = append(out, LocalRecording{ID: *row.ID, Title: *row.Title, DurationMS: row.Length,
+			ArtistID: artistID, FirstReleaseDate: row.FirstReleaseDate,
 			Artist: row.Credits.value.Artist.Name, Album: edition.Title, ReleaseID: edition.ID, ReleaseGroupID: edition.Group.ID})
 	}
 	if end, err := dec.Token(); err != nil || end != json.Delim(']') {
@@ -252,7 +314,10 @@ type localEnrichmentDiscard struct{}
 
 func (*localEnrichmentDiscard) UnmarshalJSON([]byte) error { return nil }
 
-type localEnrichmentFirst[T any] struct{ value T }
+type localEnrichmentFirst[T any] struct {
+	value T
+	more  bool
+}
 
 // UnmarshalJSON receives an already syntax-validated value from the outer
 // decoder. Borrow its bytes and decode just the first credit/edition; ignored
@@ -265,7 +330,10 @@ func (first *localEnrichmentFirst[T]) UnmarshalJSON(raw []byte) error {
 		return ErrLocalEnrichmentUnavailable
 	}
 	if start != nil && dec.More() {
-		return dec.Decode(&first.value)
+		if err := dec.Decode(&first.value); err != nil {
+			return err
+		}
+		first.more = dec.More()
 	}
 	return nil
 }

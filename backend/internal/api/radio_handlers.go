@@ -166,7 +166,11 @@ func (h *RadioHandlers) readMatches(ctx context.Context, user uuid.UUID, request
 	if err != nil {
 		return nil, err
 	}
-	checked, err := h.checkAudio(ctx, request.Matches(seeds, candidates))
+	return h.currentMatches(ctx, user, request.Matches(seeds, candidates), request.Limit())
+}
+
+func (h *RadioHandlers) currentMatches(ctx context.Context, user uuid.UUID, matches []radio.Match, limit int) ([]radio.Match, error) {
+	checked, err := h.checkAudio(ctx, matches)
 	if err != nil || len(checked) == 0 {
 		return checked, err
 	}
@@ -175,7 +179,7 @@ func (h *RadioHandlers) readMatches(ctx context.Context, user uuid.UUID, request
 		return nil, err
 	}
 	checked = slices.DeleteFunc(checked, func(m radio.Match) bool { return !current[m.Candidate.ID] })
-	return radio.Rank(checked, request.Limit()), ctx.Err()
+	return radio.Rank(checked, limit), ctx.Err()
 }
 
 // Check every positive match within the fixed probe budget, then rank only
