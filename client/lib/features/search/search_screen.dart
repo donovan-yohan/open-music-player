@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
 import '../discovery/catalog_browser.dart';
+import '../discovery/personal_picks.dart';
 import '../discovery/podcast_section.dart';
 import '../discovery/catalog_rows.dart';
 import '../../core/storage/search_history.dart';
@@ -21,6 +22,7 @@ import '../../core/discovery/discovery_models.dart';
 import '../../core/discovery/research_models.dart';
 import '../../core/discovery/research_service.dart';
 import '../../core/discovery/discovery_service.dart';
+import '../../core/discovery/takeout.dart';
 import '../../core/services/playlist_service.dart';
 import '../../models/track.dart';
 import '../../providers/queue_provider.dart';
@@ -74,6 +76,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   late DiscoveryService _discoveryService;
   late CatalogApi _catalog;
+  GlobalKey _personalVisit = GlobalKey();
   late PodcastVisit _podcasts;
   ApiClient? _client;
   CancelToken? _uploadRequest;
@@ -382,6 +385,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _resetSearch() {
+    _personalVisit = GlobalKey();
     _uploads = false;
     _legacy = false;
     _firstPage = null;
@@ -1041,12 +1045,13 @@ class _SearchScreenState extends State<SearchScreen> {
         : candidate.sourceUrl;
   }
 
+  bool get _noCatalog => _blankUnavailable && !_catalog.indexed;
+
   @override
   Widget build(BuildContext context) {
     final queue = context.watch<QueueProvider>();
-    final showLegacy = _assistMode ||
-        _uploads ||
-        (_query.isEmpty && _blankUnavailable && !_catalog.indexed);
+    final showLegacy =
+        _assistMode || _uploads || (_query.isEmpty && _noCatalog);
     final catalog = _catalog;
     final query = _query;
     final visit = _searchRequestSerial;
@@ -1059,6 +1064,21 @@ class _SearchScreenState extends State<SearchScreen> {
         !_uploads &&
         _queryController.text.trim() == query;
     final pending = !_assistMode && query != _queryController.text.trim();
+    final personal = supportsTakeout && query.isEmpty && current()
+        ? PersonalPicksSection(
+            key: _personalVisit,
+            api: catalog,
+            current: current,
+            openOriginal: widget.externalUrlLauncher,
+            findSources: (song) {
+              if (!current()) return;
+              final text = [song.artist, song.displayTitle]
+                  .whereType<String>()
+                  .join(' ');
+              _queryController.text = text;
+              _runSearch(query: text, uploads: true);
+            })
+        : null;
     return Scaffold(
         appBar: AppBar(
             title: const Text('Discover',
@@ -1095,7 +1115,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   : pending
                       ? const CatalogLoading()
                       : showLegacy
-                          ? _legacyResults(queue)
+                          ? _legacyResults(queue, personal)
                           : query.runes.length > 160
                               ? const CatalogNotice(
                                   'Search with up to 160 characters')
@@ -1105,6 +1125,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                   query: query,
                                   current: current,
                                   firstPage: _firstPage,
+                                  personal: personal,
                                   podcasts: _podcasts,
                                   openOriginal: widget.externalUrlLauncher,
                                   onOtherUploads: () {
@@ -1121,7 +1142,7 @@ class _SearchScreenState extends State<SearchScreen> {
         ]));
   }
 
-  Widget _legacyResults(QueueProvider queue) {
+  Widget _legacyResults(QueueProvider queue, Widget? personal) {
     final available = !queue.queueServiceDisabled;
     return RefreshIndicator(
         onRefresh: () async {
@@ -1138,6 +1159,7 @@ class _SearchScreenState extends State<SearchScreen> {
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 112),
             children: [
+              if (personal != null) personal,
               if (!_assistMode && (!_uploads || _legacy))
                 PodcastSection(_podcasts),
               if (!_assistMode && _legacy)
@@ -1150,9 +1172,18 @@ class _SearchScreenState extends State<SearchScreen> {
                 Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton.icon(
-                        onPressed: () => _runSearch(),
+                        onPressed: () {
+                          if (_noCatalog) {
+                            _queryController.clear();
+                            _onQueryChanged('');
+                          } else {
+                            _runSearch();
+                          }
+                        },
                         icon: const Icon(Icons.arrow_back),
-                        label: const Text('Back to catalog'))),
+                        label: Text(_noCatalog
+                            ? 'Back to Discover'
+                            : 'Back to catalog'))),
               _buildResultTabs(),
               const SizedBox(height: 6),
               if (_assistMode || _query.isNotEmpty) ..._buildCatalogBody(queue),
