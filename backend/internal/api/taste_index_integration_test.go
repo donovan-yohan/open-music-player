@@ -1,0 +1,78 @@
+package api
+
+import (
+	"bytes"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/catalog/catalogtest"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
+)
+
+func tasteIndex(t *testing.T, when time.Time, records ...catalog.Record) *metadataindex.Index {
+	t.Helper()
+	seq := int64(when.Sub(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) / time.Hour)
+	path := filepath.Join(t.TempDir(), "metadata.sqlite")
+	feed := catalogtest.Feed(0, seq, records...)
+	if _, err := metadataindex.Build(t.Context(), path, bytes.NewReader(feed)); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := metadataindex.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { idx.Close() })
+	return idx
+}
+
+func TestTasteIndexPrivatePicks(t *testing.T) {
+	f, provider := onlineFixture(t)
+	now := time.Now().UTC()
+	artist := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: "Fixture Artist", MBID: uuid.NewString()}}
+	known := catalogSong(artist.MBID, "Here")
+	old := catalogSong(artist.MBID, "Overlooked")
+	old.ReleaseDate = "2010-03-01"
+	fresh := catalogSong(artist.MBID, "Just out")
+	fresh.ReleaseDate = now.AddDate(0, 0, -2).Format(time.DateOnly)
+	future := catalogSong(artist.MBID, "Not yet")
+	future.ReleaseDate = now.AddDate(0, 0, 2).Format(time.DateOnly)
+	idx := tasteIndex(t, now, artist, known, old, fresh, future)
+	f.router.catalog.TasteIndex = idx
+	p := profileOf(t, f, f.account, `{"revision":"none","songs":[{"artist":"fixture artist","title":"Here","weight":88}]}`)
+	page := picksOf(t, f, f.account)
+	if page.Status != "ready" || page.Source != "index" || page.IndexAsOf == nil || !page.IndexAsOf.Equal(idx.Info().AsOf) || page.Revision != p.Revision {
+		t.Fatalf("expected private index picks, got %s/%s", page.Source, page.Status)
+	}
+	if len(page.Songs) != 1 || page.Songs[0].MBID != old.MBID || len(page.Releases) != 1 || page.Releases[0].MBID != fresh.MBID {
+		t.Fatal(page)
+	}
+	for _, row := range append(page.Songs, page.Releases...) {
+		if row.CanSave || row.SourceID != "" || row.TrackID != 0 || row.Reason == "" {
+			t.Fatal(row)
+		}
+	}
+	if other := picksOf(t, f, f.other); other.Status != "no_profile" || other.IndexAsOf != nil {
+		t.Fatal(other)
+	}
+	f.count(`user_library WHERE user_id=$1`, 0, f.account)
+	f.owned(old)
+	if page = picksOf(t, f, f.account); len(page.Songs) != 0 || len(page.Releases) != 1 {
+		t.Fatal(page)
+	}
+	f.mustExec(`INSERT INTO weekly_profiles(user_id,state) VALUES($1,$2)`, f.account, `{"Feedback":{"`+fresh.MBID+`":{"vote":"down"}}}`)
+	if page = picksOf(t, f, f.account); page.Status != "no_catalog" || page.IndexAsOf != nil {
+		t.Fatal(page)
+	}
+	f.mustExec(`UPDATE weekly_profiles SET state=$2 WHERE user_id=$1`, f.account, `{"Artists":{"`+artist.MBID+`":{"blocked":true}}}`)
+	if page = picksOf(t, f, f.account); page.Status != "no_catalog" || page.IndexAsOf != nil {
+		t.Fatal(page)
+	}
+	if after := profileOf(t, f, f.account, nil); after.Revision != p.Revision || after.Online != 0 || !after.CanMatch || len(provider.matches)+provider.feeds != 0 {
+		t.Fatal("reading the index changed consent or contacted a provider")
+	}
+	f.count(`release_radar_daily WHERE user_id=$1`, 0, f.account)
+}

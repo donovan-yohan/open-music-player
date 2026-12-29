@@ -14,6 +14,7 @@ const picksPath = "me/discovery/picks"
 
 type personalPage struct {
 	Revision, Source, Status string
+	IndexAsOf                *time.Time
 	Songs, Releases          []catalog.Entry
 }
 

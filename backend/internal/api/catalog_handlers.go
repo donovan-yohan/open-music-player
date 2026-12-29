@@ -21,6 +21,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/discovery"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 )
 
 const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
@@ -28,6 +29,7 @@ const catalogStreamPattern = "GET /api/v1/catalog/recordings/{mb_id}/stream"
 type CatalogOptions struct {
 	Repository             *db.CatalogRepository
 	TasteOnline            *discovery.TasteService
+	TasteIndex             *metadataindex.Index
 	Objects                catalog.AudioStore
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)
