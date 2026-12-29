@@ -11,6 +11,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 RUNNER = HERE.parents[1] / 'macos' / 'Runner'
 LIBRARY = 'Takeout/YouTube and YouTube Music/music (library and uploads)/music library songs.csv'
 HISTORY = 'Takeout/YouTube and YouTube Music/history/watch-history.json'
+HTML = 'Takeout/YouTube and YouTube Music/history/watch-history.html'
 CSV = 'Video ID,Song Title,Album Title,Artist Name\r\nxxx,Rain,Air,Circuit\r\n'
 WATCH = json.dumps([{'title': 'Watched Video', 'titleUrl': 'https://www.youtube.com/watch?v=xxx',
                      'subtitles': [{'name': 'Artist'}], 'time': '2026-12-22T12:34:56Z'},
@@ -22,6 +23,74 @@ def archive(path, rows):
         for name, contents in rows:
             z.writestr(name, contents)
     return path
+
+
+def activity(video, music=True, time='Dec 21, 2026, 4:12:37\u202fPM EST'):
+    source, host = ('YouTube Music', 'music') if music else ('YouTube', 'www')
+    return ('<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid">'
+            '<div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">'
+            f'{source}<br></p></div>'
+            '<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">'
+            f'Watched\u00a0<a href="https://{host}.youtube.com/watch?v={video}">Sea &amp; Sky &#x1F30A;</a><br>'
+            '<a href="https://www.youtube.com/channel/UC1234567890123456789012">A&#39;s &quot;B&quot; - Topic</a>'
+            f'<br>{time}<br></div>'
+            '<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1 mdl-typography--text-right"></div>'
+            '<div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption">'
+            '<b>Products:</b><br>&emsp;YouTube<br><b>Why is this here?</b><br>'
+            '&emsp;This activity was saved to your Google Account because the following settings were on:'
+            '&nbsp;YouTube watch history.&nbsp;You can control these settings &nbsp;'
+            '<a href="https://example.org/">here</a>.</div></div></div>')
+
+
+def page(*rows, padding=0):
+    return ('<html><head><title>My Activity History</title><style type="text/css">' + ' ' * padding +
+            '</style></head><body><div class="mdl-grid">' + ''.join(rows) + '</div></body></html>')
+
+
+def html_checks(root, read):
+    music = activity('new')
+    saved = activity('xxx', music=False)
+    duplicate = activity('new', time='Dec 21, 2026, 9:12:37 PM UTC')
+    ignored = [activity('ordinary', music=False), music.replace('Watched', 'Searched for'),
+               music.replace('music.youtube.com', 'music.youtube.com.invalid'),
+               music.replace('new', 'new&amp;v=other'), music.replace('YouTube Music', 'Ads'),
+               music.replace('YouTube<br><b>', 'Ads<br><b>'),
+               music.replace('<b>Products:', '<b>Details:</b><br>&emsp;From Google Ads<br><b>Products:'),
+               music.replace('&#39;', '&unrecognized;'), music.replace('&#39;', '&#0;'),
+               music.replace('A&#39;s', '<i>extra markup</i>'), music.replace('2026,', '2029,'),
+               music.replace('Dec 21', 'Feb 30'), music.replace('EST', 'XXX'),
+               music.replace('www.youtube.com/channel/', 'private.invalid/channel/'),
+               music.replace('YouTube watch history', 'Search history')]
+    contents = page(saved, music, duplicate, activity('new', time='Dec 21, 2026, 9:12:38 PM GMT'),
+                    *ignored, padding=150000)
+    song = {'artist': 'A\'s "B"', 'title': 'Sea & Sky 🌊', 'weight': 32}
+    expected = {'songs': [{'artist': 'Circuit', 'title': 'Rain', 'weight': 68}, song],
+                'skipped': len(ignored), 'omitted': 0}
+    zip_path = archive(root / 'history.zip', [(HTML, contents), ('Takeout/Drive/watch-history.html', contents),
+                                              (LIBRARY, CSV)])
+    assert json.loads(read(zip_path)) == expected, 'expected watched songs and boosted Library credit'
+    assert read(zip_path, mode='cancel') == 'cancelled'
+    loose = root / 'watch-history.html'
+    loose.write_text('\ufeff' + contents)
+    assert json.loads(read(loose)) == {'songs': [song], 'skipped': len(ignored) + 1, 'omitted': 0}
+    assert read(archive(root / 'both.zip', [(HISTORY, WATCH), (HTML, contents)])) == 'conflict'
+    assert read(zip_path, loose) == 'conflict'
+    assert read(archive(root / 'foreign.zip', [('Takeout/Drive/watch-history.html', contents)])) == 'unreadable'
+    for invalid in (contents[:-8], contents + contents, '<html>' + music + '</html>',
+                    page('<!--' + music + '-->'), page('<script>' + music + '</script>'),
+                    page(music[:-7]), page(music).replace('My Activity History', 'Search')):
+        loose.write_text(invalid)
+        assert read(loose) == 'unreadable'
+    loose.write_bytes(page(music).encode().replace(b'Sea ', b'\xff'))
+    assert read(loose) == 'unreadable'
+    for oversized in (page(music, padding=1024 * 1024), page(music.replace('Sea ', 'a' * 65536))):
+        loose.write_text(oversized)
+        assert read(loose) == 'limit'
+    # Split an entity and the record boundary across native stream chunks.
+    for marker in ('&amp;', '</div></div></div>', '🌊'):
+        size = page(music).encode().index(marker.encode())
+        loose.write_text(page(music, padding=65535 - size))
+        assert json.loads(read(loose)) == {'songs': [dict(song, weight=28)], 'skipped': 0, 'omitted': 0}
 
 
 def large_archive(path):
@@ -61,6 +130,7 @@ def run(root, large):
     def read(*paths, mode='read'):
         return subprocess.check_output([binary, mode, *paths], timeout=30, text=True).strip()
 
+    html_checks(root, read)
     expected = {'songs': [{'artist': 'Circuit', 'title': 'Rain', 'weight': 68}],
                 'skipped': 1, 'omitted': 0}
     other = ('Takeout/Drive/music library songs.csv', CSV.replace('Rain', 'Private'))
