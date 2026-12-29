@@ -74,12 +74,12 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
 
     fun match(scope: AccountScope, before: TasteProfile, enabled: Boolean, calls: DiscoveryCalls,
         valid: () -> Boolean): TasteProfile {
-        require(if (enabled) before.canMatch else before.onlineArtistCount > 0)
+        require(before.canMatch || !enabled && before.onlineArtistCount > 0)
         val body = buildJsonObject { put("revision", before.revision); put("enabled", enabled) }
         val after = summary(api.tasteExchange(scope, "$profilePath/match", body, calls, valid))
         return parse {
             require(after.songCount == before.songCount && after.artistCount == before.artistCount && after.samples == before.samples)
-            require(enabled || after.onlineArtistCount == 0)
+            require(enabled || after.onlineArtistCount == 0 && after.revision != before.revision)
             require(after.onlineArtistCount == before.onlineArtistCount || after.revision != before.revision)
             after
         }

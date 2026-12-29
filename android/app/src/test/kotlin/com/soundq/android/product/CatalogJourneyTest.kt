@@ -266,6 +266,73 @@ class CatalogJourneyTest {
         }
     }
 
+    @Test fun onlyExplicitOpenDiscoverClearsRetainedSearchAndLoadsPicks() = withApp {
+        personal = true
+        tap("Discover"); see("For you")
+        search("bea"); see("Beacon Hill")
+        tap("Home"); tap("Discover"); see("Beacon")
+        assertEquals("bea", app.graph.discovery.state.value.draft.text)
+        icon("Discover options"); tap("Settings")
+        ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+        see("Open Discover")
+        val before = routes.count { it.endsWith("/me/discovery/picks") }
+        tap("Open Discover"); ui.waitForIdle()
+        assertEquals("", app.graph.discovery.state.value.draft.text)
+        see("For you")
+        assertEquals(before + 1, routes.count { it.endsWith("/me/discovery/picks") })
+    }
+
+    @Test fun typingDoesNotDiscardTheDailyPicksRequest() = withApp {
+        personal = true
+        val release = CountDownLatch(1)
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = server.dispatch(request)
+                if (request.target.endsWith("/picks")) check(release.await(15, TimeUnit.SECONDS))
+                return response
+            }
+        }
+        try {
+            tap("Discover")
+            waitFor("daily picks") { routes.any { it.endsWith("/picks") } }
+            search("bea"); see("Beacon")
+            ui.onNodeWithText("For you").assertDoesNotExist()
+        } finally { release.countDown() }
+        search(""); see("For you")
+        assertEquals(1, routes.count { it.endsWith("/picks") })
+    }
+
+    @Test fun withdrawWhileFirstMatchIsPendingRetiresItsRevision() = withApp {
+        val release = CountDownLatch(1)
+        val changes = CopyOnWriteArrayList<JSONObject>()
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.url.encodedPath
+                if (!path.contains("/discovery/taste")) return server.dispatch(request)
+                val enable = if (path.endsWith("/match")) {
+                    val body = JSONObject(request.body!!.utf8())
+                    changes += body
+                    body.getBoolean("enabled")
+                } else null
+                if (enable == true) check(release.await(15, TimeUnit.SECONDS))
+                val revision = when (enable) { true -> SONG; false -> GROUP; null -> COPY }
+                val count = if (enable == true) 1 else 0
+                return MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
+                    .body("""{"revision":"$revision","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"onlineArtistCount":$count,"canMatch":${count == 0}}""").build()
+            }
+        }
+        try {
+            icon("Settings")
+            ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+            see("Open Discover"); tap("Match artists"); tap("Match artists")
+            waitFor("first lookup") { changes.isNotEmpty() }
+            tap("Stop matching"); see("MusicBrainz matching is off.")
+        } finally { release.countDown() }
+        assertEquals(listOf(true, false), changes.map { it.getBoolean("enabled") })
+        assertEquals(listOf(COPY, COPY), changes.map { it.getString("revision") })
+        ui.onNodeWithText("Artists matched.").assertDoesNotExist()
+    }
+
     @Test fun savedTasteOpensDiscoverWithoutOnlineMatching() = withApp {
         personal = true
         noAlbums = true

@@ -3,8 +3,40 @@ package com.soundq.android.data
 import com.soundq.android.data.playlists.*
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class HarmonicMembershipAdmissionTest {
+    @Test fun acknowledgedAddWaitsForMembershipThenRecoversByReadOnly() = HttpsFixture().use { f ->
+        val api = SoundQApi(playlistSession(f), f.client)
+        val detail = PlaylistDetailRepository(api)
+        f.reply(managementDetail()); detail.open(PlaylistId(41))
+        val manager = PlaylistManagementRepository(api, detail)
+        val actions = PlaylistManagementActions(manager) { it() }
+        val work = manager.addHarmonic(actions.capture()!!, TrackId(11)) { true }!!
+        val ids = listOf(9L, 7L, 11L)
+        f.reply("""{"added":[11],"skipped":[],"playlist":${managementSummary(ids=ids)}}""")
+        val pending = FutureTask { work() }
+        Thread(pending).start()
+        try {
+            assertEquals(listOf("GET", "POST", "GET"), List(3) { f.server.takeRequest(5, TimeUnit.SECONDS)?.method })
+            assertEquals(MutationOutcome.Pending, manager.state.value.outcome)
+            assertNull(actions.capture())
+            actions.recover()
+            assertEquals(3, f.server.requestCount)
+        } finally {
+            f.reply("{}", 503)
+            pending.get(5, TimeUnit.SECONDS)
+        }
+        assertEquals(MutationOutcome.ReadbackFailed, manager.state.value.outcome)
+        assertEquals(listOf(TrackId(11)), manager.state.value.ack!!.added)
+        f.reply(managementDetail(ids=ids)); actions.recover()
+        assertTrue(manager.state.value.reconciled)
+        assertEquals("GET", f.server.takeRequest(5, TimeUnit.SECONDS)?.method)
+        assertEquals(4, f.server.requestCount)
+        assertNotNull(actions.capture())
+    }
+
     @Test fun retainedFeatureAdmissionIsRecheckedBeforeSharedMembershipDispatchAndNeverReplayed() {
         HttpsFixture().use {f->
             val api=SoundQApi(playlistSession(f),f.client);val detail=PlaylistDetailRepository(api)

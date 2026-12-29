@@ -16,17 +16,24 @@ import com.soundq.android.data.discovery.*
 import com.soundq.android.product.ProductViewModel
 import com.soundq.designsystem.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 
-/** Private results are scoped to the exact landing, search draft and Library readback. */
-internal class PersonalShelves(val visit: EntityBrowseVisit, val keep: (CatalogEntry, () -> Boolean) -> Unit) {
+internal class PersonalRead {
     var result by mutableStateOf<PersonalPicks?>(null)
     var failed by mutableStateOf(false)
     var retry by mutableIntStateOf(0)
+}
+
+/** Row actions belong to the exact draft even when the read survives typing. */
+internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: PersonalRead,
+    val keep: (CatalogEntry, () -> Boolean) -> Unit) {
+    val result get() = read.result
+    val failed get() = read.failed
     var allSongs by mutableStateOf(false)
     var allReleases by mutableStateOf(false)
     fun refresh() {
         if (!visit.current()) return
-        failed = false; result = null; retry++
+        read.failed = false; read.result = null; read.retry++
     }
 }
 
@@ -36,7 +43,8 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, val keep: (CatalogE
     val repository = graph.discovery
     val auth by graph.session.state.collectAsStateWithLifecycle()
     if (auth !is AuthState.SignedIn) return null
-    fun onLanding() = root.current() && visible() && repository.current(view) && repository.state.value.draft === draft
+    fun onScreen() = root.current() && visible() && repository.current(view)
+    fun onLanding() = onScreen() && repository.state.value.draft === draft && draft.text.isBlank()
     // A successful save removes the row during Library readback. Keep the receipt
     // across that refresh, but never replay it on a second visit or a later save.
     var saving by remember(view, draft, root) { mutableStateOf<Any?>(null) }
@@ -50,25 +58,30 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, val keep: (CatalogE
     }
     val revision by repository.personalInvalidation.collectAsStateWithLifecycle()
     val stamp = revision
-    val owner = remember(view, draft, root, stamp) { Any() }
-    val visit = catalogVisit(owner) { onLanding() && repository.personalInvalidation.value == stamp } ?: return null
-    val shelves = remember(visit) { PersonalShelves(visit) { song, valid ->
+    val owner = remember(view, root, stamp) { Any() }
+    val visit = catalogVisit(owner) { onScreen() && repository.personalInvalidation.value == stamp } ?: return null
+    val read = remember(visit) { PersonalRead() }
+    LaunchedEffect(read, read.retry) {
+        // Wait for the landing once. Typing can hide the rows, but the server may
+        // already have spent today's lookup by the time the first character arrives.
+        repository.state.first { it.draft.text.isBlank() }
+        try {
+            val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
+            if (visit.current()) read.result = response
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (e: Exception) {
+            // An older host has no such feature. Its ordinary Discover experience is unchanged.
+            if (visit.current() && (e as? FeatureFailure)?.status != 404) read.failed = true
+        }
+    }
+    if (draft.text.isNotBlank()) return null
+    val landing = catalogVisit(remember(visit, draft) { Any() }) { visit.current() && onLanding() } ?: return null
+    return remember(landing) { PersonalShelves(landing, read) { song, valid ->
         val before = edits.state.value
         edits.keep(view.scope, song, valid)
         val after = edits.state.value
         if (after !== before && after?.copy == song.copy && after?.decision == CatalogDecision.Keep) saving = after.operation
     } }
-    LaunchedEffect(shelves, shelves.retry) {
-        try {
-            val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
-            if (visit.current()) shelves.result = response
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (e: Exception) {
-            // An older host has no such feature. Its ordinary Discover experience is unchanged.
-            if (visit.current() && (e as? FeatureFailure)?.status != 404) shelves.failed = true
-        }
-    }
-    return shelves
 }
 
 internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: CatalogRowActions,

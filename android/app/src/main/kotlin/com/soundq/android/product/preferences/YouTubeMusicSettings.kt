@@ -31,7 +31,9 @@ private sealed interface ImportStep {
     class Reading(val profile: TasteProfile, val uri: Uri) : ImportStep
     class Review(val profile: TasteProfile, val draft: TasteDraft) : ImportStep
     class Confirm(val profile: TasteProfile, val action: ProfileAction) : ImportStep
-    data object Writing : ImportStep
+    class Writing(val matching: TasteProfile? = null) : ImportStep {
+        var job: kotlinx.coroutines.Job? = null
+    }
     class Check(val message: String) : ImportStep
 }
 
@@ -94,8 +96,9 @@ private enum class ProfileAction { Link, Disconnect, Remove }
     // needs a fresh GET, never a replay of the previous confirmation.
     fun submit(send: (DiscoveryCalls, () -> Boolean) -> TasteProfile, notice: (TasteProfile) -> String) {
         if (visit == null || !active()) return
-        step = ImportStep.Writing
-        work.launch {
+        val writing = ImportStep.Writing((shown as? ImportStep.Confirm)?.takeIf { it.action == ProfileAction.Link }?.profile)
+        step = writing
+        writing.job = work.launch {
             val outcome = try {
                 val receipt = visit.read(send)
                 ImportStep.Ready(receipt, notice(receipt))
@@ -106,7 +109,7 @@ private enum class ProfileAction { Link, Disconnect, Remove }
                     else -> "Couldn’t confirm the change. Check what’s saved on your server."
                 })
             }
-            if (current() && step === ImportStep.Writing) step = outcome
+            if (current() && step === writing) step = outcome
         }
     }
 
@@ -153,9 +156,19 @@ private enum class ProfileAction { Link, Disconnect, Remove }
                 else SoundQFeedback(when (shown) {
                     is ImportStep.Picking -> "Choose your export"
                     is ImportStep.Reading -> "Reading music on this device…"
-                    ImportStep.Writing -> "Saving changes…"
+                    is ImportStep.Writing -> if (shown.matching != null) "Matching artists…" else "Saving changes…"
                     else -> "Checking your import…"
                 }, FeedbackKind.Loading)
+                if (shown is ImportStep.Writing && shown.matching != null) {
+                    SoundQButton("Stop matching", {
+                        if (active()) {
+                            submit({ calls, valid -> api.match(scope, shown.matching, false, calls, valid) }) {
+                                "MusicBrainz matching is off."
+                            }
+                            shown.job?.cancel()
+                        }
+                    }, Modifier.fillMaxWidth(), SoundQButtonVariant.Secondary)
+                }
             }
         }
     }

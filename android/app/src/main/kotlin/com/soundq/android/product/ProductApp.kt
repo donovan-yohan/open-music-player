@@ -348,7 +348,10 @@ import com.soundq.android.product.preferences.*
                             // Downloads belong to an account or offline session; without one, Account opens instead of an empty page.
                             onDownloads={if(model.graph.session.capture()==null)openAccount() else settingsDestination("Downloads")},
                             onHistory={settingsDestination("History")},
-                            onDiscover={if(destination=="Discover")closeSettings() else settingsDestination("Discover")},
+                            onDiscover={
+                                model.graph.discovery.retire()
+                                if(destination=="Discover")closeSettings() else settingsDestination("Discover")
+                            },
                             onTool=::openTool,
                             onSignedOut={orderActions?.close();closeQueueSave();importView?.let(model.graph.imports::close);importView=null;panel=null;settingsRoutes=listOf(SettingsRoute.Root).encode()},
                             onGallery=if(BuildConfig.DEBUG&&auth is AuthState.SignedIn){{gallery=true}}else null),

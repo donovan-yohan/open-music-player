@@ -157,7 +157,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
     }
     val editingSearch = queryFocused && keyboardVisible && !showRadarCollection
-    val personal = if (view != null && radarShown && radarActive && state.draft.text.isBlank() &&
+    val personal = if (view != null && radarShown && radarActive &&
         !showRadarCollection && !podcastsOnly && catalogDetails == null && entityDetails == null) {
         rememberPersonalShelves(model, view, state.draft, radarArtworkRoot) {
             radarVisible() && !radarCollection && !podcastsOnly && entityDetails == null && catalogDetails == null

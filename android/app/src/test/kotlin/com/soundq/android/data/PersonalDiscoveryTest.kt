@@ -16,6 +16,21 @@ private fun privateJSON(body: String) = MockResponse.Builder().addHeader("Conten
     .addHeader("Cache-Control", "private, no-store").body(body).build()
 
 class PersonalDiscoveryTest {
+    @Test fun startersFitTenFullyEscapedPairsButRemainBounded() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        fun read() = api.personal.starters(scope, DiscoveryCalls()) { true }
+        val escaped = "\\u0026".repeat(2000)
+        val rows = (1..10).joinToString(",") { """{"id":$it,"title":"$escaped","artist":"$escaped"}""" }
+        val body = """{"tracks":[$rows]}"""
+        f.server.enqueue(privateJSON(body))
+        val tracks = read()
+        assertEquals(10, tracks.size)
+        assertTrue(tracks.all { it.artist == "&".repeat(2000) && it.title == it.artist })
+        f.server.enqueue(privateJSON(body.padEnd(256 * 1024 + 1)))
+        assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) { read() }.reason)
+    }
+
     @Test fun libraryStartersArePrivateOwnedIdentitiesOnly() = HttpsFixture().use { f ->
         val api = f.catalogApi()
         val scope = api.session.capture()!!
