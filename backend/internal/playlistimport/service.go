@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"log"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -224,7 +226,7 @@ func (s *Service) StartImport(ctx context.Context, userID uuid.UUID, req ImportR
 		binding.SnapshotFingerprint = sql.NullString{}
 		if err := s.bindings.UpsertBinding(ctx, binding); err != nil {
 			if created {
-				s.discardPlaylist(ctx, playlistID)
+				return nil, fmt.Errorf("reserve playlist source binding: %w", s.discardPlaylist(ctx, playlistID, err))
 			}
 			return nil, fmt.Errorf("reserve playlist source binding: %w", err)
 		}
@@ -247,7 +249,7 @@ func (s *Service) StartImport(ctx context.Context, userID uuid.UUID, req ImportR
 	}
 	if err := s.store.CreateJob(ctx, job); err != nil {
 		if created {
-			s.discardPlaylist(ctx, playlistID)
+			return nil, fmt.Errorf("create playlist import job: %w", s.discardPlaylist(ctx, playlistID, err))
 		}
 		return nil, fmt.Errorf("create playlist import job: %w", err)
 	}
@@ -547,14 +549,30 @@ func (s *Service) createImportPlaylist(ctx context.Context, userID uuid.UUID, re
 }
 
 // discardPlaylist rolls back a playlist this request created when a later
-// provisioning step fails. Cleanup is best-effort: the provisioning error is
-// what the caller must see, and a failed delete must not replace it.
-func (s *Service) discardPlaylist(ctx context.Context, playlistID int64) {
+// provisioning step fails, and returns the error the caller must report. A
+// failed delete is logged and described in that error, but only cause is
+// wrapped, so the API still classifies the original failure. A playlist that is
+// already gone counts as rolled back. The delete outlives a cancelled request;
+// otherwise a client disconnect would leave the orphan behind.
+func (s *Service) discardPlaylist(ctx context.Context, playlistID int64, cause error) error {
 	if s.playlists == nil {
-		return
+		return cause
 	}
-	_ = s.playlists.Delete(ctx, playlistID)
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackDeleteTimeout)
+	defer cancel()
+	if err := s.playlists.Delete(deleteCtx, playlistID); err != nil {
+		if errors.Is(err, db.ErrPlaylistNotFound) {
+			return cause
+		}
+		log.Printf("playlistimport: playlist %d rollback failed after %v: %v", playlistID, cause, err)
+		return fmt.Errorf("%w; playlist rollback failed, orphaned playlist %d: %v", cause, playlistID, err)
+	}
+	return cause
 }
+
+// rollbackDeleteTimeout bounds the rollback delete, which ignores request
+// cancellation.
+const rollbackDeleteTimeout = 5 * time.Second
 
 // resolutionError classifies a failed source resolution for the caller. A
 // deterministic rejection -- a URL that is not a YouTube playlist URL at all,
