@@ -8,9 +8,9 @@ import Foundation
     let records = TakeoutRecords(now: Date(timeIntervalSince1970: 1_800_000_000))
     do {
       var calls = 0
-      try TakeoutInput.read(urls, cancelled: { cancelled && calls > 0 }) { data, history, last in
+      try TakeoutInput.read(urls, cancelled: { cancelled && calls > 0 }) { data, kind, last in
         calls += 1
-        try records.consume(data, history: history, final: last)
+        try records.consume(data, kind: kind, final: last)
       }
       let draft = try records.finish()
       try FileHandle.standardOutput.write(contentsOf: JSONSerialization.data(withJSONObject: draft))

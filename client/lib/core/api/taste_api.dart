@@ -147,10 +147,22 @@ enum PickStatus { noProfile, noCatalog, ready, empty, pending, cooldown }
 typedef PersonalPicks = ({
   PickStatus status,
   bool online,
+  DateTime? indexAsOf,
   List<CatalogEntry> songs,
   List<CatalogEntry> releases
 });
 typedef LibraryStarter = ({int id, String title, String artist});
+
+DateTime _indexTimestamp(Object? value) {
+  final stamp = _text(value);
+  if (!RegExp(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$').hasMatch(stamp)) {
+    _invalid();
+  }
+  // DateTime.parse normalizes impossible dates and overflowing clock fields.
+  final date = DateTime.parse(stamp);
+  if (!date.toIso8601String().startsWith(stamp.substring(0, 19))) _invalid();
+  return date;
+}
 
 extension PersonalDiscovery on CatalogApi {
   ({String revision, Future<void> settled})? get pendingArtistMatch =>
@@ -192,12 +204,15 @@ extension PersonalDiscovery on CatalogApi {
     final status = switch ((source, data['status'])) {
       ('none', 'no_profile') => PickStatus.noProfile,
       ('none', 'no_catalog') => PickStatus.noCatalog,
-      ('catalog' || 'musicbrainz', 'ready') => PickStatus.ready,
+      ('catalog' || 'musicbrainz' || 'index', 'ready') => PickStatus.ready,
       ('catalog' || 'musicbrainz', 'empty') => PickStatus.empty,
       ('musicbrainz', 'pending') => PickStatus.pending,
       ('musicbrainz', 'cooldown') => PickStatus.cooldown,
       _ => _invalid(),
     };
+    if ((source == 'index') != data.containsKey('indexAsOf')) _invalid();
+    final indexAsOf =
+        source == 'index' ? _indexTimestamp(data['indexAsOf']) : null;
     final seen = <String>{};
     List<CatalogEntry> shelf(String field) {
       final rows = data[field] as List;
@@ -221,6 +236,7 @@ extension PersonalDiscovery on CatalogApi {
             _invalid();
           }
         }
+        if (indexAsOf != null) return entry;
         final edit = edits[entry.mbid];
         return edit == null ? entry : entry.withDisposition(edit);
       }).toList(growable: false);
@@ -234,6 +250,7 @@ extension PersonalDiscovery on CatalogApi {
     return (
       status: status,
       online: source == 'musicbrainz',
+      indexAsOf: indexAsOf,
       songs: songs,
       releases: releases
     );

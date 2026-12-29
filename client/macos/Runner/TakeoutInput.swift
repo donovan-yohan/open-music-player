@@ -9,8 +9,8 @@ enum TakeoutInput {
   private static let chunkSize = 64 * 1024
   private static let directoryLimit = 64 * 1024 * 1024
 
-  private enum Kind: String {
-    case library = "csv", history = "json"
+  enum Kind: String {
+    case library = "csv", json, html
 
     init?(member: String) {
       var parts = member.lowercased().components(separatedBy: "/")
@@ -24,22 +24,28 @@ enum TakeoutInput {
       case "library.csv", "music-library-songs.csv", "music library songs.csv":
         guard ["", "music-library-songs", "music library songs", "music", "music (library and uploads)"].contains(folder) else { return nil }
         self = .library
-      case "watch-history.json", "history.json":
+      case "watch-history.json", "history.json", "watch-history.html":
         guard folder == "" || folder == "history" else { return nil }
-        self = .history
+        self = name.hasSuffix(".html") ? .html : .json
       default: return nil
       }
     }
   }
 
   static func read(_ urls: [URL], cancelled: () -> Bool,
-                   consume: (Data, Bool, Bool) throws -> Void) throws {
+                   consume: (Data, Kind, Bool) throws -> Void) throws {
     guard urls.count <= 64 else { throw TakeoutFailure.limit }
-    var selected: [Kind: Document] = [:]
+    var library: Document?
+    var history: (Kind, Document)?
     func add(_ kind: Kind, _ doc: Document) throws {
-      guard selected[kind] == nil else { throw TakeoutFailure.conflict }
       guard doc.size <= documentLimit, doc.packed <= documentLimit + 1024 * 1024 else { throw TakeoutFailure.limit }
-      selected[kind] = doc
+      if kind == .library {
+        guard library == nil else { throw TakeoutFailure.conflict }
+        library = doc
+      } else {
+        guard history == nil else { throw TakeoutFailure.conflict }
+        history = (kind, doc)
+      }
     }
     for url in urls {
       if cancelled() { throw TakeoutFailure.cancelled }
@@ -53,13 +59,12 @@ enum TakeoutInput {
         throw TakeoutFailure.unreadable
       }
     }
-    guard !selected.isEmpty else { throw TakeoutFailure.unreadable }
+    guard library != nil || history != nil else { throw TakeoutFailure.unreadable }
     // The library resolves IDs in otherwise ambiguous watch records.
-    for kind in [Kind.library, .history] {
-      guard let document = selected[kind] else { continue }
-      try document.stream(cancelled: cancelled) { try consume($0, kind == .history, false) }
+    for case let (kind, document)? in [library.map { (Kind.library, $0) }, history] {
+      try document.stream(cancelled: cancelled) { try consume($0, kind, false) }
       if cancelled() { throw TakeoutFailure.cancelled }
-      try consume(Data(), kind == .history, true)
+      try consume(Data(), kind, true)
     }
   }
 

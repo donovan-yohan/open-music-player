@@ -6,7 +6,7 @@ Use a [Google Takeout](https://takeout.google.com/) export to give SoundQ a star
 
 1. In Takeout, choose **Deselect all**, then select **YouTube and YouTube Music**.
 2. Under **All YouTube data included**, keep **history** and the music library (sometimes grouped with uploads). You don't need uploaded audio, videos, search history, playlists or other Google products.
-3. Under **Multiple formats**, choose **JSON** for history rather than HTML. Leave the music library as **CSV**.
+3. Leave the music library as **CSV**. SoundQ reads the English **HTML** watch history from Takeout. For a new export, **JSON** under **Multiple formats** gives more precise times and avoids display language and time zone differences.
 4. Request a one-time **ZIP** export. When Google makes it available, download it to a location you trust. Don’t send anyone the archive.
 
 Google’s labels and files can vary. Its [export guide](https://support.google.com/accounts/answer/3024190?hl=en), [YouTube Music schema](https://developers.google.com/data-portability/schema-reference/youtube) and [activity schema](https://developers.google.com/data-portability/schema-reference/my_activity) describe the data, not a trained recommendation model. SoundQ builds its own preferences from the records it recognizes.
@@ -16,11 +16,11 @@ Google’s labels and files can vary. Its [export guide](https://support.google.
 You only need to import once. For a large export, use the Mac and leave the ZIP there. On Android, open Discover on the same SoundQ server and account to use the saved preferences.
 
 1. Sign in and open **Settings → YouTube Music → Choose export**.
-2. On Mac, select the ZIP files from a single Takeout export together in Finder and click **Review**. Alternatively, choose the music library CSV, watch history JSON, or both. On Android, choose a single ZIP, CSV or JSON file. Including the library helps SoundQ recognize saved songs in otherwise ambiguous history.
+2. On Mac, select the ZIP files from a single Takeout export together in Finder and click **Review**. Alternatively, choose the music library CSV, watch history (HTML or JSON), or both. On Android, choose a single ZIP, CSV, HTML or JSON file. Including the library helps SoundQ recognize saved songs in otherwise ambiguous history.
 3. Uncheck songs to exclude them. You can filter by title or artist and select or deselect matches without changing the hidden selections. **Cancel** leaves your current import alone.
 4. Check the count on **Save preferences** and confirm. Only the selected artist names, song titles and preference scores go to your SoundQ server. Choose **Open Discover** to see the results.
 
-Saved songs have more weight than a single watch. Repeats and recent activity help, but repeats have a cap. The reader ignores ordinary videos unless their ID identifies a song in the supplied music library. It skips unclear activity rather than guessing from a video title. YouTube Music can include podcasts or videos, and channel names aren't always artists. Check the list before confirming.
+A saved song counts more than a single watch. A song you return to often can outrank a saved song, even if you never saved it. Recent activity adds a small boost. Scores stop at 100. The reader ignores ordinary videos unless their ID identifies a song in the supplied music library. It skips unclear activity rather than guessing from a video title. YouTube Music can include podcasts or videos, and channel names aren't always artists. Check the list before confirming.
 
 The file, video IDs, watch times and search history stay out of the SoundQ request. The selected names and titles are private account data, visible to whoever administers the database and its backups. Importing does not save audio, add songs to your Library or playlists, count plays, or set likes and dislikes.
 
@@ -47,8 +47,9 @@ Without a published catalog, you can still use Library radio. If your server off
 
 ## File limits and troubleshooting
 
-- Use UTF-8. The current reader recognizes English export labels and `Watched …` records. A supported library CSV has `Video ID`, `Song Title`, `Album Title` and `Artist Name` or numbered columns starting with `Artist Name 1`. The history file must be a JSON array, not a page saved as HTML.
-- Use one account per import. SoundQ recognizes standard YouTube Takeout subfolders and the files `music library songs.csv` and `watch-history.json` at a ZIP’s root. It rejects multiple recognized libraries or multiple histories. If the names vary, extract just those documents locally and select them directly. Both apps offer the strongest 2,048 songs for review.
+- Use UTF-8. The reader recognizes English export labels and `Watched …` records. A supported library CSV has `Video ID`, `Song Title`, `Album Title` and `Artist Name` or numbered columns starting with `Artist Name 1`.
+- For history, use the original Takeout JSON array or English **My Activity History** HTML, not a page saved from a browser. SoundQ reads the activity text without opening links or running the page. It skips ads, incomplete records and unrecognized dates. If the format differs, try a JSON export.
+- Use one account per import. SoundQ recognizes standard YouTube Takeout subfolders and the files `music library songs.csv`, `watch-history.json` and `watch-history.html` at a ZIP’s root. Choose only one history format. Multiple histories or libraries are rejected. If the names vary, extract just those documents locally and select them directly. Both apps offer the strongest 2,048 songs for review.
 - **Mac:** Select up to 64 files, including regular ZIP and ZIP64 archives. Each ZIP must open independently, not as a fragment of a spanned or encrypted archive. SoundQ reads the directory (up to 64 MiB and 250,000 entries per ZIP) and skips unrelated file contents. Each music document can be up to 512 MiB. The reader handles up to 1,000,000 rows and 100,000 distinct songs across the selection. For very long histories, start with the library CSV alone.
 - **Android:** A ZIP can contain up to 512 entries, 16 MiB compressed and 128 MiB expanded. A music document can be up to 96 MiB. The reader handles up to 100,000 rows and 25,000 distinct songs. For a larger export, import on Mac instead or make a smaller ZIP containing just the two files.
 - If the file is unreadable or contains no clear music, nothing is saved. Try the original CSV or request the history in JSON. An empty recommendation list can also mean the catalog has no suitable matches or they are already in your Library.
