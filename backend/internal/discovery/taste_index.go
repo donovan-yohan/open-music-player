@@ -25,7 +25,8 @@ func IndexTastePicks(ctx context.Context, repo *db.CatalogRepository, idx *metad
 	artists := p.Index().Artists
 	var seeds []catalog.Seed
 	var records []catalog.Record
-	for _, a := range artists[:min(len(artists), 32)] {
+	// Missing or ambiguous credits need not consume the recording budget.
+	for _, a := range artists[:min(len(artists), 128)] {
 		name := a.Sample.Artist
 		artist, found, err := idx.UniqueArtist(ctx, name)
 		if err != nil {
@@ -40,6 +41,9 @@ func IndexTastePicks(ctx context.Context, repo *db.CatalogRepository, idx *metad
 		}
 		seeds = append(seeds, catalog.Seed{Record: catalog.Record{Identity: catalog.Identity{ArtistMBIDs: []string{artist.MBID}}}})
 		records = append(records, rows...)
+		if len(seeds) == 32 {
+			break
+		}
 	}
 	current, hits, err := repo.EligibleTasteMetadata(ctx, user, p.Revision, records)
 	if err != nil {

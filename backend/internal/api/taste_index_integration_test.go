@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/catalog/catalogtest"
 	"github.com/openmusicplayer/backend/internal/metadataindex"
+	"github.com/openmusicplayer/backend/internal/taste"
 )
 
 func tasteIndex(t *testing.T, when time.Time, records ...catalog.Record) *metadataindex.Index {
@@ -75,4 +77,34 @@ func TestTasteIndexPrivatePicks(t *testing.T) {
 		t.Fatal("reading the index changed consent or contacted a provider")
 	}
 	f.count(`release_radar_daily WHERE user_id=$1`, 0, f.account)
+}
+
+func TestTasteIndexLooksPastMissingCredits(t *testing.T) {
+	f, provider := onlineFixture(t)
+	artist := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: "Hélice", MBID: uuid.NewString()}}
+	other := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: "Another", MBID: uuid.NewString()}}
+	old := catalogSong(artist.MBID, "Overlooked")
+	old.Artist = artist.Title
+	joint := catalogSong(artist.MBID, "Not a solo")
+	joint.Artist, joint.ArtistMBIDs = artist.Title, []string{artist.MBID, other.MBID}
+	mismatch := catalogSong(artist.MBID, "Another spelling")
+	mismatch.Artist = "Helice"
+	var songs []taste.Song
+	for n := range 32 {
+		songs = append(songs, taste.Song{Artist: fmt.Sprintf("Unknown %d", n), Title: "Once", Weight: 90})
+	}
+	songs = append(songs, taste.Song{Artist: "HE\u0301LICE", Title: "Known", Weight: 60})
+	profileOf(t, f, f.account, map[string]any{"revision": "none", "songs": songs})
+	now := time.Now().UTC()
+	f.router.catalog.TasteIndex = tasteIndex(t, now, artist, other, joint, old, mismatch)
+	if page := picksOf(t, f, f.account); len(page.Songs) != 1 || page.Songs[0].MBID != old.MBID {
+		t.Fatalf("missed a unique artist or accepted a conflicting credit: %+v", page)
+	}
+	for _, name := range []string{"Hélice", "Helice"} {
+		other.Title = name
+		f.router.catalog.TasteIndex = tasteIndex(t, now, artist, other, old)
+		if page := picksOf(t, f, f.account); page.Status != "no_catalog" || len(provider.matches)+provider.feeds != 0 {
+			t.Fatal(page)
+		}
+	}
 }
