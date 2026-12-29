@@ -54,7 +54,14 @@ func TestTasteIndexPrivatePicks(t *testing.T) {
 	if len(page.Songs) != 1 || page.Songs[0].MBID != old.MBID || len(page.Releases) != 1 || page.Releases[0].MBID != fresh.MBID {
 		t.Fatal(page)
 	}
+	if len(page.IndexRefs) != 2 {
+		t.Fatal("expected only the two visible recordings to have references")
+	}
 	for _, row := range append(page.Songs, page.Releases...) {
+		record, err := idx.SourceRecord(t.Context(), catalog.Song, row.MBID, page.IndexRefs[row.MBID])
+		if err != nil || record.MBID != row.MBID || row.IndexRef != "" {
+			t.Fatal("invalid selection or changed legacy entry shape", err)
+		}
 		if row.CanSave || row.SourceID != "" || row.TrackID != 0 || row.Reason == "" {
 			t.Fatal(row)
 		}
@@ -64,7 +71,7 @@ func TestTasteIndexPrivatePicks(t *testing.T) {
 	}
 	f.count(`user_library WHERE user_id=$1`, 0, f.account)
 	f.owned(old)
-	if page = picksOf(t, f, f.account); len(page.Songs) != 0 || len(page.Releases) != 1 {
+	if page = picksOf(t, f, f.account); len(page.Songs) != 0 || len(page.Releases) != 1 || len(page.IndexRefs) != 1 || page.IndexRefs[fresh.MBID] == "" {
 		t.Fatal(page)
 	}
 	f.mustExec(`INSERT INTO weekly_profiles(user_id,state) VALUES($1,$2)`, f.account, `{"Feedback":{"`+fresh.MBID+`":{"vote":"down"}}}`)

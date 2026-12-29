@@ -20,14 +20,14 @@ internal object MusicCatalogJson {
     private fun JsonObject.text(key: String) = getValue(key).text()
     private fun JsonObject.flag(key: String) = getValue(key).flag()
     private fun JsonObject.track() = get("trackId")?.let { TrackId(it.number()) }
-    internal fun entry(o: JsonObject): CatalogEntry = with(o) {
+    internal fun entry(o: JsonObject, reference: IndexRef? = null): CatalogEntry = with(o) {
         val kind = DiscoveryResultType.entries.single { it.name.lowercase() == text("kind") }
         CatalogEntry(kind, text("mbid"), text("title"), get("artist")?.text().orEmpty(), get("album")?.text().orEmpty(),
             get("version")?.text().orEmpty(), get("releaseDate")?.text().orEmpty(), get("durationMs")?.number(),
             track(), get("sourceId")?.text(), flag("canSave"), get("reason")?.text().orEmpty(),
             get("artistMbids")?.jsonArray?.map { ArtistMbid(it.text().also(::canonicalMembershipId)) }.orEmpty(),
             get("albumMbid")?.let { ReleaseGroupMbid(it.text().also(::canonicalMembershipId)) },
-            indexRef = get("indexRef")?.let { IndexRef(it.text()) })
+            indexRef = reference ?: get("indexRef")?.let { IndexRef(it.text()) })
     }
 
     fun page(o: JsonObject, kind: DiscoveryResultType, offset: Int, limit: Int, snapshot: Boolean = false): CatalogPage = parse {

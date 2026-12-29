@@ -241,7 +241,10 @@ func TestSourceSearchKeepsPrivatePicksLocal(t *testing.T) {
 		t.Fatal("missing manual local result")
 	}
 	path := "recordings/" + song.MBID + "/"
-	ref := public.Results[0].IndexRef
+	ref := page.IndexRefs[song.MBID]
+	if ref == "" || len(page.IndexRefs) != 1 || ref != public.Results[0].IndexRef {
+		t.Fatal("the exact recording is not addressable from this recommendation")
+	}
 	var choices catalog.Sources
 	f.request(f.account, path+"sources?indexRef="+ref, nil, 200, &choices)
 	if peerCalls != 0 {

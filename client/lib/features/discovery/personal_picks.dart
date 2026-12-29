@@ -166,7 +166,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     for (final entry in rows.take(expanded ? rows.length : 3)) {
       bool current() =>
           _active && identical(_picks, picks) && entries.contains(entry);
-      if (picks.online || picks.indexAsOf != null) {
+      if (picks.online || (picks.indexAsOf != null && entry.indexRef == null)) {
         yield CatalogRow(
             key: ObjectKey(entry),
             title: entry.displayTitle,

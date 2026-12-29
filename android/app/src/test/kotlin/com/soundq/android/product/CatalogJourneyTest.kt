@@ -528,6 +528,36 @@ class CatalogJourneyTest {
         tap("Beacon"); see("Keep"); assertEquals(1, routes.count { "/stream?" in it })
     }
 
+    @Test fun localRecommendationOpensTheExactRecordingWithoutSearchingByName() = withApp {
+        val requests = CopyOnWriteArrayList<String>()
+        val song = JSONObject(snapshotSong).apply { remove("indexRef") }
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests += request.target
+                return when (request.url.encodedPath.removePrefix("/api/v1")) {
+                    "/catalog/releases" -> unpublishedIndex()
+                    "/me/discovery/picks" -> MockResponse.Builder().addHeader("Content-Type", "application/json")
+                        .addHeader("Cache-Control", "private, no-store")
+                        .body("""{"status":"ready","revision":"$COPY","source":"index","songs":[$song],"releases":[],"indexAsOf":"2026-12-20T00:00:00Z","indexRefs":{"$SONG":"$snapshotRef"}}""").build()
+                    "/catalog/recordings/$SONG/sources" -> catalogJSON(eligible("", snapshotSong))
+                    "/catalog/recordings/$SONG/soulseek" -> {
+                        writes += request.body!!.utf8()
+                        catalogJSON(peerPage())
+                    }
+                    else -> server.dispatch(request)
+                }
+            }
+        }
+        tap("Discover"); see("Beacon"); tap("Beacon"); see("Search Soulseek")
+        ui.onNodeWithText("Play beyond Library").assertDoesNotExist()
+        assertTrue(writes.isEmpty())
+        assertEquals("/api/v1/catalog/recordings/$SONG/sources?indexRef=$snapshotRef", requests.single { "/sources" in it })
+        tap("Search Soulseek"); see("Soulseek · Reported by peers, not verified")
+        assertEquals(listOf("""{"searchId":"$CREDIT","indexRef":"$snapshotRef"}"""), writes.toList())
+        assertTrue(requests.none { "/search?" in it || "/source-search" in it || "/offers" in it })
+        assertFalse(model.playback.value.isPlaying)
+    }
+
     @Test fun snapshotSearchWorksThroughAnOutageAndOnlyTheChosenCopyPlays() = withApp {
         val sources = "/api/v1/catalog/recordings/$SONG/sources?indexRef=$snapshotRef"
         val albumRef = "01" + snapshotRef.drop(2)

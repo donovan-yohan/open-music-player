@@ -6,7 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:open_music_player/core/api/catalog_api.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'catalog_discover_test.dart' show discover, type;
+import 'catalog_journey_test.dart' show finish, mount;
 import 'support/catalog_fixture.dart';
+import 'support/catalog_playback_fixture.dart';
 
 final ref = '${'ab' * 32}.${'cd' * 8}';
 final snapshot = {...song(source: null), 'indexRef': ref};
@@ -87,6 +89,45 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({});
   });
+  testWidgets(
+      'a local pick opens its exact recording before any provider search',
+      (tester) async {
+    const picks = '/me/discovery/picks';
+    const selected = '/catalog/recordings/$songId';
+    final f = CatalogPlaybackFixture(
+        override: (o) => switch (o.path) {
+              '/catalog/releases' => absent(),
+              picks => jsonReply({
+                  'revision': nextId,
+                  'source': 'index',
+                  'status': 'ready',
+                  'indexAsOf': '2026-12-28T00:01:02Z',
+                  'indexRefs': {songId: ref},
+                  'songs': [song(source: null)],
+                  'releases': []
+                }),
+              '$selected/sources' => sources(),
+              '$selected/soulseek' => jsonReply(peers),
+              _ => null,
+            });
+    await mount(tester, f, width: 960);
+    try {
+      expect(find.text('For you'), findsOneWidget);
+      expect(find.byTooltip('Start discovery radio'), findsNothing);
+      await tap(tester, 'Signal · Live');
+      expect(find.text('Search Soulseek'), findsOneWidget);
+      expect(f.wire.requests.map((o) => o.path),
+          unorderedEquals(['/catalog/releases', picks, '$selected/sources']));
+      expect(f.wire.requests.last.queryParameters, {'indexRef': ref});
+      await tap(tester, 'Search Soulseek');
+      expect(f.wire.requests.last.data, {'searchId': lastId, 'indexRef': ref});
+      expect(find.text('FLAC'), findsOneWidget);
+      expect(f.loads, isEmpty);
+    } finally {
+      await finish(tester, f);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets(
       'offers stay hidden without the page flag, and snapshots cannot grant account actions',
       (tester) async {

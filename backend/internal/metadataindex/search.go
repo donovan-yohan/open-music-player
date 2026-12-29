@@ -219,6 +219,11 @@ func (idx *Index) search(ctx context.Context, q, exact string, ids map[string]in
 // Recent only reads recording-level dates for the exact credited artist IDs.
 // Bound each artist before union, then deduplicate collaborations before LIMIT.
 func (idx *Index) Recent(ctx context.Context, artists []string, from, through time.Time, limit int) (Page, error) {
+	return (&Selections{index: idx}).Recent(ctx, artists, from, through, limit)
+}
+
+func (s *Selections) Recent(ctx context.Context, artists []string, from, through time.Time, limit int) (Page, error) {
+	idx := s.index
 	start, end := from.UTC().Format(time.DateOnly), through.UTC().Format(time.DateOnly)
 	if len(artists) == 0 || len(artists) > 5 || start > end || limit < 1 || limit > 200 ||
 		start < idx.info.AsOf.AddDate(0, 0, -90).Format(time.DateOnly) {
@@ -242,7 +247,7 @@ SELECT `+fields+` FROM found f JOIN entity e ON e.id=f.entity ORDER BY f.day DES
 	defer rows.Close()
 	var page Page
 	for rows.Next() {
-		r, err := scan(rows, nil)
+		r, err := scan(rows, s.ids)
 		if err != nil {
 			return Page{}, err
 		}

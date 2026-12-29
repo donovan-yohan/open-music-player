@@ -11,23 +11,42 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 )
 
-// v1 snapshots have no recording or release-group MBID index. Keep the integer
-// primary key from the ranked shortlist, as text even on 53-bit clients.
+// Selections keeps row numbers only for the lifetime of one lookup. V1 has no
+// MBID index for recordings or release groups. Never scan the snapshot again
+// to resolve a pick, or make its numeric row ID part of a song's identity.
+type Selections struct {
+	index *Index
+	ids   map[string]int64
+}
+
+func (idx *Index) Selections() *Selections {
+	return &Selections{index: idx, ids: make(map[string]int64)}
+}
+
+func (s *Selections) Reference(mbid string) (string, error) {
+	id := s.ids[mbid]
+	if id <= 0 {
+		return "", errInvalid
+	}
+	return fmt.Sprintf("%s.%016x", s.index.info.FeedSHA256, id), nil
+}
+
 func (idx *Index) SourceSearch(ctx context.Context, kind, text string, limit, offset int) (catalog.Page, error) {
 	if kind != catalog.Song && kind != catalog.Album {
 		return catalog.Page{}, catalog.ErrInvalid
 	}
-	ids := make(map[string]int64)
-	rows, err := idx.find(ctx, kind, text, "", limit, offset, ids)
+	selected := idx.Selections()
+	rows, err := idx.find(ctx, kind, text, "", limit, offset, selected.ids)
 	if err != nil {
 		return catalog.Page{}, err
 	}
 	page := catalog.Page{Revision: idx.info.Revision, Results: []catalog.Entry{}, HasMore: rows.More}
 	for _, r := range rows.Rows {
-		if r.Kind != kind || ids[r.MBID] <= 0 {
+		ref, err := selected.Reference(r.MBID)
+		if r.Kind != kind || err != nil {
 			return catalog.Page{}, errInvalid
 		}
-		page.Results = append(page.Results, catalog.Entry{Identity: r.Identity, IndexRef: fmt.Sprintf("%s.%016x", idx.info.FeedSHA256, ids[r.MBID])})
+		page.Results = append(page.Results, catalog.Entry{Identity: r.Identity, IndexRef: ref})
 	}
 	return page, nil
 }
