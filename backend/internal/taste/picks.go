@@ -11,11 +11,12 @@ import (
 const ReleaseDays = 90
 
 type Picks struct {
-	Revision string          `json:"revision"`
-	Source   string          `json:"source"`
-	Status   string          `json:"status"`
-	Songs    []catalog.Entry `json:"songs"`
-	Releases []catalog.Entry `json:"releases"`
+	Revision  string          `json:"revision"`
+	Source    string          `json:"source"`
+	IndexAsOf *time.Time      `json:"indexAsOf,omitempty"`
+	Status    string          `json:"status"`
+	Songs     []catalog.Entry `json:"songs"`
+	Releases  []catalog.Entry `json:"releases"`
 }
 
 func Empty(revision, source, status string) Picks {
@@ -43,7 +44,7 @@ func (i Index) Rank(revision, source string, now time.Time, seeds []catalog.Seed
 			songs = append(songs, s)
 		}
 	}
-	p.Songs = top(seeds, songs)
+	p.Songs = catalog.ForYou(seeds, songs)
 	// Select days before limiting. An artist with a deep catalog of better-
 	// known songs should not crowd today's new recording off the shelf.
 	slices.SortFunc(releases, func(a, b catalog.Suggestion) int {
@@ -62,9 +63,4 @@ func (i Index) Rank(revision, source string, now time.Time, seeds []catalog.Seed
 		p.Status = "ready"
 	}
 	return p
-}
-
-func top(seeds []catalog.Seed, rows []catalog.Suggestion) []catalog.Entry {
-	ordered := catalog.Suggestions(seeds, rows)
-	return ordered[:min(20, len(ordered))]
 }

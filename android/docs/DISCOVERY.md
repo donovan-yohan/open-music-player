@@ -3,7 +3,11 @@
 ## Personal recommendations
 
 Signed-in listeners can [import YouTube Music preferences](../../docs/youtube-music.md) in Settings.
-Android reads the selected document on the device. Only a confirmed selection goes to the
+Android reads a library CSV, watch history in JSON or English HTML, or a Takeout ZIP on the device.
+A ZIP can contain one library and one history. Android reads the library first so an ordinary
+YouTube watch counts only for a saved video ID. It reads `watch-history.html` as text, never
+renders it or follows links, and skips unrecognized activity. A malformed envelope, a header
+over 1 MiB or an activity over 64 KiB stops the import. Only a confirmed selection goes to the
 [personal discovery API](../../backend/docs/taste-api.md). The app does not keep the document grant
 or a copy of the file. Leaving the review discards the draft. **Open Discover** on a saved
 import opens the landing page without enabling online artist matching.

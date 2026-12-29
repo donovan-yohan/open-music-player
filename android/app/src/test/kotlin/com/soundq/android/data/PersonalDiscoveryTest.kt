@@ -3,6 +3,7 @@ package com.soundq.android.data
 import com.soundq.android.data.connect.FeatureFailure
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.taste.TasteSong
+import com.soundq.android.product.discovery.indexNotice
 import kotlinx.serialization.json.*
 import mockwebserver3.MockResponse
 import org.junit.Assert.*
@@ -15,7 +16,91 @@ private const val PICKS = """{"revision":"$SONG","status":"ready","source":"cata
 private fun privateJSON(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json")
     .addHeader("Cache-Control", "private, no-store").body(body).build()
 
+private const val METADATA = """{"kind":"song","mbid":"$SONG","title":"Beacon","artist":"Ária","canSave":false,"releaseDate":"2026-12-14"}"""
+private const val STAMP = "2026-12-28T00:01:02.123456789Z"
+private const val INDEX = """{"revision":"$COPY","status":"ready","source":"index","indexAsOf":"$STAMP","songs":[$METADATA],"releases":[]}"""
+
 class PersonalDiscoveryTest {
+    @Test fun snapshotPicksShowUtcDateAndOnlyOfferExplicitSearch() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        fun read(body: String): PersonalPicks {
+            f.server.enqueue(privateJSON(body))
+            return api.personal.picks(scope, DiscoveryCalls()) { true }
+        }
+        val songs = read(INDEX)
+        val releases = read(INDEX.replace(STAMP, "2026-12-28T23:59:59Z")
+            .replace("[$METADATA]", "[]").replace("\"releases\":[]", "\"releases\":[$METADATA]"))
+        for (picks in listOf(songs, releases)) {
+            assertEquals(PicksStatus.Ready, picks.status)
+            assertFalse(picks.online)
+            assertTrue(picks.metadataOnly)
+            assertEquals("Local index · Dec 28, 2026", picks.indexNotice)
+            val song = (picks.songs + picks.releases).single()
+            assertNull(song.trackId)
+            assertNull(song.copy)
+            assertFalse(song.canSave)
+        }
+        assertEquals(SONG, songs.songs.single().mbid)
+        assertEquals(SONG, releases.releases.single().mbid)
+        val online = read(PICKS.replace("catalog", "musicbrainz").replace(ENTRY, METADATA))
+        assertTrue(online.online && online.metadataOnly)
+        assertNull(online.indexNotice)
+        val catalog = read(PICKS)
+        assertFalse(catalog.metadataOnly)
+        assertNull(catalog.indexNotice)
+        assertEquals(4, f.server.requestCount)
+        repeat(4) { assertEquals("/api/v1/me/discovery/picks", f.server.takeRequest().url.encodedPath) }
+    }
+
+    @Test fun snapshotRequiresDatedNonemptyMetadataWithoutAuthority() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        val malformed = listOf(
+            INDEX.replace("\"indexAsOf\":\"$STAMP\",", ""), INDEX.replace("\"$STAMP\"", "null"),
+            INDEX.replace(STAMP, "2026-02-30T00:00:00Z"), INDEX.replace(STAMP, "2026-12-28"),
+            INDEX.replace(STAMP, "2026-12-28T00:00Z"), INDEX.replace(STAMP, "2026-12-28T00:00:00-05:00"),
+            INDEX.replace("index\"", "catalog\""), INDEX.replace("index\"", "musicbrainz\""),
+            INDEX.replace(METADATA, ""), INDEX.replace(METADATA, "").replace("ready", "empty"),
+            INDEX.replace(METADATA, ENTRY), INDEX.replace("false", "true"),
+            INDEX.replace("false", "false,\"sourceId\":\"$COPY\""), INDEX.replace("false", "false,\"trackId\":5"),
+            INDEX.replace("false", "false,\"playable\":true"), INDEX.replace("false", "false,\"owned\":true"),
+        )
+        for (body in malformed) {
+            f.server.enqueue(privateJSON(body))
+            assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) {
+                api.personal.picks(scope, DiscoveryCalls()) { true }
+            }.reason)
+        }
+    }
+
+    @Test fun picksFitBothFullyEscapedCatalogShelvesButRemainBounded() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        fun read() = api.personal.picks(scope, DiscoveryCalls()) { true }
+        val escaped = "\\u0026".repeat(2048)
+        fun id(n: Int) = SONG.dropLast(4) + n.toString().padStart(4, '0')
+        val artists = (101..228).joinToString(",") { "\"${id(it)}\"" }
+        fun shelf(ids: IntRange, date: String) = ids.joinToString(",") {
+            """{"kind":"song","mbid":"${id(it)}","title":"$escaped","artist":"$escaped","artistMbids":[$artists],"album":"$escaped","albumMbid":"$GROUP","version":"$escaped","durationMs":2147483647,"releaseDate":"$date","sourceId":"${id(300 + it)}","canSave":true,"reason":"Same artist"}"""
+        }
+        val songs = shelf(1..20, "2000-01-01")
+        val releases = shelf(21..40, "2026-09-13")
+        val body = """{"revision":"$COPY","status":"ready","source":"catalog","songs":[$songs],"releases":[$releases]}"""
+        f.server.enqueue(privateJSON(body))
+        val picks = read()
+        assertEquals(20, picks.songs.size)
+        assertEquals(20, picks.releases.size)
+        (picks.songs + picks.releases).forEachIndexed { index, row ->
+            assertEquals(id(index + 1), row.mbid)
+            assertEquals(id(index + 301), row.sourceId)
+            assertEquals(128, row.artists.size)
+            assertTrue(listOf(row.title, row.artist, row.album, row.version).all { it == "&".repeat(2048) })
+        }
+        f.server.enqueue(privateJSON(body.padEnd(2304 * 1024 + 1)))
+        assertEquals(SafeFailure.Reason.InvalidResponse, assertThrows(SafeFailure::class.java) { read() }.reason)
+    }
+
     @Test fun startersFitTenFullyEscapedPairsButRemainBounded() = HttpsFixture().use { f ->
         val api = f.catalogApi()
         val scope = api.session.capture()!!

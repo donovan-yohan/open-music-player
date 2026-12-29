@@ -67,7 +67,7 @@ func (r *CatalogRepository) changeTaste(ctx context.Context, user uuid.UUID, nex
 	}
 	if linksOnly {
 		if len(next.OnlineArtists) > 0 {
-			if err = checkTasteOnline(ctx, tx, user, next.Revision); err != nil {
+			if err = checkUnpublishedTaste(ctx, tx, user, next.Revision); err != nil {
 				return taste.Profile{}, fmt.Errorf("check taste matching consent: %w", err)
 			}
 		}

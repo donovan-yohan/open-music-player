@@ -15,26 +15,26 @@ internal class TakeoutZip : ByteArrayOutputStream() {
     fun read(input: InputStream, current: () -> Boolean, document: (InputStream, String) -> Boolean) {
         LimitedInput(input, 16 * MIB, current).copyTo(this)
         val members = directory()
-        val documents = mutableSetOf<String>()
+        val documents = members.mapNotNull { musicDocument(it.name) }
+        require(documents.isNotEmpty())
+        // JSON and HTML are alternative exports of the same history.
+        if (documents.count { it.endsWith(".csv") } > 1 || documents.count { !it.endsWith(".csv") } > 1) {
+            throw ConflictingTakeoutFiles()
+        }
         val discard = ByteArray(8192)
-        for (member in members.sortedBy { it.name.endsWith(".json") }) {
+        for (member in members.sortedBy { !it.name.endsWith(".csv") }) {
             require(current())
             ZipInputStream(ByteArrayInputStream(buf, member.local, count - member.local)).use { zip ->
                 val entry = requireNotNull(zip.nextEntry)
                 require(entry.name.lowercase() == member.name)
                 val bounded = LimitedInput(zip, member.size, current)
                 val name = musicDocument(member.name)
-                if (name != null) {
-                    // Never combine two libraries or two histories into a single account.
-                    if (!documents.add(name.substringAfterLast('.'))) throw ConflictingTakeoutFiles()
-                    require(document(bounded, name))
-                }
+                if (name != null) require(document(bounded, name))
                 // Never ask closeEntry/nextEntry to drain an untrusted member.
                 while (bounded.read(discard) >= 0) { /* discard */ }
                 require(bounded.remaining == 0 && entry.crc == member.crc && entry.compressedSize == member.packed.toLong())
             }
         }
-        require(documents.isNotEmpty())
     }
 
     // A full Takeout can also include Drive files with the same names or column headers.
@@ -49,7 +49,7 @@ internal class TakeoutZip : ByteArrayOutputStream() {
         return when (name) {
             "library.csv", "music-library-songs.csv", "music library songs.csv" ->
                 name.takeIf { folder in listOf("", "music-library-songs", "music library songs", "music", "music (library and uploads)") }
-            "watch-history.json", "history.json" -> name.takeIf { folder == "" || folder == "history" }
+            "watch-history.json", "history.json", "watch-history.html" -> name.takeIf { folder == "" || folder == "history" }
             else -> null
         }
     }

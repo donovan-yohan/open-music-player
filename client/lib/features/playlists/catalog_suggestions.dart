@@ -97,7 +97,7 @@ class _CatalogSuggestionsState extends State<CatalogSuggestions> {
       if (!_active) return;
       // The catalog request owns its token until the entire response drains.
       // A missing catalog cancels that token; the Library read needs its own.
-      final starters = empty && rows.isEmpty
+      final starters = empty && rows.isEmpty && _exclude.isEmpty
           ? await widget.api
               .tasteStarters(widget.target, cancel: _request = CancelToken())
           : const <LibraryStarter>[];

@@ -231,6 +231,81 @@ void main() {
     expect(wire.requests, hasLength(1));
   });
 
+  test('only ready nonempty index picks carry a valid UTC timestamp', () async {
+    const stamp = '2026-12-28T00:01:02Z';
+    final body = <String, Object?>{
+      'revision': songId,
+      'source': 'index',
+      'status': 'ready',
+      'songs': [song(source: null)],
+      'releases': []
+    };
+    final api = CatalogApi(CatalogWire((o) => jsonReply(body)).api);
+    Future<void> reject() =>
+        expectLater(api.personalPicks(), throwsFormatException);
+    await reject();
+    for (final bad in [
+      null,
+      42,
+      '2026-12-28',
+      '2026-12-28T00:01:02',
+      '2026-12-28T00:01:02-05:00',
+      '2026-02-29T00:01:02Z',
+      '2026-12-28T24:01:02Z',
+      '2026-12-28T00:01:02.Z'
+    ]) {
+      body['indexAsOf'] = bad;
+      await reject();
+    }
+    body['indexAsOf'] = stamp;
+    final picks = await api.personalPicks();
+    expect(picks.indexAsOf, DateTime.utc(2026, 12, 28, 0, 1, 2));
+    expect(picks.online, isFalse);
+    for (final source in ['musicbrainz', 'catalog']) {
+      body['source'] = source;
+      await reject();
+    }
+    body['source'] = 'index';
+    for (final row in [
+      song(),
+      song(save: false),
+      song(trackId: 7, source: null),
+      {...song(source: null), 'canSave': true}
+    ]) {
+      body['songs'] = [row];
+      await reject();
+    }
+    body['songs'] = [];
+    await reject();
+    body['status'] = 'empty';
+    await reject();
+    body['status'] = 'ready';
+    body['releases'] = [
+      {...song(source: null), 'releaseDate': '2026-12-27'}
+    ];
+    expect((await api.personalPicks()).releases.single.playable, isFalse);
+  });
+
+  test('index metadata ignores catalog saves during the read', () async {
+    final api = CatalogApi(CatalogWire((o) => o.path == '/catalog/search'
+        ? page([song(trackId: 7, source: null)])
+        : jsonReply({
+            'revision': songId,
+            'source': 'index',
+            'indexAsOf': '2026-12-28T00:01:02.123456789Z',
+            'status': 'ready',
+            'songs': [song(source: null)],
+            'releases': []
+          })).api);
+    final owned = (await api.browse(query: 'circuit')).results.single;
+    expect(owned.trackId, 7);
+    final pending = api.personalPicks();
+    api.changes.value = (entry: owned, changedSource: null, playlistId: null);
+    final entry = (await pending).songs.single;
+    expect(entry.playable, isFalse);
+    expect(entry.canSave, isFalse);
+  });
+
   test(
       'external metadata cannot grant playback, retention or fake new releases',
       () async {

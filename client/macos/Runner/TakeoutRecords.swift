@@ -13,7 +13,7 @@ final class TakeoutRecords {
         let saved: Bool
         var plays = 0
         var recent = false
-        var weight: Int { (saved ? 60 : 20) + min(9, plays) * 4 + (recent ? 4 : 0) }
+        var weight: Int { min(100, (saved ? 60 : 20) + plays * 4 + (recent ? 4 : 0)) }
 
         init(_ artist: String, _ title: String, saved: Bool) {
             self.artist = artist
@@ -22,8 +22,9 @@ final class TakeoutRecords {
         }
     }
 
-    private enum Phase { case start, library, libraryDone, history, historyDone, closed }
+    private enum Phase: Equatable { case start, reading(TakeoutInput.Kind), libraryDone, historyDone, closed }
     private var phase = Phase.start
+    private let html = TakeoutHistoryHTML()
     private var bomIndex = 0
     private let now: Date
     private var songs = [String: Song]()
@@ -33,14 +34,20 @@ final class TakeoutRecords {
 
     init(now: Date = Date()) { self.now = now }
 
-    func consume(_ data: Data, history: Bool, final: Bool) throws {
+    func consume(_ data: Data, kind: TakeoutInput.Kind, final: Bool) throws {
         do {
-            switch (phase, history) {
-            case (.start, false), (.library, false): phase = .library
-            case (.start, true), (.libraryDone, true), (.history, true): phase = .history
-            default: throw TakeoutFailure.conflict
-            }
+            guard phase == .start || phase == .reading(kind) ||
+                  (phase == .libraryDone && kind != .library) else { throw TakeoutFailure.conflict }
+            phase = .reading(kind)
             try autoreleasepool {
+                if kind == .html {
+                    try html.consume(data, final: final) { record in
+                        try countRow()
+                        guard let record, try watch(record) else { skipped += 1; return }
+                    }
+                    if final { phase = .historyDone }
+                    return
+                }
                 for byte in data {
                     if bomIndex < 3 {
                         if byte == [0xef, 0xbb, 0xbf][bomIndex] {
@@ -50,10 +57,10 @@ final class TakeoutRecords {
                         guard bomIndex == 0 else { throw TakeoutFailure.unreadable }
                         bomIndex = 3
                     }
-                    if history { try historyByte(byte) } else { try csvByte(byte) }
+                    if kind == .json { try historyByte(byte) } else { try csvByte(byte) }
                 }
                 if final {
-                    if history {
+                    if kind == .json {
                         guard arrayState == .done else { throw TakeoutFailure.unreadable }
                         phase = .historyDone
                     } else {

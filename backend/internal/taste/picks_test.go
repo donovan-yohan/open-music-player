@@ -2,11 +2,35 @@ package taste
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
 )
+
+func TestForYouGivesOtherArtistsRoomBeforeRepeats(t *testing.T) {
+	var seeds []catalog.Seed
+	var hits []catalog.Hit
+	for i, artist := range []string{"First", "Second", "Third", "Fourth"} {
+		credit := []string{artist}
+		seeds = append(seeds, catalog.Seed{Record: catalog.Record{Identity: catalog.Identity{ArtistMBIDs: credit}}})
+		for j := range 24 {
+			id := catalog.Identity{Kind: catalog.Song, MBID: fmt.Sprintf("%s-%d", artist, j), ArtistMBIDs: credit, Artist: artist, Title: fmt.Sprint(j)}
+			hits = append(hits, catalog.Hit{Record: catalog.Record{Identity: id, Weight: 1000 - 30*i - j}, Entry: catalog.Entry{Identity: id}})
+		}
+	}
+	slices.Reverse(hits)
+	got := (Index{}).Rank("rev", "catalog", time.Now(), seeds, hits)
+	if len(got.Songs) != 20 {
+		t.Fatalf("got %d songs", len(got.Songs))
+	}
+	for n, song := range got.Songs {
+		if song.Artist != seeds[n%4].ArtistMBIDs[0] || song.Title != fmt.Sprint(n/4) {
+			t.Fatalf("position %d: got %s %s", n, song.Artist, song.Title)
+		}
+	}
+}
 
 func TestReleaseRadarChoosesNewestDaysBeforeLimiting(t *testing.T) {
 	now := time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)

@@ -12,6 +12,10 @@ object TakeoutChecks {
         numberedArtistColumns()
         historyRejectsNoise()
         historyWeights()
+        htmlWeights()
+        htmlTextAndTimes()
+        htmlNoise()
+        htmlBounds()
         damagedText()
         strongestSurvive()
         mixedArchive()
@@ -68,6 +72,88 @@ object TakeoutChecks {
         assertEquals(TasteDraft(emptyList(), 0, 0), read("[]"))
     }
 
+    private val htmlStart = """<html><head><title>My Activity History</title><style type="text/css">CSS</style></head><body><div class="mdl-grid">"""
+    private val htmlEnd = "</div></body></html>"
+    private val activity = """<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid">""" +
+        """<div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">YouTube Music<br></p></div>""" +
+        """<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Watched <a href="https://music.youtube.com/watch?v=demo">Sea &amp; Sky</a><br>""" +
+        """<a href="https://www.youtube.com/channel/UC1234567890123456789012">Blue - Topic</a><br>Dec 21, 2026, 4:12:37 PM EST<br></div>""" +
+        """<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1 mdl-typography--text-right"></div>""" +
+        """<div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;YouTube<br>""" +
+        """<b>Why is this here?</b><br>&emsp;This activity was saved to your Google Account because the following settings were on:&nbsp;""" +
+        """YouTube watch history.&nbsp;You can control these settings &nbsp;<a href="https://example.org/">here</a>.</div></div></div>"""
+
+    fun htmlWeights() {
+        val ordinary = activity.replace("YouTube Music", "YouTube").replace("music.youtube", "www.youtube")
+        val history = "Takeout/YouTube and YouTube Music/history/watch-history.html" to
+            (htmlStart + ordinary + ordinary.replace("12:37", "12:38") + htmlEnd)
+        val csv = "library.csv" to (header + "demo,Saved,,Group\nother,Other,,Group")
+        val expected = TasteDraft(listOf(TasteSong("Group", "Saved", 72), TasteSong("Group", "Other", 60)), 0, 0)
+        assertEquals(expected, TakeoutReader.read(zip(history, csv).inputStream(), now))
+        assertEquals(TasteDraft(emptyList(), 2, 0), read(history.second))
+        val same = activity.replace("4:12:37 PM EST", "9:12:37 PM UTC")
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "Sea & Sky", 28)), 0, 0), read(htmlStart + activity + same + htmlEnd))
+        val drive = "Takeout/Drive/history/watch-history.html" to (htmlStart + activity + htmlEnd)
+        assertEquals(expected, TakeoutReader.read(zip(csv, drive, history).inputStream(), now))
+        reject { TakeoutReader.read(zip(drive, "history.html" to history.second).inputStream(), now) }
+        reject { TakeoutReader.read(zip("watch-history.json" to history.second).inputStream(), now) }
+        reject { TakeoutReader.read(zip("watch-history.html" to "[$watch]").inputStream(), now) }
+        for (other in listOf("watch-history.json" to "[]", "history.json" to "[]", "watch-history.html" to history.second)) {
+            reject(conflict = true) { TakeoutReader.read(zip(history, other).inputStream(), now) }
+        }
+    }
+
+    fun htmlTextAndTimes() {
+        val plain = htmlStart.replace("""<style type="text/css">CSS</style>""", "")
+        val encoded = activity.replace("Watched ", "Watched&nbsp;").replace("Blue", "Bl&#117;&#x65;")
+            .replace("Sea &amp; Sky", "&lt;Sea&gt;&nbsp;&quot;Sky&quot; &apos;&amp;lt;")
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "<Sea> \"Sky\" '&lt;", 28)), 0, 0), read(plain + encoded + htmlEnd))
+        val zones = listOf("UTC", "GMT", "GMT+00:00", "EST", "GMT-05:00", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "AKST", "AKDT", "HST")
+        val cells = zones.joinToString("") { activity.replace("Watched ", "Watched ").replace("EST", it) }
+        // Same wall time at eight distinct offsets, including UTC.
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "Sea & Sky", 56)), 0, 0), read(htmlStart + cells + htmlEnd))
+        val old = activity.replace("2026", "2020")
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "Sea & Sky", 24)), 0, 0), read(htmlStart.replace("CSS", "x".repeat(800_000)) + old + htmlEnd))
+    }
+
+    fun htmlNoise() {
+        val noise = listOf(
+            "Watched" to "Searched for", "Watched" to "<b>Watched</b>", "Watched" to "<!--$activity-->Watched",
+            "Watched" to "<script>$activity</script>Watched", "Watched" to "Watched an ad",
+            "Products:" to "Details:</b><br>From Google Ads<br><b>Products:", "&emsp;YouTube" to "&emsp;Ads",
+            "YouTube watch history" to "YouTube search history", "Blue - Topic" to "", "Blue" to "&#xD800;",
+            "Blue" to "A&#0;B", "Blue" to "Unknown Artist", "Sea" to "&external;", "Sea" to "<i>Sea</i>",
+            "music.youtube.com" to "music.youtube.com.invalid", "www.youtube.com" to "www.youtube.com.invalid",
+            "v=demo" to "v=demo&amp;v=other", "Blue" to "Blue</a><br><a href=\"https://example.org/\">Other",
+            "EST" to "XYZ", "EST" to "GMT+25:00", "Dec 21" to "Feb 30", "2026" to "2027", "4:12" to "13:12",
+        ).map { (old, new) -> activity.replace(old, new) }
+        val text = htmlStart + noise.joinToString("") + activity + htmlEnd
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "Sea & Sky", 28)), noise.size, 0), read(text))
+    }
+
+    fun htmlBounds() {
+        val full = htmlStart + activity + htmlEnd
+        for (bad in listOf(full.dropLast(1), full + "extra", full.replace("My Activity History", "Other"),
+            htmlStart + activity.dropLast(6) + htmlEnd, htmlStart + "<script>$activity</script>" + htmlEnd,
+            htmlStart + "<!--$activity-->" + htmlEnd, full.replace("CSS", "é".repeat(MIB / 2)),
+            full.replace("Sea", "é".repeat(32 * 1024)))) reject { read(bad) }
+        reject { TakeoutReader.read(zip("library.csv" to library, "watch-history.html" to full.dropLast(1)).inputStream()) }
+        val archive = zip {
+            putNextEntry(ZipEntry("history/watch-history.html"))
+            write(htmlStart.toByteArray())
+            val ignored = activity.replace("Watched", "Visited" + "x".repeat(4096)).toByteArray()
+            check(ignored.size * 7000 > 32 * MIB)
+            repeat(7000) { write(ignored) }
+            write((activity + htmlEnd).toByteArray())
+        }
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "Sea & Sky", 28)), 7000, 0),
+            TakeoutReader.read(archive.inputStream(), now))
+        var checks = 0
+        val stream = (htmlStart + activity.repeat(1000) + htmlEnd).byteInputStream()
+        reject { TakeoutReader.read(stream, now) { ++checks < 20 } }
+        check(checks == 20 && stream.available() > 0)
+    }
+
     fun historyWeights() {
         val old = watch.replace("2026-12-28", "2020-01-01")
         val second = generic.replace("www.youtube", "music.youtube").replace("Silver", "Other").replace("abcdefghijk", "newvideo123")
@@ -116,6 +202,14 @@ object TakeoutChecks {
         val draft = TakeoutReader.read(zip("watch-history.json" to plays, "library.csv" to many).inputStream(), now)
         assertEquals(TasteSong("A", "T999", 100), draft.songs.first())
         assertEquals(2, draft.omitted)
+
+        val repeats = (10..20).joinToString(",", "[", "]") {
+            watch.replace("2026", "2020").replace("00:00:00", "00:00:$it")
+        }
+        val history = TakeoutReader.read(zip("watch-history.json" to repeats, "library.csv" to many).inputStream(), now)
+        assertEquals(TasteSong("Blue", "Silver", 64), history.songs.first())
+        assertEquals(2048, history.songs.size)
+        assertEquals(3, history.omitted)
     }
 
     fun mixedArchive() {

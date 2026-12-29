@@ -48,6 +48,7 @@ The daily store uses a separate `taste-musicbrainz-v1` source per account. A dur
 | --- | --- | --- |
 | `none` | `no_profile` | Offer import without replacing public releases. |
 | `none` | `no_catalog` | Keep Library radio available. Check `/taste` before offering matching. |
+| `index` | `ready` | Show the snapshot date from `indexAsOf` and offer an explicit source search. |
 | `catalog` or `musicbrainz` | `ready` | Show only nonempty shelves. |
 | `catalog` or `musicbrainz` | `empty` | No suitable songs. Do not substitute popularity results. |
 | `musicbrainz` | `pending` | Another request is preparing results. Read again later. |
@@ -55,7 +56,13 @@ The daily store uses a separate `taste-musicbrainz-v1` source per account. A dur
 
 Each shelf has at most 20 distinct [catalog entries](../../docs/catalog.md). The two shelves do not overlap. Release radar needs a complete first-release day from today or the previous 89 calendar days in the server's location. It orders days newest first before applying the cap. Older, partial or unknown dates can appear under For you. Future dates are excluded. Imported artist/title pairs, known Library recordings, negative recording feedback and blocked artists are filtered. The account's current feedback and membership apply even to a cached online snapshot. These picks do not assert that a listener has never heard a recording.
 
-For a local publication, SoundQ looks up one representative song per credit for up to 32 artists. An artist's strongest song sets its weight, plus a quarter of its other weights capped at 35 extra points. If an edition is ambiguous but the artist is clear, the server can use that artist alone. It skips conflicting artists. The server expands eligible seeds through the existing catalog relationships and ranks a shortlist of at most 512 recordings. Only local catalog results may carry authorized copy actions. Online entries are metadata only. Use the existing explicit source, save and playlist actions; never infer a grant from the import or the recording identifier.
+For you takes the best remaining song from each artist before repeating an artist. An artist's strongest song sets its weight, plus a quarter of its other weights capped at 35 extra points.
+
+With a published catalog, SoundQ looks up one representative song per credit for up to 32 artists. If an edition is ambiguous but the artist is clear, the server can use that artist alone. It skips conflicting artists. The server expands eligible seeds through the existing catalog relationships and ranks a shortlist of at most 512 recordings. Only a published catalog can supply authorized copy actions.
+
+Without a publication or online artist links, an attached [metadata index](../../docs/metadata-index.md) can supply local picks. SoundQ checks up to 128 names in preference order, stopping at 32 unique canonical matches. It requires a single matching artist credit and skips ambiguous names, including collisions after accent folding. It checks up to 32 recordings and 10 recent recordings per match. The server rechecks revision, publication, membership and feedback after the lookup. It makes no provider request, stores no links and consumes no daily attempt.
+
+Only `index` responses carry `indexAsOf`, the snapshot's original UTC timestamp (RFC 3339, possibly fractional seconds). A snapshot at least seven days old cannot supply Release radar. A future snapshot or failed read returns 503. No eligible results without a publication or online links returns `none` / `no_catalog`. Both snapshot and online entries are metadata only. Never infer a grant from the recording identifier.
 
 The same preference index breaks ties in catalog recommendations and can seed an empty private playlist. It cannot make a nonmatching track eligible for [Library radio](radio-api.md). The independent [weekly discovery](weekly-api.md) and play-history release policies retain their own inputs and permissions. Their resets do not erase this import.
 

@@ -1,6 +1,6 @@
 import Foundation
 
-// swiftc -swift-version 5 -O client/macos/Runner/TakeoutRecords.swift client/test/macos/takeout/TakeoutRecordsTests.swift -o "$TMPDIR/records" && "$TMPDIR/records"
+// Run with python3 client/test/macos/check_takeout.py.
 @main
 struct TakeoutRecordsTests {
     static let header = "\u{feff}Video ID,Song Title,Album Title,Artist Name\r\n"
@@ -9,13 +9,13 @@ struct TakeoutRecordsTests {
 
     static func read(_ csv: String? = nil, json: String? = nil, step: Int = 1) throws -> NSDictionary {
         let records = TakeoutRecords(now: now)
-        for (history, text) in [(false, csv), (true, json)] {
+        for (kind, text) in [(TakeoutInput.Kind.library, csv), (.json, json)] {
             guard let text = text else { continue }
             let bytes = Data(text.utf8)
             for i in stride(from: 0, to: bytes.count, by: step) {
-                try records.consume(bytes[i..<min(i + step, bytes.count)], history: history, final: false)
+                try records.consume(bytes[i..<min(i + step, bytes.count)], kind: kind, final: false)
             }
-            try records.consume(Data(), history: history, final: true)
+            try records.consume(Data(), kind: kind, final: true)
         }
         return try records.finish() as NSDictionary
     }
@@ -81,11 +81,15 @@ struct TakeoutRecordsTests {
             reject(.unreadable) { _ = try read(text) }
         }
         let records = TakeoutRecords()
-        reject(.unreadable) { try records.consume(Data(header.utf8) + Data([0xff]), history: false, final: true) }
+        reject(.unreadable) { try records.consume(Data(header.utf8) + Data([0xff]), kind: .library, final: true) }
         reject(.unreadable) { _ = try records.finish() }
         let duplicate = TakeoutRecords()
-        try duplicate.consume(Data(header.utf8), history: false, final: true)
-        reject(.conflict) { try duplicate.consume(Data(header.utf8), history: false, final: true) }
+        try duplicate.consume(Data(header.utf8), kind: .library, final: true)
+        reject(.conflict) { try duplicate.consume(Data(header.utf8), kind: .library, final: true) }
+        let mixed = TakeoutRecords()
+        try mixed.consume(Data("[".utf8), kind: .json, final: false)
+        reject(.conflict) { try mixed.consume(Data(), kind: .html, final: true) }
+        reject(.unreadable) { _ = try mixed.finish() }
     }
 
     static func bounds() throws {
@@ -97,10 +101,10 @@ struct TakeoutRecordsTests {
         reject(.limit) { _ = try read(json: "[{\"x\":[" + String(repeating: "1,", count: 512) + "0]}]") }
         let rows = Data(repeating: 10, count: 50_000)
         let reader = TakeoutRecords()
-        try reader.consume(Data(header.utf8), history: false, final: false)
-        for _ in 0..<20 { try reader.consume(rows, history: false, final: false) }
-        try reader.consume(Data(), history: false, final: true)
-        reject(.limit) { try reader.consume(Data("[{}]".utf8), history: true, final: true) }
+        try reader.consume(Data(header.utf8), kind: .library, final: false)
+        for _ in 0..<20 { try reader.consume(rows, kind: .library, final: false) }
+        try reader.consume(Data(), kind: .library, final: true)
+        reject(.limit) { try reader.consume(Data("[{}]".utf8), kind: .json, final: true) }
 
         let many = header + (0..<2050).map { "id\($0),T\($0),,A" }.joined(separator: "\n")
         let plays = (10...25).map { watch.replacingOccurrences(of: "saved", with: "id999").replacingOccurrences(of: "00Z", with: "\($0)Z") }
@@ -109,22 +113,30 @@ struct TakeoutRecordsTests {
         precondition(songs.count == 2048 && ranked["omitted"] as? Int == 2)
         precondition(songs.first == ["artist": "A", "title": "T999", "weight": 100])
 
+        let unsaved = watch.replacingOccurrences(of: "YouTube", with: "YouTube Music")
+            .replacingOccurrences(of: "2026", with: "2020")
+        let repeatOnly = (10...20).map { unsaved.replacingOccurrences(of: "00Z", with: "\($0)Z") }
+        let repeats = try read(many, json: "[" + repeatOnly.joined(separator: ",") + "]", step: 65_536)
+        let reviewed = repeats["songs"] as! [NSDictionary]
+        precondition(reviewed.first == ["artist": "Blue", "title": "Silver", "weight": 64])
+        precondition(reviewed.count == 2048 && repeats["omitted"] as? Int == 3)
+
         let catalog = TakeoutRecords()
-        try catalog.consume(Data(header.utf8), history: false, final: false)
+        try catalog.consume(Data(header.utf8), kind: .library, final: false)
         for base in stride(from: 0, to: 100_000, by: 1000) {
             let chunk = (base..<(base + 1000)).map { "id\($0),Tune \($0),,Group\n" }.joined()
-            try catalog.consume(Data(chunk.utf8), history: false, final: false)
+            try catalog.consume(Data(chunk.utf8), kind: .library, final: false)
         }
-        try catalog.consume(Data("again,Tune 0,,Group\n".utf8), history: false, final: false)
-        reject(.limit) { try catalog.consume(Data("new,Extra,,Group".utf8), history: false, final: true) }
+        try catalog.consume(Data("again,Tune 0,,Group\n".utf8), kind: .library, final: false)
+        reject(.limit) { try catalog.consume(Data("new,Extra,,Group".utf8), kind: .library, final: true) }
 
         let stream = TakeoutRecords(now: now)
         let noise = watch.replacingOccurrences(of: "Silver", with: String(repeating: "x", count: 1800))
         let batch = Data(String(repeating: noise + ",", count: 30).utf8)
-        try stream.consume(Data("[".utf8), history: true, final: false)
-        for _ in 0..<600 { try stream.consume(batch, history: true, final: false) }
+        try stream.consume(Data("[".utf8), kind: .json, final: false)
+        for _ in 0..<600 { try stream.consume(batch, kind: .json, final: false) }
         let tail = watch.replacingOccurrences(of: "YouTube", with: "YouTube Music") + "]"
-        try stream.consume(Data(tail.utf8), history: true, final: true)
+        try stream.consume(Data(tail.utf8), kind: .json, final: true)
         let result = try stream.finish() as NSDictionary
         precondition(result == ["songs": [["artist": "Blue", "title": "Silver", "weight": 28]], "skipped": 18000, "omitted": 0])
     }

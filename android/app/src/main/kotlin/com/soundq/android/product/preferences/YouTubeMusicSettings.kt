@@ -82,11 +82,11 @@ private enum class ProfileAction { Link, Disconnect, Remove }
             } catch (e: CancellationException) { throw e }
             catch (_: ConflictingTakeoutFiles) {
                 if (active()) step = ImportStep.Ready(shown.profile,
-                    "This ZIP has multiple libraries or histories. Choose one account’s library CSV or watch history JSON instead.")
+                    "This ZIP has multiple libraries or histories. Choose one account’s library CSV or a single watch history file instead.")
             }
             catch (_: Exception) {
                 if (active()) step = ImportStep.Ready(shown.profile,
-                    "Couldn’t read this file. Try a smaller ZIP, a music library CSV or watch history in JSON.")
+                    "Couldn’t read this file. Try a smaller ZIP, a music library CSV or watch history in JSON or English HTML.")
             }
             else -> Unit
         }
@@ -188,8 +188,8 @@ private enum class ProfileAction { Link, Disconnect, Remove }
             SoundQButton("Open Discover", openDiscover, Modifier.fillMaxWidth())
         } else {
             Text("Use your music library and listening history to tune Discover, Song radio and playlist suggestions.", style = SoundQ.typography.body)
-            Text("In Google Takeout, select YouTube and YouTube Music. Include your music library and choose JSON for history.", style = SoundQ.typography.body)
-            Text("Choose the ZIP, library CSV or watch history JSON. You’ll review the songs before sharing anything with your server.", style = SoundQ.typography.body)
+            Text("In Google Takeout, select YouTube and YouTube Music. Include your music library and watch history in JSON or English HTML.", style = SoundQ.typography.body)
+            Text("Choose the ZIP, library CSV or watch history file. You’ll review the songs before sharing anything with your server.", style = SoundQ.typography.body)
             SoundQButton("Choose export", choose, Modifier.fillMaxWidth())
         }
     }

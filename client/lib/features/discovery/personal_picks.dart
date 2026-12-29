@@ -49,7 +49,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
   void _applyChange() {
     final change = widget.api.changes.value;
     if (!_active || change == null) return;
-    if (_picks case final picks?) {
+    if (_picks case final picks? when picks.indexAsOf == null) {
       for (final rows in [picks.songs, picks.releases]) {
         final i =
             rows.indexWhere((item) => item.identity == change.entry.identity);
@@ -105,6 +105,8 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
         'SoundQ is preparing your recommendations. Check again shortly.',
       PickStatus.cooldown =>
         'No results from the last daily check. Try again tomorrow.',
+      PickStatus.ready when picks.indexAsOf != null =>
+        'Local index · ${MaterialLocalizations.of(context).formatShortDate(picks.indexAsOf!)}',
       PickStatus.ready when picks.online =>
         'MusicBrainz results · Find sources to search for a copy.',
       PickStatus.ready => null,
@@ -164,7 +166,7 @@ class _PersonalPicksSectionState extends State<PersonalPicksSection>
     for (final entry in rows.take(expanded ? rows.length : 3)) {
       bool current() =>
           _active && identical(_picks, picks) && entries.contains(entry);
-      if (picks.online) {
+      if (picks.online || picks.indexAsOf != null) {
         yield CatalogRow(
             key: ObjectKey(entry),
             title: entry.displayTitle,

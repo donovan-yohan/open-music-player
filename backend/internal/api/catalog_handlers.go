@@ -33,6 +33,7 @@ type CatalogOptions struct {
 	PeerAccounts           map[uuid.UUID]bool
 	PeerSearch             func(context.Context, catalog.Record) ([]slskd.Listing, bool, error)
 	TasteOnline            *discovery.TasteService
+	TasteIndex             *metadataindex.Index
 	Objects                catalog.AudioStore
 	Lookup                 func(context.Context, catalog.Record) ([]catalog.Source, bool)
 	Offers                 func(context.Context, string, string) ([]ReleaseOffer, bool, error)

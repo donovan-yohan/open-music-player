@@ -282,6 +282,46 @@ class CatalogJourneyTest {
         assertEquals(before + 1, routes.count { it.endsWith("/me/discovery/picks") })
     }
 
+    @Test fun libraryReadsCoalesceBehindAdmittedPicks() = withApp {
+        personal = true
+        val first = CountDownLatch(1)
+        val second = CountDownLatch(1)
+        val invalidations = app.graph.discovery.personalInvalidation
+        fun requests() = routes.count { it.endsWith("/picks") }
+        app.fixture.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = server.dispatch(request)
+                if (request.target.endsWith("/picks")) {
+                    val gate = if (requests() == 1) first else second
+                    check(gate.await(20, TimeUnit.SECONDS))
+                }
+                return response
+            }
+        }
+        try {
+            tap("Discover")
+            waitFor("daily picks") { requests() == 1 }
+            kept = true
+            repeat(2) {
+                val before = invalidations.value
+                ui.runOnIdle { model.refine(LibraryQuery()) }
+                waitFor("accepted Library read") { !model.library.value.loading && invalidations.value > before }
+            }
+            search("bea"); see("Beacon Hill"); search("")
+            ui.waitForIdle()
+            assertEquals(1, requests())
+            first.countDown()
+            waitFor("current exclusions") { requests() == 2 }
+            ui.onNodeWithText("Beacon").assertDoesNotExist()
+            ui.onNodeWithText("For you").assertDoesNotExist()
+        } finally {
+            first.countDown(); second.countDown()
+        }
+        see("Harbor")
+        ui.onNodeWithText("Beacon").assertDoesNotExist()
+        assertEquals(2, requests())
+    }
+
     @Test fun typingDoesNotDiscardTheDailyPicksRequest() = withApp {
         personal = true
         val release = CountDownLatch(1)

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/taste"
 )
 
@@ -35,6 +36,9 @@ func (h *CatalogHandlers) tastePicks(_ http.ResponseWriter, r *http.Request, use
 	if errors.Is(err, catalog.ErrUnpublished) {
 		if len(p.OnlineArtists) > 0 && h.TasteOnline != nil {
 			return h.TasteOnline.Picks(ctx, user, p, now)
+		}
+		if len(p.OnlineArtists) == 0 && h.TasteIndex != nil {
+			return discovery.IndexTastePicks(ctx, h.Repository, h.TasteIndex, user, p, now)
 		}
 		return taste.Empty(p.Revision, "none", "no_catalog"), nil
 	}
