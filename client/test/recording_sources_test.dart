@@ -128,6 +128,63 @@ void main() {
     }
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
+  testWidgets('a late Live reply cannot change the Studio pick after Back',
+      (tester) async {
+    final lateLive = Completer<ResponseBody>();
+    final studioRef = '${'ab' * 32}.0000000000000002';
+    final studio = {...song(id: nextId, source: null), 'version': 'Studio'};
+    const livePath = '/catalog/recordings/$songId/sources';
+    const studioPath = '/catalog/recordings/$nextId/sources';
+    final f = CatalogPlaybackFixture(
+        override: (o) async => switch (o.path) {
+              '/catalog/releases' => absent(),
+              '/me/discovery/picks' => jsonReply({
+                  'revision': lastId,
+                  'source': 'index',
+                  'status': 'ready',
+                  'indexAsOf': '2026-12-28T00:01:02Z',
+                  'indexRefs': {songId: ref, nextId: studioRef},
+                  'songs': [song(source: null), studio],
+                  'releases': []
+                }),
+              livePath =>
+                lateLive.isCompleted ? sources() : await lateLive.future,
+              studioPath => copies({...studio, 'indexRef': studioRef}, []),
+              _ => jsonReply({}, 503),
+            });
+    await mount(tester, f, width: 960);
+    try {
+      await tester.tap(find.text('Signal · Live'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(f.wire.requests.last.path, livePath);
+      expect(find.byType(LinearProgressIndicator), findsWidgets);
+      await tester.pageBack();
+      await settleCatalog(tester);
+      await tap(tester, 'Signal · Studio');
+      expect(f.wire.requests.last.path, studioPath);
+      expect(f.wire.requests.last.queryParameters, {'indexRef': studioRef});
+      expect(find.text('No sources found'), findsOneWidget);
+      lateLive.complete(sources());
+      await settleCatalog(tester);
+      expect(find.text('Signal · Studio'), findsOneWidget);
+      expect(find.text('No sources found'), findsOneWidget);
+      expect(find.textContaining('256 kbps'), findsNothing);
+      expect(find.text('Search Soulseek'), findsNothing);
+      await tester.pageBack();
+      await settleCatalog(tester);
+      await tap(tester, 'Signal · Live');
+      expect(find.textContaining('256 kbps'), findsOneWidget);
+      expect(find.text('Search Soulseek'), findsOneWidget);
+      expect(find.text('No sources found'), findsNothing);
+      expect(f.wire.requests.skip(2).map((o) => o.path),
+          [livePath, studioPath, livePath]);
+      expect(f.loads, isEmpty);
+    } finally {
+      await finish(tester, f);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets(
       'offers stay hidden without the page flag, and snapshots cannot grant account actions',
       (tester) async {

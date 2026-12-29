@@ -50,6 +50,7 @@ func (*Client) GoString() string { return "slskd.Client" }
 var (
 	errUnavailable = errors.New("slskd: search unavailable")
 	errLimited     = errors.New("slskd: search rate limited")
+	errMissing     = errors.New("slskd: search not found")
 	apiKey         = regexp.MustCompile(`^[A-Za-z0-9._-]{16,255}$`)
 	basePath       = regexp.MustCompile(`^[/A-Za-z0-9_.-]*$`)
 	hostLabel      = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
@@ -152,13 +153,12 @@ func (c *Client) search(ctx context.Context, song catalog.Record, collect time.D
 	})
 	own := "/" + id
 	cutoff := time.Now().Add(collect)
-	finished, stopped := false, false
-	// StartAsync can persist the search even if POST fails or its reply is lost.
+	confirmed, finished, stopped := false, false, false
 	defer func() {
 		if !finished && !stopped {
-			c.cleanup(http.MethodPut, own)
+			c.stopSearch(own, confirmed)
 		}
-		if !c.cleanup(http.MethodDelete, own) {
+		if deleteErr := c.cleanup(http.MethodDelete, own); deleteErr != nil && !errors.Is(deleteErr, errMissing) {
 			partial = true
 		}
 		c.next = time.Now().Add(time.Second)
@@ -178,6 +178,7 @@ func (c *Client) search(ctx context.Context, song catalog.Record, collect time.D
 		if status.ID != id || status.SearchText != query {
 			return []Listing{}, true, errUnavailable
 		}
+		confirmed = true
 		finished = status.IsComplete && !status.EndedAt.IsZero()
 		switch status.State {
 		case "Requested", "Queued", "InProgress", "None":
@@ -187,10 +188,10 @@ func (c *Client) search(ctx context.Context, song catalog.Record, collect time.D
 			// The daemon resets its idle timer for every peer. Stop a busy
 			// search early enough to read its final responses before our deadline.
 			if !stopped && method == http.MethodGet && status.ResponseCount > 0 && !time.Now().Before(cutoff) {
-				stopped = true
 				if err := c.request(ctx, http.MethodPut, own, nil, nil); err != nil {
 					return []Listing{}, true, err
 				}
+				stopped = true
 			}
 		case "Completed, " + canceledState:
 			if !stopped {
@@ -222,10 +223,24 @@ func (c *Client) search(ctx context.Context, song catalog.Record, collect time.D
 	}
 }
 
-func (c *Client) cleanup(method, own string) bool {
+// An interrupted POST can still reach slskd after the first stop returns 404.
+// Recheck only that UUID, never the search text. Reserve the last second of
+// the four-second cleanup budget for the final stop and an independent delete.
+func (c *Client) stopSearch(own string, confirmed bool) {
+	start := time.Now()
+	for _, at := range [...]time.Duration{0, 50, 150, 400, 1000, 2000, 3000} {
+		time.Sleep(time.Until(start.Add(at * time.Millisecond)))
+		err := c.cleanup(http.MethodPut, own)
+		if confirmed || !errors.Is(err, errMissing) {
+			return
+		}
+	}
+}
+
+func (c *Client) cleanup(method, own string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	return c.request(ctx, method, own, nil, nil) == nil
+	return c.request(ctx, method, own, nil, nil)
 }
 
 func (c *Client) request(ctx context.Context, method, suffix string, body []byte, status *searchStatus) error {
@@ -247,7 +262,10 @@ func (c *Client) request(ctx context.Context, method, suffix string, body []byte
 		return errLimited
 	}
 	if status == nil {
-		if resp.StatusCode == 404 || resp.StatusCode == 204 || resp.StatusCode == 200 {
+		if resp.StatusCode == http.StatusNotFound {
+			return errMissing
+		}
+		if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
 			return nil
 		}
 		return errUnavailable

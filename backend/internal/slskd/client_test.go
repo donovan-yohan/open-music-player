@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -213,6 +214,25 @@ func TestBusySearchStopsOnceAndReadsOnlyFinalPartialResults(t *testing.T) {
 	d.check(t, "POST GET PUT GET GET DELETE")
 }
 
+func TestFailedEarlyStopStillCleansUp(t *testing.T) {
+	d := daemon{reply: func(w http.ResponseWriter, r *http.Request, id string, n int) {
+		switch n {
+		case 1, 2:
+			status(w, id, `"state":"InProgress","responseCount":1`)
+		case 3:
+			w.WriteHeader(http.StatusNotFound)
+		case 4:
+			w.WriteHeader(http.StatusOK)
+		case 5:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}}
+	if got, partial, err := d.client(t).search(t.Context(), song(), 0); err == nil || !partial || len(got) != 0 {
+		t.Fatal("accepted results after an unconfirmed stop")
+	}
+	d.check(t, "POST GET PUT PUT DELETE")
+}
+
 func TestSearchRefusals(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"bad creation ID", "POST PUT DELETE"},
@@ -339,6 +359,77 @@ func TestCancellationDuringCleanup(t *testing.T) {
 		t.Error("published after cancellation", err)
 	}
 	d.check(t, "POST GET DELETE")
+}
+
+func TestCancelBeforeSearchPersistence(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The gateway has received our POST, but slskd cannot find its ID yet.
+	// Let the write land after two missing replies, regardless of their order.
+	var saved, stopped bool
+	d := daemon{reply: func(w http.ResponseWriter, r *http.Request, id string, n int) {
+		if n == 1 && r.Method == http.MethodPost {
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		if r.Method != http.MethodPut && r.Method != http.MethodDelete {
+			t.Error("replayed a search or read results after cancellation")
+			w.WriteHeader(400)
+			return
+		}
+		if !saved {
+			w.WriteHeader(404)
+			if n == 3 {
+				saved = true
+			}
+			return
+		}
+		if r.Method == http.MethodPut {
+			stopped = true
+			w.WriteHeader(200)
+			return
+		}
+		if !stopped {
+			t.Error("removed the record without stopping the search")
+		}
+		saved = false
+		w.WriteHeader(204)
+	}}
+	if _, _, err := d.client(t).Search(ctx, song()); err != context.Canceled {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !stopped || saved {
+		t.Fatalf("late search still active or in history: %v", d.methods)
+	}
+}
+
+func TestUnconfirmedSearchCleanupIsBounded(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := daemon{reply: func(w http.ResponseWriter, r *http.Request, id string, n int) {
+		if n == 1 {
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		if r.Method != http.MethodPut && r.Method != http.MethodDelete {
+			t.Error("unexpected search or poll")
+		}
+		w.WriteHeader(404)
+	}}
+	c := d.client(t)
+	start := time.Now()
+	if _, _, err := c.Search(ctx, song()); err != context.Canceled {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if time.Since(start) > 5*time.Second || len(d.methods) > 10 || len(d.methods) < 4 {
+		t.Fatalf("unexpected reconciliation window: %v", d.methods)
+	}
 }
 
 func TestLostStartReplyAndStalledCancel(t *testing.T) {
