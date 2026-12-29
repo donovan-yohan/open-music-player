@@ -206,6 +206,38 @@ void main() {
     expect(find.text('Fixture sign-in failure'), findsOneWidget);
   });
 
+  testWidgets('login accepts a long-TLD address and submits it',
+      (tester) async {
+    final auth = _SubmissionAuth();
+    addTearDown(auth.dispose);
+    await pumpAuth(tester, const LoginScreen(), auth: auth);
+    final fields = find.byType(TextFormField);
+    await tester.enterText(fields.first, 'mix-qa@openmusicplayer.local');
+    await tester.enterText(fields.last, 'fixture-password');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(find.text('Please enter a valid email'), findsNothing);
+    expect(auth.calls, 1);
+    expect(auth.email, 'mix-qa@openmusicplayer.local');
+  });
+
+  testWidgets('registration accepts a long-TLD address and submits it',
+      (tester) async {
+    final auth = _SubmissionAuth();
+    addTearDown(auth.dispose);
+    await pumpAuth(tester, const RegisterScreen(), auth: auth);
+    final fields = find.byType(TextFormField);
+    await tester.enterText(fields.at(0), 'mix-qa');
+    await tester.enterText(fields.at(1), 'mix-qa@openmusicplayer.local');
+    await tester.enterText(fields.at(2), 'fixture-password');
+    await tester.enterText(fields.at(3), 'fixture-password');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(find.text('Please enter a valid email'), findsNothing);
+    expect(auth.calls, 1);
+    expect(auth.email, 'mix-qa@openmusicplayer.local');
+  });
+
   testWidgets(
       'large-text registration labels remain complete rather than ellipsized',
       (tester) async {
