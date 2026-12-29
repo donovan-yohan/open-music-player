@@ -83,7 +83,14 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		       $8 AND p.position = 0 AND EXISTS (
 		           SELECT 1 FROM playlist_tracks pt JOIN playlists pl ON pl.id = pt.playlist_id
 		           WHERE pt.track_id = t.id AND pl.user_id = $1
-		       )
+		       ),
+		       CASE WHEN $10 THEN COALESCE(t.genre, '') ELSE '' END,
+		       CASE WHEN $10 AND ta.status = $6 THEN
+		           CASE WHEN jsonb_typeof(ta.summary_json#>'{energy,value}') = 'number'
+		                THEN ta.summary_json#>'{energy,value}'
+		                WHEN jsonb_typeof(ta.summary_json->'energy') = 'number'
+		                THEN ta.summary_json->'energy' END
+		       END
 		FROM picked p JOIN tracks t ON t.id = p.id
 		LEFT JOIN track_favorites f ON $8 AND p.position = 0 AND f.user_id = $1 AND f.track_id = t.id
 		LEFT JOIN plays ON p.position = 0 AND plays.track_id = t.id
@@ -91,7 +98,7 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		LEFT JOIN track_analysis ta ON ta.track_id = t.id
 		ORDER BY (p.position = 0), p.position, t.id DESC`,
 		userID, pq.Array(seedIDs), pq.Array(request.Exclusions()), radioMembershipWindow, radio.CandidateLimit, AnalysisStatusAnalyzed,
-		r.radioCatalog != nil && request.Mode() != "", request.Mode() == radio.Playlist, request.Mode() != "")
+		r.radioCatalog != nil && request.Mode() != "", request.Mode() == radio.Playlist, request.Mode() != "", request.Mode() == radio.Mix)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate window: %w", err)
 	}
@@ -103,10 +110,15 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 		var c radio.Candidate
 		var artistID, recordingID uuid.NullUUID
 		var title string
+		var energy []byte
 		if err := rows.Scan(&position, &c.ID, &c.Title, &c.Artist, &c.Album, &c.DurationMs, &c.StorageKey,
 			&c.MembershipRevision, &c.SourceRevision, &c.Features.Artist, &artistID, &c.Features.BPM, &c.Features.Camelot,
-			&recordingID, &title, &c.Features.Favorite, &c.Features.Plays, &c.Features.Skips, &c.Features.InPlaylist); err != nil {
+			&recordingID, &title, &c.Features.Favorite, &c.Features.Plays, &c.Features.Skips, &c.Features.InPlaylist,
+			&c.Features.Genre, &energy); err != nil {
 			return nil, nil, fmt.Errorf("scan radio candidate window: %w", err)
+		}
+		if value := decodeFiniteFloat(energy); value != nil && *value >= 0 && *value <= 1 {
+			c.Features.LocalEnergy = value
 		}
 		if artistID.Valid {
 			c.Features.VerifiedArtistID = artistID.UUID
@@ -124,6 +136,17 @@ func (r *LibraryRepository) RadioCandidates(ctx context.Context, userID uuid.UUI
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("read radio candidate rows: %w", err)
+	}
+	if request.Mode() == radio.Playlist && len(candidates) > 0 {
+		profile, err := readTaste(ctx, r.db, userID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read radio preferences: %w", err)
+		}
+		index := profile.Index()
+		for i := range candidates {
+			c := &candidates[i]
+			c.Features.Preference = index.Affinity(c.Features.Artist, c.Title)
+		}
 	}
 	return seeds, candidates, nil
 }

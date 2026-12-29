@@ -22,15 +22,41 @@ func (r *CatalogRepository) Recommend(ctx context.Context, user uuid.UUID, in ca
 	page := catalog.Page{Results: []catalog.Entry{}}
 	rev, err := r.read(ctx, func(tx *sql.Tx) error {
 		seeds, err := catalogSeeds(ctx, tx, user, in)
+		if err != nil {
+			return err
+		}
+		profile, err := readTaste(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		index := profile.Index()
+		excluded, blocked, err := recommendationFilters(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		if len(seeds) == 0 && in.Mode == "playlist" && len(index.Artists) > 0 {
+			// Only start from imported taste for a blank playlist. An existing
+			// playlist without verified recordings is not a request to change style.
+			var empty bool
+			if err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM playlist_tracks WHERE playlist_id=$1)`, in.PlaylistID).Scan(&empty); err != nil {
+				return err
+			}
+			if empty {
+				seeds, err = tasteSeeds(ctx, tx, index, excluded, blocked)
+			}
+		}
 		if err != nil || len(seeds) == 0 {
 			return err
 		}
 		if err = expandCatalogSeeds(ctx, tx, seeds, algorithm); err != nil {
 			return err
 		}
-		hits, err := suggestionWindow(ctx, tx, user, in, seeds)
+		hits, err := suggestionWindow(ctx, tx, user, in, seeds, excluded, blocked)
 		if err != nil {
 			return err
+		}
+		for i, h := range hits {
+			hits[i].Preference = index.Affinity(h.Record.Artist, h.Record.Title)
 		}
 		results := catalog.Suggestions(seeds, hits)
 		page.HasMore = len(results) > in.Limit
@@ -154,20 +180,19 @@ func expandCatalogSeeds(ctx context.Context, tx *sql.Tx, seeds []catalog.Seed, a
 	return rows.Err()
 }
 
-func suggestionWindow(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Recommendation, seeds []catalog.Seed) ([]catalog.Suggestion, error) {
+func recommendationFilters(ctx context.Context, tx *sql.Tx, user uuid.UUID) (excluded, blocked []string, err error) {
 	// These are existing explicit feedback and block choices, not implicit
 	// permission to read history or to send queries outside this server.
-	excluded := append([]string{}, in.ExcludeMBIDs...)
-	blocked := []string{}
+	excluded, blocked = []string{}, []string{}
 	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT jsonb_build_object('Artists',state->'Artists','Feedback',state->'Feedback') FROM weekly_profiles WHERE user_id=$1`, user).Scan(&raw)
+	err = tx.QueryRowContext(ctx, `SELECT jsonb_build_object('Artists',state->'Artists','Feedback',state->'Feedback') FROM weekly_profiles WHERE user_id=$1`, user).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(raw) > 0 {
 		var state weekly.State
 		if err = json.Unmarshal(raw, &state); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for id, artist := range state.Artists {
 			if artist.Blocked && catalog.ValidID(id) {
@@ -180,10 +205,17 @@ func suggestionWindow(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalo
 			}
 		}
 	}
+	return excluded, blocked, nil
+}
+
+func suggestionWindow(ctx context.Context, tx *sql.Tx, user uuid.UUID, in catalog.Recommendation, seeds []catalog.Seed, excluded, blocked []string) ([]catalog.Suggestion, error) {
+	excluded = append(excluded, in.ExcludeMBIDs...)
 	recordings, artists, albums := []string{}, []string{}, []string{}
 	tempos, keys := []float64{}, []string{}
 	for _, seed := range seeds {
-		excluded = append(excluded, seed.MBID)
+		if seed.MBID != "" {
+			excluded = append(excluded, seed.MBID)
+		}
 		recordings = append(recordings, seed.RelatedMBIDs...)
 		artists = append(artists, seed.ArtistMBIDs...)
 		artists = append(artists, seed.Neighbors...)

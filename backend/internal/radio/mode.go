@@ -3,6 +3,7 @@ package radio
 import (
 	"math"
 	"slices"
+	"strings"
 )
 
 // Matches ranks the whole bounded v2 window before spending any audio probes.
@@ -23,6 +24,22 @@ func (r Request) Matches(seeds []Seed, candidates []Candidate) []Match {
 			matches = append(matches, Match{Candidate: c, Reason: reason, strength: score})
 		}
 	}
+	return strongest(matches)
+}
+
+// StarterMatches is for choosing the first track, before a radio seed exists.
+// Keep the radio API's nonempty seed and musical qualification rules intact.
+func StarterMatches(candidates []Candidate) []Match {
+	var matches []Match
+	for _, c := range candidates[:min(len(candidates), CandidateLimit)] {
+		if c.Features.Preference > 0 {
+			matches = append(matches, Match{Candidate: c, strength: float64(c.Features.Preference)})
+		}
+	}
+	return strongest(matches)
+}
+
+func strongest(matches []Match) []Match {
 	slices.SortFunc(matches, compareMatches)
 	return matches[:min(len(matches), ProbeLimit)]
 }
@@ -42,9 +59,18 @@ func (r Request) score(seeds []Seed, c Features) (float64, Reason) {
 			weight = math.Ldexp(1, -seed.Position)
 		}
 		s := seed.Features
-		vibe, similar := vibeScore(c.Vibe, s.Vibe)
-		score += weight * vibe
+		vibe, similar, measured := vibeScore(c.Vibe, s.Vibe)
 		if mode == Mix {
+			// Compare like measurements only. The analyzer normalizes RMS
+			// per track, so it cannot fill a missing catalog axis.
+			if measured {
+				score += weight * (vibe/2 + 5*(1-2*math.Abs(c.Vibe.Energy-s.Vibe.Energy)))
+			} else if a, b := c.LocalEnergy, s.LocalEnergy; a != nil && b != nil && *a >= 0 && *a <= 1 && *b >= 0 && *b <= 1 {
+				score += weight * 16 * (1 - 2*math.Abs(*a-*b))
+			}
+			if genre := mixGenre(s.Genre); genre != "" && genre == mixGenre(c.Genre) {
+				score += weight * 10
+			}
 			if seed.Position != 0 {
 				continue
 			}
@@ -63,6 +89,7 @@ func (r Request) score(seeds []Seed, c Features) (float64, Reason) {
 		// Explain the strongest individual playlist signal, but rank by the
 		// weighted mean so extra seeds don't dilute personal preferences.
 		playlistWeight += weight
+		score += weight * vibe
 		if similar && weight*vibe > strongest {
 			strongest, reason = weight*vibe, SimilarVibe
 		}
@@ -89,6 +116,7 @@ func (r Request) score(seeds []Seed, c Features) (float64, Reason) {
 	}
 	if mode == Playlist && reason != "" {
 		score /= playlistWeight
+		score += 3 * float64(min(100, max(0, c.Preference))) / 100
 		if c.Favorite {
 			score += 4
 		}
@@ -105,6 +133,15 @@ func (r Request) score(seeds []Seed, c Features) (float64, Reason) {
 	return score, reason
 }
 
+func mixGenre(raw string) string {
+	genre := strings.ToLower(strings.Join(strings.Fields(raw), " "))
+	switch genre {
+	case "unknown", "unknown genre", "[unknown]", "none", "n/a", "other", "-":
+		return ""
+	}
+	return genre
+}
+
 func mixTransition(c, anchor Features, similar bool) (float64, Reason) {
 	delta, close := closeTempo(c, anchor)
 	if !close {
@@ -112,10 +149,10 @@ func mixTransition(c, anchor Features, similar bool) (float64, Reason) {
 	}
 	score := 30 * (1 - delta/(anchor.BPM*0.05))
 	if sameCamelot(c, anchor) {
-		return score + 1, HarmonicTempo
+		return score + .25, HarmonicTempo
 	}
 	if mode := keyMode(c); mode != "" && mode == keyMode(anchor) {
-		score += 0.5
+		score += .125
 	}
 	if similar {
 		return score, SimilarVibe
@@ -139,9 +176,9 @@ func keyMode(f Features) string {
 
 // RMS distance gives a large disagreement on one axis more impact than a
 // small difference on every axis. Unknown vectors supply no evidence either way.
-func vibeScore(a, b *Vibe) (float64, bool) {
+func vibeScore(a, b *Vibe) (score float64, similar, measured bool) {
 	if a == nil || b == nil {
-		return 0, false
+		return 0, false, false
 	}
 	axes := [][2]float64{
 		{a.Energy, b.Energy}, {a.Valence, b.Valence}, {a.Danceability, b.Danceability},
@@ -151,10 +188,10 @@ func vibeScore(a, b *Vibe) (float64, bool) {
 	for _, pair := range axes {
 		x, y := pair[0], pair[1]
 		if !(x >= 0 && x <= 1 && y >= 0 && y <= 1) {
-			return 0, false
+			return 0, false, false
 		}
 		sum += (x - y) * (x - y)
 	}
 	distance := math.Sqrt(sum / float64(len(axes)))
-	return 60 * (1 - 2*distance), distance <= 0.30
+	return 60 * (1 - 2*distance), distance <= 0.30, true
 }

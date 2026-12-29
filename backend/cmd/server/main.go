@@ -1176,6 +1176,7 @@ func runServerWithPrivateLibraryFixture(binding *privateLibraryFixtureBinding) i
 	}
 	catalogHandlers := api.NewCatalogHandlers(api.CatalogOptions{
 		Repository: db.NewCatalogRepository(database), Objects: storageClient, Location: catalogZone,
+		TasteOnline:            discovery.NewTasteService(database, mbClient),
 		SimilarArtistAlgorithm: listenbrainz.PinnedAlgorithm,
 		Lookup:                 catalogLookup(mbClient.GetRecordingSource, discoveryService.FindRecordingSources),
 		Offers:                 releaseOffers,

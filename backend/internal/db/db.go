@@ -71,6 +71,14 @@ func (db *DB) Migrate() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 
+	-- Keep an empty revision after removal so a delayed first import cannot resurrect it.
+	CREATE TABLE IF NOT EXISTS taste_profiles (
+		user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+		revision UUID NOT NULL,
+		songs JSONB CHECK (jsonb_typeof(songs)='array' AND jsonb_array_length(songs) BETWEEN 1 AND 2048 AND octet_length(songs::text) <= 2097152),
+		online_artists UUID[] CHECK (songs IS NOT NULL AND cardinality(online_artists) BETWEEN 1 AND 3 OR online_artists IS NULL)
+	);
+
 	-- Weekly current state has one transactional owner per account. Quota survives
 	-- profile resets within this separately retained state. No tap ledger.
 	CREATE TABLE IF NOT EXISTS weekly_profiles (
