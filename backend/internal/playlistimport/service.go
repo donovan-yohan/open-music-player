@@ -214,7 +214,7 @@ func (s *Service) StartImport(ctx context.Context, userID uuid.UUID, req ImportR
 		if repo, ok := s.store.(*ImportRepository); ok {
 			release, e := repo.guardSourceImport(ctx, playlistID)
 			if e != nil {
-				return nil, e
+				return nil, s.discardPlaylist(ctx, playlistID, e)
 			}
 			defer release()
 		}

@@ -744,6 +744,27 @@ func TestStartImportRollbackOfMissingPlaylistIsNotAFailure(t *testing.T) {
 	}
 }
 
+func TestStartImportRollbackAfterGuardFailure(t *testing.T) {
+	// Fail the real guard's connection acquisition without contacting a server.
+	pool, err := sql.Open("postgres", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	playlists := &fakePlaylists{}
+	service := newRollbackService(playlists, &fakeSourceBindingStore{}, newFakeStore())
+	service.store = NewImportRepository(&db.DB{DB: pool})
+	_, err = service.StartImport(context.Background(), uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
+	if err == nil || !strings.Contains(err.Error(), "database is closed") {
+		t.Fatalf("expected guard connection failure, got %v", err)
+	}
+	if len(playlists.created) != 1 || len(playlists.deleted) != 1 || playlists.deleted[0] != playlists.created[0].ID {
+		t.Fatalf("expected rollback of new playlist, created=%d deleted=%v", len(playlists.created), playlists.deleted)
+	}
+}
+
 // The step that failed may have canceled ctx, which is what a client
 // disconnect does. The rollback delete must still run, so it gets its own
 // context rather than the canceled one.
@@ -757,7 +778,11 @@ func TestStartImportRollbackDeleteRunsOnUncancelledContext(t *testing.T) {
 	// context and then fails, exactly as a client disconnect mid-request would.
 	store := newFakeStore()
 	store.createJobErr = cause
-	store.beforeCreateJob = cancel
+	var failedAt time.Time
+	store.beforeCreateJob = func() {
+		cancel()
+		failedAt = time.Now()
+	}
 	service := newRollbackService(playlists, &fakeSourceBindingStore{}, store)
 	logged := captureLog(t)
 
@@ -778,8 +803,8 @@ func TestStartImportRollbackDeleteRunsOnUncancelledContext(t *testing.T) {
 	if observed.err != nil {
 		t.Fatalf("rollback delete context error = %v, want an uncancelled context", observed.err)
 	}
-	if !observed.hasDeadline {
-		t.Fatal("rollback delete context has no deadline, want a bounded rollback")
+	if observed.deadline.Before(failedAt.Add(5*time.Second)) || observed.deadline.After(time.Now().Add(5*time.Second)) {
+		t.Fatalf("rollback deadline = %v, want five seconds from cleanup start", observed.deadline)
 	}
 	if !strings.Contains(err.Error(), rollbackErr.Error()) {
 		t.Fatalf("StartImport error = %v, want the rollback failure reported as text", err)
@@ -1169,8 +1194,8 @@ type fakePlaylists struct {
 }
 
 type deleteObservation struct {
-	err         error
-	hasDeadline bool
+	err      error
+	deadline time.Time
 }
 
 func (p *fakePlaylists) Create(_ context.Context, playlist *db.Playlist) error {
@@ -1184,8 +1209,8 @@ func (p *fakePlaylists) Create(_ context.Context, playlist *db.Playlist) error {
 }
 func (p *fakePlaylists) Delete(ctx context.Context, id int64) error {
 	p.deleted = append(p.deleted, id)
-	_, hasDeadline := ctx.Deadline()
-	p.deleteObserved = append(p.deleteObserved, deleteObservation{err: ctx.Err(), hasDeadline: hasDeadline})
+	deadline, _ := ctx.Deadline()
+	p.deleteObserved = append(p.deleteObserved, deleteObservation{err: ctx.Err(), deadline: deadline})
 	return p.deleteErr
 }
 func (p *fakePlaylists) GetByID(_ context.Context, id int64) (*db.Playlist, error) {
