@@ -48,7 +48,7 @@ The daily store uses a separate `taste-musicbrainz-v1` source per account. A dur
 | --- | --- | --- |
 | `none` | `no_profile` | Offer import without replacing public releases. |
 | `none` | `no_catalog` | Keep Library radio available. Check `/taste` before offering matching. |
-| `index` | `ready` | Show the snapshot date from `indexAsOf` and offer an explicit source search. |
+| `index` | `ready` | Show the snapshot date from `indexAsOf`. Open the exact recording when `indexRefs` is present. |
 | `catalog` or `musicbrainz` | `ready` | Show only nonempty shelves. |
 | `catalog` or `musicbrainz` | `empty` | No suitable songs. Do not substitute popularity results. |
 | `musicbrainz` | `pending` | Another request is preparing results. Read again later. |
@@ -63,6 +63,8 @@ With a published catalog, SoundQ looks up one representative song per credit for
 Without a publication or online artist links, an attached [metadata index](../../docs/metadata-index.md) can supply local picks. SoundQ checks up to 128 names in preference order, stopping at 32 unique canonical matches. It requires a single matching artist credit and skips ambiguous names, including collisions after accent folding. It checks up to 32 recordings and 10 recent recordings per match. The server rechecks revision, publication, membership and feedback after the lookup. It makes no provider request, stores no links and consumes no daily attempt.
 
 Only `index` responses carry `indexAsOf`, the snapshot's original UTC timestamp (RFC 3339, possibly fractional seconds). A snapshot at least seven days old cannot supply Release radar. A future snapshot or failed read returns 503. No eligible results without a publication or online links returns `none` / `no_catalog`. Both snapshot and online entries are metadata only. Never infer a grant from the recording identifier.
+
+An index page can include `indexRefs`, a map keyed by every recording MBID visible in `songs` and `releases` and no others. The values are opaque [snapshot references](../../docs/recording-sources.md#discover-and-sources). The separate map preserves the strict entry shape on older clients. Pass the matching value as `indexRef` only when the listener opens Sources. Reject an incomplete or malformed map. Without the map, retain the older explicit text search. Do not send either the profile or this map to a provider.
 
 The same preference index breaks ties in catalog recommendations and can seed an empty private playlist. It cannot make a nonmatching track eligible for [Library radio](radio-api.md). The independent [weekly discovery](weekly-api.md) and play-history release policies retain their own inputs and permissions. Their resets do not erase this import.
 
