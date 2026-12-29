@@ -1,0 +1,196 @@
+package com.soundq.android.data.taste
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.time.Instant
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+object TakeoutChecks {
+    @JvmStatic fun main(args: Array<String>) {
+        libraryNormalizesQuotedFieldsAndMergesEquivalentNames()
+        numberedArtistColumns()
+        historyRejectsNoise()
+        historyWeights()
+        damagedText()
+        strongestSurvive()
+        mixedArchive()
+        longHistory()
+        hostileArchive()
+        additionalNoiseAndCompanionExports()
+        boundedInput()
+    }
+
+    private fun assertEquals(expected: Any, actual: Any) = check(expected == actual) { "Expected $expected but got $actual" }
+
+    private val now = Instant.parse("2026-12-29T00:00:00Z")
+    private val header = "\uFEFFVideo ID,Song Title,Album Title,Artist Name\r\n"
+    private val library = header + "abcdefghijk,\"A, \"\"Song\"\"\",\"multi\nline\",  Cafe\u0301   Duo \r\n"
+    private fun read(text: String) = TakeoutReader.read(text.byteInputStream(), now)
+
+    fun libraryNormalizesQuotedFieldsAndMergesEquivalentNames() {
+        val draft = read(library + "secondVideo,\"a, \"\"song\"\"\",,café duo\n")
+        assertEquals(TasteDraft(listOf(TasteSong("Café Duo", "A, \"Song\"", 60)), 0, 0), draft)
+        val names = read(header + "vid1,ΟΣ,,İpek\nvid2,οσ,,ipek\n")
+        assertEquals(listOf(TasteSong("İpek", "ΟΣ", 60)), names.songs)
+    }
+
+    private val watch = """{"header":"YouTube Music","title":"Watched Silver","titleUrl":"https://www.youtube.com/watch?v=abcdefghijk","subtitles":[{"name":"Blue - Topic"}],"time":"2026-12-28T00:00:00Z","products":["YouTube"]}"""
+    private val generic = watch.replace("YouTube Music", "YouTube")
+
+    fun numberedArtistColumns() {
+        val csv = "Video ID,Song Title,Album Title,Artist Name 2,Artist Name 1,Artist Name 3,Duration\r\n" +
+            "abcdefghijk,Silver,,Foam,Blue,,120000\r\n" +
+            "ttttttttttt,Dawn,,,Amber,,180000\r\n" +
+            "qqqqqqqqqqq,Unsure,,Red,https://private.invalid,,2000\r\n"
+        val expected = TasteDraft(listOf(TasteSong("Amber", "Dawn", 60), TasteSong("Blue & Foam", "Silver", 60)), 1, 0)
+        assertEquals(expected, read(csv))
+        val folder = "music (library and uploads)/music library songs.csv"
+        for (root in listOf("Takeout/YouTube and YouTube Music/", "Takeout/", "")) {
+            val archive = zip("${root}history/watch-history.json" to "[$generic]", root + folder to csv)
+            assertEquals(TasteDraft(listOf(TasteSong("Blue & Foam", "Silver", 68), TasteSong("Amber", "Dawn", 60)), 1, 0),
+                TakeoutReader.read(archive.inputStream(), now))
+        }
+        reject { read(csv.replace("Artist Name 2", "Artist Name")) }
+        reject { read(csv.replace("Artist Name 2", "Artist Name 4")) }
+    }
+
+    fun historyRejectsNoise() {
+        val noise = listOf(generic, watch.replace("Watched", "Searched for"), watch.replace("Silver", "https://private.invalid"),
+            watch.replace("Silver", "Unknown"), watch.replace("Blue", ""), watch.replace("Blue - Topic", "Unknown Artist"),
+            watch.replace("www.youtube.com", "music.youtube.com.fake"), watch.replace("YouTube Music", "Ads"),
+            watch.replace("2026-12-28", "invalid"), watch.replace("watch?v=", "results?search_query="),
+            watch.replace("[\"YouTube\"]", "[\"YouTube Music\",\"Ads\"]"),
+            watch.dropLast(1) + ""","details":[{"name":"From Google Ads"}]}""",
+            watch.replace("Silver", "www.private.invalid"), watch.replace("Silver", "A\\u0000B"),
+            watch.replace("Blue - Topic", "Blue\"},{\"name\":\"Other"))
+        assertEquals(TasteDraft(emptyList(), noise.size, 0), read(noise.joinToString(",", "[", "]")))
+        assertEquals(TasteDraft(emptyList(), 0, 0), read("[]"))
+    }
+
+    fun historyWeights() {
+        val old = watch.replace("2026-12-28", "2020-01-01")
+        val second = generic.replace("www.youtube", "music.youtube").replace("Silver", "Other").replace("abcdefghijk", "newvideo123")
+        val third = generic.replace("[\"YouTube\"]", "[\"YouTube Music\"]").replace("Silver", "Third").replace("abcdefghijk", "third123456").replace("2026-12-28", "2020-01-01")
+        assertEquals(listOf(TasteSong("Blue", "Silver", 32), TasteSong("Blue", "Other", 28), TasteSong("Blue", "Third", 24)),
+            read("\uFEFF \n[$watch,$old,$watch,$second,$third]").songs)
+    }
+
+    private fun reject(conflict: Boolean = false, block: () -> Unit) {
+        val failure = runCatching(block).exceptionOrNull()
+        check(failure is IOException && failure.cause == null && failure.message == "Cannot read Takeout data")
+        check((failure is ConflictingTakeoutFiles) == conflict)
+    }
+
+    fun damagedText() {
+        listOf("", "not takeout", "{}", "[$watch,]", "[$watch]private", "[$watch", "[{\"x\":invalid}]", "[{\"title\":1,\"title\":2}]",
+            "[{\"x\":" + "[".repeat(100) + "]".repeat(100) + "}]", watch.replace("Silver", "x".repeat(4097)).let { "[$it]" },
+            library + "id,\"unterminated", header + "id,${"a".repeat(4097)},,x", header + "\n".repeat(100001)).forEach { reject { read(it) } }
+        reject { TakeoutReader.read((library.toByteArray() + 0xff.toByte()).inputStream()) }
+        reject { TakeoutReader.read(library.byteInputStream(), now) { false } }
+        val rows = listOf("x,Unknown,,A", "y,Hi,,<unknown>", "z,Hi,,${"é".repeat(81)}", "a,${"é".repeat(121)},,B", "b,Hi,,A\t", "c,go https://private.invalid,,A")
+        assertEquals(TasteDraft(emptyList(), rows.size, 0), read(header + rows.joinToString("\n")))
+        assertEquals(TasteDraft(emptyList(), 1, 0), read(header + "broken,Silver,,Be\uFFFDll"))
+    }
+
+    private fun zip(vararg entries: Pair<String, String>, extra: ZipOutputStream.() -> Unit = {}): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            entries.forEach { (name, text) ->
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(text.toByteArray())
+                zip.closeEntry()
+            }
+            zip.extra()
+        }
+        return out.toByteArray()
+    }
+
+    fun strongestSurvive() {
+        val many = header + (0..2049).joinToString("\n") { "id$it,T$it,,A" }
+        val result = read(many)
+        assertEquals(2048, result.songs.size)
+        assertEquals(2, result.omitted)
+        assertEquals(result.songs.map { it.title }.sorted(), result.songs.map { it.title })
+        val plays = (1..50).joinToString(",", "[", "]") { generic.replace("abcdefghijk", "id999").replace("00:00:00", "00:00:${it.toString().padStart(2, '0')}") }
+        val draft = TakeoutReader.read(zip("watch-history.json" to plays, "library.csv" to many).inputStream(), now)
+        assertEquals(TasteSong("A", "T999", 100), draft.songs.first())
+        assertEquals(2, draft.omitted)
+    }
+
+    fun mixedArchive() {
+        val history = "Takeout/YouTube and YouTube Music/history/watch-history.json" to "[$generic,$watch,${generic.replace("abcdefghijk", "other")}]"
+        val csv = "Takeout/YouTube and YouTube Music/music-library-songs.csv" to library
+        val noise = "search-history.json" to "[${watch.replace("Silver", "Private")}]"
+        val expected = TasteDraft(listOf(TasteSong("Café Duo", "A, \"Song\"", 68)), 1, 0)
+        val unrelated = "Takeout/Drive/music-library-songs.csv" to (header + "notmusic,Private note,,Not a song")
+        val otherHistory = "Takeout/Other/history.json" to "[${watch.replace("abcdefghijk", "other").replace("Silver", "Secret")}]"
+        listOf(zip(history, noise, csv), zip(csv, "subscriptions.csv" to "unrelated", history),
+            zip(unrelated, otherHistory, csv, history),
+            zip("history/watch-history.json" to history.second, "music-library-songs/music-library-songs.csv" to library)).forEach {
+            assertEquals(expected, TakeoutReader.read(it.inputStream(), now))
+        }
+        reject { TakeoutReader.read(zip(unrelated, otherHistory).inputStream(), now) }
+        reject(conflict = true) { TakeoutReader.read(zip(csv, "library.csv" to (header + "other,Private,,Other")).inputStream(), now) }
+        reject(conflict = true) { TakeoutReader.read(zip(history, "history.json" to "[$watch]").inputStream(), now) }
+    }
+
+    fun longHistory() {
+        // A long mixed export can exceed 32 MiB even when very few rows are music.
+        val other = (generic.replace("Silver", "x".repeat(1800)) + ",").toByteArray()
+        val archive = zip {
+            putNextEntry(ZipEntry("history/watch-history.json"))
+            write('['.code)
+            repeat(18_000) { write(other) }
+            write("$watch]".toByteArray())
+        }
+        check(other.size * 18_000 > 32 * MIB)
+        assertEquals(TasteDraft(listOf(TasteSong("Blue", "Silver", 28)), 18_000, 0),
+            TakeoutReader.read(archive.inputStream(), now))
+    }
+
+    fun hostileArchive() {
+        val valid = zip("library.csv" to library)
+        val damaged = valid.clone().apply { this[45] = (this[45].toInt() xor 1).toByte() }
+        listOf(valid.copyOf(valid.size - 1), valid + 0, damaged, zip("../library.csv" to library),
+            zip("misc.bin" to "ignored"), zip("library.csv" to library, "watch-history.json" to "["),
+            zip("library.csv" to library) { repeat(512) { putNextEntry(ZipEntry("$it.bin")); closeEntry() } },
+            zip("library.csv" to library) {
+                putNextEntry(ZipEntry("ignored.bin"))
+                val zeros = ByteArray(8192)
+                repeat(4097) { write(zeros) }
+            }).forEach { reject { TakeoutReader.read(it.inputStream()) } }
+        var checks = 0
+        reject { TakeoutReader.read(valid.inputStream(), now) { ++checks < 4 } }
+        assertEquals(4, checks)
+    }
+
+    fun additionalNoiseAndCompanionExports() {
+        val noise = listOf(watch.replace("Silver", "an ad"), watch.replace("Silver", "an advertisement"),
+            watch.replace("Silver", "[Deleted video]"), watch.replace("Silver", "//127.0.0.1/path"),
+            watch.replace("Silver", "(unknown)"), watch.replace("Blue - Topic", "Unknown Artist - Topic  "),
+            watch.dropLast(1) + ""","activityControls":["YouTube search history"]}""")
+        assertEquals(TasteDraft(emptyList(), noise.size, 0), read(noise.joinToString(",", "[", "]")))
+        val archive = zip("music-library-albums.csv" to "Album Title,Artist Name\nAlbum,Not A Song", "music-library-songs.csv" to library)
+        assertEquals(read(library), TakeoutReader.read(archive.inputStream(), now))
+    }
+
+    fun boundedInput() {
+        var count = 0
+        val infinite = object : java.io.InputStream() {
+            override fun read(): Int = error("bulk reads only")
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                check(count <= 17 * 1024 * 1024)
+                if (count == 0) { b[off] = 80; b[off + 1] = 75 }
+                count += len
+                return len
+            }
+        }
+        reject { TakeoutReader.read(infinite) }
+        check(count in 16 * 1024 * 1024..17 * 1024 * 1024)
+        val falseSize = zip("library.csv" to library, "ignored.bin" to "x".repeat(100000))
+        val central = falseSize.size - 22 - 46 - "ignored.bin".length
+        java.nio.ByteBuffer.wrap(falseSize).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(central + 24, 1)
+        reject { TakeoutReader.read(falseSize.inputStream()) }
+    }
+}

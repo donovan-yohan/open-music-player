@@ -6,6 +6,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
@@ -88,13 +89,14 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
     val active = visit ?: return
     if (!available()) return
     key(active) {
+        val openingAck = remember { model.playlistManagement.value.ack }
         var mode by remember { mutableStateOf(if (source.playlist == null) SongRadioMode.Mix else SongRadioMode.Playlist) }
         var hidden by remember { mutableStateOf(listOf<TrackId>()) }
         var retry by remember { mutableIntStateOf(0) }
         val request = remember(source, mode, retry) { LibraryRowLifetime { active.get() && available() } }
         DisposableEffect(request) { onDispose { request.close() } }
         key(request) {
-            RadioPage(model, source, mode, request, management, libraryActions, hidden,
+            RadioPage(model, source, mode, request, management, libraryActions, hidden, openingAck,
                 onHidden = { hidden = it }, reload = { request.close(); mode = it; retry++ },
                 close = { if (active === visit) close() })
         }
@@ -103,7 +105,8 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
 
 @Composable private fun RadioPage(model: ProductViewModel, source: RadioSource, mode: SongRadioMode,
     request: LibraryRowLifetime, management: PlaylistManagementActions?, libraryActions: LibraryPlaylistActions?,
-    hidden: List<TrackId>, onHidden: (List<TrackId>) -> Unit, reload: (SongRadioMode) -> Unit, close: () -> Unit) {
+    hidden: List<TrackId>, openingAck: PlaylistAddAck?, onHidden: (List<TrackId>) -> Unit,
+    reload: (SongRadioMode) -> Unit, close: () -> Unit) {
     val graph = model.graph
     var results by remember { mutableStateOf<List<RadioRecommendation>?>(null) }
     var failed by remember { mutableStateOf(false) }
@@ -146,6 +149,8 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                 if (!pending && index != mode.ordinal && request.current()) reload(SongRadioMode.entries[index])
             }
             Text("Based on ${source.title}", inset, style = SoundQ.typography.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (mode == SongRadioMode.Mix) Text("Within 5% of the tempo. Similar energy and genre come before key.",
+                inset, style = SoundQ.typography.caption, color = SoundQ.colors.muted)
             val catalogRows = com.soundq.android.product.discovery.rememberCatalogRows(model, source.scope)
             // The explicit Player action means this song, not its queue history. Owned Mix and
             // Playlist suggestions retain their existing seed and exclusion policy.
@@ -160,7 +165,8 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
             }, SoundQIcon.Retry, horizontalPadding = SoundQ.spacing.gutter)
             notice?.let { Text(it, inset.semantics { liveRegion = LiveRegionMode.Polite }, style = SoundQ.typography.caption) }
             if (management != null && managementState.kind == PlaylistManagementKind.Add &&
-                managementState.playlist?.id == source.playlist?.playlist?.id) {
+                managementState.playlist?.id == source.playlist?.playlist?.id &&
+                (managementState.outcome != MutationOutcome.Confirmed || managementState.ack !== openingAck)) {
                 Column(inset) { PlaylistManagementFeedback(managementState, management) }
             }
             val rows = results?.filterNot { it.track.id in hidden }
@@ -193,12 +199,26 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                 val subtitle = if (selection == null && track.album.isNotBlank()) "$artist · ${track.album}" else artist
                 val facts = listOfNotNull(tempo, reason).joinToString(" · ")
                 fun select() { if (request.current() && !pending) { selected = if (selection == null) row else null; notice = null } }
-                SoundQMediaRow(track.title, subtitle, false, ::select, if (selection == null) ::select else null,
-                    artwork = { TrackArtwork(graph, source.scope, known ?: track, request::current, sourceOwner = request) },
-                    supporting = facts, supportingMaxLines = if (LocalDensity.current.fontScale >= 1.3f) 3 else 1)
+                val target = management?.capture()?.takeIf { it.detail === source.playlist && !it.playlist.draft.isPublic }
+                fun add(to: PlaylistManagementTarget) {
+                    val work = graph.playlistManagement.addHarmonic(to, track.id,
+                        requirePrivateAtWrite = true, admit = request::current)
+                    if (work != null) model.viewModelScope.launch(Dispatchers.IO) { work() }
+                    else notice = "Could not add this song. Check the playlist."
+                }
+                Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
+                    SoundQMediaRow(track.title, subtitle, false, ::select, if (selection == null) ::select else null,
+                        modifier = Modifier.weight(1f),
+                        artwork = { TrackArtwork(graph, source.scope, known ?: track, request::current, sourceOwner = request) },
+                        supporting = facts, supportingMaxLines = if (LocalDensity.current.fontScale >= 1.3f) 3 else 1)
+                    if (selection == null && target != null) {
+                        SoundQIconButton(SoundQIcon.Plus, "Add to this playlist: ${track.title}", {
+                            if (request.current() && selected == null && picker == null && !pending && track.id !in hidden) add(target)
+                        }, enabled = !pending, outlined = false)
+                    }
+                }
                 if (selection === row) {
                     if (track.album.isNotBlank()) Text("Album: ${track.album}", inset, style = SoundQ.typography.caption)
-                    val target = management?.capture()?.takeIf { it.detail === source.playlist && !it.playlist.draft.isPublic }
                     fun active() = request.current() && selected === row && picker == null
                     val canQueue = playback.allowsRadioNext(source.scope)
                     SongActionRow("Play next", {
@@ -216,10 +236,7 @@ private class RadioSource(val scope: AccountScope, val title: String, val query:
                     SongActionRow(if (source.playlist == null) "Add to playlist" else "Add to this playlist", {
                         if (active()) {
                             if (target != null) {
-                                val work = graph.playlistManagement.addHarmonic(target, track.id,
-                                    requirePrivateAtWrite = true, admit = request::current)
-                                if (work != null) model.viewModelScope.launch(Dispatchers.IO) { work() }
-                                else notice = "Could not add this song. Check the playlist."
+                                add(target)
                             } else {
                                 picker = pickerRoute?.openRadio(source.scope, row, request::current)
                                 if (picker == null) notice = "Could not open playlists." else if (model.playlistMembership.value.outcome == null) picker?.reload()

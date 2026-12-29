@@ -1,5 +1,24 @@
 # Native Discover — Hotate R3
 
+## Personal recommendations
+
+Signed-in listeners can [import YouTube Music preferences](../../docs/youtube-music.md) in Settings.
+Android reads the selected document on the device. Only a confirmed selection goes to the
+[personal discovery API](../../backend/docs/taste-api.md). The app does not keep the document grant
+or a copy of the file. Leaving the review discards the draft. **Open Discover** on a saved
+import opens the landing page without enabling online artist matching.
+
+With an empty search, **For you** and **Release radar** show personal picks separately from
+**New releases**. A catalog song can offer **+** to save a permitted copy. For a metadata-only
+result, **Find sources** opens a search. A search is not a decision to import audio. The first
+song in an empty private playlist can come from **Recommended songs**. If the catalog is absent
+or returns no usable suggestions, the sheet can offer matches from the current account's Library.
+**Add** uses the same private-playlist write and readback as Song radio. A confirmed first track
+from the Library returns you to the playlist. Open **Similar songs** for catalog suggestions or
+**Radio → Mix** for tempo-compatible Library tracks.
+
+## Source search and acquisition
+
 Authority: source-only GET /discovery/search (q, limit=12, providers=youtube,soundcloud), neutral POST /source-selections (sessionId,candidateId,action=selected), POST /queue/items (sourceDecisionId,position=last), GET decision/list and existing download/job/Library reads. Backend queue here is intake, never the Media3 listening queue. No assist/research/audio preview request.
 
 Ownership options: a separate Discover importer duplicates pending/receipt/recovery and job authority; passing a raw URL into link intake loses the server-owned selection/decision contract. Chosen: Discover owns only draft, explicit query generation and mounted inspection capability. Existing ImportRepository consumes that captured capability, owns both HTTP mutation stages and retained account receipt, and reuses its accepted job/Library read paths. One SoundQApi, no player calls. Source receipt uncertainty blocks starting another intake until authoritative decision recovery; this intentionally conservative single-outstanding flow does not promise R3 multi-uncertain parallel intake or process persistence.

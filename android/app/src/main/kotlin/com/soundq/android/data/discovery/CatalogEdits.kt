@@ -17,7 +17,7 @@ internal enum class CatalogDecision(val progress: String, val success: String, v
 internal class CatalogEdit(val scope: AccountScope, val copy: CatalogCopy, val decision: CatalogDecision,
     val outcome: MutationOutcome = MutationOutcome.Pending, val observed: CatalogSources? = null,
     private val confirmed: Map<RecordingMbid, CatalogEntry> = emptyMap(),
-    private val removed: Map<CatalogCopy, CatalogEntry> = emptyMap()) {
+    private val removed: Map<CatalogCopy, CatalogEntry> = emptyMap(), val operation: Any = Any()) {
     // Carry only the action readbacks, not prior sheets, links, pending work or feedback.
     fun begin(owner: AccountScope, target: CatalogCopy, next: CatalogDecision) =
         CatalogEdit(owner, target, next, confirmed = confirmed, removed = removed)
@@ -41,7 +41,7 @@ internal class CatalogEdit(val scope: AccountScope, val copy: CatalogCopy, val d
                 confirmed + (id to row)
             else -> confirmed - id
         }
-        return CatalogEdit(scope, copy, decision, result, sources, actions, blocked)
+        return CatalogEdit(scope, copy, decision, result, sources, actions, blocked, operation)
     }
 
     private fun current(caller: AccountScope) = synchronized(scope.owner) {

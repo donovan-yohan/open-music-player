@@ -1,6 +1,7 @@
 package com.soundq.android.product.playlists
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -11,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soundq.android.data.MutationOutcome
 import com.soundq.android.data.catalog.RecordingMbid
+import com.soundq.android.data.connect.FeatureFailure
 import com.soundq.android.data.discovery.*
 import com.soundq.android.data.playlists.*
 import com.soundq.android.product.ProductViewModel
@@ -26,14 +28,17 @@ import kotlinx.coroutines.*
     val visit = catalogVisit(target) { visible() && actions.ownsMenu(target) && graph.session.discoveryCurrent(scope) }
     val player = rememberCatalogRows(model, scope)
     val management by model.playlistManagement.collectAsStateWithLifecycle()
+    val openingAck = remember(target.route) { model.playlistManagement.value.ack }
     val busy = management.outcome == MutationOutcome.Pending || management.loading
     // Preserve the rank and dismissals during a series of adds, not the old callbacks.
     var generation by remember { mutableIntStateOf(0) }
     var songs by remember { mutableStateOf<List<CatalogEntry>?>(null) }
+    var starters by remember { mutableStateOf(emptyList<LibraryStarter>()) }
     var hidden by remember { mutableStateOf(emptyList<RecordingMbid>()) }
     var earlier by remember { mutableStateOf(emptyList<RecordingMbid>()) }
     var submitted by remember { mutableStateOf<RecordingMbid?>(null) }
     var failed by remember { mutableStateOf(false) }
+    val starting = remember(target.route) { target.detail.tracks.isEmpty() }
     val seed = remember(target) { CatalogSeed.Playlist(target.playlist.id) }
     val members = remember(target) { target.detail.tracks.mapTo(mutableSetOf()) { it.id } }
     LaunchedEffect(target, management) {
@@ -55,17 +60,45 @@ import kotlinx.coroutines.*
         if (visit == null || songs != null || failed) return@LaunchedEffect
         val excluded = earlier + hidden
         try {
-            val result = visit.read { calls, current -> graph.api.music.recommendations(scope, seed, excluded, calls, current) }
-            if (visit.current()) songs = result.filterNot { it.trackId in members }
+            val result = try {
+                visit.read { calls, current -> graph.api.music.recommendations(scope, seed, excluded, calls, current) }
+            } catch (e: FeatureFailure) {
+                if (!starting || e.status != 404) throw e
+                emptyList()
+            }
+            // Don't replace a dismissed batch, or a failed catalog read, with unrelated results.
+            val first = if (starting && members.isEmpty() && excluded.isEmpty() && result.isEmpty() && visit.current()) {
+                try {
+                    visit.read { calls, current -> graph.api.personal.starters(scope, calls, current) }
+                } catch (e: FeatureFailure) {
+                    if (e.status != 404) throw e
+                    emptyList()
+                }
+            } else emptyList()
+            if (visit.current()) {
+                starters = first
+                songs = result.filterNot { it.trackId in members }
+            }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { if (visit.current()) failed = true }
     }
     fun dismiss() { visit?.retire(); player.clear(); close() }
     val shown = songs
-    fun live() = visit?.current() == true && songs === shown
-    SoundQSheet("Similar songs", ::dismiss, presentation = SoundQSheetPresentation.Actions) {
+    val options = starters
+    val batch = generation
+    fun live() = visit?.current() == true && generation == batch && songs === shown && starters === options
+    // Library starters are only for the first track. Return to the playlist's Radio
+    // action after readback, not on tap or while the write is still uncertain.
+    if (options.isNotEmpty() && members.isNotEmpty() && management.outcome == MutationOutcome.Confirmed &&
+        management.ack !== openingAck && management.observed === target.detail &&
+        options.any { it.id == management.ack?.added?.singleOrNull() && it.id in members }) {
+        LaunchedEffect(visit, target) { if (live()) dismiss() }
+    }
+    SoundQSheet(if (starting) "Recommended songs" else "Similar songs", ::dismiss, presentation = SoundQSheetPresentation.Actions) {
         CatalogNotice(target.playlist.name)
-        if (management.playlist?.id == target.playlist.id && (busy || management.kind == PlaylistManagementKind.Add ||
+        if (management.playlist?.id == target.playlist.id &&
+            (management.outcome != MutationOutcome.Confirmed || management.ack !== openingAck) &&
+            (busy || management.kind == PlaylistManagementKind.Add ||
             management.outcome in setOf(MutationOutcome.Uncertain, MutationOutcome.ReadbackFailed, MutationOutcome.Refused))) {
             Column(Modifier.padding(horizontal = SoundQ.spacing.gutter)) { PlaylistManagementFeedback(management, actions) }
         }
@@ -74,10 +107,30 @@ import kotlinx.coroutines.*
         when {
             failed -> CatalogNotice("Could not load suggestions")
             shown == null -> repeat(3) { SoundQMediaRowSkeleton() }
+            options.isNotEmpty() -> if (members.isEmpty()) CatalogNotice("From your Library")
+            starting && members.isEmpty() && shown.isEmpty() && earlier.isEmpty() && hidden.isEmpty() ->
+                CatalogNotice("No matches yet. Add a song from your Library to start this playlist.")
             visibleRows.isEmpty() -> CatalogNotice("No more suggestions")
         }
         val destination = actions.capture()?.takeIf { it.detail === target.detail && it.route === target.route &&
             it.destinationVersion == target.destinationVersion }
+        if (shown != null && members.isEmpty()) options.forEach { track -> key(track.id) {
+            Row(Modifier.fillMaxWidth().mediaRowBottomRule().padding(horizontal = SoundQ.spacing.gutter),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                    Text(track.title, style = SoundQ.typography.title)
+                    Text(track.artist, style = SoundQ.typography.caption, color = SoundQ.colors.muted)
+                }
+                SoundQButton("Add", {
+                    if (!busy && destination != null && live()) {
+                        val work = graph.playlistManagement.addHarmonic(destination, track.id,
+                            requirePrivateAtWrite = true, admit = ::live)
+                        if (work != null) graph.io.launch { work() }
+                    }
+                }, Modifier.semantics { contentDescription = "Add to this playlist: ${track.title}" },
+                    variant = SoundQButtonVariant.Quiet, enabled = !busy && destination != null)
+            }
+        } }
         visibleRows.forEach { song -> key(song.key) {
             val current = { live() && song.recording !in hidden && shown?.any { it === song } == true }
             val candidate = player.action(song, player.observed.value)
@@ -95,7 +148,7 @@ import kotlinx.coroutines.*
                     }
                 })
         } }
-        if (shown != null || failed) {
+        if (failed || shown != null && (options.isEmpty() || members.isEmpty())) {
             if (hidden.isNotEmpty()) CatalogAction("Undo dismissal", SoundQIcon.Back, enabled = !busy) {
                 if (live() && hidden.isNotEmpty()) {
                     val restored = hidden.last()
@@ -134,13 +187,13 @@ import kotlinx.coroutines.*
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         if (maxWidth < 360.dp || LocalDensity.current.fontScale >= 1.2f) {
             Column {
-                CatalogRow(song, player, current, reason = true)
+                CatalogRow(song, player, current, reason = true, compactFacts = true)
                 Row(Modifier.fillMaxWidth().mediaRowBottomRule(), horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically) { controls() }
             }
         } else {
             Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
-                CatalogRow(song, player, current, reason = true, modifier = Modifier.weight(1f))
+                CatalogRow(song, player, current, reason = true, modifier = Modifier.weight(1f), compactFacts = true)
                 controls()
             }
         }

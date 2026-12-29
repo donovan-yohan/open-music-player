@@ -1,0 +1,108 @@
+package com.soundq.android.data
+
+import com.soundq.android.data.connect.FeatureFailure
+import com.soundq.android.data.discovery.*
+import com.soundq.android.data.taste.TasteSong
+import kotlinx.serialization.json.*
+import mockwebserver3.MockResponse
+import org.junit.Assert.*
+import org.junit.Test
+
+private const val SAMPLE = """{"artist":"Ária","title":"Summer","weight":70}"""
+private const val INITIAL = """{"revision":"none","songCount":0,"artistCount":0,"samples":[],"onlineArtistCount":0,"canMatch":false}"""
+private const val IMPORTED = """{"revision":"$SONG","songCount":1,"artistCount":1,"samples":[$SAMPLE],"onlineArtistCount":0,"canMatch":true}"""
+private const val PICKS = """{"revision":"$SONG","status":"ready","source":"catalog","songs":[$ENTRY],"releases":[]}"""
+private fun privateJSON(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json")
+    .addHeader("Cache-Control", "private, no-store").body(body).build()
+
+class PersonalDiscoveryTest {
+    @Test fun libraryStartersArePrivateOwnedIdentitiesOnly() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        fun read() = api.personal.starters(scope, DiscoveryCalls()) { true }
+        val row = """{"id":12,"title":"Saved Harbor","artist":"Ária"}"""
+        f.server.enqueue(privateJSON("""{"tracks":[$row]}"""))
+        val track = read().single()
+        assertEquals(TrackId(12), track.id)
+        assertEquals("Saved Harbor", track.title)
+        val request = f.server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/api/v1/me/discovery/starters", request.url.encodedPath)
+        assertNull(request.url.query)
+        listOf(row.replace("12", "0"), row.replace("12", "\"12\""), "$row,$row",
+            row.replace("Saved Harbor", "https://example.invalid/stream"),
+            row.replace("Saved Harbor", "s".repeat(2001)), row.replace("12", "12,\"sourceId\":\"$COPY\""),
+            (1..11).joinToString(",") { row.replace("12", it.toString()) }).forEach {
+            f.server.enqueue(privateJSON("""{"tracks":[$it]}"""))
+            assertThrows(SafeFailure::class.java) { read() }
+        }
+        f.server.enqueue(privateJSON("""{"tracks":[]}"""))
+        assertTrue(read().isEmpty())
+    }
+
+    @Test fun importIsSeparateFromExplicitLookupsAndUsesOnlyReviewedFields() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        val calls = DiscoveryCalls()
+        f.server.enqueue(privateJSON(INITIAL))
+        val before = api.personal.profile(scope,calls) { true }
+        assertEquals(0,before.songCount)
+        f.server.enqueue(privateJSON(IMPORTED))
+        val receipt = api.personal.replace(scope,before,listOf(TasteSong("Ária","Summer",70)),calls) { true }
+        assertTrue(receipt.canMatch)
+        assertEquals(2,f.server.requestCount)
+        assertEquals("GET",f.server.takeRequest().method)
+        val submit = f.server.takeRequest()
+        assertEquals("/api/v1/me/discovery/taste",submit.url.encodedPath)
+        assertEquals("POST",submit.method)
+        assertNull(submit.url.query)
+        assertEquals(Json.parseToJsonElement("""{"revision":"none","songs":[$SAMPLE]}"""),Json.parseToJsonElement(submit.body!!.utf8()))
+        val linked = IMPORTED.replace(SONG,CREDIT).replace("Count\":0","Count\":1").replace("true","false")
+        f.server.enqueue(privateJSON(linked))
+        val after = api.personal.match(scope,receipt,true,calls) { true }
+        assertEquals(1,after.onlineArtistCount)
+        val req = f.server.takeRequest()
+        assertEquals("/api/v1/me/discovery/taste/match",req.url.encodedPath)
+        assertEquals(Json.parseToJsonElement("""{"revision":"$SONG","enabled":true}"""),Json.parseToJsonElement(req.body!!.utf8()))
+        f.server.enqueue(privateJSON(INITIAL.replace("none",GROUP)))
+        assertEquals(0,api.personal.remove(scope,after,calls) { true }.songCount)
+        assertEquals(Json.parseToJsonElement("""{"revision":"$CREDIT","remove":true}"""),Json.parseToJsonElement(f.server.takeRequest().body!!.utf8()))
+    }
+
+    @Test fun typedShelvesCannotGrantMetadataPlaybackOrDuplicateAnEdition() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        fun read() = api.personal.picks(scope, DiscoveryCalls()) { true }
+        f.server.enqueue(privateJSON(PICKS))
+        assertEquals(COPY, read().songs.single().sourceId)
+        assertEquals("/api/v1/me/discovery/picks",f.server.takeRequest().url.encodedPath)
+        val malformed = listOf(PICKS.replace("catalog","musicbrainz"), PICKS.replace(ENTRY,"$ENTRY,$ENTRY"),
+            PICKS.replace(ENTRY,ALBUM), PICKS.replace("ready","empty"), PICKS.replace(SONG,"none"),
+            PICKS.replace("\"releases\":[]","\"releases\":[$ENTRY]"))
+        for (body in malformed) {
+            f.server.enqueue(privateJSON(body))
+            assertThrows(SafeFailure::class.java) { read() }
+        }
+        f.server.enqueue(catalogJSON(PICKS))
+        assertThrows(SafeFailure::class.java) { read() }
+        assertEquals(2 + malformed.size, f.server.requestCount)
+    }
+
+    @Test fun retiredUiDoesNotDispatchAndAnUncertainPostIsNeverRepeated() = HttpsFixture().use { f ->
+        val api = f.catalogApi()
+        val scope = api.session.capture()!!
+        val calls = DiscoveryCalls()
+        f.server.enqueue(privateJSON(IMPORTED))
+        val profile = api.personal.profile(scope,calls) { true }
+        assertThrows(SafeFailure::class.java) { api.personal.match(scope,profile,true,calls) { false } }
+        assertEquals(1,f.server.requestCount)
+        f.server.enqueue(MockResponse.Builder().code(503).addHeader("Retry-After","0").build())
+        assertEquals(503, assertThrows(FeatureFailure::class.java) { api.personal.remove(scope,profile,calls) { true } }.status)
+        assertEquals(2,f.server.requestCount)
+        f.server.enqueue(privateJSON(IMPORTED))
+        assertThrows(SafeFailure::class.java) { api.personal.remove(scope,profile,calls) { true } }
+        calls.cancel()
+        assertThrows(SafeFailure::class.java) { api.personal.profile(scope,calls) { true } }
+        assertEquals(3,f.server.requestCount)
+    }
+}
