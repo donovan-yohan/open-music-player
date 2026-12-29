@@ -2,7 +2,6 @@ package metadataindex
 
 import (
 	"context"
-	"database/sql"
 	"encoding/hex"
 	"slices"
 	"strings"
@@ -81,13 +80,14 @@ func match(p, key string, partial bool) string {
 	return q
 }
 
-const fields = `e.kind,e.mbid,e.title,e.artist,e.credits,e.album,e.group_id,e.version,e.duration,e.released,e.weight,e.aliases`
+const fields = `e.id,e.kind,e.mbid,e.title,e.artist,e.credits,e.album,e.group_id,e.version,e.duration,e.released,e.weight,e.aliases`
 
-func scan(rows *sql.Rows) (catalog.Record, error) {
+func scan(rows interface{ Scan(...any) error }, ids map[string]int64) (catalog.Record, error) {
 	var r catalog.Record
+	var id int64
 	var mbid, credits, group []byte
 	var aliases string
-	if err := rows.Scan(&r.Kind, &mbid, &r.Title, &r.Artist, &credits, &r.Album, &group, &r.Version, &r.DurationMS,
+	if err := rows.Scan(&id, &r.Kind, &mbid, &r.Title, &r.Artist, &credits, &r.Album, &group, &r.Version, &r.DurationMS,
 		&r.ReleaseDate, &r.Weight, &aliases); err != nil {
 		return r, err
 	}
@@ -95,6 +95,9 @@ func scan(rows *sql.Rows) (catalog.Record, error) {
 		return r, errInvalid
 	}
 	r.MBID = uuid.UUID(mbid).String()
+	if ids != nil {
+		ids[r.MBID] = id
+	}
 	if len(group) > 0 {
 		r.AlbumMBID = uuid.UUID(group).String()
 	}
@@ -113,7 +116,7 @@ const maxResults = 500
 // Search ranks a fixed shortlist before slicing so later pages neither repeat
 // earlier winners nor change the pool. Exact titles get their own small lane.
 func (idx *Index) Search(ctx context.Context, kind, text string, limit, offset int) (Page, error) {
-	return idx.find(ctx, kind, text, "", limit, offset)
+	return idx.find(ctx, kind, text, "", limit, offset, nil)
 }
 
 // ArtistTitles scopes the postings by credited identity before the shortlist.
@@ -122,10 +125,10 @@ func (idx *Index) ArtistTitles(ctx context.Context, artist, kind, text string, l
 	if !catalog.ValidID(artist) || kind != catalog.Song && kind != catalog.Album {
 		return Page{}, catalog.ErrInvalid
 	}
-	return idx.find(ctx, kind, text, artist, limit, 0)
+	return idx.find(ctx, kind, text, artist, limit, 0, nil)
 }
 
-func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, offset int) (Page, error) {
+func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, offset int, ids map[string]int64) (Page, error) {
 	p := prefix(kind)
 	if p == "" || limit < 1 || limit > 100 || offset < 0 || offset >= maxResults || !utf8.ValidString(text) ||
 		len(text) > 512 || strings.ContainsFunc(text, unicode.IsControl) || len(strings.Fields(text)) > 24 {
@@ -145,10 +148,10 @@ func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, of
 	}
 	lookup := func(expr string) ([]catalog.Hit, error) {
 		if artist == "" {
-			return idx.search(ctx, expr, exact)
+			return idx.search(ctx, expr, exact, ids)
 		}
 		scope := `"` + artistToken(p, artist) + `" AND `
-		hits, err := idx.search(ctx, scope+"("+expr+")", scope+exact)
+		hits, err := idx.search(ctx, scope+"("+expr+")", scope+exact, ids)
 		return slices.DeleteFunc(hits, func(h catalog.Hit) bool {
 			if !slices.Contains(h.Record.ArtistMBIDs, artist) {
 				return true
@@ -193,7 +196,7 @@ func (idx *Index) find(ctx context.Context, kind, text, artist string, limit, of
 	return page, ctx.Err()
 }
 
-func (idx *Index) search(ctx context.Context, q, exact string) ([]catalog.Hit, error) {
+func (idx *Index) search(ctx context.Context, q, exact string, ids map[string]int64) ([]catalog.Hit, error) {
 	rows, err := idx.db.QueryContext(ctx, `WITH candidates AS (
   SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT 500)
   UNION SELECT rowid FROM (SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rowid LIMIT 64)
@@ -204,7 +207,7 @@ func (idx *Index) search(ctx context.Context, q, exact string) ([]catalog.Hit, e
 	defer rows.Close()
 	var hits []catalog.Hit
 	for rows.Next() {
-		r, err := scan(rows)
+		r, err := scan(rows, ids)
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +242,7 @@ SELECT `+fields+` FROM found f JOIN entity e ON e.id=f.entity ORDER BY f.day DES
 	defer rows.Close()
 	var page Page
 	for rows.Next() {
-		r, err := scan(rows)
+		r, err := scan(rows, nil)
 		if err != nil {
 			return Page{}, err
 		}

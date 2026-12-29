@@ -58,6 +58,7 @@ type Record struct {
 
 type Entry struct {
 	Identity
+	IndexRef string `json:"indexRef,omitempty"` // selected row in a sealed metadata snapshot, never a grant
 	TrackID  int64  `json:"trackId,omitempty"`  // present only in this account's Library
 	SourceID string `json:"sourceId,omitempty"` // an authorized full stream, never an upload match
 	CanSave  bool   `json:"canSave"`
@@ -122,10 +123,11 @@ type HiddenSource struct {
 }
 
 type Sources struct {
-	HiddenSources []HiddenSource `json:"hiddenSources"`
-	Recording     Entry          `json:"recording"`
-	Sources       []Source       `json:"sources"`
-	Partial       bool           `json:"partial"`
+	SoulseekSearchID string         `json:"soulseekSearchId,omitempty"`
+	HiddenSources    []HiddenSource `json:"hiddenSources"`
+	Recording        Entry          `json:"recording"`
+	Sources          []Source       `json:"sources"`
+	Partial          bool           `json:"partial"`
 }
 
 type Save struct {
