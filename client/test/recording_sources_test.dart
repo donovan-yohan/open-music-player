@@ -172,6 +172,7 @@ void main() {
       song(source: null),
       {...snapshot, 'indexRef': '123'},
       {...snapshot, 'indexRef': 9},
+      {...snapshot, 'trackId': 45},
       {...snapshot, 'sourceId': copyId}
     ]) {
       reply = page([row]);
@@ -227,7 +228,7 @@ void main() {
     expect(wire.requests.last.queryParameters, {'indexRef': ref});
     expect(
         find.textContaining(
-            'YouTube · MP3 · 256 kbps · 48 kHz · 5.0 MB · 3:05'),
+            'YouTube · MP3 · 256 kbps · 48 kHz · 5.2 MB · 3:05'),
         findsOneWidget);
     expect(find.textContaining('0:02'), findsNothing);
     expect(find.byTooltip('Wrong version'), findsNothing);
@@ -242,7 +243,8 @@ void main() {
     expect(post.data, {'searchId': lastId, 'indexRef': ref});
     expect(post.queryParameters, isEmpty);
     expect(find.textContaining('Reported by peers'), findsOneWidget);
-    expect(find.textContaining('3:03 · 16-bit · 44.1 kHz'), findsOneWidget);
+    expect(find.textContaining('3:03 · 16-bit · 44.1 kHz · 23 MB'),
+        findsOneWidget);
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     await tap(tester, 'FLAC');
     expect(wire.requests.last, same(post));
@@ -250,9 +252,11 @@ void main() {
     await settleCatalog(tester);
     await tap(tester, 'Albums');
     expect(wire.requests.last.queryParameters['kind'], 'album');
+    expect(find.textContaining('to Prowlarr'), findsOneWidget);
     await tap(tester, 'Find release');
     expect(wire.requests.last.queryParameters, {'indexRef': ref});
     expect(find.text('Voltage Deluxe'), findsOneWidget);
+    expect(find.text('Archive · 99 MB'), findsOneWidget);
     expect(find.byIcon(Icons.play_arrow), findsNothing);
   });
   testWidgets(

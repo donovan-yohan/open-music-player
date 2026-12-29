@@ -56,7 +56,8 @@ func (idx *Index) SourceSearch(ctx context.Context, kind, text string, limit, of
 func (idx *Index) SourceRecord(ctx context.Context, kind, mbid, ref string) (catalog.Record, error) {
 	digest, raw, ok := strings.Cut(ref, ".")
 	id, err := strconv.ParseInt(raw, 16, 64)
-	if !ok || len(digest) != 64 || len(raw) != 16 || err != nil || id <= 0 || fmt.Sprintf("%016x", id) != raw ||
+	if !ok || len(digest) != 64 || strings.Trim(digest, "0123456789abcdef") != "" ||
+		len(raw) != 16 || err != nil || id <= 0 || fmt.Sprintf("%016x", id) != raw ||
 		(kind != catalog.Song && kind != catalog.Album) || !catalog.ValidID(mbid) {
 		return catalog.Record{}, catalog.ErrInvalid
 	}

@@ -22,12 +22,14 @@ internal object MusicCatalogJson {
     private fun JsonObject.track() = get("trackId")?.let { TrackId(it.number()) }
     internal fun entry(o: JsonObject, reference: IndexRef? = null): CatalogEntry = with(o) {
         val kind = DiscoveryResultType.entries.single { it.name.lowercase() == text("kind") }
+        val ref = reference ?: get("indexRef")?.let { IndexRef(it.text()) }
+        if (ref != null) require("sourceId" !in o)
         CatalogEntry(kind, text("mbid"), text("title"), get("artist")?.text().orEmpty(), get("album")?.text().orEmpty(),
             get("version")?.text().orEmpty(), get("releaseDate")?.text().orEmpty(), get("durationMs")?.number(),
             track(), get("sourceId")?.text(), flag("canSave"), get("reason")?.text().orEmpty(),
             get("artistMbids")?.jsonArray?.map { ArtistMbid(it.text().also(::canonicalMembershipId)) }.orEmpty(),
             get("albumMbid")?.let { ReleaseGroupMbid(it.text().also(::canonicalMembershipId)) },
-            indexRef = reference ?: get("indexRef")?.let { IndexRef(it.text()) })
+            indexRef = ref)
     }
 
     fun page(o: JsonObject, kind: DiscoveryResultType, offset: Int, limit: Int, snapshot: Boolean = false): CatalogPage = parse {
@@ -35,7 +37,7 @@ internal object MusicCatalogJson {
         val rows = o.getValue("results").jsonArray
         require(rows.size <= limit && (rows.isNotEmpty() || !o.flag("hasMore")))
         val results = rows.map { entry(it.jsonObject) }
-        require(results.all { (it.indexRef != null) == snapshot })
+        require(results.all { (it.indexRef != null) == snapshot && (!snapshot || it.trackId == null) })
         require(kind == DiscoveryResultType.All || results.all { it.kind == kind })
         val next = (offset + rows.size).takeIf { o.flag("hasMore") && it <= 200 }
         CatalogPage(o.getValue("sequence").number(), asOf, results.distinctBy { it.key }, next, o["offersEnabled"]?.flag() == true)

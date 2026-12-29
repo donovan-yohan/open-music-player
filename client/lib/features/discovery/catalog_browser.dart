@@ -288,6 +288,11 @@ class _CatalogBrowserState extends State<CatalogBrowser> {
                         style: Theme.of(context).textTheme.titleLarge))))
       else
         _filters(),
+      if (widget.snapshot &&
+          kind == CatalogKind.album &&
+          batch.first?.offersEnabled == true)
+        const CatalogNotice(
+            'Find release sends the artist and album title to Prowlarr.'),
       if (stale && !widget.snapshot)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -476,6 +481,9 @@ class _CatalogDetailState extends State<_CatalogDetail> {
                           }),
                   ]),
                   body: Column(children: [
+                    if (!artist && widget.page.offersEnabled)
+                      const CatalogNotice(
+                          'Find release sends the artist and album title to Prowlarr.'),
                     if (artist)
                       Padding(
                           padding: const EdgeInsets.all(16),
@@ -572,7 +580,7 @@ class _OffersState extends State<_Offers> {
                         CatalogRow(
                             title: offer.title,
                             subtitle:
-                                '${offer.indexer} · ${formatBytes(offer.sizeBytes)}',
+                                '${offer.indexer} · ${formatSourceSize(offer.sizeBytes)}',
                             icon: Icons.album_outlined),
                     ]);
                   })));

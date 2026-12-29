@@ -281,6 +281,7 @@ final class CatalogApi {
     final results = <CatalogEntry>[];
     for (final row in entries) {
       final entry = CatalogEntry._parse(this, row, snapshot: snapshot);
+      if (snapshot && entry.playable) _invalid();
       if (kind != null && entry.kind != kind) _invalid();
       if (added.contains(entry.mbid)) continue;
       final edit = edits[entry.identity];

@@ -86,8 +86,11 @@ class RecordingSourcesTest {
             assertThrows(SafeFailure::class.java) { read(bad) }
         }
         assertThrows(SafeFailure::class.java) { MusicCatalogJson.sources(json(body), recording) }
-        assertThrows(SafeFailure::class.java) {
-            MusicCatalogJson.page(json(catalogPage(ENTRY)), DiscoveryResultType.Song, 0, 20, snapshot = true)
+        for (bad in listOf(ENTRY, snapshotSong.replace("false", "false,\"sourceId\":\"$COPY\""),
+            snapshotSong.replace("false", "false,\"trackId\":11"))) {
+            assertThrows(SafeFailure::class.java) {
+                MusicCatalogJson.page(json(catalogPage(bad)), DiscoveryResultType.Song, 0, 20, snapshot = true)
+            }
         }
     }
 

@@ -16,3 +16,16 @@ String formatBytes(int sizeInBytes) {
   }
   return '${(sizeInBytes / gibibyte).toStringAsFixed(2)} GB';
 }
+
+/// Use decimal file sizes in Sources and release listings, as on Android.
+String formatSourceSize(int bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var amount = bytes.toDouble();
+  var unit = 0;
+  while (amount > 900 && unit < units.length - 1) {
+    amount /= 1000;
+    unit++;
+  }
+  final places = unit == 0 || amount >= 10 ? 0 : (amount < 1 ? 2 : 1);
+  return '${amount.toStringAsFixed(places)} ${units[unit]}';
+}

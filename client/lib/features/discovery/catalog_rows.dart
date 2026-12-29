@@ -6,10 +6,11 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/api/api_client.dart' show ApiException;
-import '../../shared/formatters/source_quality_formatter.dart';
 import '../../core/api/catalog_api.dart';
 import '../../core/audio/playback_state.dart';
 import '../../core/audio/playback_media_item_source.dart';
+import '../../shared/formatters/byte_formatter.dart';
+import '../../shared/formatters/source_quality_formatter.dart';
 import '../../shared/widgets/app_snack_bar.dart';
 import '../../shared/widgets/now_playing_row.dart';
 import '../../shared/widgets/song_list_item.dart';
@@ -557,10 +558,12 @@ class _SourcesState extends State<_Sources> {
                     if (_runningTime(item.durationMs) case final duration?)
                       duration,
                     if (item.bitDepth != null) '${item.bitDepth}-bit',
-                    formatSourceQuality(
-                        sizeBytes: item.sizeBytes,
-                        sampleRateHz: item.sampleRateHz,
-                        bitrateKbps: item.bitrateKbps)!,
+                    if (formatSourceQuality(
+                            sampleRateHz: item.sampleRateHz,
+                            bitrateKbps: item.bitrateKbps)
+                        case final quality?)
+                      quality,
+                    formatSourceSize(item.sizeBytes),
                   ].join(' · '),
                   icon: Icons.graphic_eq),
           ],
@@ -615,8 +618,7 @@ class _SourcesState extends State<_Sources> {
       final quality = formatSourceQuality(
           codec: audio?.format,
           bitrateKbps: audio?.bitrateKbps,
-          sampleRateHz: audio?.sampleRateHz,
-          sizeBytes: audio?.sizeBytes);
+          sampleRateHz: audio?.sampleRateHz);
       return CatalogSongRow(
           entry: selection,
           target: widget.target,
@@ -633,6 +635,7 @@ class _SourcesState extends State<_Sources> {
                 _ => 'Catalog'
               },
             if (quality != null) quality,
+            if (audio?.sizeBytes case final bytes?) formatSourceSize(bytes),
             if (_runningTime(audio?.durationMs) case final duration?) duration,
           ].join(' · '),
           current: () =>

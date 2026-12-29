@@ -25,6 +25,9 @@ func TestSourceSelectionIsExactAndBoundToTheFeed(t *testing.T) {
 			t.Fatalf("unexpected selection: %+v", selected)
 		}
 		first = ref
+		if _, err := idx.SourceRecord(t.Context(), catalog.Song, selected.MBID, "z"+ref[1:]); !errors.Is(err, catalog.ErrInvalid) {
+			t.Fatal("malformed digest is not a stale selection", err)
+		}
 		item, err := idx.SourceRecord(t.Context(), catalog.Song, selected.MBID, ref)
 		if err != nil || item.MBID != selected.MBID || item.Title != "Slow" || item.Version != selected.Version || len(item.SourceURLs) != 0 {
 			t.Fatalf("wrong take: %+v, %v", item, err)

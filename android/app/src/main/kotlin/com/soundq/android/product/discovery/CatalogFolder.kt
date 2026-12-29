@@ -100,7 +100,7 @@ private fun LazyListScope.shelfFooter(shelf: CatalogShelf, kind: DiscoveryResult
             if (valid()) albums = it == 1
         }
         LazyColumn(Modifier.fillMaxWidth().weight(1f), state = shelf.scroll) {
-            if (albums && page?.offersEnabled == true) item { CatalogNotice("Select an album to find release listings.") }
+            if (albums && page?.offersEnabled == true) item { CatalogNotice("Choose an album to send its artist and title to Prowlarr.") }
             if (page != null && (!albums || page.offersEnabled)) items(page.results, key = { it.key }) { entry ->
                 val subtitle = listOf(entry.artist, entry.album).filter(String::isNotBlank).joinToString(" · ")
                 val facts = listOfNotNull(entry.version.takeIf(String::isNotBlank), entry.releaseDate.takeIf(String::isNotBlank),
@@ -197,7 +197,9 @@ private fun LazyListScope.shelfFooter(shelf: CatalogShelf, kind: DiscoveryResult
                 }
             }
             if (!artist && selection.offers) item {
-                CatalogAction("Find release", SoundQIcon.Search) { if (valid()) { rows.clear(); offers = true } }
+                CatalogAction("Find release", SoundQIcon.Search, "Sends the artist and album title to Prowlarr.") {
+                    if (valid()) { rows.clear(); offers = true }
+                }
             }
             rows.error?.let { message -> item { CatalogNotice(message) } }
             if (page != null) items(page.results, key = { it.key }) { song ->
