@@ -382,6 +382,47 @@ void main() {
     }, variant: _mac);
   }
 
+  testWidgets('a dismissed song stays out of Library starters until Reset',
+      (tester) async {
+    var firstPage = true;
+    final f = CatalogPlaybackFixture(override: (o) {
+      if (o.path == '/playlists/14') {
+        return jsonReply(playlistDetail(tracks: []));
+      }
+      if (o.path == '/catalog/recommendations') {
+        if (!firstPage) return page([]);
+        firstPage = false;
+        return page([song(trackId: 7, source: null)]);
+      }
+      if (o.path == '/me/discovery/starters') {
+        return jsonReply({
+          'tracks': [
+            {'id': 7, 'title': 'Signal', 'artist': 'Circuit'}
+          ]
+        });
+      }
+      return null;
+    });
+    await mount(tester, f, playlist: true);
+    try {
+      await tap(tester, find.text('Recommended songs'));
+      expect(find.text('Signal · Live'), findsOneWidget);
+      await tap(tester, find.byTooltip('Dismiss suggestion'));
+      await tap(tester, find.text('Refresh suggestions'));
+      expect(find.textContaining('Signal'), findsNothing);
+      expect(find.text('No more suggestions'), findsOneWidget);
+      expect(f.wire.requests.last.data['excludeMbids'], [songId]);
+
+      await tap(tester, find.text('Reset'));
+      expect(find.text('From your Library'), findsOneWidget);
+      expect(find.text('Signal'), findsOneWidget);
+      expect(f.wire.requests.where((o) => o.path == '/me/discovery/starters'),
+          hasLength(1));
+    } finally {
+      await finish(tester, f);
+    }
+  }, variant: _mac);
+
   testWidgets(
       'an empty private playlist can start with an owned suggestion without a catalog',
       (tester) async {
