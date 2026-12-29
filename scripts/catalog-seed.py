@@ -37,6 +37,17 @@ def check_release(value):
     return value
 
 
+def export_timestamp(value):
+    # PostgreSQL trims trailing fractional zeros and may use a short UTC offset.
+    # Older Python fromisoformat versions only accept three or six digits.
+    stamp = re.sub(r"[+]00$", "+00:00", value).replace("T", " ")
+    pattern = "%Y-%m-%d %H:%M:%S" + (".%f" if "." in stamp else "") + "%z"
+    try:
+        return datetime.datetime.strptime(stamp, pattern)
+    except ValueError as error:
+        raise ValueError("invalid signed timestamp") from error
+
+
 def directory(path):
     require(path.is_absolute() and path.is_dir() and path.resolve(strict=True) == path,
             "use an existing absolute directory without symlinks")
@@ -200,7 +211,7 @@ def run(args):
                 require(os.path.samestat(os.fstat(locked), folder.lstat()), "snapshot directory changed")
             path = fetch(folder, release, name, LIMIT, expected[name]) if args.fetch else folder / name
             receipt = verify_archive(path, expected[name])
-            stamp = datetime.datetime.fromisoformat(re.sub(r"[+]00$", "+00:00", receipt["timestamp"]))
+            stamp = export_timestamp(receipt["timestamp"])
             # RunExport names the folder before MBDump gets SELECT NOW().
             # Accept the named UTC second or its immediate successor only.
             require(stamp.utcoffset() == datetime.timedelta(0) and

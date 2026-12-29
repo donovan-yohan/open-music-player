@@ -13,6 +13,9 @@ Library entries.
 ## What answers a request
 
 - On the MusicBrainz search paths, a fresh validated cache hit still wins.
+  Direct and grouped searches also recheck nonempty matches in the ordinary
+  search cache until their original expiry. An empty entry there cannot prove
+  the provider sent a results list. Typed Discover pages stay separate.
   Otherwise SoundQ asks MusicBrainz first, respecting the shared request rate
   and `Retry-After`. A successful **empty** result stays empty. A busy reply
   can reuse eligible earlier results for that exact query and page.

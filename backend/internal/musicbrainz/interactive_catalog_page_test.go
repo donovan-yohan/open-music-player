@@ -11,6 +11,71 @@ import (
 	"time"
 )
 
+func TestPublicSearchUsesOnlyCompatiblePriorMatches(t *testing.T) {
+	const id = "6f12404a-c015-4b05-bc96-33594ade1227"
+	const row = `{"mbid":"` + id + `","name":"Example","title":"Example"}`
+	const hit = `{"results":[` + row + `],"total":1,"limit":8,"offset":0}`
+	for _, entity := range []string{"artist", "release-group", "recording"} {
+		t.Run(entity, func(t *testing.T) {
+			store := fixturePublicCache(t)
+			calls := 0
+			client := NewClientWithTransport(store, fixtureTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return fixtureResponse(http.StatusServiceUnavailable, `{}`), nil
+			}))
+			read := func(ctx context.Context) (string, error) {
+				switch entity {
+				case "artist":
+					return interactivePageTestResult(client.SearchInteractiveArtists(ctx, "Example", 8, 0))
+				case "release-group":
+					return interactivePageTestResult(client.SearchInteractiveAlbums(ctx, "Example", 8, 0))
+				default:
+					return interactivePageTestResult(client.SearchInteractiveTracks(ctx, "Example", 8, 0))
+				}
+			}
+			key := client.buildCacheKey(entity, "Example", 8, 0)
+			strict := client.buildCacheKey("interactive-catalog-v1-"+entity, "Example", 8, 0)
+			for _, tc := range []struct {
+				name, data string
+				public, ok bool
+			}{
+				{"fresh", hit, true, true},
+				{"typed stays isolated", hit, false, false},
+				{"ambiguous empty", `{"results":[],"total":0,"limit":8,"offset":0}`, true, false},
+				{"wrong page", strings.Replace(hit, `"offset":0`, `"offset":1`, 1), true, false},
+				{"wrong size", strings.Replace(hit, `"limit":8`, `"limit":7`, 1), true, false},
+				{"malformed row", strings.Replace(hit, id, "invalid", 1), true, false},
+				{"missing total", strings.Replace(hit, `"total":1,`, "", 1), true, false},
+				{"snapshot", strings.Replace(hit, `"total":1`, `"total":1,"stale":true`, 1), true, false},
+				{"dated", strings.Replace(hit, `"total":1`, `"total":1,"indexAsOf":"2026-01-01T00:00:00Z"`, 1), true, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					isolateFixtureBudgets(t)
+					ctx := t.Context()
+					if err := store.Set(ctx, key, tc.data, time.Hour); err != nil {
+						t.Fatal(err)
+					}
+					if tc.public {
+						ctx = WithPriorSearchMatches(ctx)
+					}
+					before := calls
+					got, err := read(ctx)
+					if tc.ok && (got != id || err != nil || calls != before) ||
+						!tc.ok && (got != "" || !errors.Is(err, ErrCatalogBusy) || calls != before+1) {
+						t.Fatalf("match=%q error=%v requests=%d", got, err, calls-before)
+					}
+					if saved, _ := store.Get(ctx, key); saved != tc.data {
+						t.Fatal("ordinary search entry was rewritten")
+					}
+					if _, ok := store.Get(ctx, strict); ok {
+						t.Fatal("ordinary matches leaked into the interactive cache")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestInteractiveSearchBusyUsesOnlyRecentMatches(t *testing.T) {
 	const id = "6f12404a-c015-4b05-bc96-33594ade1227"
 	for _, tc := range []struct {
@@ -290,7 +355,7 @@ func TestInteractiveCatalogPageRejectsMalformedProviderEnvelopeAndRows(t *testin
 	}
 }
 
-func interactivePageTestResult[T ArtistResult | AlbumResult](page *SearchResponse[T], err error) (string, error) {
+func interactivePageTestResult[T ArtistResult | AlbumResult | TrackResult](page *SearchResponse[T], err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
@@ -300,8 +365,13 @@ func interactivePageTestResult[T ArtistResult | AlbumResult](page *SearchRespons
 	if len(page.Results) == 0 {
 		return "", nil
 	}
-	if artist, ok := any(page.Results[0]).(ArtistResult); ok {
-		return artist.MBID, nil
+	switch row := any(page.Results[0]).(type) {
+	case ArtistResult:
+		return row.MBID, nil
+	case AlbumResult:
+		return row.MBID, nil
+	case TrackResult:
+		return row.MBID, nil
 	}
-	return any(page.Results[0]).(AlbumResult).MBID, nil
+	return "", errors.New("unknown page type")
 }

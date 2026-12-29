@@ -67,6 +67,19 @@ func snapshot(t *testing.T, data []catalog.Record) (string, *metadataindex.Index
 	return path, idx
 }
 
+func TestIndexVerificationPreservesCancellation(t *testing.T) {
+	path, _ := snapshot(t, rows())
+	file, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := metadataindex.Verify(ctx, path, fmt.Sprintf("%x", sha256.Sum256(file))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("verification lost cancellation: %v", err)
+	}
+}
+
 func TestSnapshotSearchAndReleaseEvidence(t *testing.T) {
 	path, idx := snapshot(t, rows())
 	for _, tc := range []struct{ kind, query, id string }{

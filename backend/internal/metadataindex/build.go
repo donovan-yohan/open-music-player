@@ -32,11 +32,11 @@ func Build(ctx context.Context, path string, input io.Reader) (Receipt, error) {
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".metadata-*.sqlite")
 	if err != nil {
-		return Receipt{}, err
+		return Receipt{}, fmt.Errorf("create staging file: %w", err)
 	}
 	defer os.Remove(f.Name())
 	if err := f.Close(); err != nil {
-		return Receipt{}, err
+		return Receipt{}, fmt.Errorf("close staging file: %w", err)
 	}
 	info, err := populate(ctx, f.Name(), feed)
 	if err != nil {
@@ -44,16 +44,16 @@ func Build(ctx context.Context, path string, input io.Reader) (Receipt, error) {
 	}
 	sum, size, err := checksum(ctx, f.Name())
 	if err != nil {
-		return Receipt{}, err
+		return Receipt{}, fmt.Errorf("checksum staging file: %w", err)
 	}
 	if err := os.Chmod(f.Name(), 0440); err != nil {
-		return Receipt{}, err
+		return Receipt{}, fmt.Errorf("seal staging file: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
 	if err := os.Link(f.Name(), path); err != nil {
-		return Receipt{}, err
+		return Receipt{}, fmt.Errorf("publish metadata index: %w", err)
 	}
 	return Receipt{Info: info, Bytes: size, SHA256: sum}, nil
 }
@@ -76,20 +76,20 @@ func populate(ctx context.Context, path string, feed *catalog.Feed) (Info, error
 	}
 	defer db.Close()
 	if _, err := db.ExecContext(ctx, schema); err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("create index schema: %w", err)
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("begin index transaction: %w", err)
 	}
 	defer tx.Rollback()
 	m, err := stage(ctx, tx, feed)
 	if err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("stage metadata rows: %w", err)
 	}
 	var duplicate bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM entity GROUP BY kind,mbid HAVING count(*)>1)`).Scan(&duplicate); err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("check unique metadata identities: %w", err)
 	}
 	if duplicate {
 		return Info{}, errors.New("duplicate metadata identity")
@@ -101,20 +101,22 @@ INSERT INTO terms(rowid,words) SELECT id,words FROM pending ORDER BY id;
 DROP TABLE pending;
 INSERT INTO terms(terms) VALUES('optimize');
 INSERT INTO terms(terms) VALUES('integrity-check');`); err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("build and check search indexes: %w", err)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO manifest VALUES(1,?,?,?,?,?,?,?,?)`, format, m.Sequence,
 		m.AsOf.Format(time.RFC3339Nano), m.Count, m.Artists, m.Albums, m.Songs, m.FeedSHA256)
 	if err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("write index manifest: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("commit index transaction: %w", err)
 	}
 	// Pack the staging file before sealing it. FTS segment merges leave
 	// free pages that would otherwise travel with every immutable copy.
-	_, err = db.ExecContext(ctx, "VACUUM")
-	return m, err
+	if _, err := db.ExecContext(ctx, "VACUUM"); err != nil {
+		return Info{}, fmt.Errorf("compact index: %w", err)
+	}
+	return m, nil
 }
 
 func stage(ctx context.Context, tx *sql.Tx, feed *catalog.Feed) (Info, error) {

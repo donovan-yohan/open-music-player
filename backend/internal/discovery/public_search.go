@@ -41,14 +41,14 @@ func (s *PublicSearch) eligible(text string, offset int, skip bool) bool {
 
 func (s *PublicSearch) SearchArtists(ctx context.Context, q string, limit, offset int, skip bool) (*musicbrainz.SearchResponse[musicbrainz.ArtistResult], error) {
 	if live, ok := s.primary.(interactiveMusicCatalog); ok && s.eligible(q, offset, skip) {
-		return publicPage(ctx, s.index, catalog.Artist, q, q, limit, offset, live.SearchInteractiveArtists, indexedArtist)
+		return publicPage(musicbrainz.WithPriorSearchMatches(ctx), s.index, catalog.Artist, q, q, limit, offset, live.SearchInteractiveArtists, indexedArtist)
 	}
 	return s.primary.SearchArtists(ctx, q, limit, offset, skip)
 }
 
 func (s *PublicSearch) SearchAlbums(ctx context.Context, q string, limit, offset int, skip bool) (*musicbrainz.SearchResponse[musicbrainz.AlbumResult], error) {
 	if live, ok := s.primary.(interactiveMusicCatalog); ok && s.eligible(q, offset, skip) {
-		return publicPage(ctx, s.index, catalog.Album, q, q, limit, offset, live.SearchInteractiveAlbums, indexedAlbum)
+		return publicPage(musicbrainz.WithPriorSearchMatches(ctx), s.index, catalog.Album, q, q, limit, offset, live.SearchInteractiveAlbums, indexedAlbum)
 	}
 	return s.primary.SearchAlbums(ctx, q, limit, offset, skip)
 }
@@ -59,7 +59,7 @@ type interactiveTrackCatalog interface {
 
 func (s *PublicSearch) SearchTracks(ctx context.Context, q string, limit, offset int, skip bool) (*musicbrainz.SearchResponse[musicbrainz.TrackResult], error) {
 	if live, ok := s.primary.(interactiveTrackCatalog); ok && s.eligible(q, offset, skip) {
-		return publicPage(ctx, s.index, catalog.Song, q, q, limit, offset, live.SearchInteractiveTracks, indexedTrack)
+		return publicPage(musicbrainz.WithPriorSearchMatches(ctx), s.index, catalog.Song, q, q, limit, offset, live.SearchInteractiveTracks, indexedTrack)
 	}
 	return s.primary.SearchTracks(ctx, q, limit, offset, skip)
 }

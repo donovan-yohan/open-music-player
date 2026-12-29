@@ -90,9 +90,17 @@ class CatalogSeed(unittest.TestCase):
             self.args.fetch = False
             self.assertEqual(seed.run(self.args), receipt)
 
+    def test_trimmed_database_clock_keeps_microsecond_precision(self):
+        for suffix, micros in (("+00", 0), (".7+00", 700000), (".00001+00:00", 10), (".123456Z", 123456)):
+            with self.subTest(suffix=suffix):
+                parsed = seed.export_timestamp("2026-02-17 02:03:04" + suffix)
+                self.assertEqual(parsed.microsecond, micros)
+                self.assertEqual(parsed.utcoffset().total_seconds(), 0)
+
     def test_wrong_day_negative_clock_or_larger_shift_not_published(self):
         for timestamp in ("2026-02-16 02:03:04+00", "2026-02-17 02:03:03.999999+00",
-                          "2026-02-17 02:03:06+00", "2026-02-17 03:03:04+01", "2026-02-17 02:03:04"):
+                          "2026-02-17 02:03:06+00", "2026-02-17 03:03:04+01", "2026-02-17 03:03:04+01:00",
+                          "2026-02-17 02:03:04.1234567+00", "2026-02-17 02:03:04"):
             with self.subTest(timestamp=timestamp):
                 data = archive(timestamp=timestamp)
                 self.payloads[seed.CORE] = data

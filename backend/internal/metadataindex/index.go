@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -65,7 +66,7 @@ func database(path string, readOnly bool) (*sql.DB, error) {
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open metadata database: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	return db, nil
@@ -82,9 +83,13 @@ func Open(ctx context.Context, path string) (*Index, error) {
 	var version, stamp string
 	err = db.QueryRowContext(ctx, `SELECT format,sequence,as_of,count,artists,albums,songs,feed FROM manifest WHERE id=1`).Scan(
 		&version, &m.Sequence, &stamp, &m.Count, &m.Artists, &m.Albums, &m.Songs, &m.FeedSHA256)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("read index manifest: %w", err)
+	}
 	asOf, timeErr := time.Parse(time.RFC3339Nano, stamp)
 	digest, digestErr := hex.DecodeString(m.FeedSHA256)
-	if err != nil || version != format || timeErr != nil || asOf.IsZero() || m.Sequence <= 0 || m.Count <= 0 ||
+	if version != format || timeErr != nil || asOf.IsZero() || m.Sequence <= 0 || m.Count <= 0 ||
 		m.Artists < 0 || m.Albums < 0 || m.Songs < 0 || m.Count != m.Artists+m.Albums+m.Songs || digestErr != nil || len(digest) != sha256.Size {
 		db.Close()
 		return nil, errInvalid
@@ -128,7 +133,10 @@ func checksum(ctx context.Context, path string) (string, int64, error) {
 // Verify checks the entire file against a separately received build receipt.
 func Verify(ctx context.Context, path, expected string) (Receipt, error) {
 	sum, size, err := checksum(ctx, path)
-	if err != nil || sum != expected {
+	if err != nil {
+		return Receipt{}, fmt.Errorf("checksum metadata index: %w", err)
+	}
+	if sum != expected {
 		return Receipt{}, errInvalid
 	}
 	idx, err := Open(ctx, path)
