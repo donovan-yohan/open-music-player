@@ -215,6 +215,8 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 	return page, ErrRadarStale
 }
 
+const radarSnapshotLifetime = 7 * 24 * time.Hour
+
 // Only a settled, token-matched provider failure permits this projection. It
 // never extends admission, overwrites last-good bytes or contacts MusicBrainz.
 func (s *RadarService) indexAfterFailure(ctx context.Context, user uuid.UUID, now time.Time, policy string, state radarDailyState) (RadarPage, error) {
@@ -222,7 +224,7 @@ func (s *RadarService) indexAfterFailure(ctx context.Context, user uuid.UUID, no
 		return RadarPage{}, errRadarDailyUnavailable
 	}
 	age := now.Sub(s.index.Info().AsOf)
-	if age < 0 || age >= 7*24*time.Hour {
+	if age < 0 || age >= radarSnapshotLifetime {
 		return RadarPage{}, errRadarDailyUnavailable
 	}
 	page, _, err := s.collect(ctx, user, now, s.index)

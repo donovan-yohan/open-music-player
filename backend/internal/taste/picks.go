@@ -11,11 +11,12 @@ import (
 const ReleaseDays = 90
 
 type Picks struct {
-	Revision string          `json:"revision"`
-	Source   string          `json:"source"`
-	Status   string          `json:"status"`
-	Songs    []catalog.Entry `json:"songs"`
-	Releases []catalog.Entry `json:"releases"`
+	Revision  string          `json:"revision"`
+	Source    string          `json:"source"`
+	IndexAsOf *time.Time      `json:"indexAsOf,omitempty"`
+	Status    string          `json:"status"`
+	Songs     []catalog.Entry `json:"songs"`
+	Releases  []catalog.Entry `json:"releases"`
 }
 
 func Empty(revision, source, status string) Picks {

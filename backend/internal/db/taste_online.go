@@ -16,10 +16,10 @@ import (
 // A checked revision covers both the reviewed songs and any linked artist IDs.
 // Only an absent catalog (not a failed read) permits external matching.
 func (r *CatalogRepository) CheckTasteOnline(ctx context.Context, user uuid.UUID, revision string) error {
-	return checkTasteOnline(ctx, r.db, user, revision)
+	return checkUnpublishedTaste(ctx, r.db, user, revision)
 }
 
-func checkTasteOnline(ctx context.Context, q catalogReader, user uuid.UUID, revision string) error {
+func checkUnpublishedTaste(ctx context.Context, q catalogReader, user uuid.UUID, revision string) error {
 	var ok bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM taste_profiles WHERE user_id=$1 AND revision=$2 AND songs IS NOT NULL)
 	AND NOT EXISTS(SELECT 1 FROM catalog_publication WHERE id=1)`, user, revision).Scan(&ok)
@@ -32,27 +32,46 @@ func checkTasteOnline(ctx context.Context, q catalogReader, user uuid.UUID, revi
 	return nil
 }
 
-// Provider metadata cannot carry a source, a save permission or a Library ID.
-// Re-project from current feedback and membership even for a warm daily read.
 func (r *CatalogRepository) OnlinePicks(ctx context.Context, user uuid.UUID, revision string, records []catalog.Identity, now time.Time) (taste.Picks, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	metadata := make([]catalog.Record, len(records))
+	for i, rec := range records {
+		metadata[i].Identity = rec
+	}
+	p, hits, err := r.EligibleTasteMetadata(ctx, user, revision, metadata)
 	if err != nil {
 		return taste.Picks{}, err
 	}
+	if len(p.OnlineArtists) == 0 {
+		return taste.Picks{}, catalog.ErrChanged
+	}
+	var seeds []catalog.Seed
+	for _, id := range p.OnlineArtists {
+		seeds = append(seeds, artistOnlySeed(id, ""))
+	}
+	return p.Index().Rank(revision, "musicbrainz", now, seeds, hits), nil
+}
+
+// EligibleTasteMetadata rechecks publication, membership and feedback after a
+// lookup. Neither the local snapshot nor a provider grants audio or save rights.
+func (r *CatalogRepository) EligibleTasteMetadata(ctx context.Context, user uuid.UUID, revision string, records []catalog.Record) (taste.Profile, []catalog.Hit, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return taste.Profile{}, nil, err
+	}
 	defer tx.Rollback()
-	if err := checkTasteOnline(ctx, tx, user, revision); err != nil {
-		return taste.Picks{}, err
+	if err := checkUnpublishedTaste(ctx, tx, user, revision); err != nil {
+		return taste.Profile{}, nil, err
 	}
 	p, err := readTaste(ctx, tx, user)
 	if err != nil {
-		return taste.Picks{}, err
+		return taste.Profile{}, nil, err
 	}
-	if p.Revision != revision || len(p.OnlineArtists) == 0 {
-		return taste.Picks{}, catalog.ErrChanged
+	if p.Revision != revision {
+		return taste.Profile{}, nil, catalog.ErrChanged
 	}
 	excluded, blocked, err := recommendationFilters(ctx, tx, user)
 	if err != nil {
-		return taste.Picks{}, err
+		return taste.Profile{}, nil, err
 	}
 	var ids []string
 	for _, rec := range records {
@@ -62,23 +81,17 @@ func (r *CatalogRepository) OnlinePicks(ctx context.Context, user uuid.UUID, rev
 	err = tx.QueryRowContext(ctx, `SELECT ARRAY(SELECT DISTINCT t.mb_recording_id FROM user_library l JOIN tracks t ON t.id=l.track_id
 	 WHERE l.user_id=$1 AND t.mb_recording_id=ANY($2::uuid[]))`, user, pq.Array(ids)).Scan(pq.Array(&owned))
 	if err != nil {
-		return taste.Picks{}, err
+		return taste.Profile{}, nil, err
 	}
 	if err = tx.Commit(); err != nil {
-		return taste.Picks{}, err
-	}
-	var seeds []catalog.Seed
-	for _, id := range p.OnlineArtists {
-		if !slices.Contains(blocked, id) {
-			seeds = append(seeds, artistOnlySeed(id, ""))
-		}
+		return taste.Profile{}, nil, err
 	}
 	var hits []catalog.Hit
 	for _, rec := range records {
 		if slices.Contains(owned, rec.MBID) || slices.Contains(excluded, rec.MBID) || len(rec.ArtistMBIDs) != 1 || slices.Contains(blocked, rec.ArtistMBIDs[0]) {
 			continue
 		}
-		hits = append(hits, catalog.Hit{Record: catalog.Record{Identity: rec}, Entry: catalog.Entry{Identity: rec}})
+		hits = append(hits, catalog.Hit{Record: rec, Entry: catalog.Entry{Identity: rec.Identity}})
 	}
-	return p.Index().Rank(revision, "musicbrainz", now, seeds, hits), nil
+	return p, hits, nil
 }
