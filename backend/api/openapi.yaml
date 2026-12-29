@@ -2261,10 +2261,21 @@ components:
         sourceId: { $ref: '#/components/schemas/CatalogId' }
         canSave: { type: boolean }
         reason: { type: string }
+    CopyAudio:
+      type: object
+      description: Facts about this Library or catalog copy only. Unknown values are omitted.
+      properties:
+        format: { type: string, enum: [mp3, flac, opus, vorbis, aac, alac, wav, aiff] }
+        origin: { type: string, enum: [youtube, soundcloud, catalog] }
+        sizeBytes: { type: integer, format: int64, minimum: 1, maximum: 1099511627776 }
+        durationMs: { type: integer, minimum: 1, maximum: 86400000 }
+        bitrateKbps: { type: integer, minimum: 1, maximum: 20000 }
+        sampleRateHz: { type: integer, minimum: 1, maximum: 768000 }
     CatalogSource:
       type: object
       required: [provider, match, sourceId, canSave]
       properties:
+        audio: { $ref: '#/components/schemas/CopyAudio' }
         provider: { type: string, enum: [library, catalog, youtube, soundcloud] }
         match: { type: string, enum: [owned, authorized, linked, candidate] }
         sourceId: { $ref: '#/components/schemas/CatalogId' }
