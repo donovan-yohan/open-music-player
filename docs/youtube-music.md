@@ -20,7 +20,7 @@ You only need to import once. For a large export, use the Mac and leave the ZIP 
 3. Uncheck songs to exclude them. You can filter by title or artist and select or deselect matches without changing the hidden selections. **Cancel** leaves your current import alone.
 4. Check the count on **Save preferences** and confirm. Only the selected artist names, song titles and preference scores go to your SoundQ server. Choose **Open Discover** to see the results.
 
-Saved songs have more weight than a single watch. Repeats and recent activity help, but repeats have a cap. The reader ignores ordinary videos unless their ID identifies a song in the supplied music library. It skips unclear activity rather than guessing from a video title. YouTube Music can include podcasts or videos, and channel names aren't always artists. Check the list before confirming.
+A saved song counts more than a single watch. A song you return to often can outrank a saved song, even if you never saved it. Recent activity adds a small boost. Scores stop at 100. The reader ignores ordinary videos unless their ID identifies a song in the supplied music library. It skips unclear activity rather than guessing from a video title. YouTube Music can include podcasts or videos, and channel names aren't always artists. Check the list before confirming.
 
 The file, video IDs, watch times and search history stay out of the SoundQ request. The selected names and titles are private account data, visible to whoever administers the database and its backups. Importing does not save audio, add songs to your Library or playlists, count plays, or set likes and dislikes.
 

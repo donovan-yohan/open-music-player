@@ -113,6 +113,14 @@ struct TakeoutRecordsTests {
         precondition(songs.count == 2048 && ranked["omitted"] as? Int == 2)
         precondition(songs.first == ["artist": "A", "title": "T999", "weight": 100])
 
+        let unsaved = watch.replacingOccurrences(of: "YouTube", with: "YouTube Music")
+            .replacingOccurrences(of: "2026", with: "2020")
+        let repeatOnly = (10...20).map { unsaved.replacingOccurrences(of: "00Z", with: "\($0)Z") }
+        let repeats = try read(many, json: "[" + repeatOnly.joined(separator: ",") + "]", step: 65_536)
+        let reviewed = repeats["songs"] as! [NSDictionary]
+        precondition(reviewed.first == ["artist": "Blue", "title": "Silver", "weight": 64])
+        precondition(reviewed.count == 2048 && repeats["omitted"] as? Int == 3)
+
         let catalog = TakeoutRecords()
         try catalog.consume(Data(header.utf8), kind: .library, final: false)
         for base in stride(from: 0, to: 100_000, by: 1000) {

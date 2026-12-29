@@ -13,7 +13,7 @@ final class TakeoutRecords {
         let saved: Bool
         var plays = 0
         var recent = false
-        var weight: Int { (saved ? 60 : 20) + min(9, plays) * 4 + (recent ? 4 : 0) }
+        var weight: Int { min(100, (saved ? 60 : 20) + plays * 4 + (recent ? 4 : 0)) }
 
         init(_ artist: String, _ title: String, saved: Bool) {
             self.artist = artist
