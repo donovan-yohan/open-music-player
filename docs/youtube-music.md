@@ -37,6 +37,8 @@ The file, video IDs, watch times and search history stay out of the SoundQ reque
 
 Importing alone never sends your songs to a metadata provider. A published [SoundQ catalog](catalog.md) provides local suggestions and may have sources you can play or save. Catalog coverage and source permissions determine which actions appear. No match in a published catalog does not trigger an external search.
 
+If the server has a [local MusicBrainz snapshot](metadata-index.md) instead, **For you** can suggest other songs by artists it recognizes. You’ll see the snapshot date. **Release radar** uses it only while it’s less than seven days old. You don’t need to enable online matching. **Find sources** starts a separate search for the song you choose.
+
 Without a published catalog, you can still use Library radio. If your server offers **Match artists**, open it in **Settings → YouTube Music**. Review up to three song and artist pairs. Confirming lets your server search MusicBrainz for just those pairs. On visits to Discover it can then look up recordings by the matched artist IDs at most once per 24 hours. These are metadata suggestions only. If no artist matches exactly, try a different selection with clear single-artist credits. **Turn off matching** removes these links and stops future lookups without deleting your import.
 
 ## Update or remove your import

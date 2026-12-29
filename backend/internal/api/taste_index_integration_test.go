@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/catalog/catalogtest"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/taste"
 )
@@ -106,5 +108,78 @@ func TestTasteIndexLooksPastMissingCredits(t *testing.T) {
 		if page := picksOf(t, f, f.account); page.Status != "no_catalog" || len(provider.matches)+provider.feeds != 0 {
 			t.Fatal(page)
 		}
+	}
+}
+
+func TestTasteIndexAgeAndReadFailures(t *testing.T) {
+	f, provider := onlineFixture(t)
+	profileOf(t, f, f.account, tasteReview)
+	now := time.Now().UTC()
+	artist := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: "Wave", MBID: uuid.NewString()}}
+	old, recent := catalogSong(artist.MBID, "Other"), catalogSong(artist.MBID, "New")
+	old.Artist, recent.Artist = artist.Title, artist.Title
+	old.ReleaseDate = "2001-04-01"
+	recent.ReleaseDate = now.AddDate(0, 0, -15).Format(time.DateOnly)
+	stale := tasteIndex(t, now.AddDate(0, 0, -7), artist, recent, old)
+	f.router.catalog.TasteIndex = stale
+	page := picksOf(t, f, f.account)
+	if page.IndexAsOf == nil || !page.IndexAsOf.Equal(stale.Info().AsOf) || len(page.Releases) != 0 || len(page.Songs) != 1 || page.Songs[0].MBID != old.MBID {
+		t.Fatal(page)
+	}
+	f.router.catalog.TasteIndex = tasteIndex(t, now.AddDate(0, 0, -7), artist, recent)
+	if page = picksOf(t, f, f.account); page.Status != "no_catalog" || page.IndexAsOf != nil {
+		t.Fatal(page)
+	}
+	f.router.catalog.TasteIndex = tasteIndex(t, now.Add(2*time.Hour), artist, old)
+	tasteRequest(t, f, f.account, picksPath, nil, 503)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.router.catalog.TasteIndex = stale
+	tasteRequest(t, f, f.account, picksPath, nil, 503)
+	if len(provider.matches)+provider.feeds != 0 {
+		t.Fatal("index failure sent a provider request")
+	}
+	f.count(`release_radar_daily WHERE user_id=$1`, 0, f.account)
+}
+
+func TestTasteIndexRespectsRevisionConsentAndPublication(t *testing.T) {
+	f, provider := onlineFixture(t)
+	artist := catalog.Record{Identity: catalog.Identity{Kind: catalog.Artist, Title: "Wave", MBID: uuid.NewString()}}
+	song := catalogSong(artist.MBID, "Local")
+	song.Artist = artist.Title
+	idx := tasteIndex(t, time.Now().UTC(), artist, song)
+	f.router.catalog.TasteIndex = idx
+	p := profileOf(t, f, f.account, tasteReview)
+	read := func() taste.Profile {
+		t.Helper()
+		current, err := f.repo.Taste(t.Context(), f.account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	refuse := func(stale taste.Profile) {
+		t.Helper()
+		_, err := discovery.IndexTastePicks(t.Context(), f.repo, idx, f.account, stale, time.Now().UTC())
+		if !errors.Is(err, catalog.ErrChanged) {
+			t.Fatalf("stale selection was not rejected: %v", err)
+		}
+	}
+	before := read()
+	on := matchTaste(t, f, p.Revision, true)
+	refuse(before)
+	if page := picksOf(t, f, f.account); page.Source != "musicbrainz" || page.IndexAsOf != nil {
+		t.Fatal(page)
+	}
+	off := matchTaste(t, f, on.Revision, false)
+	if page := picksOf(t, f, f.account); page.Source != "index" || page.Revision != off.Revision || page.IndexAsOf == nil || len(page.Songs) != 1 || page.Songs[0].MBID != song.MBID {
+		t.Fatal(page)
+	}
+	before = read()
+	f.importRows(0, 1, catalogSong(uuid.NewString(), "Unrelated"))
+	refuse(before)
+	if page := picksOf(t, f, f.account); page.Source != "catalog" || page.Status != "empty" || page.IndexAsOf != nil || provider.feeds != 2 {
+		t.Fatal(page)
 	}
 }
