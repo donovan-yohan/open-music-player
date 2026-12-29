@@ -17,8 +17,14 @@ import com.soundq.android.product.ProductViewModel
 import com.soundq.designsystem.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-internal class PersonalRead {
+private val snapshotDate = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH).withZone(ZoneOffset.UTC)
+internal val PersonalPicks.indexNotice get() = indexAsOf?.let { "Local index · ${snapshotDate.format(it)}" }
+
+internal class PersonalRead(val stamp: Long) {
     var result by mutableStateOf<PersonalPicks?>(null)
     var failed by mutableStateOf(false)
     var retry by mutableIntStateOf(0)
@@ -57,25 +63,30 @@ internal class PersonalShelves(val visit: EntityBrowseVisit, private val read: P
         onDispose { toast?.cancel() }
     }
     val revision by repository.personalInvalidation.collectAsStateWithLifecycle()
-    val stamp = revision
-    val owner = remember(view, root, stamp) { Any() }
-    val visit = catalogVisit(owner) { onScreen() && repository.personalInvalidation.value == stamp } ?: return null
-    val read = remember(visit) { PersonalRead() }
-    LaunchedEffect(read, read.retry) {
-        // Wait for the landing once. Typing can hide the rows, but the server may
-        // already have spent today's lookup by the time the first character arrives.
-        repository.state.first { it.draft.text.isBlank() }
-        try {
-            val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
-            if (visit.current()) read.result = response
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (e: Exception) {
-            // An older host has no such feature. Its ordinary Discover experience is unchanged.
-            if (visit.current() && (e as? FeatureFailure)?.status != 404) read.failed = true
+    val visit = catalogVisit(remember(view, root) { Any() }, ::onScreen) ?: return null
+    val read = remember(visit, revision) { PersonalRead(revision) }
+    val latest by rememberUpdatedState(read)
+    LaunchedEffect(visit) {
+        // A Library read retires the rows, not the daily lookup. Collect sequentially
+        // so changes during a request collapse into one read of the latest exclusions.
+        snapshotFlow { latest to latest.retry }.collect { (target, _) ->
+            repository.state.first { it.draft.text.isBlank() }
+            fun current() = visit.current() && repository.personalInvalidation.value == target.stamp
+            if (!current()) return@collect
+            try {
+                val response = visit.read { calls, valid -> graph.api.personal.picks(view.scope, calls, valid) }
+                if (current()) target.result = response
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (e: Exception) {
+                // An older host has no such feature. Its ordinary Discover experience is unchanged.
+                if (current() && (e as? FeatureFailure)?.status != 404) target.failed = true
+            }
         }
     }
     if (draft.text.isNotBlank()) return null
-    val landing = catalogVisit(remember(visit, draft) { Any() }) { visit.current() && onLanding() } ?: return null
+    val landing = catalogVisit(remember(read, draft) { Any() }) {
+        visit.current() && repository.personalInvalidation.value == read.stamp && onLanding()
+    } ?: return null
     return remember(landing) { PersonalShelves(landing, read) { song, valid ->
         val before = edits.state.value
         edits.keep(view.scope, song, valid)
@@ -107,6 +118,7 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
         PicksStatus.Cooldown -> item { CatalogNotice("No recommendations available yet. Check again tomorrow.") }
         PicksStatus.Empty -> item { CatalogNotice("No new matches for your imported music.") }
         PicksStatus.Ready -> {
+            response.indexNotice?.let { notice -> item { CatalogNotice(notice) } }
             val preview = 5
             var explainedAdd = false
             fun shelf(heading: String, list: List<CatalogEntry>, expanded: Boolean, toggle: () -> Unit) {
@@ -122,17 +134,17 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
                     val owned = { current() && (list.indexOf(song) < preview ||
                         if (list === response.songs) shelves.allSongs else shelves.allReleases) }
                     val enabled = { owned() && active() }
-                    val open = { if (enabled()) sources(song, owned) }
-                    val edit by rows.observed
-                    val candidate = rows.action(song, edit)
+                    val edit = if (response.metadataOnly) null else rows.observed.value
                     Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
-                        if (response.online) {
+                        if (response.metadataOnly) {
                             val search = { if (enabled()) find(song) }
                             SoundQMediaRow(song.title, song.artist, false, search, null, Modifier.weight(1f),
                                 supporting = listOf(song.version, song.releaseDate, "Find sources").filter(String::isNotBlank).joinToString(" · "),
                                 activateLabel = "Find sources for ${song.title}")
                             SoundQIconButton(SoundQIcon.Search, "Find sources for ${song.title}", search, outlined = false)
                         } else {
+                            val open = { if (enabled()) sources(song, owned) }
+                            val candidate = rows.action(song, edit)
                             CatalogRow(song, rows, enabled, open, open, reason = true, modifier = Modifier.weight(1f))
                             if (candidate.canSave && candidate.trackId == null) {
                                 SoundQIconButton(SoundQIcon.Plus, "Add ${song.title} to Library", {
@@ -141,7 +153,7 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
                             }
                         }
                     }
-                    edit?.takeIf { !response.online && it.copy.recording == song.recording }?.let { CatalogNotice(it.message) }
+                    edit?.takeIf { it.copy.recording == song.recording }?.let { CatalogNotice(it.message) }
                 }
                 val label = if (list === response.songs) "recommendations" else "releases"
                 if (list.size > preview) item {

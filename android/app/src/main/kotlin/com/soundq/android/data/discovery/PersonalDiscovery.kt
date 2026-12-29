@@ -7,7 +7,9 @@ import com.soundq.android.data.TrackId
 import com.soundq.android.data.catalog.canonicalMembershipId
 import com.soundq.android.data.taste.TasteSong
 import kotlinx.serialization.json.*
+import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 
 internal class TasteProfile(
     val revision: String, val songCount: Int, val artistCount: Int,
@@ -16,7 +18,13 @@ internal class TasteProfile(
 
 internal enum class PicksStatus { NoProfile, NoCatalog, Empty, Pending, Cooldown, Ready }
 internal class PersonalPicks(val status: PicksStatus, val online: Boolean,
-    val songs: List<CatalogEntry>, val releases: List<CatalogEntry>)
+    val songs: List<CatalogEntry>, val releases: List<CatalogEntry>, val indexAsOf: Instant?) {
+    val metadataOnly get() = online || indexAsOf != null
+}
+
+private val indexTimestamp = Regex("""[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?(?:Z|[+]00:00)""")
+private val indexEntryFields = setOf("kind", "mbid", "title", "artist", "artistMbids", "album", "albumMbid",
+    "version", "durationMs", "releaseDate", "canSave", "reason")
 
 internal class LibraryStarter(val id: TrackId, val title: String, val artist: String)
 
@@ -88,7 +96,14 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
     fun picks(scope: AccountScope, calls: DiscoveryCalls, valid: () -> Boolean): PersonalPicks {
         val response = api.tasteExchange(scope, "/me/discovery/picks", null, calls, valid)
         return parse {
-            val online = response.text("source") == "musicbrainz"
+            val source = response.text("source")
+            val online = source == "musicbrainz"
+            require(("indexAsOf" in response) == (source == "index"))
+            val indexAsOf = if (source == "index") {
+                val stamp = response.text("indexAsOf")
+                require(indexTimestamp.matches(stamp))
+                OffsetDateTime.parse(stamp).toInstant()
+            } else null
             val status = when (response.text("status")) {
                 "no_profile" -> PicksStatus.NoProfile
                 "no_catalog" -> PicksStatus.NoCatalog
@@ -100,22 +115,25 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
             }
             response.revision(allowNone = status == PicksStatus.NoProfile)
             when (status) {
-                PicksStatus.NoProfile, PicksStatus.NoCatalog -> require(response.text("source") == "none")
+                PicksStatus.NoProfile, PicksStatus.NoCatalog -> require(source == "none")
                 PicksStatus.Pending, PicksStatus.Cooldown -> require(online)
-                else -> require(online || response.text("source") == "catalog")
+                PicksStatus.Empty -> require(online || source == "catalog")
+                PicksStatus.Ready -> require(online || source == "catalog" || indexAsOf != null)
             }
             val seen = mutableSetOf<String>()
             fun shelf(key: String) = response.getValue(key).jsonArray.also { require(it.size <= 20) }.map {
-                val entry = MusicCatalogJson.entry(it.jsonObject)
+                val row = it.jsonObject
+                if (indexAsOf != null) require(row.keys.all { field -> field in indexEntryFields })
+                val entry = MusicCatalogJson.entry(row)
                 require(entry.kind == DiscoveryResultType.Song && entry.trackId == null && seen.add(entry.mbid))
-                require(!online || entry.sourceId == null && !entry.canSave)
+                if (source != "catalog") require(entry.sourceId == null && !entry.canSave)
                 if (key == "releases") LocalDate.parse(entry.releaseDate)
                 entry
             }
             val songs = shelf("songs")
             val releases = shelf("releases")
             require((status == PicksStatus.Ready) == seen.isNotEmpty())
-            PersonalPicks(status, online, songs, releases)
+            PersonalPicks(status, online, songs, releases, indexAsOf)
         }
     }
 
