@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log"
@@ -744,20 +745,20 @@ func TestStartImportRollbackOfMissingPlaylistIsNotAFailure(t *testing.T) {
 	}
 }
 
+type failingGuardConnector struct{ err error }
+
+func (c failingGuardConnector) Connect(context.Context) (driver.Conn, error) { return nil, c.err }
+func (failingGuardConnector) Driver() driver.Driver                          { return nil }
+
 func TestStartImportRollbackAfterGuardFailure(t *testing.T) {
-	// Fail the real guard's connection acquisition without contacting a server.
-	pool, err := sql.Open("postgres", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Close(); err != nil {
-		t.Fatal(err)
-	}
+	cause := errors.New("guard connection unavailable")
+	pool := sql.OpenDB(failingGuardConnector{err: cause})
+	t.Cleanup(func() { _ = pool.Close() })
 	playlists := &fakePlaylists{}
 	service := newRollbackService(playlists, &fakeSourceBindingStore{}, newFakeStore())
 	service.store = NewImportRepository(&db.DB{DB: pool})
-	_, err = service.StartImport(context.Background(), uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
-	if err == nil || !strings.Contains(err.Error(), "database is closed") {
+	_, err := service.StartImport(context.Background(), uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
+	if !errors.Is(err, cause) {
 		t.Fatalf("expected guard connection failure, got %v", err)
 	}
 	if len(playlists.created) != 1 || len(playlists.deleted) != 1 || playlists.deleted[0] != playlists.created[0].ID {
