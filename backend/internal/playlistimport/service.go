@@ -552,7 +552,7 @@ func (s *Service) createImportPlaylist(ctx context.Context, userID uuid.UUID, re
 // provisioning step fails, and returns the error the caller must report. A
 // failed delete is logged and described in that error, but only cause is
 // wrapped, so the API still classifies the original failure. A playlist that is
-// already gone counts as rolled back. The delete outlives a cancelled request;
+// already gone counts as rolled back. The delete outlives a canceled request;
 // otherwise a client disconnect would leave the orphan behind.
 func (s *Service) discardPlaylist(ctx context.Context, playlistID int64, cause error) error {
 	if s.playlists == nil {

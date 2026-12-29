@@ -744,9 +744,9 @@ func TestStartImportRollbackOfMissingPlaylistIsNotAFailure(t *testing.T) {
 	}
 }
 
-// The step that failed may have cancelled ctx, which is what a client
+// The step that failed may have canceled ctx, which is what a client
 // disconnect does. The rollback delete must still run, so it gets its own
-// context rather than the cancelled one.
+// context rather than the canceled one.
 func TestStartImportRollbackDeleteRunsOnUncancelledContext(t *testing.T) {
 	cause := errors.New("insert import job failed")
 	rollbackErr := errors.New("delete playlist failed")
@@ -769,7 +769,7 @@ func TestStartImportRollbackDeleteRunsOnUncancelledContext(t *testing.T) {
 		t.Fatalf("StartImport error = %v, want errors.Is to match the provisioning cause", err)
 	}
 	if ctx.Err() == nil {
-		t.Fatal("request context was not cancelled by the failing step")
+		t.Fatal("request context was not canceled by the failing step")
 	}
 	if len(playlists.deleteObserved) != 1 {
 		t.Fatalf("rollback deletes = %d, want 1", len(playlists.deleteObserved))
