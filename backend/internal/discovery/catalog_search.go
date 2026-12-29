@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -23,9 +24,11 @@ const (
 var catalogSearchQuotes = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 type catalogSearchPage struct {
-	Results []SearchItem `json:"results"`
-	HasMore bool         `json:"hasMore"`
-	Stale   bool         `json:"stale,omitempty"`
+	Results   []SearchItem `json:"results"`
+	HasMore   bool         `json:"hasMore"`
+	Stale     bool         `json:"stale,omitempty"`
+	IndexAsOf *time.Time   `json:"indexAsOf,omitempty"`
+	Truncated bool         `json:"truncated,omitempty"`
 }
 
 // Interactive search does not fall back to the legacy catalog contract: it
@@ -67,7 +70,12 @@ func (h *Handlers) CatalogSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	catalog, ok := h.service.musicCatalog.(interactiveMusicCatalog)
+	search := h.service.musicCatalog
+	if search == nil {
+		writeError(w, http.StatusServiceUnavailable, "CATALOG_UNAVAILABLE", "Catalog search is unavailable")
+		return
+	}
+	catalog, ok := search.(interactiveMusicCatalog)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "CATALOG_UNAVAILABLE", "Catalog search is unavailable")
 		return
@@ -75,7 +83,7 @@ func (h *Handlers) CatalogSearch(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), catalogSearchTimeout)
 	defer cancel()
-	page, err := catalogPage(ctx, catalog, kind, catalogSearchQuery(kind, words), offset)
+	page, err := catalogPage(ctx, catalog, h.service.metadataIndex, kind, query, catalogSearchQuery(kind, words), offset)
 	if err != nil {
 		if errors.Is(err, musicbrainz.ErrCatalogBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "CATALOG_UNAVAILABLE", "message": "Catalog search is busy", "busy": true})
@@ -104,22 +112,24 @@ func catalogSearchQuery(kind string, words []string) string {
 	return strings.Join(terms, " AND ")
 }
 
-func catalogPage(ctx context.Context, catalog interactiveMusicCatalog, kind, query string, offset int) (catalogSearchPage, error) {
+func catalogPage(ctx context.Context, catalog interactiveMusicCatalog, index *metadataindex.Index, kind, text, query string, offset int) (catalogSearchPage, error) {
 	var page catalogSearchPage
 	var total int
 	limit := min(catalogSearchPageSize, catalogSearchMaxResults-offset)
 	if kind == "artist" {
-		response, err := catalog.SearchInteractiveArtists(ctx, query, limit, offset)
+		response, err := publicPage(ctx, index, kind, text, query, limit, offset, catalog.SearchInteractiveArtists, indexedArtist)
 		if err != nil {
 			return page, err
 		}
 		page.Results, total, page.Stale = artistItems(response), response.Total, response.Stale
+		page.IndexAsOf, page.Truncated = response.IndexAsOf, response.Truncated
 	} else {
-		response, err := catalog.SearchInteractiveAlbums(ctx, query, limit, offset)
+		response, err := publicPage(ctx, index, kind, text, query, limit, offset, catalog.SearchInteractiveAlbums, indexedAlbum)
 		if err != nil {
 			return page, err
 		}
 		page.Results, total, page.Stale = albumItems(response), response.Total, response.Stale
+		page.IndexAsOf, page.Truncated = response.IndexAsOf, response.Truncated
 	}
 	page.HasMore = len(page.Results) > 0 && offset+len(page.Results) < min(total, catalogSearchMaxResults)
 	return page, nil

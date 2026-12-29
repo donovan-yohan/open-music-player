@@ -14,6 +14,7 @@ import (
 	"github.com/openmusicplayer/backend/internal/auth"
 	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -23,6 +24,7 @@ var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 // BrowseHandlers contains handlers for browse/discovery endpoints
 type BrowseHandlers struct {
 	mbClient   *musicbrainz.Client
+	index      *metadataindex.Index
 	popularity *listenbrainz.PopularityService
 	sources    recordingSourceFinder
 }

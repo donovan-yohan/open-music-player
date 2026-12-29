@@ -23,10 +23,11 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/db"
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/storage"
 )
 
-const usage = "catalog-admin status | refresh [-bootstrap] | neighbors -mbid UUID | import (-file PATH | -file - -sha256 HEX) [-replace-at SEQUENCE] | prepare -file LIST.tsv -root DIR -out NEW_DIR | publish-set -file REVIEW -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | publish -file MP3 -mbid UUID -source-id UUID -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | revoke -mbid UUID -source-id UUID"
+const usage = "catalog-admin status | build-index -file SNAPSHOT -sha256 HEX -out NEW_FILE | verify-index -file INDEX -sha256 HEX | refresh [-bootstrap] | neighbors -mbid UUID | import (-file PATH | -file - -sha256 HEX) [-replace-at SEQUENCE] | prepare -file LIST.tsv -root DIR -out NEW_DIR | publish-set -file REVIEW -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | publish -file MP3 -mbid UUID -source-id UUID -sha256 HEX -rights REF -expires RFC3339 [-allow-save] | revoke -mbid UUID -source-id UUID"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -50,6 +51,12 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 	flags.SetOutput(io.Discard)
 	command := args[0]
 	switch command {
+	case "build-index", "verify-index":
+		flags.StringVar(&path, "file", "", "absolute path to the snapshot or index")
+		flags.StringVar(&digest, "sha256", "", "independent lower-case SHA-256 of the input file")
+		if command == "build-index" {
+			flags.StringVar(&output, "out", "", "new metadata index, outside the serving path")
+		}
 	case "refresh":
 		flags.BoolVar(&bootstrap, "bootstrap", false, "initialize an empty catalog from a verified mirror")
 	case "neighbors":
@@ -91,11 +98,31 @@ func run(ctx context.Context, args []string, env func(string) string, in io.Read
 	if command == "prepare" || command == "publish-set" {
 		budget = 4 * time.Hour
 	}
-	if command == "import" || command == "refresh" {
+	if command == "import" || command == "refresh" || command == "build-index" || command == "verify-index" {
 		budget = 24 * time.Hour
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	if command == "build-index" || command == "verify-index" {
+		if !validPin(digest) {
+			return errors.New("expected -sha256 for the complete input file")
+		}
+		file, err := regularInput(path, false)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		var receipt metadataindex.Receipt
+		if command == "build-index" {
+			receipt, err = metadataindex.Build(ctx, output, pinExport(file, digest))
+		} else {
+			receipt, err = metadataindex.Verify(ctx, path, digest)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", command, err)
+		}
+		return json.NewEncoder(out).Encode(receipt)
+	}
 	var file *os.File
 	var projection io.Reader
 	if command == "import" && path == "-" {

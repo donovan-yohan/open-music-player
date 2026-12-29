@@ -34,11 +34,12 @@ type radarDailyStore struct {
 	now func() time.Time
 }
 type radarDailyState struct {
-	admitted bool
-	active   bool
-	phase    string
-	data     string
-	token    uuid.UUID
+	admitted        bool
+	providerFailure bool
+	active          bool
+	phase           string
+	data            string
+	token           uuid.UUID
 }
 
 // NewDailyRadarService is the normal serving constructor. Keep admission AND
@@ -60,13 +61,14 @@ WITH stamp AS MATERIALIZED (SELECT COALESCE($4::timestamptz,clock_timestamp()) A
 INSERT INTO release_radar_daily(user_id,source,attempted_at,token,phase)
 SELECT $1,$2,stamp.now,$3,'pending' FROM stamp
 ON CONFLICT(user_id,source) DO UPDATE
-SET attempted_at=EXCLUDED.attempted_at,token=EXCLUDED.token,phase='pending'
+SET attempted_at=EXCLUDED.attempted_at,token=EXCLUDED.token,phase='pending',provider_failure_token=NULL
 WHERE release_radar_daily.attempted_at <= EXCLUDED.attempted_at - INTERVAL '24 hours'
 RETURNING phase,COALESCE(candidates,'')`
 
 const radarFinishSQL = `
 WITH stamp AS MATERIALIZED (SELECT COALESCE($6::timestamptz,clock_timestamp()) AS now)
 UPDATE release_radar_daily SET phase=$4,
+ provider_failure_token=CASE WHEN $4='failed' AND $7::boolean THEN token END,
  candidates=CASE WHEN $4='ready' THEN $5 ELSE candidates END
 FROM stamp
 WHERE user_id=$1 AND source=$2 AND token=$3 AND phase='pending'
@@ -76,7 +78,7 @@ WHERE user_id=$1 AND source=$2 AND token=$3 AND phase='pending'
 // alone is not evidence that a pending publisher can still complete.
 const radarReadSQL = `
 WITH stamp AS MATERIALIZED (SELECT COALESCE($3::timestamptz,clock_timestamp()) AS now)
-SELECT phase,COALESCE(candidates,''),
+SELECT phase,COALESCE(candidates,''),COALESCE(provider_failure_token=token,false),
  attempted_at <= stamp.now AND attempted_at+INTERVAL '20 seconds' > stamp.now
 FROM release_radar_daily,stamp WHERE user_id=$1 AND source=$2`
 
@@ -99,14 +101,14 @@ func (s *radarDailyStore) begin(ctx context.Context, user uuid.UUID) (radarDaily
 	} else if errors.Is(err, sql.ErrNoRows) {
 		// If a simultaneous deletion/rollback removed the row, refuse rather than
 		// treating it as a new eligible account. No fallback provider computation.
-		err = s.database.QueryRowContext(ctx, radarReadSQL, user, s.namespace, s.clock()).Scan(&state.phase, &state.data, &state.active)
+		err = s.database.QueryRowContext(ctx, radarReadSQL, user, s.namespace, s.clock()).Scan(&state.phase, &state.data, &state.providerFailure, &state.active)
 	}
 	if err != nil || len(state.data) > radarCacheBytes || (state.phase != "pending" && state.phase != "ready" && state.phase != "failed") {
 		return radarDailyState{}, errRadarDailyUnavailable
 	}
 	return state, nil
 }
-func (s *radarDailyStore) finish(ctx context.Context, user uuid.UUID, token uuid.UUID, phase, data string) error {
+func (s *radarDailyStore) finish(ctx context.Context, user uuid.UUID, token uuid.UUID, phase, data string, providerFailure bool) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -115,7 +117,7 @@ func (s *radarDailyStore) finish(ctx context.Context, user uuid.UUID, token uuid
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	result, err := s.database.ExecContext(ctx, radarFinishSQL, user, s.namespace, token, phase, data, s.clock())
+	result, err := s.database.ExecContext(ctx, radarFinishSQL, user, s.namespace, token, phase, data, s.clock(), providerFailure)
 	if err != nil {
 		return errRadarDailyUnavailable
 	}
@@ -138,13 +140,13 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 				// Synchronous, bounded failure-only bookkeeping, never provider work.
 				// The original account/source/token/pending/lease predicates still
 				// apply. If the pool or lease is gone, readers refuse expired pending.
-				_ = s.daily.finish(context.WithoutCancel(ctx), user, state.token, "failed", "")
+				_ = s.daily.finish(context.WithoutCancel(ctx), user, state.token, "failed", "", false)
 			}
 		}()
 		if ctx.Err() != nil {
 			return RadarPage{}, ctx.Err()
 		}
-		page, err := s.candidates(ctx, user, now)
+		page, outage, err := s.collect(ctx, user, now, nil)
 		// A partial provider failure is a failed attempt, not a successful empty feed.
 		failed := err != nil || ctx.Err() != nil || containsRadar(page.Coverage.Reasons, "seeds_unavailable") || page.Coverage.ProviderStatus == "unavailable" || page.Coverage.ProviderStatus == "timeout"
 		phase, data := "failed", ""
@@ -156,7 +158,8 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 				phase, data = "ready", string(b)
 			}
 		}
-		if e := s.daily.finish(ctx, user, state.token, phase, data); e != nil {
+		state.providerFailure = outage && ctx.Err() == nil
+		if e := s.daily.finish(ctx, user, state.token, phase, data, state.providerFailure); e != nil {
 			return RadarPage{}, e
 		}
 		finished = true
@@ -164,6 +167,9 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 			return s.filterMembership(ctx, user, page, policy)
 		}
 		state.phase = "failed"
+	}
+	if state.phase == "failed" && state.data == "" {
+		return s.indexAfterFailure(ctx, user, now, policy, state)
 	}
 	if state.data == "" || (state.phase == "pending" && !state.active) || (state.phase == "failed" && policy != RadarVarietyPolicy) {
 		return RadarPage{}, errRadarDailyUnavailable
@@ -179,7 +185,7 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 	// A missed day and a failed daily refresh can leave the last good feed
 	// nearly three days old. Further failures must not extend its lifetime.
 	if now.Sub(page.GeneratedAt) >= 3*radarDailyInterval {
-		return RadarPage{}, errRadarDailyUnavailable
+		return s.indexAfterFailure(ctx, user, now, policy, state)
 	}
 	since := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -90)
 	for i, song := range page.Items {
@@ -194,11 +200,38 @@ func (s *RadarService) readDaily(ctx context.Context, user uuid.UUID, now time.T
 	if state.phase != "failed" {
 		return page, err
 	}
-	if err != nil || ctx.Err() != nil || len(page.Items) == 0 || page.Coverage.ProviderStatus != "ok" {
+	if err != nil || ctx.Err() != nil || containsRadar(page.Coverage.Reasons, "membership_unavailable") {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	if len(page.Items) == 0 {
+		return s.indexAfterFailure(ctx, user, now, policy, state)
+	}
+	if page.Coverage.ProviderStatus != "ok" {
 		return RadarPage{}, errRadarDailyUnavailable
 	}
 	page.Coverage.Partial = true
 	page.Coverage.ProviderStatus = "unavailable"
 	page.Coverage.Reasons = append(page.Coverage.Reasons, "provider_unavailable")
 	return page, ErrRadarStale
+}
+
+// Only a settled, token-matched provider failure permits this projection. It
+// never extends admission, overwrites last-good bytes or contacts MusicBrainz.
+func (s *RadarService) indexAfterFailure(ctx context.Context, user uuid.UUID, now time.Time, policy string, state radarDailyState) (RadarPage, error) {
+	if s.index == nil || policy != RadarVarietyPolicy || state.phase != "failed" || !state.providerFailure || ctx.Err() != nil {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	age := now.Sub(s.index.Info().AsOf)
+	if age < 0 || age >= 7*24*time.Hour {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	page, _, err := s.collect(ctx, user, now, s.index)
+	if err != nil || ctx.Err() != nil || len(page.Items) == 0 {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	page, err = s.filterMembership(ctx, user, page, policy)
+	if err != nil || ctx.Err() != nil || len(page.Items) == 0 {
+		return RadarPage{}, errRadarDailyUnavailable
+	}
+	return page, nil
 }

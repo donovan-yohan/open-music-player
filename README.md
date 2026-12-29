@@ -6,7 +6,9 @@ approved tracks before saving them. Your Library holds the music you keep.
 
 [Set up the catalog](docs/catalog.md) to publish local MusicBrainz metadata,
 refresh releases and enable full-track discovery. Existing Library playback,
-provider search and imports also work without a catalog snapshot.
+provider search and imports also work without a catalog snapshot. To keep
+MusicBrainz first and search a local copy only on errors, use the
+[optional metadata index](docs/metadata-index.md) instead.
 
 ## Architecture
 

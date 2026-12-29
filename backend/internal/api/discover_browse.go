@@ -1,16 +1,21 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/openmusicplayer/backend/internal/auth"
+	"github.com/openmusicplayer/backend/internal/catalog"
+	"github.com/openmusicplayer/backend/internal/discovery"
 	"github.com/openmusicplayer/backend/internal/listenbrainz"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 )
 
@@ -70,12 +75,47 @@ func (h *BrowseHandlers) GetArtistCatalogSearch(w http.ResponseWriter, r *http.R
 		return
 	}
 	if kind == "song" {
-		page, err := h.mbClient.SearchArtistRecordings(r.Context(), id, title, limit, offset)
+		page, err := artistTitles(r.Context(), h.index, id, kind, title, limit, offset, h.mbClient.SearchArtistRecordings,
+			func(r catalog.Record, credits []musicbrainz.ArtistCredit) musicbrainz.DiscoverRecording {
+				return musicbrainz.DiscoverRecording{RecordingMBID: r.MBID, Title: r.Title, Artist: r.Artist,
+					ArtistCredits: credits, ArtistCreditsTruncated: len(credits) < len(r.ArtistMBIDs),
+					Duration: r.DurationMS, FirstReleaseDate: r.ReleaseDate, Disambiguation: r.Version}
+			})
 		writeDiscoverBrowseResult(w, page, err)
 		return
 	}
-	page, err := h.mbClient.SearchArtistReleaseGroups(r.Context(), id, title, limit, offset)
+	page, err := artistTitles(r.Context(), h.index, id, kind, title, limit, offset, h.mbClient.SearchArtistReleaseGroups,
+		func(r catalog.Record, credits []musicbrainz.ArtistCredit) musicbrainz.DiscoverReleaseGroup {
+			return musicbrainz.DiscoverReleaseGroup{ReleaseGroupMBID: r.MBID, Title: r.Title, Artist: r.Artist,
+				ArtistCredits: credits, ArtistCreditsTruncated: len(credits) < len(r.ArtistMBIDs),
+				FirstReleaseDate: r.ReleaseDate, Disambiguation: r.Version}
+		})
 	writeDiscoverBrowseResult(w, page, err)
+}
+
+func artistTitles[T any](ctx context.Context, index *metadataindex.Index, artist uuid.UUID, kind, text string, limit, offset int,
+	live func(context.Context, uuid.UUID, string, int, int) (*musicbrainz.DiscoverBrowsePage[T], error),
+	project func(catalog.Record, []musicbrainz.ArtistCredit) T,
+) (*musicbrainz.DiscoverBrowsePage[T], error) {
+	return discovery.WithPublicIndex(ctx, index, offset, 5*time.Second, func(ctx context.Context) (*musicbrainz.DiscoverBrowsePage[T], error) {
+		return live(ctx, artist, text, limit, offset)
+	}, func(ctx context.Context, local *metadataindex.Index) (*musicbrainz.DiscoverBrowsePage[T], error) {
+		matches, err := local.ArtistTitles(ctx, artist.String(), kind, text, limit)
+		if err != nil || len(matches.Rows) == 0 {
+			return nil, err
+		}
+		name, err := local.ArtistName(ctx, artist.String())
+		if err != nil {
+			return nil, err
+		}
+		stamp := local.Info().AsOf
+		page := &musicbrainz.DiscoverBrowsePage[T]{Limit: limit, Total: len(matches.Rows), IndexAsOf: &stamp, IndexTruncated: matches.More}
+		for _, row := range matches.Rows {
+			credit := []musicbrainz.ArtistCredit{{MBID: artist.String(), Name: name}}
+			page.Results = append(page.Results, project(row, credit))
+		}
+		return page, nil
+	})
 }
 
 // GetReleaseGroupEditions handles GET /api/v1/release-groups/{mb_id}/editions.

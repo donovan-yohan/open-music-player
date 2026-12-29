@@ -19,6 +19,7 @@ import (
 
 	"github.com/openmusicplayer/backend/internal/auth"
 	"github.com/openmusicplayer/backend/internal/db"
+	"github.com/openmusicplayer/backend/internal/metadataindex"
 	"github.com/openmusicplayer/backend/internal/musicbrainz"
 	"github.com/openmusicplayer/backend/internal/preview"
 )
@@ -119,6 +120,7 @@ type SearchItem struct {
 	ReleaseDate string     `json:"releaseDate,omitempty"`
 	Score       int        `json:"score,omitempty"`
 	Candidate   *Candidate `json:"candidate,omitempty"`
+	IndexAsOf   *time.Time `json:"indexAsOf,omitempty"`
 }
 
 type Provider interface {
@@ -126,11 +128,7 @@ type Provider interface {
 	Search(ctx context.Context, query string, limit int) ([]Candidate, error)
 }
 
-type MusicCatalog interface {
-	SearchTracks(ctx context.Context, query string, limit, offset int, skipCache bool) (*musicbrainz.SearchResponse[musicbrainz.TrackResult], error)
-	SearchArtists(ctx context.Context, query string, limit, offset int, skipCache bool) (*musicbrainz.SearchResponse[musicbrainz.ArtistResult], error)
-	SearchAlbums(ctx context.Context, query string, limit, offset int, skipCache bool) (*musicbrainz.SearchResponse[musicbrainz.AlbumResult], error)
-}
+type MusicCatalog = musicbrainz.Searcher
 
 type providerFailure struct {
 	code   string
@@ -145,6 +143,7 @@ type Service struct {
 	providers           map[string]Provider
 	defaultProviders    []string
 	musicCatalog        MusicCatalog
+	metadataIndex       *metadataindex.Index
 	sourceQualityJudge  SourceQualityJudge
 	acousticBrainzHints AcousticBrainzHintSource
 	titleJudge          TitleJudge
@@ -159,6 +158,7 @@ type ServiceConfig struct {
 	Providers          []Provider
 	DefaultProviders   []string
 	MusicCatalog       MusicCatalog
+	MetadataIndex      *metadataindex.Index
 	SourceQualityJudge SourceQualityJudge
 	// AcousticBrainzHints reads the local AcousticBrainz cache table to attach
 	// advisory ab_* candidate metadata (issue #400). A nil value disables hints
@@ -222,6 +222,7 @@ func NewService(cfg ServiceConfig) *Service {
 		providers:           providers,
 		defaultProviders:    defaults,
 		musicCatalog:        cfg.MusicCatalog,
+		metadataIndex:       cfg.MetadataIndex,
 		sourceQualityJudge:  cfg.SourceQualityJudge,
 		acousticBrainzHints: cfg.AcousticBrainzHints,
 		titleJudge:          cfg.TitleJudge,
@@ -512,8 +513,8 @@ func preferQueryPermalinkMatches(query string, items []Candidate) []Candidate {
 	return append(matches, others...)
 }
 
-// SearchCatalog reuses the existing MusicBrainz client for one explicitly
-// requested catalog kind. It has no source-provider or ranking side effects.
+// SearchCatalog is the agent gateway's provider-only read. Its evidence
+// format cannot carry snapshot provenance. Only public searches opt in.
 func (s *Service) SearchCatalog(ctx context.Context, query, kind string, limit int) ([]SearchItem, error) {
 	if s.musicCatalog == nil {
 		return nil, errors.New("music catalog is unavailable")
@@ -589,7 +590,10 @@ func (s *Service) searchMusicCatalog(ctx context.Context, query string, limit in
 	start := time.Now()
 	var failed, messages []string
 	code := ErrProviderUnavailable
-	recordFailure := func(section string, err error) {
+	recordFailure := func(section string, err error, earlier bool) {
+		if err == nil && earlier {
+			err = errors.New("showing earlier results")
+		}
 		if err == nil {
 			return
 		}
@@ -600,12 +604,13 @@ func (s *Service) searchMusicCatalog(ctx context.Context, query string, limit in
 		}
 	}
 
-	tracksResp, err := s.musicCatalog.SearchTracks(ctx, query, entityLimit, 0, false)
-	recordFailure("tracks", err)
-	artistsResp, err := s.musicCatalog.SearchArtists(ctx, query, entityLimit, 0, false)
-	recordFailure("artists", err)
-	albumsResp, err := s.musicCatalog.SearchAlbums(ctx, query, entityLimit, 0, false)
-	recordFailure("albums", err)
+	public := NewPublicSearch(s.musicCatalog, s.metadataIndex)
+	tracksResp, err := public.SearchTracks(ctx, query, entityLimit, 0, false)
+	recordFailure("tracks", err, tracksResp != nil && tracksResp.Stale)
+	artistsResp, err := public.SearchArtists(ctx, query, entityLimit, 0, false)
+	recordFailure("artists", err, artistsResp != nil && artistsResp.Stale)
+	albumsResp, err := public.SearchAlbums(ctx, query, entityLimit, 0, false)
+	recordFailure("albums", err, albumsResp != nil && albumsResp.Stale)
 
 	tracks := trackItems(tracksResp)
 	artists := artistItems(artistsResp)
@@ -628,9 +633,11 @@ func trackItems(resp *musicbrainz.SearchResponse[musicbrainz.TrackResult]) []Sea
 	}
 	items := make([]SearchItem, 0, len(resp.Results))
 	for _, track := range resp.Results {
-		items = append(items, SearchItem{Kind: "track", ID: track.MBID, Title: track.Title, Subtitle: joinParts(track.Artist, track.Album), Artist: track.Artist, ArtistMBID: track.ArtistMBID, Album: track.Album, AlbumMBID: track.AlbumMBID, DurationMs: track.Duration, ReleaseDate: track.ReleaseDate, Score: track.Score})
+		items = append(items, SearchItem{Kind: "track", ID: track.MBID, Title: track.Title, Subtitle: joinParts(track.Artist, track.Album), Artist: track.Artist, ArtistMBID: track.ArtistMBID, Album: track.Album, AlbumMBID: track.AlbumMBID, DurationMs: track.Duration, ReleaseDate: track.ReleaseDate, Score: track.Score, IndexAsOf: resp.IndexAsOf})
 	}
-	sortItems(items)
+	if resp.IndexAsOf == nil {
+		sortItems(items)
+	}
 	return items
 }
 
@@ -640,9 +647,11 @@ func artistItems(resp *musicbrainz.SearchResponse[musicbrainz.ArtistResult]) []S
 	}
 	items := make([]SearchItem, 0, len(resp.Results))
 	for _, artist := range resp.Results {
-		items = append(items, SearchItem{Kind: "artist", ID: artist.MBID, Title: artist.Name, Subtitle: joinParts(artist.Type, artist.Country, artist.Disambiguation), Score: artist.Score})
+		items = append(items, SearchItem{Kind: "artist", ID: artist.MBID, Title: artist.Name, Subtitle: joinParts(artist.Type, artist.Country, artist.Disambiguation), Score: artist.Score, IndexAsOf: resp.IndexAsOf})
 	}
-	sortItems(items)
+	if resp.IndexAsOf == nil {
+		sortItems(items)
+	}
 	return items
 }
 
@@ -652,9 +661,11 @@ func albumItems(resp *musicbrainz.SearchResponse[musicbrainz.AlbumResult]) []Sea
 	}
 	items := make([]SearchItem, 0, len(resp.Results))
 	for _, album := range resp.Results {
-		items = append(items, SearchItem{Kind: "album", ID: album.MBID, Title: album.Title, Subtitle: joinParts(album.Artist, album.PrimaryType, album.ReleaseDate), Artist: album.Artist, ArtistMBID: album.ArtistMBID, ReleaseDate: album.ReleaseDate, Score: album.Score})
+		items = append(items, SearchItem{Kind: "album", ID: album.MBID, Title: album.Title, Subtitle: joinParts(album.Artist, album.PrimaryType, album.ReleaseDate), Artist: album.Artist, ArtistMBID: album.ArtistMBID, ReleaseDate: album.ReleaseDate, Score: album.Score, IndexAsOf: resp.IndexAsOf})
 	}
-	sortItems(items)
+	if resp.IndexAsOf == nil {
+		sortItems(items)
+	}
 	return items
 }
 

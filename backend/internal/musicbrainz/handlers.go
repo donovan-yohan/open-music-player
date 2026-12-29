@@ -1,16 +1,23 @@
 package musicbrainz
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
 )
 
-type Handlers struct {
-	client *Client
+type Searcher interface {
+	SearchTracks(ctx context.Context, query string, limit, offset int, skipCache bool) (*SearchResponse[TrackResult], error)
+	SearchArtists(ctx context.Context, query string, limit, offset int, skipCache bool) (*SearchResponse[ArtistResult], error)
+	SearchAlbums(ctx context.Context, query string, limit, offset int, skipCache bool) (*SearchResponse[AlbumResult], error)
 }
 
-func NewHandlers(client *Client) *Handlers {
+type Handlers struct {
+	client Searcher
+}
+
+func NewHandlers(client Searcher) *Handlers {
 	return &Handlers{client: client}
 }
 

@@ -32,6 +32,10 @@ const (
 // ErrNotFound is returned when a resource is not found
 var ErrNotFound = fmt.Errorf("not found")
 
+// ErrSearchRejected is not an outage. A different search engine must not turn
+// a rejected provider query into a successful result.
+var ErrSearchRejected = errors.New("MusicBrainz API rejected the request")
+
 type Client struct {
 	httpClient         *http.Client
 	cache              *cache.Cache
@@ -134,11 +138,13 @@ type AlbumResult struct {
 }
 
 type SearchResponse[T any] struct {
-	Results []T  `json:"results"`
-	Total   int  `json:"total"`
-	Limit   int  `json:"limit"`
-	Offset  int  `json:"offset"`
-	Stale   bool `json:"-"`
+	Results   []T        `json:"results"`
+	Total     int        `json:"total"`
+	Limit     int        `json:"limit"`
+	Offset    int        `json:"offset"`
+	Stale     bool       `json:"stale,omitempty"`
+	IndexAsOf *time.Time `json:"indexAsOf,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
 }
 
 // Browse types (for detailed lookups)
@@ -348,6 +354,23 @@ func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset i
 		return nil, fmt.Errorf("failed to parse MusicBrainz response: %w", err)
 	}
 
+	results := c.trackResults(mbResp)
+
+	resp := &SearchResponse[TrackResult]{
+		Results: results,
+		Total:   mbResp.Count,
+		Limit:   limit,
+		Offset:  mbResp.Offset,
+	}
+
+	if respJSON, err := json.Marshal(resp); err == nil {
+		c.cacheSet(ctx, cacheKey, string(respJSON), searchTTL)
+	}
+
+	return resp, nil
+}
+
+func (c *Client) trackResults(mbResp mbRecordingResponse) []TrackResult {
 	results := make([]TrackResult, 0, len(mbResp.Recordings))
 	for _, rec := range mbResp.Recordings {
 		track := TrackResult{
@@ -389,19 +412,7 @@ func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset i
 
 		results = append(results, track)
 	}
-
-	resp := &SearchResponse[TrackResult]{
-		Results: results,
-		Total:   mbResp.Count,
-		Limit:   limit,
-		Offset:  mbResp.Offset,
-	}
-
-	if respJSON, err := json.Marshal(resp); err == nil {
-		c.cacheSet(ctx, cacheKey, string(respJSON), searchTTL)
-	}
-
-	return resp, nil
+	return results
 }
 
 func (c *Client) SearchArtists(ctx context.Context, query string, limit, offset int, skipCache bool) (*SearchResponse[ArtistResult], error) {
@@ -779,6 +790,9 @@ func (c *Client) requestWithRetry(ctx context.Context, reqURL string) ([]byte, e
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+				return fmt.Errorf("%w: status %d", ErrSearchRejected, resp.StatusCode)
+			}
 			return fmt.Errorf("MusicBrainz API returned status %d", resp.StatusCode)
 		}
 
