@@ -1,10 +1,13 @@
 package playlistimport
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"testing"
 	"time"
@@ -605,7 +608,211 @@ func TestStartImportRollsBackPlaylistWhenLaterProvisioningFails(t *testing.T) {
 			if len(playlists.deleted) != 1 || playlists.deleted[0] != playlists.created[0].ID {
 				t.Fatalf("playlist rollback = %v, want the created playlist %d deleted", playlists.deleted, playlists.created[0].ID)
 			}
+			if strings.Contains(err.Error(), "orphaned playlist") {
+				t.Fatalf("StartImport error = %v, want a clean rollback with no orphan notice", err)
+			}
 		})
+	}
+}
+
+// captureLog redirects the standard logger for one test and restores it through
+// t.Cleanup, so a failed assertion or panic cannot leak the buffer into the
+// tests that run after it.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logged bytes.Buffer
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	})
+	return &logged
+}
+
+func rollbackTestService(t *testing.T, playlists *fakePlaylists, bindingStore *fakeSourceBindingStore, store *fakeStore, cause error) *Service {
+	t.Helper()
+	if store == nil {
+		store = newFakeStore()
+	}
+	if cause != nil {
+		store.createJobErr = cause
+	}
+	return newRollbackService(playlists, bindingStore, store)
+}
+
+func newRollbackService(playlists *fakePlaylists, bindingStore *fakeSourceBindingStore, store *fakeStore) *Service {
+	return NewService(Config{
+		Store:      store,
+		Playlists:  playlists,
+		Tracks:     &fakeTrackSources{bySourceID: map[string]*db.Track{}},
+		Selections: &fakeSourceSelections{},
+		Downloader: &fakeDownloader{},
+		SourceAdapter: &fakeSourceAdapter{snapshot: playlistsync.Snapshot{
+			Source:   playlistsync.Source{Provider: "youtube", PlaylistID: "PLfixture", CanonicalURL: "https://www.youtube.com/playlist?list=PLfixture"},
+			Complete: true,
+			Entries:  []playlistsync.Entry{{StableID: "entry", SourceURL: "https://www.youtube.com/watch?v=entry"}},
+		}},
+		SourceBindings: bindingStore,
+	})
+}
+
+// A rollback whose DELETE fails leaves the orphan playlist this change exists
+// to prevent, so it must be logged and named in the returned error rather than
+// swallowed. The returned error still wraps only the provisioning error, so the
+// API keeps classifying the original failure the way it did before.
+func TestStartImportRollbackFailureIsLoggedAndReported(t *testing.T) {
+	rollbackErr := errors.New("delete playlist failed")
+	bindingErr := errors.New("binding reservation failed")
+	jobErr := errors.New("insert import job failed")
+	tests := []struct {
+		name         string
+		bindingStore *fakeSourceBindingStore
+		store        *fakeStore
+		cause        error
+		wantLog      string
+	}{
+		{
+			name:         "binding reservation fails",
+			bindingStore: &fakeSourceBindingStore{upsertErr: bindingErr},
+			cause:        bindingErr,
+			wantLog:      "binding reservation failed",
+		},
+		{
+			name:         "job creation fails",
+			bindingStore: &fakeSourceBindingStore{},
+			store:        func() *fakeStore { s := newFakeStore(); s.createJobErr = jobErr; return s }(),
+			cause:        jobErr,
+			wantLog:      "insert import job failed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			playlists := &fakePlaylists{deleteErr: rollbackErr}
+			service := rollbackTestService(t, playlists, tt.bindingStore, tt.store, nil)
+			logged := captureLog(t)
+
+			_, err := service.StartImport(context.Background(), uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
+			if err == nil {
+				t.Fatal("StartImport returned no error, want the provisioning failure")
+			}
+			if !errors.Is(err, tt.cause) {
+				t.Fatalf("StartImport error = %v, want errors.Is to match the provisioning cause", err)
+			}
+			if errors.Is(err, rollbackErr) {
+				t.Fatalf("StartImport error = %v, want the rollback failure reported as text only, not wrapped", err)
+			}
+			if !strings.Contains(err.Error(), "playlist rollback failed") || !strings.Contains(err.Error(), rollbackErr.Error()) {
+				t.Fatalf("StartImport error = %v, want it to name the failed rollback and its cause", err)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("orphaned playlist %d", playlists.created[0].ID)) {
+				t.Fatalf("StartImport error = %v, want the orphaned playlist id named", err)
+			}
+			if len(playlists.deleted) != 1 || playlists.deleted[0] != playlists.created[0].ID {
+				t.Fatalf("playlist rollback = %v, want the created playlist %d attempted for delete", playlists.deleted, playlists.created[0].ID)
+			}
+			want := fmt.Sprintf("playlistimport: playlist %d rollback failed after %s: %s\n", playlists.created[0].ID, tt.wantLog, rollbackErr)
+			if logged.String() != want {
+				t.Fatalf("log = %q, want %q", logged.String(), want)
+			}
+		})
+	}
+}
+
+// A delete that removed no row means there is no orphan, so the rollback is a
+// success: the cause comes back unchanged and nothing is logged. Wrapping
+// db.ErrPlaylistNotFound would also let the API answer 404 for a failure that
+// was never about the playlist's absence.
+func TestStartImportRollbackOfMissingPlaylistIsNotAFailure(t *testing.T) {
+	cause := errors.New("insert import job failed")
+	playlists := &fakePlaylists{deleteErr: db.ErrPlaylistNotFound}
+	service := rollbackTestService(t, playlists, &fakeSourceBindingStore{}, nil, cause)
+	logged := captureLog(t)
+
+	_, err := service.StartImport(context.Background(), uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
+	if !errors.Is(err, cause) {
+		t.Fatalf("StartImport error = %v, want errors.Is to match the provisioning cause", err)
+	}
+	if errors.Is(err, db.ErrPlaylistNotFound) {
+		t.Fatalf("StartImport error = %v, want the missing-row delete error not to reach the caller", err)
+	}
+	if strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("StartImport error = %v, want a clean rollback message", err)
+	}
+	if logged.String() != "" {
+		t.Fatalf("log = %q, want nothing logged for a rollback that removed no row", logged.String())
+	}
+}
+
+type failingGuardConnector struct{ err error }
+
+func (c failingGuardConnector) Connect(context.Context) (driver.Conn, error) { return nil, c.err }
+func (failingGuardConnector) Driver() driver.Driver                          { return nil }
+
+func TestStartImportRollbackAfterGuardFailure(t *testing.T) {
+	cause := errors.New("guard connection unavailable")
+	pool := sql.OpenDB(failingGuardConnector{err: cause})
+	t.Cleanup(func() { _ = pool.Close() })
+	playlists := &fakePlaylists{}
+	service := newRollbackService(playlists, &fakeSourceBindingStore{}, newFakeStore())
+	service.store = NewImportRepository(&db.DB{DB: pool})
+	_, err := service.StartImport(context.Background(), uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
+	if !errors.Is(err, cause) {
+		t.Fatalf("expected guard connection failure, got %v", err)
+	}
+	if len(playlists.created) != 1 || len(playlists.deleted) != 1 || playlists.deleted[0] != playlists.created[0].ID {
+		t.Fatalf("expected rollback of new playlist, created=%d deleted=%v", len(playlists.created), playlists.deleted)
+	}
+}
+
+// The step that failed may have canceled ctx, which is what a client
+// disconnect does. The rollback delete must still run, so it gets its own
+// context rather than the canceled one.
+func TestStartImportRollbackDeleteRunsOnUncancelledContext(t *testing.T) {
+	cause := errors.New("insert import job failed")
+	rollbackErr := errors.New("delete playlist failed")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	playlists := &fakePlaylists{deleteErr: rollbackErr}
+	// The failing step is the one that cancels: CreateJob cancels the request
+	// context and then fails, exactly as a client disconnect mid-request would.
+	store := newFakeStore()
+	store.createJobErr = cause
+	var failedAt time.Time
+	store.beforeCreateJob = func() {
+		cancel()
+		failedAt = time.Now()
+	}
+	service := newRollbackService(playlists, &fakeSourceBindingStore{}, store)
+	logged := captureLog(t)
+
+	_, err := service.StartImport(ctx, uuid.New(), ImportRequest{URL: "https://www.youtube.com/playlist?list=PLfixture"})
+	if err == nil {
+		t.Fatal("StartImport returned no error, want the provisioning failure")
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("StartImport error = %v, want errors.Is to match the provisioning cause", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("request context was not canceled by the failing step")
+	}
+	if len(playlists.deleteObserved) != 1 {
+		t.Fatalf("rollback deletes = %d, want 1", len(playlists.deleteObserved))
+	}
+	observed := playlists.deleteObserved[0]
+	if observed.err != nil {
+		t.Fatalf("rollback delete context error = %v, want an uncancelled context", observed.err)
+	}
+	if observed.deadline.Before(failedAt.Add(5*time.Second)) || observed.deadline.After(time.Now().Add(5*time.Second)) {
+		t.Fatalf("rollback deadline = %v, want five seconds from cleanup start", observed.deadline)
+	}
+	if !strings.Contains(err.Error(), rollbackErr.Error()) {
+		t.Fatalf("StartImport error = %v, want the rollback failure reported as text", err)
+	}
+	wantLog := fmt.Sprintf("playlistimport: playlist %d rollback failed after %s: %s\n", playlists.created[0].ID, cause, rollbackErr)
+	if logged.String() != wantLog {
+		t.Fatalf("log = %q, want %q", logged.String(), wantLog)
 	}
 }
 
@@ -845,6 +1052,9 @@ type fakeStore struct {
 	markQueuedErrs      []error
 	markQueuedCalls     int
 	createJobErr        error
+	// beforeCreateJob runs inside CreateJob before the error is returned, so a
+	// test can cancel its own context at the moment the step fails.
+	beforeCreateJob func()
 }
 
 func newFakeStore() *fakeStore {
@@ -852,6 +1062,9 @@ func newFakeStore() *fakeStore {
 }
 
 func (s *fakeStore) CreateJob(_ context.Context, job *ImportJob) error {
+	if s.beforeCreateJob != nil {
+		s.beforeCreateJob()
+	}
 	if s.createJobErr != nil {
 		return s.createJobErr
 	}
@@ -970,10 +1183,20 @@ type fakePlaylists struct {
 		trackID  int64
 		position int
 	}
-	created   []*db.Playlist
-	deleted   []int64
-	createErr error
-	ownedBy   uuid.UUID
+	created []*db.Playlist
+	deleted []int64
+	// deleteObserved records what the delete saw at call time: the context's
+	// error and whether it carries a deadline. The context itself is not kept,
+	// because discardPlaylist cancels it when it returns.
+	deleteObserved []deleteObservation
+	createErr      error
+	deleteErr      error
+	ownedBy        uuid.UUID
+}
+
+type deleteObservation struct {
+	err      error
+	deadline time.Time
 }
 
 func (p *fakePlaylists) Create(_ context.Context, playlist *db.Playlist) error {
@@ -985,9 +1208,11 @@ func (p *fakePlaylists) Create(_ context.Context, playlist *db.Playlist) error {
 	p.created = append(p.created, &copy)
 	return nil
 }
-func (p *fakePlaylists) Delete(_ context.Context, id int64) error {
+func (p *fakePlaylists) Delete(ctx context.Context, id int64) error {
 	p.deleted = append(p.deleted, id)
-	return nil
+	deadline, _ := ctx.Deadline()
+	p.deleteObserved = append(p.deleteObserved, deleteObservation{err: ctx.Err(), deadline: deadline})
+	return p.deleteErr
 }
 func (p *fakePlaylists) GetByID(_ context.Context, id int64) (*db.Playlist, error) {
 	owner := uuid.MustParse("11111111-1111-1111-1111-111111111111")
