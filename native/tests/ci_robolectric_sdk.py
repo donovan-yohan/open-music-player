@@ -12,7 +12,8 @@ import tempfile
 import time
 
 
-CENTRAL = 'https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented'
+# Central can redirect hosted runners. Use one fixed mirror, never follow a redirect.
+CENTRAL = 'https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/android-all-instrumented'
 # Both classes run on API 34; API 35 is the JDK 17 compile-resource pin.
 # Sizes and SHA-512 pins are of the original Maven Central JARs, not a cache manifest.
 API34 = '14-robolectric-10818077-i7'
@@ -132,7 +133,7 @@ def stage_sdk(output, check=lambda: None):
             # The private root moves only after the entire native inventory has passed.
             check()
             pending.rename(ready)
-        source = 'Compose API 34 + Maven Central API 35' if bootstrap else 'Maven Central'
+        source = 'Compose API 34 + Google Cloud Maven Central mirror API 35' if bootstrap else 'Google Cloud Maven Central mirror'
     try:
         with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
             check()

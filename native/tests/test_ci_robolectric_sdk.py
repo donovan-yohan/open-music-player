@@ -40,6 +40,7 @@ class NativeSdkTest(unittest.TestCase):
         def download(version, jar, _size, _check):
             self.requests.append(version)
             jar.write_bytes(self.data[version])
+        self.real_download = sdk.download
         self.fetch = self.enter(patch.object(sdk, 'download', side_effect=download))
 
     def enter(self, context):
@@ -129,6 +130,29 @@ class NativeSdkTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'HTTP 429'):
             sdk.stage_sdk(self.output)
         self.assertEqual([self.api35], [c.args[0] for c in self.fetch.call_args_list])
+        self.assertFalse(self.native.exists())
+        self.assertEqual([], list(self.output.iterdir()))
+
+    def test_compile_resource_uses_pinned_mirror_without_following_redirects(self):
+        self.hit('COMPOSE')
+        self.seed(self.compose / 'verified/sdk', self.api34)
+        self.fetch.side_effect = self.real_download
+        launch = subprocess.Popen
+        requests = []
+
+        def redirect(argv, **kwargs):
+            requests.append(argv[-1])
+            self.assertNotIn('--location', argv)
+            self.assertNotIn('-L', argv)
+            return launch([sys.executable, '-c', 'print(302, end="")'], **kwargs)
+
+        with patch.object(subprocess, 'Popen', redirect), self.assertRaisesRegex(SystemExit, 'HTTP 302'):
+            sdk.stage_sdk(self.output)
+        self.assertEqual([
+            'https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/'
+            f'android-all-instrumented/{self.api35}/{sdk.jar_name(self.api35)}'
+        ], requests)
+        self.assertEqual('', self.step_output.read_text())
         self.assertFalse(self.native.exists())
         self.assertEqual([], list(self.output.iterdir()))
 
