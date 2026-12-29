@@ -512,6 +512,21 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: _macOS);
 
+  testWidgets('Manual Library Add still works on a public playlist',
+      (tester) async {
+    final http = await _pump(tester, empty: false, isPublic: true);
+    await tester.tap(find.byKey(const ValueKey('playlist_add_tracks_action')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(addTracksRowKey(103)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(addTracksConfirmKey));
+    await tester.pumpAndSettle();
+    final write = http.requests.singleWhere((call) => call.method == 'POST');
+    expect(write.uri.path, '/api/v1/playlists/7/tracks');
+    expect(http.ids, [101, 102, 103]);
+    expect(find.text('Harbour recording 103'), findsOneWidget);
+  }, variant: _macOS);
+
   testWidgets('Song radio admits a single Add until the authoritative reload',
       (tester) async {
     final http = await _pump(tester, empty: false);
@@ -533,11 +548,11 @@ void main() {
     stale();
     await tester.pumpAndSettle();
     expect(http.ids, [101, 102, 104]);
-    expect(http.requests.last.uri.path, '/api/v1/playlists/7/tracks');
+    expect(http.requests.last.uri.path, '/api/v1/playlists/7/private-tracks');
     http.holdAdd!.complete();
     await tester.pumpAndSettle();
     expect(find.text('Harbour recording 104'), findsOneWidget);
-    expect(http.requests.where((r) => r.uri.path.endsWith('/tracks')),
+    expect(http.requests.where((r) => r.uri.path.endsWith('/private-tracks')),
         hasLength(1));
     await tester.tap(find.text('Song radio'));
     await tester.pumpAndSettle();
@@ -969,6 +984,7 @@ Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
     {double width = 960,
     double scale = 1,
     bool empty = true,
+    bool isPublic = false,
     bool djModeEnabled = true,
     Map<int, int?> durations = const {},
     String name = 'Night ferry',
@@ -981,7 +997,8 @@ Future<PlaylistFixtureHttp> _pump(WidgetTester tester,
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
   final http = PlaylistFixtureHttp(
-      empty: empty, name: name, durationOverrides: durations);
+      empty: empty, name: name, durationOverrides: durations)
+    ..isPublic = isPublic;
   HttpOverrides.global = http;
   final playback = _Playback();
   final downloads = _Downloads();
@@ -1163,8 +1180,10 @@ class PlaylistFixtureHttp extends HttpOverrides {
   String name;
   final requests = <PlaylistFixtureCall>[];
   final List<int> ids;
+  bool isPublic = false;
   Map<String, Object> get playlist => {
         'id': 7,
+        'isPublic': isPublic,
         'name': name,
         'description': 'Field recordings and late-night sessions',
         'track_count': ids.length,
@@ -1258,7 +1277,8 @@ class PlaylistFixtureHttp extends HttpOverrides {
       return holdRemove?.future.then((_) => result) ?? result;
     }
     if (call.method == 'POST' &&
-        call.uri.path == '/api/v1/playlists/7/tracks') {
+        (call.uri.path == '/api/v1/playlists/7/tracks' ||
+            call.uri.path == '/api/v1/playlists/7/private-tracks')) {
       final added = List<int>.from(jsonDecode(call.body)['trackIds'] as List);
       ids.addAll(added);
       final result = {'added': added, 'skipped': <int>[], 'playlist': playlist};
