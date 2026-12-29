@@ -102,6 +102,9 @@ run_client() {
     cd "$ROOT/client"
     flutter pub get
     check_client_sources
+    if [ "$(uname -s)" = Darwin ]; then
+      python3 -B test/macos/check_takeout.py
+    fi
     if [ -n "${FLUTTER_TEST_ARGS:-}" ]; then
       # shellcheck disable=SC2206
       extra_args=(${FLUTTER_TEST_ARGS})

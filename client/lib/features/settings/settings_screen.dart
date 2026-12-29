@@ -11,6 +11,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/auth/auth_state.dart' as session_auth;
 import '../../core/api/api_client.dart';
+import '../../core/api/catalog_api.dart';
+import '../../core/discovery/takeout.dart';
 import '../../core/cache/playback_cache_manager.dart';
 import '../../core/download/download_state.dart';
 import '../../core/commands/app_command.dart';
@@ -20,6 +22,7 @@ import '../../core/providers/settings_provider.dart';
 import '../dj/dj_deck_copy.dart';
 import '../../shared/formatters/byte_formatter.dart';
 import 'listening_history_screen.dart';
+import 'youtube_music_screen.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -127,6 +130,21 @@ class _AccountSection extends ConsumerWidget {
               MaterialPageRoute(builder: (_) => const ListeningHistoryScreen()),
             ),
           ),
+          if (supportsTakeout && authState.isAuthenticated)
+            ListTile(
+              leading: const Icon(Icons.library_music_outlined),
+              title: const Text('YouTube Music'),
+              subtitle:
+                  const Text('Import or manage Google Takeout preferences'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                final client = legacy_provider.Provider.of<ApiClient>(context,
+                    listen: false);
+                final discover =
+                    await openMusicPreferences(context, CatalogApi(client));
+                if (context.mounted && discover) context.go('/search');
+              },
+            ),
         ] else
           ListTile(
             leading: const Icon(Icons.login),

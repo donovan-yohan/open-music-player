@@ -11,6 +11,7 @@ class SongRadioPanel extends StatefulWidget {
       {super.key,
       required this.tracks,
       required this.radio,
+      required this.initialMode,
       required this.stillCurrent,
       required this.adding,
       required this.onAdd});
@@ -19,14 +20,15 @@ class SongRadioPanel extends StatefulWidget {
   final RadioRecommendations radio;
   final bool Function() stillCurrent;
   final int? adding;
-  final ValueChanged<int> onAdd;
+  final SongRadioMode initialMode;
+  final void Function(int id, SongRadioMode mode) onAdd;
 
   @override
   State<SongRadioPanel> createState() => _SongRadioPanelState();
 }
 
 class _SongRadioPanelState extends State<SongRadioPanel> {
-  var _mode = SongRadioMode.playlist;
+  late SongRadioMode _mode;
   int _request = 0;
   final _hidden = <int>{};
   late Future<List<RadioSuggestion>> _results;
@@ -34,7 +36,7 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
   @override
   void initState() {
     super.initState();
-    _load(_mode);
+    _load(widget.initialMode);
   }
 
   bool _current(int request) =>
@@ -172,7 +174,7 @@ class _SongRadioPanelState extends State<SongRadioPanel> {
     final VoidCallback? add = widget.adding == null
         ? () {
             if (_current(request) && !_hidden.contains(row.id)) {
-              widget.onAdd(row.id);
+              widget.onAdd(row.id, _mode);
             }
           }
         : null;

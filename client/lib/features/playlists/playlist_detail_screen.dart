@@ -20,6 +20,7 @@ import '../../core/services/library_service.dart';
 import '../../core/services/playlist_service.dart';
 import '../../core/api/api_client.dart';
 import '../../core/api/catalog_api.dart';
+import '../../core/discovery/takeout.dart';
 import 'catalog_suggestions.dart';
 import '../../core/api/radio_recommendations.dart';
 import '../../models/mix_plan.dart';
@@ -145,7 +146,7 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
       widget.screen.playlistService ?? PlaylistService(api: _api);
   late AuthSessionScope _detailScope;
   int _loadGeneration = 0;
-  Playlist? _radioPlaylist;
+  ({Playlist playlist, SongRadioMode initialMode})? _radioVisit;
   CatalogPlaylist? _suggestions;
   Object? _suggestionsVisit;
   int? _addingRadioTrack;
@@ -530,11 +531,11 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     return fadeOut == stale.overlapMs;
   }
 
-  Future<void> _loadPlaylist() async {
+  Future<void> _loadPlaylist({int? continueMixFrom}) async {
     final generation = ++_loadGeneration;
     final scope = _detailScope = _api.captureRequestAuthSession();
     setState(() {
-      _radioPlaylist = null;
+      _radioVisit = null;
       _suggestionsVisit = null;
       _suggestions = null;
       _isLoading = true;
@@ -560,6 +561,16 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     setState(() {
       if (playlist != null || !scope.isCurrent) {
         _playlist = playlist;
+        // Never assume an accepted Add is still the last track after a
+        // concurrent edit. Only a fresh read can anchor the next transition.
+        if (continueMixFrom != null &&
+            playlist != null &&
+            playlist.id == _playlistId &&
+            playlist.canManage &&
+            !playlist.isPublic &&
+            playlist.tracks?.lastOrNull?.id == continueMixFrom) {
+          _radioVisit = (playlist: playlist, initialMode: SongRadioMode.mix);
+        }
         _mixEnabled = false;
         _mixPlan = null;
       }
@@ -759,7 +770,9 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
   /// match and a library pick surface the backend's added/skipped report —
   /// and reload the list behind it — identically.
   Future<void> _addTracksToPlaylist(List<int> trackIds,
-      {bool undo = false}) async {
+      {bool undo = false,
+      bool privateOnly = false,
+      bool Function()? continueMix}) async {
     final scope = _detailScope;
     // Radio admission requires the exact snapshot. Once sent, the write still
     // needs a readback after a reorder or edit replaces that snapshot.
@@ -769,15 +782,23 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     final messenger = ScaffoldMessenger.of(context);
     final playlistName = _playlistDisplayName;
     try {
-      final result = await _api.inAuthSession(
-          scope, () => _playlistService.addTracks(_playlistId, trackIds));
+      final add = privateOnly
+          ? _playlistService.addPrivateTracks
+          : _playlistService.addTracks;
+      final result =
+          await _api.inAuthSession(scope, () => add(_playlistId, trackIds));
       if (!current()) return;
       if (!undo || (result.hasSkipped && !result.hasAdded)) {
         messenger.showSnackBar(
           AppSnackBar(content: Text(result.feedbackMessage(playlistName))),
         );
       }
-      await _loadPlaylist();
+      final resume = continueMix?.call() == true &&
+          trackIds.length == 1 &&
+          result.added.length == 1 &&
+          result.added.single == trackIds.single &&
+          !result.hasSkipped;
+      await _loadPlaylist(continueMixFrom: resume ? trackIds.single : null);
     } catch (_) {
       if (!current()) return;
       messenger.showSnackBar(
@@ -1440,13 +1461,29 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
         identical(_playlist, playlist) &&
         playlist.id == _playlistId &&
         identical(scope, _detailScope);
-    bool radioOpen() => ownsPlaylist() && identical(_radioPlaylist, playlist);
+    bool radioOpen() =>
+        ownsPlaylist() && identical(_radioVisit?.playlist, playlist);
     final suggestions = _suggestions;
     final open = suggestions != null &&
         suggestions.isCurrent &&
         identical(suggestions.playlist, playlist);
     bool ownsSuggestions() =>
         ownsPlaylist() && identical(_suggestions, suggestions) && open;
+    final starting = supportsTakeout && playlist.tracks?.isEmpty == true;
+    Future<void> addSuggestion(int id, bool Function() current,
+        {SongRadioMode? mode}) async {
+      if (!current() || _addingRadioTrack != null) return;
+      setState(() => _addingRadioTrack = id);
+      try {
+        await _addTracksToPlaylist([id],
+            privateOnly: true,
+            continueMix:
+                supportsTakeout && mode == SongRadioMode.mix ? current : null);
+      } finally {
+        if (mounted) setState(() => _addingRadioTrack = null);
+      }
+    }
+
     final theme = Theme.of(context);
     final desktop = MediaQuery.sizeOf(context).width >= 960;
     final utilities = <Widget>[
@@ -1464,13 +1501,18 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
                       setState(() {
                         _suggestionsVisit = null;
                         _suggestions = null;
-                        _radioPlaylist = radioOpen() ? null : playlist;
+                        _radioVisit = radioOpen()
+                            ? null
+                            : (
+                                playlist: playlist,
+                                initialMode: SongRadioMode.playlist
+                              );
                       });
                     }
                   },
             icon: Icon(radioOpen() ? Icons.close : Icons.sensors),
             label: const Text('Song radio')),
-      if (_hasPlayableTracks &&
+      if ((_hasPlayableTracks || starting) &&
           ownsPlaylist() &&
           playlist.canManage &&
           !playlist.isPublic)
@@ -1480,7 +1522,7 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
                 : () {
                     if (!ownsPlaylist()) return;
                     setState(() {
-                      _radioPlaylist = null;
+                      _radioVisit = null;
                       if (open) {
                         _suggestionsVisit = null;
                         _suggestions = null;
@@ -1492,7 +1534,7 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
                     });
                   },
             icon: Icon(open ? Icons.close : Icons.playlist_add),
-            label: const Text('Similar songs')),
+            label: Text(starting ? 'Recommended songs' : 'Similar songs')),
     ];
     final content = Padding(
       padding: const EdgeInsets.all(16),
@@ -1574,6 +1616,8 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
             key: ObjectKey(_suggestionsVisit),
             api: CatalogApi(_api),
             target: suggestions,
+            onStart:
+                starting ? (id) => addSuggestion(id, ownsSuggestions) : null,
             onAdded: (result) {
               final updated = result.playlist;
               if (updated == null ||
@@ -1583,8 +1627,13 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
               }
               setState(() {
                 _playlist = updated;
-                _suggestions =
-                    _suggestionsFor(updated, scope, _suggestionsVisit!);
+                if (starting) {
+                  _suggestions = null;
+                  _suggestionsVisit = null;
+                } else {
+                  _suggestions =
+                      _suggestionsFor(updated, scope, _suggestionsVisit!);
+                }
                 _mixEnabled = false;
                 _mixPlan = null;
               });
@@ -1594,17 +1643,10 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
             key: ObjectKey(playlist),
             tracks: playlist.tracks!,
             radio: RadioRecommendations(_api),
+            initialMode: _radioVisit!.initialMode,
             stillCurrent: radioOpen,
             adding: _addingRadioTrack,
-            onAdd: (id) async {
-              if (!radioOpen() || _addingRadioTrack != null) return;
-              setState(() => _addingRadioTrack = id);
-              try {
-                await _addTracksToPlaylist([id]);
-              } finally {
-                if (mounted) setState(() => _addingRadioTrack = null);
-              }
-            }),
+            onAdd: (id, mode) => addSuggestion(id, radioOpen, mode: mode)),
     ]);
     return SliverToBoxAdapter(
       child: desktop
@@ -1626,6 +1668,10 @@ class _PlaylistDetailScreenState extends State<_PlaylistDetail> {
     final tracks = _playlist!.tracks ?? [];
 
     if (tracks.isEmpty) {
+      if (_suggestions?.isCurrent == true &&
+          identical(_suggestions?.playlist, _playlist)) {
+        return const SliverToBoxAdapter(child: SizedBox.shrink());
+      }
       return SliverFillRemaining(
         hasScrollBody: false,
         child: Center(
