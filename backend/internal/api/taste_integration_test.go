@@ -89,6 +89,23 @@ func TestTasteImportAccountBoundary(t *testing.T) {
 	f.count(`taste_profiles WHERE user_id=$1`, 0, f.account)
 }
 
+func TestTasteRemovalFencesAnUnpublishedFirstImport(t *testing.T) {
+	f := newCatalogFixture(t, CatalogOptions{})
+	before := profileOf(t, f, f.account, nil)
+	removed := profileOf(t, f, f.account, map[string]any{"revision": before.Revision, "remove": true})
+	if removed.Songs != 0 || removed.Revision == before.Revision || uuid.Validate(removed.Revision) != nil {
+		t.Fatalf("removal did not retire the first review: %+v", removed)
+	}
+	const delayed = `{"revision":"none","songs":[{"artist":"Glass Piers","title":"Paper","weight":50}]}`
+	tasteRequest(t, f, f.account, tastePath, delayed, 409)
+	if p := profileOf(t, f, f.account, nil); p.Revision != removed.Revision || p.Songs != 0 {
+		t.Fatal(p)
+	}
+	if p := profileOf(t, f, f.account, strings.Replace(delayed, "none", removed.Revision, 1)); p.Songs != 1 {
+		t.Fatal(p)
+	}
+}
+
 func TestTasteImportRejectsRawOrAmbiguousInput(t *testing.T) {
 	f := newCatalogFixture(t, CatalogOptions{})
 	const song = `{"artist":"Pines","title":"Train","weight":8}`
