@@ -139,7 +139,8 @@ func (c *Client) Search(ctx context.Context, song catalog.Record) (items []Listi
 	defer cancel()
 	id := uuid.NewString()
 	body, _ := json.Marshal(map[string]any{
-		"id": id, "searchText": query, "searchTimeout": 5,
+		// slskd 0.26.2 passes this value to Soulseek.NET in milliseconds.
+		"id": id, "searchText": query, "searchTimeout": (5 * time.Second).Milliseconds(),
 		"responseLimit": responseLimit, "fileLimit": fileLimit,
 	})
 	own := "/" + id

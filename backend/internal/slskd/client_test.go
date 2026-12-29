@@ -89,7 +89,7 @@ func (d *daemon) client(t *testing.T) *Client {
 			d.id, _ = body["id"].(string)
 			id, err := uuid.Parse(d.id)
 			if err != nil || id.Version() != 4 || len(body) != 5 || body["searchText"] != "Tést Band One Song" ||
-				body["searchTimeout"] != float64(5) || body["fileLimit"] != float64(200) || body["responseLimit"] != float64(50) {
+				body["searchTimeout"] != float64(5000) || body["fileLimit"] != float64(200) || body["responseLimit"] != float64(50) {
 				t.Error("unexpected search payload")
 			}
 		} else {
