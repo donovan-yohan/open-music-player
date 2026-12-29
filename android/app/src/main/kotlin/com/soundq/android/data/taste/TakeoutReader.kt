@@ -69,7 +69,8 @@ private class Records(val now: Instant, val current: () -> Boolean) {
         var recent = false
         fun weighted(): TasteSong {
             val base = if (saved) 60 else 20
-            return TasteSong(artist, title, base + minOf(plays, 9) * 4 + if (recent) 4 else 0)
+            val weight = base + plays * 4 + if (recent) 4 else 0
+            return TasteSong(artist, title, weight.coerceAtMost(100))
         }
     }
 

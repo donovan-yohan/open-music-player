@@ -116,6 +116,14 @@ object TakeoutChecks {
         val draft = TakeoutReader.read(zip("watch-history.json" to plays, "library.csv" to many).inputStream(), now)
         assertEquals(TasteSong("A", "T999", 100), draft.songs.first())
         assertEquals(2, draft.omitted)
+
+        val repeats = (10..20).joinToString(",", "[", "]") {
+            watch.replace("2026", "2020").replace("00:00:00", "00:00:$it")
+        }
+        val history = TakeoutReader.read(zip("watch-history.json" to repeats, "library.csv" to many).inputStream(), now)
+        assertEquals(TasteSong("Blue", "Silver", 64), history.songs.first())
+        assertEquals(2048, history.songs.size)
+        assertEquals(3, history.omitted)
     }
 
     fun mixedArchive() {
