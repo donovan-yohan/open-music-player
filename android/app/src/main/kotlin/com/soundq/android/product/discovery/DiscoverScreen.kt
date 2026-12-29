@@ -43,7 +43,7 @@ private fun duration(ms:Long):String=if(ms<=0)"Duration unavailable" else format
 // The indexed path issues one local rank read, not the legacy provider batch.
 internal const val CATALOG_TYPING_PAUSE_MS = 50L
 
-@Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean) {
+@Composable internal fun DiscoverScreen(model:ProductViewModel,view:DiscoveryView?,intake:com.soundq.android.data.imports.ImportView?,onImports:()->Unit,onAccount:()->Unit,onAcquisition:()->Unit,onTaste:()->Unit,radarArtworkRoot:RadarArtworkRoute,radarVisible:()->Boolean) {
     val repository=model.graph.discovery
     DisposableEffect(view,intake){onDispose {view?.let(repository::close);intake?.let(model.graph.imports::close)}}
     val state by repository.state.collectAsStateWithLifecycle()
@@ -157,10 +157,16 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
     }
     val editingSearch = queryFocused && keyboardVisible && !showRadarCollection
+    val personal = if (view != null && radarShown && radarActive &&
+        !showRadarCollection && !podcastsOnly && catalogDetails == null && entityDetails == null) {
+        rememberPersonalShelves(model, view, state.draft, radarArtworkRoot) {
+            radarVisible() && !radarCollection && !podcastsOnly && entityDetails == null && catalogDetails == null
+        }
+    } else null
     val picked = selection
     if (view != null && picked != null) {
         fun dismiss() { if (selection === picked) selection = null }
-        LaunchedEffect(picked, state.draft, radar.releases) { if (!picked.current()) dismiss() }
+        LaunchedEffect(picked, state.draft, radar.releases, personal) { if (!picked.current()) dismiss() }
         if (picked.entry.kind == DiscoveryResultType.Song) {
             key(picked, radarArtworkRoot) {
                 val target = remember(picked, radarArtworkRoot) {
@@ -325,9 +331,22 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
         }
 
         if(shown.draft.text.isBlank()) {
+            if (personal != null && indexRows != null && view != null) {
+                personalShelves(personal, indexRows, active = { selection == null && radarVisible() }, settings = onTaste,
+                    sources = { song, valid ->
+                        indexRows.clear(); rows.renew(); focus.clearFocus()
+                        selection = CatalogSelection(song, false, valid)
+                    }, find = { song ->
+                        indexRows.clear()
+                        val query = listOf(song.artist, song.title, song.version).filter(String::isNotBlank).joinToString(" ")
+                        editor = TextFieldValue(query)
+                        search()
+                    })
+            }
             if(!showRadarCollection)item {
                 val openAll={changeRadarCollection(true);focus.clearFocus()}
-                SoundQSectionHeading("New releases",onClick=openAll.takeIf {(visibleRadarPage!=null||radar.releases!=null)&&!radar.stale&&radar.phase==RadarPhase.Ready})
+                val canBrowse = visibleRadarPage != null || !radar.releases?.results.isNullOrEmpty()
+                SoundQSectionHeading("New releases", onClick = openAll.takeIf { canBrowse && !radar.stale && radar.phase == RadarPhase.Ready })
             }
             when(radar.phase) {
                 RadarPhase.Held->discoverHeader {Text("Search music",style=SoundQ.typography.body)}
@@ -337,7 +356,7 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
             }
             if(radar.stale)discoverHeader {SoundQFeedback("Releases need refreshing",FeedbackKind.Notice,action="Refresh",onAction={view?.let {model.loadReleaseRadar(it,true)}})}
             radar.releases?.takeIf { view?.let(repository::current) == true }?.let { page ->
-                if (page.results.isEmpty() && radar.phase == RadarPhase.Ready) item { CatalogNotice("No new releases") }
+                if (page.results.isEmpty() && radar.phase == RadarPhase.Ready) item { CatalogNotice("No new albums") }
                 items(if (showRadarCollection) page.results else page.results.take(5), key = { it.key }) { result(it, page) }
                 if (!showRadarCollection && page.results.isNotEmpty()) item {
                     SoundQListActionRow("View all", { changeRadarCollection(true); focus.clearFocus() },
@@ -372,6 +391,11 @@ internal const val CATALOG_TYPING_PAUSE_MS = 50L
                 if(!showRadarCollection&&page.songs.isNotEmpty())item {
                     SoundQListActionRow("View all",{changeRadarCollection(true);focus.clearFocus()},enabled=view!=null&&!radar.stale&&radar.phase==RadarPhase.Ready,description="View all New releases")
                 }
+            }
+            if (personal?.result?.status == PicksStatus.NoProfile) item {
+                SoundQListActionRow("Import YouTube Music", {
+                    if (personal.visit.current() && radarVisible() && selection == null) onTaste()
+                })
             }
         }
         shown.results?.let {results->

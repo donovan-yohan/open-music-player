@@ -22,6 +22,8 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
     val radar:StateFlow<RadarState> = radarMutable
     private val radarInvalidationMutable=MutableStateFlow(0L)
     val radarInvalidation:StateFlow<Long> = radarInvalidationMutable
+    private val personalInvalidationMutable = MutableStateFlow(0L)
+    internal val personalInvalidation: StateFlow<Long> = personalInvalidationMutable
     private var radarRead:RadarRead?=null
     private var radarLanding:RadarLanding?=null
     private var radarVisitRead:DiscoveryView?=null
@@ -609,6 +611,7 @@ class DiscoveryRepository(private val session:AccountSession,private val api:Sou
         libraryChanged()
     }
     @Synchronized fun libraryChanged() {
+        personalInvalidationMutable.value++
         // Public album releases are independent of personal membership.
         if (radarMutable.value.releases != null) return
         cancelRadar()

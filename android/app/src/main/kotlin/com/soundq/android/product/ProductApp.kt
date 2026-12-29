@@ -348,6 +348,10 @@ import com.soundq.android.product.preferences.*
                             // Downloads belong to an account or offline session; without one, Account opens instead of an empty page.
                             onDownloads={if(model.graph.session.capture()==null)openAccount() else settingsDestination("Downloads")},
                             onHistory={settingsDestination("History")},
+                            onDiscover={
+                                model.graph.discovery.retire()
+                                if(destination=="Discover")closeSettings() else settingsDestination("Discover")
+                            },
                             onTool=::openTool,
                             onSignedOut={orderActions?.close();closeQueueSave();importView?.let(model.graph.imports::close);importView=null;panel=null;settingsRoutes=listOf(SettingsRoute.Root).encode()},
                             onGallery=if(BuildConfig.DEBUG&&auth is AuthState.SignedIn){{gallery=true}}else null),
@@ -405,7 +409,9 @@ import com.soundq.android.product.preferences.*
                         val scope=remember(accountVersion){model.graph.session.capture()}
                         scope?.let {com.soundq.android.product.offline.DownloadsScreen(model,downloads,it,{if(!returnToSettings())navigate("Library")})}
                     } else if(destination=="Discover") Box(Modifier.weight(1f).fillMaxWidth()) {
-                        com.soundq.android.product.discovery.DiscoverScreen(model,discoveryView,discoveryIntake,{openImports()},{openSettings()},{navigate("Acquisition")},radarArtworkRoot=radarArtworkRoot,radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery})
+                        com.soundq.android.product.discovery.DiscoverScreen(model,discoveryView,discoveryIntake,{openImports()},{openSettings()},{navigate("Acquisition")},
+                            onTaste = { openSettings(listOf(SettingsRoute.YouTubeMusic)) }, radarArtworkRoot=radarArtworkRoot,
+                            radarVisible={destination=="Discover"&&importView==null&&panel==null&&picker==null&&detailsRoute==null&&settingsRoutes.isEmpty()&&!gallery})
                         com.soundq.android.product.imports.SourceImportOptions(model,discoveryIntake)
                     } else if(destination in listOf("Home","History")) Box(Modifier.weight(1f).fillMaxWidth()) {
                         HomeDestinationScreen(model,route,{navigate("Library")},{openSettings()},revealOwner,onHistory={navigate("History")})

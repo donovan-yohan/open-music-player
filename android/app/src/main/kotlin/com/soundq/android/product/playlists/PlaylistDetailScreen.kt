@@ -173,7 +173,16 @@ private fun transitionLabel(t:kotlinx.serialization.json.JsonObject):String {
                 if (detail.tracks.isNotEmpty() && !QueuePolicy.acceptsContext(detail.tracks.size)) PlaylistDetailHeader {
                     SoundQFeedback("Playback unavailable", FeedbackKind.Error, QueuePolicy.CONTEXT_LIMIT_MESSAGE)
                 }
-                if (detail.tracks.isEmpty()) PlaylistDetailHeader { SoundQFeedback("No tracks yet", FeedbackKind.Empty) }
+                if (detail.tracks.isEmpty()) PlaylistDetailHeader {
+                    if (suggestions != null && actions != null && target != null && target.detail === detail &&
+                        detail.canManage && !target.playlist.draft.isPublic) {
+                        SoundQFeedback("No tracks yet", FeedbackKind.Empty, action = "Recommended songs") {
+                            if (lifetime.current() && actions.ownsMenu(target) && actions.capture()?.detail === detail && !gesture.cancel()) {
+                                revealOwner.close(); similar = target
+                            }
+                        }
+                    } else SoundQFeedback("No tracks yet", FeedbackKind.Empty)
+                }
                 if (detail.playlist.draft.description.isNotBlank()) PlaylistDetailHeader { Text(detail.playlist.draft.description) }
                 if(blend.loading)PlaylistDetailHeader {Box(Modifier.semantics {liveRegion=LiveRegionMode.Polite}) {SoundQFeedback("Preparing Blend",FeedbackKind.Loading)}}
                 blend.notice?.let {notice->PlaylistDetailHeader {Box(Modifier.semantics {liveRegion=LiveRegionMode.Polite}) {SoundQFeedback("Blend",FeedbackKind.Empty,notice)}}}
