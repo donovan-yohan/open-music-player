@@ -114,7 +114,8 @@ func (i Index) Affinity(artist, title string) int {
 	if !ok {
 		return 0
 	}
-	return min(100, i.Artists[n].Strength/2+i.known[[2]string{name, Key(title)}]/2)
+	// Zero is reserved for an unrelated artist, even at the minimum weight.
+	return max(1, min(100, i.Artists[n].Strength/2+i.known[[2]string{name, Key(title)}]/2))
 }
 
 func (p Profile) Summary() Summary {

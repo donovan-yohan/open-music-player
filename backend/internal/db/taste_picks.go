@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/openmusicplayer/backend/internal/catalog"
 	"github.com/openmusicplayer/backend/internal/taste"
 )
+
+const maxSeedRecordings = 8
 
 // Resolve one representative song per artist. Folded keys narrow the search;
 // only exact titles and credits count. Don't pick an edition when several fit.
@@ -24,16 +27,18 @@ func tasteSeeds(ctx context.Context, tx *sql.Tx, index taste.Index, excluded, bl
 		name, _ := (catalog.Record{Identity: catalog.Identity{Title: a.Sample.Artist}}).Keys()
 		titles = append(titles, title)
 		names = append(names, name)
-		credits = append(credits, a.Sample.Artist)
+		credits = append(credits, taste.Key(a.Sample.Artist))
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT a.n-1,m.record FROM unnest($1::text[],$2::text[],$3::text[]) WITH ORDINALITY a(title,name,credit,n)
  CROSS JOIN LATERAL (
   (SELECT record FROM catalog_entries WHERE kind='song' AND title_key=a.title
-    AND lower(record->>'artist')=lower(a.credit) ORDER BY weight DESC,mbid LIMIT 9)
+    AND lower(normalize(btrim(regexp_replace(record->>'artist',
+      '[[:space:]\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+',' ','g'))))=a.credit
+    ORDER BY weight DESC,mbid LIMIT $4)
   UNION ALL (SELECT record FROM catalog_entries WHERE kind='artist' AND title_key=a.name ORDER BY weight DESC,mbid LIMIT 2)
- ) m`, pq.Array(titles), pq.Array(names), pq.Array(credits))
+ ) m`, pq.Array(titles), pq.Array(names), pq.Array(credits), maxSeedRecordings+1)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query taste seeds: %w", err)
 	}
 	defer rows.Close()
 	matches := make([][]catalog.Record, len(artists))
@@ -42,15 +47,15 @@ func tasteSeeds(ctx context.Context, tx *sql.Tx, index taste.Index, excluded, bl
 		var raw []byte
 		var rec catalog.Record
 		if err = rows.Scan(&n, &raw); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan taste seed: %w", err)
 		}
 		if err = json.Unmarshal(raw, &rec); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decode taste seed: %w", err)
 		}
 		matches[n] = append(matches[n], rec)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read taste seeds: %w", err)
 	}
 	var seeds []catalog.Seed
 	for n, records := range matches {
@@ -67,10 +72,18 @@ func tasteSeeds(ctx context.Context, tx *sql.Tx, index taste.Index, excluded, bl
 
 func resolveTasteSeed(sample taste.Song, records []catalog.Record) (catalog.Seed, bool) {
 	var artists, songs []catalog.Record
+	var recordings int
 	for _, r := range records {
 		if r.Kind == catalog.Artist {
 			artists = append(artists, r)
-		} else if taste.Key(r.Title) == taste.Key(sample.Title) && taste.Key(r.Artist) == taste.Key(sample.Artist) {
+			continue
+		}
+		// A punctuation variant can take the last slot ahead of a namesake.
+		recordings++
+		if recordings > maxSeedRecordings {
+			return catalog.Seed{}, false
+		}
+		if taste.Key(r.Title) == taste.Key(sample.Title) && taste.Key(r.Artist) == taste.Key(sample.Artist) {
 			songs = append(songs, r)
 		}
 	}
@@ -80,7 +93,7 @@ func resolveTasteSeed(sample taste.Song, records []catalog.Record) (catalog.Seed
 			return catalog.Seed{}, false
 		}
 		return artistOnlySeed(artists[0].MBID, sample.Artist), true
-	case len(songs) >= 9 || len(songs[0].ArtistMBIDs) != 1:
+	case len(songs[0].ArtistMBIDs) != 1:
 		return catalog.Seed{}, false
 	case len(songs) == 1 && songs[0].Version == "":
 		return catalog.Seed{Record: songs[0]}, true
@@ -113,14 +126,14 @@ func (r *CatalogRepository) TastePicks(ctx context.Context, user uuid.UUID, revi
 		index := p.Index()
 		excluded, blocked, err := recommendationFilters(ctx, tx, user)
 		if err != nil {
-			return err
+			return fmt.Errorf("load taste filters: %w", err)
 		}
 		seeds, err := tasteSeeds(ctx, tx, index, excluded, blocked)
 		if err != nil || len(seeds) == 0 {
 			return err
 		}
 		if err = expandCatalogSeeds(ctx, tx, seeds, algorithm); err != nil {
-			return err
+			return fmt.Errorf("expand taste seeds: %w", err)
 		}
 		artists, recordings, groups := []string{}, []string{}, []string{}
 		for _, s := range seeds {
@@ -147,14 +160,17 @@ func (r *CatalogRepository) TastePicks(ctx context.Context, user uuid.UUID, revi
  ) SELECT `+catalogHitColumns+` FROM shortlist s JOIN catalog_entries e ON e.kind='song' AND e.mbid=s.mbid `+catalogAvailability,
 			user, pq.Array(artists), pq.Array(recordings), pq.Array(groups), pq.Array(excluded), pq.Array(blocked), now.Format(time.DateOnly), now.AddDate(0, 0, 1-taste.ReleaseDays).Format(time.DateOnly))
 		if err != nil {
-			return err
+			return fmt.Errorf("query personal picks: %w", err)
 		}
 		hits, err := readHits(rows)
 		if err != nil {
-			return err
+			return fmt.Errorf("read personal picks: %w", err)
 		}
 		picks = index.Rank(revision, "catalog", now, seeds, hits)
 		return nil
 	})
-	return picks, err
+	if err != nil {
+		return picks, fmt.Errorf("read taste snapshot: %w", err)
+	}
+	return picks, nil
 }

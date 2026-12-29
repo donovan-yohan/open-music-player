@@ -113,10 +113,15 @@ func (c *Client) localEnrichmentTransport() http.RoundTripper {
 	return c.localTransport
 }
 
+type recordingWindow struct {
+	limit           int
+	requireComplete bool
+}
+
 // SearchLocalEnrichment performs one private recording search. It deliberately
 // never enters the public Redis cache, retry logger, or coalesced flights.
 func (c *Client) SearchLocalEnrichment(ctx context.Context, title, artist string) ([]LocalRecording, error) {
-	return c.privateRecordings(ctx, recordingTerms(title, artist), localEnrichmentLimit, nil)
+	return c.privateRecordings(ctx, recordingTerms(title, artist), recordingWindow{limit: localEnrichmentLimit}, nil)
 }
 
 func recordingTerms(title, artist string) string {
@@ -131,7 +136,8 @@ func (c *Client) SearchTasteMatch(ctx context.Context, title, artist string, adm
 	if admit == nil || title == "" || artist == "" {
 		return nil, ErrLocalEnrichmentUnavailable
 	}
-	return c.privateRecordings(ctx, recordingTerms(title, artist), localEnrichmentLimit, admit)
+	window := recordingWindow{limit: localEnrichmentLimit, requireComplete: true}
+	return c.privateRecordings(ctx, recordingTerms(title, artist), window, admit)
 }
 
 // Artist combinations can identify a listener too. Keep these reads out of
@@ -151,11 +157,11 @@ func (c *Client) SearchTasteRecordings(ctx context.Context, ids []uuid.UUID, sin
 	if !since.IsZero() {
 		query += " AND firstreleasedate:[" + since.Format(time.DateOnly) + " TO " + through.Format(time.DateOnly) + "]"
 	}
-	return c.privateRecordings(ctx, query, 80, admit)
+	return c.privateRecordings(ctx, query, recordingWindow{limit: 80}, admit)
 }
 
-func (c *Client) privateRecordings(ctx context.Context, query string, limit int, admit func(context.Context) error) ([]LocalRecording, error) {
-	values := url.Values{"query": {query}, "limit": {strconv.Itoa(limit)}, "offset": {"0"}, "fmt": {"json"}}
+func (c *Client) privateRecordings(ctx context.Context, query string, window recordingWindow, admit func(context.Context) error) ([]LocalRecording, error) {
+	values := url.Values{"query": {query}, "limit": {strconv.Itoa(window.limit)}, "offset": {"0"}, "fmt": {"json"}}
 	// Deliberately no GetBody: a nil or rewindable GET body permits Go's
 	// transport to silently resend the URL after a failed pooled connection.
 	// This reader yields zero bytes; it never sends user data as a body.
@@ -198,7 +204,7 @@ func (c *Client) privateRecordings(ctx context.Context, query string, limit int,
 	if resp.StatusCode != http.StatusOK {
 		return nil, localEnrichmentProviderError(ctx)
 	}
-	out, ok := decodeLocalEnrichmentProvider(ctx, resp.Body, limit)
+	out, ok := decodeLocalEnrichmentProvider(ctx, resp.Body, window)
 	if !ok || ctx.Err() != nil {
 		return nil, localEnrichmentProviderError(ctx)
 	}
@@ -207,7 +213,7 @@ func (c *Client) privateRecordings(ctx context.Context, query string, limit int,
 
 // The decoder reads the decompressed body, with a single limit covering even
 // unknown fields and trailing whitespace. Check the row limit before decoding.
-func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader, limit int) ([]LocalRecording, bool) {
+func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader, window recordingWindow) ([]LocalRecording, bool) {
 	bound := &localEnrichmentProviderBody{LimitedReader: io.LimitedReader{R: body, N: localEnrichmentProviderBytes + 1}}
 	dec := json.NewDecoder(bound)
 	dec.UseNumber()
@@ -230,7 +236,7 @@ func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader, limit in
 			if out != nil {
 				return nil, false
 			}
-			out, err = decodeLocalEnrichmentRecordings(ctx, dec, limit)
+			out, err = decodeLocalEnrichmentRecordings(ctx, dec, window.limit)
 			if err != nil {
 				return nil, false
 			}
@@ -245,6 +251,10 @@ func decodeLocalEnrichmentProvider(ctx context.Context, body io.Reader, limit in
 	if end, err := dec.Token(); err != nil || end != json.Delim('}') || count == nil || out == nil ||
 		*count < len(out) || (*count > 0 && len(out) == 0) {
 		return nil, false
+	}
+	// A partial page can offer choices, but cannot establish a unique artist.
+	if window.requireComplete && *count != len(out) {
+		out = nil
 	}
 	_, err := dec.Token()
 	return out, err == io.EOF && bound.N > 0 && !bound.failed
