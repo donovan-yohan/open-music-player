@@ -17,6 +17,12 @@ import com.soundq.android.product.ProductViewModel
 import com.soundq.designsystem.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val snapshotDate = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH).withZone(ZoneOffset.UTC)
+internal val PersonalPicks.indexNotice get() = indexAsOf?.let { "Local index · ${snapshotDate.format(it)}" }
 
 internal class PersonalRead(val stamp: Long) {
     var result by mutableStateOf<PersonalPicks?>(null)
@@ -112,6 +118,7 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
         PicksStatus.Cooldown -> item { CatalogNotice("No recommendations available yet. Check again tomorrow.") }
         PicksStatus.Empty -> item { CatalogNotice("No new matches for your imported music.") }
         PicksStatus.Ready -> {
+            response.indexNotice?.let { notice -> item { CatalogNotice(notice) } }
             val preview = 5
             var explainedAdd = false
             fun shelf(heading: String, list: List<CatalogEntry>, expanded: Boolean, toggle: () -> Unit) {
@@ -127,17 +134,17 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
                     val owned = { current() && (list.indexOf(song) < preview ||
                         if (list === response.songs) shelves.allSongs else shelves.allReleases) }
                     val enabled = { owned() && active() }
-                    val open = { if (enabled()) sources(song, owned) }
-                    val edit by rows.observed
-                    val candidate = rows.action(song, edit)
+                    val edit = if (response.metadataOnly) null else rows.observed.value
                     Row(Modifier.fillMaxWidth().mediaRowBottomRule(), verticalAlignment = Alignment.CenterVertically) {
-                        if (response.online) {
+                        if (response.metadataOnly) {
                             val search = { if (enabled()) find(song) }
                             SoundQMediaRow(song.title, song.artist, false, search, null, Modifier.weight(1f),
                                 supporting = listOf(song.version, song.releaseDate, "Find sources").filter(String::isNotBlank).joinToString(" · "),
                                 activateLabel = "Find sources for ${song.title}")
                             SoundQIconButton(SoundQIcon.Search, "Find sources for ${song.title}", search, outlined = false)
                         } else {
+                            val open = { if (enabled()) sources(song, owned) }
+                            val candidate = rows.action(song, edit)
                             CatalogRow(song, rows, enabled, open, open, reason = true, modifier = Modifier.weight(1f))
                             if (candidate.canSave && candidate.trackId == null) {
                                 SoundQIconButton(SoundQIcon.Plus, "Add ${song.title} to Library", {
@@ -146,7 +153,7 @@ internal fun LazyListScope.personalShelves(shelves: PersonalShelves, rows: Catal
                             }
                         }
                     }
-                    edit?.takeIf { !response.online && it.copy.recording == song.recording }?.let { CatalogNotice(it.message) }
+                    edit?.takeIf { it.copy.recording == song.recording }?.let { CatalogNotice(it.message) }
                 }
                 val label = if (list === response.songs) "recommendations" else "releases"
                 if (list.size > preview) item {
