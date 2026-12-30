@@ -253,7 +253,7 @@ Analysis rows use these lifecycle states:
 - `analyzing`: the analyzer worker has started.
 - `analyzed`: ready for playback, queue, and timeline UI. Mobile clients also accept the public alias `ready`.
 - `failed`: analyzer work failed and can be retried by maintenance repair.
-- `stale`: stored artifacts were invalidated by a newer analyzer/model/source identity and should be repaired asynchronously.
+- `stale`: a newer analyzer/model/source identity invalidated the stored artifacts, or the backend or analyzer stopped before the song finished. The next backend start queues the row again.
 - `unsupported`: the source could not be analyzed.
 
 When an analyzer version or model version changes, backend maintenance marks
@@ -536,5 +536,6 @@ before the user hears a broken transition.
 ## Failure modes
 
 - `415 Unsupported Media Type` or `422 Unprocessable Entity` marks analysis `unsupported`.
-- Other non-2xx responses, network errors, malformed JSON, or missing summaries mark analysis `failed`.
+- Other non-2xx responses, timeouts, malformed JSON, or missing summaries mark analysis `failed`.
+- A backend shutdown, or an analyzer that drops the connection before answering, marks analysis `stale`. Each backend start queues the song at most once. Private imports recover through their own claims and are marked `failed`.
 - Import/share completion is not blocked by analyzer work; analysis runs asynchronously after storage and library insertion.

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +113,7 @@ type fakeAnalysisStore struct {
 	storeResultCh    chan db.AnalysisResult
 	storeResultErr   error
 	failedCount      int
+	interruptedCount int
 	unsupportedCount int
 	closed           bool
 }
@@ -171,6 +174,14 @@ func (s *fakeAnalysisStore) MarkFailed(ctx context.Context, trackID int64, errTe
 	return nil
 }
 
+func (s *fakeAnalysisStore) MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.assertOpenLocked()
+	s.interruptedCount++
+	return nil
+}
+
 func (s *fakeAnalysisStore) MarkUnsupported(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -196,12 +207,12 @@ type delayedRecoveryAnalysisStore struct {
 	delay time.Duration
 }
 
-func (s *delayedRecoveryAnalysisStore) MarkFailed(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
+func (s *delayedRecoveryAnalysisStore) MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
 	timer := time.NewTimer(s.delay)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return s.fakeAnalysisStore.MarkFailed(ctx, trackID, errText, provenance)
+		return s.fakeAnalysisStore.MarkInterrupted(ctx, trackID, errText, provenance)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -225,6 +236,10 @@ func (s *legacyAnalysisStore) StoreResult(ctx context.Context, trackID int64, re
 }
 
 func (s *legacyAnalysisStore) MarkFailed(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
+	return nil
+}
+
+func (s *legacyAnalysisStore) MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
 	return nil
 }
 
@@ -694,10 +709,10 @@ func TestAnalysisWorkerShutdownDeadlineCancelsActiveAndQueuedRows(t *testing.T) 
 		t.Fatalf("Shutdown error = %v, want deadline exceeded", err)
 	}
 	store.mu.Lock()
-	failed := store.failedCount
+	interrupted, failed := store.interruptedCount, store.failedCount
 	store.mu.Unlock()
-	if failed != 2 {
-		t.Fatalf("failed rows = %d, want active and queued rows marked failed", failed)
+	if interrupted != 2 || failed != 0 {
+		t.Fatalf("interrupted/failed rows = %d/%d, want active and queued rows left for startup repair", interrupted, failed)
 	}
 }
 
@@ -736,11 +751,11 @@ func TestAnalysisWorkerShutdownDeadlineSurvivesNonCooperativeAnalyzer(t *testing
 		t.Fatalf("Shutdown took %s, exceeded hard deadline %s", elapsed, shutdownTimeout)
 	}
 	store.mu.Lock()
-	failedBeforeRelease := store.failedCount
+	interruptedBeforeRelease := store.interruptedCount
 	storedBeforeRelease := store.storeResultCount
 	store.mu.Unlock()
-	if failedBeforeRelease != 2 {
-		t.Fatalf("recoverable rows = %d, want active and queued rows", failedBeforeRelease)
+	if interruptedBeforeRelease != 2 {
+		t.Fatalf("recoverable rows = %d, want active and queued rows", interruptedBeforeRelease)
 	}
 	if storedBeforeRelease != 0 {
 		t.Fatalf("stored results before release = %d, want 0", storedBeforeRelease)
@@ -757,8 +772,8 @@ func TestAnalysisWorkerShutdownDeadlineSurvivesNonCooperativeAnalyzer(t *testing
 	if store.storeResultCount != 0 {
 		t.Fatalf("late analyzer result stored %d time(s), want 0", store.storeResultCount)
 	}
-	if store.failedCount != 2 {
-		t.Fatalf("recovery writes = %d, want exactly one per row", store.failedCount)
+	if store.interruptedCount != 2 || store.failedCount != 0 {
+		t.Fatalf("recovery writes = %d interrupted, %d failed; want one interruption per row", store.interruptedCount, store.failedCount)
 	}
 }
 
@@ -796,11 +811,11 @@ func TestAnalysisWorkerShutdownRecoversRowsWithPreExpiredContext(t *testing.T) {
 		t.Fatalf("Shutdown took %s with pre-expired context", elapsed)
 	}
 	store.mu.Lock()
-	failed := store.failedCount
+	interrupted := store.interruptedCount
 	stored := store.storeResultCount
 	store.mu.Unlock()
-	if failed != 2 || stored != 0 {
-		t.Fatalf("recovery state = failed:%d stored:%d, want 2/0", failed, stored)
+	if interrupted != 2 || stored != 0 {
+		t.Fatalf("recovery state = interrupted:%d stored:%d, want 2/0", interrupted, stored)
 	}
 
 	store.closeForTest()
@@ -851,11 +866,11 @@ func TestAnalysisWorkerShutdownRecoveryCanExceedCallerReserve(t *testing.T) {
 		t.Fatalf("Shutdown took %s, exceeded bounded recovery window", elapsed)
 	}
 	baseStore.mu.Lock()
-	failed := baseStore.failedCount
+	interrupted := baseStore.interruptedCount
 	stored := baseStore.storeResultCount
 	baseStore.mu.Unlock()
-	if failed != 2 || stored != 0 {
-		t.Fatalf("recovery state = failed:%d stored:%d, want 2/0", failed, stored)
+	if interrupted != 2 || stored != 0 {
+		t.Fatalf("recovery state = interrupted:%d stored:%d, want 2/0", interrupted, stored)
 	}
 	waitForWaitGroup(t, &processor.analysisTasks, time.Second, "analysis tasks")
 	waitForWaitGroup(t, &processor.analysisWorkers, time.Second, "analysis workers")
@@ -916,10 +931,63 @@ func TestAnalysisWorkerShutdownUnblocksSenderOnFullQueue(t *testing.T) {
 		t.Fatal("full-queue sender remained blocked after shutdown")
 	}
 	store.mu.Lock()
-	failed := store.failedCount
+	interrupted := store.interruptedCount
 	store.mu.Unlock()
-	if failed != analysisQueueSize+1 {
-		t.Fatalf("failed rows = %d, want active plus %d queued rows", failed, analysisQueueSize)
+	if interrupted != analysisQueueSize+1 {
+		t.Fatalf("interrupted rows = %d, want active plus %d queued rows", interrupted, analysisQueueSize)
+	}
+}
+
+func TestRunAnalysisSeparatesLostAnalyzerFromFailedSong(t *testing.T) {
+	drop := func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conn.Close()
+	}
+	for _, tc := range []struct {
+		name        string
+		handler     http.HandlerFunc
+		private     bool
+		interrupted int
+		failed      int
+	}{
+		{name: "analyzer stopped mid-song", handler: drop, interrupted: 1},
+		{name: "analyzer rejected the song", handler: func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "MIR analysis failed", http.StatusInternalServerError)
+		}, failed: 1},
+		{name: "song took too long", handler: func(_ http.ResponseWriter, r *http.Request) {
+			// The server notices the client hanging up only after the body is read.
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}, failed: 1},
+		{name: "private import keeps its own recovery", handler: drop, private: true, failed: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(tc.handler)
+			defer server.Close()
+			client, err := analyzer.NewServiceClient(analyzer.ServiceConfig{
+				Enabled: true, BaseURL: server.URL, Client: &http.Client{Timeout: 200 * time.Millisecond},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &fakeAnalysisStore{}
+			processor := &Processor{analysisRepo: store, analyzerClient: client}
+			req := analyzer.Request{TrackID: 7, StorageKey: "tracks/fixture.mp3"}
+			if tc.private {
+				source := []byte("private fixture")
+				digest := sha256.Sum256(source)
+				processor.storage = &fakeObjectStorage{objects: map[string][]byte{req.StorageKey: source}}
+				req.PrivateSource = &analyzer.PrivateSourceProof{SHA256: hex.EncodeToString(digest[:]), ByteLength: int64(len(source)), Claim: "fixture-claim"}
+			}
+			processor.runAnalysis(req)
+			if store.interruptedCount != tc.interrupted || store.failedCount != tc.failed {
+				t.Fatalf("interrupted/failed = %d/%d, want %d/%d", store.interruptedCount, store.failedCount, tc.interrupted, tc.failed)
+			}
+		})
 	}
 }
 

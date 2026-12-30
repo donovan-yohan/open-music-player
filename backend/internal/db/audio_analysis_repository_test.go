@@ -967,7 +967,7 @@ func TestAnalysisRepositoryRejectsLateResultAfterShutdownRecoveryAgainstPostgres
 	if err := analysisRepo.MarkAnalyzing(ctx, track.ID, provenance); err != nil {
 		t.Fatal(err)
 	}
-	if err := analysisRepo.MarkFailed(ctx, track.ID, "shutdown deadline exceeded", provenance); err != nil {
+	if err := analysisRepo.MarkInterrupted(ctx, track.ID, "shutdown deadline exceeded", provenance); err != nil {
 		t.Fatal(err)
 	}
 	if err := analysisRepo.MarkAnalyzing(ctx, track.ID, provenance); !errors.Is(err, ErrAnalysisResultSuperseded) {
@@ -989,8 +989,25 @@ func TestAnalysisRepositoryRejectsLateResultAfterShutdownRecoveryAgainstPostgres
 	if err != nil {
 		t.Fatal(err)
 	}
-	if analysis.Status != AnalysisStatusFailed || !analysis.Error.Valid || analysis.Error.String != "shutdown deadline exceeded" {
-		t.Fatalf("analysis after late result = status %q error %#v, want recovered failure", analysis.Status, analysis.Error)
+	if analysis.Status != AnalysisStatusStale || !analysis.Error.Valid || analysis.Error.String != "shutdown deadline exceeded" {
+		t.Fatalf("analysis after late result = status %q error %#v, want interrupted work", analysis.Status, analysis.Error)
+	}
+
+	// The next startup selects and claims it without waiting for the lease.
+	candidates, err := trackRepo.GetMaintenanceCandidates(ctx, false, true, 0, 1)
+	if err != nil || len(candidates) != 1 || candidates[0].ID != track.ID {
+		t.Fatalf("startup candidates = %+v, %v; want interrupted track %d", candidates, err, track.ID)
+	}
+	repair, err := analysisRepo.RequestRepairAnalysis(ctx, track.ID, provenance, false, true, 0)
+	if err != nil || !repair.Queued || repair.Status != AnalysisStatusPending {
+		t.Fatalf("startup repair = %+v, %v; want interrupted track requeued", repair, err)
+	}
+	if err := analysisRepo.MarkFailed(ctx, track.ID, "MIR analysis failed", provenance); err != nil {
+		t.Fatal(err)
+	}
+	repair, err = analysisRepo.RequestRepairAnalysis(ctx, track.ID, provenance, false, true, 0)
+	if err != nil || repair.Queued || repair.Status != AnalysisStatusFailed {
+		t.Fatalf("startup repair of a failed song = %+v, %v; want it left alone", repair, err)
 	}
 }
 

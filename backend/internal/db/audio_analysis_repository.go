@@ -592,6 +592,12 @@ func (r *AnalysisRepository) MarkFailed(ctx context.Context, trackID int64, errT
 	return r.markTerminal(ctx, trackID, AnalysisStatusFailed, errText, provenance)
 }
 
+// MarkInterrupted releases work that never got an answer about the song. The
+// startup repair requeues stale rows but leaves failed ones alone.
+func (r *AnalysisRepository) MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
+	return r.markTerminal(ctx, trackID, AnalysisStatusStale, errText, provenance)
+}
+
 func (r *AnalysisRepository) MarkUnsupported(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error {
 	return r.markTerminal(ctx, trackID, AnalysisStatusUnsupported, errText, provenance)
 }

@@ -57,6 +57,7 @@ type AnalysisStore interface {
 	MarkAnalyzing(ctx context.Context, trackID int64, provenance json.RawMessage) error
 	StoreResult(ctx context.Context, trackID int64, result db.AnalysisResult) error
 	MarkFailed(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error
+	MarkInterrupted(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error
 	MarkUnsupported(ctx context.Context, trackID int64, errText string, provenance json.RawMessage) error
 }
 
@@ -1469,9 +1470,21 @@ func (p *Processor) markAnalysisSchedulingFailedWithContext(ctx context.Context,
 		return
 	}
 	provenance, _ := json.Marshal(analysisWorkProvenance(req, "analysis_queue"))
-	if err := p.analysisRepo.MarkFailed(ctx, req.TrackID, scheduleErr.Error(), provenance); err != nil && !errors.Is(err, db.ErrAnalysisResultSuperseded) {
+	if err := p.markAnalysisUnfinished(ctx, req, scheduleErr, scheduleErr.Error(), provenance); err != nil && !errors.Is(err, db.ErrAnalysisResultSuperseded) {
 		log.Printf("Warning: failed to mark unscheduled analysis for track %d failed: %v", req.TrackID, err)
 	}
+}
+
+// markAnalysisUnfinished keeps a restart from looking like a bad song. When
+// this process is stopping or the analyzer dropped the connection, the row goes
+// back to the startup repair. Private imports recover through their own claims.
+func (p *Processor) markAnalysisUnfinished(ctx context.Context, req analyzer.Request, cause error, errText string, provenance json.RawMessage) error {
+	var transport *url.Error
+	analyzerGone := errors.As(cause, &transport) && !transport.Timeout()
+	if req.PrivateSource == nil && (analyzerGone || p.analysisShutdownStarted()) {
+		return p.analysisRepo.MarkInterrupted(ctx, req.TrackID, errText, provenance)
+	}
+	return p.analysisRepo.MarkFailed(ctx, req.TrackID, errText, provenance)
 }
 
 func (p *Processor) runAnalysis(req analyzer.Request) {
@@ -1517,7 +1530,7 @@ func (p *Processor) runAnalysis(req analyzer.Request) {
 			_ = p.analysisRepo.MarkUnsupported(terminalCtx, req.TrackID, errText, provenance)
 			return
 		}
-		_ = p.analysisRepo.MarkFailed(terminalCtx, req.TrackID, errText, provenance)
+		_ = p.markAnalysisUnfinished(terminalCtx, req, err, errText, provenance)
 		return
 	}
 	if err := ctx.Err(); err != nil {
@@ -1526,7 +1539,7 @@ func (p *Processor) runAnalysis(req analyzer.Request) {
 		}
 		terminalCtx, terminalCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer terminalCancel()
-		_ = p.analysisRepo.MarkFailed(terminalCtx, req.TrackID, err.Error(), provenance)
+		_ = p.markAnalysisUnfinished(terminalCtx, req, err, err.Error(), provenance)
 		return
 	}
 	if err := p.analysisRepo.StoreResult(ctx, req.TrackID, db.AnalysisResult{
@@ -1550,6 +1563,12 @@ func (p *Processor) runAnalysis(req analyzer.Request) {
 			log.Printf("Warning: failed to apply analysis genre hint for track %d: %v", req.TrackID, err)
 		}
 	}
+}
+
+func (p *Processor) analysisShutdownStarted() bool {
+	p.analysisMu.Lock()
+	defer p.analysisMu.Unlock()
+	return p.analysisStopping
 }
 
 func (p *Processor) analysisShutdownCanceled() bool {
