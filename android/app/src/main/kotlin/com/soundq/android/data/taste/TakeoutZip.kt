@@ -13,14 +13,26 @@ internal class TakeoutZip : ByteArrayOutputStream() {
     private data class Member(val name: String, val local: Int, val packed: Int, val size: Int, val crc: Long)
 
     fun read(input: InputStream, current: () -> Boolean, document: (InputStream, String) -> Boolean) {
+        readSelected(input, current, ::musicDocument, { documents, _, _ ->
+            // JSON and HTML are alternative exports of the same history.
+            if (documents.count { it.endsWith(".csv") } > 1 || documents.count { !it.endsWith(".csv") } > 1) {
+                throw ConflictingTakeoutFiles()
+            }
+        }) { stream, name -> require(document(stream, name)) }
+    }
+
+    fun readSelected(
+        input: InputStream,
+        current: () -> Boolean,
+        select: (String) -> String?,
+        admit: (documents: List<String>, entries: Int, expanded: Int) -> Unit,
+        document: (InputStream, String) -> Unit,
+    ) {
         LimitedInput(input, 16 * MIB, current).copyTo(this)
-        val members = directory()
-        val documents = members.mapNotNull { musicDocument(it.name) }
+        val members = directory(select)
+        val documents = members.mapNotNull { select(it.name) }
         require(documents.isNotEmpty())
-        // JSON and HTML are alternative exports of the same history.
-        if (documents.count { it.endsWith(".csv") } > 1 || documents.count { !it.endsWith(".csv") } > 1) {
-            throw ConflictingTakeoutFiles()
-        }
+        admit(documents, members.size, members.sumOf { it.size })
         val discard = ByteArray(8192)
         for (member in members.sortedBy { !it.name.endsWith(".csv") }) {
             require(current())
@@ -28,8 +40,8 @@ internal class TakeoutZip : ByteArrayOutputStream() {
                 val entry = requireNotNull(zip.nextEntry)
                 require(entry.name.lowercase() == member.name)
                 val bounded = LimitedInput(zip, member.size, current)
-                val name = musicDocument(member.name)
-                if (name != null) require(document(bounded, name))
+                val name = select(member.name)
+                if (name != null) document(bounded, name)
                 // Never ask closeEntry/nextEntry to drain an untrusted member.
                 while (bounded.read(discard) >= 0) { /* discard */ }
                 require(bounded.remaining == 0 && entry.crc == member.crc && entry.compressedSize == member.packed.toLong())
@@ -54,7 +66,7 @@ internal class TakeoutZip : ByteArrayOutputStream() {
         }
     }
 
-    private fun directory(): List<Member> {
+    private fun directory(select: (String) -> String?): List<Member> {
         val data = ByteBuffer.wrap(buf, 0, count).order(ByteOrder.LITTLE_ENDIAN)
         fun short(at: Int) = data.getShort(at).toInt() and 0xffff
         fun int(at: Int) = data.getInt(at)
@@ -81,7 +93,7 @@ internal class TakeoutZip : ByteArrayOutputStream() {
             val size = int(cursor + 24)
             expanded += size
             val path = name.lowercase()
-            val limit = if (musicDocument(path) != null) DOCUMENT_LIMIT else 32 * MIB
+            val limit = if (select(path) != null) DOCUMENT_LIMIT else 32 * MIB
             require(packed in 0..count && size in 0..limit && expanded <= 128 * MIB)
             val member = Member(path, local, packed, size, int(cursor + 16).toLong() and 0xffffffffL)
             local += 30 + length + short(local + 28) + packed

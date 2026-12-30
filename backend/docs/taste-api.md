@@ -1,38 +1,44 @@
 # Imported preferences and personal discovery
 
-The [Mac and Android Takeout readers](../../docs/youtube-music.md) run locally and share a single profile per SoundQ account. The server accepts a reviewed list of songs, never a Takeout archive. All paths below are relative to `/api/v1/me/discovery`. They authenticate the current account and return `Cache-Control: private, no-store`. No account field or query parameter is accepted.
+The [Mac and Android listening imports](../../docs/youtube-music.md) run locally and share a single profile per SoundQ account. The server accepts a reviewed song list for one service, never an archive or streaming history. All paths below are relative to `/api/v1/me/discovery`. They authenticate the current account and return `Cache-Control: private, no-store`. No account field or query parameter is accepted.
 
 | Method and path | Purpose | Handler budget |
 | --- | --- | --- |
-| `GET /taste` | Read import status and samples | 4 s |
-| `POST /taste` | Replace or remove the import | 7 s |
-| `POST /taste/match` | Enable or stop the optional artist lookup | 15 s |
+| `GET /taste/imports` | Read combined and per-service counts and samples | 4 s |
+| `POST /taste/imports` | Replace or remove one service | 7 s |
+| `POST /taste/imports/match` | Enable or stop the optional artist lookup | 15 s |
 | `GET /picks` | Read personal songs and releases | 15 s |
 | `GET /starters` | Find a first song in the caller’s Library | 4 s |
 
 ## Import
 
-Read `/taste` first. For an account with no previous import it returns:
+Read `/taste/imports` first. For an account with no previous import it returns:
 
 ```json
-{"revision":"none","songCount":0,"artistCount":0,"onlineArtistCount":0,"samples":[],"canMatch":false}
+{"revision":"none","songCount":0,"artistCount":0,"onlineArtistCount":0,"samples":[],"canMatch":false,"imports":{"youtube":{"songCount":0,"artistCount":0,"samples":[]},"spotify":{"songCount":0,"artistCount":0,"samples":[]}}}
 ```
 
-To replace the whole profile, send `Content-Type: application/json` to `POST /taste`. For example:
+To replace only the named service, send `Content-Type: application/json` to `POST /taste/imports`. For example:
 
 ```json
-{"revision":"none","songs":[{"artist":"Glass Piers","title":"Paper","weight":72}]}
+{"revision":"none","source":"spotify","songs":[{"artist":"Glass Piers","title":"Paper","weight":72}]}
 ```
 
-Use the exact current revision. After a change it is a canonical lowercase, nonzero UUID, even after deletion. For removal, send `revision` and `remove: true` instead of `songs`. A valid write returns the same summary shape as GET. Samples are the strongest song for each of the top three artist credits, or fewer if the profile is smaller. Never treat the samples as the full import.
+Set `source` to `youtube` for YouTube Music or `spotify` for Spotify. Supply the current account revision even if you're adding a second service for the first time. After a change the revision is a canonical lowercase, nonzero UUID, even after removal. To remove one service, send `revision`, `source` and `remove: true` without `songs`. A write returns the same summary shape as GET.
 
-The replacement body is at most 2 MiB. Supply 1–2,048 unique artist/title pairs. UTF-8 artist and title fields are nonempty, trimmed, at most 160 and 240 bytes respectively, and contain no control characters, replacement characters or `://`. Placeholder artists are invalid. The integer `weight` is 1–100. Keys for comparison collapse whitespace, normalize to NFC and lowercase; they preserve accents and version punctuation. Unknown, duplicated, mis-cased and null fields are invalid, including inside song objects. Raw history, URLs, watch timestamps, play counts and provider IDs are not part of the contract.
+`imports` always includes both services. Top-level counts describe their union, with at most 4,096 distinct songs. An overlapping artist and title use the stronger score once, never a sum. Removing that service restores the other score. The server derives this union for personal picks, playlist starters and radio. Each summary samples the strongest song for each of its top three artist credits, or fewer for a smaller selection. Never use samples to reconstruct the full import. Compare the write result against the submitted **service** and the unchanged other summary, not against the combined count.
 
-The server sorts the selection before comparing it. An unchanged snapshot at its current revision keeps its revision and matches. Any changed import clears the online links. The transaction locks the caller’s account before comparing revisions, including the first write. Removal clears the songs and links and keeps a revision marker so a delayed write cannot recreate the profile. The same transaction retires pending results and deletes old candidate data without resetting daily admission. Deleting an account cascades to its profile. No operation here writes events, ratings, explicit artist preferences, Library copies, queue items, jobs or playlist tracks.
+The replacement body is at most 2 MiB. Supply 1 to 2,048 unique artist/title pairs per service. UTF-8 artist and title fields are nonempty, trimmed, at most 160 and 240 bytes respectively, and contain no control characters, replacement characters or `://`. Placeholder artists are invalid. The integer `weight` is 1–100. Keys for comparison collapse whitespace, normalize to NFC and lowercase; they preserve accents and version punctuation. Unknown, duplicated, mis-cased and null fields are invalid, including inside song objects. Raw history, URLs, watch timestamps, play counts and provider IDs are not part of the contract.
+
+The server sorts the selection before comparing it. An unchanged snapshot at its current revision keeps its revision and matches. Any changed import clears the online links. The transaction locks the caller’s account before comparing revisions, including the first write. Removal clears the named selection and shared links and keeps a revision marker so a delayed write cannot recreate the profile. The same transaction retires pending results and deletes old candidate data without resetting daily admission. Deleting an account cascades to its profile. No operation here writes events, ratings, explicit artist preferences, Library copies, queue items, jobs or playlist tracks.
+
+### Compatibility
+
+Upgrade the Go server before updating the apps. Startup preserves the original `taste_profiles.songs` as YouTube Music, including its revision and any existing matches, and adds nullable `spotify_songs`. The previous `GET /taste`, `POST /taste` and `POST /taste/match` routes retain their original YouTube-only shape while Spotify is absent. With Spotify present those routes return `409 SELECTION_CHANGED`: an old client cannot review both sources or consent to the combined samples. A new client that sees `404` on `/taste/imports` must ask for a server update, not retry a legacy write. Do not run a mix of old and new server writers once Spotify imports are enabled.
 
 ## Optional MusicBrainz matching
 
-`canMatch` is true when the profile has songs, no linked artists, the server has the lookup service and no catalog is published. Show the **current samples** before asking the listener to enable it. `POST /taste/match` takes `revision` and a Boolean `enabled` (8 KiB maximum). On enable, it uses the server's samples for that revision, not client-supplied IDs or search terms. Disable with `enabled: false` even if a catalog has since been published. The response is the updated summary. A successful search can find zero artists.
+`canMatch` is true when the profile has songs, no linked artists, the server has the lookup service and no catalog is published. Show the **current top-level samples** before asking the listener to enable it. `POST /taste/imports/match` takes `revision` and a Boolean `enabled` (8 KiB maximum). On enable, it uses the server's samples for that revision, not client-supplied IDs or search terms. Disable with `enabled: false` even if a catalog has since been published. The response is the updated summary. A successful search can find zero artists.
 
 Matching makes up to three paced, uncached recording searches for the displayed title and artist pairs. Only exact, unambiguous single-artist matches can establish a link. These IDs are recommendation hints, not verified track identities. When linked and no publication exists, `/picks` can fetch two pages of at most 80 recordings by artist ID: recent releases and a broader selection. Searches share the MusicBrainz request budget. The server checks the account revision and absence of a publication again after waiting for the provider slot. Disabling cannot recall an already sent request; it prevents later dispatches and publication of obsolete results.
 
@@ -47,7 +53,7 @@ The daily store uses a separate `taste-musicbrainz-v1` source per account. A dur
 | `source` | `status` | Client behavior |
 | --- | --- | --- |
 | `none` | `no_profile` | Offer import without replacing public releases. |
-| `none` | `no_catalog` | Keep Library radio available. Check `/taste` before offering matching. |
+| `none` | `no_catalog` | Keep Library radio available. Check `/taste/imports` before offering matching. |
 | `index` | `ready` | Show the snapshot date from `indexAsOf` and offer an explicit source search. |
 | `catalog` or `musicbrainz` | `ready` | Show only nonempty shelves. |
 | `catalog` or `musicbrainz` | `empty` | No suitable songs. Do not substitute popularity results. |
@@ -78,4 +84,4 @@ No profile or no match returns `{"tracks":[]}`. SoundQ considers up to 256 eligi
 
 ## Errors and retry
 
-`400 INVALID_REQUEST` rejects invalid input; `401` requires sign-in. `409 SELECTION_CHANGED` means the revision or selection is no longer current. Re-read `/taste` and let the listener review again. `503 CATALOG_UNAVAILABLE` covers unavailable storage, provider or write capacity. Four concurrent import and matching writes share a limit; body intake has a three-second deadline. On an uncertain write, read the summary rather than automatically replaying the request. A server without these endpoints may return 404; do not fall back to sending the file elsewhere.
+`400 INVALID_REQUEST` rejects invalid input; `401` requires sign-in. `409 SELECTION_CHANGED` means the revision or selection is no longer current. Re-read `/taste/imports` and let the listener review again. `503 CATALOG_UNAVAILABLE` covers unavailable storage, provider or write capacity. Four concurrent import and matching writes share a limit; body intake has a three-second deadline. On an uncertain write, read the summary rather than automatically replaying the request. A server without these endpoints may return 404; do not fall back to sending the file elsewhere.

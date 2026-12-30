@@ -7,7 +7,7 @@ enum TakeoutFailure: Error {
 // One reader per selection. The library must precede history so ordinary
 // YouTube watches can only contribute to songs already known by video ID.
 final class TakeoutRecords {
-    private final class Song {
+    final class Song {
         let artist: String
         let title: String
         let saved: Bool
@@ -81,7 +81,11 @@ final class TakeoutRecords {
     func finish() throws -> [String: Any] {
         guard phase == .libraryDone || phase == .historyDone else { throw TakeoutFailure.unreadable }
         phase = .closed
-        let ranked = songs.values.sorted {
+        return Self.draft(Array(songs.values), skipped: skipped)
+    }
+
+    static func draft(_ songs: [Song], skipped: Int) -> [String: Any] {
+        let ranked = songs.sorted {
             if $0.weight != $1.weight { return $0.weight > $1.weight }
             if $0.artist != $1.artist { return $0.artist.utf16.lexicographicallyPrecedes($1.artist.utf16) }
             return $0.title.utf16.lexicographicallyPrecedes($1.title.utf16)
@@ -106,7 +110,7 @@ final class TakeoutRecords {
         "a video", "unavailable video", "various artists"
     ]
 
-    private func clean(_ raw: String, _ limit: Int) -> String? {
+    static func clean(_ raw: String, _ limit: Int) -> String? {
         let length = raw.utf16.count
         guard length <= 1024, Self.unsafe.firstMatch(in: raw, range: NSRange(location: 0, length: length)) == nil else { return nil }
         let text = raw.precomposedStringWithCanonicalMapping.components(separatedBy: .whitespaces)
@@ -116,12 +120,17 @@ final class TakeoutRecords {
         return text
     }
 
-    private func song(_ artist: String, _ title: String, saved: Bool) throws -> Song {
+    static func key(_ artist: String, _ title: String) -> String {
         // Go uses simple scalar lowercase (İ -> i; Σ never becomes final sigma).
         var key = ""
         for scalar in (artist + "\0" + title).unicodeScalars {
             key.unicodeScalars.append(scalar.properties.lowercaseMapping.unicodeScalars.first ?? scalar)
         }
+        return key
+    }
+
+    private func song(_ artist: String, _ title: String, saved: Bool) throws -> Song {
+        let key = Self.key(artist, title)
         if let existing = songs[key] { return existing }
         guard songs.count < 100_000 else { throw TakeoutFailure.limit }
         let result = Song(artist, title, saved: saved)
@@ -211,11 +220,11 @@ final class TakeoutRecords {
         for index in layout.artists {
             let raw = fields[index]
             if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            guard let name = clean(raw, 160) else { skipped += 1; return }
+            guard let name = Self.clean(raw, 160) else { skipped += 1; return }
             names.append(name)
         }
         guard id.range(of: #"\A[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil,
-              let artist = clean(names.joined(separator: " & "), 160), let title = clean(fields[layout.title], 240) else {
+              let artist = Self.clean(names.joined(separator: " & "), 160), let title = Self.clean(fields[layout.title], 240) else {
             skipped += 1
             return
         }
@@ -300,14 +309,14 @@ final class TakeoutRecords {
         let saved = library[id]
         guard saved != nil || header == "YouTube Music" || products.contains("YouTube Music") || url.hasPrefix("https://music.youtube.com/"),
               let activity = record["title"] as? String, activity.hasPrefix("Watched "),
-              let title = clean(String(activity.dropFirst(8)), 240),
+              let title = Self.clean(String(activity.dropFirst(8)), 240),
               let subtitles = record["subtitles"] as? [[String: Any]], subtitles.count == 1,
               var channel = subtitles[0]["name"] as? String,
               let time = record["time"] as? String, time.utf16.count <= 64,
               let stamp = Self.timestamp.firstMatch(in: time, range: NSRange(location: 0, length: time.utf16.count)) else { return false }
         while channel.last == " " { channel.removeLast() }
         if channel.hasSuffix(" - Topic") { channel.removeLast(8) }
-        guard let artist = clean(channel, 160) else { return false }
+        guard let artist = Self.clean(channel, 160) else { return false }
 
         // Date alone loses precision for distinct sub-millisecond watches.
         let raw = time as NSString
@@ -327,21 +336,30 @@ final class TakeoutRecords {
     }
 }
 
-private func jsonWhitespace(_ byte: UInt8) -> Bool {
+func jsonWhitespace(_ byte: UInt8) -> Bool {
     byte == 32 || byte == 9 || byte == 10 || byte == 13
 }
 
 // Foundation dictionary decoders discard duplicate keys. Reject them before
 // conflicting activity evidence can disappear, including escaped spellings.
-private struct HistoryObject {
+struct HistoryObject {
+    struct Primitive { let token: String }
+    private static let primitive = try! NSRegularExpression(
+        pattern: #"\A(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?)\z"#)
     let bytes: [UInt8]
     var index = 0
     var nodes = 0
 
     mutating func read() throws -> [String: Any] {
+        guard let result = try readValue() as? [String: Any] else { throw TakeoutFailure.unreadable }
+        return result
+    }
+
+    mutating func readValue() throws -> Any {
         guard let text = String(bytes: bytes, encoding: .utf8) else { throw TakeoutFailure.unreadable }
         guard text.utf16.count <= 16384 else { throw TakeoutFailure.limit }
-        guard let result = try value(0) as? [String: Any], index == bytes.count else { throw TakeoutFailure.unreadable }
+        let result = try value(0)
+        guard index == bytes.count else { throw TakeoutFailure.unreadable }
         return result
     }
 
@@ -380,8 +398,8 @@ private struct HistoryObject {
             index += 1
         }
         let token = String(decoding: bytes[start..<index], as: UTF8.self)
-        guard token.range(of: #"\A(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?)\z"#, options: .regularExpression) != nil else { throw TakeoutFailure.unreadable }
-        return NSNull() // A non-string primitive cannot supply music evidence.
+        guard Self.primitive.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)) != nil else { throw TakeoutFailure.unreadable }
+        return Primitive(token: token) // Keep integers distinct from quoted numbers and booleans.
     }
 
     mutating func string() throws -> String {

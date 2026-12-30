@@ -124,6 +124,120 @@ def large_archive(path):
     print(f'ZIP64 logical length: {path.stat().st_size} bytes')
 
 
+def spotify_checks(root, read, large):
+    def result(*files):
+        return read(*files, mode='spotify')
+
+    def loose(name, data):
+        path = root / (name + '.json')
+        path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        return path
+
+    def draft(*files):
+        return json.loads(result(*files))
+
+    uri = 'spotify:track:' + 'A1' * 11
+    saved = dict(artist='İpek Σ', track='Café (Live)', uri=uri)
+    library = {'albums': [{'misc': [True, None, 3.14]}] * 3000, 'tracks': [saved, saved],
+               'other': 'ignored', 'episodes': [], 'shows': {'flag': True}}
+    standard = dict(endTime='2026-12-01 01:00', artistName='Other', trackName='Private', msPlayed=30000)
+    extended = dict(ts='2026-12-01T01:00:00Z', master_metadata_album_artist_name='ipek  σ',
+                    master_metadata_track_name='Cafe\u0301 (live)', ms_played=30000, spotify_track_uri=uri,
+                    skipped=None, incognito_mode=False, username='example', ip_addr='hidden',
+                    episode_name=None, spotify_episode_uri=None, audiobook_uri=None)
+    old = dict(extended, ts='2020-02-29T23:59:59Z', master_metadata_track_name='Old')
+    recent = dict(extended, master_metadata_track_name='Recent')
+    excluded = [dict(extended, master_metadata_track_name='Private', **fields) for fields in [
+        dict(skipped=True), dict(skipped='false'), dict(skipped=0), dict(incognito_mode=True),
+        dict(incognito_mode=None), dict(incognito_mode='false'), dict(private_session=True),
+        dict(privateMode=True), dict(isSkipped=True), dict(is_skipped='false'), dict(showName='Podcast'),
+        dict(media_type='episode'), dict(isLocal=True), dict(spotify_audiobook_chapter_uri='chapter'),
+        dict(ms_played=29999), dict(ms_played=True), dict(ms_played=30000.0), dict(ms_played='30000'),
+        dict(ts='2026-02-29T12:00:00Z'), dict(ts='2026-12-15T12:00:00.000000001Z'),
+        dict(ts='2026-12-01T24:00:00Z'), dict(ts='2026-12-01T01:00:00'), dict(msPlayed=31000),
+        dict(spotify_track_uri='spotify:local:x'), dict(spotify_track_uri=uri[:-1]),
+        dict(spotify_track_uri='spotify:episode:' + 'A' * 22), dict(episode_name='Episode'),
+        dict(audiobook_title='Book'), dict(master_metadata_album_artist_name='Unknown artist'),
+        dict(master_metadata_album_artist_name=uri), dict(master_metadata_album_artist_name='a\nb'),
+        dict(master_metadata_album_artist_name='https://example.org')]]
+    lib = loose('renamed', library)
+    short = loose('standard', [standard])
+    first = loose('part1', [extended, old, *excluded])
+    second = loose('part2', [recent, dict(extended, ts='2026-12-01T01:00:00.000+00:00')])
+    expected = {'songs': [dict(artist='İpek Σ', title='Café (Live)', weight=68),
+                          dict(artist='ipek σ', title='Recent', weight=28),
+                          dict(artist='ipek σ', title='Old', weight=24)],
+                'skipped': len(excluded) + 3, 'omitted': 0}
+    assert draft(short, first, second, lib) == draft(lib, second, first, short) == expected
+    assert draft(lib) == dict(songs=[dict(expected['songs'][0], weight=60)], skipped=1, omitted=0)
+    assert draft(short, short) == dict(songs=[dict(artist='Other', title='Private', weight=28)], skipped=1, omitted=0)
+    assert draft(short, loose('private', excluded[:1])) == dict(songs=[], skipped=2, omitted=0)
+    assert draft(loose('bad-time', [dict(standard, endTime='2026-12-01T01:00Z')]))['songs'] == []
+    nanos = [dict(old, ts='2026-12-01T00:00:00.00000000' + str(n) + 'Z') for n in (1, 2, 2)]
+    assert draft(loose('nanos', nanos))['songs'][0]['weight'] == 32
+    alternate = loose('alternate', [dict(recent, master_metadata_track_name='RECENT', ts='2026-10-02T01:00:00Z')])
+    assert draft(second, alternate) == draft(alternate, second)
+    assert draft(second, alternate)['songs'][0] == dict(artist='ipek σ', title='RECENT', weight=32)
+    assert result(short, loose('no-time', [dict(extended, ts=None)])) == 'unreadable'
+    assert result(short, loose('no-play-time', [dict(extended, ms_played=True)])) == 'unreadable'
+    assert result(short, loose('bad-stamp', [dict(extended, ts='invalid')])) == 'unreadable'
+    assert result(short, loose('future', [dict(extended, ts='2026-12-16T00:00:00Z')])) == 'unreadable'
+    assert result(short, loose('negative', [dict(extended, ms_played=-1)])) == 'unreadable'
+    assert draft(loose('no-user', [dict(recent, username=None)]))['songs'] == expected['songs'][1:2]
+    assert result(short, loose('blank-account', [dict(extended, username=' ')])) == 'unreadable'
+    assert draft(archive(root / 'empty.zip', [('YourLibrary.json', b'{"tracks":[]}'),
+                       ('StreamingHistory_music_0.json', short.read_bytes()), ('endsong_2.json', b'[]')])) == draft(short)
+    assert result(archive(root / 'wrong-shape.zip', [('YourLibrary.json', b'[]')]), short) == 'unreadable'
+    assert result(first, loose('mixed-account', [extended, {'ts': 'bad', 'username': 'second'}])) == 'conflict'
+
+    folder = 'Spotify Extended Streaming History/'
+    entries = [('MyData/YourLibrary.json', lib.read_bytes()), ('Spotify Account Data/StreamingHistory_music_0.json', short.read_bytes()),
+               (folder + 'Streaming_History_Audio_2020-2026_0.json', first.read_bytes()), ('endsong_1.json', second.read_bytes())]
+    ignored = ['/YourLibrary.json', 'MyData//YourLibrary.json', 'MyData/../YourLibrary.json', 'MyData/Sub/YourLibrary.json',
+               'Drive/YourLibrary.json', '../YourLibrary.json', 'MyData\\YourLibrary.json', 'StreamingHistory_podcast_0.json',
+               'Streaming_History_Video_2026.json', 'Playlist1.json', 'SearchQueries.json', 'Userdata.json']
+    z = archive(root / 'spotify.zip', entries + [(name, b'!') for name in ignored])
+    assert draft(z) == expected
+    assert draft(archive(root / 'a.zip', entries[:2]), archive(root / 'b.zip', entries[2:])) == expected
+    for name in ['Streaming_History_Audio_0.json', 'Streaming_History_Audio_2026.json', 'MYDATA/ENDSONG_10.JSON']:
+        assert draft(archive(root / 'audio.zip', [(name, first.read_bytes())])) == draft(first)
+    assert draft(archive(root / 'legacy.zip', [('StreamingHistory0.json', short.read_bytes())])) == draft(short)
+    assert result(z, lib) == 'conflict'
+    assert result(first, loose('account', [dict(old, username='second', skipped=True)])) == 'conflict'
+    assert result(short, archive(root / 'wrong.zip', [('endsong_1.json', short.read_bytes())])) == 'unreadable'
+    data = bytearray(z.read_bytes())
+    struct.pack_into('<I', data, data.index(b'PK\x01\x02') + 16, 1)
+    z.write_bytes(data)
+    assert result(z) == 'unreadable'
+
+    encoded = json.dumps(extended).encode()
+    for bad in [b'[]', b'{}', b'[{"artist":"A","title":"B"}]', b'[', b'[' + encoded + b',]',
+                short.read_bytes() + b'{}', b'[' + encoded[:-1] + b',"skipp\\u0065d":false}]',
+                b'[' + encoded[:-1] + b',"unknown":"\xff"}]', b'{"tracks":[],"tracks":[]}',
+                b'[' + encoded[:-1] + b',"extra":01}]', [standard, extended]]:
+        assert result(short, loose('bad', bad)) == 'unreadable'
+    assert result(*([short] * 65)) == 'limit'
+    assert result(loose('long', [dict(standard, unrelated='x' * 4097)])) == 'limit'
+    assert result(loose('deep', b'[' * 22 + b']' * 22)) == 'limit'
+    huge = loose('huge', b'')
+    with huge.open('wb') as f:
+        f.truncate(512 * 1024**2)
+    assert result(short, huge) == 'limit'
+    many = loose('many', {'tracks': [dict(saved, track=f'Song {i:04}') for i in range(4000)]})
+    assert read(many, mode='spotify-cancel') == 'cancelled'
+    capped = draft(many)
+    assert len(capped['songs']) == 2048 and capped['omitted'] == 1952 and capped['songs'][-1]['title'] == 'Song 2047'
+    if large:
+        million = loose('million', b'[' + b'{},' * 999999 + short.read_bytes()[1:])
+        assert draft(million) == dict(draft(short), skipped=999999)
+        assert result(short, million) == 'limit'
+        unique = loose('unique', {'tracks': [dict(saved, track=f'Song {i}') for i in range(100000)]})
+        assert draft(unique)['omitted'] == 100000 - 2048
+        assert result(unique, short) == 'limit'
+        print('Spotify million-row and 100k candidate boundaries passed')
+    print('Spotify selection, privacy, ranking and archive checks passed')
+
+
 def run(root, large):
     compiler = ['swiftc', '-swift-version', '5', '-O', RUNNER / 'TakeoutRecords.swift',
                 RUNNER / 'TakeoutInput.swift', RUNNER / 'TakeoutHistoryHTML.swift']
@@ -131,12 +245,13 @@ def run(root, large):
     subprocess.run([*compiler, HERE / 'takeout' / 'TakeoutRecordsTests.swift', '-o', records], check=True)
     subprocess.run([records], check=True, timeout=120)
     binary = root / 'takeout_test'
-    subprocess.run([*compiler, HERE / 'TakeoutInputChecks.swift', '-o', binary], check=True)
+    subprocess.run([*compiler, RUNNER / 'SpotifyInput.swift', HERE / 'TakeoutInputChecks.swift', '-o', binary], check=True)
 
     def read(*paths, mode='read'):
         return subprocess.check_output([binary, mode, *paths], timeout=30, text=True).strip()
 
     html_checks(root, read)
+    spotify_checks(root, read, large)
     expected = {'songs': [{'artist': 'Circuit', 'title': 'Rain', 'weight': 68}],
                 'skipped': 1, 'omitted': 0}
     other = ('Takeout/Drive/music library songs.csv', CSV.replace('Rain', 'Private'))

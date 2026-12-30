@@ -7,12 +7,12 @@ class TakeoutReview extends StatefulWidget {
   const TakeoutReview(
       {super.key,
       required this.draft,
-      required this.replacing,
+      required this.profile,
       required this.onSave,
       required this.onCancel});
 
   final TakeoutDraft draft;
-  final bool replacing;
+  final TasteProfile profile;
   final ValueChanged<List<TasteSong>> onSave;
   final VoidCallback onCancel;
 
@@ -35,6 +35,7 @@ class _TakeoutReviewState extends State<TakeoutReview> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final draft = widget.draft;
+    final source = draft.source;
     final filtered = _filter.isNotEmpty;
     final visible = filtered
         ? draft.songs
@@ -52,7 +53,8 @@ class _TakeoutReviewState extends State<TakeoutReview> {
         SliverToBoxAdapter(
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Review songs', style: theme.textTheme.headlineSmall),
+          Text('Review ${source.label} songs',
+              style: theme.textTheme.headlineSmall),
           const SizedBox(height: 8),
           Text(
               '${draft.songs.length} for review · ${draft.skipped} records skipped'
@@ -60,9 +62,14 @@ class _TakeoutReviewState extends State<TakeoutReview> {
           const SizedBox(height: 8),
           const Text(
               'Uncheck any songs you want to leave out. Only the selected titles, artists and preference scores go to your SoundQ server.'),
-          if (widget.replacing)
-            const Text(
-                'Saving replaces the import across your account. A change to songs or scores turns off artist matching.'),
+          if (widget.profile.selection(source).songCount > 0)
+            Text(
+                'Saving replaces your ${source.label} import across your account.'),
+          if (widget.profile.selection(source.other).songCount > 0)
+            Text(
+                'Your ${source.other.label} import will stay. Shared songs count once.'),
+          if (widget.profile.onlineArtistCount > 0)
+            const Text('Changing your imports turns off artist matching.'),
           const SizedBox(height: 8),
         ])),
         PinnedHeaderSliver(

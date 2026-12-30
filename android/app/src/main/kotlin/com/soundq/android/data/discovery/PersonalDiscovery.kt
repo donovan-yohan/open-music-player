@@ -11,10 +11,24 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
 
+internal enum class TasteSource(val wire: String, val label: String) {
+    YouTube("youtube", "YouTube Music"), Spotify("spotify", "Spotify");
+    val other: TasteSource get() = if (this == YouTube) Spotify else YouTube
+}
+
+internal data class TasteSelection(val songCount: Int, val artistCount: Int, val samples: List<TasteSong>)
+
 internal class TasteProfile(
-    val revision: String, val songCount: Int, val artistCount: Int,
-    val samples: List<TasteSong>, val onlineArtistCount: Int, val canMatch: Boolean,
-)
+    val revision: String, private val combined: TasteSelection,
+    private val imports: Map<TasteSource, TasteSelection>,
+    val onlineArtistCount: Int, val canMatch: Boolean,
+) {
+    val songCount get() = combined.songCount
+    val artistCount get() = combined.artistCount
+    val samples get() = combined.samples
+    fun selection(source: TasteSource) = imports.getValue(source)
+    fun sameSelection(other: TasteProfile) = combined == other.combined && imports == other.imports
+}
 
 internal enum class PicksStatus { NoProfile, NoCatalog, Empty, Pending, Cooldown, Ready }
 internal class PersonalPicks(val status: PicksStatus, val online: Boolean,
@@ -29,7 +43,7 @@ private val indexEntryFields = setOf("kind", "mbid", "title", "artist", "artistM
 internal class LibraryStarter(val id: TrackId, val title: String, val artist: String)
 
 internal class PersonalDiscovery(private val api: SoundQApi) {
-    private val profilePath = "/me/discovery/taste"
+    private val profilePath = "/me/discovery/taste/imports"
 
     fun profile(scope: AccountScope, calls: DiscoveryCalls, valid: () -> Boolean) =
         summary(api.tasteExchange(scope, profilePath, null, calls, valid))
@@ -49,11 +63,12 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
         }
     }
 
-    fun replace(scope: AccountScope, before: TasteProfile, songs: List<TasteSong>, calls: DiscoveryCalls,
-        valid: () -> Boolean): TasteProfile {
+    fun replace(scope: AccountScope, before: TasteProfile, source: TasteSource, songs: List<TasteSong>,
+        calls: DiscoveryCalls, valid: () -> Boolean): TasteProfile {
         require(songs.size in 1..2048)
         val body = buildJsonObject {
             put("revision", before.revision)
+            put("source", source.wire)
             putJsonArray("songs") {
                 songs.forEach { song -> addJsonObject {
                     put("artist", song.artist)
@@ -64,18 +79,28 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
         }
         val after = summary(api.tasteExchange(scope, profilePath, body, calls, valid))
         return parse {
-            require(after.songCount == songs.size && after.samples.all { it in songs })
-            require(after.onlineArtistCount == 0 || after.revision == before.revision && before.onlineArtistCount == after.onlineArtistCount)
+            val saved = after.selection(source)
+            require(after.selection(source.other) == before.selection(source.other))
+            require(saved.songCount == songs.size && saved.samples.all { it in songs })
+            if (after.revision == before.revision) {
+                require(after.sameSelection(before) && after.onlineArtistCount == before.onlineArtistCount)
+            } else require(after.onlineArtistCount == 0)
             after
         }
     }
 
-    fun remove(scope: AccountScope, before: TasteProfile, calls: DiscoveryCalls, valid: () -> Boolean): TasteProfile {
-        require(before.songCount > 0)
-        val body = buildJsonObject { put("revision", before.revision); put("remove", true) }
+    fun remove(scope: AccountScope, before: TasteProfile, source: TasteSource, calls: DiscoveryCalls,
+        valid: () -> Boolean): TasteProfile {
+        require(before.selection(source).songCount > 0)
+        val body = buildJsonObject {
+            put("revision", before.revision)
+            put("source", source.wire)
+            put("remove", true)
+        }
         val after = summary(api.tasteExchange(scope, profilePath, body, calls, valid))
         return parse {
-            require(after.songCount == 0 && after.revision != before.revision && after.revision != "none")
+            require(after.selection(source).songCount == 0 && after.selection(source.other) == before.selection(source.other))
+            require(after.onlineArtistCount == 0 && after.revision != before.revision && after.revision != "none")
             after
         }
     }
@@ -86,9 +111,8 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
         val body = buildJsonObject { put("revision", before.revision); put("enabled", enabled) }
         val after = summary(api.tasteExchange(scope, "$profilePath/match", body, calls, valid))
         return parse {
-            require(after.songCount == before.songCount && after.artistCount == before.artistCount && after.samples == before.samples)
-            require(enabled || after.onlineArtistCount == 0 && after.revision != before.revision)
-            require(after.onlineArtistCount == before.onlineArtistCount || after.revision != before.revision)
+            require(after.sameSelection(before) && after.revision != before.revision)
+            require(enabled || after.onlineArtistCount == 0)
             after
         }
     }
@@ -137,18 +161,35 @@ internal class PersonalDiscovery(private val api: SoundQApi) {
         }
     }
 
-    private fun summary(o: JsonObject) = parse {
-        val songs = o.number("songCount", 0..2048)
+    private fun selection(o: JsonObject, limit: Int = 2048): TasteSelection {
+        val songs = o.number("songCount", 0..limit)
         val artists = o.number("artistCount", (if (songs == 0) 0 else 1)..songs)
-        val revision = o.revision(allowNone = songs == 0)
         val samples = o.getValue("samples").jsonArray.also { require(it.size == minOf(3, artists)) }.map {
             val row = it.jsonObject
+            require(row.keys == setOf("artist", "title", "weight"))
             TasteSong(row.text("artist", 160), row.text("title", 240), row.number("weight", 1..100))
         }
-        val online = o.number("onlineArtistCount", 0..samples.size)
+        require(samples.distinctBy { it.artist }.size == samples.size)
+        return TasteSelection(songs, artists, samples)
+    }
+
+    private fun summary(o: JsonObject) = parse {
+        val combined = selection(o, 4096)
+        val sources = o.getValue("imports").jsonObject
+        require(sources.size == TasteSource.entries.size)
+        val imports = TasteSource.entries.associateWith { selection(sources.getValue(it.wire).jsonObject) }
+        for (source in TasteSource.entries) {
+            val saved = imports.getValue(source)
+            require(saved.songCount <= combined.songCount && saved.artistCount <= combined.artistCount)
+            if (saved.songCount == 0) require(imports.getValue(source.other) == combined)
+        }
+        require(combined.songCount <= imports.values.sumOf { it.songCount })
+        require(combined.artistCount <= imports.values.sumOf { it.artistCount })
+        val revision = o.revision(allowNone = combined.songCount == 0)
+        val online = o.number("onlineArtistCount", 0..combined.samples.size)
         val canMatch = o.getValue("canMatch").jsonPrimitive.let { require(!it.isString); it.boolean }
-        require(!canMatch || songs > 0 && online == 0)
-        TasteProfile(revision, songs, artists, samples, online, canMatch)
+        require(!canMatch || combined.songCount > 0 && online == 0)
+        TasteProfile(revision, combined, imports, online, canMatch)
     }
 
     private fun JsonObject.revision(allowNone: Boolean) = text("revision").also {

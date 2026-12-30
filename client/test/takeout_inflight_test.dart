@@ -11,7 +11,7 @@ import 'support/catalog_playback_fixture.dart';
 import 'taste_api_test.dart' show status;
 
 const _picks = '/me/discovery/picks';
-const _taste = '/me/discovery/taste';
+const _taste = '/me/discovery/taste/imports';
 const _empty = {
   'revision': songId,
   'status': 'no_catalog',

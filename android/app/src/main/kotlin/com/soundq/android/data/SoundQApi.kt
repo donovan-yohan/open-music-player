@@ -86,8 +86,8 @@ class SoundQApi internal constructor(
     }
     internal val music = com.soundq.android.data.discovery.MusicCatalog(this)
     internal val personal = com.soundq.android.data.discovery.PersonalDiscovery(this)
-    private val tasteReads = setOf("/me/discovery/taste", "/me/discovery/picks", "/me/discovery/starters")
-    private val tasteWrites = setOf("/me/discovery/taste", "/me/discovery/taste/match")
+    private val tasteReads = setOf("/me/discovery/taste/imports", "/me/discovery/picks", "/me/discovery/starters")
+    private val tasteWrites = setOf("/me/discovery/taste/imports", "/me/discovery/taste/imports/match")
     private val tastePaths = tasteReads + tasteWrites
     private val rss = MutableStateFlow(false)
     internal val podcastsConfigured = rss.asStateFlow()
@@ -363,7 +363,9 @@ class SoundQApi internal constructor(
                     pathOnly == "/me/discovery/picks" -> 2304L * 1024
                     // Ten pairs of 2,000-byte labels can expand sixfold in Go JSON.
                     pathOnly == "/me/discovery/starters" -> 256L * 1024
-                    personalReadOrWrite -> 16384L
+                    // Up to nine 400-byte samples across both imports and the combined profile.
+                    // Go JSON escapes some single-byte characters to six bytes.
+                    personalReadOrWrite -> 32L * 1024
                     enrichment->32768L
                     method=="GET"&&path=="/me/discovery/releases"->262144L
                     discoverBrowse&&pathOnly.endsWith("/tracklist")->4L * 1024 * 1024

@@ -79,9 +79,9 @@ void main() {
               builder: (_, child) => SoundQDesktopTheme(child: child!))),
     ));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('YouTube Music'));
-    await tap(tester, find.text('YouTube Music'));
-    await tap(tester, find.text('Choose export'));
+    await tester.ensureVisible(find.text('Listening imports'));
+    await tap(tester, find.text('Listening imports'));
+    await tap(tester, find.text('Import YouTube Music'));
     expect(find.textContaining('2048 for review'), findsOneWidget);
     expect(find.text('Rain'), findsNothing);
     await tester.drag(find.text('Song 1'), const Offset(0, -750));
@@ -102,9 +102,10 @@ void main() {
     await tap(tester, find.text('Select matches'));
     await tap(tester, find.text('Save preferences for 1 song'));
     final write = wire.requests.where((o) => o.method == 'POST').single;
-    expect(write.path, '/me/discovery/taste');
+    expect(write.path, '/me/discovery/taste/imports');
     expect(write.data, {
       'revision': 'none',
+      'source': 'youtube',
       'songs': [sample]
     });
     await tap(tester, find.text('Open Discover'));

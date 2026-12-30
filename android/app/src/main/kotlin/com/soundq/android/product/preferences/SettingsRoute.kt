@@ -6,7 +6,7 @@ import com.soundq.android.data.preferences.*
 /** One typed route family. Back pops exactly one entry; an empty stack means Settings is closed. */
 internal enum class SettingsRoute(val title:String) {
     Root("Settings"), Account("Account"), SignIn("Sign in"), CreateAccount("Create account"),
-    LocalAudio("Local audio"), Storage("Storage"), StorageDetails("Storage details"), YouTubeMusic("YouTube Music"),
+    LocalAudio("Local audio"), Storage("Storage"), StorageDetails("Storage details"), ListeningImports("Listening imports"),
     Theme("Theme"), EndOfQueue("End of queue"), SwipeToQueue("Swipe to queue"), Crossfade("Crossfade"), KeyNotation("Key notation"),
     MusicTools("Music tools"), About("About"), Notices("Open-source notices");
     companion object {
@@ -22,7 +22,7 @@ internal fun List<SettingsRoute>.settled(auth:AuthState):List<SettingsRoute> =
     filterNot {
         when (it) {
             SettingsRoute.SignIn, SettingsRoute.CreateAccount -> auth is AuthState.SignedIn || auth is AuthState.DeviceOnly
-            SettingsRoute.YouTubeMusic -> auth !is AuthState.SignedIn
+            SettingsRoute.ListeningImports -> auth !is AuthState.SignedIn
             else -> false
         }
     }

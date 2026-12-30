@@ -1,8 +1,17 @@
 part of 'catalog_api.dart';
 
-const _tastePath = '/me/discovery/taste';
+const _tastePath = '/me/discovery/taste/imports';
 const _matchPath = '$_tastePath/match';
 const _picksPath = '/me/discovery/picks';
+
+enum TasteSource {
+  youtube('YouTube Music'),
+  spotify('Spotify');
+
+  const TasteSource(this.label);
+  final String label;
+  TasteSource get other => this == youtube ? spotify : youtube;
+}
 
 /// This is the entire projection allowed to leave the Mac after review.
 final class TasteSong {
@@ -34,55 +43,103 @@ final class TasteSong {
   (String, String, int) get _identity => (artist, title, weight);
 }
 
-/// A write belongs to the account and revision whose summary was reviewed,
-/// even if another device changes its import while the file panel is open.
+final class TasteSelection {
+  TasteSelection._(this.songCount, this.artistCount, this.samples);
+
+  factory TasteSelection._parse(Object? data, {int limit = 2048}) {
+    if (data
+        case {
+          'songCount': final int songs,
+          'artistCount': final int artists,
+          'samples': final List rows,
+        }
+        when songs >= 0 &&
+            songs <= limit &&
+            artists >= 0 &&
+            artists <= songs &&
+            (songs == 0) == (artists == 0) &&
+            rows.length == artists.clamp(0, 3)) {
+      final samples = List<TasteSong>.unmodifiable(rows.map(TasteSong.parse));
+      if (samples.map((s) => s.artist).toSet().length != rows.length) {
+        _invalid();
+      }
+      return TasteSelection._(songs, artists, samples);
+    }
+    _invalid();
+  }
+
+  final int songCount, artistCount;
+  final List<TasteSong> samples;
+
+  bool _same(TasteSelection other) =>
+      songCount == other.songCount &&
+      artistCount == other.artistCount &&
+      listEquals([for (final s in samples) s._identity],
+          [for (final s in other.samples) s._identity]);
+}
+
+/// Both imports share one account revision. Matching is reviewed against the
+/// combined samples, but a replacement must acknowledge its own selection.
 final class TasteProfile {
   TasteProfile._(this._api, Map<String, dynamic> data)
       : revision = _tasteRevision(data),
-        songCount = data['songCount'] as int,
-        artistCount = data['artistCount'] as int,
+        _combined = TasteSelection._parse(data, limit: 4096),
         onlineArtistCount = data['onlineArtistCount'] as int,
-        canMatch = data['canMatch'] as bool,
-        samples =
-            List.unmodifiable((data['samples'] as List).map(TasteSong.parse)) {
-    if (songCount < 0 ||
-        songCount > 2048 ||
-        artistCount < 0 ||
-        artistCount > songCount ||
-        (songCount == 0) != (artistCount == 0) ||
-        (revision == 'none' && songCount != 0) ||
-        samples.length != artistCount.clamp(0, 3) ||
+        canMatch = data['canMatch'] as bool {
+    final imports = data['imports'];
+    if (imports is! Map || imports.length != TasteSource.values.length) {
+      _invalid();
+    }
+    _imports = {
+      for (final source in TasteSource.values)
+        source: TasteSelection._parse(imports[source.name]),
+    };
+    final youtube = selection(TasteSource.youtube);
+    final spotify = selection(TasteSource.spotify);
+    if ((revision == 'none' && songCount != 0) ||
         onlineArtistCount < 0 ||
         onlineArtistCount > samples.length ||
-        (canMatch && (onlineArtistCount != 0 || samples.isEmpty))) {
+        (canMatch && (onlineArtistCount != 0 || samples.isEmpty)) ||
+        songCount > youtube.songCount + spotify.songCount ||
+        artistCount > youtube.artistCount + spotify.artistCount ||
+        _imports.values.any(
+            (s) => s.songCount > songCount || s.artistCount > artistCount) ||
+        (youtube.songCount == 0 && !spotify._same(_combined)) ||
+        (spotify.songCount == 0 && !youtube._same(_combined))) {
       _invalid();
     }
   }
 
   final CatalogApi _api;
   final String revision;
-  final int songCount, artistCount, onlineArtistCount;
+  final int onlineArtistCount;
   final bool canMatch;
-  final List<TasteSong> samples;
+  final TasteSelection _combined;
+  late final Map<TasteSource, TasteSelection> _imports;
+  int get songCount => _combined.songCount;
+  int get artistCount => _combined.artistCount;
+  List<TasteSong> get samples => _combined.samples;
+  TasteSelection selection(TasteSource source) => _imports[source]!;
 
   bool _sameSelection(TasteProfile other) =>
-      songCount == other.songCount &&
-      artistCount == other.artistCount &&
-      listEquals([for (final s in samples) s._identity],
-          [for (final s in other.samples) s._identity]);
+      _combined._same(other._combined) &&
+      TasteSource.values.every((s) => selection(s)._same(other.selection(s)));
 
-  Future<TasteProfile> replace(List<TasteSong> songs,
+  Future<TasteProfile> replace(TasteSource source, List<TasteSong> songs,
       {required bool Function() current}) async {
     _api._check(songs.isNotEmpty && songs.length <= 2048);
     final updated = await _write(
         _tastePath,
         {
+          'source': source.name,
           'songs': [for (final song in songs) song._payload()]
         },
         current);
     final unchanged = updated.revision == revision;
-    if (updated.songCount != songs.length ||
-        updated.samples
+    final saved = updated.selection(source);
+    if (!selection(source.other)._same(updated.selection(source.other)) ||
+        saved.songCount != songs.length ||
+        saved.samples
             .any((s) => !songs.any((v) => v._identity == s._identity)) ||
         (unchanged && !_sameSelection(updated)) ||
         updated.onlineArtistCount != (unchanged ? onlineArtistCount : 0)) {
@@ -91,10 +148,14 @@ final class TasteProfile {
     return updated;
   }
 
-  Future<TasteProfile> remove({required bool Function() current}) async {
-    _api._check(songCount > 0);
-    final updated = await _write(_tastePath, {'remove': true}, current);
-    if (updated.songCount != 0 ||
+  Future<TasteProfile> remove(TasteSource source,
+      {required bool Function() current}) async {
+    _api._check(selection(source).songCount > 0);
+    final updated = await _write(
+        _tastePath, {'source': source.name, 'remove': true}, current);
+    if (updated.selection(source).songCount != 0 ||
+        !selection(source.other)._same(updated.selection(source.other)) ||
+        updated.onlineArtistCount != 0 ||
         updated.revision == revision ||
         updated.revision == 'none') {
       _invalid();

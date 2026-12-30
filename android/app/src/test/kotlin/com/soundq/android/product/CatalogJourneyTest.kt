@@ -108,9 +108,9 @@ class CatalogJourneyTest {
                 "/me/discovery/starters" -> MockResponse.Builder().addHeader("Content-Type", "application/json")
                     .addHeader("Cache-Control", "private, no-store")
                     .body("""{"tracks":[{"id":12,"title":"Saved Harbor","artist":"Ária"}]}""").build()
-                "/me/discovery/taste" -> MockResponse.Builder().addHeader("Content-Type", "application/json")
+                "/me/discovery/taste/imports" -> MockResponse.Builder().addHeader("Content-Type", "application/json")
                     .addHeader("Cache-Control", "private, no-store")
-                    .body("""{"revision":"$COPY","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"onlineArtistCount":0,"canMatch":false}""").build()
+                    .body("""{"revision":"$COPY","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"imports":{"youtube":{"songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}]},"spotify":{"songCount":0,"artistCount":0,"samples":[]}},"onlineArtistCount":0,"canMatch":false}""").build()
                 "/me/discovery/picks" -> {
                     if (!personal) return MockResponse.Builder().code(404).build()
                     val songs = if (kept) "" else ENTRY
@@ -273,7 +273,7 @@ class CatalogJourneyTest {
         tap("Home"); tap("Discover"); see("Beacon")
         assertEquals("bea", app.graph.discovery.state.value.draft.text)
         icon("Discover options"); tap("Settings")
-        ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+        ui.onNodeWithText("Listening imports").performScrollTo().performClick()
         see("Open Discover")
         val before = routes.count { it.endsWith("/me/discovery/picks") }
         tap("Open Discover"); ui.waitForIdle()
@@ -358,13 +358,13 @@ class CatalogJourneyTest {
                 val revision = when (enable) { true -> SONG; false -> GROUP; null -> COPY }
                 val count = if (enable == true) 1 else 0
                 return MockResponse.Builder().addHeader("Content-Type", "application/json").addHeader("Cache-Control", "private, no-store")
-                    .body("""{"revision":"$revision","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"onlineArtistCount":$count,"canMatch":${count == 0}}""").build()
+                    .body("""{"revision":"$revision","songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}],"imports":{"youtube":{"songCount":1,"artistCount":1,"samples":[{"artist":"Ária","title":"Summer","weight":70}]},"spotify":{"songCount":0,"artistCount":0,"samples":[]}},"onlineArtistCount":$count,"canMatch":${count == 0}}""").build()
             }
         }
         try {
             icon("Settings")
-            ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
-            see("Open Discover"); tap("Match artists"); tap("Match artists")
+            ui.onNodeWithText("Listening imports").performScrollTo().performClick()
+            see("Open Discover"); ui.onNodeWithText("Match artists").performScrollTo().performClick(); tap("Match artists")
             waitFor("first lookup") { changes.isNotEmpty() }
             tap("Stop matching"); see("MusicBrainz matching is off.")
         } finally { release.countDown() }
@@ -377,12 +377,12 @@ class CatalogJourneyTest {
         personal = true
         noAlbums = true
         icon("Settings")
-        ui.onNodeWithText("YouTube Music").performScrollTo().performClick()
+        ui.onNodeWithText("Listening imports").performScrollTo().performClick()
         see("Open Discover"); tap("Open Discover"); see("For you")
         see("Tap + to add a song to your Library.")
         see("Release radar"); see("Harbor"); see("No new albums")
         ui.onNodeWithText("New releases").assertHasNoClickAction()
-        assertTrue(routes.none { it.endsWith("/taste/match") })
+        assertTrue(routes.none { it.endsWith("/taste/imports/match") })
         assertTrue(writes.isEmpty())
     }
 

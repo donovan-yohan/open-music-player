@@ -41,7 +41,7 @@ private val spaces = Regex("\\p{Zs}+")
 private val missing = setOf("unknown", "unknown artist", "unknown title", "unknown song", "unknown track", "n/a", "null", "deleted video", "private video",
     "ad", "an ad", "advertisement", "an advertisement", "ads", "a video", "unavailable video", "various artists")
 
-private fun clean(raw: String, bytes: Int): String? {
+internal fun clean(raw: String, bytes: Int): String? {
     if (raw.length > 1024 || '\uFFFD' in raw || unsafe.containsMatchIn(raw)) return null
     val text = spaces.replace(Normalizer.normalize(raw, Normalizer.Form.NFC).trim(), " ")
     return text.takeIf { it.isNotEmpty() && it.toByteArray().size <= bytes && it.lowercase().trim('<', '>', '[', ']', '(', ')', ' ') !in missing }
@@ -63,6 +63,26 @@ internal class LimitedInput(val source: InputStream, var remaining: Int, val cur
     }
 }
 
+// Go's taste.Key uses simple per-code-point mappings, not contextual string lowercasing.
+internal fun tasteKey(artist: String, title: String) = buildString {
+    fun simpleLower(text: String) {
+        var at = 0
+        while (at < text.length) {
+            val code = text.codePointAt(at)
+            appendCodePoint(Character.toLowerCase(code))
+            at += Character.charCount(code)
+        }
+    }
+    simpleLower(artist)
+    append('\u0000')
+    simpleLower(title)
+}
+
+internal fun rankedDraft(songs: List<TasteSong>, skipped: Int): TasteDraft {
+    val ranked = songs.sortedWith(compareByDescending<TasteSong> { it.weight }.thenBy { it.artist }.thenBy { it.title })
+    return TasteDraft(ranked.take(MAX_SONGS), skipped, (ranked.size - MAX_SONGS).coerceAtLeast(0))
+}
+
 private class Records(val now: Instant, val current: () -> Boolean) {
     private class Song(val artist: String, val title: String, val saved: Boolean) {
         var plays = 0
@@ -81,30 +101,15 @@ private class Records(val now: Instant, val current: () -> Boolean) {
 
     private fun row() = require(++rows <= 100_000 && current())
 
-    // Go's taste.Key uses simple per-code-point mappings, not contextual string lowercasing.
-    private fun simpleLower(text: String) = buildString(text.length) {
-        var at = 0
-        while (at < text.length) {
-            val code = text.codePointAt(at)
-            appendCodePoint(Character.toLowerCase(code))
-            at += Character.charCount(code)
-        }
-    }
-
     private fun song(artist: String, title: String, saved: Boolean): Song {
-        val key = simpleLower(artist) + '\u0000' + simpleLower(title)
+        val key = tasteKey(artist, title)
         return songs.getOrPut(key) {
             require(songs.size < 25_000)
             Song(artist, title, saved)
         }
     }
 
-    fun finish(): TasteDraft {
-        val ranked = songs.values.map { it.weighted() }.sortedWith(
-            compareByDescending<TasteSong> { it.weight }.thenBy { it.artist }.thenBy { it.title }
-        )
-        return TasteDraft(ranked.take(MAX_SONGS), skipped, (ranked.size - MAX_SONGS).coerceAtLeast(0))
-    }
+    fun finish() = rankedDraft(songs.values.map { it.weighted() }, skipped)
 
     private val watched = sortedSetOf(compareBy<Pair<String, Instant>> { it.first }.thenBy { it.second })
     private val watchUrl = Regex("""https://((?:www\.|m\.|music\.)?youtube\.com)/watch\?v=([A-Za-z0-9_-]{1,64})(?:&[^\s#]+)?""")
