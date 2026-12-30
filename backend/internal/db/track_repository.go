@@ -1331,14 +1331,14 @@ func (r *TrackRepository) GetMaintenanceCandidates(ctx context.Context, includeM
 				OR (ta.status IN ('pending', 'analyzing') AND ta.updated_at < NOW() - ($3::bigint * INTERVAL '1 second'))
 			)
 		))
+		-- Interrupted analysis first, longest wait first. A song that was just
+		-- dropped goes to the back, so songs that keep dropping hide nothing.
 		ORDER BY CASE
-				WHEN $2::boolean AND ta.status = 'stale' THEN 0
-				WHEN $2::boolean AND ta.status IN ('pending', 'analyzing')
-					AND ta.updated_at < NOW() - ($3::bigint * INTERVAL '1 second') THEN 1
-				ELSE 2
-			 END,
-			 -- A song that was just dropped waits behind songs not tried yet.
-			 CASE WHEN $2::boolean AND ta.status = 'stale' THEN ta.updated_at END ASC,
+				WHEN $2::boolean AND (ta.status = 'stale'
+					OR (ta.status IN ('pending', 'analyzing')
+						AND ta.updated_at < NOW() - ($3::bigint * INTERVAL '1 second')))
+				THEN ta.updated_at
+			 END ASC NULLS LAST,
 		         t.updated_at ASC, t.id ASC
 		LIMIT $4
 	`

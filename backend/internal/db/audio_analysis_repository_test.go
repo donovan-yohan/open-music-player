@@ -1120,4 +1120,11 @@ func TestMaintenanceCandidatesPutDroppedSongsLastAgainstPostgres(t *testing.T) {
 	if got := first(); got != waiting {
 		t.Fatalf("first candidate = %d after another drop, want waiting song %d", got, waiting)
 	}
+	// Work left behind by a crash waits in the same queue.
+	if _, err := database.ExecContext(ctx, `UPDATE track_analysis SET status = 'analyzing', updated_at = NOW() - INTERVAL '2 hours' WHERE track_id = $1`, waiting); err != nil {
+		t.Fatal(err)
+	}
+	if got := first(); got != waiting {
+		t.Fatalf("first candidate = %d, want abandoned song %d ahead of the dropped one", got, waiting)
+	}
 }

@@ -235,10 +235,7 @@ func (c *ServiceClient) Analyze(ctx context.Context, req Request) (*Result, erro
 		return nil, fmt.Errorf("call analyzer service: %w", noAnswer(err))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnalyzerResponseBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read analyzer response: %w", noAnswer(err))
-	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAnalyzerResponseBytes+1))
 	if len(body) > maxAnalyzerResponseBytes {
 		return nil, fmt.Errorf("analyzer service response exceeds %d byte limit", maxAnalyzerResponseBytes)
 	}
@@ -247,6 +244,10 @@ func (c *ServiceClient) Analyze(ctx context.Context, req Request) (*Result, erro
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("analyzer service returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	// Checked after the status: a refusal is an answer even when its body is cut off.
+	if readErr != nil {
+		return nil, fmt.Errorf("read analyzer response: %w", noAnswer(readErr))
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, errors.New("analyzer service returned empty response")
