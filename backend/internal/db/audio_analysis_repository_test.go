@@ -1078,3 +1078,46 @@ func TestMaintenanceCandidatesPrioritizeStaleAnalysisAgainstPostgres(t *testing.
 		t.Fatalf("maintenance candidates = %+v, want stale track %d before failed track %d", candidates, staleTrack.ID, failedTrack.ID)
 	}
 }
+
+// The startup scan reads a limited batch. Songs the analyzer keeps dropping
+// must not fill it and hide the songs behind them.
+func TestMaintenanceCandidatesPutDroppedSongsLastAgainstPostgres(t *testing.T) {
+	database, ctx := newPostgresAnalysisTestDB(t)
+	tracks, analysis := NewTrackRepository(database), NewAnalysisRepository(database)
+	provenance := json.RawMessage(`{"expected_analyzer":"fixture","expected_analyzer_version":"v1"}`)
+	var ids []int64
+	for _, title := range []string{"Dropped", "Waiting"} {
+		track, _, err := tracks.CreateTrackFromMetadata(ctx, "Fixture Artist", title, "", 120000, WithStorage("tracks/fixture/"+title+".wav", 1024), WithMetadata(json.RawMessage(`{}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := analysis.RequestAnalysis(ctx, track.ID, provenance); err != nil {
+			t.Fatal(err)
+		}
+		if err := analysis.MarkInterrupted(ctx, track.ID, "analyzer did not answer", provenance); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, track.ID)
+	}
+	dropped, waiting := ids[0], ids[1]
+	first := func() int64 {
+		t.Helper()
+		candidates, err := tracks.GetMaintenanceCandidates(ctx, false, true, 0, 1)
+		if err != nil || len(candidates) != 1 {
+			t.Fatalf("candidates = %+v, %v; want one", candidates, err)
+		}
+		return candidates[0].ID
+	}
+	if got := first(); got != dropped {
+		t.Fatalf("first candidate = %d, want the longest wait %d", got, dropped)
+	}
+	if repair, err := analysis.RequestRepairAnalysis(ctx, dropped, provenance, false, true, 0); err != nil || !repair.Queued {
+		t.Fatalf("repair = %+v, %v; want queued", repair, err)
+	}
+	if err := analysis.MarkInterrupted(ctx, dropped, "analyzer did not answer", provenance); err != nil {
+		t.Fatal(err)
+	}
+	if got := first(); got != waiting {
+		t.Fatalf("first candidate = %d after another drop, want waiting song %d", got, waiting)
+	}
+}

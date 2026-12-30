@@ -291,7 +291,7 @@ type recordingDispatchRecovery struct {
 	recoveryErr error
 }
 
-func (s *recordingDispatchRecovery) MarkFailed(ctx context.Context, trackID int64, reason string, provenance json.RawMessage) error {
+func (s *recordingDispatchRecovery) MarkInterrupted(ctx context.Context, trackID int64, reason string, provenance json.RawMessage) error {
 	if _, ok := ctx.Deadline(); !ok {
 		s.recoveryErr = errors.New("queue recovery has no deadline")
 		return s.recoveryErr
@@ -300,10 +300,10 @@ func (s *recordingDispatchRecovery) MarkFailed(ctx context.Context, trackID int6
 		s.recoveryErr = err
 		return err
 	}
-	return s.fakeAnalysisStore.MarkFailed(ctx, trackID, reason, provenance)
+	return s.fakeAnalysisStore.MarkInterrupted(ctx, trackID, reason, provenance)
 }
 
-func TestPostStoreLibraryUploadRetiresClaimWhenQueueAdmissionCanceled(t *testing.T) {
+func TestPostStoreLibraryUploadReleasesClaimWhenQueueAdmissionCanceled(t *testing.T) {
 	repo, _, _, track, _ := privateAnalysisFixture(t)
 	owner, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -318,7 +318,7 @@ func TestPostStoreLibraryUploadRetiresClaimWhenQueueAdmissionCanceled(t *testing
 	if queued, err := p.SchedulePostStoreAnalysis(context.Background(), track, PostStoreLibraryUpload); queued || !errors.Is(err, context.Canceled) {
 		t.Fatalf("full queue after processor cancellation: queued=%v err=%v", queued, err)
 	}
-	if store.requestCount != 1 || store.failedCount != 1 || store.recoveryErr != nil || len(p.analysisOutstanding) != 0 || len(queue) != 1 || (<-queue).request.TrackID != 99 {
-		t.Fatalf("queue failure did not retire its own claim: claims=%d failed=%d recovery err=%v outstanding=%d", store.requestCount, store.failedCount, store.recoveryErr, len(p.analysisOutstanding))
+	if store.requestCount != 1 || store.interruptedCount != 1 || store.failedCount != 0 || store.recoveryErr != nil || len(p.analysisOutstanding) != 0 || len(queue) != 1 || (<-queue).request.TrackID != 99 {
+		t.Fatalf("queue failure did not release its own claim: claims=%d interrupted=%d failed=%d recovery err=%v outstanding=%d", store.requestCount, store.interruptedCount, store.failedCount, store.recoveryErr, len(p.analysisOutstanding))
 	}
 }

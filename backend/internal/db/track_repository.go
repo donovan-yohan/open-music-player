@@ -1337,6 +1337,8 @@ func (r *TrackRepository) GetMaintenanceCandidates(ctx context.Context, includeM
 					AND ta.updated_at < NOW() - ($3::bigint * INTERVAL '1 second') THEN 1
 				ELSE 2
 			 END,
+			 -- A song that was just dropped waits behind songs not tried yet.
+			 CASE WHEN $2::boolean AND ta.status = 'stale' THEN ta.updated_at END ASC,
 		         t.updated_at ASC, t.id ASC
 		LIMIT $4
 	`

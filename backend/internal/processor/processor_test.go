@@ -658,6 +658,39 @@ func TestRequestAnalysisRepairWorkerOutlivesStartupMaintenanceContext(t *testing
 	}
 }
 
+func TestAnalysisWorkerShutdownKeepsARealFailure(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		http.Error(w, "MIR analysis failed", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client, err := analyzer.NewServiceClient(analyzer.ServiceConfig{Enabled: true, BaseURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeAnalysisStore{}
+	processor := New(&ProcessorConfig{AnalysisRepo: store, AnalyzerClient: client})
+	if err := processor.scheduleAnalysis(context.Background(), analyzer.Request{TrackID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- processor.Shutdown(shutdownCtx) }()
+	<-processor.analysisStop // Shutdown has begun and waits for the song.
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if store.failedCount != 1 || store.interruptedCount != 0 {
+		t.Fatalf("failed/interrupted = %d/%d, want the rejection kept", store.failedCount, store.interruptedCount)
+	}
+}
+
 func TestAnalysisWorkerShutdownDrainsQueuedWorkAndStopsSubmissions(t *testing.T) {
 	store := &fakeAnalysisStore{storeResultCh: make(chan db.AnalysisResult, 2)}
 	client := &fakeAnalyzerClient{result: &analyzer.Result{
@@ -955,6 +988,12 @@ func TestRunAnalysisSeparatesLostAnalyzerFromFailedSong(t *testing.T) {
 		failed      int
 	}{
 		{name: "analyzer stopped mid-song", handler: drop, interrupted: 1},
+		{name: "analyzer stopped mid-answer", handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			_, _ = io.WriteString(w, `{"summary":`)
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}, interrupted: 1},
 		{name: "analyzer rejected the song", handler: func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "MIR analysis failed", http.StatusInternalServerError)
 		}, failed: 1},
